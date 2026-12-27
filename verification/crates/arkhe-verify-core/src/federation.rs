@@ -104,6 +104,10 @@ pub struct FederatedIntentClaim {
     pub signature: Vec<u8>,
     #[serde(default)]
     pub logical_clock: Option<LogicalClockClaim>,
+    #[serde(default)]
+    pub phi_c: Option<f64>,
+    #[serde(default)]
+    pub declared_effect: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,6 +333,33 @@ fn push_bool(buf: &mut Vec<u8>, b: bool) {
     buf.push(u8::from(b));
 }
 
+fn push_opt_f64(buf: &mut Vec<u8>, value: Option<f64>) {
+    match value {
+        Some(v) => {
+            buf.push(1);
+            let bits = if v == 0.0 {
+                0.0f64.to_bits()
+            } else if v.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                v.to_bits()
+            };
+            push_u64(buf, bits);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn push_opt_str(buf: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            buf.push(1);
+            push_str(buf, s);
+        }
+        None => buf.push(0),
+    }
+}
+
 fn push_logical_clock(buf: &mut Vec<u8>, clock: Option<&LogicalClockClaim>) {
     match clock {
         Some(c) => {
@@ -430,6 +461,8 @@ pub fn verify_federated_execution_receipt(
     push_i64(&mut ibuf, bundle.intent.claimed_created_at);
     push_str(&mut ibuf, &bundle.intent.prompt);
     push_logical_clock(&mut ibuf, bundle.intent.logical_clock.as_ref());
+    push_opt_f64(&mut ibuf, bundle.intent.phi_c);
+    push_opt_str(&mut ibuf, bundle.intent.declared_effect.as_deref());
     let intent_digest = verify_layer(
         "WorkIntent",
         DOMAIN_WORK_INTENT,
@@ -960,6 +993,8 @@ mod tests {
                 signer_public_key: pk.clone(),
                 signature: sig.clone(),
                 logical_clock: Some(sample_logical_clock(1)),
+                phi_c: None,
+                declared_effect: None,
             },
             proposal: CognitiveProposalClaim {
                 protocol_version: FEDERATION_PROTOCOL_VERSION.into(),

@@ -20,6 +20,7 @@ from __future__ import annotations
 import hmac
 import inspect
 import math
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -978,7 +979,7 @@ class WormGraphAsmStateManager:
 
         receipts: list[AsmTransitionReceipt] = []
         visited: set[str] = {clean_source}
-        queue: list[tuple[str, int]] = []
+        queue: deque[tuple[str, int]] = deque()
         for parent_receipt in source_entry.causal_parents:
             parent_state_id = self._receipt_to_state.get(parent_receipt)
             if parent_state_id and parent_state_id not in visited:
@@ -986,7 +987,7 @@ class WormGraphAsmStateManager:
                 visited.add(parent_state_id)
 
         while queue:
-            target_id, depth = queue.pop(0)
+            target_id, depth = queue.popleft()
             target_entry = self._states[target_id]
             boost = round(delta * (self.retropropagation_decay**depth), 6)
             if boost <= 0.0:

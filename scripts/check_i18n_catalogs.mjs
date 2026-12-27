@@ -100,6 +100,17 @@ function extractReferencedKeys(source) {
   return keys;
 }
 
+const CANONICAL_TAU_LABELS = new Set([
+  "CONFIRMADO",
+  "REPORTADO",
+  "DERIVADO",
+  "HIPÓTESE",
+  "NÃO ENCONTRADO",
+]);
+
+const INLINE_TAU_LABEL_RE =
+  /τ\s*:\s*([A-ZÀ-Ý]{2,}[A-ZÀ-Ý0-9_-]*(?:\s+[A-ZÀ-Ý]{2,}[A-ZÀ-Ý0-9_-]*)*)/g;
+
 function main() {
   const errors = [];
   const allKeys = new Set();
@@ -185,6 +196,19 @@ function main() {
         errors.push(
           `[i18n/catalogs/stitch-cockpit.pt-BR.json] Forbidden string "${forbidden}" must not reappear`
         );
+      }
+    }
+    const stitchCatalog = JSON.parse(raw);
+    const stitchMessages = stitchCatalog.messages ?? {};
+    for (const [key, value] of Object.entries(stitchMessages)) {
+      if (typeof value !== "string") continue;
+      for (const match of value.matchAll(INLINE_TAU_LABEL_RE)) {
+        const candidate = match[1].trim();
+        if (!CANONICAL_TAU_LABELS.has(candidate)) {
+          errors.push(
+            `[i18n/catalogs/stitch-cockpit.pt-BR.json] Key "${key}" contains non-canonical τ label "${candidate}"; use only canonicalTauLabels (CONFIRMADO, REPORTADO, DERIVADO, HIPÓTESE, NÃO ENCONTRADO)`
+          );
+        }
       }
     }
   }

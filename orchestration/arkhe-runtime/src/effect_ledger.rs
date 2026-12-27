@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::str::FromStr;
+use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 /// Identificador canônico imutável da versão do schema do Effect Ledger.
 pub const EFFECT_LEDGER_SCHEMA_VERSION: &str = "arkhe.effect-ledger.v1";
@@ -425,6 +426,52 @@ pub struct QuarantineOrderSnapshot {
     pub ood_hold_state: i32,
 }
 
+/// Normaliza e valida um `target_instance_id` na fronteira F0.1:
+/// rejeita strings vazias, compostas apenas por espaços ou com caracteres de controle,
+/// e normaliza o identificador para forma canônica UTF-8 NFC.
+pub fn normalize_target_instance_id(raw: &str) -> Result<String, EffectLedgerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(EffectLedgerError::InvalidField {
+            field: "target_instance_id",
+            reason: "target_instance_id não pode ser vazio ou conter apenas espaços".into(),
+        });
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(EffectLedgerError::InvalidField {
+            field: "target_instance_id",
+            reason: "target_instance_id não pode conter caracteres de controle".into(),
+        });
+    }
+    Ok(trimmed.nfc().collect())
+}
+
+/// Valida um `target_instance_id` já persistido em WAL (F0.1 estrito):
+/// exige não vazio, sem espaços nas bordas, sem caracteres de controle e já em UTF-8 NFC.
+pub fn validate_persisted_target_instance_id(value: &str) -> Result<(), EffectLedgerError> {
+    if value.trim().is_empty() || value != value.trim() {
+        return Err(EffectLedgerError::InvalidField {
+            field: "target_instance_id",
+            reason:
+                "target_instance_id persistido não pode ser vazio nem conter espaços nas bordas"
+                    .into(),
+        });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(EffectLedgerError::InvalidField {
+            field: "target_instance_id",
+            reason: "target_instance_id persistido não pode conter caracteres de controle".into(),
+        });
+    }
+    if !is_nfc(value) {
+        return Err(EffectLedgerError::InvalidField {
+            field: "target_instance_id",
+            reason: "target_instance_id persistido deve estar em forma normal UTF-8 NFC".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Entrada transacional de quarentena L10 vinculada à máquina de estados [`EffectLedgerState`].
 ///
 /// Governa o ciclo de vida `Prepare -> Execute -> Commit | ReconciliationRequired | Compensate`
@@ -439,6 +486,8 @@ pub struct QuarantineLedgerEntry {
     pub pending_peer_hub_ids: Vec<String>,
     pub acked_peer_hub_ids: Vec<String>,
     pub order: QuarantineOrderSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -495,6 +544,7 @@ pub enum QuarantineLedgerOp {
     Prepare {
         order: QuarantineOrderSnapshot,
         required_peer_hub_ids: Vec<String>,
+        target_instance_id: Option<String>,
         now_unix: i64,
     },
     Transition {
@@ -525,6 +575,18 @@ pub trait QuarantineLedgerStore: Send + Sync {
         &self,
         order: QuarantineOrderSnapshot,
         required_peer_hub_ids: Vec<String>,
+        now_unix: i64,
+    ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
+        self.prepare_for_instance(order, required_peer_hub_ids, None, now_unix)
+    }
+
+    /// Registra uma nova ordem de quarentena no estado inicial `Prepare`, opcionalmente
+    /// vinculada a um `target_instance_id` exato (validado e normalizado em UTF-8 NFC).
+    fn prepare_for_instance(
+        &self,
+        order: QuarantineOrderSnapshot,
+        required_peer_hub_ids: Vec<String>,
+        target_instance_id: Option<String>,
         now_unix: i64,
     ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError>;
 
@@ -567,8 +629,14 @@ pub trait QuarantineLedgerStore: Send + Sync {
                 QuarantineLedgerOp::Prepare {
                     order,
                     required_peer_hub_ids,
+                    target_instance_id,
                     now_unix,
-                } => self.prepare(order, required_peer_hub_ids, now_unix)?,
+                } => self.prepare_for_instance(
+                    order,
+                    required_peer_hub_ids,
+                    target_instance_id,
+                    now_unix,
+                )?,
                 QuarantineLedgerOp::Transition {
                     order_id,
                     to_state,
@@ -616,6 +684,7 @@ pub trait QuarantineLedgerStore: Send + Sync {
             .append_batch_async(vec![QuarantineLedgerOp::Prepare {
                 order,
                 required_peer_hub_ids,
+                target_instance_id: None,
                 now_unix,
             }])
             .await?;
@@ -692,6 +761,25 @@ pub trait QuarantineLedgerStore: Send + Sync {
             .list_entries()?
             .into_iter()
             .filter(QuarantineLedgerEntry::requires_reconciliation)
+            .collect())
+    }
+
+    /// Retorna todas as entradas de quarentena ativas em `now_unix` vinculadas exatamente
+    /// ao `instance_id` informado (após validação/normalização UTF-8 NFC), sem correspondência
+    /// por substring.
+    fn active_entries_for_instance(
+        &self,
+        instance_id: &str,
+        now_unix: i64,
+    ) -> Result<Vec<QuarantineLedgerEntry>, QuarantineLedgerError> {
+        let normalized = normalize_target_instance_id(instance_id)?;
+        Ok(self
+            .list_entries()?
+            .into_iter()
+            .filter(|entry| {
+                entry.target_instance_id.as_deref() == Some(normalized.as_str())
+                    && entry.is_quarantine_active(now_unix)
+            })
             .collect())
     }
 
@@ -835,5 +923,86 @@ mod tests {
         let roundtrip = parse_effect_ledger_transition_json(&canonical)
             .expect("roundtrip JSON com inner_probe_digest");
         assert_eq!(roundtrip, record);
+    }
+
+    #[test]
+    fn target_instance_id_enforces_f01_non_empty_nfc_and_deny_unknown_fields() {
+        for invalid in ["", "   ", "\t\n", "node\0-1", "node\n-1"] {
+            let err = normalize_target_instance_id(invalid)
+                .expect_err("target_instance_id vazio/whitespace/controle deve falhar fechado");
+            assert!(matches!(
+                err,
+                EffectLedgerError::InvalidField {
+                    field: "target_instance_id",
+                    ..
+                }
+            ));
+        }
+
+        // NFD ("node-e\u{0301}") normaliza para NFC ("node-\u{00e9}") na fronteira.
+        let nfd = "node-e\u{0301}";
+        let nfc = "node-\u{00e9}";
+        assert_eq!(normalize_target_instance_id(nfd).unwrap(), nfc);
+        assert_eq!(
+            normalize_target_instance_id("  node-10  ").unwrap(),
+            "node-10"
+        );
+        assert!(validate_persisted_target_instance_id(nfc).is_ok());
+        assert!(validate_persisted_target_instance_id(nfd).is_err());
+        assert!(validate_persisted_target_instance_id(" node-10 ").is_err());
+
+        let order_id = "q-contract-001".to_owned();
+        let entry = QuarantineLedgerEntry {
+            order_id: order_id.clone(),
+            operation_id: quarantine_operation_id_hex(&order_id),
+            state: EffectLedgerState::Prepare,
+            fence: 1,
+            pending_peer_hub_ids: vec![],
+            acked_peer_hub_ids: vec![],
+            order: QuarantineOrderSnapshot {
+                protocol_version: "arkhe.federation.v1".into(),
+                order_id,
+                issuer_hub_id: "hub-primary".into(),
+                region_id: "sa-east-1".into(),
+                reason: "contract_test".into(),
+                coherence_score_e6: 0,
+                threshold_e6: 1_000_000,
+                issued_at_unix: 1_760_000_000,
+                expires_at_unix: 1_760_000_300,
+                canonical_digest_hex: "aa".repeat(32),
+                signer_public_key_hex: "bb".repeat(32),
+                signature_hex: "cc".repeat(64),
+                ood_hold_state: 2,
+            },
+            target_instance_id: Some("node-10".into()),
+            receipt_digest: None,
+            reason: None,
+            updated_at_unix: 1_760_000_000,
+        };
+
+        let json = serde_json::to_string(&entry).expect("serialização de QuarantineLedgerEntry");
+        assert!(json.contains("\"target_instance_id\":\"node-10\""));
+        let decoded: QuarantineLedgerEntry =
+            serde_json::from_str(&json).expect("roundtrip de QuarantineLedgerEntry");
+        assert_eq!(decoded, entry);
+
+        let mut legacy = entry.clone();
+        legacy.target_instance_id = None;
+        let legacy_json =
+            serde_json::to_string(&legacy).expect("serialização sem target_instance_id");
+        assert!(!legacy_json.contains("target_instance_id"));
+        let decoded_legacy: QuarantineLedgerEntry =
+            serde_json::from_str(&legacy_json).expect("desserialização retrocompatível");
+        assert_eq!(decoded_legacy.target_instance_id, None);
+
+        let mut tampered: serde_json::Value = serde_json::from_str(&json).unwrap();
+        tampered
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".into(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<QuarantineLedgerEntry>(tampered).is_err(),
+            "deny_unknown_fields deve rejeitar campo desconhecido"
+        );
     }
 }

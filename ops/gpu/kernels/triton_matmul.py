@@ -37,26 +37,26 @@ KERNEL_PARITY_SCHEMA = "arkhe-gpu-kernel-parity/v1"
 AUTOTUNE_CONFIG_SPECS: tuple[dict[str, int], ...] = (
     {
         "BLOCK_SIZE_M": 128,
-        "BLOCK_SIZE_N": 256,
-        "BLOCK_SIZE_K": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 32,
         "GROUP_SIZE_M": 8,
         "num_stages": 3,
         "num_warps": 8,
     },
     {
         "BLOCK_SIZE_M": 64,
-        "BLOCK_SIZE_N": 256,
+        "BLOCK_SIZE_N": 128,
         "BLOCK_SIZE_K": 32,
         "GROUP_SIZE_M": 8,
-        "num_stages": 4,
+        "num_stages": 3,
         "num_warps": 4,
     },
     {
         "BLOCK_SIZE_M": 128,
-        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_N": 64,
         "BLOCK_SIZE_K": 32,
         "GROUP_SIZE_M": 8,
-        "num_stages": 4,
+        "num_stages": 3,
         "num_warps": 4,
     },
     {
@@ -84,6 +84,21 @@ AUTOTUNE_CONFIG_SPECS: tuple[dict[str, int], ...] = (
         "num_warps": 2,
     },
 )
+DTYPE_ELEMENT_SIZES: dict[str, int] = {
+    "float16": 2,
+    "bfloat16": 2,
+    "float32": 4,
+}
+MAX_SHARED_MEM_BYTES_FP32 = 99 * 1024
+
+
+def estimate_shared_mem_bytes(cfg: dict[str, int], element_size: int = 4) -> int:
+    """Estima o uso de shared memory (bytes) de uma configuracao de autotune."""
+    tile_m = int(cfg["BLOCK_SIZE_M"])
+    tile_n = int(cfg["BLOCK_SIZE_N"])
+    tile_k = int(cfg["BLOCK_SIZE_K"])
+    num_stages = int(cfg["num_stages"])
+    return (tile_m * tile_k + tile_k * tile_n) * int(element_size) * num_stages
 
 
 def get_autotune_config_specs() -> list[dict[str, int]]:
@@ -159,7 +174,7 @@ if TRITON_AVAILABLE:  # pragma: no cover - compilacao JIT requer triton instalad
             b_mask = (k_offs[:, None] < K) & (offs_n[None, :] < N)
             a = tl.load(a_ptrs, mask=a_mask, other=0.0)
             b = tl.load(b_ptrs, mask=b_mask, other=0.0)
-            accumulator = tl.dot(a, b, accumulator)
+            accumulator = tl.dot(a, b, accumulator, input_precision="ieee")
             a_ptrs += BLOCK_SIZE_K * stride_ak
             b_ptrs += BLOCK_SIZE_K * stride_bk
 
@@ -303,10 +318,11 @@ def run_triton_parity(
     else:
         tile_m, tile_n, tile_k, num_warps, num_stages = 64, 64, 32, 4, 2
 
-    shared_mem_bytes = (tile_m * tile_k + tile_k * tile_n) * 4 * num_stages
+    elem_size = int(a.element_size())
+    shared_mem_bytes = (tile_m * tile_k + tile_k * tile_n) * elem_size * num_stages
     avg_s = triton_ms * 1e-3
     flops = 2.0 * m * n * k
-    bytes_moved = 4.0 * (m * k + k * n + m * n)
+    bytes_moved = float(elem_size) * (m * k + k * n + m * n)
 
     record: dict[str, Any] = {
         "schema": KERNEL_PARITY_SCHEMA,

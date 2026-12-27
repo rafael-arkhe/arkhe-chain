@@ -198,6 +198,15 @@ consistência precisa ser verificada, e não presumida pela metáfora de stencil
    concorrência, recuperação, monitoramento e rollback. Evidência: testes no ambiente
    alvo e resultados dos ensaios; aprovação de todos os gates definidos para o contexto.
 
+## Liderança Epistêmica & Post-mortem sem Culpa
+
+Revisões técnicas, decisões de arquitetura e análises de incidentes ou `falsos_aprovados` recorrentes seguem um protocolo verificável de liderança epistêmica sem culpa, focado em calibrar julgamento coletivo e preservar evidências (sem sobrepor métricas de fluxo ou DORA):
+
+- **Separação fato vs. hipótese:** todo relato de incidente, revisão de gate ou decisão técnica distingue explicitamente fatos observáveis e reproduzíveis (comandos, entradas, saídas, digests e estados) de hipóteses causais ainda não testadas, proibindo apresentar inferência como prova.
+- **Registro de dissenso produtivo e alternativa minoritária:** quando houver divergência técnica relevante sobre tradeoffs, limiares ou segurança, a alternativa minoritária, seus argumentos mais fortes (*steelman*) e as condições que a fariam prevalecer devem ser registrados no artefato da decisão antes do encerramento.
+- **Dono de mitigação e risco residual explícito:** toda falha sistêmica ou exceção aceita nomeia um único responsável pela ação de mitigação, o prazo ou critério de encerramento verificável e o risco residual que permanece aberto após a mitigação.
+- **Gatilho de escalonamento:** definir de antemão o limiar objetivo que interrompe a autonomia local e aciona escalonamento imediato (por exemplo: reincidência de `falso_aprovado` em gate crítico, violação de isolamento entre tenants, regressão de invariante ou falha do avaliador).
+
 ## Ponto de partida executado
 
 A demo `examples/sde-publication` já exercita a parte de publicação no mesmo

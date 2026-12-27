@@ -387,6 +387,141 @@ def test_lab12_fs_confinement_symlinks_traversal_and_committed_recoverable(tmp_p
     assert target_file.read_bytes() == committed_payload
 
 
+def test_lab12_rejects_symlink_journal_and_non_canonical_json_entries(tmp_path: Path) -> None:
+    """LAB-12 rejeita symlink no journal (`SYMLINK_FORBIDDEN`) e JSON não-canônico (`JOURNAL_CORRUPTED`)."""
+    _, broker, registry, principal_id, credential_id = _setup_sandbox_runtime()
+    fs_ec = ExecutionContract(
+        lab_id="LAB-12",
+        runtime="usf-confined-fs-v1",
+        target_arch="posix-isolated-dir",
+        environment=DeploymentEnvironment.SANDBOX,
+        permissions=(
+            "usf.port.vm_result.consume",
+            "usf.fs.write_confined",
+            "usf.fs.recover",
+            "usf.port.fs_commit.emit",
+        ),
+        max_instructions=500,
+        max_memory_bytes=2 * 1024 * 1024,
+        timeout_ms=2000,
+        filesystem_policy="CONFINED_ROOT_ONLY",
+    )
+
+    payload = b"injected-payload"
+    payload_b64 = base64.b64encode(payload).decode("ascii")
+    payload_sha = sha256_bytes(payload)
+
+    # (a) Symlink em .usf_journal.jsonl -> SYMLINK_FORBIDDEN em recover() e na reabertura (_load_last_seq)
+    outside_journal = tmp_path / "external_journal.jsonl"
+    outside_journal.write_text(
+        json.dumps(
+            {
+                "phase": "PREPARE",
+                "payload_b64": payload_b64,
+                "rel_path": "pwned.txt",
+                "seq": 1,
+                "sha256": payload_sha,
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "phase": "COMMIT",
+                "rel_path": "pwned.txt",
+                "seq": 1,
+                "sha256": payload_sha,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    symlink_root = tmp_path / "lab12_symlink_journal"
+    fs_lab_sym = IsolatedFileSystemLab(symlink_root, broker, registry)
+    journal_link = symlink_root / IsolatedFileSystemLab.JOURNAL_FILENAME
+    journal_link.symlink_to(outside_journal)
+
+    with pytest.raises(UsfFilesystemSecurityError) as exc_recover_sym:
+        broker.execute(
+            principal_id=principal_id,
+            credential_id=credential_id,
+            execution_contract=fs_ec,
+            idempotency_key="fs-recover-symlink-journal",
+            sequence_no=1,
+            channel_id="lab12-journal-adv",
+            request_payload={"case": "symlink_journal_recover"},
+            runner=lambda tok: fs_lab_sym.recover(capability_token=tok),
+        )
+    assert exc_recover_sym.value.reason_code == "SYMLINK_FORBIDDEN"
+    assert not (symlink_root / "pwned.txt").exists()
+
+    with pytest.raises(UsfFilesystemSecurityError) as exc_init_sym:
+        IsolatedFileSystemLab(symlink_root, broker, registry)
+    assert exc_init_sym.value.reason_code == "SYMLINK_FORBIDDEN"
+
+    # (b) Chave JSON duplicada em rel_path -> JOURNAL_CORRUPTED
+    dup_key_line = (
+        f'{{"phase":"PREPARE","payload_b64":"{payload_b64}",'
+        f'"rel_path":"good.txt","rel_path":"evil.txt","seq":1,"sha256":"{payload_sha}"}}\n'
+    )
+    # (c) Literal NaN e Infinity -> JOURNAL_CORRUPTED
+    nan_line = (
+        f'{{"phase":"PREPARE","payload_b64":"{payload_b64}",'
+        f'"rel_path":"evil.txt","seq":NaN,"sha256":"{payload_sha}"}}\n'
+    )
+    inf_line = (
+        f'{{"phase":"PREPARE","payload_b64":"{payload_b64}",'
+        f'"rel_path":"evil.txt","seq":Infinity,"sha256":"{payload_sha}"}}\n'
+    )
+    # (d) Fase desconhecida BOGUS_PHASE -> JOURNAL_CORRUPTED
+    bogus_phase_line = (
+        f'{{"phase":"BOGUS_PHASE","rel_path":"evil.txt","seq":1,"sha256":"{payload_sha}"}}\n'
+    )
+    # (e) Campo extra, seq <= 0 e bool disfarçado de int -> JOURNAL_CORRUPTED
+    extra_field_line = (
+        f'{{"phase":"COMMIT","rel_path":"evil.txt","seq":1,"sha256":"{payload_sha}","extra":1}}\n'
+    )
+    zero_seq_line = f'{{"phase":"COMMIT","rel_path":"evil.txt","seq":0,"sha256":"{payload_sha}"}}\n'
+    bool_seq_line = (
+        f'{{"phase":"COMMIT","rel_path":"evil.txt","seq":true,"sha256":"{payload_sha}"}}\n'
+    )
+
+    corrupt_cases = [
+        ("duplicate_key", dup_key_line),
+        ("nan_literal", nan_line),
+        ("infinity_literal", inf_line),
+        ("bogus_phase", bogus_phase_line),
+        ("extra_field", extra_field_line),
+        ("zero_seq", zero_seq_line),
+        ("bool_seq", bool_seq_line),
+    ]
+
+    for idx, (case_name, raw_journal) in enumerate(corrupt_cases, start=10):
+        case_root = tmp_path / f"lab12_corrupt_{case_name}"
+        fs_lab_case = IsolatedFileSystemLab(case_root, broker, registry)
+        (case_root / IsolatedFileSystemLab.JOURNAL_FILENAME).write_text(
+            raw_journal, encoding="utf-8"
+        )
+
+        with pytest.raises(UsfFilesystemSecurityError) as exc_recover:
+            broker.execute(
+                principal_id=principal_id,
+                credential_id=credential_id,
+                execution_contract=fs_ec,
+                idempotency_key=f"fs-recover-{case_name}",
+                sequence_no=idx,
+                channel_id="lab12-journal-adv",
+                request_payload={"case": case_name},
+                runner=lambda tok: fs_lab_case.recover(capability_token=tok),
+            )
+        assert exc_recover.value.reason_code == "JOURNAL_CORRUPTED"
+        assert not (case_root / "evil.txt").exists()
+
+        with pytest.raises(UsfFilesystemSecurityError) as exc_init:
+            IsolatedFileSystemLab(case_root, broker, registry)
+        assert exc_init.value.reason_code == "JOURNAL_CORRUPTED"
+
+
 def test_mvp_f5_e2e_pipeline_lab06_to_lab03_to_lab12(tmp_path: Path) -> None:
     """Pipeline ponta a ponta LAB-06 -> LAB-03 -> LAB-12 gera AC e EVC (`verdict: PASS`) vinculados."""
     assert len(CANONICAL_LAB_CATALOG) == 25

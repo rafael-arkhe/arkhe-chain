@@ -6,12 +6,14 @@
 use std::collections::BTreeMap;
 
 use arkhe_catedral_v152::{
-    compute_anti_flatness as rust_compute_anti_flatness, compute_phi_irr as rust_compute_phi_irr,
-    constructive_entropy as rust_constructive_entropy, godel_threshold as rust_godel_threshold,
-    handover_level as rust_handover_level, irreducible_coherence as rust_irreducible_coherence,
-    is_godel_threshold_reached as rust_is_godel_threshold_reached, log2_ceil as rust_log2_ceil,
-    organize_in_shells as rust_organize_in_shells, spectral_entropy as rust_spectral_entropy,
-    CatedralV152Error,
+    godel_threshold as rust_godel_threshold, handover_level as rust_handover_level,
+    irreducible_coherence as rust_irreducible_coherence, log2_ceil as rust_log2_ceil,
+    try_compute_anti_flatness as rust_compute_anti_flatness,
+    try_compute_phi_irr as rust_compute_phi_irr,
+    try_constructive_entropy as rust_constructive_entropy,
+    try_is_godel_threshold_reached as rust_is_godel_threshold_reached,
+    try_organize_in_shells as rust_organize_in_shells,
+    try_spectral_entropy as rust_spectral_entropy, CatedralV152Error,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;

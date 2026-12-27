@@ -204,7 +204,8 @@
         "calibration_pairs",
         "calibration_snapshots",
         "ap2_challenge_nonces",
-        "mmr_checkpoint_evm_anchors"
+        "mmr_checkpoint_evm_anchors",
+        "broker_ap2_risk_ledger"
       ],
       "rls_exempt_tables": [
         "wormgraph_writer_fence"
@@ -253,7 +254,9 @@
         "20261214000033_broker_dispatch_partial_indexes.sql": "d2794b35b42b2a01b4613cd50f0437e2736a2240080536a5628fd4ea4bc6a26a",
         "20261215000034_ap2_challenge_nonces_rls.sql": "27f01c8a587cf912f7b2d5a875dc0381486418057bd9c1107b32b31125a97a78",
         "20261216000035_ap2_nonce_app_role.sql": "c891ca5987185018063910bd7fa91bac4f23492b387a261f3f777b6322e84ab8",
-        "20261227000036_broker_ap2_risk_ledger.sql": "84a5024c4dbbc1220fef95ad087c3f804909cb24b232e847ebd33d165467095d"
+        "20261227000036_broker_ap2_risk_ledger.sql": "84a5024c4dbbc1220fef95ad087c3f804909cb24b232e847ebd33d165467095d",
+        "20261227000037_broker_ap2_risk_ledger_window_idx.sql": "6a046d09633b6ff774d5ddb3ec012608d81a2c4010d280783eefbf4f92849892",
+        "20261227000038_broker_ap2_risk_ledger_reserved_op_idx.sql": "2ce80b4563b4eb6a18d1742c86a23dfca82d6febaab12dbab7b01f7307cd3b29"
       }
     }
   }
