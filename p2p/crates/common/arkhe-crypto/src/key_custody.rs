@@ -10,6 +10,9 @@ use crate::{MlDsa65KeyPair, MLDSA65_PRIVATE_KEY_LEN, MLDSA65_PUBLIC_KEY_LEN};
 use ed25519_dalek::SigningKey;
 use std::path::Path;
 
+/// Limite máximo de bytes aceito na leitura de arquivos locais de material de chave (64 KiB).
+pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
+
 /// Decodifica uma semente Ed25519 de 32 bytes (64 caracteres hexadecimais).
 pub fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
     let raw = hex::decode(hex_str.trim())
@@ -166,5 +169,76 @@ mod tests {
         assert!(kp.public.verify(b"custody-roundtrip", &sig));
 
         let _ = fs::remove_dir_all(key_path.parent().unwrap());
+    }
+
+    #[test]
+    fn key_custody_rejects_symlink_exec_bits_and_oversized_file() {
+        // 1. Arquivo acima de MAX_KEY_FILE_BYTES deve ser rejeitado fail-closed.
+        let oversized_path = temp_key_path("oversized");
+        let oversized_payload = "a".repeat(MAX_KEY_FILE_BYTES + 1);
+        fs::write(&oversized_path, &oversized_payload).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&oversized_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let err_ed = load_ed25519_signing_key_file(&oversized_path, "ed-oversized").unwrap_err();
+        assert!(
+            err_ed.contains("limite") || err_ed.contains("excede"),
+            "arquivo Ed25519 acima de MAX_KEY_FILE_BYTES deveria falhar por limite de tamanho, obtido: {err_ed}"
+        );
+        let err_pqc = match load_mldsa65_keypair_file(&oversized_path, "pqc-oversized") {
+            Err(err) => err,
+            Ok(_) => panic!("arquivo ML-DSA-65 acima de MAX_KEY_FILE_BYTES deveria ser rejeitado"),
+        };
+        assert!(
+            err_pqc.contains("limite") || err_pqc.contains("excede"),
+            "arquivo ML-DSA-65 acima de MAX_KEY_FILE_BYTES deveria falhar por limite de tamanho, obtido: {err_pqc}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            // 2. Bits de execução no proprietário (0o700) devem ser rejeitados (`mode & 0o177 != 0`).
+            let exec_path = temp_key_path("exec-bits");
+            fs::write(&exec_path, hex::encode([0x55u8; 32])).unwrap();
+            fs::set_permissions(&exec_path, fs::Permissions::from_mode(0o700)).unwrap();
+            let err_exec_verify = verify_key_file_permissions(&exec_path, "ed-exec").unwrap_err();
+            assert!(
+                err_exec_verify.contains("permissivas"),
+                "arquivo 0700 deveria ser rejeitado em verify_key_file_permissions, obtido: {err_exec_verify}"
+            );
+            let err_exec_load = load_ed25519_signing_key_file(&exec_path, "ed-exec").unwrap_err();
+            assert!(
+                err_exec_load.contains("permissivas"),
+                "arquivo 0700 deveria ser rejeitado em load_ed25519_signing_key_file, obtido: {err_exec_load}"
+            );
+
+            // 3. Symlink apontando para arquivo regular 0600 deve ser rejeitado (O_NOFOLLOW).
+            let target_path = temp_key_path("symlink-target");
+            fs::write(&target_path, hex::encode([0x66u8; 32])).unwrap();
+            fs::set_permissions(&target_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let link_path = target_path.parent().unwrap().join("key-link.hex");
+            symlink(&target_path, &link_path).unwrap();
+
+            assert!(
+                verify_key_file_permissions(&link_path, "ed-symlink").is_err(),
+                "symlink deveria ser rejeitado por verify_key_file_permissions"
+            );
+            assert!(
+                load_ed25519_signing_key_file(&link_path, "ed-symlink").is_err(),
+                "symlink deveria ser rejeitado por load_ed25519_signing_key_file"
+            );
+            assert!(
+                load_mldsa65_keypair_file(&link_path, "pqc-symlink").is_err(),
+                "symlink deveria ser rejeitado por load_mldsa65_keypair_file"
+            );
+
+            let _ = fs::remove_dir_all(exec_path.parent().unwrap());
+            let _ = fs::remove_dir_all(target_path.parent().unwrap());
+        }
+
+        let _ = fs::remove_dir_all(oversized_path.parent().unwrap());
     }
 }

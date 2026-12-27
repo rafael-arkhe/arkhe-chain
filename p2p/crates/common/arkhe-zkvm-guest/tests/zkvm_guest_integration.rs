@@ -592,3 +592,170 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
         })
     ));
 }
+
+#[test]
+fn zkvm_guest_request_and_headers_reject_unknown_fields() {
+    use arkhe_zkvm_guest::{BftQuorumPublicValues, SettlementPublicValues};
+    use serde::{de::DeserializeOwned, Serialize};
+
+    fn roundtrip_with_extra_field<T: Serialize + DeserializeOwned>(value: &T, label: &str) {
+        let mut cbor_val = ciborium::Value::serialized(value).expect("serialização CBOR válida");
+        // Confirma primeiro que o valor canônico sem campos extras desserializa normalmente.
+        let mut valid_bytes = Vec::new();
+        ciborium::into_writer(&cbor_val, &mut valid_bytes).expect("codificação CBOR válida");
+        let _: T = ciborium::from_reader(valid_bytes.as_slice())
+            .unwrap_or_else(|e| panic!("{label} válido deveria desserializar: {e}"));
+
+        // Injeta um campo desconhecido no mapa CBOR raiz (ou no payload interno de variante enum).
+        match &mut cbor_val {
+            ciborium::Value::Map(entries) => {
+                if entries.len() == 1 {
+                    if let (_, ciborium::Value::Map(inner)) = &mut entries[0] {
+                        inner.push((
+                            ciborium::Value::Text("unexpected_extra_field".into()),
+                            ciborium::Value::Bool(true),
+                        ));
+                    } else {
+                        entries.push((
+                            ciborium::Value::Text("unexpected_extra_field".into()),
+                            ciborium::Value::Bool(true),
+                        ));
+                    }
+                } else {
+                    entries.push((
+                        ciborium::Value::Text("unexpected_extra_field".into()),
+                        ciborium::Value::Bool(true),
+                    ));
+                }
+            }
+            other => panic!("esperado mapa CBOR para {label}, obtido: {other:?}"),
+        }
+
+        let mut tampered_bytes = Vec::new();
+        ciborium::into_writer(&cbor_val, &mut tampered_bytes).expect("codificação CBOR adulterada");
+        let err = ciborium::from_reader::<T, _>(tampered_bytes.as_slice())
+            .err()
+            .unwrap_or_else(|| panic!("{label} com campo desconhecido deveria falhar fail-closed"));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "esperado erro de campo desconhecido para {label}, obtido: {err}"
+        );
+    }
+
+    let header = GuestJournalHeader::new(SETTLEMENT_WORKLOAD_ID);
+    roundtrip_with_extra_field(&header, "GuestJournalHeader");
+
+    let voucher = SettlementVoucher {
+        chain_id: 31337,
+        verifying_contract: [0x11u8; 20],
+        channel_id: [0x22u8; 32],
+        cumulative_amount: 100,
+        nonce: 1,
+        settlement_digest: [0x33u8; 32],
+        signature: vec![0x44u8; 8],
+    };
+    roundtrip_with_extra_field(&voucher, "SettlementVoucher");
+
+    let settlement_input = SettlementBatchInput {
+        chain_id: 31337,
+        verifying_contract: [0x11u8; 20],
+        channel_id: [0x22u8; 32],
+        sender_pubkey: vec![0x55u8; 8],
+        expected_sender_pubkey_hash: [0x66u8; 32],
+        max_deposit: 1000,
+        vouchers: vec![voucher],
+    };
+    roundtrip_with_extra_field(&settlement_input, "SettlementBatchInput");
+    roundtrip_with_extra_field(
+        &GuestRequest::SettlementBatch(settlement_input.clone()),
+        "GuestRequest::SettlementBatch",
+    );
+
+    let settlement_pv = SettlementPublicValues {
+        header,
+        chain_id: 31337,
+        verifying_contract: [0x11u8; 20],
+        channel_id: [0x22u8; 32],
+        sender_pubkey_hash: [0x66u8; 32],
+        cumulative_amount: 100,
+        nonce: 1,
+    };
+    roundtrip_with_extra_field(&settlement_pv, "SettlementPublicValues");
+
+    let mut validators = BTreeMap::new();
+    validators.insert("val-1".to_string(), [0x77u8; 32]);
+    let validator_set = GuestValidatorSet {
+        chain_id: "arkhe-testnet-1".into(),
+        epoch: 1,
+        byzantine_nodes: 0,
+        validators,
+        validator_set_hash: [0x88u8; 32],
+    };
+    roundtrip_with_extra_field(&validator_set, "GuestValidatorSet");
+
+    let cert = GuestQuorumCertificate {
+        chain_id: "arkhe-testnet-1".into(),
+        epoch: 1,
+        validator_set_hash: [0x88u8; 32],
+        proposal_id: [0x99u8; 32],
+        round: 1,
+        approve: true,
+        votes: Vec::new(),
+        certificate_hash: [0xAAu8; 32],
+    };
+    roundtrip_with_extra_field(&cert, "GuestQuorumCertificate");
+
+    let bft_input = BftQuorumInput {
+        evm_chain_id: 31337,
+        governance_contract: [0xBBu8; 20],
+        expected_validator_set_hash: [0x88u8; 32],
+        expected_epoch: 1,
+        validator_set,
+        certificate: cert,
+    };
+    roundtrip_with_extra_field(&bft_input, "BftQuorumInput");
+    roundtrip_with_extra_field(
+        &GuestRequest::BftQuorum(bft_input),
+        "GuestRequest::BftQuorum",
+    );
+
+    let bft_pv = BftQuorumPublicValues {
+        header: GuestJournalHeader::new(BFT_QUORUM_WORKLOAD_ID),
+        chain_id: 31337,
+        governance_contract: [0xBBu8; 20],
+        validator_set_hash: [0x88u8; 32],
+        epoch: 1,
+        proposal_id: [0x99u8; 32],
+        round: 1,
+        approve: true,
+        signed_weight: 3,
+        total_weight: 4,
+        certificate_hash: [0xAAu8; 32],
+    };
+    roundtrip_with_extra_field(&bft_pv, "BftQuorumPublicValues");
+
+    let inference_pv = InferencePublicValues {
+        header: GuestJournalHeader::new(INFERENCE_CLAIM_WORKLOAD_ID),
+        chain_id: 31337,
+        verifying_contract: [0xCCu8; 20],
+        inference_root: [0xDDu8; 32],
+        model_weights_cid_hash: [0xEEu8; 32],
+        provenance_route: GuestProvenanceRoute::AfirDefault,
+        proof_digest: [0x12u8; 32],
+        measurement_digest: [0x34u8; 32],
+        prover_pubkey_hash: [0x56u8; 32],
+    };
+    roundtrip_with_extra_field(&inference_pv, "InferencePublicValues");
+
+    // Também rejeita variante desconhecida no envelope GuestRequest.
+    let unknown_variant = ciborium::Value::Map(vec![(
+        ciborium::Value::Text("UnknownVariant".into()),
+        ciborium::Value::Map(vec![]),
+    )]);
+    let mut unknown_bytes = Vec::new();
+    ciborium::into_writer(&unknown_variant, &mut unknown_bytes).unwrap();
+    assert!(
+        ciborium::from_reader::<GuestRequest, _>(unknown_bytes.as_slice()).is_err(),
+        "variante desconhecida de GuestRequest deve falhar fail-closed"
+    );
+}
