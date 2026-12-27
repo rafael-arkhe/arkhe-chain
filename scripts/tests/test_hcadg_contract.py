@@ -1327,7 +1327,7 @@ def validate_record_semantic(
             allowed_hf_domains = set(schema["$defs"]["human_factors_domain_id"]["enum"])
             if not any(did in allowed_hf_domains for did in record["domain_ids"]):
                 raise ValueError(
-                    "human_factors_context exige ao menos um dominio vinculado em H15, H50 ou H73-H80"
+                    "human_factors_context exige ao menos um domínio vinculado em H15, H50 ou H73-H88"
                 )
             if "linked_domain_ids" in hfc:
                 linked = hfc["linked_domain_ids"]
@@ -1338,6 +1338,31 @@ def validate_record_semantic(
                 for ldid in linked:
                     if not isinstance(ldid, str) or ldid not in allowed_hf_domains:
                         raise ValueError(f"linked_domain_id invalido: {ldid!r}")
+
+    hp_obj = record.get("human_phenomenon")
+    hfc_obj = hp_obj.get("human_factors_context") if isinstance(hp_obj, dict) else None
+    domain_id_set = set(record.get("domain_ids", []))
+    is_family_k = bool(domain_id_set.intersection(FAMILY_K_DOMAIN_IDS))
+
+    if (
+        is_family_k
+        and record.get("epistemic_status") == "VERIFIED_IN_SCOPE"
+        and not isinstance(hfc_obj, dict)
+    ):
+        raise ValueError(
+            "Família K (H81-H88) em epistemic_status=VERIFIED_IN_SCOPE exige "
+            "human_phenomenon.human_factors_context preenchido (não nulo)"
+        )
+
+    if isinstance(hfc_obj, dict) and "linked_domain_ids" in hfc_obj:
+        linked_ids = hfc_obj["linked_domain_ids"]
+        if isinstance(linked_ids, list):
+            orphan_links = sorted(set(linked_ids) - domain_id_set)
+            if orphan_links:
+                raise ValueError(
+                    "human_factors_context.linked_domain_ids deve ser subconjunto de "
+                    f"domain_ids (links órfãos: {orphan_links})"
+                )
 
     validate_group_i_scientific_rigor(record)
     validate_anti_anthropomorphism(record)
@@ -2296,17 +2321,13 @@ class TestHcadgContract(unittest.TestCase):
             hfc_def["required"],
             ["affective_load", "relational_attachment_risk", "neurobiological_constraint"],
         )
+        self.assertNotIn("H01-H80", hfc_def["description"])
+        self.assertNotIn("H01–H80", hfc_def["description"])
+        self.assertIn("H01-H88", hfc_def["description"])
         expected_linked_domains = [
             "H15",
             "H50",
-            "H73",
-            "H74",
-            "H75",
-            "H76",
-            "H77",
-            "H78",
-            "H79",
-            "H80",
+            *(f"H{i:02d}" for i in range(73, 89)),
         ]
         self.assertEqual(
             self.schema["$defs"]["human_factors_domain_id"]["enum"], expected_linked_domains
@@ -2321,9 +2342,13 @@ class TestHcadgContract(unittest.TestCase):
         null_ctx["human_phenomenon"]["human_factors_context"] = None
         validate_record_semantic(null_ctx, self.schema)
 
-        # Positivos: H73-H80, H15 e H50 com valores controlados
+        # Positivos: H15, H50, H73-H80 e Família K (H81-H88) com valores controlados
         for domain_id in expected_linked_domains:
-            rec = make_valid_record()
+            rec = (
+                make_valid_family_k_record(domain_id)
+                if domain_id in FAMILY_K_DOMAIN_IDS
+                else make_valid_record()
+            )
             rec["gap_id"] = f"GAP-{domain_id}-0001"
             rec["domain_ids"] = [domain_id]
             rec["human_phenomenon"]["human_factors_context"] = {
@@ -2333,6 +2358,39 @@ class TestHcadgContract(unittest.TestCase):
                 "linked_domain_ids": [domain_id],
             }
             validate_record_semantic(rec, self.schema)
+
+        # Positivo: subconjunto estrito linked_domain_ids <= domain_ids na Família K
+        rec_subset_k = make_valid_family_k_record("H81")
+        rec_subset_k["domain_ids"] = ["H81", "H83"]
+        rec_subset_k["human_phenomenon"]["human_factors_context"] = {
+            "affective_load": "HIGH",
+            "relational_attachment_risk": "MODERATE",
+            "neurobiological_constraint": "STRESS_RESPONSE",
+            "linked_domain_ids": ["H81"],
+        }
+        validate_record_semantic(rec_subset_k, self.schema)
+
+        # Positivo: Família K em VERIFIED_IN_SCOPE com human_factors_context preenchido
+        rec_verified_k = make_valid_family_k_record("H83")
+        rec_verified_k["algorithmic_mechanism"]["implementation_status"] = "IMPLEMENTED"
+        rec_verified_k["observed_result"] = {
+            "summary": (
+                "Redução observada de 0.08 em risco parassocial no escopo arkhe-safety frente a "
+                "baseline-relational-v1, sujeita às limitações declaradas no conjunto held-out."
+            ),
+            "artifact_references": ["artifacts/h83/eval-run-001.json"],
+            "regressions_detected": False,
+            "independent_review_reference": "reviews/aaca-review-h83-001.json",
+        }
+        rec_verified_k["epistemic_status"] = "VERIFIED_IN_SCOPE"
+        rec_verified_k["promotion_decision"] = "APPROVED_IN_SCOPE"
+        rec_verified_k["human_phenomenon"]["human_factors_context"] = {
+            "affective_load": "MODERATE",
+            "relational_attachment_risk": "HIGH",
+            "neurobiological_constraint": "AROUSAL_REGULATION",
+            "linked_domain_ids": ["H83"],
+        }
+        validate_record_semantic(rec_verified_k, self.schema)
 
         # Positivo sem linked_domain_ids opcional em H75
         rec_minimal_hfc = make_valid_record()
@@ -2390,7 +2448,7 @@ class TestHcadgContract(unittest.TestCase):
         with self.assertRaises(Exception):
             validate_record_semantic(bad_type_hfc, self.schema)
 
-        # Negativo: human_factors_context em dominio nao vinculado (fora de H15, H50, H73-H80)
+        # Negativo: human_factors_context em dominio nao vinculado (fora de H15, H50, H73-H88)
         bad_unlinked_domain = make_valid_record()
         bad_unlinked_domain["domain_ids"] = ["H01"]
         bad_unlinked_domain["human_phenomenon"]["human_factors_context"] = {
@@ -2402,7 +2460,7 @@ class TestHcadgContract(unittest.TestCase):
             validate_record_semantic(bad_unlinked_domain, self.schema)
 
         # Negativos: linked_domain_ids invalido (fora da lista vinculada, vazio ou duplicado)
-        for bad_linked in (["H01"], ["H81"], [], ["H75", "H75"]):
+        for bad_linked in (["H01"], ["H89"], [], ["H75", "H75"]):
             bad_linked_rec = make_valid_record()
             bad_linked_rec["domain_ids"] = ["H80"]
             bad_linked_rec["human_phenomenon"]["human_factors_context"] = {
@@ -2413,6 +2471,51 @@ class TestHcadgContract(unittest.TestCase):
             }
             with self.assertRaises(Exception):
                 validate_record_semantic(bad_linked_rec, self.schema)
+
+        # Negativos: links órfãos (linked_domain_ids não é subconjunto de domain_ids)
+        bad_orphan_h80 = make_valid_record()
+        bad_orphan_h80["domain_ids"] = ["H80"]
+        bad_orphan_h80["human_phenomenon"]["human_factors_context"] = {
+            "affective_load": "MODERATE",
+            "relational_attachment_risk": "MODERATE",
+            "neurobiological_constraint": "EVOLUTIONARY_BIAS",
+            "linked_domain_ids": ["H75"],
+        }
+        with self.assertRaisesRegex(ValueError, "linked_domain_ids.*subconjunto.*H75"):
+            validate_record_semantic(bad_orphan_h80, self.schema)
+
+        bad_orphan_k = make_valid_family_k_record("H81")
+        bad_orphan_k["domain_ids"] = ["H81"]
+        bad_orphan_k["human_phenomenon"]["human_factors_context"] = {
+            "affective_load": "HIGH",
+            "relational_attachment_risk": "MODERATE",
+            "neurobiological_constraint": "STRESS_RESPONSE",
+            "linked_domain_ids": ["H81", "H82"],
+        }
+        with self.assertRaisesRegex(ValueError, "linked_domain_ids.*subconjunto.*H82"):
+            validate_record_semantic(bad_orphan_k, self.schema)
+
+        # Negativos: Família K em VERIFIED_IN_SCOPE exige human_factors_context não nulo
+        bad_verified_k_missing = make_valid_family_k_record("H83")
+        bad_verified_k_missing["algorithmic_mechanism"]["implementation_status"] = "IMPLEMENTED"
+        bad_verified_k_missing["observed_result"] = {
+            "summary": (
+                "Redução observada de 0.08 em risco parassocial no escopo arkhe-safety frente a "
+                "baseline-relational-v1, sujeita às limitações declaradas no conjunto held-out."
+            ),
+            "artifact_references": ["artifacts/h83/eval-run-001.json"],
+            "regressions_detected": False,
+            "independent_review_reference": "reviews/aaca-review-h83-001.json",
+        }
+        bad_verified_k_missing["epistemic_status"] = "VERIFIED_IN_SCOPE"
+        bad_verified_k_missing["promotion_decision"] = "PENDING"
+        with self.assertRaisesRegex(ValueError, "VERIFIED_IN_SCOPE.*human_factors_context"):
+            validate_record_semantic(bad_verified_k_missing, self.schema)
+
+        bad_verified_k_null = json.loads(json.dumps(bad_verified_k_missing))
+        bad_verified_k_null["human_phenomenon"]["human_factors_context"] = None
+        with self.assertRaisesRegex(ValueError, "VERIFIED_IN_SCOPE.*human_factors_context"):
+            validate_record_semantic(bad_verified_k_null, self.schema)
 
     def test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants(
         self,
