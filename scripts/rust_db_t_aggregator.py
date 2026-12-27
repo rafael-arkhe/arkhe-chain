@@ -377,26 +377,51 @@ def validate_manifest(
     Além de integridade estrutural, existência real das funções `#[test]`/`#[tokio::test]`
     e paridade de `#[ignore]`, enforça unicidade fail-closed da tupla
     `(package, source_file, test_function)` entre protocolos `MAPPED` via
-    `ERR_DUPLICATE_RUST_TEST_MAPPING` e exige campos explícitos `invariant_ids` e `threat_id`
-    para posterior reconciliação semântica (`ERR_SEMANTIC_SPEC_MISMATCH`).
+    `ERR_DUPLICATE_RUST_TEST_MAPPING` e valida semanticamente `invariant_ids` e `threat_id`
+    contra a tabela canônica de `docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md` via
+    `ERR_SEMANTIC_SPEC_MISMATCH`.
     """
-    _ = spec_path
     resolved_root = repo_root.resolve()
     resolved_manifest = (
         manifest_path.resolve()
         if manifest_path is not None
         else (resolved_root / DEFAULT_MANIFEST_REL).resolve()
     )
+    resolved_spec = (
+        spec_path.resolve()
+        if spec_path is not None
+        else (resolved_root / DEFAULT_CANONICAL_SPEC_REL).resolve()
+    )
     try:
         manifest_rel = resolved_manifest.relative_to(resolved_root).as_posix()
     except ValueError:
         manifest_rel = str(resolved_manifest)
+    try:
+        spec_rel = resolved_spec.relative_to(resolved_root).as_posix()
+    except ValueError:
+        spec_rel = str(resolved_spec)
 
     digest, doc, load_violations = _load_manifest_bytes_and_doc(resolved_manifest)
     if load_violations or doc is None:
         return None, digest, load_violations
 
     violations: list[MappingViolation] = []
+
+    canonical_expectations: dict[str, tuple[frozenset[str], str]] | None = None
+    try:
+        canonical_expectations = load_canonical_protocol_expectations(resolved_spec)
+    except (OSError, ValueError) as exc:
+        violations.append(
+            MappingViolation(
+                protocol_id="SPEC",
+                code=ERR_SEMANTIC_SPEC_MISMATCH,
+                message=(
+                    "FAIL_CLOSED: falha ao carregar expectativas semânticas da "
+                    f"especificação canônica '{spec_rel}': {exc}"
+                ),
+                file=spec_rel,
+            )
+        )
 
     if doc.get("schema_version") != SCHEMA_VERSION:
         violations.append(
@@ -542,6 +567,40 @@ def validate_manifest(
                 )
             )
             continue
+
+        if canonical_expectations is not None:
+            expected_pair = canonical_expectations.get(protocol_id)
+            if expected_pair is None:
+                violations.append(
+                    MappingViolation(
+                        protocol_id=protocol_id,
+                        code=ERR_SEMANTIC_SPEC_MISMATCH,
+                        message=(
+                            f"FAIL_CLOSED: protocolo '{protocol_id}' ausente na tabela "
+                            f"canônica de '{spec_rel}'."
+                        ),
+                        file=manifest_rel,
+                    )
+                )
+            else:
+                expected_invariants, expected_threat = expected_pair
+                declared_invariants = frozenset(invariant_ids)
+                if declared_invariants != expected_invariants or threat_id != expected_threat:
+                    violations.append(
+                        MappingViolation(
+                            protocol_id=protocol_id,
+                            code=ERR_SEMANTIC_SPEC_MISMATCH,
+                            message=(
+                                f"FAIL_CLOSED: desalinhamento semântico para '{protocol_id}' "
+                                f"contra '{spec_rel}': declarado "
+                                f"(invariant_ids={sorted(declared_invariants)}, "
+                                f"threat_id={threat_id!r}), esperado "
+                                f"(invariant_ids={sorted(expected_invariants)}, "
+                                f"threat_id={expected_threat!r})."
+                            ),
+                            file=manifest_rel,
+                        )
+                    )
 
         if not isinstance(cargo_test, dict):
             violations.append(
@@ -929,6 +988,8 @@ def collect_results(
             continue
 
         mapped_count += 1
+        invariant_ids: list[str] = list(entry["invariant_ids"])
+        threat_id: str = str(entry["threat_id"])
         cargo_cfg = entry["cargo_test"]
         package = cargo_cfg["package"]
         test_kind: str = cargo_cfg["test_kind"]
@@ -945,6 +1006,8 @@ def collect_results(
                     "protocol_id": protocol_id,
                     "manifest_status": "MAPPED",
                     "execution_status": "NOT_RUN",
+                    "invariant_ids": invariant_ids,
+                    "threat_id": threat_id,
                     "package": package,
                     "test_kind": test_kind,
                     "test_target": test_target,
@@ -976,6 +1039,8 @@ def collect_results(
                     "protocol_id": protocol_id,
                     "manifest_status": "MAPPED",
                     "execution_status": "IGNORED",
+                    "invariant_ids": invariant_ids,
+                    "threat_id": threat_id,
                     "package": package,
                     "test_kind": test_kind,
                     "test_target": test_target,
@@ -1061,6 +1126,8 @@ def collect_results(
                 "protocol_id": protocol_id,
                 "manifest_status": "MAPPED",
                 "execution_status": exec_status,
+                "invariant_ids": invariant_ids,
+                "threat_id": threat_id,
                 "package": package,
                 "test_kind": test_kind,
                 "test_target": test_target,
