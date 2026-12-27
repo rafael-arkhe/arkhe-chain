@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod master;
 pub mod ring;
 pub mod safety_mcu;
+pub mod sim_harness;
 
 pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
@@ -50,6 +51,11 @@ pub use safety_mcu::{
 };
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
+};
+pub use sim_harness::{
+    DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
+    PhysicsBackend33Dof, SimBackendError, SimStepTelemetry, SimToRealVerdict,
+    CONTROL_BUDGET_P99_NS, DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_SIM_DT_S,
 };
 pub use telemetry::{
     BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState, TelemetrySeqlock,
