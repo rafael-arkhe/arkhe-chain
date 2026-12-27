@@ -12,10 +12,35 @@ use arkhe_ethercat_types::{
     MAX_IPC_FRAME_BYTES,
 };
 use serde::Serialize;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
+
+/// Lê uma linha IPC delimitada por `\n` aplicando limite rígido de bytes durante a leitura
+/// (`Read::take(max_bytes + 1)`), evitando alocação ilimitada antes da validação do quadro.
+#[allow(dead_code)]
+fn read_bounded_ethercat_ipc_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut line = String::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader
+        .take(limit)
+        .read_line(&mut line)
+        .map_err(|err| format!("erro ao ler resposta IPC: {err}"))?;
+    if n == 0 {
+        return Err("daemon EtherCAT encerrou a conexão IPC".into());
+    }
+    if n > max_bytes {
+        return Err("resposta IPC excede limite máximo".into());
+    }
+    if !line.ends_with('\n') {
+        return Err("resposta IPC incompleta sem delimitador de linha".into());
+    }
+    Ok(line)
+}
 
 /// Sessão cliente IPC conectada ao `arkhe-ethercat-daemon` via socket Unix restrito.
 pub struct EtherCatBridgeSession {
@@ -920,5 +945,88 @@ mod tests {
         drop(s2);
 
         bad_server.join().expect("encerrar servidor de resposta");
+    }
+
+    #[test]
+    fn ethercat_bridge_session_rejects_oversized_response_without_newline_fail_closed() {
+        let mut cursor = std::io::Cursor::new(vec![b'x'; MAX_IPC_FRAME_BYTES + 4096]);
+        let helper_err = read_bounded_ethercat_ipc_line(&mut cursor, MAX_IPC_FRAME_BYTES)
+            .expect_err("helper deve rejeitar quadro excedente sem newline");
+        assert!(
+            helper_err.contains("limite máximo"),
+            "erro inesperado do helper para quadro excedente: {helper_err}"
+        );
+        assert_eq!(
+            cursor.position(),
+            (MAX_IPC_FRAME_BYTES + 1) as u64,
+            "leitura IPC não deve consumir nem alocar além de MAX_IPC_FRAME_BYTES + 1 bytes"
+        );
+
+        let mut truncated_cursor = std::io::Cursor::new(b"{\"status\":\"ok\"}".to_vec());
+        let truncated_err =
+            read_bounded_ethercat_ipc_line(&mut truncated_cursor, MAX_IPC_FRAME_BYTES)
+                .expect_err("helper deve rejeitar resposta truncada sem delimitador de linha");
+        assert!(
+            truncated_err.contains("delimitador de linha"),
+            "erro inesperado para resposta sem newline: {truncated_err}"
+        );
+
+        let sock = temp_socket_path("oversized-no-newline");
+        let _ = std::fs::remove_file(&sock);
+        let listener =
+            UnixListener::bind(&sock).expect("vincular socket Unix para resposta excedente");
+        let sock_server = sock.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().expect("clonar stream"));
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+
+                let oversized = vec![b'x'; MAX_IPC_FRAME_BYTES + 4096];
+                match stream.write_all(&oversized) {
+                    Ok(()) => {
+                        let _ = stream.flush();
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(err) => panic!("erro inesperado ao gravar resposta excedente: {err}"),
+                }
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+            let _ = std::fs::remove_file(&sock_server);
+        });
+
+        let mut session = EtherCatBridgeSession::connect(&sock)
+            .expect("conectar ao socket Unix de resposta excedente");
+        let started = std::time::Instant::now();
+        let err = session
+            .snapshot()
+            .expect_err("resposta IPC excedente sem newline deve falhar fechado");
+        let elapsed = started.elapsed();
+
+        drop(session);
+        let _ = done_tx.send(());
+        server
+            .join()
+            .expect("encerrar servidor de resposta excedente");
+
+        assert!(
+            err.contains("limite máximo"),
+            "exchange() deve falhar fechado por limite de quadro (não timeout/alocação ilimitada): {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "exchange() deve interromper leitura imediatamente ao atingir MAX_IPC_FRAME_BYTES + 1 bytes (levou {elapsed:?})"
+        );
     }
 }
