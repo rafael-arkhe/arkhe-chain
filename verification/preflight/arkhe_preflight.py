@@ -119,9 +119,10 @@ def load_preflight_version() -> str:
     manifest_path = Path(__file__).resolve().parent / "version.json"
     try:
         data = strict_json_loads(manifest_path.read_text(encoding="utf-8"))
-        version = str(data.get("version", "")).strip()
-        if version:
-            return version
+        if isinstance(data, dict):
+            version = str(data.get("version", "")).strip()
+            if version:
+                return version
     except (OSError, ValueError, TypeError):
         pass
     return DEFAULT_PREFLIGHT_VERSION
@@ -165,24 +166,30 @@ def _h_ascii(s: str) -> str:
 
 
 def _normalize_nfc(obj):
-    """Normaliza recursivamente strings e chaves para UTF-8/NFC e rejeita floats não-finitos (AACA/F0.1)."""
+    """Normaliza recursivamente strings e chaves para Unicode NFC e rejeita floats não-finitos (AACA/F0.1)."""
     if isinstance(obj, str):
+        try:
+            obj.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: string com UTF-8 inválido proibida em JSON canônico AACA/F0.1"
+            ) from exc
         return unicodedata.normalize("NFC", obj)
-    if isinstance(obj, bool) or obj is None or isinstance(obj, int):
+    if isinstance(obj, bool):
         return obj
     if isinstance(obj, float):
         if not math.isfinite(obj):
             raise ValueError(
-                f"FAIL_CLOSED: float não-finito proibido em canonicalização AACA/F0.1: {obj!r}"
+                f"FAIL_CLOSED: float não-finito proibido em JSON canônico AACA/F0.1: {obj!r}"
             )
         return obj
     if isinstance(obj, dict):
         normalized = {}
         for key, value in obj.items():
-            norm_key = unicodedata.normalize("NFC", key) if isinstance(key, str) else key
+            norm_key = _normalize_nfc(key) if isinstance(key, str) else key
             if norm_key in normalized:
                 raise ValueError(
-                    f"FAIL_CLOSED: colisão de chave após normalização NFC (AACA/F0.1): {key!r}"
+                    f"FAIL_CLOSED: colisão de chave pós-NFC proibida pela disciplina AACA/F0.1: {norm_key!r}"
                 )
             normalized[norm_key] = _normalize_nfc(value)
         return normalized
@@ -558,7 +565,7 @@ else:
 
 
 # ────────────────────────────────────────────────────────────
-# Parse (estrito AACA/F0.1: sem duplicatas e sem não-finitos)
+# Parse (estrito AACA/F0.1: UTF-8, sem duplicatas nem NaN/Infinity)
 # ────────────────────────────────────────────────────────────
 
 
@@ -569,7 +576,7 @@ def parse_and_validate(data, result):
         result.add(Check("PARSE", "JSON válido", FAIL, str(e), "hard"))
         return None, None
     except ValueError as e:
-        result.add(Check("PARSE", "JSON estrito (AACA/F0.1)", FAIL, str(e), "hard"))
+        result.add(Check("PARSE", "JSON estrito AACA/F0.1", FAIL, str(e), "hard"))
         return None, None
 
     if not isinstance(raw, dict):
