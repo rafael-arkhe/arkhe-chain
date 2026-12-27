@@ -84,9 +84,32 @@ pub fn parse_capabilities_json(raw: &str) -> Result<Vec<CapabilitySpec>, String>
 /// Limite máximo de bytes aceitos na leitura do arquivo JSON de capacidades.
 pub const MAX_CAPABILITIES_FILE_BYTES: u64 = 1024 * 1024;
 
+/// Lê um arquivo UTF-8 em disco respeitando estritamente o teto de `max_bytes`.
+/// Falha fechado se o arquivo exceder `max_bytes`, evitando alocação ilimitada.
+pub fn read_bounded_file_to_string(path: &Path, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("falha ao abrir {}: {e}", path.display()))?;
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("falha ao ler {}: {e}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "arquivo {} excede o limite de {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| format!("conteúdo UTF-8 inválido em {}: {e}", path.display()))
+}
+
 /// Carrega e interpreta o arquivo JSON de capacidades a partir de um caminho em disco.
 pub fn load_capabilities_from_path(path: &Path) -> Result<Vec<CapabilitySpec>, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
+    let raw = read_bounded_file_to_string(path, MAX_CAPABILITIES_FILE_BYTES).map_err(|e| {
         format!(
             "falha ao ler arquivo de capacidades {}: {e}",
             path.display()

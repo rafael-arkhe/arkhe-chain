@@ -10,12 +10,12 @@
 
 use crate::ipc::SafetyAuditEvent;
 use arkhe_kernel::safety_client::SignedSafetyReceipt;
-use arkhe_safety_protocol::SafetyReceiptInput;
+use arkhe_safety_protocol::{decode_json_line, SafetyReceiptInput};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -404,19 +404,43 @@ pub fn verify_audit_journal(
     expected_verifying_key: &VerifyingKey,
 ) -> Result<AuditVerificationReport, AuditVerifyError> {
     let file = File::open(path).map_err(|e| AuditVerifyError::Io(e.to_string()))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let expected_vk_hex = hex::encode(expected_verifying_key.as_bytes());
 
     let mut expected_seq: u64 = 1;
     let mut prev_hash = [0u8; 32];
     let mut prev_hash_hex = GENESIS_HASH_HEX.to_string();
     let mut verified_count: u64 = 0;
+    let mut buf = Vec::new();
+    let mut line_no: usize = 0;
 
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line_no = idx + 1;
-        let raw_line = line_res.map_err(|e| AuditVerifyError::Io(e.to_string()))?;
+    loop {
+        buf.clear();
+        let read = reader
+            .by_ref()
+            .take((MAX_AUDIT_JOURNAL_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| AuditVerifyError::Io(e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        line_no += 1;
+        if buf.len() > MAX_AUDIT_JOURNAL_LINE_BYTES {
+            return Err(AuditVerifyError::LineTooLong {
+                line: line_no,
+                max_bytes: MAX_AUDIT_JOURNAL_LINE_BYTES,
+            });
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
+        let raw_line =
+            std::str::from_utf8(&buf).map_err(|e| AuditVerifyError::Io(e.to_string()))?;
         let record: SignedAuditRecord =
-            serde_json::from_str(&raw_line).map_err(|e| AuditVerifyError::InvalidJson {
+            decode_json_line(raw_line).map_err(|e| AuditVerifyError::InvalidJson {
                 line: line_no,
                 detail: e.to_string(),
             })?;
