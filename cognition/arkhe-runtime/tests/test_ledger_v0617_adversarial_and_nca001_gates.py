@@ -38,6 +38,8 @@ from arkhe_runtime.ledger_v0616 import (
     H173_H184_CHECK_IDS,
     NCA001_GATE_IDS,
     NCA_001_CONTROLLED_PROFILE,
+    PLATFORM_ATTESTATION_SCHEMA,
+    PLATFORM_ATTESTATION_SIGN_DOMAIN,
     POLICY_VERSION,
     RESTRICTED_PROMOTION_STATUSES,
     AdjudicationError,
@@ -56,8 +58,10 @@ from arkhe_runtime.ledger_v0616 import (
     NCA001GateStatus,
     NCA001LedgerAdapter,
     NCA001SignedGateReport,
+    PlatformLockMatrixEvaluatorProtocol,
     PrincipalSigner,
     ProjectionV0616,
+    SignedPlatformAttestation,
     activate_reserved_ledger,
     apply_event_semantic,
     approval_op_journal_path,
@@ -66,6 +70,7 @@ from arkhe_runtime.ledger_v0616 import (
     canonical_bytes,
     canonical_json,
     compute_m4_pass,
+    emit_v0617_evidence_bundle_cli,
     evaluate_platform_lock_matrix,
     pending_marker_path,
     quarantine_and_recover_segment,
@@ -74,8 +79,10 @@ from arkhe_runtime.ledger_v0616 import (
     reserve_new_ledger,
     sha256_bytes,
     sign_and_finalize_event,
+    sign_platform_attestation,
     strict_json_loads,
     tx_intent_journal_path,
+    verify_platform_attestation,
     verify_signed_nca001_report,
     verify_v0617_sha256_manifest,
     write_append_fsync,
@@ -85,6 +92,7 @@ from arkhe_runtime.ledger_v0616 import (
 from arkhe_runtime.ledger_v0616 import crypto_and_locks_v0616 as cl_mod
 from arkhe_runtime.ledger_v0616 import domain_semantics_v0616 as ds_mod
 from arkhe_runtime.ledger_v0616 import ledger_v0616 as ledger_mod
+from arkhe_runtime.ledger_v0616 import nca001_adapter as nca_mod
 
 
 class _FileMonotonicEpochWitness:
@@ -1004,16 +1012,273 @@ def test_windows_posix_matrix_explicit_partial_and_nfs_rejection(tmp_path: Path)
         assert g3_status is NCA001GateStatus.PARTIAL
         assert "G3=PARTIAL" in detail
 
-    # Com atestação explícita da outra plataforma, G3 atinge PASS
+    # Com SignedPlatformAttestation assinado em Ed25519 por principal autorizado, G3 atinge PASS
+    signers, ts = _make_real_pki()
+    commit_sha = "8d2980a80" + "a" * 31
+    win_att = sign_platform_attestation(
+        os_name="nt",
+        platform_info="Windows-11-10.0.22631-SP0",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=sha256_bytes(b"windows-ntfs-msvcrt-probe"),
+        signer=signers["m4_gate"],
+    )
+    posix_att = sign_platform_attestation(
+        os_name="posix",
+        platform_info="Linux-6.8-x86_64",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=sha256_bytes(b"posix-flock-probe"),
+        signer=signers["anchor"],
+    )
     g3_both, matrix_both, _ = evaluate_platform_lock_matrix(
         str(tmp_path / "plat_both"),
-        windows_attestation={"executed": True, "passed": True},
-        posix_attestation={"executed": True, "passed": True},
+        windows_attestation=win_att,
+        posix_attestation=posix_att,
+        trust_store=ts,
+        expected_commit_sha=commit_sha,
     )
     assert g3_both is NCA001GateStatus.PASS
     assert matrix_both["posix"] == "EXECUTED_PASS"
     assert matrix_both["windows"] == "EXECUTED_PASS"
     assert matrix_both["nfs_negative"] == "PASS"
+
+
+def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_mock(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1a: rejeita atestação não assinada/adulterada, proíbe unittest.mock em produção e valida G3/CLI."""
+    signers, ts = _make_real_pki()
+    commit_sha = "8d2980a80" + "b" * 31
+    probe_sha = sha256_bytes(b"win-ntfs-lock-probe-v0617")
+
+    assert isinstance(evaluate_platform_lock_matrix, PlatformLockMatrixEvaluatorProtocol)
+
+    # (a) Dict cru não assinado (com ou sem trust_store) falha fechado com IntegrityError e nunca promove G3=PASS
+    with pytest.raises(IntegrityError, match="PLATFORM_ATTESTATION_REQUIRES_TRUST_STORE"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "no_ts_dict"),
+            windows_attestation={"executed": True, "passed": True},  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(IntegrityError, match="UNSIGNED_PLATFORM_ATTESTATION_REJECTED"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "raw_dict_with_ts"),
+            windows_attestation={"executed": True, "passed": True},  # type: ignore[arg-type]
+            trust_store=ts,
+        )
+
+    # JSON serializado de dict não assinado também falha fechado
+    with pytest.raises(IntegrityError, match="INVALID_PLATFORM_ATTESTATION_KEYS"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "unsigned_json_str"),
+            windows_attestation=json.dumps({"executed": True, "passed": True}),
+            trust_store=ts,
+        )
+
+    # Atestação válida assinada por m4_gate
+    valid_win = sign_platform_attestation(
+        os_name="nt",
+        platform_info="Windows-11-NTFS-Real",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=probe_sha,
+        signer=signers["m4_gate"],
+    )
+    assert valid_win.schema == PLATFORM_ATTESTATION_SCHEMA
+
+    # Sem trust_store, mesmo SignedPlatformAttestation válido falha fechado
+    with pytest.raises(IntegrityError, match="PLATFORM_ATTESTATION_REQUIRES_TRUST_STORE"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "valid_att_missing_ts"),
+            windows_attestation=valid_win,
+        )
+
+    # Assinatura adulterada falha fechado
+    flipped_hex = (
+        "0" if valid_win.signature_ed25519[0] != "0" else "1"
+    ) + valid_win.signature_ed25519[1:]
+    tampered_sig_att = SignedPlatformAttestation(
+        os_name=valid_win.os_name,
+        platform_info=valid_win.platform_info,
+        commit_sha=valid_win.commit_sha,
+        executed=valid_win.executed,
+        passed=valid_win.passed,
+        lock_probe_sha256=valid_win.lock_probe_sha256,
+        signer_principal_id=valid_win.signer_principal_id,
+        signer_role=valid_win.signer_role,
+        signature_ed25519=flipped_hex,
+    )
+    with pytest.raises(IntegrityError, match="ED25519_SIGNATURE_INVALID"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "tampered_sig"),
+            windows_attestation=tampered_sig_att,
+            trust_store=ts,
+            expected_commit_sha=commit_sha,
+        )
+
+    # Commit SHA divergente falha fechado
+    with pytest.raises(IntegrityError, match="PLATFORM_ATTESTATION_COMMIT_SHA_MISMATCH"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "wrong_commit"),
+            windows_attestation=valid_win,
+            trust_store=ts,
+            expected_commit_sha="f" * 40,
+        )
+
+    # OS divergente (posix passado como windows_attestation) falha fechado
+    valid_posix = sign_platform_attestation(
+        os_name="posix",
+        platform_info="Linux-6.8-ext4",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=sha256_bytes(b"posix-probe"),
+        signer=signers["anchor"],
+    )
+    with pytest.raises(IntegrityError, match="PLATFORM_ATTESTATION_OS_MISMATCH"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "wrong_os"),
+            windows_attestation=valid_posix,
+            trust_store=ts,
+            expected_commit_sha=commit_sha,
+        )
+
+    # Papel não autorizado (operator) e principal desconhecido (rogue) falham fechado
+    unauth_role_att = sign_platform_attestation(
+        os_name="nt",
+        platform_info="Windows-11-NTFS",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=probe_sha,
+        signer=signers["operator"],
+    )
+    with pytest.raises(AdjudicationError, match="UNAUTHORIZED_ROLE"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "unauth_role"),
+            windows_attestation=unauth_role_att,
+            trust_store=ts,
+            expected_commit_sha=commit_sha,
+        )
+
+    rogue_att = sign_platform_attestation(
+        os_name="nt",
+        platform_info="Windows-11-NTFS",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=probe_sha,
+        signer=signers["rogue"],
+    )
+    with pytest.raises(AdjudicationError, match="UNKNOWN_PRINCIPAL"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "rogue_signer"),
+            windows_attestation=rogue_att,
+            trust_store=ts,
+            expected_commit_sha=commit_sha,
+        )
+
+    # Replay entre domínios (assinatura com EVENT_SIGN_DOMAIN em vez de PLATFORM_ATTESTATION_SIGN_DOMAIN) falha fechado
+    cross_domain_sig = signers["m4_gate"].sign_obj(
+        EVENT_SIGN_DOMAIN, valid_win.unsigned_payload_dict()
+    )
+    cross_domain_att = SignedPlatformAttestation(
+        os_name=valid_win.os_name,
+        platform_info=valid_win.platform_info,
+        commit_sha=valid_win.commit_sha,
+        executed=valid_win.executed,
+        passed=valid_win.passed,
+        lock_probe_sha256=valid_win.lock_probe_sha256,
+        signer_principal_id=valid_win.signer_principal_id,
+        signer_role=valid_win.signer_role,
+        signature_ed25519=cross_domain_sig,
+    )
+    with pytest.raises(AdjudicationError, match="ED25519_SIGNATURE_INVALID"):
+        verify_platform_attestation(
+            cross_domain_att,
+            ts,
+            expected_os_name="nt",
+            expected_commit_sha=commit_sha,
+        )
+
+    # JSON com chave duplicada falha fechado via strict_json_loads
+    dup_json = '{"os_name":"nt","os_name":"posix"}'
+    with pytest.raises(IntegrityError, match="DUPLICATE_JSON_KEY_REJECTED"):
+        verify_platform_attestation(dup_json, ts, expected_os_name="nt")
+
+    # (b) Verificação AST: nca001_adapter.py NÃO importa unittest nem mock
+    adapter_tree = ast.parse(inspect.getsource(nca_mod))
+    forbidden_imports: list[str] = []
+    for node in ast.walk(adapter_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_name = alias.name.split(".")[0]
+                if root_name in {"unittest", "mock"}:
+                    forbidden_imports.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = node.module or ""
+            root_name = mod_name.split(".")[0]
+            if root_name in {"unittest", "mock"}:
+                forbidden_imports.append(mod_name)
+            for alias in node.names:
+                if alias.name in {"unittest", "mock"}:
+                    forbidden_imports.append(f"{mod_name}.{alias.name}")
+    assert forbidden_imports == [], (
+        f"nca001_adapter.py não pode importar unittest/mock: {forbidden_imports}"
+    )
+
+    # KernelFileLock rejeita NFS via fs_type_detector explícito (sem unittest.mock)
+    for fs_name in ("nfs", "nfs4"):
+        with pytest.raises(IntegrityError, match="NFS_UNSUPPORTED_FAIL_CLOSED"):
+            with KernelFileLock(
+                str(tmp_path / f"explicit_{fs_name}.lock"),
+                timeout_sec=0.05,
+                fs_type_detector=lambda _path, _fs=fs_name: _fs,
+            ):
+                pass
+
+    # (c) Apenas SignedPlatformAttestation assinado por principal autorizado no AuthorityTrustStore promove G3=PASS
+    valid_win_bytes = canonical_bytes(valid_win.to_dict())
+    verified_roundtrip = verify_platform_attestation(
+        valid_win_bytes,
+        ts,
+        expected_os_name="nt",
+        expected_commit_sha=commit_sha,
+    )
+    assert verified_roundtrip == valid_win
+    assert PLATFORM_ATTESTATION_SIGN_DOMAIN == "AACA-PLATFORM-LOCK-ATTESTATION-v0.6.17"
+
+    g3_promoted, matrix_promoted, _ = evaluate_platform_lock_matrix(
+        str(tmp_path / "plat_promoted_from_json"),
+        windows_attestation=valid_win_bytes if os.name == "posix" else None,
+        posix_attestation=canonical_bytes(valid_posix.to_dict()) if os.name == "nt" else None,
+        trust_store=ts,
+        expected_commit_sha=commit_sha,
+    )
+    assert g3_promoted is NCA001GateStatus.PASS
+    assert matrix_promoted["posix"] == "EXECUTED_PASS"
+    assert matrix_promoted["windows"] == "EXECUTED_PASS"
+    assert matrix_promoted["nfs_negative"] == "PASS"
+
+    # (d) Utilitário CLI emite bundle v0.6.17 com G3=PARTIAL e promotion_status=VERIFIED_IN_SCOPE_ONLY
+    cli_out = tmp_path / "cli_v0617_bundle"
+    rc = emit_v0617_evidence_bundle_cli(["--output-dir", str(cli_out), "--cycle-id", "cli01"])
+    assert rc == 0
+    report_file = cli_out / "nca001-gate-report-v0.6.17.json"
+    manifest_file = cli_out / "MANIFEST.sha256"
+    assert report_file.is_file()
+    assert manifest_file.is_file()
+    cli_report = strict_json_loads(report_file.read_text(encoding="utf-8"))
+    if os.name == "posix":
+        assert cli_report["gates"]["G3"] == "PARTIAL"
+        assert cli_report["promotion_status"] == "VERIFIED_IN_SCOPE_ONLY"
+        assert cli_report["can_promote"] is False
+    cli_manifest = verify_v0617_sha256_manifest(str(cli_out))
+    assert "nca001-gate-report-v0.6.17.json" in cli_manifest
 
 
 def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
