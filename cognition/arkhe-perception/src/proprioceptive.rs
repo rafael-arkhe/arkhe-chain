@@ -1014,6 +1014,15 @@ impl ProprioceptiveEkf {
         }
         encoders.validate_against_timestamp(now_ns, max_stale_ns)?;
         encoders.validate_against_timestamp(imu.timing.captured_at_ns, max_stale_ns)?;
+        if self.last_joint_timestamp_ns > 0
+            && encoders.captured_at_ns <= self.last_joint_timestamp_ns
+        {
+            return Err(SensorFusionError::RegressiveTimestamp {
+                modality: SensorModality::JointEncoder,
+                previous_ns: self.last_joint_timestamp_ns,
+                received_ns: encoders.captured_at_ns,
+            });
+        }
 
         let (next_x, next_p) = self
             .compute_imu_candidate(imu, dt_s)
