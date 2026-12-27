@@ -71,13 +71,19 @@ from arkhe_runtime.aaca_db_recovery_contracts import (
     WalEntry,
     WalRecordOp,
 )
-from arkhe_runtime.aaca_db_recovery_verifier import verify_recovery_determinism_db_t30
+from arkhe_runtime.aaca_db_recovery_verifier import (
+    DeterministicWalRecoveryEngine,
+    verify_recovery_determinism,
+    verify_recovery_determinism_db_t30,
+)
 from arkhe_runtime.aema_p30_primitives import (
     build_idempotency_payload_pr,
     compute_idempotency_fingerprint,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.independent_assurance import (
+    REASON_MISSING_DB_T30_RECOVERY_REPORT,
+    REASON_V6_RECOVERY_VERIFICATION_FAILED,
     AGIValidationGate,
     AssuranceGateStatus,
 )
@@ -286,6 +292,83 @@ def _build_complete_bundle(
     )
     digest = compute_db_arch_jcs_digest(bundle.to_canonical_payload())
     return replace(bundle, declared_digest=digest)
+
+
+def _build_valid_db_t30_recovery_report() -> RecoveryDeterminismReport:
+    """Gera relatório `DB-T30` + `V6` aprovado para acoplamento no `AGIValidationGate`."""
+    sha_a = "a" * 64
+    sha_b = "b" * 64
+    sha_c = "c" * 64
+    sha_d = "d" * 64
+    sha_e = "e" * 64
+    sha_f = "f" * 64
+    crash_state = CrashState(
+        crash_id="crash-db-asi-consumer-001",
+        checkpoint_seq=10,
+        checkpoint_kv=(("account:alpha", 100), ("temp:ephemeral", "cleanup")),
+        wal_entries=(
+            WalEntry(seq=11, tx_id="tx-01", op=WalRecordOp.PUT, key="account:alpha", value=150),
+            WalEntry(seq=12, tx_id="tx-01", op=WalRecordOp.COMMIT, commit_seq=12),
+            WalEntry(seq=13, tx_id="tx-02", op=WalRecordOp.DELETE, key="temp:ephemeral"),
+            WalEntry(seq=14, tx_id="tx-02", op=WalRecordOp.COMMIT, commit_seq=14),
+            WalEntry(
+                seq=15, tx_id="tx-inflight", op=WalRecordOp.PUT, key="account:alpha", value=-1
+            ),
+        ),
+        o0_i19_envelopes=(
+            {
+                "envelope_type": "O0-I19",
+                "envelope_id": "o0-i19-consumer-001",
+                "tx_id": "tx-01",
+                "commit_seq": 12,
+                "policy_decision_digest": sha_a,
+                "signer_key_id": "key-control-01",
+                "signature_hex": sha_b,
+                "issued_at_utc": "2026-12-25T10:00:00Z",
+            },
+        ),
+        o0_i20_envelopes=(
+            {
+                "envelope_type": "O0-I20",
+                "chain_id": "chain-consumer-001",
+                "tx_id": "tx-02",
+                "commit_seq": 14,
+                "transform_digest_sha256": sha_c,
+                "delivery_digest_sha256": sha_d,
+                "provider_receipt_digest_sha256": sha_e,
+                "verification_status": "VERIFIED",
+                "signature_hex": sha_f,
+                "verified_at_utc": "2026-12-25T10:01:00Z",
+            },
+        ),
+        commit_receipts=(
+            {
+                "receipt_id": "rcpt-012",
+                "tx_id": "tx-01",
+                "commit_seq": 12,
+                "state_root_sha256": sha_a,
+                "issued_at_utc": "2026-12-25T10:00:01Z",
+            },
+        ),
+        effect_ledger_records=(
+            {
+                "effect_id": "eff-consumer-001",
+                "tx_id": "tx-02",
+                "commit_seq": 14,
+                "state": "COMMIT",
+                "idempotency_fingerprint_sha256": sha_d,
+                "recorded_at_utc": "2026-12-25T10:01:02Z",
+            },
+        ),
+        captured_at_utc="2026-12-25T10:05:00Z",
+    )
+    report = verify_recovery_determinism(
+        crash_state,
+        verified_at_utc="2026-12-25T12:00:00Z",
+    )
+    assert report.verdict == RecoveryVerdict.PASS
+    assert report.v6_verified is True
+    return report
 
 
 def _assert_recursive_additional_properties_false(
@@ -565,8 +648,9 @@ def test_agi_validation_gate_rejects_missing_or_failed_db_t30_v6_recovery_report
     valid_recovery_report = _build_passing_db_t30_v6_report()
     assert valid_recovery_report.verdict == RecoveryVerdict.PASS
     assert valid_recovery_report.v6_verified is True
+    assert valid_recovery_report.canonical_digest_bundle is not None
 
-    # 1. Ausência de relatório DB-T30/V6 -> rejeitado fail-closed
+    # 1. Ausência de relatório DB-T30/V6 (caminho permissivo removido) -> fail-closed NOT_DEMONSTRATED
     missing_report_decision = gate.evaluate_db_asi_bundle(
         valid_bundle,
         now=1_700_000_000,
@@ -574,9 +658,55 @@ def test_agi_validation_gate_rejects_missing_or_failed_db_t30_v6_recovery_report
     assert missing_report_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
     assert missing_report_decision.protocol_assurance_passed is False
     assert missing_report_decision.global_agi_validated is False
+    assert REASON_MISSING_DB_T30_RECOVERY_REPORT in missing_report_decision.reasons
     assert "missing_db_t30_v6_recovery_determinism_report" in missing_report_decision.reasons
+    assert missing_report_decision.metadata["db_t30_v6_verified"] is False
 
-    # 2. Relatório com qualquer um dos 3 níveis reprovado (L1, L2 ou L3) -> rejeitado fail-closed
+    missing_via_primary = gate.evaluate_db_asi(valid_bundle, now=1_700_000_000)
+    assert missing_via_primary.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert missing_via_primary.protocol_assurance_passed is False
+    assert REASON_MISSING_DB_T30_RECOVERY_REPORT in missing_via_primary.reasons
+    assert "missing_db_t30_v6_recovery_determinism_report" in missing_via_primary.reasons
+
+    # 2. Relatório DB-T30 reprovado no Nível 3 (< 2 pontos de corte) -> fail-closed FAILED
+    class _InsufficientCutPointsEngine(DeterministicWalRecoveryEngine):
+        def list_mid_recovery_cut_points(
+            self,
+            crash_state: CrashState,
+        ) -> tuple[tuple[int, str], ...]:
+            return ((0, "single_cut_only"),)
+
+    failed_report = verify_recovery_determinism(
+        CrashState(
+            crash_id="crash-db-asi-fail-001",
+            checkpoint_seq=10,
+            checkpoint_kv=(("account:alpha", 100),),
+            wal_entries=(
+                WalEntry(seq=11, tx_id="tx-01", op=WalRecordOp.PUT, key="account:alpha", value=150),
+                WalEntry(seq=12, tx_id="tx-01", op=WalRecordOp.COMMIT, commit_seq=12),
+            ),
+            o0_i19_envelopes=(),
+            o0_i20_envelopes=(),
+            commit_receipts=(),
+            effect_ledger_records=(),
+            captured_at_utc="2026-12-25T10:05:00Z",
+        ),
+        engine=_InsufficientCutPointsEngine(),
+        verified_at_utc="2026-12-25T12:00:00Z",
+    )
+    assert failed_report.verdict == RecoveryVerdict.FAIL
+    failed_decision = gate.evaluate_db_asi_bundle(
+        valid_bundle,
+        recovery_report=failed_report,
+        now=1_700_000_000,
+    )
+    assert failed_decision.status == AssuranceGateStatus.FAILED
+    assert failed_decision.protocol_assurance_passed is False
+    assert failed_decision.global_agi_validated is False
+    assert REASON_V6_RECOVERY_VERIFICATION_FAILED in failed_decision.reasons
+    assert failed_decision.metadata["db_t30_v6_verified"] is False
+
+    # 3. Relatório com qualquer um dos 3 níveis reprovado (L1, L2 ou L3) -> rejeitado fail-closed
     for field_name, expected_reason in (
         ("level1_mvcc_equivalent", "DB_T30_LEVEL1_MVCC_FAILED"),
         ("level2_jcs_bitwise_equal", "DB_T30_LEVEL2_JCS_FAILED"),
@@ -595,9 +725,10 @@ def test_agi_validation_gate_rejects_missing_or_failed_db_t30_v6_recovery_report
         assert decision.status == AssuranceGateStatus.FAILED
         assert decision.protocol_assurance_passed is False
         assert decision.global_agi_validated is False
+        assert REASON_V6_RECOVERY_VERIFICATION_FAILED in decision.reasons
         assert expected_reason in decision.reasons
 
-    # 3. Relatório alegando PASS mas com V6 reprovado -> rejeitado fail-closed
+    # 4. Relatório alegando PASS mas com V6 reprovado -> rejeitado fail-closed
     unverified_v6_report = replace(valid_recovery_report, v6_verified=False)
     v6_fail_decision = gate.evaluate_db_asi_bundle(
         valid_bundle,
@@ -609,8 +740,7 @@ def test_agi_validation_gate_rejects_missing_or_failed_db_t30_v6_recovery_report
     assert v6_fail_decision.global_agi_validated is False
     assert "V6_VERIFICATION_NOT_PASSED" in v6_fail_decision.reasons
 
-    # 4. Relatório com digest bundle adulterado -> rejeitado fail-closed por recálculo V6
-    assert valid_recovery_report.canonical_digest_bundle is not None
+    # 5. Relatório com digest bundle adulterado -> rejeitado fail-closed por recálculo V6
     tampered_digest_bundle = replace(
         valid_recovery_report.canonical_digest_bundle,
         bundle_digest_sha256="0" * 64,
@@ -627,9 +757,27 @@ def test_agi_validation_gate_rejects_missing_or_failed_db_t30_v6_recovery_report
     assert tampered_decision.status == AssuranceGateStatus.FAILED
     assert tampered_decision.protocol_assurance_passed is False
     assert tampered_decision.global_agi_validated is False
+    assert REASON_V6_RECOVERY_VERIFICATION_FAILED in tampered_decision.reasons
     assert "V6_CANONICAL_DIGEST_MISMATCH" in tampered_decision.reasons
 
-    # 5. Relatório DB-T30/V6 íntegro com 3/3 níveis PASS -> aprovado no escopo do protocolo
+    # 6. Relatório forjado alegando PASS com Nível 3 falho -> rejeitado por V6
+    forged_report = replace(
+        valid_recovery_report,
+        level3_crash_mid_recovery_idempotent=False,
+        verdict=RecoveryVerdict.PASS,
+    )
+    forged_decision = gate.evaluate_db_asi_bundle(
+        valid_bundle,
+        recovery_report=forged_report,
+        now=1_700_000_000,
+    )
+    assert forged_decision.status == AssuranceGateStatus.FAILED
+    assert forged_decision.protocol_assurance_passed is False
+    assert forged_decision.global_agi_validated is False
+    assert REASON_V6_RECOVERY_VERIFICATION_FAILED in forged_decision.reasons
+    assert "V6_LEVEL3_CRASH_MID_RECOVERY_FAILED" in forged_decision.reasons
+
+    # 7. Relatório DB-T30/V6 íntegro com 3/3 níveis PASS -> aprovado no escopo do protocolo
     ok_decision = gate.evaluate_db_asi_bundle(
         valid_bundle,
         recovery_determinism_report=valid_recovery_report,
@@ -638,10 +786,22 @@ def test_agi_validation_gate_rejects_missing_or_failed_db_t30_v6_recovery_report
     assert ok_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert ok_decision.protocol_assurance_passed is True
     assert ok_decision.global_agi_validated is False
+    assert ok_decision.metadata["db_t30_recovery_verified"] is True
     assert ok_decision.metadata["db_t30_v6_verified"] is True
     assert ok_decision.metadata["db_t30_level1_mvcc_equivalent"] is True
     assert ok_decision.metadata["db_t30_level2_jcs_bitwise_equal"] is True
     assert ok_decision.metadata["db_t30_level3_crash_mid_recovery_idempotent"] is True
+    assert ok_decision.metadata["db_t30_crash_id"] == valid_recovery_report.crash_id
+    assert ok_decision.metadata["db_t30_recovered_seq"] == valid_recovery_report.recovered_seq
+
+    alias_ok_decision = gate.evaluate_db_asi_bundle(
+        valid_bundle,
+        recovery_report=_build_valid_db_t30_recovery_report(),
+        now=1_700_000_000,
+    )
+    assert alias_ok_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert alias_ok_decision.protocol_assurance_passed is True
+    assert alias_ok_decision.global_agi_validated is False
 
 
 # =============================================================================

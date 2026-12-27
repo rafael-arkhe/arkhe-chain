@@ -5,6 +5,7 @@ import { registerHooks } from 'node:module';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
+import { ApiError, isApiNotFoundError } from '../../arkhe-intra/lib/client.ts';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -2094,15 +2095,30 @@ test('test_govtech_paginated_case_deeplink_and_inspect_receipt_contract', () => 
     /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\)\s*return;\s*\n\s*setMissingCaseNotice/,
     'GovtechApp não deve disparar missingCaseNotice imediatamente quando !c sem verificar selectedCaseQuery.isError',
   );
+  assert.doesNotMatch(
+    appSrc,
+    /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\|\|\s*!selectedCaseQuery\.isError\s*\)\s*return;/,
+    'GovtechApp não deve tratar selectedCaseQuery.isError genérico (5xx/401/403/rede) como 404 Not Found',
+  );
   assert.match(
     appSrc,
-    /selectedCaseQuery\.isError[\s\S]*?setMissingCaseNotice\([\s\S]*?router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/,
-    'GovtechApp deve anunciar missingCaseNotice e redirecionar somente quando selectedCaseQuery.isError for verdadeiro',
+    /!selectedCaseQuery\.isError\s*\|\|\s*!isApiNotFoundError\(selectedCaseQuery\.error\)[\s\S]*?setMissingCaseNotice\([\s\S]*?router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/,
+    'GovtechApp deve anunciar missingCaseNotice e redirecionar somente quando selectedCaseQuery.isError && isApiNotFoundError(selectedCaseQuery.error)',
   );
   assert.match(
     appSrc,
     /selectedCaseQuery\.isPending[\s\S]*?role="status"[\s\S]*?Carregando processo…/,
     'GovtechApp deve exibir estado explícito role="status" ("Carregando processo…") enquanto selectedCaseQuery.isPending',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\.isError\s*&&\s*!isApiNotFoundError\(selectedCaseQuery\.error\)\s*&&\s*<div[^>]*role="alert"[^>]*>[\s\S]*?formatUiError\(selectedCaseQuery\.error,\s*'Não foi possível carregar o processo\.'\)[\s\S]*?disabled=\{selectedCaseQuery\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+selectedCaseQuery\.refetch\(\)\}[\s\S]*?Tentar novamente[\s\S]*?onClick=\{closeCase\}[\s\S]*?Todos os processos/,
+    'GovtechApp deve renderizar painel role="alert" com formatUiError, botão "Tentar novamente" (refetch) e "Todos os processos" (closeCase) para erros não-404 sem apagar a URL',
+  );
+  assert.match(
+    appSrc,
+    /!\(selected\s*&&\s*\(selectedCaseQuery\.isPending\s*\|\|\s*\(selectedCaseQuery\.isError\s*&&\s*!isApiNotFoundError\(selectedCaseQuery\.error\)\)\)\)/,
+    'GovtechApp não deve renderizar a lista de processos simultaneamente ao painel de erro operacional não-404',
   );
 
   // 2. GovtechApp expõe inspectReceipt(caseId: string) com cache, fallback GET govtech/cases/:id, trava busy/resolvingCaseId e setError/setExecutionInspectError
@@ -2292,4 +2308,19 @@ test('test_govtech_cursor_fallback_resolves_missing_case_and_blocks_silent_inspe
   });
   assert.equal(stuckHit.status, 'page_limit_reached');
   assert.equal(stuckCalls, 1);
+});
+
+test('test_is_api_not_found_error_distinguishes_404_from_operational_and_network_errors', () => {
+  assert.equal(isApiNotFoundError(new ApiError(404, 'Processo não encontrado.')), true);
+  assert.equal(isApiNotFoundError(new ApiError(500, 'Erro interno do servidor.')), false);
+  assert.equal(isApiNotFoundError(new ApiError(502, 'Bad Gateway')), false);
+  assert.equal(isApiNotFoundError(new ApiError(503, 'Serviço indisponível')), false);
+  assert.equal(isApiNotFoundError(new ApiError(401, 'Não autenticado')), false);
+  assert.equal(isApiNotFoundError(new ApiError(403, 'Sem permissão')), false);
+  assert.equal(isApiNotFoundError(new TypeError('Failed to fetch')), false);
+  assert.equal(isApiNotFoundError(new Error('Network timeout')), false);
+  assert.equal(isApiNotFoundError({ status: 404, message: 'fake' }), false);
+  assert.equal(isApiNotFoundError(null), false);
+  assert.equal(isApiNotFoundError(undefined), false);
+  assert.equal(isApiNotFoundError('404'), false);
 });
