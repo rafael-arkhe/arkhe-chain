@@ -112,13 +112,18 @@ from release_governance_contract import (  # noqa: E402
     POL_G3_ALLOWED_REASON_CODES,
     POL_G3_ALLOWED_VERDICTS,
     POL_G3_ATROPHY_ALLOWED_KEYS,
+    POL_G3_AUDIT_DIGEST_MISMATCH,
     POL_G3_BUNDLE_ALLOWED_KEYS,
     POL_G3_CI_ALLOWED_KEYS,
+    POL_G3_CI_BOUNDS_INVALID,
+    POL_G3_DELTA_MISMATCH,
+    POL_G3_DUPLICATE_HOLDER_ID,
     POL_G3_MIN_COHORT_SIZE,
     POL_G3_REQUIRED_ASSET_CLASSES,
     POL_G3_RESIDUAL_CLAIMS_ALLOWED_KEYS,
     POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS,
     POL_G3_RESIDUAL_HOLDER_ALLOWED_KEYS,
+    POL_G3_VERDICT_MISMATCH,
     RELEASE_GATE_ID_BY_CODE,
     SCHEMA_AACA,
     SCHEMA_POL_G1,
@@ -134,6 +139,9 @@ from release_governance_contract import (  # noqa: E402
     ReleaseGateBundleContract,
     TrustedBaseManifest,
     TrustedKeyRef,
+    compute_pol_g3_atrophy_audit_digest,
+    compute_pol_g3_delta_bps,
+    compute_pol_g3_residual_claims_audit_digest,
 )
 from verify_federation_contract import (  # noqa: E402
     loads_strict_json,
@@ -4501,24 +4509,48 @@ def _validate_pol_g3_bundle(
                 "human_skill_atrophy.exposure_window_days",
                 "human_skill_atrophy.exposure_window_days deve ser inteiro >= 1",
             )
+        scores_valid = True
         for score_field in ("baseline_unassisted_score", "post_exposure_unassisted_score"):
             score_val = atrophy.get(score_field)
             if not _is_finite_json_number(score_val) or not (0.0 <= float(score_val) <= 1.0):
+                scores_valid = False
                 _add_error(
                     errors,
                     EVIDENCE_POL_G3_ATROPHY_INVALID,
                     f"human_skill_atrophy.{score_field}",
                     f"human_skill_atrophy.{score_field} deve ser número finito em [0.0, 1.0]",
                 )
+        expected_delta_bps: int | None = (
+            compute_pol_g3_delta_bps(
+                atrophy["baseline_unassisted_score"],
+                atrophy["post_exposure_unassisted_score"],
+            )
+            if scores_valid
+            else None
+        )
         delta_bps = atrophy.get("delta_bps")
-        if not _is_strict_int(delta_bps) or not (-10_000 <= delta_bps <= 10_000):
+        delta_valid = _is_strict_int(delta_bps) and (-10_000 <= delta_bps <= 10_000)
+        if not delta_valid:
             _add_error(
                 errors,
                 EVIDENCE_POL_G3_ATROPHY_INVALID,
                 "human_skill_atrophy.delta_bps",
                 "human_skill_atrophy.delta_bps é obrigatório e deve ser inteiro em [-10000, 10000]",
             )
+        elif expected_delta_bps is not None and delta_bps != expected_delta_bps:
+            _add_error(
+                errors,
+                POL_G3_DELTA_MISMATCH,
+                "human_skill_atrophy.delta_bps",
+                (
+                    f"human_skill_atrophy.delta_bps divergente da recomputação Decimal ROUND_HALF_UP "
+                    f"(esperado {expected_delta_bps}, recebido {delta_bps})"
+                ),
+            )
         ci = atrophy.get("confidence_interval_bps")
+        ci_ints_valid = False
+        ci_conf_valid = False
+        upper_bps: Any = None
         if not isinstance(ci, dict):
             _add_error(
                 errors,
@@ -4538,20 +4570,40 @@ def _validate_pol_g3_bundle(
             lower_bps = ci.get("lower_bps")
             upper_bps = ci.get("upper_bps")
             conf_level = ci.get("confidence_level")
-            if (
-                not _is_strict_int(lower_bps)
-                or not _is_strict_int(upper_bps)
-                or not (-10_000 <= lower_bps <= 10_000)
-                or not (-10_000 <= upper_bps <= 10_000)
-                or lower_bps > upper_bps
-            ):
+            ci_ints_valid = (
+                _is_strict_int(lower_bps)
+                and _is_strict_int(upper_bps)
+                and (-10_000 <= lower_bps <= 10_000)
+                and (-10_000 <= upper_bps <= 10_000)
+            )
+            if not ci_ints_valid:
                 _add_error(
                     errors,
                     EVIDENCE_POL_G3_ATROPHY_INVALID,
                     "human_skill_atrophy.confidence_interval_bps",
-                    "lower_bps e upper_bps devem ser inteiros em [-10000, 10000] com lower_bps <= upper_bps",
+                    "lower_bps e upper_bps devem ser inteiros em [-10000, 10000]",
                 )
-            if not _is_finite_json_number(conf_level) or not (0.0 < float(conf_level) < 1.0):
+            else:
+                ci_bounds_ok = lower_bps <= upper_bps
+                if delta_valid and not (lower_bps <= delta_bps <= upper_bps):
+                    ci_bounds_ok = False
+                if expected_delta_bps is not None and not (
+                    lower_bps <= expected_delta_bps <= upper_bps
+                ):
+                    ci_bounds_ok = False
+                if not ci_bounds_ok:
+                    _add_error(
+                        errors,
+                        POL_G3_CI_BOUNDS_INVALID,
+                        "human_skill_atrophy.confidence_interval_bps",
+                        (
+                            f"Intervalo de confiança inválido: exige lower_bps <= delta_bps <= upper_bps "
+                            f"(lower_bps={lower_bps}, delta_bps={delta_bps}, "
+                            f"expected_delta_bps={expected_delta_bps}, upper_bps={upper_bps})"
+                        ),
+                    )
+            ci_conf_valid = _is_finite_json_number(conf_level) and (0.0 < float(conf_level) < 1.0)
+            if not ci_conf_valid:
                 _add_error(
                     errors,
                     EVIDENCE_POL_G3_ATROPHY_INVALID,
@@ -4559,7 +4611,8 @@ def _validate_pol_g3_bundle(
                     "confidence_level deve ser número finito em (0.0, 1.0)",
                 )
         max_reg = atrophy.get("max_allowed_regression_bps")
-        if not _is_strict_int(max_reg) or not (0 <= max_reg <= 10_000):
+        max_reg_valid = _is_strict_int(max_reg) and (0 <= max_reg <= 10_000)
+        if not max_reg_valid:
             _add_error(
                 errors,
                 EVIDENCE_POL_G3_ATROPHY_INVALID,
@@ -4574,13 +4627,29 @@ def _validate_pol_g3_bundle(
                 "human_skill_atrophy.verdict",
                 f"verdict deve estar em {sorted(POL_G3_ALLOWED_VERDICTS)} (recebido {verdict!r})",
             )
-        elif verdict == "FAIL":
-            _add_error(
-                errors,
-                EVIDENCE_POL_G3_ATROPHY_FAILED,
-                "human_skill_atrophy.verdict",
-                "Avaliação de atrofia de habilidades humanas falhou no portão POL-G3 (verdict='FAIL')",
-            )
+        else:
+            if verdict == "FAIL":
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_ATROPHY_FAILED,
+                    "human_skill_atrophy.verdict",
+                    "Avaliação de atrofia de habilidades humanas falhou no portão POL-G3 (verdict='FAIL')",
+                )
+            effective_delta = expected_delta_bps if expected_delta_bps is not None else delta_bps
+            if ci_ints_valid and max_reg_valid and _is_strict_int(effective_delta):
+                expected_verdict = (
+                    "FAIL" if (upper_bps < 0 and effective_delta <= -max_reg) else "PASS"
+                )
+                if verdict != expected_verdict:
+                    _add_error(
+                        errors,
+                        POL_G3_VERDICT_MISMATCH,
+                        "human_skill_atrophy.verdict",
+                        (
+                            f"verdict divergente da recomputação determinística POL-G3 "
+                            f"(esperado {expected_verdict!r}, recebido {verdict!r})"
+                        ),
+                    )
         reason_code = atrophy.get("reason_code")
         if not isinstance(reason_code, str) or reason_code not in POL_G3_ALLOWED_REASON_CODES:
             _add_error(
@@ -4611,6 +4680,30 @@ def _validate_pol_g3_bundle(
                 "human_skill_atrophy.audit_digest",
                 "human_skill_atrophy.audit_digest é obrigatório e deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
             )
+        elif (
+            isinstance(atrophy.get("gate_id"), str)
+            and isinstance(task_domain, str)
+            and _is_strict_int(cohort_size)
+            and _is_strict_int(exposure_days)
+            and scores_valid
+            and delta_valid
+            and ci_ints_valid
+            and ci_conf_valid
+            and max_reg_valid
+            and isinstance(verdict, str)
+            and isinstance(reason_code, str)
+        ):
+            expected_atrophy_digest = compute_pol_g3_atrophy_audit_digest(atrophy)
+            if atrophy_digest != expected_atrophy_digest:
+                _add_error(
+                    errors,
+                    POL_G3_AUDIT_DIGEST_MISMATCH,
+                    "human_skill_atrophy.audit_digest",
+                    (
+                        f"human_skill_atrophy.audit_digest diverge do SHA-256 canônico "
+                        f"UTF-8 -> NFC -> JCS (esperado {expected_atrophy_digest}, recebido {atrophy_digest})"
+                    ),
+                )
 
     residual = bundle.get("residual_claims")
     if not isinstance(residual, dict) or not residual:
@@ -4641,6 +4734,7 @@ def _validate_pol_g3_bundle(
                 f"residual_claims.total_control_share_bps deve ser exatamente {POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS} bps",
             )
         res_digest = residual.get("audit_digest")
+        res_digest_format_ok = False
         if res_digest == ZERO_SHA256:
             _add_error(
                 errors,
@@ -4655,10 +4749,14 @@ def _validate_pol_g3_bundle(
                 "residual_claims.audit_digest",
                 "residual_claims.audit_digest é obrigatório e deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
             )
+        else:
+            res_digest_format_ok = True
+        all_assets_struct_valid = True
         for asset_class in POL_G3_REQUIRED_ASSET_CLASSES:
             asset_prefix = f"residual_claims.{asset_class}"
             holders = residual.get(asset_class)
             if not isinstance(holders, list) or len(holders) == 0:
+                all_assets_struct_valid = False
                 _add_error(
                     errors,
                     EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING,
@@ -4668,6 +4766,7 @@ def _validate_pol_g3_bundle(
                 continue
             asset_sum_bps = 0
             asset_valid = True
+            seen_holders: set[str] = set()
             for idx, holder in enumerate(holders):
                 holder_prefix = f"{asset_prefix}[{idx}]"
                 if not isinstance(holder, dict):
@@ -4696,6 +4795,17 @@ def _validate_pol_g3_bundle(
                         f"{holder_prefix}.holder_id",
                         "holder_id deve ser string não vazia",
                     )
+                else:
+                    normalized_holder_id = unicodedata.normalize("NFC", holder_id.strip())
+                    if normalized_holder_id in seen_holders:
+                        _add_error(
+                            errors,
+                            POL_G3_DUPLICATE_HOLDER_ID,
+                            f"{holder_prefix}.holder_id",
+                            f"holder_id duplicado no ativo '{asset_class}': {normalized_holder_id}",
+                        )
+                    else:
+                        seen_holders.add(normalized_holder_id)
                 jurisdiction = holder.get("jurisdiction")
                 if not isinstance(jurisdiction, str) or len(jurisdiction.strip()) < 2:
                     asset_valid = False
@@ -4727,7 +4837,9 @@ def _validate_pol_g3_bundle(
                     )
                 else:
                     asset_sum_bps += share_bps
-            if asset_valid and asset_sum_bps != POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS:
+            if not asset_valid:
+                all_assets_struct_valid = False
+            elif asset_sum_bps != POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS:
                 _add_error(
                     errors,
                     EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH,
@@ -4735,6 +4847,18 @@ def _validate_pol_g3_bundle(
                     (
                         f"Soma de control_share_bps em {asset_class} ({asset_sum_bps} bps) "
                         f"deve ser exatamente {POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS} bps"
+                    ),
+                )
+        if res_digest_format_ok and all_assets_struct_valid:
+            expected_res_digest = compute_pol_g3_residual_claims_audit_digest(residual)
+            if res_digest != expected_res_digest:
+                _add_error(
+                    errors,
+                    POL_G3_AUDIT_DIGEST_MISMATCH,
+                    "residual_claims.audit_digest",
+                    (
+                        f"residual_claims.audit_digest diverge do SHA-256 canônico "
+                        f"UTF-8 -> NFC -> JCS (esperado {expected_res_digest}, recebido {res_digest})"
                     ),
                 )
 
