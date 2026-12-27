@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "../cuda_utils.hpp"
+#include "../tensor_boundary_utils.hpp"
 #include "../utils/object_pool.hpp"
 #include "block_manager.hpp"
 #include "flops_estimator.hpp"
@@ -883,12 +884,16 @@ struct Scheduler {
         bool so_status_bool = !so_status_obj.is_none();
         py::list so_status = so_status_bool ? so_status_obj.cast<py::list>() : py::list();
 
-        auto output_token_ids_data = output_token_ids.accessor<int32_t, 1>();
-        auto *accepted_token_ids_ptr = accepted_token_ids.data_ptr<int32_t>();
-        bool has_accepted_tokens = (accepted_token_ids.numel() > 0);
+        auto output_token_ids_span = ContiguousCpuSpan<int32_t>::from_tensor(output_token_ids);
+        TORCH_CHECK(output_token_ids.dim() == 1, "FAIL_CLOSED: output_token_ids must be 1D, got dim=", output_token_ids.dim());
+        auto accepted_token_ids_span = ContiguousCpuSpan<int32_t>::from_tensor(accepted_token_ids);
+        TORCH_CHECK(accepted_token_ids.dim() == 1, "FAIL_CLOSED: accepted_token_ids must be 1D, got dim=", accepted_token_ids.dim());
+        bool has_accepted_tokens = !accepted_token_ids_span.empty();
         int flat_offset = 0;
 
         ssize_t num_output_tokens = output_token_ids.size(0);
+        TORCH_CHECK(num_output_tokens >= 0 && static_cast<size_t>(num_output_tokens) <= scheduler_outputs.scheduled_seqs.size(),
+            "FAIL_CLOSED: num_output_tokens=", num_output_tokens, " exceeds scheduled_seqs.size()=", scheduler_outputs.scheduled_seqs.size());
 
         first_token_latencies.clear();
         pushed_tokens_before_finish.clear();
@@ -956,8 +961,12 @@ struct Scheduler {
                 accepted_token_ids_vec.clear();
                 if (has_accepted_tokens) {
                     int num_draft_i = scheduler_outputs.seqlens_q[i] - 1;
+                    TORCH_CHECK(flat_offset >= 0 && num_draft_i >= 0 &&
+                                    static_cast<size_t>(flat_offset + num_draft_i) <= accepted_token_ids_span.size(),
+                        "FAIL_CLOSED: accepted_token_ids out of bounds: flat_offset=", flat_offset, ", num_draft_i=", num_draft_i,
+                        ", size=", accepted_token_ids_span.size());
                     for (int j = 0; j < num_draft_i; j++) {
-                        int token_id = accepted_token_ids_ptr[flat_offset + j];
+                        int token_id = accepted_token_ids_span[static_cast<size_t>(flat_offset + j)];
                         if (token_id != -1) {
                             accepted_token_ids_vec.push_back(token_id);
                         } else
@@ -967,7 +976,7 @@ struct Scheduler {
                 seq.mtp.accepted_tokens = accepted_token_ids_vec;
 
                 token_ids = accepted_token_ids_vec;
-                seq.mtp.last_output_token = output_token_ids_data[i];
+                seq.mtp.last_output_token = output_token_ids_span[static_cast<size_t>(i)];
                 token_ids.push_back(seq.mtp.last_output_token);
 
                 int token_cnt = 0;
@@ -1087,9 +1096,22 @@ struct Scheduler {
         if (blocks.is_none()) {
             init.cache.block_table = seq->cache.block_table;
         } else {
-            auto blocks_array = py::array_t<int>(std::move(blocks));
-            init.cache.block_table.resize(blocks_array.size());
-            memcpy(init.cache.block_table.data(), py::buffer(blocks_array).request().ptr, blocks_array.size() * sizeof(int));
+            auto blocks_array = py::array_t<int32_t, py::array::c_style | py::array::forcecast>::ensure(blocks);
+            TORCH_CHECK(blocks_array, "FAIL_CLOSED: fork_seq requires blocks convertible to a 1D C-contiguous int32 array");
+            py::buffer_info info = blocks_array.request();
+            TORCH_CHECK(info.ndim == 1, "FAIL_CLOSED: fork_seq blocks must be 1D, got ndim=", info.ndim);
+            TORCH_CHECK(info.size >= 0 && static_cast<size_t>(info.size) == static_cast<size_t>(blocks_array.size()),
+                "FAIL_CLOSED: fork_seq blocks buffer size mismatch: request().size=", info.size, ", array.size=", blocks_array.size());
+            TORCH_CHECK(info.itemsize == static_cast<py::ssize_t>(sizeof(int32_t)),
+                "FAIL_CLOSED: fork_seq blocks itemsize mismatch: got ", info.itemsize);
+            if (info.size > 0) {
+                TORCH_CHECK(info.ptr != nullptr, "FAIL_CLOSED: fork_seq blocks buffer ptr is null");
+                static_assert(sizeof(int) == sizeof(int32_t));
+                init.cache.block_table.resize(static_cast<size_t>(info.size));
+                std::memcpy(init.cache.block_table.data(), info.ptr, static_cast<size_t>(info.size) * sizeof(int32_t));
+            } else {
+                init.cache.block_table.clear();
+            }
         }
         TORCH_CHECK(!init.cache.block_table.empty(), "Cannot fork a sequence without allocated KV blocks");
         init.schedule.schedulable = true;
@@ -1273,38 +1295,49 @@ inline py::tuple clone_and_zero_states_and_blocks(torch::Tensor &states, torch::
     auto stream = deepinfer::cuda::utils::get_current_stream();
 
     if (clone_states.shape()[0] > 0) {
-        TORCH_CHECK(clone_states.ndim() == 2 && clone_states.shape()[1] == 2);
+        TORCH_CHECK(clone_states.ndim() == 2 && clone_states.shape()[1] == 2, "FAIL_CLOSED: clone_states must have shape [N, 2]");
+        validate_contiguous_device_tensor(states, "states");
         uint8_t *ptr = reinterpret_cast<uint8_t *>(states.data_ptr());
-        size_t state_size = states[0].nbytes();
+        const size_t state_size = states[0].nbytes();
         auto accessor = clone_states.unchecked<2>();
         for (ssize_t i = 0, size = clone_states.shape()[0]; i < size; ++i) {
-            auto &&src = accessor(i, 0);
-            auto &&dst = accessor(i, 1);
-            deepinfer::cuda::utils::cuda_copy_async(ptr + dst * state_size, ptr + src * state_size, state_size, stream);
-            to_release.push_back(src);
+            const int64_t src = accessor(i, 0);
+            const int64_t dst = accessor(i, 1);
+            validate_contiguous_tensor_bounds(states, src, dst, "states");
+            deepinfer::cuda::utils::cuda_copy_async(
+                ptr + static_cast<size_t>(dst) * state_size, ptr + static_cast<size_t>(src) * state_size, state_size, stream);
+            to_release.push_back(static_cast<int>(src));
         }
     }
 
     if (clone_blocks.shape()[0] > 0) {
-        TORCH_CHECK(clone_blocks.ndim() == 2 && clone_blocks.shape()[1] == 2);
+        TORCH_CHECK(clone_blocks.ndim() == 2 && clone_blocks.shape()[1] == 2, "FAIL_CLOSED: clone_blocks must have shape [N, 2]");
+        validate_contiguous_device_tensor(blocks, "blocks");
         uint8_t *ptr = reinterpret_cast<uint8_t *>(blocks.data_ptr());
-        size_t block_size = blocks[0].nbytes();
+        const size_t block_size = blocks[0].nbytes();
         auto accessor = clone_blocks.unchecked<2>();
         for (ssize_t i = 0, size = clone_blocks.shape()[0]; i < size; ++i) {
-            auto &&src = accessor(i, 0);
-            auto &&dst = accessor(i, 1);
+            const int64_t src = accessor(i, 0);
+            const int64_t dst = accessor(i, 1);
             if (dst) {
-                deepinfer::cuda::utils::cuda_copy_async(ptr + dst * block_size, ptr + src * block_size, block_size, stream);
+                validate_contiguous_tensor_bounds(blocks, src, dst, "blocks");
+                deepinfer::cuda::utils::cuda_copy_async(
+                    ptr + static_cast<size_t>(dst) * block_size, ptr + static_cast<size_t>(src) * block_size, block_size, stream);
+            } else {
+                validate_contiguous_tensor_bounds(blocks, src, "blocks", "src");
             }
-            to_release2.push_back(src);
+            to_release2.push_back(static_cast<int>(src));
         }
     }
 
     if (zero_states.shape()[0] > 0) {
-        TORCH_CHECK(zero_states.ndim() == 1);
-        auto p_zero_states = zero_states.data();
+        TORCH_CHECK(zero_states.ndim() == 1, "FAIL_CLOSED: zero_states must be 1D");
+        validate_contiguous_device_tensor(states, "states");
+        auto p_zero_states = zero_states.unchecked<1>();
         for (ssize_t i = 0, size = zero_states.shape()[0]; i < size; ++i) {
-            states[p_zero_states[i]].zero_();
+            const int64_t idx = p_zero_states(i);
+            validate_contiguous_tensor_bounds(states, idx, "states", "zero_state_idx");
+            states[idx].zero_();
         }
     }
 

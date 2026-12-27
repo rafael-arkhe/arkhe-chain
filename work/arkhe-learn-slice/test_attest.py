@@ -14,17 +14,370 @@ Cobre o que uma credencial de aluno precisa resistir:
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import json
 import os
+import re
 import sys
+import types
+import unittest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+REPO_ROOT = Path(HERE).resolve().parents[1]
+CURRICULUM_PATH = REPO_ROOT / "docs" / "learning" / "AI-CURRICULUM-SDE.md"
+for _extra_path in (
+    HERE,
+    str(REPO_ROOT / "python" / "arkhe-attestation" / "src"),
+    str(REPO_ROOT / "python" / "arkhe-native" / "python"),
+):
+    if os.path.isdir(_extra_path) and _extra_path not in sys.path:
+        sys.path.insert(0, _extra_path)
 
-import attest_progress as A  # noqa: E402
-from arkhe_native import MmrV2, verify_mmr_v2_inclusion  # noqa: E402
+
+def _install_pure_python_test_doubles() -> tuple[bool, bool]:
+    """Injeta dubles deterministas apenas nos testes quando `arkhe_native` esta ausente."""
+    has_real_native = False
+    has_real_blake3 = False
+    has_real_attestation = False
+    try:
+        import arkhe_native  # noqa: F401
+
+        has_real_native = True
+        has_real_blake3 = True
+    except (ModuleNotFoundError, ImportError):
+        for _mod_name in [
+            m for m in sys.modules if m == "arkhe_native" or m.startswith("arkhe_native.")
+        ]:
+            sys.modules.pop(_mod_name, None)
+        try:
+            import blake3
+
+            def _hash_hex(data: bytes) -> str:
+                return blake3.blake3(data).hexdigest()
+
+            has_real_blake3 = True
+        except ModuleNotFoundError:
+
+            def _hash_hex(data: bytes) -> str:
+                return hashlib.sha256(data).hexdigest()
+
+        class _StubMmrV2:
+            def __init__(self) -> None:
+                self._leaves: list[bytes] = []
+
+            def append(self, leaf: bytes) -> None:
+                self._leaves.append(bytes(leaf))
+
+            def root_hex(self) -> str:
+                return _hash_hex(b"|".join(self._leaves))
+
+            def inclusion_proof(self, idx: int) -> dict:
+                raise NotImplementedError("inclusion_proof requer arkhe_native compilado")
+
+        def _stub_verify_mmr_v2_inclusion(*_args, **_kwargs) -> bool:
+            raise NotImplementedError("verify_mmr_v2_inclusion requer arkhe_native compilado")
+
+        native_mod = types.ModuleType("arkhe_native")
+        native_mod.MmrV2 = _StubMmrV2
+        native_mod.blake3_hex = _hash_hex
+        native_mod.verify_mmr_v2_inclusion = _stub_verify_mmr_v2_inclusion
+        sys.modules["arkhe_native"] = native_mod
+
+    if has_real_native:
+        try:
+            import arkhe_attestation  # noqa: F401
+
+            has_real_attestation = True
+        except (ModuleNotFoundError, ImportError):
+            pass
+
+    if not has_real_attestation:
+        for _mod_name in [
+            m for m in sys.modules if m == "arkhe_attestation" or m.startswith("arkhe_attestation.")
+        ]:
+            sys.modules.pop(_mod_name, None)
+        att_mod = types.ModuleType("arkhe_attestation")
+        att_mod.BUNDLE_VERSION = 1
+
+        class _StubAttestation:
+            def __init__(self, **kwargs) -> None:
+                self.name = kwargs.get("name", "")
+                self.item_count = kwargs.get("item_count", 0)
+                self.falsifier_count = kwargs.get("falsifier_count", 0)
+                self.status = kwargs.get("status", "")
+                self.artifact_hash = kwargs.get("artifact_hash", "")
+                self.tree_commit = kwargs.get("tree_commit", "")
+                self.counterexamples_executed = kwargs.get("counterexamples_executed", 0)
+                self.record_hash = kwargs.get("record_hash", "")
+
+            def compute_digest(self) -> str:
+                payload = json.dumps(
+                    {
+                        "name": self.name,
+                        "item_count": self.item_count,
+                        "falsifier_count": self.falsifier_count,
+                        "status": self.status,
+                        "artifact_hash": self.artifact_hash,
+                        "tree_commit": self.tree_commit,
+                        "counterexamples_executed": self.counterexamples_executed,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                return hashlib.sha256(payload).hexdigest()
+
+            def to_dict(self) -> dict:
+                return {
+                    "name": self.name,
+                    "item_count": self.item_count,
+                    "falsifier_count": self.falsifier_count,
+                    "status": self.status,
+                    "artifact_hash": self.artifact_hash,
+                    "tree_commit": self.tree_commit,
+                    "counterexamples_executed": self.counterexamples_executed,
+                    "record_hash": self.record_hash,
+                }
+
+        class _StubSignedAttestation:
+            def __init__(
+                self,
+                attestation: _StubAttestation,
+                public_key: bytes,
+                signature: bytes,
+            ) -> None:
+                self.attestation = attestation
+                self.public_key = public_key
+                self.signature = signature
+
+            @classmethod
+            def sign_ed25519(
+                cls,
+                att: _StubAttestation,
+                _sec_key: bytes,
+                pub_key: bytes,
+            ) -> _StubSignedAttestation:
+                sig = hashlib.sha256(pub_key + b"|" + att.compute_digest().encode("utf-8")).digest()
+                return cls(att, pub_key, sig)
+
+            def to_dict(self) -> dict:
+                return {
+                    "attestation": self.attestation.to_dict(),
+                    "public_key": self.public_key.hex(),
+                    "signature": self.signature.hex(),
+                }
+
+            @classmethod
+            def from_dict(cls, data: dict) -> _StubSignedAttestation:
+                if not isinstance(data, dict):
+                    raise ValueError("signed_attestation invalido")
+                att_data = data.get("attestation")
+                if not isinstance(att_data, dict):
+                    raise ValueError("attestation ausente")
+                try:
+                    pub = bytes.fromhex(data["public_key"])
+                    sig = bytes.fromhex(data["signature"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError("chave ou assinatura invalida") from exc
+                return cls(_StubAttestation(**att_data), pub, sig)
+
+        def _stub_evaluate_signed(env: _StubSignedAttestation, *, trusted_keys=None):
+            if not trusted_keys or env.public_key not in trusted_keys:
+                return types.SimpleNamespace(allowed=False)
+            expected_digest = env.attestation.compute_digest()
+            if not hmac.compare_digest(env.attestation.record_hash, expected_digest):
+                return types.SimpleNamespace(allowed=False)
+            expected_sig = hashlib.sha256(
+                env.public_key + b"|" + expected_digest.encode("utf-8")
+            ).digest()
+            return types.SimpleNamespace(allowed=hmac.compare_digest(env.signature, expected_sig))
+
+        _key_counter = [0]
+
+        def _stub_generate_ed25519_keypair():
+            _key_counter[0] += 1
+            sec = hashlib.sha256(f"stub-sec-{_key_counter[0]}".encode()).digest()
+            pub = hashlib.sha256(b"stub-pub-" + sec).digest()
+            return pub, sec
+
+        att_mod.Attestation = _StubAttestation
+        att_mod.SignedAttestation = _StubSignedAttestation
+        att_mod.evaluate_signed = _stub_evaluate_signed
+        att_mod.generate_ed25519_keypair = _stub_generate_ed25519_keypair
+        sys.modules["arkhe_attestation"] = att_mod
+
+    return has_real_blake3, has_real_attestation
+
+
+HAS_REAL_BLAKE3, HAS_REAL_ATTESTATION = _install_pure_python_test_doubles()
+
+_ATTEST_IMPORT_ERROR: ImportError | None = None
+try:
+    import attest_progress as A  # noqa: E402
+    import scheduler as S  # noqa: E402
+    from arkhe_native import MmrV2, verify_mmr_v2_inclusion  # noqa: E402
+except ImportError as exc:  # pragma: no cover - exercitado apenas fora do ambiente nativo
+    A = None  # type: ignore[assignment]
+    S = None  # type: ignore[assignment]
+    MmrV2 = None  # type: ignore[assignment]
+    verify_mmr_v2_inclusion = None  # type: ignore[assignment]
+    _ATTEST_IMPORT_ERROR = exc
+
+REQUIRED_INTERVALS = ("D+1", "D+3", "D+7", "D+21")
+EXPECTED_MODULES = tuple(f"{i:02d}" for i in range(1, 14))
+MODULE_HEADING_RE = re.compile(r"^###\s+Módulo\s+(\d{2})\b.*$", re.MULTILINE)
+CLAUSE_PATTERNS = {
+    "cadencia_espacada": re.compile(
+        r"^-\s+\*\*Cadência de repetição espaçada\b[^*]*:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "recordacao_ativa_erro_nomeado": re.compile(
+        r"^-\s+\*\*Recordação ativa por `erro_nomeado`:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "checkpoint_feynman": re.compile(
+        r"^-\s+\*\*Checkpoint Feynman:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "tensoes_paradoxos": re.compile(
+        r"^-\s+\*\*Tensões e paradoxos arquiteturais:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+}
+LEADERSHIP_HEADING = "## Liderança Epistêmica & Post-mortem sem Culpa"
+LEADERSHIP_CLAUSE_PATTERNS = {
+    "fato_vs_hipotese": re.compile(
+        r"^-\s+\*\*Separação fato vs\. hipótese:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "dissenso_produtivo": re.compile(
+        r"^-\s+\*\*Registro de dissenso produtivo e alternativa minoritária:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "dono_mitigacao_risco_residual": re.compile(
+        r"^-\s+\*\*Dono de mitigação e risco residual explícito:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "gatilho_escalonamento": re.compile(
+        r"^-\s+\*\*Gatilho de escalonamento:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+}
+
+from specs import SPECS  # noqa: E402
 
 _passed, _failed = [], []
+
+
+def validate_curriculum_rubric(text: str) -> list[str]:
+    """Valida a seção operacional e as 4 cláusulas obrigatórias nos 13 módulos."""
+    errors: list[str] = []
+
+    if "## Protocolo operacional:" not in text:
+        errors.append("seção operacional ausente em AI-CURRICULUM-SDE.md")
+
+    header = text.split("## Os 13 módulos", 1)[0]
+    for interval in REQUIRED_INTERVALS:
+        if interval not in header:
+            errors.append(f"intervalo {interval} ausente na seção operacional")
+    if "`erro_nomeado`" not in header:
+        errors.append("protocolo de recordação ativa por `erro_nomeado` ausente no cabeçalho")
+    if "Checkpoint Feynman" not in header:
+        errors.append("schema de Checkpoint Feynman ausente no cabeçalho")
+    if "Rubrica de tensões e paradoxos arquiteturais" not in header:
+        errors.append("rubrica de tensões e paradoxos arquiteturais ausente no cabeçalho")
+
+    matches = list(MODULE_HEADING_RE.finditer(text))
+    found_modules = [m.group(1) for m in matches]
+    missing_modules = [mod for mod in EXPECTED_MODULES if mod not in found_modules]
+    if missing_modules:
+        errors.append(f"módulos sem checkpoint: {', '.join(missing_modules)}")
+    if len(found_modules) != len(set(found_modules)):
+        errors.append("módulos duplicados na seção de checkpoints")
+
+    for idx, match in enumerate(matches):
+        mod_id = match.group(1)
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        body = text[start:end]
+
+        for clause_name, pattern in CLAUSE_PATTERNS.items():
+            clause_match = pattern.search(body)
+            if not clause_match or len(clause_match.group(1).strip()) < 20:
+                errors.append(f"Módulo {mod_id}: cláusula '{clause_name}' ausente ou vazia")
+                continue
+            clause_text = clause_match.group(1)
+            if clause_name == "cadencia_espacada":
+                for interval in REQUIRED_INTERVALS:
+                    if interval not in clause_text:
+                        errors.append(
+                            f"Módulo {mod_id}: intervalo {interval} ausente na cadência espaçada"
+                        )
+            elif clause_name == "checkpoint_feynman":
+                if "contraexemplo" not in clause_text.lower():
+                    errors.append(
+                        f"Módulo {mod_id}: Checkpoint Feynman deve exigir contraexemplo concreto"
+                    )
+
+    return errors
+
+
+def validate_epistemic_leadership_protocol(text: str) -> list[str]:
+    """Valida a seção de Liderança Epistêmica & Post-mortem sem Culpa e suas 4 cláusulas."""
+    errors: list[str] = []
+    heading_match = re.search(
+        rf"^{re.escape(LEADERSHIP_HEADING)}\s*$",
+        text,
+        flags=re.MULTILINE,
+    )
+    if heading_match is None:
+        return [f"seção '{LEADERSHIP_HEADING}' ausente em AI-CURRICULUM-SDE.md"]
+
+    after = text[heading_match.end() :]
+    next_heading = re.search(r"^##\s+", after, flags=re.MULTILINE)
+    section_body = after[: next_heading.start()] if next_heading else after
+
+    for clause_name, pattern in LEADERSHIP_CLAUSE_PATTERNS.items():
+        clause_match = pattern.search(section_body)
+        if not clause_match or len(clause_match.group(1).strip()) < 20:
+            errors.append(f"Liderança Epistêmica: cláusula '{clause_name}' ausente ou insuficiente")
+    return errors
+
+
+def test_curriculum_rubric(curriculum_path: Path = CURRICULUM_PATH) -> None:
+    """Teste consumidor fail-closed para as 4 cláusulas dos 13 módulos do currículo."""
+    text = curriculum_path.read_text(encoding="utf-8")
+    errors = validate_curriculum_rubric(text)
+    assert not errors, "Rubrica do currículo inválida:\n- " + "\n- ".join(errors)
+
+    # Casos negativos (fail-closed): remover qualquer cláusula, marco ou módulo deve falhar.
+    without_feynman = re.sub(
+        r"^-\s+\*\*Checkpoint Feynman:\*\*.*$",
+        "",
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    assert validate_curriculum_rubric(without_feynman), (
+        "validador deve falhar ao remover Checkpoint Feynman"
+    )
+
+    mod01_match = re.search(r"^###\s+Módulo\s+01\b", text, flags=re.MULTILINE)
+    assert mod01_match is not None
+    mod01_idx = mod01_match.start()
+    without_d21 = text[:mod01_idx] + re.sub(
+        r"(-\s+\*\*Cadência de repetição espaçada\b[^*]*:\*\*[^\n]*)",
+        lambda m: m.group(1).replace("D+21", "D+XX"),
+        text[mod01_idx:],
+        count=1,
+    )
+    assert validate_curriculum_rubric(without_d21), (
+        "validador deve falhar ao remover intervalo D+21"
+    )
+
+    without_mod13 = text.split("\n### Módulo 13", 1)[0]
+    assert validate_curriculum_rubric(without_mod13), "validador deve falhar ao remover o Módulo 13"
 
 
 def check(name, cond, detail=""):
@@ -33,6 +386,8 @@ def check(name, cond, detail=""):
 
 
 def build():
+    if _ATTEST_IMPORT_ERROR is not None:
+        raise _ATTEST_IMPORT_ERROR
     bank, fp = A.build_bank(os.path.join(HERE, "exercises", "exercises.json"))
     nodes, attempts, leaves = A.run_session(bank, fp, 48)
     tree = MmrV2()
@@ -40,34 +395,220 @@ def build():
         tree.append(leaf)
     root = tree.root_hex()
     ident = A.canonical_identity(nodes)
+    pub_key, sec_key = A.generate_ed25519_keypair()
+    signed_att = A.sign_progress_attestation(nodes, ident, root, sec_key, pub_key)
     ovb = {
         "bundle_version": A.BUNDLE_VERSION,
         "subject": "aluno:simulado:seed99",
+        "policy": "spaced",
         "exercise_bank_fingerprint": fp,
         "bank_items": len(bank),
         "mmr_root": root,
         "agent_identity": ident,
         "trust_root_id": "rekor:dryrun:" + A.h(root),
-        "signatures": [A.h(f"selfsig|{ident}")],
+        "signatures": [signed_att.signature.hex()],
+        "signed_attestation": signed_att.to_dict(),
         "calibration_summary": A.calibration(attempts),
+        "retention_methods": A.build_retention_summary(bank, attempts, policy="spaced"),
         "wormgraph_nodes": nodes,
         "attempts": attempts,
     }
-    return ovb, leaves
+    return ovb, leaves, pub_key.hex()
+
+
+class TestSpacedActiveRecall(unittest.TestCase):
+    """Testes consumidores de repetição espaçada e recordação ativa por falso_aprovado."""
+
+    def _make_bank(self):
+        by_spec = {s["id"]: s for s in SPECS}
+        return [
+            {
+                "item_id": "item-mastered",
+                "spec": "clamp",
+                "source": by_spec["clamp"]["source"],
+                "correto": True,
+                "tipo": "baseline",
+                "erro_nomeado": None,
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-falso-aprovado",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n < lo:\n"
+                    "        return 0\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "spec_fraca",
+                "erro_nomeado": "constante 0 no lugar de lo",
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-unseen",
+                "spec": "binary_search",
+                "source": by_spec["binary_search"]["source"],
+                "correto": True,
+                "tipo": "baseline",
+                "erro_nomeado": None,
+                "budget": 2000,
+            },
+        ]
+
+    def test_falso_aprovado_requeued_before_mastered_items(self):
+        bank = self._make_bank()
+        sched = S.SpacedRepetitionScheduler(bank)
+
+        # Item dominado passa pelo Feynman Gate duas vezes e ganha estabilidade/intervalo alto.
+        valid_witness = S.FeynmanGateResult(passed=True, reason="testemunha_invariante_valida")
+        s1 = sched.record_outcome(
+            "item-mastered", step=0, acertou=True, reject_reason=None, feynman_result=valid_witness
+        )
+        s2 = sched.record_outcome(
+            "item-mastered", step=1, acertou=True, reject_reason=None, feynman_result=valid_witness
+        )
+        self.assertGreater(s2.stability, s1.stability)
+        self.assertGreater(s2.due_step, 3)
+
+        # Item com falso_aprovado tem estabilidade penalizada e entra na janela imediata de recordacao ativa.
+        initial_stability = sched.cards["item-falso-aprovado"].stability
+        penalized = sched.record_outcome(
+            "item-falso-aprovado",
+            step=2,
+            acertou=False,
+            reject_reason="falso_aprovado",
+            feynman_result=None,
+        )
+        self.assertLess(penalized.stability, initial_stability)
+        self.assertEqual(penalized.falso_aprovado_count, 1)
+        self.assertEqual(penalized.last_error_kind, "falso_aprovado")
+        self.assertLessEqual(penalized.due_step - 2, S.ACTIVE_RECALL_WINDOW)
+        self.assertFalse(penalized.consolidated)
+
+        # Na janela de recordacao ativa, o item com falso_aprovado deve ser re-selecionado antes de itens dominados.
+        picked = sched.select_next(step=penalized.due_step)
+        self.assertEqual(picked["item_id"], "item-falso-aprovado")
+
+    def test_deterministic_selection_without_random_choice(self):
+        bank = self._make_bank()
+        s_a = S.SpacedRepetitionScheduler(bank)
+        s_b = S.SpacedRepetitionScheduler(bank)
+        seq_a = [s_a.select_next(step=k)["item_id"] for k in range(3)]
+        seq_b = [s_b.select_next(step=k)["item_id"] for k in range(3)]
+        self.assertEqual(seq_a, seq_b)
+
+
+class TestFeynmanGate(unittest.TestCase):
+    """Testes consumidores do Feynman Gate executável contra specs.py e exercícios de paradoxo."""
+
+    def _buggy_clamp_item(self):
+        return {
+            "item_id": "item-clamp-bug",
+            "spec": "clamp",
+            "source": (
+                "def clamp(n, lo, hi):\n"
+                "    if n < lo:\n"
+                "        return 0\n"
+                "    if n > hi:\n"
+                "        return hi\n"
+                "    return n"
+            ),
+            "correto": False,
+            "tipo": "paradoxo_tensao",
+            "erro_nomeado": "piso fixo 0 viola intervalo deslocado",
+            "budget": 2000,
+        }
+
+    def test_attempt_without_counterexample_cannot_promote_stability(self):
+        item = self._buggy_clamp_item()
+        sched = S.SpacedRepetitionScheduler([item])
+        initial_stability = sched.cards[item["item_id"]].stability
+
+        gate_missing = S.verify_feynman_counterexample(item, None)
+        self.assertFalse(gate_missing.passed)
+
+        state = sched.record_outcome(
+            item["item_id"],
+            step=0,
+            acertou=True,
+            reject_reason=None,
+            feynman_result=gate_missing,
+        )
+        self.assertLessEqual(state.stability, initial_stability)
+        self.assertFalse(state.feynman_passed)
+        self.assertFalse(state.consolidated)
+
+        # Mesmo com contraexemplo falso (nao refuta o candidato), nao pode promover nem consolidar.
+        fake_ce = {
+            "invariant_violated": "tenta usar entrada onde candidato concorda com a spec",
+            "args": [-3, 0, 10],
+            "expected": 0,
+        }
+        gate_fake = S.verify_feynman_counterexample(item, fake_ce)
+        self.assertFalse(gate_fake.passed)
+        state2 = sched.record_outcome(
+            item["item_id"],
+            step=1,
+            acertou=True,
+            reject_reason=None,
+            feynman_result=gate_fake,
+        )
+        self.assertLessEqual(state2.stability, initial_stability)
+        self.assertFalse(state2.consolidated)
+
+    def test_valid_executable_counterexample_promotes_and_consolidates(self):
+        item = self._buggy_clamp_item()
+        sched = S.SpacedRepetitionScheduler([item])
+        valid_ce = {
+            "invariant_violated": "quando lo != 0 e n < lo, retornar 0 viola n in [lo, hi]",
+            "args": [1, 2, 5],
+            "expected": 2,
+        }
+        gate_ok = S.verify_feynman_counterexample(item, valid_ce)
+        self.assertTrue(gate_ok.passed)
+        self.assertEqual(gate_ok.expected, 2)
+        self.assertEqual(gate_ok.observed, 0)
+
+        prev_stability = sched.cards[item["item_id"]].stability
+        for step in range(3):
+            st = sched.record_outcome(
+                item["item_id"],
+                step=step,
+                acertou=True,
+                reject_reason=None,
+                feynman_result=gate_ok,
+            )
+            self.assertGreater(st.stability, prev_stability)
+            prev_stability = st.stability
+        self.assertTrue(sched.is_consolidated(item["item_id"]))
+
+    def test_paradox_tension_exercises_exist_in_bank(self):
+        bank, _ = A.build_bank(os.path.join(HERE, "exercises", "exercises.json"))
+        paradoxes = [i for i in bank if i["tipo"] == "paradoxo_tensao"]
+        self.assertGreaterEqual(len(paradoxes), 2)
 
 
 def main():
-    ovb, leaves = build()
+    ovb, leaves, trusted_pub = build()
     root_hex = ovb["mmr_root"]
 
     print("baseline")
-    r = A.verify(ovb)
+    r = A.verify(ovb, trusted_keys=[trusted_pub])
     check("bundle intacto verifica", r["ok"], f"{r['nodes_verified']} tentativas")
     check("identidade confere", r["identity_ok"])
     check("mmr_root confere", r["mmr_root_ok"])
     check("node_id recomputa", r["node_ids_recomputed_ok"])
     check("cadeia de pais intacta", r["parent_chain_ok"])
     check("compromissos de resposta conferem", r["answer_commitments_ok"])
+    check("calibracao recomputada confere", r["calibration_ok"])
+    check("calibration_summary recomputado confere", r["calibration_recomputed_ok"])
+    check("bijecao attempts <-> wormgraph_nodes confere", r["attempts_bijection_ok"])
+    check("bijecao Feynman + card_state confere", r["feynman_bijection_ok"])
+    check("retention_methods recomputado confere", r["retention_recomputed_ok"])
+    check("assinatura confiavel vinculada confere", r["signature_ok"])
     check(
         "calibracao foi medida, nao zerada",
         ovb["calibration_summary"]["samples"] > 0,
@@ -76,7 +617,7 @@ def main():
 
     print("\nviolacao 1: inflar a confianca depois de ver o veredito")
     t = copy.deepcopy(ovb)
-    nd = t["wormgraph_nodes"][5]
+    nd = next(x for x in t["wormgraph_nodes"] if json.loads(x["content"])["confianca"] < 1.0)
     c = json.loads(nd["content"])
     c["confianca"] = 1.0
     nd["content"] = A.canon(c)
@@ -92,7 +633,7 @@ def main():
         nd["content"],
     )["node_id"]
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check(
         "  o compromisso denuncia",
@@ -107,7 +648,7 @@ def main():
             nd["verdict"] = "Allow"
             nd["reject_reason"] = None
             break
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  node_id nao recomputa", not r["node_ids_recomputed_ok"])
 
@@ -115,7 +656,7 @@ def main():
     t = copy.deepcopy(ovb)
     t["wormgraph_nodes"] = [nd for nd in t["wormgraph_nodes"] if nd["verdict"] == "Allow"]
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  cadeia de pais quebra", not r["parent_chain_ok"])
 
@@ -124,20 +665,20 @@ def main():
     n = t["wormgraph_nodes"]
     n[2], n[9] = n[9], n[2]
     t["agent_identity"] = A.canonical_identity(n)
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
 
     print("\nviolacao 5: forjar o trust_root como a chave do criador")
     t = copy.deepcopy(ovb)
     t["trust_root_id"] = A.CREATOR_KEY_ID
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA (INV-CONSCIOUSNESS-04)", not r["ok"])
     check("  erro nomeia o invariante", any("CONSCIOUSNESS-04" in e for e in r.get("errors", [])))
 
     print("\nviolacao 6: mexer no array `attempts` sem tocar nos nos")
     t = copy.deepcopy(ovb)
     t["attempts"][3]["confianca"] = 0.5
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  attempts deixa de bater com os nos", not r["attempts_match_nodes"])
 
@@ -226,22 +767,31 @@ def main():
             x["content"],
         )["node_id"]
         prev = x["node_id"]
-    for a in t["attempts"]:
+    for a, x in zip(t["attempts"], t["wormgraph_nodes"]):
         if a["k"] == target:
             a["resposta"] = c["resposta"]
             a["answer_commit"] = commit
             a["acertou"] = True
             a["verdict"] = "Allow"
             a["reject_reason"] = None
+        a["node_id"] = x["node_id"]
     new_tree = MmrV2()
     for x in t["wormgraph_nodes"]:
         new_tree.append(x["node_id"].encode("utf-8"))
     t["mmr_root"] = new_tree.root_hex()
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
     t["trust_root_id"] = "rekor:dryrun:" + A.h(t["mmr_root"])
+    t["calibration_summary"] = A.calibration(t["attempts"])
     t["signatures"] = [A.h(f"selfsig|{t['agent_identity']}")]
-    r = A.verify(t)
-    check("a forja completa PASSA offline", r["ok"], "esperado: DryRun nao tem ancora externa")
+    r_signed = A.verify(t, trusted_keys=[trusted_pub])
+    check("a forja completa FALHA com assinatura obrigatoria", not r_signed["ok"])
+    t["signed_attestation"] = None
+    r = A.verify(t, require_signature=False)
+    check(
+        "a forja completa PASSA offline sem assinatura",
+        r["ok"],
+        "esperado: DryRun sem assinatura nao tem ancora externa",
+    )
     check(
         "mas a identidade mudou, e e isso que denuncia",
         t["agent_identity"] != ovb["agent_identity"],
@@ -251,6 +801,22 @@ def main():
     print("     agent_identity tem de ser publicado num log de transparencia")
     print("     no fim da sessao, por quem nao e o aluno.")
 
+    print("\nrubrica do curriculo (AI-CURRICULUM-SDE.md)")
+    try:
+        test_curriculum_rubric()
+        check("rubrica dos 13 modulos e 4 clausulas valida", True)
+    except AssertionError as exc:
+        check("rubrica dos 13 modulos e 4 clausulas valida", False, str(exc))
+
+    print("\nrepeticao espacada, recordacao ativa, Feynman Gate e verify fail-closed (unittest)")
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    unit_result = unittest.TextTestRunner(verbosity=2).run(suite)
+    check(
+        "TestSpacedActiveRecall + TestFeynmanGate + TestAttestProgress passam",
+        unit_result.wasSuccessful(),
+        f"{unit_result.testsRun} testes, {len(unit_result.failures)} falhas, {len(unit_result.errors)} erros",
+    )
+
     print()
     print(f"{len(_passed)} passaram, {len(_failed)} falharam")
     for f in _failed:
@@ -258,5 +824,436 @@ def main():
     return 1 if _failed else 0
 
 
+class TestAttestProgress(unittest.TestCase):
+    """Testes consumidores fail-closed para `attest_progress.verify`."""
+
+    @staticmethod
+    def _build_signed_ovb():
+        ovb, _leaves, trusted_pub = build()
+        return ovb, trusted_pub
+
+    def test_verify_accepts_intact_bundle(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+        report = A.verify(ovb, trusted_keys=[trusted_pub])
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["calibration_ok"])
+        self.assertTrue(report["calibration_recomputed_ok"])
+        self.assertTrue(report["attempts_bijection_ok"])
+        self.assertTrue(report["attempts_match_nodes"])
+        self.assertTrue(report["feynman_bijection_ok"])
+        self.assertTrue(report["retention_recomputed_ok"])
+        self.assertTrue(report["signature_ok"])
+
+    def test_verify_rejects_forged_calibration_summary(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+        baseline = A.verify(ovb, trusted_keys=[trusted_pub])
+        self.assertTrue(baseline["ok"], f"baseline deveria verificar: {baseline}")
+        self.assertTrue(baseline.get("calibration_ok"))
+
+        forged = copy.deepcopy(ovb)
+        forged["calibration_summary"]["ece"] = 0.0
+        forged["calibration_summary"]["mean_gap"] = 0.0
+        forged["calibration_summary"]["falsos_aprovados"] = 0
+        forged["calibration_summary"]["brier_score"] = 0.0
+        r = A.verify(forged, trusted_keys=[trusted_pub])
+        self.assertFalse(r["ok"])
+        self.assertFalse(r.get("calibration_ok", True))
+        self.assertFalse(r.get("calibration_recomputed_ok", True))
+
+        missing = copy.deepcopy(ovb)
+        del missing["calibration_summary"]
+        r_missing = A.verify(missing, trusted_keys=[trusted_pub])
+        self.assertFalse(r_missing["ok"])
+        self.assertFalse(r_missing.get("calibration_ok", True))
+        self.assertFalse(r_missing.get("calibration_recomputed_ok", True))
+
+        drift = copy.deepcopy(ovb)
+        drift["calibration_summary"]["ece"] = round(drift["calibration_summary"]["ece"] + 2e-4, 6)
+        r_drift = A.verify(drift, trusted_keys=[trusted_pub])
+        self.assertFalse(r_drift["ok"])
+        self.assertFalse(r_drift.get("calibration_ok", True))
+        self.assertFalse(r_drift.get("calibration_recomputed_ok", True))
+
+    def test_verify_rejects_attempts_node_mismatch(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+
+        empty_attempts = copy.deepcopy(ovb)
+        empty_attempts["attempts"] = []
+        r_empty = A.verify(empty_attempts, trusted_keys=[trusted_pub])
+        self.assertFalse(r_empty["ok"])
+        self.assertFalse(r_empty["attempts_match_nodes"])
+        self.assertFalse(r_empty["attempts_bijection_ok"])
+
+        truncated = copy.deepcopy(ovb)
+        truncated["attempts"] = truncated["attempts"][:-1]
+        r_trunc = A.verify(truncated, trusted_keys=[trusted_pub])
+        self.assertFalse(r_trunc["ok"])
+        self.assertFalse(r_trunc["attempts_match_nodes"])
+        self.assertFalse(r_trunc["attempts_bijection_ok"])
+
+        swapped = copy.deepcopy(ovb)
+        swapped["attempts"][0], swapped["attempts"][1] = (
+            swapped["attempts"][1],
+            swapped["attempts"][0],
+        )
+        r_swap = A.verify(swapped, trusted_keys=[trusted_pub])
+        self.assertFalse(r_swap["ok"])
+        self.assertFalse(r_swap["attempts_match_nodes"])
+        self.assertFalse(r_swap["attempts_bijection_ok"])
+
+        wrong_node_id = copy.deepcopy(ovb)
+        wrong_node_id["attempts"][0]["node_id"] = A.h("node-id-forjado")
+        r_node_id = A.verify(wrong_node_id, trusted_keys=[trusted_pub])
+        self.assertFalse(r_node_id["ok"])
+        self.assertFalse(r_node_id["attempts_bijection_ok"])
+
+        forged_verdict = copy.deepcopy(ovb)
+        target = next(i for i, a in enumerate(forged_verdict["attempts"]) if not a["acertou"])
+        forged_verdict["attempts"][target]["acertou"] = True
+        forged_verdict["attempts"][target]["verdict"] = "Allow"
+        forged_verdict["attempts"][target]["reject_reason"] = None
+        r_verdict = A.verify(forged_verdict, trusted_keys=[trusted_pub])
+        self.assertFalse(r_verdict["ok"])
+        self.assertFalse(r_verdict["attempts_bijection_ok"])
+
+        recomputed_attempt_only = copy.deepcopy(ovb)
+        att = recomputed_attempt_only["attempts"][0]
+        att["confianca"] = 0.5 if att["confianca"] != 0.5 else 1.0
+        att["answer_commit"] = A.h(
+            A.DOM_ATTEMPT, att["nonce"], att["resposta"], f"{att['confianca']:.2f}"
+        )
+        r_recomp = A.verify(recomputed_attempt_only, trusted_keys=[trusted_pub])
+        self.assertFalse(r_recomp["ok"])
+        self.assertFalse(r_recomp["attempts_bijection_ok"])
+
+    def test_verify_fails_closed_without_trusted_bound_signature(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+
+        unsigned = copy.deepcopy(ovb)
+        unsigned["signed_attestation"] = None
+        r_none = A.verify(unsigned, trusted_keys=[trusted_pub])
+        self.assertFalse(r_none["ok"])
+        self.assertFalse(r_none["signature_ok"])
+
+        r_no_keys = A.verify(ovb)
+        self.assertFalse(r_no_keys["ok"])
+        self.assertFalse(r_no_keys["signature_ok"])
+
+        r_empty_keys = A.verify(ovb, trusted_keys=[])
+        self.assertFalse(r_empty_keys["ok"])
+        self.assertFalse(r_empty_keys["signature_ok"])
+
+        other_pub, other_sec = A.generate_ed25519_keypair()
+        untrusted = copy.deepcopy(ovb)
+        untrusted_att = A.sign_progress_attestation(
+            untrusted["wormgraph_nodes"],
+            untrusted["agent_identity"],
+            untrusted["mmr_root"],
+            other_sec,
+            other_pub,
+        )
+        untrusted["signed_attestation"] = untrusted_att.to_dict()
+        r_untrusted = A.verify(untrusted, trusted_keys=[trusted_pub])
+        self.assertFalse(r_untrusted["ok"])
+        self.assertFalse(r_untrusted["signature_ok"])
+
+        # Assinatura valida da chave confiavel, mas vinculada a outro mmr_root/agent_identity
+        pub_m, sec_m = A.generate_ed25519_keypair()
+        mismatched = copy.deepcopy(ovb)
+        wrong_att = A.sign_progress_attestation(
+            mismatched["wormgraph_nodes"],
+            A.h("identidade-diferente"),
+            A.h("raiz-diferente"),
+            sec_m,
+            pub_m,
+        )
+        mismatched["signed_attestation"] = wrong_att.to_dict()
+        r_mismatch = A.verify(mismatched, trusted_keys=[pub_m.hex()])
+        self.assertFalse(r_mismatch["ok"])
+        self.assertFalse(r_mismatch["signature_ok"])
+
+    def test_verify_preserves_ovb_json_without_signed_attestation(self):
+        ovb_path = os.path.join(HERE, "progress", "ovb.json")
+        with open(ovb_path, encoding="utf-8") as fh:
+            ovb = json.load(fh)
+        if ovb.get("signed_attestation") is not None:
+            # Modo padrao (fail-closed) rejeita bundle assinado sem trusted_keys.
+            report_no_keys = A.verify(ovb)
+            self.assertFalse(report_no_keys["ok"])
+            self.assertFalse(report_no_keys["signature_ok"])
+            if HAS_REAL_ATTESTATION:
+                pub_hex = ovb["signed_attestation"]["public_key"]
+                report_signed = A.verify(ovb, trusted_keys=[pub_hex])
+                self.assertTrue(report_signed["signature_ok"])
+                self.assertTrue(report_signed["calibration_ok"])
+                self.assertTrue(report_signed["calibration_recomputed_ok"])
+                self.assertTrue(report_signed["attempts_bijection_ok"])
+                self.assertTrue(report_signed["feynman_bijection_ok"])
+                self.assertTrue(report_signed["retention_recomputed_ok"])
+        unsigned = copy.deepcopy(ovb)
+        unsigned["signed_attestation"] = None
+        # Modo padrao (fail-closed) rejeita bundle sem signed_attestation.
+        report_default = A.verify(unsigned)
+        self.assertFalse(report_default["ok"])
+        self.assertFalse(report_default["signature_ok"])
+        # Opt-out explicito (require_signature=False) preserva auditoria estrutural offline.
+        report_offline = A.verify(unsigned, require_signature=False)
+        self.assertTrue(report_offline["signature_ok"])
+        if HAS_REAL_BLAKE3:
+            self.assertTrue(report_offline["calibration_ok"])
+            self.assertTrue(report_offline["calibration_recomputed_ok"])
+            self.assertTrue(report_offline["attempts_bijection_ok"])
+            self.assertTrue(report_offline["feynman_bijection_ok"])
+            self.assertTrue(report_offline["retention_recomputed_ok"])
+
+    def test_verify_rejects_forged_retention_and_feynman_fields(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+        baseline = A.verify(ovb, trusted_keys=[trusted_pub])
+        self.assertTrue(baseline["ok"], f"baseline deveria verificar: {baseline}")
+        self.assertTrue(baseline["retention_recomputed_ok"])
+        self.assertTrue(baseline["feynman_bijection_ok"])
+
+        # 1. Forjar retention_methods.feynman_passed
+        forged_feynman_count = copy.deepcopy(ovb)
+        forged_feynman_count["retention_methods"]["feynman_passed"] = 999
+        r1 = A.verify(forged_feynman_count, trusted_keys=[trusted_pub])
+        self.assertFalse(r1["ok"])
+        self.assertFalse(r1["retention_recomputed_ok"])
+
+        # 2. Forjar retention_methods.consolidated_items
+        forged_consolidated_count = copy.deepcopy(ovb)
+        forged_consolidated_count["retention_methods"]["consolidated_items"] = 999
+        r2 = A.verify(forged_consolidated_count, trusted_keys=[trusted_pub])
+        self.assertFalse(r2["ok"])
+        self.assertFalse(r2["retention_recomputed_ok"])
+
+        # 3. Forjar retention_methods.percent ou remover retention_methods
+        forged_percent = copy.deepcopy(ovb)
+        forged_percent["retention_methods"]["percent"] = 0.0
+        r3a = A.verify(forged_percent, trusted_keys=[trusted_pub])
+        self.assertFalse(r3a["ok"])
+        self.assertFalse(r3a["retention_recomputed_ok"])
+
+        missing_rm = copy.deepcopy(ovb)
+        del missing_rm["retention_methods"]
+        r3b = A.verify(missing_rm, trusted_keys=[trusted_pub])
+        self.assertFalse(r3b["ok"])
+        self.assertFalse(r3b["retention_recomputed_ok"])
+
+        # 4. Mutar attempts[0].feynman_gate_passed em divergencia com node.content
+        forged_attempt_feynman = copy.deepcopy(ovb)
+        forged_attempt_feynman["attempts"][0]["feynman_gate_passed"] = not forged_attempt_feynman[
+            "attempts"
+        ][0]["feynman_gate_passed"]
+        r4 = A.verify(forged_attempt_feynman, trusted_keys=[trusted_pub])
+        self.assertFalse(r4["ok"])
+        self.assertFalse(r4["feynman_bijection_ok"])
+
+        # 5. Forjar card_state.consolidated=True sem feynman_gate_passed=True
+        forged_consolidated_no_gate = copy.deepcopy(ovb)
+        idx_no_gate = next(
+            i
+            for i, a in enumerate(forged_consolidated_no_gate["attempts"])
+            if not a["feynman_gate_passed"]
+        )
+        forged_consolidated_no_gate["attempts"][idx_no_gate]["card_state"]["consolidated"] = True
+        forged_consolidated_no_gate["attempts"][idx_no_gate]["card_state"]["stability"] = (
+            S.CONSOLIDATION_STABILITY_THRESHOLD + 1.0
+        )
+        r5 = A.verify(forged_consolidated_no_gate, trusted_keys=[trusted_pub])
+        self.assertFalse(r5["ok"])
+        self.assertFalse(r5["feynman_bijection_ok"])
+
+        # 6. Forjar card_state.consolidated=True com stability abaixo do limiar
+        forged_consolidated_low_stab = copy.deepcopy(ovb)
+        idx_with_gate = next(
+            i
+            for i, a in enumerate(forged_consolidated_low_stab["attempts"])
+            if a["feynman_gate_passed"]
+        )
+        forged_consolidated_low_stab["attempts"][idx_with_gate]["card_state"]["stability"] = (
+            S.CONSOLIDATION_STABILITY_THRESHOLD - 0.5
+        )
+        forged_consolidated_low_stab["attempts"][idx_with_gate]["card_state"]["consolidated"] = True
+        r6 = A.verify(forged_consolidated_low_stab, trusted_keys=[trusted_pub])
+        self.assertFalse(r6["ok"])
+        self.assertFalse(r6["feynman_bijection_ok"])
+
+    def test_curriculum_doc_reflects_spaced_scheduler(self):
+        text = CURRICULUM_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("rng.choice(pool)", text)
+        self.assertNotIn("sem escalonador FSRS/SM-2", text)
+        self.assertIn("SpacedRepetitionScheduler", text)
+
+    def test_curriculum_rubric_passes(self):
+        test_curriculum_rubric()
+
+
+class TestDomainCoverage(unittest.TestCase):
+    """Testes consumidores para cobertura 100% dos 3 tópicos restantes do domínio."""
+
+    def test_memorization_cues_cover_all_named_errors(self):
+        exercises_path = os.path.join(HERE, "exercises", "exercises.json")
+        bank, _ = A.build_bank(exercises_path)
+        errors = S.validate_bank_memorization_cues(bank)
+        self.assertEqual(errors, [], f"erros de cobertura de MemorizationCue no banco: {errors}")
+
+        with open(exercises_path, encoding="utf-8") as fh:
+            raw_items = json.load(fh)["exercicios"]
+        raw_errors = S.validate_bank_memorization_cues(raw_items)
+        self.assertEqual(
+            raw_errors, [], f"erros de cobertura de MemorizationCue no exercises.json: {raw_errors}"
+        )
+
+        sched = S.SpacedRepetitionScheduler(bank)
+        named_items = [item for item in bank if item.get("erro_nomeado")]
+        self.assertGreater(len(named_items), 0)
+        for item in named_items:
+            cue = sched.get_cue_for_item(item["item_id"])
+            self.assertIsInstance(cue, S.MemorizationCue)
+            self.assertGreaterEqual(len(cue.chunk_cue.strip()), 8)
+            self.assertGreaterEqual(len(cue.invariant.strip()), 8)
+            self.assertGreaterEqual(len(cue.minimal_counterexample.strip()), 8)
+
+        # Caso negativo (fail-closed): erro_nomeado sem cue deve falhar a validação.
+        unmapped = [{"item_id": "item-unmapped", "erro_nomeado": "classe_inedita_sem_cue: exemplo"}]
+        self.assertTrue(
+            S.validate_bank_memorization_cues(unmapped),
+            "validador deve falhar quando erro_nomeado não possui MemorizationCue",
+        )
+
+    def test_curiosity_anomaly_hook_triggers_on_paradox_false_approval(self):
+        bank = [
+            {
+                "item_id": "item-paradox",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n < lo:\n"
+                    "        return 0\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "paradoxo_tensao",
+                "erro_nomeado": (
+                    "paradoxo de atalho: piso fixo 0 passa na spec com lo=0 mas viola lo deslocado"
+                ),
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-spec-fraca",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n < lo:\n"
+                    "        return 0\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "spec_fraca",
+                "erro_nomeado": "retorno fixo: devolve sempre 0",
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-bug-comum",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n > lo:\n"
+                    "        return lo\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "ache_o_bug",
+                "erro_nomeado": "comparacao invertida: < virou >",
+                "budget": 2000,
+            },
+        ]
+        sched = S.SpacedRepetitionScheduler(bank)
+        self.assertTrue(sched.can_close_review())
+
+        # falso_aprovado em ache_o_bug não abre hipótese de anomalia.
+        sched.record_outcome(
+            "item-bug-comum", step=0, acertou=False, reject_reason="falso_aprovado"
+        )
+        self.assertNotIn("item-bug-comum", sched.open_hypotheses)
+        self.assertTrue(sched.can_close_review())
+
+        # falso_aprovado em paradoxo_tensao abre hipótese e bloqueia encerramento da revisão.
+        sched.record_outcome("item-paradox", step=1, acertou=False, reject_reason="falso_aprovado")
+        self.assertIn("item-paradox", sched.open_hypotheses)
+        prompt = sched.open_hypotheses["item-paradox"]
+        self.assertIsInstance(prompt, S.CuriosityAnomalyPrompt)
+        self.assertFalse(prompt.resolved)
+        self.assertFalse(sched.can_close_review("item-paradox"))
+        self.assertFalse(sched.can_close_review())
+
+        # falso_aprovado em spec_fraca também abre hipótese.
+        sched.record_outcome(
+            "item-spec-fraca", step=2, acertou=False, reject_reason="falso_aprovado"
+        )
+        self.assertIn("item-spec-fraca", sched.open_hypotheses)
+        self.assertEqual(len(sched.pending_hypotheses()), 2)
+
+        # Fail-closed: tentar encerrar sem pergunta falsificável ou sem experimento mínimo falha.
+        with self.assertRaises(ValueError):
+            sched.resolve_hypothesis("item-paradox", "sem interrogacao", "testar clamp(1, 2, 5)")
+        with self.assertRaises(ValueError):
+            sched.resolve_hypothesis("item-paradox", "Por que lo != 0 quebra return 0?", "curto")
+        self.assertFalse(sched.can_close_review("item-paradox"))
+
+        # Resolução válida desbloqueia cada hipótese e permite encerrar a revisão.
+        resolved_p = sched.resolve_hypothesis(
+            "item-paradox",
+            "Se lo > 0 e n < lo, retornar 0 viola n in [lo, hi]?",
+            "Executar clamp(1, 2, 5) e comparar saída observada (0) com esperada (2).",
+        )
+        self.assertTrue(resolved_p.resolved)
+        self.assertTrue(resolved_p.is_complete())
+        self.assertTrue(sched.can_close_review("item-paradox"))
+        self.assertFalse(sched.can_close_review())
+
+        sched.resolve_hypothesis(
+            "item-spec-fraca",
+            "Qual caso ausente na spec permite sobreviver return 0?",
+            "Adicionar caso clamp(-1, 4, 4) -> 4 e verificar refutação imediata.",
+        )
+        self.assertTrue(sched.can_close_review())
+        self.assertEqual(sched.pending_hypotheses(), [])
+
+    def test_curriculum_includes_epistemic_leadership_protocol(self):
+        text = CURRICULUM_PATH.read_text(encoding="utf-8")
+        errors = validate_epistemic_leadership_protocol(text)
+        self.assertEqual(errors, [], f"protocolo de Liderança Epistêmica inválido: {errors}")
+
+        # Casos negativos (fail-closed): remover a seção ou qualquer uma das 4 cláusulas deve falhar.
+        without_section = text.replace(LEADERSHIP_HEADING, "## Seção Removida")
+        self.assertTrue(
+            validate_epistemic_leadership_protocol(without_section),
+            "validador deve falhar ao remover a seção de Liderança Epistêmica",
+        )
+
+        for clause_name, pattern in LEADERSHIP_CLAUSE_PATTERNS.items():
+            mutated = pattern.sub("", text, count=1)
+            self.assertTrue(
+                validate_epistemic_leadership_protocol(mutated),
+                f"validador deve falhar ao remover a cláusula '{clause_name}'",
+            )
+
+
 if __name__ == "__main__":
+    if "--only-curriculum" in sys.argv[1:]:
+        try:
+            test_curriculum_rubric()
+        except AssertionError as exc:
+            print(f"FAIL  test_curriculum_rubric  — {exc}", file=sys.stderr)
+            sys.exit(1)
+        print("PASS  test_curriculum_rubric  — 13 módulos e 4 cláusulas verificados")
+        sys.exit(0)
     sys.exit(main())

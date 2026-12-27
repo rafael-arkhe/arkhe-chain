@@ -2,10 +2,14 @@
 //! `ShadowEvalVerdict` (Virtax/KVM air-gapped L8), gancho de revogação Seam S7 e
 //! `EffectLedgerState` durável (`WalQuarantineLedgerStore`).
 
-use arkhe_federation_proto::OodHoldState;
+use arkhe_federation_proto::{MtlsMaterials, OodHoldState};
 use arkhe_runtime::{
     effect_ledger::{EffectLedgerState, QuarantineLedgerStore},
-    federation::WalQuarantineLedgerStore,
+    emergent_aggregator::EmergentPolicyBudget,
+    federation::{
+        derive_quarantine_ledger_path, FederationConfig, FederationCoordinator,
+        RegionalHubEndpoint, WalQuarantineLedgerStore, DEFAULT_CASCADE_REVOCATION_SLA_MS,
+    },
     fleet_quarantine::{
         CredentialIsolationManifest, DefaultCredentialIsolator, DiscreteVerdict,
         FleetQuarantineError, FleetQuarantineRequest, IFleetQuarantine, QuarantineController,
@@ -15,6 +19,7 @@ use arkhe_runtime::{
 };
 use ed25519_dalek::SigningKey;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn sample_hex_64(byte: u8) -> String {
     hex::encode([byte; 32])
@@ -221,6 +226,138 @@ fn l10_quarantine_controller_consumes_seam_s7_and_blocks_shadow_regressions() {
         FleetQuarantineError::EpochBudgetExceeded { .. }
     ));
     assert!(controller.is_instance_quarantined("node-slow-epoch"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn l10_quarantine_persists_committed_seam_s7_across_restart_and_avoids_prefix_collision() {
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-l10-seam-s7-restart-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let audit_path = dir.join("federation-audit.ndjson");
+    let wal_path = derive_quarantine_ledger_path(&audit_path);
+
+    let runtime_key = SigningKey::from_bytes(&[0x31; 32]);
+    let hub_key = SigningKey::from_bytes(&[0x32; 32]);
+    let verifier_key = SigningKey::from_bytes(&[0x33; 32]);
+    let cog_key = SigningKey::from_bytes(&[0x34; 32]);
+    let gateway_key = SigningKey::from_bytes(&[0x35; 32]);
+
+    let cfg = FederationConfig {
+        instance_id: "hub-l10-coordinator".into(),
+        region_id: "sa-east-1".into(),
+        regional_hubs: vec![RegionalHubEndpoint {
+            hub_id: "hub-sa-east-1".into(),
+            region_id: "sa-east-1".into(),
+            cognition_url: "https://cognition.local:8443".into(),
+            cognition_server_domain: "cognition.local".into(),
+            cognition_verifying_key: cog_key.verifying_key(),
+            verifier_url: "https://verifier.local:8444".into(),
+            verifier_server_domain: "verifier.local".into(),
+            verifier_verifying_key: verifier_key.verifying_key(),
+            evidence_anchor: None,
+            quarantine_url: None,
+            quarantine_server_domain: None,
+            hub_verifying_key: hub_key.verifying_key(),
+        }],
+        quorum_k: 1,
+        quorum_n: 1,
+        trusted_quarantine_signers: vec![runtime_key.verifying_key()],
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: runtime_key.clone(),
+        mtls: MtlsMaterials {
+            ca_cert_pem: b"-----BEGIN CERTIFICATE-----\nTEST-CA\n-----END CERTIFICATE-----\n"
+                .to_vec(),
+            cert_pem: b"-----BEGIN CERTIFICATE-----\nTEST-CERT\n-----END CERTIFICATE-----\n"
+                .to_vec(),
+            key_pem: b"-----BEGIN PRIVATE KEY-----\nTEST-KEY\n-----END PRIVATE KEY-----\n".to_vec(),
+        },
+        tenant_id: "tenant-l10-test".into(),
+        rpc_timeout: Duration::from_secs(5),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: Some(audit_path.clone()),
+        emergent_policy_budget: EmergentPolicyBudget::default(),
+        seam_s7: None,
+        fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: None,
+        trusted_workloads: Vec::new(),
+    };
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let forensic_digest = sample_hex_64(0xab);
+
+    {
+        let coordinator = FederationCoordinator::try_new(cfg).unwrap();
+        let signal = SeamS7RevocationSignal {
+            instance_id: "node-10".into(),
+            binding_key_hex: sample_hex_64(0x5a),
+            proposal_hash_hex: sample_hex_64(0x6b),
+            reason_code: "REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH".into(),
+            ood_hold_state: OodHoldState::Quarantined as i32,
+            emergency_halt: true,
+            epoch_id: 42,
+            elapsed_epoch_fraction_e6: 100_000,
+            emitted_at_unix: now_unix,
+        };
+
+        let receipt = coordinator
+            .apply_seam_s7_revocation(
+                signal,
+                sample_credentials("node-10"),
+                forensic_digest.clone(),
+            )
+            .unwrap();
+        assert_eq!(receipt.effect_ledger_state, EffectLedgerState::Commit);
+        assert_eq!(receipt.instance_id, "node-10");
+        assert!(receipt.credential_isolation.all_isolated());
+
+        // (a) Controlador compartilhado do coordenador preserva estado Commit para "node-10".
+        let controller = coordinator.quarantine_controller();
+        assert!(
+            controller.is_instance_quarantined("node-10"),
+            "node-10 deve permanecer em quarentena no QuarantineController compartilhado"
+        );
+        // (b) Sem colisão de prefixo: "node-1" (instância saudável) retorna false.
+        assert!(
+            !controller.is_instance_quarantined("node-1"),
+            "node-1 (prefixo de node-10) não pode sofrer falso positivo de quarentena"
+        );
+        // (c) Snapshot forense L3 permanece consultável após apply_seam_s7_revocation.
+        let snapshot = controller
+            .get_forensic_snapshot("node-10")
+            .expect("snapshot forense L3 deve permanecer consultável no coordenador");
+        assert_eq!(snapshot.instance_id, "node-10");
+        assert_eq!(snapshot.state_digest_hex, forensic_digest);
+        assert!(controller.get_forensic_snapshot("node-1").is_none());
+    }
+
+    // Simula reinício do processo: reabre o mesmo WalQuarantineLedgerStore em um novo QuarantineController.
+    let reopened_ledger = Arc::new(WalQuarantineLedgerStore::open(wal_path).unwrap());
+    let reopened_controller = QuarantineController::new(
+        reopened_ledger as Arc<dyn QuarantineLedgerStore>,
+        runtime_key,
+        "hub-l10-coordinator".into(),
+        "sa-east-1".into(),
+    );
+
+    // (a) Após reinício, "node-10" (Commit não expirado) continua em quarentena (sem fail-open).
+    assert!(
+        reopened_controller.is_instance_quarantined("node-10"),
+        "node-10 deve continuar em quarentena após reinício sobre o mesmo WAL"
+    );
+    // (b) Após reinício, "node-1" continua saudável (sem colisão de substring).
+    assert!(
+        !reopened_controller.is_instance_quarantined("node-1"),
+        "node-1 deve continuar saudável após reinício (sem colisão de prefixo)"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

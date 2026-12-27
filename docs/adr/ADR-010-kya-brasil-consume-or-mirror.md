@@ -68,5 +68,14 @@ O passaporte e o recibo não serão fundidos para acomodar a dependência. A esc
 entre contêiner e referência por digest permanece gate próprio de produto/schema.
 Anúncio de mercado ou semelhança de campos não demonstra aceitação por provider.
 
+## Contexto Geopolítico, Histórico e de Sistemas de Poder
+
+| Dimensão | Exposição e Atores / Jurisdições | Mecanismo de Falha ou Captura | Mitigação Arquitetural / Limite Assumido |
+| --- | --- | --- | --- |
+| **Jurisdição e Conflito de Leis** | ICP-Brasil (ITI / MP 2.200-2/2001), Receita Federal/Serpro e LGPD em potencial conflito com operadores estrangeiros sob GDPR ou CLOUD Act. | Exigência de validação cadastral (CPF/CNPJ) colidindo com minimização de dados e sigilo transfronteiriço. | Validação estritamente local, separação de eixos (cadastro, revogação, credencial) e proibição de publicar CPF/CNPJ ou hashes enumeráveis em logs públicos. |
+| **Adversários Estatais e Captura Institucional** | Autoridades Certificadoras (ACs) credenciadas, ITI ou operador de serviço hospedado sujeitos a coerção regulatória ou revogação seletiva. | Comprometimento de raiz PKI, adulteração de CRL ou captura de oráculo hospedado que atesta identidades. | Âncoras obtidas e fixadas por canal próprio (jamais fornecidas pelo agente), recusa de serviço hospedado e tratamento distinto entre indisponibilidade (`NOT_CHECKED`) e revogação. |
+| **Sanções, Controles de Exportação e Cadeia de Suprimentos** | Pacote `@kya-brasil/core@0.11.0` e transitivas (`pkijs`, `asn1js`, `@peculiar/*`, `viem`) distribuídos via npm/GitHub sob jurisdição dos EUA. | Takedown por sanções, comprometimento de mantenedor ou injeção maliciosa em dependência transitiva. | Versão exata com integridade `sha512`, lockfile transitivo completo, inspeção prévia do tarball e ausência de atualizações automáticas. |
+| **Dinâmica Macro-Histórica e Assimetria de Poder** | Centralização histórica da identidade digital brasileira em PKI estatal/cartorial e oligopólio de ACs credenciadas. | Barreiras de entrada para participantes periféricos e *lock-in* em uma única autoridade nacional de identidade. | Desacoplamento entre passaporte, recibo e adaptador `VERIFIED_ICP_BRASIL`, preservando interoperabilidade com múltiplos emissores futuros. |
+
 Fontes primárias: [repositório upstream](https://github.com/celfons/kya-brasil),
 [pacote npm](https://www.npmjs.com/package/@kya-brasil/core/v/0.11.0).

@@ -1266,50 +1266,142 @@ def run_d02_thermodynamic_experiment(
     return manifest
 
 
+def _is_finite_real(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _is_positive_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
 @dataclass
 class Plan:
+    """Plano de execução avaliado pelo `CostModel` sob contrato fail-closed.
+
+    Invariantes de domínio:
+    - `operations`: inteiro estritamente positivo (`> 0`).
+    - `energy_cost`: número real finito e não negativo (`>= 0.0`).
+    - `expected_mfu`: número real finito no intervalo fechado `[0.0, 1.0]`.
+    """
+
     name: str
     operations: int  # e.g. estimated FLOPs or token count
     energy_cost: float = 0.0  # TWh or Wh
     expected_mfu: float = 0.0  # Model Flops Utilization (0.0 to 1.0)
 
+    def __post_init__(self) -> None:
+        """Valida fail-closed os invariantes de domínio de `Plan`.
+
+        Raises:
+            ValueError: Se `operations <= 0`, se `energy_cost` for não-finito ou
+                negativo, ou se `expected_mfu` for não-finito ou fora de `[0.0, 1.0]`.
+        """
+        if not _is_positive_int(self.operations):
+            raise ValueError(
+                f"Plan.operations deve ser inteiro estritamente positivo (obtido: {self.operations!r})."
+            )
+        if not _is_finite_real(self.energy_cost) or float(self.energy_cost) < 0.0:
+            raise ValueError(
+                f"Plan.energy_cost deve ser finito e >= 0.0 (obtido: {self.energy_cost!r})."
+            )
+        if not _is_finite_real(self.expected_mfu) or not (0.0 <= float(self.expected_mfu) <= 1.0):
+            raise ValueError(
+                f"Plan.expected_mfu deve ser finito em [0.0, 1.0] (obtido: {self.expected_mfu!r})."
+            )
+        self.energy_cost = float(self.energy_cost)
+        self.expected_mfu = float(self.expected_mfu)
+
 
 class CostModel:
-    """
-    Cost Model that calculates energy (TWh) and MFU constraints
-    for the scheduler. The scheduler rejects plans that violate
-    the energy budget or fall below the MFU floor.
+    """Modelo de custo energético (TWh) e piso de MFU com validação fail-closed.
+
+    Rejeita planos que violem o orçamento energético, fiquem abaixo do piso de
+    MFU ou contenham valores não-finitos (`NaN`, `±Infinity`) ou fora de domínio.
     """
 
-    def __init__(self, energy_budget_twh: float, min_mfu: float):
-        self.energy_budget_twh = energy_budget_twh
-        self.min_mfu = min_mfu
+    def __init__(self, energy_budget_twh: float, min_mfu: float) -> None:
+        """Inicializa o modelo de custo com orçamento energético e piso de MFU.
 
-        # Current accumulated energy usage
+        Args:
+            energy_budget_twh: Orçamento energético finito estritamente positivo (`> 0.0`).
+            min_mfu: Piso mínimo de MFU finito no intervalo `(0.0, 1.0]`.
+
+        Raises:
+            ValueError: Se `energy_budget_twh` não for finito ou `<= 0.0`, ou se
+                `min_mfu` não for finito ou estiver fora de `(0.0, 1.0]`.
+        """
+        if not _is_finite_real(energy_budget_twh) or float(energy_budget_twh) <= 0.0:
+            raise ValueError(
+                f"CostModel.energy_budget_twh deve ser finito e > 0.0 (obtido: {energy_budget_twh!r})."
+            )
+        if not _is_finite_real(min_mfu) or not (0.0 < float(min_mfu) <= 1.0):
+            raise ValueError(
+                f"CostModel.min_mfu deve ser finito em (0.0, 1.0] (obtido: {min_mfu!r})."
+            )
+        self.energy_budget_twh = float(energy_budget_twh)
+        self.min_mfu = float(min_mfu)
+
+        # Uso energético acumulado atual (TWh)
         self.current_energy_usage_twh = 0.0
 
     def evaluate_plan(self, plan: Plan) -> bool:
+        """Avalia fail-closed um plano contra as restrições de custo e domínio.
+
+        Retorna `False` se qualquer parâmetro do plano ou do modelo for não-finito
+        (`NaN`, `±Infinity`), estiver fora do domínio válido (`operations <= 0`,
+        `energy_cost < 0`, `expected_mfu` fora de `[0.0, 1.0]`), ficar abaixo de
+        `min_mfu` ou exceder `energy_budget_twh`.
         """
-        Evaluates a plan against the cost constraints.
-        Returns True if the plan is acceptable, False otherwise.
-        """
-        if plan.expected_mfu < self.min_mfu:
+        if not isinstance(plan, Plan):
+            return False
+        if not _is_positive_int(plan.operations):
+            return False
+        if not _is_finite_real(plan.energy_cost) or float(plan.energy_cost) < 0.0:
+            return False
+        if not _is_finite_real(plan.expected_mfu) or not (0.0 <= float(plan.expected_mfu) <= 1.0):
+            return False
+        if not _is_finite_real(self.energy_budget_twh) or float(self.energy_budget_twh) <= 0.0:
+            return False
+        if not _is_finite_real(self.min_mfu) or not (0.0 < float(self.min_mfu) <= 1.0):
+            return False
+        if (
+            not _is_finite_real(self.current_energy_usage_twh)
+            or float(self.current_energy_usage_twh) < 0.0
+        ):
             return False
 
-        if self.current_energy_usage_twh + plan.energy_cost > self.energy_budget_twh:
+        if float(plan.expected_mfu) < float(self.min_mfu):
+            return False
+
+        projected_usage = float(self.current_energy_usage_twh) + float(plan.energy_cost)
+        if not math.isfinite(projected_usage) or projected_usage > float(self.energy_budget_twh):
             return False
 
         return True
 
     def commit_plan(self, plan: Plan) -> None:
-        """
-        Commits the plan, adding its cost to the current usage.
-        Raises ValueError if the plan exceeds the budget.
+        """Confirma o plano, somando seu custo ao uso energético atual.
+
+        Preserva `current_energy_usage_twh` inalterado em caso de rejeição.
+
+        Raises:
+            ValueError: Se o plano for rejeitado por `evaluate_plan` ou violar
+                qualquer restrição de domínio/finitude.
         """
         if not self.evaluate_plan(plan):
+            plan_name = getattr(plan, "name", "<unknown>")
+            raise ValueError(f"Plan {plan_name} rejected by CostModel constraints.")
+
+        projected_usage = float(self.current_energy_usage_twh) + float(plan.energy_cost)
+        if not math.isfinite(projected_usage) or projected_usage > float(self.energy_budget_twh):
             raise ValueError(f"Plan {plan.name} rejected by CostModel constraints.")
 
-        self.current_energy_usage_twh += plan.energy_cost
+        self.current_energy_usage_twh = projected_usage
 
     def verify_d02_efficiency_evidence(
         self,

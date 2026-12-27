@@ -13,7 +13,10 @@ use arkhe_broker_daemon::{
     kill_switch::KillSwitchController,
     kms::KmsSignerConfig,
     providers::{ProviderAdapterRegistry, MAX_BROKER_HTTP_RESPONSE_BYTES},
-    queue::{BrokerDispatchStore, InMemoryBrokerDispatchStore, LeasedBrokerJob},
+    queue::{
+        BrokerDispatchStore, InMemoryBrokerDispatchStore, LeasedBrokerJob, PersistentRiskLedger,
+        RiskReservationRequest,
+    },
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
 };
 use arkhe_core::{formal_proof::PaymentExecution, Digest32};
@@ -302,6 +305,12 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
             credential_secret: None,
             allowed_currencies: vec!["BRL".into()],
             max_amount_minor: 1_000_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
+            window_secs: 3_600,
+            window_max_amount_minor: 5_000_000,
+            max_tx_per_window: 100,
+            drawdown_halt_threshold_minor: 10_000_000,
             timeout_ms: 5_000,
         },
     );
@@ -523,6 +532,12 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
                 credential_secret: None,
                 allowed_currencies: vec!["BRL".into()],
                 max_amount_minor: 1_000_000,
+                max_cumulative_amount_minor: None,
+                cumulative_window_secs: 86_400,
+                window_secs: 3_600,
+                window_max_amount_minor: 5_000_000,
+                max_tx_per_window: 100,
+                drawdown_halt_threshold_minor: 10_000_000,
                 timeout_ms: 5_000,
             },
         );
@@ -581,6 +596,12 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
             credential_secret: None,
             allowed_currencies: vec!["BRL".into()],
             max_amount_minor: 1_000_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
+            window_secs: 3_600,
+            window_max_amount_minor: 5_000_000,
+            max_tx_per_window: 100,
+            drawdown_halt_threshold_minor: 10_000_000,
             timeout_ms: 5_000,
         },
     );
@@ -654,6 +675,12 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
             credential_secret: None,
             allowed_currencies: vec!["BRL".into()],
             max_amount_minor: 1_000_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
+            window_secs: 3_600,
+            window_max_amount_minor: 5_000_000,
+            max_tx_per_window: 100,
+            drawdown_halt_threshold_minor: 10_000_000,
             timeout_ms: 5_000,
         },
     );
@@ -737,6 +764,12 @@ async fn test_stripe_24h_boundary_and_pix_post_21h_guard() {
             credential_secret: None,
             allowed_currencies: vec!["USD".into(), "BRL".into()],
             max_amount_minor: 1_000_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
+            window_secs: 3_600,
+            window_max_amount_minor: 5_000_000,
+            max_tx_per_window: 100,
+            drawdown_halt_threshold_minor: 10_000_000,
             timeout_ms: 5_000,
         },
     );
@@ -751,6 +784,12 @@ async fn test_stripe_24h_boundary_and_pix_post_21h_guard() {
             credential_secret: None,
             allowed_currencies: vec!["BRL".into()],
             max_amount_minor: 1_000_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
+            window_secs: 3_600,
+            window_max_amount_minor: 5_000_000,
+            max_tx_per_window: 100,
+            drawdown_halt_threshold_minor: 10_000_000,
             timeout_ms: 5_000,
         },
     );
@@ -1025,6 +1064,12 @@ async fn ap2_payment_executor_rejects_ssrf_urls_redirects_and_oversized_response
                 credential_secret: Some("rail-secret-token-0123456789".into()),
                 allowed_currencies: vec!["BRL".into()],
                 max_amount_minor: 1_000_000,
+                max_cumulative_amount_minor: None,
+                cumulative_window_secs: 86_400,
+                window_secs: 3_600,
+                window_max_amount_minor: 5_000_000,
+                max_tx_per_window: 100,
+                drawdown_halt_threshold_minor: 10_000_000,
                 timeout_ms: 5_000,
             },
         );
@@ -1195,4 +1240,534 @@ async fn ap2_payment_executor_rejects_ssrf_urls_redirects_and_oversized_response
     );
 
     server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ap2_cumulative_window_and_velocity_cap_fail_closed() {
+    use arkhe_broker_daemon::{daemon::BrokerEffectExecutor, kms::InMemoryBrokerSigner};
+
+    let kms_key = SigningKey::from_bytes(&[0x52u8; 32]);
+    let signer = Arc::new(InMemoryBrokerSigner::with_key_id(
+        "ap2-risk-budget-key",
+        kms_key.clone(),
+    ));
+    let rail_status = Arc::new(Mutex::new("completed".to_string()));
+    let (base_url, settle_calls, _status_calls, server_task) = spawn_mock_kms_and_rail(
+        kms_key,
+        "rail-secret-token-risk-budget-01".into(),
+        rail_status,
+    )
+    .await;
+
+    let base_channel = |window_secs, window_max, max_tx, drawdown_halt| Ap2PaymentChannel {
+        channel_id: "ch-pix-risk".into(),
+        settlement_rail: format!("{base_url}/ap2/settle"),
+        status_url: Some(format!("{base_url}/ap2/settle/status")),
+        credential_file: None,
+        bearer_token_env: None,
+        credential_secret: Some("rail-secret-token-risk-budget-01".into()),
+        allowed_currencies: vec!["BRL".into(), "USD".into()],
+        max_amount_minor: 10_000,
+        max_cumulative_amount_minor: None,
+        cumulative_window_secs: 86_400,
+        window_secs,
+        window_max_amount_minor: window_max,
+        max_tx_per_window: max_tx,
+        drawdown_halt_threshold_minor: drawdown_halt,
+        timeout_ms: 5_000,
+    };
+
+    // 1. Configuração com qualquer parâmetro de risco == 0 deve falhar fechado.
+    for (window_secs, window_max, max_tx, drawdown_halt) in [
+        (0, 25_000, 10, 100_000),
+        (60, 0, 10, 100_000),
+        (60, 25_000, 0, 100_000),
+        (60, 25_000, 10, 0),
+    ] {
+        let mut bad = BTreeMap::new();
+        bad.insert(
+            "pix".to_string(),
+            base_channel(window_secs, window_max, max_tx, drawdown_halt),
+        );
+        let err = Ap2PaymentExecutor::from_config(
+            &Ap2PaymentChannelConfig { channels: bad },
+            None,
+            signer.clone(),
+            true,
+        )
+        .err()
+        .expect("configuração com limite de risco zero deve falhar fechado");
+        assert!(
+            err.contains("FAIL_CLOSED"),
+            "esperado erro FAIL_CLOSED para limite zero, obtido: {err}"
+        );
+    }
+
+    let make_job = |label: &str, network: &str, currency: &str, amount_minor: u64| {
+        let exec = PaymentExecution {
+            network: network.into(),
+            payee: "merchant@arkhe.br".into(),
+            currency: currency.into(),
+            amount_minor,
+            instrument_digest: Digest32([0x44; 32]),
+            checkout_sha256: [0x55; 32],
+        };
+        LeasedBrokerJob {
+            tenant_id: "tenant-risk".into(),
+            requested_by: "agent-risk".into(),
+            operation_id: Digest32::blake3(b"op-risk", label.as_bytes()),
+            attempts: 1,
+            fence: 1,
+            owner_token: uuid::Uuid::new_v4(),
+            policy_digest: Digest32([0x11; 32]),
+            authorization_ref: Digest32([0x12; 32]),
+            action: AP2_PAYMENT_ACTION.into(),
+            scope: network.into(),
+            required_channels: vec![Channel::Network],
+            payload: serde_json::to_value(&exec).unwrap(),
+            admission_digest: Digest32([0x13; 32]),
+        }
+    };
+
+    // 2. Teto acumulado em janela deslizante: 3 pagamentos sub-teto de 8_000 (<= 10_000)
+    //    totalizam 24_000 <= 25_000; o 4º pagamento de 8_000 ultrapassa 25_000 e falha fechado
+    //    sem atingir o trilho HTTP mock.
+    let mut channels = BTreeMap::new();
+    channels.insert("pix".to_string(), base_channel(60, 25_000, 10, 500_000));
+    // Canal separado para testar limite de velocidade (max_tx_per_window = 2).
+    let mut velocity_ch = base_channel(60, 100_000, 2, 500_000);
+    velocity_ch.channel_id = "ch-velocity-risk".into();
+    channels.insert("velocity_pix".to_string(), velocity_ch);
+
+    let executor = Ap2PaymentExecutor::from_config(
+        &Ap2PaymentChannelConfig { channels },
+        None,
+        signer.clone(),
+        true,
+    )
+    .expect("executor com orçamento de risco válido deve construir");
+
+    for i in 1..=3 {
+        let job = make_job(&format!("cum-{i}"), "pix", "BRL", 8_000);
+        executor
+            .execute(&job, &[])
+            .await
+            .unwrap_or_else(|e| panic!("pagamento sub-teto #{i} deveria passar: {e}"));
+    }
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 3);
+
+    let fourth_job = make_job("cum-4", "pix", "BRL", 8_000);
+    let cum_err = executor
+        .execute(&fourth_job, &[])
+        .await
+        .expect_err("4º pagamento fracionado deve ser bloqueado pelo teto acumulado da janela");
+    assert!(
+        cum_err.contains("FAIL_CLOSED: cumulative spend/velocity ceiling exceeded"),
+        "mensagem inesperada para teto acumulado: {cum_err}"
+    );
+    assert_eq!(
+        settle_calls.load(Ordering::SeqCst),
+        3,
+        "pagamento bloqueado pelo teto acumulado não pode atingir o trilho HTTP"
+    );
+
+    // Outra moeda no mesmo canal mantém orçamento independente.
+    let usd_job = make_job("cum-usd-1", "pix", "USD", 8_000);
+    executor
+        .execute(&usd_job, &[])
+        .await
+        .expect("orçamento por moeda deve ser isolado no mesmo canal");
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 4);
+
+    // 3. Limite de velocidade (`max_tx_per_window = 2`): 2 pagamentos pequenos passam,
+    //    o 3º falha fechado sem atingir o trilho HTTP.
+    for i in 1..=2 {
+        let job = make_job(&format!("vel-{i}"), "velocity_pix", "BRL", 1_000);
+        executor
+            .execute(&job, &[])
+            .await
+            .unwrap_or_else(|e| panic!("pagamento de velocidade #{i} deveria passar: {e}"));
+    }
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 6);
+
+    let third_vel = make_job("vel-3", "velocity_pix", "BRL", 1_000);
+    let vel_err = executor
+        .execute(&third_vel, &[])
+        .await
+        .expect_err("3º pagamento deve ser bloqueado por max_tx_per_window");
+    assert!(
+        vel_err.contains("FAIL_CLOSED: cumulative spend/velocity ceiling exceeded"),
+        "mensagem inesperada para limite de velocidade: {vel_err}"
+    );
+    assert_eq!(
+        settle_calls.load(Ordering::SeqCst),
+        6,
+        "pagamento bloqueado por velocidade não pode atingir o trilho HTTP"
+    );
+
+    // 4. Falha HTTP pré-liquidação (401 Unauthorized) libera a reserva pré-envio e não
+    //    consome o orçamento de risco do canal.
+    let mut bad_token_channels = BTreeMap::new();
+    let mut rejecting_ch = base_channel(60, 10_000, 1, 10_000);
+    rejecting_ch.channel_id = "ch-pix-reject".into();
+    rejecting_ch.credential_secret = Some("wrong-secret-token-for-401-test".into());
+    bad_token_channels.insert("pix".to_string(), rejecting_ch);
+    let rejecting_exec = Ap2PaymentExecutor::from_config(
+        &Ap2PaymentChannelConfig {
+            channels: bad_token_channels,
+        },
+        None,
+        signer,
+        true,
+    )
+    .unwrap();
+    let rejected_job_1 = make_job("rej-1", "pix", "BRL", 10_000);
+    let rej_err_1 = rejecting_exec
+        .execute(&rejected_job_1, &[])
+        .await
+        .expect_err("401 do trilho deve retornar erro");
+    assert!(
+        rej_err_1.contains("401"),
+        "esperado erro HTTP 401 na 1ª tentativa, obtido: {rej_err_1}"
+    );
+    let rejected_job_2 = make_job("rej-2", "pix", "BRL", 10_000);
+    let rej_err_2 = rejecting_exec
+        .execute(&rejected_job_2, &[])
+        .await
+        .expect_err("2ª tentativa deve voltar a atingir o trilho porque a reserva foi liberada");
+    assert!(
+        rej_err_2.contains("401"),
+        "se a reserva não tivesse sido liberada, falharia no orçamento em vez de HTTP 401; obtido: {rej_err_2}"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ap2_drawdown_circuit_breaker_halts_channel() {
+    use arkhe_broker_daemon::{daemon::BrokerEffectExecutor, kms::InMemoryBrokerSigner};
+
+    let kms_key = SigningKey::from_bytes(&[0x63u8; 32]);
+    let signer = Arc::new(InMemoryBrokerSigner::with_key_id(
+        "ap2-drawdown-key",
+        kms_key.clone(),
+    ));
+    let rail_status = Arc::new(Mutex::new("completed".to_string()));
+    let (base_url, settle_calls, _status_calls, server_task) =
+        spawn_mock_kms_and_rail(kms_key, "rail-secret-token-drawdown-01".into(), rail_status).await;
+
+    let mut channels = BTreeMap::new();
+    channels.insert(
+        "pix".to_string(),
+        Ap2PaymentChannel {
+            channel_id: "ch-pix-drawdown".into(),
+            settlement_rail: format!("{base_url}/ap2/settle"),
+            status_url: Some(format!("{base_url}/ap2/settle/status")),
+            credential_file: None,
+            bearer_token_env: None,
+            credential_secret: Some("rail-secret-token-drawdown-01".into()),
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 15_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
+            window_secs: 3_600,
+            window_max_amount_minor: 100_000,
+            max_tx_per_window: 100,
+            drawdown_halt_threshold_minor: 30_000,
+            timeout_ms: 5_000,
+        },
+    );
+
+    let executor =
+        Ap2PaymentExecutor::from_config(&Ap2PaymentChannelConfig { channels }, None, signer, true)
+            .expect("executor de drawdown deve construir");
+
+    let make_job = |label: &str, amount_minor: u64| {
+        let exec = PaymentExecution {
+            network: "pix".into(),
+            payee: "merchant@arkhe.br".into(),
+            currency: "BRL".into(),
+            amount_minor,
+            instrument_digest: Digest32([0x44; 32]),
+            checkout_sha256: [0x55; 32],
+        };
+        LeasedBrokerJob {
+            tenant_id: "tenant-drawdown".into(),
+            requested_by: "agent-drawdown".into(),
+            operation_id: Digest32::blake3(b"op-drawdown", label.as_bytes()),
+            attempts: 1,
+            fence: 1,
+            owner_token: uuid::Uuid::new_v4(),
+            policy_digest: Digest32([0x11; 32]),
+            authorization_ref: Digest32([0x12; 32]),
+            action: AP2_PAYMENT_ACTION.into(),
+            scope: "pix".into(),
+            required_channels: vec![Channel::Network],
+            payload: serde_json::to_value(&exec).unwrap(),
+            admission_digest: Digest32([0x13; 32]),
+        }
+    };
+
+    // 1. Dois pagamentos de 15_000 atingem exatamente o limiar de drawdown acumulado (30_000)
+    //    e colocam o canal em quarentena fail-closed.
+    executor
+        .execute(&make_job("dd-1", 15_000), &[])
+        .await
+        .expect("1º pagamento dentro do drawdown deve liquidar");
+    assert!(!executor.is_channel_halted("pix", "BRL").unwrap());
+
+    executor
+        .execute(&make_job("dd-2", 15_000), &[])
+        .await
+        .expect("2º pagamento que atinge o limiar deve liquidar e abrir o circuit-breaker");
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        executor.is_channel_halted("pix", "BRL").unwrap(),
+        "canal deve entrar em quarentena fail-closed ao atingir drawdown_halt_threshold_minor"
+    );
+
+    // 2. Qualquer novo pagamento (mesmo 1 unidade menor) falha fechado sem chamar o trilho.
+    let halted_err = executor
+        .execute(&make_job("dd-3", 1), &[])
+        .await
+        .expect_err("canal em quarentena de drawdown deve rejeitar novos pagamentos");
+    assert!(
+        halted_err.contains("FAIL_CLOSED") && halted_err.contains("drawdown circuit-breaker"),
+        "mensagem inesperada de quarentena de drawdown: {halted_err}"
+    );
+    assert_eq!(
+        settle_calls.load(Ordering::SeqCst),
+        2,
+        "canal em quarentena não pode disparar POST ao trilho"
+    );
+
+    // 3. Reset sem operador ou motivo explícito falha fechado.
+    assert!(
+        executor
+            .reset_channel_drawdown_quarantine("pix", "BRL", "   ", "revisado")
+            .is_err(),
+        "reset sem operator_id deve falhar fechado"
+    );
+    assert!(
+        executor
+            .reset_channel_drawdown_quarantine("pix", "BRL", "ops-sre-1", "")
+            .is_err(),
+        "reset sem motivo auditável deve falhar fechado"
+    );
+    assert!(executor.is_channel_halted("pix", "BRL").unwrap());
+
+    // 4. Reset explícito auditado registra evidência e restaura o canal.
+    let audit = executor
+        .reset_channel_drawdown_quarantine(
+            "pix",
+            "BRL",
+            "ops-sre-1",
+            "conciliacao manual concluida - incidente #2026-42",
+        )
+        .expect("reset explícito auditado deve restaurar o canal");
+    assert_eq!(audit.channel_id, "ch-pix-drawdown");
+    assert_eq!(audit.currency, "BRL");
+    assert_eq!(audit.operator_id, "ops-sre-1");
+    assert_eq!(audit.previous_drawdown_minor, 30_000);
+    assert!(!executor.is_channel_halted("pix", "BRL").unwrap());
+    assert_eq!(
+        executor.drawdown_reset_audits("pix", "BRL").unwrap().len(),
+        1
+    );
+
+    // Após o reset auditado, novo pagamento volta a liquidar normalmente.
+    executor
+        .execute(&make_job("dd-4", 5_000), &[])
+        .await
+        .expect("pagamento após reset explícito auditado deve liquidar");
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 3);
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ap2_cumulative_budget_survives_daemon_restart() {
+    use arkhe_broker_daemon::daemon::BrokerEffectExecutor;
+
+    let dir = temp_dir("cumulative-budget-restart");
+    let kms_key = SigningKey::from_bytes(&[0x52u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+
+    let rail_status = Arc::new(Mutex::new("not_found".to_string()));
+    let (base_url, settle_calls, _status_calls, server_task) = spawn_mock_kms_and_rail(
+        kms_key,
+        "rail-secret-token-risk-ledger-01".into(),
+        rail_status.clone(),
+    )
+    .await;
+
+    let kms_cfg = KmsSignerConfig {
+        endpoint_url: format!("{base_url}/kms/sign"),
+        key_id: "kms-ap2-risk-ledger-key".into(),
+        public_key_hex: hex::encode(kms_pk),
+        bearer_token_env: None,
+    };
+    let kms_signer = kms_cfg.build_signer().unwrap();
+
+    let mut channels = BTreeMap::new();
+    channels.insert(
+        "pix".to_string(),
+        Ap2PaymentChannel {
+            channel_id: "ch-pix-budget".into(),
+            settlement_rail: format!("{base_url}/ap2/settle"),
+            status_url: Some(format!("{base_url}/ap2/settle/status")),
+            credential_file: None,
+            bearer_token_env: None,
+            credential_secret: Some("rail-secret-token-risk-ledger-01".into()),
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 100_000,
+            max_cumulative_amount_minor: Some(150_000),
+            cumulative_window_secs: 86_400,
+            window_secs: 3_600,
+            window_max_amount_minor: 5_000_000,
+            max_tx_per_window: 100,
+            drawdown_halt_threshold_minor: 10_000_000,
+            timeout_ms: 5_000,
+        },
+    );
+    let payment_cfg = Ap2PaymentChannelConfig { channels };
+
+    // Store durável compartilhado entre instâncias do daemon/executor (sobrevive ao restart).
+    let shared_store = Arc::new(InMemoryBrokerDispatchStore::default());
+
+    let make_job = |label: &[u8], amount_minor: u64| LeasedBrokerJob {
+        tenant_id: "tenant-prod".into(),
+        requested_by: "agent-prod".into(),
+        operation_id: Digest32::blake3(b"op-risk", label),
+        policy_digest: Digest32([0x11; 32]),
+        authorization_ref: Digest32([0x12; 32]),
+        action: AP2_PAYMENT_ACTION.into(),
+        scope: "pix".into(),
+        required_channels: vec![Channel::Network],
+        payload: serde_json::to_value(PaymentExecution {
+            network: "pix".into(),
+            payee: "merchant@arkhe.br".into(),
+            currency: "BRL".into(),
+            amount_minor,
+            instrument_digest: Digest32([0x44; 32]),
+            checkout_sha256: [0x55; 32],
+        })
+        .unwrap(),
+        admission_digest: Digest32([0x13; 32]),
+        fence: 1,
+        attempts: 1,
+        owner_token: uuid::Uuid::new_v4(),
+    };
+
+    // 1. Antes do restart: executa pagamento de 90_000 (dentro do teto por tx de 100_000 e acumulado de 150_000).
+    {
+        let executor_before_restart =
+            Ap2PaymentExecutor::from_config(&payment_cfg, None, kms_signer.clone(), true)
+                .unwrap()
+                .with_risk_ledger(shared_store.clone());
+
+        let job_before = make_job(b"before-restart-90k", 90_000);
+        executor_before_restart
+            .execute(&job_before, &[])
+            .await
+            .expect("primeiro pagamento dentro do orçamento acumulado deve liquidar");
+        assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+    }
+
+    // 2. Simula restart/crash-loop: instancia um NOVO Ap2PaymentExecutor apontando para o mesmo store.
+    let executor_after_restart =
+        Ap2PaymentExecutor::from_config(&payment_cfg, None, kms_signer.clone(), true)
+            .unwrap()
+            .with_risk_ledger(shared_store.clone());
+
+    // 3. Novo pagamento de 70_000 respeita max_amount_minor (100_000), mas estoura o acumulado
+    //    (90_000 + 70_000 = 160_000 > 150_000). Deve falhar fechado SEM chamar o trilho.
+    let job_over_budget = make_job(b"after-restart-70k-over", 70_000);
+    let err = executor_after_restart
+        .execute(&job_over_budget, &[])
+        .await
+        .expect_err(
+            "orçamento gasto antes do restart deve permanecer contabilizado e bloquear excesso",
+        );
+    assert!(
+        err.contains("FAIL_CLOSED") && err.contains("teto acumulado"),
+        "erro esperado de teto acumulado excedido após restart, obtido: {err}"
+    );
+    assert_eq!(
+        settle_calls.load(Ordering::SeqCst),
+        1,
+        "trilho de liquidação não pode ser chamado quando o teto acumulado é excedido"
+    );
+
+    // 4. Novo pagamento de 60_000 cabe exatamente no saldo restante (90_000 + 60_000 = 150_000).
+    let job_within_remaining = make_job(b"after-restart-60k-ok", 60_000);
+    executor_after_restart
+        .execute(&job_within_remaining, &[])
+        .await
+        .expect("pagamento dentro do saldo restante após restart deve liquidar");
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 2);
+
+    // 5. Verifica que uma reserva UNCERTAIN liberada na mesma transação da reconciliação
+    //    (reconcile_failed) restaura o orçamento disponível.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let op_uncertain = Digest32::blake3(b"op-risk", b"uncertain-reconcile-release");
+    shared_store
+        .reserve_exposure(&RiskReservationRequest {
+            tenant_id: "tenant-prod".into(),
+            requested_by: "agent-prod".into(),
+            channel_id: "ch-pix-budget".into(),
+            currency: "USD".into(),
+            operation_id: op_uncertain,
+            amount_minor: 50_000,
+            max_cumulative_amount_minor: 50_000,
+            window_seconds: 86_400,
+            now_unix,
+        })
+        .await
+        .unwrap();
+    shared_store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_uncertain,
+        Digest32([0x21; 32]),
+        Digest32([0x22; 32]),
+        AP2_PAYMENT_ACTION,
+        "pix",
+        vec![Channel::Network],
+        json!({}),
+        Digest32([0x23; 32]),
+    );
+    let claimed = shared_store.claim(30).await.unwrap().unwrap();
+    shared_store
+        .mark_uncertain_recovered(
+            &claimed.requested_by,
+            claimed.operation_id,
+            claimed.fence,
+            "crash após reserva",
+        )
+        .await
+        .unwrap();
+    let uncertain = shared_store.list_uncertain().await.unwrap();
+    let uncertain_job = uncertain
+        .iter()
+        .find(|u| u.operation_id == op_uncertain)
+        .expect("job incerto deve estar listado para reconciliação");
+    assert!(shared_store
+        .reconcile_failed(uncertain_job, "confirmed_not_executed")
+        .await
+        .unwrap());
+    let exposure_after_release = shared_store
+        .current_exposure("tenant-prod", "ch-pix-budget", "USD", 86_400, now_unix)
+        .await
+        .unwrap();
+    assert_eq!(
+        exposure_after_release.total_exposure_minor, 0,
+        "reconcile_failed deve liberar reserva RESERVED na mesma transação"
+    );
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&dir);
 }

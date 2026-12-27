@@ -46,9 +46,15 @@ fn fixture() -> (
         SigningKey::from_bytes(&[72; 32]),
     ];
     let registry = GovernanceTrustRegistry {
-        version: 1,
+        version: 2,
         registry_id: "synthetic-registry".into(),
         threshold: 2,
+        min_distinct_orgs: 2,
+        min_distinct_jurisdictions: 2,
+        min_independent_custody: 1,
+        revocation_epoch: 1,
+        snapshot_issued_at: now / 1000,
+        snapshot_ttl_seconds: 3600,
         keys: keys
             .iter()
             .enumerate()
@@ -59,6 +65,9 @@ fn fixture() -> (
                 policy_ids: vec![profile.policy_id.clone()],
                 valid_from_ms: now - 10000,
                 valid_until_ms: now + 3600000,
+                org_id: format!("org-{i}"),
+                custody_model: CustodyModel::IndependentCustodian,
+                jurisdiction: if i == 0 { "BR".into() } else { "CH".into() },
             })
             .collect(),
     };
@@ -194,6 +203,21 @@ fn quorum_registry_pin_scope_expiry_and_tampering_are_enforced() {
     let mut changed_registry = registry.clone();
     changed_registry.threshold = 1;
     assert!(changed_registry.validate().is_err());
+    let mut impossible_custody = registry.clone();
+    impossible_custody.min_independent_custody = 3;
+    assert!(impossible_custody.validate().is_err());
+    let mut self_custody_only = registry.clone();
+    for key in &mut self_custody_only.keys {
+        key.custody_model = CustodyModel::SelfCustody;
+    }
+    let mut self_custody_signed = signed.clone();
+    resign(&mut self_custody_signed, &self_custody_only, &keys);
+    assert!(VerifiedTriagePolicy::verify(
+        self_custody_signed,
+        &self_custody_only,
+        self_custody_only.digest()
+    )
+    .is_err());
 }
 #[tokio::test]
 async fn gate_requires_typed_classification_and_never_parses_note_as_authority() {

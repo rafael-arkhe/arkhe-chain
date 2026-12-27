@@ -379,6 +379,9 @@ class PretrainingRunSummary:
     optimizer_partition: OptimizerPartitionSpec
     numeric_precision: NumericPrecisionSpec
     qat_export: QatBitllmExportReport
+    gradient_accumulation_steps: int = 1
+    rank: int = 0
+    world_size: int = 1
 
 
 @dataclass(frozen=True)
@@ -891,6 +894,43 @@ def _deterministic_token_batches(
         yield x, y
 
 
+def shard_batch_for_rank(
+    input_ids: Any,
+    targets: Any,
+    *,
+    rank: int,
+    world_size: int,
+) -> tuple[Any, Any]:
+    """Fatia deterministicamente um lote `(input_ids, targets)` para o `rank` dentro de `world_size`."""
+    if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size <= 0:
+        raise PretrainingArchContractError(
+            f"world_size deve ser inteiro estritamente positivo: {world_size!r}.",
+            reason="invalid_world_size",
+        )
+    if isinstance(rank, bool) or not isinstance(rank, int) or not (0 <= rank < world_size):
+        raise PretrainingArchContractError(
+            f"rank deve estar no intervalo [0, {world_size - 1}]: {rank!r}.",
+            reason="invalid_rank",
+        )
+    if world_size == 1:
+        return input_ids, targets
+    global_bsz = len(input_ids)
+    if global_bsz != len(targets):
+        raise PretrainingArchContractError(
+            f"Dimensão de lote divergente entre input_ids ({global_bsz}) e targets ({len(targets)}).",
+            reason="mismatched_batch_lengths",
+        )
+    if global_bsz == 0 or global_bsz % world_size != 0:
+        raise PretrainingArchContractError(
+            f"batch_size ({global_bsz}) deve ser positivo e divisível por world_size ({world_size}).",
+            reason="batch_size_not_divisible_by_world_size",
+        )
+    local_bsz = global_bsz // world_size
+    start = rank * local_bsz
+    end = start + local_bsz
+    return input_ids[start:end], targets[start:end]
+
+
 def run_pretraining_steps(
     config: MuPModelConfig,
     schedule: WSDSchedule,
@@ -902,8 +942,32 @@ def run_pretraining_steps(
     muon_lr_multiplier: float = 5.0,
     weight_decay: float = 0.01,
     batches: Iterable[tuple[Any, Any]] | None = None,
+    gradient_accumulation_steps: int = 1,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> PretrainingRunSummary:
     """Executa um loop real de pré-treinamento PyTorch com GQA+QK-Norm+μP+Muon/AdamW+WSD+z-loss."""
+    if (
+        isinstance(gradient_accumulation_steps, bool)
+        or not isinstance(gradient_accumulation_steps, int)
+        or gradient_accumulation_steps <= 0
+    ):
+        raise PretrainingArchContractError(
+            f"gradient_accumulation_steps deve ser inteiro estritamente positivo: "
+            f"{gradient_accumulation_steps!r}.",
+            reason="invalid_gradient_accumulation_steps",
+        )
+    if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size <= 0:
+        raise PretrainingArchContractError(
+            f"world_size deve ser inteiro estritamente positivo: {world_size!r}.",
+            reason="invalid_world_size",
+        )
+    if isinstance(rank, bool) or not isinstance(rank, int) or not (0 <= rank < world_size):
+        raise PretrainingArchContractError(
+            f"rank deve estar no intervalo [0, {world_size - 1}]: {rank!r}.",
+            reason="invalid_rank",
+        )
+
     torch = require_torch()
     torch.manual_seed(seed)
 
@@ -938,7 +1002,7 @@ def run_pretraining_steps(
             vocab_size=config.vocab_size,
             batch_size=batch_size,
             seq_len=min(seq_len, config.max_seq_len),
-            num_steps=schedule.total_steps,
+            num_steps=schedule.total_steps * gradient_accumulation_steps,
             seed=seed,
             device=device,
         )
@@ -951,7 +1015,6 @@ def run_pretraining_steps(
 
     model.train()
     for step in range(schedule.total_steps):
-        input_ids, targets = next(batch_iter)
         current_lr = schedule.lr_at(step)
         for group in adamw_opt.param_groups:
             group["lr"] = current_lr
@@ -961,25 +1024,47 @@ def run_pretraining_steps(
         adamw_opt.zero_grad(set_to_none=True)
         muon_opt.zero_grad(set_to_none=True)
 
-        amp_ctx = (
-            torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16)
-            if use_bf16
-            else contextlib.nullcontext()
-        )
-        with amp_ctx:
-            logits = model(input_ids)
-        total_loss, _ce_val, z_val = compute_lm_loss_with_z_loss(
-            logits, targets, z_loss_coeff=config.z_loss_coeff
-        )
-        total_loss.backward()
+        step_loss_sum = 0.0
+        step_z_loss_sum = 0.0
+        step_rms_sum = 0.0
+
+        for _micro_step in range(gradient_accumulation_steps):
+            raw_input_ids, raw_targets = next(batch_iter)
+            input_ids, targets = shard_batch_for_rank(
+                raw_input_ids,
+                raw_targets,
+                rank=rank,
+                world_size=world_size,
+            )
+
+            amp_ctx = (
+                torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16)
+                if use_bf16
+                else contextlib.nullcontext()
+            )
+            with amp_ctx:
+                logits = model(input_ids)
+            total_loss, _ce_val, z_val = compute_lm_loss_with_z_loss(
+                logits, targets, z_loss_coeff=config.z_loss_coeff
+            )
+            if gradient_accumulation_steps > 1:
+                (total_loss / float(gradient_accumulation_steps)).backward()
+            else:
+                total_loss.backward()
+
+            step_loss_sum += float(total_loss.detach().item())
+            step_z_loss_sum += z_val
+            step_rms_sum += float(model.last_activation_rms)
+
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         muon_opt.step()
         adamw_opt.step()
 
-        loss_history.append(round(float(total_loss.detach().item()), 6))
-        z_loss_history.append(round(z_val, 8))
+        inv_accum = 1.0 / float(gradient_accumulation_steps)
+        loss_history.append(round(step_loss_sum * inv_accum, 6))
+        z_loss_history.append(round(step_z_loss_sum * inv_accum, 8))
         lr_history.append(round(current_lr, 9))
-        activation_rms_history.append(round(float(model.last_activation_rms), 6))
+        activation_rms_history.append(round(step_rms_sum * inv_accum, 6))
 
     numeric_precision = NumericPrecisionSpec(
         compute_dtype=config.compute_dtype,
@@ -1005,6 +1090,9 @@ def run_pretraining_steps(
         optimizer_partition=partition.spec,
         numeric_precision=numeric_precision,
         qat_export=qat_export,
+        gradient_accumulation_steps=gradient_accumulation_steps,
+        rank=rank,
+        world_size=world_size,
     )
 
 
@@ -1473,6 +1561,7 @@ __all__ = [
     "run_empirical_isoflop_ladder",
     "run_mup_coordinate_check",
     "run_pretraining_steps",
+    "shard_batch_for_rank",
 ]
 
 if __name__ == "__main__":

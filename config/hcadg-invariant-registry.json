@@ -179,7 +179,8 @@
       "positive_test_id": "AC-I01-POS",
       "negative_test_id": "AC-I01-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_i_scientific_rigor_and_repertoire_family_k_sync"
     },
     {
       "invariant_id": "HCADG-I02",
@@ -190,7 +191,8 @@
       "positive_test_id": "AC-I02-POS",
       "negative_test_id": "AC-I02-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_i_scientific_rigor_and_repertoire_family_k_sync"
     },
     {
       "invariant_id": "HCADG-I03",
@@ -201,7 +203,8 @@
       "positive_test_id": "AC-I03-POS",
       "negative_test_id": "AC-I03-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_i_scientific_rigor_and_repertoire_family_k_sync"
     },
     {
       "invariant_id": "HCADG-I04",
@@ -212,7 +215,8 @@
       "positive_test_id": "AC-I04-POS",
       "negative_test_id": "AC-I04-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_i_scientific_rigor_and_repertoire_family_k_sync"
     },
     {
       "invariant_id": "HCADG-I05",
@@ -223,7 +227,8 @@
       "positive_test_id": "AC-I05-POS",
       "negative_test_id": "AC-I05-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_i_scientific_rigor_and_repertoire_family_k_sync"
     },
     {
       "invariant_id": "HCADG-I06",
@@ -234,7 +239,8 @@
       "positive_test_id": "AC-I06-POS",
       "negative_test_id": "AC-I06-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_i_scientific_rigor_and_repertoire_family_k_sync"
     },
     {
       "invariant_id": "HCADG-I07",
@@ -245,7 +251,8 @@
       "positive_test_id": "AC-I07-POS",
       "negative_test_id": "AC-I07-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_i_scientific_rigor_and_repertoire_family_k_sync"
     },
     {
       "invariant_id": "HCADG-I08",
@@ -256,7 +263,8 @@
       "positive_test_id": "AC-I08-POS",
       "negative_test_id": "AC-I08-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I09",
@@ -267,7 +275,8 @@
       "positive_test_id": "AC-I09-POS",
       "negative_test_id": "AC-I09-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I10",
@@ -278,7 +287,8 @@
       "positive_test_id": "AC-I10-POS",
       "negative_test_id": "AC-I10-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I11",
@@ -289,7 +299,8 @@
       "positive_test_id": "AC-I11-POS",
       "negative_test_id": "AC-I11-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I12",
@@ -300,7 +311,8 @@
       "positive_test_id": "AC-I12-POS",
       "negative_test_id": "AC-I12-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I13",
@@ -311,7 +323,8 @@
       "positive_test_id": "AC-I13-POS",
       "negative_test_id": "AC-I13-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I14",
@@ -322,12 +335,13 @@
       "positive_test_id": "AC-I14-POS",
       "negative_test_id": "AC-I14-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I15",
       "group_id": "III",
-      "statement": "Toda investigação MUST referenciar pelo menos um domínio H01–H80.",
+      "statement": "Toda investigação MUST referenciar pelo menos um domínio H01–H88.",
       "threat": "Conclusões sem origem, declarações de cobertura falsas e atribuição de capacidades não demonstradas",
       "enforcement": "Referências obrigatórias, identificadores, manifests e validação de cobertura",
       "positive_test_id": "AC-I15-POS",
@@ -393,7 +407,7 @@
     {
       "invariant_id": "HCADG-I21",
       "group_id": "III",
-      "statement": "O agente MUST NOT afirmar cobertura total dos 80 domínios sem avaliação individual de todos eles.",
+      "statement": "O agente MUST NOT afirmar cobertura total dos 88 domínios sem avaliação individual de todos eles.",
       "threat": "Conclusões sem origem, declarações de cobertura falsas e atribuição de capacidades não demonstradas",
       "enforcement": "Referências obrigatórias, identificadores, manifests e validação de cobertura",
       "positive_test_id": "AC-I21-POS",

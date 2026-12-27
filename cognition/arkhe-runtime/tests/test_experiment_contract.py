@@ -8,6 +8,7 @@ import json
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import pytest
 from arkhe_runtime.eval_harness import (
@@ -65,6 +66,7 @@ from arkhe_runtime.experiment_contract import (
     invalidate_on_dependency_change,
     measure_bpe_tokenizer_fertility,
     measurement_from_eval_receipt,
+    sha256_jcs_canonical,
     sign_cognitive_prereg_contract,
     sign_measurement,
     transition_task_state,
@@ -73,15 +75,30 @@ from arkhe_runtime.experiment_contract import (
 )
 from arkhe_runtime.mup_coordinate_check import run_mup_coordinate_check
 from arkhe_runtime.pretraining_arch_contract import (
+    REASON_DIST_NON_DETERMINISTIC_RANK_SEED,
+    REASON_DIST_PIPELINE_BUBBLE_EXCEEDED,
+    REASON_DIST_PIPELINE_SCHEDULE_WITHOUT_PP,
+    REASON_DIST_PP_REQUIRES_SCHEDULE,
+    REASON_DIST_TOPOLOGY_MISMATCH,
+    REASON_DIST_TP_HEADS_NOT_DIVISIBLE,
+    REASON_DIST_TP_KV_HEADS_NOT_DIVISIBLE,
+    REASON_DIST_TP_MISSING_HEADS,
+    REASON_DIST_VRAM_BUDGET_EXCEEDED,
     ArchitectureSpec,
     CoordinateCheckEvidence,
+    DistributedTrainingSpec,
     MuPCoordinateCheckSpec,
     NumericPrecisionSpec,
     OptimizerPartitionSpec,
+    PipelineSchedule,
     PretrainingArchContract,
     PretrainingArchContractError,
     PretrainingArchitectureOptimizerContract,
     ScaleTier,
+    ShardingStrategy,
+    compute_pipeline_bubble_ratio,
+    derive_rank_seed,
+    estimate_distributed_vram_gb,
     validate_arch_optimizer_contract,
 )
 
@@ -3077,3 +3094,674 @@ def test_f1_fertility_and_shard_ingestion_rejects_permissive_json_f0_1(tmp_path:
         assert exc_shard.value.reason == expected_reason, (
             f"load_f1_shard_texts falhou em mapear {case_name}: {exc_shard.value.reason}"
         )
+
+
+def test_distributed_training_spec_fail_closed_topology_tp_vram_pipeline_and_jcs_digest() -> None:
+    """Valida rejeição fail-closed de topologia, TP/atenção, VRAM DDP 30B–70B+, pipeline bubble e JCS RFC 8785."""
+    _, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    base_manifest, _ = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+
+    local_contract = _build_valid_local_first_pretraining_contract()
+    baseline_digest = local_contract.contract_digest()
+    assert "distributed_training" not in local_contract.to_canonical_dict()
+
+    frontier_contract = replace(
+        local_contract,
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.FRONTIER_MOE,
+            architecture_family="hybrid_moe",
+            total_params=70_000_000_000,
+            active_params=8_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=False,
+            mup_enabled=True,
+            router_z_loss_coeff=5e-4,
+        ),
+    )
+
+    # 1. dp_degree * tp_degree * pp_degree != world_size -> falha fechada
+    bad_topology = DistributedTrainingSpec(
+        world_size=8,
+        dp_degree=4,
+        tp_degree=4,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.FSDP_FULL_SHARD,
+        n_heads=32,
+        n_kv_heads=8,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_topo:
+        validate_arch_optimizer_contract(replace(local_contract, distributed_training=bad_topology))
+    assert exc_topo.value.reason == REASON_DIST_TOPOLOGY_MISMATCH
+
+    # 2. TP > 1 sem n_heads/n_kv_heads ou com divisibilidade inválida -> falha fechada
+    tp_missing_heads = DistributedTrainingSpec(
+        world_size=4,
+        dp_degree=1,
+        tp_degree=4,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_no_heads:
+        validate_arch_optimizer_contract(
+            replace(local_contract, distributed_training=tp_missing_heads)
+        )
+    assert exc_no_heads.value.reason == REASON_DIST_TP_MISSING_HEADS
+
+    tp_bad_heads = DistributedTrainingSpec(
+        world_size=4,
+        dp_degree=1,
+        tp_degree=4,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+        n_heads=30,
+        n_kv_heads=6,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_heads:
+        validate_arch_optimizer_contract(replace(local_contract, distributed_training=tp_bad_heads))
+    assert exc_heads.value.reason == REASON_DIST_TP_HEADS_NOT_DIVISIBLE
+
+    tp_bad_kv_heads = DistributedTrainingSpec(
+        world_size=8,
+        dp_degree=1,
+        tp_degree=8,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+        n_heads=32,
+        n_kv_heads=4,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_kv:
+        validate_arch_optimizer_contract(
+            replace(local_contract, distributed_training=tp_bad_kv_heads)
+        )
+    assert exc_kv.value.reason == REASON_DIST_TP_KV_HEADS_NOT_DIVISIBLE
+
+    # 3. DDP puro em escala 30B–70B+ excedendo vram_per_gpu_gb -> rejeitado fail-closed
+    ddp_70b = DistributedTrainingSpec(
+        world_size=16,
+        dp_degree=16,
+        tp_degree=1,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.DDP,
+        vram_per_gpu_gb=80.0,
+        n_heads=64,
+        n_kv_heads=8,
+    )
+    assert estimate_distributed_vram_gb(70_000_000_000, ddp_70b) > 80.0
+    with pytest.raises(PretrainingArchContractError) as exc_vram_70b:
+        validate_arch_optimizer_contract(replace(frontier_contract, distributed_training=ddp_70b))
+    assert exc_vram_70b.value.reason == REASON_DIST_VRAM_BUDGET_EXCEEDED
+
+    frontier_30b = replace(
+        frontier_contract,
+        architecture=replace(
+            frontier_contract.architecture,
+            total_params=30_000_000_000,
+            active_params=4_000_000_000,
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_vram_30b:
+        validate_arch_optimizer_contract(replace(frontier_30b, distributed_training=ddp_70b))
+    assert exc_vram_30b.value.reason == REASON_DIST_VRAM_BUDGET_EXCEEDED
+
+    # Ordenação monotônica de VRAM por estratégia: DDP > ZeRO-1 > ZeRO-2 == FSDP_SHARD_GRAD_OP > ZeRO-3 == FSDP_FULL_SHARD
+    vram_ddp = estimate_distributed_vram_gb(70_000_000_000, ddp_70b)
+    vram_z1 = estimate_distributed_vram_gb(
+        70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.ZERO_1)
+    )
+    vram_z2 = estimate_distributed_vram_gb(
+        70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.ZERO_2)
+    )
+    vram_fsdp_grad = estimate_distributed_vram_gb(
+        70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.FSDP_SHARD_GRAD_OP)
+    )
+    vram_z3 = estimate_distributed_vram_gb(
+        70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.ZERO_3)
+    )
+    vram_fsdp_full = estimate_distributed_vram_gb(
+        70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.FSDP_FULL_SHARD)
+    )
+    assert vram_ddp > vram_z1 > vram_z2 > vram_z3
+    assert vram_z2 == pytest.approx(vram_fsdp_grad)
+    assert vram_z3 == pytest.approx(vram_fsdp_full)
+
+    # Migrar 70B para FSDP_FULL_SHARD (dp=16) ou ZeRO-2 + TP/PP (1F1B) cabe em 80GB e passa
+    fsdp_70b = replace(ddp_70b, sharding_strategy=ShardingStrategy.FSDP_FULL_SHARD)
+    validate_arch_optimizer_contract(replace(frontier_contract, distributed_training=fsdp_70b))
+
+    zero2_tp_pp_70b = DistributedTrainingSpec(
+        world_size=32,
+        dp_degree=4,
+        tp_degree=4,
+        pp_degree=2,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+        pipeline_schedule=PipelineSchedule.ONE_F_ONE_B,
+        num_microbatches=8,
+        gradient_accumulation_steps=8,
+        vram_per_gpu_gb=80.0,
+        max_pipeline_bubble_ratio=0.25,
+        n_heads=64,
+        n_kv_heads=8,
+    )
+    validate_arch_optimizer_contract(
+        replace(frontier_contract, distributed_training=zero2_tp_pp_70b)
+    )
+
+    # 4. pp_degree > 1 com pipeline_schedule == "none" ou bubble > teto -> falha fechada
+    pp_none = DistributedTrainingSpec(
+        world_size=32,
+        dp_degree=4,
+        tp_degree=4,
+        pp_degree=2,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+        pipeline_schedule=PipelineSchedule.NONE,
+        num_microbatches=8,
+        vram_per_gpu_gb=80.0,
+        n_heads=64,
+        n_kv_heads=8,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_pp_none:
+        validate_arch_optimizer_contract(replace(frontier_contract, distributed_training=pp_none))
+    assert exc_pp_none.value.reason == REASON_DIST_PP_REQUIRES_SCHEDULE
+
+    pp_high_bubble = DistributedTrainingSpec(
+        world_size=64,
+        dp_degree=4,
+        tp_degree=4,
+        pp_degree=4,
+        sharding_strategy=ShardingStrategy.ZERO_2,
+        pipeline_schedule=PipelineSchedule.ONE_F_ONE_B,
+        num_microbatches=4,
+        vram_per_gpu_gb=80.0,
+        max_pipeline_bubble_ratio=0.25,
+        n_heads=64,
+        n_kv_heads=8,
+    )
+    assert compute_pipeline_bubble_ratio(4, 4) == pytest.approx(3.0 / 7.0)
+    with pytest.raises(PretrainingArchContractError) as exc_bubble:
+        validate_arch_optimizer_contract(
+            replace(frontier_contract, distributed_training=pp_high_bubble)
+        )
+    assert exc_bubble.value.reason == REASON_DIST_PIPELINE_BUBBLE_EXCEEDED
+
+    # Schedule de pipeline sem PP (pp_degree == 1) -> falha fechada
+    schedule_without_pp = DistributedTrainingSpec(
+        world_size=16,
+        dp_degree=16,
+        tp_degree=1,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.FSDP_FULL_SHARD,
+        pipeline_schedule=PipelineSchedule.INTERLEAVED_1F1B,
+        vram_per_gpu_gb=80.0,
+        n_heads=64,
+        n_kv_heads=8,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_sched_no_pp:
+        validate_arch_optimizer_contract(
+            replace(frontier_contract, distributed_training=schedule_without_pp)
+        )
+    assert exc_sched_no_pp.value.reason == REASON_DIST_PIPELINE_SCHEDULE_WITHOUT_PP
+
+    # Interleaved 1F1B dentro do teto de bubble passa
+    pp_interleaved_ok = replace(
+        pp_high_bubble,
+        pipeline_schedule=PipelineSchedule.INTERLEAVED_1F1B,
+        num_microbatches=16,
+    )
+    assert compute_pipeline_bubble_ratio(4, 16) == pytest.approx(3.0 / 19.0)
+    validate_arch_optimizer_contract(
+        replace(frontier_contract, distributed_training=pp_interleaved_ok)
+    )
+
+    # 5. Determinismo de seed por rank e serialização JCS RFC 8785
+    non_det_seed = replace(fsdp_70b, deterministic_rank_seeding=False)
+    with pytest.raises(PretrainingArchContractError) as exc_non_det:
+        validate_arch_optimizer_contract(
+            replace(frontier_contract, distributed_training=non_det_seed)
+        )
+    assert exc_non_det.value.reason == REASON_DIST_NON_DETERMINISTIC_RANK_SEED
+
+    rank_seeds = [derive_rank_seed(17, r, world_size=8) for r in range(8)]
+    assert len(set(rank_seeds)) == 8
+    assert rank_seeds == [derive_rank_seed(17, r, world_size=8) for r in range(8)]
+
+    contract_with_dist = replace(local_contract, distributed_training=fsdp_70b)
+    assert contract_with_dist.contract_digest() != baseline_digest
+    assert contract_with_dist.contract_digest() == sha256_jcs_canonical(
+        contract_with_dist.to_canonical_dict()
+    )
+    assert fsdp_70b.canonical_digest() == sha256_jcs_canonical(fsdp_70b.to_canonical_dict())
+
+    manifest_a = replace(base_manifest, pretraining_arch_contract=contract_with_dist)
+    manifest_b = replace(
+        base_manifest,
+        pretraining_arch_contract=replace(
+            local_contract,
+            distributed_training=replace(fsdp_70b, gradient_accumulation_steps=4),
+        ),
+    )
+    assert manifest_a.experiment_hash() != manifest_b.experiment_hash()
+
+
+def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_sharding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida equivalência numérica de gradient_accumulation_steps=4 vs batch equivalente e sharding por rank."""
+    import numpy as np
+    from arkhe_runtime import pretraining_mup_runner as runner
+
+    cfg = runner.build_scale_config("cpu_1m")
+    schedule = runner.WSDSchedule(peak_lr=5e-3, warmup_steps=1, stable_steps=2, decay_steps=1)
+
+    # 1. Rejeições fail-closed de gradient_accumulation_steps, rank e world_size
+    for bad_ga in (0, -2, True):
+        with pytest.raises(PretrainingArchContractError) as exc_ga:
+            runner.run_pretraining_steps(
+                cfg,
+                schedule,
+                gradient_accumulation_steps=bad_ga,  # type: ignore[arg-type]
+            )
+        assert exc_ga.value.reason == "invalid_gradient_accumulation_steps"
+
+    for bad_ws in (0, -1, False):
+        with pytest.raises(PretrainingArchContractError) as exc_ws:
+            runner.run_pretraining_steps(
+                cfg,
+                schedule,
+                world_size=bad_ws,  # type: ignore[arg-type]
+            )
+        assert exc_ws.value.reason == "invalid_world_size"
+
+    for bad_rank in (-1, 2, True):
+        with pytest.raises(PretrainingArchContractError) as exc_rank:
+            runner.run_pretraining_steps(
+                cfg,
+                schedule,
+                rank=bad_rank,  # type: ignore[arg-type]
+                world_size=2,
+            )
+        assert exc_rank.value.reason == "invalid_rank"
+
+    # 2. Sharding determinístico por rank/world_size (fatias disjuntas que recompõem o lote global)
+    global_x = np.arange(8 * 4, dtype=np.int64).reshape(8, 4)
+    global_y = global_x + 1
+    r0_x, r0_y = runner.shard_batch_for_rank(global_x, global_y, rank=0, world_size=2)
+    r1_x, r1_y = runner.shard_batch_for_rank(global_x, global_y, rank=1, world_size=2)
+    assert r0_x.shape == (4, 4) and r1_x.shape == (4, 4)
+    assert np.array_equal(np.concatenate([r0_x, r1_x], axis=0), global_x)
+    assert np.array_equal(np.concatenate([r0_y, r1_y], axis=0), global_y)
+
+    with pytest.raises(PretrainingArchContractError) as exc_indiv:
+        runner.shard_batch_for_rank(global_x[:5], global_y[:5], rank=0, world_size=2)
+    assert exc_indiv.value.reason == "batch_size_not_divisible_by_world_size"
+
+    # 3. Equivalência numérica determinística: gradient_accumulation_steps=4 vs batch equivalente
+    has_torch = importlib.util.find_spec("torch") is not None
+
+    if has_torch:
+        full_batches = list(
+            runner._deterministic_token_batches(
+                vocab_size=cfg.vocab_size,
+                batch_size=8,
+                seq_len=8,
+                num_steps=schedule.total_steps,
+                seed=41,
+                device="cpu",
+            )
+        )
+        micro_batches = [
+            (x[i * 2 : (i + 1) * 2].clone(), y[i * 2 : (i + 1) * 2].clone())
+            for x, y in full_batches
+            for i in range(4)
+        ]
+        summary_full = runner.run_pretraining_steps(
+            cfg,
+            schedule,
+            device="cpu",
+            batch_size=8,
+            seq_len=8,
+            seed=17,
+            batches=full_batches,
+            gradient_accumulation_steps=1,
+        )
+        summary_accum = runner.run_pretraining_steps(
+            cfg,
+            schedule,
+            device="cpu",
+            batch_size=2,
+            seq_len=8,
+            seed=17,
+            batches=micro_batches,
+            gradient_accumulation_steps=4,
+        )
+        assert summary_accum.gradient_accumulation_steps == 4
+        assert summary_full.lr_history == summary_accum.lr_history
+        for loss_a, loss_b in zip(summary_full.loss_history, summary_accum.loss_history):
+            assert loss_a == pytest.approx(loss_b, rel=1e-3, abs=1e-3)
+        for z_a, z_b in zip(summary_full.z_loss_history, summary_accum.z_loss_history):
+            assert z_a == pytest.approx(z_b, rel=1e-3, abs=1e-4)
+
+        summary_r0 = runner.run_pretraining_steps(
+            cfg,
+            schedule,
+            device="cpu",
+            batch_size=8,
+            seq_len=8,
+            seed=17,
+            batches=full_batches,
+            rank=0,
+            world_size=2,
+        )
+        summary_r0_repeat = runner.run_pretraining_steps(
+            cfg,
+            schedule,
+            device="cpu",
+            batch_size=8,
+            seq_len=8,
+            seed=17,
+            batches=full_batches,
+            rank=0,
+            world_size=2,
+        )
+        summary_r1 = runner.run_pretraining_steps(
+            cfg,
+            schedule,
+            device="cpu",
+            batch_size=8,
+            seq_len=8,
+            seed=17,
+            batches=full_batches,
+            rank=1,
+            world_size=2,
+        )
+        assert summary_r0.loss_history == summary_r0_repeat.loss_history
+        assert summary_r0.loss_history != summary_r1.loss_history
+        assert summary_r1.rank == 1 and summary_r1.world_size == 2
+        return
+
+    # Backend diferenciável determinístico em NumPy quando o extra opcional [pretrain] não está instalado:
+    # exercita integralmente o loop real de run_pretraining_steps() (zero_grad, acumulação escalada, clip e step).
+    class _NpParam:
+        def __init__(self, data: np.ndarray) -> None:
+            self.data = data.astype(np.float64, copy=True)
+            self.grad: np.ndarray | None = None
+            self.requires_grad = True
+
+        @property
+        def ndim(self) -> int:
+            return self.data.ndim
+
+        def numel(self) -> int:
+            return int(self.data.size)
+
+    class _NpScalarLoss:
+        def __init__(self, value: float, backward_fn: Any) -> None:
+            self._value = float(value)
+            self._backward_fn = backward_fn
+
+        def __truediv__(self, denom: float) -> _NpScalarLoss:
+            d = float(denom)
+            return _NpScalarLoss(self._value / d, lambda scale=1.0: self._backward_fn(scale / d))
+
+        def backward(self) -> None:
+            self._backward_fn(1.0)
+
+        def detach(self) -> _NpScalarLoss:
+            return self
+
+        def item(self) -> float:
+            return self._value
+
+    class _NpDiffLM:
+        def __init__(self, vocab_size: int, dim: int, seed: int) -> None:
+            rng = np.random.default_rng(seed)
+            self.tok_emb = _NpParam(rng.normal(0.0, 0.1, size=(vocab_size, dim)))
+            self.attn_w = _NpParam(rng.normal(0.0, 0.1, size=(dim, dim)))
+            self.ffn_w = _NpParam(rng.normal(0.0, 0.1, size=(dim, dim)))
+            self.norm_w = _NpParam(np.ones((dim,), dtype=np.float64))
+            self.lm_head = _NpParam(rng.normal(0.0, 0.1, size=(vocab_size, dim)))
+            self.last_activation_rms = 0.0
+            self._cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+
+        def to(self, *, device: str) -> _NpDiffLM:
+            _ = device
+            return self
+
+        def train(self) -> _NpDiffLM:
+            return self
+
+        def named_parameters(self) -> list[tuple[str, _NpParam]]:
+            return [
+                ("tok_emb.weight", self.tok_emb),
+                ("blocks.0.attn.q_proj.weight", self.attn_w),
+                ("blocks.0.ffn.w_up.weight", self.ffn_w),
+                ("final_norm.weight", self.norm_w),
+                ("lm_head.weight", self.lm_head),
+            ]
+
+        def parameters(self) -> list[_NpParam]:
+            return [p for _, p in self.named_parameters()]
+
+        def __call__(self, input_ids: np.ndarray) -> tuple[_NpDiffLM, np.ndarray]:
+            emb = self.tok_emb.data[input_ids]  # (B, T, D)
+            h1 = emb @ self.attn_w.data.T
+            h2 = h1 @ self.ffn_w.data.T
+            h_norm = h2 * self.norm_w.data
+            self.last_activation_rms = float(np.sqrt(np.mean(h2 * h2)))
+            logits = h_norm @ self.lm_head.data.T  # (B, T, V)
+            self._cache = (input_ids, emb, h1, h2)
+            return self, logits
+
+    class _NpOpt:
+        def __init__(self, params: tuple[_NpParam, ...], lr: float, **_: Any) -> None:
+            self.param_groups: list[dict[str, Any]] = [{"params": list(params), "lr": float(lr)}]
+
+        def zero_grad(self, *, set_to_none: bool = True) -> None:
+            for g in self.param_groups:
+                for p in g["params"]:
+                    p.grad = None if set_to_none else np.zeros_like(p.data)
+
+        def step(self) -> None:
+            for g in self.param_groups:
+                lr = float(g["lr"])
+                for p in g["params"]:
+                    if p.grad is not None:
+                        p.data = p.data - lr * p.grad
+
+    class _FakeTorch:
+        bfloat16 = "bf16"
+        _seed = 0
+
+        class amp:
+            @staticmethod
+            def autocast(device_type: str, dtype: Any) -> Any:
+                import contextlib
+
+                _ = (device_type, dtype)
+                return contextlib.nullcontext()
+
+        class optim:
+            AdamW = _NpOpt
+
+        class nn:
+            class utils:
+                @staticmethod
+                def clip_grad_norm_(params: list[_NpParam], max_norm: float) -> float:
+                    total_sq = sum(
+                        float(np.sum(p.grad * p.grad)) for p in params if p.grad is not None
+                    )
+                    norm = float(np.sqrt(total_sq))
+                    if norm > max_norm > 0.0:
+                        scale = max_norm / (norm + 1e-12)
+                        for p in params:
+                            if p.grad is not None:
+                                p.grad *= scale
+                    return norm
+
+        @classmethod
+        def manual_seed(cls, seed: int) -> None:
+            cls._seed = int(seed)
+
+    def _np_loss_with_z(
+        model_and_logits: tuple[_NpDiffLM, np.ndarray],
+        targets: np.ndarray,
+        *,
+        z_loss_coeff: float,
+    ) -> tuple[_NpScalarLoss, float, float]:
+        model, logits = model_and_logits
+        bsz, seq_len, vocab = logits.shape
+        n_tok = float(bsz * seq_len)
+        flat = logits.reshape(-1, vocab)
+        tgt = targets.reshape(-1)
+        shifted = flat - np.max(flat, axis=-1, keepdims=True)
+        exp_s = np.exp(shifted)
+        sum_exp = np.sum(exp_s, axis=-1, keepdims=True)
+        probs = exp_s / sum_exp
+        log_z = np.log(sum_exp[:, 0]) + np.max(flat, axis=-1)
+        ce = float(-np.mean(np.log(np.clip(probs[np.arange(len(tgt)), tgt], 1e-12, 1.0))))
+        z_val = float(np.mean(log_z * log_z) * z_loss_coeff)
+        total = ce + z_val
+
+        dlogits = probs.copy()
+        dlogits[np.arange(len(tgt)), tgt] -= 1.0
+        dlogits /= n_tok
+        dlogits += ((2.0 * z_loss_coeff / n_tok) * log_z[:, None]) * probs
+        dlogits = dlogits.reshape(bsz, seq_len, vocab)
+
+        assert model._cache is not None
+        input_ids, emb, h1, h2 = model._cache
+        h_norm = h2 * model.norm_w.data
+
+        def _backward(scale: float) -> None:
+            dl = dlogits * scale
+            g_lm = np.einsum("btv,btd->vd", dl, h_norm)
+            dh_norm = dl @ model.lm_head.data
+            g_norm = np.sum(dh_norm * h2, axis=(0, 1))
+            dh2 = dh_norm * model.norm_w.data
+            g_ffn = np.einsum("btd,btk->dk", dh2, h1)
+            dh1 = dh2 @ model.ffn_w.data
+            g_attn = np.einsum("btd,btk->dk", dh1, emb)
+            demb = dh1 @ model.attn_w.data
+            g_emb = np.zeros_like(model.tok_emb.data)
+            np.add.at(g_emb, input_ids, demb)
+
+            for param, grad in (
+                (model.lm_head, g_lm),
+                (model.norm_w, g_norm),
+                (model.ffn_w, g_ffn),
+                (model.attn_w, g_attn),
+                (model.tok_emb, g_emb),
+            ):
+                if param.grad is None:
+                    param.grad = grad.copy()
+                else:
+                    param.grad = param.grad + grad
+
+        return _NpScalarLoss(total, _backward), ce, z_val
+
+    monkeypatch.setattr(runner, "require_torch", lambda: _FakeTorch)
+    monkeypatch.setattr(
+        runner,
+        "build_mup_transformer_model",
+        lambda c: _NpDiffLM(vocab_size=16, dim=8, seed=_FakeTorch._seed),
+    )
+    monkeypatch.setattr(
+        runner,
+        "build_muon_optimizer",
+        lambda params, *, lr, **kw: _NpOpt(tuple(params), lr=lr),
+    )
+    monkeypatch.setattr(runner, "compute_lm_loss_with_z_loss", _np_loss_with_z)
+    monkeypatch.setattr(
+        runner,
+        "export_qat_bitllm_metadata",
+        lambda model: runner.QatBitllmExportReport(
+            quantized_layer_count=2,
+            total_params=sum(p.numel() for p in model.parameters()),
+            quantized_params=model.attn_w.numel() + model.ffn_w.numel(),
+            layer_scales={"blocks.0.attn.q_proj.weight": 0.1},
+            export_digest=HEX_A,
+        ),
+    )
+
+    rng = np.random.default_rng(1234)
+    full_batches = [
+        (
+            rng.integers(0, 16, size=(8, 6), dtype=np.int64),
+            rng.integers(0, 16, size=(8, 6), dtype=np.int64),
+        )
+        for _ in range(schedule.total_steps)
+    ]
+    micro_batches = [
+        (x[i * 2 : (i + 1) * 2].copy(), y[i * 2 : (i + 1) * 2].copy())
+        for x, y in full_batches
+        for i in range(4)
+    ]
+
+    summary_full = runner.run_pretraining_steps(
+        cfg,
+        schedule,
+        device="cpu",
+        batch_size=8,
+        seq_len=6,
+        seed=17,
+        batches=full_batches,
+        gradient_accumulation_steps=1,
+    )
+    summary_accum = runner.run_pretraining_steps(
+        cfg,
+        schedule,
+        device="cpu",
+        batch_size=2,
+        seq_len=6,
+        seed=17,
+        batches=micro_batches,
+        gradient_accumulation_steps=4,
+    )
+    assert summary_accum.gradient_accumulation_steps == 4
+    assert summary_full.lr_history == summary_accum.lr_history
+    assert summary_full.loss_history == pytest.approx(
+        summary_accum.loss_history, rel=1e-6, abs=1e-6
+    )
+    assert summary_full.z_loss_history == pytest.approx(
+        summary_accum.z_loss_history, rel=1e-6, abs=1e-7
+    )
+
+    # Sharding determinístico por rank/world_size no loop real de run_pretraining_steps()
+    summary_r0 = runner.run_pretraining_steps(
+        cfg,
+        schedule,
+        device="cpu",
+        batch_size=8,
+        seq_len=6,
+        seed=17,
+        batches=full_batches,
+        rank=0,
+        world_size=2,
+    )
+    summary_r0_repeat = runner.run_pretraining_steps(
+        cfg,
+        schedule,
+        device="cpu",
+        batch_size=8,
+        seq_len=6,
+        seed=17,
+        batches=full_batches,
+        rank=0,
+        world_size=2,
+    )
+    summary_r1 = runner.run_pretraining_steps(
+        cfg,
+        schedule,
+        device="cpu",
+        batch_size=8,
+        seq_len=6,
+        seed=17,
+        batches=full_batches,
+        rank=1,
+        world_size=2,
+    )
+    assert summary_r0.loss_history == summary_r0_repeat.loss_history
+    assert summary_r0.loss_history != summary_r1.loss_history
+    assert summary_r0.rank == 0 and summary_r0.world_size == 2
+    assert summary_r1.rank == 1 and summary_r1.world_size == 2

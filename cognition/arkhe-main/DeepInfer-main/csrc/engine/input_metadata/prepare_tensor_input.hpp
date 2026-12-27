@@ -1,12 +1,16 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <pybind11/pybind11.h>
 #include <set>
+#include <span>
 #include <string>
 #include <torch/extension.h>
 
+#include "../../tensor_boundary_utils.hpp"
 #include "../sequence.hpp"
 #include "block_load_plan.hpp"
 
@@ -59,7 +63,12 @@ BlockLoadPlan make_paged_block_load_plan(const PrepareArgs &args, int compress_r
 const std::vector<int> &get_engram_lookup_table();
 void set_engram_lookup_table(std::vector<int> lookup_table);
 
-void fill_engram_row(int32_t *out_row, int pos, const std::vector<int> &compressed, const std::vector<int> &last_next_n_token,
+/// Populates one row of ngram_token_ids.
+/// Preconditions (enforced fail-closed with TORCH_CHECK):
+///  - max_ngram_size >= 0 and out_row.size() >= static_cast<size_t>(max_ngram_size)
+///  - whenever s = pos - r >= compressed.size(), 0 <= s - compressed.size() < last_next_n_token.size()
+///  - when lookup_table is non-empty, 0 <= raw < lookup_table.size()
+void fill_engram_row(std::span<int32_t> out_row, int pos, const std::vector<int> &compressed, const std::vector<int> &last_next_n_token,
     const std::vector<int> &lookup_table, int max_ngram_size, int32_t engram_compressed_pad_token, int32_t image_sentinel);
 
 py::dict prepare_prompt_base(const PrepareArgs &args);

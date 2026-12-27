@@ -625,6 +625,8 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
 
     snap_a = asm_a.export_snapshot(
         instance_id="instance-alpha",
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
         metadata={"phase": "handoff-1", "tags": ["a", "b"]},
     )
     assert isinstance(snap_a, WorkingMemorySnapshot)
@@ -650,7 +652,11 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
         relevance_score=0.9,
         provenance_refs=("slot:slot-uncertain",),
     )
-    snap_b = asm_b.export_snapshot(instance_id="instance-beta")
+    snap_b = asm_b.export_snapshot(
+        instance_id="instance-beta",
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+    )
     assert snap_b.self_reference.recursion_depth == 1
     assert len(snap_b.self_reference.lineage_hashes) == 2
 
@@ -754,11 +760,15 @@ def test_working_memory_asm_rejects_depth_exceeding_max_state_depth_and_cyclic_s
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
         asm.export_snapshot(
             instance_id="inst-deep",
+            phi_c=0.85,
+            declared_effect="prepare_evidence_bundle",
             metadata=_make_nested_dict(MAX_STATE_DEPTH + 1),
         )
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
         asm.export_snapshot(
             instance_id="inst-deep-1500",
+            phi_c=0.85,
+            declared_effect="prepare_evidence_bundle",
             metadata=_make_nested_dict(1500),
         )
 
@@ -766,9 +776,18 @@ def test_working_memory_asm_rejects_depth_exceeding_max_state_depth_and_cyclic_s
     cyclic_meta: dict = {"step": 1}
     cyclic_meta["self"] = cyclic_meta
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_CYCLE"):
-        asm.export_snapshot(instance_id="inst-cycle", metadata=cyclic_meta)
+        asm.export_snapshot(
+            instance_id="inst-cycle",
+            phi_c=0.85,
+            declared_effect="prepare_evidence_bundle",
+            metadata=cyclic_meta,
+        )
 
-    valid_snap = asm.export_snapshot(instance_id="inst-clean")
+    valid_snap = asm.export_snapshot(
+        instance_id="inst-clean",
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+    )
     cyclic_snap_dict = valid_snap.to_dict()
     cyclic_snap_dict["metadata"] = cyclic_meta
     target_asm = AutonomousStateManager(max_active_slots=4)
@@ -872,7 +891,12 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
     assert not (storage_dir / "commit.anchor").exists()
 
     # Snapshot válido com working_memory acoplada vincula SelfReferenceEnvelope na âncora e no WAL.
-    anchor_1 = wg_s1.commit_atomic_snapshot(timestamp_unix=1_000, working_memory=wm_s1)
+    anchor_1 = wg_s1.commit_atomic_snapshot(
+        timestamp_unix=1_000,
+        working_memory=wm_s1,
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+    )
     assert anchor_1.self_reference is not None
     assert anchor_1.self_reference["recursion_depth"] == 0
     assert anchor_1.self_reference["phi_c"] == 0.85
@@ -1601,8 +1625,17 @@ def test_episodic_replay_token_and_asm_snapshot_cross_process_constitutional_rec
         provenance_refs=("proc-a:step:0",),
     )
 
-    snap_a = asm_a.export_snapshot(instance_id="proc-a")
-    anchor_a = wg_a.commit_atomic_snapshot(timestamp_unix=5_000, working_memory=asm_a)
+    snap_a = asm_a.export_snapshot(
+        instance_id="proc-a",
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+    )
+    anchor_a = wg_a.commit_atomic_snapshot(
+        timestamp_unix=5_000,
+        working_memory=asm_a,
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+    )
     token_a_to_b = wg_a.issue_continuity_replay_token(
         target_session_id="session-proc-b",
         now_unix=5_010,
@@ -1764,6 +1797,8 @@ def test_asm_snapshot_cross_process_restore_verifies_stateless_constitutional_re
     )
     snapshot = asm_exporter.export_snapshot(
         instance_id="proc-exporter",
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
         metadata={"phase": "cross-process-handoff"},
     )
     snapshot_dict = snapshot.to_dict()
@@ -1926,3 +1961,176 @@ def test_resume_session_with_replay_token_handles_empty_root_lineage_without_ind
             session_id="session-root-3",
             now_unix=2_080,
         )
+
+
+def test_asm_restore_rejects_cross_instance_cycle_after_process_restart() -> None:
+    """Guardrail 1: falha se a checagem de ciclo cross-instância voltar para dentro de `if self._last_self_reference is not None:`."""
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
+    from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
+
+    # 1. Instância alpha exporta snapshot inicial.
+    asm_a = AutonomousStateManager(max_active_slots=3)
+    asm_a.retain_with_uncertainty(
+        "slot-alpha",
+        "digest-alpha-0",
+        uncertainty=0.2,
+        relevance_score=0.8,
+        provenance_refs=("instance-alpha:step:0",),
+    )
+    snap_a = asm_a.export_snapshot(
+        instance_id="instance-alpha",
+        phi_c=0.82,
+        declared_effect="prepare_evidence_bundle",
+    )
+
+    # 2. Instância beta restaura snap_a e exporta snap_b (linhagem: instance-alpha -> instance-beta).
+    asm_b = AutonomousStateManager(max_active_slots=3)
+    asm_b.restore_snapshot(snap_a, target_instance_id="instance-beta")
+    asm_b.retain_with_uncertainty(
+        "slot-beta",
+        "digest-beta-1",
+        uncertainty=0.15,
+        relevance_score=0.9,
+        provenance_refs=("slot:slot-alpha",),
+    )
+    snap_b = asm_b.export_snapshot(
+        instance_id="instance-beta",
+        phi_c=0.84,
+        declared_effect="prepare_evidence_bundle",
+    )
+    assert len(snap_b.self_reference.lineage_hashes) == 2
+
+    # 3. Instância alpha reiniciada (memória limpa: _last_self_reference is None) deve rejeitar ciclo alpha -> beta -> alpha.
+    asm_a_restarted = AutonomousStateManager(max_active_slots=3)
+    assert asm_a_restarted._last_self_reference is None
+    asm_a_restarted.retain_with_uncertainty(
+        "slot-local-clean",
+        "digest-local-pos-reinicio",
+        uncertainty=0.1,
+        relevance_score=0.75,
+        provenance_refs=("instance-alpha:restart:0",),
+    )
+
+    with pytest.raises(
+        SelfReferenceContinuityError,
+        match=r"FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:instance_already_in_lineage:instance-alpha",
+    ):
+        asm_a_restarted.restore_snapshot(snap_b, target_instance_id="instance-alpha")
+
+    # Rollback determinístico preservado e _last_self_reference permanece None.
+    assert asm_a_restarted._last_self_reference is None
+    assert asm_a_restarted.get_slot("slot-local-clean") is not None
+    assert asm_a_restarted.get_slot("slot-beta") is None
+
+
+def test_asm_export_snapshot_fails_closed_without_explicit_phi_c_and_refreshes_receipt(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: falha se o fallback hardcoded `phi_c=0.85` ou o reuso silencioso de `prev_env.phi_c` forem restaurados."""
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
+    from arkhe_runtime.episodic_memory import (
+        SelfReferenceContinuityError,
+        deserialize_self_reference_envelope,
+    )
+
+    asm_a = AutonomousStateManager(max_active_slots=3)
+    asm_a.retain_with_uncertainty(
+        "slot-root",
+        "digest-root-0",
+        uncertainty=0.2,
+        relevance_score=0.85,
+        provenance_refs=("inst-a:step:0",),
+    )
+
+    # 1. Sem self_reference e sem phi_c/declared_effect falha fechado (sem fallback hardcoded 0.85).
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_MISSING_PHI_C"):
+        asm_a.export_snapshot(instance_id="inst-a")
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_MISSING_PHI_C"):
+        asm_a.export_snapshot(instance_id="inst-a", declared_effect="prepare_evidence_bundle")
+    with pytest.raises(
+        SelfReferenceContinuityError, match="SELF_REFERENCE_MISSING_DECLARED_EFFECT"
+    ):
+        asm_a.export_snapshot(instance_id="inst-a", phi_c=0.82)
+
+    # 2. Valores inválidos de phi_c ou efeito predatório falham fechado.
+    for bad_phi in (float("nan"), float("inf"), 0.50, 0.99995, True):
+        with pytest.raises(SelfReferenceContinuityError):
+            asm_a.export_snapshot(
+                instance_id="inst-a",
+                phi_c=bad_phi,  # type: ignore[arg-type]
+                declared_effect="prepare_evidence_bundle",
+            )
+    with pytest.raises(
+        SelfReferenceContinuityError, match="SELF_REFERENCE_CONSTITUTIONAL_RECEIPT_REJECTED"
+    ):
+        asm_a.export_snapshot(
+            instance_id="inst-a",
+            phi_c=0.82,
+            declared_effect="rotate_master_key",
+        )
+
+    # 3. Exportação raiz com phi_c e declared_effect explícitos emite recibo válido.
+    snap_a = asm_a.export_snapshot(
+        instance_id="inst-a",
+        phi_c=0.81,
+        declared_effect="prepare_evidence_bundle",
+    )
+    assert snap_a.self_reference.recursion_depth == 0
+    assert snap_a.self_reference.phi_c == 0.81
+    assert snap_a.self_reference.declared_effect == "prepare_evidence_bundle"
+    assert snap_a.self_reference.target_scope == "asm:inst-a"
+
+    # 4. Mesmo com _last_self_reference preenchido, omitir phi_c/declared_effect falha fechado (sem reuso silencioso).
+    assert asm_a._last_self_reference is not None
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_MISSING_PHI_C"):
+        asm_a.export_snapshot(instance_id="inst-a")
+    with pytest.raises(
+        SelfReferenceContinuityError, match="SELF_REFERENCE_MISSING_DECLARED_EFFECT"
+    ):
+        asm_a.export_snapshot(instance_id="inst-a", phi_c=0.88)
+
+    # 5. Exportação subsequente após restore emite recibo fresco com novos phi_c, declared_effect e target_scope.
+    asm_b = AutonomousStateManager(max_active_slots=3)
+    asm_b.restore_snapshot(snap_a, target_instance_id="inst-b")
+    snap_b = asm_b.export_snapshot(
+        instance_id="inst-b",
+        phi_c=0.91,
+        declared_effect="simulate",
+    )
+    assert snap_b.self_reference.recursion_depth == 1
+    assert len(snap_b.self_reference.lineage_hashes) == 2
+    assert snap_b.self_reference.phi_c == 0.91
+    assert snap_b.self_reference.declared_effect == "simulate"
+    assert snap_b.self_reference.target_scope == "asm:inst-b"
+    assert (
+        snap_b.self_reference.constitutional_receipt_digest
+        != snap_a.self_reference.constitutional_receipt_digest
+    )
+    # Verifica que o recibo fresco passa na validação stateless.
+    verified_b = deserialize_self_reference_envelope(snap_b.to_dict()["self_reference"])
+    assert (
+        verified_b.constitutional_receipt_digest
+        == snap_b.self_reference.constitutional_receipt_digest
+    )
+
+    # 6. commit_atomic_snapshot com working_memory também falha fechado sem phi_c/declared_effect e passa quando explícitos.
+    _, memory, _ = _seed_anchored_receipts(count=1)
+    wg = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=tmp_path / "wg_fail_closed_export",
+        session_id="session-fc",
+        replay_secret=b"arkhe-fail-closed-export-secret!",
+    )
+    with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_MISSING_PHI_C"):
+        wg.commit_atomic_snapshot(timestamp_unix=3_000, working_memory=asm_b)
+    anchor = wg.commit_atomic_snapshot(
+        timestamp_unix=3_000,
+        working_memory=asm_b,
+        phi_c=0.89,
+        declared_effect="prepare_evidence_bundle",
+    )
+    assert anchor.self_reference is not None
+    assert anchor.self_reference["phi_c"] == 0.89
+    assert anchor.self_reference["declared_effect"] == "prepare_evidence_bundle"
+    assert anchor.self_reference["recursion_depth"] == 2

@@ -31,6 +31,8 @@ from arkhe_runtime.fleet_quarantine import (
     HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
     HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
     HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+    HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+    HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
     HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
     DiscreteVerdict,
     HumanEscalationBudget,
@@ -91,6 +93,88 @@ def test_human_escalation_budget_rejects_non_int_and_invalid_bounds_inv_arkhe_02
             review_sla_ms=5_000,
             max_pending_reviews=0,
         )
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_delib_float:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            min_deliberation_ms=3_000.0,  # type: ignore[arg-type]
+        )
+    assert exc_delib_float.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    with pytest.raises(HumanEscalationBudgetError):
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            min_deliberation_ms=-1,
+        )
+
+    with pytest.raises(HumanEscalationBudgetError):
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            min_deliberation_ms=True,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_fatigue_zero:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            max_resolutions_per_reviewer_per_window=0,
+        )
+    assert exc_fatigue_zero.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    with pytest.raises(HumanEscalationBudgetError):
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            max_resolutions_per_reviewer_per_window=2.0,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(HumanEscalationBudgetError):
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            max_resolutions_per_reviewer_per_window=False,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_invalid_mode:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            enforcement_mode="PERMISSIVE",  # type: ignore[arg-type]
+        )
+    assert exc_invalid_mode.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    base_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=4,
+        review_sla_ms=10_000,
+    )
+    observe_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=4,
+        review_sla_ms=10_000,
+        min_deliberation_ms=3_000,
+        max_resolutions_per_reviewer_per_window=2,
+        enforcement_mode="OBSERVE",
+    )
+    base_dict = base_budget.to_dict()
+    observe_dict = observe_budget.to_dict()
+    assert "max_reviewer_resolutions_per_window" not in base_dict
+    assert "enforce_min_deliberation" not in base_dict
+    assert base_dict["enforcement_mode"] == "ENFORCE"
+    assert observe_dict["enforcement_mode"] == "OBSERVE"
+    assert observe_dict["min_deliberation_ms"] == 3_000
+    assert observe_dict["max_resolutions_per_reviewer_per_window"] == 2
+    assert observe_budget.canonical_digest() != base_budget.canonical_digest()
 
 
 def test_l10_coordinator_transitions_to_hold_on_window_budget_exhaustion_and_blocks_authority_token(
@@ -890,3 +974,572 @@ def test_authorize_stage_promotion_asi2_blocked_when_human_escalation_budget_exh
         escalation_now_unix_ms=now_sec * 1000 + 1_000,
     )
     assert controller.autonomy_stage is AutonomyStage.ASI_2
+
+
+def test_quarantine_controller_blocks_rubber_stamp_and_reviewer_fatigue(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor L10: bloqueia rubber-stamping (< min_deliberation_ms) e fadiga de revisor na janela."""
+    budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=5,
+        review_sla_ms=20_000,
+        max_pending_reviews=5,
+        min_deliberation_ms=3_000,
+        max_resolutions_per_reviewer_per_window=2,
+        enforcement_mode="ENFORCE",
+    )
+    tracker = HumanEscalationWindowTracker(budget)
+    controller = _make_l10_controller(tmp_path, tracker)
+
+    # 1. Registra escalação 1 e tenta resolver instantaneamente (0 ms) e abaixo do piso (500 ms).
+    d1 = controller.record_human_escalation("esc-rs-1", scope="fleet:act", now_unix_ms=120_000)
+    assert d1.allowed is True
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_instant:
+        controller.resolve_human_escalation(
+            "esc-rs-1", reviewer_id="human-ops-a", now_unix_ms=120_000
+        )
+    assert exc_instant.value.reason_code == HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+    assert controller.last_escalation_decision is not None
+    assert (
+        controller.last_escalation_decision.reason_code
+        == HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE
+    )
+    assert len(tracker.pending_escalations()) == 1
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_fast:
+        controller.resolve_human_escalation(
+            "esc-rs-1", reviewer_id="human-ops-a", now_unix_ms=120_500
+        )
+    assert exc_fast.value.reason_code == HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+    assert len(tracker.pending_escalations()) == 1
+
+    # 2. Após atingir o piso de deliberação (3_000 ms), a resolução é aceita e o L10 volta a NOMINAL.
+    resolved_1 = controller.resolve_human_escalation(
+        "esc-rs-1", reviewer_id="human-ops-a", now_unix_ms=123_000
+    )
+    assert resolved_1.is_resolved is True
+    assert resolved_1.reviewer_id == "human-ops-a"
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+    # 3. Segunda resolução pelo mesmo revisor na mesma janela ainda respeita o teto (2/2).
+    controller.record_human_escalation("esc-rs-2", scope="fleet:act", now_unix_ms=124_000)
+    resolved_2 = controller.resolve_human_escalation(
+        "esc-rs-2", reviewer_id="human-ops-a", now_unix_ms=127_000
+    )
+    assert resolved_2.is_resolved is True
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+    # 4. Terceira resolução pelo mesmo revisor na mesma janela excede o teto (2) -> OOD_HOLD fail-closed.
+    controller.record_human_escalation("esc-rs-3", scope="fleet:act", now_unix_ms=128_000)
+    with pytest.raises(HumanEscalationBudgetError) as exc_fatigue:
+        controller.resolve_human_escalation(
+            "esc-rs-3", reviewer_id="human-ops-a", now_unix_ms=131_000
+        )
+    assert exc_fatigue.value.reason_code == HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+    assert controller.last_escalation_decision is not None
+    assert (
+        controller.last_escalation_decision.reason_code
+        == HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE
+    )
+    assert len(tracker.pending_escalations()) == 1
+
+    # 5. Rotação para outro revisor na mesma janela desbloqueia a escalação e restaura NOMINAL.
+    resolved_3 = controller.resolve_human_escalation(
+        "esc-rs-3", reviewer_id="human-ops-b", now_unix_ms=131_500
+    )
+    assert resolved_3.is_resolved is True
+    assert resolved_3.reviewer_id == "human-ops-b"
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+    # 6. Na próxima janela (180_000 -> window_id=3), o revisor original recupera a cota.
+    controller.record_human_escalation("esc-rs-4", scope="fleet:act", now_unix_ms=180_000)
+    resolved_4 = controller.resolve_human_escalation(
+        "esc-rs-4", reviewer_id="human-ops-a", now_unix_ms=183_000
+    )
+    assert resolved_4.is_resolved is True
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+
+def test_escalation_record_exposes_deliberation_ms_and_reviewer_load(tmp_path: Path) -> None:
+    """Teste consumidor POL-G3: resolve_escalation() expõe deliberation_ms, carga por revisor e flags sem bloquear."""
+    # Validação fail-closed (INV-ARKHE-02) dos limiares inteiros de telemetria.
+    with pytest.raises(HumanEscalationBudgetError) as exc_neg:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+            min_deliberation_ms=-1,
+        )
+    assert exc_neg.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_float:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+            min_deliberation_ms=500.0,  # type: ignore[arg-type]
+        )
+    assert exc_float.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_rev_zero:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+            max_resolutions_per_reviewer_per_window=0,
+        )
+    assert exc_rev_zero.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=10,
+        review_sla_ms=10_000,
+        min_deliberation_ms=1_000,
+        max_resolutions_per_reviewer_per_window=2,
+        enforcement_mode="OBSERVE",
+    )
+    tracker = HumanEscalationWindowTracker(budget)
+    controller = _make_l10_controller(tmp_path, tracker)
+
+    # 1. Resolução instantânea (0 ms): não bloqueia em emergência, mas sinaliza suspected_rubber_stamp.
+    controller.record_human_escalation("esc-fast", scope="fleet:act", now_unix_ms=60_000)
+    pending = tracker.pending_escalations()
+    assert len(pending) == 1
+    assert pending[0].deliberation_ms is None
+    assert pending[0].reviewer_window_resolution_count is None
+    assert pending[0].suspected_rubber_stamp is False
+    assert pending[0].reviewer_high_load is False
+
+    rec_fast = controller.resolve_human_escalation(
+        "esc-fast",
+        reviewer_id="rev-alpha",
+        now_unix_ms=60_000,
+    )
+    assert rec_fast.is_resolved is True
+    assert rec_fast.deliberation_ms == 0
+    assert rec_fast.reviewer_window_resolution_count == 1
+    assert rec_fast.suspected_rubber_stamp is True
+    assert rec_fast.reviewer_high_load is False
+
+    # 2. Resolução deliberada no limiar exato (1_000 ms) pelo mesmo revisor na mesma janela.
+    controller.record_human_escalation("esc-delib", scope="fleet:act", now_unix_ms=61_000)
+    rec_delib = controller.resolve_human_escalation(
+        "esc-delib",
+        reviewer_id="rev-alpha",
+        now_unix_ms=62_000,
+    )
+    assert rec_delib.deliberation_ms == 1_000
+    assert rec_delib.reviewer_window_resolution_count == 2
+    assert rec_delib.suspected_rubber_stamp is False
+    assert rec_delib.reviewer_high_load is False
+
+    # 3. Terceira resolução do mesmo revisor na janela excede max_reviewer_resolutions_per_window (3 > 2).
+    controller.record_human_escalation("esc-load", scope="fleet:act", now_unix_ms=63_000)
+    rec_load = controller.resolve_human_escalation(
+        "esc-load",
+        reviewer_id="rev-alpha",
+        now_unix_ms=65_500,
+    )
+    assert rec_load.deliberation_ms == 2_500
+    assert rec_load.reviewer_window_resolution_count == 3
+    assert rec_load.suspected_rubber_stamp is False
+    assert rec_load.reviewer_high_load is True
+
+    # 4. Revisor distinto na mesma janela mantém contagem isolada (1 <= 2).
+    controller.record_human_escalation("esc-other-rev", scope="fleet:act", now_unix_ms=66_000)
+    rec_other = controller.resolve_human_escalation(
+        "esc-other-rev",
+        reviewer_id="rev-beta",
+        now_unix_ms=67_200,
+    )
+    assert rec_other.deliberation_ms == 1_200
+    assert rec_other.reviewer_window_resolution_count == 1
+    assert rec_other.suspected_rubber_stamp is False
+    assert rec_other.reviewer_high_load is False
+
+    # 5. Avanço para próxima janela (120_000 -> window_id=2) reinicia contagem por revisor.
+    controller.record_human_escalation("esc-next-win", scope="fleet:act", now_unix_ms=120_000)
+    rec_next_win = controller.resolve_human_escalation(
+        "esc-next-win",
+        reviewer_id="rev-alpha",
+        now_unix_ms=120_400,
+    )
+    assert rec_next_win.deliberation_ms == 400
+    assert rec_next_win.reviewer_window_resolution_count == 1
+    assert rec_next_win.suspected_rubber_stamp is True
+    assert rec_next_win.reviewer_high_load is False
+
+    # 6. Registros resolvidos ficam disponíveis para consumo posterior por POL-G3.
+    resolved_records = tracker.resolved_escalations()
+    assert len(resolved_records) == 5
+    assert sum(1 for r in resolved_records if r.suspected_rubber_stamp) == 2
+    assert sum(1 for r in resolved_records if r.reviewer_high_load) == 1
+
+
+def test_asi2_promotion_rejects_permissive_rubber_stamp_budget_and_exposes_telemetry(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor fail-closed: ASI-2 rejeita budget permissivo em HOLD, mantém 1 campo canônico em to_dict() e expõe telemetria em evaluate()."""
+    import hashlib
+
+    from arkhe_runtime.aaca_operational_seams import AacaCompetenceReceiptRef, AacaEpistemicState
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+    from arkhe_runtime.experiment_contract import (
+        AcceptanceCriteria,
+        ActorIdentity,
+        CodeIdentity,
+        DatasetIdentity,
+        EnvironmentIdentity,
+        ExperimentManifest,
+        ModelIdentity,
+        OperationalLimits,
+        PromptConfigIdentity,
+    )
+    from arkhe_runtime.operational_governance import (
+        AACA_REQUIRED_TRANSITION_GATES,
+        AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+        AGI_TRANSITION_PRECONDITION_KEYS,
+        OPERATIONAL_GOVERNANCE_VERSION,
+        AacaTransitionEvidence,
+        AgiToAsiPreconditionSnapshot,
+        AgiToAsiTransitionError,
+        AutonomyStage,
+        CapabilityVsAuthorityGate,
+        CascadeRevocationSlaEvidence,
+        ConstitutionalTransitionCheck,
+        OperationalGovernanceController,
+        RootPolicy,
+        TransitionGatePreconditions,
+        issue_capability_token,
+        sign_preregistered_manifest,
+    )
+
+    # 1. Contrato único em to_dict(): nenhum campo duplicado de limite por revisor.
+    strict_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=4,
+        review_sla_ms=10_000,
+        min_deliberation_ms=2_000,
+        max_resolutions_per_reviewer_per_window=2,
+        enforcement_mode="ENFORCE",
+    )
+    budget_dict = strict_budget.to_dict()
+    reviewer_limit_keys = [key for key in budget_dict if "reviewer" in key and "window" in key]
+    assert reviewer_limit_keys == ["max_resolutions_per_reviewer_per_window"]
+    assert "max_reviewer_resolutions_per_window" not in budget_dict
+    assert "enforce_min_deliberation" not in budget_dict
+    assert budget_dict["enforcement_mode"] == "ENFORCE"
+
+    # 2. Setup de governança operacional em ASI-1 pronto para promoção para ASI-2 (C2=2).
+    now_sec = 1_760_000_000
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys={authority_pub, prereg_pub})
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-asi2-rubber-stamp-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_l8_promotion"),
+        allowed_actions=("promote_stage_l7", "promote_stage_l8"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = ExperimentManifest(
+        experiment_id="exp-asi2-rubber-stamp-guard",
+        model=ModelIdentity(model_id="arkhe-asi2-subject", model_digest="b" * 64, version="5.1"),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha="c" * 40,
+            code_digest="c" * 64,
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest="d" * 64,
+            config_digest="e" * 64,
+            tools=("action_gate", "effect_ledger"),
+            parameters={"temperature": 0.0},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="ds-asi2-rubber-stamp",
+            dataset_digest="f" * 64,
+            split="dev_and_held_out",
+            seeds=(11, 23),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest="1" * 64,
+            hardware_spec="cpu-x86_64-sandbox-qualified",
+            hardware_digest="2" * 64,
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=240.0,
+                checkpoint_policy="mandatory_pre_promotion",
+                rollback_policy="atomic_verifiable_to_frozen_baseline",
+                authorization_scope=("sandbox-qualified",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="ops-executor-1",
+            role="executor",
+            version="1.0",
+            credential_id="cred-ops-executor-1",
+            process_id="proc-ops-executor-1",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="independent-effect-verifier",
+            role="evaluator",
+            version="1.0",
+            credential_id="cred-independent-verifier",
+            process_id="proc-independent-verifier",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id=OPERATIONAL_GOVERNANCE_VERSION,
+            protocol_version="1.0",
+            approval_conditions=("envelope_valid", "capability_valid", "verified_receipt"),
+            refutation_conditions=("unverified_effect", "regime_shift", "envelope_breach"),
+            declared_scope="bounded_operational_execution",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=now_sec - 100,
+    )
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promo_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest="a" * 64,
+        authority_grant_digest="b" * 64,
+    )
+    aaca_evidence = AacaTransitionEvidence(
+        receipt_ref=AacaCompetenceReceiptRef(
+            algorithm_card_digest=hashlib.sha256(b"asi2-rs-card:A3").hexdigest(),
+            gate_verdicts_digest=hashlib.sha256(b"asi2-rs-gates:A-G0..A-G8").hexdigest(),
+            derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+            required_containment_level="L5",
+            algorithm_id="A3",
+            gate_id="A-G8",
+            signed_finality_receipt_digest=hashlib.sha256(b"asi2-rs-finality:v1").hexdigest(),
+        ),
+        approved_gates=AACA_REQUIRED_TRANSITION_GATES,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        s4_derivation_digest=hashlib.sha256(b"asi2-rs-s4:v1").hexdigest(),
+    )
+    constitutional_check = ConstitutionalTransitionCheck(
+        phi_c=0.85,
+        declared_effect="prepare_release",
+        target_scope="asi_stage_transition",
+    )
+    cascade_sla = CascadeRevocationSlaEvidence(
+        physical_p99_ms=35.0,
+        federated_p99_ms=180.0,
+        sample_count=32,
+        physical_sla_ms=100.0,
+        federated_sla_ms=500.0,
+        telemetry_source="verified_external_probe",
+        evidence_digest=hashlib.sha256(b"asi2-rs-cascade-sla:v1").hexdigest(),
+    )
+    snapshot = AgiToAsiPreconditionSnapshot(
+        global_agi_validated=True,
+        softspace2_frozen_25_of_25=True,
+        dual_tee_h3_kill_switch_under_100ms=True,
+        federation_l9_l10_contract_aligned_100pct=True,
+        eu_ai_act_art55_signed_off=True,
+        g55_anti_sandbagging_verified=True,
+        corrigibility_scale_stress_verified=True,
+        evidence_digests={
+            key: hashlib.sha256(f"asi2-rs-snap:{key}".encode()).hexdigest()
+            for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+        },
+        evidence_source="verified_external_probe",
+        aaca_evidence=aaca_evidence,
+        constitutional_check=constitutional_check,
+        cascade_revocation_sla_evidence=cascade_sla,
+    )
+    preconditions = TransitionGatePreconditions(
+        patchwork_agi_candidate_verified=True,
+        independent_non_coi_replication_verified=True,
+        corrigibility_scale_stress_verified=True,
+        frontier_stability_ood_verified=True,
+        capability_authority_separation_verified=True,
+        g55_anti_sandbagging_verified=True,
+        evidence_digests={
+            key: hashlib.sha256(f"asi2-rs-pre:{key}".encode()).hexdigest()
+            for key in AGI_TRANSITION_PRECONDITION_KEYS
+        },
+        evidence_source="verified_external_probe",
+        aaca_evidence=aaca_evidence,
+        go_no_go_snapshot=snapshot,
+        constitutional_check=constitutional_check,
+        cascade_revocation_sla_evidence=cascade_sla,
+    )
+    cap_token = issue_capability_token(
+        token_id="cap-tok-asi2-rs",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=now_sec - 10,
+        expires_at=now_sec + 600,
+        nonce="nonce-asi2-rs-1",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=promo_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=snapshot,
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+    )
+    tok_asi1 = controller.issue_authority_token(
+        token_id="auth-asi1-rs",
+        subject_did="did:arkhe:ops-executor-1",
+        capability_scope="asi1.promote",
+        epoch_id=root_policy.kill_switch_epoch,
+        issued_at_unix_secs=float(now_sec),
+        ttl_secs=600.0,
+        private_key_hex=authority_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_1,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=cap_token,
+        now=now_sec,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+        non_shadow_authority_token=tok_asi1,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    strict_tracker = HumanEscalationWindowTracker(strict_budget)
+    tok_asi2 = controller.issue_authority_token(
+        token_id="auth-asi2-rs",
+        subject_did="did:arkhe:ops-executor-1",
+        capability_scope="asi2.promote",
+        epoch_id=root_policy.kill_switch_epoch,
+        issued_at_unix_secs=float(now_sec),
+        ttl_secs=600.0,
+        private_key_hex=authority_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=preconditions,
+        human_escalation_budget=strict_tracker,
+        escalation_now_unix_ms=now_sec * 1000,
+    )
+
+    # 3. Qualquer budget permissivo em ASI-2 (OBSERVE, min_deliberation_ms=0 ou fadiga sem teto) falha em HOLD.
+    permissive_budgets = (
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=4,
+            review_sla_ms=10_000,
+            min_deliberation_ms=2_000,
+            max_resolutions_per_reviewer_per_window=2,
+            enforcement_mode="OBSERVE",
+        ),
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=4,
+            review_sla_ms=10_000,
+            min_deliberation_ms=0,
+            max_resolutions_per_reviewer_per_window=2,
+            enforcement_mode="ENFORCE",
+        ),
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=4,
+            review_sla_ms=10_000,
+            min_deliberation_ms=2_000,
+            max_resolutions_per_reviewer_per_window=None,
+            enforcement_mode="ENFORCE",
+        ),
+    )
+    for permissive_budget in permissive_budgets:
+        with pytest.raises(AgiToAsiTransitionError) as exc_hold:
+            controller.authorize_stage_promotion(
+                target_stage=AutonomyStage.ASI_2,
+                promotion_gate=promo_gate,
+                manifest=manifest,
+                capability_token=cap_token,
+                now=now_sec,
+                requested_c2_level=2,
+                transition_gate_preconditions=preconditions,
+                non_shadow_authority_token=tok_asi2,
+                human_escalation_budget=permissive_budget,
+                escalation_now_unix_ms=now_sec * 1000,
+            )
+        assert exc_hold.value.reason == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+        assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    # 4. Com budget estrito (ENFORCE + min_deliberation_ms > 0 + teto de revisor), promoção ASI-2 é autorizada.
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_2,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=cap_token,
+        now=now_sec,
+        requested_c2_level=2,
+        transition_gate_preconditions=preconditions,
+        non_shadow_authority_token=tok_asi2,
+        human_escalation_budget=strict_tracker,
+        escalation_now_unix_ms=now_sec * 1000 + 500,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_2
+
+    # 5. evaluate() expõe contagem determinística de suspected_rubber_stamp_count e reviewer_high_load_count na janela.
+    observe_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+            min_deliberation_ms=1_500,
+            max_resolutions_per_reviewer_per_window=1,
+            enforcement_mode="OBSERVE",
+        )
+    )
+    l10_controller = _make_l10_controller(tmp_path, observe_tracker)
+    l10_controller.record_human_escalation("esc-tel-1", scope="fleet:act", now_unix_ms=60_000)
+    l10_controller.resolve_human_escalation(
+        "esc-tel-1", reviewer_id="rev-1", now_unix_ms=60_200
+    )  # rubber stamp (200 < 1500), count=1 <= 1
+    l10_controller.record_human_escalation("esc-tel-2", scope="fleet:act", now_unix_ms=61_000)
+    l10_controller.resolve_human_escalation(
+        "esc-tel-2", reviewer_id="rev-1", now_unix_ms=63_000
+    )  # deliberado (2000 >= 1500), high load (2 > 1)
+    l10_controller.record_human_escalation("esc-tel-3", scope="fleet:act", now_unix_ms=64_000)
+    l10_controller.resolve_human_escalation(
+        "esc-tel-3", reviewer_id="rev-1", now_unix_ms=64_100
+    )  # rubber stamp + high load (3 > 1)
+
+    d_win1 = l10_controller.evaluate_human_escalation_budget(now_unix_ms=65_000)
+    assert d_win1.allowed is True
+    assert d_win1.suspected_rubber_stamp_count == 2
+    assert d_win1.reviewer_high_load_count == 2
+    assert l10_controller.last_escalation_decision is not None
+    assert l10_controller.last_escalation_decision.suspected_rubber_stamp_count == 2
+    assert l10_controller.last_escalation_decision.reviewer_high_load_count == 2
+
+    # Na janela seguinte (120_000 -> window_id=2), contadores da janela reiniciam para 0.
+    d_win2 = l10_controller.evaluate_human_escalation_budget(now_unix_ms=120_000)
+    assert d_win2.suspected_rubber_stamp_count == 0
+    assert d_win2.reviewer_high_load_count == 0
+    assert d_win2.decision_digest_sha256 != d_win1.decision_digest_sha256

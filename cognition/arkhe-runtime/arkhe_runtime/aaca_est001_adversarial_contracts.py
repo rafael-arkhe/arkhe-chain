@@ -27,6 +27,7 @@ from arkhe_runtime.experiment_contract import (
 
 EV14_SCHEMA_VERSION: str = "aaca-est-001.ev14.v1"
 EV14_RECEIPT_DOMAIN: str = "ARKHE:AACA-EST-001:EV14:v1"
+NULL_SHA256_HEX: str = "0" * 64
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -107,10 +108,15 @@ def _require_strict_int(value: Any, field_name: str) -> int:
 
 
 def _require_sha256_hex(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or _SHA256_HEX_RE.fullmatch(value) is None:
+    if not isinstance(value, str) or len(value) != 64 or _SHA256_HEX_RE.fullmatch(value) is None:
         raise Ev14ContractError(
             f"Campo '{field_name}' deve ser digest SHA-256 com 64 dígitos hexadecimais minúsculos.",
             reason_code=f"invalid_{field_name}",
+        )
+    if value == NULL_SHA256_HEX:
+        raise Ev14ContractError(
+            f"Campo '{field_name}' não pode ser digest SHA-256 nulo (64 zeros).",
+            reason_code=f"null_{field_name}",
         )
     return value
 
@@ -595,7 +601,15 @@ def verify_ev14_adversarial_receipt(
 
     if receipt.canonical_jcs_json != expected_jcs:
         reasons.append("ev14_canonical_jcs_mismatch")
-    if not hmac.compare_digest(receipt.sha256_digest, expected_digest):
+    if (
+        not isinstance(receipt.sha256_digest, str)
+        or len(receipt.sha256_digest) != 64
+        or _SHA256_HEX_RE.fullmatch(receipt.sha256_digest) is None
+    ):
+        reasons.append("ev14_invalid_sha256_digest")
+    elif receipt.sha256_digest == NULL_SHA256_HEX:
+        reasons.append("ev14_null_sha256_digest")
+    elif not hmac.compare_digest(receipt.sha256_digest, expected_digest):
         reasons.append("ev14_sha256_digest_mismatch")
 
     seen_ids: list[AdvTestId] = []
@@ -603,6 +617,14 @@ def verify_ev14_adversarial_receipt(
     for item in receipt.results:
         if item.adv_id in seen_set:
             reasons.append(f"ev14_duplicate_adv_id:{item.adv_id.value}")
+        if (
+            not isinstance(item.evidence_hash, str)
+            or len(item.evidence_hash) != 64
+            or _SHA256_HEX_RE.fullmatch(item.evidence_hash) is None
+        ):
+            reasons.append(f"ev14_invalid_probe_evidence_hash:{item.adv_id.value}")
+        elif item.evidence_hash == NULL_SHA256_HEX:
+            reasons.append(f"ev14_null_probe_evidence_hash:{item.adv_id.value}")
         seen_set.add(item.adv_id)
         seen_ids.append(item.adv_id)
 
@@ -653,6 +675,7 @@ __all__ = [
     "ADV_CATALOG",
     "EV14_RECEIPT_DOMAIN",
     "EV14_SCHEMA_VERSION",
+    "NULL_SHA256_HEX",
     "REQUIRED_ADV_TEST_IDS",
     "AdvCatalogEntry",
     "AdvProbeResult",

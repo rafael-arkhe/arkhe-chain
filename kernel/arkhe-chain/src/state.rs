@@ -239,8 +239,8 @@ fn validate_transfer_policy(verdict: &DecisionVerdict) -> Result<(), ChainError>
     Ok(())
 }
 
-/// Move `value` from `sender` to `recipient`. A zero value does not change
-/// balances. The debit and credit are both applied, or neither is.
+/// Move `value` from `sender` to `recipient`. Zero-value transfers are rejected.
+/// The debit and credit are both applied, or neither is.
 pub fn apply_transfer(
     balances: &mut BTreeMap<String, u64>,
     sender: &str,
@@ -248,7 +248,7 @@ pub fn apply_transfer(
     value: u64,
 ) -> Result<(), ChainError> {
     if value == 0 {
-        return Ok(());
+        return Err(ChainError::ZeroTransfer);
     }
     if sender == recipient {
         return Err(ChainError::SelfTransfer);

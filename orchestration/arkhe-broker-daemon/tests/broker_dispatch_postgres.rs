@@ -297,3 +297,171 @@ async fn claim_uses_partial_indexes_and_batch_expires_leases() {
     runtime.close().await;
     pool.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires ARKHE_TEST_BROKER_ADMIN_DATABASE_URL or ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL pointing only to a disposable PostgreSQL cluster"]
+async fn risk_ledger_hot_paths_use_partial_indexes() {
+    let (pool, runtime, _runtime_url) = setup_test_db().await;
+    let tenant = "broker-risk-perf-tenant";
+    let channel_id = "pix-br";
+    let currency = "BRL";
+    let window_seconds: i64 = 3600;
+    let current_window_start: i64 = 1_766_800_800;
+
+    // Popula histórico append-only (entradas RELEASED na janela atual e SETTLED em janelas antigas)
+    // para garantir que o planejador do PostgreSQL escolha os índices parciais.
+    let mut tx = pool.begin().await.unwrap();
+    arkhe_sql::tenant::set_tenant(&mut tx, tenant)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO broker_ap2_risk_ledger(
+             tenant_id, channel_id, currency, operation_id, requested_by,
+             amount_minor, status, window_start_unix, window_seconds
+         )
+         SELECT $1, $2, $3, decode(lpad(to_hex(i), 64, '0'), 'hex'), 'hist-actor',
+                1000, 'RELEASED', $4, $5
+         FROM generate_series(1, 5000) AS i",
+    )
+    .bind(tenant)
+    .bind(channel_id)
+    .bind(currency)
+    .bind(current_window_start)
+    .bind(window_seconds)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO broker_ap2_risk_ledger(
+             tenant_id, channel_id, currency, operation_id, requested_by,
+             amount_minor, status, window_start_unix, window_seconds
+         )
+         SELECT $1, $2, $3, decode(lpad(to_hex(10000 + i), 64, '0'), 'hex'), 'hist-actor',
+                2500, 'SETTLED', $4 - ($5 * (1 + (i % 100))), $5
+         FROM generate_series(1, 5000) AS i",
+    )
+    .bind(tenant)
+    .bind(channel_id)
+    .bind(currency)
+    .bind(current_window_start)
+    .bind(window_seconds)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let active_reserved_op = Digest32([0x66; 32]);
+    let active_settled_op = Digest32([0x77; 32]);
+    sqlx::query(
+        "INSERT INTO broker_ap2_risk_ledger(
+             tenant_id, channel_id, currency, operation_id, requested_by,
+             amount_minor, status, window_start_unix, window_seconds
+         ) VALUES
+             ($1, $2, $3, $4, 'active-actor', 1500, 'RESERVED', $6, $7),
+             ($1, $2, $3, $5, 'active-actor', 2000, 'SETTLED', $6, $7)",
+    )
+    .bind(tenant)
+    .bind(channel_id)
+    .bind(currency)
+    .bind(active_reserved_op.0.as_slice())
+    .bind(active_settled_op.0.as_slice())
+    .bind(current_window_start)
+    .bind(window_seconds)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    sqlx::query("VACUUM ANALYZE broker_ap2_risk_ledger")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Hot path 1: agregação de exposição da janela (reserve_exposure / current_exposure).
+    {
+        let mut tx = runtime.begin().await.unwrap();
+        sqlx::query("SET LOCAL ROLE arkhe_broker_execute")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        arkhe_sql::tenant::set_tenant(&mut tx, tenant)
+            .await
+            .unwrap();
+        let rows = sqlx::query(
+            "EXPLAIN (ANALYZE, BUFFERS)
+             SELECT
+                 COALESCE(SUM(CASE WHEN status = 'RESERVED' THEN amount_minor ELSE 0 END), 0)::bigint,
+                 COALESCE(SUM(CASE WHEN status = 'SETTLED' THEN amount_minor ELSE 0 END), 0)::bigint
+              FROM broker_ap2_risk_ledger
+              WHERE tenant_id = arkhe_assert_tenant()
+                AND channel_id = $1
+                AND currency = $2
+                AND window_start_unix = $3
+                AND window_seconds = $4
+                AND status IN ('RESERVED', 'SETTLED')",
+        )
+        .bind(channel_id)
+        .bind(currency)
+        .bind(current_window_start)
+        .bind(window_seconds)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        let plan: String = rows
+            .iter()
+            .map(|r| r.get::<String, _>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !plan.contains("Seq Scan"),
+            "risk_ledger_window_exposure escolheu Seq Scan em vez do índice parcial:\n{plan}"
+        );
+        assert!(
+            plan.contains("idx_broker_ap2_risk_ledger_window_exposure"),
+            "risk_ledger_window_exposure não utilizou idx_broker_ap2_risk_ledger_window_exposure:\n{plan}"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    // Hot path 2: reconciliação por operation_id (reconcile_succeeded / reconcile_failed).
+    {
+        let mut tx = runtime.begin().await.unwrap();
+        sqlx::query("SET LOCAL ROLE arkhe_broker_execute")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        arkhe_sql::tenant::set_tenant(&mut tx, tenant)
+            .await
+            .unwrap();
+        let rows = sqlx::query(
+            "EXPLAIN (ANALYZE, BUFFERS)
+             UPDATE broker_ap2_risk_ledger
+              SET status = 'SETTLED',
+                  updated_at = clock_timestamp()
+              WHERE tenant_id = arkhe_assert_tenant()
+                AND operation_id = $1
+                AND status = 'RESERVED'",
+        )
+        .bind(active_reserved_op.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        let plan: String = rows
+            .iter()
+            .map(|r| r.get::<String, _>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !plan.contains("Seq Scan"),
+            "risk_ledger_reconcile_reserved_op escolheu Seq Scan em vez do índice parcial:\n{plan}"
+        );
+        assert!(
+            plan.contains("idx_broker_ap2_risk_ledger_reserved_op"),
+            "risk_ledger_reconcile_reserved_op não utilizou idx_broker_ap2_risk_ledger_reserved_op:\n{plan}"
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    runtime.close().await;
+    pool.close().await;
+}
