@@ -18,6 +18,10 @@ use std::time::Duration;
 
 /// Limite máximo de bytes aceito para respostas JSON do provedor Azure OpenAI.
 pub const MAX_AZURE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Janela de contexto padrão (Stage 3 KV) em tokens para o provedor Azure OpenAI.
+pub const DEFAULT_AZURE_MAX_CONTEXT_TOKENS: u32 = 8_192;
+/// Limite padrão de tokens de saída em respostas do provedor Azure OpenAI.
+pub const DEFAULT_AZURE_MAX_OUTPUT_TOKENS: u32 = 512;
 
 #[derive(Clone)]
 pub struct AzureOpenAiProvider {
@@ -27,6 +31,8 @@ pub struct AzureOpenAiProvider {
     embedding_deployment: String,
     api_version: String,
     api_key: String,
+    max_context_tokens: u32,
+    max_output_tokens: u32,
 }
 
 #[derive(Serialize)]
@@ -56,12 +62,16 @@ struct ChatResponse {
 
 #[derive(Deserialize)]
 struct Choice {
+    #[allow(dead_code)]
+    finish_reason: Option<String>,
     message: ResponseMessage,
 }
 
 #[derive(Deserialize)]
 struct ResponseMessage {
-    content: String,
+    content: Option<String>,
+    #[allow(dead_code)]
+    tool_calls: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -116,6 +126,8 @@ impl AzureOpenAiProvider {
             embedding_deployment: deployment.into(),
             api_version: api_version.into(),
             api_key: api_key.into(),
+            max_context_tokens: DEFAULT_AZURE_MAX_CONTEXT_TOKENS,
+            max_output_tokens: DEFAULT_AZURE_MAX_OUTPUT_TOKENS,
         })
     }
 
@@ -149,6 +161,12 @@ impl AzureOpenAiProvider {
     /// Select a separate embedding model deployment.
     pub fn with_embedding_deployment(mut self, deployment: &str) -> Self {
         self.embedding_deployment = deployment.into();
+        self
+    }
+
+    /// Configura o limite máximo de janela de contexto KV (Stage 3) em tokens.
+    pub fn with_max_context_tokens(mut self, max_context_tokens: u32) -> Self {
+        self.max_context_tokens = max_context_tokens;
         self
     }
 
@@ -216,7 +234,7 @@ impl LlmProvider for AzureOpenAiProvider {
                 },
             ],
             temperature: 0.0,
-            max_tokens: 512,
+            max_tokens: self.max_output_tokens,
             response_format: ResponseFormat {
                 kind: "json_object",
             },
@@ -228,7 +246,8 @@ impl LlmProvider for AzureOpenAiProvider {
             .next()
             .ok_or("no choices")?
             .message
-            .content;
+            .content
+            .unwrap_or_default();
         let answer: AnswerJson =
             arkhe_rag::from_strict_json_str(&content).map_err(|e| format!("answer json: {e}"))?;
         if answer.claims.is_empty() {
