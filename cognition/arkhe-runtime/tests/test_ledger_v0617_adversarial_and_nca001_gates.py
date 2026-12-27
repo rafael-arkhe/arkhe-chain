@@ -61,6 +61,9 @@ from arkhe_runtime.ledger_v0616 import (
     PRINCIPAL_REVOKED_REUSE_FORBIDDEN,
     REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT,
     RESTRICTED_PROMOTION_STATUSES,
+    ROTATION_FAULT_POINTS,
+    ROTATION_INTENT_KEYS,
+    ROTATION_INTENT_SCHEMA,
     SEGMENT_EVENT_LIMIT_EXCEEDED,
     TRUST_STORE_SEALED_ERROR,
     WITNESS_DIRECTORY_NOT_DISJOINT,
@@ -106,6 +109,7 @@ from arkhe_runtime.ledger_v0616 import (
     recovery_op_journal_path,
     register_new_ledger,
     reserve_new_ledger,
+    rotation_intent_journal_path,
     sha256_bytes,
     sha256_file,
     sign_adversarial_results_attestation,
@@ -113,6 +117,7 @@ from arkhe_runtime.ledger_v0616 import (
     sign_platform_attestation,
     strict_json_loads,
     tx_intent_journal_path,
+    validate_rotation_intent_v0617,
     verify_adversarial_results_attestation,
     verify_platform_attestation,
     verify_signed_nca001_report,
@@ -3001,6 +3006,118 @@ def test_sync_parent_dir_uses_f_fullfsync_on_darwin(
     cl_mod.sync_parent_dir(str(target_file))
     assert fcntl_calls == []
     assert len(fsync_calls) == 1
+
+
+def test_segment_rotation_crash_recovery_reconciles_all_persistence_boundaries(
+    tmp_path: Path,
+) -> None:
+    """Guardrail #1: injeção de falha nas 3 fronteiras de `_rotate_segment_unlocked()` falha fechado no meio e reconcilia via `reconcile_in_flight_tx()`."""
+    from arkhe_runtime.ledger_v0616.ledger_v0616 import archived_segment_path
+
+    assert ROTATION_FAULT_POINTS == frozenset(
+        {
+            "AFTER_ROTATION_INTENT",
+            "AFTER_ARCHIVE_WRITTEN",
+            "AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR",
+        }
+    )
+
+    work_dir = str(tmp_path / "rot_crash_matrix")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _make_real_pki()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    led_p = os.path.join(work_dir, "ledger_rot_faults.jsonl")
+    register_new_ledger(led_p, anc, ledger_id="led-rot-fault-matrix")
+    led = LedgerV0616(led_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+    for idx in range(4):
+        led.transition(f"rf-{idx}", f"H-RF-{idx}", "CREATE", "INIT", signer=signers["orchestrator"])
+
+    rot_p = rotation_intent_journal_path(led_p)
+    arch0_p = archived_segment_path(led_p, 0)
+    pre_audit = led.verify_writable_state()
+    assert pre_audit["event_count"] == 4
+
+    # 1. Fronteira AFTER_ROTATION_INTENT: journal gravado antes do arquivo arquivado
+    with pytest.raises(FaultInjectedError, match="AFTER_ROTATION_INTENT"):
+        led.rotate_segment(fault_at="AFTER_ROTATION_INTENT")
+    assert os.path.isfile(rot_p)
+    assert not os.path.lexists(arch0_p)
+    rot_doc = strict_json_loads(Path(rot_p).read_text(encoding="utf-8"))
+    assert rot_doc["schema"] == ROTATION_INTENT_SCHEMA
+    assert set(rot_doc.keys()) == ROTATION_INTENT_KEYS
+    validate_rotation_intent_v0617(rot_doc)
+
+    # Estado intermediário deve falhar fechado em leitura, escrita e verify_chain
+    cold = LedgerV0616(led_p, anc, max_events_per_segment=4, auto_rotate_segments=False)
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_writable_state()
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_integrity_read_only()
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_chain()
+
+    rec1 = cold.reconcile_in_flight_tx()
+    assert rec1["status"] == "ROLLED_BACK_ROTATION_INTENT"
+    assert rec1["segment_id"] == 0
+    assert not os.path.lexists(rot_p)
+    assert cold.verify_writable_state()["event_count"] == 4
+    assert cold.verify_chain()["segment_count"] == 1
+
+    # 2. Fronteira AFTER_ARCHIVE_WRITTEN: arquivo arquivado gravado, segmento ativo intacto pré-rotação
+    with pytest.raises(FaultInjectedError, match="AFTER_ARCHIVE_WRITTEN"):
+        cold.rotate_segment(fault_at="AFTER_ARCHIVE_WRITTEN")
+    assert os.path.isfile(rot_p)
+    assert os.path.isfile(arch0_p)
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_writable_state()
+
+    rec2 = cold.reconcile_in_flight_tx()
+    assert rec2["status"] == "ROLLED_BACK_ROTATION_INTENT"
+    assert rec2["segment_id"] == 0
+    assert not os.path.lexists(rot_p)
+    assert not os.path.lexists(arch0_p)
+    assert cold.verify_writable_state()["event_count"] == 4
+    assert cold.verify_chain()["segment_count"] == 1
+
+    # 3. Fronteira AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR: arquivo arquivado + segmento ativo com checkpoint, âncora ainda pré-rotação
+    with pytest.raises(FaultInjectedError, match="AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR"):
+        cold.rotate_segment(fault_at="AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR")
+    assert os.path.isfile(rot_p)
+    assert os.path.isfile(arch0_p)
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_writable_state()
+    with pytest.raises(IntegrityError, match="UNCOMMITTED_ROTATION_INTENT_NEEDS_RECONCILE"):
+        cold.verify_chain()
+
+    rec3 = cold.reconcile_in_flight_tx()
+    assert rec3["status"] == "COMMITTED_ROTATION_INTENT"
+    assert rec3["segment_id"] == 1
+    assert rec3["head_digest"] == pre_audit["head_digest"]
+    assert not os.path.lexists(rot_p)
+    assert os.path.isfile(arch0_p)
+
+    # Após reconciliação idempotente, cadeia e escrita subsequente funcionam normalmente
+    chain = cold.verify_chain()
+    assert chain["verified"] is True
+    assert chain["segment_count"] == 2
+    assert chain["active_segment_id"] == 1
+    assert chain["total_event_count"] == 4
+
+    cold.transition("rf-4", "H-RF-4", "CREATE", "INIT", signer=signers["orchestrator"])
+    assert cold.verify_writable_state()["event_count"] == 5
+    assert cold.verify_chain()["total_event_count"] == 5
+
+    # 4. Journal de rotação corrompido falha fechado
+    Path(rot_p).write_text('{"schema": "bad"}\n', encoding="utf-8")
+    with pytest.raises(IntegrityError, match="ROTATION_INTENT_CORRUPT_FAIL_CLOSED"):
+        cold.reconcile_in_flight_tx()
+    os.unlink(rot_p)
+    assert cold.reconcile_in_flight_tx()["status"] == "NO_IN_FLIGHT_TX"
 
 
 def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:
