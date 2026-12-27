@@ -59,6 +59,7 @@ from arkhe_attestation import (  # noqa: E402
 )
 from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion  # noqa: E402
 from scheduler import (  # noqa: E402
+    CONSOLIDATION_STABILITY_THRESHOLD,
     FeynmanGateResult,
     SpacedRepetitionScheduler,
     verify_feynman_counterexample,
@@ -526,6 +527,77 @@ def _calibration_matches(actual, expected, tol: float = CALIBRATION_TOLERANCE) -
     return True
 
 
+def _feynman_attempt_valid(a, c, acertou: bool) -> bool:
+    if not isinstance(a, dict) or not isinstance(c, dict):
+        return False
+    c_feynman = c.get("feynman_gate_passed")
+    a_feynman = a.get("feynman_gate_passed")
+    if not isinstance(c_feynman, bool) or not isinstance(a_feynman, bool):
+        return False
+    if a_feynman is not c_feynman:
+        return False
+    if not acertou and c_feynman:
+        return False
+    cs = a.get("card_state")
+    if not isinstance(cs, dict):
+        return False
+    if cs.get("item_id") != a.get("item_id") or cs.get("spec") != a.get("spec"):
+        return False
+    cs_feynman = cs.get("feynman_passed")
+    cs_consolidated = cs.get("consolidated")
+    cs_stability = cs.get("stability")
+    if (
+        not isinstance(cs_feynman, bool)
+        or not isinstance(cs_consolidated, bool)
+        or not _is_finite_number(cs_stability)
+    ):
+        return False
+    if cs_feynman is not c_feynman:
+        return False
+    expected_consolidated = c_feynman and float(cs_stability) >= CONSOLIDATION_STABILITY_THRESHOLD
+    return cs_consolidated is expected_consolidated
+
+
+def _retention_matches(
+    actual,
+    parsed_nodes,
+    attempts,
+    *,
+    policy=None,
+    tol: float = CALIBRATION_TOLERANCE,
+) -> bool:
+    if not isinstance(actual, dict):
+        return False
+    for method_key in RETENTION_METHOD_KEYS:
+        if not isinstance(actual.get(method_key), bool):
+            return False
+    if policy is not None and actual["spaced_repetition"] is not (policy == "spaced"):
+        return False
+
+    expected_active_count = sum(1 for k in RETENTION_METHOD_KEYS if actual[k])
+    expected_total_count = len(RETENTION_METHOD_KEYS)
+    expected_percent = round(100.0 * expected_active_count / expected_total_count, 1)
+    expected_feynman_passed = sum(
+        1 for c, _commit, _acertou in parsed_nodes if c["feynman_gate_passed"]
+    )
+    expected_consolidated_items = len(
+        {a["item_id"] for a in attempts if a["card_state"]["consolidated"]}
+    )
+
+    for int_field, expected_val in (
+        ("active_count", expected_active_count),
+        ("total_count", expected_total_count),
+        ("feynman_passed", expected_feynman_passed),
+        ("consolidated_items", expected_consolidated_items),
+    ):
+        val = actual.get(int_field)
+        if not _is_strict_int(val) or val != expected_val:
+            return False
+
+    percent_val = actual.get("percent")
+    return _is_finite_number(percent_val) and abs(float(percent_val) - expected_percent) <= tol
+
+
 def _verify_bound_signature(
     ovb,
     nodes,
@@ -667,6 +739,7 @@ def verify(
     # Bijecao 1:1 entre `attempts` e `wormgraph_nodes` (item_id, answer_commit, intent_id, node_id).
     attempts = ovb.get("attempts")
     attempts_consistent = commits_ok and isinstance(attempts, list) and len(attempts) == len(nodes)
+    feynman_bijection_ok = attempts_consistent
     if attempts_consistent:
         for k, (a, nd, (c, expected_commit, acertou)) in enumerate(
             zip(attempts, nodes, parsed_nodes)
@@ -700,6 +773,22 @@ def verify(
                 attempts_consistent = False
                 break
 
+    if feynman_bijection_ok:
+        feynman_bijection_ok = all(
+            _feynman_attempt_valid(a, c, acertou)
+            for a, (c, _expected_commit, acertou) in zip(attempts, parsed_nodes)
+        )
+
+    if commits_ok and feynman_bijection_ok and len(parsed_nodes) == len(nodes):
+        retention_recomputed_ok = _retention_matches(
+            ovb.get("retention_methods"),
+            parsed_nodes,
+            attempts,
+            policy=ovb.get("policy"),
+        )
+    else:
+        retention_recomputed_ok = False
+
     signature_ok = _verify_bound_signature(ovb, nodes, trusted_keys, require_signature)
 
     allows = sum(1 for nd in nodes if nd["verdict"] == "Allow")
@@ -715,6 +804,8 @@ def verify(
                 commits_ok,
                 calibration_ok,
                 attempts_consistent,
+                feynman_bijection_ok,
+                retention_recomputed_ok,
                 signature_ok,
             ]
         ),
@@ -733,8 +824,8 @@ def verify(
         "calibration_recomputed_ok": calibration_ok,
         "attempts_match_nodes": attempts_consistent,
         "attempts_bijection_ok": attempts_consistent,
-        "feynman_bijection_ok": True,
-        "retention_recomputed_ok": True,
+        "feynman_bijection_ok": feynman_bijection_ok,
+        "retention_recomputed_ok": retention_recomputed_ok,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
     }
