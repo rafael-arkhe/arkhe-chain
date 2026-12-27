@@ -1103,7 +1103,9 @@ def test_preflight_check_and_audit_report_enforce_f01_strict_json_and_reject_boo
         bad_path = tmp_path / f"bad_{label}.json"
         bad_path.write_text(raw_json, encoding="utf-8")
         assert _run_preflight(bad_path) != 0, f"preflight_check aceitou payload inválido: {label}"
-        assert audit_mod.audit(str(bad_path)) != 0, f"audit_report aceitou payload inválido: {label}"
+        assert audit_mod.audit(str(bad_path)) != 0, (
+            f"audit_report aceitou payload inválido: {label}"
+        )
 
     # 4. Rejeição de bool em similarity.score no preflight_check (aninhado e topo).
     for bool_score in (True, False):

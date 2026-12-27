@@ -16,10 +16,11 @@ Uso:
 """
 
 import hashlib
-import json
 import re
 import sys
 from pathlib import Path
+
+from f01_json import is_strict_int, loads_strict_json
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 MMR_VERSION = "aegis-mmr-inclusion-v1"
@@ -69,27 +70,27 @@ def audit_mmr(anchor, issues):
     lc = anchor["leaf_count"]
     pi = anchor["peak_index"]
 
-    if not isinstance(li, int) or li < 0:
+    if not is_strict_int(li) or li < 0:
         issues.append(f"leaf_index inválido: {li}")
-    if not isinstance(lc, int) or lc < 1:
+    if not is_strict_int(lc) or lc < 1:
         issues.append(f"leaf_count inválido: {lc}")
-    if not isinstance(pi, int) or pi < 0:
+    if not is_strict_int(pi) or pi < 0:
         issues.append(f"peak_index inválido: {pi}")
-    if isinstance(li, int) and isinstance(lc, int) and not (0 <= li < lc):
+    if is_strict_int(li) and is_strict_int(lc) and not (0 <= li < lc):
         issues.append(f"leaf_index fora de [0, {lc}): {li}")
 
     peaks = anchor["peaks"]
     if not isinstance(peaks, list) or len(peaks) == 0:
         issues.append("peaks vazio ou não é lista")
     else:
-        expected_peaks = bin(lc).count("1") if isinstance(lc, int) and lc > 0 else 0
+        expected_peaks = bin(lc).count("1") if is_strict_int(lc) and lc > 0 else 0
         if expected_peaks and len(peaks) != expected_peaks:
             issues.append(f"peaks: {len(peaks)} ≠ popcount(leaf_count)={expected_peaks}")
         for i, p in enumerate(peaks):
             if not isinstance(p, dict):
                 issues.append(f"peaks[{i}] não é objecto")
                 continue
-            if "height" not in p or not isinstance(p["height"], int) or p["height"] < 0:
+            if "height" not in p or not is_strict_int(p["height"]) or p["height"] < 0:
                 issues.append(f"peaks[{i}].height inválido")
             if "hash" not in p or not _is_hex64(p["hash"]):
                 issues.append(f"peaks[{i}].hash não é hex64")
@@ -151,7 +152,9 @@ def audit_calibration(raw, issues):
 
 def audit(report_path):
     try:
-        raw = json.loads(Path(report_path).read_bytes())
+        raw = loads_strict_json(Path(report_path).read_bytes())
+        if not isinstance(raw, dict):
+            raise ValueError("Raiz do relatório JSON deve ser um objeto")
     except Exception as e:
         print(f"✗ Erro ao ler {report_path}: {e}")
         return 2
