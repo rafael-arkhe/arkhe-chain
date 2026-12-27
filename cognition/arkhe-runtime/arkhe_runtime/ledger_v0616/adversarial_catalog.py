@@ -15,7 +15,7 @@ from enum import Enum
 from typing import Any
 
 from .contracts import POLICY_VERSION, IntegrityError
-from .crypto_and_locks_v0616 import is_hex64, is_nonneg_int
+from .crypto_and_locks_v0616 import is_hex64, is_nonneg_int, sha256_json
 
 ADVERSARIAL_CATALOG_SCHEMA = "aaca-adversarial-catalog-v0.6.17"
 ADVERSARIAL_CATALOG_TOTAL_CASES = 115
@@ -427,6 +427,28 @@ def get_adversarial_test_case(
     return case
 
 
+def _validate_catalog_mapping(
+    catalog: Mapping[str, AdversarialTestCase],
+) -> None:
+    if not isinstance(catalog, Mapping):
+        raise IntegrityError("ADVERSARIAL_CATALOG_MUST_BE_MAPPING")
+    if len(catalog) != ADVERSARIAL_CATALOG_TOTAL_CASES or set(catalog.keys()) != set(
+        ADVERSARIAL_CATALOG_IDS
+    ):
+        raise IntegrityError(
+            f"ADVERSARIAL_CATALOG_INCOMPLETE_OR_EXTRA (len={len(catalog)}, expected={ADVERSARIAL_CATALOG_TOTAL_CASES})"
+        )
+    for test_id, case in catalog.items():
+        if not isinstance(case, AdversarialTestCase):
+            raise IntegrityError(f"INVALID_ADVERSARIAL_CATALOG_ENTRY ({test_id!r})")
+        if case.test_id != test_id:
+            raise IntegrityError(
+                f"ADVERSARIAL_CATALOG_KEY_MISMATCH (key={test_id!r}, case={case.test_id!r})"
+            )
+        if case.initial_state is not AdversarialTestState.NOT_STARTED:
+            raise IntegrityError(f"ADVERSARIAL_CATALOG_CASE_MUST_START_NOT_STARTED ({test_id})")
+
+
 def evaluate_adversarial_coverage(
     results: Iterable[AdversarialExecutionResult],
     *,
@@ -435,10 +457,96 @@ def evaluate_adversarial_coverage(
 ) -> AdversarialCoverageReport:
     """Calcula a cobertura real fail-closed sobre os 115 casos `T-001..T-115` em tempo `O(N + R)`.
 
-    Implementação concreta entregue no Commit 2 (conforme Guardrail #3).
+    Garante:
+      - Catálogo completo com exatamente 115 IDs únicos (`T-001..T-115`) iniciados em `NOT_STARTED`.
+      - Indexação `O(1)` por `test_id` sem varreduras quadráticas.
+      - Rejeição fail-closed de IDs desconhecidos, duplicados ou resultados fora de contrato.
+      - Casos não executados permanecem explicitamente em `NOT_STARTED` (zero falsos positivos).
+      - Digest determinístico `report_sha256` sobre o payload canônico.
     """
-    raise NotImplementedError(
-        "evaluate_adversarial_coverage: implementação concreta reservada ao Commit 2."
+    source_catalog = ADVERSARIAL_CATALOG if catalog is None else catalog
+    _validate_catalog_mapping(source_catalog)
+
+    if not isinstance(epistemic_boundary, str) or not epistemic_boundary.strip():
+        raise IntegrityError("INVALID_ADVERSARIAL_EPISTEMIC_BOUNDARY")
+
+    observed: dict[str, AdversarialExecutionResult] = {}
+    for item in results:
+        if not isinstance(item, AdversarialExecutionResult):
+            raise IntegrityError(f"INVALID_ADVERSARIAL_EXECUTION_RESULT ({type(item).__name__})")
+        if item.test_id not in source_catalog:
+            raise IntegrityError(f"ADVERSARIAL_UNKNOWN_TEST_ID ({item.test_id})")
+        if item.test_id in observed:
+            raise IntegrityError(f"ADVERSARIAL_DUPLICATE_RESULT_ID ({item.test_id})")
+        observed[item.test_id] = item
+
+    results_by_id: dict[str, AdversarialTestState] = {}
+    passed_list: list[str] = []
+    failed_list: list[str] = []
+    blocked_list: list[str] = []
+    not_started_list: list[str] = []
+    priority_total = 0
+    priority_pass = 0
+
+    for test_id in ADVERSARIAL_CATALOG_IDS:
+        case = source_catalog[test_id]
+        if case.priority_checklist_i:
+            priority_total += 1
+        exec_result = observed.get(test_id)
+        state = AdversarialTestState.NOT_STARTED if exec_result is None else exec_result.state
+        results_by_id[test_id] = state
+        if state is AdversarialTestState.TESTED_PASS:
+            passed_list.append(test_id)
+            if case.priority_checklist_i:
+                priority_pass += 1
+        elif state is AdversarialTestState.TESTED_FAIL:
+            failed_list.append(test_id)
+        elif state is AdversarialTestState.BLOCKED:
+            blocked_list.append(test_id)
+        else:
+            not_started_list.append(test_id)
+
+    executed_real_count = len(passed_list) + len(failed_list)
+    coverage_ratio = round(len(passed_list) / ADVERSARIAL_CATALOG_TOTAL_CASES, 6)
+
+    unsigned_payload = {
+        "schema": ADVERSARIAL_CATALOG_SCHEMA,
+        "policy_version": POLICY_VERSION,
+        "total_catalog_cases": ADVERSARIAL_CATALOG_TOTAL_CASES,
+        "executed_real_count": executed_real_count,
+        "tested_pass_count": len(passed_list),
+        "tested_fail_count": len(failed_list),
+        "blocked_count": len(blocked_list),
+        "not_started_count": len(not_started_list),
+        "priority_total_count": priority_total,
+        "priority_pass_count": priority_pass,
+        "passed_ids": passed_list,
+        "failed_ids": failed_list,
+        "blocked_ids": blocked_list,
+        "not_started_ids": not_started_list,
+        "results_by_id": {tid: results_by_id[tid].value for tid in ADVERSARIAL_CATALOG_IDS},
+        "coverage_ratio": coverage_ratio,
+        "epistemic_boundary": epistemic_boundary,
+    }
+    report_sha256 = sha256_json(unsigned_payload)
+
+    return AdversarialCoverageReport(
+        total_catalog_cases=ADVERSARIAL_CATALOG_TOTAL_CASES,
+        executed_real_count=executed_real_count,
+        tested_pass_count=len(passed_list),
+        tested_fail_count=len(failed_list),
+        blocked_count=len(blocked_list),
+        not_started_count=len(not_started_list),
+        priority_total_count=priority_total,
+        priority_pass_count=priority_pass,
+        results_by_id=results_by_id,
+        passed_ids=tuple(passed_list),
+        failed_ids=tuple(failed_list),
+        blocked_ids=tuple(blocked_list),
+        not_started_ids=tuple(not_started_list),
+        coverage_ratio=coverage_ratio,
+        report_sha256=report_sha256,
+        epistemic_boundary=epistemic_boundary,
     )
 
 
