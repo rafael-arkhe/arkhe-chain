@@ -50,6 +50,7 @@ from http_egress_guard import (  # noqa: E402
     DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_READ_TIMEOUT_SECS,
     guarded_post_json,
+    strict_json_loads,
     validate_egress_url,
 )
 
@@ -117,10 +118,11 @@ DEFAULT_PREFLIGHT_VERSION = "23"
 def load_preflight_version() -> str:
     manifest_path = Path(__file__).resolve().parent / "version.json"
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        version = str(data.get("version", "")).strip()
-        if version:
-            return version
+        data = strict_json_loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            version = str(data.get("version", "")).strip()
+            if version:
+                return version
     except (OSError, ValueError, TypeError):
         pass
     return DEFAULT_PREFLIGHT_VERSION
@@ -199,11 +201,16 @@ def _normalize_nfc(obj):
 
 
 def canonical_bytes(obj) -> bytes:
+    normalized = _normalize_nfc(obj)
     if rfc8785 is not None:
-        return rfc8785.dumps(obj)
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+        return rfc8785.dumps(normalized)
+    return json.dumps(
+        normalized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def canonical_sha256(obj) -> str:
@@ -558,27 +565,18 @@ else:
 
 
 # ────────────────────────────────────────────────────────────
-# Parse (com rejeição de chaves duplicadas)
+# Parse (estrito AACA/F0.1: UTF-8, sem duplicatas nem NaN/Infinity)
 # ────────────────────────────────────────────────────────────
-
-
-def _reject_duplicate_keys(pairs):
-    seen = {}
-    for key, value in pairs:
-        if key in seen:
-            raise ValueError(f"chave JSON duplicada: {key!r}")
-        seen[key] = value
-    return seen
 
 
 def parse_and_validate(data, result):
     try:
-        raw = json.loads(data, object_pairs_hook=_reject_duplicate_keys)
+        raw = strict_json_loads(data)
     except json.JSONDecodeError as e:
         result.add(Check("PARSE", "JSON válido", FAIL, str(e), "hard"))
         return None, None
     except ValueError as e:
-        result.add(Check("PARSE", "JSON sem duplicatas", FAIL, str(e), "hard"))
+        result.add(Check("PARSE", "JSON estrito AACA/F0.1", FAIL, str(e), "hard"))
         return None, None
 
     if not isinstance(raw, dict):

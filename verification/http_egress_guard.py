@@ -427,4 +427,10 @@ def guarded_post_json(
         resolve_dns=resolve_dns,
         session=session,
     )
-    return json.loads(body.decode("utf-8"))
+    try:
+        return strict_json_loads(body)
+    except ValueError as exc:
+        message = str(exc)
+        if not message.startswith("FAIL_CLOSED:"):
+            message = f"FAIL_CLOSED: resposta JSON inválida: {message}"
+        raise EgressBlockedError(message) from exc
