@@ -46,6 +46,8 @@ contract SafetyPlane is ISafetyPlaneV3 {
     event ModelAllowlistUpdated(bytes32 indexed modelId, bool allowed);
     event WindowConfigUpdated(uint64 windowDuration, uint256 defaultWindowBudget);
     event ModelWindowBudgetUpdated(bytes32 indexed modelId, uint256 budget);
+    event DefaultWindowGasBudgetUpdated(uint256 defaultWindowGasBudget);
+    event ModelWindowGasBudgetUpdated(bytes32 indexed modelId, uint256 gasBudget);
     event DefaultMaxGasUpdated(uint256 defaultMaxGas);
     event ModelMaxGasUpdated(bytes32 indexed modelId, uint256 maxGas);
     event HeartbeatConfigUpdated(bool enforced, uint64 ttlSeconds);
@@ -119,6 +121,8 @@ contract SafetyPlane is ISafetyPlaneV3 {
     bytes32 public constant RECOVERY_SET_MODEL_ALLOWED = keccak256("SET_MODEL_ALLOWED");
     bytes32 public constant RECOVERY_SET_WINDOW_CONFIG = keccak256("SET_WINDOW_CONFIG");
     bytes32 public constant RECOVERY_SET_MODEL_WINDOW_BUDGET = keccak256("SET_MODEL_WINDOW_BUDGET");
+    bytes32 public constant RECOVERY_SET_DEFAULT_WINDOW_GAS_BUDGET = keccak256("SET_DEFAULT_WINDOW_GAS_BUDGET");
+    bytes32 public constant RECOVERY_SET_MODEL_WINDOW_GAS_BUDGET = keccak256("SET_MODEL_WINDOW_GAS_BUDGET");
     bytes32 public constant RECOVERY_SET_DEFAULT_MAX_GAS = keccak256("SET_DEFAULT_MAX_GAS");
     bytes32 public constant RECOVERY_SET_MODEL_MAX_GAS = keccak256("SET_MODEL_MAX_GAS");
     bytes32 public constant RECOVERY_SET_STRICT_CONSENT_REGISTRY = keccak256("SET_STRICT_CONSENT_REGISTRY");
@@ -166,10 +170,15 @@ contract SafetyPlane is ISafetyPlaneV3 {
     mapping(bytes32 => bytes32) public proposalHoldReason;
     mapping(bytes32 => bool) public allowedModels;
 
+    uint256 public constant INITIAL_DEFAULT_MAX_GAS = 500_000;
+
     uint64 public windowDuration;
     uint256 public defaultWindowBudget;
     mapping(bytes32 => uint256) public modelWindowBudget;
     mapping(bytes32 => mapping(uint256 => uint256)) public windowActionCount;
+    uint256 public override defaultWindowGasBudget;
+    mapping(bytes32 => uint256) public modelWindowGasBudget;
+    mapping(bytes32 => mapping(uint256 => uint256)) public windowGasUsed;
     uint256 public defaultMaxGas;
     mapping(bytes32 => uint256) public modelMaxGas;
 
@@ -193,7 +202,9 @@ contract SafetyPlane is ISafetyPlaneV3 {
         admin = msg.sender;
         policyRegistry = policyRegistry_;
         guardianAlpha = msg.sender;
+        defaultMaxGas = INITIAL_DEFAULT_MAX_GAS;
         emit GuardianAiUpdated(GuardianRole.ALPHA, address(0), msg.sender);
+        emit DefaultMaxGasUpdated(INITIAL_DEFAULT_MAX_GAS);
     }
 
     modifier onlyAdmin() {
@@ -888,6 +899,22 @@ contract SafetyPlane is ISafetyPlaneV3 {
         emit ModelWindowBudgetUpdated(modelId, budget);
     }
 
+    /// @notice Configura o orçamento padrão de gás por janela temporal (`0` desabilita o teto econômico padrão).
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setDefaultWindowGasBudget(uint256 gasBudget) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_DEFAULT_WINDOW_GAS_BUDGET, keccak256(abi.encode(gasBudget)));
+        defaultWindowGasBudget = gasBudget;
+        emit DefaultWindowGasBudgetUpdated(gasBudget);
+    }
+
+    /// @notice Configura o orçamento específico de gás por janela para um modelId (`0` usa `defaultWindowGasBudget`).
+    /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
+    function setModelWindowGasBudget(bytes32 modelId, uint256 gasBudget) external {
+        _authorizeAdminOrQuorum(RECOVERY_SET_MODEL_WINDOW_GAS_BUDGET, keccak256(abi.encode(modelId, gasBudget)));
+        modelWindowGasBudget[modelId] = gasBudget;
+        emit ModelWindowGasBudgetUpdated(modelId, gasBudget);
+    }
+
     /// @notice Configura o limite padrão de gás (`defaultMaxGas`) imposto na invocação de `IChatModel.chat`.
     /// @dev Antes do bootstrap do `Warden Triumvirate` aceita `admin`; após configurado exige `onlyWarden` e quórum 2-de-3.
     function setDefaultMaxGas(uint256 maxGas) external {
@@ -1077,11 +1104,15 @@ contract SafetyPlane is ISafetyPlaneV3 {
             return (false, ReasonCodes.REJECTED_MODEL_NOT_ALLOWED);
         }
 
-        // 7. Orçamento de ações por janela temporal
-        uint256 budget = _effectiveBudget(modelId);
-        if (windowDuration > 0 && budget > 0) {
+        // 7. Orçamento de ações e orçamento econômico de gás por janela temporal
+        if (windowDuration > 0) {
             uint256 windowId = block.timestamp / windowDuration;
-            if (windowActionCount[modelId][windowId] >= budget) {
+            uint256 budget = _effectiveBudget(modelId);
+            if (budget > 0 && windowActionCount[modelId][windowId] >= budget) {
+                return (false, ReasonCodes.REJECTED_RATE_LIMIT);
+            }
+            uint256 gasBudget = _effectiveWindowGasBudget(modelId);
+            if (gasBudget > 0 && windowGasUsed[modelId][windowId] >= gasBudget) {
                 return (false, ReasonCodes.REJECTED_RATE_LIMIT);
             }
         }
@@ -1142,19 +1173,41 @@ contract SafetyPlane is ISafetyPlaneV3 {
         }
 
         AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
-        uint256 budget = _effectiveBudget(modelId);
-        if (windowDuration > 0 && budget > 0) {
+        if (windowDuration > 0) {
             uint256 windowId = block.timestamp / windowDuration;
-            if (windowActionCount[modelId][windowId] >= budget) {
+            uint256 budget = _effectiveBudget(modelId);
+            if (budget > 0 && windowActionCount[modelId][windowId] >= budget) {
                 emit SafetyVetoRecorded(
                     proposalHash, modelId, epoch.policyId, epoch.policyVersion, ReasonCodes.REJECTED_RATE_LIMIT
                 );
                 return (false, ReasonCodes.REJECTED_RATE_LIMIT);
             }
-            windowActionCount[modelId][windowId] += 1;
+            uint256 gasBudget = _effectiveWindowGasBudget(modelId);
+            if (gasBudget > 0 && windowGasUsed[modelId][windowId] >= gasBudget) {
+                emit SafetyVetoRecorded(
+                    proposalHash, modelId, epoch.policyId, epoch.policyVersion, ReasonCodes.REJECTED_RATE_LIMIT
+                );
+                return (false, ReasonCodes.REJECTED_RATE_LIMIT);
+            }
+            if (budget > 0) {
+                windowActionCount[modelId][windowId] += 1;
+            }
         }
 
         return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @inheritdoc ISafetyPlaneV2
+    /// @dev Contabiliza gás consumido por `IChatModel.chat` na janela temporal atual exclusivamente via `authorizedGate`.
+    function recordGasConsumption(bytes32 modelId, uint256 gasUsed) external override {
+        if (authorizedGate == address(0) || msg.sender != authorizedGate) {
+            revert Unauthorized();
+        }
+        if (windowDuration == 0 || gasUsed == 0) {
+            return;
+        }
+        uint256 windowId = block.timestamp / windowDuration;
+        windowGasUsed[modelId][windowId] += gasUsed;
     }
 
     /// @notice Habilita ou desabilita o registro estrito de `consentScope` (M6).
@@ -1483,5 +1536,10 @@ contract SafetyPlane is ISafetyPlaneV3 {
     function _effectiveBudget(bytes32 modelId) private view returns (uint256) {
         uint256 specific = modelWindowBudget[modelId];
         return specific > 0 ? specific : defaultWindowBudget;
+    }
+
+    function _effectiveWindowGasBudget(bytes32 modelId) private view returns (uint256) {
+        uint256 specific = modelWindowGasBudget[modelId];
+        return specific > 0 ? specific : defaultWindowGasBudget;
     }
 }
