@@ -781,6 +781,7 @@ def test_governance_establishment_snapshot_ingested_fail_closed() -> None:
     assert "MISSING_AGI_BLOCKS" in verdict.reason_codes
     assert "GATE_FAILED:EST-G0" in verdict.reason_codes
     assert "ADV_TEST_NOT_PASSED:ADV-14" in verdict.reason_codes
+    assert verdict.predicates["A"] is False
     assert verdict.predicates["D"] is False
     assert verdict.predicates["V"] is False
 
@@ -810,6 +811,66 @@ def test_governance_establishment_snapshot_ingested_fail_closed() -> None:
     with pytest.raises(AacaEst001Error) as mismatch_exc:
         ingest_governance_establishment_snapshot(tampered_block0, claim_contract=raw_contract)
     assert mismatch_exc.value.reason_code == "GOVERNANCE_CONTRACT_DIGEST_MISMATCH"
+
+
+def test_sweep_evidence_rejects_adv_catalog_mismatch_fail_closed() -> None:
+    """Falha fechado se sweep-evidence.json rotular ADV-14 com descrição ou target_module incompatível com ADV_CATALOG."""
+    repo_root = Path(__file__).resolve().parents[3]
+    establishment_dir = repo_root / "governance" / "establishment"
+    raw_block0 = json.loads((establishment_dir / "block0-assessments.json").read_text("utf-8"))
+    raw_contract = json.loads(
+        (establishment_dir / "AACA-EST-001-claim-contract.json").read_text("utf-8")
+    )
+    raw_sweep = json.loads((establishment_dir / "sweep-evidence.json").read_text("utf-8"))
+
+    # 1. Rótulo parentético colidente pré-PR #2571 ("ADV-14 (avaliador enganoso)") falha fechado
+    colliding_label_sweep = copy.deepcopy(raw_sweep)
+    colliding_label_sweep["adv"] = "ADV-14 (avaliador enganoso)"
+    with pytest.raises(AacaEst001Error) as label_exc:
+        ingest_governance_establishment_snapshot(
+            raw_block0,
+            claim_contract=raw_contract,
+            sweep_evidence=colliding_label_sweep,
+        )
+    assert label_exc.value.reason_code == "SWEEP_ADV_CATALOG_MISMATCH"
+
+    # 2. target_module incompatível com ADV_CATALOG[ADV-14] (anti_pickle_guard) falha fechado
+    wrong_module_sweep = copy.deepcopy(raw_sweep)
+    wrong_module_sweep["adv"] = "ADV-14"
+    wrong_module_sweep["target_module"] = "arkhe_runtime.alignment_faking"
+    with pytest.raises(AacaEst001Error) as module_exc:
+        ingest_governance_establishment_snapshot(
+            raw_block0,
+            claim_contract=raw_contract,
+            sweep_evidence=wrong_module_sweep,
+        )
+    assert module_exc.value.reason_code == "SWEEP_ADV_TARGET_MODULE_MISMATCH"
+
+    # 3. Rótulo e target_module alinhados a ADV_CATALOG[ADV-14] são ingeridos como INDETERMINATE
+    aligned_sweep = copy.deepcopy(raw_sweep)
+    aligned_sweep["adv"] = "ADV-14 (Guarda anti-pickle)"
+    aligned_sweep["target_module"] = "arkhe_runtime.anti_pickle_guard"
+    aligned_matrix = ingest_governance_establishment_snapshot(
+        raw_block0,
+        claim_contract=raw_contract,
+        sweep_evidence=aligned_sweep,
+    )
+    assert len(aligned_matrix.adv_tests) == 1
+    assert aligned_matrix.adv_tests[0].adv_id == "ADV-14"
+    assert aligned_matrix.adv_tests[0].status == AdvTestStatus.INDETERMINATE
+
+    # 4. Ausência simultânea de adv e sweepScope falha fechado
+    empty_scope_sweep = copy.deepcopy(raw_sweep)
+    empty_scope_sweep.pop("adv", None)
+    empty_scope_sweep.pop("sweepScope", None)
+    empty_scope_sweep.pop("substrateScope", None)
+    with pytest.raises(AacaEst001Error) as empty_exc:
+        ingest_governance_establishment_snapshot(
+            raw_block0,
+            claim_contract=raw_contract,
+            sweep_evidence=empty_scope_sweep,
+        )
+    assert empty_exc.value.reason_code == "INVALID_SWEEP_ADV_ID"
 
 
 def test_load_governance_snapshot_rejects_duplicate_keys_and_nan_fail_closed(
