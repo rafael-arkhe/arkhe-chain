@@ -21,12 +21,19 @@ use arkhe_safety_daemon::{
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
 use ed25519_dalek::SigningKey;
+use opentelemetry::{
+    global,
+    metrics::{
+        Counter, InstrumentBuilder, InstrumentProvider, Meter, MeterProvider, SyncInstrument,
+    },
+    InstrumentationScope, KeyValue,
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Barrier, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -36,6 +43,158 @@ use tokio::{
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+static RECORDING_METER_PROVIDER: OnceLock<Arc<RecordingMeterProvider>> = OnceLock::new();
+
+/// Provedor OpenTelemetry em memória para validar a inicialização única (`OnceLock`) dos
+/// contadores estáticos, a contagem concorrente de `safety.watchdog.ticks` e `safety.commands`,
+/// e a liberação do `MutexGuard<SafetyPlaneInner>` antes da emissão de telemetria.
+#[derive(Default)]
+struct RecordingMeterProvider {
+    watchdog_counter_builds: AtomicU64,
+    commands_counter_builds: AtomicU64,
+    watchdog_ticks_nominal_healthy: AtomicU64,
+    commands_heartbeat_ok: AtomicU64,
+    probe_engine: Mutex<Option<Weak<arkhe_safety_daemon::ipc::SafetyPlaneEngine>>>,
+    lock_release_verified: AtomicBool,
+    lock_still_held_detected: AtomicBool,
+}
+
+impl RecordingMeterProvider {
+    fn arm_lock_release_probe(&self, engine: &Arc<arkhe_safety_daemon::ipc::SafetyPlaneEngine>) {
+        self.lock_release_verified.store(false, Ordering::SeqCst);
+        self.lock_still_held_detected.store(false, Ordering::SeqCst);
+        *self
+            .probe_engine
+            .lock()
+            .expect("lock da sonda de liberação de mutex") = Some(Arc::downgrade(engine));
+    }
+
+    fn clear_lock_release_probe(&self) {
+        *self
+            .probe_engine
+            .lock()
+            .expect("lock da sonda de liberação de mutex") = None;
+    }
+
+    fn maybe_probe_mutex_released(&self) {
+        if self.lock_release_verified.load(Ordering::Acquire) {
+            return;
+        }
+        let maybe_engine = self
+            .probe_engine
+            .lock()
+            .expect("lock da sonda de liberação de mutex")
+            .as_ref()
+            .and_then(Weak::upgrade);
+        let Some(engine) = maybe_engine else {
+            return;
+        };
+        if self
+            .lock_release_verified
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        // Adquire `engine.safety_state()` (que bloqueia `self.inner.lock()`) em uma thread
+        // auxiliar com timeout curto: se `tick_watchdog()` ainda segurasse `MutexGuard`, a
+        // thread auxiliar ficaria bloqueada e o timeout sinalizaria regressão sem deadlock.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let state = engine.safety_state();
+            let _ = tx.send(state);
+        });
+        if rx.recv_timeout(Duration::from_millis(250)).is_err() {
+            self.lock_still_held_detected.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+struct RecordingMeter {
+    provider: Arc<RecordingMeterProvider>,
+}
+
+struct RecordingU64Counter {
+    name: String,
+    provider: Arc<RecordingMeterProvider>,
+}
+
+impl SyncInstrument<u64> for RecordingU64Counter {
+    fn measure(&self, value: u64, attributes: &[KeyValue]) {
+        match self.name.as_str() {
+            "safety.watchdog.ticks" => {
+                self.provider.maybe_probe_mutex_released();
+                let is_nominal = attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "state" && kv.value.as_str() == "nominal");
+                let is_healthy = attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "level" && kv.value.as_str() == "healthy");
+                if is_nominal && is_healthy {
+                    self.provider
+                        .watchdog_ticks_nominal_healthy
+                        .fetch_add(value, Ordering::SeqCst);
+                }
+            }
+            "safety.commands" => {
+                let is_heartbeat = attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "rpc.method" && kv.value.as_str() == "heartbeat");
+                let is_ok = attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "rpc.status" && kv.value.as_str() == "ok");
+                if is_heartbeat && is_ok {
+                    self.provider
+                        .commands_heartbeat_ok
+                        .fetch_add(value, Ordering::SeqCst);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl InstrumentProvider for RecordingMeter {
+    fn u64_counter(&self, builder: InstrumentBuilder<'_, Counter<u64>>) -> Counter<u64> {
+        let name = builder.name.into_owned();
+        match name.as_str() {
+            "safety.watchdog.ticks" => {
+                self.provider
+                    .watchdog_counter_builds
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            "safety.commands" => {
+                self.provider
+                    .commands_counter_builds
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+        Counter::new(Arc::new(RecordingU64Counter {
+            name,
+            provider: Arc::clone(&self.provider),
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct RecordingMeterProviderHandle(Arc<RecordingMeterProvider>);
+
+impl MeterProvider for RecordingMeterProviderHandle {
+    fn meter_with_scope(&self, _scope: InstrumentationScope) -> Meter {
+        Meter::new(Arc::new(RecordingMeter {
+            provider: Arc::clone(&self.0),
+        }))
+    }
+}
+
+fn ensure_recording_meter_provider() -> Arc<RecordingMeterProvider> {
+    Arc::clone(RECORDING_METER_PROVIDER.get_or_init(|| {
+        let provider = Arc::new(RecordingMeterProvider::default());
+        global::set_meter_provider(RecordingMeterProviderHandle(Arc::clone(&provider)));
+        provider
+    }))
+}
 
 fn current_uid() -> u32 {
     #[cfg(unix)]
@@ -57,6 +216,7 @@ struct TestSafetyServer {
 
 impl TestSafetyServer {
     async fn spawn(label: &str) -> Self {
+        let _ = ensure_recording_meter_provider();
         let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "arkhe-safety-ipc-hardening-{label}-{}-{seq}",
@@ -661,6 +821,7 @@ async fn client_ipc_helpers_reject_oversized_response_and_timeout_fail_closed() 
 
 #[test]
 fn poisoned_engine_mutex_triggers_safe_torque_off_and_returns_de_energized_fail_closed() {
+    let _ = ensure_recording_meter_provider();
     use arkhe_gate::WatchdogStage;
     use arkhe_kernel::safety_lease::{
         derive_evm_proof_hash, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyLeaseError,
@@ -905,6 +1066,142 @@ fn poisoned_engine_mutex_triggers_safe_torque_off_and_returns_de_energized_fail_
     assert!(
         !health.ready,
         "health_report sob mutex envenenado deve reportar ready=false"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_watchdog_ticks_and_commands_record_static_otel_counters() {
+    use arkhe_safety_daemon::watchdog::{MockMonotonicClock, WatchdogLevel};
+
+    const WORKERS: usize = 8;
+    const TICKS_PER_WORKER: usize = 32;
+    const COMMANDS_PER_WORKER: usize = 32;
+    const EXPECTED_TICKS: u64 = (WORKERS * TICKS_PER_WORKER) as u64;
+    const EXPECTED_COMMANDS: u64 = (WORKERS * COMMANDS_PER_WORKER) as u64;
+
+    let provider = ensure_recording_meter_provider();
+
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-static-counters-{}-{seq}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário de teste");
+
+    let uid = current_uid();
+    let key = SigningKey::from_bytes(&[0x53u8; 32]);
+    let (journal, _audit_writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("iniciar journal de auditoria");
+
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000));
+    let engine = Arc::new(
+        common::build_test_engine(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            key,
+            journal,
+        )
+        .expect("construir engine de segurança"),
+    );
+
+    let ticks_before = provider
+        .watchdog_ticks_nominal_healthy
+        .load(Ordering::SeqCst);
+    let commands_before = provider.commands_heartbeat_ok.load(Ordering::SeqCst);
+    provider.arm_lock_release_probe(&engine);
+
+    let barrier = Arc::new(Barrier::new(WORKERS));
+    let mut handles = Vec::with_capacity(WORKERS);
+    for worker_id in 0..WORKERS {
+        let engine = Arc::clone(&engine);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for iter in 0..TICKS_PER_WORKER {
+                let (state, level) = engine.tick_watchdog();
+                assert_eq!(
+                    state,
+                    EStopState::Nominal,
+                    "worker {worker_id} iter {iter}: estado deve permanecer Nominal"
+                );
+                assert_eq!(
+                    level,
+                    WatchdogLevel::Healthy,
+                    "worker {worker_id} iter {iter}: watchdog deve permanecer Healthy"
+                );
+            }
+            for iter in 0..COMMANDS_PER_WORKER {
+                let resp = engine.handle_command(
+                    uid,
+                    None,
+                    SafetyIpcCommand::Heartbeat {
+                        seq: (worker_id * COMMANDS_PER_WORKER + iter) as u64,
+                        onchain_update: None,
+                    },
+                );
+                assert!(
+                    resp.ok,
+                    "worker {worker_id} iter {iter}: Heartbeat válido deve retornar ok=true"
+                );
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle
+            .join()
+            .expect("thread concorrente de telemetria não deve entrar em panic");
+    }
+    provider.clear_lock_release_probe();
+
+    let ticks_delta = provider
+        .watchdog_ticks_nominal_healthy
+        .load(Ordering::SeqCst)
+        - ticks_before;
+    let commands_delta = provider.commands_heartbeat_ok.load(Ordering::SeqCst) - commands_before;
+
+    assert_eq!(
+        ticks_delta, EXPECTED_TICKS,
+        "safety.watchdog.ticks deve registrar exatamente {EXPECTED_TICKS} ticks concorrentes"
+    );
+    assert_eq!(
+        commands_delta, EXPECTED_COMMANDS,
+        "safety.commands deve registrar exatamente {EXPECTED_COMMANDS} comandos concorrentes"
+    );
+    assert_eq!(
+        provider.watchdog_counter_builds.load(Ordering::SeqCst),
+        1,
+        "safety.watchdog.ticks deve ser construído uma única vez via OnceLock"
+    );
+    assert_eq!(
+        provider.commands_counter_builds.load(Ordering::SeqCst),
+        1,
+        "safety.commands deve ser construído uma única vez via OnceLock"
+    );
+    assert!(
+        provider.lock_release_verified.load(Ordering::Acquire),
+        "sonda de liberação de mutex em tick_watchdog() deve ter sido executada"
+    );
+    assert!(
+        !provider.lock_still_held_detected.load(Ordering::Acquire),
+        "MutexGuard<SafetyPlaneInner> deve ser liberado antes de chamar .add(1, ...) em tick_watchdog()"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
