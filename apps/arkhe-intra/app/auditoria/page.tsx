@@ -23,6 +23,7 @@ import {
 import {
   AUDIT_DATE_PRESETS,
   buildAuditQueryParams,
+  formatAuditResource,
   parseAuditQueryParams,
   resolveAuditDatePreset,
   validateAuditGovernancePemFile,
@@ -114,17 +115,6 @@ function actionTone(action: string): string {
     return 'auditoria-pill auditoria-pill-primary';
   }
   return 'auditoria-pill auditoria-pill-neutral';
-}
-
-function resourceLink(documentId: string | null): { href: string | null; label: string } {
-  if (!documentId) return { href: null, label: 'Sistema' };
-  if (documentId.startsWith('evaluation:')) return { href: '/avaliacoes', label: 'Avaliação ' + documentId.slice(11, 19) };
-  if (documentId.startsWith('development:')) return { href: '/desenvolvimento', label: 'Execução ' + documentId.slice(12, 20) };
-  if (documentId.startsWith('credential:')) return { href: '/credenciais', label: 'Credencial ' + documentId.slice(11, 19) };
-  if (documentId.startsWith('account:')) return { href: '/equipe', label: 'Conta ' + documentId.slice(8, 16) };
-  if (documentId.startsWith('api-key:')) return { href: '/credenciais', label: 'Chave API ' + documentId.slice(8, 16) };
-  if (documentId.startsWith('audit-export:')) return { href: null, label: 'Exportação ' + documentId.slice(13, 21) };
-  return { href: '/documentos/' + documentId, label: 'Doc ' + documentId.slice(0, 8) + '…' };
 }
 
 function formatDateBr(isoOrDate: string): string {
@@ -750,7 +740,7 @@ function AuditTrail() {
                   </thead>
                   <tbody>
                     {events.map(row => {
-                      const resource = resourceLink(row.event.documentId);
+                      const resource = formatAuditResource(row.event.documentId);
                       return (
                         <tr key={row.seq}>
                           <td className="auditoria-event-id">{formatEventSeq(row.seq)}</td>
@@ -763,11 +753,11 @@ function AuditTrail() {
                           </td>
                           <td>
                             {resource.href ? (
-                              <Link href={resource.href} title={row.event.documentId ?? ''}>
+                              <Link href={resource.href} title={resource.title}>
                                 {resource.label}
                               </Link>
                             ) : (
-                              <span title={row.event.documentId ?? ''}>{resource.label}</span>
+                              <span title={resource.title}>{resource.label}</span>
                             )}
                           </td>
                           <td>
