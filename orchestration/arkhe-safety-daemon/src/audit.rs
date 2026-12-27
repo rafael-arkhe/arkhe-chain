@@ -36,6 +36,9 @@ pub const GENESIS_HASH_HEX: &str =
 /// Default bounded capacity of the lock-free audit event queue.
 pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 4_096;
 
+/// Limite máximo de bytes por linha NDJSON aceito pelo verificador do journal de auditoria.
+pub const MAX_AUDIT_JOURNAL_LINE_BYTES: usize = 64 * 1024;
+
 /// Non-blocking enqueue failure (triggers fail-closed `ActiveStop` escalation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AuditEmitError {
@@ -52,6 +55,8 @@ pub enum AuditEmitError {
 pub enum AuditVerifyError {
     #[error("failed to read audit journal: {0}")]
     Io(String),
+    #[error("linha {line} do journal de auditoria excede o limite de {max_bytes} bytes")]
+    LineTooLong { line: usize, max_bytes: usize },
     #[error("invalid JSON at line {line}: {detail}")]
     InvalidJson { line: usize, detail: String },
     #[error("non-canonical serialization / byte tampering at line {line}")]
@@ -80,6 +85,7 @@ pub enum AuditVerifyError {
 
 /// Persisted BLAKE3 hash-chained and Ed25519-signed cross-instance correlated containment audit record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedAuditRecord {
     pub seq: u64,
     pub instance_id: String,

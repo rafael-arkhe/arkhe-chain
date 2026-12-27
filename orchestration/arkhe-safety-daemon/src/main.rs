@@ -21,6 +21,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// Limite máximo de bytes aceitos na leitura de arquivos de chave pública Ed25519.
+const MAX_VERIFYING_KEY_FILE_BYTES: u64 = 4096;
+
 #[derive(Debug, Subcommand)]
 enum DaemonSubcommand {
     /// Executa ponte síncrona de simulação física 33-DOF (1 kHz) via NDJSON em stdin/stdout.

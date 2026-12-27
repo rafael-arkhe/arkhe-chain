@@ -81,6 +81,9 @@ pub fn parse_capabilities_json(raw: &str) -> Result<Vec<CapabilitySpec>, String>
     })
 }
 
+/// Limite máximo de bytes aceitos na leitura do arquivo JSON de capacidades.
+pub const MAX_CAPABILITIES_FILE_BYTES: u64 = 1024 * 1024;
+
 /// Carrega e interpreta o arquivo JSON de capacidades a partir de um caminho em disco.
 pub fn load_capabilities_from_path(path: &Path) -> Result<Vec<CapabilitySpec>, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| {
@@ -355,6 +358,7 @@ pub struct SafetyIpcResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafetyAuditEvent {
     #[serde(default)]
     pub instance_id: String,
