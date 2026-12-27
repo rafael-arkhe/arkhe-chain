@@ -1,266 +1,215 @@
-"""Testes de consumidor/regressão fail-closed para SharedTorchMemoryPool e SharedMemory.
-
-Exercita `deepinfer/shared_memory.py` e `free_multi_modal_pool_handles` (`deepinfer/ve/schema.py`)
-para validar proteção contra:
-- alocação acima de `total_bytes` (falha fechada imediata sem hang infinito);
-- timeout em `alloc()` quando o pool está esgotado;
-- ABA use-after-free com contador monotônico `generation`;
-- aquisição de `self.lock` em `_validate_handle()`;
-- permissão POSIX `0o600` em `SharedMemory`;
-- chamada condicional a `PLATFORM.unpin_host_memory` somente quando `pin_host_memory` teve sucesso.
-"""
+"""Testes unitários de SharedMemory (/dev/shm explícito) e SharedTorchMemoryPool (anti-ABA e fail-closed)."""
 
 from __future__ import annotations
 
-import math
 import os
-import sys
+import stat
+import threading
 import time
-import types
 from typing import Any
 
 import pytest
-
-
-def _install_minimal_stubs_if_needed() -> None:
-    """Instala stubs mínimos de numpy/torch/posix_ipc apenas em hosts sem essas dependências."""
-    try:
-        import numpy  # noqa: F401
-    except ImportError:
-
-        class _StubArray:
-            def __init__(self, data: Any) -> None:
-                self._data = data
-
-            def __getitem__(self, idx: Any) -> Any:
-                return self._data[idx]
-
-            def __setitem__(self, idx: Any, value: Any) -> None:
-                if isinstance(idx, slice):
-                    vals = value._data if isinstance(value, _StubArray) else list(value)
-                    self._data[idx] = vals
-                else:
-                    self._data[idx] = value
-
-            def __len__(self) -> int:
-                return len(self._data)
-
-        np_mod = types.ModuleType("numpy")
-        np_mod.ndarray = _StubArray
-        np_mod.uint8 = "uint8"
-        np_mod.frombuffer = lambda buf, dtype=None: _StubArray(buf)
-        np_mod.arange = lambda start, stop=None: _StubArray(list(range(start))) if stop is None else _StubArray(list(range(start, stop)))
-        sys.modules["numpy"] = np_mod
-
-    try:
-        import torch  # noqa: F401
-    except ImportError:
-
-        class _StubDtype:
-            def __init__(self, name: str, itemsize: int) -> None:
-                self.name = name
-                self.itemsize = itemsize
-
-        class _StubTensor:
-            def __init__(self, data: Any, dtype: _StubDtype, offset: int = 0, length: int | None = None) -> None:
-                self._data = data
-                self.dtype = dtype
-                self._offset = offset
-                self._length = len(data) if length is None else length
-                self._shared = False
-
-            def share_memory_(self) -> _StubTensor:
-                self._shared = True
-                return self
-
-            def numpy(self) -> Any:
-                return self._data
-
-            def is_shared(self) -> bool:
-                return self._shared
-
-            def is_pinned(self) -> bool:
-                return False
-
-            def data_ptr(self) -> int:
-                return id(self._data) + self._offset
-
-            def narrow(self, dim: int, start: int, length: int) -> _StubTensor:
-                assert dim == 0
-                return _StubTensor(self._data, self.dtype, offset=self._offset + start, length=length)
-
-            def view(self, *args: Any) -> _StubTensor:
-                if len(args) == 1 and isinstance(args[0], _StubDtype):
-                    return _StubTensor(self._data, args[0], offset=self._offset, length=self._length)
-                return self
-
-        class _StubEvent:
-            def record(self) -> None:
-                pass
-
-            def synchronize(self) -> None:
-                pass
-
-        torch_mod = types.ModuleType("torch")
-        torch_mod.dtype = _StubDtype
-        torch_mod.uint8 = _StubDtype("uint8", 1)
-        torch_mod.int8 = _StubDtype("int8", 1)
-        torch_mod.int32 = _StubDtype("int32", 4)
-        torch_mod.int64 = _StubDtype("int64", 8)
-        torch_mod.float32 = _StubDtype("float32", 4)
-        torch_mod.full = lambda shape, fill, dtype=None: _StubTensor(
-            sys.modules["numpy"].ndarray([fill] * math.prod(shape)),
-            dtype or torch_mod.int64,
-        )
-        torch_mod.from_numpy = lambda arr: _StubTensor(arr, torch_mod.uint8)
-        torch_mod.cuda = types.SimpleNamespace(Event=_StubEvent)
-        sys.modules["torch"] = torch_mod
-
-    try:
-        import posix_ipc  # noqa: F401
-    except ImportError:
-        posix_mod = types.ModuleType("posix_ipc")
-        posix_mod.O_CREX = 0x1
-        posix_mod.SharedMemory = object
-        sys.modules["posix_ipc"] = posix_mod
-
-
-_install_minimal_stubs_if_needed()
-
 import torch
 
-from deepinfer import shared_memory as shared_memory_mod
-from deepinfer.shared_memory import BlockHandle, SharedMemory, SharedTorchMemoryPool
+import deepinfer.shared_memory as shm_mod
+from deepinfer.shared_memory import (
+    DEFAULT_SHM_MODE,
+    SHM_DIR,
+    BlockHandle,
+    SharedMemory,
+    SharedTorchMemoryPool,
+)
 from deepinfer.ve.schema import free_multi_modal_pool_handles
 
 
-class _FakePlatform:
-    def __init__(self, *, fail_pin: bool = False) -> None:
-        self.fail_pin = fail_pin
-        self.pin_calls = 0
-        self.unpin_calls: list[int] = []
+class _RecordingPlatform:
+    """Plataforma fake para testar pin/unpin de host memory sem GPU."""
 
-    def pin_host_memory(self, tensor: Any) -> None:
-        self.pin_calls += 1
-        if self.fail_pin:
-            raise RuntimeError("pin_host_memory unavailable on CPU host")
+    def __init__(self, fail_on_pin: bool = False, pin_return: bool | None = None) -> None:
+        self.fail_on_pin = fail_on_pin
+        self.pin_return = pin_return
+        self.pinned_ptrs: list[int] = []
+        self.unpinned_ptrs: list[int] = []
+
+    def pin_host_memory(self, tensor: torch.Tensor) -> bool | None:
+        if self.fail_on_pin:
+            raise RuntimeError("simulated pin_host_memory failure")
+        self.pinned_ptrs.append(tensor.data_ptr())
+        return self.pin_return
 
     def unpin_host_memory(self, ptr: int) -> None:
-        self.unpin_calls.append(ptr)
+        self.unpinned_ptrs.append(ptr)
 
 
-def _make_pool(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    total_bytes: int = 256,
-    max_blocks: int = 16,
-    align: int = 64,
-    fail_pin: bool = False,
-) -> tuple[SharedTorchMemoryPool, _FakePlatform]:
-    platform = _FakePlatform(fail_pin=fail_pin)
-    monkeypatch.setattr(shared_memory_mod, "PLATFORM", platform)
-    pool = SharedTorchMemoryPool(total_bytes=total_bytes, max_blocks=max_blocks, align=align)
-    return pool, platform
+class _CountingLock:
+    """Envolve um lock real contabilizando aquisições para verificar sincronização."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.acquire_count = 0
+
+    def __enter__(self) -> _CountingLock:
+        self._inner.__enter__()
+        self.acquire_count += 1
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        return self._inner.__exit__(exc_type, exc_val, exc_tb)
 
 
+@pytest.mark.ci
+@pytest.mark.ci_npu
 def test_pool_rejects_oversized_alloc_and_stale_handle_aba(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Teste consumidor fail-closed: rejeita alocação oversized e handle ABA obsoleto via schema."""
-    pool, _ = _make_pool(monkeypatch, total_bytes=256, max_blocks=16, align=64)
+    """Teste consumidor fail-closed: rejeita alocação oversized e detecta reutilização ABA de handles antigos."""
+    platform = _RecordingPlatform()
+    monkeypatch.setattr(shm_mod, "PLATFORM", platform)
+
+    pool = SharedTorchMemoryPool(total_bytes=256, max_blocks=16, align=64)
     try:
-        # 1. Alocação acima de total_bytes (direta e via arredondamento de alinhamento) falha imediatamente.
-        t0 = time.monotonic()
-        with pytest.raises((MemoryError, ValueError)):
-            pool.alloc(512, timeout_s=0.05)
-        with pytest.raises((MemoryError, ValueError)):
-            pool.alloc(257, timeout_s=0.05)
-        assert (time.monotonic() - t0) < 0.05
+        # 1. Alocação maior que a capacidade total falha imediatamente (fail-closed, sem spin infinito).
+        start = time.monotonic()
+        with pytest.raises(MemoryError, match="exceeds pool capacity"):
+            pool.alloc(257, timeout_s=5.0)
+        assert time.monotonic() - start < 0.5
 
-        # 2. Ciclo ABA determinístico: aloca h1 e um bloco sentinela (evita coalescência),
-        # libera h1 via free_multi_modal_pool_handles e realoca h2 exatamente no mesmo (block_id, offset, nbytes).
-        h1 = pool.alloc(64, timeout_s=0.1)
-        guard = pool.alloc(64, timeout_s=0.1)
+        with pytest.raises(MemoryError, match="exceeds pool capacity"):
+            pool.alloc(512, timeout_s=0.1)
+
+        # 2. Cenário ABA com barreira adjacente: mesmo (block_id, offset, nbytes) realocado após free recebe nova generation.
+        h1 = pool.alloc(64, timeout_s=0.5)
+        h_barrier = pool.alloc(64, timeout_s=0.5)
         assert h1.generation >= 1
-
+        t1 = pool.get_tensor(h1, (16,), dtype=torch.float32)
+        t1.fill_(1.0)
         free_multi_modal_pool_handles(
             {"handle": {"images_raw": (h1, (16,), torch.float32)}},
             pool=pool,
         )
 
-        h2 = pool.alloc(64, timeout_s=0.1)
+        h2 = pool.alloc(64, timeout_s=0.5)
         assert h2.block_id == h1.block_id
         assert h2.offset == h1.offset
         assert h2.nbytes == h1.nbytes
         assert h2.generation > h1.generation
 
-        # 3. Reusar o handle antigo h1 em free_multi_modal_pool_handles ou get_buffer_slice deve falhar fechado.
-        with pytest.raises(ValueError, match="generation"):
+        t2 = pool.get_tensor(h2, (16,), dtype=torch.float32)
+        t2.fill_(2.0)
+
+        # Handle antigo (h1) deve ser rejeitado por generation mismatch em leitura, free() e schema helper.
+        with pytest.raises(ValueError, match="generation mismatch"):
+            pool.get_buffer_slice(h1)
+        with pytest.raises(ValueError, match="generation mismatch"):
+            pool.get_tensor(h1, (16,), dtype=torch.float32)
+        with pytest.raises(ValueError, match="generation mismatch"):
+            pool.free(h1)
+        with pytest.raises(ValueError, match="generation mismatch"):
             free_multi_modal_pool_handles(
                 {"handle": {"images_raw": (h1, (16,), torch.float32)}},
                 pool=pool,
             )
 
-        with pytest.raises(ValueError, match="generation"):
-            pool.get_buffer_slice(h1)
-
-        # 4. O bloco vivo h2 (e o sentinela) permanecem íntegros e podem ser liberados legitimamente.
-        _ = pool.get_buffer_slice(h2)
+        # Bloco vivo h2 permanece íntegro e pode ser liberado normalmente.
+        assert torch.all(pool.get_tensor(h2, (16,), dtype=torch.float32) == 2.0)
         free_multi_modal_pool_handles(
             {"handle": {"images_raw": (h2, (16,), torch.float32)}},
             pool=pool,
         )
-        pool.free(guard)
+        pool.free(h_barrier)
+
+        # 3. Cenário ABA com exact-fit (bloco 0 inteiro): handle forjado/antigo também é rejeitado.
+        h_full_1 = pool.alloc(256, timeout_s=0.5)
+        pool.free(h_full_1)
+        h_full_2 = pool.alloc(256, timeout_s=0.5)
+        assert (h_full_2.block_id, h_full_2.offset, h_full_2.nbytes) == (
+            h_full_1.block_id,
+            h_full_1.offset,
+            h_full_1.nbytes,
+        )
+        assert h_full_2.generation > h_full_1.generation
+
+        forged_default_gen = BlockHandle(h_full_2.block_id, h_full_2.offset, h_full_2.nbytes)
+        with pytest.raises(ValueError, match="generation mismatch"):
+            pool.free(h_full_1)
+        with pytest.raises(ValueError, match="generation mismatch"):
+            pool.get_buffer_slice(forged_default_gen)
+
+        pool.free(h_full_2)
     finally:
         pool.close()
 
 
-def test_pool_alloc_times_out_when_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
-    pool, _ = _make_pool(monkeypatch, total_bytes=256, max_blocks=16, align=64)
+@pytest.mark.ci
+@pytest.mark.ci_npu
+def test_pool_alloc_timeout_fail_closed_and_concurrent_wakeup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """alloc() falha com TimeoutError quando o pool está cheio e acorda quando memória é liberada."""
+    monkeypatch.setattr(shm_mod, "PLATFORM", _RecordingPlatform())
+    pool = SharedTorchMemoryPool(total_bytes=128, max_blocks=8, align=64)
     try:
-        held = pool.alloc(256, timeout_s=0.1)
-        t0 = time.monotonic()
-        with pytest.raises(TimeoutError):
-            pool.alloc(64, timeout_s=0.04)
-        elapsed = time.monotonic() - t0
-        assert elapsed >= 0.03
-        assert elapsed < 0.5
-
         with pytest.raises(ValueError, match="timeout_s"):
-            pool.alloc(64, timeout_s=-1.0)
+            pool.alloc(64, timeout_s=-0.1)
         with pytest.raises(ValueError, match="timeout_s"):
             pool.alloc(64, timeout_s=float("nan"))
+        with pytest.raises(ValueError, match="timeout_s"):
+            pool.alloc(64, timeout_s=float("inf"))
 
-        pool.free(held)
+        h_all = pool.alloc(128, timeout_s=0.5)
+
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            pool.alloc(64, timeout_s=0.0)
+        assert time.monotonic() - t0 < 0.2
+
+        t1 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            pool.alloc(64, timeout_s=0.05)
+        elapsed = time.monotonic() - t1
+        assert 0.04 <= elapsed < 0.5
+
+        def _release_soon() -> None:
+            time.sleep(0.03)
+            pool.free(h_all)
+
+        releaser = threading.Thread(target=_release_soon, daemon=True)
+        releaser.start()
+        h_next = pool.alloc(64, timeout_s=1.0)
+        releaser.join(timeout=1.0)
+        assert h_next.nbytes == 64
+        pool.free(h_next)
     finally:
         pool.close()
 
 
+@pytest.mark.ci
+@pytest.mark.ci_npu
 def test_validate_handle_acquires_pool_lock(monkeypatch: pytest.MonkeyPatch) -> None:
-    pool, _ = _make_pool(monkeypatch, total_bytes=256, max_blocks=16, align=64)
+    """_validate_handle() deve adquirir self.lock ao inspecionar metadados compartilhados."""
+    monkeypatch.setattr(shm_mod, "PLATFORM", _RecordingPlatform())
+    pool = SharedTorchMemoryPool(total_bytes=256, max_blocks=8, align=64)
     try:
-        handle = pool.alloc(64, timeout_s=0.1)
-        real_lock = pool.lock
-        events: list[str] = []
+        counting_lock = _CountingLock(pool.lock)
+        pool.lock = counting_lock
 
-        class _CountingLock:
-            def __enter__(self) -> None:
-                events.append("enter")
-                real_lock.acquire()
+        h = pool.alloc(64, timeout_s=0.5)
+        before = counting_lock.acquire_count
 
-            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-                real_lock.release()
-                events.append("exit")
+        pool._validate_handle(h)
+        assert counting_lock.acquire_count == before + 1
 
-        pool.lock = _CountingLock()
-        pool._validate_handle(handle)
-        assert events == ["enter", "exit"]
+        _ = pool.get_buffer_slice(h)
+        assert counting_lock.acquire_count == before + 2
 
-        pool.lock = real_lock
-        pool.free(handle)
+        _ = pool.get_tensor(h, (16,), dtype=torch.float32)
+        assert counting_lock.acquire_count == before + 3
+
+        pool.free(h)
     finally:
         pool.close()
 
 
+@pytest.mark.ci
+@pytest.mark.ci_npu
 def test_block_handle_rejects_invalid_fields() -> None:
+    """BlockHandle valida invariantes de block_id, offset, nbytes e generation."""
     with pytest.raises(ValueError, match="block_id"):
         BlockHandle(block_id=-1, offset=0, nbytes=64, generation=1)
     with pytest.raises(ValueError, match="offset"):
@@ -273,44 +222,110 @@ def test_block_handle_rejects_invalid_fields() -> None:
         BlockHandle(block_id=0, offset=0, nbytes=64, generation=True)  # type: ignore[arg-type]
 
 
-def test_posix_shared_memory_uses_0o600_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    recorded: dict[str, Any] = {}
+@pytest.mark.ci
+@pytest.mark.ci_npu
+def test_shared_memory_explicit_dev_shm_mode_0600_and_creator_unlink() -> None:
+    """SharedMemory abre /dev/shm via os.open com mode=0o600, valida nomes e restringe unlink ao criador."""
+    for bad_name in ("", ".", "..", "../escape", "nested/name", "bad\x00name"):
+        with pytest.raises(ValueError, match="Invalid SharedMemory name"):
+            SharedMemory(name=bad_name, create=True, size=64)
 
-    class _FakePosixShm:
-        def __init__(self, name: str, flags: int = 0, mode: int | None = None) -> None:
-            recorded["name"] = name
-            recorded["flags"] = flags
-            recorded["mode"] = mode
-            self.fd = 42
-            self.size = 128
-
-        def close_fd(self) -> None:
-            recorded["closed"] = True
-
-        def unlink(self) -> None:
-            recorded["unlinked"] = True
-
-    monkeypatch.setattr(shared_memory_mod.posix_ipc, "SharedMemory", _FakePosixShm)
-    monkeypatch.setattr(os, "ftruncate", lambda fd, size: recorded.update(ftruncate=(fd, size)))
-
-    shm = SharedMemory("/deepinfer_hardened_shm", create=True, size=128)
+    creator = SharedMemory(create=True, size=4096)
+    shm_path = os.path.join(SHM_DIR, creator.name)
     try:
-        assert recorded["mode"] == 0o600
-        assert recorded["ftruncate"] == (42, 128)
+        assert creator.is_creator is True
+        assert os.path.exists(shm_path)
+        file_mode = stat.S_IMODE(os.stat(shm_path).st_mode)
+        assert file_mode == DEFAULT_SHM_MODE == 0o600
+
+        assert creator.buf is not None
+        creator.buf[:5] = b"arkhe"
+
+        reader = SharedMemory(name=creator.name, create=False)
+        try:
+            assert reader.is_creator is False
+            assert reader.size == 4096
+            assert reader.buf is not None
+            assert bytes(reader.buf[:5]) == b"arkhe"
+
+            # Não-criador não deve remover o segmento em /dev/shm.
+            reader.unlink()
+            assert os.path.exists(shm_path)
+        finally:
+            reader.close()
+            assert reader.buf is None
     finally:
-        shm.close()
+        creator.close()
+        creator.unlink()
+        # unlink() repetido é idempotente.
+        creator.unlink()
+
+    assert not os.path.exists(shm_path)
 
 
-def test_pool_unpins_only_when_pin_succeeded(monkeypatch: pytest.MonkeyPatch) -> None:
-    pool_ok, plat_ok = _make_pool(monkeypatch, total_bytes=256, max_blocks=8, align=64, fail_pin=False)
-    assert pool_ok._is_pinned is True
-    pool_ok.close()
-    assert plat_ok.pin_calls == 1
-    assert len(plat_ok.unpin_calls) == 1
-    assert pool_ok._is_pinned is False
+@pytest.mark.ci
+@pytest.mark.ci_npu
+def test_pool_close_with_live_view_without_disown_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pool fecha sem _disown_mapping mesmo com tensor view ainda viva, desvinculando /dev/shm."""
+    assert not hasattr(SharedTorchMemoryPool, "_disown_mapping")
 
-    pool_fail, plat_fail = _make_pool(monkeypatch, total_bytes=256, max_blocks=8, align=64, fail_pin=True)
-    assert pool_fail._is_pinned is False
-    pool_fail.close()
-    assert plat_fail.pin_calls == 1
-    assert plat_fail.unpin_calls == []
+    platform = _RecordingPlatform()
+    monkeypatch.setattr(shm_mod, "PLATFORM", platform)
+
+    pool = SharedTorchMemoryPool(total_bytes=256, max_blocks=8, align=64)
+    shm_path = os.path.join(SHM_DIR, pool._buffer_shm.name)
+    assert os.path.exists(shm_path)
+
+    handle, live_tensor = pool.alloc_tensor((16,), dtype=torch.float32, timeout_s=0.5)
+    live_tensor.fill_(42.0)
+
+    # Fecha o pool mantendo uma view de tensor viva (antes disparava BufferError -> _disown_mapping).
+    pool.close()
+    assert not os.path.exists(shm_path)
+    assert pool._is_pinned is False
+    assert len(platform.unpinned_ptrs) == 1
+
+    # Pool fechado falha de forma fechada em novas operações.
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.alloc(64, timeout_s=0.1)
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.free(handle)
+
+    # A view ainda viva segue legível até ser coletada.
+    assert float(live_tensor[0].item()) == 42.0
+    del live_tensor
+
+
+@pytest.mark.ci
+@pytest.mark.ci_npu
+def test_pool_is_pinned_guard_on_pin_failure_and_double_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guarda _is_pinned impede unpin sem pin bem-sucedido e evita unpin duplicado em close()."""
+    failing_platform = _RecordingPlatform(fail_on_pin=True)
+    monkeypatch.setattr(shm_mod, "PLATFORM", failing_platform)
+
+    before_entries = set(os.listdir(SHM_DIR))
+    with pytest.raises(RuntimeError, match="simulated pin_host_memory failure"):
+        SharedTorchMemoryPool(total_bytes=256, max_blocks=8, align=64)
+
+    # Nenhum unpin indevido e nenhum arquivo vazado em /dev/shm.
+    assert failing_platform.unpinned_ptrs == []
+    assert set(os.listdir(SHM_DIR)) == before_entries
+
+    unpinned_platform = _RecordingPlatform(fail_on_pin=False, pin_return=False)
+    monkeypatch.setattr(shm_mod, "PLATFORM", unpinned_platform)
+    unpinned_pool = SharedTorchMemoryPool(total_bytes=256, max_blocks=8, align=64)
+    assert unpinned_pool._is_pinned is False
+    unpinned_pool.close()
+    assert unpinned_platform.unpinned_ptrs == []
+
+    ok_platform = _RecordingPlatform(fail_on_pin=False)
+    monkeypatch.setattr(shm_mod, "PLATFORM", ok_platform)
+    pool = SharedTorchMemoryPool(total_bytes=256, max_blocks=8, align=64)
+    assert pool._is_pinned is True
+    assert len(ok_platform.pinned_ptrs) == 1
+
+    pool.close()
+    pool.close()
+    assert pool._is_pinned is False
+    assert len(ok_platform.unpinned_ptrs) == 1
+    assert ok_platform.unpinned_ptrs == ok_platform.pinned_ptrs

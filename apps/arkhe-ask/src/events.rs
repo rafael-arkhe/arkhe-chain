@@ -25,15 +25,19 @@ pub use crate::events_outbox::{
 pub use crate::events_pg::{
     prefetch_partition_batches, prepare_candidates_ordered, AnchorBatchSqlExecutor,
     AnchoredEventRow, BatchCandidate, BatchPrepareConcurrency, BatchPrepareSqlExecutor,
-    IndexedPreparedCandidate, OutboxBatchLookupRow, PartitionFetchClient, PgProofJournal,
-    PrefetchedPartition, PreparedBatchLookup, ProofAnchorBatchLookupRow, SealedBatchSqlExecutor,
-    TopicCursorBatchSqlExecutor, DEFAULT_BATCH_PREPARE_CONCURRENCY, ENSURE_TOPIC_CURSORS_BATCH_SQL,
+    IndexedPreparedCandidate, OutboxBatchLookupRow, OutboxRelayStore, PartitionFetchClient,
+    PgProofJournal, PrefetchedPartition, PreparedBatchLookup, ProofAnchorBatchLookupRow,
+    SealedBatchSqlExecutor, TopicCursorBatchSqlExecutor, CLAIM_OUTBOX_BATCH_SQL,
+    DEFAULT_BATCH_PREPARE_CONCURRENCY, ENSURE_TOPIC_CURSORS_BATCH_SQL,
     FETCH_TOPIC_CURSORS_BATCH_SQL, INSERT_CUSTODY_ANCHORS_BATCH_SQL,
-    INSERT_PLAIN_ANCHORS_BATCH_SQL, MARK_EVENTS_SEALED_BATCH_SQL, MAX_BATCH_PREPARE_CONCURRENCY,
-    SELECT_OUTBOX_BATCH_SQL, SELECT_PROOF_ANCHORS_BATCH_SQL,
+    INSERT_PLAIN_ANCHORS_BATCH_SQL, MARK_EVENTS_SEALED_BATCH_SQL, MARK_OUTBOX_PUBLISHED_BATCH_SQL,
+    MAX_BATCH_PREPARE_CONCURRENCY, RELEASE_OUTBOX_CLAIM_BATCH_SQL, SELECT_OUTBOX_BATCH_SQL,
+    SELECT_PROOF_ANCHORS_BATCH_SQL,
 };
 pub use crate::events_saga::{
-    run_saga_compensation_reconciler, DlqPublisher, KafkaBus, SagaCompensationReconciler,
+    publish_events_batched_by_partition, relay_batch_with_lease, run_saga_compensation_reconciler,
+    select_partition_id, DlqPublisher, KafkaBus, PartitionProduceClient,
+    SagaCompensationReconciler, DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY,
 };
 
 /// Default Postgres connection acquire timeout for both HTTP and worker pools.
@@ -937,9 +941,72 @@ impl ProofJournal for InMemoryCustodyJournal {
     }
 }
 
+/// Falha de publicação de um evento ou partição durante [`EventPublisher::publish_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchPublishFailure {
+    pub event_id: String,
+    pub partition_id: Option<i32>,
+    pub error: String,
+}
+
+/// Resultado determinístico de uma publicação em lote no barramento de eventos.
+///
+/// Separa eventos confirmados pelo broker dos eventos cuja partição falhou para permitir
+/// confirmação (`mark_published_batch`) e liberação de lease (`release_claim_batch`) parciais.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchPublishResult {
+    pub published_event_ids: Vec<String>,
+    pub failed_events: Vec<BatchPublishFailure>,
+}
+
+impl BatchPublishResult {
+    /// Retorna os IDs dos eventos que falharam na publicação em lote.
+    pub fn failed_event_ids(&self) -> Vec<String> {
+        self.failed_events
+            .iter()
+            .map(|f| f.event_id.clone())
+            .collect()
+    }
+
+    /// Retorna a primeira mensagem de erro registrada no lote, se houver.
+    pub fn first_error(&self) -> Option<&str> {
+        self.failed_events.first().map(|f| f.error.as_str())
+    }
+}
+
+/// Resultado consolidado de um ciclo em lote do outbox relay (`relay_batch_with_lease`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboxBatchOutcome {
+    pub claimed_count: usize,
+    pub published_event_ids: Vec<String>,
+    pub released_event_ids: Vec<String>,
+    pub acked_count: u64,
+    pub publish_errors: Vec<BatchPublishFailure>,
+}
+
 #[async_trait]
 pub trait EventPublisher: Send + Sync {
     async fn publish(&self, event: &VerifiedEvent) -> Result<(), String>;
+
+    /// Publica um lote de eventos. A implementação padrão delega sequencialmente para
+    /// [`Self::publish`] para preservar retrocompatibilidade de todos os implementadores.
+    async fn publish_batch(&self, events: &[VerifiedEvent]) -> Result<BatchPublishResult, String> {
+        let mut result = BatchPublishResult {
+            published_event_ids: Vec::with_capacity(events.len()),
+            failed_events: Vec::new(),
+        };
+        for event in events {
+            match self.publish(event).await {
+                Ok(()) => result.published_event_ids.push(event.event_id.clone()),
+                Err(error) => result.failed_events.push(BatchPublishFailure {
+                    event_id: event.event_id.clone(),
+                    partition_id: None,
+                    error,
+                }),
+            }
+        }
+        Ok(result)
+    }
 }
 
 #[cfg(test)]

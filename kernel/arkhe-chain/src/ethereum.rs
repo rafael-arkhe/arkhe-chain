@@ -102,6 +102,46 @@ pub(crate) async fn read_bounded_json(
     serde_json::from_slice(&bytes).map_err(|_| ChainError::RpcUnavailable)
 }
 
+/// Aplica os cabeçalhos W3C Trace Context (`traceparent` e opcionalmente `tracestate`)
+/// do span ativo a uma requisição `reqwest::RequestBuilder`, sem sobrescrever cabeçalhos
+/// já definidos explicitamente pelo chamador.
+pub(crate) fn apply_w3c_trace_headers_to_reqwest(
+    req: reqwest::RequestBuilder,
+) -> reqwest::RequestBuilder {
+    arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |builder, name| {
+            builder
+                .try_clone()
+                .and_then(|cloned| cloned.build().ok())
+                .is_some_and(|built| built.headers().contains_key(name))
+        },
+        |builder, name, value| builder.header(name, value),
+    )
+}
+
+/// Aplica cabeçalhos W3C Trace Context previamente capturados (por exemplo, antes de
+/// cruzar uma fronteira `std::thread::spawn`) a uma requisição `reqwest::RequestBuilder`,
+/// sem sobrescrever cabeçalhos já definidos explicitamente pelo chamador.
+pub(crate) fn apply_captured_w3c_trace_headers_to_reqwest(
+    mut req: reqwest::RequestBuilder,
+    w3c_headers: &[(&'static str, String)],
+) -> reqwest::RequestBuilder {
+    if w3c_headers.is_empty() {
+        return apply_w3c_trace_headers_to_reqwest(req);
+    }
+    for (name, value) in w3c_headers {
+        let already_present = req
+            .try_clone()
+            .and_then(|cloned| cloned.build().ok())
+            .is_some_and(|built| built.headers().contains_key(*name));
+        if !already_present {
+            req = req.header(*name, value);
+        }
+    }
+    req
+}
+
 /// Authentication header configuration for HTTP/HTTPS JSON-RPC endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RpcAuth {
@@ -2053,5 +2093,80 @@ mod tests {
                 "bloqueio de metadata deve partir de SafeEgressResolver (err={err:?})"
             );
         });
+    }
+
+    #[test]
+    fn apply_w3c_trace_headers_to_reqwest_injects_and_preserves_explicit_headers() {
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+        use std::collections::HashMap;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+        let provider = SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer().with_tracer(provider.tracer("ethereum-helper-w3c-test")),
+        );
+
+        let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let expected_prefix = format!("00-{expected_trace_id}-");
+        let expected_tracestate = "arkhe=ethereum-helper";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("ethereum.helper.w3c");
+            arkhe_telemetry::restore_parent(&span, &incoming);
+            let _entered = span.enter();
+
+            let http = reqwest::Client::new();
+            let built = apply_w3c_trace_headers_to_reqwest(http.post("http://127.0.0.1:8545"))
+                .build()
+                .expect("construir requisição");
+            let tp = built
+                .headers()
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .expect("traceparent deve ser injetado");
+            assert!(tp.starts_with(&expected_prefix));
+            assert_eq!(
+                built
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_tracestate)
+            );
+
+            let explicit_tp = "00-11111111111111111111111111111111-2222222222222222-01";
+            let captured = arkhe_telemetry::current_w3c_headers();
+            let preserved = apply_captured_w3c_trace_headers_to_reqwest(
+                http.post("http://127.0.0.1:8545")
+                    .header("TraceParent", explicit_tp),
+                &captured,
+            )
+            .build()
+            .expect("construir requisição com traceparent explícito");
+            let tp_values: Vec<&str> = preserved
+                .headers()
+                .get_all("traceparent")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            assert_eq!(tp_values, vec![explicit_tp]);
+            assert_eq!(
+                preserved
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_tracestate)
+            );
+        });
+
+        let _ = provider.shutdown();
     }
 }

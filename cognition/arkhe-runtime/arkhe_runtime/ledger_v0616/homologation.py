@@ -35,6 +35,7 @@ from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
     BLOCKED_NETWORK_FILESYSTEM_TYPES,
+    G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION,
     PLATFORM_ATTESTATION_OS_NAMES,
     POLICY_VERSION,
     AdjudicationError,
@@ -988,6 +989,38 @@ def classify_g9_filesystem(fs_type: str | None) -> tuple[str | None, bool, str]:
     return None, False, f"G9_UNSUPPORTED_FILESYSTEM_NOT_ESTABLISHED:{fs_norm}"
 
 
+def is_allowed_negative_cli_fs_override(fs_type: str | None) -> bool:
+    """Retorna ``True`` apenas para filesystems bloqueados aceitos em teste negativo CLI."""
+    if not isinstance(fs_type, str) or not fs_type.strip():
+        return False
+    fs_norm = fs_type.strip().lower()
+    return _is_blocked_network_fs(fs_norm) or _is_blocked_ephemeral_g9_fs(fs_norm)
+
+
+def validate_cli_fs_type_override(fs_type_override: str) -> str:
+    """Valida fail-closed o parâmetro CLI ``--fs-type-override`` apenas para testes negativos.
+
+    Rejeita qualquer filesystem suportado para promoção ``G9`` (``ext4``, ``xfs``, ``apfs``,
+    ``ntfs``) ou valor fora de ``BLOCKED_G9_FILESYSTEM_TYPES`` / prefixos bloqueados
+    (``nfs``, ``smb``, ``cifs``, ``overlay``, ``tmpfs``, ``ramfs``), levantando
+    ``IntegrityError(G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION)``.
+    """
+    if not isinstance(fs_type_override, str) or not fs_type_override.strip():
+        raise IntegrityError(
+            f"{G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION}: "
+            "valor vazio ou inválido para --fs-type-override."
+        )
+    fs_norm = fs_type_override.strip().lower()
+    if not is_allowed_negative_cli_fs_override(fs_norm):
+        raise IntegrityError(
+            f"{G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION}: "
+            f"--fs-type-override={fs_norm!r} não é permitido para promoção G9; "
+            "apenas filesystems bloqueados (overlay, tmpfs, ramfs, nfs, smb, cifs) "
+            "são aceitos para testes negativos fail-closed."
+        )
+    return fs_norm
+
+
 # ---------------------------------------------------------------------------
 # Contratos K1–K24 (Benchmarks / Anti-DoS) e J1–J12 (Sonda Nativa de Plataforma)
 # ---------------------------------------------------------------------------
@@ -1273,6 +1306,7 @@ class PlatformNativeProbeResult:
     blocking_reasons: tuple[str, ...] = ()
     durability_evidence: PlatformDurabilityEvidence | None = None
     signed_attestation: SignedPlatformAttestation | None = None
+    fs_override_used: bool = False
     agi_status: str = AGI_STATUS_NOT_DEMONSTRATED
     schema: str = PLATFORM_NATIVE_PROBE_SCHEMA
     policy_version: str = POLICY_VERSION
@@ -1298,6 +1332,8 @@ class PlatformNativeProbeResult:
             )
         if not isinstance(self.g9_promotable, bool):
             raise IntegrityError("PLATFORM_PROBE_G9_PROMOTABLE_MUST_BE_BOOL")
+        if not isinstance(self.fs_override_used, bool):
+            raise IntegrityError("PLATFORM_PROBE_FS_OVERRIDE_USED_MUST_BE_BOOL")
         if not isinstance(self.effective_state, ChecklistItemState):
             raise IntegrityError(f"INVALID_PLATFORM_PROBE_STATE ({self.effective_state!r})")
         if not isinstance(self.j1_j12_results, tuple):
@@ -1345,6 +1381,25 @@ class PlatformNativeProbeResult:
                     f"(fs={self.detected_filesystem!r}, state={self.effective_state.value})"
                 )
 
+        if self.fs_override_used:
+            if self.g9_promotable:
+                raise IntegrityError(
+                    f"{G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION} "
+                    f"(fs={self.detected_filesystem!r})"
+                )
+            if self.effective_state in {
+                ChecklistItemState.TESTED_PASS,
+                ChecklistItemState.HOMOLOGATED,
+            }:
+                raise IntegrityError(
+                    f"{G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION} "
+                    f"(state={self.effective_state.value})"
+                )
+            if self.signed_attestation is not None and self.signed_attestation.passed:
+                raise IntegrityError(
+                    f"{G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION} (signed_attestation.passed=True)"
+                )
+
         all_j_passed = all(c.state is ChecklistItemState.TESTED_PASS for c in self.j1_j12_results)
         if self.g9_promotable:
             if not fs_supported or not all_j_passed:
@@ -1387,7 +1442,7 @@ class PlatformNativeProbeResult:
 
     def unsigned_payload_dict(self) -> dict[str, Any]:
         """Retorna o payload canônico determinístico usado no cálculo de ``probe_sha256``."""
-        return {
+        payload: dict[str, Any] = {
             "schema": self.schema,
             "policy_version": self.policy_version,
             "agi_status": self.agi_status,
@@ -1402,6 +1457,9 @@ class PlatformNativeProbeResult:
             "blocking_reasons": list(self.blocking_reasons),
             "j1_j12_results": [c.to_dict() for c in self.j1_j12_results],
         }
+        if self.fs_override_used:
+            payload["fs_override_used"] = True
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o resultado completo da sonda nativa ``J1–J12`` com digest ``SHA-256``."""
@@ -1436,8 +1494,11 @@ class PlatformNativeProbeResult:
         verifier_id: str,
         blocking_reasons: Sequence[str] = (),
         signer: PrincipalSignerProtocol | None = None,
+        fs_override_used: bool = False,
     ) -> PlatformNativeProbeResult:
         """Constrói ``PlatformNativeProbeResult`` determinístico com ``PlatformDurabilityEvidence``."""
+        if not isinstance(fs_override_used, bool):
+            raise IntegrityError("PLATFORM_PROBE_FS_OVERRIDE_USED_MUST_BE_BOOL")
         fs_norm = (
             detected_filesystem.strip().lower()
             if isinstance(detected_filesystem, str) and detected_filesystem.strip()
@@ -1459,10 +1520,12 @@ class PlatformNativeProbeResult:
         reasons = list(blocking_reasons)
         if not fs_supported:
             reasons.append(fs_reason)
+        if fs_override_used:
+            reasons.append(G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION)
 
         all_j_passed = all(c.state is ChecklistItemState.TESTED_PASS for c in ordered)
         any_j_failed = any(c.state is ChecklistItemState.TESTED_FAIL for c in ordered)
-        g9_promotable = fs_supported and all_j_passed
+        g9_promotable = fs_supported and all_j_passed and not fs_override_used
 
         if not fs_supported:
             effective_state = (
@@ -1470,6 +1533,8 @@ class PlatformNativeProbeResult:
                 if (_is_blocked_network_fs(fs_norm) or _is_blocked_ephemeral_g9_fs(fs_norm))
                 else ChecklistItemState.NOT_ESTABLISHED
             )
+        elif fs_override_used:
+            effective_state = ChecklistItemState.BLOCKED
         elif g9_promotable:
             effective_state = ChecklistItemState.TESTED_PASS
         elif any_j_failed:
@@ -1478,7 +1543,7 @@ class PlatformNativeProbeResult:
             effective_state = ChecklistItemState.BLOCKED
 
         dedup_reasons = tuple(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
-        unsigned = {
+        unsigned: dict[str, Any] = {
             "schema": PLATFORM_NATIVE_PROBE_SCHEMA,
             "policy_version": POLICY_VERSION,
             "agi_status": AGI_STATUS_NOT_DEMONSTRATED,
@@ -1493,6 +1558,8 @@ class PlatformNativeProbeResult:
             "blocking_reasons": list(dedup_reasons),
             "j1_j12_results": [c.to_dict() for c in ordered],
         }
+        if fs_override_used:
+            unsigned["fs_override_used"] = True
         probe_sha = sha256_json(unsigned)
 
         signed_att: SignedPlatformAttestation | None = None
@@ -1540,6 +1607,7 @@ class PlatformNativeProbeResult:
             blocking_reasons=dedup_reasons,
             durability_evidence=durability,
             signed_attestation=signed_att,
+            fs_override_used=fs_override_used,
         )
 
     @classmethod
@@ -1776,7 +1844,7 @@ def _evaluate_g9_platforms(
     bool,
     list[str],
 ]:
-    """Avalia a matriz de 4 plataformas obrigatórias de ``G9`` e bloqueio NFS/SMB em O(P + E_G9)."""
+    """Avalia a matriz de 4 plataformas obrigatórias de ``G9`` e bloqueio NFS/SMB em O(P + E_G9 + S)."""
     platform_entries: dict[str, list[PlatformDurabilityEvidence]] = {}
     network_fs_status: dict[str, str] = {
         "nfs": NETWORK_FS_SUPPORT_STATUS,
@@ -1814,7 +1882,7 @@ def _evaluate_g9_platforms(
                 )
             norm_plat = dur_entry.platform_id.strip().lower()
             platform_entries.setdefault(norm_plat, []).append(dur_entry)
-        elif probe.g9_promotable and fs_supported and expected_plat is not None:
+        elif fs_supported and expected_plat is not None:
             platform_entries.setdefault(expected_plat, []).append(
                 PlatformDurabilityEvidence(
                     platform_id=expected_plat,
@@ -3000,6 +3068,7 @@ __all__ = [
     "ChecklistId",
     "ChecklistItemState",
     "EvidenceRecord",
+    "G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION",
     "G9_FILESYSTEM_TO_PLATFORM_ID",
     "G12_APPROVAL_SIGN_DOMAIN",
     "G12ApprovalRecord",
@@ -3027,7 +3096,9 @@ __all__ = [
     "classify_g9_filesystem",
     "evaluate_homologation_matrix",
     "inspect_ledger_v0616_baseline",
+    "is_allowed_negative_cli_fs_override",
     "sign_g12_approval",
+    "validate_cli_fs_type_override",
     "verify_g12_approval",
 ]
 

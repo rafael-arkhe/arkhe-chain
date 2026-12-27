@@ -197,6 +197,7 @@ BLOCKED_NETWORK_FILESYSTEM_TYPES: frozenset[str] = frozenset(
 BLOCKED_NETWORK_FILESYSTEM_PREFIXES: tuple[str, ...] = ("nfs",)
 NFS_UNSUPPORTED_FAIL_CLOSED = "NFS_UNSUPPORTED_FAIL_CLOSED"
 NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED = "NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED"
+G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION = "G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION"
 
 # Itens explicitamente marcados como BLOCKED para fase dedicada (fora desta correção tática Linux):
 # - F_FULLFSYNC em macOS APFS (`sync_parent_dir`)
@@ -1535,6 +1536,7 @@ __all__ = [
     "FaultRecoveryStatus",
     "FilesystemTypeDetectorProtocol",
     "FsTypeDetector",
+    "G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION",
     "H173_H184_CHECK_IDS",
     "IntegrityError",
     "LedgerV0616Protocol",
