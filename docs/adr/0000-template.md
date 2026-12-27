@@ -1,8 +1,20 @@
+---
+reversibility: reversible
+confidence_p: 0.75
+premortem_failure_modes:
+  - "Modo de falha concreto assumindo que esta decisão falhou em produção e qual sinal a detecta."
+second_order_effects:
+  - "Efeito de segunda ordem, deslocamento de incentivos ou externalidade operacional prevista."
+steelman_alternative: "Melhor argumento técnico a favor da principal alternativa rejeitada e sob qual premissa ela seria superior."
+revisit_trigger: "Métrica objetiva, prazo ou evento verificável que dispara a revisão ou reversão desta decisão."
+---
+
 # ADR-XXXX — Título Conciso da Decisão Arquitetural
 
 Status: Proposto
 Data: AAAA-MM-DD
 Escopo: GLOBAL
+strategic_scope: institutional
 Reversibilidade: 1-way | 2-way
 
 > **Valores válidos de `Status:`:** `Proposto` | `Aceito` | `Depreciado` | `Substituído` (se substituído, indicar o ID sucessor, por exemplo `Substituído por ADR-031`).
@@ -11,11 +23,24 @@ Reversibilidade: 1-way | 2-way
 > - `1-way` (*porta de mão única*): decisão irreversível ou com custo elevado de reversão (por exemplo, alterações de formato criptográfico, migrações destrutivas de schema, quebra de ABI/contrato on-chain ou protocolo público). Exige análise rigorosa antes da aprovação.
 > - `2-way` (*porta de mão dupla*): decisão reversível com baixo custo operacional (por exemplo, ajuste de configuração, *feature flag*, refatoração interna sem quebra de contrato externo).
 >
+> **Escopo estratégico (`strategic_scope: institutional`):** obrigatório em todos os novos ADRs (`ADR-032+`) e em qualquer ADR que toque **governança, criptografia, rede, regulação ou custódia**. O verificador `scripts/check_architecture.py` falha fechado caso a seção `## Contexto Geopolítico, Histórico e de Sistemas de Poder` esteja ausente.
+>
+> **Frontmatter YAML obrigatório (`>= ADR-032`):** todo novo ADR deve declarar o bloco YAML acima conforme o contrato fechado [`schemas/adr-decision-record.v1.schema.json`](../../schemas/adr-decision-record.v1.schema.json) (`additionalProperties: false`), validado automaticamente por `scripts/check_architecture.py`.
+>
 > **Numeração e registro:** todos os novos ADRs são criados diretamente em `docs/adr/` usando o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-032`). Consulte [`docs/adr/README.md`](README.md) e registre toda nova entrada na tabela mestra antes de abrir o pull request.
 
 ## Contexto
 
 Descreva de forma objetiva o problema arquitetural, as restrições técnicas, os invariantes de segurança ou conformidade (por exemplo, `fail-closed`, `ADR-021`, `pt-BR`) e o estado atual que motivam esta decisão.
+
+## Contexto Geopolítico, Histórico e de Sistemas de Poder
+
+> **Aplicabilidade e fronteira com `POL-G1..G3`:** obrigatória para `ADR-032+` e para ADRs marcados com `strategic_scope: institutional` (governança, criptografia, rede, regulação ou custódia). Esta seção audita o contexto estratégico da decisão arquitetural sem sobrepor os portões empíricos `POL-G1..G3` (economia política específica da AGI validada em bundles de evidência de release). Caso algum subitem não se aplique, justifique explicitamente — nunca omita o tópico.
+
+1. **Exposição geopolítica e conflito de leis:** analise riscos de sanções econômicas, controles de exportação (criptografia, hardware TEE/TPM, pesos ou nuvem soberana) e conflitos normativos entre jurisdições (`BR`/`EU`/`US`), incluindo mitigação de dependência jurisdicional única.
+2. **Filosofia política e sistemas de poder:** declare quem detém poder de veto, como opera a separação de poderes, quais são os mecanismos de reversibilidade institucional e quais controles impedem captura regulatória, estatal ou corporativa.
+3. **Precedentes históricos:** registre lições aplicáveis da **história militar** (tecnologias de uso dual e degradação sob coerção) e da **história econômica e história mundial** de infraestruturas críticas (liquidação, custódia, estrangulamento de redes e padrões abertos).
+4. **Dinâmica sociológica e antropológica:** avalie incentivos organizacionais, riscos de deriva principal-agente, práticas reais de operadores e mantenedores e mecanismos de preservação da confiança institucional sob estresse.
 
 ## Decisão
 
@@ -28,17 +53,21 @@ Declare de forma clara, normativa e verificável a decisão adotada, especifican
 
 ## Premissas & Incertezas
 
-- **Premissas verificadas:** fatos comprovados por evidência, medição ou prova formal que sustentam esta decisão.
-- **Hipóteses não validadas e lacunas epistêmicas:** suposições ainda abertas, dependências externas incertas e limites de observabilidade conhecidos.
+- **Premissas verificadas:** fatos, benchmarks ou contratos já comprovados sobre os quais esta decisão se apoia.
+- **Incertezas declaradas:** hipóteses não verificadas, lacunas de evidência empírica ou dependências externas cuja variação pode alterar a decisão.
 
 ## Tensões / Paradoxos Aceitos
 
-- **Trade-off estrutural:** registre tensões irreconciliáveis conscientemente aceitas (por exemplo, latência versus verificabilidade, isolamento fail-closed versus conveniência operacional) e explique por que o equilíbrio escolhido é preferível neste estágio.
+- **Trade-off principal:** declare explicitamente qual propriedade é priorizada sobre qual outra (por exemplo, segurança *fail-closed* vs. latência ou conveniência operacional) e por que essa tensão é aceita conscientemente.
 
 ## Critério de Falsificação / Gatilho de Revisão
 
-- **Evidência falsificadora:** condição empírica, resultado de benchmark, violação de invariante ou incidente que refuta as premissas desta decisão.
-- **Gatilho objetivo de revisão:** métrica mensurável, limite de SLO, evento de segurança ou marco temporal que obriga a reavaliar ou substituir este ADR.
+- **Critério de falsificação:** condição empírica, falha de invariante ou evidência que invalida a hipótese central desta decisão.
+- **Gatilho de revisão:** métrica mensurável, limite de SLO, evento de segurança ou marco temporal (`AAAA-MM-DD`) que obriga a reavaliar ou substituir este ADR.
+
+## Responsável pela Revisão
+
+- **Papel / Equipe responsável:** indique o papel ou grupo responsável pela reavaliação periódica (por exemplo, `Arquitetura Core & Segurança`) e a cadência mínima de revisão (por exemplo, `semestral` ou `por marco de release`).
 
 ## Consequências
 
