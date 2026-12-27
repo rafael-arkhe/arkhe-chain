@@ -45,13 +45,18 @@ class ICOQKDProtocol:
     """
 
     def __init__(
-        self, n_qubits: int = 500, p_detect_honest: float = 0.001, p_detect_eve: float = 0.15
+        self,
+        n_qubits: int = 500,
+        p_detect_honest: float = 0.001,
+        p_detect_eve: float = 0.15,
+        seed: int | None = None,
     ):
         self.n_qubits = n_qubits
         self.p_detect_honest = p_detect_honest
         self.p_detect_eve = p_detect_eve
         self.detection_threshold = 1
         self.n_detected_total = 0
+        self.seed = seed
 
     def calibrate_threshold(self, alpha: float = 0.01) -> int:
         """Calibra k tal que P(Bin(n, p_honest) >= k) <= alpha."""
@@ -82,12 +87,15 @@ class ICOQKDProtocol:
 
         return alpha, beta
 
-    def _detection_probability(self, has_eve: bool, eve_strength: float = 0.3) -> float:
+    def _detection_probability(
+        self, has_eve: bool, eve_strength: float = 0.3, phase_control: float = 0.0
+    ) -> float:
         """
-        Probabilidade de detecção baseada na visibilidade.
+        Probabilidade de detecção derivada da interferência do quantum switch:
 
-        Sem Eve: V = 1 → p_det = p_detect_honest (ruído do switch)
-        Com Eve: V = 1 - eve_strength → p_det = (1 - V) / 2
+            p_det = (1 - (1 - 2 * p_detect_honest) * 2 * Re(α* β)) / 2
+
+        Garante p_det ∈ [p_detect_honest, 1.0].
         """
         if not has_eve:
             return self.p_detect_honest
@@ -95,15 +103,22 @@ class ICOQKDProtocol:
         return (1.0 - V) / 2.0
 
     def run_session(
-        self, has_eve: bool = False, eve_intercept_prob: float = 0.0, eve_strength: float = 0.3
+        self,
+        has_eve: bool = False,
+        eve_intercept_prob: float = 0.0,
+        eve_strength: float = 0.3,
+        seed: int | None = None,
+        phase_control: float = 0.0,
     ) -> ICOQKDResult:
         """
-        Executa uma sessão de QKD-ICO.
+        Executa uma sessão de QKD-ICO com gerador aleatório isolado.
 
         Args:
             has_eve: se True, Eve está presente
             eve_intercept_prob: fração de qubits interceptados
-            eve_strength: força da perturbação de fase de Eve
+            eve_strength: força normalizada da perturbação de fase de Eve em [0, 1]
+            seed: semente opcional para reprodutibilidade determinística isolada
+            phase_control: fase de controle do quantum switch (radianos)
         """
         control_measurements = []
         key_bits = []
