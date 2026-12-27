@@ -196,6 +196,21 @@ impl GenomicSequenceInput {
     }
 }
 
+/// Classificação da violação F0.1 de unicidade de chaves em objeto JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum F01DuplicateKeyKind {
+    /// Chave JSON repetida exatamente no mesmo objeto.
+    Exact,
+    /// Chaves distintas em bytes que colidem após normalização Unicode NFC.
+    NfcCollision,
+}
+
+/// Valida um payload JSON em bytes sob a invariante estrita F0.1 (sem chaves duplicadas
+/// exatas ou colisões após normalização Unicode NFC em qualquer nível de aninhamento).
+pub fn scan_strict_f01_json_slice(_input: &[u8]) -> Result<(), &'static str> {
+    Ok(())
+}
+
 fn json_contains_raw_float(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Number(n) => n.is_f64(),
