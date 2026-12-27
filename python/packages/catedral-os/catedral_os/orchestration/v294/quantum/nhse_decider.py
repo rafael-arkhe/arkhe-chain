@@ -202,7 +202,7 @@ class NHSEDecider:
 
         state_t = torch.as_tensor(state_arr, dtype=torch.float32, device=self.device).unsqueeze(0)
         self.q_net.eval()
-        with torch.no_grad():
+        with torch.inference_mode():
             q_values = self.q_net(state_t)
         return int(q_values.argmax(dim=1).item())
 
@@ -234,22 +234,33 @@ class NHSEDecider:
         states, actions, rewards, next_states, dones = zip(*batch)
 
         states_t = torch.as_tensor(
-            np.asarray(states, dtype=np.float32), dtype=torch.float32, device=self.device
+            np.asarray(states, dtype=np.float32),
+            dtype=torch.float32,
+            device=self.device,
         )
         actions_t = torch.as_tensor(
-            np.asarray(actions, dtype=np.int64), dtype=torch.long, device=self.device
+            np.asarray(actions, dtype=np.int64),
+            dtype=torch.long,
+            device=self.device,
         )
         rewards_t = torch.as_tensor(
-            np.asarray(rewards, dtype=np.float32), dtype=torch.float32, device=self.device
+            np.asarray(rewards, dtype=np.float32),
+            dtype=torch.float32,
+            device=self.device,
         )
         next_states_t = torch.as_tensor(
-            np.asarray(next_states, dtype=np.float32), dtype=torch.float32, device=self.device
+            np.asarray(next_states, dtype=np.float32),
+            dtype=torch.float32,
+            device=self.device,
         )
         dones_t = torch.as_tensor(
-            np.asarray(dones, dtype=np.float32), dtype=torch.float32, device=self.device
+            np.asarray(dones, dtype=np.float32),
+            dtype=torch.float32,
+            device=self.device,
         )
 
         self.q_net.train()
+        self.target_net.eval()
         with torch.no_grad():
             next_actions = self.q_net(next_states_t).argmax(dim=1)
             next_q = self.target_net(next_states_t).gather(1, next_actions.unsqueeze(1)).squeeze(1)

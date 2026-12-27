@@ -253,6 +253,7 @@ fn write_governed_mount_files(dir: &Path, webhook_url: &str) -> GovernedMountCon
             key_id: OPERATOR_KEY_ID.into(),
             public_key_hex: hex::encode(operator_signer().verifying_key().to_bytes()),
         }],
+        ..Default::default()
     };
     std::fs::write(&trust_path, serde_json::to_vec(&trust).unwrap()).unwrap();
 

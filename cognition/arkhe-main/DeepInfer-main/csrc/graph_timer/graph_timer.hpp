@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include <torch/extension.h>
@@ -9,6 +11,16 @@
 namespace py = pybind11;
 
 namespace deepinfer::graph_timer {
+
+/**
+ * Validate that a raw integer handle is non-zero before casting to a typed CUDA/platform handle.
+ * Fails closed via TORCH_CHECK on null (0) handles.
+ */
+template <typename T>
+inline T checked_handle(int64_t raw, const char *name) {
+    TORCH_CHECK(raw != 0, "FAIL_CLOSED: ", name, " handle must be non-null (got 0)");
+    return reinterpret_cast<T>(raw);
+}
 
 class EventRecordNodeHandle;
 
@@ -34,6 +46,35 @@ class EventHandle {
 public:
     explicit EventHandle();
 
+    EventHandle(const EventHandle &) = default;
+    EventHandle &operator=(const EventHandle &) = default;
+#ifndef WITH_NPU
+    EventHandle(EventHandle &&other) noexcept
+        : raw_event_(std::exchange(other.raw_event_, 0)), owner_(std::move(other.owner_)) {}
+
+    EventHandle &operator=(EventHandle &&other) noexcept {
+        if (this != &other) {
+            raw_event_ = std::exchange(other.raw_event_, 0);
+            owner_ = std::move(other.owner_);
+        }
+        return *this;
+    }
+
+    /** Allocate a fresh event with RAII ownership (destroyed via cudaEventDestroy when last copy drops). */
+    static EventHandle owned();
+
+    /** Wrap an already created non-null event without taking ownership (no deleter). */
+    static EventHandle borrowed(int64_t raw_event);
+
+    int64_t raw_event() const noexcept { return raw_event_; }
+
+    bool is_owned() const noexcept { return static_cast<bool>(owner_); }
+#else
+    EventHandle(EventHandle &&) noexcept = default;
+    EventHandle &operator=(EventHandle &&) noexcept = default;
+#endif
+    ~EventHandle() = default;
+
     /**
      * Record onto a stream (e.g. cudaEventRecordWithFlags).
      *
@@ -58,24 +99,49 @@ private:
     friend class EventRecordNodeHandle;
 
 #ifndef WITH_NPU
-    /** Wrap an already created event, without taking ownership. */
-    explicit EventHandle(int64_t raw_event);
+    EventHandle(int64_t raw_event, std::shared_ptr<void> owner);
 
     int64_t raw_event_{0};
+    std::shared_ptr<void> owner_;
 #endif
 };
 
 class EventRecordNodeHandle {
 public:
+    EventRecordNodeHandle(const EventRecordNodeHandle &) = default;
+    EventRecordNodeHandle &operator=(const EventRecordNodeHandle &) = default;
+#ifndef WITH_NPU
+    EventRecordNodeHandle(EventRecordNodeHandle &&other) noexcept
+        : graph_owner_(std::move(other.graph_owner_)),
+          raw_node_(std::exchange(other.raw_node_, 0)),
+          raw_graph_exec_(std::exchange(other.raw_graph_exec_, 0)) {}
+
+    EventRecordNodeHandle &operator=(EventRecordNodeHandle &&other) noexcept {
+        if (this != &other) {
+            graph_owner_ = std::move(other.graph_owner_);
+            raw_node_ = std::exchange(other.raw_node_, 0);
+            raw_graph_exec_ = std::exchange(other.raw_graph_exec_, 0);
+        }
+        return *this;
+    }
+#else
+    EventRecordNodeHandle(EventRecordNodeHandle &&) noexcept = default;
+    EventRecordNodeHandle &operator=(EventRecordNodeHandle &&) noexcept = default;
+#endif
+    ~EventRecordNodeHandle() = default;
+
     EventHandle get_event() const;
 
     void set_event(const EventHandle &event);
 
+    const py::object &graph_owner() const noexcept { return graph_owner_; }
+
 private:
     friend class GraphHandle;
 
+    py::object graph_owner_;
 #ifndef WITH_NPU
-    EventRecordNodeHandle(int64_t raw_node, int64_t raw_graph_exec);
+    EventRecordNodeHandle(int64_t raw_node, int64_t raw_graph_exec, py::object graph_owner);
 
     int64_t raw_node_{0};
     int64_t raw_graph_exec_{0};

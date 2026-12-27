@@ -264,6 +264,9 @@ impl RemoteProviderKind {
 }
 
 /// Configuração validada de um provedor remoto sob a fronteira de egress.
+///
+/// Invariante Stage 3 KV: quando `max_context_tokens` está definido, deve respeitar
+/// `default_max_output_tokens < max_context_tokens` para reservar orçamento ao prompt.
 #[derive(Debug, Clone)]
 pub struct RemoteProviderConfig {
     pub kind: RemoteProviderKind,
@@ -274,6 +277,8 @@ pub struct RemoteProviderConfig {
     pub snapshot_id: String,
     pub timeout_seconds: u64,
     pub default_max_output_tokens: u32,
+    /// Janela máxima de contexto KV (entrada + saída) opcional para validação de orçamento.
+    pub max_context_tokens: Option<u32>,
     pub extra_headers: Vec<(String, String)>,
 }
 
@@ -294,6 +299,7 @@ impl RemoteProviderConfig {
             snapshot_id: snapshot_id.into(),
             timeout_seconds: 30,
             default_max_output_tokens: 1024,
+            max_context_tokens: None,
             extra_headers: Vec::new(),
         };
         cfg.validate()?;
@@ -353,6 +359,17 @@ impl RemoteProviderConfig {
         max_tokens: u32,
     ) -> Result<Self, ModelProviderError> {
         self.default_max_output_tokens = max_tokens;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Define a janela máxima de contexto KV (`512..=2_097_152`), exigindo
+    /// `default_max_output_tokens < max_context_tokens`.
+    pub fn with_max_context_tokens(
+        mut self,
+        max_context_tokens: u32,
+    ) -> Result<Self, ModelProviderError> {
+        self.max_context_tokens = Some(max_context_tokens);
         self.validate()?;
         Ok(self)
     }
@@ -418,6 +435,19 @@ impl RemoteProviderConfig {
             return Err(ModelProviderError::InvalidRequest(
                 "default_max_output_tokens deve estar entre 1 e 65536".into(),
             ));
+        }
+        if let Some(max_ctx) = self.max_context_tokens {
+            if !(512..=2_097_152).contains(&max_ctx) {
+                return Err(ModelProviderError::InvalidRequest(
+                    "max_context_tokens deve estar entre 512 e 2097152".into(),
+                ));
+            }
+            if self.default_max_output_tokens >= max_ctx {
+                return Err(ModelProviderError::InvalidRequest(
+                    "default_max_output_tokens deve ser estritamente menor que max_context_tokens"
+                        .into(),
+                ));
+            }
         }
         for (name, value) in &self.extra_headers {
             if name.trim().is_empty()
@@ -567,11 +597,12 @@ fn build_proposal(
     }
 
     let json_slice = strip_optional_json_fence(trimmed);
-    let parsed: StructuredProposalOutput = serde_json::from_str(json_slice).map_err(|_| {
-        ModelProviderError::InvalidOutput(format!(
-            "{provider}: saída não corresponde ao schema JSON estruturado de proposta"
-        ))
-    })?;
+    let parsed: StructuredProposalOutput =
+        crate::from_strict_json_str(json_slice).map_err(|_| {
+            ModelProviderError::InvalidOutput(format!(
+                "{provider}: saída não corresponde ao schema JSON estruturado de proposta"
+            ))
+        })?;
 
     if parsed.action_class.trim().is_empty() {
         return Err(ModelProviderError::InvalidOutput(format!(
@@ -655,7 +686,7 @@ fn parse_json_response(
     if !(200..300).contains(&response.status) {
         return Err(map_http_status_error(provider, response.status));
     }
-    serde_json::from_slice(&response.body).map_err(|_| {
+    crate::from_strict_json_slice(&response.body).map_err(|_| {
         ModelProviderError::InvalidOutput(format!("{provider}: corpo JSON inválido na resposta"))
     })
 }
@@ -928,11 +959,26 @@ impl<T: HttpTransport> OpenAiCompatibleAdapter<T> {
                 extra_headers,
             )
             .await?;
-        if matches!(finish_reason, FinishReason::Filtered) {
-            return Err(ModelProviderError::Rejected(format!(
-                "{}: resposta bloqueada por filtro de conteúdo",
-                self.config.kind.provider_name()
-            )));
+        match finish_reason {
+            FinishReason::Stop => {}
+            FinishReason::Filtered => {
+                return Err(ModelProviderError::Rejected(format!(
+                    "{}: resposta bloqueada por filtro de conteúdo",
+                    self.config.kind.provider_name()
+                )));
+            }
+            FinishReason::Length => {
+                return Err(ModelProviderError::InvalidOutput(format!(
+                    "{}: geração truncada por limite de tokens (finish_reason=length)",
+                    self.config.kind.provider_name()
+                )));
+            }
+            FinishReason::Other => {
+                return Err(ModelProviderError::InvalidOutput(format!(
+                    "{}: finish_reason inesperado ou ausente na resposta",
+                    self.config.kind.provider_name()
+                )));
+            }
         }
         if content.trim().is_empty() {
             return Err(ModelProviderError::InvalidOutput(format!(

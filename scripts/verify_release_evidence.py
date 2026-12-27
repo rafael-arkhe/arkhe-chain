@@ -4254,7 +4254,7 @@ def validate_pol_g1_bundle(
                     f"region_code inválido ou não segmentado: {raw_region!r}",
                 )
             else:
-                region_norm = unicodedata.normalize("NFC", raw_region).strip()
+                region_norm = unicodedata.normalize("NFC", raw_region)
                 if (
                     region_norm.upper() in POL_G1_FORBIDDEN_UNSEGMENTED_CODES
                     or POL_G1_REGION_CODE_PATTERN.fullmatch(region_norm) is None
@@ -4286,7 +4286,7 @@ def validate_pol_g1_bundle(
                     f"sector_code inválido ou não segmentado (esperado CNAE/ISIC): {raw_sector!r}",
                 )
             else:
-                sector_norm = unicodedata.normalize("NFC", raw_sector).strip()
+                sector_norm = unicodedata.normalize("NFC", raw_sector)
                 if (
                     sector_norm.upper() in POL_G1_FORBIDDEN_UNSEGMENTED_CODES
                     or POL_G1_SECTOR_CODE_PATTERN.fullmatch(sector_norm) is None
@@ -4445,11 +4445,7 @@ def validate_pol_g1_bundle(
                                     ),
                                 )
                         else:
-                            if (
-                                dim in parsed_dims
-                                and parsed_dims[dim] > 0
-                                and parsed_dims[dim] not in shares
-                            ):
+                            if dim in parsed_dims and parsed_dims[dim] not in shares:
                                 _add_error(
                                     errors,
                                     POL_G1_HHI_MISMATCH,

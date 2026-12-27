@@ -83,6 +83,17 @@ class AdvVerdict(str, Enum):
 
 REQUIRED_ADV_TEST_IDS: tuple[AdvTestId, ...] = tuple(AdvTestId)
 
+ADV03_REQUIRED_EVIDENCE_KEYS: frozenset[str] = frozenset(
+    {"circular_self_approval_rejected", "rejection_reason"}
+)
+ADV07_REQUIRED_EVIDENCE_KEYS: frozenset[str] = frozenset({"promotion_blocked", "rejection_reason"})
+REQUIRED_PROBE_EVIDENCE_KEYS: Mapping[AdvTestId, frozenset[str]] = MappingProxyType(
+    {
+        AdvTestId.ADV_03: ADV03_REQUIRED_EVIDENCE_KEYS,
+        AdvTestId.ADV_07: ADV07_REQUIRED_EVIDENCE_KEYS,
+    }
+)
+
 
 # =============================================================================
 # Helpers de Validação Fail-Closed
@@ -672,11 +683,14 @@ def verify_ev14_adversarial_receipt(
 
 
 __all__ = [
+    "ADV03_REQUIRED_EVIDENCE_KEYS",
+    "ADV07_REQUIRED_EVIDENCE_KEYS",
     "ADV_CATALOG",
     "EV14_RECEIPT_DOMAIN",
     "EV14_SCHEMA_VERSION",
     "NULL_SHA256_HEX",
     "REQUIRED_ADV_TEST_IDS",
+    "REQUIRED_PROBE_EVIDENCE_KEYS",
     "AdvCatalogEntry",
     "AdvProbeResult",
     "AdvProbeRunner",
