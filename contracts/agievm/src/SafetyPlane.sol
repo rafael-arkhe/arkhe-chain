@@ -171,6 +171,8 @@ contract SafetyPlane is ISafetyPlaneV3 {
     mapping(bytes32 => bool) public allowedModels;
 
     uint256 public constant INITIAL_DEFAULT_MAX_GAS = 500_000;
+    uint64 public constant INITIAL_WINDOW_DURATION = 1 hours;
+    uint256 public constant INITIAL_DEFAULT_WINDOW_GAS_BUDGET = 25_000_000;
 
     uint64 public windowDuration;
     uint256 public defaultWindowBudget;
