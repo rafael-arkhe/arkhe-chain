@@ -2293,10 +2293,14 @@ class AutonomousStateController(Protocol):
         *,
         instance_id: str,
         self_reference: SelfReferenceEnvelope | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         max_state_depth: int | None = None,
         max_self_reference_depth: int | None = None,
-    ) -> WorkingMemorySnapshot: ...
+    ) -> WorkingMemorySnapshot:
+        """Exporta snapshot fail-closed; exige `self_reference` explícito ou `phi_c` e `declared_effect` (levanta `SelfReferenceContinuityError` se ausentes)."""
+        ...
 
     def restore_snapshot(
         self,
