@@ -4,7 +4,10 @@ import subprocess
 import unittest
 from pathlib import Path
 
-import yaml
+try:
+    import yaml  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover - stdlib-only governance-meta-gate environment
+    yaml = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parents[3]
 CHART = ROOT / "ops/multicloud/charts/arkhe-service"
@@ -155,6 +158,9 @@ class AdmissionPolicyTests(unittest.TestCase):
             )
 
     def test_applicationset_layers_cloud_base_values_before_staging_overlay(self):
+        if yaml is None:
+            self.skipTest("PyYAML não instalado no ambiente local (stdlib-only)")
+
         def _deep_merge(base: dict, overlay: dict) -> dict:
             merged = dict(base)
             for key, value in overlay.items():
@@ -309,9 +315,7 @@ class EdgeHardeningAndScopeContractTests(unittest.TestCase):
             "Bloqueio de /metrics deve preceder a rota catch-all / no Envoy",
         )
 
-        try:
-            import yaml  # type: ignore[import-not-found]
-        except ImportError:
+        if yaml is None:
             return
 
         parsed = yaml.safe_load(envoy_text)
