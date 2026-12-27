@@ -13,7 +13,7 @@ use arkhe_flow::{
 };
 use arkhe_provenance_mcp::{
     canonical_receipt_payload_digest, Fips204Context, MmrProofRef, ReceiptEnvelope, ZkAgentBundle,
-    ZKAGENT_BUNDLE_SCHEMA, ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
+    ZKAGENT_BUNDLE_SCHEMA, ZKAGENT_ENVELOPE_MAX_BYTES, ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
 };
 use arkhe_verify_core::afir::{AfirV2Receipt, AFIR_RECEIPT_VERSION, AFIR_V2_FIPS204_CONTEXT};
 use arkhe_verify_core::mmr::{InclusionProof, Mmr};
@@ -837,4 +837,111 @@ fn cli_verify_zkagent_rejects_unknown_fields_in_afir_receipt_and_mmr_inclusion_p
     );
     assert_eq!(verdict["overall"], "FAIL");
     assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
+}
+
+#[test]
+fn cli_verify_zkagent_rejects_unsupported_flags_on_canonical_wire_fail_closed() {
+    let fx = build_fixture("canonical-wire-unsupported-flags");
+    let golden_json =
+        include_str!("../../../../../python/arkhe-attestation/tests/fixtures/zkagent_wire_v1.json")
+            .trim();
+    let mut golden_wire = ZKAGENT_MAGIC.to_vec();
+    golden_wire.extend_from_slice(golden_json.as_bytes());
+    let wire_path = fx.dir.join("golden_wire_flags.zkagent");
+    std::fs::write(&wire_path, &golden_wire).expect("gravar fixture canônico wire");
+
+    let subject_str = path_str(&fx.subject_path);
+    let policy_str = path_str(&fx.policy_path);
+    let internal_only_flags: [(&str, &str); 15] = [
+        ("--subject", subject_str),
+        ("--policy", policy_str),
+        ("--admission", subject_str),
+        ("--commit", subject_str),
+        ("--artifact", subject_str),
+        ("--model", subject_str),
+        ("--data", subject_str),
+        ("--pipeline", subject_str),
+        ("--plan", subject_str),
+        ("--output", subject_str),
+        ("--action", subject_str),
+        ("--invariant", subject_str),
+        ("--expect-invariant", "INV-ARKHE-01"),
+        ("--expect-invariant-version", "1.0.0"),
+        ("--workload-identity", "{}"),
+    ];
+
+    for (flag, value) in internal_only_flags {
+        let (code, verdict, _) = run_verify_zkagent(&[
+            "--bundle",
+            path_str(&wire_path),
+            "--trust",
+            path_str(&fx.trust_path),
+            "--expect-purpose",
+            GATE0_PURPOSE,
+            flag,
+            value,
+        ]);
+
+        assert_eq!(
+            code, 1,
+            "flag incompatível {flag} em CanonicalWire deve falhar fechado: {verdict}"
+        );
+        assert_eq!(verdict["overall"], "FAIL", "flag={flag}: {verdict}");
+        assert_eq!(
+            verdict["components"]["zkagent_schema"], "FAIL",
+            "flag incompatível {flag} deve retornar fail_closed_parse_verdict: {verdict}"
+        );
+        let notes = verdict["notes"]
+            .as_array()
+            .expect("notes como array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            notes.contains("FAIL_CLOSED:") && notes.contains(flag),
+            "nota deve citar FAIL_CLOSED e a flag {flag}; obtido: {notes}"
+        );
+    }
+}
+
+#[test]
+fn cli_verify_zkagent_rejects_oversized_file_above_envelope_max_bytes_fail_closed() {
+    let fx = build_fixture("oversized-zkagent-file");
+    let oversized_path = fx.dir.join("oversized.zkagent");
+    let mut payload = vec![b'0'; ZKAGENT_ENVELOPE_MAX_BYTES + 64];
+    payload[..ZKAGENT_MAGIC.len()].copy_from_slice(ZKAGENT_MAGIC);
+    std::fs::write(&oversized_path, &payload).expect("gravar arquivo .zkagent acima do limite");
+
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&oversized_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+
+    assert_eq!(
+        code, 1,
+        "arquivo acima de ZKAGENT_ENVELOPE_MAX_BYTES deve falhar fechado: {verdict}"
+    );
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
+    let notes = verdict["notes"]
+        .as_array()
+        .expect("notes como array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let expected_bounded_cap = format!(
+        "{} > {}",
+        ZKAGENT_ENVELOPE_MAX_BYTES + 1,
+        ZKAGENT_ENVELOPE_MAX_BYTES
+    );
+    assert!(
+        notes.contains("FAIL_CLOSED:") && notes.contains(&expected_bounded_cap),
+        "leitura deve ser limitada a ZKAGENT_ENVELOPE_MAX_BYTES + 1 bytes ({expected_bounded_cap}); obtido: {notes}"
+    );
 }

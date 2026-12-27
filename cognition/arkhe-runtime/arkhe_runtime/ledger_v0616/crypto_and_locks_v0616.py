@@ -40,6 +40,8 @@ from .contracts import (
 )
 from .contracts import (
     AUTHORITY_SCOPE,
+    DEFAULT_MAX_JSON_BYTES,
+    DEFAULT_MAX_JSON_DEPTH,
     OPERATION_ROLES,
     VALID_ROLES,
     AdjudicationError,
@@ -89,17 +91,63 @@ def _reject_non_json_constant(token: str) -> Any:
     raise IntegrityError(f"NON_JSON_CONSTANT_REJECTED ({token!r})")
 
 
-def strict_json_loads(raw: str | bytes | bytearray) -> Any:
-    """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
+def _assert_json_max_depth(text: str, max_depth: int) -> None:
+    """Valida profundidade estrutural máxima de objetos/arrays JSON (raiz = nível 1) sem recursão."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise IntegrityError(f"JSON_MAX_DEPTH_EXCEEDED ({depth} > {max_depth})")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def strict_json_loads(
+    raw: str | bytes | bytearray,
+    max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+) -> Any:
+    """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas, NaN/Infinity e excesso de bytes/profundidade."""
+    if not is_pos_int(max_bytes):
+        raise IntegrityError(f"INVALID_JSON_MAX_BYTES ({max_bytes!r})")
+    if not is_pos_int(max_depth):
+        raise IntegrityError(f"INVALID_JSON_MAX_DEPTH ({max_depth!r})")
+
     if isinstance(raw, (bytes, bytearray)):
+        if len(raw) > max_bytes:
+            raise IntegrityError(f"JSON_PAYLOAD_TOO_LARGE ({len(raw)} > {max_bytes})")
         try:
             text = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise IntegrityError("INVALID_JSON_UTF8") from exc
     elif isinstance(raw, str):
+        if len(raw) > max_bytes:
+            raise IntegrityError(f"JSON_PAYLOAD_TOO_LARGE ({len(raw)} > {max_bytes})")
+        try:
+            encoded = raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise IntegrityError("INVALID_JSON_UTF8") from exc
+        if len(encoded) > max_bytes:
+            raise IntegrityError(f"JSON_PAYLOAD_TOO_LARGE ({len(encoded)} > {max_bytes})")
         text = raw
     else:
         raise IntegrityError(f"INVALID_JSON_INPUT_TYPE ({type(raw).__name__})")
+
+    _assert_json_max_depth(text, max_depth)
+
     try:
         return json.loads(
             text,
@@ -108,6 +156,8 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
         )
     except IntegrityError:
         raise
+    except RecursionError as exc:
+        raise IntegrityError(f"JSON_MAX_DEPTH_EXCEEDED (> {max_depth})") from exc
     except json.JSONDecodeError as exc:
         raise IntegrityError(f"INVALID_JSON_SYNTAX ({exc})") from exc
 
@@ -544,7 +594,7 @@ def assert_not_nfs_filesystem(
     """Falha fechado quando o lockfile reside em filesystem NFS."""
     detector = fs_type_detector if fs_type_detector is not None else _detect_filesystem_type
     fs_type = detector(path)
-    if fs_type is not None and fs_type.lower().startswith("nfs"):
+    if isinstance(fs_type, str) and fs_type.lower().startswith("nfs"):
         raise IntegrityError(f"NFS_UNSUPPORTED_FAIL_CLOSED ({path}: fs_type={fs_type})")
 
 
@@ -567,6 +617,8 @@ class KernelFileLock:
     ):
         self.lock_path = lock_path
         self.timeout_sec = float(timeout_sec)
+        if fs_type_detector is not None and not callable(fs_type_detector):
+            raise IntegrityError("FS_TYPE_DETECTOR_MUST_BE_CALLABLE")
         self._fs_type_detector = fs_type_detector
         self._fd: int | None = None
         self._dev_ino: tuple[int, int] | None = None

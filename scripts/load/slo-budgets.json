@@ -242,6 +242,50 @@
           "expected_status": 200
         }
       ]
+    },
+    "aaca-evidence-api": {
+      "blueprint_ref": "mcp",
+      "default_base_url": "http://127.0.0.1:8091",
+      "p95_ms": 150,
+      "p99_ms": 300,
+      "timeout_ms": 5000,
+      "max_error_rate": 0.01,
+      "routes": [
+        {
+          "name": "readyz",
+          "method": "GET",
+          "path": "/readyz",
+          "expected_status": 200
+        },
+        {
+          "name": "submit_evidence",
+          "method": "POST",
+          "path": "/v1/evidences",
+          "requires_auth": true,
+          "requires_signed_body": true,
+          "body_env": "AACA_EVIDENCE_BODY_FILE",
+          "headers": {
+            "X-Arkhe-Tenant-ID": "slo-probe",
+            "Idempotency-Key": "slo-aaca-evidence-${VU}-${ITER}"
+          },
+          "body_schema_example": {
+            "envelope_version": "aaca.evidence.v1",
+            "tenant_id": "slo-probe",
+            "idempotency_key": "slo-aaca-evidence-1-0",
+            "evidence_type": "aaca.slo.probe",
+            "payload": {
+              "probe": "slo-budget"
+            },
+            "payload_sha256": "0101010101010101010101010101010101010101010101010101010101010101",
+            "signature": {
+              "algorithm": "ED25519",
+              "key_id": "default",
+              "value": "<ed25519-signature-base64>"
+            }
+          },
+          "expected_status": 201
+        }
+      ]
     }
   },
   "profiles": {

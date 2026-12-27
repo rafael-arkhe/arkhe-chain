@@ -107,6 +107,7 @@ DIVERGENCE_REPORT_REQUIRED_FIELDS: tuple[str, ...] = (
 
 DEFAULT_PATCHWORK_INTERNAL_ORGS: tuple[str, ...] = ("arkhe internal research",)
 DEFAULT_PATCHWORK_CREATED_AT = 1_760_200_000
+_KEY_REGISTRY_ALLOWED_FIELDS: frozenset[str] = frozenset({"trusted_pubkeys", "revoked_pubkeys"})
 
 
 def _sha256_label(label: str) -> str:
@@ -161,6 +162,12 @@ def _load_key_registry(
     revoked: set[str] = set()
     if registry_path is not None:
         data = _load_json_object(registry_path, label=label)
+        unknown = sorted(str(key) for key in data.keys() if key not in _KEY_REGISTRY_ALLOWED_FIELDS)
+        if unknown:
+            raise AssurancePreconditionError(
+                f"F6: campos desconhecidos rejeitados em {label}: {unknown}",
+                reason="unknown_field",
+            )
         raw_trusted = data.get("trusted_pubkeys", ())
         raw_revoked = data.get("revoked_pubkeys", ())
         if not isinstance(raw_trusted, Sequence) or isinstance(raw_trusted, (str, bytes)):
