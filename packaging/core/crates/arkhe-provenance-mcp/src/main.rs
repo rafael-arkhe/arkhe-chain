@@ -1,3 +1,5 @@
+mod cli_verify;
+
 use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
@@ -8,6 +10,7 @@ use arkhe_provenance_mcp::{
 };
 use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
 use clap::{Parser, Subcommand};
+use cli_verify::{VerifyArgs, VerifyZkAgentArgs};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -15,58 +18,6 @@ use std::path::PathBuf;
 struct Cli {
     #[command(subcommand)]
     command: Command,
-}
-
-#[derive(clap::Args)]
-struct VerifyArgs {
-    #[arg(long)]
-    receipt: PathBuf,
-    #[arg(long)]
-    trust: PathBuf,
-    #[arg(long)]
-    expect_purpose: String,
-    #[arg(long)]
-    subject: Option<PathBuf>,
-    #[arg(long)]
-    policy: Option<PathBuf>,
-    #[arg(long)]
-    admission: Option<PathBuf>,
-    #[arg(long)]
-    commit: Option<PathBuf>,
-    #[arg(long)]
-    artifact: Option<PathBuf>,
-    #[arg(long)]
-    model: Option<PathBuf>,
-    #[arg(long)]
-    data: Option<PathBuf>,
-    #[arg(long)]
-    pipeline: Option<PathBuf>,
-    #[arg(long)]
-    plan: Option<PathBuf>,
-    #[arg(long)]
-    output: Option<PathBuf>,
-    /// An agent-action receipt, for a verdict that claims to be about it.
-    #[arg(long)]
-    action: Option<PathBuf>,
-    /// A signed invariant verdict offered to discharge the axiom.
-    #[arg(long)]
-    invariant: Option<PathBuf>,
-    /// The invariant id you require. Without it nothing discharges.
-    #[arg(long)]
-    expect_invariant: Option<String>,
-    /// Optional exact invariant_version you require (R-02; exact string match).
-    #[arg(long)]
-    expect_invariant_version: Option<String>,
-    /// Auditor-configured transparency log checkpoint for anchor verification (P-02).
-    #[arg(long)]
-    anchor_checkpoint: Option<PathBuf>,
-    /// RFC 6962 inclusion proof for an anchor receipt (P-02).
-    #[arg(long)]
-    anchor_inclusion: Option<PathBuf>,
-    /// Identidade criptográfica canônica de workload (`WorkloadIdentity`) em JSON
-    /// (objeto JSON inline ou caminho para arquivo JSON).
-    #[arg(long, value_name = "JSON")]
-    workload_identity: Option<String>,
 }
 
 fn parse_workload_identity(raw: Option<String>) -> anyhow::Result<Option<WorkloadIdentity>> {
@@ -83,65 +34,6 @@ fn parse_workload_identity(raw: Option<String>) -> anyhow::Result<Option<Workloa
         }
         None => Ok(None),
     }
-}
-
-#[derive(clap::Args)]
-struct VerifyZkAgentArgs {
-    /// Caminho para o pacote `.zkagent` (wire canônico `arkhe-zkagent/v1` com prefixo
-    /// `ARKHE:ZKAGENT:v1` ou bundle JSON interno `arkhe-zkagent-bundle/v1`).
-    #[arg(long, alias = "zkagent")]
-    bundle: PathBuf,
-    /// Caminho para o catálogo público `trust.json`.
-    #[arg(long)]
-    trust: PathBuf,
-    /// Propósito esperado em `trust.json` (ex.: `gate0-lab`).
-    #[arg(long)]
-    expect_purpose: String,
-    /// Raiz MMR de 32 bytes em hexadecimal fixada externamente pelo auditor.
-    #[arg(long)]
-    expect_mmr_root: Option<String>,
-    /// Prova de inclusão `AKG-MMR-v2` externa fornecida pelo kit de auditoria.
-    #[arg(long)]
-    mmr_proof: Option<PathBuf>,
-    /// Checkpoint de âncora configurado pelo auditor (`arkhe-anchor-checkpoint/v1`).
-    #[arg(long)]
-    anchor_checkpoint: Option<PathBuf>,
-    #[arg(long)]
-    subject: Option<PathBuf>,
-    #[arg(long)]
-    policy: Option<PathBuf>,
-    #[arg(long)]
-    admission: Option<PathBuf>,
-    #[arg(long)]
-    commit: Option<PathBuf>,
-    #[arg(long)]
-    artifact: Option<PathBuf>,
-    #[arg(long)]
-    model: Option<PathBuf>,
-    #[arg(long)]
-    data: Option<PathBuf>,
-    #[arg(long)]
-    pipeline: Option<PathBuf>,
-    #[arg(long)]
-    plan: Option<PathBuf>,
-    #[arg(long)]
-    output: Option<PathBuf>,
-    /// Recibo de ação de agente para um veredito de invariante que o referencia.
-    #[arg(long)]
-    action: Option<PathBuf>,
-    /// Veredito assinado de invariante oferecido para descarregar o axioma.
-    #[arg(long)]
-    invariant: Option<PathBuf>,
-    /// Identificador de invariante exigido pelo auditor.
-    #[arg(long)]
-    expect_invariant: Option<String>,
-    /// Versão exata de invariante exigida pelo auditor.
-    #[arg(long)]
-    expect_invariant_version: Option<String>,
-    /// Identidade criptográfica canônica de workload (`WorkloadIdentity`) em JSON
-    /// (objeto JSON inline ou caminho para arquivo JSON).
-    #[arg(long, value_name = "JSON")]
-    workload_identity: Option<String>,
 }
 
 fn read_zkagent_file_bounded(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
