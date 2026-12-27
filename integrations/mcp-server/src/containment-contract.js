@@ -19,6 +19,53 @@ export const DEFAULT_TOKEN_TTL_SECS = 60;
 export const MAX_DELEGATED_TOKEN_TTL_SECS = 300;
 export const HEADER_FENCING_EPOCH = "x-arkhe-fencing-epoch";
 
+export const ALLOWED_AUTHORITY_MODES = Object.freeze([MCP_AUTHORITY_MODE]);
+
+export const ALLOWED_MCP_TOP_LEVEL_KEYS = Object.freeze([
+  "jsonrpc",
+  "id",
+  "method",
+  "params",
+  "authority",
+  "tenant_id",
+  "tenantId",
+  "fencing_epoch",
+  "fencingEpoch",
+  "capability",
+  "prompt",
+  "intent",
+  "trust_anchor",
+  "trustAnchor",
+]);
+
+export const ALLOWED_MCP_PARAMS_KEYS = Object.freeze([
+  "name",
+  "arguments",
+  "authority",
+  "tenant_id",
+  "tenantId",
+  "fencing_epoch",
+  "fencingEpoch",
+  "capability",
+  "prompt",
+  "intent",
+  "trust_anchor",
+  "trustAnchor",
+]);
+
+export const ALLOWED_MCP_ARGUMENT_KEYS = Object.freeze([
+  "authority",
+  "tenant_id",
+  "tenantId",
+  "fencing_epoch",
+  "fencingEpoch",
+  "capability",
+  "prompt",
+  "intent",
+  "trust_anchor",
+  "trustAnchor",
+]);
+
 export const FORBIDDEN_UNMEDIATED_AUTHORITIES = Object.freeze([
   "none",
   "bypass",
@@ -53,6 +100,19 @@ export class ContainmentMediationError extends Error {
     this.code = code;
     this.status = status;
   }
+}
+
+/**
+ * Parser JSON estrito conforme disciplina AACA/F0.1 (RFC 8259 + UTF-8/NFC).
+ * Rejeita em modo fail-closed chaves duplicadas literais ou equivalentes em NFC,
+ * constantes não-finitas (NaN/Infinity), surrogates desemparelhados e JSON malformado.
+ */
+export function parseStrictJsonF01(_rawText, _contextLabel = "payload") {
+  throw new ContainmentMediationError(
+    "INVALID_MCP_REQUEST",
+    "FAIL_CLOSED: parseStrictJsonF01 pendente de implementação",
+    400,
+  );
 }
 
 /**
