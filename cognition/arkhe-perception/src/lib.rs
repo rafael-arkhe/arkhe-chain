@@ -59,13 +59,13 @@ pub use pc5::{
 pub use proprioceptive::SyntheticImuFrameSource;
 pub use proprioceptive::{
     fuse_proprioceptive_33dof_and_vision, fuse_proprioceptive_and_vision, EkfState,
-    FusedProprioceptiveState, ImuCaptureAdapter, ImuFrameSource, ImuSample, JointEncoderVector33,
-    ProprioceptiveEkf, RecordedImuFrameSource, SensorFusionError as ProprioceptiveFusionError,
-    DEFAULT_ENCODER_MAX_STALE_NS, DEFAULT_JOINT_STALE_THRESHOLD_NS, FLAG_ENCODERS_AVAILABLE,
-    FLAG_ENCODERS_INVALID, FLAG_ENCODERS_STALE, FLAG_IMU_INVALID, FLAG_JOINTS_AVAILABLE,
-    FLAG_JOINTS_INVALID, FLAG_JOINTS_STALE, FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE,
-    FLAG_VISION_STALE, FUSED_STATE_WORDS, JOINT_DOF_COUNT, MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS,
-    MAX_PHYSICAL_DT_S,
+    EncoderFrameSource, FusedProprioceptiveState, ImuCaptureAdapter, ImuFrameSource, ImuSample,
+    JointEncoderVector33, ProprioceptiveEkf, RecordedEncoderFrameSource, RecordedImuFrameSource,
+    SensorFusionError as ProprioceptiveFusionError, DEFAULT_ENCODER_MAX_STALE_NS,
+    DEFAULT_JOINT_STALE_THRESHOLD_NS, FLAG_ENCODERS_AVAILABLE, FLAG_ENCODERS_INVALID,
+    FLAG_ENCODERS_STALE, FLAG_IMU_INVALID, FLAG_JOINTS_AVAILABLE, FLAG_JOINTS_INVALID,
+    FLAG_JOINTS_STALE, FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE, FLAG_VISION_STALE,
+    FUSED_STATE_WORDS, JOINT_DOF_COUNT, MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS, MAX_PHYSICAL_DT_S,
 };
 use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
