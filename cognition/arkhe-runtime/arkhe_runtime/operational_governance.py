@@ -2373,7 +2373,16 @@ def _load_camada0_anchor_cached(
 
 @dataclass(frozen=True)
 class Camada0ConstitutionAnchor:
-    """Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json`."""
+    """Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json`.
+
+    Contrato F0.1 *fail-closed* (paridade estrita com `cognition/arkhe-metacognition/src/gate.rs`):
+    - `jurisdictions: tuple[str, ...]` é obrigatório (não vazio, sem duplicatas, códigos
+      ISO-3166-1 alpha-2 em caixa alta);
+    - `effects` e `reserved` são disjuntos após normalização `.strip().lower()` em `O(E + R)`;
+    - `find_reserved_or_predatory_violation` normaliza entradas de `reserved` com `.strip().lower()`;
+    - `check_non_predatory` verifica permissão em `O(1)` esperado via `frozenset[str]` de
+      efeitos normalizados.
+    """
 
     policy_id: str
     schema: str
@@ -2381,7 +2390,7 @@ class Camada0ConstitutionAnchor:
     effects: tuple[str, ...]
     reserved: tuple[str, ...]
     sha256: str
-    jurisdictions: tuple[str, ...] = ()
+    jurisdictions: tuple[str, ...]
 
     @classmethod
     def from_json(cls, raw_json: str) -> Camada0ConstitutionAnchor:
