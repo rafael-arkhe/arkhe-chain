@@ -13,7 +13,7 @@ use arkhe_safety_core::{
     REJECTED_NON_FINITE_COMMAND,
 };
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 /// Código de rejeição quando o frame de simulação não contém exatamente 33 juntas.
 pub const REJECTED_INVALID_JOINT_COUNT: &str = "REJECTED_INVALID_JOINT_COUNT";
@@ -45,12 +45,16 @@ pub enum BoundedLineRead {
 pub fn read_bounded_stdio_line<R: BufRead>(
     reader: &mut R,
     line: &mut String,
-    _max_bytes: usize,
+    max_bytes: usize,
 ) -> std::io::Result<BoundedLineRead> {
     line.clear();
-    let bytes = reader.read_line(line)?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let bytes = reader.take(limit).read_line(line)?;
     if bytes == 0 {
         Ok(BoundedLineRead::Eof)
+    } else if bytes > max_bytes {
+        line.clear();
+        Ok(BoundedLineRead::FrameTooLarge)
     } else {
         Ok(BoundedLineRead::Line(bytes))
     }
@@ -224,22 +228,29 @@ impl SimBridgeSession {
         let mut processed_ticks = 0u64;
 
         loop {
-            match read_bounded_stdio_line(&mut reader, &mut line, MAX_SIM_BRIDGE_FRAME_BYTES)
-                .map_err(|e| format!("falha ao ler quadro SimTickRequest de stdin: {e}"))?
-            {
-                BoundedLineRead::Eof => break,
-                BoundedLineRead::FrameTooLarge => break,
-                BoundedLineRead::Line(_) => {}
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let resp = match serde_json::from_str::<SimTickRequest>(trimmed) {
-                Ok(req) => self.process_tick(&req),
-                Err(_) => self.fail_closed_response(processed_ticks, REJECTED_MALFORMED_FRAME),
-            };
+            let (resp, terminate_loop) =
+                match read_bounded_stdio_line(&mut reader, &mut line, MAX_SIM_BRIDGE_FRAME_BYTES)
+                    .map_err(|e| format!("falha ao ler quadro SimTickRequest de stdin: {e}"))?
+                {
+                    BoundedLineRead::Eof => break,
+                    BoundedLineRead::FrameTooLarge => (
+                        self.fail_closed_response(processed_ticks, REJECTED_FRAME_TOO_LARGE),
+                        true,
+                    ),
+                    BoundedLineRead::Line(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let resp = match serde_json::from_str::<SimTickRequest>(trimmed) {
+                            Ok(req) => self.process_tick(&req),
+                            Err(_) => {
+                                self.fail_closed_response(processed_ticks, REJECTED_MALFORMED_FRAME)
+                            }
+                        };
+                        (resp, false)
+                    }
+                };
             let encoded = serde_json::to_string(&resp)
                 .map_err(|e| format!("falha ao serializar SimTickResponse: {e}"))?;
             writeln!(writer, "{encoded}")
@@ -248,6 +259,9 @@ impl SimBridgeSession {
                 .flush()
                 .map_err(|e| format!("falha ao sincronizar stdout do sim-bridge: {e}"))?;
             processed_ticks = processed_ticks.saturating_add(1);
+            if terminate_loop {
+                break;
+            }
         }
 
         Ok(processed_ticks)
