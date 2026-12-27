@@ -388,29 +388,21 @@ def test_scripts_tests_discoverable_with_stdlib_unittest() -> None:
             if error is not None:
                 failed.append(error)
 
-    hygiene_isolated = subprocess.run(
-        [sys.executable, "-m", "unittest", "scripts/tests/test_check_repo_hygiene.py"],
-        cwd=REPO_ROOT,
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if hygiene_isolated.returncode != 0:
-        detail = (hygiene_isolated.stderr or hygiene_isolated.stdout).strip()
-        failed.append(f"test_check_repo_hygiene.py (execução isolada): {detail}")
-
-    ext_llm_isolated = subprocess.run(
-        [sys.executable, "-m", "unittest", "scripts/tests/test_ext_llm_asm_contracts.py"],
-        cwd=REPO_ROOT,
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if ext_llm_isolated.returncode != 0:
-        detail = (ext_llm_isolated.stderr or ext_llm_isolated.stdout).strip()
-        failed.append(f"test_ext_llm_asm_contracts.py (execução isolada stdlib): {detail}")
+    for isolated_test in (
+        "scripts/tests/test_check_repo_hygiene.py",
+        "scripts/tests/test_ext_llm_asm_contracts.py",
+    ):
+        isolated_run = subprocess.run(
+            [sys.executable, "-m", "unittest", isolated_test],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if isolated_run.returncode != 0:
+            detail = (isolated_run.stderr or isolated_run.stdout).strip()
+            failed.append(f"{Path(isolated_test).name} (execução isolada): {detail}")
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     dev_group = pyproject.get("dependency-groups", {}).get("dev", [])
@@ -456,7 +448,11 @@ def test_scripts_tests_discoverable_with_stdlib_unittest() -> None:
         uv_output = f"{uv_ext_llm.stdout}\n{uv_ext_llm.stderr}"
         if uv_ext_llm.returncode != 0:
             failed.append(f"test_ext_llm_asm_contracts.py (uv): {uv_output.strip()}")
-        elif "skipped" in uv_output.lower() or "test_schemas_valid_draft_2020_12" not in uv_output:
+        elif (
+            "skipped" in uv_output.lower()
+            or "test_schemas_valid_draft_2020_12" not in uv_output
+            or "test_TSM_06_schema_rejects_collapsed_status_fields" not in uv_output
+        ):
             failed.append(
                 "test_ext_llm_asm_contracts.py (uv): execução sob uv não deve pular "
                 f"testes Draft 2020-12:\n{uv_output.strip()}"
@@ -562,6 +558,26 @@ def test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5() -> None:
     )
 
 
+def test_aaca_merge_gate_workflow_covers_ext_llm_asm_contracts() -> None:
+    """Exige que `.github/workflows/aaca-merge-gate-tests.yml` execute `test_ext_llm_asm_contracts` com `jsonschema==4.26.0`."""
+    workflow_path = REPO_ROOT / ".github" / "workflows" / "aaca-merge-gate-tests.yml"
+    assert workflow_path.is_file(), f"Workflow obrigatório ausente: {workflow_path}"
+
+    content = workflow_path.read_text(encoding="utf-8")
+    required_entries = (
+        "jsonschema==4.26.0",
+        "scripts.tests.test_ext_llm_asm_contracts",
+        "scripts/tests/test_ext_llm_asm_contracts.py",
+        "docs/evidence/2026-12-26-arkhe-ascend-v2-4/schemas/**",
+    )
+    missing = [entry for entry in required_entries if entry not in content]
+    assert not missing, (
+        "Workflow `.github/workflows/aaca-merge-gate-tests.yml` deve cobrir "
+        "`test_ext_llm_asm_contracts` com `jsonschema==4.26.0` e os schemas em "
+        f"`docs/evidence/2026-12-26-arkhe-ascend-v2-4/schemas/**`; ausentes: {missing}"
+    )
+
+
 class TestDevDoctor(unittest.TestCase):
     """Integração com `python3 -m unittest discover -s scripts/tests`."""
 
@@ -588,6 +604,9 @@ class TestDevDoctor(unittest.TestCase):
 
     def test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5(self) -> None:
         test_aaca_merge_gate_workflow_covers_merge_protocol_f1_f5()
+
+    def test_aaca_merge_gate_workflow_covers_ext_llm_asm_contracts(self) -> None:
+        test_aaca_merge_gate_workflow_covers_ext_llm_asm_contracts()
 
 
 if __name__ == "__main__":

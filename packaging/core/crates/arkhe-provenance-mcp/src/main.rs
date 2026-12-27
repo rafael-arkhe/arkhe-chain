@@ -2,9 +2,9 @@ use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
     connect_if_configured, fail_closed_parse_verdict, judge, parse_zkagent_input,
-    runtime_client_from_env, serve_stdio_async, try_router_with, verify_zkagent_bundle,
-    verify_zkagent_wire_package, AppState, TenantRosters, VerifyRequest, ZkAgentInput,
-    ZkAgentVerifyRequest, ZkAgentWireVerifyRequest,
+    runtime_client_from_env, serve_stdio_async, try_router_with, validate_canonical_wire_flags,
+    verify_zkagent_bundle, verify_zkagent_wire_package, AppState, TenantRosters, VerifyRequest,
+    ZkAgentInput, ZkAgentVerifyRequest, ZkAgentWireVerifyRequest, ZKAGENT_ENVELOPE_MAX_BYTES,
 };
 use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
 use clap::{Parser, Subcommand};
@@ -142,6 +142,16 @@ struct VerifyZkAgentArgs {
     /// (objeto JSON inline ou caminho para arquivo JSON).
     #[arg(long, value_name = "JSON")]
     workload_identity: Option<String>,
+}
+
+fn read_zkagent_file_bounded(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let max_read = (ZKAGENT_ENVELOPE_MAX_BYTES as u64).saturating_add(1);
+    let mut raw = Vec::new();
+    file.take(max_read).read_to_end(&mut raw)?;
+    Ok(raw)
 }
 
 fn hash_of_file(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
@@ -288,7 +298,7 @@ async fn main() -> anyhow::Result<()> {
                 expect_invariant_version,
                 workload_identity,
             } = *args;
-            let raw_zkagent = std::fs::read(&bundle)?;
+            let raw_zkagent = read_zkagent_file_bounded(&bundle)?;
             let trust: Trust = read_json(&trust)?;
             let external_mmr_proof = match mmr_proof {
                 Some(path) => Some(read_json::<AkgMmrV2InclusionProof>(&path)?),
@@ -300,14 +310,37 @@ async fn main() -> anyhow::Result<()> {
             };
             let verdict = match parse_zkagent_input(&raw_zkagent) {
                 Ok(ZkAgentInput::CanonicalWire(package)) => {
-                    verify_zkagent_wire_package(&ZkAgentWireVerifyRequest {
-                        package: *package,
-                        trust,
-                        expect_purpose: Some(expect_purpose),
-                        expect_mmr_root,
-                        external_mmr_proof,
-                        anchor_checkpoint,
-                    })
+                    if let Err(reason) = validate_canonical_wire_flags(&[
+                        ("--subject", subject.is_some()),
+                        ("--policy", policy.is_some()),
+                        ("--admission", admission.is_some()),
+                        ("--commit", commit.is_some()),
+                        ("--artifact", artifact.is_some()),
+                        ("--model", model.is_some()),
+                        ("--data", data.is_some()),
+                        ("--pipeline", pipeline.is_some()),
+                        ("--plan", plan.is_some()),
+                        ("--output", output.is_some()),
+                        ("--action", action.is_some()),
+                        ("--invariant", invariant.is_some()),
+                        ("--expect-invariant", expect_invariant.is_some()),
+                        (
+                            "--expect-invariant-version",
+                            expect_invariant_version.is_some(),
+                        ),
+                        ("--workload-identity", workload_identity.is_some()),
+                    ]) {
+                        fail_closed_parse_verdict(reason)
+                    } else {
+                        verify_zkagent_wire_package(&ZkAgentWireVerifyRequest {
+                            package: *package,
+                            trust,
+                            expect_purpose: Some(expect_purpose),
+                            expect_mmr_root,
+                            external_mmr_proof,
+                            anchor_checkpoint,
+                        })
+                    }
                 }
                 Ok(ZkAgentInput::InternalBundle(bundle)) => {
                     let invariant = match invariant {

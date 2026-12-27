@@ -44,7 +44,7 @@ class TestExtLlmAsmContracts(unittest.TestCase):
 
     @unittest.skipUnless(
         Draft202012Validator is not None,
-        "dependência jsonschema ausente; execute via `uv run` com o grupo dev para validar schemas Draft 2020-12",
+        "dependência jsonschema ausente; execute via `uv run` com o grupo dev ou workflow dedicado para validar schemas Draft 2020-12",
     )
     def test_schemas_valid_draft_2020_12(self):
         for fn in [
@@ -154,21 +154,24 @@ class TestExtLlmAsmContracts(unittest.TestCase):
         self.assertFalse(validate_transition("MODEL_OUTPUT", "ACTION_EXECUTED"))
         self.assertFalse(validate_transition("ACTION_PROPOSED", "EFFECT_OBSERVED"))
         self.assertFalse(validate_transition("ACTION_AUTHORIZED", "EVIDENCE_RECORDED"))
+
+    @unittest.skipUnless(
+        Draft202012Validator is not None,
+        "dependência jsonschema ausente; execute via `uv run` com o grupo dev ou workflow dedicado para validar schemas Draft 2020-12",
+    )
+    def test_TSM_06_schema_rejects_collapsed_status_fields(self):
         # Schema rejects collapsed status fields
-        if Draft202012Validator is not None:
-            with open(
-                os.path.join(HERE, "state-machine-event-v1.schema.json"), encoding="utf-8"
-            ) as f:
-                v = Draft202012Validator(json.load(f))
-            bad_event = {
-                "event_id": "e1",
-                "from_state": "NONE",
-                "to_state": "MODEL_OUTPUT",
-                "timestamp_utc": "2026-12-26T19:00:00Z",
-                "actor": "mock",
-                "success": True,
-            }
-            self.assertFalse(v.is_valid(bad_event))
+        with open(os.path.join(HERE, "state-machine-event-v1.schema.json"), encoding="utf-8") as f:
+            v = Draft202012Validator(json.load(f))
+        bad_event = {
+            "event_id": "e1",
+            "from_state": "NONE",
+            "to_state": "MODEL_OUTPUT",
+            "timestamp_utc": "2026-12-26T19:00:00Z",
+            "actor": "mock",
+            "success": True,
+        }
+        self.assertFalse(v.is_valid(bad_event))
 
 
 if __name__ == "__main__":
