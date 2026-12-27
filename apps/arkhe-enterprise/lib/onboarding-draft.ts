@@ -383,6 +383,48 @@ export function resolveEvidenceDialogViewState({
   return 'ready';
 }
 
+function normalizeEvidenceJsonValue(value: unknown, ancestors: WeakSet<object>): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (ancestors.has(value)) {
+    throw new TypeError('Circular reference in evidence payload');
+  }
+  ancestors.add(value);
+  try {
+    if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+      return normalizeEvidenceJsonValue(
+        (value as { toJSON: () => unknown }).toJSON(),
+        ancestors,
+      );
+    }
+    if (Array.isArray(value)) {
+      return value.map(item => normalizeEvidenceJsonValue(item, ancestors));
+    }
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      sorted[key] = normalizeEvidenceJsonValue(record[key], ancestors);
+    }
+    return sorted;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+export function formatEvidenceJson(data: unknown): string | null {
+  if (data === null || data === undefined) {
+    return null;
+  }
+  try {
+    const normalized = normalizeEvidenceJsonValue(data, new WeakSet<object>());
+    const serialized = JSON.stringify(normalized, null, 2);
+    return typeof serialized === 'string' ? serialized : null;
+  } catch {
+    return null;
+  }
+}
+
 export const ENTERPRISE_DASHBOARD_ERROR_FALLBACK =
   'Não foi possível carregar o painel corporativo.';
 

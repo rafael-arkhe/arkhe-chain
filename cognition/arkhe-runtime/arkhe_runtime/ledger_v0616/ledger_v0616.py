@@ -29,19 +29,30 @@ import os
 import uuid
 
 from .contracts import (
+    ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     ANCHOR_SCHEMA,
     ANCHOR_SIGN_DOMAIN,
     ANCHOR_STATUSES,
     APPROVAL_OP_SCHEMA,
     APPROVAL_SCHEMA,
     APPROVAL_SIGN_DOMAIN,
+    APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH,
     BRANCH_B_RESUMABLE_APPROVAL_PHASES,
+    EVENT_ALLOWED_KEYS_BY_KIND,
+    EVENT_SIGN_DOMAIN,
     MANIFEST_SCHEMA,
+    NCA_001_CONTROLLED_PROFILE,
+    QUARANTINE_ALLOWED_SOURCE_STATUSES,
+    QUARANTINE_BLOCKED_SOURCE_STATUSES,
     QUARANTINED_SUPERSEDED_RECOVERY_FIELDS,
     RECOVERY_OP_PHASE_ORDER,
     RECOVERY_OP_SCHEMA,
     RETENTION_ENUM,
+    SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR,
     TX_INTENT_SCHEMA,
+    AntiRollbackPolicy,
+    MonotonicEpochWitnessProtocol,
+    SourceRecoveryPreconditionResult,
     classify_quarantined_superseded_variant_v0617,
     validate_approval_op_v0617,
     validate_recovery_op_v0617,
@@ -75,10 +86,15 @@ from .crypto_and_locks_v0616 import (
     write_atomic_replace,
 )
 from .domain_semantics_v0616 import (
+    ADJ_ENUM,
     ALLOWED_HYP_TRANSITIONS,
+    EVENT_KIND_TO_OP,
+    KNOWN_EVENT_KINDS,
     NAMESPACE_ENUM,
     POLARITY_ENUM,
     POLICY_VERSION,
+    QUAL_ENUM,
+    REASON_CODES,
     ProjectionV0616,
     apply_event_semantic,
     compute_m4_pass,
@@ -456,7 +472,29 @@ class AnchorAuthorityService:
         authority_signer: PrincipalSigner | None = None,
         allowed_root: str | None = None,
         lock_timeout_sec: float = 5.0,
+        monotonic_witness: MonotonicEpochWitnessProtocol | None = None,
+        anti_rollback_policy: AntiRollbackPolicy | None = None,
+        deployment_profile: str | None = None,
     ):
+        if anti_rollback_policy is not None and not isinstance(
+            anti_rollback_policy, AntiRollbackPolicy
+        ):
+            raise IntegrityError(f"INVALID_ANTI_ROLLBACK_POLICY ({anti_rollback_policy!r})")
+        if monotonic_witness is not None and not isinstance(
+            monotonic_witness, MonotonicEpochWitnessProtocol
+        ):
+            raise IntegrityError("INVALID_MONOTONIC_WITNESS")
+        if deployment_profile == NCA_001_CONTROLLED_PROFILE:
+            if monotonic_witness is None:
+                raise IntegrityError("ANCHOR_EXTERNAL_WITNESS_REQUIRED_FOR_NCA_001_CONTROLLED")
+            if anti_rollback_policy == AntiRollbackPolicy.LOCAL_DEV_ONLY_RESTRICTED:
+                raise IntegrityError("LOCAL_DEV_ONLY_POLICY_FORBIDDEN_IN_NCA_001_CONTROLLED")
+        if (
+            anti_rollback_policy == AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED
+            and monotonic_witness is None
+        ):
+            raise IntegrityError("ANCHOR_EXTERNAL_WITNESS_REQUIRED")
+
         self.registry_path = assert_safe_path_no_symlinks(
             os.path.abspath(registry_path), allowed_root, "anchor_registry_path"
         )
@@ -465,6 +503,16 @@ class AnchorAuthorityService:
         self.authority_signer = authority_signer
         self.allowed_root = allowed_root
         self.lock_timeout_sec = lock_timeout_sec
+        self.monotonic_witness = monotonic_witness
+        self.deployment_profile = deployment_profile
+        if monotonic_witness is not None:
+            self.anti_rollback_policy = (
+                anti_rollback_policy or AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED
+            )
+            self.deployment_scope = ANCHOR_DEPLOYMENT_SCOPE
+        else:
+            self.anti_rollback_policy = AntiRollbackPolicy.LOCAL_DEV_ONLY_RESTRICTED
+            self.deployment_scope = ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY
 
     def _canon_key(self, ledger_path: str) -> str:
         norm = assert_safe_path_no_symlinks(
@@ -478,7 +526,17 @@ class AnchorAuthorityService:
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
             if os.path.exists(self.registry_path):
                 raise IntegrityError("ANCHOR_REGISTRY_ALREADY_EXISTS")
+            if self.monotonic_witness is not None:
+                min_epoch = self.monotonic_witness.read_min_epoch()
+                if not is_nonneg_int(min_epoch):
+                    raise IntegrityError("INVALID_WITNESS_MIN_EPOCH")
+                if min_epoch >= 1:
+                    raise IntegrityError(
+                        f"ANCHOR_ROLLBACK_DETECTED (init_epoch=1 <= witness_min_epoch={min_epoch})"
+                    )
             doc = self._sign_registry_doc(registry_epoch=1, entries={})
+            if self.monotonic_witness is not None:
+                self.monotonic_witness.advance_epoch(1, doc["entries_digest"])
             write_atomic_exclusive_link(self.registry_path, canonical_bytes(doc))
             return doc
 
@@ -489,7 +547,7 @@ class AnchorAuthorityService:
             "schema": ANCHOR_SCHEMA,
             "policy_version": POLICY_VERSION,
             "trust_store_digest": self.trust_store.trust_store_digest(),
-            "deployment_scope": ANCHOR_DEPLOYMENT_SCOPE,
+            "deployment_scope": self.deployment_scope,
             "registry_epoch": registry_epoch,
             "entries": entries,
         }
@@ -513,7 +571,7 @@ class AnchorAuthorityService:
         return {**signed_body, "authority_signature_ed25519": sig}
 
     def load_verified_unlocked(self) -> dict:
-        """H-166: Validates root schema, Ed25519 signature, AND EVERY entry in `entries`."""
+        """H-166 & P0-02: Validates root schema, Ed25519 signature, EVERY entry, and monotonic witness."""
         if not os.path.exists(self.registry_path):
             raise IntegrityError("ANCHOR_UNAVAILABLE_FAIL_CLOSED")
         assert_safe_path_no_symlinks(self.registry_path, self.allowed_root, "anchor_registry_path")
@@ -529,7 +587,7 @@ class AnchorAuthorityService:
             raise IntegrityError("H-166: ANCHOR_SCHEMA_OR_POLICY_MISMATCH")
         if doc["trust_store_digest"] != self.trust_store.trust_store_digest():
             raise IntegrityError("H-166: ANCHOR_TRUST_STORE_DIGEST_MISMATCH")
-        if doc["deployment_scope"] != ANCHOR_DEPLOYMENT_SCOPE:
+        if doc["deployment_scope"] != self.deployment_scope:
             raise IntegrityError("H-166: ANCHOR_DEPLOYMENT_SCOPE_MISMATCH")
         if not is_pos_int(doc["registry_epoch"]):
             raise IntegrityError("H-166: INVALID_REGISTRY_EPOCH")
@@ -564,6 +622,16 @@ class AnchorAuthorityService:
                 raise IntegrityError(f"H-166: INVALID_ANCHOR_ENTRY_PATH_KEY ({lkey!r})")
             validate_anchor_entry_v0616(entry, lkey)
 
+        if self.monotonic_witness is not None:
+            min_epoch = self.monotonic_witness.read_min_epoch()
+            if not is_nonneg_int(min_epoch):
+                raise IntegrityError("INVALID_WITNESS_MIN_EPOCH")
+            if doc["registry_epoch"] < min_epoch:
+                raise IntegrityError(
+                    "ANCHOR_ROLLBACK_DETECTED "
+                    f"(registry_epoch={doc['registry_epoch']} < witness_min_epoch={min_epoch})"
+                )
+
         return doc
 
     def get_entry(self, ledger_path: str) -> dict | None:
@@ -577,17 +645,17 @@ class AnchorAuthorityService:
         if self.authority_signer is None:
             raise AdjudicationError("ANCHOR_SIGNER_REQUIRED_FOR_MUTATION")
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
-            if os.path.exists(self.registry_path):
-                doc = self.load_verified_unlocked()
-                next_epoch = doc["registry_epoch"] + 1
-                entries = copy.deepcopy(doc["entries"])
-            else:
-                next_epoch = 1
-                entries = {}
+            if not os.path.exists(self.registry_path):
+                raise IntegrityError("ANCHOR_UNAVAILABLE_FAIL_CLOSED")
+            doc = self.load_verified_unlocked()
+            next_epoch = doc["registry_epoch"] + 1
+            entries = copy.deepcopy(doc["entries"])
             res = mutator_fn(entries)
             for lkey, ent in entries.items():
                 validate_anchor_entry_v0616(ent, lkey)
             new_doc = self._sign_registry_doc(next_epoch, entries)
+            if self.monotonic_witness is not None:
+                self.monotonic_witness.advance_epoch(next_epoch, new_doc["entries_digest"])
             write_atomic_replace(self.registry_path, canonical_bytes(new_doc))
             return res
 
@@ -766,6 +834,142 @@ class AnchorAuthorityService:
 
         return self._mutate_under_lock(mutate)
 
+    def _validate_event_for_head_advance(self, new_event: object, expected_prev_head: str) -> str:
+        """P0-03 (H-175): Verificação independente de estrutura, digest e assinatura Ed25519 do evento."""
+        if not isinstance(new_event, dict):
+            raise IntegrityError("H-175: EVENT_MUST_BE_DICT")
+        validate_identifier(new_event.get("event_id"), "event_id")
+        if new_event.get("policy_version") != POLICY_VERSION:
+            raise IntegrityError(
+                f"H-175: POLICY_VERSION_MISMATCH ({new_event.get('policy_version')})"
+            )
+        if new_event.get("previous_event_digest") != expected_prev_head:
+            raise IntegrityError("H-167: EVENT_DOES_NOT_EXTEND_AUTHORIZED_HEAD")
+
+        ek = new_event.get("event_kind")
+        if ek not in KNOWN_EVENT_KINDS:
+            raise IntegrityError(f"H-175: UNHANDLED_EVENT_KIND ({ek})")
+
+        event_copy = copy.deepcopy(new_event)
+        claimed_digest = event_copy.pop("event_digest", None)
+        if not is_hex64(claimed_digest) or sha256_json(event_copy) != claimed_digest:
+            raise IntegrityError("H-175: BAD_EVENT_DIGEST")
+
+        allowed_keys = EVENT_ALLOWED_KEYS_BY_KIND[ek]
+        ev_keys = set(new_event.keys())
+        extra_keys = ev_keys - allowed_keys
+        if extra_keys:
+            raise IntegrityError(f"H-175: UNEXPECTED_EVENT_KEYS ({ek}: {sorted(extra_keys)})")
+        missing_keys = allowed_keys - ev_keys
+        if missing_keys:
+            raise IntegrityError(f"H-175: MISSING_EVENT_KEYS ({ek}: {sorted(missing_keys)})")
+
+        sig_hex = event_copy.pop("actor_signature_ed25519", None)
+        self.trust_store.verify_action_signature(
+            operation=EVENT_KIND_TO_OP[ek],
+            principal_id=new_event.get("actor_principal_id"),
+            claimed_role=new_event.get("actor_role"),
+            domain_tag=EVENT_SIGN_DOMAIN,
+            signed_payload=event_copy,
+            signature_hex=sig_hex,
+        )
+
+        # Validação estrutural/semântica mínima por tipo de evento
+        if ek == "EVIDENCE_REGISTERED":
+            ev_id = validate_identifier(new_event.get("evidence_id"), "evidence_id")
+            h_id = validate_identifier(new_event.get("hypothesis_id"), "hypothesis_id")
+            rec = new_event.get("evidence_record")
+            if not isinstance(rec, dict):
+                raise IntegrityError("H-175: EVIDENCE_RECORD_MUST_BE_DICT")
+            if rec.get("evidence_namespace") not in NAMESPACE_ENUM:
+                raise AdjudicationError("H-175: UNAUTHORIZED_NAMESPACE")
+            if (
+                rec.get("evidence_id") != ev_id
+                or rec.get("target_hypothesis_id") != h_id
+                or rec.get("polarity") not in POLARITY_ENUM
+            ):
+                raise IntegrityError("H-175: EVIDENCE_ENVELOPE_MISMATCH")
+            if not is_hex64(new_event.get("state_digest")) or rec.get(
+                "state_digest"
+            ) != new_event.get("state_digest"):
+                raise IntegrityError("H-175: EVIDENCE_DIGEST_MISMATCH")
+        elif ek == "EVIDENCE_ADJUDICATED":
+            validate_identifier(new_event.get("evidence_id"), "evidence_id")
+            validate_identifier(new_event.get("hypothesis_id"), "hypothesis_id")
+            if (
+                new_event.get("qualification_status") not in QUAL_ENUM
+                or new_event.get("adjudication_status") not in ADJ_ENUM
+            ):
+                raise AdjudicationError("H-175: INVALID_EVIDENCE_ENUM")
+            if not is_hex64(new_event.get("previous_state_digest")) or not is_hex64(
+                new_event.get("new_state_digest")
+            ):
+                raise IntegrityError("H-175: INVALID_ADJUDICATION_STATE_DIGEST")
+        elif ek == "M4_RECEIPT_RECORDED":
+            rid = validate_identifier(new_event.get("receipt_id"), "receipt_id")
+            h_id = validate_identifier(new_event.get("hypothesis_id"), "hypothesis_id")
+            rc = new_event.get("receipt")
+            if not isinstance(rc, dict) or not isinstance(rc.get("all_pass"), bool):
+                raise IntegrityError("H-175: MALFORMED_RECEIPT_OR_NON_BOOL_ALL_PASS")
+            if (
+                rc.get("receipt_id") != rid
+                or rc.get("hypothesis_id") != h_id
+                or rc.get("policy_version") != new_event.get("policy_version")
+                or rc.get("actor_principal_id") != new_event.get("actor_principal_id")
+                or rc.get("actor_role") != new_event.get("actor_role")
+            ):
+                raise IntegrityError("H-175: RECEIPT_ENVELOPE_MISMATCH")
+            if not is_hex64(new_event.get("receipt_digest")) or rc.get(
+                "receipt_digest"
+            ) != new_event.get("receipt_digest"):
+                raise IntegrityError("H-175: RECEIPT_DIGEST_MISMATCH")
+        elif ek == "DEPENDENCY_REGISTERED":
+            dep_on = validate_identifier(new_event.get("depends_on"), "depends_on")
+            dep_by = validate_identifier(new_event.get("dependent"), "dependent")
+            if dep_on == dep_by:
+                raise IntegrityError("H-175: DEPENDENCY_CYCLE_REJECTED")
+        elif ek == "DEPENDENCY_CLOSED":
+            validate_identifier(new_event.get("depends_on"), "depends_on")
+            validate_identifier(new_event.get("dependent"), "dependent")
+            if new_event.get("reason_code") not in REASON_CODES:
+                raise IntegrityError("H-175: INVALID_REASON_CODE")
+        elif ek == "MANDATORY_INVESTIGATION_OPENED":
+            validate_identifier(new_event.get("investigation_id"), "investigation_id")
+            validate_identifier(new_event.get("hypothesis_id"), "hypothesis_id")
+        elif ek == "MANDATORY_INVESTIGATION_CLOSED":
+            validate_identifier(new_event.get("investigation_id"), "investigation_id")
+            validate_identifier(new_event.get("hypothesis_id"), "hypothesis_id")
+            if new_event.get("reason_code") not in REASON_CODES:
+                raise IntegrityError("H-175: INVALID_REASON_CODE")
+        elif ek == "HYPOTHESIS_TRANSITION":
+            hid = validate_identifier(new_event.get("hypothesis_id"), "hypothesis_id")
+            fv = new_event.get("from_state_version")
+            tv = new_event.get("to_state_version")
+            if new_event.get("reason_code") not in REASON_CODES:
+                raise IntegrityError("H-175: INVALID_REASON_CODE")
+            if not is_nonneg_int(fv) or not is_nonneg_int(tv) or tv != fv + 1:
+                raise IntegrityError("H-175: INVALID_STATE_VERSION_CONTINUITY")
+            sv = new_event.get("state_version_record")
+            if not isinstance(sv, dict):
+                raise IntegrityError("H-175: STATE_VERSION_RECORD_MUST_BE_DICT")
+            ev_ids = new_event.get("evidence_ids")
+            if not isinstance(ev_ids, list) or any(not isinstance(x, str) for x in ev_ids):
+                raise IntegrityError("H-175: INVALID_TRANSITION_EVIDENCE_IDS")
+            if (
+                sv.get("hypothesis_id") != hid
+                or sv.get("state_version") != tv
+                or sv.get("episode_id") != new_event.get("episode_id")
+                or sv.get("policy_version") != new_event.get("policy_version")
+                or sv.get("evidence_ids") != ev_ids
+            ):
+                raise IntegrityError("H-175: EVENT_STATE_RECORD_MISMATCH")
+            if not is_hex64(new_event.get("to_state_digest")) or sv.get(
+                "state_digest"
+            ) != new_event.get("to_state_digest"):
+                raise IntegrityError("H-175: STATE_DIGEST_MISMATCH")
+
+        return claimed_digest
+
     def commit_head_advance(
         self,
         ledger_path: str,
@@ -776,11 +980,18 @@ class AnchorAuthorityService:
         new_file_sha256: str,
     ) -> dict:
         """
-        H-167 (I-3): Monotonically advances (current_head_digest, current_event_count,
-        current_file_sha256) by exactly 1 signed event extending expected_prev_head,
-        while preserving all immutable snapshot & approval lineage fields untouched.
+        H-167 (I-3) & P0-03 (H-175): Monotonically advances (current_head_digest,
+        current_event_count, current_file_sha256) by exactly 1 independently verified
+        Ed25519-signed event extending expected_prev_head, while preserving all
+        immutable snapshot & approval lineage fields untouched.
         """
         key = self._canon_key(ledger_path)
+        if not is_hex64(new_file_sha256):
+            raise IntegrityError("H-175: INVALID_NEW_FILE_SHA256")
+        if not is_hex64(expected_prev_file_sha):
+            raise IntegrityError("H-175: INVALID_EXPECTED_PREV_FILE_SHA256")
+        _validate_head_vs_count(expected_prev_head, expected_prev_count, "expected_prev")
+        verified_event_digest = self._validate_event_for_head_advance(new_event, expected_prev_head)
 
         def mutate(entries: dict[str, dict]) -> dict:
             cur = entries.get(key)
@@ -790,7 +1001,7 @@ class AnchorAuthorityService:
                 raise IntegrityError(f"ANCHOR_STATE_NOT_WRITABLE ({cur['status']})")
             # Idempotent check for tx crash reconciliation
             if (
-                cur["current_head_digest"] == new_event.get("event_digest")
+                cur["current_head_digest"] == verified_event_digest
                 and cur["current_event_count"] == expected_prev_count + 1
                 and cur["current_file_sha256"] == new_file_sha256
             ):
@@ -801,11 +1012,9 @@ class AnchorAuthorityService:
                 or cur["current_file_sha256"] != expected_prev_file_sha
             ):
                 raise IntegrityError("H-167: ANCHOR_HEAD_PRECONDITION_MISMATCH")
-            if new_event.get("previous_event_digest") != expected_prev_head:
-                raise IntegrityError("H-167: EVENT_DOES_NOT_EXTEND_AUTHORIZED_HEAD")
             nxt = copy.deepcopy(cur)
             nxt["entry_epoch"] = cur["entry_epoch"] + 1
-            nxt["current_head_digest"] = new_event["event_digest"]
+            nxt["current_head_digest"] = verified_event_digest
             nxt["current_event_count"] = expected_prev_count + 1
             nxt["current_file_sha256"] = new_file_sha256
             entries[key] = nxt
@@ -867,6 +1076,113 @@ def register_new_ledger(
 # ---------------------------------------------------------------------------
 
 
+def _validate_source_recovery_preconditions(
+    src_entry: dict,
+    orig_bytes: bytes,
+    orig_sha: str,
+    trust_store: AuthorityTrustStore,
+    *,
+    resumed_after_anchor_commit: bool = False,
+) -> tuple[SourceRecoveryPreconditionResult, list[bytes], bytes, str | None]:
+    """
+    P0-01: Validates the closed source precondition matrix against `src_entry["current_*"]`
+    BEFORE creating any recovery journal or quarantine artifact on disk.
+    """
+    src_status = src_entry["status"]
+    anchored_sha = src_entry["current_file_sha256"]
+    anchored_head = src_entry["current_head_digest"]
+    anchored_count = src_entry["current_event_count"]
+
+    if not isinstance(anchored_sha, str) or not is_hex64(anchored_sha):
+        raise IntegrityError(
+            f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: INVALID_ANCHORED_SHA256"
+        )
+
+    # Semantic prefix extraction (rejecting blank lines & normalizing final '\n')
+    proj = ProjectionV0616()
+    expected_prev = "GENESIS"
+    valid_lines: list[bytes] = []
+    corrupt_tail_bytes = b""
+    stop_reason: str | None = None
+    lines = orig_bytes.splitlines(keepends=True)
+    for idx, raw_line in enumerate(lines):
+        try:
+            s = raw_line.decode("utf-8").strip()
+            if not s:
+                raise IntegrityError(f"EMPTY_LINE_IN_SOURCE line={idx + 1}")
+            ev = strict_json_loads(s)
+            cand = copy.deepcopy(proj)
+            expected_prev = apply_event_semantic(cand, ev, expected_prev, trust_store)
+            proj = cand
+            norm_line = raw_line if raw_line.endswith(b"\n") else (raw_line + b"\n")
+            valid_lines.append(norm_line)
+        except Exception as exc:
+            stop_reason = f"{type(exc).__name__}: {exc}"
+            tail_slice = b"".join(lines[idx:])
+            corrupt_tail_bytes = tail_slice if tail_slice else b"<empty>"
+            break
+
+    tail_failed = stop_reason is not None
+    valid_count = len(valid_lines)
+
+    if orig_sha == anchored_sha:
+        if tail_failed or valid_count != anchored_count or expected_prev != anchored_head:
+            raise IntegrityError(
+                f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: "
+                "CLEAN_REPLAY_COMMITMENT_MISMATCH"
+            )
+        precond = SourceRecoveryPreconditionResult(
+            source_status=src_status,
+            actual_file_sha256=orig_sha,
+            anchored_file_sha256=anchored_sha,
+            anchored_head_digest=anchored_head,
+            anchored_event_count=anchored_count,
+            valid_prefix_event_count=valid_count,
+            valid_prefix_head_digest=expected_prev,
+            tail_integrity_failed=False,
+            recovery_mode="CLEAN_VERIFIED",
+            resumed_after_anchor_commit=resumed_after_anchor_commit,
+        )
+        return precond, valid_lines, corrupt_tail_bytes, stop_reason
+
+    # orig_sha != anchored_sha: only allowed when corrupt tail follows intact anchored prefix
+    if not tail_failed:
+        raise IntegrityError(
+            f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: "
+            "UNANCHORED_SOURCE_MUTATION_WITHOUT_CORRUPT_TAIL"
+        )
+    if valid_count < anchored_count:
+        raise IntegrityError(
+            f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: "
+            f"VALID_PREFIX_BELOW_ANCHOR ({valid_count} < {anchored_count})"
+        )
+    anchored_prefix_bytes = b"".join(lines[:anchored_count])
+    if sha256_bytes(anchored_prefix_bytes) != anchored_sha:
+        raise IntegrityError(
+            f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: ANCHORED_PREFIX_SHA256_MISMATCH"
+        )
+    head_at_anchor = (
+        "GENESIS" if anchored_count == 0 else proj.events[anchored_count - 1]["event_digest"]
+    )
+    if head_at_anchor != anchored_head:
+        raise IntegrityError(
+            f"{SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR}: ANCHORED_HEAD_DIGEST_MISMATCH"
+        )
+    precond = SourceRecoveryPreconditionResult(
+        source_status=src_status,
+        actual_file_sha256=orig_sha,
+        anchored_file_sha256=anchored_sha,
+        anchored_head_digest=anchored_head,
+        anchored_event_count=anchored_count,
+        valid_prefix_event_count=valid_count,
+        valid_prefix_head_digest=expected_prev,
+        tail_integrity_failed=True,
+        recovery_mode="CORRUPT_TAIL_PREFIX_PRESERVED",
+        resumed_after_anchor_commit=resumed_after_anchor_commit,
+    )
+    return precond, valid_lines, corrupt_tail_bytes, stop_reason
+
+
 def quarantine_and_recover_segment(
     corrupt_path: str,
     quarantine_path: str,
@@ -918,12 +1234,6 @@ def quarantine_and_recover_segment(
         src_entry = anchor_service.get_entry(src_abs)
         if src_entry is None:
             raise IntegrityError("H-161: SOURCE_LEDGER_NOT_REGISTERED_IN_ANCHOR")
-        if not os.path.exists(src_abs):
-            raise IntegrityError("SOURCE_LEDGER_FILE_MISSING")
-
-        with open(src_abs, "rb") as f:
-            orig_bytes = f.read()
-        orig_sha = sha256_bytes(orig_bytes)
 
         op_journal_p = recovery_op_journal_path(rec_abs)
         mf_p = manifest_sidecar_path(rec_abs)
@@ -946,6 +1256,11 @@ def quarantine_and_recover_segment(
             except (IntegrityError, UnicodeDecodeError, OSError) as exc:
                 raise IntegrityError(f"RECOVERY_OP_CORRUPT_FAIL_CLOSED ({exc})") from exc
             jdoc = validate_recovery_op_v0617(raw_jdoc)
+            if not os.path.exists(src_abs):
+                raise IntegrityError("SOURCE_LEDGER_FILE_MISSING")
+            with open(src_abs, "rb") as f:
+                orig_bytes = f.read()
+            orig_sha = sha256_bytes(orig_bytes)
             if (
                 jdoc["source_ledger_id"] != src_entry["ledger_id"]
                 or jdoc["original_path"] != src_abs
@@ -962,9 +1277,56 @@ def quarantine_and_recover_segment(
             op_id = jdoc["recovery_op_id"]
             rec_lid = jdoc["recovered_ledger_id"]
             start_phase = jdoc["phase"]
+            src_status = src_entry["status"]
+            resumed_after_anchor_commit = False
+            if src_status == "QUARANTINED_SUPERSEDED":
+                existing_rec_ent = anchor_service.get_entry(rec_abs)
+                if (
+                    start_phase in {"MANIFEST_PUBLISHED", "PENDING_PUBLISHED", "ANCHOR_COMMITTED"}
+                    and existing_rec_ent is not None
+                    and existing_rec_ent.get("recovery_op_id") == op_id
+                ):
+                    resumed_after_anchor_commit = True
+                else:
+                    raise IntegrityError("SOURCE_LEDGER_ALREADY_QUARANTINED_SUPERSEDED")
+            elif (
+                src_status in QUARANTINE_BLOCKED_SOURCE_STATUSES
+                or src_status not in QUARANTINE_ALLOWED_SOURCE_STATUSES
+            ):
+                raise IntegrityError(f"SOURCE_LEDGER_STATUS_BLOCKED_FOR_QUARANTINE ({src_status})")
+            precond, valid_lines, corrupt_tail_bytes, stop_reason = (
+                _validate_source_recovery_preconditions(
+                    src_entry,
+                    orig_bytes,
+                    orig_sha,
+                    anchor_service.trust_store,
+                    resumed_after_anchor_commit=resumed_after_anchor_commit,
+                )
+            )
         else:
-            if src_entry["status"] == "QUARANTINED_SUPERSEDED":
+            src_status = src_entry["status"]
+            if src_status == "QUARANTINED_SUPERSEDED":
                 raise IntegrityError("SOURCE_LEDGER_ALREADY_QUARANTINED_SUPERSEDED")
+            if (
+                src_status in QUARANTINE_BLOCKED_SOURCE_STATUSES
+                or src_status not in QUARANTINE_ALLOWED_SOURCE_STATUSES
+            ):
+                raise IntegrityError(f"SOURCE_LEDGER_STATUS_BLOCKED_FOR_QUARANTINE ({src_status})")
+            if not os.path.exists(src_abs):
+                raise IntegrityError("SOURCE_LEDGER_FILE_MISSING")
+            with open(src_abs, "rb") as f:
+                orig_bytes = f.read()
+            orig_sha = sha256_bytes(orig_bytes)
+            # P0-01: Validate full source precondition matrix BEFORE creating journal/quarantine
+            precond, valid_lines, corrupt_tail_bytes, stop_reason = (
+                _validate_source_recovery_preconditions(
+                    src_entry,
+                    orig_bytes,
+                    orig_sha,
+                    anchor_service.trust_store,
+                    resumed_after_anchor_commit=False,
+                )
+            )
             # Fresh recovery op: no untracked artifacts may pre-exist!
             for artifact in (quar_abs, rec_abs, mf_p, mk_p, ap_p):
                 if os.path.lexists(artifact):
@@ -1001,32 +1363,7 @@ def quarantine_and_recover_segment(
             start_phase = "STARTED"
             _maybe_fault(fault_at, "AFTER_STARTED")
 
-        # Pure in-memory semantic prefix extraction (rejecting blank lines & normalizing final '\n')
-        proj = ProjectionV0616()
-        expected_prev = "GENESIS"
-        valid_lines = []
-        corrupt_tail_bytes = b""
-        stop_reason: str | None = None
-        lines = orig_bytes.splitlines(keepends=True)
-        for idx, raw_line in enumerate(lines):
-            try:
-                s = raw_line.decode("utf-8").strip()
-                if not s:
-                    raise IntegrityError(f"EMPTY_LINE_IN_SOURCE line={idx + 1}")
-                ev = strict_json_loads(s)
-                cand = copy.deepcopy(proj)
-                expected_prev = apply_event_semantic(
-                    cand, ev, expected_prev, anchor_service.trust_store
-                )
-                proj = cand
-                norm_line = raw_line if raw_line.endswith(b"\n") else (raw_line + b"\n")
-                valid_lines.append(norm_line)
-            except Exception as exc:
-                stop_reason = f"{type(exc).__name__}: {exc}"
-                tail_slice = b"".join(lines[idx:])
-                corrupt_tail_bytes = tail_slice if tail_slice else b"<empty>"
-                break
-
+        expected_prev = precond.valid_prefix_head_digest
         rec_bytes = b"".join(valid_lines)
         rec_sha = sha256_bytes(rec_bytes)
         tail_failed = stop_reason is not None
@@ -1522,7 +1859,7 @@ class LedgerV0616:
                     if mkf.read().decode("utf-8", errors="strict").strip() != mf_digest:
                         raise IntegrityError("H-130: MARKER_MANIFEST_HASH_MISMATCH")
 
-            # P1-03 / P1-07 Branch A: Anchor is ALREADY `APPROVED` -> NEVER publish a new approval sidecar!
+            # P1-03 / P0-04 / P1-07 Branch A: Anchor is ALREADY `APPROVED` -> NEVER publish a new approval sidecar!
             if st == "APPROVED":
                 if not os.path.isfile(ap_p):
                     raise IntegrityError("P1-03: APPROVED_ANCHOR_MISSING_APPROVAL_SIDECAR")
@@ -1531,15 +1868,33 @@ class LedgerV0616:
                 ap_dig = validate_approval_v0616(existing, mf, mf_digest, self.trust_store)
                 if ap_dig != anchor_entry["approval_digest"]:
                     raise IntegrityError("H-165: ANCHOR_APPROVAL_DIGEST_MISMATCH")
-                # Verify prefix derivation still holds on disk
+                # P0-04: Full replay & current anchor commitment + snapshot lineage validation
+                if not os.path.isfile(self.persist_path):
+                    raise IntegrityError(
+                        f"{APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH}: LEDGER_FILE_MISSING"
+                    )
                 proj, raw_bytes = replay_v0616(self.persist_path, self.trust_store)
-                snap_n = mf["valid_events_recovered"]
+                actual_file_sha256 = sha256_bytes(raw_bytes)
+                actual_head = proj.head_digest()
+                actual_event_count = len(proj.events)
+                snap_n = anchor_entry["snapshot_event_count"]
+                prefix_bytes = b"".join(raw_bytes.splitlines(keepends=True)[:snap_n])
+                head_at_snap = (
+                    ("GENESIS" if snap_n == 0 else proj.events[snap_n - 1]["event_digest"])
+                    if actual_event_count >= snap_n
+                    else None
+                )
                 if (
-                    len(proj.events) < snap_n
-                    or sha256_bytes(b"".join(raw_bytes.splitlines(keepends=True)[:snap_n]))
-                    != mf["recovered_sha256"]
+                    actual_event_count < snap_n
+                    or sha256_bytes(prefix_bytes) != mf["recovered_sha256"]
+                    or sha256_bytes(prefix_bytes) != anchor_entry["snapshot_recovered_sha256"]
+                    or head_at_snap != anchor_entry["snapshot_head_digest"]
+                    or head_at_snap != mf["last_valid_event_digest"]
+                    or actual_file_sha256 != anchor_entry["current_file_sha256"]
+                    or actual_head != anchor_entry["current_head_digest"]
+                    or actual_event_count != anchor_entry["current_event_count"]
                 ):
-                    raise IntegrityError("RECOVERED_PREFIX_SHA256_MISMATCH")
+                    raise IntegrityError(APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH)
                 # P1-07: Validate residual `.approval_op.json` BEFORE unlinking anything
                 if os.path.lexists(ap_op_p):
                     assert_safe_path_no_symlinks(ap_op_p, self.allowed_root, "approval_op_journal")

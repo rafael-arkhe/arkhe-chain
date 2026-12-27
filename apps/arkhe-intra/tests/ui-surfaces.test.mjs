@@ -31,6 +31,7 @@ import {
   UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
+import { resolveHomeViewState } from '../lib/home-view-state.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -4798,6 +4799,164 @@ test('DocumentDetail: seção Registro da versão no kernel usa QueryPanelState 
     nativeSection,
     /<QueryPanelState[\s\S]*?isPending=\{native\.isPending\}[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?>[\s\S]*?Registrar rascunho no kernel[\s\S]*?<\/QueryPanelState>/,
     'seção "Registro da versão no kernel" deve envolver o conteúdo nativo com QueryPanelState ligado a native.isPending, native.isError, native.error, native.refetch() e native.isFetching',
+  );
+});
+
+test('DocumentDetail exibe aviso de erro com retry inline quando query native-draft falha', () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+
+  // 1. A query native-draft continua condicionada ao carregamento de doc.data com retry: false
+  assert.match(
+    docDetailSrc,
+    /const\s+native\s*=\s*useQuery\(\{[\s\S]*?queryKey:\s*\['native-draft',\s*id\][\s\S]*?enabled:\s*Boolean\(doc\.data\)[\s\S]*?retry:\s*false/,
+    'DocumentDetail deve manter query native-draft condicionada a Boolean(doc.data) com retry: false',
+  );
+
+  // 2. O ramo de erro usa QueryPanelState com mensagem em pt-BR e retry inline, preservando fallback null quando { configured: false }
+  assert.match(
+    docDetailSrc,
+    /\{native\.isError\s*\|\|\s*\(native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\)\s*\?\s*\(\s*<section\s+className="panel">[\s\S]*?<h2>Registro da versão no kernel<\/h2>[\s\S]*?<QueryPanelState[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?errorMessage="Não foi possível consultar o registro nativo desta versão no kernel\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?<\/QueryPanelState>[\s\S]*?<\/section>\s*\)\s*:\s*null\}/,
+    'DocumentDetail deve exibir estado de erro com retry inline via QueryPanelState quando native.isError for verdadeiro e preservar fallback null quando native.data?.configured for falso',
+  );
+});
+
+test('resolveHomeViewState fail-closed under dashboard error', () => {
+  // 1. Contrato fechado: loading nunca exibe estados vazios nem classifica Rekor como Pendente
+  assert.deepEqual(
+    resolveHomeViewState({
+      isPending: true,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    {
+      kind: 'loading',
+      rekorLabel: '–',
+      showEmptyDocs: false,
+      showEmptyTasks: false,
+    },
+    'estado loading deve retornar rekorLabel "–" e bloquear showEmptyDocs/showEmptyTasks',
+  );
+
+  // 2. Contrato fechado: erro (via isError ou error, mesmo com data obsoleto) é estritamente fail-closed
+  for (const errorInput of [
+    { isPending: false, isError: true, error: new Error('HTTP 503'), data: undefined },
+    { isPending: false, isError: false, error: new Error('Falha de rede'), data: undefined },
+    {
+      isPending: false,
+      isError: true,
+      error: new Error('Falha ao revalidar'),
+      data: { documents: [], tasks: [], rekorConfigured: true },
+    },
+    { isPending: true, isError: true, error: new Error('Erro prioritário'), data: undefined },
+  ]) {
+    assert.deepEqual(
+      resolveHomeViewState(errorInput),
+      {
+        kind: 'error',
+        rekorLabel: 'Indisponível',
+        showEmptyDocs: false,
+        showEmptyTasks: false,
+      },
+      'erro na consulta do dashboard deve retornar kind=error, rekorLabel="Indisponível" e showEmptyDocs=showEmptyTasks=false',
+    );
+  }
+
+  // 3. Ausência de data fora de loading também falha fechado (nunca forja estado vazio ou Pendente)
+  for (const missingDataInput of [
+    undefined,
+    {},
+    { isPending: false, isError: false, error: null, data: undefined },
+    { isPending: false, isError: false, error: null, data: null },
+  ]) {
+    assert.deepEqual(
+      resolveHomeViewState(missingDataInput),
+      {
+        kind: 'error',
+        rekorLabel: 'Indisponível',
+        showEmptyDocs: false,
+        showEmptyTasks: false,
+      },
+      'ausência de data sem isPending deve resolver fail-closed como error/Indisponível',
+    );
+  }
+
+  // 4. Ready com coleções vazias e rekorConfigured=false
+  assert.deepEqual(
+    resolveHomeViewState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    {
+      kind: 'ready',
+      rekorLabel: 'Pendente',
+      showEmptyDocs: true,
+      showEmptyTasks: true,
+    },
+    'ready com arrays vazios e rekorConfigured=false deve habilitar estados vazios e rotular Rekor como Pendente',
+  );
+
+  // 5. Ready com coleções populadas e rekorConfigured=true
+  assert.deepEqual(
+    resolveHomeViewState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: {
+        documents: [{ id: 'doc-1' }],
+        tasks: [{ id: 'task-1' }],
+        rekorConfigured: true,
+      },
+    }),
+    {
+      kind: 'ready',
+      rekorLabel: 'Configurada',
+      showEmptyDocs: false,
+      showEmptyTasks: false,
+    },
+    'ready com documentos/tarefas preenchidos e rekorConfigured=true deve desabilitar estados vazios e rotular Rekor como Configurada',
+  );
+
+  // 6. Consumidor apps/arkhe-intra/app/page.tsx: importa e consome viewState sem ramos abertos legados
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+  assert.match(
+    homeSrc,
+    /import\s*\{[^}]*\bresolveHomeViewState\b[^}]*\}\s*from\s*['"]@\/lib\/home-view-state\.mjs['"]/,
+    'app/page.tsx deve importar resolveHomeViewState de @/lib/home-view-state.mjs',
+  );
+  assert.match(
+    homeSrc,
+    /const\s+viewState\s*=\s*resolveHomeViewState\(\s*\{[\s\S]*?isPending:\s*dashboard\.isPending[\s\S]*?isError:\s*dashboard\.isError[\s\S]*?error:\s*dashboard\.error[\s\S]*?data:\s*dashboard\.data[\s\S]*?\}\s*\)/,
+    'app/page.tsx deve derivar viewState via resolveHomeViewState({ isPending, isError, error, data })',
+  );
+  assert.ok(
+    homeSrc.includes('viewState.showEmptyDocs'),
+    'app/page.tsx deve condicionar o estado vazio de documentos a viewState.showEmptyDocs',
+  );
+  assert.ok(
+    homeSrc.includes('viewState.showEmptyTasks'),
+    'app/page.tsx deve condicionar o estado vazio de tarefas a viewState.showEmptyTasks',
+  );
+  assert.ok(
+    homeSrc.includes('viewState.rekorLabel'),
+    'app/page.tsx deve renderizar o rótulo fiduciário da âncora Rekor via viewState.rekorLabel',
+  );
+  assert.equal(
+    homeSrc.includes("data?.rekorConfigured ? 'Configurada' : 'Pendente'"),
+    false,
+    'app/page.tsx não deve manter o ramo aberto data?.rekorConfigured ? Configurada : Pendente',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /dashboard\.isPending\s*\?\s*\(\s*<LoadingCards\s*\/>/,
+    'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de documentos',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /dashboard\.isPending\s*\?\s*\(\s*<p\s+className="thinking"/,
+    'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de tarefas',
   );
 });
 

@@ -5990,6 +5990,7 @@ class AGIValidationGate:
         evaluator: EstablishmentEvaluatorProtocol | None = None,
         metrics_snapshot: Est001MetricsSnapshot | None = None,
         evidence_manifest: Est001EvidenceManifest | None = None,
+        require_metrics_readiness: bool = False,
         now: int | None = None,
     ) -> ValidationGateDecision:
         """Avalia fail-closed uma matriz `AACA-EST-001` acoplada ao `AGIValidationGate`.
@@ -6005,7 +6006,10 @@ class AGIValidationGate:
             AacaEst001Error,
             EstablishmentStatus,
         )
-        from arkhe_runtime.aaca_est001_evaluator import evaluate_establishment
+        from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
+        from arkhe_runtime.aaca_est001_metrics_contracts import (
+            Est001MetricsContractError,
+        )
 
         effective_now = int(time.time()) if now is None else now
         if matrix is None:
@@ -6028,6 +6032,8 @@ class AGIValidationGate:
             if evaluator is not None:
                 est_verdict = evaluator.evaluate_establishment(matrix, claim_class=claim_class)
             else:
+                from arkhe_runtime.aaca_est001_evaluator import evaluate_establishment
+
                 est_verdict = evaluate_establishment(matrix, claim_class=claim_class)
         except AacaEst001Error as exc:
             return self._build_decision(
@@ -6076,40 +6082,47 @@ class AGIValidationGate:
                 metadata=est_metadata,
             )
 
-        if metrics_snapshot is not None or evidence_manifest is not None:
+        check_readiness = (
+            require_metrics_readiness
+            or metrics_snapshot is not None
+            or evidence_manifest is not None
+        )
+        if check_readiness:
             if metrics_snapshot is None or evidence_manifest is None:
-                missing_reason = (
-                    "missing_est001_metrics_snapshot"
-                    if metrics_snapshot is None
-                    else "missing_est001_evidence_manifest"
+                missing_reasons = tuple(
+                    reason
+                    for reason, present in (
+                        ("missing_est001_metrics_snapshot", metrics_snapshot is not None),
+                        ("missing_est001_evidence_manifest", evidence_manifest is not None),
+                    )
+                    if not present
                 )
                 est_metadata["est001_established"] = False
                 est_metadata["est001_metrics_readiness_eligible"] = False
                 est_metadata["est001_metrics_readiness_status"] = (
-                    "REJECTED_INCOMPLETE_METRICS_INPUT"
+                    "REJECTED_MISSING_METRICS_READINESS_ARTIFACTS"
                 )
-                est_metadata["est001_metrics_readiness_reasons"] = [missing_reason]
+                est_metadata["est001_metrics_readiness_reasons"] = list(missing_reasons)
                 return self._build_decision(
                     bundle_digest=est_verdict.matrix_digest,
-                    status=AssuranceGateStatus.NOT_DEMONSTRATED,
+                    status=AssuranceGateStatus.FAILED,
                     protocol_assurance_passed=False,
                     verified_external_evaluators=(),
                     verified_blind_replications=(),
                     divergence_report=None,
-                    reasons=(missing_reason,),
+                    reasons=missing_reasons,
                     evaluated_at=effective_now,
                     metadata=est_metadata,
                 )
-
-            from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
-            from arkhe_runtime.aaca_est001_metrics_contracts import Est001MetricsContractError
 
             try:
                 readiness = evaluate_est001_gate_readiness(metrics_snapshot, evidence_manifest)
             except Est001MetricsContractError as exc:
                 est_metadata["est001_established"] = False
                 est_metadata["est001_metrics_readiness_eligible"] = False
-                est_metadata["est001_metrics_readiness_status"] = "REJECTED_CONTRACT_ERROR"
+                est_metadata["est001_metrics_readiness_status"] = (
+                    "REJECTED_INVALID_METRICS_CONTRACT"
+                )
                 est_metadata["est001_metrics_readiness_reasons"] = [exc.reason_code]
                 est_metadata["est001_metrics_readiness_error"] = str(exc)
                 return self._build_decision(
@@ -6136,6 +6149,7 @@ class AGIValidationGate:
                 cls.value for cls in readiness.missing_evidence_classes
             ]
             est_metadata["est001_metrics_indeterminate"] = list(readiness.indeterminate_metrics)
+            est_metadata["est001_metrics_evaluation_jcs_sha256"] = readiness.evaluation_jcs_sha256
 
             if not readiness.eligible_for_established:
                 est_metadata["est001_established"] = False
@@ -6151,7 +6165,7 @@ class AGIValidationGate:
                     verified_external_evaluators=(),
                     verified_blind_replications=(),
                     divergence_report=None,
-                    reasons=readiness.reasons or (readiness.status.lower(),),
+                    reasons=(readiness.status, *readiness.reasons),
                     evaluated_at=effective_now,
                     metadata=est_metadata,
                 )
@@ -6629,9 +6643,12 @@ def evaluate_model_promotion_assurance_gate(
 class PretrainingPromotionBundle:
     """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`.
 
-    Contrato ARCH-G2: `permutation_composition_status` (IN_CLASS ou OUT_OF_CLASS) e
-    `permutation_composition_digest` devem ser declarados explicitamente; `None` é rejeitado
-    em modo fail-closed para todas as classes de expressividade (`TC0`, `NC1`, `HYBRID_EXPLICIT_STATE`).
+    Contrato ARCH-G2 (fail-closed): ``permutation_composition_status`` (``IN_CLASS`` ou
+    ``OUT_OF_CLASS``) e ``permutation_composition_digest`` são obrigatórios para todas as
+    classes de expressividade (``TC0``, ``TC0_SSM_LINEAR``, ``NC1`` e
+    ``HYBRID_EXPLICIT_STATE``); ausência (``None`` ou string vazia) é rejeitada em modo
+    fail-closed com ``REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE`` e
+    ``REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS``.
     """
 
     f1_experiment_hash: str
@@ -7172,7 +7189,17 @@ def _validate_arch_g2_bundle_fields(
     permutation_composition_report: PermutationCompositionReport | None = None,
     negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
 ) -> list[str]:
-    """Valida em modo fail-closed o portão ARCH-G2 (composição $S_5$ + fronteira negativa)."""
+    """Valida em modo fail-closed o portão ARCH-G2 (composição $S_5$ + fronteira negativa).
+
+    Contrato obrigatório: ``permutation_composition_status`` deve ser informado
+    explicitamente (``IN_CLASS`` ou ``OUT_OF_CLASS``) para todas as classes de
+    expressividade (``TC0``, ``TC0_SSM_LINEAR``, ``NC1``, ``HYBRID_EXPLICIT_STATE``).
+    Ausência (``None``) ou string vazia falha fechado com
+    ``REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE`` e
+    ``REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS``; valores inválidos ou incoerentes
+    com ``expressivity_class`` / ``permutation_composition_report`` falham fechado
+    com ``REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS``.
+    """
     arch_g2_reasons: list[str] = []
 
     norm_perm_digest = _normalize_sha256_hex(permutation_composition_digest)
@@ -7195,10 +7222,13 @@ def _validate_arch_g2_bundle_fields(
                 arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     clean_status: str | None = None
-    if (
-        not isinstance(permutation_composition_status, str)
-        or not permutation_composition_status.strip()
-    ):
+    if permutation_composition_status is None:
+        arch_g2_reasons.append(REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE)
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+    elif not isinstance(permutation_composition_status, str):
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+    elif not permutation_composition_status.strip():
+        arch_g2_reasons.append(REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE)
         arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
     else:
         clean_status = permutation_composition_status.strip().upper()
@@ -7242,7 +7272,7 @@ def _validate_arch_g2_bundle_fields(
             else:
                 if (
                     clean_expressivity in TC0_EXPRESSIVITY_CLASSES
-                    or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
+                    or clean_status != PERMUTATION_STATUS_IN_CLASS
                 ):
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 

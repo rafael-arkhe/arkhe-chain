@@ -240,16 +240,36 @@ def validate_state_recursion_guard(
         ) from exc
 
 
+def _encode_jcs_bytes(payload: Any, *, context: str = "json") -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
+    try:
+        return jcs_canonical_bytes(payload)
+    except ExperimentContractError as exc:
+        raise PersistenceContinuityError(
+            f"FAIL_CLOSED:CANONICAL_JCS_REJECTED:{context}:{exc}"
+        ) from exc
+
+
 def _loads_json_bounded(
     raw: str | bytes,
     *,
     max_depth: int | None = None,
     context: str = "json",
 ) -> Any:
-    """Decodifica JSON estritamente sob disciplina F0.1 (`F0-I03`) com guarda fail-closed contra `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
-    raw_text = raw.decode("utf-8", errors="strict") if isinstance(raw, bytes) else raw
+    """Decodifica JSON estrito F0.1 (`UTF-8 -> NFC -> JCS`) com guarda fail-closed contra `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text: Any = bytes(raw).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ExperimentContractError(
+                f"Entrada JSON inválida em UTF-8 proibida sob disciplina F0.1 ({context}): {exc}",
+                reason="invalid_jcs_utf8_string",
+                invariant="F0-I03",
+            ) from exc
+    else:
+        text = raw
     try:
-        parsed = strict_json_loads(raw_text)
+        parsed = strict_json_loads(text)
     except RecursionError as exc:
         raise SelfReferenceContinuityError(
             f"FAIL_CLOSED:SELF_REFERENCE_STATE_DEPTH_EXCEEDED:{context}:json_recursion_error"
@@ -2449,10 +2469,7 @@ class EpisodicMemoryWormGraphAdapter:
     def _atomic_write_json(self, filename: str, payload: Any) -> None:
         target = self._safe_storage_path(filename)
         tmp_path = self._safe_storage_path(f"{filename}.tmp")
-        try:
-            encoded = jcs_canonical_bytes(payload)
-        except ExperimentContractError as exc:
-            raise PersistenceContinuityError(f"FAIL_CLOSED:CANONICAL_JCS_REJECTED:{exc}") from exc
+        encoded = _encode_jcs_bytes(payload, context=f"atomic_write:{filename}")
         with tmp_path.open("wb") as handle:
             handle.write(encoded)
             handle.flush()
@@ -2814,14 +2831,9 @@ class EpisodicMemoryWormGraphAdapter:
                     raise PersistenceContinuityError("FAIL_CLOSED:SIMULATED_CRASH:torn_wal_frame")
 
                 # Etapa 1: grava e sincroniza frame WAL delimitado por digest SHA-256 em JCS/NFC.
-                try:
-                    wal_frame_bytes = jcs_canonical_bytes(wal_frame)
-                except ExperimentContractError as exc:
-                    raise PersistenceContinuityError(
-                        f"FAIL_CLOSED:CANONICAL_JCS_REJECTED:{exc}"
-                    ) from exc
+                wal_frame_bytes = _encode_jcs_bytes(wal_frame, context="wal_frame") + b"\n"
                 with wal_path.open("ab") as wal_handle:
-                    wal_handle.write(wal_frame_bytes + b"\n")
+                    wal_handle.write(wal_frame_bytes)
                     wal_handle.flush()
                     os.fsync(wal_handle.fileno())
 
@@ -2840,12 +2852,7 @@ class EpisodicMemoryWormGraphAdapter:
                     for k, v in asdict(anchor).items()
                     if not (k == "self_reference" and v is None)
                 }
-                try:
-                    anchor_bytes = jcs_canonical_bytes(anchor_dict)
-                except ExperimentContractError as exc:
-                    raise PersistenceContinuityError(
-                        f"FAIL_CLOSED:CANONICAL_JCS_REJECTED:{exc}"
-                    ) from exc
+                anchor_bytes = _encode_jcs_bytes(anchor_dict, context="commit_anchor")
                 with tmp_anchor_path.open("wb") as tmp_handle:
                     tmp_handle.write(anchor_bytes)
                     tmp_handle.flush()
@@ -3341,10 +3348,7 @@ class EpisodicMemoryWormGraphAdapter:
                 "FAIL_CLOSED:LGPD_TOMBSTONE_SHREDDED:SUBJECT_OR_LEAF_ERASED"
             )
 
-        try:
-            plaintext = jcs_canonical_bytes(dict(safe_payload))
-        except ExperimentContractError as exc:
-            raise PersistenceContinuityError(f"FAIL_CLOSED:CANONICAL_JCS_REJECTED:{exc}") from exc
+        plaintext = _encode_jcs_bytes(dict(safe_payload), context="pii_payload")
 
         dek = self._subject_keys.get(subject_id_hash)
         if dek is None:
@@ -3404,7 +3408,7 @@ class EpisodicMemoryWormGraphAdapter:
                 f"FAIL_CLOSED:PII_DECRYPT_INTEGRITY_ERROR:{exc}"
             ) from exc
         try:
-            parsed_payload = _loads_json_bounded(
+            decoded = _loads_json_bounded(
                 plaintext,
                 max_depth=self._max_state_depth,
                 context="pii_envelope",
@@ -3412,10 +3416,12 @@ class EpisodicMemoryWormGraphAdapter:
         except SelfReferenceContinuityError:
             raise
         except (UnicodeDecodeError, json.JSONDecodeError, ExperimentContractError) as exc:
-            raise PersistenceContinuityError(f"FAIL_CLOSED:PII_PAYLOAD_INVALID_JSON:{exc}") from exc
-        if not isinstance(parsed_payload, dict):
-            raise PersistenceContinuityError("FAIL_CLOSED:PII_PAYLOAD_INVALID_SCHEMA:expected_dict")
-        return dict(parsed_payload)
+            raise PersistenceContinuityError(f"FAIL_CLOSED:PII_PAYLOAD_F01_REJECTED:{exc}") from exc
+        if not isinstance(decoded, dict):
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED:PII_PAYLOAD_INVALID_SCHEMA:expected_object"
+            )
+        return dict(decoded)
 
     def apply_lgpd_tombstone(
         self,

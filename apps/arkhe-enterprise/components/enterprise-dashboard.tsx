@@ -24,6 +24,7 @@ import {
   ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
   describeEvidenceVerdict,
   formatEnterpriseError,
+  formatEvidenceJson,
   formatProfileStatusNote,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
@@ -41,6 +42,7 @@ import { PersonaFocus } from './enterprise-persona-focus';
 export {
   ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
   describeEvidenceVerdict,
+  formatEvidenceJson,
   formatProfileStatusNote,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
@@ -64,6 +66,7 @@ function EvidenceDialog({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const query = useQuery({
     queryKey: ['enterprise-proof', document.id],
     queryFn: () => api<Record<string, unknown>>(`documents/${document.id}/verify`),
@@ -88,6 +91,8 @@ function EvidenceDialog({
   const verdict = describeEvidenceVerdict(
     typeof query.data?.verdict === 'string' ? query.data.verdict : undefined,
   );
+  const digestValue = typeof document.digest === 'string' ? document.digest.trim() : '';
+  const evidenceJson = formatEvidenceJson(query.data);
 
   return (
     <dialog
@@ -135,7 +140,7 @@ function EvidenceDialog({
       <div className="ent-section-title">
         <p className="ent-label">DIGEST DO DOCUMENTO</p>
         <CopyButton
-          value={document.digest}
+          value={digestValue}
           label="Copiar digest"
           copiedLabel="Digest copiado"
           failedLabel="Falha ao copiar"
@@ -143,6 +148,16 @@ function EvidenceDialog({
           copiedAnnouncement="Digest do documento copiado para a área de transferência."
           failedAnnouncement="Não foi possível copiar o digest do documento."
           className="ent-button secondary"
+          disabled={!digestValue}
+          onCopySuccess={() => setCopyError(null)}
+          onCopyError={error =>
+            setCopyError(
+              formatEnterpriseError(
+                error,
+                'Não foi possível copiar o digest para a área de transferência.',
+              ),
+            )
+          }
         />
       </div>
       <code className="ent-hash">{document.digest}</code>
@@ -191,10 +206,39 @@ function EvidenceDialog({
           </div>
           <details>
             <summary className="ent-text-link">Resultado técnico JSON</summary>
-            <pre aria-label="Resultado da verificação">{JSON.stringify(query.data, null, 2)}</pre>
+            <div className="ent-actions">
+              <CopyButton
+                value={evidenceJson ?? ''}
+                label="Copiar JSON"
+                copiedLabel="JSON copiado"
+                className="ent-button secondary"
+                disabled={evidenceJson === null}
+                onCopySuccess={() => setCopyError(null)}
+                onCopyError={error =>
+                  setCopyError(
+                    formatEnterpriseError(
+                      error,
+                      'Não foi possível copiar o JSON técnico para a área de transferência.',
+                    ),
+                  )
+                }
+              />
+            </div>
+            {evidenceJson !== null ? (
+              <pre aria-label="Resultado da verificação">{evidenceJson}</pre>
+            ) : (
+              <p role="alert" className="ent-alert">
+                Resultado técnico JSON indisponível para cópia.
+              </p>
+            )}
           </details>
         </>
       )}
+      {copyError ? (
+        <p role="alert" className="ent-alert">
+          {copyError}
+        </p>
+      ) : null}
       <div className="ent-actions">
         <a className="ent-button" href={`/api/documents/${document.id}/export`}>
           <ArrowDownToLine size={16} />
