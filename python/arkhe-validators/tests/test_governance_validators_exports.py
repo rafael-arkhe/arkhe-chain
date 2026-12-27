@@ -155,7 +155,9 @@ def test_likelihood_analyze_uses_xorshift64_and_preserves_gates(monkeypatch) -> 
     assert r_sig.significance_global <= r_sig.significance_local + 1e-9
     assert r_sig.significance_local <= 8.0
     assert r_sig.significance_global > 2.5
-    assert likelihood_analysis.analyze(likelihood_analysis._fill(True), 0.85, toy_seed=0xCACA) == r_sig
+    assert (
+        likelihood_analysis.analyze(likelihood_analysis._fill(True), 0.85, toy_seed=0xCACA) == r_sig
+    )
 
 
 def test_default_library_path_prefers_env_then_cwd(monkeypatch, tmp_path: Path) -> None:
