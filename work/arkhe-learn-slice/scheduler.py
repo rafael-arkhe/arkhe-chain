@@ -23,6 +23,7 @@ CONSOLIDATION_STABILITY_THRESHOLD = 4.0
 ACTIVE_RECALL_WINDOW = 3
 MAX_COUNTEREXAMPLE_SIZE = 12
 DEFAULT_BUDGET = 2_000
+CURIOSITY_ANOMALY_TYPES = frozenset({"spec_fraca", "paradoxo_tensao"})
 
 _TIPO_PRIORITY = {
     "paradoxo_tensao": 0,
@@ -115,6 +116,82 @@ class FeynmanGateResult:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class MemorizationCue:
+    """Contrato de memory cue / chunking por classe de `erro_nomeado`."""
+
+    error_class: str
+    chunk_cue: str
+    invariant: str
+    minimal_counterexample: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class CuriosityAnomalyPrompt:
+    """Registro de hipótese/anomalia aberta em `falso_aprovado` de `spec_fraca` ou `paradoxo_tensao`."""
+
+    item_id: str
+    spec: str
+    tipo: str
+    erro_nomeado: str | None
+    triggered_at_step: int
+    falsifiable_question: str = ""
+    minimal_experiment: str = ""
+    resolved: bool = False
+
+    def is_complete(self) -> bool:
+        return (
+            isinstance(self.falsifiable_question, str)
+            and len(self.falsifiable_question.strip()) >= 10
+            and "?" in self.falsifiable_question
+            and isinstance(self.minimal_experiment, str)
+            and len(self.minimal_experiment.strip()) >= 10
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+MEMORIZATION_CUES: dict[str, MemorizationCue] = {}
+
+
+def normalize_error_class(erro_nomeado: str) -> str:
+    """Extrai a classe canônica de um rótulo `erro_nomeado`."""
+    return erro_nomeado.split(":", 1)[0].strip().lower()
+
+
+def get_memorization_cue(erro_nomeado: str | None) -> MemorizationCue | None:
+    """Retorna o `MemorizationCue` associado à classe de `erro_nomeado`, ou `None`."""
+    if not erro_nomeado:
+        return None
+    return MEMORIZATION_CUES.get(normalize_error_class(erro_nomeado))
+
+
+def validate_bank_memorization_cues(bank: list[dict[str, Any]]) -> list[str]:
+    """Valida que todo `erro_nomeado` no banco possui `MemorizationCue` completo."""
+    errors: list[str] = []
+    for item in bank:
+        erro = item.get("erro_nomeado")
+        if not erro:
+            continue
+        cue = get_memorization_cue(erro)
+        if cue is None:
+            errors.append(
+                f"item {item.get('item_id', '?')}: erro_nomeado sem MemorizationCue ({erro!r})"
+            )
+            continue
+        for field_name in ("chunk_cue", "invariant", "minimal_counterexample"):
+            val = getattr(cue, field_name, "")
+            if not isinstance(val, str) or len(val.strip()) < 8:
+                errors.append(
+                    f"classe {cue.error_class!r}: campo '{field_name}' ausente ou muito curto"
+                )
+    return errors
+
+
 class SpacedRepetitionScheduler:
     """Seletor determinístico SM-2/FSRS-lite + Recordação Ativa por `falso_aprovado`."""
 
@@ -127,6 +204,7 @@ class SpacedRepetitionScheduler:
             item["item_id"]: MemoryCardState(item_id=item["item_id"], spec=item["spec"])
             for item in bank
         }
+        self.open_hypotheses: dict[str, CuriosityAnomalyPrompt] = {}
 
     def _priority_key(self, item: dict[str, Any], step: int) -> tuple[Any, ...]:
         card = self.cards[item["item_id"]]
@@ -219,6 +297,37 @@ class SpacedRepetitionScheduler:
     def is_consolidated(self, item_id: str) -> bool:
         """Indica se o item atingiu consolidação após passar pelo Feynman Gate."""
         return self.cards[item_id].consolidated
+
+    def get_cue_for_item(self, item_id: str) -> MemorizationCue | None:
+        """Retorna o `MemorizationCue` do item, se possuir `erro_nomeado`."""
+        return get_memorization_cue(self.items_by_id[item_id].get("erro_nomeado"))
+
+    def resolve_hypothesis(
+        self,
+        item_id: str,
+        falsifiable_question: str,
+        minimal_experiment: str,
+    ) -> CuriosityAnomalyPrompt:
+        """Registra pergunta falsificável e experimento mínimo para encerrar anomalia aberta."""
+        raise NotImplementedError("resolve_hypothesis ainda nao implementado")
+
+    def pending_hypotheses(self) -> list[CuriosityAnomalyPrompt]:
+        """Retorna hipóteses/anomalias abertas ainda não resolvidas."""
+        return [
+            copy.copy(prompt)
+            for prompt in sorted(
+                self.open_hypotheses.values(),
+                key=lambda p: (p.triggered_at_step, p.item_id),
+            )
+            if not prompt.resolved
+        ]
+
+    def can_close_review(self, item_id: str | None = None) -> bool:
+        """Verifica se a revisão pode ser encerrada sem hipóteses abertas pendentes."""
+        if item_id is not None:
+            prompt = self.open_hypotheses.get(item_id)
+            return prompt is None or (prompt.resolved and prompt.is_complete())
+        return not self.pending_hypotheses()
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         """Retorna retrato determinístico do estado de memória de todos os itens."""
