@@ -20,6 +20,7 @@ Verifica de forma fail-closed:
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import re
 import sys
@@ -30,6 +31,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCS_SPECS_DIR = REPO_ROOT / "docs" / "specs"
 SPEC_PATH = DOCS_SPECS_DIR / "AACA-EST-001-CANONICAL.md"
+HANDOFF_VERIFIER_PATH = (
+    REPO_ROOT
+    / "docs"
+    / "evidence"
+    / "2026-12-26-agi-external-audit-handoff"
+    / "verify_handoff.py"
+)
 ARKHE_RUNTIME_DIR = REPO_ROOT / "cognition" / "arkhe-runtime"
 if str(ARKHE_RUNTIME_DIR) not in sys.path:
     sys.path.insert(0, str(ARKHE_RUNTIME_DIR))
@@ -749,6 +757,26 @@ def test_aaca_est001_mutation_and_deletion_fail_closed() -> None:
     assert validate_aaca_est001_canonical_spec(reverted_b14_13)
 
 
+def test_external_audit_handoff_manifest_and_matrix_in_sync() -> None:
+    """Teste consumidor anti-drift: importa e executa `verify_handoff.py` (`main() == 0`).
+
+    Qualquer alteração futura em `docs/specs/AACA-EST-001-CANONICAL.md` sem resselagem
+    do `MANIFEST.sha256` e da matriz de limiares faz esta suíte falhar imediatamente.
+    """
+    assert HANDOFF_VERIFIER_PATH.is_file(), (
+        f"Verificador de handoff ausente: {HANDOFF_VERIFIER_PATH}"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "arkhe_external_audit_verify_handoff", HANDOFF_VERIFIER_PATH
+    )
+    assert spec is not None and spec.loader is not None, (
+        f"Não foi possível carregar módulo de verificação: {HANDOFF_VERIFIER_PATH}"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.main() == 0
+
+
 class TestAacaEst001CanonicalSpec(unittest.TestCase):
     """Compatibilidade com descoberta padrão `python3 -m unittest discover -s scripts/tests`."""
 
@@ -760,6 +788,9 @@ class TestAacaEst001CanonicalSpec(unittest.TestCase):
 
     def test_mutation_and_deletion_fail_closed(self) -> None:
         test_aaca_est001_mutation_and_deletion_fail_closed()
+
+    def test_external_audit_handoff_manifest_and_matrix_in_sync(self) -> None:
+        test_external_audit_handoff_manifest_and_matrix_in_sync()
 
 
 if __name__ == "__main__":
