@@ -269,14 +269,26 @@ fn build_sidecar_http_client(timeout: Duration) -> Result<reqwest::Client, reqwe
         .build()
 }
 
-/// Lê o corpo HTTP da resposta do sidecar cognitivo até `max_bytes`, falhando fechado com
+/// Lê o corpo HTTP da resposta do sidecar cognitivo até `max_bytes` (validando `Content-Length`
+/// e acumulando chunks via `response.chunk().await`), falhando fechado com
 /// `"sidecar_response_too_large"` caso o teto seja ultrapassado.
 async fn read_advisory_body_bounded(
     response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    let _ = (response, max_bytes);
-    Err("sidecar_schema_rejected")
+    arkhe_runtime_client::http_egress::read_http_body_bounded(
+        response,
+        max_bytes,
+        "cognitive_advisory",
+    )
+    .await
+    .map_err(|err| {
+        if err.contains("exceeds maximum size limit") {
+            "sidecar_response_too_large"
+        } else {
+            "sidecar_schema_rejected"
+        }
+    })
 }
 
 impl CognitiveAdvisoryClient {
