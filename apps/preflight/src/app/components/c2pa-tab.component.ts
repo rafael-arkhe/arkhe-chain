@@ -6,6 +6,56 @@ import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
+export type C2paTrustVisualTier = 'verified' | 'unverified' | 'compromised';
+
+export function trustVisualTier(trust: string | null | undefined): C2paTrustVisualTier {
+  const normalized = (trust ?? '').trim().toLowerCase();
+  if (normalized === 'trusted') {
+    return 'verified';
+  }
+  if (
+    normalized === '' ||
+    normalized === 'missing_manifest' ||
+    normalized === 'missing' ||
+    normalized === 'untrusted_self_signed' ||
+    normalized === 'untrusted' ||
+    normalized === 'not_checked_cli_required' ||
+    normalized === 'not_checked'
+  ) {
+    return 'unverified';
+  }
+  return 'compromised';
+}
+
+export function trustBadgeLabel(trust: string | null | undefined): string {
+  const normalized = (trust ?? '').trim().toLowerCase();
+  switch (normalized) {
+    case 'trusted':
+      return 'Assinante confiável';
+    case '':
+    case 'missing_manifest':
+    case 'missing':
+      return 'Sem manifesto';
+    case 'untrusted_self_signed':
+      return 'Autoassinado não confiável';
+    case 'untrusted':
+      return 'Assinante não confiável';
+    case 'not_checked_cli_required':
+    case 'not_checked':
+      return 'Não verificado (CLI)';
+    case 'revoked':
+      return 'Certificado revogado';
+    case 'tampered':
+      return 'Adulterado';
+    case 'invalid':
+      return 'Inválido';
+    case 'failed':
+      return 'Falha criptográfica';
+    default:
+      return 'Falha de confiança';
+  }
+}
+
 @Component({
   selector: 'app-c2pa-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -452,6 +502,8 @@ export class C2paTabComponent {
   readonly dismissBackendNotice = output<void>();
 
   readonly expandedAssertions = signal<Set<number>>(new Set());
+  readonly trustVisualTier = trustVisualTier;
+  readonly trustBadgeLabel = trustBadgeLabel;
 
   readonly statusA = computed<C2paVerifiedStatus>(
     () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),
