@@ -9352,3 +9352,92 @@ def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> No
     assert verify_conflict_out["passed"] is False
     assert verify_conflict_out["global_agi_validated"] is False
     assert "conflicting_receipt_sources" in verify_conflict_out["reasons"]
+
+
+def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01(
+    tmp_path,
+) -> None:
+    """Consumidor F0.1 fail-closed: blind_replication_cli e (de)serialização de BlindReplicationPackage rejeitam chaves duplicadas, colisões NFC e NaN/Infinity."""
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        BlindReplicationPackage,
+        deserialize_blind_replication_package,
+        serialize_blind_replication_package,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f01_strict", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # 1. blind_replication_cli._load_json_object e CLI rejeitam chaves duplicadas e colisões NFC
+    for label, raw_json, expected_reason in (
+        ("dup", '{"ood_score": 0.9, "ood_score": 0.1}', "duplicate_json_key"),
+        ("nfc", '{"caf\\u00e9": 1, "cafe\\u0301": 2}', "nfc_colliding_json_key"),
+    ):
+        bad_file = Path(tmp_path) / f"cli_{label}.json"
+        bad_file.write_text(raw_json, encoding="utf-8")
+
+        with pytest.raises(AssurancePreconditionError) as exc_cli:
+            cli_mod._load_json_object(bad_file, label="input_spec")
+        assert exc_cli.value.reason == expected_reason
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(cli_path),
+                "export",
+                "--demo-fixture",
+                "--input-spec",
+                str(bad_file),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode != 0
+        out = json.loads(proc.stdout)
+        assert out["exported"] is False
+        assert out["global_agi_validated"] is False
+        assert out["reason"] == expected_reason
+
+    # 2. deserialize_blind_replication_package rejeita chaves duplicadas, colisões NFC e NaN/Infinity
+    for raw_payload, expected_reason in (
+        ('{"package_version": "v1", "package_version": "v2"}', "duplicate_json_key"),
+        ('{"caf\\u00e9": 1, "cafe\\u0301": 2}', "nfc_colliding_json_key"),
+        ('{"created_at": NaN}', "non_finite_json_constant"),
+        ('{"created_at": Infinity}', "non_finite_json_constant"),
+        ('{"created_at": -Infinity}', "non_finite_json_constant"),
+    ):
+        with pytest.raises(AssurancePreconditionError) as exc_deser:
+            deserialize_blind_replication_package(raw_payload)
+        assert exc_deser.value.reason == expected_reason
+
+    # 3. serialize_blind_replication_package rejeita NaN / Infinity / -Infinity via allow_nan=False
+    class _NonFinitePackage(BlindReplicationPackage):
+        def __init__(self, bad_value: float) -> None:
+            super().__init__(
+                package_version="arkhe.f6.blind-replication-package.v1",
+                manifest_digest="a" * 64,
+                harness_hash="b" * 64,
+                seeds_hash="c" * 64,
+                cost_hash="d" * 64,
+                package_digest="e" * 64,
+            )
+            object.__setattr__(self, "_bad_value", bad_value)
+
+        def to_canonical_dict(self) -> dict[str, object]:
+            payload = super().to_canonical_dict()
+            payload["injected_non_finite"] = self._bad_value
+            return payload
+
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises((AssurancePreconditionError, ValueError)):
+            serialize_blind_replication_package(_NonFinitePackage(bad_float))

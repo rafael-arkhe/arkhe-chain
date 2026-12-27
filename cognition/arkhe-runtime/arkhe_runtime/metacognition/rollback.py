@@ -13,7 +13,6 @@ import atexit
 import copy
 import hashlib
 import hmac
-import json
 import math
 import os
 import sqlite3
@@ -1376,7 +1375,7 @@ class _SqliteWalCheckpointBackend:
                     (
                         state_id,
                         handle_token,
-                        json.dumps(list(layer_names)),
+                        jcs_canonical_bytes(list(layer_names)).decode("utf-8"),
                         canonical_payload,
                         payload_digest,
                         live_digest,
