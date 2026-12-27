@@ -196,6 +196,9 @@ pub const DEFAULT_OTS_CONCURRENCY: usize = 8;
 /// Tempo limite padrão por requisição de atualização OpenTimestamps.
 pub const DEFAULT_OTS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Limite máximo de bytes aceito para respostas HTTP de calendários OpenTimestamps.
+pub const MAX_OTS_RESPONSE_BYTES: usize = 256 * 1024;
+
 /// Live HTTP client for public OpenTimestamps calendar servers.
 ///
 /// Strictly transmits ONLY 32-byte digests (never query, answer, or chunk text).
@@ -277,8 +280,10 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
                 last_err = format!("OTS calendar {calendar} returned HTTP {}", resp.status());
                 continue;
             }
-            let ops = match resp.bytes().await {
-                Ok(b) => b.to_vec(),
+            let ops = match crate::custody_client::read_bounded_body(resp, MAX_OTS_RESPONSE_BYTES)
+                .await
+            {
+                Ok(b) => b,
                 Err(err) => {
                     last_err = format!("OTS calendar {calendar} body read failed: {err}");
                     continue;
@@ -346,14 +351,13 @@ impl OtsCalendarClient for HttpOtsCalendarClient {
                 resp.status()
             ));
         }
-        let bytes = resp
-            .bytes()
+        let bytes = crate::custody_client::read_bounded_body(resp, MAX_OTS_RESPONSE_BYTES)
             .await
             .map_err(|e| format!("OTS upgrade response read failed: {e}"))?;
         if bytes.is_empty() {
             return Ok(None);
         }
-        Ok(Some(bytes.to_vec()))
+        Ok(Some(bytes))
     }
 }
 
@@ -1428,6 +1432,83 @@ mod tests {
                 Some(expected_tracestate),
                 "HttpOtsCalendarClient ({req_line}) deve propagar tracestate W3C"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_ots_calendar_client_rejects_oversized_response_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (label, use_content_length) in [("content-length", true), ("chunked-stream", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock OTS calendar oversized");
+            let addr = listener.local_addr().unwrap();
+            let calendar_url = format!("http://{addr}");
+
+            let server = tokio::spawn(async move {
+                let oversized = vec![b'x'; MAX_OTS_RESPONSE_BYTES + 1];
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 2048];
+                    while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        }
+                    }
+
+                    if use_content_length {
+                        let resp_head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            oversized.len()
+                        );
+                        if stream.write_all(resp_head.as_bytes()).await.is_ok() {
+                            let _ = stream.write_all(&oversized).await;
+                        }
+                    } else {
+                        let resp_head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        if stream.write_all(resp_head.as_bytes()).await.is_ok() {
+                            for chunk in oversized.chunks(32 * 1024) {
+                                let header = format!("{:x}\r\n", chunk.len());
+                                if stream.write_all(header.as_bytes()).await.is_err()
+                                    || stream.write_all(chunk).await.is_err()
+                                    || stream.write_all(b"\r\n").await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = stream.write_all(b"0\r\n\r\n").await;
+                        }
+                    }
+                }
+            });
+
+            let client = HttpOtsCalendarClient::new_with_policy(vec![calendar_url.clone()], true)
+                .expect("construir HttpOtsCalendarClient");
+
+            let submit_err = client
+                .submit_digest(&[0x42; 32])
+                .await
+                .expect_err("submit_digest deve rejeitar resposta acima de MAX_OTS_RESPONSE_BYTES");
+            assert!(
+                submit_err.contains("exceeds maximum allowed size"),
+                "submit_digest ({label}) deve falhar por excesso de tamanho, obtido: {submit_err}"
+            );
+
+            let upgrade_err = client
+                .upgrade_commitment(&calendar_url, &[0x99; 16])
+                .await
+                .expect_err(
+                    "upgrade_commitment deve rejeitar resposta acima de MAX_OTS_RESPONSE_BYTES",
+                );
+            assert!(
+                upgrade_err.contains("exceeds maximum allowed size"),
+                "upgrade_commitment ({label}) deve falhar por excesso de tamanho, obtido: {upgrade_err}"
+            );
+
+            server.await.unwrap();
         }
     }
 }

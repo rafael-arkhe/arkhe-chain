@@ -190,6 +190,9 @@ ADR_STRATEGIC_SCOPE_LINE_RE = re.compile(
 STRATEGIC_ADR_MIN_NUM = 32
 STRATEGIC_ADR_SCOPES = frozenset({"institutional"})
 GEOPOLITICAL_POWER_SECTION_LABEL = "Contexto Geopolítico, Histórico e de Sistemas de Poder"
+ADR_REVERSIBILITY_LINE_RE = re.compile(
+    r"^\s*(?:\*\*)?Reversibilidade(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+?)\s*$", re.IGNORECASE
+)
 ADR_SCOPE_DIRS = {
     "ADR": "docs/adr",
     "GLOBAL": "docs/adr",
@@ -214,6 +217,7 @@ VALID_ADR_STATUSES = frozenset(
         "superseded",
     }
 )
+VALID_ADR_REVERSIBILITIES = frozenset({"1-way", "2-way"})
 REQUIRED_ADR_SECTION_MATCHERS = (
     ("Contexto", ("contexto", "context")),
     ("Decisão", ("decisão", "decisao", "decision")),
@@ -223,15 +227,28 @@ REQUIRED_ADR_SECTION_MATCHERS = (
     ),
     ("Consequências", ("consequências", "consequencias", "consequences")),
     (
+        "Análise Estrutural, Pre-mortem e Vieses",
+        (
+            "análise estrutural",
+            "analise estrutural",
+            "pre-mortem",
+            "premortem",
+            "vieses",
+        ),
+    ),
+    (
         "Validação e Testes Consumidores",
         ("validação", "validacao", "testes consumidores", "validation"),
     ),
 )
-# Historical and MANIFEST.sha256-sealed ADRs predating the MADR template (ADR-021).
+# Historical and MANIFEST.sha256-sealed ADRs predating ADR-032 reversibility/pre-mortem enforcement (ADR-021).
 # These are still validated for catalog indexing, existence, and ID uniqueness,
 # but are exempt from retroactive section/header rewrites so sealed hashes remain intact.
 LEGACY_EXEMPT_ADRS = frozenset(
     {
+        "docs/adr/ADR-001-cognition-no-authority.md",
+        "docs/adr/ADR-002-no-direct-wormgraph-write.md",
+        "docs/adr/ADR-003-work-environment-boundary.md",
         "docs/adr/ADR-004-invariant-resolver.md",
         "docs/adr/ADR-005-ontology-snapshot.md",
         "docs/adr/ADR-006-resolution-bindings.md",
@@ -259,6 +276,7 @@ LEGACY_EXEMPT_ADRS = frozenset(
         "docs/adr/ADR-028-cosign-as-container-bridge.md",
         "docs/adr/ADR-029-wormgraph-as-substrate.md",
         "docs/adr/ADR-030-golden-vectors-independence.md",
+        "docs/adr/ADR-031-chunks-hash-partitioning-hnsw-outbox-cleanup.md",
     }
 )
 
@@ -269,6 +287,15 @@ def _normalize_adr_status_token(raw_value):
     if not cleaned:
         return ""
     token = re.split(r"[\s(\.,;:/—–-]+", cleaned, maxsplit=1)[0]
+    return token.lower()
+
+
+def _normalize_adr_reversibility_token(raw_value):
+    """Extract and normalize the leading 1-way/2-way token from a Reversibilidade: header."""
+    cleaned = raw_value.strip().strip("*_`").strip()
+    if not cleaned or "|" in cleaned:
+        return cleaned.lower()
+    token = re.split(r"[\s(\.,;:/—–]+", cleaned, maxsplit=1)[0].strip("*_`")
     return token.lower()
 
 
@@ -380,9 +407,10 @@ def _has_institutional_strategic_scope(text):
 
 
 def _validate_new_adr_document(rel_path, text, adr_num=None):
-    """Validate mandatory Status header and MADR sections on non-legacy ADR documents."""
+    """Validate mandatory Status/Reversibilidade headers and MADR sections on non-legacy ADR documents."""
     errors = []
     status_token = None
+    reversibility_token = None
     headings = []
     in_fence = False
     for raw_line in text.splitlines():
@@ -396,6 +424,10 @@ def _validate_new_adr_document(rel_path, text, adr_num=None):
             status_match = ADR_STATUS_LINE_RE.match(raw_line)
             if status_match:
                 status_token = _normalize_adr_status_token(status_match.group(1))
+        if reversibility_token is None:
+            rev_match = ADR_REVERSIBILITY_LINE_RE.match(raw_line)
+            if rev_match:
+                reversibility_token = _normalize_adr_reversibility_token(rev_match.group(1))
         heading_match = MARKDOWN_HEADING_RE.match(raw_line)
         if heading_match and len(heading_match.group(1)) == 2:
             headings.append(heading_match.group(2).strip().lower())
@@ -406,6 +438,17 @@ def _validate_new_adr_document(rel_path, text, adr_num=None):
         errors.append(
             f"adr_catalog: {rel_path} has invalid Status value {status_token!r} "
             f"(expected one of {sorted(VALID_ADR_STATUSES)})"
+        )
+
+    if reversibility_token is None:
+        errors.append(
+            f"adr_catalog: {rel_path} missing mandatory 'Reversibilidade:' header "
+            f"(expected one of {sorted(VALID_ADR_REVERSIBILITIES)})"
+        )
+    elif reversibility_token not in VALID_ADR_REVERSIBILITIES:
+        errors.append(
+            f"adr_catalog: {rel_path} has invalid Reversibilidade value {reversibility_token!r} "
+            f"(expected one of {sorted(VALID_ADR_REVERSIBILITIES)})"
         )
 
     for label, keywords in REQUIRED_ADR_SECTION_MATCHERS:
