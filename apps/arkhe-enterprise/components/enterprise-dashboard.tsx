@@ -26,6 +26,7 @@ import {
   formatEnterpriseError,
   formatEvidenceJson,
   formatProfileStatusNote,
+  resolveEnterpriseCoreUrl,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
   type EnterpriseDashboardQueryState,
@@ -165,7 +166,12 @@ function EvidenceDialog({
         <p role="status">Verificando evidências…</p>
       ) : viewState === 'error' ? (
         <div role="alert" className="ent-alert">
-          <p>{query.error?.message ?? 'Não foi possível verificar as evidências.'}</p>
+          <p>
+            {formatEnterpriseError(
+              query.error,
+              'Não foi possível verificar as evidências.',
+            )}
+          </p>
           <button
             type="button"
             className="ent-button secondary"
@@ -261,7 +267,7 @@ export function EnterpriseDashboard() {
   const { data, persona } = useEnterprise();
   const vocab = useVocabulary();
   const urls = resolveSurfaceUrls();
-  const coreUrl = urls.core || 'http://127.0.0.1:3003';
+  const coreUrl = resolveEnterpriseCoreUrl(urls);
   const dashboard = useQuery({
     queryKey: ['dashboard'],
     queryFn: () => api<Dashboard>('dashboard'),
@@ -319,8 +325,8 @@ export function EnterpriseDashboard() {
             className="ent-button"
             href={
               user.data?.role === 'author'
-                ? `${urls.core}/documentos/novo`
-                : `${urls.core}/documentos`
+                ? `${coreUrl}/documentos/novo`
+                : `${coreUrl}/documentos`
             }
           >
             <FolderOpen size={16} />
@@ -432,7 +438,7 @@ export function EnterpriseDashboard() {
               <FileText size={20} />
               Registros recentes
             </h2>
-            <a href={`${urls.core}/documentos`}>
+            <a href={`${coreUrl}/documentos`}>
               Ver biblioteca
               <ArrowRight size={14} />
             </a>
@@ -462,8 +468,8 @@ export function EnterpriseDashboard() {
                 className="ent-button secondary"
                 href={
                   user.data?.role === 'author'
-                    ? `${urls.core}/documentos/novo`
-                    : `${urls.core}/documentos`
+                    ? `${coreUrl}/documentos/novo`
+                    : `${coreUrl}/documentos`
                 }
               >
                 Abrir documentos
@@ -478,7 +484,7 @@ export function EnterpriseDashboard() {
                     <FileText size={19} />
                   </div>
                   <div className="ent-record-main">
-                    <a href={`${urls.core}/documentos/${doc.id}`}>
+                    <a href={`${coreUrl}/documentos/${doc.id}`}>
                       <h3>{doc.title}</h3>
                     </a>
                     <p>
@@ -530,7 +536,7 @@ export function EnterpriseDashboard() {
               Proporção no estado publicado. Não mede cobertura regulatória, risco ou retorno
               financeiro.
             </p>
-            <a className="ent-text-link" href={`${urls.core}/verificar`}>
+            <a className="ent-text-link" href={`${coreUrl}/verificar`}>
               Verificar pacote offline
               <ArrowRight size={15} />
             </a>
@@ -559,19 +565,19 @@ export function EnterpriseDashboard() {
           <p className="ent-eyebrow">CONTINUE SEU FLUXO</p>
           <h2>Da autoria à verificação independente</h2>
         </div>
-        <a href={`${urls.core}/juridico`}>
+        <a href={`${coreUrl}/juridico`}>
           Jurídico & políticas
           <ArrowRight size={16} />
         </a>
-        <a href={user.data?.role === 'owner' ? `${urls.core}/auditoria` : `${urls.core}/documentos`}>
+        <a href={user.data?.role === 'owner' ? `${coreUrl}/auditoria` : `${coreUrl}/documentos`}>
           {user.data?.role === 'owner' ? 'Trilha de auditoria' : 'Meus documentos'}
           <ArrowRight size={16} />
         </a>
         <a
           href={
             persona.id === 'engineering'
-              ? `${urls.core}/desenvolvimento`
-              : `${urls.core}/credenciais`
+              ? `${coreUrl}/desenvolvimento`
+              : `${coreUrl}/credenciais`
           }
         >
           {persona.id === 'engineering'
