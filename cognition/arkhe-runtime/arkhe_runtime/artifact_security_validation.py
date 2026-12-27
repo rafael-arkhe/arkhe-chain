@@ -16,6 +16,7 @@ import json
 import pickletools
 import re
 import struct
+import unicodedata
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -822,26 +823,53 @@ def _parse_frontmatter(
 # ---------------------------------------------------------------------------
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"non_finite_json_constant:{token}")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for k, v in pairs:
+        nfc_key = unicodedata.normalize("NFC", k)
+        if nfc_key in seen_nfc:
+            raise ValueError(f"duplicate_json_key:{nfc_key}")
+        seen_nfc.add(nfc_key)
+        result[k] = v
+    return result
+
+
 def _json_loads_no_duplicate_keys(
     text: str, *, error_cls: type[ArtifactValidationError], artifact_format: ArtifactFormat
 ) -> Any:
-    def _reject_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for k, v in pairs:
-            if k in result:
-                raise error_cls(
-                    f"FAIL_CLOSED: chave JSON duplicada '{k}' rejeitada.",
-                    reason="duplicate_json_key",
-                    artifact_format=artifact_format,
-                )
-            result[k] = v
-        return result
-
     try:
-        return json.loads(text, object_pairs_hook=_reject_dups)
+        return json.loads(
+            text,
+            parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
     except ArtifactValidationError:
         raise
     except json.JSONDecodeError as exc:
+        raise error_cls(
+            f"FAIL_CLOSED: JSON inválido: {exc}",
+            reason="invalid_json",
+            artifact_format=artifact_format,
+        ) from exc
+    except ValueError as exc:
+        msg = str(exc)
+        if msg.startswith("non_finite_json_constant:"):
+            raise error_cls(
+                f"FAIL_CLOSED: constante JSON não finita rejeitada ({msg}).",
+                reason="non_finite_json_constant",
+                artifact_format=artifact_format,
+            ) from exc
+        if msg.startswith("duplicate_json_key:"):
+            raise error_cls(
+                f"FAIL_CLOSED: chave JSON duplicada pós-NFC rejeitada ({msg}).",
+                reason="duplicate_json_key",
+                artifact_format=artifact_format,
+            ) from exc
         raise error_cls(
             f"FAIL_CLOSED: JSON inválido: {exc}",
             reason="invalid_json",

@@ -32,6 +32,7 @@ from arkhe_runtime.artifact_security_validation import (
     TokenizerValidationError,
     TokenizerValidationResult,
     ValidationStatus,
+    _is_valid_json_bytes,
     assert_not_pickle_artifact,
     inspect_pickle_artifact,
     validate_artifact_file,
@@ -507,3 +508,65 @@ def test_artifact_security_validator_delegates_jinja_ssti_guard_and_blocks_dynam
     res = validate_jinja_template("Olá {{ user_name | trim }}", source="delegated.jinja")
     assert res.status is ValidationStatus.VALID
     assert delegated_calls == ["delegated.jinja"]
+
+
+def test_artifact_security_validator_rejects_non_finite_and_nfc_colliding_json_fail_closed() -> (
+    None
+):
+    """Rejeita NaN/Infinity e chaves duplicadas pós-NFC em vocab.json, .mtok, .keras e _is_valid_json_bytes."""
+    # validate_vocab_json: colisão NFC e NaN
+    with pytest.raises(TokenizerValidationError) as exc_vocab_nfc:
+        validate_vocab_json('{"caf\\u00e9": 0, "cafe\\u0301": 1}'.encode("utf-8"))
+    assert exc_vocab_nfc.value.reason == "duplicate_json_key"
+
+    with pytest.raises(TokenizerValidationError) as exc_vocab_nan:
+        validate_vocab_json(b'{"tok": NaN}')
+    assert exc_vocab_nan.value.reason == "non_finite_json_constant"
+
+    # validate_mtok: NaN, Infinity e colisão NFC
+    with pytest.raises(TokenizerValidationError) as exc_mtok_nan:
+        validate_mtok(b'{"version": 1, "tokens": ["a"], "scale": NaN}')
+    assert exc_mtok_nan.value.reason == "non_finite_json_constant"
+
+    with pytest.raises(TokenizerValidationError) as exc_mtok_inf:
+        validate_mtok(b'{"version": 1, "tokens": ["a"], "scale": Infinity}')
+    assert exc_mtok_inf.value.reason == "non_finite_json_constant"
+
+    with pytest.raises(TokenizerValidationError) as exc_mtok_nfc:
+        validate_mtok(
+            '{"version": 1, "tokens": ["a"], "caf\\u00e9": 1, "cafe\\u0301": 2}'.encode("utf-8")
+        )
+    assert exc_mtok_nfc.value.reason == "duplicate_json_key"
+
+    # validate_keras: NaN/Infinity e colisão NFC em config.json
+    keras_nan_buf = io.BytesIO()
+    with zipfile.ZipFile(keras_nan_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "config.json",
+            b'{"class_name": "Sequential", "lr": NaN, "clip": Infinity}',
+        )
+        zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
+        zf.writestr("model.weights.h5", b"\x89HDF\r\n\x1a\n" + b"\x00" * 56)
+    with pytest.raises(PortableWeightValidationError) as exc_keras_nan:
+        validate_keras(keras_nan_buf.getvalue())
+    assert exc_keras_nan.value.reason == "non_finite_json_constant"
+
+    keras_nfc_buf = io.BytesIO()
+    with zipfile.ZipFile(keras_nfc_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "config.json",
+            '{"class_name": "Sequential", "caf\\u00e9": 1, "cafe\\u0301": 2}'.encode("utf-8"),
+        )
+        zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
+        zf.writestr("model.weights.h5", b"\x89HDF\r\n\x1a\n" + b"\x00" * 56)
+    with pytest.raises(PortableWeightValidationError) as exc_keras_nfc:
+        validate_keras(keras_nfc_buf.getvalue())
+    assert exc_keras_nfc.value.reason == "duplicate_json_key"
+
+    # _is_valid_json_bytes: rejeita NaN, Infinity, chaves duplicadas e colisão NFC
+    assert _is_valid_json_bytes(b'{"a": NaN, "b": 2}') is False
+    assert _is_valid_json_bytes(b'{"a": Infinity}') is False
+    assert _is_valid_json_bytes(b'{"a": 1, "a": 2}') is False
+    assert _is_valid_json_bytes('{"caf\\u00e9": 0, "cafe\\u0301": 1}'.encode("utf-8")) is False
+    assert _is_valid_json_bytes(b'{"ok": 1}') is True
+
