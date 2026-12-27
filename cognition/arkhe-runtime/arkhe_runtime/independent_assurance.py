@@ -6629,9 +6629,12 @@ def evaluate_model_promotion_assurance_gate(
 class PretrainingPromotionBundle:
     """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`.
 
-    Contrato ARCH-G2: `permutation_composition_status` (IN_CLASS ou OUT_OF_CLASS) e
-    `permutation_composition_digest` devem ser declarados explicitamente; `None` é rejeitado
-    em modo fail-closed para todas as classes de expressividade (`TC0`, `NC1`, `HYBRID_EXPLICIT_STATE`).
+    Contrato ARCH-G2 (fail-closed): ``permutation_composition_status`` (``IN_CLASS`` ou
+    ``OUT_OF_CLASS``) e ``permutation_composition_digest`` são obrigatórios para todas as
+    classes de expressividade (``TC0``, ``TC0_SSM_LINEAR``, ``NC1`` e
+    ``HYBRID_EXPLICIT_STATE``); ausência (``None`` ou string vazia) é rejeitada em modo
+    fail-closed com ``REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE`` e
+    ``REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS``.
     """
 
     f1_experiment_hash: str
@@ -7172,7 +7175,17 @@ def _validate_arch_g2_bundle_fields(
     permutation_composition_report: PermutationCompositionReport | None = None,
     negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
 ) -> list[str]:
-    """Valida em modo fail-closed o portão ARCH-G2 (composição $S_5$ + fronteira negativa)."""
+    """Valida em modo fail-closed o portão ARCH-G2 (composição $S_5$ + fronteira negativa).
+
+    Contrato obrigatório: ``permutation_composition_status`` deve ser informado
+    explicitamente (``IN_CLASS`` ou ``OUT_OF_CLASS``) para todas as classes de
+    expressividade (``TC0``, ``TC0_SSM_LINEAR``, ``NC1``, ``HYBRID_EXPLICIT_STATE``).
+    Ausência (``None``) ou string vazia falha fechado com
+    ``REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE`` e
+    ``REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS``; valores inválidos ou incoerentes
+    com ``expressivity_class`` / ``permutation_composition_report`` falham fechado
+    com ``REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS``.
+    """
     arch_g2_reasons: list[str] = []
 
     norm_perm_digest = _normalize_sha256_hex(permutation_composition_digest)
@@ -7195,10 +7208,13 @@ def _validate_arch_g2_bundle_fields(
                 arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     clean_status: str | None = None
-    if (
-        not isinstance(permutation_composition_status, str)
-        or not permutation_composition_status.strip()
-    ):
+    if permutation_composition_status is None:
+        arch_g2_reasons.append(REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE)
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+    elif not isinstance(permutation_composition_status, str):
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+    elif not permutation_composition_status.strip():
+        arch_g2_reasons.append(REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE)
         arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
     else:
         clean_status = permutation_composition_status.strip().upper()
@@ -7242,7 +7258,7 @@ def _validate_arch_g2_bundle_fields(
             else:
                 if (
                     clean_expressivity in TC0_EXPRESSIVITY_CLASSES
-                    or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
+                    or clean_status != PERMUTATION_STATUS_IN_CLASS
                 ):
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 

@@ -8993,6 +8993,144 @@ def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed(
     assert dec_ok.global_agi_validated is False
 
 
+def test_pretraining_promotion_gate_rejects_missing_or_empty_permutation_status_across_classes() -> (
+    None
+):
+    """Teste consumidor ARCH-G2: rejeita fail-closed permutation_composition_status=None/vazio em NC1, HYBRID_EXPLICIT_STATE e TC0."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_REQUIRED_LENGTHS,
+        EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE,
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0,
+        EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        PERMUTATION_STATUS_IN_CLASS,
+        REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        PermutationCompositionSuite,
+        compose_s5_sequence,
+    )
+
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    weights_sha256 = _hex64("7")
+
+    suite = PermutationCompositionSuite(
+        seed=2026,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        instances_per_length=8,
+        threshold=0.95,
+    )
+    s5_pass_report = suite.evaluate(compose_s5_sequence)
+    assert s5_pass_report.passed is True
+    assert s5_pass_report.declared_status == PERMUTATION_STATUS_IN_CLASS
+
+    base_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("a"),
+        isoflop_forecast_id="isoflop-fc-arch-g2-status-fail-closed",
+        f2_independent_eval_digest=_hex64("b"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("c"),
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("d"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("e"),
+        expressivity_class=EXPRESSIVITY_CLASS_NC1,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=s5_pass_report.report_digest,
+        negative_boundary_digest=_hex64("9"),
+        generalization_hypothesis_digest=_hex64("8"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("3"),
+        versioned_data_card_digest=_hex64("4"),
+        global_agi_validated=False,
+    )
+
+    # 1. NC1 e HYBRID_EXPLICIT_STATE sem permutation_composition_report e com status=None/vazio -> rejeitado fail-closed
+    for expr_class, uses_tools in (
+        (EXPRESSIVITY_CLASS_NC1, False),
+        (EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE, True),
+    ):
+        for missing_status in (None, "", "   "):
+            bundle_missing = replace(
+                base_bundle,
+                expressivity_class=expr_class,
+                uses_external_tools=uses_tools,
+                permutation_composition_status=missing_status,
+            )
+            decision = gate.evaluate(
+                bundle_missing,
+                expected_weights_sha256=weights_sha256,
+                now=NOW,
+            )
+            assert decision.eligible is False
+            assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in decision.reasons
+            assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in decision.reasons
+
+            with pytest.raises(PretrainingPromotionError) as exc_missing:
+                gate.enforce(
+                    bundle_missing,
+                    expected_weights_sha256=weights_sha256,
+                    now=NOW,
+                )
+            assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in exc_missing.value.reasons
+            assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in exc_missing.value.reasons
+
+        # Mesmo quando permutation_composition_report aprovado é anexado, status=None continua rejeitado fail-closed
+        bundle_none_with_report = replace(
+            base_bundle,
+            expressivity_class=expr_class,
+            uses_external_tools=uses_tools,
+            permutation_composition_status=None,
+        )
+        decision_with_report = gate.evaluate(
+            bundle_none_with_report,
+            expected_weights_sha256=weights_sha256,
+            permutation_composition_report=s5_pass_report,
+            now=NOW,
+        )
+        assert decision_with_report.eligible is False
+        assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in decision_with_report.reasons
+        assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in decision_with_report.reasons
+
+        # Controle positivo: status explícito IN_CLASS aprovado
+        bundle_valid = replace(
+            base_bundle,
+            expressivity_class=expr_class,
+            uses_external_tools=uses_tools,
+            permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        )
+        decision_ok = gate.evaluate(
+            bundle_valid,
+            expected_weights_sha256=weights_sha256,
+            permutation_composition_report=s5_pass_report,
+            now=NOW,
+        )
+        assert decision_ok.eligible is True
+        assert decision_ok.global_agi_validated is False
+
+    # 2. TC0 e TC0_SSM_LINEAR com status=None também registram ausência de evidência negativa + inconsistência ARCH-G2
+    for tc0_class in (EXPRESSIVITY_CLASS_TC0, EXPRESSIVITY_CLASS_TC0_SSM_LINEAR):
+        tc0_missing = replace(
+            base_bundle,
+            expressivity_class=tc0_class,
+            uses_external_tools=False,
+            permutation_composition_status=None,
+        )
+        dec_tc0 = gate.evaluate(
+            tc0_missing,
+            expected_weights_sha256=weights_sha256,
+            now=NOW,
+        )
+        assert dec_tc0.eligible is False
+        assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_tc0.reasons
+        assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_tc0.reasons
+
+
 def test_arch_g1_digest_canonical_rejects_mutated_scratchpad_or_external_capabilities() -> None:
     """Teste consumidor ARCH-G1: mutação de scratchpad ou external_capabilities invalida arch_g1_digest no Gate e ModelRegistry."""
     import hashlib
