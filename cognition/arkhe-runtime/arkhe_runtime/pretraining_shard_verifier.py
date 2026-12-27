@@ -190,14 +190,11 @@ def _iter_shard_document_tokens(path: Path, *, shard_id: str) -> list[list[str]]
             if not stripped:
                 continue
             if is_jsonl:
-                try:
-                    parsed = json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    raise ExperimentContractError(
-                        f"Linha JSONL inválida no shard {shard_id!r} (linha {line_no}): {exc}",
-                        reason="invalid_shard_jsonl",
-                        invariant="F0-I03",
-                    ) from exc
+                parsed = _strict_json_loads_with_context(
+                    stripped,
+                    context=f"Linha JSONL inválida no shard {shard_id!r} (linha {line_no})",
+                    base_reason="invalid_shard_jsonl",
+                )
                 if isinstance(parsed, str):
                     tokens = _normalize_contamination_tokens(parsed, f"shard[{shard_id}]")
                 elif isinstance(parsed, Mapping):
@@ -320,14 +317,11 @@ def _load_eval_suite_item_views(suite_name: str, suite_path: Path) -> list[list[
             if raw_tokens:
                 views.append(raw_tokens)
             if is_jsonl:
-                try:
-                    parsed = json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    raise ExperimentContractError(
-                        f"Linha JSONL inválida na suíte {suite_name!r} (linha {line_no}): {exc}",
-                        reason="invalid_benchmark_suite_jsonl",
-                        invariant="F0-I03",
-                    ) from exc
+                parsed = _strict_json_loads_with_context(
+                    stripped,
+                    context=f"Linha JSONL inválida na suíte {suite_name!r} (linha {line_no})",
+                    base_reason="invalid_benchmark_suite_jsonl",
+                )
                 extracted_strings: list[str] = []
                 _collect_json_strings(parsed, extracted_strings)
                 if extracted_strings:
@@ -580,14 +574,11 @@ def _load_text_lines(
         if not stripped:
             continue
         if is_jsonl:
-            try:
-                record = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise ExperimentContractError(
-                    f"JSON inválido em {path} (linha {line_no}): {exc}",
-                    reason=invalid_reason,
-                    invariant="F0-I03",
-                ) from exc
+            record = _strict_json_loads_with_context(
+                stripped,
+                context=f"JSON inválido em {path} (linha {line_no})",
+                base_reason=invalid_reason,
+            )
             if (
                 prefer_text_key
                 and isinstance(record, Mapping)
@@ -719,12 +710,15 @@ def verify_promoted_manifests(manifest_paths: Sequence[Path | str]) -> list[str]
         suffix = path.suffix.lower()
         try:
             if suffix == ".json":
-                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload = strict_json_loads(path.read_text(encoding="utf-8"))
             elif suffix == ".toml":
                 payload = tomllib.loads(path.read_text(encoding="utf-8"))
             else:
                 continue
-        except (OSError, json.JSONDecodeError, tomllib.TOMLDecodeError) as exc:
+        except ExperimentContractError as exc:
+            violations.append(_format_manifest_strict_json_violation(path, exc))
+            continue
+        except (OSError, tomllib.TOMLDecodeError) as exc:
             violations.append(f"{path}:invalid_manifest_format:{exc}")
             continue
 
