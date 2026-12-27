@@ -114,6 +114,7 @@ fn build_test_engine_with_journal(
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
         policy_manifest: None,
         gateway_policy,
+        allowed_weights_dir: None,
     })
     .unwrap();
 
@@ -158,6 +159,7 @@ fn test_governance_engine_rejects_duplicate_human_verifying_key() {
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
         policy_manifest: None,
         gateway_policy,
+        allowed_weights_dir: None,
     }) {
         Ok(_) => panic!("Chave pública duplicada entre operadores humanos deve ser rejeitada"),
         Err(err) => err,
@@ -195,6 +197,7 @@ fn test_governance_engine_rejects_empty_trusted_telemetry_pubkeys() {
         trusted_telemetry_pubkeys: Vec::new(),
         policy_manifest: None,
         gateway_policy: GatewayTrustPolicy::default(),
+        allowed_weights_dir: None,
     }) {
         Ok(_) => panic!("Lista trusted_telemetry_pubkeys vazia deve ser rejeitada"),
         Err(err) => err,
@@ -612,6 +615,7 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
         ledger_path: None,
         replay_journal_path: None,
         gateway_policy: GatewayTrustPolicy::default(),
+        allowed_weights_dir: None,
     })
     .unwrap();
 
@@ -1350,6 +1354,7 @@ fn build_persistent_test_engine(
         trusted_telemetry_pubkeys: vec![TRUSTED_PUBKEY_BYTES],
         policy_manifest: None,
         gateway_policy,
+        allowed_weights_dir: None,
     })
     .unwrap();
 
@@ -1606,6 +1611,7 @@ fn build_engine_with_manifest_and_journal(
         trusted_telemetry_pubkeys: manifest.trusted_telemetry_pubkeys.clone(),
         policy_manifest: Some(manifest),
         gateway_policy,
+        allowed_weights_dir: None,
     })
     .expect("GovernanceEngine deve inicializar com manifesto válido")
 }
@@ -2699,350 +2705,363 @@ async fn test_evaluate_promotion_rejects_missing_or_out_of_band_phi_c_and_predat
     );
 }
 
-#[tokio::test]
-async fn test_weight_chunk_store_enforces_quotas_and_rejects_content_addressed_and_duplicate_keys()
-{
-    use governance_sidecar::{compute_weights_hash, WeightChunkStore, WeightChunkStoreLimits};
+#[test]
+fn test_weight_chunk_store_enforces_quotas_and_strict_json() {
+    use governance_sidecar::{
+        resolve_weight_payload, WeightChunkStore, MAX_ACTIVE_WEIGHT_UPLOADS, MAX_CHUNKS_PER_UPLOAD,
+        MAX_TOTAL_CHUNK_STORE_BYTES, MAX_WEIGHT_UPLOAD_BYTES, WEIGHT_UPLOAD_TTL_SECS,
+    };
     use sha2::{Digest, Sha256};
     use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
 
-    // 1. Rejeição da variante removida `WeightPayload::ContentAddressed` na desserialização estrita.
-    let content_addressed_json = br#"{"kind":"content_addressed","path":"/etc/passwd","expected_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
-    assert!(
-        arkhe_core::from_strict_json_slice::<WeightPayload>(content_addressed_json).is_err(),
-        "WeightPayload::ContentAddressed deve ser rejeitado após remoção"
-    );
+    const { assert!(WEIGHT_UPLOAD_TTL_SECS > 0) };
 
-    // 2. `#[serde(deny_unknown_fields)]` em TensorData, WeightPayload e ReferenceProbePayload.
-    assert!(
-        arkhe_core::from_strict_json_slice::<TensorData>(
-            br#"{"shape":[2],"data":[1.0,2.0],"unknown_field":true}"#
-        )
-        .is_err(),
-        "TensorData deve rejeitar campos desconhecidos"
-    );
-    assert!(
-        arkhe_core::from_strict_json_slice::<WeightPayload>(
-            br#"{"kind":"inline","tensors":{},"unknown_field":1}"#
-        )
-        .is_err(),
-        "WeightPayload::Inline deve rejeitar campos desconhecidos"
-    );
-    assert!(
-        arkhe_core::from_strict_json_slice::<WeightPayload>(
-            br#"{"kind":"chunked","upload_id":"u1","unknown_field":1}"#
-        )
-        .is_err(),
-        "WeightPayload::Chunked deve rejeitar campos desconhecidos"
-    );
-    assert!(
-        arkhe_core::from_strict_json_slice::<ReferenceProbePayload>(
-            br#"{"baseline_scores":[0.9],"candidate_scores":[0.9],"unknown_field":1}"#
-        )
-        .is_err(),
-        "ReferenceProbePayload deve rejeitar campos desconhecidos"
-    );
-
-    // 3. Cotas em WeightChunkStore: max_chunks_per_upload, max_bytes_per_upload,
-    //    max_concurrent_uploads e max_total_bytes.
-    let mut store = WeightChunkStore::with_limits(WeightChunkStoreLimits {
-        max_concurrent_uploads: 2,
-        max_chunks_per_upload: 2,
-        max_bytes_per_upload: 64,
-        max_total_bytes: 96,
-        upload_ttl: Duration::from_secs(60),
-    });
-    let sha_of = |raw: &[u8]| hex::encode(Sha256::digest(raw));
-
-    // 3a. Excesso de total_chunks (> 2) deve ser rejeitado sem registrar upload.
-    let small_payload = br#"{"w":{"shape":[1],"data":[1.0]}}"#;
-    let err_chunks = store.ingest_chunk(
-        "too-many-chunks",
-        0,
-        3,
-        &hex::encode(small_payload),
-        &sha_of(small_payload),
-    );
-    assert!(
-        err_chunks.is_err(),
-        "ingest_chunk deve rejeitar total_chunks acima de max_chunks_per_upload"
-    );
-    assert_eq!(store.active_uploads(), 0);
-    assert_eq!(store.total_buffered_bytes(), 0);
-
-    // 3b. Excesso de bytes por upload (> 64) deve ser rejeitado sem mutar contadores.
-    let oversized_chunk = vec![b'a'; 65];
-    let err_bytes = store.ingest_chunk(
-        "too-large-single",
-        0,
-        1,
-        &hex::encode(&oversized_chunk),
-        &sha_of(&oversized_chunk),
-    );
-    assert!(
-        err_bytes.is_err(),
-        "ingest_chunk deve rejeitar upload acima de max_bytes_per_upload"
-    );
-    assert_eq!(store.active_uploads(), 0);
-    assert_eq!(store.total_buffered_bytes(), 0);
-
-    // 3c. Excesso de bytes globais (> 96) somando múltiplos uploads.
-    let chunk_50 = vec![b'x'; 50];
-    assert!(store
+    // 1. Excesso de chunks por upload (> MAX_CHUNKS_PER_UPLOAD) deve ser rejeitado.
+    let mut store = WeightChunkStore::default();
+    let dummy_sha = "a".repeat(64);
+    let err_chunks = store
         .ingest_chunk(
-            "u-global-1",
+            "too-many-chunks",
             0,
-            2,
-            &hex::encode(&chunk_50),
-            &sha_of(&chunk_50)
+            MAX_CHUNKS_PER_UPLOAD + 1,
+            "00",
+            &dummy_sha,
         )
-        .is_ok());
-    assert_eq!(store.total_buffered_bytes(), 50);
-    let err_total = store.ingest_chunk(
-        "u-global-2",
-        0,
-        2,
-        &hex::encode(&chunk_50),
-        &sha_of(&chunk_50),
-    );
+        .expect_err("total_chunks acima de MAX_CHUNKS_PER_UPLOAD deve ser rejeitado");
     assert!(
-        err_total.is_err(),
-        "ingest_chunk deve rejeitar estouro de max_total_bytes"
+        err_chunks.contains("MAX_CHUNKS_PER_UPLOAD") || err_chunks.contains("chunk"),
+        "mensagem inesperada: {err_chunks}"
     );
-    assert_eq!(store.active_uploads(), 1);
-    assert_eq!(store.total_buffered_bytes(), 50);
 
-    // 3d. Excesso de uploads simultâneos (> 2).
-    let chunk_10 = vec![b'y'; 10];
-    assert!(store
-        .ingest_chunk(
-            "u-slot-2",
-            0,
-            2,
-            &hex::encode(&chunk_10),
-            &sha_of(&chunk_10)
-        )
-        .is_ok());
-    assert_eq!(store.active_uploads(), 2);
-    let err_concurrent = store.ingest_chunk(
-        "u-slot-3",
-        0,
-        1,
-        &hex::encode(&chunk_10),
-        &sha_of(&chunk_10),
-    );
+    // 2. Excesso de uploads ativos simultâneos (> MAX_ACTIVE_WEIGHT_UPLOADS) deve ser rejeitado.
+    let mut active_store = WeightChunkStore::default();
+    for idx in 0..MAX_ACTIVE_WEIGHT_UPLOADS {
+        let ready = active_store
+            .ingest_chunk(&format!("upload-{idx}"), 0, 2, "00", &dummy_sha)
+            .expect("upload dentro da cota MAX_ACTIVE_WEIGHT_UPLOADS deve ser aceito");
+        assert!(!ready);
+    }
+    let err_active = active_store
+        .ingest_chunk("upload-overflow", 0, 2, "00", &dummy_sha)
+        .expect_err("upload além de MAX_ACTIVE_WEIGHT_UPLOADS deve ser rejeitado");
     assert!(
-        err_concurrent.is_err(),
-        "ingest_chunk deve rejeitar uploads acima de max_concurrent_uploads"
+        err_active.contains("MAX_ACTIVE_WEIGHT_UPLOADS") || err_active.contains("ativos"),
+        "mensagem inesperada: {err_active}"
     );
-    assert_eq!(store.active_uploads(), 2);
 
-    // 4. Expiração por TTL em assemble_tensors e liberação automática de slot em ingest_chunk.
-    let mut ttl_store = WeightChunkStore::with_limits(WeightChunkStoreLimits {
-        max_concurrent_uploads: 1,
-        max_chunks_per_upload: 4,
-        max_bytes_per_upload: 1024,
-        max_total_bytes: 1024,
-        upload_ttl: Duration::from_millis(30),
-    });
-    assert!(ttl_store
-        .ingest_chunk(
-            "u-expiring-assemble",
-            0,
-            1,
-            &hex::encode(small_payload),
-            &sha_of(small_payload),
-        )
-        .unwrap());
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        ttl_store.assemble_tensors("u-expiring-assemble").is_err(),
-        "assemble_tensors deve rejeitar upload expirado pelo TTL"
-    );
-    assert_eq!(ttl_store.active_uploads(), 0);
-    assert_eq!(ttl_store.total_buffered_bytes(), 0);
-
-    assert!(ttl_store
-        .ingest_chunk(
-            "u-expiring-slot",
-            0,
-            2,
-            &hex::encode(small_payload),
-            &sha_of(small_payload),
-        )
-        .is_ok());
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
+    // 3. TTL: uploads expirados são purgados automaticamente e liberam cota de uploads ativos.
+    let mut ttl_store = WeightChunkStore::with_ttl(Duration::from_millis(10));
+    for idx in 0..MAX_ACTIVE_WEIGHT_UPLOADS {
         ttl_store
-            .ingest_chunk(
-                "u-fresh-after-ttl",
-                0,
-                1,
-                &hex::encode(small_payload),
-                &sha_of(small_payload),
-            )
-            .unwrap(),
-        "upload expirado deve ser purgado automaticamente liberando slot em ingest_chunk"
-    );
-    let assembled_ok = ttl_store.assemble_tensors("u-fresh-after-ttl").unwrap();
-    assert_eq!(assembled_ok["w"].data, vec![1.0]);
-    assert_eq!(ttl_store.total_buffered_bytes(), 0);
-
-    // 5. Rejeição de chaves JSON duplicadas e campos desconhecidos em `assemble_tensors`
-    //    via `arkhe_core::from_strict_json_slice`.
-    let mut strict_store = WeightChunkStore::default();
-    let dup_key_json =
-        br#"{"w":{"shape":[2],"data":[1.0,2.0]},"w":{"shape":[2],"data":[9.0,9.0]}}"#;
-    assert!(strict_store
-        .ingest_chunk(
-            "u-dup-keys",
-            0,
-            1,
-            &hex::encode(dup_key_json),
-            &sha_of(dup_key_json),
-        )
-        .unwrap());
+            .ingest_chunk(&format!("ttl-{idx}"), 0, 2, "00", &dummy_sha)
+            .unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    ttl_store
+        .ingest_chunk("ttl-after-expiry", 0, 2, "00", &dummy_sha)
+        .expect("uploads expirados devem ser purgados antes de aplicar cota");
     assert!(
-        strict_store.assemble_tensors("u-dup-keys").is_err(),
-        "assemble_tensors deve rejeitar chaves JSON duplicadas via from_strict_json_slice"
+        ttl_store.assemble_tensors("ttl-0").is_err(),
+        "upload expirado não pode ser montado"
     );
 
-    let unknown_field_json = br#"{"w":{"shape":[2],"data":[1.0,2.0],"injected":true}}"#;
+    // 4. Excesso de bytes em um único upload (> MAX_WEIGHT_UPLOAD_BYTES) deve ser rejeitado.
+    let mut single_limit_store = WeightChunkStore::default();
+    let chunk_4m_hex = hex::encode(vec![b' '; 4 * 1024 * 1024]);
+    let chunks_to_fill = MAX_WEIGHT_UPLOAD_BYTES / (4 * 1024 * 1024);
+    for idx in 0..chunks_to_fill {
+        single_limit_store
+            .ingest_chunk(
+                "single-big",
+                idx,
+                chunks_to_fill + 1,
+                &chunk_4m_hex,
+                &dummy_sha,
+            )
+            .expect("chunks dentro de MAX_WEIGHT_UPLOAD_BYTES devem ser aceitos");
+    }
+    let err_single_bytes = single_limit_store
+        .ingest_chunk(
+            "single-big",
+            chunks_to_fill,
+            chunks_to_fill + 1,
+            "20",
+            &dummy_sha,
+        )
+        .expect_err("upload que excede MAX_WEIGHT_UPLOAD_BYTES deve ser rejeitado");
+    assert!(
+        err_single_bytes.contains("MAX_WEIGHT_UPLOAD_BYTES") || err_single_bytes.contains("bytes"),
+        "mensagem inesperada: {err_single_bytes}"
+    );
+
+    // 5. Excesso de bytes globais no WeightChunkStore (> MAX_TOTAL_CHUNK_STORE_BYTES) deve ser rejeitado.
+    let mut global_limit_store = WeightChunkStore::default();
+    let uploads_to_fill_global = MAX_TOTAL_CHUNK_STORE_BYTES / MAX_WEIGHT_UPLOAD_BYTES;
+    for u in 0..uploads_to_fill_global {
+        for idx in 0..chunks_to_fill {
+            global_limit_store
+                .ingest_chunk(
+                    &format!("global-{u}"),
+                    idx,
+                    chunks_to_fill + 1,
+                    &chunk_4m_hex,
+                    &dummy_sha,
+                )
+                .expect("chunks dentro de MAX_TOTAL_CHUNK_STORE_BYTES devem ser aceitos");
+        }
+    }
+    let err_global_bytes = global_limit_store
+        .ingest_chunk("global-overflow", 0, 2, "20", &dummy_sha)
+        .expect_err("store acima de MAX_TOTAL_CHUNK_STORE_BYTES deve rejeitar novo chunk");
+    assert!(
+        err_global_bytes.contains("MAX_TOTAL_CHUNK_STORE_BYTES")
+            || err_global_bytes.contains("global")
+            || err_global_bytes.contains("bytes"),
+        "mensagem inesperada: {err_global_bytes}"
+    );
+
+    // 6. Disciplina JSON estrito (AACA/F0.1): chaves duplicadas em payload Chunked devem ser rejeitadas.
+    let mut strict_store = WeightChunkStore::default();
+    let dup_json = br#"{"w":{"shape":[1],"data":[1.0]},"w":{"shape":[1],"data":[2.0]}}"#;
+    let dup_sha = hex::encode(Sha256::digest(dup_json));
+    assert!(strict_store
+        .ingest_chunk("dup-keys", 0, 1, &hex::encode(dup_json), &dup_sha)
+        .unwrap());
+    let err_dup = resolve_weight_payload(
+        &WeightPayload::Chunked {
+            upload_id: "dup-keys".to_string(),
+        },
+        &mut strict_store,
+        None,
+    )
+    .expect_err("chaves JSON duplicadas em payload Chunked devem ser rejeitadas");
+    assert!(
+        !err_dup.is_empty(),
+        "erro de JSON estrito não deve ser vazio"
+    );
+
+    // 7. Campo desconhecido em TensorData dentro de payload Chunked deve ser rejeitado (deny_unknown_fields).
+    let unknown_field_json = br#"{"w":{"shape":[1],"data":[1.0],"evil":true}}"#;
+    let unknown_sha = hex::encode(Sha256::digest(unknown_field_json));
     assert!(strict_store
         .ingest_chunk(
-            "u-unknown-field",
+            "unknown-field",
             0,
             1,
             &hex::encode(unknown_field_json),
-            &sha_of(unknown_field_json),
+            &unknown_sha
         )
         .unwrap());
-    assert!(
-        strict_store.assemble_tensors("u-unknown-field").is_err(),
-        "assemble_tensors deve rejeitar campos desconhecidos em TensorData"
-    );
-
-    // 6. Validação ponta-a-ponta via IPC real (SidecarServer + UnixStream/SidecarIpcClient):
-    //    (a) quadro bruto com `content_addressed` é rejeitado;
-    //    (b) upload fragmentado com chave JSON duplicada falha fechado em EvaluatePromotion.
-    let (engine, _, _, _, _) = build_test_engine();
-    let sock_path = std::env::temp_dir().join(format!(
-        "arkhe_sidecar_chunk_quota_{}_{}.sock",
-        std::process::id(),
-        current_unix_timestamp()
-    ));
-    let server = SidecarServer::bind(&sock_path, engine).unwrap();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let server_handle = tokio::spawn(async move {
-        let _ = server.serve(shutdown_rx).await;
-    });
-
-    // 6a. Raw IPC request tentando usar `kind: "content_addressed"`.
-    let mut stream = UnixStream::connect(&sock_path).await.unwrap();
-    let raw_content_addressed_req = serde_json::json!({
-        "type": "evaluate_promotion",
-        "request": {
-            "runtime_id": "arkhe-runtime-ipc",
-            "proposal_id": "prop-content-addressed",
-            "target_scope": "lifelong_projector.encoder",
-            "model_hash_before": "0000000000000000000000000000000000000000000000000000000000000000",
-            "weights_before": {
-                "kind": "content_addressed",
-                "path": "/etc/passwd",
-                "expected_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
-            },
-            "weights_after": {
-                "kind": "inline",
-                "tensors": { "w": { "shape": [2], "data": [1.0, 2.0] } }
-            },
-            "phi_c": 0.85,
-            "declared_effect": "run_tests"
-        }
-    });
-    let mut wire = serde_json::to_string(&raw_content_addressed_req).unwrap();
-    wire.push('\n');
-    stream.write_all(wire.as_bytes()).await.unwrap();
-    stream.flush().await.unwrap();
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).await.unwrap();
-    let raw_resp: IpcResponse =
-        arkhe_core::from_strict_json_slice(resp_line.trim().as_bytes()).unwrap();
-    assert!(
-        matches!(raw_resp, IpcResponse::Error { .. }),
-        "IPC deve rejeitar payload content_addressed com IpcResponse::Error, obtido {raw_resp:?}"
-    );
-
-    // 6b. Upload fragmentado com chaves JSON duplicadas deve ser rejeitado em EvaluatePromotion.
-    let client = SidecarIpcClient::new(&sock_path);
-    let valid_bundle = make_valid_evidence_bundle();
-    let mut base_tensors = BTreeMap::new();
-    base_tensors.insert(
-        "w".to_string(),
-        TensorData {
-            shape: vec![2],
-            data: vec![1.0, 2.0],
+    let err_unknown = resolve_weight_payload(
+        &WeightPayload::Chunked {
+            upload_id: "unknown-field".to_string(),
         },
+        &mut strict_store,
+        None,
+    )
+    .expect_err("campo desconhecido em TensorData via Chunked deve ser rejeitado");
+    assert!(
+        err_unknown.contains("unknown field") || err_unknown.contains("evil"),
+        "mensagem inesperada: {err_unknown}"
     );
-    let base_hash = compute_weights_hash(&base_tensors).unwrap();
-    let upload_resp = client
-        .send(&IpcRequest::UploadWeightChunk {
-            upload_id: "ipc-dup-after".to_string(),
-            chunk_index: 0,
-            total_chunks: 1,
-            chunk_hex: hex::encode(dup_key_json),
-            expected_sha256: sha_of(dup_key_json),
-        })
-        .await
-        .unwrap();
-    assert!(matches!(
-        upload_resp,
-        IpcResponse::WeightChunkAccepted { complete: true, .. }
-    ));
+}
 
-    let dup_eval_resp = client
-        .send(&IpcRequest::EvaluatePromotion {
-            request: Box::new(PromotionRequest {
-                runtime_id: "arkhe-runtime-ipc".to_string(),
-                proposal_id: "prop-dup-chunk".to_string(),
-                target_scope: "lifelong_projector.encoder".to_string(),
-                model_hash_before: base_hash,
-                weights_before: WeightPayload::Inline {
-                    tensors: base_tensors,
-                },
-                weights_after: WeightPayload::Chunked {
-                    upload_id: "ipc-dup-after".to_string(),
-                },
-                declared_delta_norm: None,
-                evidence_bundle: Some(valid_bundle),
-                constitutional_update: None,
-                reference_probes: Some(ReferenceProbePayload {
-                    baseline_scores: vec![0.85],
-                    candidate_scores: vec![0.85],
-                }),
-                profile: None,
-                constraint_outcomes: None,
-                phi_c: Some(0.85),
-                declared_effect: Some("run_tests".to_string()),
-            }),
-        })
-        .await
-        .unwrap();
-    match dup_eval_resp {
-        IpcResponse::PromotionEvaluated { lease, .. } => {
-            assert!(
-                !lease.decision.allowed,
-                "EvaluatePromotion não pode autorizar upload chunked com chaves JSON duplicadas"
-            );
-            assert_eq!(lease.decision.action, GateAction::Rollback);
-        }
-        IpcResponse::Error { .. } => {}
-        other => panic!("Esperada rejeição fail-closed para chaves duplicadas, obtido {other:?}"),
+#[test]
+fn test_content_addressed_weights_rejects_traversal_oversized_and_duplicate_keys() {
+    use governance_sidecar::{resolve_weight_payload, WeightChunkStore, MAX_WEIGHT_UPLOAD_BYTES};
+    use sha2::{Digest, Sha256};
+
+    let unique = format!(
+        "arkhe_content_addressed_hardening_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let base_tmp = std::env::temp_dir().join(unique);
+    let allowed_dir = base_tmp.join("allowed");
+    let outside_dir = base_tmp.join("outside");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let valid_json = br#"{"w":{"shape":[2],"data":[1.0,2.0]}}"#;
+    let valid_sha = hex::encode(Sha256::digest(valid_json));
+    let valid_file = allowed_dir.join("valid.json");
+    std::fs::write(&valid_file, valid_json).unwrap();
+
+    let outside_file = outside_dir.join("secret.json");
+    std::fs::write(&outside_file, valid_json).unwrap();
+
+    let mut chunks = WeightChunkStore::default();
+
+    // 1. Fail-closed quando allowed_weights_dir é None.
+    let err_none_dir = resolve_weight_payload(
+        &WeightPayload::ContentAddressed {
+            path: valid_file.to_string_lossy().to_string(),
+            expected_sha256: valid_sha.clone(),
+        },
+        &mut chunks,
+        None,
+    )
+    .expect_err("ContentAddressed deve falhar fechado quando allowed_weights_dir é None");
+    assert!(
+        err_none_dir.contains("allowed_weights_dir") || err_none_dir.contains("FAIL_CLOSED"),
+        "mensagem inesperada: {err_none_dir}"
+    );
+
+    // 2. Path traversal (`../`) fora de allowed_weights_dir deve ser rejeitado mesmo com SHA-256 válido.
+    let traversal_path = allowed_dir
+        .join("../outside/secret.json")
+        .to_string_lossy()
+        .to_string();
+    let err_traversal = resolve_weight_payload(
+        &WeightPayload::ContentAddressed {
+            path: traversal_path,
+            expected_sha256: valid_sha.clone(),
+        },
+        &mut chunks,
+        Some(&allowed_dir),
+    )
+    .expect_err("path traversal fora de allowed_weights_dir deve ser rejeitado");
+    assert!(
+        err_traversal.contains("fora do diretório") || err_traversal.contains("FAIL_CLOSED"),
+        "mensagem inesperada: {err_traversal}"
+    );
+
+    // 3. Symlink apontando para fora de allowed_weights_dir deve ser rejeitado.
+    #[cfg(unix)]
+    {
+        let symlink_outside = allowed_dir.join("link_outside.json");
+        std::os::unix::fs::symlink(&outside_file, &symlink_outside).unwrap();
+        let err_symlink_out = resolve_weight_payload(
+            &WeightPayload::ContentAddressed {
+                path: symlink_outside.to_string_lossy().to_string(),
+                expected_sha256: valid_sha.clone(),
+            },
+            &mut chunks,
+            Some(&allowed_dir),
+        )
+        .expect_err("symlink para fora de allowed_weights_dir deve ser rejeitado");
+        assert!(
+            err_symlink_out.contains("symlink") || err_symlink_out.contains("FAIL_CLOSED"),
+            "mensagem inesperada: {err_symlink_out}"
+        );
+
+        // Symlink mesmo apontando para arquivo interno também deve ser rejeitado.
+        let symlink_inside = allowed_dir.join("link_inside.json");
+        std::os::unix::fs::symlink(&valid_file, &symlink_inside).unwrap();
+        let err_symlink_in = resolve_weight_payload(
+            &WeightPayload::ContentAddressed {
+                path: symlink_inside.to_string_lossy().to_string(),
+                expected_sha256: valid_sha.clone(),
+            },
+            &mut chunks,
+            Some(&allowed_dir),
+        )
+        .expect_err("symlink interno deve ser rejeitado");
+        assert!(
+            err_symlink_in.contains("symlink") || err_symlink_in.contains("FAIL_CLOSED"),
+            "mensagem inesperada: {err_symlink_in}"
+        );
     }
 
-    let _ = shutdown_tx.send(());
-    let _ = server_handle.await;
-    let _ = std::fs::remove_file(&sock_path);
+    // 4. Arquivo não regular (diretório) dentro de allowed_weights_dir deve ser rejeitado.
+    let sub_dir = allowed_dir.join("subdir");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    assert!(
+        resolve_weight_payload(
+            &WeightPayload::ContentAddressed {
+                path: sub_dir.to_string_lossy().to_string(),
+                expected_sha256: valid_sha.clone(),
+            },
+            &mut chunks,
+            Some(&allowed_dir),
+        )
+        .is_err(),
+        "diretório não pode ser aceito como arquivo regular de pesos"
+    );
+
+    // 5. Arquivo acima de MAX_WEIGHT_UPLOAD_BYTES deve ser rejeitado mesmo sendo JSON válido com SHA-256 correto.
+    let mut oversized_bytes = valid_json.to_vec();
+    oversized_bytes.resize(MAX_WEIGHT_UPLOAD_BYTES + 1, b' ');
+    let oversized_sha = hex::encode(Sha256::digest(&oversized_bytes));
+    let oversized_file = allowed_dir.join("oversized.json");
+    std::fs::write(&oversized_file, &oversized_bytes).unwrap();
+    let err_oversized = resolve_weight_payload(
+        &WeightPayload::ContentAddressed {
+            path: oversized_file.to_string_lossy().to_string(),
+            expected_sha256: oversized_sha,
+        },
+        &mut chunks,
+        Some(&allowed_dir),
+    )
+    .expect_err("arquivo maior que MAX_WEIGHT_UPLOAD_BYTES deve ser rejeitado");
+    assert!(
+        err_oversized.contains("MAX_WEIGHT_UPLOAD_BYTES") || err_oversized.contains("FAIL_CLOSED"),
+        "mensagem inesperada: {err_oversized}"
+    );
+
+    // 6. Chaves JSON duplicadas em ContentAddressed devem ser rejeitadas (arkhe_core::from_strict_json_slice).
+    let dup_json = br#"{"w":{"shape":[1],"data":[1.0]},"w":{"shape":[1],"data":[9.0]}}"#;
+    let dup_sha = hex::encode(Sha256::digest(dup_json));
+    let dup_file = allowed_dir.join("dup.json");
+    std::fs::write(&dup_file, dup_json).unwrap();
+    let err_dup = resolve_weight_payload(
+        &WeightPayload::ContentAddressed {
+            path: dup_file.to_string_lossy().to_string(),
+            expected_sha256: dup_sha,
+        },
+        &mut chunks,
+        Some(&allowed_dir),
+    )
+    .expect_err("chaves JSON duplicadas em ContentAddressed devem ser rejeitadas");
+    assert!(!err_dup.is_empty());
+
+    // 7. Campos desconhecidos em TensorData, WeightPayload e ReferenceProbePayload devem ser rejeitados.
+    let unknown_tensor_json = br#"{"w":{"shape":[1],"data":[1.0],"extra":123}}"#;
+    let unknown_tensor_sha = hex::encode(Sha256::digest(unknown_tensor_json));
+    let unknown_tensor_file = allowed_dir.join("unknown_field.json");
+    std::fs::write(&unknown_tensor_file, unknown_tensor_json).unwrap();
+    assert!(
+        resolve_weight_payload(
+            &WeightPayload::ContentAddressed {
+                path: unknown_tensor_file.to_string_lossy().to_string(),
+                expected_sha256: unknown_tensor_sha,
+            },
+            &mut chunks,
+            Some(&allowed_dir),
+        )
+        .is_err(),
+        "campo desconhecido em TensorData via ContentAddressed deve ser rejeitado"
+    );
+    assert!(
+        serde_json::from_str::<WeightPayload>(
+            r#"{"kind":"chunked","upload_id":"u1","unexpected":true}"#
+        )
+        .is_err(),
+        "campo desconhecido em WeightPayload deve ser rejeitado"
+    );
+    assert!(
+        serde_json::from_str::<ReferenceProbePayload>(
+            r#"{"baseline_scores":[0.9],"candidate_scores":[0.9],"unexpected":1}"#
+        )
+        .is_err(),
+        "campo desconhecido em ReferenceProbePayload deve ser rejeitado"
+    );
+
+    // 8. Controle positivo: arquivo regular válido dentro de allowed_weights_dir é aceito.
+    let resolved = resolve_weight_payload(
+        &WeightPayload::ContentAddressed {
+            path: valid_file.to_string_lossy().to_string(),
+            expected_sha256: valid_sha,
+        },
+        &mut chunks,
+        Some(&allowed_dir),
+    )
+    .expect("arquivo regular válido dentro de allowed_weights_dir deve ser aceito");
+    assert_eq!(resolved["w"].shape, vec![2]);
+    assert_eq!(resolved["w"].data, vec![1.0, 2.0]);
+
+    let _ = std::fs::remove_dir_all(&base_tmp);
 }

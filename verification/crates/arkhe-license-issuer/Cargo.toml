@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+arkhe-core = { path = "../../../kernel/arkhe-core", features = ["egress"] }
 arkhe-observability.workspace = true
 arkhe-telemetry = { workspace = true, features = ["http"] }
 arkhe-verify-core = { path = "../arkhe-verify-core" }

@@ -1,4 +1,4 @@
-//! Verificação de promoção de pesos e suporte a tensores inline/chunked na autoridade Rust.
+//! Verificação de promoção de pesos e suporte a tensores chunked/content-addressed na autoridade Rust.
 //!
 //! Recomputa `delta_norm`, `budget_ratio` e `forgetting_estimate` (via sondas de referência)
 //! diretamente no sidecar Rust, eliminando a confiança em escalares autodeclarados por clientes Python.
@@ -12,7 +12,20 @@ pub use arkhe_metacognition::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::path::Path;
 use std::time::{Duration, Instant};
+
+/// Número máximo de uploads fragmentados ativos simultaneamente no `WeightChunkStore`.
+pub const MAX_ACTIVE_WEIGHT_UPLOADS: usize = 16;
+/// Número máximo de chunks permitidos por upload fragmentado.
+pub const MAX_CHUNKS_PER_UPLOAD: usize = 64;
+/// Tamanho máximo (em bytes decodificados) de um payload de pesos (`Chunked` ou `ContentAddressed`).
+pub const MAX_WEIGHT_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Cota global máxima (em bytes decodificados) retida simultaneamente no `WeightChunkStore`.
+pub const MAX_TOTAL_CHUNK_STORE_BYTES: usize = 32 * 1024 * 1024;
+/// Tempo de vida (TTL) em segundos para uploads fragmentados pendentes no `WeightChunkStore`.
+pub const WEIGHT_UPLOAD_TTL_SECS: u64 = 300;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,13 +34,17 @@ pub struct TensorData {
     pub data: Vec<f64>,
 }
 
-/// Referência de pesos que suporta exclusivamente payloads inline ou uploads fragmentados
-/// (`UploadWeightChunk`) para respeitar `MAX_IPC_FRAME_BYTES` (4 MiB).
+/// Referência de pesos que suporta payloads inline, arquivos endereçados por conteúdo
+/// ou uploads fragmentados (`UploadWeightChunk`) para respeitar `MAX_IPC_FRAME_BYTES` (4 MiB).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WeightPayload {
     Inline {
         tensors: BTreeMap<String, TensorData>,
+    },
+    ContentAddressed {
+        path: String,
+        expected_sha256: String,
     },
     Chunked {
         upload_id: String,
@@ -174,110 +191,41 @@ pub struct PromotionMetrics {
     pub cumulative_delta_norm_after: f64,
 }
 
-/// Limite padrão de uploads fragmentados simultâneos em `WeightChunkStore`.
-pub const DEFAULT_MAX_CONCURRENT_WEIGHT_UPLOADS: usize = 16;
-
-/// Limite padrão de chunks por `upload_id` em `WeightChunkStore`.
-pub const DEFAULT_MAX_CHUNKS_PER_UPLOAD: usize = 256;
-
-/// Limite padrão de bytes acumulados por `upload_id` (64 MiB).
-pub const DEFAULT_MAX_BYTES_PER_UPLOAD: usize = 64 * 1024 * 1024;
-
-/// Limite padrão global de bytes em buffer somando todos os uploads ativos (128 MiB).
-pub const DEFAULT_MAX_TOTAL_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
-
-/// Tempo de vida (TTL) padrão de um upload fragmentado antes da expiração automática (5 min).
-pub const DEFAULT_WEIGHT_UPLOAD_TTL: Duration = Duration::from_secs(300);
-
-/// Cotas de memória, concorrência e TTL aplicadas ao `WeightChunkStore`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WeightChunkStoreLimits {
-    pub max_concurrent_uploads: usize,
-    pub max_chunks_per_upload: usize,
-    pub max_bytes_per_upload: usize,
-    pub max_total_bytes: usize,
-    pub upload_ttl: Duration,
-}
-
-impl Default for WeightChunkStoreLimits {
-    fn default() -> Self {
-        Self {
-            max_concurrent_uploads: DEFAULT_MAX_CONCURRENT_WEIGHT_UPLOADS,
-            max_chunks_per_upload: DEFAULT_MAX_CHUNKS_PER_UPLOAD,
-            max_bytes_per_upload: DEFAULT_MAX_BYTES_PER_UPLOAD,
-            max_total_bytes: DEFAULT_MAX_TOTAL_UPLOAD_BYTES,
-            upload_ttl: DEFAULT_WEIGHT_UPLOAD_TTL,
-        }
-    }
-}
-
 struct ChunkUploadState {
     total_chunks: usize,
     expected_sha256: String,
     chunks: BTreeMap<usize, Vec<u8>>,
-    buffered_bytes: usize,
+    total_bytes: usize,
     created_at: Instant,
 }
 
-/// Armazém de uploads fragmentados com cotas e TTL para tensores maiores que `MAX_IPC_FRAME_BYTES`.
+/// Armazém de uploads fragmentados para tensores maiores que `MAX_IPC_FRAME_BYTES`.
 pub struct WeightChunkStore {
     uploads: HashMap<String, ChunkUploadState>,
-    limits: WeightChunkStoreLimits,
-    total_buffered_bytes: usize,
+    total_bytes: usize,
+    ttl: Duration,
 }
 
 impl Default for WeightChunkStore {
     fn default() -> Self {
-        Self::with_limits(WeightChunkStoreLimits::default())
+        Self::with_ttl(Duration::from_secs(WEIGHT_UPLOAD_TTL_SECS))
     }
 }
 
 impl WeightChunkStore {
-    /// Cria um `WeightChunkStore` com cotas e TTL explícitos.
-    pub fn with_limits(limits: WeightChunkStoreLimits) -> Self {
+    /// Cria um `WeightChunkStore` com TTL customizado (usado em testes determinísticos de expiração).
+    pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             uploads: HashMap::new(),
-            limits,
-            total_buffered_bytes: 0,
+            total_bytes: 0,
+            ttl,
         }
     }
 
-    /// Retorna as cotas e o TTL configurados neste armazém.
-    pub fn limits(&self) -> WeightChunkStoreLimits {
-        self.limits
-    }
-
-    /// Retorna a quantidade de uploads ativos em memória.
-    pub fn active_uploads(&self) -> usize {
-        self.uploads.len()
-    }
-
-    /// Retorna o total de bytes atualmente em buffer.
-    pub fn total_buffered_bytes(&self) -> usize {
-        self.total_buffered_bytes
-    }
-
-    fn evict_expired(&mut self, now: Instant) -> usize {
-        let ttl = self.limits.upload_ttl;
-        let mut evicted_count = 0usize;
-        let mut evicted_bytes = 0usize;
-        self.uploads.retain(|_, state| {
-            let expired = now.saturating_duration_since(state.created_at) >= ttl;
-            if expired {
-                evicted_count += 1;
-                evicted_bytes = evicted_bytes.saturating_add(state.buffered_bytes);
-                false
-            } else {
-                true
-            }
-        });
-        self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(evicted_bytes);
-        evicted_count
-    }
-
-    /// Remove uploads expirados segundo `upload_ttl` e retorna quantas entradas foram purgadas.
-    pub fn purge_expired(&mut self) -> usize {
-        self.evict_expired(Instant::now())
+    fn purge_expired_at(&mut self, now: Instant) {
+        self.uploads
+            .retain(|_, state| now.saturating_duration_since(state.created_at) < self.ttl);
+        self.total_bytes = self.uploads.values().map(|state| state.total_bytes).sum();
     }
 
     pub fn ingest_chunk(
@@ -289,7 +237,7 @@ impl WeightChunkStore {
         expected_sha256: &str,
     ) -> Result<bool, String> {
         let now = Instant::now();
-        self.evict_expired(now);
+        self.purge_expired_at(now);
 
         if upload_id.trim().is_empty() {
             return Err("upload_id não pode ser vazio".to_string());
@@ -299,100 +247,106 @@ impl WeightChunkStore {
                 "Índice de chunk inválido: {chunk_index}/{total_chunks}"
             ));
         }
-        if total_chunks > self.limits.max_chunks_per_upload {
+        if total_chunks > MAX_CHUNKS_PER_UPLOAD {
             return Err(format!(
-                "Cota de chunks excedida para '{upload_id}': {total_chunks} > {}",
-                self.limits.max_chunks_per_upload
+                "FAIL_CLOSED: total_chunks ({total_chunks}) excede MAX_CHUNKS_PER_UPLOAD ({MAX_CHUNKS_PER_UPLOAD})"
             ));
         }
         let normalized_sha = expected_sha256.trim().to_ascii_lowercase();
         if normalized_sha.len() != 64 || !normalized_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("expected_sha256 inválido para upload fragmentado".to_string());
         }
-        if chunk_hex.len() > self.limits.max_bytes_per_upload.saturating_mul(2) {
+        if chunk_hex.len() > MAX_WEIGHT_UPLOAD_BYTES.saturating_mul(2) {
             return Err(format!(
-                "Chunk excede cota máxima por upload ({} bytes) para '{upload_id}'",
-                self.limits.max_bytes_per_upload
+                "FAIL_CLOSED: chunk excede MAX_WEIGHT_UPLOAD_BYTES ({MAX_WEIGHT_UPLOAD_BYTES} bytes)"
             ));
         }
         let bytes =
             hex::decode(chunk_hex).map_err(|e| format!("Chunk hexadecimal inválido: {e}"))?;
+        let chunk_len = bytes.len();
 
-        let (previous_upload_bytes, previous_chunk_len) = match self.uploads.get(upload_id) {
-            Some(existing) => {
-                if existing.total_chunks != total_chunks
-                    || existing.expected_sha256 != normalized_sha
-                {
-                    return Err(
-                        "Metadados inconsistentes entre chunks do mesmo upload_id".to_string()
-                    );
-                }
-                let prev_chunk = existing.chunks.get(&chunk_index).map_or(0, Vec::len);
-                (existing.buffered_bytes, prev_chunk)
+        if let Some(entry) = self.uploads.get_mut(upload_id) {
+            if entry.total_chunks != total_chunks || entry.expected_sha256 != normalized_sha {
+                return Err("Metadados inconsistentes entre chunks do mesmo upload_id".to_string());
             }
-            None => {
-                if self.uploads.len() >= self.limits.max_concurrent_uploads {
-                    return Err(format!(
-                        "Cota de uploads simultâneos excedida ({}/{})",
-                        self.uploads.len(),
-                        self.limits.max_concurrent_uploads
-                    ));
-                }
-                (0, 0)
+            let prev_len = entry.chunks.get(&chunk_index).map_or(0, Vec::len);
+            let new_upload_bytes = entry
+                .total_bytes
+                .saturating_sub(prev_len)
+                .checked_add(chunk_len)
+                .ok_or_else(|| {
+                    "FAIL_CLOSED: overflow ao contabilizar bytes do upload".to_string()
+                })?;
+            if new_upload_bytes > MAX_WEIGHT_UPLOAD_BYTES {
+                return Err(format!(
+                    "FAIL_CLOSED: upload '{upload_id}' excede MAX_WEIGHT_UPLOAD_BYTES ({new_upload_bytes} > {MAX_WEIGHT_UPLOAD_BYTES})"
+                ));
             }
-        };
-
-        let new_upload_bytes = previous_upload_bytes
-            .saturating_sub(previous_chunk_len)
-            .checked_add(bytes.len())
-            .ok_or_else(|| "Overflow na contabilização de bytes do upload".to_string())?;
-        if new_upload_bytes > self.limits.max_bytes_per_upload {
-            return Err(format!(
-                "Cota de bytes por upload excedida para '{upload_id}': {new_upload_bytes} > {}",
-                self.limits.max_bytes_per_upload
-            ));
+            let new_store_bytes = self
+                .total_bytes
+                .saturating_sub(prev_len)
+                .checked_add(chunk_len)
+                .ok_or_else(|| {
+                    "FAIL_CLOSED: overflow ao contabilizar bytes globais do WeightChunkStore"
+                        .to_string()
+                })?;
+            if new_store_bytes > MAX_TOTAL_CHUNK_STORE_BYTES {
+                return Err(format!(
+                    "FAIL_CLOSED: WeightChunkStore excede MAX_TOTAL_CHUNK_STORE_BYTES ({new_store_bytes} > {MAX_TOTAL_CHUNK_STORE_BYTES})"
+                ));
+            }
+            entry.chunks.insert(chunk_index, bytes);
+            entry.total_bytes = new_upload_bytes;
+            self.total_bytes = new_store_bytes;
+            Ok(entry.chunks.len() == entry.total_chunks)
+        } else {
+            if self.uploads.len() >= MAX_ACTIVE_WEIGHT_UPLOADS {
+                return Err(format!(
+                    "FAIL_CLOSED: limite de uploads ativos excedido (MAX_ACTIVE_WEIGHT_UPLOADS = {MAX_ACTIVE_WEIGHT_UPLOADS})"
+                ));
+            }
+            if chunk_len > MAX_WEIGHT_UPLOAD_BYTES {
+                return Err(format!(
+                    "FAIL_CLOSED: upload '{upload_id}' excede MAX_WEIGHT_UPLOAD_BYTES ({chunk_len} > {MAX_WEIGHT_UPLOAD_BYTES})"
+                ));
+            }
+            let new_store_bytes = self.total_bytes.checked_add(chunk_len).ok_or_else(|| {
+                "FAIL_CLOSED: overflow ao contabilizar bytes globais do WeightChunkStore"
+                    .to_string()
+            })?;
+            if new_store_bytes > MAX_TOTAL_CHUNK_STORE_BYTES {
+                return Err(format!(
+                    "FAIL_CLOSED: WeightChunkStore excede MAX_TOTAL_CHUNK_STORE_BYTES ({new_store_bytes} > {MAX_TOTAL_CHUNK_STORE_BYTES})"
+                ));
+            }
+            let mut chunks = BTreeMap::new();
+            chunks.insert(chunk_index, bytes);
+            let complete = chunks.len() == total_chunks;
+            self.uploads.insert(
+                upload_id.to_string(),
+                ChunkUploadState {
+                    total_chunks,
+                    expected_sha256: normalized_sha,
+                    chunks,
+                    total_bytes: chunk_len,
+                    created_at: now,
+                },
+            );
+            self.total_bytes = new_store_bytes;
+            Ok(complete)
         }
-
-        let new_total_bytes = self
-            .total_buffered_bytes
-            .saturating_sub(previous_chunk_len)
-            .checked_add(bytes.len())
-            .ok_or_else(|| "Overflow na contabilização global de bytes em buffer".to_string())?;
-        if new_total_bytes > self.limits.max_total_bytes {
-            return Err(format!(
-                "Cota global de bytes em buffer excedida: {new_total_bytes} > {}",
-                self.limits.max_total_bytes
-            ));
-        }
-
-        let entry = self
-            .uploads
-            .entry(upload_id.to_string())
-            .or_insert_with(|| ChunkUploadState {
-                total_chunks,
-                expected_sha256: normalized_sha,
-                chunks: BTreeMap::new(),
-                buffered_bytes: 0,
-                created_at: now,
-            });
-        entry.chunks.insert(chunk_index, bytes);
-        entry.buffered_bytes = new_upload_bytes;
-        self.total_buffered_bytes = new_total_bytes;
-        Ok(entry.chunks.len() == entry.total_chunks)
     }
 
     pub fn assemble_tensors(
         &mut self,
         upload_id: &str,
     ) -> Result<BTreeMap<String, TensorData>, String> {
-        self.evict_expired(Instant::now());
+        self.purge_expired_at(Instant::now());
         let state = self
             .uploads
             .remove(upload_id)
-            .ok_or_else(|| format!("upload_id desconhecido ou expirado: '{upload_id}'"))?;
-        self.total_buffered_bytes = self
-            .total_buffered_bytes
-            .saturating_sub(state.buffered_bytes);
+            .ok_or_else(|| format!("upload_id desconhecido: '{upload_id}'"))?;
+        self.total_bytes = self.total_bytes.saturating_sub(state.total_bytes);
         if state.chunks.len() != state.total_chunks {
             return Err(format!(
                 "Upload incompleto para '{upload_id}': {}/{} chunks",
@@ -400,13 +354,24 @@ impl WeightChunkStore {
                 state.total_chunks
             ));
         }
-        let mut combined = Vec::with_capacity(state.buffered_bytes);
+        if state.total_bytes > MAX_WEIGHT_UPLOAD_BYTES {
+            return Err(format!(
+                "FAIL_CLOSED: upload '{upload_id}' excede MAX_WEIGHT_UPLOAD_BYTES ({} > {MAX_WEIGHT_UPLOAD_BYTES})",
+                state.total_bytes
+            ));
+        }
+        let mut combined = Vec::with_capacity(state.total_bytes);
         for idx in 0..state.total_chunks {
             let chunk = state
                 .chunks
                 .get(&idx)
                 .ok_or_else(|| format!("Chunk ausente {idx} em '{upload_id}'"))?;
             combined.extend_from_slice(chunk);
+            if combined.len() > MAX_WEIGHT_UPLOAD_BYTES {
+                return Err(format!(
+                    "FAIL_CLOSED: upload '{upload_id}' excede MAX_WEIGHT_UPLOAD_BYTES ({MAX_WEIGHT_UPLOAD_BYTES} bytes)"
+                ));
+            }
         }
         let mut hasher = Sha256::new();
         hasher.update(&combined);
@@ -425,9 +390,101 @@ impl WeightChunkStore {
 pub fn resolve_weight_payload(
     payload: &WeightPayload,
     chunks: &mut WeightChunkStore,
+    allowed_weights_dir: Option<&Path>,
 ) -> Result<BTreeMap<String, TensorData>, String> {
     match payload {
         WeightPayload::Inline { tensors } => Ok(tensors.clone()),
+        WeightPayload::ContentAddressed {
+            path,
+            expected_sha256,
+        } => {
+            let normalized = expected_sha256.trim().to_ascii_lowercase();
+            if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(
+                    "expected_sha256 inválido em WeightPayload::ContentAddressed".to_string(),
+                );
+            }
+            let allowed_root = allowed_weights_dir.ok_or_else(|| {
+                "FAIL_CLOSED: WeightPayload::ContentAddressed bloqueado porque allowed_weights_dir não está configurado".to_string()
+            })?;
+            if path.trim().is_empty() {
+                return Err("Caminho vazio em WeightPayload::ContentAddressed".to_string());
+            }
+            let canonical_root = std::fs::canonicalize(allowed_root).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: falha ao canonicalizar allowed_weights_dir '{}': {e}",
+                    allowed_root.display()
+                )
+            })?;
+            if !canonical_root.is_dir() {
+                return Err(format!(
+                    "FAIL_CLOSED: allowed_weights_dir '{}' não é um diretório válido",
+                    canonical_root.display()
+                ));
+            }
+            let raw_path = Path::new(path);
+            let candidate_path = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                canonical_root.join(raw_path)
+            };
+            let sym_meta = std::fs::symlink_metadata(&candidate_path)
+                .map_err(|e| format!("Falha ao inspecionar metadados de pesos '{path}': {e}"))?;
+            if sym_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "FAIL_CLOSED: symlink rejeitado em WeightPayload::ContentAddressed ('{path}')"
+                ));
+            }
+            if !sym_meta.file_type().is_file() {
+                return Err(format!(
+                    "FAIL_CLOSED: arquivo não regular rejeitado em WeightPayload::ContentAddressed ('{path}')"
+                ));
+            }
+            let canonical_path = std::fs::canonicalize(&candidate_path)
+                .map_err(|e| format!("Falha ao canonicalizar caminho de pesos '{path}': {e}"))?;
+            if !canonical_path.starts_with(&canonical_root) {
+                return Err(format!(
+                    "FAIL_CLOSED: caminho '{path}' fora do diretório permitido '{}'",
+                    canonical_root.display()
+                ));
+            }
+            let file = std::fs::File::open(&canonical_path)
+                .map_err(|e| format!("Falha ao abrir pesos content-addressed '{path}': {e}"))?;
+            let file_meta = file
+                .metadata()
+                .map_err(|e| format!("Falha ao ler metadados do arquivo '{path}': {e}"))?;
+            if !file_meta.is_file() {
+                return Err(format!(
+                    "FAIL_CLOSED: alvo aberto não é arquivo regular em WeightPayload::ContentAddressed ('{path}')"
+                ));
+            }
+            let max_bytes_u64 = MAX_WEIGHT_UPLOAD_BYTES as u64;
+            if file_meta.len() > max_bytes_u64 {
+                return Err(format!(
+                    "FAIL_CLOSED: arquivo de pesos '{path}' excede MAX_WEIGHT_UPLOAD_BYTES ({} > {MAX_WEIGHT_UPLOAD_BYTES})",
+                    file_meta.len()
+                ));
+            }
+            let mut raw = Vec::new();
+            file.take(max_bytes_u64 + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("Falha ao ler pesos content-addressed '{path}': {e}"))?;
+            if raw.len() > MAX_WEIGHT_UPLOAD_BYTES {
+                return Err(format!(
+                    "FAIL_CLOSED: leitura de pesos '{path}' excedeu MAX_WEIGHT_UPLOAD_BYTES ({MAX_WEIGHT_UPLOAD_BYTES} bytes)"
+                ));
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(&raw);
+            let actual = hex::encode(hasher.finalize());
+            if actual != normalized {
+                return Err(format!(
+                    "Divergência SHA-256 em '{path}': esperado {normalized}, obtido {actual}"
+                ));
+            }
+            arkhe_core::from_strict_json_slice(&raw)
+                .map_err(|e| format!("JSON estrito de pesos inválido em '{path}': {e}"))
+        }
         WeightPayload::Chunked { upload_id } => chunks.assemble_tensors(upload_id),
     }
 }
