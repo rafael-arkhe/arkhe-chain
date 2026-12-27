@@ -85,108 +85,150 @@ def _merge_protocol_validator(name: str) -> Any:
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
 
-def _validate_authorization_record_stdlib(authorization: Any, schema: dict[str, Any]) -> list[str]:
-    """Validador stdlib fail-closed equivalente a authorization-record.schema.json."""
-    if not isinstance(authorization, dict):
-        return ["authorization-record:$:registro de autorizacao deve ser um objeto JSON"]
+def _json_equals(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    return bool(left == right)
 
+
+def _matches_json_type(value: Any, expected: str) -> bool:
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    return False
+
+
+def _validate_schema_node_stdlib(instance: Any, schema: dict[str, Any], label: str, path: str = "$") -> list[str]:
+    """Validador stdlib fail-closed para schemas Draft 2020-12 do protocolo de merge."""
     errors: list[str] = []
-    properties = schema.get("properties")
-    required = schema.get("required")
-    if not isinstance(properties, dict) or not isinstance(required, list):
-        return ["authorization-record:$:schema authorization-record invalido"]
 
-    if schema.get("additionalProperties") is False:
-        extra_keys = sorted(set(authorization) - set(properties))
-        if extra_keys:
-            errors.append(f"authorization-record:$:propriedades adicionais nao permitidas: {extra_keys}")
+    expected_type = schema.get("type")
+    if expected_type is not None:
+        allowed = expected_type if isinstance(expected_type, list) else [expected_type]
+        if not all(isinstance(t, str) for t in allowed):
+            return [f"{label}:{path}:schema invalido em type"]
+        if not any(_matches_json_type(instance, t) for t in allowed):
+            return [f"{label}:{path}:tipo invalido"]
 
-    for req_key in required:
-        if req_key not in authorization:
-            errors.append(f"authorization-record:$:campo obrigatorio ausente: {req_key}")
+    if "const" in schema and not _json_equals(instance, schema["const"]):
+        errors.append(f"{label}:{path}:valor deve ser {schema['const']!r}")
 
-    if authorization.get("authorization_type") == "MERGE_AUTHORIZED":
-        for cond_key in ("target_branch", "candidate_sha"):
-            if cond_key not in authorization:
-                errors.append(f"authorization-record:$:campo obrigatorio para MERGE_AUTHORIZED ausente: {cond_key}")
+    if "enum" in schema:
+        enum_values = schema["enum"]
+        if not isinstance(enum_values, list):
+            errors.append(f"{label}:{path}:schema invalido em enum")
+        elif not any(_json_equals(instance, opt) for opt in enum_values):
+            errors.append(f"{label}:{path}:valor fora do enum permitido")
 
-    for key, value in authorization.items():
-        prop_spec = properties.get(key)
-        if not isinstance(prop_spec, dict):
-            continue
-        if "const" in prop_spec and value != prop_spec["const"]:
-            errors.append(f"authorization-record:$.{key}:valor deve ser {prop_spec['const']!r}")
-        if "enum" in prop_spec and value not in prop_spec["enum"]:
-            errors.append(f"authorization-record:$.{key}:valor fora do enum permitido")
-        expected_type = prop_spec.get("type")
-        if expected_type is not None:
-            allowed = expected_type if isinstance(expected_type, list) else [expected_type]
-            type_ok = False
-            for t in allowed:
-                if t == "string" and isinstance(value, str):
-                    type_ok = True
-                elif t == "boolean" and isinstance(value, bool):
-                    type_ok = True
-                elif t == "null" and value is None:
-                    type_ok = True
-            if not type_ok:
-                errors.append(f"authorization-record:$.{key}:tipo invalido")
-                continue
-        if isinstance(value, str):
-            min_length = prop_spec.get("minLength")
-            if isinstance(min_length, int) and len(value) < min_length:
-                errors.append(f"authorization-record:$.{key}:comprimento minimo {min_length} violado")
-            pattern = prop_spec.get("pattern")
-            if isinstance(pattern, str) and re.search(pattern, value) is None:
-                errors.append(f"authorization-record:$.{key}:padrao regex violado")
-            if prop_spec.get("format") == "date-time" and _parse_iso_utc(value) is None:
-                errors.append(f"authorization-record:$.{key}:formato date-time ISO-8601 invalido")
+    if isinstance(instance, dict):
+        properties = schema.get("properties")
+        required = schema.get("required")
+        if properties is not None and not isinstance(properties, dict):
+            return [f"{label}:{path}:schema invalido em properties"]
+        if required is not None and not isinstance(required, list):
+            return [f"{label}:{path}:schema invalido em required"]
+
+        if schema.get("additionalProperties") is False:
+            allowed_keys = set(properties) if isinstance(properties, dict) else set()
+            extra_keys = sorted(set(instance) - allowed_keys)
+            if extra_keys:
+                errors.append(f"{label}:{path}:propriedades adicionais nao permitidas: {extra_keys}")
+
+        if isinstance(required, list):
+            for req_key in required:
+                if req_key not in instance:
+                    errors.append(f"{label}:{path}:campo obrigatorio ausente: {req_key}")
+
+        if isinstance(properties, dict):
+            for key, value in instance.items():
+                prop_spec = properties.get(key)
+                if isinstance(prop_spec, dict):
+                    errors.extend(_validate_schema_node_stdlib(value, prop_spec, label, f"{path}.{key}"))
+
+    if isinstance(instance, list):
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and not isinstance(min_items, bool) and len(instance) < min_items:
+            errors.append(f"{label}:{path}:quantidade minima de itens {min_items} violada")
+        item_spec = schema.get("items")
+        if isinstance(item_spec, dict):
+            for idx, item in enumerate(instance):
+                errors.extend(_validate_schema_node_stdlib(item, item_spec, label, f"{path}[{idx}]"))
+
+    if isinstance(instance, str):
+        min_length = schema.get("minLength")
+        if isinstance(min_length, int) and not isinstance(min_length, bool) and len(instance) < min_length:
+            errors.append(f"{label}:{path}:comprimento minimo {min_length} violado")
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str):
+            trailing_nl_bypass = pattern.endswith("$") and not pattern.endswith(r"\$") and instance.endswith("\n")
+            if trailing_nl_bypass or re.search(pattern, instance) is None:
+                errors.append(f"{label}:{path}:padrao regex violado")
+        if schema.get("format") == "date-time" and _parse_iso_utc(instance) is None:
+            errors.append(f"{label}:{path}:formato date-time ISO-8601 invalido")
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        minimum = schema.get("minimum")
+        if isinstance(minimum, (int, float)) and not isinstance(minimum, bool) and instance < minimum:
+            errors.append(f"{label}:{path}:valor abaixo do minimo {minimum}")
+        maximum = schema.get("maximum")
+        if isinstance(maximum, (int, float)) and not isinstance(maximum, bool) and instance > maximum:
+            errors.append(f"{label}:{path}:valor acima do maximo {maximum}")
+
+    if "allOf" in schema:
+        clauses = schema["allOf"]
+        if not isinstance(clauses, list):
+            errors.append(f"{label}:{path}:schema invalido em allOf")
+        else:
+            for clause in clauses:
+                if not isinstance(clause, dict):
+                    errors.append(f"{label}:{path}:clausula allOf invalida")
+                    continue
+                if "if" in clause and "then" in clause:
+                    if isinstance(clause["if"], dict) and isinstance(clause["then"], dict):
+                        if not _validate_schema_node_stdlib(instance, clause["if"], label, path):
+                            errors.extend(_validate_schema_node_stdlib(instance, clause["then"], label, path))
+                    else:
+                        errors.append(f"{label}:{path}:clausula if/then invalida em allOf")
+                else:
+                    errors.extend(_validate_schema_node_stdlib(instance, clause, label, path))
 
     return errors
 
 
-def validate_merge_readiness_manifest(manifest: dict[str, Any]) -> list[str]:
-    """Valida manifesto contra schemas/merge-protocol/merge-readiness-manifest.schema.json (fail-closed)."""
+def _validate_against_merge_protocol_schema(instance: Any, schema_name: str, label: str) -> list[str]:
     try:
         if Draft202012Validator is not None and FormatChecker is not None:
-            validator = _merge_protocol_validator("manifest")
-            return [
-                f"merge-readiness-manifest:{error.json_path}:{error.message}"
-                for error in validator.iter_errors(manifest)
-            ]
-        _load_merge_protocol_schema("manifest")
-        return ["merge-readiness-manifest:$:validador stdlib pendente de implementacao"]
+            validator = _merge_protocol_validator(schema_name)
+            return [f"{label}:{error.json_path}:{error.message}" for error in validator.iter_errors(instance)]
+        return _validate_schema_node_stdlib(instance, _load_merge_protocol_schema(schema_name), label)
     except (OSError, json.JSONDecodeError, ValueError, SchemaError) as exc:
-        return [f"erro ao carregar schema merge-readiness-manifest: {type(exc).__name__}"]
+        return [f"erro ao carregar schema {label}: {type(exc).__name__}"]
+
+
+def validate_merge_readiness_manifest(manifest: dict[str, Any]) -> list[str]:
+    """Valida manifesto contra schemas/merge-protocol/merge-readiness-manifest.schema.json (fail-closed)."""
+    return _validate_against_merge_protocol_schema(manifest, "manifest", "merge-readiness-manifest")
 
 
 def validate_invariant_impact_matrix(invariant_matrix: dict[str, Any]) -> list[str]:
     """Valida matriz contra schemas/merge-protocol/invariant-impact-matrix.schema.json (fail-closed)."""
-    try:
-        if Draft202012Validator is not None and FormatChecker is not None:
-            validator = _merge_protocol_validator("invariant_matrix")
-            return [
-                f"invariant-impact-matrix:{error.json_path}:{error.message}"
-                for error in validator.iter_errors(invariant_matrix)
-            ]
-        _load_merge_protocol_schema("invariant_matrix")
-        return ["invariant-impact-matrix:$:validador stdlib pendente de implementacao"]
-    except (OSError, json.JSONDecodeError, ValueError, SchemaError) as exc:
-        return [f"erro ao carregar schema invariant-impact-matrix: {type(exc).__name__}"]
+    return _validate_against_merge_protocol_schema(invariant_matrix, "invariant_matrix", "invariant-impact-matrix")
 
 
 def validate_authorization_record(authorization: dict[str, Any]) -> list[str]:
     """Valida registro de autorizacao contra schemas/merge-protocol/authorization-record.schema.json (fail-closed)."""
-    try:
-        if Draft202012Validator is not None and FormatChecker is not None:
-            validator = _merge_protocol_validator("authorization")
-            return [
-                f"authorization-record:{error.json_path}:{error.message}"
-                for error in validator.iter_errors(authorization)
-            ]
-        return _validate_authorization_record_stdlib(authorization, _load_merge_protocol_schema("authorization"))
-    except (OSError, json.JSONDecodeError, ValueError, SchemaError) as exc:
-        return [f"erro ao carregar schema authorization-record: {type(exc).__name__}"]
+    return _validate_against_merge_protocol_schema(authorization, "authorization", "authorization-record")
 
 
 def canonical_sha256(obj: dict[str, Any], exclude_key: str) -> str:
@@ -238,6 +280,24 @@ def evaluate_merge_gate(
             "capability_promotion": False,
         }
 
+    manifest_schema_errors = validate_merge_readiness_manifest(manifest)
+    if not isinstance(manifest, dict):
+        return {
+            "decision": "BLOCKED",
+            "eligible_for_human_merge": False,
+            "human_approval_verified": False,
+            "executes_merge": False,
+            "signature_verification_mode": "NOT_EVALUATED",
+            "reasons": manifest_schema_errors or ["manifesto Merge Readiness invalido"],
+            "failed_gates": ["AG-03"],
+            "not_run_gates": [],
+            "inconclusive_gates": [],
+            "capability_promotion": False,
+        }
+    if manifest_schema_errors:
+        reasons.extend(manifest_schema_errors)
+        failed_gates.append("AG-03")
+
     # Check manifest digest integrity
     expected_m_sha = canonical_sha256(manifest, "manifest_digest")
     if manifest.get("manifest_digest") != expected_m_sha:
@@ -250,7 +310,7 @@ def evaluate_merge_gate(
         failed_gates.append("AG-10")
 
     # Blocker 5: explicit declaration-only provenance boundary
-    prov = manifest.get("provenance") or {}
+    prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
     if prov.get("signature_valid") is not True:
         reasons.append("assinatura invalida ou ausente")
         failed_gates.append("AG-01")
@@ -263,32 +323,41 @@ def evaluate_merge_gate(
         reasons.append("Invariant Impact Matrix ausente")
         failed_gates.append("AG-04")
     else:
-        expected_im_sha = canonical_sha256(invariant_matrix, "matrix_digest")
-        if invariant_matrix.get("matrix_digest") != expected_im_sha:
-            reasons.append("hash divergente em matrix_digest")
+        matrix_schema_errors = validate_invariant_impact_matrix(invariant_matrix)
+        if matrix_schema_errors:
+            reasons.extend(matrix_schema_errors)
             failed_gates.append("AG-04")
-        if manifest.get("invariant_matrix_digest") != invariant_matrix.get("matrix_digest"):
-            reasons.append("manifesto aponta para digest diferente da Invariant Impact Matrix")
-            failed_gates.append("AG-04")
-        if invariant_matrix.get("candidate_sha") != candidate_sha:
-            reasons.append("Invariant Impact Matrix refere-se a candidate_sha diferente do manifesto")
-            failed_gates.append("AG-04")
-        for entry in invariant_matrix.get("entries", []):
-            app = entry.get("applicability")
-            inv_id = entry.get("invariant_id")
-            if app == "UNKNOWN" and entry.get("material_risk", True):
-                reasons.append(f"invariante {inv_id} em estado UNKNOWN")
-                inconclusive_gates.append("AG-04")
-            elif app == "AFFECTED":
-                if entry.get("review_status") != "VERIFIED":
-                    reasons.append(f"invariante AFFECTED {inv_id} exige review_status=VERIFIED")
-                    failed_gates.append("AG-04")
-                if not str(entry.get("evidence_reference") or "").strip():
-                    reasons.append(f"invariante AFFECTED {inv_id} exige evidence_reference valida")
-                    failed_gates.append("AG-04")
+        if isinstance(invariant_matrix, dict):
+            expected_im_sha = canonical_sha256(invariant_matrix, "matrix_digest")
+            if invariant_matrix.get("matrix_digest") != expected_im_sha:
+                reasons.append("hash divergente em matrix_digest")
+                failed_gates.append("AG-04")
+            if manifest.get("invariant_matrix_digest") != invariant_matrix.get("matrix_digest"):
+                reasons.append("manifesto aponta para digest diferente da Invariant Impact Matrix")
+                failed_gates.append("AG-04")
+            if invariant_matrix.get("candidate_sha") != candidate_sha:
+                reasons.append("Invariant Impact Matrix refere-se a candidate_sha diferente do manifesto")
+                failed_gates.append("AG-04")
+            entries = invariant_matrix.get("entries")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    app = entry.get("applicability")
+                    inv_id = entry.get("invariant_id")
+                    if app == "UNKNOWN" and entry.get("material_risk", True):
+                        reasons.append(f"invariante {inv_id} em estado UNKNOWN")
+                        inconclusive_gates.append("AG-04")
+                    elif app == "AFFECTED":
+                        if entry.get("review_status") != "VERIFIED":
+                            reasons.append(f"invariante AFFECTED {inv_id} exige review_status=VERIFIED")
+                            failed_gates.append("AG-04")
+                        if not str(entry.get("evidence_reference") or "").strip():
+                            reasons.append(f"invariante AFFECTED {inv_id} exige evidence_reference valida")
+                            failed_gates.append("AG-04")
 
     # Rollback vs containment check for persistent effects
-    rec = manifest.get("recovery_plan") or {}
+    rec = manifest.get("recovery_plan") if isinstance(manifest.get("recovery_plan"), dict) else {}
     if rec.get("has_persistent_effects") is True:
         if rec.get("strategy") == "ROLLBACK" or not rec.get("containment_plan_ref"):
             reasons.append("efeitos persistentes exigem estrategia de contencao (nao apenas rollback simples)")
