@@ -145,7 +145,7 @@ canonical_path = "kernel/usf-contracts"
 min_rev = "98f2aba7a330dcfa2840afe14afd9eb51716c68f"
 license = "Apache-2.0 OR MIT"
 layer = "kernel"
-description = "Contratos normativos F1 da Universal Systems Foundry (USF-CANON-1, UCC-D/UCC-P/UCC-E, ArtifactDescriptor, identidade, máquina de estados e grafo de dependências) com serde(deny_unknown_fields)"
+description = "SSOT puro/WASM dos contratos normativos F1 da Universal Systems Foundry (USF-CANON-1 JCS/NFC, PrincipalId, estados de observação/mutação, UCC-D/UCC-P/UCC-E, ArtifactDescriptor e grafo de dependências) com serde(deny_unknown_fields)"
 
 [reserved_crates.arkhe-governance]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -234,6 +234,14 @@ min_rev = "598d2d0e07026c1dd8366a9ded7a108b904367fb"
 license = "MIT OR Apache-2.0"
 layer = "verification"
 description = "Primitivas compartilhadas de verificação off-chain (ML-DSA-65, contextos FIPS 204 e tipos canônicos)"
+
+[reserved_crates.arkhe-catedral-v152]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "arkhe-monorepo/packages/arkhe-catedral-v152"
+min_rev = "87b6931d64d5a273c069992a8192d6f2accfeeb2"
+license = "MIT OR Apache-2.0"
+layer = "orchestration"
+description = "Fonte canônica única do Catedral OS v152 (invariantes espectrais I157–I160, entropia construtiva I167 com API fail-closed CatedralV152Error/try_*, undulator I194–I198, bridge Z1T, IPFS I201 e verificação Lean I200)"
 
 [reserved_crates.arkhe-observability]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -355,7 +363,8 @@ owner_repo = "rafael-arkhe/arkhe-os"
 canonical_path = "crates/arkhe-usf"
 min_rev = "e7412fb72b04a40bf4a9fdb45e4d8d52f9045995"
 license = "AGPL-3.0-only"
-description = "Universal Systems Foundry (USF) do Arkhe OS: contratos fechados (UCC/PC/EC/AC/EVC/LC), canonicalização RFC 8785 JCS, ArtifactStore, BuildOrchestrator, PolicyEngine, ExecutionBroker e laboratórios executáveis"
+depends_on = ["usf-contracts"]
+description = "Runtime OS da Universal Systems Foundry (USF) no Arkhe OS (ArtifactStore, BuildOrchestrator, PolicyEngine, ExecutionBroker, FhsMountPolicy, sec_hardening, fs_hierarchy e LAB-01..25), delegando primitivas puras/WASM (USF-CANON-1 JCS/NFC, PrincipalId e estados de observação/mutação) ao SSOT usf-contracts"
 
 [workspaces."rafael-arkhe/rbb-arkhe"]
 root = "arkhe/protocol"
@@ -904,6 +913,7 @@ allowed_path_prefixes = [
     "docs/adr/",
     "docs/ARCHITECTURE.md",
     "architecture-registry.toml",
+    "scripts/check_adr_epistemic.py",
     "scripts/check_architecture.py",
     "scripts/check_architecture_registry.py",
     "scripts/tests/test_architecture_registry.py",

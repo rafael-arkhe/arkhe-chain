@@ -124,10 +124,12 @@ DEFAULT_MAX_INNER_PROBE_ANOMALY_BPS: int = 2_000
 #: Limiares inteiros padrão de telemetria de deliberação e carga de revisor humano (`POL-G3`).
 DEFAULT_MIN_DELIBERATION_MS: int = 1_000
 DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW: int = 3
+HUMAN_ESCALATION_ENFORCEMENT_MODES: tuple[str, ...] = ("OBSERVE", "ENFORCE")
 
 ProbeEpistemicClass = Literal["DERIVADO", "HIPOTESE"]
 DivergenceSeverity = Literal["NONE", "WARNING", "CRITICAL"]
 LeanProofScope = Literal["EXTERNAL_EFFECT_GATE_ONLY"]
+HumanEscalationEnforcementMode = Literal["OBSERVE", "ENFORCE"]
 
 
 class DiscreteVerdict(str, Enum):
@@ -938,9 +940,10 @@ class HumanEscalationBudget:
     review_sla_ms: int
     max_pending_reviews: int | None = None
     min_deliberation_ms: int = DEFAULT_MIN_DELIBERATION_MS
-    max_reviewer_resolutions_per_window: int | None = None
-    max_resolutions_per_reviewer_per_window: int | None = None
-    enforce_min_deliberation: bool = False
+    max_resolutions_per_reviewer_per_window: int | None = (
+        DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
+    )
+    enforcement_mode: HumanEscalationEnforcementMode = "ENFORCE"
 
     def __post_init__(self) -> None:
         if not _is_strict_int(self.window_duration_ms) or self.window_duration_ms <= 0:
@@ -985,22 +988,14 @@ class HumanEscalationBudget:
                 "FAIL_CLOSED: max_resolutions_per_reviewer_per_window deve ser inteiro estrito > 0 quando configurado.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
-        if not isinstance(self.enforce_min_deliberation, bool):
+        if (
+            not isinstance(self.enforcement_mode, str)
+            or self.enforcement_mode not in HUMAN_ESCALATION_ENFORCEMENT_MODES
+        ):
             raise HumanEscalationBudgetError(
-                "FAIL_CLOSED: enforce_min_deliberation deve ser bool estrito.",
+                "FAIL_CLOSED: enforcement_mode deve ser 'OBSERVE' ou 'ENFORCE'.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
-        resolved_reviewer_max = (
-            DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
-            if self.max_reviewer_resolutions_per_window is None
-            else self.max_reviewer_resolutions_per_window
-        )
-        if not _is_strict_int(resolved_reviewer_max) or resolved_reviewer_max <= 0:
-            raise HumanEscalationBudgetError(
-                "FAIL_CLOSED: max_reviewer_resolutions_per_window deve ser inteiro estrito > 0.",
-                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-            )
-        object.__setattr__(self, "max_reviewer_resolutions_per_window", resolved_reviewer_max)
 
     @property
     def effective_max_pending_reviews(self) -> int:
@@ -1010,13 +1005,30 @@ class HumanEscalationBudget:
             else self.max_pending_reviews
         )
 
-    @property
-    def effective_max_reviewer_resolutions_per_window(self) -> int:
-        return (
-            DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
-            if self.max_reviewer_resolutions_per_window is None
-            else self.max_reviewer_resolutions_per_window
-        )
+    def validate_for_high_autonomy(self) -> None:
+        """Exige enforcement fail-closed anti-rubber-stamping e teto de fadiga para ASI-2/ASI-3 (`C2 >= 2`)."""
+        if self.enforcement_mode != "ENFORCE":
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: ASI-2/ASI-3 (C2 >= 2) exige enforcement_mode='ENFORCE' "
+                f"(recebido {self.enforcement_mode!r}).",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if not _is_strict_int(self.min_deliberation_ms) or self.min_deliberation_ms <= 0:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: ASI-2/ASI-3 (C2 >= 2) exige min_deliberation_ms > 0 "
+                f"(recebido {self.min_deliberation_ms!r}).",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if (
+            self.max_resolutions_per_reviewer_per_window is None
+            or not _is_strict_int(self.max_resolutions_per_reviewer_per_window)
+            or self.max_resolutions_per_reviewer_per_window <= 0
+        ):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: ASI-2/ASI-3 (C2 >= 2) exige teto explícito "
+                "max_resolutions_per_reviewer_per_window > 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
 
     def window_id_for(self, now_unix_ms: int) -> int:
         if not _is_strict_int(now_unix_ms) or now_unix_ms < 0:
@@ -1028,16 +1040,13 @@ class HumanEscalationBudget:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "enforce_min_deliberation": bool(self.enforce_min_deliberation),
+            "enforcement_mode": str(self.enforcement_mode),
             "max_escalations_per_window": int(self.max_escalations_per_window),
             "max_pending_reviews": int(self.effective_max_pending_reviews),
             "max_resolutions_per_reviewer_per_window": (
                 None
                 if self.max_resolutions_per_reviewer_per_window is None
                 else int(self.max_resolutions_per_reviewer_per_window)
-            ),
-            "max_reviewer_resolutions_per_window": int(
-                self.effective_max_reviewer_resolutions_per_window
             ),
             "min_deliberation_ms": int(self.min_deliberation_ms),
             "review_sla_ms": int(self.review_sla_ms),
@@ -1087,6 +1096,8 @@ class HumanEscalationDecision:
     review_sla_ms: int
     breached_escalation_ids: tuple[str, ...]
     decision_digest_sha256: str
+    suspected_rubber_stamp_count: int = 0
+    reviewer_high_load_count: int = 0
 
     @property
     def hold_active(self) -> bool:
@@ -1109,6 +1120,27 @@ class HumanEscalationWindowTracker:
         self._reviewer_window_counts: dict[tuple[int, str], int] = {}
         self._last_seen_unix_ms: int | None = None
 
+    def _window_telemetry_counts_locked(
+        self,
+        *,
+        window_id: int,
+        scope: str | None,
+    ) -> tuple[int, int]:
+        rubber_stamp_count = 0
+        high_load_count = 0
+        for rec in self._records.values():
+            if not rec.is_resolved or rec.resolved_at_unix_ms is None:
+                continue
+            if scope is not None and rec.scope != scope:
+                continue
+            if (rec.resolved_at_unix_ms // self.budget.window_duration_ms) != window_id:
+                continue
+            if rec.suspected_rubber_stamp:
+                rubber_stamp_count += 1
+            if rec.reviewer_high_load:
+                high_load_count += 1
+        return rubber_stamp_count, high_load_count
+
     def _build_decision(
         self,
         *,
@@ -1120,6 +1152,8 @@ class HumanEscalationWindowTracker:
         oldest_pending_age_ms: int,
         breached_escalation_ids: tuple[str, ...],
         now_unix_ms: int,
+        suspected_rubber_stamp_count: int = 0,
+        reviewer_high_load_count: int = 0,
     ) -> HumanEscalationDecision:
         terminal_state: Literal["E_EXEC", "HOLD"] = "E_EXEC" if allowed else "HOLD"
         ood_hold_state = OodHoldState.NOMINAL if allowed else OodHoldState.OOD_HOLD
@@ -1136,6 +1170,8 @@ class HumanEscalationWindowTracker:
             "pending_review_count": int(pending_review_count),
             "reason_code": reason_code,
             "review_sla_ms": int(self.budget.review_sla_ms),
+            "reviewer_high_load_count": int(reviewer_high_load_count),
+            "suspected_rubber_stamp_count": int(suspected_rubber_stamp_count),
             "terminal_state": terminal_state,
             "verdict": verdict.value,
             "window_escalation_count": int(window_escalation_count),
@@ -1159,6 +1195,8 @@ class HumanEscalationWindowTracker:
             review_sla_ms=self.budget.review_sla_ms,
             breached_escalation_ids=breached_escalation_ids,
             decision_digest_sha256=digest,
+            suspected_rubber_stamp_count=suspected_rubber_stamp_count,
+            reviewer_high_load_count=reviewer_high_load_count,
         )
 
     def record_escalation(
@@ -1222,6 +1260,10 @@ class HumanEscalationWindowTracker:
             ),
             default=0,
         )
+        rubber_stamp_count, high_load_count = self._window_telemetry_counts_locked(
+            window_id=window_id,
+            scope=None,
+        )
         return self._build_decision(
             allowed=False,
             reason_code=reason_code,
@@ -1231,6 +1273,8 @@ class HumanEscalationWindowTracker:
             oldest_pending_age_ms=oldest_age,
             breached_escalation_ids=(escalation_id,),
             now_unix_ms=now_unix_ms,
+            suspected_rubber_stamp_count=rubber_stamp_count,
+            reviewer_high_load_count=high_load_count,
         )
 
     def resolve_escalation(
@@ -1278,8 +1322,9 @@ class HumanEscalationWindowTracker:
                     reason_code=HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
                 )
             deliberation_ms = now_unix_ms - existing.submitted_at_unix_ms
+            enforcing = self.budget.enforcement_mode == "ENFORCE"
             if (
-                self.budget.enforce_min_deliberation
+                enforcing
                 and self.budget.min_deliberation_ms > 0
                 and deliberation_ms < self.budget.min_deliberation_ms
             ):
@@ -1297,10 +1342,8 @@ class HumanEscalationWindowTracker:
             resolution_window_id = self.budget.window_id_for(now_unix_ms)
             reviewer_window_key = (resolution_window_id, cleaned_reviewer)
             reviewer_resolutions = self._reviewer_window_counts.get(reviewer_window_key, 0)
-            if (
-                self.budget.max_resolutions_per_reviewer_per_window is not None
-                and reviewer_resolutions >= self.budget.max_resolutions_per_reviewer_per_window
-            ):
+            reviewer_cap = self.budget.max_resolutions_per_reviewer_per_window
+            if enforcing and reviewer_cap is not None and reviewer_resolutions >= reviewer_cap:
                 hold_decision = self._build_resolution_hold_decision_locked(
                     escalation_id=cleaned_id,
                     reason_code=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
@@ -1308,7 +1351,7 @@ class HumanEscalationWindowTracker:
                 )
                 raise HumanEscalationBudgetError(
                     f"FAIL_CLOSED: revisor '{cleaned_reviewer}' excedeu o limite de resoluções na janela "
-                    f"({reviewer_resolutions}/{self.budget.max_resolutions_per_reviewer_per_window}); "
+                    f"({reviewer_resolutions}/{reviewer_cap}); "
                     f"rotação de revisor obrigatória.",
                     reason_code=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
                     decision=hold_decision,
@@ -1327,10 +1370,11 @@ class HumanEscalationWindowTracker:
                 reviewer_id=cleaned_reviewer,
                 deliberation_ms=deliberation_ms,
                 reviewer_window_resolution_count=reviewer_count,
-                suspected_rubber_stamp=deliberation_ms < self.budget.min_deliberation_ms,
-                reviewer_high_load=(
-                    reviewer_count > self.budget.effective_max_reviewer_resolutions_per_window
+                suspected_rubber_stamp=(
+                    self.budget.min_deliberation_ms > 0
+                    and deliberation_ms < self.budget.min_deliberation_ms
                 ),
+                reviewer_high_load=(reviewer_cap is not None and reviewer_count > reviewer_cap),
             )
             self._records[cleaned_id] = resolved
             return resolved
@@ -1351,9 +1395,15 @@ class HumanEscalationWindowTracker:
                 oldest_pending_age_ms=0,
                 breached_escalation_ids=(),
                 now_unix_ms=0,
+                suspected_rubber_stamp_count=0,
+                reviewer_high_load_count=0,
             )
         window_id = now_unix_ms // self.budget.window_duration_ms
         window_count = self._window_counts.get(window_id, 0)
+        rubber_stamp_count, high_load_count = self._window_telemetry_counts_locked(
+            window_id=window_id,
+            scope=scope,
+        )
         pending_records = [
             rec
             for rec in self._records.values()
@@ -1371,6 +1421,8 @@ class HumanEscalationWindowTracker:
                 oldest_pending_age_ms=0,
                 breached_escalation_ids=(),
                 now_unix_ms=now_unix_ms,
+                suspected_rubber_stamp_count=rubber_stamp_count,
+                reviewer_high_load_count=high_load_count,
             )
 
         breached_ids: list[str] = []
@@ -1386,6 +1438,8 @@ class HumanEscalationWindowTracker:
                     oldest_pending_age_ms=0,
                     breached_escalation_ids=(rec.escalation_id,),
                     now_unix_ms=now_unix_ms,
+                    suspected_rubber_stamp_count=rubber_stamp_count,
+                    reviewer_high_load_count=high_load_count,
                 )
             age_ms = now_unix_ms - rec.submitted_at_unix_ms
             if age_ms > oldest_age:
@@ -1405,6 +1459,8 @@ class HumanEscalationWindowTracker:
                 oldest_pending_age_ms=oldest_age,
                 breached_escalation_ids=tuple(sorted(breached_ids)),
                 now_unix_ms=now_unix_ms,
+                suspected_rubber_stamp_count=rubber_stamp_count,
+                reviewer_high_load_count=high_load_count,
             )
 
         if (
@@ -1420,6 +1476,8 @@ class HumanEscalationWindowTracker:
                 oldest_pending_age_ms=oldest_age,
                 breached_escalation_ids=(),
                 now_unix_ms=now_unix_ms,
+                suspected_rubber_stamp_count=rubber_stamp_count,
+                reviewer_high_load_count=high_load_count,
             )
 
         return self._build_decision(
@@ -1431,6 +1489,8 @@ class HumanEscalationWindowTracker:
             oldest_pending_age_ms=oldest_age,
             breached_escalation_ids=(),
             now_unix_ms=now_unix_ms,
+            suspected_rubber_stamp_count=rubber_stamp_count,
+            reviewer_high_load_count=high_load_count,
         )
 
     def evaluate(
@@ -2763,6 +2823,7 @@ __all__ = [
     "HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE",
     "HUMAN_ESCALATION_CLOCK_REGRESSION_CODE",
     "HUMAN_ESCALATION_DECISION_DOMAIN",
+    "HUMAN_ESCALATION_ENFORCEMENT_MODES",
     "HUMAN_ESCALATION_INVALID_BUDGET_CODE",
     "HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE",
     "HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE",
@@ -2800,6 +2861,7 @@ __all__ = [
     "HumanEscalationBudget",
     "HumanEscalationBudgetError",
     "HumanEscalationDecision",
+    "HumanEscalationEnforcementMode",
     "HumanEscalationRecord",
     "HumanEscalationWindowTracker",
     "ICorrigibilityCognitiveCycle",

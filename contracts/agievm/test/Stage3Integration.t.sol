@@ -1122,20 +1122,30 @@ contract Stage3IntegrationTest {
         req.policyEpoch = safetyPlane.currentPolicyEpoch().epochId;
         req.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req));
 
+        uint256 windowId = block.timestamp / safetyPlane.windowDuration();
         ActionGate.GateResult memory exceededRes = gate.executeRequestV2(req);
         assert(!exceededRes.approved);
         assert(exceededRes.reasonCode == ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED);
         assert(exceededRes.receiptHash == bytes32(0));
-        assert(gate.lastNonce(signerKey) == 0);
+        assert(gate.lastNonce(signerKey) == 1);
+        assert(safetyPlane.windowGasUsed(heavyModelId, windowId) > 0);
         assert(anchor.sequence() == 0);
 
-        // Aumentar o teto acima do consumo real permite a execução com o mesmo nonce (que não foi consumido).
+        // Aumentar o teto acima do consumo real ainda rejeita replay do nonce 1 (já consumido em OOG),
+        // e permite a execução com novo nonce monotônico (nonce 2).
         safetyPlane.setModelMaxGas(heavyModelId, 1_500_000);
         assert(safetyPlane.getEffectiveMaxGas(heavyModelId) == 1_500_000);
+        ActionGate.GateResult memory replayRes = gate.executeRequestV2(req);
+        assert(!replayRes.approved);
+        assert(replayRes.reasonCode == ReasonCodes.REJECTED_REPLAY_NONCE);
+
+        req.proposalHash = keccak256(abi.encode(PROPOSAL_HASH, heavyModelId, uint256(2)));
+        req.nonce = 2;
+        req.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req));
         ActionGate.GateResult memory okRes = gate.executeRequestV2(req);
         assert(okRes.approved);
         assert(okRes.reasonCode == ReasonCodes.APPROVED);
-        assert(gate.lastNonce(signerKey) == 1);
+        assert(gate.lastNonce(signerKey) == 2);
         assert(anchor.sequence() == 1);
     }
 

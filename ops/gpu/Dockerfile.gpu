@@ -6,7 +6,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
     HF_HOME=/models/hf \
     ARKHE_MODELS_DIR=/models \
-    ARKHE_OUTPUT_DIR=/output
+    ARKHE_OUTPUT_DIR=/output \
+    TMPDIR=/tmp \
+    TRITON_CACHE_DIR=/tmp/triton-cache \
+    CUDA_CACHE_PATH=/tmp/nv-compute-cache \
+    XDG_CACHE_HOME=/tmp/xdg-cache \
+    XDG_CONFIG_HOME=/tmp/xdg-config
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -20,6 +25,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
+ARG TORCH_VERSION=2.5.1
+ARG TRITON_VERSION=3.1.0
+ARG PYTORCH_CUDA_INDEX_URL=https://download.pytorch.org/whl/cu124
+
+RUN python3 -m pip install --no-cache-dir \
+    --index-url "${PYTORCH_CUDA_INDEX_URL}" \
+    "torch==${TORCH_VERSION}" \
+    "triton==${TRITON_VERSION}"
+
+# Nota de profiling Nsight Compute (ncu) sem root (USER arkhe):
+# Para evitar ERR_NVGPUCTRPERM ao ler contadores de hardware no container,
+# o host NVIDIA deve habilitar NVreg_RestrictProfilingToAdminUsers=0
+# (ex.: `options nvidia NVreg_RestrictProfilingToAdminUsers=0` em /etc/modprobe.d/).
 RUN useradd --create-home --shell /bin/bash --uid 10001 arkhe \
     && mkdir -p /workspace /models /output \
     && chown -R arkhe:arkhe /workspace /models /output

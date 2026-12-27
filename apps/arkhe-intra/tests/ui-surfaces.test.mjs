@@ -5383,6 +5383,40 @@ test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_e
     /<button[^>]*type="button"[^>]*disabled=\{user\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
     'painel session_error deve expor botão Tentar novamente desabilitado durante user.isFetching chamando user.refetch()',
   );
+
+  // 3. Conformidade WCAG 2.2 SC 4.1.2 / 1.3.1 e W3C ARIA in HTML (#el-main):
+  // <main> não permite sobrescrita de role=; live regions devem ficar em filho interno e ícones decorativos com aria-hidden="true".
+  assert.doesNotMatch(
+    shellSrc,
+    /<main\b[^>]*\brole\s*=/i,
+    'components/shell.tsx não deve sobrescrever role= diretamente em <main> (W3C ARIA in HTML #el-main)',
+  );
+
+  const loadingBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'loading'\s*\)\s*(?:\{\s*)?return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(loadingBranchMatch, 'components/shell.tsx deve tratar explicitamente sessionState === "loading"');
+  const loadingBranch = loadingBranchMatch[1];
+  assert.match(
+    loadingBranch,
+    /<main\s+className="loading">\s*<div\s+role="status"\s+aria-live="polite"\s+aria-atomic="true">/,
+    'ramo loading de shell.tsx deve manter <main className="loading"> com filho interno role="status" aria-live="polite" aria-atomic="true"',
+  );
+  assert.match(
+    errorBranch,
+    /<main\s+className="loading">\s*<div\s+role="alert"\s+aria-live="assertive"\s+aria-atomic="true">/,
+    'ramo session_error de shell.tsx deve manter <main className="loading"> com filho interno role="alert" aria-live="assertive" aria-atomic="true"',
+  );
+
+  const unauthBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\|\|\s*!user\.data\s*\)\s*(?:\{\s*)?return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(unauthBranchMatch, 'components/shell.tsx deve tratar explicitamente sessionState === "unauthenticated"');
+  assert.match(
+    unauthBranchMatch[1],
+    /<ShieldCheck\s+size=\{40\}\s+aria-hidden="true"\s*\/>/,
+    'ramo unauthenticated de shell.tsx deve marcar <ShieldCheck size={40} /> decorativo com aria-hidden="true"',
+  );
 });
 
 
