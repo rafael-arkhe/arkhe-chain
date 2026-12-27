@@ -22,7 +22,8 @@ use arkhe_wormgraph::WormGraph;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{watch, Mutex, Semaphore};
 
@@ -490,13 +491,36 @@ impl EvidentialDaemonEngine {
 }
 
 /// Timeout padrão de leitura/ociosidade por conexão no socket Unix evidencial.
-pub const DEFAULT_IPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DEFAULT_IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Alias compatível para timeout padrão de leitura por peer.
-pub const DEFAULT_PEER_READ_TIMEOUT: std::time::Duration = DEFAULT_IPC_READ_TIMEOUT;
+pub const DEFAULT_PEER_READ_TIMEOUT: Duration = DEFAULT_IPC_READ_TIMEOUT;
 
 /// Timeout padrão de drenagem de conexões em andamento no encerramento gracioso.
-pub const DEFAULT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Limite máximo de bytes por linha JSON (NDJSON) no transporte Unix IPC do daemon evidencial.
+pub const MAX_EVIDENTIAL_IPC_LINE_BYTES: usize = 256 * 1024;
+
+/// Timeout padrão de conexão, escrita e leitura IPC no `EvidentialDaemonClient`.
+pub const DEFAULT_CLIENT_IPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lê uma única linha delimitada por `\n` de um leitor Unix IPC com limite estrito de bytes
+/// (`max_bytes`) e timeout determinístico (`timeout`), retornando `Ok(None)` em EOF limpo.
+pub async fn read_bounded_ipc_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+    timeout: Duration,
+) -> std::io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let _ = (reader, max_bytes, timeout);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "read_bounded_ipc_line ainda não implementado",
+    ))
+}
 
 /// Inicia o servidor de socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`.
 pub async fn serve_unix_socket(
@@ -779,7 +803,6 @@ mod tests {
         SyncHealthCheck,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn http_get_readyz(addr: std::net::SocketAddr) -> (u16, String) {
@@ -951,5 +974,168 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = server_handle.await;
         let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
+    }
+
+    #[tokio::test]
+    async fn ipc_rejects_oversized_line_and_client_times_out_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wal_path = tmp.path().join("evidential.wal.sqlite");
+        let anchor_path = tmp.path().join("anchor.ledger.ndjson");
+        let socket_path = tmp.path().join("evidential.sock");
+
+        let daemon_signer =
+            Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode([0x33u8; 32])).unwrap());
+        let daemon_pk_hex = daemon_signer.public_key_hex();
+        let anchor_signer = MlDsa65DaemonSigner::from_seed_hex(&hex::encode([0x44u8; 32])).unwrap();
+        let anchor_pk_hex = anchor_signer.public_key_hex();
+        let anchor = Arc::new(FileLedgerEvidenceAnchor::new(
+            "test-anchor-ipc-bounds",
+            &anchor_path,
+            anchor_signer,
+        ));
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(tmp.path()).unwrap().uid();
+        let peer_policy = EvidentialPeerPolicy::new(vec![uid], None).unwrap();
+
+        let engine = Arc::new(
+            EvidentialDaemonEngine::open(
+                &wal_path,
+                peer_policy,
+                daemon_signer,
+                anchor,
+                anchor_pk_hex,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_handle = serve_unix_socket(
+            &socket_path,
+            Arc::clone(&engine),
+            shutdown_rx.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        // 1. Servidor: fluxo contínuo > MAX_EVIDENTIAL_IPC_LINE_BYTES sem '\n' deve ser rejeitado
+        //    e encerrado em modo fail-closed imediatamente (bem antes do read_timeout de 5s), sem OOM.
+        let mut attacker = UnixStream::connect(&socket_path).await.unwrap();
+        let chunk = vec![b'A'; 16 * 1024];
+        let target_bytes = MAX_EVIDENTIAL_IPC_LINE_BYTES + 64 * 1024;
+        let mut sent = 0usize;
+        let mut write_failed_early = false;
+        while sent < target_bytes {
+            match tokio::time::timeout(Duration::from_secs(1), attacker.write_all(&chunk)).await {
+                Ok(Ok(())) => sent += chunk.len(),
+                Ok(Err(_)) => {
+                    write_failed_early = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if !write_failed_early {
+            let mut probe = [0u8; 64];
+            let close_res = tokio::time::timeout(Duration::from_secs(1), attacker.read(&mut probe))
+                .await
+                .expect(
+                    "servidor deve encerrar conexão oversized fail-closed antes do read_timeout",
+                );
+            match close_res {
+                Ok(0) | Err(_) => {}
+                Ok(n) => panic!(
+                    "servidor não deve aceitar payload oversized; recebeu {n} bytes inesperados"
+                ),
+            }
+        }
+        drop(attacker);
+
+        // Cliente legítimo seguinte deve continuar sendo atendido normalmente.
+        let legit_client = EvidentialDaemonClient::new(&socket_path, &daemon_pk_hex).unwrap();
+        let status_resp = tokio::time::timeout(Duration::from_secs(2), legit_client.status())
+            .await
+            .expect("cliente legítimo não deve expirar após peer oversized")
+            .expect("cliente legítimo deve receber status válido");
+        assert!(
+            status_resp.ok,
+            "status após rejeição oversized deve retornar ok"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+
+        // 2. Cliente: listener Unix mock ocioso (aceita e não responde) deve expirar com erro
+        //    determinístico de timeout dentro de DEFAULT_CLIENT_IPC_TIMEOUT.
+        let idle_socket_path = tmp.path().join("idle-mock.sock");
+        let idle_listener = tokio::net::UnixListener::bind(&idle_socket_path).unwrap();
+        let (idle_stop_tx, mut idle_stop_rx) = watch::channel(false);
+        let idle_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = idle_listener.accept().await {
+                let _ = idle_stop_rx.changed().await;
+            }
+        });
+
+        let idle_client = EvidentialDaemonClient::new(&idle_socket_path, &daemon_pk_hex).unwrap();
+        let started = std::time::Instant::now();
+        let idle_res = tokio::time::timeout(
+            DEFAULT_CLIENT_IPC_TIMEOUT + Duration::from_secs(2),
+            idle_client.send_command(&EvidentialIpcCommand::Status),
+        )
+        .await
+        .expect("EvidentialDaemonClient::send_command deve falhar por timeout próprio, sem travar");
+        let elapsed = started.elapsed();
+        let idle_err = idle_res.expect_err("listener ocioso deve falhar por timeout");
+        let idle_err_msg = idle_err.to_string().to_lowercase();
+        assert!(
+            idle_err_msg.contains("timeout"),
+            "erro de listener ocioso deve indicar timeout explicitamente: {idle_err}"
+        );
+        assert!(
+            elapsed <= DEFAULT_CLIENT_IPC_TIMEOUT + Duration::from_secs(1),
+            "timeout do cliente excedeu DEFAULT_CLIENT_IPC_TIMEOUT: {elapsed:?}"
+        );
+        let _ = idle_stop_tx.send(true);
+        let _ = idle_task.await;
+
+        // 3. Cliente: listener Unix mock respondendo payload > MAX_EVIDENTIAL_IPC_LINE_BYTES sem '\n'
+        //    deve falhar determinísticamente por limite excedido sem esperar timeout.
+        let oversized_socket_path = tmp.path().join("oversized-mock.sock");
+        let oversized_listener = tokio::net::UnixListener::bind(&oversized_socket_path).unwrap();
+        let (oversized_stop_tx, mut oversized_stop_rx) = watch::channel(false);
+        let oversized_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = oversized_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                let payload_chunk = vec![b'B'; 16 * 1024];
+                let mut written = 0usize;
+                while written < MAX_EVIDENTIAL_IPC_LINE_BYTES + 64 * 1024 {
+                    if stream.write_all(&payload_chunk).await.is_err() {
+                        break;
+                    }
+                    written += payload_chunk.len();
+                }
+                let _ = oversized_stop_rx.changed().await;
+            }
+        });
+
+        let oversized_client =
+            EvidentialDaemonClient::new(&oversized_socket_path, &daemon_pk_hex).unwrap();
+        let oversized_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            oversized_client.send_command(&EvidentialIpcCommand::Status),
+        )
+        .await
+        .expect("cliente deve rejeitar resposta oversized rapidamente sem esperar timeout");
+        let oversized_err = oversized_res.expect_err("resposta oversized deve falhar fechado");
+        let oversized_err_msg = oversized_err.to_string().to_lowercase();
+        assert!(
+            oversized_err_msg.contains("limite") || oversized_err_msg.contains("max"),
+            "erro de resposta oversized deve indicar limite excedido: {oversized_err}"
+        );
+        let _ = oversized_stop_tx.send(true);
+        let _ = oversized_task.await;
     }
 }
