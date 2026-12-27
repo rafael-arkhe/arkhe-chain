@@ -1971,7 +1971,8 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         """Falha fechado quando hhi_bps diverge das participações reais ou dimensions diverge das participações."""
         import copy
 
-        # 1. HHI declarado menor que o HHI real recomputado de participant_shares_bps (bypass de limiar).
+        # 1. HHI declarado menor que o HHI real recomputado de participant_shares_bps (bypass de limiar)
+        # deve emitir tanto POL_G1_HHI_MISMATCH quanto EVIDENCE_POL_G1_THRESHOLD_EXCEEDED.
         forged_low = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
         forged_low["segments"][0]["dimensions"]["market_share_bps"] = 2000
         forged_low["segments"][0]["participant_shares_bps"]["market_share_bps"] = [
