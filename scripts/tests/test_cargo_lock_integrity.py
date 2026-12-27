@@ -1,4 +1,5 @@
 import ast
+import os
 import re
 import sys
 import tempfile
@@ -73,11 +74,129 @@ def find_forbidden_lockfile_packages(lockfile_data: dict) -> list[str]:
     return errors
 
 
-def check_lockfile_git_repo_sha_uniqueness(lockfile_data: dict) -> list[str]:
-    """Return fail-closed errors if any git source repo uses >1 SHA or a `.git` URL suffix."""
+ZERO_TOLERANCE_GIT_PREFIXES = ("https://github.com/rafael-arkhe/",)
+
+
+def iter_active_cargo_locks(repo_root: Path) -> list[Path]:
+    """Return all active Cargo.lock paths under repo_root.
+
+    Excludes build/vendor directories (check_cargo_manifests.SKIP_DIRS) and
+    historical evidence snapshots under docs/evidence/.
+    """
+    lockfiles: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        rel_dir = Path(dirpath).relative_to(repo_root)
+        filtered_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname in check_cargo_manifests.SKIP_DIRS:
+                continue
+            if rel_dir == Path("docs") and dirname == "evidence":
+                continue
+            filtered_dirs.append(dirname)
+        dirnames[:] = filtered_dirs
+        if "Cargo.lock" in filenames:
+            lockfiles.append(Path(dirpath) / "Cargo.lock")
+    return sorted(lockfiles)
+
+
+def _canonicalize_git_url(raw_url: str) -> tuple[str, bool]:
+    """Return (canonical_repo_url, had_dot_git_suffix) for a git URL."""
+    parsed = urlsplit(raw_url)
+    clean_path = parsed.path.rstrip("/")
+    had_dot_git = clean_path.endswith(".git")
+    canonical_path = clean_path[:-4] if had_dot_git else clean_path
+    canonical_repo = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{canonical_path}"
+    return canonical_repo, had_dot_git
+
+
+def _is_zero_tolerance_git_repo(canonical_repo: str) -> bool:
+    """Return True for repositories that never permit multi-SHA multi-tag exemptions."""
+    lowered = canonical_repo.lower()
+    return any(lowered.startswith(prefix) for prefix in ZERO_TOLERANCE_GIT_PREFIXES)
+
+
+def extract_manifest_git_policy(
+    manifest_data: dict,
+) -> tuple[set[tuple[str, str]], list[tuple[str, str, str, str, bool]]]:
+    """Extract authorized [patch.crates-io] multi-tag pairs and pinned git `rev` deps.
+
+    Returns:
+      - authorized_patch_tags: set of `(canonical_repo, tag)` explicitly declared
+        under `[patch.crates-io]` for non-zero-tolerance repositories.
+      - pinned_revs: list of `(section, pkg_name, canonical_repo, rev, required_in_lockfile)`
+        for every dependency table entry declaring both `git` and `rev`.
+    """
+    authorized_patch_tags: set[tuple[str, str]] = set()
+    pinned_revs: list[tuple[str, str, str, str, bool]] = []
+
+    dep_tables: list[tuple[str, dict, bool]] = []
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        sec = manifest_data.get(section)
+        if isinstance(sec, dict):
+            dep_tables.append((section, sec, True))
+
+    ws_sec = manifest_data.get("workspace")
+    if isinstance(ws_sec, dict) and isinstance(ws_sec.get("dependencies"), dict):
+        dep_tables.append(("workspace.dependencies", ws_sec["dependencies"], False))
+
+    target_sec = manifest_data.get("target")
+    if isinstance(target_sec, dict):
+        for target_cfg, target_body in target_sec.items():
+            if not isinstance(target_body, dict):
+                continue
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                sec = target_body.get(section)
+                if isinstance(sec, dict):
+                    dep_tables.append((f"target.{target_cfg}.{section}", sec, True))
+
+    patch_sec = manifest_data.get("patch")
+    if isinstance(patch_sec, dict):
+        for registry_name, registry_patches in patch_sec.items():
+            if not isinstance(registry_patches, dict):
+                continue
+            dep_tables.append((f"patch.{registry_name}", registry_patches, False))
+            if registry_name == "crates-io":
+                for spec in registry_patches.values():
+                    if not isinstance(spec, dict):
+                        continue
+                    git_url = spec.get("git")
+                    tag = spec.get("tag")
+                    if isinstance(git_url, str) and isinstance(tag, str) and tag.strip():
+                        canonical_repo, _ = _canonicalize_git_url(git_url)
+                        if not _is_zero_tolerance_git_repo(canonical_repo):
+                            authorized_patch_tags.add((canonical_repo, tag.strip()))
+
+    for section, table, required in dep_tables:
+        for dep_key, spec in table.items():
+            if not isinstance(spec, dict):
+                continue
+            git_url = spec.get("git")
+            rev = spec.get("rev")
+            if isinstance(git_url, str) and isinstance(rev, str) and rev.strip():
+                canonical_repo, _ = _canonicalize_git_url(git_url)
+                pkg_name = str(spec.get("package") or dep_key)
+                pinned_revs.append((section, pkg_name, canonical_repo, rev.strip(), required))
+
+    return authorized_patch_tags, pinned_revs
+
+
+def check_lockfile_git_repo_sha_uniqueness(
+    lockfile_data: dict,
+    *,
+    authorized_patch_tags: set[tuple[str, str]] | None = None,
+) -> list[str]:
+    """Return fail-closed errors if any git source repo uses >1 SHA or a `.git` URL suffix.
+
+    Repositories matching ZERO_TOLERANCE_GIT_PREFIXES (e.g. `rafael-arkhe/*`)
+    always enforce `<= 1 SHA/repo`. Other repositories may hold multiple SHAs
+    only when every SHA in the lockfile is backed exclusively by distinct
+    `(canonical_repo, tag)` pairs explicitly authorized via `[patch.crates-io]`.
+    """
     errors: list[str] = []
     repo_shas: dict[str, dict[str, set[str]]] = {}
+    repo_sha_tags: dict[str, dict[str, set[str | None]]] = {}
     reported_dot_git: set[tuple[str, str]] = set()
+    allowed_tags = authorized_patch_tags or set()
 
     for pkg in lockfile_data.get("package", []):
         source = pkg.get("source")
@@ -87,9 +206,9 @@ def check_lockfile_git_repo_sha_uniqueness(lockfile_data: dict) -> list[str]:
         pkg_name = str(pkg.get("name", "<unknown>"))
         raw_url = source[4:]
         parsed = urlsplit(raw_url)
-        clean_path = parsed.path.rstrip("/")
+        canonical_repo, had_dot_git = _canonicalize_git_url(raw_url)
 
-        if clean_path.endswith(".git"):
+        if had_dot_git:
             key = (pkg_name, source)
             if key not in reported_dot_git:
                 reported_dot_git.add(key)
@@ -97,30 +216,112 @@ def check_lockfile_git_repo_sha_uniqueness(lockfile_data: dict) -> list[str]:
                     f"non-canonical `.git` suffix in git source for {pkg_name} ({source}); "
                     "remove `.git`"
                 )
-            canonical_path = clean_path[:-4]
-        else:
-            canonical_path = clean_path
 
-        canonical_repo = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{canonical_path}"
+        query = parse_qs(parsed.query)
         sha = parsed.fragment.strip()
         if not sha:
-            rev_values = parse_qs(parsed.query).get("rev", [])
+            rev_values = query.get("rev", [])
             sha = rev_values[0].strip() if rev_values else ""
         if not sha:
             errors.append(f"unpinned git source without commit SHA for {pkg_name} ({source})")
             continue
 
+        tag_values = [value.strip() for value in query.get("tag", []) if value.strip()]
+        tag = tag_values[0] if len(tag_values) == 1 else None
+
         repo_shas.setdefault(canonical_repo, {}).setdefault(sha, set()).add(pkg_name)
+        repo_sha_tags.setdefault(canonical_repo, {}).setdefault(sha, set()).add(tag)
 
     for canonical_repo, sha_map in sorted(repo_shas.items()):
-        if len(sha_map) > 1:
-            details = ", ".join(
-                f"{sha} ({', '.join(sorted(pkgs))})" for sha, pkgs in sorted(sha_map.items())
+        if len(sha_map) <= 1:
+            continue
+
+        if not _is_zero_tolerance_git_repo(canonical_repo) and allowed_tags:
+            tag_to_shas: dict[str, set[str]] = {}
+            all_authorized = True
+            for sha, tags in repo_sha_tags[canonical_repo].items():
+                if not tags or any(
+                    tag is None or (canonical_repo, tag) not in allowed_tags for tag in tags
+                ):
+                    all_authorized = False
+                    break
+                for tag in tags:
+                    assert tag is not None
+                    tag_to_shas.setdefault(tag, set()).add(sha)
+            if all_authorized and all(len(shas) == 1 for shas in tag_to_shas.values()):
+                continue
+
+        details = ", ".join(
+            f"{sha} ({', '.join(sorted(pkgs))})" for sha, pkgs in sorted(sha_map.items())
+        )
+        errors.append(
+            f"git repository {canonical_repo} is pinned to multiple SHAs "
+            f"({len(sha_map)} > 1): {details}"
+        )
+
+    return errors
+
+
+def check_manifest_lockfile_git_rev_parity(
+    manifest_data: dict,
+    lockfile_data: dict,
+) -> list[str]:
+    """Validate that every git `rev` declared in Cargo.toml matches Cargo.lock."""
+    _, pinned_revs = extract_manifest_git_policy(manifest_data)
+    if not pinned_revs:
+        return []
+
+    pkg_repo_shas: dict[tuple[str, str], set[str]] = {}
+    repo_shas: dict[str, set[str]] = {}
+
+    for pkg in lockfile_data.get("package", []):
+        source = pkg.get("source")
+        if not isinstance(source, str) or not source.startswith("git+"):
+            continue
+        pkg_name = str(pkg.get("name", "<unknown>"))
+        raw_url = source[4:]
+        parsed = urlsplit(raw_url)
+        canonical_repo, _ = _canonicalize_git_url(raw_url)
+        sha = parsed.fragment.strip()
+        if not sha:
+            rev_values = parse_qs(parsed.query).get("rev", [])
+            sha = rev_values[0].strip() if rev_values else ""
+        if not sha:
+            continue
+        pkg_repo_shas.setdefault((canonical_repo, pkg_name), set()).add(sha)
+        repo_shas.setdefault(canonical_repo, set()).add(sha)
+
+    errors: list[str] = []
+    seen_errors: set[str] = set()
+    for section, pkg_name, canonical_repo, manifest_rev, required in pinned_revs:
+        lock_shas = pkg_repo_shas.get((canonical_repo, pkg_name), set())
+        if lock_shas:
+            for lock_sha in sorted(lock_shas):
+                if lock_sha != manifest_rev:
+                    msg = (
+                        f"manifest [{section}] {pkg_name} rev {manifest_rev} != "
+                        f"lockfile rev {lock_sha} ({canonical_repo})"
+                    )
+                    if msg not in seen_errors:
+                        seen_errors.add(msg)
+                        errors.append(msg)
+        elif required:
+            msg = (
+                f"manifest [{section}] {pkg_name} rev {manifest_rev} ({canonical_repo}) "
+                "is missing from Cargo.lock"
             )
-            errors.append(
-                f"git repository {canonical_repo} is pinned to multiple SHAs "
-                f"({len(sha_map)} > 1): {details}"
+            if msg not in seen_errors:
+                seen_errors.add(msg)
+                errors.append(msg)
+        elif canonical_repo in repo_shas and manifest_rev not in repo_shas[canonical_repo]:
+            lock_revs = ", ".join(sorted(repo_shas[canonical_repo]))
+            msg = (
+                f"manifest [{section}] {pkg_name} rev {manifest_rev} != "
+                f"lockfile rev {lock_revs} ({canonical_repo})"
             )
+            if msg not in seen_errors:
+                seen_errors.add(msg)
+                errors.append(msg)
 
     return errors
 
@@ -216,6 +417,150 @@ class CargoLockIntegrityTests(unittest.TestCase):
             "Found multi-SHA git pins or non-canonical `.git` URLs in Cargo.lock:\n"
             + "\n".join(errors),
         )
+
+    def test_all_active_cargo_locks_single_sha_per_git_repo_and_manifest_parity(self):
+        active_locks = iter_active_cargo_locks(REPO_ROOT)
+        rel_locks = [lock_path.relative_to(REPO_ROOT).as_posix() for lock_path in active_locks]
+        self.assertGreaterEqual(
+            len(active_locks), 8, f"Expected >= 8 active lockfiles: {rel_locks}"
+        )
+        for required_lock in (
+            "Cargo.lock",
+            "prover/Cargo.lock",
+            "p2p/crates/common/arkhe-zkvm-guest/Cargo.lock",
+        ):
+            self.assertIn(required_lock, rel_locks)
+
+        errors: list[str] = []
+        for lock_path in active_locks:
+            rel_lock = lock_path.relative_to(REPO_ROOT).as_posix()
+            manifest_path = lock_path.with_name("Cargo.toml")
+            if not manifest_path.is_file():
+                errors.append(f"{rel_lock}: missing companion Cargo.toml")
+                continue
+
+            lockfile_data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+            manifest_data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertGreater(
+                len(lockfile_data.get("package", [])),
+                0,
+                f"{rel_lock} contains no [[package]] entries",
+            )
+
+            authorized_patch_tags, _ = extract_manifest_git_policy(manifest_data)
+            for err in check_lockfile_git_repo_sha_uniqueness(
+                lockfile_data,
+                authorized_patch_tags=authorized_patch_tags,
+            ):
+                errors.append(f"{rel_lock}: {err}")
+            for err in check_manifest_lockfile_git_rev_parity(manifest_data, lockfile_data):
+                errors.append(f"{rel_lock}: {err}")
+
+        self.assertEqual(
+            errors,
+            [],
+            "Found git SHA uniqueness, `.git` suffix, or manifest rev parity violations across "
+            "active Cargo.lock files:\n" + "\n".join(errors),
+        )
+
+    def test_multi_tag_patch_policy_and_manifest_rev_parity(self):
+        manifest_with_patches = tomllib.loads(
+            """
+            [package]
+            name = "guest"
+            version = "0.1.0"
+
+            [dependencies]
+            arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "7ea333cf8979b47b8e34f4d5206696229d507df3" }
+
+            [patch.crates-io]
+            sha2 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.10.8-sp1-4.0.0" }
+            sha3 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha3", tag = "patch-sha3-0.10.8-sp1-4.0.0" }
+            """
+        )
+        valid_lock = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "arkhe-pqc-core"
+            version = "0.2.0"
+            source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
+
+            [[package]]
+            name = "sha2"
+            version = "0.10.8"
+            source = "git+https://github.com/sp1-patches/RustCrypto-hashes?tag=patch-sha2-0.10.8-sp1-4.0.0#1f224388fdede7cef649bce0d63876d1a9e3f515"
+
+            [[package]]
+            name = "sha3"
+            version = "0.10.8"
+            source = "git+https://github.com/sp1-patches/RustCrypto-hashes?tag=patch-sha3-0.10.8-sp1-4.0.0#8f6d303c0861ba7e5adcc36207c0f41fe5edaabc"
+            """
+        )
+        authorized_tags, _ = extract_manifest_git_policy(manifest_with_patches)
+        self.assertEqual(
+            check_lockfile_git_repo_sha_uniqueness(
+                valid_lock, authorized_patch_tags=authorized_tags
+            ),
+            [],
+        )
+        self.assertEqual(
+            check_manifest_lockfile_git_rev_parity(manifest_with_patches, valid_lock),
+            [],
+        )
+
+        # Without explicit [patch.crates-io] authorization, multi-tag SHAs must fail.
+        unauthorized_errors = check_lockfile_git_repo_sha_uniqueness(valid_lock)
+        self.assertEqual(len(unauthorized_errors), 1)
+        self.assertIn("RustCrypto-hashes", unauthorized_errors[0])
+
+        # rafael-arkhe/* has zero tolerance even if declared under [patch.crates-io].
+        arkhe_patch_manifest = tomllib.loads(
+            """
+            [patch.crates-io]
+            arkhe-a = { git = "https://github.com/rafael-arkhe/arkhe", tag = "t1" }
+            arkhe-b = { git = "https://github.com/rafael-arkhe/arkhe", tag = "t2" }
+            """
+        )
+        arkhe_multi_tag_lock = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "arkhe-a"
+            version = "0.1.0"
+            source = "git+https://github.com/rafael-arkhe/arkhe?tag=t1#1111111111111111111111111111111111111111"
+
+            [[package]]
+            name = "arkhe-b"
+            version = "0.1.0"
+            source = "git+https://github.com/rafael-arkhe/arkhe?tag=t2#2222222222222222222222222222222222222222"
+            """
+        )
+        arkhe_tags, _ = extract_manifest_git_policy(arkhe_patch_manifest)
+        self.assertEqual(arkhe_tags, set())
+        arkhe_errors = check_lockfile_git_repo_sha_uniqueness(
+            arkhe_multi_tag_lock, authorized_patch_tags=arkhe_tags
+        )
+        self.assertEqual(len(arkhe_errors), 1)
+        self.assertIn("multiple SHAs", arkhe_errors[0])
+
+        # Manifest rev != lockfile rev drift must fail.
+        drifted_lock = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "arkhe-pqc-core"
+            version = "0.2.0"
+            source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
+            """
+        )
+        drift_errors = check_manifest_lockfile_git_rev_parity(manifest_with_patches, drifted_lock)
+        self.assertEqual(len(drift_errors), 1)
+        self.assertIn("7ea333cf8979b47b8e34f4d5206696229d507df3", drift_errors[0])
+        self.assertIn("3ee91a556caa1c2cf21b193ba73d2ec3671de292", drift_errors[0])
 
     def test_rejects_multi_sha_per_git_repo_and_dot_git_suffix(self):
         invalid_sample = tomllib.loads(
