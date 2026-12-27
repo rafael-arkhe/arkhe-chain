@@ -6,9 +6,11 @@
 #include "sequence.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 enum class AllocStatus {
@@ -120,9 +122,8 @@ struct BlockManager : public deepinfer::Lockable {
     BlockManager(int _num_blocks) : num_blocks(_num_blocks), blocks(_num_blocks) {}
 
     void reset() {
-        lock();
+        auto guard = acquire_lock();
         blocks.reset();
-        unlock();
     }
 
     AllocStatus can_allocate_nolock(int to_allocate_blocks) {
@@ -149,9 +150,8 @@ struct BlockManager : public deepinfer::Lockable {
     }
 
     void free_blocks(const std::vector<int> &block_ids) {
-        lock();
+        auto guard = acquire_lock();
         free_blocks_nolock(block_ids);
-        unlock();
     }
 
     void pin_blocks_nolock(const std::vector<int> &block_ids) {
@@ -161,15 +161,13 @@ struct BlockManager : public deepinfer::Lockable {
     }
 
     void pin_blocks(const std::vector<int> &block_ids) {
-        lock();
+        auto guard = acquire_lock();
         pin_blocks_nolock(block_ids);
-        unlock();
     }
 
     void pin_block(int block_id) {
-        lock();
+        auto guard = acquire_lock();
         blocks.pin_block(block_id);
-        unlock();
     }
 
     bool can_allocate_single_nolock() { return blocks.num_free_blocks() >= 1; }
@@ -178,9 +176,13 @@ struct BlockManager : public deepinfer::Lockable {
 
     int get_num_free_blocks() { return blocks.num_free_blocks(); }
 
+    std::unique_lock<std::timed_mutex> acquire_lock() { return acquire_lock_(); }
+
+    std::unique_lock<std::timed_mutex> acquire_lock(std::chrono::milliseconds timeout) { return acquire_lock_(timeout); }
+
     void lock() { lock_(); }
 
-    void unlock() { unlock_(); }
+    void unlock() noexcept { unlock_(); }
 
     int num_blocks;
     Blocks blocks;
