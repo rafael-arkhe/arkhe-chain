@@ -607,7 +607,7 @@ pub fn validate_urdf_mjcf_parity(
     Ok((urdf, mjcf))
 }
 
-/// Valida os artefatos canônicos versionados (`docs/humanoid/humanoid-33dof.urdf` e
+/// Valida os artefatos canônicos versionados (`docs/humanoid/models/humanoid_33dof.urdf` e
 /// `docs/humanoid/models/humanoid_33dof.mjcf`) contra [`ActuatorMap::humanoid_33dof`].
 pub fn validate_canonical_humanoid_33dof_models(
 ) -> Result<(KinematicModelSpec, KinematicModelSpec), Vec<ParityViolation>> {
