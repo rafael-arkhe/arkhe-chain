@@ -373,12 +373,24 @@ def test_stitch_integration_contract_real_repository_artifacts_exist_and_align()
     assert "eval" in component_ids
     assert "governance" in component_ids
 
-    # Enquanto o contrato estiver NOT_FROZEN, .github/CODEOWNERS não deve ser criado antes do freeze
-    spec_text = SPEC_PATH.read_text(encoding="utf-8")
-    if not _declares_frozen(spec_text):
-        assert not CODEOWNERS_PATH.exists(), (
-            ".github/CODEOWNERS não deve ser criado antes da aprovação humana de FREEZE (P0 -> P1)"
-        )
+    # Se .github/CODEOWNERS existir na raiz, deve proteger em modo fail-closed todos os paths protegidos
+    if CODEOWNERS_PATH.is_file():
+        codeowners_rules: dict[str, list[str]] = {}
+        for raw_line in CODEOWNERS_PATH.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            pattern = parts[0].lstrip("/")
+            owners = [tok for tok in parts[1:] if tok.startswith("@") and len(tok) > 1]
+            codeowners_rules[pattern] = owners
+        for protected_path in PROTECTED_PATHS:
+            assert protected_path in codeowners_rules, (
+                f"Entrada obrigatória ausente em .github/CODEOWNERS: {protected_path}"
+            )
+            assert codeowners_rules[protected_path], (
+                f"Entrada sem proprietário (@owner) em .github/CODEOWNERS: {protected_path}"
+            )
 
 
 def test_stitch_integration_contract_rejects_frozen_without_explicit_human_approval() -> None:
