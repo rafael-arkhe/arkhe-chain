@@ -305,6 +305,135 @@ class TestGpuRentalKit(unittest.TestCase):
         with self.assertRaises(runner.ValidationError):
             runner.validate_nsight_profile(bad_ext)
 
+    def test_profile_mode_fails_closed_when_nsight_tools_missing(self) -> None:
+        fake_gpu = {
+            "available": True,
+            "gpus": [
+                {
+                    "name": "NVIDIA A100",
+                    "driver_version": "550.54",
+                    "memory_total_mb": 40960,
+                    "compute_cap": "8.0",
+                }
+            ],
+            "reason": "ok",
+        }
+        with (
+            mock.patch.object(runner, "probe_gpu", return_value=fake_gpu),
+            mock.patch.object(runner.shutil, "which", return_value=None),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.execute("profile", Path(tmp) / "profile", None, None)
+        self.assertIn("FAIL_CLOSED", str(ctx.exception))
+        self.assertIn("ncu", str(ctx.exception))
+        self.assertIn("nsys", str(ctx.exception))
+
+    def test_dry_run_with_nsight_does_not_fail_without_nsight_binaries(self) -> None:
+        with (
+            mock.patch.object(runner.shutil, "which", return_value=None),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            out = Path(tmp) / "dry_nsight"
+            rc = runner.execute("dry-run", out, MANIFEST_EXAMPLE, None, nsight=True)
+            self.assertEqual(rc, 0)
+            summary = json.loads((out / "run-summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["status"], "DRY_RUN_VALIDATED")
+        self.assertTrue(summary["nsight_requested"])
+        self.assertTrue(summary["nsight_skipped_dry_run"])
+
+    def test_profile_mode_executes_ncu_nsys_and_covers_artifacts_in_manifest(self) -> None:
+        fake_gpu = {
+            "available": True,
+            "gpus": [
+                {
+                    "name": "NVIDIA A100",
+                    "driver_version": "550.54",
+                    "memory_total_mb": 40960,
+                    "compute_cap": "8.0",
+                }
+            ],
+            "reason": "ok",
+        }
+        fake_paths = {
+            "nvcc": "/usr/local/cuda/bin/nvcc",
+            "ncu": "/usr/local/cuda/bin/ncu",
+            "nsys": "/usr/local/cuda/bin/nsys",
+        }
+        fake_ncu_csv = (
+            '"ID","Metric Name","Metric Unit","Metric Value"\n'
+            '"0","sm__warps_active.avg.pct_of_peak_sustained_active","%","78.4"\n'
+            '"0","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","66.2"\n'
+            '"0","achieved_tflops","TFLOP/s","142.5"\n'
+            '"0","smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct","%","11.3"\n'
+        )
+        fake_nsys_stats = (
+            "CUDA API Statistics:\n"
+            " Time (%)  Total Time (ns)  Num Calls   Avg (ns)   Med (ns)   Min (ns)   Max (ns)  StdDev (ns)  Name\n"
+            " --------  ---------------  ---------  ---------  ---------  ---------  ---------  -----------  ----\n"
+            "     45.0          125000         25     5000.0     4800.0     4200.0     6100.0        400.0  cudaLaunchKernel\n"
+        )
+
+        def fake_run(cmd: list[str], **kwargs: object) -> mock.Mock:
+            proc = mock.Mock()
+            proc.returncode = 0
+            proc.stderr = ""
+            if cmd[0] == "git":
+                proc.stdout = "abcdef1234567890\n"
+            elif "--version" in cmd:
+                proc.stdout = f"{Path(cmd[0]).name} version 12.4.1\n"
+            elif cmd[0] == fake_paths["ncu"]:
+                out_prefix = Path(cmd[cmd.index("-o") + 1])
+                Path(f"{out_prefix}.ncu-rep").write_bytes(b"NCU-REPORT-FIXTURE")
+                proc.stdout = fake_ncu_csv
+            elif cmd[0] == fake_paths["nsys"]:
+                out_prefix = Path(cmd[cmd.index("-o") + 1])
+                Path(f"{out_prefix}.nsys-rep").write_bytes(b"NSYS-REPORT-FIXTURE")
+                proc.stdout = fake_nsys_stats
+            else:
+                raise AssertionError(f"comando inesperado: {cmd}")
+            return proc
+
+        with (
+            mock.patch.object(runner, "probe_gpu", return_value=fake_gpu),
+            mock.patch.object(
+                runner.shutil, "which", side_effect=lambda name: fake_paths.get(name)
+            ),
+            mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            out = Path(tmp) / "profile_ok"
+            rc = runner.execute(
+                "profile",
+                out,
+                None,
+                None,
+                profile_cmd=["python3", "-c", "print('ok')"],
+            )
+            self.assertEqual(rc, 0)
+            profile = json.loads((out / "nsight-profile.json").read_text(encoding="utf-8"))
+            summary = json.loads((out / "run-summary.json").read_text(encoding="utf-8"))
+            manifest_txt = (out / "MANIFEST.sha256").read_text(encoding="utf-8")
+
+        self.assertEqual(summary["status"], "PROFILE_COMPLETE")
+        self.assertEqual(summary["nsight_profile"], "nsight-profile.json")
+        self.assertEqual(profile["schema"], "arkhe-nsight-profile/v1")
+        self.assertEqual(profile["metrics"]["sm_occupancy_pct"], 78.4)
+        self.assertEqual(profile["metrics"]["dram_throughput_pct"], 66.2)
+        self.assertEqual(profile["metrics"]["achieved_tflops"], 142.5)
+        self.assertEqual(profile["metrics"]["warp_stall_long_scoreboard_pct"], 11.3)
+        self.assertEqual(profile["metrics"]["kernel_launch_overhead_us"], 5.0)
+        self.assertIn("  profile.ncu-rep\n", manifest_txt)
+        self.assertIn("  profile.nsys-rep\n", manifest_txt)
+        self.assertIn("  nsight-profile.json\n", manifest_txt)
+
+    def test_dockerfile_gpu_uses_cuda_devel_with_nsight_packages(self) -> None:
+        dockerfile = (REPO_ROOT / "ops" / "gpu" / "Dockerfile.gpu").read_text(encoding="utf-8")
+        self.assertIn("FROM nvidia/cuda:12.4.1-devel-ubuntu22.04", dockerfile)
+        self.assertNotIn("nvidia/cuda:12.4.1-runtime-ubuntu22.04", dockerfile)
+        self.assertIn("cuda-nsight-compute-12-4", dockerfile)
+        self.assertIn("cuda-nsight-systems-12-4", dockerfile)
+
 
 if __name__ == "__main__":
     unittest.main()
