@@ -36,8 +36,11 @@ pub use ledger::{
 pub use ledger_store::SqliteWalAuditLedgerStore;
 pub use policy::AuthorityPolicyManifest;
 pub use promotion::{
-    compute_weights_hash, PromotionRequest, ReferenceProbePayload, TensorData, WeightPayload,
-    REJECTED_NON_PREDATORY_VIOLATION, REJECTED_PHI_C_INCONCLUSIVE, REJECTED_PHI_C_OUT_OF_BAND,
+    compute_weights_hash, PromotionRequest, ReferenceProbePayload, TensorData, WeightChunkStore,
+    WeightChunkStoreLimits, WeightPayload, DEFAULT_MAX_BYTES_PER_UPLOAD,
+    DEFAULT_MAX_CHUNKS_PER_UPLOAD, DEFAULT_MAX_CONCURRENT_WEIGHT_UPLOADS,
+    DEFAULT_MAX_TOTAL_UPLOAD_BYTES, DEFAULT_WEIGHT_UPLOAD_TTL, REJECTED_NON_PREDATORY_VIOLATION,
+    REJECTED_PHI_C_INCONCLUSIVE, REJECTED_PHI_C_OUT_OF_BAND,
 };
 pub use prover::BftQuorumProofDispatcher;
 pub use quorum::{
