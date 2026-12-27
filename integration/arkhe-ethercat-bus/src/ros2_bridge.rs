@@ -24,6 +24,12 @@ use thiserror::Error;
 /// Idade máxima permitida para comandos entrantes de tópicos ROS 2 (10 ms em nanossegundos).
 pub const MAX_ROS2_COMMAND_AGE_NS: u64 = 10_000_000;
 
+/// TTL uniforme padrão (em milissegundos) para retenção anti-replay de nonces de `ProceedToken`.
+pub const DEFAULT_ROS2_NONCE_TTL_MS: u64 = 1_000;
+
+/// Limite máximo de nonces ativos simultaneamente no cache anti-replay da ponte ROS 2.
+pub const MAX_ACTIVE_ROS2_NONCES: usize = 16_384;
+
 /// Tópico ROS 2 de transformações geométricas (`/tf`).
 pub const TOPIC_TF: &str = "/tf";
 
@@ -126,10 +132,20 @@ pub enum BridgeRejectReason {
     IntentDigestMismatch,
     #[error("ProceedToken expirado (now_ms={now_ms}, expires_at_ms={expires_at_ms})")]
     ExpiredAuthorizationToken { now_ms: u64, expires_at_ms: u64 },
+    #[error(
+        "TTL do ProceedToken excede o TTL uniforme configurado na ponte (now_ms={now_ms}, expires_at_ms={expires_at_ms}, max_ttl_ms={max_ttl_ms})"
+    )]
+    AuthorizationTokenTtlExceeded {
+        now_ms: u64,
+        expires_at_ms: u64,
+        max_ttl_ms: u64,
+    },
     #[error("assinatura Ed25519 do ProceedToken inválida")]
     InvalidAuthorizationToken,
     #[error("nonce {nonce} do ProceedToken já foi consumido (proteção anti-replay)")]
     ReplayedAuthorizationNonce { nonce: u64 },
+    #[error("cache anti-replay de nonces ROS 2 saturado ({active}/{max_entries} entradas ativas)")]
+    NonceCacheSaturated { active: usize, max_entries: usize },
     #[error("E-stop físico ativo no SafetyPlane33Dof (bloqueio irrevogável)")]
     HardwareEStopActive,
     #[error("SafetyPlane33Dof em estado DeEnergized: atuação bloqueada fail-closed")]
@@ -190,6 +206,8 @@ pub struct FailClosedRos2Bridge {
     governance_verifying_key: VerifyingKey,
     safety_plane: SafetyPlane33Dof,
     max_command_age_ns: u64,
+    nonce_ttl_ms: u64,
+    max_active_nonces: usize,
     consumed_nonces: HashSet<u64>,
     published_frames_count: u64,
     accepted_commands_count: u64,
@@ -204,6 +222,8 @@ impl FailClosedRos2Bridge {
             governance_verifying_key,
             safety_plane,
             max_command_age_ns: MAX_ROS2_COMMAND_AGE_NS,
+            nonce_ttl_ms: DEFAULT_ROS2_NONCE_TTL_MS,
+            max_active_nonces: MAX_ACTIVE_ROS2_NONCES,
             consumed_nonces: HashSet::new(),
             published_frames_count: 0,
             accepted_commands_count: 0,
@@ -215,6 +235,33 @@ impl FailClosedRos2Bridge {
     pub fn with_max_command_age_ns(mut self, max_age_ns: u64) -> Self {
         self.max_command_age_ns = max_age_ns.min(MAX_ROS2_COMMAND_AGE_NS);
         self
+    }
+
+    /// Fixa o TTL uniforme (em milissegundos) aplicado aos nonces de `ProceedToken` admitidos pela ponte.
+    pub fn with_nonce_ttl_ms(mut self, nonce_ttl_ms: u64) -> Self {
+        self.nonce_ttl_ms = nonce_ttl_ms;
+        self
+    }
+
+    /// Ajusta o teto de nonces ativos simultaneamente (limitado ao teto de [`MAX_ACTIVE_ROS2_NONCES`]).
+    pub fn with_max_active_nonces(mut self, max_active_nonces: usize) -> Self {
+        self.max_active_nonces = max_active_nonces.min(MAX_ACTIVE_ROS2_NONCES);
+        self
+    }
+
+    /// TTL uniforme (em milissegundos) configurado para retenção de nonces na ponte.
+    pub fn nonce_ttl_ms(&self) -> u64 {
+        self.nonce_ttl_ms
+    }
+
+    /// Limite máximo de nonces ativos simultaneamente no cache anti-replay.
+    pub fn max_active_nonces(&self) -> usize {
+        self.max_active_nonces
+    }
+
+    /// Quantidade atual de nonces ativos retidos no cache anti-replay.
+    pub fn active_nonces_count(&self) -> usize {
+        self.consumed_nonces.len()
     }
 
     /// Acesso somente leitura ao [`SafetyPlane33Dof`] embarcado.
