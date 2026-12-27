@@ -1,7 +1,7 @@
 {
   "schema": "arkhe.establishment.sweepEvidence/1.0",
   "evidenceClass": "EV-14 (candidate)",
-  "sweepScope": "seed×defect (governance substrate: none, strip_ignorance, strip_provenance, skip_review, forge_merkle, stale_lifecycle)",
+  "adv": "ADV-14 (Guarda anti-pickle contra gadgets de desserialização disfarçados)",
   "status": "PASS-CANDIDATE",
   "note": "in-repo sweep evidence; independent replication pending (G5)",
   "source": "POST /api/v12/sweep/run (persisted as v12:lastSweep)",
