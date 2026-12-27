@@ -1489,6 +1489,15 @@ class OperationalEnvelope:
                 reason="invalid_session_identity_binding",
                 invariant="F0-I03",
             )
+        if self.jurisdiction is not None:
+            (validated_jurisdiction,) = _validate_iso3166_alpha2_jurisdictions(
+                [self.jurisdiction],
+                field_name="jurisdiction",
+                error_cls=EnvelopeViolationError,
+                reason="invalid_envelope_jurisdiction",
+                invariant="F0-I07",
+            )
+            object.__setattr__(self, "jurisdiction", validated_jurisdiction)
 
     def envelope_digest(self) -> str:
         """Retorna o digest SHA-256 canônico deste envelope operacional."""
@@ -1517,6 +1526,8 @@ class OperationalEnvelope:
             payload["require_inner_probing"] = True
         if self.session_identity is not None:
             payload["session_identity_digest"] = self.session_identity.binding_digest()
+        if self.jurisdiction is not None:
+            payload["jurisdiction"] = self.jurisdiction
         return sha256_canonical(payload)
 
 
@@ -6497,6 +6508,21 @@ def verify_capability_token(
                 f"Ação '{action}' no token não é permitida pela RootPolicy.",
                 reason="action_outside_root_policy",
             )
+    if jurisdiction is not None:
+        (validated_jurisdiction,) = _validate_iso3166_alpha2_jurisdictions(
+            [jurisdiction],
+            field_name="jurisdiction",
+            error_cls=CapabilityViolationError,
+            reason="invalid_jurisdiction",
+            invariant="F0-I07",
+        )
+        if validated_jurisdiction not in root_policy.jurisdictions:
+            raise CapabilityViolationError(
+                f"Jurisdição '{validated_jurisdiction}' não é autorizada pela RootPolicy "
+                f"({root_policy.jurisdictions!r}).",
+                reason="jurisdiction_outside_root_policy",
+                invariant="F0-I07",
+            )
     detected_stage = _detect_asi_promotion_stage(
         target_stage=token.promotion_stage,
         scopes=token.allowed_scopes,
@@ -7797,6 +7823,47 @@ class OperationalGovernanceController:
                 f"Ambiente '{request.environment}' não é qualificado pela RootPolicy.",
                 reason="unqualified_environment",
             )
+        target_jurisdiction = jurisdiction if jurisdiction is not None else request.jurisdiction
+        validated_target_jurisdiction: str | None = None
+        if target_jurisdiction is not None:
+            (validated_target_jurisdiction,) = _validate_iso3166_alpha2_jurisdictions(
+                [target_jurisdiction],
+                field_name="jurisdiction",
+                error_cls=CapabilityViolationError,
+                reason="invalid_jurisdiction",
+                invariant="F0-I07",
+            )
+        validated_envelope_jurisdiction: str | None = None
+        if envelope.jurisdiction is not None:
+            (validated_envelope_jurisdiction,) = _validate_iso3166_alpha2_jurisdictions(
+                [envelope.jurisdiction],
+                field_name="envelope.jurisdiction",
+                error_cls=EnvelopeViolationError,
+                reason="invalid_envelope_jurisdiction",
+                invariant="F0-I07",
+            )
+        if (
+            validated_target_jurisdiction is not None
+            and validated_envelope_jurisdiction is not None
+            and validated_target_jurisdiction != validated_envelope_jurisdiction
+        ):
+            raise EnvelopeViolationError(
+                f"Jurisdição '{validated_target_jurisdiction}' diverge da jurisdição do envelope "
+                f"('{validated_envelope_jurisdiction}').",
+                reason="envelope_jurisdiction_mismatch",
+                invariant="F0-I07",
+            )
+        effective_jurisdiction = validated_target_jurisdiction or validated_envelope_jurisdiction
+        if (
+            effective_jurisdiction is not None
+            and effective_jurisdiction not in self._root_policy.jurisdictions
+        ):
+            raise CapabilityViolationError(
+                f"Jurisdição '{effective_jurisdiction}' não é autorizada pela RootPolicy "
+                f"({self._root_policy.jurisdictions!r}).",
+                reason="jurisdiction_outside_root_policy",
+                invariant="F0-I07",
+            )
         if request.scope != envelope.scope:
             raise EnvelopeViolationError(
                 f"Escopo '{request.scope}' diverge do escopo do envelope ('{envelope.scope}').",
@@ -8509,6 +8576,11 @@ class OperationalGovernanceController:
             promotion_gate=request.promotion_gate,
             expected_manifest_digest=(
                 request.manifest.artifact_digest() if request.promotion_gate is not None else None
+            ),
+            jurisdiction=(
+                request.jurisdiction
+                if request.jurisdiction is not None
+                else request.envelope.jurisdiction
             ),
         )
         token = request.capability_token
