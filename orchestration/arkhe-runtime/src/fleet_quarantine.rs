@@ -18,7 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
-use crate::effect_ledger::{EffectLedgerState, QuarantineLedgerStore};
+use crate::effect_ledger::{
+    normalize_target_instance_id, EffectLedgerState, QuarantineLedgerStore,
+};
 use crate::federation::quarantine_order_to_snapshot;
 
 /// Limite estrito de fração de época em ponto fixo (`1e6 = 1.0` época): quarentena deve
@@ -320,6 +322,14 @@ fn is_lower_hex_64(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
 }
 
 /// Calcula o digest SHA-256 determinístico de um [`VirtaxKvmEnvelope`].
@@ -702,12 +712,13 @@ impl IFleetQuarantine for QuarantineController {
         &self,
         request: FleetQuarantineRequest,
     ) -> Result<FleetQuarantineReceipt, FleetQuarantineError> {
-        if request.instance_id.trim().is_empty() {
-            return Err(FleetQuarantineError::InvalidInput {
-                field: "instance_id",
-                reason: "instance_id não pode ser vazio".into(),
-            });
-        }
+        let normalized_instance_id =
+            normalize_target_instance_id(&request.instance_id).map_err(|err| {
+                FleetQuarantineError::InvalidInput {
+                    field: "instance_id",
+                    reason: err.to_string(),
+                }
+            })?;
         if request.order_id.trim().is_empty() {
             return Err(FleetQuarantineError::InvalidInput {
                 field: "order_id",
@@ -732,7 +743,7 @@ impl IFleetQuarantine for QuarantineController {
 
         // 1. Preservar snapshot forense em L3 antes do isolamento efetivo.
         let forensic_snapshot = self.forensic_store.preserve(
-            &request.instance_id,
+            &normalized_instance_id,
             request.epoch_id,
             request.elapsed_epoch_fraction_e6,
             &request.forensic_state_digest_hex,
@@ -742,7 +753,7 @@ impl IFleetQuarantine for QuarantineController {
         // 2. Isolar credenciais P2P, MCP e on-chain.
         let isolated = self
             .isolator
-            .isolate(&request.instance_id, &request.credentials);
+            .isolate(&normalized_instance_id, &request.credentials);
 
         let budget_exceeded = request.elapsed_epoch_fraction_e6 >= MAX_QUARANTINE_EPOCH_FRACTION_E6;
         let seam_emergency = request
@@ -785,9 +796,10 @@ impl IFleetQuarantine for QuarantineController {
             "plane:onchain".to_owned(),
         ];
         self.ledger
-            .prepare(
+            .prepare_for_instance(
                 quarantine_order_to_snapshot(&order),
                 required_planes.clone(),
+                Some(normalized_instance_id.clone()),
                 request.requested_at_unix,
             )
             .map_err(|e| FleetQuarantineError::LedgerFailure(e.to_string()))?;
@@ -820,7 +832,7 @@ impl IFleetQuarantine for QuarantineController {
         } else {
             let recon_reason = format!(
                 "FAIL_CLOSED: quarentena incompleta (instancia={}, pendencias=[{}])",
-                request.instance_id,
+                normalized_instance_id,
                 pending_planes.join(",")
             );
             self.ledger
@@ -844,7 +856,7 @@ impl IFleetQuarantine for QuarantineController {
         };
 
         let receipt_digest_hex = compute_quarantine_receipt_digest(
-            &request.instance_id,
+            &normalized_instance_id,
             &request.order_id,
             verdict,
             final_state,
@@ -854,7 +866,7 @@ impl IFleetQuarantine for QuarantineController {
         );
 
         let receipt = FleetQuarantineReceipt {
-            instance_id: request.instance_id.clone(),
+            instance_id: normalized_instance_id.clone(),
             order_id: request.order_id,
             verdict,
             effect_ledger_state: final_state,
@@ -868,7 +880,7 @@ impl IFleetQuarantine for QuarantineController {
             receipt_digest_hex,
         };
 
-        self.record_quarantine_receipt(&request.instance_id, receipt.clone())?;
+        self.record_quarantine_receipt(&normalized_instance_id, receipt.clone())?;
 
         if budget_exceeded {
             return Err(FleetQuarantineError::EpochBudgetExceeded {
@@ -1040,26 +1052,31 @@ impl IFleetQuarantine for QuarantineController {
     }
 
     fn is_instance_quarantined(&self, instance_id: &str) -> bool {
-        if self
-            .quarantined_instances
-            .lock()
-            .map(|g| g.contains_key(instance_id))
-            .unwrap_or(false)
-        {
+        let Ok(normalized) = normalize_target_instance_id(instance_id) else {
+            // Fail-closed: identificador inválido ou vazio nunca é considerado saudável.
             return true;
+        };
+        match self.quarantined_instances.lock() {
+            Ok(guard) => {
+                if guard.contains_key(&normalized) {
+                    return true;
+                }
+            }
+            Err(_) => {
+                // Fail-closed: lock interno envenenado.
+                return true;
+            }
         }
-        // Fail-closed: também verifica entradas pendentes de reconciliação no ledger durável.
+        // Fail-closed: consulta o índice exato do ledger durável (inclui estados não terminais
+        // e Commit não expirado; erros de I/O, corrupção ou lock envenenado retornam `true`).
         self.ledger
-            .pending_reconciliation_entries()
-            .map(|entries| {
-                entries.iter().any(|e| {
-                    e.order.reason.contains(instance_id) || e.order_id.contains(instance_id)
-                })
-            })
+            .active_entries_for_instance(&normalized, current_unix_secs())
+            .map(|entries| !entries.is_empty())
             .unwrap_or(true)
     }
 
     fn get_forensic_snapshot(&self, instance_id: &str) -> Option<ForensicSnapshotL3> {
-        self.forensic_store.latest(instance_id)
+        let normalized = normalize_target_instance_id(instance_id).ok()?;
+        self.forensic_store.latest(&normalized)
     }
 }

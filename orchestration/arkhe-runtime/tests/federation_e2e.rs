@@ -6884,6 +6884,7 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
             signature_hex: "cc".repeat(64),
             ood_hold_state: 0,
         },
+        target_instance_id: None,
         receipt_digest: None,
         reason: None,
         updated_at_unix: 1_700_000_000,
