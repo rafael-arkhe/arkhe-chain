@@ -1275,17 +1275,23 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py::ModelArtifactManifest",
             "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::UnixSocketKillSwitchProvider",
             "kernel/arkhe-kernel/src/broker_sqlite.rs::GlobalKillSwitchState",
+            "cognition/arkhe-runtime/arkhe_runtime/jinja_ssti_guard.py::validate_jinja_template",
+            "evidence/arkhe-evidential-daemon/src/server.rs::read_bounded_ipc_line",
+            "integration/arkhe-ethercat-bus/src/daemon.rs::read_bounded_ipc_line",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "governance/arkhe-governance/src/authority_snapshot.rs::GovernanceAuthoritySnapshot",
             "kernel/arkhe-core/src/workload_identity.rs::SessionIdentityBinding",
             "orchestration/arkhe-runtime/src/emergent_aggregator.rs::resume_chain_state",
             "ops/merge_gate/readonly_actiongate.py::evaluate_merge_gate",
+            "kernel/arkhe-core/src/egress.rs::validate_rpc_or_http_endpoint",
+            "orchestration/arkhe-lease-distributor/src/lib.rs::MAX_LEASE_HTTP_RESPONSE_BYTES",
         ),
     }
     expected_new_external_by_doc: dict[str, tuple[str, ...]] = {
         "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
             "quadratic-agi/packages/agi-core/src/agi_core/graph_contract.py::from_dict",
+            "quadratic-agi/packages/agi-core/src/agi_core/mcp_browser_sidecar.py::BrowserSandboxSidecarEngine",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::JsonRpcClient",
@@ -1297,15 +1303,15 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
     assert stride.ALLOWED_MANIFEST_ENUM_KEYS == frozenset(
         {"ring", "repo", "surface", "zero_trust_boundary", "symbol_kind"}
     )
-    assert stride.ALLOWED_BOUNDARY_ENTRY_KEYS == frozenset(
+    assert stride.ALLOWED_MANIFEST_BOUNDARY_KEYS == frozenset(
         {"id", "ring", "repo", "surface", "zero_trust_boundary", "path", "symbol", "symbol_kind"}
     )
     declared_ids = {
         entry["id"] for entry in manifest.get("boundaries", []) if isinstance(entry, dict)
     }
-    expected_sb_ids = {f"SB-{num:03d}" for num in range(75, 83)}
+    expected_sb_ids = {f"SB-{num:03d}" for num in range(75, 89)}
     assert expected_sb_ids.issubset(declared_ids), (
-        f"Manifesto omitiu IDs obrigatórios SB-075..SB-082: {sorted(expected_sb_ids - declared_ids)}"
+        f"Manifesto omitiu IDs obrigatórios SB-075..SB-088: {sorted(expected_sb_ids - declared_ids)}"
     )
 
     local_anchors, external_anchors = stride.load_required_surface_anchors(ROOT)

@@ -96,7 +96,7 @@ ALLOWED_MANIFEST_ENUM_KEYS: frozenset[str] = frozenset(
         "symbol_kind",
     }
 )
-ALLOWED_BOUNDARY_ENTRY_KEYS: frozenset[str] = frozenset(
+ALLOWED_MANIFEST_BOUNDARY_KEYS: frozenset[str] = frozenset(
     {
         "id",
         "ring",
@@ -223,14 +223,15 @@ def load_security_boundaries_manifest(
             ],
         )
 
-    unknown_root_keys = sorted(set(payload) - ALLOWED_MANIFEST_ROOT_KEYS)
+    unknown_root_keys = sorted(set(payload.keys()) - ALLOWED_MANIFEST_ROOT_KEYS)
     if unknown_root_keys:
         findings.append(
             Finding(
                 code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
                 path=rel_manifest,
                 message=(
-                    f"Chaves raiz desconhecidas no manifesto de fronteiras: {unknown_root_keys}."
+                    "Chaves desconhecidas na raiz do manifesto (schema fechado F0.1): "
+                    f"{unknown_root_keys}."
                 ),
             )
         )
@@ -264,14 +265,15 @@ def load_security_boundaries_manifest(
             )
         )
     else:
-        unknown_enum_keys = sorted(set(enums) - ALLOWED_MANIFEST_ENUM_KEYS)
+        unknown_enum_keys = sorted(set(enums.keys()) - ALLOWED_MANIFEST_ENUM_KEYS)
         if unknown_enum_keys:
             findings.append(
                 Finding(
                     code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
                     path=rel_manifest,
                     message=(
-                        f"Chaves desconhecidas em `enums` do manifesto de fronteiras: {unknown_enum_keys}."
+                        "Chaves desconhecidas em `enums` (schema fechado F0.1): "
+                        f"{unknown_enum_keys}."
                     ),
                 )
             )
@@ -345,13 +347,16 @@ def load_security_boundaries_manifest(
                 )
             seen_ids.add(entry_id)
 
-        unknown_entry_keys = sorted(set(entry) - ALLOWED_BOUNDARY_ENTRY_KEYS)
+        unknown_entry_keys = sorted(set(entry.keys()) - ALLOWED_MANIFEST_BOUNDARY_KEYS)
         if unknown_entry_keys:
             findings.append(
                 Finding(
                     code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
                     path=rel_manifest,
-                    message=f"{label}: chaves desconhecidas na entrada de fronteira: {unknown_entry_keys}.",
+                    message=(
+                        f"{label}: chaves desconhecidas no objeto de fronteira "
+                        f"(schema fechado F0.1): {unknown_entry_keys}."
+                    ),
                 )
             )
 

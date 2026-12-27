@@ -2027,17 +2027,18 @@ def audit_pr_security_template(root: Path, *, base: Path | None = None) -> list[
 
 
 def audit_security_boundaries_manifest(root: Path, *, base: Path | None = None) -> list[Finding]:
-    """Audita em modo fail-closed o manifesto declarativo delegando para a fonte única em check_stride_threat_models."""
+    """Audita em modo fail-closed o manifesto declarativo delegando para `load_security_boundaries_manifest`."""
     base_dir = root if base is None else base
+    manifest_path = root / SECURITY_BOUNDARIES_MANIFEST_REL_PATH
+    rel_manifest = _rel(manifest_path, base_dir)
     _, _, manifest_findings = check_stride_threat_models.load_security_boundaries_manifest(root)
-    rel_manifest = _rel(root / SECURITY_BOUNDARIES_MANIFEST_REL_PATH, base_dir)
     findings: list[Finding] = [
         Finding(
-            code=item.code,
-            path=rel_manifest if item.path == SECURITY_BOUNDARIES_MANIFEST_REL_PATH else item.path,
-            message=item.message,
+            f.code,
+            rel_manifest if f.path == SECURITY_BOUNDARIES_MANIFEST_REL_PATH else f.path,
+            f.message,
         )
-        for item in manifest_findings
+        for f in manifest_findings
     ]
 
     matrix_path = root / ZERO_TRUST_MATRIX_REL_PATH

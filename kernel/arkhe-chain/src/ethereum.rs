@@ -54,10 +54,13 @@ pub(crate) fn build_hardened_rpc_client(
         let cert = reqwest::Certificate::from_pem(ca_bytes)
             .or_else(|_| reqwest::Certificate::from_der(ca_bytes))
             .map_err(|_| ChainError::RpcAuth)?;
-        arkhe_core::egress::hardened_http_client_builder(timeout, connect_timeout, true)
-            .add_root_certificate(cert)
-            .build()
-            .map_err(|_| ChainError::RpcUnavailable)
+        arkhe_core::egress::build_hardened_http_client_with_root_ca(
+            timeout,
+            connect_timeout,
+            true,
+            Some(cert),
+        )
+        .map_err(|_| ChainError::RpcUnavailable)
     } else {
         arkhe_core::egress::build_hardened_http_client(timeout, connect_timeout, true)
             .map_err(|_| ChainError::RpcUnavailable)
@@ -1042,12 +1045,12 @@ pub(crate) fn post_json_with_config(
         None
     };
 
-    let addrs: Vec<std::net::SocketAddr> = (bare_host, port)
+    let resolved_addrs: Vec<std::net::SocketAddr> = (bare_host, port)
         .to_socket_addrs()
         .map_err(|_| ChainError::RpcUnavailable)?
         .collect();
     let addrs = arkhe_core::egress::SafeEgressResolver::new(true)
-        .validate_addrs(addrs)
+        .validate_addrs(resolved_addrs)
         .map_err(|_| ChainError::RpcUnavailable)?;
     let mut stream_opt = None;
     let mut last_timed_out = false;
@@ -1796,7 +1799,11 @@ mod tests {
             "ftp://127.0.0.1:8545",
             "http://rpc.example.com",
             "http://10.0.0.1:8545",
+            "https://10.0.0.1:8545",
             "https://10.0.0.1",
+            "https://172.16.0.1:8545",
+            "https://192.168.1.1:8545",
+            "https://100.64.0.1:8545",
             "https://100.64.0.1",
             "https://[fc00::1]",
             "https://[fd00:ec2::254]",
@@ -1807,7 +1814,11 @@ mod tests {
             "https://169.254.169.254",
             "http://[fe80::1]:8545",
             "https://[fe80::1]:8545",
+            "https://[fc00::1]:8545",
+            "https://[fd00:ec2::254]:8545",
             "http://[::ffff:169.254.169.254]:8545",
+            "https://[::ffff:10.0.0.1]:8545",
+            "https://metadata.google.internal/computeMetadata/v1/",
             "http://127.0.0.1:8545/path\r\nX-Injected: 1",
         ] {
             assert_eq!(
@@ -1862,11 +1873,13 @@ mod tests {
             "URL com user:pass@ não pode abrir conexão TCP"
         );
 
-        // 2. Rejeita URLs remotas sem TLS, CRLF, RFC1918/CGNAT/ULA e IPs link-local / metadados sem conectar.
+        // 2. Rejeita URLs remotas sem TLS, CRLF, RFC1918/CGNAT/ULA e IPs/hosts link-local / metadados sem conectar.
         for bad_url in [
             "http://rpc.example.com",
             "https://user:pass@rpc.example.com",
+            "https://10.0.0.1:8545",
             "https://10.0.0.1",
+            "https://100.64.0.1:8545",
             "https://100.64.0.1",
             "https://[fc00::1]",
             "https://[fd00:ec2::254]",
@@ -1874,7 +1887,10 @@ mod tests {
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254",
             "http://[fe80::1]:8545",
+            "https://[fc00::1]:8545",
+            "https://[fd00:ec2::254]:8545",
             "http://[::ffff:169.254.169.254]:8545",
+            "https://metadata.google.internal/computeMetadata/v1/",
             "http://127.0.0.1:8545/path\r\nX-Injected: 1",
             "ftp://127.0.0.1:8545",
         ] {
@@ -2016,5 +2032,26 @@ mod tests {
             .expect("payload de 1,5 MiB deve ser aceito dentro do teto de 2 MiB");
         ok_handle.join().expect("join 1.5MiB");
         assert!(raw.ends_with(r#"{"ok":true}"#));
+
+        // 6. Confirma que build_hardened_rpc_client usa SafeEgressResolver (fail-closed na resolução DNS).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let client = build_hardened_rpc_client(DEFAULT_RPC_REQUEST_TIMEOUT, None)
+                .expect("build_hardened_rpc_client deve construir cliente endurecido");
+            let err = client
+                .get("https://metadata.google.internal/computeMetadata/v1/")
+                .send()
+                .await
+                .expect_err(
+                    "build_hardened_rpc_client deve bloquear metadata via SafeEgressResolver",
+                );
+            assert!(
+                format!("{err:?}").contains("bloqueado na resolução DNS"),
+                "bloqueio de metadata deve partir de SafeEgressResolver (err={err:?})"
+            );
+        });
     }
 }
