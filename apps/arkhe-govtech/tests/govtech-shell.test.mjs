@@ -3476,3 +3476,80 @@ test('test_govtech_queue_local_filters_and_linear_grouping', () => {
     'GovQueue não deve usar data.cases.filter/some nem data.agencies.find inline',
   );
 });
+
+test('govtech_filtered_empty_states_expose_clear_filters_cta', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+
+  // 1. Contrato de callback onClearFilters em GovExecution com fallback O(1) para onQueryChange?.('')
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  const controlsStart = operationsSrc.indexOf('const controls =');
+  assert.ok(execStart !== -1 && controlsStart > execStart, 'GovExecution deve existir antes de controls em govtech-operations.tsx');
+  const govExecSrc = operationsSrc.slice(execStart, controlsStart);
+
+  assert.match(
+    govExecSrc,
+    /onClearFilters\?:\s*\(\)\s*=>\s*void/,
+    'GovExecution deve declarar callback opcional onClearFilters?: () => void',
+  );
+  assert.match(
+    govExecSrc,
+    /const clearExecutionFilters = \(\) => \{[\s\S]*?if \(onClearFilters\)\s*\{[\s\S]*?onClearFilters\(\);[\s\S]*?return;[\s\S]*?\}[\s\S]*?onQueryChange\?\.\(''\);[\s\S]*?\};/,
+    "GovExecution deve definir clearExecutionFilters delegando para onClearFilters com fallback onQueryChange?.('')",
+  );
+  assert.match(
+    appSrc,
+    /<GovExecution[\s\S]*?onClearFilters=\{\(\) => updateQuery\(\{\s*tab:\s*'execution',\s*execQ:\s*''\s*\},\s*'replace'\)\}[\s\S]*?\/>/,
+    'GovtechApp deve passar onClearFilters para GovExecution limpando execQ com replace',
+  );
+
+  // 2. Processos (govtech-app.tsx): empty state filtrado expõe botão Limpar filtros via clearCaseFilters
+  const listMatch = appSrc.match(/const list = \(limit\?: number\) => \{[\s\S]*?\n  return <div className="gov-app">/);
+  assert.ok(listMatch, 'list() deve existir em components/govtech-app.tsx');
+  const listSrc = listMatch[0];
+
+  assert.match(
+    appSrc,
+    /const clearCaseFilters = \(\) => updateQuery\(\{\s*tab:\s*'cases',\s*q:\s*'',\s*agency:\s*DEFAULT_GOVTECH_FILTER_ALL,\s*status:\s*DEFAULT_GOVTECH_FILTER_ALL\s*\},\s*'replace'\);/,
+    'GovtechApp deve definir clearCaseFilters reutilizando updateQuery com replace',
+  );
+  assert.match(
+    listSrc,
+    /<div className="gov-empty">[\s\S]*?loadedCases\.length > 0 && hasCaseFilters && <button type="button" className="gov-secondary" onClick=\{clearCaseFilters\}><X size=\{14\} aria-hidden="true" \/>Limpar filtros<\/button>[\s\S]*?<\/div>/,
+    'Empty state filtrado de Processos deve renderizar botão Limpar filtros condicionado a loadedCases.length > 0 && hasCaseFilters',
+  );
+
+  // 3. Evidências (govtech-app.tsx): empty state filtrado substitui texto estático sem CTA por botão Limpar filtros
+  const evidenceStart = appSrc.indexOf("{tab === 'evidence'");
+  const connectorsStart = appSrc.indexOf("{tab === 'connectors'");
+  assert.ok(evidenceStart !== -1 && connectorsStart > evidenceStart, 'Aba evidence deve existir antes de connectors em govtech-app.tsx');
+  const evidenceSrc = appSrc.slice(evidenceStart, connectorsStart);
+
+  assert.match(
+    evidenceSrc,
+    /\{!filteredEvents\.length && <div className="gov-empty"><p>\{data\.events\.length \? 'Nenhum evento corresponde aos filtros aplicados\.' : 'A primeira proposta inicia sua trilha de evidência\.'\}<\/p>\{data\.events\.length > 0 && hasEvidenceFilters && <button type="button" className="gov-secondary" onClick=\{\(\) => updateQuery\(\{\s*tab:\s*'evidence',\s*evQ:\s*'',\s*evAction:\s*DEFAULT_GOVTECH_FILTER_ALL\s*\},\s*'replace'\)\}><X size=\{14\} aria-hidden="true" \/>Limpar filtros<\/button>\}<\/div>\}/,
+    'Empty state filtrado de Evidências deve renderizar botão Limpar filtros condicionado a data.events.length > 0 && hasEvidenceFilters',
+  );
+  assert.doesNotMatch(
+    evidenceSrc,
+    /<div className="gov-empty">\{data\.events\.length \? 'Nenhum evento corresponde aos filtros aplicados\.' : 'A primeira proposta inicia sua trilha de evidência\.'\}<\/div>/,
+    'Empty state de Evidências não deve manter texto estático sem CTA Limpar filtros',
+  );
+
+  // 4. Execuções (govtech-operations.tsx): empty state filtrado expõe botão Limpar filtros sem afetar o empty state inicial
+  assert.match(
+    govExecSrc,
+    /\{receipts\.length > 0 && !filteredReceipts\.length && <div className="gov-empty"><Fingerprint size=\{30\} \/><h3>Nenhum recibo corresponde aos filtros aplicados<\/h3><p>Ajuste ou limpe a busca para visualizar os recibos do journal local\.<\/p>\{hasExecutionFilter && <button type="button" className="gov-secondary" onClick=\{clearExecutionFilters\}><X size=\{14\} aria-hidden="true" \/>Limpar filtros<\/button>\}<\/div>\}/,
+    'Empty state filtrado de Execuções deve renderizar botão Limpar filtros via clearExecutionFilters',
+  );
+  assert.doesNotMatch(
+    govExecSrc,
+    /<h3>Nenhum recibo corresponde aos filtros aplicados<\/h3><p>Ajuste ou limpe a busca para visualizar os recibos do journal local\.<\/p><\/div>/,
+    'Empty state filtrado de Execuções não deve encerrar sem o CTA Limpar filtros',
+  );
+  assert.match(
+    govExecSrc,
+    /\{!receipts\.length && <div className="gov-empty"><Fingerprint size=\{30\} \/><h3>O journal aguarda a primeira operação<\/h3><p>Revise e autorize uma proposta antes da execução local\.<\/p><\/div>\}/,
+    'Empty state inicial de Execuções (sem recibos) não deve renderizar CTA Limpar filtros',
+  );
+});
