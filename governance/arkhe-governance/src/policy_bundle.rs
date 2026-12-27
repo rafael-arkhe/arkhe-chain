@@ -455,14 +455,85 @@ impl std::error::Error for TrustRegistryError {}
 impl GovernanceTrustRegistry {
     /// Identidade canônica BLAKE3 do Trust Registry cobrindo cabeçalho e todas as chaves.
     pub fn digest(&self) -> Digest32 {
-        Digest32::ZERO
+        let keys: Vec<_> = self
+            .keys
+            .iter()
+            .map(|key| {
+                serde_json::json!({
+                    "key_id": key.key_id,
+                    "public_key": key.public_key,
+                    "active": if key.active { "true" } else { "false" },
+                    "policy_ids": key.policy_ids,
+                    "valid_from_ms": key.valid_from_ms,
+                    "valid_until_ms": key.valid_until_ms,
+                    "org_id": key.org_id,
+                    "custody_model": key.custody_model,
+                    "jurisdiction": key.jurisdiction,
+                })
+            })
+            .collect();
+        Digest32::blake3(
+            b"AKG:TRIAGE:GOVERNANCE-REGISTRY:v2\0",
+            &arkhe_core::canonical::encode_value(&serde_json::json!({
+                "version": self.version,
+                "registry_id": self.registry_id,
+                "threshold": self.threshold,
+                "min_distinct_orgs": self.min_distinct_orgs,
+                "min_distinct_jurisdictions": self.min_distinct_jurisdictions,
+                "revocation_epoch": self.revocation_epoch,
+                "snapshot_ttl_seconds": self.snapshot_ttl_seconds,
+                "keys": keys,
+            })),
+        )
     }
 
     /// Valida invariantes estruturais do registro e de todas as suas chaves (fail-closed).
     pub fn validate(&self) -> Result<(), TrustRegistryError> {
-        Err(TrustRegistryError::InvalidRegistry(
-            "contract stub: validation not yet implemented".into(),
-        ))
+        if self.version != TRUST_REGISTRY_SCHEMA_VERSION
+            || self.registry_id.trim().is_empty()
+            || self.registry_id.len() > 128
+            || self.threshold < 2
+            || usize::from(self.threshold) > self.keys.len()
+            || self.keys.len() > 32
+            || self.min_distinct_orgs == 0
+            || self.min_distinct_orgs > self.keys.len() as u32
+            || self.min_distinct_jurisdictions > self.keys.len() as u32
+            || self.snapshot_ttl_seconds == 0
+        {
+            return Err(TrustRegistryError::InvalidRegistry(
+                "registry requires version 2, at least two distinct governance keys, valid quorum/diversity bounds, and positive snapshot TTL".into(),
+            ));
+        }
+        for (i, key) in self.keys.iter().enumerate() {
+            let public = VerifyingKey::from_bytes(&key.public_key)
+                .map_err(|_| TrustRegistryError::InvalidKey("invalid Ed25519 public key".into()))?;
+            if key.key_id.trim().is_empty()
+                || key.key_id.len() > 128
+                || key.org_id.trim().is_empty()
+                || key.org_id.trim() != key.org_id
+                || key.org_id.len() > 128
+                || key.jurisdiction.trim().is_empty()
+                || key.jurisdiction.trim() != key.jurisdiction
+                || key.jurisdiction.len() > 64
+                || public.is_weak()
+                || key.policy_ids.is_empty()
+                || key.policy_ids.len() > 32
+                || key
+                    .policy_ids
+                    .iter()
+                    .any(|id| id.trim().is_empty() || id.len() > 128)
+                || key.valid_from_ms < 0
+                || key.valid_until_ms <= key.valid_from_ms
+                || self.keys[..i]
+                    .iter()
+                    .any(|other| other.key_id == key.key_id || other.public_key == key.public_key)
+            {
+                return Err(TrustRegistryError::InvalidKey(
+                    "duplicate, weak, unscoped or invalid registry key".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Verifica quórum de assinaturas Ed25519 impondo simultaneamente `threshold`,
@@ -471,20 +542,112 @@ impl GovernanceTrustRegistry {
     #[allow(clippy::too_many_arguments)]
     pub fn verify_quorum<F>(
         &self,
-        _approvals: &[GovernanceApproval],
-        _policy_id: &str,
-        _pinned_registry_digest: Digest32,
-        _pinned_min_epoch: u64,
-        _snapshot_issued_at: i64,
-        _now: i64,
-        _signing_bytes_for_key: F,
+        approvals: &[GovernanceApproval],
+        policy_id: &str,
+        pinned_registry_digest: Digest32,
+        pinned_min_epoch: u64,
+        snapshot_issued_at: i64,
+        now: i64,
+        signing_bytes_for_key: F,
     ) -> Result<VerifiedQuorum, TrustRegistryError>
     where
         F: Fn(&str) -> Vec<u8>,
     {
-        Err(TrustRegistryError::InvalidRegistry(
-            "contract stub: quorum verification not yet implemented".into(),
-        ))
+        self.validate()?;
+        if pinned_registry_digest == Digest32::ZERO || self.digest() != pinned_registry_digest {
+            return Err(TrustRegistryError::RegistryDigestMismatch);
+        }
+        if self.revocation_epoch < pinned_min_epoch {
+            return Err(TrustRegistryError::StaleRevocationEpoch {
+                pinned_min_epoch,
+                found: self.revocation_epoch,
+            });
+        }
+        let ttl_secs = i64::try_from(self.snapshot_ttl_seconds)
+            .map_err(|_| TrustRegistryError::InvalidSnapshotWindow)?;
+        if snapshot_issued_at < 0 || now < snapshot_issued_at {
+            return Err(TrustRegistryError::InvalidSnapshotWindow);
+        }
+        let snapshot_expires_at = snapshot_issued_at
+            .checked_add(ttl_secs)
+            .ok_or(TrustRegistryError::InvalidSnapshotWindow)?;
+        if now > snapshot_expires_at {
+            return Err(TrustRegistryError::SnapshotExpired {
+                now,
+                expires_at: snapshot_expires_at,
+            });
+        }
+        if approvals.len() < usize::from(self.threshold) || approvals.len() > self.keys.len() {
+            return Err(TrustRegistryError::QuorumNotMet {
+                required: self.threshold,
+                found: approvals.len(),
+            });
+        }
+
+        let now_ms = now
+            .checked_mul(1_000)
+            .ok_or(TrustRegistryError::InvalidSnapshotWindow)?;
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut distinct_orgs = std::collections::HashSet::new();
+        let mut distinct_jurisdictions = std::collections::HashSet::new();
+        let mut approval_valid_until_ms = i64::MAX;
+
+        for approval in approvals {
+            if !seen_keys.insert(approval.key_id.as_str()) {
+                return Err(TrustRegistryError::DuplicateSigner(approval.key_id.clone()));
+            }
+            let root = self
+                .keys
+                .iter()
+                .find(|key| key.key_id == approval.key_id)
+                .ok_or_else(|| TrustRegistryError::UnknownSigner(approval.key_id.clone()))?;
+            if !root.active
+                || !root.policy_ids.iter().any(|id| id == policy_id)
+                || now_ms < root.valid_from_ms
+                || now_ms >= root.valid_until_ms
+            {
+                return Err(TrustRegistryError::SignerInactiveOrOutOfScope(
+                    approval.key_id.clone(),
+                ));
+            }
+            let verifying_key = VerifyingKey::from_bytes(&root.public_key)
+                .map_err(|_| TrustRegistryError::InvalidKey(approval.key_id.clone()))?;
+            let sig_bytes = hex::decode(&approval.signature_hex)
+                .map_err(|_| TrustRegistryError::InvalidSignature(approval.key_id.clone()))?;
+            let signature = Signature::from_slice(&sig_bytes)
+                .map_err(|_| TrustRegistryError::InvalidSignature(approval.key_id.clone()))?;
+            verifying_key
+                .verify_strict(&signing_bytes_for_key(&approval.key_id), &signature)
+                .map_err(|_| TrustRegistryError::InvalidSignature(approval.key_id.clone()))?;
+
+            distinct_orgs.insert(root.org_id.to_ascii_lowercase());
+            distinct_jurisdictions.insert(root.jurisdiction.to_ascii_lowercase());
+            approval_valid_until_ms = approval_valid_until_ms.min(root.valid_until_ms);
+        }
+
+        let orgs_found = distinct_orgs.len() as u32;
+        if orgs_found < self.min_distinct_orgs {
+            return Err(TrustRegistryError::InsufficientInstitutionalSeparation {
+                required: self.min_distinct_orgs,
+                found: orgs_found,
+            });
+        }
+
+        let jurisdictions_found = distinct_jurisdictions.len() as u32;
+        if jurisdictions_found < self.min_distinct_jurisdictions {
+            return Err(TrustRegistryError::InsufficientJurisdictionalDiversity {
+                required: self.min_distinct_jurisdictions,
+                found: jurisdictions_found,
+            });
+        }
+
+        Ok(VerifiedQuorum {
+            approval_valid_until_ms,
+            distinct_orgs: orgs_found,
+            distinct_jurisdictions: jurisdictions_found,
+            revocation_epoch: self.revocation_epoch,
+            snapshot_expires_at,
+        })
     }
 }
 

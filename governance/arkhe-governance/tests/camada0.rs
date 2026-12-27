@@ -362,3 +362,219 @@ fn the_constitution_digest_the_mandates_cite_is_the_committed_one() {
         assert_eq!(mandate.constitution_digest, digest);
     }
 }
+
+const TRUST_REGISTRY_JSON: &str = include_str!("../../trust-registry/public-keys.json");
+
+fn trust_registry_fixture(
+    org_ids: [&str; 2],
+    jurisdictions: [&str; 2],
+    min_distinct_orgs: u32,
+    min_distinct_jurisdictions: u32,
+    revocation_epoch: u64,
+    snapshot_ttl_seconds: u64,
+) -> (
+    arkhe_governance::policy_bundle::GovernanceTrustRegistry,
+    Vec<arkhe_governance::policy_bundle::GovernanceApproval>,
+) {
+    use arkhe_governance::policy_bundle::{
+        CustodyModel, GovernanceApproval, GovernanceTrustRegistry, TrustedGovernanceKey,
+        TRUST_REGISTRY_SCHEMA_VERSION,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let signers = [
+        SigningKey::from_bytes(&[41u8; 32]),
+        SigningKey::from_bytes(&[42u8; 32]),
+    ];
+    let now_ms = NOW * 1_000;
+    let registry = GovernanceTrustRegistry {
+        version: TRUST_REGISTRY_SCHEMA_VERSION,
+        registry_id: "camada0-independent-registry".into(),
+        threshold: 2,
+        min_distinct_orgs,
+        min_distinct_jurisdictions,
+        revocation_epoch,
+        snapshot_ttl_seconds,
+        keys: signers
+            .iter()
+            .enumerate()
+            .map(|(i, signer)| TrustedGovernanceKey {
+                key_id: format!("gov-key-{i}"),
+                public_key: signer.verifying_key().to_bytes(),
+                active: true,
+                policy_ids: vec!["arkhe-constitution".into()],
+                valid_from_ms: now_ms - 60_000,
+                valid_until_ms: now_ms + 3_600_000,
+                org_id: org_ids[i].into(),
+                custody_model: if i == 0 {
+                    CustodyModel::HsmQuorum
+                } else {
+                    CustodyModel::IndependentCustodian
+                },
+                jurisdiction: jurisdictions[i].into(),
+            })
+            .collect(),
+    };
+    let registry_digest = registry.digest();
+    let approvals = signers
+        .iter()
+        .enumerate()
+        .map(|(i, signer)| {
+            let key_id = format!("gov-key-{i}");
+            let msg = format!(
+                "AKG:TRUST-REGISTRY:TEST:{}:{key_id}",
+                registry_digest.to_hex()
+            );
+            let sig = signer.sign(msg.as_bytes());
+            GovernanceApproval {
+                key_id,
+                signature_hex: hex::encode(sig.to_bytes()),
+            }
+        })
+        .collect();
+    (registry, approvals)
+}
+
+#[test]
+fn quorum_from_same_org_fails_institutional_separation() {
+    use arkhe_governance::policy_bundle::TrustRegistryError;
+
+    // 2-de-2 assinaturas válidas de chaves distintas, mas ambas da mesma organização
+    // (`org_id = "founder-corp"`), não podem satisfazer `min_distinct_orgs = 2`.
+    let (registry, approvals) = trust_registry_fixture(
+        ["founder-corp", "founder-corp"],
+        ["BR", "CH"],
+        2,
+        1,
+        5,
+        3600,
+    );
+    let digest = registry.digest();
+    let result = registry.verify_quorum(
+        &approvals,
+        "arkhe-constitution",
+        digest,
+        5,
+        NOW - 60,
+        NOW,
+        |key_id| format!("AKG:TRUST-REGISTRY:TEST:{}:{key_id}", digest.to_hex()).into_bytes(),
+    );
+    assert_eq!(
+        result,
+        Err(TrustRegistryError::InsufficientInstitutionalSeparation {
+            required: 2,
+            found: 1,
+        })
+    );
+}
+
+#[test]
+fn quorum_from_single_jurisdiction_fails_diversity_policy() {
+    use arkhe_governance::policy_bundle::TrustRegistryError;
+
+    // 2 organizações distintas, mas ambas na mesma jurisdição ("BR"), falham quando
+    // a política exige `min_distinct_jurisdictions = 2`.
+    let (registry, approvals) =
+        trust_registry_fixture(["org-alpha", "org-beta"], ["BR", "BR"], 2, 2, 5, 3600);
+    let digest = registry.digest();
+    let result = registry.verify_quorum(
+        &approvals,
+        "arkhe-constitution",
+        digest,
+        5,
+        NOW - 60,
+        NOW,
+        |key_id| format!("AKG:TRUST-REGISTRY:TEST:{}:{key_id}", digest.to_hex()).into_bytes(),
+    );
+    assert_eq!(
+        result,
+        Err(TrustRegistryError::InsufficientJurisdictionalDiversity {
+            required: 2,
+            found: 1,
+        })
+    );
+}
+
+#[test]
+fn expired_snapshot_or_stale_revocation_epoch_is_rejected() {
+    use arkhe_governance::policy_bundle::TrustRegistryError;
+
+    let (registry, approvals) =
+        trust_registry_fixture(["org-alpha", "org-beta"], ["BR", "CH"], 2, 2, 4, 600);
+    let digest = registry.digest();
+    let signing_bytes =
+        |key_id: &str| format!("AKG:TRUST-REGISTRY:TEST:{}:{key_id}", digest.to_hex()).into_bytes();
+
+    // 1) Época de revogação desatualizada (`revocation_epoch = 4 < pinned_min_epoch = 5`).
+    assert_eq!(
+        registry.verify_quorum(
+            &approvals,
+            "arkhe-constitution",
+            digest,
+            5,
+            NOW - 60,
+            NOW,
+            signing_bytes,
+        ),
+        Err(TrustRegistryError::StaleRevocationEpoch {
+            pinned_min_epoch: 5,
+            found: 4,
+        })
+    );
+
+    // 2) Snapshot expirado (`now = snapshot_issued_at + ttl + 1`).
+    let snapshot_issued_at = NOW - 601;
+    assert_eq!(
+        registry.verify_quorum(
+            &approvals,
+            "arkhe-constitution",
+            digest,
+            4,
+            snapshot_issued_at,
+            NOW,
+            signing_bytes,
+        ),
+        Err(TrustRegistryError::SnapshotExpired {
+            now: NOW,
+            expires_at: snapshot_issued_at + 600,
+        })
+    );
+
+    // 3) Limite exato (`now == snapshot_issued_at + ttl`) continua válido.
+    let exact_edge = NOW - 600;
+    let verified = registry
+        .verify_quorum(
+            &approvals,
+            "arkhe-constitution",
+            digest,
+            4,
+            exact_edge,
+            NOW,
+            signing_bytes,
+        )
+        .expect("exact TTL boundary and matching revocation_epoch must verify");
+    assert_eq!(verified.distinct_orgs, 2);
+    assert_eq!(verified.distinct_jurisdictions, 2);
+    assert_eq!(verified.revocation_epoch, 4);
+    assert_eq!(verified.snapshot_expires_at, NOW);
+}
+
+#[test]
+fn unprovisioned_trust_registry_file_parses_v2_and_fails_closed() {
+    use arkhe_governance::policy_bundle::{
+        GovernanceTrustRegistry, TrustRegistryError, TRUST_REGISTRY_SCHEMA_VERSION,
+    };
+
+    let registry: GovernanceTrustRegistry =
+        serde_json::from_str(TRUST_REGISTRY_JSON).expect("public-keys.json parses as v2 schema");
+    assert_eq!(registry.version, TRUST_REGISTRY_SCHEMA_VERSION);
+    assert_eq!(
+        registry.registry_id,
+        "UNPROVISIONED-INDEPENDENT-GOVERNANCE-REGISTRY"
+    );
+    assert!(registry.keys.is_empty());
+    assert!(matches!(
+        registry.validate(),
+        Err(TrustRegistryError::InvalidRegistry(_))
+    ));
+}

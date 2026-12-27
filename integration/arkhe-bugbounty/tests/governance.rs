@@ -46,9 +46,13 @@ fn fixture() -> (
         SigningKey::from_bytes(&[72; 32]),
     ];
     let registry = GovernanceTrustRegistry {
-        version: 1,
+        version: TRUST_REGISTRY_SCHEMA_VERSION,
         registry_id: "synthetic-registry".into(),
         threshold: 2,
+        min_distinct_orgs: 2,
+        min_distinct_jurisdictions: 2,
+        revocation_epoch: 1,
+        snapshot_ttl_seconds: 3600,
         keys: keys
             .iter()
             .enumerate()
@@ -59,6 +63,13 @@ fn fixture() -> (
                 policy_ids: vec![profile.policy_id.clone()],
                 valid_from_ms: now - 10000,
                 valid_until_ms: now + 3600000,
+                org_id: format!("org-{i}"),
+                custody_model: if i == 0 {
+                    CustodyModel::HsmQuorum
+                } else {
+                    CustodyModel::IndependentCustodian
+                },
+                jurisdiction: if i == 0 { "BR".into() } else { "CH".into() },
             })
             .collect(),
     };

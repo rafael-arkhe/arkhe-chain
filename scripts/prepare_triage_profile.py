@@ -51,9 +51,13 @@ def main():
         registry_file.write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": 2,
                     "registry_id": "UNPROVISIONED-INDEPENDENT-GOVERNANCE-REGISTRY",
                     "threshold": 2,
+                    "min_distinct_orgs": 2,
+                    "min_distinct_jurisdictions": 1,
+                    "revocation_epoch": 0,
+                    "snapshot_ttl_seconds": 3600,
                     "keys": [],
                 },
                 indent=2,

@@ -6,8 +6,11 @@ use arkhe_core::{
     worker::CognitiveOperation,
     Digest32,
 };
+pub use arkhe_governance::policy_bundle::{
+    CustodyModel, GovernanceApproval, GovernanceTrustRegistry, TrustRegistryError,
+    TrustedGovernanceKey, VerifiedQuorum, TRUST_REGISTRY_SCHEMA_VERSION,
+};
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,84 +85,11 @@ pub struct SignedTriagePolicyProfile {
     pub registry_digest: Digest32,
     pub approvals: Vec<GovernanceApproval>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GovernanceApproval {
-    pub key_id: String,
-    pub signature_hex: String,
-}
 impl SignedTriagePolicyProfile {
     pub fn signing_bytes(&self, key_id: &str) -> Vec<u8> {
         let mut bytes = b"AKG:TRIAGE:GOVERNANCE-APPROVAL:v1\0".to_vec();
         bytes.extend(encode_value(&serde_json::json!({"profile_digest":self.profile.digest().to_hex(),"registry_digest":self.registry_digest.to_hex(),"key_id":key_id})));
         bytes
-    }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TrustedGovernanceKey {
-    pub key_id: String,
-    pub public_key: [u8; 32],
-    pub active: bool,
-    pub policy_ids: Vec<String>,
-    pub valid_from_ms: i64,
-    pub valid_until_ms: i64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GovernanceTrustRegistry {
-    pub version: u16,
-    pub registry_id: String,
-    pub threshold: u16,
-    pub keys: Vec<TrustedGovernanceKey>,
-}
-impl GovernanceTrustRegistry {
-    pub fn digest(&self) -> Digest32 {
-        let keys:Vec<_> = self.keys.iter().map(|key|serde_json::json!({
-            "key_id":key.key_id,"public_key":key.public_key,"active":if key.active {"true"} else {"false"},
-            "policy_ids":key.policy_ids,"valid_from_ms":key.valid_from_ms,"valid_until_ms":key.valid_until_ms
-        })).collect();
-        Digest32::blake3(
-            b"AKG:TRIAGE:GOVERNANCE-REGISTRY:v1\0",
-            &encode_value(&serde_json::json!({
-                "version":self.version,"registry_id":self.registry_id,"threshold":self.threshold,"keys":keys
-            })),
-        )
-    }
-    pub fn validate(&self) -> Result<(), String> {
-        if self.version != 1
-            || self.registry_id.trim().is_empty()
-            || self.registry_id.len() > 128
-            || self.threshold < 2
-            || usize::from(self.threshold) > self.keys.len()
-            || self.keys.len() > 32
-        {
-            return Err(
-                "registry requires at least two distinct governance keys and a valid quorum".into(),
-            );
-        }
-        for (i, key) in self.keys.iter().enumerate() {
-            let public =
-                VerifyingKey::from_bytes(&key.public_key).map_err(|_| "invalid registry key")?;
-            if key.key_id.trim().is_empty()
-                || key.key_id.len() > 128
-                || public.is_weak()
-                || key.policy_ids.is_empty()
-                || key.policy_ids.len() > 32
-                || key
-                    .policy_ids
-                    .iter()
-                    .any(|id| id.trim().is_empty() || id.len() > 128)
-                || key.valid_from_ms < 0
-                || key.valid_until_ms <= key.valid_from_ms
-                || self.keys[..i]
-                    .iter()
-                    .any(|other| other.key_id == key.key_id || other.public_key == key.public_key)
-            {
-                return Err("duplicate, weak, unscoped or invalid registry key".into());
-            }
-        }
-        Ok(())
     }
 }
 pub fn now_ms() -> i64 {
@@ -179,49 +109,51 @@ impl VerifiedTriagePolicy {
         registry: &GovernanceTrustRegistry,
         independently_pinned_registry_digest: Digest32,
     ) -> Result<Self, String> {
+        let now_secs = now_ms() / 1_000;
+        Self::verify_with_freshness(
+            signed,
+            registry,
+            independently_pinned_registry_digest,
+            0,
+            now_secs,
+            now_secs,
+        )
+    }
+
+    pub fn verify_with_freshness(
+        signed: SignedTriagePolicyProfile,
+        registry: &GovernanceTrustRegistry,
+        independently_pinned_registry_digest: Digest32,
+        pinned_min_epoch: u64,
+        snapshot_issued_at: i64,
+        now_secs: i64,
+    ) -> Result<Self, String> {
         signed.profile.validate()?;
-        registry.validate()?;
         if independently_pinned_registry_digest == Digest32::ZERO
-            || registry.digest() != independently_pinned_registry_digest
             || signed.registry_digest != independently_pinned_registry_digest
         {
             return Err("registry does not match independently pinned trust root".into());
         }
-        if signed.approvals.len() < usize::from(registry.threshold)
-            || signed.approvals.len() > registry.keys.len()
-        {
-            return Err("governance quorum not met".into());
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut approval_valid_until_ms = signed.profile.valid_until_ms;
-        let now = now_ms();
-        for approval in &signed.approvals {
-            if !seen.insert(&approval.key_id) {
-                return Err("duplicate governance signer".into());
-            }
-            let root = registry
-                .keys
-                .iter()
-                .find(|key| key.key_id == approval.key_id)
-                .ok_or("unknown governance signer")?;
-            if !root.active
-                || !root.policy_ids.contains(&signed.profile.policy_id)
-                || now < root.valid_from_ms
-                || now >= root.valid_until_ms
-            {
-                return Err("governance signer revoked, expired or outside policy scope".into());
-            }
-            let key =
-                VerifyingKey::from_bytes(&root.public_key).map_err(|_| "invalid governance key")?;
-            let signature = Signature::from_slice(
-                &hex::decode(&approval.signature_hex)
-                    .map_err(|_| "invalid approval signature encoding")?,
+        let quorum = registry
+            .verify_quorum(
+                &signed.approvals,
+                &signed.profile.policy_id,
+                independently_pinned_registry_digest,
+                pinned_min_epoch,
+                snapshot_issued_at,
+                now_secs,
+                |key_id| signed.signing_bytes(key_id),
             )
-            .map_err(|_| "invalid approval signature length")?;
-            key.verify_strict(&signed.signing_bytes(&approval.key_id), &signature)
-                .map_err(|_| "governance approval signature rejected")?;
-            approval_valid_until_ms = approval_valid_until_ms.min(root.valid_until_ms);
-        }
+            .map_err(|err| err.to_string())?;
+        let snapshot_expires_at_ms = quorum
+            .snapshot_expires_at
+            .saturating_mul(1_000)
+            .saturating_add(999);
+        let approval_valid_until_ms = signed
+            .profile
+            .valid_until_ms
+            .min(quorum.approval_valid_until_ms)
+            .min(snapshot_expires_at_ms);
         let result = Self {
             profile: signed.profile,
             approval_valid_until_ms,
