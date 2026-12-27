@@ -791,8 +791,14 @@ def make_handler(app: ReceiptReceiverApp):
 
         def _handle_token(self, raw: bytes, start: float) -> None:
             content_type = self.headers.get("Content-Type", "")
+            media_type = content_type.split(";", 1)[0].strip().lower()
+            if media_type not in ALLOWED_TOKEN_CONTENT_TYPES:
+                app.metrics.inc_oauth_failure()
+                self._send_json(415, {"error": "unsupported_media_type"}, "/oauth/token", start)
+                return
+
             params: dict[str, str] = {}
-            if "application/json" in content_type:
+            if media_type == "application/json":
                 try:
                     parsed = _strict_json_loads(raw.decode("utf-8"))
                 except Exception:
@@ -810,16 +816,11 @@ def make_handler(app: ReceiptReceiverApp):
                 params = dict(parsed)
             else:
                 try:
-                    parsed_qs = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=False)
-                except UnicodeDecodeError:
+                    params = _parse_strict_form_urlencoded(raw)
+                except (UnicodeDecodeError, ValueError):
                     app.metrics.inc_oauth_failure()
                     self._send_json(400, {"error": "invalid_request"}, "/oauth/token", start)
                     return
-                if not set(parsed_qs.keys()).issubset(ALLOWED_TOKEN_REQUEST_KEYS):
-                    app.metrics.inc_oauth_failure()
-                    self._send_json(400, {"error": "invalid_request"}, "/oauth/token", start)
-                    return
-                params = {k: v[0] for k, v in parsed_qs.items() if v}
 
             if params.get("grant_type") != "client_credentials":
                 app.metrics.inc_oauth_failure()

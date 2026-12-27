@@ -47,7 +47,7 @@ def rust(
     historical=False,
     timeout_seconds: float = DEFAULT_CONNECTOR_TIMEOUT_S,
 ):
-    validate_connector_timeout(timeout_seconds)
+    effective_timeout = validate_connector_timeout(timeout_seconds)
     command = [
         str(binary),
         "prepare-write",
@@ -60,7 +60,7 @@ def rust(
     ]
     if historical:
         command.append("--historical")
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=effective_timeout)
     if result.returncode:
         # Do not forward arbitrary subprocess output or paths into shared CI logs.
         raise RuntimeError("Rust rejected write intent/policy, scope or freshness")

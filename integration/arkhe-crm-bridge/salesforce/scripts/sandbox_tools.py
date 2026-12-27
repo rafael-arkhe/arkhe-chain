@@ -169,6 +169,7 @@ class Sandbox:
             [self.sf, "org", "display", "--target-org", alias, "--verbose", "--json"],
             capture_output=True,
             text=True,
+            timeout=self.timeout_seconds,
         )
         if process.returncode:
             raise RuntimeError("Cannot access the selected authenticated org")
@@ -192,8 +193,10 @@ class Sandbox:
         evidence=None,
         timeout_seconds: float = DEFAULT_CONNECTOR_TIMEOUT_S,
     ):
-        validate_connector_timeout(self.timeout_seconds)
-        validate_connector_timeout(timeout_seconds)
+        effective_timeout = min(
+            validate_connector_timeout(self.timeout_seconds),
+            validate_connector_timeout(timeout_seconds),
+        )
         data = None if payload is None else strict_json_dumps(payload).encode("utf-8")
         request = urllib.request.Request(
             self.url + "/services/data/v65.0/" + resource,
@@ -205,7 +208,7 @@ class Sandbox:
         if evidence is not None:
             evidence["client_started_at"] = datetime.now(UTC).isoformat()
         try:
-            with urllib.request.urlopen(request, timeout=45) as response:
+            with urllib.request.urlopen(request, timeout=effective_timeout) as response:
                 if evidence is not None:
                     evidence["response_request_id_headers"] = {
                         k: v
