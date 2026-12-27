@@ -1257,3 +1257,300 @@ async fn outbox_worker_batches_epoch_mmr_checkpoint_and_verifies_replay() {
 
     drop_schema(&worker_pool, &admin, &schema).await;
 }
+
+#[tokio::test]
+async fn relay_batch_holds_zero_txs_during_publish_and_releases_leases_on_partial_failure() {
+    use arkhe_ask::events::{
+        ClaimedOutboxEvent, OutboxRelayBatchSqlExecutor, CLAIM_NEXT_PENDING_BATCH_SQL,
+        MARK_PUBLISHED_BATCH_SQL, RELEASE_CLAIM_BATCH_SQL,
+    };
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct TxTrackingRelayExecutor {
+        queue: Mutex<Vec<ClaimedOutboxEvent>>,
+        open_txs: Arc<AtomicUsize>,
+        claim_txs: AtomicUsize,
+        ack_txs: AtomicUsize,
+        release_txs: AtomicUsize,
+        acked_ids: Mutex<Vec<String>>,
+        released_ids: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl OutboxRelayBatchSqlExecutor for TxTrackingRelayExecutor {
+        async fn claim_next_pending_batch(
+            &self,
+            sql: &'static str,
+            _claim_token: &str,
+            _lease_ms: i64,
+            max_batch_size: i64,
+        ) -> Result<Vec<ClaimedOutboxEvent>, String> {
+            assert_eq!(sql, CLAIM_NEXT_PENDING_BATCH_SQL);
+            self.open_txs.fetch_add(1, Ordering::SeqCst);
+            self.claim_txs.fetch_add(1, Ordering::SeqCst);
+            let mut q = self.queue.lock().unwrap();
+            let take = (max_batch_size as usize).min(q.len());
+            let drained = q.drain(..take).collect();
+            self.open_txs.fetch_sub(1, Ordering::SeqCst);
+            Ok(drained)
+        }
+
+        async fn mark_published_batch(
+            &self,
+            sql: &'static str,
+            _claim_token: &str,
+            event_ids: &[String],
+        ) -> Result<u64, String> {
+            assert_eq!(sql, MARK_PUBLISHED_BATCH_SQL);
+            self.open_txs.fetch_add(1, Ordering::SeqCst);
+            self.ack_txs.fetch_add(1, Ordering::SeqCst);
+            self.acked_ids.lock().unwrap().extend_from_slice(event_ids);
+            self.open_txs.fetch_sub(1, Ordering::SeqCst);
+            Ok(event_ids.len() as u64)
+        }
+
+        async fn release_claim_batch(
+            &self,
+            sql: &'static str,
+            _claim_token: &str,
+            event_ids: &[String],
+        ) -> Result<u64, String> {
+            assert_eq!(sql, RELEASE_CLAIM_BATCH_SQL);
+            self.open_txs.fetch_add(1, Ordering::SeqCst);
+            self.release_txs.fetch_add(1, Ordering::SeqCst);
+            self.released_ids
+                .lock()
+                .unwrap()
+                .extend_from_slice(event_ids);
+            self.open_txs.fetch_sub(1, Ordering::SeqCst);
+            Ok(event_ids.len() as u64)
+        }
+    }
+
+    struct ZeroTxSpyPublisher {
+        open_txs: Arc<AtomicUsize>,
+        observed_open_txs: AtomicUsize,
+        calls: AtomicUsize,
+        fail_after: Option<usize>,
+    }
+
+    #[async_trait]
+    impl EventPublisher for ZeroTxSpyPublisher {
+        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
+            let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.observed_open_txs
+                .fetch_add(self.open_txs.load(Ordering::SeqCst), Ordering::SeqCst);
+            if self.fail_after == Some(call_idx) {
+                return Err(format!(
+                    "falha simulada no broker no evento {}",
+                    event.event_id
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let make_items = |prefix: &str, count: usize| -> Vec<ClaimedOutboxEvent> {
+        (0..count)
+            .map(|idx| {
+                let ev = VerifiedEvent::deterministic(arkhe_ask::pipeline::CitationProof {
+                    tenant_id: "tenant-alpha".into(),
+                    evidence_ids: vec![format!("{prefix}-doc-{idx}")],
+                    record_digest: Digest32::blake3(
+                        b"AKG:BATCH_RELAY\0",
+                        format!("{prefix}-{idx}").as_bytes(),
+                    ),
+                });
+                ClaimedOutboxEvent {
+                    event_id: ev.event_id.clone(),
+                    payload: serde_json::to_value(&ev).unwrap(),
+                    trace_context: serde_json::to_value(HashMap::<String, String>::new()).unwrap(),
+                }
+            })
+            .collect()
+    };
+
+    // 1. Lote completo de 5 eventos: exatamente 2 TXs PostgreSQL (1 claim + 1 ack) e 0 TXs abertas durante publish.
+    let open_txs = Arc::new(AtomicUsize::new(0));
+    let items = make_items("ok", 5);
+    let expected_ids: Vec<String> = items.iter().map(|i| i.event_id.clone()).collect();
+    let executor = TxTrackingRelayExecutor {
+        queue: Mutex::new(items),
+        open_txs: Arc::clone(&open_txs),
+        claim_txs: AtomicUsize::new(0),
+        ack_txs: AtomicUsize::new(0),
+        release_txs: AtomicUsize::new(0),
+        acked_ids: Mutex::new(Vec::new()),
+        released_ids: Mutex::new(Vec::new()),
+    };
+    let spy = ZeroTxSpyPublisher {
+        open_txs: Arc::clone(&open_txs),
+        observed_open_txs: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+        fail_after: None,
+    };
+
+    let published = PgProofJournal::relay_batch_with_lease_with_executor(
+        &executor,
+        &spy,
+        Duration::from_secs(30),
+        64,
+    )
+    .await
+    .expect("relay em lote deve concluir");
+    assert_eq!(published, 5);
+    assert_eq!(spy.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        spy.observed_open_txs.load(Ordering::SeqCst),
+        0,
+        "relay_batch_with_lease deve manter 0 transações PostgreSQL abertas durante publish"
+    );
+    assert_eq!(executor.claim_txs.load(Ordering::SeqCst), 1);
+    assert_eq!(executor.ack_txs.load(Ordering::SeqCst), 1);
+    assert_eq!(executor.release_txs.load(Ordering::SeqCst), 0);
+    assert_eq!(*executor.acked_ids.lock().unwrap(), expected_ids);
+
+    // 2. Falha parcial no 4º de 5 eventos: 3 confirmados em lote, 2 leases liberados em lote.
+    let partial_items = make_items("partial", 5);
+    let partial_ids: Vec<String> = partial_items.iter().map(|i| i.event_id.clone()).collect();
+    let partial_exec = TxTrackingRelayExecutor {
+        queue: Mutex::new(partial_items),
+        open_txs: Arc::clone(&open_txs),
+        claim_txs: AtomicUsize::new(0),
+        ack_txs: AtomicUsize::new(0),
+        release_txs: AtomicUsize::new(0),
+        acked_ids: Mutex::new(Vec::new()),
+        released_ids: Mutex::new(Vec::new()),
+    };
+    let partial_spy = ZeroTxSpyPublisher {
+        open_txs: Arc::clone(&open_txs),
+        observed_open_txs: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+        fail_after: Some(3),
+    };
+
+    let err = PgProofJournal::relay_batch_with_lease_with_executor(
+        &partial_exec,
+        &partial_spy,
+        Duration::from_secs(30),
+        64,
+    )
+    .await
+    .expect_err("falha parcial deve propagar erro");
+    assert!(err.contains(&partial_ids[3]));
+    assert_eq!(partial_spy.observed_open_txs.load(Ordering::SeqCst), 0);
+    assert_eq!(partial_exec.claim_txs.load(Ordering::SeqCst), 1);
+    assert_eq!(partial_exec.ack_txs.load(Ordering::SeqCst), 1);
+    assert_eq!(partial_exec.release_txs.load(Ordering::SeqCst), 1);
+    assert_eq!(*partial_exec.acked_ids.lock().unwrap(), partial_ids[..3]);
+    assert_eq!(*partial_exec.released_ids.lock().unwrap(), partial_ids[3..]);
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL (DATABASE_URL) and Kafka (KAFKA_BROKERS)"]
+async fn relay_batch_holds_zero_open_postgres_transactions_and_releases_on_partial_failure() {
+    let database_url = env_database_url();
+    let brokers = env_kafka_brokers();
+    let app_name = format!("arkhe_batch_relay_{}", Uuid::new_v4().simple());
+
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("admin connect");
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let schema = format!("ask_batch_relay_{}", Uuid::new_v4().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA {schema} TO PUBLIC"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let search_path = format!("{schema},public");
+    let worker_opts = PgConnectOptions::from_str(&database_url)
+        .unwrap()
+        .application_name(&app_name)
+        .options([("search_path", search_path.as_str())]);
+    let worker_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(worker_opts)
+        .await
+        .unwrap();
+
+    let journal = PgProofJournal::connect(worker_pool.clone()).await.unwrap();
+    for idx in 0..4 {
+        let proof = arkhe_ask::pipeline::CitationProof {
+            tenant_id: "tenant-alpha".into(),
+            evidence_ids: vec![format!("batch-doc-{idx}")],
+            record_digest: Digest32::blake3(
+                b"AKG:TEST:BATCH_RELAY\0",
+                format!("batch-item-{idx}").as_bytes(),
+            ),
+        };
+        journal.record(&proof).await.unwrap();
+    }
+
+    let topic = format!("arkhe.ask.batchrelay.{}", Uuid::new_v4().simple());
+    let client = ClientBuilder::new(brokers.clone()).build().await.unwrap();
+    client
+        .controller_client()
+        .unwrap()
+        .create_topic(topic.clone(), 2, 1, 5_000)
+        .await
+        .unwrap();
+    let bus = KafkaBus::connect(brokers.clone(), topic.clone())
+        .await
+        .unwrap();
+
+    struct SpyBatchKafkaPublisher<'a> {
+        inner: &'a KafkaBus,
+        observer: PgPool,
+        app_name: String,
+        observed_tx_count: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EventPublisher for SpyBatchKafkaPublisher<'_> {
+        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let open = count_open_transactions(&self.observer, &self.app_name).await;
+            self.observed_tx_count
+                .fetch_add(open.max(0) as usize, Ordering::SeqCst);
+            self.inner.publish(event).await
+        }
+    }
+
+    let observed_tx = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let spy = SpyBatchKafkaPublisher {
+        inner: &bus,
+        observer: admin.clone(),
+        app_name: app_name.clone(),
+        observed_tx_count: Arc::clone(&observed_tx),
+        calls: Arc::clone(&calls),
+    };
+
+    let relayed = journal
+        .relay_batch_with_lease(&spy, Duration::from_secs(30), 64)
+        .await
+        .expect("relay_batch_with_lease deve publicar todo o lote");
+    assert_eq!(relayed, 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        observed_tx.load(Ordering::SeqCst),
+        0,
+        "relay_batch_with_lease DEVE manter zero transações PostgreSQL abertas durante publish no Kafka"
+    );
+    assert_eq!(journal.pending_outbox_count().await.unwrap(), 0);
+
+    drop_schema(&worker_pool, &admin, &schema).await;
+}

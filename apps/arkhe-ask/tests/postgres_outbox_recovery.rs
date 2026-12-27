@@ -335,3 +335,325 @@ async fn reconciler_recovers_compensation_required_after_custody_outage() {
 
     cleanup_saga_fixture(&journal, admin, schema).await;
 }
+
+#[tokio::test]
+async fn relay_batch_claims_acks_and_releases_leases_on_partial_failure() {
+    use arkhe_ask::events::{
+        ClaimedOutboxEvent, EventPublisher, OutboxRelayBatchSqlExecutor,
+        CLAIM_NEXT_PENDING_BATCH_SQL, MARK_PUBLISHED_BATCH_SQL, RELEASE_CLAIM_BATCH_SQL,
+    };
+    use std::collections::HashMap;
+
+    // Contrato SQL: claim em lote preserva filtro saga_state = 'custody_committed' e FOR UPDATE SKIP LOCKED LIMIT $3,
+    // enquanto ack e release vetorizam via ANY($1::text[]) com verificação de claim_token.
+    assert!(CLAIM_NEXT_PENDING_BATCH_SQL.contains("saga_state = 'custody_committed'"));
+    assert!(CLAIM_NEXT_PENDING_BATCH_SQL.contains("published_at IS NULL"));
+    assert!(CLAIM_NEXT_PENDING_BATCH_SQL.contains("FOR UPDATE SKIP LOCKED"));
+    assert!(CLAIM_NEXT_PENDING_BATCH_SQL.contains("LIMIT $3"));
+    assert!(MARK_PUBLISHED_BATCH_SQL.contains("event_id = ANY($1::text[])"));
+    assert!(MARK_PUBLISHED_BATCH_SQL.contains("claim_token = $2"));
+    assert!(MARK_PUBLISHED_BATCH_SQL.contains("published_at IS NULL"));
+    assert!(RELEASE_CLAIM_BATCH_SQL.contains("event_id = ANY($1::text[])"));
+    assert!(RELEASE_CLAIM_BATCH_SQL.contains("claim_token = $2"));
+    assert!(RELEASE_CLAIM_BATCH_SQL.contains("claimed_until = NULL"));
+
+    #[derive(Default)]
+    struct FakeRelayBatchExecutor {
+        queue: Mutex<Vec<ClaimedOutboxEvent>>,
+        claim_calls: AtomicUsize,
+        ack_batches: Mutex<Vec<(String, Vec<String>)>>,
+        release_batches: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    #[async_trait]
+    impl OutboxRelayBatchSqlExecutor for FakeRelayBatchExecutor {
+        async fn claim_next_pending_batch(
+            &self,
+            sql: &'static str,
+            _claim_token: &str,
+            lease_ms: i64,
+            max_batch_size: i64,
+        ) -> Result<Vec<ClaimedOutboxEvent>, String> {
+            assert_eq!(sql, CLAIM_NEXT_PENDING_BATCH_SQL);
+            assert!(lease_ms >= 1);
+            assert!(max_batch_size >= 1);
+            self.claim_calls.fetch_add(1, Ordering::SeqCst);
+            let mut q = self.queue.lock().unwrap();
+            let take = (max_batch_size as usize).min(q.len());
+            Ok(q.drain(..take).collect())
+        }
+
+        async fn mark_published_batch(
+            &self,
+            sql: &'static str,
+            claim_token: &str,
+            event_ids: &[String],
+        ) -> Result<u64, String> {
+            assert_eq!(sql, MARK_PUBLISHED_BATCH_SQL);
+            self.ack_batches
+                .lock()
+                .unwrap()
+                .push((claim_token.to_string(), event_ids.to_vec()));
+            Ok(event_ids.len() as u64)
+        }
+
+        async fn release_claim_batch(
+            &self,
+            sql: &'static str,
+            claim_token: &str,
+            event_ids: &[String],
+        ) -> Result<u64, String> {
+            assert_eq!(sql, RELEASE_CLAIM_BATCH_SQL);
+            self.release_batches
+                .lock()
+                .unwrap()
+                .push((claim_token.to_string(), event_ids.to_vec()));
+            Ok(event_ids.len() as u64)
+        }
+    }
+
+    struct FailAtPublisher {
+        fail_on_event_id: Option<String>,
+        published: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl EventPublisher for FailAtPublisher {
+        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
+            if self.fail_on_event_id.as_deref() == Some(event.event_id.as_str()) {
+                return Err(format!("falha simulada no broker para {}", event.event_id));
+            }
+            self.published.lock().unwrap().push(event.event_id.clone());
+            Ok(())
+        }
+    }
+
+    let make_claimed = |label: &[u8]| {
+        let ev = make_event("tenant-batch", label);
+        ClaimedOutboxEvent {
+            event_id: ev.event_id.clone(),
+            payload: serde_json::to_value(&ev).unwrap(),
+            trace_context: serde_json::to_value(HashMap::<String, String>::new()).unwrap(),
+        }
+    };
+
+    // 1. Caminho feliz: lote de 4 eventos => 1 claim, 4 publish em ordem, 1 ack em lote, 0 releases.
+    let batch_ok = vec![
+        make_claimed(b"batch-ok-0"),
+        make_claimed(b"batch-ok-1"),
+        make_claimed(b"batch-ok-2"),
+        make_claimed(b"batch-ok-3"),
+    ];
+    let expected_ids: Vec<String> = batch_ok.iter().map(|c| c.event_id.clone()).collect();
+    let executor_ok = FakeRelayBatchExecutor {
+        queue: Mutex::new(batch_ok),
+        ..Default::default()
+    };
+    let pub_ok = FailAtPublisher {
+        fail_on_event_id: None,
+        published: Mutex::new(Vec::new()),
+    };
+
+    let relayed = PgProofJournal::relay_batch_with_lease_with_executor(
+        &executor_ok,
+        &pub_ok,
+        Duration::from_secs(30),
+        64,
+    )
+    .await
+    .expect("relay em lote sem falhas deve concluir com sucesso");
+
+    assert_eq!(relayed, 4);
+    assert_eq!(executor_ok.claim_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*pub_ok.published.lock().unwrap(), expected_ids);
+    let acks = executor_ok.ack_batches.lock().unwrap();
+    assert_eq!(
+        acks.len(),
+        1,
+        "esperada exatamente 1 chamada mark_published_batch"
+    );
+    assert_eq!(acks[0].1, expected_ids);
+    assert!(executor_ok.release_batches.lock().unwrap().is_empty());
+
+    // 2. Falha parcial no 3º de 4 eventos: primeiros 2 confirmados em 1 ack, últimos 2 liberados em 1 release.
+    let batch_partial = vec![
+        make_claimed(b"batch-partial-0"),
+        make_claimed(b"batch-partial-1"),
+        make_claimed(b"batch-partial-2"),
+        make_claimed(b"batch-partial-3"),
+    ];
+    let partial_ids: Vec<String> = batch_partial.iter().map(|c| c.event_id.clone()).collect();
+    let executor_partial = FakeRelayBatchExecutor {
+        queue: Mutex::new(batch_partial),
+        ..Default::default()
+    };
+    let pub_partial = FailAtPublisher {
+        fail_on_event_id: Some(partial_ids[2].clone()),
+        published: Mutex::new(Vec::new()),
+    };
+
+    let err = PgProofJournal::relay_batch_with_lease_with_executor(
+        &executor_partial,
+        &pub_partial,
+        Duration::from_secs(30),
+        64,
+    )
+    .await
+    .expect_err("falha parcial na publicação deve retornar erro");
+    assert!(err.contains(&partial_ids[2]));
+    assert_eq!(executor_partial.claim_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*pub_partial.published.lock().unwrap(), partial_ids[..2]);
+    let partial_acks = executor_partial.ack_batches.lock().unwrap();
+    assert_eq!(partial_acks.len(), 1);
+    assert_eq!(partial_acks[0].1, partial_ids[..2]);
+    let partial_releases = executor_partial.release_batches.lock().unwrap();
+    assert_eq!(partial_releases.len(), 1);
+    assert_eq!(partial_releases[0].1, partial_ids[2..]);
+    assert_eq!(
+        partial_acks[0].0, partial_releases[0].0,
+        "ack e release devem usar o mesmo claim_token do lote"
+    );
+
+    // 3. Falha total no 1º de 3 eventos: 0 acks, 1 release com todos os 3 leases.
+    let batch_total = vec![
+        make_claimed(b"batch-total-0"),
+        make_claimed(b"batch-total-1"),
+        make_claimed(b"batch-total-2"),
+    ];
+    let total_ids: Vec<String> = batch_total.iter().map(|c| c.event_id.clone()).collect();
+    let executor_total = FakeRelayBatchExecutor {
+        queue: Mutex::new(batch_total),
+        ..Default::default()
+    };
+    let pub_total = FailAtPublisher {
+        fail_on_event_id: Some(total_ids[0].clone()),
+        published: Mutex::new(Vec::new()),
+    };
+
+    let err_total = PgProofJournal::relay_batch_with_lease_with_executor(
+        &executor_total,
+        &pub_total,
+        Duration::from_secs(30),
+        64,
+    )
+    .await
+    .expect_err("falha total no 1º item deve retornar erro");
+    assert!(err_total.contains(&total_ids[0]));
+    assert!(executor_total.ack_batches.lock().unwrap().is_empty());
+    let total_releases = executor_total.release_batches.lock().unwrap();
+    assert_eq!(total_releases.len(), 1);
+    assert_eq!(total_releases[0].1, total_ids);
+
+    // 4. Bordas: max_batch_size == 0 e fila vazia retornam Ok(0) sem ack/release.
+    let executor_empty = FakeRelayBatchExecutor::default();
+    let zero_limit = PgProofJournal::relay_batch_with_lease_with_executor(
+        &executor_empty,
+        &pub_ok,
+        Duration::from_secs(30),
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(zero_limit, 0);
+    assert_eq!(executor_empty.claim_calls.load(Ordering::SeqCst), 0);
+
+    let empty_res = PgProofJournal::relay_batch_with_lease_with_executor(
+        &executor_empty,
+        &pub_ok,
+        Duration::from_secs(30),
+        64,
+    )
+    .await
+    .unwrap();
+    assert_eq!(empty_res, 0);
+    assert_eq!(executor_empty.claim_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn relay_batch_claims_acks_and_releases_leases_in_postgres() {
+    use arkhe_ask::events::EventPublisher;
+
+    let (journal, admin, schema) = saga_fixture().await;
+
+    let ev_pending = make_event("tenant-batch-pg", b"pg-pending-skip");
+    let ev_1 = make_event("tenant-batch-pg", b"pg-committed-1");
+    let ev_2 = make_event("tenant-batch-pg", b"pg-committed-2");
+    let ev_3 = make_event("tenant-batch-pg", b"pg-committed-3");
+
+    journal
+        .enqueue_with_receipt_saga(&ev_pending, "saga-pg-pending", SagaState::PendingCustody)
+        .await
+        .unwrap();
+    for (idx, ev) in [&ev_1, &ev_2, &ev_3].into_iter().enumerate() {
+        journal
+            .enqueue_with_receipt_saga(
+                ev,
+                &format!("saga-pg-committed-{idx}"),
+                SagaState::CustodyCommitted,
+            )
+            .await
+            .unwrap();
+    }
+
+    struct FailSecondPublisher {
+        fail_id: String,
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl EventPublisher for FailSecondPublisher {
+        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
+            if event.event_id == self.fail_id {
+                return Err("falha transitória simulada no segundo item".into());
+            }
+            self.seen.lock().unwrap().push(event.event_id.clone());
+            Ok(())
+        }
+    }
+
+    // 1. Falha parcial no 2º item: 1º é publicado e marcado, 2º e 3º têm leases liberados imediatamente.
+    let partial_pub = FailSecondPublisher {
+        fail_id: ev_2.event_id.clone(),
+        seen: Mutex::new(Vec::new()),
+    };
+    let err = journal
+        .relay_batch_with_lease(&partial_pub, Duration::from_secs(60), 16)
+        .await
+        .expect_err("falha parcial deve retornar erro");
+    assert!(err.contains("falha transitória"));
+    assert_eq!(
+        *partial_pub.seen.lock().unwrap(),
+        vec![ev_1.event_id.clone()]
+    );
+    assert_eq!(journal.pending_outbox_count().await.unwrap(), 2);
+
+    // 2. Próximo tick consegue reivindicar imediatamente os 2 eventos restantes sem aguardar expiração de 60s.
+    struct OkPublisher {
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl EventPublisher for OkPublisher {
+        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
+            self.seen.lock().unwrap().push(event.event_id.clone());
+            Ok(())
+        }
+    }
+
+    let ok_pub = OkPublisher {
+        seen: Mutex::new(Vec::new()),
+    };
+    let relayed = journal
+        .relay_batch_with_lease(&ok_pub, Duration::from_secs(60), 16)
+        .await
+        .expect("reivindicação imediata após release_claim_batch deve concluir");
+    assert_eq!(relayed, 2);
+    assert_eq!(
+        *ok_pub.seen.lock().unwrap(),
+        vec![ev_2.event_id.clone(), ev_3.event_id.clone()]
+    );
+    assert_eq!(journal.pending_outbox_count().await.unwrap(), 0);
+
+    cleanup_saga_fixture(&journal, admin, schema).await;
+}

@@ -25,11 +25,13 @@ pub use crate::events_outbox::{
 pub use crate::events_pg::{
     prefetch_partition_batches, prepare_candidates_ordered, AnchorBatchSqlExecutor,
     AnchoredEventRow, BatchCandidate, BatchPrepareConcurrency, BatchPrepareSqlExecutor,
-    IndexedPreparedCandidate, OutboxBatchLookupRow, PartitionFetchClient, PgProofJournal,
-    PrefetchedPartition, PreparedBatchLookup, ProofAnchorBatchLookupRow, SealedBatchSqlExecutor,
-    TopicCursorBatchSqlExecutor, DEFAULT_BATCH_PREPARE_CONCURRENCY, ENSURE_TOPIC_CURSORS_BATCH_SQL,
-    FETCH_TOPIC_CURSORS_BATCH_SQL, INSERT_CUSTODY_ANCHORS_BATCH_SQL,
-    INSERT_PLAIN_ANCHORS_BATCH_SQL, MARK_EVENTS_SEALED_BATCH_SQL, MAX_BATCH_PREPARE_CONCURRENCY,
+    IndexedPreparedCandidate, OutboxBatchLookupRow, OutboxRelayBatchSqlExecutor,
+    PartitionFetchClient, PgProofJournal, PrefetchedPartition, PreparedBatchLookup,
+    ProofAnchorBatchLookupRow, SealedBatchSqlExecutor, TopicCursorBatchSqlExecutor,
+    CLAIM_NEXT_PENDING_BATCH_SQL, DEFAULT_BATCH_PREPARE_CONCURRENCY,
+    ENSURE_TOPIC_CURSORS_BATCH_SQL, FETCH_TOPIC_CURSORS_BATCH_SQL,
+    INSERT_CUSTODY_ANCHORS_BATCH_SQL, INSERT_PLAIN_ANCHORS_BATCH_SQL, MARK_EVENTS_SEALED_BATCH_SQL,
+    MARK_PUBLISHED_BATCH_SQL, MAX_BATCH_PREPARE_CONCURRENCY, RELEASE_CLAIM_BATCH_SQL,
     SELECT_OUTBOX_BATCH_SQL, SELECT_PROOF_ANCHORS_BATCH_SQL,
 };
 pub use crate::events_saga::{

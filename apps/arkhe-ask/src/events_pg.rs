@@ -31,6 +31,67 @@ use tracing::Instrument;
 
 const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
 
+/// Consulta SQL em lote para reivindicar até `$3` eventos elegíveis (`saga_state = 'custody_committed'`)
+/// em `ask_verified_outbox` sob lease limitado em uma única transação PostgreSQL.
+pub const CLAIM_NEXT_PENDING_BATCH_SQL: &str = "WITH candidates AS ( \
+     SELECT event_id \
+     FROM ask_verified_outbox \
+     WHERE published_at IS NULL \
+       AND saga_state = 'custody_committed' \
+       AND (claimed_until IS NULL OR claimed_until <= now()) \
+     ORDER BY created_at, event_id \
+     FOR UPDATE SKIP LOCKED \
+     LIMIT $3 \
+ ) \
+ UPDATE ask_verified_outbox o \
+ SET claimed_until = now() + ($2::bigint * interval '1 millisecond'), \
+     claim_token = $1 \
+ FROM candidates c \
+ WHERE o.event_id = c.event_id \
+ RETURNING o.event_id, o.payload, o.trace_context";
+
+/// Consulta SQL em lote para confirmar publicação (`published_at = now()`) de um conjunto
+/// de `event_id`s cujo lease ainda pertence a `$2` (`claim_token`).
+pub const MARK_PUBLISHED_BATCH_SQL: &str = "UPDATE ask_verified_outbox \
+ SET published_at = now(), claimed_until = NULL, claim_token = NULL \
+ WHERE event_id = ANY($1::text[]) \
+   AND claim_token = $2 \
+   AND published_at IS NULL";
+
+/// Consulta SQL em lote para liberar leases (`claimed_until = NULL, claim_token = NULL`)
+/// de um conjunto de `event_id`s ainda não publicados após falha parcial ou total no publish.
+pub const RELEASE_CLAIM_BATCH_SQL: &str = "UPDATE ask_verified_outbox \
+ SET claimed_until = NULL, claim_token = NULL \
+ WHERE event_id = ANY($1::text[]) \
+   AND claim_token = $2 \
+   AND published_at IS NULL";
+
+/// Contrato de execução SQL para claim, confirmação e liberação em lote do outbox relay.
+#[async_trait]
+pub trait OutboxRelayBatchSqlExecutor: Send + Sync {
+    async fn claim_next_pending_batch(
+        &self,
+        sql: &'static str,
+        claim_token: &str,
+        lease_ms: i64,
+        max_batch_size: i64,
+    ) -> Result<Vec<ClaimedOutboxEvent>, String>;
+
+    async fn mark_published_batch(
+        &self,
+        sql: &'static str,
+        claim_token: &str,
+        event_ids: &[String],
+    ) -> Result<u64, String>;
+
+    async fn release_claim_batch(
+        &self,
+        sql: &'static str,
+        claim_token: &str,
+        event_ids: &[String],
+    ) -> Result<u64, String>;
+}
+
 /// Concorrência limitada padrão para preparação de candidatos de lote (`prepare_batch_candidate`).
 pub const DEFAULT_BATCH_PREPARE_CONCURRENCY: usize = 4;
 
@@ -1050,6 +1111,77 @@ impl PgProofJournal {
     pub async fn relay_once(&self, publisher: &dyn EventPublisher) -> Result<bool, String> {
         self.relay_once_with_lease(publisher, DEFAULT_OUTBOX_LEASE_DURATION)
             .await
+    }
+
+    /// Reivindica um lote de até `max_batch_size` linhas não publicadas em `ask_verified_outbox`
+    /// sob lease limitado em uma única transação PostgreSQL.
+    ///
+    /// Invariante de contrato: somente linhas em `saga_state = 'custody_committed'` são
+    /// elegíveis para publicação no Kafka; linhas em `pending_custody`,
+    /// `compensation_required` ou `compensated` nunca devem ser reivindicadas.
+    pub async fn claim_next_pending_batch(
+        &self,
+        _claim_token: &str,
+        _lease_duration: Duration,
+        _max_batch_size: usize,
+    ) -> Result<Vec<ClaimedOutboxEvent>, String> {
+        Err("FAIL_CLOSED: claim_next_pending_batch ainda não implementado".into())
+    }
+
+    /// Marca um lote de eventos previamente reivindicados como publicados em uma única
+    /// transação PostgreSQL, verificando `claim_token` e `published_at IS NULL`.
+    pub async fn mark_published_batch(
+        &self,
+        _claim_token: &str,
+        _event_ids: &[String],
+    ) -> Result<u64, String> {
+        Err("FAIL_CLOSED: mark_published_batch ainda não implementado".into())
+    }
+
+    /// Libera o lease de um lote de eventos reivindicados em uma única transação PostgreSQL
+    /// para permitir retentativa imediata após falha parcial ou total de publicação.
+    pub async fn release_claim_batch(
+        &self,
+        _claim_token: &str,
+        _event_ids: &[String],
+    ) -> Result<u64, String> {
+        Err("FAIL_CLOSED: release_claim_batch ainda não implementado".into())
+    }
+
+    /// Executa o relay em lote de até `max_batch_size` eventos usando o lease padrão.
+    #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay_batch")]
+    pub async fn relay_batch(
+        &self,
+        publisher: &dyn EventPublisher,
+        max_batch_size: usize,
+    ) -> Result<usize, String> {
+        self.relay_batch_with_lease(publisher, DEFAULT_OUTBOX_LEASE_DURATION, max_batch_size)
+            .await
+    }
+
+    /// Executa o relay em lote com duração de lease explícita: reivindica até `max_batch_size`
+    /// eventos em 1 transação PostgreSQL, publica cada evento via `EventPublisher::publish`
+    /// fora de qualquer transação SQL e confirma/libera leases em lote.
+    #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay_batch")]
+    pub async fn relay_batch_with_lease(
+        &self,
+        _publisher: &dyn EventPublisher,
+        _lease_duration: Duration,
+        _max_batch_size: usize,
+    ) -> Result<usize, String> {
+        Err("FAIL_CLOSED: relay_batch_with_lease ainda não implementado".into())
+    }
+
+    /// Executa a máquina de estados de relay em lote sobre um executor SQL injetável,
+    /// garantindo publicação fora de transações PostgreSQL, ack em lote do prefixo publicado
+    /// e liberação em lote dos leases restantes em caso de falha parcial ou total.
+    pub async fn relay_batch_with_lease_with_executor(
+        _executor: &dyn OutboxRelayBatchSqlExecutor,
+        _publisher: &dyn EventPublisher,
+        _lease_duration: Duration,
+        _max_batch_size: usize,
+    ) -> Result<usize, String> {
+        Err("FAIL_CLOSED: relay_batch_with_lease_with_executor ainda não implementado".into())
     }
 
     /// Reivindica uma linha não publicada de `ask_verified_outbox` sob lease limitado.
