@@ -20,7 +20,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
     task::JoinSet,
@@ -32,6 +32,63 @@ use crate::verifier::{AttestationRequest, IsolatedAttestationService, VerifierEr
 
 /// Limite máximo de tamanho de requisição IPC (1 MiB).
 pub const MAX_IPC_LINE_BYTES: usize = 1_048_576;
+
+/// Timeout padrão de leitura de uma linha IPC antes de encerrar a conexão em modo fail-closed.
+pub const DEFAULT_IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Erro tipado para leitura limitada de linhas Unix IPC com timeout estrito.
+#[derive(Debug, Error)]
+pub enum BoundedIpcReadError {
+    /// Linha recebida excedeu o limite máximo configurado em bytes (sem precisar conter `\n`).
+    #[error("FAIL_CLOSED: payload IPC excede limite máximo de {max_bytes} bytes")]
+    PayloadTooLarge { max_bytes: usize },
+    /// Conexão excedeu o timeout de leitura antes de concluir a linha delimitada por `\n`.
+    #[error("FAIL_CLOSED: timeout de leitura IPC após {} ms", timeout.as_millis())]
+    Timeout { timeout: Duration },
+    /// Erro de I/O subjacente durante a leitura da linha IPC (inclui UTF-8 inválido).
+    #[error("FAIL_CLOSED: erro de I/O na leitura IPC: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Lê uma linha delimitada por `\n` em um stream IPC respeitando limite estrito de
+/// `max_bytes` via [`AsyncReadExt::take`] (`(max_bytes + 1) as u64`) e `read_timeout`.
+///
+/// Retorna `Ok(None)` em EOF limpo (`0` bytes lidos), `Ok(Some(line))` quando a linha
+/// está dentro da cota e é UTF-8 válida, `Err(BoundedIpcReadError::PayloadTooLarge)` assim
+/// que a leitura ultrapassa `max_bytes` (mesmo sem `\n`), ou `Err(BoundedIpcReadError::Timeout)`
+/// quando o peer não conclui a linha dentro de `read_timeout`.
+pub async fn read_bounded_ipc_line<R>(
+    reader: R,
+    max_bytes: usize,
+    read_timeout: Duration,
+) -> Result<Option<String>, BoundedIpcReadError>
+where
+    R: AsyncRead + Unpin,
+{
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut limited = BufReader::new(reader.take(limit));
+    let mut buf = Vec::new();
+    let read_bytes =
+        match tokio::time::timeout(read_timeout, limited.read_until(b'\n', &mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => return Err(BoundedIpcReadError::Io(err)),
+            Err(_) => {
+                return Err(BoundedIpcReadError::Timeout {
+                    timeout: read_timeout,
+                });
+            }
+        };
+    if read_bytes == 0 {
+        return Ok(None);
+    }
+    if read_bytes > max_bytes {
+        return Err(BoundedIpcReadError::PayloadTooLarge { max_bytes });
+    }
+    let line = String::from_utf8(buf).map_err(|err| {
+        BoundedIpcReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    })?;
+    Ok(Some(line))
+}
 
 /// Tempo máximo padrão para drenar tarefas IPC ativas durante encerramento gracioso.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -450,6 +507,7 @@ impl From<AttestationIpcCommandWire> for AttestationIpcCommand {
 #[serde(rename_all = "snake_case")]
 pub enum AttestationIpcErrorCode {
     PayloadTooLarge,
+    ReadTimeout,
     InvalidCommand,
     PolicyVersionMismatch,
     ServiceUnavailable,
@@ -1045,22 +1103,39 @@ async fn handle_connection(
 ) -> std::io::Result<()> {
     let start = std::time::Instant::now();
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let bytes = reader.read_line(&mut line).await?;
-    if bytes == 0 {
-        return Ok(());
-    }
-    let (rpc_method, response) = if line.len() > MAX_IPC_LINE_BYTES {
-        (
+    let (rpc_method, response) = match read_bounded_ipc_line(
+        read_half,
+        MAX_IPC_LINE_BYTES,
+        DEFAULT_IPC_READ_TIMEOUT,
+    )
+    .await
+    {
+        Ok(None) => return Ok(()),
+        Err(BoundedIpcReadError::PayloadTooLarge { .. }) => (
             "payload_too_large",
             AttestationIpcResponse::fail_closed(
                 AttestationIpcErrorCode::PayloadTooLarge,
                 "FAIL_CLOSED: payload IPC excede limite máximo",
             ),
-        )
-    } else {
-        match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
+        ),
+        Err(BoundedIpcReadError::Timeout { timeout }) => {
+            tracing::warn!(
+                    timeout_ms = timeout.as_millis(),
+                    "timeout de leitura no socket IPC de atestação; encerrando peer ocioso em modo fail-closed"
+                );
+            (
+                "read_timeout",
+                AttestationIpcResponse::fail_closed(
+                    AttestationIpcErrorCode::ReadTimeout,
+                    format!(
+                        "FAIL_CLOSED: timeout de leitura IPC após {} ms",
+                        timeout.as_millis()
+                    ),
+                ),
+            )
+        }
+        Err(BoundedIpcReadError::Io(err)) => return Err(err),
+        Ok(Some(line)) => match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
             Ok(AttestationIpcCommand::Health) => {
                 let report = health_registry.readiness().await;
                 let health = HealthIpcResponse::from_report(report);
@@ -1209,7 +1284,7 @@ async fn handle_connection(
                     format!("FAIL_CLOSED: comando IPC inválido: {err}"),
                 ),
             ),
-        }
+        },
     };
 
     let elapsed = start.elapsed();
@@ -1252,12 +1327,29 @@ pub async fn send_ipc_command(
         .await
         .map_err(|err| format!("FAIL_CLOSED: falha ao encerrar escrita IPC: {err}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
-        .await
-        .map_err(|err| format!("FAIL_CLOSED: falha ao ler resposta IPC: {err}"))?;
+    let response_line =
+        match read_bounded_ipc_line(stream, MAX_IPC_LINE_BYTES, DEFAULT_IPC_READ_TIMEOUT).await {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                return Err(
+                    "FAIL_CLOSED: serviço de atestação encerrou conexão antes de responder".into(),
+                );
+            }
+            Err(BoundedIpcReadError::PayloadTooLarge { max_bytes }) => {
+                return Err(format!(
+                    "FAIL_CLOSED: resposta IPC excede limite máximo de {max_bytes} bytes"
+                ));
+            }
+            Err(BoundedIpcReadError::Timeout { timeout }) => {
+                return Err(format!(
+                    "FAIL_CLOSED: timeout de leitura ao aguardar resposta IPC ({} ms)",
+                    timeout.as_millis()
+                ));
+            }
+            Err(BoundedIpcReadError::Io(err)) => {
+                return Err(format!("FAIL_CLOSED: falha ao ler resposta IPC: {err}"));
+            }
+        };
     serde_json::from_str::<AttestationIpcResponse>(response_line.trim())
         .map_err(|err| format!("FAIL_CLOSED: resposta IPC inválida: {err}"))
 }
@@ -1336,5 +1428,110 @@ mod tests {
         let _ = tx.send(());
         server.await.unwrap().unwrap();
         assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ipc_line_accepts_valid_line_and_exact_limit() {
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"{\"ok\":true}\n").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let line = read_bounded_ipc_line(server, 12, Duration::from_secs(1))
+            .await
+            .expect("linha no limite exato deve ser aceita");
+        assert_eq!(line.as_deref(), Some("{\"ok\":true}\n"));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ipc_line_returns_none_on_clean_eof() {
+        let (mut client, server) = tokio::io::duplex(64);
+        client.shutdown().await.unwrap();
+
+        let line = read_bounded_ipc_line(server, 64, Duration::from_secs(1))
+            .await
+            .expect("EOF limpo deve retornar Ok(None)");
+        assert!(line.is_none());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ipc_line_rejects_oversized_without_newline_before_timeout() {
+        let (mut client, server) = tokio::io::duplex(128);
+        let max_bytes = 32;
+        let timeout = Duration::from_secs(2);
+
+        let writer = tokio::spawn(async move {
+            // Envia max_bytes + 8 bytes sem '\n' e mantém o stream aberto.
+            let payload = vec![b'A'; max_bytes + 8];
+            let _ = client.write_all(&payload).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let err = read_bounded_ipc_line(server, max_bytes, timeout)
+            .await
+            .expect_err("payload acima do limite sem '\\n' deve falhar fechado");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(err, BoundedIpcReadError::PayloadTooLarge { max_bytes: 32 }),
+            "esperado PayloadTooLarge, obtido: {err:?}"
+        );
+        assert!(
+            elapsed < timeout,
+            "rejeição de payload oversized deve ocorrer antes do timeout (elapsed={elapsed:?})"
+        );
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ipc_line_rejects_oversized_invalid_utf8_as_payload_too_large() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let max_bytes = 16;
+        client
+            .write_all(&vec![0xFFu8; max_bytes + 1])
+            .await
+            .unwrap();
+
+        let err = read_bounded_ipc_line(server, max_bytes, Duration::from_secs(1))
+            .await
+            .expect_err("payload acima do limite com bytes não-UTF8 deve retornar PayloadTooLarge");
+        assert!(
+            matches!(err, BoundedIpcReadError::PayloadTooLarge { max_bytes: 16 }),
+            "esperado PayloadTooLarge, obtido: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ipc_line_times_out_for_silent_slowloris_peer() {
+        let (_client, server) = tokio::io::duplex(64);
+        let timeout = Duration::from_millis(120);
+
+        let started = std::time::Instant::now();
+        let err = read_bounded_ipc_line(server, 64, timeout)
+            .await
+            .expect_err("peer silencioso deve expirar em timeout");
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(err, BoundedIpcReadError::Timeout { .. }),
+            "esperado Timeout, obtido: {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "timeout não deve disparar prematuramente (elapsed={elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ipc_line_rejects_invalid_utf8_within_limit() {
+        let err = read_bounded_ipc_line(&[0xffu8, 0xfe, b'\n'][..], 16, Duration::from_secs(1))
+            .await
+            .expect_err("UTF-8 inválido dentro do limite deve retornar erro de I/O");
+        match err {
+            BoundedIpcReadError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("esperado BoundedIpcReadError::Io(InvalidData), obtido: {other:?}"),
+        }
     }
 }
