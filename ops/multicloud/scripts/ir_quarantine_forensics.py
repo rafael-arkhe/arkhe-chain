@@ -82,6 +82,8 @@ V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
 V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
 FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
 FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
+FORENSIC_UNKNOWN_FIELD_CODE = "FORENSIC_UNKNOWN_FIELD"
+INVALID_TRIPWIRE_CODE = "INVALID_TRIPWIRE"
 NO_FIRING_ALERTS_CODE = "NO_FIRING_ALERTS"
 NO_FIRING_ALERTS_ERROR_CODE = NO_FIRING_ALERTS_CODE
 TIMELINE_CEILING_INFLATED_CODE = "TIMELINE_CEILING_INFLATED"
@@ -105,6 +107,95 @@ V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS: tuple[str, ...] = (
     "required",
     "targets",
     "preserve_before_termination",
+)
+V1_H5_INTEGRITY_CHECK_ALLOWED_KEYS: frozenset[str] = frozenset(
+    V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS
+)
+INCIDENT_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "incident_id",
+        "mode",
+        "preserve_evidence_before_termination",
+        "alert",
+        "firing_alerts_count",
+        "resolved_alerts_ignored",
+        "suppressed_alerts_count",
+        "secondary_alertnames",
+        "playbook_containment_ceiling_seconds",
+        "playbook_mttr_ceiling_seconds",
+        "recovery_drill",
+        "additional_alerts",
+    }
+)
+QUARANTINE_PLAN_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "mode",
+        "target_scope",
+        "applied",
+        "target",
+        "destructive_actions_prohibited",
+        "label_patch",
+        "network_policy",
+        "commands",
+        "containment_actions",
+        "runtime_halt",
+        "tenant_containment",
+        "additional_targets",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+    }
+)
+QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "alertname",
+        "severity",
+        "severity_level",
+        "category",
+        "tripwire",
+        "target_scope",
+        "applied",
+        "target",
+        "label_patch",
+        "network_policy",
+        "commands",
+        "containment_actions",
+        "runtime_halt",
+        "tenant_containment",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+    }
+)
+TIMELINE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "detected_at",
+        "alerted_at",
+        "contained_at",
+        "mttd_seconds",
+        "mttr_containment_seconds",
+        "playbook_containment_ceiling_seconds",
+        "playbook_mttr_ceiling_seconds",
+        "within_mttr_sla",
+    }
+)
+SHA256SUMS_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "algorithm",
+        "generated_at",
+        "bundle_files",
+        "manifest_digest_sha256",
+    }
+)
+SHA256SUMS_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "sha256",
+        "size_bytes",
+    }
 )
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
@@ -648,6 +739,23 @@ def _read_forensic_json_object(
         return None
 
 
+def _check_closed_keys(
+    obj: dict[str, Any],
+    allowed_keys: frozenset[str],
+    path: str,
+    findings: list[VerificationFinding],
+) -> None:
+    """Rejeita em modo fail-closed qualquer chave fora do schema fechado F0.1."""
+    for key in sorted(k for k in obj if k not in allowed_keys):
+        findings.append(
+            VerificationFinding(
+                code=FORENSIC_UNKNOWN_FIELD_CODE,
+                path=path,
+                message=(f"Campo desconhecido fora do schema fechado F0.1 em '{path}': {key!r}."),
+            )
+        )
+
+
 def _verify_v1_h5_integrity_check(
     check: Any,
     *,
@@ -673,6 +781,8 @@ def _verify_v1_h5_integrity_check(
             )
         )
         return
+
+    _check_closed_keys(check, V1_H5_INTEGRITY_CHECK_ALLOWED_KEYS, path, findings)
 
     required_flag = check.get("required")
     targets = check.get("targets")
@@ -813,6 +923,25 @@ def _verify_target_containment_entry(
                 message=f"{context_prefix}target_scope inválido em quarantine-plan.json: {target_scope!r}.",
             )
         )
+
+    if "tripwire" in entry:
+        raw_tw = entry.get("tripwire")
+        if raw_tw is not None and raw_tw != "":
+            if (
+                not isinstance(raw_tw, str)
+                or raw_tw != raw_tw.strip()
+                or raw_tw not in VALID_TRIPWIRE_IDS
+            ):
+                findings.append(
+                    VerificationFinding(
+                        code=INVALID_TRIPWIRE_CODE,
+                        path=rel,
+                        message=(
+                            f"{context_prefix}Campo 'tripwire' inválido em quarantine-plan.json: "
+                            f"{raw_tw!r} (permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
+                        ),
+                    )
+                )
 
     requires_l5 = _requires_l5_alert_meta(alert_meta) or _requires_l5_alert_meta(entry)
 
@@ -1411,11 +1540,11 @@ def _validate_alert_meta_dict(
     ):
         findings.append(
             VerificationFinding(
-                code=INCIDENT_METADATA_ALERT_MISSING_CODE,
+                code=INVALID_TRIPWIRE_CODE,
                 path=rel,
                 message=(
                     f"Campo '{field_label}.tripwire' inválido em incident-metadata.json: "
-                    f"{raw_tripwire!r} (esperado um de {sorted(VALID_TRIPWIRE_IDS)})."
+                    f"{raw_tripwire!r} (permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
                 ),
             )
         )
@@ -1840,6 +1969,8 @@ def verify_forensic_bundle(
     if sums_doc is None:
         return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
 
+    _check_closed_keys(sums_doc, SHA256SUMS_ALLOWED_KEYS, SHA256SUMS_FILENAME, findings)
+
     if sums_doc.get("algorithm") != "sha256":
         findings.append(
             VerificationFinding(
@@ -1935,6 +2066,8 @@ def verify_forensic_bundle(
             )
             continue
 
+        _check_closed_keys(entry, SHA256SUMS_ENTRY_ALLOWED_KEYS, SHA256SUMS_FILENAME, findings)
+
         expected_sha = entry.get("sha256")
         expected_size = entry.get("size_bytes")
         if not isinstance(expected_sha, str) or not _SHA256_HEX_RE.match(expected_sha):
@@ -1984,6 +2117,13 @@ def verify_forensic_bundle(
     metadata_path = _resolve_bundle_member_path(bundle_dir, "incident-metadata.json")
     if metadata_path is not None and metadata_path.is_file():
         metadata_doc = _read_forensic_json_object(metadata_path, "incident-metadata.json", findings)
+        if metadata_doc is not None:
+            _check_closed_keys(
+                metadata_doc,
+                INCIDENT_METADATA_ALLOWED_KEYS,
+                "incident-metadata.json",
+                findings,
+            )
         if (
             metadata_doc is not None
             and metadata_doc.get("preserve_evidence_before_termination") is not True
@@ -2014,6 +2154,22 @@ def verify_forensic_bundle(
     if plan_path is not None and plan_path.is_file():
         plan_doc = _read_forensic_json_object(plan_path, "quarantine-plan.json", findings)
         if plan_doc is not None:
+            _check_closed_keys(
+                plan_doc,
+                QUARANTINE_PLAN_ALLOWED_KEYS,
+                "quarantine-plan.json",
+                findings,
+            )
+            raw_additional_targets = plan_doc.get("additional_targets")
+            if isinstance(raw_additional_targets, list):
+                for target_entry in raw_additional_targets:
+                    if isinstance(target_entry, dict):
+                        _check_closed_keys(
+                            target_entry,
+                            QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS,
+                            "quarantine-plan.json",
+                            findings,
+                        )
             _verify_quarantine_plan(
                 plan_doc,
                 findings,
@@ -2027,6 +2183,7 @@ def verify_forensic_bundle(
     if timeline_path is not None and timeline_path.is_file():
         timeline_doc = _read_forensic_json_object(timeline_path, "timeline.json", findings)
         if timeline_doc is not None:
+            _check_closed_keys(timeline_doc, TIMELINE_ALLOWED_KEYS, "timeline.json", findings)
             _verify_timeline(
                 timeline_doc,
                 findings,
@@ -2114,6 +2271,26 @@ def _alert_priority_key(alert: AlertContext) -> tuple[int, int, str, tuple[str, 
     return (l5_rank, sev_rank, alert.starts_at, _alert_target_key(alert), alert.alertname)
 
 
+def _validate_tripwire(value: Any) -> str:
+    """Valida fail-closed o label ``tripwire`` (``TW1``–``TW5`` quando presente)."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{INVALID_TRIPWIRE_CODE}: Campo 'tripwire' inválido (esperado um de "
+            f"{sorted(VALID_TRIPWIRE_IDS)}; obtido: {value!r})."
+        )
+    cleaned = value.strip().upper()
+    if not cleaned:
+        return ""
+    if cleaned not in VALID_TRIPWIRE_IDS:
+        raise ValueError(
+            f"{INVALID_TRIPWIRE_CODE}: Campo 'tripwire' fora do conjunto permitido "
+            f"{sorted(VALID_TRIPWIRE_IDS)}: {value!r}."
+        )
+    return cleaned
+
+
 def _parse_single_alert(
     labels: dict[str, Any],
     annotations: dict[str, Any],
@@ -2130,22 +2307,7 @@ def _parse_single_alert(
             "Payload de alerta deve conter 'alertname', 'severity' e 'category' não vazios."
         )
 
-    raw_tripwire = labels.get("tripwire")
-    if raw_tripwire is None:
-        tripwire = ""
-    elif not isinstance(raw_tripwire, str):
-        raise ValueError(
-            f"Campo 'tripwire' inválido: {raw_tripwire!r} "
-            f"(esperado um de {sorted(VALID_TRIPWIRE_IDS)})."
-        )
-    else:
-        tripwire = raw_tripwire.strip().upper()
-        if tripwire and tripwire not in VALID_TRIPWIRE_IDS:
-            raise ValueError(
-                f"Campo 'tripwire' inválido: {raw_tripwire!r} "
-                f"(esperado um de {sorted(VALID_TRIPWIRE_IDS)})."
-            )
-
+    tripwire = _validate_tripwire(labels.get("tripwire"))
     starts_at_dt = parse_utc_timestamp(str(starts_at_raw or ""))
     sev_level = _resolve_effective_severity_level(
         alertname=alertname,
