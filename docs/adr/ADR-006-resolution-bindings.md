@@ -173,6 +173,30 @@ completo ainda não existem. A Frente A não altera o escopo do OntologySnapshot
 Não se afirma que este seja o primeiro artefato do Arkhe com qualquer propriedade:
 nenhuma auditoria global foi realizada.
 
+## Alternativas Rejeitadas
+
+- **Representar parâmetros numéricos (`f64`) em JSON decimal no digest:** rejeitada por depender de formatação decimal e perder a identidade exata de bits IEEE-754.
+- **Reinterpretar silenciosamente o perfil `resolver-params-ieee754-bits-v1` para normalizar `-0.0`:** rejeitada por alterar retroativamente a semântica de digests históricos sem distinção de versão/domínio (`v2`).
+- **Aceitar strings livres para `AlgorithmVersion` e `ComparisonVersion`:** rejeitada por permitir identificadores não auditáveis e sem descritor formal vinculado aos testes.
+
+## Premissas & Incertezas
+
+- **Premissas verificadas:** `ResolutionContext` fixa os seis digests canônicos (`snapshot`, `candidate`, `corpus`, `params`, `algorithm`, `comparison`) antes da decisão e os preserva inclusive em `ResolverError::LogFailure`; backends sem `comparison_version` falham em `InvalidInput`.
+- **Incertezas declaradas:** a declaração de `comparison_version` por um backend customizado é fronteira de confiança não provada criptograficamente; os seis bindings não garantem replay completo sem artefatos executáveis preservados, logger durável WORM e política numérica por plataforma.
+
+## Tensões / Paradoxos Aceitos
+
+- **Quebra controlada de schema (`ResolutionRecord` / `LogFailure`) e custo de hash em `resolve()` vs. rastreabilidade completa de auditoria:** aceitamos o custo adicional de construção do snapshot e a migração de chamadores para garantir que nenhuma decisão ou falha de log fique sem seus seis bindings verificáveis.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** falha de `verify_record_inputs` em detectar adulteração em qualquer das seis dimensões, divergência entre `InMemoryBackend` e `DuckDbBackend` nos bytes `v2`, ou necessidade de verificar coortes reais persistidas no perfil `v1`.
+- **Gatilho de revisão:** implementação do executor de replay completo, adoção de logger durável/WORM ou revisão semestral em `2027-06-30`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Governança & Auditoria de Resolução (`governance/arkhe-governance`), com revisão semestral.
+
 ## Testes
 
 Casos cobrem todos os caminhos de decisão, seis adulterações independentes,

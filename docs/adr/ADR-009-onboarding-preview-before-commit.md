@@ -29,6 +29,30 @@ Sem credenciais, com resposta divergente, erro, timeout ou dados inválidos: **n
 
 Esta opção atende o gate cadastral mínimo do review. **Não prova representação legal, posse de e-CNPJ, assinatura ICP-Brasil ou admissão WormGraph.** O perfil mantém `representation: not-verified`. As chaves dos documentos continuam sendo as contas Ed25519 existentes; CNPJ declarado/consultado não vira identidade de assinatura.
 
+## Alternativas Rejeitadas
+
+- **Preview compartilhado por organização:** rejeitada por permitir que um owner sobrescreva ou confirme o preview em andamento de outro owner sem vínculo explícito à sessão autenticada.
+- **Fallback para validação sintática de dígitos verificadores de CNPJ ou modo *trial*/*mock* em produção:** rejeitada por violar o requisito *fail-closed* do gate cadastral quando o endpoint Serpro está indisponível ou sem credenciais.
+- **Executar a consulta cadastral Serpro dentro da transação SQLite `BEGIN IMMEDIATE`:** rejeitada por manter lock de escrita durante I/O de rede externo.
+
+## Premissas & Incertezas
+
+- **Premissas verificadas:** `BEGIN IMMEDIATE` com revalidação de perfil ausente, sessão, hash e expiração de 15 minutos garante exatamente um commit (`201`) e rejeição (`409`) sob concorrência `Promise.all` nos testes de `enterprise.test.mjs`.
+- **Incertezas declaradas:** o gate cadastral via Serpro confirma apenas situação cadastral ativa (`código 2`), razão social e CNAE, mas não prova representação legal nem posse de e-CNPJ (`representation: not-verified`); indisponibilidade prolongada da API Serpro bloqueia novos onboardings.
+
+## Tensões / Paradoxos Aceitos
+
+- **Bloqueio *fail-closed* de onboarding vs. disponibilidade imediata:** aceitamos impedir o commit de instalação quando a API Serpro falha ou retorna divergência em vez de aceitar declarações autodeclaradas sem evidência cadastral externa.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** criação duplicada de perfil organizacional sob concorrência, confirmação de preview por sessão de outro usuário, ou commit realizado sem resposta válida do endpoint Serpro em produção.
+- **Gatilho de revisão:** introdução de comprovação de representação legal via e-CNPJ / ICP-Brasil (`ADR-010`), migração do storage de onboarding fora de SQLite, ou revisão semestral em `2027-06-30`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Arquitetura Enterprise & Onboarding (`apps/arkhe-intra`), com revisão semestral.
+
 ## Evidência
 
 Fonte: `apps/arkhe-intra/lib/enterprise.mjs` e `enterprise-cnpj.mjs`.

@@ -42,6 +42,30 @@ distribuído, storage à prova de adulteração ou garantia do estado mais recen
 Não apaga nem rotaciona automaticamente estado. O operador conserva cópias e
 controla permissões do diretório/arquivo.
 
+## Alternativas Rejeitadas
+
+- **Adicionar assinatura exterior ao contêiner `arkhe-kya-presentation@1` e embutir policy/contexto no bundle:** rejeitada por misturar transporte não confiável com entradas confiáveis do consumidor e permitir injeção de policy pelo remetente.
+- **Reinicializar automaticamente o *state file* em zero quando ausente ou corrompido:** rejeitada por permitir ataques silenciosos de *rollback* de lista de revogação.
+- **Persistir estado implicitamente dentro da biblioteca/WASM:** rejeitada por esconder efeitos colaterais de armazenamento em ambientes sem controle de filesystem confiável.
+
+## Premissas & Incertezas
+
+- **Premissas verificadas:** `verify-presentation` exige *state file* pré-inicializado via `state-init`, aplica lock exclusivo com `sync_all` e eleva o *high-water mark* inclusive quando uma lista autenticada revoga a credencial, impedindo downgrade posterior.
+- **Incertezas declaradas:** o armazenamento local confiável (limite de 4096 escopos e 1 MiB) não protege contra *rollback* por administrador local ou disco comprometido; ambientes de navegador e backend distribuído exigirão storage e rotação próprios.
+
+## Tensões / Paradoxos Aceitos
+
+- **Proteção *fail-closed* contra downgrade vs. resiliência automática de recuperação:** aceitamos que escrita interrompida torne o *state file* ilegível e bloqueie verificações até recuperação manual de backup confiável, em vez de degradar silenciosamente para modo *stateless*.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** comprovação de cenário em que uma lista de status mais antiga (pré-revogação) seja aceita após uma verificação com revogação autenticada, ou aceitação de campos desconhecidos/policy embutida no contêiner.
+- **Gatilho de revisão:** necessidade de superar o limite de 4096 escopos / 1 MiB, adoção de consumo multi-host/browser em produção, ou revisão semestral em `2027-06-30`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Segurança KYA & Verificação de Credenciais (`integration/arkhe-kya`), com revisão semestral.
+
 O comando antigo `verify` permanece stateless por compatibilidade, mas declara
 `status_state.persisted = false`. Bibliotecas/WASM também não persistem estado
 implicitamente. Browser ou backend futuros precisam de storage e policy próprios.

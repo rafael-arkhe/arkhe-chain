@@ -27,8 +27,9 @@ ADR_TEMPLATE_REL_PATH = "docs/adr/0000-template.md"
 STUB_BYTE_THRESHOLD = 800
 
 # Apenas os 9 ADRs históricos selados byte a byte em MANIFEST.sha256 (ADR-021)
-# permanecem como stubs imutáveis (<800B) em arkhe-chain após a migração de ADR-011..017.
+# permanecem como stubs imutáveis (<800B) e incompletos em arkhe-chain.
 DEFAULT_MAX_STUBS = 9
+DEFAULT_MAX_INCOMPLETE = 9
 
 ADR_FILENAME_RE = re.compile(r"^ADR-[A-Za-z0-9_-]+\.md$")
 MARKDOWN_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
@@ -79,25 +80,11 @@ REQUIRED_EPISTEMIC_CLAUSES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
 )
 
-# ADRs históricos anteriores à política epistêmica que ainda aguardam migração
-# incremental (ou estão selados por MANIFEST.sha256 em ADR-022..030).
-# ADR-011..017 foram migrados no primeiro lote e NÃO são isentos.
+# Exclusivamente os 9 ADRs históricos selados byte a byte em MANIFEST.sha256
+# (ADR-022..030, imutáveis conforme ADR-021) permanecem isentos. Todos os demais
+# ADRs editáveis (ADR-001..021, ADR-031+) são validados em modo estrito.
 LEGACY_EPISTEMIC_EXEMPT_ADRS: frozenset[str] = frozenset(
     {
-        "docs/adr/ADR-001-cognition-no-authority.md",
-        "docs/adr/ADR-002-no-direct-wormgraph-write.md",
-        "docs/adr/ADR-003-work-environment-boundary.md",
-        "docs/adr/ADR-004-invariant-resolver.md",
-        "docs/adr/ADR-005-ontology-snapshot.md",
-        "docs/adr/ADR-006-resolution-bindings.md",
-        "docs/adr/ADR-007-verified-path.md",
-        "docs/adr/ADR-008-presentation-and-state.md",
-        "docs/adr/ADR-009-onboarding-preview-before-commit.md",
-        "docs/adr/ADR-010-kya-brasil-consume-or-mirror.md",
-        "docs/adr/ADR-018-journal-persistence.md",
-        "docs/adr/ADR-019-cloud-evidence-adapters.md",
-        "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md",
-        "docs/adr/ADR-021-politica-documental-ptbr-e-artefatos-selados-sha256.md",
         "docs/adr/ADR-022-append-only-via-revoke-and-trigger.md",
         "docs/adr/ADR-023-runtime-role-nosuperuser-nobypassrls.md",
         "docs/adr/ADR-024-partitioning-deferred.md",
@@ -107,7 +94,6 @@ LEGACY_EPISTEMIC_EXEMPT_ADRS: frozenset[str] = frozenset(
         "docs/adr/ADR-028-cosign-as-container-bridge.md",
         "docs/adr/ADR-029-wormgraph-as-substrate.md",
         "docs/adr/ADR-030-golden-vectors-independence.md",
-        "docs/adr/ADR-031-chunks-hash-partitioning-hnsw-outbox-cleanup.md",
     }
 )
 
@@ -256,7 +242,8 @@ def check_adr_epistemic(
     legacy_exempt: frozenset[str] = LEGACY_EPISTEMIC_EXEMPT_ADRS,
     changed_files: frozenset[str] = frozenset(),
     max_stubs: int | None = DEFAULT_MAX_STUBS,
-    max_incomplete: int | None = None,
+    max_incomplete: int | None = DEFAULT_MAX_INCOMPLETE,
+    allow_empty: bool = False,
 ) -> AdrEpistemicReport:
     """Executa a validação ratchet de completude epistêmica sobre um diretório de ADRs."""
     root_resolved = Path(root).resolve()
@@ -273,7 +260,8 @@ def check_adr_epistemic(
 
     adr_files = _discover_adrs(root_resolved, adr_dir)
     if not adr_files:
-        errors.append(f"adr_epistemic: nenhum ADR encontrado em {adr_dir}")
+        if not allow_empty:
+            errors.append(f"adr_epistemic: nenhum ADR encontrado em {adr_dir}")
         return AdrEpistemicReport(results=(), errors=tuple(errors))
 
     normalized_changed = frozenset(Path(p).as_posix() for p in changed_files)
@@ -361,8 +349,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-incomplete",
         type=int,
-        default=None,
-        help="Teto ratchet opcional de ADRs incompletos.",
+        default=DEFAULT_MAX_INCOMPLETE,
+        help=f"Teto ratchet de ADRs incompletos (padrão: {DEFAULT_MAX_INCOMPLETE}).",
+    )
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Permite diretório de ADRs ainda sem arquivos ADR-*.md (mantendo validação do template).",
     )
     parser.add_argument(
         "--no-legacy-exempt",
@@ -405,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
         changed_files=frozenset(changed),
         max_stubs=args.max_stubs,
         max_incomplete=args.max_incomplete,
+        allow_empty=args.allow_empty,
     )
 
     if args.output_json:
