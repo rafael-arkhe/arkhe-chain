@@ -110,14 +110,33 @@ fn current_w3c_extra_headers() -> Vec<(String, String)> {
         .collect()
 }
 
-fn build_streaming_http_client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(timeout_seconds))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "falha ao inicializar cliente HTTP de streaming".to_string())
+fn is_explicit_loopback_endpoint(base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        return true;
+    }
+    let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+    ip_candidate
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(arkhe_core::egress::is_loopback_ip)
+}
+
+fn build_streaming_http_client(
+    timeout_seconds: u64,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    arkhe_core::egress::build_hardened_http_client(
+        Duration::from_secs(timeout_seconds),
+        Duration::from_secs(5),
+        allow_loopback,
+    )
+    .map_err(|_| "falha ao inicializar cliente HTTP de streaming".to_string())
 }
 
 fn parse_openai_non_streaming_content(payload: &Value) -> Result<String, String> {
@@ -157,8 +176,11 @@ impl OllamaLlmProvider {
     /// Constrói o adapter Ollama a partir de [`OllamaConfig`].
     pub fn new(config: OllamaConfig) -> Result<Self, String> {
         let timeout_seconds = config.timeout_seconds;
+        let allow_loopback = is_explicit_loopback_endpoint(&config.base_url);
+        arkhe_core::egress::validate_rpc_or_http_endpoint(&config.base_url, allow_loopback)
+            .map_err(|e| format!("ollama endpoint bloqueado por SSRF: {e}"))?;
         let client = OllamaClient::new(config).map_err(|e| format!("ollama config: {e}"))?;
-        let stream_client = build_streaming_http_client(timeout_seconds)?;
+        let stream_client = build_streaming_http_client(timeout_seconds, allow_loopback)?;
         Ok(Self {
             client,
             stream_client,
@@ -168,7 +190,14 @@ impl OllamaLlmProvider {
     /// Constrói o adapter envolvendo um [`OllamaClient`] já inicializado com cliente
     /// HTTP de streaming endurecido (fail-closed, sem fallback silencioso).
     pub fn try_from_client(client: OllamaClient) -> Result<Self, String> {
-        let stream_client = build_streaming_http_client(client.config().timeout_seconds)?;
+        let allow_loopback = is_explicit_loopback_endpoint(&client.config().base_url);
+        arkhe_core::egress::validate_rpc_or_http_endpoint(
+            &client.config().base_url,
+            allow_loopback,
+        )
+        .map_err(|e| format!("ollama endpoint bloqueado por SSRF: {e}"))?;
+        let stream_client =
+            build_streaming_http_client(client.config().timeout_seconds, allow_loopback)?;
         Ok(Self {
             client,
             stream_client,
@@ -361,9 +390,12 @@ impl VllmOpenAiCompatibleProvider<ReqwestHttpTransport> {
     /// Constrói o adapter vLLM/OpenAI-compatible usando transporte `reqwest` fail-closed.
     pub fn new(config: RemoteProviderConfig) -> Result<Self, String> {
         let timeout_seconds = config.timeout_seconds;
+        let allow_loopback = is_explicit_loopback_endpoint(&config.base_url);
+        arkhe_core::egress::validate_rpc_or_http_endpoint(&config.base_url, allow_loopback)
+            .map_err(|e| format!("vllm endpoint bloqueado por SSRF: {e}"))?;
         let adapter =
             OpenAiCompatibleAdapter::new(config).map_err(|e| format!("vllm adapter: {e}"))?;
-        let stream_client = build_streaming_http_client(timeout_seconds)?;
+        let stream_client = build_streaming_http_client(timeout_seconds, allow_loopback)?;
         Ok(Self {
             adapter,
             stream_client: Some(stream_client),
@@ -699,7 +731,7 @@ mod tests {
             }
         });
 
-        let client = build_streaming_http_client(5).expect("cliente de streaming endurecido");
+        let client = build_streaming_http_client(5, true).expect("cliente de streaming endurecido");
         let resp = client
             .get(format!("http://{addr}/api/chat"))
             .send()
@@ -707,5 +739,77 @@ mod tests {
             .expect("resposta 302 deve retornar sem seguir redirecionamento");
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_http_client_blocks_private_and_metadata_egress() {
+        for forbidden in [
+            "https://10.0.0.1",
+            "https://100.64.0.1",
+            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
+            "https://metadata.google.internal",
+        ] {
+            let ollama_cfg = OllamaConfig {
+                base_url: forbidden.to_string(),
+                model: "qwen2.5:7b".into(),
+                model_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .into(),
+                timeout_seconds: 5,
+                context_tokens: 4096,
+                max_output_tokens: 512,
+            };
+            assert!(
+                OllamaLlmProvider::new(ollama_cfg).is_err(),
+                "OllamaLlmProvider::new deve rejeitar destino privado/metadata: {forbidden}"
+            );
+        }
+
+        // SafeEgressResolver em modo estrito (allow_loopback = false) bloqueia localhost e metadata.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let strict_client = build_streaming_http_client(2, false).expect("cliente estrito");
+        assert!(
+            strict_client
+                .get(format!("http://localhost:{}/v1/chat/completions", addr.port()))
+                .send()
+                .await
+                .is_err(),
+            "build_streaming_http_client(allow_loopback=false) deve bloquear localhost via SafeEgressResolver"
+        );
+        assert!(
+            strict_client
+                .get("http://metadata.google.internal/computeMetadata/v1/")
+                .send()
+                .await
+                .is_err(),
+            "build_streaming_http_client deve bloquear metadata.google.internal via SafeEgressResolver"
+        );
+
+        let resolver = arkhe_core::egress::SafeEgressResolver::new(true);
+        assert!(
+            resolver
+                .validate_addrs(vec!["10.0.0.1:443".parse().unwrap()])
+                .is_err(),
+            "SafeEgressResolver deve falhar fechado em IP RFC1918"
+        );
+        assert!(
+            resolver
+                .validate_addrs(vec!["100.64.0.1:443".parse().unwrap()])
+                .is_err(),
+            "SafeEgressResolver deve falhar fechado em IP CGNAT"
+        );
+        assert!(
+            resolver
+                .validate_addrs(vec!["[fc00::1]:443".parse().unwrap()])
+                .is_err(),
+            "SafeEgressResolver deve falhar fechado em IPv6 ULA"
+        );
+        assert!(
+            resolver
+                .validate_addrs(vec!["[fd00:ec2::254]:80".parse().unwrap()])
+                .is_err(),
+            "SafeEgressResolver deve falhar fechado em IMDS IPv6"
+        );
     }
 }

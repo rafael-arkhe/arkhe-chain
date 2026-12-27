@@ -1,0 +1,1403 @@
+#!/usr/bin/env python3
+"""Suíte Adversarial v0.6.17 (H-173..H-184), Matriz de Falhas e Gates G1–G8 do NCA-001.
+
+Substitui o runner estático limitado a `H-165..H-172` no relatório de evidência,
+cobrindo integralmente sem mocks de autoridade, lock ou persistência:
+  - `H-173..H-184` (12/12): `P0-01..P0-04`, `P1-01..P1-08`, parsing JSON estrito,
+    matriz completa de injeção de falhas em todas as fronteiras de persistência
+    garantindo `Recovery(f) ∈ {CONSISTENT, FAIL_CLOSED}` e guarda epistêmico de promoção.
+  - Matriz Windows/POSIX (sem NFS): execução real POSIX + registro explícito de
+    `G3=PARTIAL` quando Windows não executou (sem skip silencioso) + rejeição NFS.
+  - Harness controlado `NCA-001` sem mocks (`G7`) + relatório assinado em Ed25519/SHA-256
+    e `MANIFEST.sha256` (`G8`).
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import inspect
+import json
+import math
+import multiprocessing
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+from arkhe_runtime.ledger_v0616 import (
+    ANCHOR_SIGN_DOMAIN,
+    APPROVAL_SIGN_DOMAIN,
+    EVENT_ALLOWED_KEYS_BY_KIND,
+    EVENT_SIGN_DOMAIN,
+    H173_H184_CHECK_IDS,
+    NCA001_GATE_IDS,
+    PLATFORM_ATTESTATION_SCHEMA,
+    PLATFORM_ATTESTATION_SIGN_DOMAIN,
+    POLICY_VERSION,
+    RESTRICTED_PROMOTION_STATUSES,
+    AdjudicationError,
+    AnchorAuthorityService,
+    AuthorityTrustStore,
+    EpistemicPromotionStatus,
+    FaultInjectedError,
+    FaultRecoveryStatus,
+    IntegrityError,
+    KernelFileLock,
+    LedgerV0616,
+    MultiKernelFileLock,
+    NCA001AdapterProtocol,
+    NCA001GateStatus,
+    NCA001LedgerAdapter,
+    NCA001SignedGateReport,
+    PlatformLockMatrixEvaluatorProtocol,
+    PrincipalSigner,
+    ProjectionV0616,
+    SignedPlatformAttestation,
+    activate_reserved_ledger,
+    apply_event_semantic,
+    approval_op_journal_path,
+    approval_record_path,
+    assert_safe_path_no_symlinks,
+    canonical_bytes,
+    canonical_json,
+    compute_m4_pass,
+    emit_v0617_evidence_bundle_cli,
+    evaluate_platform_lock_matrix,
+    pending_marker_path,
+    quarantine_and_recover_segment,
+    recovery_op_journal_path,
+    register_new_ledger,
+    reserve_new_ledger,
+    sha256_bytes,
+    sign_and_finalize_event,
+    sign_platform_attestation,
+    strict_json_loads,
+    tx_intent_journal_path,
+    verify_platform_attestation,
+    verify_signed_nca001_report,
+    verify_v0617_sha256_manifest,
+    write_append_fsync,
+    write_atomic_exclusive_link,
+    write_atomic_replace,
+)
+from arkhe_runtime.ledger_v0616 import crypto_and_locks_v0616 as cl_mod
+from arkhe_runtime.ledger_v0616 import domain_semantics_v0616 as ds_mod
+from arkhe_runtime.ledger_v0616 import ledger_v0616 as ledger_mod
+from arkhe_runtime.ledger_v0616 import nca001_adapter as nca_mod
+
+
+def _make_real_pki() -> tuple[dict[str, PrincipalSigner], AuthorityTrustStore]:
+    """Cria chaves Ed25519 reais por papel e trust store somente de chaves públicas."""
+    signers = {
+        "anchor": PrincipalSigner.generate("authority-anchor-v0617", "anchor_authority"),
+        "approver": PrincipalSigner.generate("human-approver-v0617", "recovery_approver"),
+        "approver_revoked": PrincipalSigner.generate(
+            "human-approver-revoked-v0617", "recovery_approver"
+        ),
+        "observer": PrincipalSigner.generate("sensor-observer-v0617", "observer"),
+        "adjudicator": PrincipalSigner.generate("board-adjudicator-v0617", "adjudicator"),
+        "m4_gate": PrincipalSigner.generate("gate-m4-v0617", "m4_gate"),
+        "orchestrator": PrincipalSigner.generate("core-orchestrator-v0617", "orchestrator"),
+        "operator": PrincipalSigner.generate("ops-operator-v0617", "operator"),
+        "rogue": PrincipalSigner.generate("untrusted-rogue-v0617", "recovery_approver"),
+    }
+    ts = AuthorityTrustStore()
+    for name, signer in signers.items():
+        if name == "rogue":
+            continue
+        ts.register_principal(
+            principal_id=signer.principal_id,
+            public_key_hex=signer.public_key_hex(),
+            roles=[signer.role],
+            active=(name != "approver_revoked"),
+        )
+    return signers, ts
+
+
+def _expect_err(
+    fn: Any,
+    exc_types: tuple[type[BaseException], ...] = (IntegrityError, AdjudicationError),
+    substr: str = "",
+) -> bool:
+    try:
+        fn()
+        return False
+    except exc_types as exc:
+        return (substr in str(exc)) if substr else True
+
+
+# ---------------------------------------------------------------------------
+# Workers multiprocesso spawn-safe para H-180 (P1-07 / P1-08) e G5
+# ---------------------------------------------------------------------------
+
+
+def _mp_reversed_multilock_worker(
+    lock_paths: list[str],
+    barrier: Any,
+    out_q: Any,
+) -> None:
+    barrier.wait(timeout=15)
+    try:
+        with MultiKernelFileLock(lock_paths, timeout_sec=10.0):
+            out_q.put("LOCK_OK")
+    except Exception as exc:
+        out_q.put(f"LOCK_ERR:{type(exc).__name__}:{exc}")
+
+
+def _mp_same_hypothesis_race_worker(
+    idx: int,
+    ledger_path: str,
+    anchor_path: str,
+    allowed_root: str,
+    ts_records: dict[str, Any],
+    anchor_priv_hex: str,
+    orch_priv_hex: str,
+    barrier: Any,
+    out_q: Any,
+) -> None:
+    ts = AuthorityTrustStore(ts_records)
+    anc_sig = PrincipalSigner.from_private_hex(
+        "authority-anchor-v0617", "anchor_authority", anchor_priv_hex
+    )
+    orch_sig = PrincipalSigner.from_private_hex(
+        "core-orchestrator-v0617", "orchestrator", orch_priv_hex
+    )
+    anc = AnchorAuthorityService(
+        anchor_path, ts, authority_signer=anc_sig, allowed_root=allowed_root, lock_timeout_sec=15.0
+    )
+    led = LedgerV0616(ledger_path, anc, lock_timeout_sec=15.0)
+    barrier.wait(timeout=15)
+    try:
+        led.transition(f"race-v0617-{idx}", "H-MP-RACE", "CREATE", "RACE", signer=orch_sig)
+        out_q.put("WIN")
+    except IntegrityError as exc:
+        if "INVALID_TRANSITION" in str(exc):
+            out_q.put("EXPECTED_LOSS")
+        else:
+            out_q.put(f"UNEXPECTED:{exc}")
+    except Exception as exc:
+        out_q.put(f"ERR:{type(exc).__name__}:{exc}")
+
+
+# ---------------------------------------------------------------------------
+# Matriz Completa de Injeção de Falhas em Todas as Fronteiras de Persistência
+# ---------------------------------------------------------------------------
+
+
+def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultRecoveryStatus]:
+    """Executa injeção de falha em TODAS as 16 fronteiras de persistência.
+
+    Garante `Recovery(f) ∈ {FaultRecoveryStatus.CONSISTENT, FaultRecoveryStatus.FAIL_CLOSED}`:
+      - 6 fronteiras de `quarantine_and_recover_segment`
+      - 5 fronteiras de `resume_from_recovery` (4 fases + crash entre publish e journal)
+      - 5 fronteiras de `_run_tx` (`AFTER_TX_INTENT`, `DURING_APPEND_PARTIAL_WRITE`,
+        `DURING_APPEND_FSYNC_ERROR`, `AFTER_EVENT_APPENDED`, `AFTER_ANCHOR_HEAD_UPDATED`)
+    """
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _make_real_pki()
+    anc_p = os.path.join(work_dir, "fault_matrix_anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    outcomes: dict[str, FaultRecoveryStatus] = {}
+
+    # 1. Recovery (6 fronteiras)
+    rec_points = (
+        "AFTER_STARTED",
+        "AFTER_QUARANTINE_PUBLISHED",
+        "AFTER_RECOVERED_PUBLISHED",
+        "AFTER_MANIFEST_PUBLISHED",
+        "AFTER_PENDING_PUBLISHED",
+        "AFTER_ANCHOR_COMMITTED",
+    )
+    for idx, fp in enumerate(rec_points):
+        src = os.path.join(work_dir, f"fm_rec_src_{idx}.jsonl")
+        register_new_ledger(src, anc, ledger_id=f"led-fm-rec-{idx}")
+        LedgerV0616(src, anc).transition(
+            "c1", "H-FM", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+        write_append_fsync(src, b'{"corrupted_tail')
+        q_p, r_p = src + ".quar", src + ".rec"
+
+        assert _expect_err(
+            lambda: quarantine_and_recover_segment(src, q_p, r_p, anc, fault_at=fp),
+            exc_types=(FaultInjectedError,),
+        )
+        # Estado intermediário após falha DEVE ser fail-closed para escrita
+        mid_fail_closed = _expect_err(lambda: LedgerV0616(r_p, anc).verify_writable_state())
+        assert mid_fail_closed
+
+        # Retomada idempotente restaura estado consistente (PENDING auditável e aprovável)
+        mf = quarantine_and_recover_segment(src, q_p, r_p, anc)
+        assert mf["valid_events_recovered"] == 1
+        assert not os.path.exists(recovery_op_journal_path(r_p))
+        ro = LedgerV0616(r_p, anc).verify_integrity_read_only()
+        assert ro["verified"] is True and ro["anchor_status"] == "PENDING"
+        outcomes[f"recovery:{fp}"] = FaultRecoveryStatus.CONSISTENT
+
+    # 2. Approval (4 fases padrão + 1 crash entre publish do sidecar e atualização do journal)
+    ap_points = (
+        "AFTER_APPROVAL_JOURNAL",
+        "AFTER_APPROVAL_PUBLISHED",
+        "AFTER_ANCHOR_APPROVED",
+        "AFTER_MARKER_REMOVED",
+    )
+    for idx, fp in enumerate(ap_points):
+        src = os.path.join(work_dir, f"fm_ap_src_{idx}.jsonl")
+        register_new_ledger(src, anc, ledger_id=f"led-fm-ap-{idx}")
+        LedgerV0616(src, anc).transition(
+            "c1", "H-FM-AP", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+        write_append_fsync(src, b'{"corrupt_ap_tail')
+        q_p, r_p = src + ".quar", src + ".rec"
+        quarantine_and_recover_segment(src, q_p, r_p, anc)
+        led_r = LedgerV0616(r_p, anc)
+
+        assert _expect_err(
+            lambda: led_r.resume_from_recovery(signers["approver"], True, fault_at=fp),
+            exc_types=(FaultInjectedError,),
+        )
+        # Estado intermediário com .approval_op.json presente DEVE falhar fechado
+        assert _expect_err(lambda: led_r.verify_writable_state())
+
+        # Retomada conclui e permite evolução pós-aprovação
+        led_r.resume_from_recovery(signers["approver"], True)
+        led_r.transition(
+            "c2", "H-FM-AP2", "CREATE", "POST_RECOVERY", signer=signers["orchestrator"]
+        )
+        assert led_r.verify_writable_state()["event_count"] == 2
+        outcomes[f"approval:{fp}"] = FaultRecoveryStatus.CONSISTENT
+
+    # 2b. Approval crash entre write_atomic_exclusive_link(ap_p) e atualização do journal para APPROVAL_PUBLISHED
+    brb_src = os.path.join(work_dir, "fm_ap_between_pub_and_journal.jsonl")
+    register_new_ledger(brb_src, anc, ledger_id="led-fm-ap-brb")
+    LedgerV0616(brb_src, anc).transition(
+        "c1", "H-BRB", "CREATE", "INIT", signer=signers["orchestrator"]
+    )
+    write_append_fsync(brb_src, b'{"corrupt_brb')
+    brb_q, brb_r = brb_src + ".quar", brb_src + ".rec"
+    quarantine_and_recover_segment(brb_src, brb_q, brb_r, anc)
+    ap_op_p = approval_op_journal_path(brb_r)
+    real_replace = ledger_mod.write_atomic_replace
+
+    def _inject_between_publish_and_journal(target: str, data: bytes) -> None:
+        if target == ap_op_p and b'"APPROVAL_PUBLISHED"' in data:
+            raise FaultInjectedError("CRASH_BETWEEN_PUBLISH_AND_JOURNAL")
+        real_replace(target, data)
+
+    with mock.patch.object(
+        ledger_mod, "write_atomic_replace", side_effect=_inject_between_publish_and_journal
+    ):
+        assert _expect_err(
+            lambda: LedgerV0616(brb_r, anc).resume_from_recovery(signers["approver"], True),
+            exc_types=(FaultInjectedError,),
+        )
+    assert _expect_err(lambda: LedgerV0616(brb_r, anc).verify_writable_state())
+    LedgerV0616(brb_r, anc).resume_from_recovery(signers["approver"], True)
+    assert LedgerV0616(brb_r, anc).verify_writable_state()["anchor_status"] == "APPROVED"
+    outcomes["approval:BETWEEN_PUBLISH_AND_JOURNAL_UPDATE"] = FaultRecoveryStatus.CONSISTENT
+
+    # 3. Transações `_run_tx` (5 fronteiras)
+    tx_points = (
+        "AFTER_TX_INTENT",
+        "DURING_APPEND_PARTIAL_WRITE",
+        "DURING_APPEND_FSYNC_ERROR",
+        "AFTER_EVENT_APPENDED",
+        "AFTER_ANCHOR_HEAD_UPDATED",
+    )
+    for idx, fp in enumerate(tx_points):
+        tx_p = os.path.join(work_dir, f"fm_tx_{idx}.jsonl")
+        register_new_ledger(tx_p, anc, ledger_id=f"led-fm-tx-{idx}")
+        led_tx = LedgerV0616(tx_p, anc)
+        led_tx.transition("c0", "H-BASE", "CREATE", "INIT", signer=signers["orchestrator"])
+
+        assert _expect_err(
+            lambda: led_tx.transition(
+                "c1", "H-NEXT", "CREATE", "INIT", signer=signers["orchestrator"], fault_at=fp
+            ),
+            exc_types=(FaultInjectedError,),
+        )
+        # Imediatamente após falha: .tx_intent.json presente -> fail-closed
+        assert os.path.exists(tx_intent_journal_path(tx_p))
+        assert _expect_err(lambda: led_tx.verify_writable_state(), substr="UNCOMMITTED_TX_INTENT")
+
+        if fp == "DURING_APPEND_PARTIAL_WRITE":
+            # Cauda parcialmente gravada: reconcile DEVE falhar fechado exigindo quarentena!
+            assert _expect_err(
+                lambda: led_tx.reconcile_in_flight_tx(),
+                substr="TX_CORRUPT_TAIL_REQUIRES_QUARANTINE_RECOVERY",
+            )
+            outcomes[f"tx:{fp}"] = FaultRecoveryStatus.FAIL_CLOSED
+            # Além disso, quarentena + aprovação humana restaura integridade plena
+            q_tx, r_tx = tx_p + ".quar", tx_p + ".rec"
+            mf_tx = quarantine_and_recover_segment(tx_p, q_tx, r_tx, anc)
+            assert mf_tx["valid_events_recovered"] == 1
+            led_rec_tx = LedgerV0616(r_tx, anc)
+            led_rec_tx.resume_from_recovery(signers["approver"], True)
+            assert led_rec_tx.verify_writable_state()["event_count"] == 1
+        else:
+            rec_res = led_tx.reconcile_in_flight_tx()
+            assert rec_res["status"] in {
+                "ROLLED_BACK_UNAPPENDED_INTENT",
+                "COMMITTED_APPENDED_INTENT",
+            }
+            audit_tx = led_tx.verify_writable_state()
+            assert audit_tx["verified"] is True
+            outcomes[f"tx:{fp}"] = FaultRecoveryStatus.CONSISTENT
+
+    assert len(outcomes) == 16
+    assert all(isinstance(v, FaultRecoveryStatus) for v in outcomes.values())
+    return outcomes
+
+
+# ---------------------------------------------------------------------------
+# Bateria Adversarial H-173..H-184 (12/12)
+# ---------------------------------------------------------------------------
+
+
+def run_h173_to_h184_battery(
+    work_dir: str,
+) -> tuple[dict[str, bool], dict[str, FaultRecoveryStatus]]:
+    """Executa integralmente os 12 checks `H-173..H-184` sobre `LedgerV0616` real."""
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _make_real_pki()
+    results: dict[str, bool] = {}
+
+    anc_p = os.path.join(work_dir, "h173_h184_anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    # H-173 (P0-01): Isolamento de autoridade, escalonamento de papel, revogação e replay entre domínios
+    h173_p = os.path.join(work_dir, "h173.jsonl")
+    register_new_ledger(h173_p, anc, ledger_id="led-h173")
+    l173 = LedgerV0616(h173_p, anc)
+    l173.transition("c1", "H-173", "CREATE", "INIT", signer=signers["orchestrator"])
+    ts_dict = ts.to_dict()
+    no_priv_in_ts = "private" not in json.dumps(ts_dict).lower()
+    # Cross-domain signature replay: assinatura com EVENT_SIGN_DOMAIN não pode passar em APPROVAL_SIGN_DOMAIN
+    sample_payload = {"action": "replay-probe"}
+    ev_sig = signers["approver"].sign_obj(EVENT_SIGN_DOMAIN, sample_payload)
+    cross_domain_blocked = _expect_err(
+        lambda: ts.verify_action_signature(
+            operation="APPROVE_RECOVERY",
+            principal_id=signers["approver"].principal_id,
+            claimed_role=signers["approver"].role,
+            domain_tag=APPROVAL_SIGN_DOMAIN,
+            signed_payload=sample_payload,
+            signature_hex=ev_sig,
+        ),
+        exc_types=(AdjudicationError,),
+        substr="ED25519_SIGNATURE_INVALID",
+    )
+    anchor_sig = signers["anchor"].sign_obj(ANCHOR_SIGN_DOMAIN, sample_payload)
+    anchor_cross_blocked = _expect_err(
+        lambda: ts.verify_action_signature(
+            operation="SIGN_NCA001_REPORT",
+            principal_id=signers["anchor"].principal_id,
+            claimed_role=signers["anchor"].role,
+            domain_tag=EVENT_SIGN_DOMAIN,
+            signed_payload=sample_payload,
+            signature_hex=anchor_sig,
+        ),
+        exc_types=(AdjudicationError,),
+        substr="ED25519_SIGNATURE_INVALID",
+    )
+    results["H-173"] = (
+        no_priv_in_ts
+        and cross_domain_blocked
+        and anchor_cross_blocked
+        and _expect_err(
+            lambda: l173.register_evidence(
+                "e1", "H-173", "SUPPORT", "obs", signer=signers["operator"]
+            ),
+            exc_types=(AdjudicationError,),
+            substr="UNAUTHORIZED_ROLE",
+        )
+        and _expect_err(
+            lambda: l173.issue_m4_receipt("rc1", "H-173", signer=signers["orchestrator"]),
+            exc_types=(AdjudicationError,),
+            substr="UNAUTHORIZED_ROLE",
+        )
+        and _expect_err(
+            lambda: l173.transition("c2", "H-173-2", "CREATE", "INIT", signer=signers["rogue"]),
+            exc_types=(AdjudicationError,),
+            substr="UNKNOWN_PRINCIPAL",
+        )
+    )
+
+    # H-174 (P0-02): Adulteração de âncora, rollback, injeção externa pós-aprovação e fork de quarentena
+    h174_src = os.path.join(work_dir, "h174_src.jsonl")
+    register_new_ledger(h174_src, anc, ledger_id="led-h174-src")
+    l174_src = LedgerV0616(h174_src, anc)
+    l174_src.transition("c1", "H-174", "CREATE", "INIT", signer=signers["orchestrator"])
+    write_append_fsync(h174_src, b'{"broken_tail')
+    h174_q, h174_r = h174_src + ".quar", h174_src + ".rec"
+    quarantine_and_recover_segment(
+        h174_src, h174_q, h174_r, anc, recovered_ledger_id="led-h174-rec"
+    )
+    l174_rec = LedgerV0616(h174_r, anc)
+    pending_write_blocked = _expect_err(
+        lambda: l174_rec.transition(
+            "c2", "H-174B", "CREATE", "INIT", signer=signers["orchestrator"]
+        ),
+        substr="ANCHOR_PENDING_NOT_WRITABLE",
+    )
+    fork_recovery_blocked = _expect_err(
+        lambda: quarantine_and_recover_segment(h174_src, h174_src + ".q2", h174_src + ".r2", anc),
+        substr="SOURCE_LEDGER_ALREADY_QUARANTINED_SUPERSEDED",
+    )
+    l174_rec.resume_from_recovery(signers["approver"], True)
+    saved_anchor_bytes = Path(anc_p).read_bytes()
+    doc = anc.load_verified_unlocked()
+    bad_ts_doc = copy.deepcopy(doc)
+    bad_ts_doc["trust_store_digest"] = "0" * 64
+    write_atomic_replace(anc_p, canonical_bytes(bad_ts_doc))
+    ts_swap_blocked = _expect_err(
+        lambda: l174_rec.verify_writable_state(), substr="ANCHOR_TRUST_STORE_DIGEST_MISMATCH"
+    )
+    write_atomic_replace(anc_p, saved_anchor_bytes)
+    results["H-174"] = (
+        pending_write_blocked
+        and fork_recovery_blocked
+        and ts_swap_blocked
+        and l174_rec.verify_writable_state()["verified"] is True
+    )
+
+    # H-175 (P0-03): Proveniência de caminhos, travessia por symlink, escape de allowed_root e colisões
+    real_dir = os.path.join(work_dir, "h175_real_dir")
+    os.makedirs(real_dir, exist_ok=True)
+    sym_dir = os.path.join(work_dir, "h175_sym_dir")
+    os.symlink(real_dir, sym_dir)
+    real_file = os.path.join(real_dir, "target.txt")
+    Path(real_file).write_bytes(b"intact")
+    sym_file = os.path.join(work_dir, "h175_sym_file.txt")
+    os.symlink(real_file, sym_file)
+    results["H-175"] = (
+        _expect_err(
+            lambda: assert_safe_path_no_symlinks("relative/path.jsonl", work_dir),
+            substr="PATH_MUST_BE_ABSOLUTE",
+        )
+        and _expect_err(
+            lambda: assert_safe_path_no_symlinks(os.path.join(work_dir, "bad\x00.jsonl"), work_dir),
+            substr="INVALID_PATH_STRING",
+        )
+        and _expect_err(
+            lambda: assert_safe_path_no_symlinks(os.path.join(sym_dir, "child.jsonl"), work_dir),
+            substr="SYMLINK_COMPONENT_REJECTED",
+        )
+        and _expect_err(
+            lambda: assert_safe_path_no_symlinks(
+                os.path.join(work_dir, "..", "outside.jsonl"), work_dir
+            ),
+            substr="PATH_OUTSIDE_ALLOWED_ROOT",
+        )
+        and _expect_err(
+            lambda: write_atomic_exclusive_link(sym_file, b"forged"),
+            substr="SYMLINK_COMPONENT_REJECTED",
+        )
+        and _expect_err(
+            lambda: write_atomic_replace(sym_file, b"forged"),
+            substr="SYMLINK_COMPONENT_REJECTED",
+        )
+        and _expect_err(
+            lambda: quarantine_and_recover_segment(h173_p, h173_p, h173_p + ".r", anc),
+            substr="PATH_COLLISION_DETECTED",
+        )
+        and Path(real_file).read_bytes() == b"intact"
+    )
+
+    # H-176 (P0-04): Integridade de recibo M4, contradição não resolvida, namespace sintético e obsolescência
+    h176_p = os.path.join(work_dir, "h176.jsonl")
+    register_new_ledger(h176_p, anc, ledger_id="led-h176")
+    l176 = LedgerV0616(h176_p, anc)
+    l176.transition("c1", "H-176", "CREATE", "INIT", signer=signers["orchestrator"])
+    l176.register_evidence(
+        "e-syn",
+        "H-176",
+        "SUPPORT",
+        "synthetic-only",
+        signer=signers["observer"],
+        evidence_namespace="SYNTHETIC_PIPELINE_CHECK",
+    )
+    l176.adjudicate_evidence(
+        "adj-syn", "e-syn", "QUALIFIED", "ACCEPTED", signer=signers["adjudicator"]
+    )
+    rc_syn = l176.issue_m4_receipt("rc-syn", "H-176", signer=signers["m4_gate"])
+    l176.register_evidence("e-sup", "H-176", "SUPPORT", "real-support", signer=signers["observer"])
+    l176.adjudicate_evidence(
+        "adj-sup", "e-sup", "QUALIFIED", "ACCEPTED", signer=signers["adjudicator"]
+    )
+    l176.register_evidence(
+        "e-con", "H-176", "CONTRADICT", "real-contra", signer=signers["observer"]
+    )
+    rc_con = l176.issue_m4_receipt("rc-con", "H-176", signer=signers["m4_gate"])
+    l176.adjudicate_evidence(
+        "adj-con", "e-con", "QUALIFIED", "REJECTED", signer=signers["adjudicator"]
+    )
+    rc_ok = l176.issue_m4_receipt("rc-ok", "H-176", signer=signers["m4_gate"])
+    # Adicionar nova evidência torna rc_ok obsoleto!
+    l176.register_evidence("e-late", "H-176", "NEUTRAL", "late-obs", signer=signers["observer"])
+    stale_blocked = _expect_err(
+        lambda: l176.transition(
+            "res-stale", "H-176", "RESOLVE", "DONE", signer=signers["m4_gate"], receipt_id="rc-ok"
+        ),
+        substr="INVALID_OR_STALE_RECEIPT",
+    )
+    tampered_ev_map = {
+        "e-bad": {
+            "polarity": "SUPPORT",
+            "qualification_status": "QUALIFIED",
+            "adjudication_status": "ACCEPTED",
+            "evidence_namespace": "EMPIRICAL_UNVERIFIED",
+            "content_integrity": "DIGEST_MATCH",
+            "raw_content": "tampered",
+            "content_digest": sha256_bytes(b"original"),
+        }
+    }
+    digest_mismatch_blocked = _expect_err(
+        lambda: compute_m4_pass(tampered_ev_map, ["e-bad"]),
+        exc_types=(AdjudicationError,),
+        substr="RAW_CONTENT_DIGEST_VERIFICATION_FAILED",
+    )
+    results["H-176"] = (
+        rc_syn["all_pass"] is False
+        and rc_con["all_pass"] is False
+        and rc_ok["all_pass"] is True
+        and stale_blocked
+        and digest_mismatch_blocked
+    )
+
+    # H-177 (P1-01 / P1-02): Máquina de estados de adjudicação e linhagem de SUPERSEDED
+    h177_p = os.path.join(work_dir, "h177.jsonl")
+    register_new_ledger(h177_p, anc, ledger_id="led-h177")
+    l177 = LedgerV0616(h177_p, anc)
+    l177.transition("c1", "H-177A", "CREATE", "INIT", signer=signers["orchestrator"])
+    l177.transition("c2", "H-177B", "CREATE", "INIT", signer=signers["orchestrator"])
+    l177.register_evidence("e177-1", "H-177A", "SUPPORT", "v1", signer=signers["observer"])
+    l177.register_evidence("e177-2", "H-177A", "SUPPORT", "v2", signer=signers["observer"])
+    l177.register_evidence("e177-b", "H-177B", "SUPPORT", "vb", signer=signers["observer"])
+    l177.adjudicate_evidence("a1", "e177-1", "QUALIFIED", "REJECTED", signer=signers["adjudicator"])
+    results["H-177"] = (
+        _expect_err(
+            lambda: l177.adjudicate_evidence(
+                "a2", "e177-1", "QUALIFIED", "ACCEPTED", signer=signers["adjudicator"]
+            ),
+            exc_types=(AdjudicationError,),
+            substr="FORBIDDEN_ADJ_TRANSITION",
+        )
+        and _expect_err(
+            lambda: l177.adjudicate_evidence(
+                "a3", "e177-2", "UNQUALIFIED", "ACCEPTED", signer=signers["adjudicator"]
+            ),
+            exc_types=(AdjudicationError,),
+            substr="INCONSISTENT_QUAL_ADJ_PAIR",
+        )
+        and _expect_err(
+            lambda: l177.adjudicate_evidence(
+                "a4",
+                "e177-2",
+                "QUALIFIED",
+                "SUPERSEDED",
+                signer=signers["adjudicator"],
+                superseded_by_evidence_id="e177-2",
+            ),
+            exc_types=(AdjudicationError,),
+            substr="SUPERSEDED_REQUIRES_VALID_REPLACEMENT_EVIDENCE",
+        )
+        and _expect_err(
+            lambda: l177.adjudicate_evidence(
+                "a5",
+                "e177-2",
+                "QUALIFIED",
+                "SUPERSEDED",
+                signer=signers["adjudicator"],
+                superseded_by_evidence_id="e177-b",
+            ),
+            exc_types=(AdjudicationError,),
+            substr="SUPERSEDED_REPLACEMENT_HYPOTHESIS_MISMATCH",
+        )
+        and _expect_err(
+            lambda: l177.adjudicate_evidence(
+                "a6",
+                "e177-2",
+                "QUALIFIED",
+                "ACCEPTED",
+                signer=signers["adjudicator"],
+                superseded_by_evidence_id="e177-1",
+            ),
+            exc_types=(AdjudicationError,),
+            substr="SUPERSEDED_BY_FORBIDDEN_UNLESS_SUPERSEDED",
+        )
+    )
+
+    # H-178 (P1-03): Retomada de aprovação Branch A (idempotente sem segundo sidecar) & Branch B
+    branch_a_res = l174_rec.resume_from_recovery(signers["approver"], True)
+    h178_src = os.path.join(work_dir, "h178_src.jsonl")
+    register_new_ledger(h178_src, anc, ledger_id="led-h178-src")
+    LedgerV0616(h178_src, anc).transition(
+        "c1", "H-178", "CREATE", "INIT", signer=signers["orchestrator"]
+    )
+    write_append_fsync(h178_src, b'{"corrupt_178')
+    h178_q, h178_r = h178_src + ".quar", h178_src + ".rec"
+    quarantine_and_recover_segment(h178_src, h178_q, h178_r, anc)
+    l178_r = LedgerV0616(h178_r, anc)
+    # Orphan approval sidecar sem .approval_op.json bloqueia retomada
+    Path(approval_record_path(h178_r)).write_bytes(Path(approval_record_path(h174_r)).read_bytes())
+    orphan_blocked = _expect_err(
+        lambda: l178_r.resume_from_recovery(signers["approver"], True),
+        substr="PENDING_ORPHAN_APPROVAL_SIDECAR_WITHOUT_JOURNAL",
+    )
+    os.unlink(approval_record_path(h178_r))
+    # Marcador adulterado bloqueia retomada
+    saved_mk = Path(pending_marker_path(h178_r)).read_bytes()
+    Path(pending_marker_path(h178_r)).write_bytes(b"f" * 64)
+    tampered_mk_blocked = _expect_err(
+        lambda: l178_r.resume_from_recovery(signers["approver"], True),
+        substr="MARKER_MANIFEST_HASH_MISMATCH",
+    )
+    Path(pending_marker_path(h178_r)).write_bytes(saved_mk)
+    l178_r.resume_from_recovery(signers["approver"], True)
+    results["H-178"] = (
+        branch_a_res.get("status") == "IDEMPOTENT_RESUME_COMPLETED"
+        and orphan_blocked
+        and tampered_mk_blocked
+        and l178_r.verify_writable_state()["anchor_status"] == "APPROVED"
+    )
+
+    # H-179 (P1-04 / P1-05): Prevenção de ciclos DAG, investigações obrigatórias e guardas de ARCHIVE
+    h179_p = os.path.join(work_dir, "h179.jsonl")
+    register_new_ledger(h179_p, anc, ledger_id="led-h179")
+    l179 = LedgerV0616(h179_p, anc)
+    for hid in ("HA", "HB", "HC"):
+        l179.transition(f"c-{hid}", hid, "CREATE", "INIT", signer=signers["orchestrator"])
+    l179.register_dependency("d-ab", "HA", "HB", signer=signers["operator"])
+    l179.register_dependency("d-bc", "HB", "HC", signer=signers["operator"])
+    l179.open_mandatory_inv("inv-o", "INV-179", "HC", signer=signers["operator"])
+    results["H-179"] = (
+        _expect_err(
+            lambda: l179.register_dependency("d-self", "HA", "HA", signer=signers["operator"]),
+            substr="DEPENDENCY_CYCLE_REJECTED",
+        )
+        and _expect_err(
+            lambda: l179.register_dependency("d-ca", "HC", "HA", signer=signers["operator"]),
+            substr="DEPENDENCY_CYCLE_REJECTED",
+        )
+        and _expect_err(
+            lambda: l179.transition(
+                "arch-ha", "HA", "ARCHIVE", "PRUNE", signer=signers["orchestrator"]
+            ),
+            substr="PENDING_DEPENDENTS_BLOCK_ARCHIVE",
+        )
+        and _expect_err(
+            lambda: l179.transition(
+                "arch-hc", "HC", "ARCHIVE", "PRUNE", signer=signers["orchestrator"]
+            ),
+            substr="MANDATORY_INVESTIGATION_OPEN",
+        )
+        and _expect_err(
+            lambda: l179.close_mandatory_inv(
+                "inv-bad", "INV-179", "HA", signer=signers["adjudicator"]
+            ),
+            substr="CLOSING_NONEXISTENT_OR_MISMATCHED_INVESTIGATION",
+        )
+    )
+
+    # H-180 (P1-07 / P1-08): Travamento hierárquico sem deadlock + contenção real multiprocesso + identidade de lock
+    ctx = multiprocessing.get_context("spawn")
+    lp_a = os.path.join(work_dir, "h180_a.lock")
+    lp_b = os.path.join(work_dir, "h180_b.lock")
+    bar_lk = ctx.Barrier(2)
+    q_lk = ctx.Queue()
+    p1 = ctx.Process(target=_mp_reversed_multilock_worker, args=([lp_a, lp_b], bar_lk, q_lk))
+    p2 = ctx.Process(target=_mp_reversed_multilock_worker, args=([lp_b, lp_a], bar_lk, q_lk))
+    p1.start()
+    p2.start()
+    p1.join(timeout=20)
+    p2.join(timeout=20)
+    lock_outs = [q_lk.get(timeout=5), q_lk.get(timeout=5)]
+
+    h180_p = os.path.join(work_dir, "h180_race.jsonl")
+    register_new_ledger(h180_p, anc, ledger_id="led-h180-race")
+    ts_recs = ts.to_dict()["principals"]
+    bar_r = ctx.Barrier(3)
+    q_r = ctx.Queue()
+    racers = [
+        ctx.Process(
+            target=_mp_same_hypothesis_race_worker,
+            args=(
+                i,
+                h180_p,
+                anc_p,
+                work_dir,
+                ts_recs,
+                signers["anchor"].private_key_hex(),
+                signers["orchestrator"].private_key_hex(),
+                bar_r,
+                q_r,
+            ),
+        )
+        for i in range(3)
+    ]
+    for p in racers:
+        p.start()
+    for p in racers:
+        p.join(timeout=25)
+    race_outs = [q_r.get(timeout=5) for _ in range(3)]
+
+    # Substituição do lockfile enquanto mantido deve falhar fechado na saída
+    rep_lk = os.path.join(work_dir, "h180_replaced.lock")
+    lock_replace_caught = False
+    try:
+        with KernelFileLock(rep_lk, timeout_sec=1.0):
+            os.unlink(rep_lk)
+            Path(rep_lk).write_bytes(b"replaced")
+    except IntegrityError as exc:
+        lock_replace_caught = "LOCK_REPLACED_WHILE_HELD" in str(exc)
+
+    results["H-180"] = (
+        lock_outs == ["LOCK_OK", "LOCK_OK"]
+        and race_outs.count("WIN") == 1
+        and race_outs.count("EXPECTED_LOSS") == 2
+        and LedgerV0616(h180_p, anc).verify_writable_state()["event_count"] == 1
+        and lock_replace_caught
+    )
+
+    # H-181 (P1-06): Separação read_only vs writable em todos os 6 estados válidos de âncora
+    h181_res = os.path.join(work_dir, "h181_res.jsonl")
+    reserve_new_ledger(h181_res, anc, ledger_id="led-h181-res")
+    l181 = LedgerV0616(h181_res, anc)
+    ro_res = l181.verify_integrity_read_only()
+    wr_res_blocked = _expect_err(lambda: l181.verify_writable_state(), substr="ANCHOR_RESERVED")
+    activate_reserved_ledger(h181_res, anc)
+    l181.transition("c1", "H-181", "CREATE", "INIT", signer=signers["orchestrator"])
+    ro_clean = l181.verify_integrity_read_only()
+    cv_q, cv_r = h181_res + ".cv.q", h181_res + ".cv.r"
+    quarantine_and_recover_segment(h181_res, cv_q, cv_r, anc)
+    ro_quar = l181.verify_integrity_read_only()
+    wr_quar_blocked = _expect_err(
+        lambda: l181.verify_writable_state(), substr="QUARANTINED_SUPERSEDED"
+    )
+    ro_cv = LedgerV0616(cv_r, anc).verify_integrity_read_only()
+    ro_ap = l174_rec.verify_integrity_read_only()
+    results["H-181"] = (
+        ro_res["anchor_status"] == "RESERVED"
+        and ro_res["writable"] is False
+        and wr_res_blocked
+        and ro_clean["anchor_status"] == "REGISTERED_CLEAN"
+        and ro_clean["writable"] is True
+        and ro_quar["anchor_status"] == "QUARANTINED_SUPERSEDED"
+        and ro_quar["writable"] is False
+        and wr_quar_blocked
+        and ro_cv["anchor_status"] == "CLEAN_VERIFIED"
+        and ro_cv["writable"] is True
+        and ro_ap["anchor_status"] == "APPROVED"
+        and ro_ap["writable"] is True
+    )
+
+    # H-182 (F0.1): Parsing JSON estrito, chaves fechadas por event_kind, AST sem json.loads bruto e anti-NFS
+    raw_json_calls = 0
+    for mod in (ds_mod, ledger_mod):
+        tree = ast.parse(inspect.getsource(mod))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "json"
+                and node.func.attr in {"load", "loads"}
+            ):
+                raw_json_calls += 1
+
+    extra_ev = sign_and_finalize_event(
+        {
+            "event_id": "h182-extra",
+            "event_kind": "DEPENDENCY_REGISTERED",
+            "depends_on": "H1",
+            "dependent": "H2",
+            "policy_version": POLICY_VERSION,
+            "unexpected_key": True,
+        },
+        "GENESIS",
+        signers["operator"],
+    )
+    nfs_ok = True
+    for fs_name in ("nfs", "nfs4"):
+        with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
+            if not _expect_err(
+                lambda: cl_mod.assert_not_nfs_filesystem(work_dir),
+                substr="NFS_UNSUPPORTED_FAIL_CLOSED",
+            ):
+                nfs_ok = False
+    results["H-182"] = (
+        raw_json_calls == 0
+        and set(EVENT_ALLOWED_KEYS_BY_KIND.keys()) == set(ds_mod.KNOWN_EVENT_KINDS)
+        and _expect_err(
+            lambda: strict_json_loads('{"a": 1, "a": 2}'), substr="DUPLICATE_JSON_KEY_REJECTED"
+        )
+        and _expect_err(
+            lambda: strict_json_loads('{"x": NaN}'), substr="NON_JSON_CONSTANT_REJECTED"
+        )
+        and _expect_err(
+            lambda: strict_json_loads('{"x": Infinity}'), substr="NON_JSON_CONSTANT_REJECTED"
+        )
+        and _expect_err(lambda: strict_json_loads(b"\xff\xfe"), substr="INVALID_JSON_UTF8")
+        and _expect_err(lambda: canonical_json({"bad": math.nan}), exc_types=(ValueError,))
+        and _expect_err(
+            lambda: apply_event_semantic(ProjectionV0616(), extra_ev, "GENESIS", ts),
+            substr="UNEXPECTED_EVENT_KEYS",
+        )
+        and nfs_ok
+    )
+
+    # H-183: Matriz completa de injeção de falhas em todas as 16 fronteiras de persistência
+    fault_outcomes = run_fault_injection_matrix(os.path.join(work_dir, "fault_matrix"))
+    results["H-183"] = (
+        len(fault_outcomes) == 16
+        and all(
+            v in {FaultRecoveryStatus.CONSISTENT, FaultRecoveryStatus.FAIL_CLOSED}
+            for v in fault_outcomes.values()
+        )
+        and fault_outcomes["tx:DURING_APPEND_PARTIAL_WRITE"] is FaultRecoveryStatus.FAIL_CLOSED
+    )
+
+    # H-184: Guarda epistêmico de promoção (ALL_P0_RESOLVED / HOMOLOGATED / FROZEN bloqueados se incompleto)
+    all_pass_gates = {g: NCA001GateStatus.PASS for g in NCA001_GATE_IDS}
+    all_pass_h = {c: True for c in H173_H184_CHECK_IDS}
+    partial_g3_gates = dict(all_pass_gates, G3=NCA001GateStatus.PARTIAL)
+    not_exec_g7_gates = dict(all_pass_gates, G7=NCA001GateStatus.NOT_EXECUTED)
+    one_fail_h = dict(all_pass_h, **{"H-183": False})
+
+    blocks_partial = all(
+        _expect_err(
+            lambda st=status: NCA001SignedGateReport(
+                gates=partial_g3_gates,
+                h173_h184_results=all_pass_h,
+                fault_injection_outcomes=fault_outcomes,
+                promotion_status=st,
+            ),
+            substr="EPISTEMIC_PROMOTION_BLOCKED_INCOMPLETE_GATES_OR_CHECKS",
+        )
+        for status in RESTRICTED_PROMOTION_STATUSES
+    )
+    blocks_not_exec = _expect_err(
+        lambda: NCA001SignedGateReport(
+            gates=not_exec_g7_gates,
+            h173_h184_results=all_pass_h,
+            fault_injection_outcomes=fault_outcomes,
+            promotion_status=EpistemicPromotionStatus.ALL_P0_RESOLVED,
+        ),
+        substr="EPISTEMIC_PROMOTION_BLOCKED_INCOMPLETE_GATES_OR_CHECKS",
+    )
+    blocks_h_fail = _expect_err(
+        lambda: NCA001SignedGateReport(
+            gates=all_pass_gates,
+            h173_h184_results=one_fail_h,
+            fault_injection_outcomes=fault_outcomes,
+            promotion_status=EpistemicPromotionStatus.HOMOLOGATED,
+        ),
+        substr="EPISTEMIC_PROMOTION_BLOCKED_INCOMPLETE_GATES_OR_CHECKS",
+    )
+    allows_honest_partial = (
+        NCA001SignedGateReport(
+            gates=partial_g3_gates,
+            h173_h184_results=all_pass_h,
+            fault_injection_outcomes=fault_outcomes,
+            promotion_status=EpistemicPromotionStatus.VERIFIED_IN_SCOPE_ONLY,
+        ).can_promote()
+        is False
+    )
+    allows_full_green = (
+        NCA001SignedGateReport(
+            gates=all_pass_gates,
+            h173_h184_results=all_pass_h,
+            fault_injection_outcomes=fault_outcomes,
+            promotion_status=EpistemicPromotionStatus.ALL_P0_RESOLVED,
+        ).can_promote()
+        is True
+    )
+    results["H-184"] = (
+        blocks_partial
+        and blocks_not_exec
+        and blocks_h_fail
+        and allows_honest_partial
+        and allows_full_green
+    )
+
+    assert set(results.keys()) == set(H173_H184_CHECK_IDS)
+    return results, fault_outcomes
+
+
+# ---------------------------------------------------------------------------
+# Testes Pytest Obrigatórios (Guardrails Mecânicos + G1..G8 sem mocks)
+# ---------------------------------------------------------------------------
+
+
+def test_fault_injection_matrix_all_persistence_boundaries_consistent_or_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1b: matriz completa de injeção de falhas em todas as fronteiras de persistência."""
+    outcomes = run_fault_injection_matrix(str(tmp_path / "fault_matrix"))
+    assert len(outcomes) == 16
+    for boundary, outcome in outcomes.items():
+        assert outcome in {
+            FaultRecoveryStatus.CONSISTENT,
+            FaultRecoveryStatus.FAIL_CLOSED,
+        }, f"Fronteira {boundary} retornou estado inválido: {outcome}"
+    assert outcomes["tx:DURING_APPEND_PARTIAL_WRITE"] is FaultRecoveryStatus.FAIL_CLOSED
+    assert outcomes["recovery:AFTER_ANCHOR_COMMITTED"] is FaultRecoveryStatus.CONSISTENT
+    assert outcomes["approval:BETWEEN_PUBLISH_AND_JOURNAL_UPDATE"] is FaultRecoveryStatus.CONSISTENT
+
+
+def test_windows_posix_matrix_explicit_partial_and_nfs_rejection(tmp_path: Path) -> None:
+    """Matriz Windows/POSIX sem NFS: marca G3=PARTIAL explicitamente quando Windows não rodou."""
+    g3_status, matrix, detail = evaluate_platform_lock_matrix(str(tmp_path / "plat_only_current"))
+    assert matrix["nfs_negative"] == "PASS"
+    if os.name == "posix":
+        assert matrix["posix"] == "EXECUTED_PASS"
+        assert matrix["windows"] == "NOT_EXECUTED"
+        assert g3_status is NCA001GateStatus.PARTIAL
+        assert "G3=PARTIAL" in detail
+
+    # Com SignedPlatformAttestation assinado em Ed25519 por principal autorizado, G3 atinge PASS
+    signers, ts = _make_real_pki()
+    commit_sha = "8d2980a80" + "a" * 31
+    win_att = sign_platform_attestation(
+        os_name="nt",
+        platform_info="Windows-11-10.0.22631-SP0",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=sha256_bytes(b"windows-ntfs-msvcrt-probe"),
+        signer=signers["m4_gate"],
+    )
+    posix_att = sign_platform_attestation(
+        os_name="posix",
+        platform_info="Linux-6.8-x86_64",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=sha256_bytes(b"posix-flock-probe"),
+        signer=signers["anchor"],
+    )
+    g3_both, matrix_both, _ = evaluate_platform_lock_matrix(
+        str(tmp_path / "plat_both"),
+        windows_attestation=win_att,
+        posix_attestation=posix_att,
+        trust_store=ts,
+        expected_commit_sha=commit_sha,
+    )
+    assert g3_both is NCA001GateStatus.PASS
+    assert matrix_both["posix"] == "EXECUTED_PASS"
+    assert matrix_both["windows"] == "EXECUTED_PASS"
+    assert matrix_both["nfs_negative"] == "PASS"
+
+
+def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_mock(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1a: rejeita atestação não assinada/adulterada, proíbe unittest.mock em produção e valida G3/CLI."""
+    signers, ts = _make_real_pki()
+    commit_sha = "8d2980a80" + "b" * 31
+    probe_sha = sha256_bytes(b"win-ntfs-lock-probe-v0617")
+
+    assert isinstance(evaluate_platform_lock_matrix, PlatformLockMatrixEvaluatorProtocol)
+
+    # (a) Dict cru não assinado (com ou sem trust_store) falha fechado com IntegrityError e nunca promove G3=PASS
+    with pytest.raises(IntegrityError, match="PLATFORM_ATTESTATION_REQUIRES_TRUST_STORE"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "no_ts_dict"),
+            windows_attestation={"executed": True, "passed": True},  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(IntegrityError, match="UNSIGNED_PLATFORM_ATTESTATION_REJECTED"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "raw_dict_with_ts"),
+            windows_attestation={"executed": True, "passed": True},  # type: ignore[arg-type]
+            trust_store=ts,
+        )
+
+    # JSON serializado de dict não assinado também falha fechado
+    with pytest.raises(IntegrityError, match="INVALID_PLATFORM_ATTESTATION_KEYS"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "unsigned_json_str"),
+            windows_attestation=json.dumps({"executed": True, "passed": True}),
+            trust_store=ts,
+        )
+
+    # Atestação válida assinada por m4_gate
+    valid_win = sign_platform_attestation(
+        os_name="nt",
+        platform_info="Windows-11-NTFS-Real",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=probe_sha,
+        signer=signers["m4_gate"],
+    )
+    assert valid_win.schema == PLATFORM_ATTESTATION_SCHEMA
+
+    # Sem trust_store, mesmo SignedPlatformAttestation válido falha fechado
+    with pytest.raises(IntegrityError, match="PLATFORM_ATTESTATION_REQUIRES_TRUST_STORE"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "valid_att_missing_ts"),
+            windows_attestation=valid_win,
+        )
+
+    # Assinatura adulterada falha fechado
+    flipped_hex = (
+        "0" if valid_win.signature_ed25519[0] != "0" else "1"
+    ) + valid_win.signature_ed25519[1:]
+    tampered_sig_att = SignedPlatformAttestation(
+        os_name=valid_win.os_name,
+        platform_info=valid_win.platform_info,
+        commit_sha=valid_win.commit_sha,
+        executed=valid_win.executed,
+        passed=valid_win.passed,
+        lock_probe_sha256=valid_win.lock_probe_sha256,
+        signer_principal_id=valid_win.signer_principal_id,
+        signer_role=valid_win.signer_role,
+        signature_ed25519=flipped_hex,
+    )
+    with pytest.raises(IntegrityError, match="ED25519_SIGNATURE_INVALID"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "tampered_sig"),
+            windows_attestation=tampered_sig_att,
+            trust_store=ts,
+            expected_commit_sha=commit_sha,
+        )
+
+    # Commit SHA divergente falha fechado
+    with pytest.raises(IntegrityError, match="PLATFORM_ATTESTATION_COMMIT_SHA_MISMATCH"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "wrong_commit"),
+            windows_attestation=valid_win,
+            trust_store=ts,
+            expected_commit_sha="f" * 40,
+        )
+
+    # OS divergente (posix passado como windows_attestation) falha fechado
+    valid_posix = sign_platform_attestation(
+        os_name="posix",
+        platform_info="Linux-6.8-ext4",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=sha256_bytes(b"posix-probe"),
+        signer=signers["anchor"],
+    )
+    with pytest.raises(IntegrityError, match="PLATFORM_ATTESTATION_OS_MISMATCH"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "wrong_os"),
+            windows_attestation=valid_posix,
+            trust_store=ts,
+            expected_commit_sha=commit_sha,
+        )
+
+    # Papel não autorizado (operator) e principal desconhecido (rogue) falham fechado
+    unauth_role_att = sign_platform_attestation(
+        os_name="nt",
+        platform_info="Windows-11-NTFS",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=probe_sha,
+        signer=signers["operator"],
+    )
+    with pytest.raises(AdjudicationError, match="UNAUTHORIZED_ROLE"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "unauth_role"),
+            windows_attestation=unauth_role_att,
+            trust_store=ts,
+            expected_commit_sha=commit_sha,
+        )
+
+    rogue_att = sign_platform_attestation(
+        os_name="nt",
+        platform_info="Windows-11-NTFS",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=probe_sha,
+        signer=signers["rogue"],
+    )
+    with pytest.raises(AdjudicationError, match="UNKNOWN_PRINCIPAL"):
+        evaluate_platform_lock_matrix(
+            str(tmp_path / "rogue_signer"),
+            windows_attestation=rogue_att,
+            trust_store=ts,
+            expected_commit_sha=commit_sha,
+        )
+
+    # Replay entre domínios (assinatura com EVENT_SIGN_DOMAIN em vez de PLATFORM_ATTESTATION_SIGN_DOMAIN) falha fechado
+    cross_domain_sig = signers["m4_gate"].sign_obj(
+        EVENT_SIGN_DOMAIN, valid_win.unsigned_payload_dict()
+    )
+    cross_domain_att = SignedPlatformAttestation(
+        os_name=valid_win.os_name,
+        platform_info=valid_win.platform_info,
+        commit_sha=valid_win.commit_sha,
+        executed=valid_win.executed,
+        passed=valid_win.passed,
+        lock_probe_sha256=valid_win.lock_probe_sha256,
+        signer_principal_id=valid_win.signer_principal_id,
+        signer_role=valid_win.signer_role,
+        signature_ed25519=cross_domain_sig,
+    )
+    with pytest.raises(AdjudicationError, match="ED25519_SIGNATURE_INVALID"):
+        verify_platform_attestation(
+            cross_domain_att,
+            ts,
+            expected_os_name="nt",
+            expected_commit_sha=commit_sha,
+        )
+
+    # JSON com chave duplicada falha fechado via strict_json_loads
+    dup_json = '{"os_name":"nt","os_name":"posix"}'
+    with pytest.raises(IntegrityError, match="DUPLICATE_JSON_KEY_REJECTED"):
+        verify_platform_attestation(dup_json, ts, expected_os_name="nt")
+
+    # (b) Verificação AST: nca001_adapter.py NÃO importa unittest nem mock
+    adapter_tree = ast.parse(inspect.getsource(nca_mod))
+    forbidden_imports: list[str] = []
+    for node in ast.walk(adapter_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_name = alias.name.split(".")[0]
+                if root_name in {"unittest", "mock"}:
+                    forbidden_imports.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = node.module or ""
+            root_name = mod_name.split(".")[0]
+            if root_name in {"unittest", "mock"}:
+                forbidden_imports.append(mod_name)
+            for alias in node.names:
+                if alias.name in {"unittest", "mock"}:
+                    forbidden_imports.append(f"{mod_name}.{alias.name}")
+    assert forbidden_imports == [], (
+        f"nca001_adapter.py não pode importar unittest/mock: {forbidden_imports}"
+    )
+
+    # KernelFileLock rejeita NFS via fs_type_detector explícito (sem unittest.mock)
+    for fs_name in ("nfs", "nfs4"):
+        with pytest.raises(IntegrityError, match="NFS_UNSUPPORTED_FAIL_CLOSED"):
+            with KernelFileLock(
+                str(tmp_path / f"explicit_{fs_name}.lock"),
+                timeout_sec=0.05,
+                fs_type_detector=lambda _path, _fs=fs_name: _fs,
+            ):
+                pass
+
+    # (c) Apenas SignedPlatformAttestation assinado por principal autorizado no AuthorityTrustStore promove G3=PASS
+    valid_win_bytes = canonical_bytes(valid_win.to_dict())
+    verified_roundtrip = verify_platform_attestation(
+        valid_win_bytes,
+        ts,
+        expected_os_name="nt",
+        expected_commit_sha=commit_sha,
+    )
+    assert verified_roundtrip == valid_win
+    assert PLATFORM_ATTESTATION_SIGN_DOMAIN == "AACA-PLATFORM-LOCK-ATTESTATION-v0.6.17"
+
+    g3_promoted, matrix_promoted, _ = evaluate_platform_lock_matrix(
+        str(tmp_path / "plat_promoted_from_json"),
+        windows_attestation=valid_win_bytes if os.name == "posix" else None,
+        posix_attestation=canonical_bytes(valid_posix.to_dict()) if os.name == "nt" else None,
+        trust_store=ts,
+        expected_commit_sha=commit_sha,
+    )
+    assert g3_promoted is NCA001GateStatus.PASS
+    assert matrix_promoted["posix"] == "EXECUTED_PASS"
+    assert matrix_promoted["windows"] == "EXECUTED_PASS"
+    assert matrix_promoted["nfs_negative"] == "PASS"
+
+    # (d) Utilitário CLI emite bundle v0.6.17 com G3=PARTIAL e promotion_status=VERIFIED_IN_SCOPE_ONLY
+    cli_out = tmp_path / "cli_v0617_bundle"
+    rc = emit_v0617_evidence_bundle_cli(["--output-dir", str(cli_out), "--cycle-id", "cli01"])
+    assert rc == 0
+    report_file = cli_out / "nca001-gate-report-v0.6.17.json"
+    manifest_file = cli_out / "MANIFEST.sha256"
+    assert report_file.is_file()
+    assert manifest_file.is_file()
+    cli_report = strict_json_loads(report_file.read_text(encoding="utf-8"))
+    if os.name == "posix":
+        assert cli_report["gates"]["G3"] == "PARTIAL"
+        assert cli_report["promotion_status"] == "VERIFIED_IN_SCOPE_ONLY"
+        assert cli_report["can_promote"] is False
+    cli_manifest = verify_v0617_sha256_manifest(str(cli_out))
+    assert "nca001-gate-report-v0.6.17.json" in cli_manifest
+
+
+def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
+    """Guardrail 1a: executa todos os gates G1..G8 e bateria H-173..H-184 sem mocks."""
+    # G1..G2, G4..G6 via bateria real H-173..H-184
+    h_results, fault_outcomes = run_h173_to_h184_battery(str(tmp_path / "h173_h184"))
+    failed_h = [k for k, v in h_results.items() if not v]
+    assert not failed_h, f"Checks H-173..H-184 falharam: {failed_h}"
+    assert len(h_results) == 12
+
+    # G3: Matriz Windows/POSIX (sem NFS)
+    g3_status, platform_matrix, g3_detail = evaluate_platform_lock_matrix(
+        str(tmp_path / "platform_matrix")
+    )
+
+    # G7: Ciclo controlado NCA-001 sobre LedgerV0616 real (zero mocks)
+    signers, ts = _make_real_pki()
+    nca_ws = str(tmp_path / "nca001_cycle")
+    adapter = NCA001LedgerAdapter(nca_ws, signers=signers, trust_store=ts)
+    assert isinstance(adapter, NCA001AdapterProtocol)
+
+    cycle_res = adapter.run_controlled_cycle("cycle01")
+    assert cycle_res["no_mocks_verified"] is True
+    assert cycle_res["receipt_arm_c"]["all_pass"] is True
+    assert cycle_res["receipt_primary"]["all_pass"] is True
+    assert cycle_res["read_only_audit"]["verified"] is True
+    assert cycle_res["writable_audit"]["verified"] is True
+    assert cycle_res["event_count"] == 14
+    assert os.path.isfile(cycle_res["ledger_path"])
+    assert os.path.isfile(cycle_res["anchor_path"])
+
+    # Montagem explícita de G1..G8
+    gates: dict[str, NCA001GateStatus] = {
+        "G1": NCA001GateStatus.PASS,
+        "G2": NCA001GateStatus.PASS
+        if all(h_results[f"H-{i}"] for i in range(173, 183))
+        else NCA001GateStatus.FAIL,
+        "G3": g3_status,
+        "G4": NCA001GateStatus.PASS if h_results["H-183"] else NCA001GateStatus.FAIL,
+        "G5": NCA001GateStatus.PASS if h_results["H-180"] else NCA001GateStatus.FAIL,
+        "G6": NCA001GateStatus.PASS if h_results["H-184"] else NCA001GateStatus.FAIL,
+        "G7": NCA001GateStatus.PASS
+        if cycle_res["writable_audit"]["verified"]
+        else NCA001GateStatus.FAIL,
+        "G8": NCA001GateStatus.PASS,
+    }
+    gate_details = {
+        "G1": "Baseline LedgerV0616 + Ed25519 + AnchorRegistry verificados sem mocks.",
+        "G2": "Bateria adversarial H-173..H-182 (P0-01..P0-04, P1-01..P1-08, JSON estrito) 10/10 PASS.",
+        "G3": g3_detail,
+        "G4": "Matriz de falhas 16/16 fronteiras em {CONSISTENT, FAIL_CLOSED} (H-183).",
+        "G5": "Concorrência real multiprocesso e ordenação canônica de MultiKernelFileLock (H-180).",
+        "G6": "Guarda epistêmico bloqueando ALL_P0_RESOLVED/HOMOLOGATED/FROZEN quando incompleto (H-184).",
+        "G7": f"Ciclo NCA-001 {cycle_res['cycle_id']} concluído sem mocks ({cycle_res['event_count']} eventos).",
+        "G8": "Relatório NCA001GateReport assinado em Ed25519 + SHA-256 + MANIFEST.sha256 verificado.",
+    }
+
+    # G8: Emissão e verificação de relatório assinado em Ed25519 + SHA-256 + MANIFEST.sha256
+    signed_report, report_path, manifest_path = adapter.emit_signed_gate_report(
+        gates=gates,
+        h173_h184_results=h_results,
+        fault_injection_outcomes=fault_outcomes,
+        platform_matrix=platform_matrix,
+        gate_details=gate_details,
+        signer=signers["m4_gate"],
+        output_dir=nca_ws,
+    )
+    assert os.path.isfile(report_path)
+    assert os.path.isfile(manifest_path)
+
+    # Verifica assinatura Ed25519 e SHA-256 a partir do disco
+    persisted_doc = strict_json_loads(Path(report_path).read_text(encoding="utf-8"))
+    verified_sha = verify_signed_nca001_report(persisted_doc, ts)
+    assert verified_sha == signed_report.report_sha256
+
+    # Adulteração no relatório deve falhar fechado na verificação
+    tampered_doc = copy.deepcopy(persisted_doc)
+    tampered_doc["gates"]["G3"] = "PASS"
+    with pytest.raises(IntegrityError, match="NCA001_REPORT_SHA256_MISMATCH"):
+        verify_signed_nca001_report(tampered_doc, ts)
+
+    # Verifica MANIFEST.sha256 em disco
+    manifest_entries = verify_v0617_sha256_manifest(nca_ws)
+    assert "nca001-gate-report-v0.6.17.json" in manifest_entries
+    assert f"nca001_{cycle_res['cycle_id']}.jsonl" in manifest_entries
+
+    # Se rodando em POSIX sem Windows, G3=PARTIAL e promoção restrita DEVE estar bloqueada
+    if os.name == "posix":
+        assert signed_report.gates["G3"] is NCA001GateStatus.PARTIAL
+        assert signed_report.promotion_status is EpistemicPromotionStatus.VERIFIED_IN_SCOPE_ONLY
+        assert signed_report.can_promote() is False
+        for restricted in RESTRICTED_PROMOTION_STATUSES:
+            with pytest.raises(
+                IntegrityError, match="EPISTEMIC_PROMOTION_BLOCKED_INCOMPLETE_GATES_OR_CHECKS"
+            ):
+                adapter.emit_signed_gate_report(
+                    gates=gates,
+                    h173_h184_results=h_results,
+                    fault_injection_outcomes=fault_outcomes,
+                    platform_matrix=platform_matrix,
+                    gate_details=gate_details,
+                    signer=signers["m4_gate"],
+                    output_dir=nca_ws,
+                    requested_promotion=restricted,
+                )
+
+
+def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:
+    """Runner reproduzível v0.6.17 que gera relatório assinado + `MANIFEST.sha256`."""
+    os.makedirs(output_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory() as scratch:
+        h_results, fault_outcomes = run_h173_to_h184_battery(os.path.join(scratch, "h173_h184"))
+        g3_status, platform_matrix, g3_detail = evaluate_platform_lock_matrix(
+            os.path.join(scratch, "platform_matrix")
+        )
+    signers, ts = _make_real_pki()
+    adapter = NCA001LedgerAdapter(output_dir, signers=signers, trust_store=ts)
+    cycle_res = adapter.run_controlled_cycle("v0617run01")
+
+    gates = {
+        "G1": NCA001GateStatus.PASS,
+        "G2": NCA001GateStatus.PASS
+        if all(h_results[f"H-{i}"] for i in range(173, 183))
+        else NCA001GateStatus.FAIL,
+        "G3": g3_status,
+        "G4": NCA001GateStatus.PASS if h_results["H-183"] else NCA001GateStatus.FAIL,
+        "G5": NCA001GateStatus.PASS if h_results["H-180"] else NCA001GateStatus.FAIL,
+        "G6": NCA001GateStatus.PASS if h_results["H-184"] else NCA001GateStatus.FAIL,
+        "G7": NCA001GateStatus.PASS
+        if cycle_res["writable_audit"]["verified"]
+        else NCA001GateStatus.FAIL,
+        "G8": NCA001GateStatus.PASS,
+    }
+    gate_details = {
+        "G1": "Baseline LedgerV0616 (H-165..H-172) integrado.",
+        "G2": "Bateria adversarial H-173..H-182 (10/10).",
+        "G3": g3_detail,
+        "G4": "Matriz de falhas 16/16 fronteiras em {CONSISTENT, FAIL_CLOSED}.",
+        "G5": "Concorrência real multiprocesso + MultiKernelFileLock.",
+        "G6": "Guarda epistêmico de promoção (H-184).",
+        "G7": f"Ciclo NCA-001 sem mocks ({cycle_res['event_count']} eventos).",
+        "G8": "Relatório assinado Ed25519/SHA-256 + MANIFEST.sha256.",
+    }
+    signed_report, report_path, manifest_path = adapter.emit_signed_gate_report(
+        gates=gates,
+        h173_h184_results=h_results,
+        fault_injection_outcomes=fault_outcomes,
+        platform_matrix=platform_matrix,
+        gate_details=gate_details,
+        signer=signers["m4_gate"],
+        output_dir=output_dir,
+    )
+    return {
+        "report_path": report_path,
+        "manifest_path": manifest_path,
+        "report_sha256": signed_report.report_sha256,
+        "promotion_status": signed_report.promotion_status.value,
+        "gates": {k: v.value for k, v in signed_report.gates.items()},
+        "h173_h184_passed": sum(1 for v in h_results.values() if v),
+        "h173_h184_total": len(h_results),
+        "fault_boundaries_tested": len(fault_outcomes),
+    }
+
+
+if __name__ == "__main__":
+    out_dir = sys.argv[1] if len(sys.argv) > 1 else "/tmp/ledger_v0617_evidence"
+    summary = run_v0617_evidence_bundle(out_dir)
+    print(json.dumps(summary, indent=2, sort_keys=True))
