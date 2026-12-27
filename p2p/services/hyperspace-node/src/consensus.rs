@@ -1640,34 +1640,16 @@ impl MysticetiConsensusEngine {
                 .map_err(|_| ConsensusAdmissionError::LockPoisoned("dag").to_string())?;
             let (round, parents) = if dag.current_round == 0 {
                 (1, Vec::new())
+            } else if dag.has_author_block_in_round(dag.current_round, &self.node_id) {
+                let next_round = dag.current_round.saturating_add(1);
+                let parent_hashes = dag.sorted_round_parents(dag.current_round);
+                (next_round, parent_hashes)
+            } else if dag.current_round == 1 {
+                (1, Vec::new())
             } else {
-                let authored_in_current = dag
-                    .blocks
-                    .values()
-                    .any(|b| b.round == dag.current_round && b.author == self.node_id);
-                if authored_in_current {
-                    let next_round = dag.current_round.saturating_add(1);
-                    let mut parent_hashes: Vec<Digest32> = dag
-                        .blocks
-                        .iter()
-                        .filter(|(_, b)| b.round == dag.current_round)
-                        .map(|(h, _)| *h)
-                        .collect();
-                    parent_hashes.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-                    (next_round, parent_hashes)
-                } else if dag.current_round == 1 {
-                    (1, Vec::new())
-                } else {
-                    let prev_round = dag.current_round - 1;
-                    let mut parent_hashes: Vec<Digest32> = dag
-                        .blocks
-                        .iter()
-                        .filter(|(_, b)| b.round == prev_round)
-                        .map(|(h, _)| *h)
-                        .collect();
-                    parent_hashes.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-                    (dag.current_round, parent_hashes)
-                }
+                let prev_round = dag.current_round - 1;
+                let parent_hashes = dag.sorted_round_parents(prev_round);
+                (dag.current_round, parent_hashes)
             };
 
             let block = DagBlock::new_signed(
@@ -5380,5 +5362,114 @@ mod tests {
             arkhe_core::from_strict_json_slice::<HyperspaceResponse>(resp_unknown).is_err(),
             "HyperspaceResponse deve rejeitar campo desconhecido"
         );
+    }
+
+    #[tokio::test]
+    async fn test_create_anchor_block_uses_indexed_round_parents_without_full_dag_scan() {
+        let local_pqc = MlDsa65KeyPair::generate();
+        let peer_pqc = MlDsa65KeyPair::generate();
+        let mut validators = BTreeMap::new();
+        validators.insert("node-local".to_string(), local_pqc.public.clone());
+        validators.insert("node-peer".to_string(), peer_pqc.public.clone());
+
+        let engine =
+            MysticetiConsensusEngine::with_validators("node-local".into(), local_pqc, validators)
+                .expect("comitê válido");
+
+        let mmr_pqc = MlDsa65KeyPair::generate();
+        let mmr_ed = SigningKey::generate(&mut OsRng);
+
+        let make_anchor = |seq: u64| {
+            let commitment = MmrAnchorCommitment::new_signed(
+                "dev-indexed-parents".into(),
+                seq,
+                arkhe_core::hash_blake3(format!("peak-{seq}").as_bytes()),
+                seq * 2,
+                &mmr_pqc,
+                &mmr_ed,
+            );
+            AnchorPayload::MmrRoot(commitment)
+        };
+
+        // Rodada 1: DAG vazio -> sem pais; após inserção, índice registra node-local na rodada 1.
+        let r1_local = engine
+            .create_and_insert_anchor_block(&make_anchor(1), None)
+            .await
+            .expect("ancorar rodada 1");
+        assert_eq!(r1_local.round, 1);
+        assert!(r1_local.parents.is_empty());
+
+        // Insere bloco concorrente de node-peer na rodada 1 para garantir múltiplos pais na rodada 2.
+        let r1_peer = DagBlock::new_signed(1, "node-peer".into(), vec![], b"peer-r1", &peer_pqc);
+        {
+            let mut dag = engine.dag.lock().unwrap();
+            assert!(dag.has_author_block_in_round(1, "node-local"));
+            assert!(!dag.has_author_block_in_round(1, "node-peer"));
+            dag.insert_block(r1_peer)
+                .expect("inserir bloco peer rodada 1");
+            assert!(dag.has_author_block_in_round(1, "node-peer"));
+        }
+
+        // Múltiplas rodadas sequenciais (2..=6): cobre ambos os ramos de criação de bloco
+        // (autor já publicou na rodada atual vs. peer avançou a rodada antes do nó local).
+        for seq in 2..=6u64 {
+            let expected_round = seq;
+            let expected_parents = {
+                let dag = engine.dag.lock().unwrap();
+                dag.sorted_round_parents(expected_round - 1)
+            };
+            assert!(
+                !expected_parents.is_empty(),
+                "índice da rodada anterior {} deve conter pais",
+                expected_round - 1
+            );
+            assert!(
+                expected_parents
+                    .windows(2)
+                    .all(|w| w[0].as_bytes() < w[1].as_bytes()),
+                "sorted_round_parents deve retornar hashes em ordem lexicográfica estrita"
+            );
+
+            if seq % 2 == 1 {
+                let peer_block = DagBlock::new_signed(
+                    expected_round,
+                    "node-peer".into(),
+                    expected_parents.clone(),
+                    format!("peer-r{expected_round}").as_bytes(),
+                    &peer_pqc,
+                );
+                let mut dag = engine.dag.lock().unwrap();
+                dag.insert_block(peer_block)
+                    .expect("inserir bloco peer adiantado");
+                assert!(!dag.has_author_block_in_round(expected_round, "node-local"));
+            }
+
+            let local_block = engine
+                .create_and_insert_anchor_block(&make_anchor(seq), None)
+                .await
+                .expect("ancorar bloco sequencial");
+            assert_eq!(local_block.round, expected_round);
+            assert_eq!(
+                local_block.parents, expected_parents,
+                "pais do bloco da rodada {expected_round} devem coincidir com o índice ordenado da rodada anterior"
+            );
+
+            let mut dag = engine.dag.lock().unwrap();
+            assert!(dag.has_author_block_in_round(expected_round, "node-local"));
+            assert!(!dag.has_author_block_in_round(expected_round + 1, "node-local"));
+
+            if seq % 2 == 0 {
+                let peer_block = DagBlock::new_signed(
+                    expected_round,
+                    "node-peer".into(),
+                    expected_parents,
+                    format!("peer-r{expected_round}").as_bytes(),
+                    &peer_pqc,
+                );
+                dag.insert_block(peer_block)
+                    .expect("inserir bloco peer na rodada par");
+            }
+            assert_eq!(dag.sorted_round_parents(expected_round).len(), 2);
+        }
     }
 }

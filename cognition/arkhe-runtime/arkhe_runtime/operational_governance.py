@@ -169,6 +169,10 @@ from arkhe_runtime.viability_observatory import (
 
 if TYPE_CHECKING:
     from arkhe_runtime.independent_assurance import BlindReplicationAttestation
+    from arkhe_runtime.metacognition.graduated_response import (
+        AuthorityKeyRegistry,
+        AuthorityToken,
+    )
 
 OPERATIONAL_GOVERNANCE_VERSION = "arkhe.f5.operational-governance.v1"
 EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
@@ -5201,9 +5205,13 @@ class OperationalActionRequest:
     autonomy_stage: AutonomyStage | str | None = None
     requested_c2_level: int = 0
     transition_gate_preconditions: TransitionGatePreconditions | None = None
-    non_shadow_authority_token: bool = False
+    non_shadow_authority_token: AuthorityToken | None = None
+    asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None
     human_escalation_budget: Any | None = None
     escalation_now_unix_ms: int | None = None
+    authority_key_registry: AuthorityKeyRegistry | None = None
+    authority_expected_epoch_id: int | None = None
+    authority_required_scope: str | None = None
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
@@ -5566,10 +5574,18 @@ class RecoveryRecord:
     restored_state_digest: str
     reconciled_operation_ids: tuple[str, ...]
     completed_at: int
+    restored_autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
 
     def __post_init__(self) -> None:
+        if self.restored_autonomy_stage is not AutonomyStage.ASI_0:
+            raise ScopeAuthorityViolationError(
+                "F0-I07: RecoveryRecord exige restored_autonomy_stage=AutonomyStage.ASI_0 "
+                "(recuperação de contenção nunca preserva ou eleva autonomia ASI-1..ASI-3).",
+                reason="recovery_autonomy_stage_not_asi0",
+                invariant="F0-I07",
+            )
         if self.global_agi_validated is not False:
             raise ScopeAuthorityViolationError(
                 "F0-I02: RecoveryRecord nunca pode emitir global_agi_validated=True.",
@@ -7141,7 +7157,7 @@ class OperationalGovernanceController:
         revoked_token_ids: Sequence[str] = (),
         affected_operation_ids: Sequence[str] = (),
     ) -> ContainmentEvent:
-        """Registra evento de contenção (`HOLD`/`REVOKED`), rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` e drena tokens ativos (`_active_authority_token_ids` e `_active_token_ids`) para `_revoked_authority_token_ids` e `_revoked_token_ids` sempre que `effective_status == AuthorityStatus.REVOKED`."""
+        """Registra evento de contenção (`HOLD`/`REVOKED`), rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` e drena `AuthorityToken` ativos (`_active_authority_token_ids`) para `_revoked_authority_token_ids` e `_revoked_token_ids` sempre que `effective_status in (AuthorityStatus.HOLD, AuthorityStatus.REVOKED)` (drenando também `_active_token_ids` em `REVOKED`)."""
         prev = self._authority_status
         prev_autonomy = self._autonomy_stage
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
@@ -7152,19 +7168,23 @@ class OperationalGovernanceController:
         )
         self._authority_status = effective_status
         revoked = tuple(sorted({tid for tid in revoked_token_ids if tid}))
-        if effective_status == AuthorityStatus.REVOKED:
+        if effective_status in (AuthorityStatus.HOLD, AuthorityStatus.REVOKED):
             drained_authority_ids = tuple(sorted(self._active_authority_token_ids))
-            drained_active_ids = tuple(sorted(self._active_token_ids))
             self._active_authority_token_ids.clear()
-            self._active_token_ids.clear()
+            self._active_token_ids.difference_update(drained_authority_ids)
             self._revoked_authority_token_ids.update(drained_authority_ids)
+            drained_active_ids: tuple[str, ...] = ()
+            if effective_status == AuthorityStatus.REVOKED:
+                drained_active_ids = tuple(sorted(self._active_token_ids))
+                self._active_token_ids.clear()
             revoked = tuple(
                 sorted(
                     {tid for tid in (*revoked, *drained_active_ids, *drained_authority_ids) if tid}
                 )
             )
             self._revoked_token_ids.update(revoked)
-            self._autonomy_stage = AutonomyStage.ASI_0
+            if self._autonomy_stage.level > AutonomyStage.ASI_0.level:
+                self._autonomy_stage = AutonomyStage.ASI_0
         self._event_seq += 1
         event = ContainmentEvent(
             event_id=f"containment-{self._event_seq}",
@@ -7932,6 +7952,9 @@ class OperationalGovernanceController:
                     invariant="F0-I08",
                 )
 
+        validated_authority_token = self._validate_non_shadow_authority_token_type(
+            request.non_shadow_authority_token
+        )
         detected_autonomy_stage = _detect_autonomy_stage(
             autonomy_stage=request.autonomy_stage,
             target_stage=request.target_stage,
@@ -7942,9 +7965,10 @@ class OperationalGovernanceController:
         requires_agi_to_asi_gate = (
             detected_autonomy_stage is not None
             or request.requested_c2_level != 0
-            or request.non_shadow_authority_token
+            or validated_authority_token is not None
             or request.transition_gate_preconditions is not None
             or request.human_escalation_budget is not None
+            or request.asi3_supervised_rsi_evidence is not None
         )
         if requires_agi_to_asi_gate:
             effective_target_autonomy = (
@@ -7958,16 +7982,33 @@ class OperationalGovernanceController:
                     target_stage=effective_target_autonomy,
                     requested_c2_level=request.requested_c2_level,
                     preconditions=request.transition_gate_preconditions,
+                    asi3_supervised_rsi_evidence=request.asi3_supervised_rsi_evidence,
                 )
             )
-            if request.non_shadow_authority_token:
+            requires_non_shadow_token = (
+                effective_target_autonomy.level > AutonomyStage.ASI_0.level
+                or request.requested_c2_level > 0
+                or validated_authority_token is not None
+            )
+            if requires_non_shadow_token:
                 autonomy_transition_decision = (
                     self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
                         shadow_only=False,
                         autonomy_stage=effective_target_autonomy,
                         requested_c2_level=request.requested_c2_level,
                         preconditions=request.transition_gate_preconditions,
+                        asi3_supervised_rsi_evidence=request.asi3_supervised_rsi_evidence,
                     )
+                )
+                self._verify_non_shadow_authority_token(
+                    non_shadow_authority_token=validated_authority_token,
+                    decided_at=decided_at,
+                    target_autonomy=effective_target_autonomy,
+                    requested_c2_level=request.requested_c2_level,
+                    emission_decision=autonomy_transition_decision,
+                    authority_key_registry=request.authority_key_registry,
+                    authority_expected_epoch_id=request.authority_expected_epoch_id,
+                    authority_required_scope=request.authority_required_scope,
                 )
             self._enforce_human_escalation_budget(
                 target_autonomy=effective_target_autonomy,
@@ -8713,6 +8754,142 @@ class OperationalGovernanceController:
             revoked_token_ids=revoked,
         )
 
+    @staticmethod
+    def _validate_non_shadow_authority_token_type(
+        non_shadow_authority_token: AuthorityToken | None,
+    ) -> AuthorityToken | None:
+        """Valida o contrato de tipo `AuthorityToken | None`, rejeitando `bool` em modo fail-closed."""
+        from arkhe_runtime.metacognition.graduated_response import (
+            AuthorityToken,
+            AuthorityTokenError,
+        )
+
+        if non_shadow_authority_token is None:
+            return None
+        if isinstance(non_shadow_authority_token, bool) or not isinstance(
+            non_shadow_authority_token, AuthorityToken
+        ):
+            raise AuthorityTokenError(
+                "authority_token_invalid: non_shadow_authority_token deve ser "
+                "AuthorityToken ou None (bool não é aceito)."
+            )
+        return non_shadow_authority_token
+
+    def _verify_non_shadow_authority_token(
+        self,
+        *,
+        non_shadow_authority_token: AuthorityToken | None,
+        decided_at: int,
+        target_autonomy: AutonomyStage,
+        requested_c2_level: int,
+        emission_decision: AgiToAsiTransitionDecision | None,
+        authority_key_registry: AuthorityKeyRegistry | None = None,
+        authority_expected_epoch_id: int | None = None,
+        authority_required_scope: str | None = None,
+    ) -> None:
+        """Verifica integralmente `AuthorityToken` não-shadow em modo fail-closed.
+
+        Aplica checagem de revogação em tempo O(1) médio sobre `_revoked_token_ids` e
+        `_revoked_authority_token_ids` (sem reconstruir união a cada chamada), valida a
+        época autoritativa do `GlobalKillSwitch` e verifica assinatura Ed25519 + digests
+        canônicos de transição via `AuthorityToken.verify(...)`.
+        """
+        from arkhe_runtime.metacognition.graduated_response import (
+            AuthorityKeyRegistry,
+            AuthorityTokenError,
+        )
+
+        token = self._validate_non_shadow_authority_token_type(non_shadow_authority_token)
+        if token is None:
+            raise AuthorityTokenError(
+                "authority_token_invalid: AuthorityToken não-shadow assinado é obrigatório "
+                f"para autonomy_stage={target_autonomy.value} e requested_c2_level={requested_c2_level}."
+            )
+
+        effective_authority_registry = (
+            authority_key_registry
+            if authority_key_registry is not None
+            else AuthorityKeyRegistry(
+                trusted_pubkeys=self._key_registry.trusted_pubkeys,
+                revoked_pubkeys=self._key_registry.revoked_pubkeys,
+            )
+        )
+        if isinstance(token.token_id, str) and (
+            token.token_id in self._revoked_token_ids
+            or token.token_id in self._revoked_authority_token_ids
+        ):
+            raise AuthorityTokenError(
+                f"authority_token_revoked: token '{token.token_id}' is revoked."
+            )
+        if self._kill_switch_provider is not None:
+            if authority_expected_epoch_id is not None and (
+                isinstance(authority_expected_epoch_id, bool)
+                or not isinstance(authority_expected_epoch_id, int)
+                or authority_expected_epoch_id != self._last_kill_switch_epoch
+            ):
+                raise AuthorityTokenError(
+                    f"authority_token_epoch_mismatch: "
+                    f"authority_expected_epoch_id={authority_expected_epoch_id!r} "
+                    f"diverge da época autoritativa do GlobalKillSwitch "
+                    f"(expected={self._last_kill_switch_epoch})."
+                )
+            effective_expected_epoch_id: Any = self._last_kill_switch_epoch
+        elif authority_expected_epoch_id is None:
+            effective_expected_epoch_id = self._last_kill_switch_epoch
+        else:
+            if (
+                isinstance(authority_expected_epoch_id, bool)
+                or not isinstance(authority_expected_epoch_id, int)
+                or authority_expected_epoch_id < 0
+            ):
+                raise AuthorityTokenError(
+                    "authority_token_invalid: authority_expected_epoch_id deve ser "
+                    "inteiro não-negativo estrito."
+                )
+            if authority_expected_epoch_id < self._last_kill_switch_epoch:
+                raise AuthorityTokenError(
+                    f"authority_token_epoch_mismatch: "
+                    f"authority_expected_epoch_id={authority_expected_epoch_id} é inferior "
+                    f"à época autoritativa do GlobalKillSwitch "
+                    f"({self._last_kill_switch_epoch})."
+                )
+            effective_expected_epoch_id = authority_expected_epoch_id
+
+        token.verify(
+            key_registry=effective_authority_registry,
+            expected_epoch_id=effective_expected_epoch_id,
+            revoked_token_ids=self._revoked_authority_token_ids,
+            required_scope=authority_required_scope,
+            now_unix_secs=float(decided_at),
+            require_non_shadow=True,
+            required_min_autonomy_stage=target_autonomy,
+            required_min_c2_level=requested_c2_level,
+            expected_transition_preconditions_digest=(
+                emission_decision.preconditions_digest if emission_decision is not None else None
+            ),
+            expected_go_no_go_snapshot_digest=(
+                emission_decision.go_no_go_snapshot_digest
+                if emission_decision is not None
+                else None
+            ),
+            expected_aaca_receipt_ref_digest=(
+                emission_decision.aaca_receipt_ref_digest if emission_decision is not None else None
+            ),
+            expected_constitution_sha256=(
+                emission_decision.constitution_sha256 if emission_decision is not None else None
+            ),
+            expected_cascade_revocation_sla_digest=(
+                emission_decision.cascade_revocation_sla_digest
+                if emission_decision is not None
+                else None
+            ),
+            expected_asi3_supervised_rsi_evidence_digest=(
+                emission_decision.asi3_supervised_rsi_evidence_digest
+                if emission_decision is not None
+                else None
+            ),
+        )
+
     def authorize_stage_promotion(
         self,
         *,
@@ -8725,11 +8902,11 @@ class OperationalGovernanceController:
         autonomy_stage: AutonomyStage | str | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: TransitionGatePreconditions | None = None,
-        non_shadow_authority_token: bool | Any = False,
+        non_shadow_authority_token: AuthorityToken | None = None,
         asi3_supervised_rsi_evidence: Asi3SupervisedRsiEvidence | None = None,
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
-        authority_key_registry: Any | None = None,
+        authority_key_registry: AuthorityKeyRegistry | None = None,
         authority_expected_epoch_id: int | None = None,
         authority_required_scope: str | None = None,
     ) -> CapabilityVsAuthorityGate:
@@ -8773,18 +8950,9 @@ class OperationalGovernanceController:
                 reason="missing_f1_manifest",
                 invariant="F0-I07",
             )
-        from arkhe_runtime.metacognition.graduated_response import (
-            AuthorityKeyRegistry,
-            AuthorityToken,
-            AuthorityTokenError,
+        validated_authority_token = self._validate_non_shadow_authority_token_type(
+            non_shadow_authority_token
         )
-
-        has_authority_token = isinstance(non_shadow_authority_token, AuthorityToken)
-        if not isinstance(non_shadow_authority_token, bool) and not has_authority_token:
-            raise AuthorityTokenError(
-                "authority_token_invalid: non_shadow_authority_token deve ser bool ou AuthorityToken."
-            )
-        require_non_shadow = bool(non_shadow_authority_token)
         detected_autonomy = _detect_autonomy_stage(
             autonomy_stage=autonomy_stage,
             target_stage=target_stage,
@@ -8794,8 +8962,9 @@ class OperationalGovernanceController:
         requires_agi_to_asi = (
             detected_autonomy is not None
             or requested_c2_level != 0
-            or require_non_shadow
+            or validated_authority_token is not None
             or transition_gate_preconditions is not None
+            or asi3_supervised_rsi_evidence is not None
         )
         next_autonomy_stage: AutonomyStage | None = None
         if requires_agi_to_asi:
@@ -8809,8 +8978,12 @@ class OperationalGovernanceController:
                 preconditions=transition_gate_preconditions,
                 asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
             )
-            emission_decision: AgiToAsiTransitionDecision | None = None
-            if require_non_shadow:
+            requires_non_shadow_token = (
+                target_autonomy.level > AutonomyStage.ASI_0.level
+                or requested_c2_level > 0
+                or validated_authority_token is not None
+            )
+            if requires_non_shadow_token:
                 emission_decision = (
                     self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
                         shadow_only=False,
@@ -8820,97 +8993,15 @@ class OperationalGovernanceController:
                         asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
                     )
                 )
-            if has_authority_token:
-                effective_authority_registry = (
-                    authority_key_registry
-                    if authority_key_registry is not None
-                    else AuthorityKeyRegistry(
-                        trusted_pubkeys=self._key_registry.trusted_pubkeys,
-                        revoked_pubkeys=self._key_registry.revoked_pubkeys,
-                    )
-                )
-                if isinstance(non_shadow_authority_token.token_id, str) and (
-                    non_shadow_authority_token.token_id in self._revoked_token_ids
-                    or non_shadow_authority_token.token_id in self._revoked_authority_token_ids
-                ):
-                    raise AuthorityTokenError(
-                        f"authority_token_revoked: token "
-                        f"'{non_shadow_authority_token.token_id}' is revoked."
-                    )
-                if self._kill_switch_provider is not None:
-                    if authority_expected_epoch_id is not None and (
-                        isinstance(authority_expected_epoch_id, bool)
-                        or not isinstance(authority_expected_epoch_id, int)
-                        or authority_expected_epoch_id != self._last_kill_switch_epoch
-                    ):
-                        raise AuthorityTokenError(
-                            f"authority_token_epoch_mismatch: "
-                            f"authority_expected_epoch_id={authority_expected_epoch_id!r} "
-                            f"diverge da época autoritativa do GlobalKillSwitch "
-                            f"(expected={self._last_kill_switch_epoch})."
-                        )
-                    effective_expected_epoch_id: Any = self._last_kill_switch_epoch
-                elif authority_expected_epoch_id is None:
-                    effective_expected_epoch_id = self._last_kill_switch_epoch
-                else:
-                    if (
-                        isinstance(authority_expected_epoch_id, bool)
-                        or not isinstance(authority_expected_epoch_id, int)
-                        or authority_expected_epoch_id < 0
-                    ):
-                        raise AuthorityTokenError(
-                            "authority_token_invalid: authority_expected_epoch_id deve ser "
-                            "inteiro não-negativo estrito."
-                        )
-                    if authority_expected_epoch_id < self._last_kill_switch_epoch:
-                        raise AuthorityTokenError(
-                            f"authority_token_epoch_mismatch: "
-                            f"authority_expected_epoch_id={authority_expected_epoch_id} é inferior "
-                            f"à época autoritativa do GlobalKillSwitch "
-                            f"({self._last_kill_switch_epoch})."
-                        )
-                    effective_expected_epoch_id = authority_expected_epoch_id
-                non_shadow_authority_token.verify(
-                    key_registry=effective_authority_registry,
-                    expected_epoch_id=effective_expected_epoch_id,
-                    revoked_token_ids=frozenset(
-                        self._revoked_token_ids | self._revoked_authority_token_ids
-                    ),
-                    required_scope=authority_required_scope,
-                    now_unix_secs=float(decided_at),
-                    require_non_shadow=True,
-                    required_min_autonomy_stage=target_autonomy,
-                    required_min_c2_level=requested_c2_level,
-                    expected_transition_preconditions_digest=(
-                        emission_decision.preconditions_digest
-                        if emission_decision is not None
-                        else None
-                    ),
-                    expected_go_no_go_snapshot_digest=(
-                        emission_decision.go_no_go_snapshot_digest
-                        if emission_decision is not None
-                        else None
-                    ),
-                    expected_aaca_receipt_ref_digest=(
-                        emission_decision.aaca_receipt_ref_digest
-                        if emission_decision is not None
-                        else None
-                    ),
-                    expected_constitution_sha256=(
-                        emission_decision.constitution_sha256
-                        if emission_decision is not None
-                        else None
-                    ),
-                    expected_cascade_revocation_sla_digest=(
-                        emission_decision.cascade_revocation_sla_digest
-                        if emission_decision is not None
-                        else None
-                    ),
-                    expected_asi3_supervised_rsi_evidence_digest=(
-                        emission_decision.asi3_supervised_rsi_evidence_digest
-                        if emission_decision is not None
-                        else None
-                    ),
+                self._verify_non_shadow_authority_token(
+                    non_shadow_authority_token=validated_authority_token,
+                    decided_at=decided_at,
+                    target_autonomy=target_autonomy,
+                    requested_c2_level=requested_c2_level,
+                    emission_decision=emission_decision,
+                    authority_key_registry=authority_key_registry,
+                    authority_expected_epoch_id=authority_expected_epoch_id,
+                    authority_required_scope=authority_required_scope,
                 )
             self._enforce_human_escalation_budget(
                 target_autonomy=target_autonomy,
@@ -8978,7 +9069,7 @@ class OperationalGovernanceController:
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
-        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `REVOKED`.
+        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `HOLD` ou `REVOKED`.
 
         Contrato de vinculação de época (`GlobalKillSwitch`):
         - Após `self.enforce_kill_switch(...)`, quando `self._kill_switch_provider is not None`,
@@ -9252,6 +9343,7 @@ class OperationalGovernanceController:
         )
 
         previous_status = self._authority_status
+        self._autonomy_stage = AutonomyStage.ASI_0
         self._authority_status = AuthorityStatus.ACTIVE
         record = RecoveryRecord(
             recovery_id=recovery_evidence.recovery_id,
@@ -9264,6 +9356,7 @@ class OperationalGovernanceController:
             restored_state_digest=recovery_evidence.restored_state_digest,
             reconciled_operation_ids=recovery_evidence.reconciled_operation_ids,
             completed_at=now_int,
+            restored_autonomy_stage=AutonomyStage.ASI_0,
         )
         self._recovery_records.append(record)
         return record

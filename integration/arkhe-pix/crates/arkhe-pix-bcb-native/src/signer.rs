@@ -315,13 +315,7 @@ pub mod aws_kms {
                     "AWS KMS endpoint_url must use https://".into(),
                 ));
             }
-            let host_header = validated_uri
-                .authority()
-                .ok_or_else(|| {
-                    SignerError::BackendError("AWS KMS endpoint_url missing host".into())
-                })?
-                .as_str()
-                .to_string();
+            let host_header = super::extract_host_header(&endpoint_url)?;
 
             let server_roots: Vec<CertificateDer<'static>> =
                 rustls_pemfile::certs(&mut Cursor::new(&config.server_ca_certs_pem))
@@ -670,16 +664,14 @@ pub mod remote {
 
             let transport = match config.endpoint {
                 RemoteSignerEndpoint::Url(url) => {
-                    let validated_uri = arkhe_core::egress::validate_ureq_endpoint(&url, true)
-                        .map_err(|err| {
+                    let is_https = super::validate_remote_signer_url(&url)?;
+                    let _ =
+                        arkhe_core::egress::validate_ureq_endpoint(&url, true).map_err(|err| {
                             SignerError::BackendError(format!(
                                 "remote signer URL rejected by egress policy: {err}"
                             ))
                         })?;
-                    if validated_uri
-                        .scheme_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
-                    {
+                    if is_https {
                         let ca_pem = config.server_ca_certs_pem.ok_or_else(|| {
                             SignerError::BackendError(
                                 "HTTPS remote signer requires pinned server_ca_certs_pem".into(),
@@ -728,10 +720,7 @@ pub mod remote {
                             ),
                             url,
                         }
-                    } else if validated_uri
-                        .scheme_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("http"))
-                    {
+                    } else {
                         let agent_config = Agent::config_builder()
                             .timeout_global(Some(config.timeout))
                             .max_redirects(0)
@@ -746,10 +735,6 @@ pub mod remote {
                             ),
                             url,
                         }
-                    } else {
-                        return Err(SignerError::BackendError(
-                            "remote signer URL must use https:// or loopback http://".into(),
-                        ));
                     }
                 }
                 #[cfg(unix)]
@@ -968,5 +953,227 @@ pub mod remote {
     }
 }
 
+#[cfg(any(feature = "psp-http", feature = "kms-aws"))]
+fn parse_and_validate_signer_url(
+    endpoint_url: &str,
+    policy: arkhe_core::egress::EgressUrlPolicy,
+) -> Result<(url::Url, String, bool), SignerError> {
+    if endpoint_url.is_empty()
+        || endpoint_url
+            .bytes()
+            .any(|b| b <= 0x1F || b == 0x7F || b.is_ascii_whitespace())
+    {
+        return Err(SignerError::BackendError(
+            "signer endpoint_url empty or contains control characters".into(),
+        ));
+    }
+    let parsed = url::Url::parse(endpoint_url)
+        .map_err(|err| SignerError::BackendError(format!("invalid signer endpoint_url: {err}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SignerError::BackendError(
+            "signer endpoint_url must not contain userinfo credentials".into(),
+        ));
+    }
+    if !policy.allow_query_and_fragment && (parsed.query().is_some() || parsed.fragment().is_some())
+    {
+        return Err(SignerError::BackendError(
+            "signer endpoint_url must not contain query or fragment".into(),
+        ));
+    }
+
+    let scheme = parsed.scheme();
+    let is_https = match scheme {
+        "https" => true,
+        "http" if policy.allow_loopback_http => false,
+        _ => {
+            return Err(SignerError::BackendError(
+                "signer endpoint_url scheme not permitted by egress policy".into(),
+            ));
+        }
+    };
+
+    let (host_str, is_loopback) = match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let host_lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if host_lower.is_empty() {
+                return Err(SignerError::BackendError(
+                    "signer endpoint_url missing host".into(),
+                ));
+            }
+            if arkhe_core::egress::is_metadata_hostname(&host_lower) {
+                return Err(SignerError::BackendError(format!(
+                    "signer endpoint_url metadata host blocked: {host_lower}"
+                )));
+            }
+            let is_localhost = host_lower == "localhost" || host_lower.ends_with(".localhost");
+            (domain.to_string(), is_localhost)
+        }
+        Some(url::Host::Ipv4(v4)) => {
+            let ip = std::net::IpAddr::V4(v4);
+            arkhe_core::egress::validate_outbound_ip(ip, true)
+                .map_err(SignerError::BackendError)?;
+            (v4.to_string(), arkhe_core::egress::is_loopback_ip(ip))
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            let ip = std::net::IpAddr::V6(v6);
+            arkhe_core::egress::validate_outbound_ip(ip, true)
+                .map_err(SignerError::BackendError)?;
+            (format!("[{v6}]"), arkhe_core::egress::is_loopback_ip(ip))
+        }
+        None => {
+            return Err(SignerError::BackendError(
+                "signer endpoint_url missing host".into(),
+            ));
+        }
+    };
+
+    if !is_https && !is_loopback {
+        return Err(SignerError::BackendError(
+            "remote signer rejects plain http:// on non-loopback hosts".into(),
+        ));
+    }
+
+    let host_header = match parsed.port() {
+        Some(port) => format!("{host_str}:{port}"),
+        None => host_str,
+    };
+    Ok((parsed, host_header, is_https))
+}
+
+#[cfg(any(feature = "kms-aws", all(test, feature = "psp-http")))]
+pub(crate) fn extract_host_header(endpoint_url: &str) -> Result<String, SignerError> {
+    let (_, host_header, _) = parse_and_validate_signer_url(
+        endpoint_url,
+        arkhe_core::egress::EgressUrlPolicy::STRICT_HTTPS_NO_QUERY,
+    )?;
+    Ok(host_header)
+}
+
+#[cfg(feature = "psp-http")]
+pub(crate) fn validate_remote_signer_url(endpoint_url: &str) -> Result<bool, SignerError> {
+    let (_, _, is_https) = parse_and_validate_signer_url(
+        endpoint_url,
+        arkhe_core::egress::EgressUrlPolicy::HTTPS_OR_LOOPBACK_HTTP,
+    )?;
+    Ok(is_https)
+}
+
 #[cfg(feature = "psp-http")]
 pub use remote::{RemoteMessageSigner, RemoteSignerConfig, RemoteSignerEndpoint};
+
+#[cfg(all(test, feature = "psp-http"))]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn test_kms_and_remote_signer_disable_redirects_and_reject_ssrf_host() {
+        // 1. Valida que extract_host_header rejeita @, ?, #, caracteres de controle e hosts/IPs de metadata/link-local.
+        for bad_endpoint in [
+            "https://kms.us-east-1.amazonaws.com@169.254.169.254",
+            "https://kms.us-east-1.amazonaws.com?x=1",
+            "https://kms.us-east-1.amazonaws.com#frag",
+            "https://kms.us-east-1.amazonaws.com\r\nX-Injected: 1",
+            "https://169.254.169.254",
+            "https://[::ffff:169.254.169.254]",
+            "https://[fd00:ec2::254]",
+            "https://metadata.google.internal",
+        ] {
+            assert!(
+                extract_host_header(bad_endpoint).is_err(),
+                "extract_host_header deve rejeitar endpoint SSRF/malformado: {bad_endpoint}"
+            );
+        }
+
+        // 2. Valida que RemoteMessageSigner desabilita redirecionamentos (.max_redirects(0))
+        //    contra 302 Location: http://169.254.169.254/ e contra um destino local.
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_hits_clone = Arc::clone(&target_hits);
+        let target_server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = target_listener.accept() {
+                    target_hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp_body = serde_json::json!({
+                        "signature_b64": BASE64_STANDARD.encode(b"redirected-sig"),
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_server = thread::spawn(move || {
+            // Primeira requisição: 302 para metadata 169.254.169.254
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            // Segunda requisição: 302 para alvo local controlável
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/sign\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let signer = RemoteMessageSigner::new(RemoteSignerConfig {
+            endpoint: RemoteSignerEndpoint::parse(&format!("http://{redirect_addr}/v1/sign"))
+                .unwrap(),
+            algorithm: SigningAlgorithm::EcdsaP256Sha256,
+            server_ca_certs_pem: None,
+            timeout: Duration::from_secs(1),
+        })
+        .unwrap();
+
+        let err_meta = signer.sign(&[0x11u8; 32], b"pix-payload-meta").expect_err(
+            "redirect 302 para http://169.254.169.254/ deve falhar sem seguir redirect",
+        );
+        assert!(
+            matches!(err_meta, SignerError::BackendError(_)),
+            "esperado BackendError em redirect 302, obteve {err_meta:?}"
+        );
+
+        let err_local = signer
+            .sign(&[0x22u8; 32], b"pix-payload-local")
+            .expect_err("redirect 302 para alvo local deve falhar sem seguir redirect");
+        assert!(
+            matches!(err_local, SignerError::BackendError(_)),
+            "esperado BackendError em redirect 302, obteve {err_local:?}"
+        );
+
+        redirect_server.join().unwrap();
+        target_server.join().unwrap();
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "RemoteMessageSigner com .max_redirects(0) não pode seguir redirect 302 para outro destino"
+        );
+    }
+}

@@ -20,8 +20,10 @@ pub const ADVISORY_SCHEMA_VERSION: &str = "v2";
 pub const DEFAULT_SIDECAR_TIMEOUT_MS: u64 = 250;
 /// Timeout máximo de conexão TCP para o sidecar cognitivo em loopback.
 pub const DEFAULT_SIDECAR_CONNECT_TIMEOUT_MS: u64 = 2_000;
-/// Limite máximo (256 KiB) para o corpo JSON retornado pelo sidecar cognitivo.
-pub const MAX_SIDECAR_RESPONSE_BYTES: usize = 256 * 1024;
+/// Teto máximo de bytes aceitos na resposta JSON do sidecar cognitivo (256 KiB).
+pub const MAX_ADVISORY_RESPONSE_BYTES: usize = 256 * 1024;
+/// Alias legado para o teto máximo (256 KiB) do corpo JSON retornado pelo sidecar cognitivo.
+pub const MAX_SIDECAR_RESPONSE_BYTES: usize = MAX_ADVISORY_RESPONSE_BYTES;
 pub const ADVISORY_HMAC_HEADER: &str = "x-arkhe-signature";
 pub const ADVISORY_TIMESTAMP_HEADER: &str = "x-arkhe-timestamp";
 
@@ -261,6 +263,9 @@ fn build_sidecar_http_client(timeout: Duration) -> Result<reqwest::Client, reqwe
     let connect_timeout = timeout.min(Duration::from_millis(DEFAULT_SIDECAR_CONNECT_TIMEOUT_MS));
     arkhe_core::egress::hardened_http_client_builder(timeout, connect_timeout, true)
         .no_proxy()
+        .dns_resolver(std::sync::Arc::new(
+            arkhe_core::egress::SafeEgressResolver::new(true),
+        ))
         .build()
 }
 
@@ -328,8 +333,8 @@ impl CognitiveAdvisoryClient {
         let Some(base_url) = self.base_url.as_deref() else {
             return deterministic_fallback(telemetry, "sidecar_unconfigured");
         };
-        if !is_loopback_http_url(base_url) {
-            return deterministic_fallback(telemetry, "non_loopback_sidecar_rejected");
+        if let Err(reason) = validate_sidecar_base_url(base_url) {
+            return deterministic_fallback(telemetry, reason);
         }
         if !telemetry_is_finite(telemetry) {
             return deterministic_fallback(telemetry, "non_finite_telemetry");
@@ -405,7 +410,7 @@ impl CognitiveAdvisoryClient {
 
         let body = match arkhe_runtime_client::http_egress::read_http_body_bounded(
             response,
-            MAX_SIDECAR_RESPONSE_BYTES,
+            MAX_ADVISORY_RESPONSE_BYTES,
             "cognitive_advisory",
         )
         .await
@@ -580,11 +585,40 @@ fn telemetry_is_finite(t: &TelemetrySnapshot) -> bool {
         && t.memory_usage.is_finite()
 }
 
-fn is_loopback_http_url(url: &str) -> bool {
-    let Ok(parsed) = arkhe_core::egress::validate_rpc_or_http_endpoint(url, true) else {
-        return false;
+fn validate_sidecar_base_url(raw: &str) -> Result<url::Url, &'static str> {
+    let policy = arkhe_core::egress::EgressUrlPolicy::LOOPBACK_SIDECAR;
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+        return Err("non_loopback_sidecar_rejected");
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| "non_loopback_sidecar_rejected")?;
+    if parsed.scheme() != "http" || !policy.allow_loopback_http {
+        return Err("non_loopback_sidecar_rejected");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("non_loopback_sidecar_rejected");
+    }
+    if !policy.allow_query_and_fragment && (parsed.query().is_some() || parsed.fragment().is_some())
+    {
+        return Err("non_loopback_sidecar_rejected");
+    }
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(v4)) => {
+            let ip = std::net::IpAddr::V4(v4);
+            arkhe_core::egress::is_loopback_ip(ip)
+                && arkhe_core::egress::validate_outbound_ip(ip, true).is_ok()
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            let ip = std::net::IpAddr::V6(v6);
+            arkhe_core::egress::is_loopback_ip(ip)
+                && arkhe_core::egress::validate_outbound_ip(ip, true).is_ok()
+        }
+        None => false,
     };
-    parsed.scheme() == "http" && parsed.query().is_none() && parsed.fragment().is_none()
+    if policy.loopback_only && !is_loopback {
+        return Err("non_loopback_sidecar_rejected");
+    }
+    Ok(parsed)
 }
 
 /// Deterministic Rust fallback policy used whenever the Python advisory sidecar
@@ -766,16 +800,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_sidecar_rejects_userinfo_ssrf_and_oversized_response() {
-        // 1. URLs com userinfo malicioso ou destinos SSRF não-loopback devem ser rejeitadas
-        //    antes de qualquer chamada de rede.
+        // 1. URLs com userinfo malicioso, query/fragment ou destinos SSRF não-loopback devem ser
+        //    rejeitadas antes de qualquer chamada de rede.
         for forbidden_url in [
+            "http://127.0.0.1@169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:80@169.254.169.254/latest/meta-data/",
             "http://127.0.0.1:80@169.254.169.254",
+            "http://[::1]@169.254.169.254/latest/meta-data/",
             "http://localhost:80@10.0.0.1",
             "http://user:pass@127.0.0.1:8080",
             "http://127.0.0.1@evil.example",
             "http://169.254.169.254",
             "http://metadata.google.internal",
             "http://127.0.0.1:8080\r\nX-Injected: 1",
+            "http://127.0.0.1:8080/?injected=1",
+            "http://127.0.0.1:8080/#frag",
         ] {
             let client = CognitiveAdvisoryClient::try_new(CognitiveAdvisoryConfig {
                 base_url: Some(forbidden_url.to_string()),
@@ -787,7 +826,7 @@ mod tests {
             assert_eq!(
                 decision.source,
                 AdvisorySource::DeterministicFallback {
-                    reason: "non_loopback_sidecar_rejected".to_string()
+                    reason: "non_loopback_sidecar_rejected".to_string(),
                 },
                 "sidecar deve rejeitar URL SSRF/userinfo {forbidden_url}"
             );
@@ -802,7 +841,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf).await;
-                let padding = "x".repeat(300 * 1024);
+                let padding = "A".repeat(MAX_ADVISORY_RESPONSE_BYTES + 4096);
                 let body = serde_json::json!({
                     "schema_version": ADVISORY_SCHEMA_VERSION,
                     "mode": "read-only",
@@ -815,6 +854,7 @@ mod tests {
                     "ranked_actions": []
                 })
                 .to_string();
+                assert!(body.len() > MAX_ADVISORY_RESPONSE_BYTES);
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -836,7 +876,7 @@ mod tests {
             AdvisorySource::DeterministicFallback {
                 reason: "sidecar_response_too_large".to_string()
             },
-            "resposta acima do limite máximo deve acionar fallback determinístico"
+            "resposta acima de MAX_ADVISORY_RESPONSE_BYTES ({MAX_ADVISORY_RESPONSE_BYTES} B) deve acionar fallback determinístico"
         );
 
         oversized_server.abort();

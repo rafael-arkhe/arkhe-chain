@@ -28,6 +28,7 @@ psp-http = [
     "dep:rustls-pki-types",
     "dep:sha2",
     "dep:ureq",
+    "dep:url",
 ]
 hsm-pkcs11 = [
     "dep:cryptoki",
@@ -42,6 +43,7 @@ kms-aws = [
     "dep:rustls-pki-types",
     "dep:sha2",
     "dep:ureq",
+    "dep:url",
 ]
 cloud-kms = ["kms-aws"]
 
@@ -56,6 +58,7 @@ arkhe-core = { path = "../../../../kernel/arkhe-core", features = ["egress-ureq"
 base64 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }
+url = { workspace = true, optional = true }
 
 # Optional: x509 (native ICP-Brasil X.509 & CRL/OCSP validation)
 const-oid = { version = "0.9", optional = true }

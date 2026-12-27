@@ -16,6 +16,7 @@ serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tokio = { workspace = true, features = ["rt"] }
+url.workspace = true
 unicode-normalization = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 llguidance = "1.2"

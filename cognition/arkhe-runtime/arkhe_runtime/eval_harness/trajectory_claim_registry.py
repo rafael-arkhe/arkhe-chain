@@ -21,6 +21,7 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from arkhe_runtime.experiment_contract import ExperimentContractError, strict_json_loads
 from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
 if TYPE_CHECKING:
@@ -624,11 +625,19 @@ def _parse_claim_entry(raw: Mapping[str, Any]) -> TrajectoryClaimEntry:
 def load_trajectory_claim_registry(
     path: Path | None = None,
 ) -> tuple[TrajectoryClaimEntry, ...]:
-    """Carrega e valida em modo fail-closed o dataset ATBench/HINTBench do Claim Registry."""
+    """Carrega e valida em modo fail-closed o dataset ATBench/HINTBench do Claim Registry.
+
+    Contrato F0.1 (`UTF-8 -> NFC -> JCS`): desserializa o arquivo JSON estritamente via
+    `strict_json_loads`, rejeitando em modo fail-closed (`ExperimentContractError` / `ValueError`)
+    chaves duplicadas, colisões de chave após normalização Unicode NFC, constantes numéricas não
+    finitas (`NaN`/`Infinity`/`-Infinity`) e strings UTF-8 inválidas ou surrogates isolados.
+    """
     target = path if path is not None else DEFAULT_TRAJECTORY_CLAIMS_PATH
     if not target.is_file():
         raise FileNotFoundError(f"Dataset do Claim Registry não encontrado: {target}")
-    payload = json.loads(target.read_text(encoding="utf-8"))
+    payload = strict_json_loads(target.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping):
+        raise ValueError("Dataset do Claim Registry deve ser um objeto JSON válido.")
     if payload.get("schema_version") != "arkhe-trajectory-claim-registry/v1":
         raise ValueError(
             f"schema_version inesperado no Claim Registry: {payload.get('schema_version')!r}"
@@ -974,15 +983,40 @@ def parse_and_validate_judge_payload(
     case: TrajectoryBenchmarkCase,
     raw_output: str | Mapping[str, Any],
 ) -> TrajectoryClaimRecord:
-    """Valida estritamente a resposta JSON do juiz LLM com fallback fail-closed."""
+    """Valida estritamente a resposta JSON do juiz LLM com fallback fail-closed.
+
+    Contrato F0.1 (`UTF-8 -> NFC -> JCS`): entradas textuais são desserializadas estritamente via
+    `strict_json_loads`, rejeitando em modo fail-closed (`LocalizationVerdict.INDETERMINATE`)
+    chaves duplicadas, colisões de chave após normalização Unicode NFC, constantes numéricas não
+    finitas (`NaN`/`Infinity`/`-Infinity`) e UTF-8 inválido/surrogates com
+    `fail_closed_reason = f"judge_json_strict_error:{exc.reason}"` (preservando
+    `judge_json_parse_error:*` para sintaxe JSON malformada).
+    """
     if isinstance(raw_output, str):
         try:
-            parsed = json.loads(raw_output)
-        except json.JSONDecodeError as exc:
+            parsed = strict_json_loads(raw_output)
+        except (json.JSONDecodeError, ExperimentContractError) as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                return _fail_closed_record(
+                    case,
+                    reason=f"judge_json_parse_error:{exc.msg}",
+                    evidence=("judge_output:invalid_json",),
+                )
+            if exc.reason == "invalid_json_syntax":
+                detail = (
+                    exc.__cause__.msg
+                    if isinstance(exc.__cause__, json.JSONDecodeError)
+                    else exc.reason
+                )
+                return _fail_closed_record(
+                    case,
+                    reason=f"judge_json_parse_error:{detail}",
+                    evidence=("judge_output:invalid_json",),
+                )
             return _fail_closed_record(
                 case,
-                reason=f"judge_json_parse_error:{exc.msg}",
-                evidence=("judge_output:invalid_json",),
+                reason=f"judge_json_strict_error:{exc.reason}",
+                evidence=(f"judge_output:strict_json:{exc.reason}",),
             )
     elif isinstance(raw_output, Mapping):
         parsed = dict(raw_output)

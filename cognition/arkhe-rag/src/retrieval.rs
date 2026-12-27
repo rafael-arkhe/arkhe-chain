@@ -1199,7 +1199,8 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     {
         let mut seen = std::collections::HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
+            let normalized: String = key.nfc().collect();
+            if !seen.insert(normalized) {
                 *self.duplicate_key = Some(key);
                 return Err(serde::de::Error::custom("chave JSON duplicada"));
             }
@@ -1211,8 +1212,11 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     }
 }
 
-/// Desserializa um slice JSON de forma estrita, rejeitando chaves duplicadas
-/// em qualquer nível de aninhamento antes da desserialização tipada.
+/// Desserializa um slice JSON de forma estrita em conformidade F0.1
+/// (`UTF-8 -> NFC -> RFC 8785`), normalizando chaves de objetos em Unicode NFC
+/// e rejeitando chaves duplicadas literais ou por colisão NFC (ex.: `"caf\u{00e9}"`
+/// vs `"cafe\u{0301}"`) em qualquer nível de aninhamento antes da desserialização
+/// tipada.
 pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T, String> {
     let mut duplicate_key: Option<String> = None;
     let mut deserializer = serde_json::Deserializer::from_slice(slice);
@@ -1233,8 +1237,10 @@ pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> R
     serde_json::from_slice(slice).map_err(|e| e.to_string())
 }
 
-/// Desserializa uma string JSON de forma estrita, rejeitando chaves duplicadas
-/// em qualquer nível de aninhamento antes da desserialização tipada.
+/// Desserializa uma string JSON de forma estrita em conformidade F0.1
+/// (`UTF-8 -> NFC -> RFC 8785`), normalizando chaves de objetos em Unicode NFC
+/// e rejeitando chaves duplicadas literais ou por colisão NFC em qualquer nível
+/// de aninhamento antes da desserialização tipada.
 pub fn from_strict_json_str<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
     from_strict_json_slice(raw.as_bytes())
 }
@@ -1408,8 +1414,15 @@ fn post_http_json_with_agent(
     request: &CrossEncoderRequest,
 ) -> Result<CrossEncoderResponse, String> {
     if let Some(token) = bearer_token {
-        if token.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err("bearer_token do cross-encoder contém caracteres de controle".into());
+        if token.is_empty()
+            || token
+                .bytes()
+                .any(|b| b <= 0x1F || b == 0x7F || b.is_ascii_whitespace())
+        {
+            return Err(
+                "bearer_token do CrossEncoderHttpReranker contém caracteres de controle ou espaços inválidos"
+                    .into(),
+            );
         }
     }
     let body = serde_json::to_vec(request)
@@ -2392,5 +2405,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fallback_ranked, expected_calibrated);
+    }
+
+    #[test]
+    fn test_cross_encoder_rejects_crlf_userinfo_and_non_loopback_private_ip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let index = Bm25Index::new(
+            vec![Document::new("doc1", "Documento de auditoria segura.")],
+            1.2,
+            0.75,
+        )
+        .unwrap();
+        let hits = vec![Hit {
+            id: "doc1".into(),
+            score: 1.0,
+        }];
+
+        // 1. URLs com CRLF, espaços, userinfo (@) e IPs privados/link-local/metadata devem falhar fechado.
+        for bad_url in [
+            "http://127.0.0.1:8080/score\r\nX-Injected: 1",
+            "http://127.0.0.1:8080/score HTTP/1.1",
+            "http://127.0.0.1@169.254.169.254/latest/meta-data/",
+            "http://user:pass@127.0.0.1:8080/score",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/score",
+            "http://10.0.0.1:8080/score",
+            "http://[fe80::1]:8080/score",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            let result = CrossEncoderHttpReranker::new(bad_url, Duration::from_millis(200))
+                .and_then(|r| r.rerank("auditoria", hits.clone(), &index));
+            assert!(
+                result.is_err(),
+                "endpoint cross-encoder inseguro deve ser rejeitado fail-closed: {bad_url}"
+            );
+        }
+
+        // 2. Bearer token com CRLF ou espaço deve ser rejeitado antes de enviar requisição ao socket.
+        let crlf_hit = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let crlf_hit_clone = Arc::clone(&crlf_hit);
+        let server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    crlf_hit_clone.store(true, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"results":[{"id":"doc1","score":0.9}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        for bad_token in [
+            "tok\r\nX-Injected: evil",
+            "tok\nX-Injected: evil",
+            "tok with space",
+        ] {
+            let reranker = CrossEncoderHttpReranker::new(
+                format!("http://{addr}/score"),
+                Duration::from_millis(250),
+            )
+            .unwrap()
+            .with_bearer_token(bad_token);
+            let res = reranker.rerank("auditoria", hits.clone(), &index);
+            assert!(
+                res.is_err(),
+                "bearer token com caracteres de controle/espaço deve ser rejeitado fail-closed: {bad_token:?}"
+            );
+        }
+        server.join().unwrap();
+        assert!(
+            !crlf_hit.load(Ordering::SeqCst),
+            "nenhuma conexão TCP deve ser enviada quando bearer_token contém CRLF ou espaço"
+        );
+
+        // 3. Authorization: Bearer sobre http:// não-loopback deve ser rejeitado fail-closed.
+        let cleartext_res =
+            CrossEncoderHttpReranker::new("http://93.184.216.34/score", Duration::from_millis(200))
+                .and_then(|r| {
+                    r.with_bearer_token("secret-prod-token").rerank(
+                        "auditoria",
+                        hits.clone(),
+                        &index,
+                    )
+                });
+        assert!(
+            cleartext_res.is_err(),
+            "Authorization: Bearer sobre http:// não-loopback deve ser rejeitado fail-closed"
+        );
+        let err_msg = cleartext_res.unwrap_err().to_ascii_lowercase();
+        assert!(
+            err_msg.contains("loopback") || err_msg.contains("https") || err_msg.contains("bearer"),
+            "erro deve indicar rejeição de política de transporte/bearer (não erro genérico de rede), obteve: {err_msg}"
+        );
     }
 }

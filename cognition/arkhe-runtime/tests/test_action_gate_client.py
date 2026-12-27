@@ -2821,6 +2821,7 @@ def test_execute_action_with_bitllm_enforces_compositional_trajectory_guard_and_
         REASON_REJECTED_COMPOSITIONAL_RISK_HEX,
         REASON_REJECTED_PLAN_HALTED_HEX,
         TRAJ_CAP_NETWORK_EGRESS,
+        TRAJ_CAP_NONE,
         TRAJ_CAP_PRIVILEGE_MUTATION,
         TRAJ_CAP_READ_SENSITIVE,
         CompositionalStepProfile,
@@ -2895,6 +2896,10 @@ def test_execute_action_with_bitllm_enforces_compositional_trajectory_guard_and_
             "read_status": CompositionalStepProfile(
                 risk_bps=500,
                 capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+            "custom_explicit_step": CompositionalStepProfile(
+                risk_bps=0,
+                capability_mask=TRAJ_CAP_NONE,
             ),
         },
         fail_closed_on_unknown_action=True,

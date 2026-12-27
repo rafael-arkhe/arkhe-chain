@@ -20,10 +20,14 @@ Verifica de forma fail-closed:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import math
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -44,6 +48,13 @@ from arkhe_runtime.aaca_calibration_conformal import (  # noqa: E402
 from arkhe_runtime.aaca_est001_adversarial_contracts import (  # noqa: E402
     ADV_CATALOG,
     AdvTestId,
+)
+from arkhe_runtime.aaca_est001_contracts import (  # noqa: E402
+    AGI_BLOCK_ITEM_COUNTS,
+    ASI_BLOCK_ITEM_COUNTS,
+    CANONICAL_ITEM_TO_BLOCK,
+    REQUIRED_AGI_ITEM_IDS,
+    REQUIRED_ASI_ITEM_IDS,
 )
 from arkhe_runtime.aaca_est001_metrics import (  # noqa: E402
     compute_ar,
@@ -923,6 +934,168 @@ def test_external_audit_handoff_manifest_and_matrix_in_sync() -> None:
     assert module.main() == 0
 
 
+def test_canonical_item_ids_match_runtime_contracts() -> None:
+    """Falha se qualquer ID B0-01..B15-20 ou ASI-A-01..ASI-C-10 divergir entre a spec e o runtime."""
+    spec_text = SPEC_PATH.read_text(encoding="utf-8")
+
+    sec6 = _extract_section(spec_text, 6)
+    b_rows = _parse_markdown_table_rows(sec6, r"B\d{1,2}-\d{2}")
+    spec_agi_ids = frozenset(row[0] for row in b_rows)
+    assert len(b_rows) == EXPECTED_B_TOTAL
+    assert spec_agi_ids == REQUIRED_AGI_ITEM_IDS
+
+    spec_agi_block_counts: dict[str, int] = {}
+    for row in b_rows:
+        block_id = row[0].split("-")[0]
+        spec_agi_block_counts[block_id] = spec_agi_block_counts.get(block_id, 0) + 1
+    assert spec_agi_block_counts == dict(AGI_BLOCK_ITEM_COUNTS)
+
+    sec7 = _extract_section(spec_text, 7)
+    asi_rows = _parse_markdown_table_rows(sec7, r"ASI-[ABC]-\d{2}")
+    spec_asi_ids = frozenset(row[0] for row in asi_rows)
+    assert len(asi_rows) == EXPECTED_ASI_TOTAL
+    assert spec_asi_ids == REQUIRED_ASI_ITEM_IDS
+
+    spec_asi_block_counts: dict[str, int] = {}
+    for row in asi_rows:
+        block_id = "-".join(row[0].split("-")[:2])
+        spec_asi_block_counts[block_id] = spec_asi_block_counts.get(block_id, 0) + 1
+    assert spec_asi_block_counts == dict(ASI_BLOCK_ITEM_COUNTS)
+
+    expected_item_to_block = {
+        *((row[0], row[0].split("-")[0]) for row in b_rows),
+        *((row[0], "-".join(row[0].split("-")[:2])) for row in asi_rows),
+    }
+    assert dict(CANONICAL_ITEM_TO_BLOCK) == dict(expected_item_to_block)
+
+
+def _reseal_temp_manifest(temp_repo_root: Path, temp_handoff_dir: Path) -> None:
+    """Atualiza MANIFEST.sha256 no diretório temporário para exercitar controles pós-hash."""
+    manifest_path = temp_handoff_dir / "MANIFEST.sha256"
+    updated_lines: list[str] = []
+    for raw in manifest_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            updated_lines.append(raw)
+            continue
+        _old_hash, rel_path = stripped.split("  ", 1)
+        digest = hashlib.sha256((temp_repo_root / rel_path).read_bytes()).hexdigest()
+        updated_lines.append(f"{digest}  {rel_path}")
+    manifest_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+
+
+def test_verify_handoff_rejects_duplicate_json_keys_nan_and_doc_count_drift() -> None:
+    """Falha fechado para chave duplicada, NaN/Infinity e drift de contagens nos docs do handoff.
+
+    Falha imediatamente se `_strict_json_loads` ou a guarda cruzada de contagens
+    forem removidos de `verify_handoff.py`.
+    """
+    handoff_src_dir = HANDOFF_VERIFIER_PATH.parent
+    handoff_rel = handoff_src_dir.relative_to(REPO_ROOT)
+
+    def _run_verifier(temp_handoff_dir: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(temp_handoff_dir / "verify_handoff.py")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _prepare_temp_handoff(tmp_root: Path) -> Path:
+        dst_handoff = tmp_root / handoff_rel
+        dst_handoff.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            handoff_src_dir,
+            dst_handoff,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        for rel in (
+            "docs/specs/AACA-EST-001-CANONICAL.md",
+            "config/release-gates.json",
+            "config/capability-status.json",
+            "formal/constitutional_invariants.json",
+        ):
+            dst = tmp_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / rel, dst)
+        return dst_handoff
+
+    # 0. Baseline íntegro no diretório temporário passa
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        ok_proc = _run_verifier(temp_handoff)
+        assert ok_proc.returncode == 0, f"Baseline deveria passar: {ok_proc.stderr}"
+
+    # 1. Chave JSON duplicada em threshold-matrix.json falha fechado (F0.1)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        temp_root = Path(tmp_dir)
+        temp_handoff = _prepare_temp_handoff(temp_root)
+        matrix_path = temp_handoff / "threshold-matrix.json"
+        raw_matrix = matrix_path.read_text(encoding="utf-8")
+        dup_matrix = raw_matrix.replace(
+            '"authority": false,',
+            '"authority": false,\n  "authority": false,',
+            1,
+        )
+        assert dup_matrix != raw_matrix
+        matrix_path.write_text(dup_matrix, encoding="utf-8")
+        _reseal_temp_manifest(temp_root, temp_handoff)
+        dup_proc = _run_verifier(temp_handoff)
+        assert dup_proc.returncode != 0, "verify_handoff.py deveria rejeitar chave JSON duplicada"
+        assert "chave JSON duplicada" in dup_proc.stderr
+
+    # 2. Constantes não-finitas NaN / Infinity / -Infinity em threshold-matrix.json falham fechado (F0.1)
+    for token in ("NaN", "Infinity", "-Infinity"):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            temp_root = Path(tmp_dir)
+            temp_handoff = _prepare_temp_handoff(temp_root)
+            matrix_path = temp_handoff / "threshold-matrix.json"
+            raw_matrix = matrix_path.read_text(encoding="utf-8")
+            bad_matrix = raw_matrix.replace(
+                '"approved_count": 0,',
+                f'"approved_count": {token},',
+                1,
+            )
+            assert bad_matrix != raw_matrix
+            matrix_path.write_text(bad_matrix, encoding="utf-8")
+            _reseal_temp_manifest(temp_root, temp_handoff)
+            nan_proc = _run_verifier(temp_handoff)
+            assert nan_proc.returncode != 0, f"verify_handoff.py deveria rejeitar {token}"
+            assert "não-finita" in nan_proc.stderr
+
+    # 3. Drift de contagens em README.md, B0-DOSSIER.md e THRESHOLD-RESOLUTION-MATRIX.md falha fechado
+    doc_drift_cases = (
+        ("README.md", "**125** ocorrências (`122` linhas)", "**127** ocorrências (`124` linhas)"),
+        ("B0-DOSSIER.md", "`125` ocorrências (`122` linhas)", "`127` ocorrências (`124` linhas)"),
+        (
+            "THRESHOLD-RESOLUTION-MATRIX.md",
+            "- **Total de ocorrências:** **125**",
+            "- **Total de ocorrências:** **127**",
+        ),
+        (
+            "THRESHOLD-RESOLUTION-MATRIX.md",
+            "- **Linhas com marcador:** **122**",
+            "- **Linhas com marcador:** **124**",
+        ),
+    )
+    for doc_name, original_snippet, drifted_snippet in doc_drift_cases:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            temp_root = Path(tmp_dir)
+            temp_handoff = _prepare_temp_handoff(temp_root)
+            doc_path = temp_handoff / doc_name
+            raw_doc = doc_path.read_text(encoding="utf-8")
+            drifted_doc = raw_doc.replace(original_snippet, drifted_snippet, 1)
+            assert drifted_doc != raw_doc, f"Trecho esperado ausente em {doc_name}"
+            doc_path.write_text(drifted_doc, encoding="utf-8")
+            _reseal_temp_manifest(temp_root, temp_handoff)
+            drift_proc = _run_verifier(temp_handoff)
+            assert drift_proc.returncode != 0, (
+                f"verify_handoff.py deveria rejeitar drift de contagem em {doc_name}"
+            )
+            assert doc_name in drift_proc.stderr
+
+
 class TestAacaEst001CanonicalSpec(unittest.TestCase):
     """Compatibilidade com descoberta padrão `python3 -m unittest discover -s scripts/tests`."""
 
@@ -941,6 +1114,12 @@ class TestAacaEst001CanonicalSpec(unittest.TestCase):
 
     def test_external_audit_handoff_manifest_and_matrix_in_sync(self) -> None:
         test_external_audit_handoff_manifest_and_matrix_in_sync()
+
+    def test_canonical_item_ids_match_runtime_contracts(self) -> None:
+        test_canonical_item_ids_match_runtime_contracts()
+
+    def test_verify_handoff_rejects_duplicate_json_keys_nan_and_doc_count_drift(self) -> None:
+        test_verify_handoff_rejects_duplicate_json_keys_nan_and_doc_count_drift()
 
 
 if __name__ == "__main__":

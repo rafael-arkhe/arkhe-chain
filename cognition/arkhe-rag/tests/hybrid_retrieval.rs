@@ -1436,3 +1436,47 @@ fn test_cross_encoder_rejects_crlf_userinfo_and_non_loopback_private_ip() {
         "CrossEncoderHttpReranker não pode seguir redirecionamento 302"
     );
 }
+
+#[test]
+fn strict_json_checker_rejects_nfc_colliding_keys() {
+    use arkhe_rag::retrieval::{from_strict_json_slice, from_strict_json_str};
+
+    let root_nfc_collision = "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}";
+    let err_str = from_strict_json_str::<serde_json::Value>(root_nfc_collision)
+        .expect_err("from_strict_json_str deve rejeitar colisão NFC na raiz");
+    assert!(
+        err_str.contains("chave JSON duplicada"),
+        "mensagem inesperada em from_strict_json_str: {err_str}"
+    );
+
+    let err_slice = from_strict_json_slice::<serde_json::Value>(root_nfc_collision.as_bytes())
+        .expect_err("from_strict_json_slice deve rejeitar colisão NFC na raiz");
+    assert!(
+        err_slice.contains("chave JSON duplicada"),
+        "mensagem inesperada em from_strict_json_slice: {err_slice}"
+    );
+
+    let nested_nfc_collision = "{\"outer\":{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}}";
+    let err_nested_str = from_strict_json_str::<serde_json::Value>(nested_nfc_collision)
+        .expect_err("from_strict_json_str deve rejeitar colisão NFC em objeto aninhado");
+    assert!(
+        err_nested_str.contains("chave JSON duplicada"),
+        "mensagem inesperada em objeto aninhado (str): {err_nested_str}"
+    );
+
+    let err_nested_slice =
+        from_strict_json_slice::<serde_json::Value>(nested_nfc_collision.as_bytes())
+            .expect_err("from_strict_json_slice deve rejeitar colisão NFC em objeto aninhado");
+    assert!(
+        err_nested_slice.contains("chave JSON duplicada"),
+        "mensagem inesperada em objeto aninhado (slice): {err_nested_slice}"
+    );
+
+    // Objetos irmãos distintos podem reutilizar chaves com mesma forma NFC sem conflito.
+    let valid_siblings = "[{\"caf\u{00e9}\":1},{\"cafe\u{0301}\":2}]";
+    let parsed_str: serde_json::Value =
+        from_strict_json_str(valid_siblings).expect("objetos irmãos válidos devem ser aceitos");
+    let parsed_slice: serde_json::Value = from_strict_json_slice(valid_siblings.as_bytes())
+        .expect("objetos irmãos válidos em slice devem ser aceitos");
+    assert_eq!(parsed_str, parsed_slice);
+}

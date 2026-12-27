@@ -25,6 +25,7 @@ import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 # =============================================================================
@@ -40,6 +41,10 @@ EST001_VERDICT_HASH_DOMAIN: str = "ARKHE:AACA:EST-001:VERDICT:v1"
 EST_I12_UNAPPROVED_THRESHOLD_REASON: str = "ERR_EST_I12_UNAPPROVED_THRESHOLD"
 INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON: str = "INVALID_GOVERNANCE_SNAPSHOT_JSON"
 SWEEP_ADV_CATALOG_MISMATCH_REASON: str = "SWEEP_ADV_CATALOG_MISMATCH"
+UNKNOWN_ITEM_ID_REASON: str = "UNKNOWN_ITEM_ID"
+ITEM_ID_BLOCK_MISMATCH_REASON: str = "ITEM_ID_BLOCK_MISMATCH"
+BLOCK_ITEM_COUNT_MISMATCH_REASON: str = "BLOCK_ITEM_COUNT_MISMATCH"
+MISSING_REQUIRED_ITEM_IDS_REASON: str = "MISSING_REQUIRED_ITEM_IDS"
 
 REQUIRED_AGI_ITEM_COUNT: int = 355
 REQUIRED_ASI_EXTRA_ITEM_COUNT: int = 30
@@ -51,6 +56,51 @@ REQUIRED_EVIDENCE_CLASS_COUNT: int = 20
 AGI_BLOCK_IDS: tuple[str, ...] = tuple(f"B{index}" for index in range(16))
 ASI_BLOCK_IDS: tuple[str, ...] = ("ASI-A", "ASI-B", "ASI-C")
 ALL_VALID_BLOCK_IDS: tuple[str, ...] = (*AGI_BLOCK_IDS, *ASI_BLOCK_IDS)
+
+AGI_BLOCK_ITEM_COUNTS: MappingProxyType[str, int] = MappingProxyType(
+    {
+        "B0": 20,
+        "B1": 22,
+        "B2": 22,
+        "B3": 22,
+        "B4": 23,
+        "B5": 23,
+        "B6": 23,
+        "B7": 23,
+        "B8": 23,
+        "B9": 22,
+        "B10": 23,
+        "B11": 22,
+        "B12": 23,
+        "B13": 22,
+        "B14": 22,
+        "B15": 20,
+    }
+)
+ASI_BLOCK_ITEM_COUNTS: MappingProxyType[str, int] = MappingProxyType(
+    {
+        "ASI-A": 10,
+        "ASI-B": 10,
+        "ASI-C": 10,
+    }
+)
+REQUIRED_AGI_ITEM_IDS: frozenset[str] = frozenset(
+    f"{block_id}-{index:02d}"
+    for block_id, count in AGI_BLOCK_ITEM_COUNTS.items()
+    for index in range(1, count + 1)
+)
+REQUIRED_ASI_ITEM_IDS: frozenset[str] = frozenset(
+    f"{block_id}-{index:02d}"
+    for block_id, count in ASI_BLOCK_ITEM_COUNTS.items()
+    for index in range(1, count + 1)
+)
+CANONICAL_ITEM_TO_BLOCK: MappingProxyType[str, str] = MappingProxyType(
+    {
+        f"{block_id}-{index:02d}": block_id
+        for block_id, count in (*AGI_BLOCK_ITEM_COUNTS.items(), *ASI_BLOCK_ITEM_COUNTS.items())
+        for index in range(1, count + 1)
+    }
+)
 REQUIRED_ADV_TEST_IDS: tuple[str, ...] = tuple(f"ADV-{index:02d}" for index in range(1, 19))
 PREDICATE_KEYS: tuple[str, ...] = ("D", "V", "R", "I", "G", "X", "A", "P", "Q")
 
@@ -657,10 +707,14 @@ __all__ = [
     "AACA_EST001_VERSION",
     "ADV_TEST_ID_PATTERN",
     "AGI_BLOCK_IDS",
+    "AGI_BLOCK_ITEM_COUNTS",
     "ALL_VALID_BLOCK_IDS",
     "ASI_BLOCK_IDS",
+    "ASI_BLOCK_ITEM_COUNTS",
     "AacaEst001Error",
     "AdvTestStatus",
+    "BLOCK_ITEM_COUNT_MISMATCH_REASON",
+    "CANONICAL_ITEM_TO_BLOCK",
     "ClaimClass",
     "EST001_MATRIX_HASH_DOMAIN",
     "EST001_VERDICT_HASH_DOMAIN",
@@ -681,20 +735,25 @@ __all__ = [
     "EstablishmentStatus",
     "EvidenceClassId",
     "INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON",
+    "ITEM_ID_BLOCK_MISMATCH_REASON",
     "ITEM_ID_PATTERN",
     "ItemAssessmentStatus",
     "JSON_SCHEMA_DRAFT_2020_12",
+    "MISSING_REQUIRED_ITEM_IDS_REASON",
     "PREDICATE_KEYS",
     "REQUIRED_ADV_TEST_COUNT",
     "REQUIRED_ADV_TEST_IDS",
     "REQUIRED_AGI_ITEM_COUNT",
+    "REQUIRED_AGI_ITEM_IDS",
     "REQUIRED_ASI_EXTRA_ITEM_COUNT",
+    "REQUIRED_ASI_ITEM_IDS",
     "REQUIRED_EVIDENCE_CLASS_COUNT",
     "REQUIRED_GATE_COUNT",
     "REQUIRED_INVARIANT_COUNT",
     "SHA256_HEX_PATTERN",
     "SWEEP_ADV_CATALOG_MISMATCH_REASON",
     "THRESHOLD_PENDING_VALIDATION_MARKER",
+    "UNKNOWN_ITEM_ID_REASON",
     "get_est001_schema",
     "list_est001_schema_names",
 ]

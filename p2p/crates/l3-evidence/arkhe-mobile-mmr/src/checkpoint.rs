@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// External trust root pinning allowed StrongBox ML-DSA-65 and TEE Ed25519 keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct CheckpointTrustRoot {
     pub trusted_strongbox_pqc_keys: Vec<MlDsa65PublicKey>,
     pub trusted_tee_ed25519_keys: Vec<[u8; 32]>,
@@ -16,6 +17,7 @@ pub struct CheckpointTrustRoot {
 /// - StrongBox handles ML-DSA-65 (Android 17 KeyMint)
 /// - TEE/Software handles Ed25519
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SealedCheckpoint {
     pub checkpoint_seq: u64,
     pub total_leaves: usize,
