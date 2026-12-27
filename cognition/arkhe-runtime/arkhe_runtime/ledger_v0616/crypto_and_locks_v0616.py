@@ -198,6 +198,14 @@ def sha256_file(path: str) -> str:
 # Ed25519 Per-Principal Signer & Public-Key Trust Store (I-5)
 # ---------------------------------------------------------------------------
 
+TRUST_STORE_SEALED_ERROR = "TRUST_STORE_SEALED_IMMUTABLE"
+PRINCIPAL_ALREADY_REGISTERED_ERROR = "PRINCIPAL_ALREADY_REGISTERED"
+PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR = "PRINCIPAL_REACTIVATION_FORBIDDEN"
+
+
+class TrustStoreMutationError(IntegrityError):
+    """Levantada em tentativa fail-closed de reativação/sobrescrita de principal ou mutação de trust store selado."""
+
 
 class PrincipalSigner:
     """Holds an individual principal's Ed25519 private key (never stored in Ledger)."""
@@ -242,11 +250,13 @@ class PrincipalSigner:
 class AuthorityTrustStore:
     """
     Verifies principal signatures using Ed25519 public keys ONLY.
-    Enforces per-operation role grants and revocation status.
+    Enforces per-operation role grants, revocation status, no silent overwrite/reactivation,
+    and strict immutability once sealed by the segment's first anchor.
     """
 
     def __init__(self, records: dict[str, dict] | None = None):
         self._records: dict[str, dict] = {}
+        self._sealed: bool = False
         if records:
             for pid, rec in records.items():
                 self.register_principal(
@@ -257,6 +267,15 @@ class AuthorityTrustStore:
                     revoked_at_anchor_seq=rec.get("revoked_at_anchor_seq"),
                 )
 
+    @property
+    def is_sealed(self) -> bool:
+        """Indica se o trust store já foi selado após a primeira âncora do segmento."""
+        return self._sealed
+
+    def seal(self) -> None:
+        """Sela o trust store tornando-o estritamente imutável no segmento corrente."""
+        self._sealed = True
+
     def register_principal(
         self,
         principal_id: str,
@@ -265,12 +284,18 @@ class AuthorityTrustStore:
         active: bool = True,
         revoked_at_anchor_seq: int | None = None,
     ) -> None:
+        if self._sealed:
+            raise TrustStoreMutationError(
+                f"{TRUST_STORE_SEALED_ERROR} (register_principal={principal_id!r})"
+            )
         validate_identifier(principal_id, "principal_id")
         if principal_id in self._records:
             existing = self._records[principal_id]
             if not existing["active"] or existing.get("revoked_at_anchor_seq") is not None:
-                raise IntegrityError(f"{PRINCIPAL_REVOKED_REUSE_FORBIDDEN} ({principal_id})")
-            raise IntegrityError(f"{PRINCIPAL_ALREADY_REGISTERED} ({principal_id})")
+                raise TrustStoreMutationError(
+                    f"{PRINCIPAL_REVOKED_REUSE_FORBIDDEN}/{PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR} ({principal_id})"
+                )
+            raise TrustStoreMutationError(f"{PRINCIPAL_ALREADY_REGISTERED} ({principal_id})")
         if not isinstance(public_key_hex, str) or not HEX64_RE.match(public_key_hex):
             raise IntegrityError(f"INVALID_ED25519_PUBKEY_HEX ({principal_id})")
         role_set = sorted(set(roles))
@@ -300,6 +325,10 @@ class AuthorityTrustStore:
         principal_id: str,
         revoked_at_anchor_seq: int | None = None,
     ) -> None:
+        if self._sealed and revoked_at_anchor_seq is None:
+            raise TrustStoreMutationError(
+                f"{TRUST_STORE_SEALED_ERROR} (revoke_principal={principal_id!r})"
+            )
         if principal_id not in self._records:
             raise IntegrityError(f"UNKNOWN_PRINCIPAL ({principal_id})")
         if revoked_at_anchor_seq is not None and not is_nonneg_int(revoked_at_anchor_seq):
