@@ -64,6 +64,7 @@ DEFAULT_MODEL = "llama-3.3-70b-instruct"
 DEFAULT_BASE_URL = "https://api.clusterprotocol.ai"
 DEFAULT_PRICE_USDC = 0.003  # por chamada /v1/chat/completions
 MAX_CLUSTER_RESPONSE_BYTES: int = 2 * 1024 * 1024
+DEFAULT_MAX_RESPONSE_BYTES: int = MAX_CLUSTER_RESPONSE_BYTES
 MAX_CLUSTER_STREAM_BYTES: int = 4 * 1024 * 1024
 _READ_CHUNK_BYTES: int = 8192
 _MAX_ERROR_SNIPPET_BYTES: int = 4096
@@ -104,11 +105,16 @@ _PRIVATE_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
     ipaddress.IPv6Network("fc00::/7"),  # ULA (RFC 4193)
 )
 
-_NETWORK_EXCEPTIONS: tuple[type[BaseException], ...] = (
-    (requests.exceptions.RequestException, OSError, http.client.HTTPException)
-    if requests is not None
-    else (OSError, http.client.HTTPException)
-)
+
+class ClusterConfigError(ValueError):
+    """Erro fail-closed de configuração inválida do cliente Cluster Protocol."""
+
+
+def _network_exceptions() -> tuple[type[BaseException], ...]:
+    """Retorna a tupla de exceções de rede ativas (compatível com monkeypatch em testes)."""
+    if requests is not None and hasattr(requests, "exceptions"):
+        return (requests.exceptions.RequestException, OSError, http.client.HTTPException)
+    return (OSError, http.client.HTTPException)
 
 
 def _iter_ip_candidates(
@@ -160,7 +166,7 @@ def _assert_safe_ip(
                 or candidate.is_unspecified
                 or candidate.is_multicast
             ):
-                raise ValueError(
+                raise ClusterConfigError(
                     f"FAIL_CLOSED: endereço IMDS/link-local/reservado bloqueado ({candidate})."
                 )
             if not allow_private_endpoints and (
@@ -168,7 +174,7 @@ def _assert_safe_ip(
                 or candidate.is_loopback
                 or candidate.is_private
             ):
-                raise ValueError(
+                raise ClusterConfigError(
                     f"FAIL_CLOSED: endereço privado/loopback/CGNAT bloqueado ({candidate}); "
                     "habilite allow_private_endpoints=True apenas para loopback/VPC controlada."
                 )
@@ -179,7 +185,7 @@ def _assert_safe_ip(
                 or candidate.is_unspecified
                 or candidate.is_multicast
             ):
-                raise ValueError(
+                raise ClusterConfigError(
                     f"FAIL_CLOSED: endereço IPv6 IMDS/link-local/reservado bloqueado ({candidate})."
                 )
             if not allow_private_endpoints and (
@@ -187,7 +193,7 @@ def _assert_safe_ip(
                 or candidate.is_loopback
                 or candidate.is_private
             ):
-                raise ValueError(
+                raise ClusterConfigError(
                     f"FAIL_CLOSED: endereço IPv6 privado/loopback/ULA bloqueado ({candidate}); "
                     "habilite allow_private_endpoints=True apenas para loopback/VPC controlada."
                 )
@@ -255,7 +261,7 @@ class _StdlibHttpSession:
         scheme = parsed.scheme.lower()
         host = parsed.hostname
         if not host:
-            raise ValueError("FAIL_CLOSED: URL sem hostname válido.")
+            raise ClusterConfigError("FAIL_CLOSED: URL sem hostname válido.")
         port = parsed.port or (443 if scheme == "https" else 80)
         path = parsed.path or "/"
         if parsed.query:
@@ -289,6 +295,20 @@ class _StdlibHttpSession:
         return _StdlibHttpResponse(conn, resp)
 
 
+def validate_cluster_base_url(
+    base_url: str,
+    *,
+    allow_private_endpoints: bool = False,
+    resolve_dns: bool = False,
+) -> str:
+    """Valida o contrato fail-closed de transporte de `base_url` (HTTPS, sem userinfo, anti-SSRF/IMDS/DNS)."""
+    return ClusterConfig._validate_endpoint_url(
+        base_url,
+        allow_private_endpoints=allow_private_endpoints,
+        resolve_dns=resolve_dns,
+    )
+
+
 class ClusterConfig:
     """Configuração do cliente Cluster Protocol."""
 
@@ -305,6 +325,7 @@ class ClusterConfig:
         private_key: str | None = None,
         x402_payment_header: str | None = None,
         allow_private_endpoints: bool = False,
+        max_response_bytes: int | None = None,
     ) -> None:
         self.allow_private_endpoints = bool(allow_private_endpoints)
         self.base_url = self._validate_endpoint_url(
@@ -324,6 +345,18 @@ class ClusterConfig:
         self.private_key = private_key
         # Cabeçalho X-PAYMENT pré-assinado (teste/homologação, sem carteira)
         self.x402_payment_header = x402_payment_header
+        resolved_max_bytes = (
+            MAX_CLUSTER_RESPONSE_BYTES if max_response_bytes is None else max_response_bytes
+        )
+        if (
+            isinstance(resolved_max_bytes, bool)
+            or not isinstance(resolved_max_bytes, int)
+            or resolved_max_bytes <= 0
+        ):
+            raise ClusterConfigError(
+                "FAIL_CLOSED: max_response_bytes deve ser um inteiro positivo."
+            )
+        self.max_response_bytes = resolved_max_bytes
 
     @staticmethod
     def _validate_endpoint_url(
@@ -334,34 +367,40 @@ class ClusterConfig:
     ) -> str:
         """Valida URL de endpoint em modo fail-closed (HTTPS, sem userinfo, anti-SSRF/IMDS/DNS)."""
         if not isinstance(endpoint_url, str) or not endpoint_url.strip():
-            raise ValueError("FAIL_CLOSED: endpoint_url ausente ou vazio.")
-        if any(ch in endpoint_url for ch in ("\r", "\n", "\x00")):
-            raise ValueError("FAIL_CLOSED: endpoint_url contém caracteres de controle proibidos.")
+            raise ClusterConfigError("FAIL_CLOSED: endpoint_url ausente ou vazio.")
+        if any(ch.isspace() or ch == "\x00" for ch in endpoint_url):
+            raise ClusterConfigError(
+                "FAIL_CLOSED: endpoint_url contém caracteres de controle ou espaços proibidos."
+            )
 
         normalized = endpoint_url.strip()
         parsed = urllib.parse.urlsplit(normalized)
         scheme = parsed.scheme.lower()
         if scheme not in _ALLOWED_SCHEMES:
-            raise ValueError(
+            raise ClusterConfigError(
                 f"FAIL_CLOSED: esquema de URL não permitido para ClusterClient: {parsed.scheme!r}."
             )
         if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-            raise ValueError(
+            raise ClusterConfigError(
                 "FAIL_CLOSED: credenciais embutidas (userinfo '@') na URL são proibidas."
+            )
+        if parsed.query or parsed.fragment:
+            raise ClusterConfigError(
+                "FAIL_CLOSED: endpoint_url não pode conter query ou fragmento."
             )
 
         raw_host = parsed.hostname
         if not raw_host:
-            raise ValueError("FAIL_CLOSED: endpoint_url sem hostname válido.")
+            raise ClusterConfigError("FAIL_CLOSED: endpoint_url sem hostname válido.")
 
         try:
             port = parsed.port or (443 if scheme == "https" else 80)
         except ValueError as exc:
-            raise ValueError(f"FAIL_CLOSED: porta inválida em endpoint_url: {exc}") from exc
+            raise ClusterConfigError(f"FAIL_CLOSED: porta inválida em endpoint_url: {exc}") from exc
 
         host = raw_host.lower().rstrip(".")
         if host in _BLOCKED_METADATA_HOSTS:
-            raise ValueError(
+            raise ClusterConfigError(
                 f"FAIL_CLOSED: destino de metadados de nuvem bloqueado ({raw_host!r})."
             )
 
@@ -378,28 +417,28 @@ class ClusterConfig:
             if scheme == "http" and not (
                 allow_private_endpoints and _is_private_or_loopback_ip(ip_obj)
             ):
-                raise ValueError(
+                raise ClusterConfigError(
                     "FAIL_CLOSED: HTTPS é obrigatório fora de loopback/VPC explicitamente autorizada."
                 )
         else:
             is_localhost = host == "localhost" or host.endswith(".localhost")
             if is_localhost and not allow_private_endpoints:
-                raise ValueError(
+                raise ClusterConfigError(
                     f"FAIL_CLOSED: loopback ({raw_host!r}) bloqueado sem allow_private_endpoints=True."
                 )
             if scheme == "http" and not (allow_private_endpoints and is_localhost):
-                raise ValueError(
+                raise ClusterConfigError(
                     "FAIL_CLOSED: HTTPS é obrigatório para endpoints públicos da Cluster Protocol."
                 )
             if resolve_dns:
                 try:
                     addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
                 except OSError as exc:
-                    raise ValueError(
+                    raise ClusterConfigError(
                         f"FAIL_CLOSED: falha ao resolver DNS para endpoint '{host}': {exc}"
                     ) from exc
                 if not addrinfos:
-                    raise ValueError(
+                    raise ClusterConfigError(
                         f"FAIL_CLOSED: DNS não retornou endereços para endpoint '{host}'."
                     )
                 for entry in addrinfos:
@@ -407,14 +446,14 @@ class ClusterConfig:
                         resolved_raw = str(entry[4][0]).split("%", 1)[0]
                         resolved_ip = ipaddress.ip_address(resolved_raw)
                     except (IndexError, TypeError, ValueError) as exc:
-                        raise ValueError(
+                        raise ClusterConfigError(
                             f"FAIL_CLOSED: registro DNS inválido para endpoint '{host}'."
                         ) from exc
                     _assert_safe_ip(resolved_ip, allow_private_endpoints=allow_private_endpoints)
                     if scheme == "http" and not (
                         allow_private_endpoints and _is_private_or_loopback_ip(resolved_ip)
                     ):
-                        raise ValueError(
+                        raise ClusterConfigError(
                             "FAIL_CLOSED: HTTP em texto claro bloqueado para destino público resolvido via DNS."
                         )
 
@@ -434,6 +473,9 @@ class ClusterConfig:
             base_url=os.environ.get("CLUSTER_BASE_URL", DEFAULT_BASE_URL),
             timeout=int(os.environ.get("CLUSTER_TIMEOUT", "30")),
             allow_private_endpoints=allow_private,
+            max_response_bytes=int(
+                os.environ.get("CLUSTER_MAX_RESPONSE_BYTES", str(DEFAULT_MAX_RESPONSE_BYTES))
+            ),
         )
 
 
@@ -624,6 +666,35 @@ class ClusterClient:
                 "FAIL_CLOSED: redirecionamento HTTP bloqueado pela política de egress.",
             )
 
+    _reject_redirect = _reject_if_redirect
+
+    def _validate_content_length(self, response: Any, *, max_bytes: int | None = None) -> None:
+        """Rejeita em O(1) respostas com `Content-Length` inválido, negativo ou acima do teto."""
+        limit = self.config.max_response_bytes if max_bytes is None else max_bytes
+        headers = getattr(response, "headers", None) or {}
+        raw_length = headers.get("Content-Length")
+        if raw_length is None:
+            raw_length = headers.get("content-length")
+        if raw_length is None:
+            return
+        length_str = str(raw_length).strip()
+        if not length_str:
+            return
+        try:
+            content_length = int(length_str)
+        except ValueError as exc:
+            raise ClusterError(502, f"Cabeçalho Content-Length inválido: {raw_length!r}") from exc
+        if content_length < 0:
+            raise ClusterError(502, f"Cabeçalho Content-Length negativo: {content_length}")
+        if content_length > limit:
+            if hasattr(response, "close"):
+                response.close()
+            raise ClusterError(
+                413,
+                f"FAIL_CLOSED: Content-Length ({content_length} bytes) excede o limite máximo de "
+                f"{limit} bytes.",
+            )
+
     @staticmethod
     def _read_bounded_bytes(response: Any, *, max_bytes: int) -> bytes:
         """Lê corpo HTTP incrementalmente em `bytearray` com teto rígido O(min(N, B)) tempo e O(B) espaço."""
@@ -633,6 +704,8 @@ class ClusterClient:
         headers = getattr(response, "headers", None)
         if headers is not None:
             raw_cl = headers.get("Content-Length")
+            if raw_cl is None:
+                raw_cl = headers.get("content-length")
             if raw_cl is not None:
                 try:
                     declared_len = int(str(raw_cl).strip())
@@ -694,6 +767,7 @@ class ClusterClient:
         """Chamada com API Key (Bearer); retries com backoff exponencial e egress fail-closed."""
         del stream
         validated_url = self._validate_request_url(url)
+        response_limit = min(self.config.max_response_bytes, MAX_CLUSTER_RESPONSE_BYTES)
         last_error: str | None = None
         for attempt in range(self.config.max_retries):
             try:
@@ -705,8 +779,9 @@ class ClusterClient:
                     stream=True,
                 ) as response:
                     self._reject_if_redirect(response)
+                    self._validate_content_length(response, max_bytes=response_limit)
                     if response.status_code == 200:
-                        return self._parse_json(response)
+                        return self._parse_json(response, max_bytes=response_limit)
                     if response.status_code == 402:
                         raise ClusterError(
                             402,
@@ -726,7 +801,7 @@ class ClusterClient:
                         continue
 
                     raise ClusterError(response.status_code, self._read_error_snippet(response))
-            except _NETWORK_EXCEPTIONS as exc:
+            except _network_exceptions() as exc:
                 last_error = f"network: {exc}"
                 logger.warning(f"Tentativa {attempt + 1} falhou: {exc}")
                 self._sleep_backoff(attempt)
@@ -742,6 +817,7 @@ class ClusterClient:
         Base; esta implementação assina off-chain apenas em modo de teste.
         """
         validated_url = self._validate_request_url(url)
+        response_limit = min(self.config.max_response_bytes, MAX_CLUSTER_RESPONSE_BYTES)
         headers = {"Content-Type": "application/json"}
         with self._session.post(
             validated_url,
@@ -752,6 +828,7 @@ class ClusterClient:
             stream=True,
         ) as response:
             self._reject_if_redirect(response)
+            self._validate_content_length(response, max_bytes=response_limit)
 
             if response.status_code == 402:
                 payment_info = None
@@ -775,8 +852,9 @@ class ClusterClient:
                         stream=True,
                     ) as retry:
                         self._reject_if_redirect(retry)
+                        self._validate_content_length(retry, max_bytes=response_limit)
                         if retry.status_code == 200:
-                            return self._parse_json(retry)
+                            return self._parse_json(retry, max_bytes=response_limit)
                         return {
                             "error": f"HTTP_{retry.status_code}",
                             "details": self._read_error_snippet(retry),
@@ -790,7 +868,7 @@ class ClusterClient:
                 }
 
             if response.status_code == 200:
-                return self._parse_json(response)
+                return self._parse_json(response, max_bytes=response_limit)
             return {
                 "error": f"HTTP_{response.status_code}",
                 "details": self._read_error_snippet(response),
@@ -878,6 +956,10 @@ class ClusterClient:
             headers=dict(self._session.headers),
         ) as response:
             self._reject_if_redirect(response)
+            self._validate_content_length(
+                response,
+                max_bytes=min(self.config.max_response_bytes, max_stream_bytes),
+            )
             if response.status_code != 200:
                 raise ClusterError(response.status_code, self._read_error_snippet(response))
 
