@@ -5,6 +5,7 @@ import { registerHooks } from 'node:module';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
+import { ApiError, isApiNotFoundError } from '../../arkhe-intra/lib/client.ts';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -2074,6 +2075,127 @@ test('test_govtech_app_consumer_evidence_url_sync_and_verify_actions', () => {
   );
 });
 
+test('test_govtech_paginated_case_deeplink_and_inspect_receipt_contract', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+
+  // 1. GovtechApp consulta GET govtech/cases/:id via useQuery antes de anunciar missingCaseNotice
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\s*=\s*useQuery<Case>\(\{\s*queryKey:\s*\['govtech-case',\s*selected\],\s*queryFn:\s*\(\)\s*=>\s*api<Case>\(`govtech\/cases\/\$\{selected\}`\),\s*enabled:\s*Boolean\(data\s*&&\s*tab\s*===\s*'cases'\s*&&\s*selected\s*&&\s*!c\),\s*retry:\s*false\s*,?\s*\}\)/,
+    'GovtechApp deve consultar govtech/cases/${selected} via useQuery<Case> com retry: false quando !c',
+  );
+  assert.match(
+    appSrc,
+    /activeCase\s*=\s*c\s*\?\?\s*selectedCaseQuery\.data\s*\?\?\s*null/,
+    'GovtechApp deve unificar activeCase = c ?? selectedCaseQuery.data ?? null',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\)\s*return;\s*\n\s*setMissingCaseNotice/,
+    'GovtechApp não deve disparar missingCaseNotice imediatamente quando !c sem verificar selectedCaseQuery.isError',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\|\|\s*!selectedCaseQuery\.isError\s*\)\s*return;/,
+    'GovtechApp não deve tratar selectedCaseQuery.isError genérico (5xx/401/403/rede) como 404 Not Found',
+  );
+  assert.match(
+    appSrc,
+    /!selectedCaseQuery\.isError\s*\|\|\s*!isApiNotFoundError\(selectedCaseQuery\.error\)[\s\S]*?setMissingCaseNotice\([\s\S]*?router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/,
+    'GovtechApp deve anunciar missingCaseNotice e redirecionar somente quando selectedCaseQuery.isError && isApiNotFoundError(selectedCaseQuery.error)',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\.isPending[\s\S]*?role="status"[\s\S]*?Carregando processo…/,
+    'GovtechApp deve exibir estado explícito role="status" ("Carregando processo…") enquanto selectedCaseQuery.isPending',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\.isError\s*&&\s*!isApiNotFoundError\(selectedCaseQuery\.error\)\s*&&\s*<div[^>]*role="alert"[^>]*>[\s\S]*?formatUiError\(selectedCaseQuery\.error,\s*'Não foi possível carregar o processo\.'\)[\s\S]*?disabled=\{selectedCaseQuery\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+selectedCaseQuery\.refetch\(\)\}[\s\S]*?Tentar novamente[\s\S]*?onClick=\{closeCase\}[\s\S]*?Todos os processos/,
+    'GovtechApp deve renderizar painel role="alert" com formatUiError, botão "Tentar novamente" (refetch) e "Todos os processos" (closeCase) para erros não-404 sem apagar a URL',
+  );
+  assert.match(
+    appSrc,
+    /!\(selected\s*&&\s*\(selectedCaseQuery\.isPending\s*\|\|\s*\(selectedCaseQuery\.isError\s*&&\s*!isApiNotFoundError\(selectedCaseQuery\.error\)\)\)\)/,
+    'GovtechApp não deve renderizar a lista de processos simultaneamente ao painel de erro operacional não-404',
+  );
+
+  // 2. GovtechApp expõe inspectReceipt(caseId: string) com cache, fallback GET govtech/cases/:id, trava busy/resolvingCaseId e setError/setExecutionInspectError
+  const inspectReceiptMatch = appSrc.match(/async\s+function\s+inspectReceipt\s*\(\s*caseId:\s*string\s*\)\s*(?::\s*Promise<void>\s*)?\{[\s\S]*?\n  \}/);
+  assert.ok(inspectReceiptMatch, 'GovtechApp deve declarar async function inspectReceipt(caseId: string)');
+  const inspectReceiptSrc = inspectReceiptMatch[0];
+  assert.match(inspectReceiptSrc, /if\s*\(\s*busy\s*\|\|\s*resolvingCaseId\s*\)\s*return;/, 'inspectReceipt deve respeitar trava busy/resolvingCaseId');
+  assert.match(inspectReceiptSrc, /loadedCases\.find\(/, 'inspectReceipt deve tentar cache em loadedCases antes da rede');
+  assert.match(inspectReceiptSrc, /api<Case>\(`govtech\/cases\/\$\{caseId\}`\)/, 'inspectReceipt deve buscar govtech/cases/${caseId} quando fora do cache');
+  assert.match(inspectReceiptSrc, /setExecutionInspectError\(/, 'inspectReceipt deve reportar erro inline em executionInspectError');
+  assert.match(inspectReceiptSrc, /setError\(/, 'inspectReceipt deve tratar falhas explicitamente com setError(...)');
+
+  assert.match(
+    appSrc,
+    /<GovExecution\s+data=\{mergedData!\}\s+open=\{openCase\}\s+onInspectReceipt=\{inspectReceipt\}\s+resolvingCaseId=\{resolvingCaseId\}\s+inspectError=\{executionInspectError\}\s+busy=\{busy\}\s*\/>/,
+    'GovtechApp deve passar onInspectReceipt={inspectReceipt}, resolvingCaseId, inspectError e busy para GovExecution',
+  );
+  assert.match(
+    appSrc,
+    /<GovQueue\s+data=\{mergedData!\}\s+open=\{openCase\}\s+onLoadMore=\{loadMoreCases\}\s+loadingMore=\{loadingMore\}\s+busy=\{busy\}\s*\/>/,
+    'GovtechApp deve passar onLoadMore={loadMoreCases}, loadingMore={loadingMore} e busy={busy} para GovQueue',
+  );
+
+  // 3. GovExecution remove o guard silencioso if (c) inspect(c) e aplica fallback determinístico de título
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  const controlsStart = operationsSrc.indexOf('const controls =');
+  assert.ok(execStart !== -1 && controlsStart > execStart, 'GovExecution deve existir em govtech-operations.tsx');
+  const govExecSrc = operationsSrc.slice(execStart, controlsStart);
+
+  assert.doesNotMatch(
+    govExecSrc,
+    /if\s*\(\s*c\s*\)\s*inspect\(\s*c\s*\)/,
+    'GovExecution não pode conter o guard silencioso if (c) inspect(c)',
+  );
+  assert.match(
+    govExecSrc,
+    /void\s+onInspectReceipt\(\s*r\.caseId\s*\)/,
+    'GovExecution deve invocar void onInspectReceipt(r.caseId) ao clicar em "Inspecionar recibo"',
+  );
+  assert.match(
+    govExecSrc,
+    /disabled=\{Boolean\(resolvingCaseId\)\s*\|\|\s*busy\}/,
+    'GovExecution deve desabilitar o botão de inspeção durante o carregamento (resolvingCaseId/busy)',
+  );
+  assert.match(
+    govExecSrc,
+    /role="alert"/,
+    'GovExecution deve exibir erro visível em role="alert" quando processo não for localizado',
+  );
+  assert.match(
+    govExecSrc,
+    /<strong>\{data\.cases\.find\(c => c\.id === r\.caseId\)\?\.title\s*\|\|\s*`Processo \$\{r\.caseId\.slice\(0,\s*8\)\}`\}<\/strong>/,
+    'GovExecution deve aplicar fallback determinístico `Processo ${r.caseId.slice(0, 8)}` para não renderizar <strong> vazio',
+  );
+
+  // 4. GovQueue exibe nota de escopo carregado e botão "Carregar mais processos" quando data.nextCursor !== null
+  const queueStart = operationsSrc.indexOf('export function GovQueue');
+  assert.ok(queueStart !== -1 && execStart > queueStart, 'GovQueue deve existir antes de GovExecution em govtech-operations.tsx');
+  const govQueueSrc = operationsSrc.slice(queueStart, execStart);
+
+  assert.match(
+    govQueueSrc,
+    /data\.nextCursor\s*!==\s*null/,
+    'GovQueue deve condicionar o botão de paginação a data.nextCursor !== null',
+  );
+  assert.match(
+    govQueueSrc,
+    /data\.cases\.length[\s\S]*?data\.caseCount/,
+    'GovQueue deve exibir nota de escopo carregado (data.cases.length / data.caseCount)',
+  );
+  assert.match(
+    govQueueSrc,
+    /Carregar mais processos/,
+    'GovQueue deve expor botão "Carregar mais processos" quando data.nextCursor está presente',
+  );
+});
+
 test('test_govtech_cursor_fallback_resolves_missing_case_and_blocks_silent_inspect', async () => {
   assert.equal(GOV_CASE_CURSOR_MAX_PAGES, 20);
 
@@ -2186,100 +2308,19 @@ test('test_govtech_cursor_fallback_resolves_missing_case_and_blocks_silent_inspe
   });
   assert.equal(stuckHit.status, 'page_limit_reached');
   assert.equal(stuckCalls, 1);
+});
 
-  // 2. Verificação de consumidor em components/govtech-app.tsx
-  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
-  assert.match(
-    appSrc,
-    /\bresolveCaseByCursor\b/,
-    'govtech-app.tsx deve importar e consumir resolveCaseByCursor',
-  );
-  assert.match(
-    appSrc,
-    /\bGOV_CASE_CURSOR_MAX_PAGES\b/,
-    'govtech-app.tsx deve aplicar teto explícito GOV_CASE_CURSOR_MAX_PAGES',
-  );
-  assert.match(
-    appSrc,
-    /async\s+function\s+resolveCaseById\s*\(\s*caseId:\s*string\s*\)/,
-    'govtech-app.tsx deve declarar resolveCaseById(caseId: string)',
-  );
-  assert.match(
-    appSrc,
-    /\[\s*resolvingCaseId\s*,\s*setResolvingCaseId\s*\]\s*=\s*useState/,
-    'govtech-app.tsx deve gerenciar estado resolvingCaseId durante busca paginada',
-  );
-  assert.doesNotMatch(
-    appSrc,
-    /useEffect\(\(\)\s*=>\s*\{\s*if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\)\s*return;\s*setMissingCaseNotice\(/,
-    'govtech-app.tsx não pode emitir "não encontrado" imediatamente antes de verificar/esgotar effectiveNextCursor',
-  );
-  assert.match(
-    appSrc,
-    /role="status"[^>]*>[\s\S]*Localizando processo/,
-    'govtech-app.tsx deve exibir região role="status" durante a busca paginada do processo',
-  );
-  assert.match(
-    appSrc,
-    /page_limit_reached/,
-    'govtech-app.tsx deve tratar explicitamente o limite de paginação (page_limit_reached)',
-  );
-  assert.match(
-    appSrc,
-    /<GovQueue[\s\S]*?onLoadMore=\{loadMoreCases\}/,
-    'govtech-app.tsx deve conectar onLoadMore={loadMoreCases} em GovQueue',
-  );
-  assert.match(
-    appSrc,
-    /<GovExecution[\s\S]*?onInspectReceipt=\{/,
-    'govtech-app.tsx deve conectar onInspectReceipt em GovExecution',
-  );
-
-  // 3. Verificação de consumidor em components/govtech-operations.tsx
-  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
-  const queueStart = operationsSrc.indexOf('export function GovQueue');
-  const executionStart = operationsSrc.indexOf('export function GovExecution');
-  const pilotStart = operationsSrc.indexOf('export function GovPilotScreen');
-  assert.ok(
-    queueStart !== -1 && executionStart > queueStart && pilotStart > executionStart,
-    'GovQueue e GovExecution devem existir antes de GovPilotScreen em govtech-operations.tsx',
-  );
-  const govQueueSrc = operationsSrc.slice(queueStart, executionStart);
-  const govExecutionSrc = operationsSrc.slice(executionStart, pilotStart);
-
-  assert.doesNotMatch(
-    govExecutionSrc,
-    /if\s*\(\s*c\s*\)\s*inspect\s*\(\s*c\s*\)/,
-    'GovExecution não pode manter o guard silencioso if (c) inspect(c)',
-  );
-  assert.match(
-    govExecutionSrc,
-    /void\s+onInspectReceipt\(\s*r\.caseId\s*\)/,
-    'GovExecution deve invocar void onInspectReceipt(r.caseId) ao clicar em Inspecionar recibo',
-  );
-  assert.match(
-    govExecutionSrc,
-    /disabled=\{Boolean\(resolvingCaseId\)\}/,
-    'GovExecution deve desabilitar o botão de inspeção durante o carregamento (resolvingCaseId)',
-  );
-  assert.match(
-    govExecutionSrc,
-    /role="alert"/,
-    'GovExecution deve exibir erro visível em role="alert" quando processo não for localizado',
-  );
-  assert.match(
-    govExecutionSrc,
-    /Processo \$\{r\.caseId\.slice\(0,\s*8\)\}/,
-    'GovExecution deve usar fallback de título Processo ${r.caseId.slice(0, 8)} na linha do journal',
-  );
-  assert.match(
-    govQueueSrc,
-    /Carregar mais processos/,
-    'GovQueue deve exibir botão "Carregar mais processos" quando houver próxima página',
-  );
-  assert.match(
-    govQueueSrc,
-    /data\.nextCursor\s*!==\s*null/,
-    'GovQueue deve condicionar o botão de paginação a data.nextCursor !== null',
-  );
+test('test_is_api_not_found_error_distinguishes_404_from_operational_and_network_errors', () => {
+  assert.equal(isApiNotFoundError(new ApiError(404, 'Processo não encontrado.')), true);
+  assert.equal(isApiNotFoundError(new ApiError(500, 'Erro interno do servidor.')), false);
+  assert.equal(isApiNotFoundError(new ApiError(502, 'Bad Gateway')), false);
+  assert.equal(isApiNotFoundError(new ApiError(503, 'Serviço indisponível')), false);
+  assert.equal(isApiNotFoundError(new ApiError(401, 'Não autenticado')), false);
+  assert.equal(isApiNotFoundError(new ApiError(403, 'Sem permissão')), false);
+  assert.equal(isApiNotFoundError(new TypeError('Failed to fetch')), false);
+  assert.equal(isApiNotFoundError(new Error('Network timeout')), false);
+  assert.equal(isApiNotFoundError({ status: 404, message: 'fake' }), false);
+  assert.equal(isApiNotFoundError(null), false);
+  assert.equal(isApiNotFoundError(undefined), false);
+  assert.equal(isApiNotFoundError('404'), false);
 });

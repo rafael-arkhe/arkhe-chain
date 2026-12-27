@@ -117,7 +117,7 @@
     "/v1/evidences/{id}": {
       "get": {
         "operationId": "getEvidenceById",
-        "summary": "Recupera registro de evidência persistido sob isolamento de tenant/RLS",
+        "summary": "Recupera registro de evidência persistido sob isolamento de tenant/RLS com caching HTTP condicional",
         "parameters": [
           {
             "name": "id",
@@ -136,14 +136,64 @@
             "in": "header",
             "required": false,
             "schema": { "type": "string" }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "description": "ETag forte entre aspas, lista separada por vírgula ou * para revalidação condicional conforme RFC 9110 §13.1.2",
+            "schema": { "type": "string" }
           }
         ],
         "responses": {
           "200": {
             "description": "Registro de evidência encontrado para o tenant autenticado",
+            "headers": {
+              "ETag": {
+                "description": "ETag forte entre aspas derivado do SHA-256 canônico do payload (\"<payload_sha256>\")",
+                "schema": { "type": "string" }
+              },
+              "Cache-Control": {
+                "description": "Política de cache privado com revalidação para registro de evidência por tenant",
+                "schema": {
+                  "type": "string",
+                  "const": "private, max-age=60, must-revalidate"
+                }
+              },
+              "Vary": {
+                "description": "Isolamento de cache por cabeçalho de tenant multi-tenant/RLS",
+                "schema": {
+                  "type": "string",
+                  "const": "X-Arkhe-Tenant-ID"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/EvidenceRecord" }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified — evidência inalterada para o ETag informado em If-None-Match (sem corpo)",
+            "headers": {
+              "ETag": {
+                "description": "ETag forte entre aspas derivado do SHA-256 canônico do payload (\"<payload_sha256>\")",
+                "schema": { "type": "string" }
+              },
+              "Cache-Control": {
+                "description": "Política de cache privado com revalidação para registro de evidência por tenant",
+                "schema": {
+                  "type": "string",
+                  "const": "private, max-age=60, must-revalidate"
+                }
+              },
+              "Vary": {
+                "description": "Isolamento de cache por cabeçalho de tenant multi-tenant/RLS",
+                "schema": {
+                  "type": "string",
+                  "const": "X-Arkhe-Tenant-ID"
+                }
               }
             }
           },
@@ -173,6 +223,12 @@
         "responses": {
           "200": {
             "description": "Todas as dependências e políticas RLS estão válidas e prontas",
+            "headers": {
+              "Cache-Control": {
+                "description": "Diretiva de cache HTTP para sonda de prontidão sem armazenamento intermediário",
+                "schema": { "type": "string", "const": "no-store" }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ReadinessResponse" }
@@ -181,6 +237,12 @@
           },
           "503": {
             "description": "Falha fail-closed: dependência indisponível ou política FORCE RLS inválida",
+            "headers": {
+              "Cache-Control": {
+                "description": "Diretiva de cache HTTP para sonda de prontidão sem armazenamento intermediário",
+                "schema": { "type": "string", "const": "no-store" }
+              }
+            },
             "content": {
               "application/problem+json": {
                 "schema": { "$ref": "#/components/schemas/ProblemDetails" }
@@ -197,6 +259,12 @@
         "responses": {
           "200": {
             "description": "Exposição textual Prometheus 0.0.4",
+            "headers": {
+              "Cache-Control": {
+                "description": "Diretiva de cache HTTP para métricas operacionais sem armazenamento intermediário",
+                "schema": { "type": "string", "const": "no-store" }
+              }
+            },
             "content": {
               "text/plain": {
                 "schema": { "type": "string" }

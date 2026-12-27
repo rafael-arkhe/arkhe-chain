@@ -33,6 +33,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     AGI_BLOCK_IDS,
     ASI_BLOCK_IDS,
     EST_I12_UNAPPROVED_THRESHOLD_REASON,
+    INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
     ITEM_ID_PATTERN,
     JSON_SCHEMA_DRAFT_2020_12,
     PREDICATE_KEYS,
@@ -806,3 +807,63 @@ def test_governance_establishment_snapshot_ingested_fail_closed() -> None:
     with pytest.raises(AacaEst001Error) as mismatch_exc:
         ingest_governance_establishment_snapshot(tampered_block0, claim_contract=raw_contract)
     assert mismatch_exc.value.reason_code == "GOVERNANCE_CONTRACT_DIGEST_MISMATCH"
+
+
+def test_load_governance_snapshot_rejects_duplicate_keys_and_nan_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Falha imediatamente se `strict_json_loads` for revertido para `json.loads`."""
+    repo_root = Path(__file__).resolve().parents[3]
+    establishment_dir = repo_root / "governance" / "establishment"
+    snapshot_filenames = (
+        "block0-assessments.json",
+        "AACA-EST-001-claim-contract.json",
+        "sweep-evidence.json",
+    )
+    canonical_texts = {
+        filename: (establishment_dir / filename).read_text(encoding="utf-8")
+        for filename in snapshot_filenames
+    }
+
+    def _reset_snapshot_dir(target_dir: Path) -> None:
+        for filename, content in canonical_texts.items():
+            (target_dir / filename).write_text(content, encoding="utf-8")
+
+    def _inject_top_level_members(raw_json: str, members_snippet: str) -> str:
+        stripped = raw_json.lstrip()
+        assert stripped.startswith("{"), "Snapshot canônico deve iniciar com objeto JSON."
+        return "{" + members_snippet + ", " + stripped[1:]
+
+    # Baseline: cópia íntegra dos snapshots canônicos carrega normalmente
+    _reset_snapshot_dir(tmp_path)
+    baseline_matrix = load_governance_establishment_snapshot(tmp_path)
+    assert len(baseline_matrix.items) == 20
+
+    # Para cada um dos 3 arquivos, chaves duplicadas e NaN devem falhar fechado
+    for filename in snapshot_filenames:
+        _reset_snapshot_dir(tmp_path)
+        dup_payload = _inject_top_level_members(
+            canonical_texts[filename],
+            '"dupGuard": 1, "dupGuard": 2',
+        )
+        (tmp_path / filename).write_text(dup_payload, encoding="utf-8")
+        with pytest.raises(AacaEst001Error) as dup_exc:
+            load_governance_establishment_snapshot(tmp_path)
+        assert dup_exc.value.reason_code == INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON
+
+        _reset_snapshot_dir(tmp_path)
+        nan_payload = _inject_top_level_members(
+            canonical_texts[filename],
+            '"nanGuard": NaN',
+        )
+        (tmp_path / filename).write_text(nan_payload, encoding="utf-8")
+        with pytest.raises(AacaEst001Error) as nan_exc:
+            load_governance_establishment_snapshot(tmp_path)
+        assert nan_exc.value.reason_code == INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON
+
+    # Sintaxe JSON malformada também falha fechado com o mesmo reason code de contrato
+    _reset_snapshot_dir(tmp_path)
+    (tmp_path / "block0-assessments.json").write_text('{"incompleto": ', encoding="utf-8")
+    with pytest.raises(AacaEst001Error) as syntax_exc:
+        load_governance_establishment_snapshot(tmp_path)
+    assert syntax_exc.value.reason_code == INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON

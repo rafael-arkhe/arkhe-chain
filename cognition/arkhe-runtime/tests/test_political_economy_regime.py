@@ -11,22 +11,23 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from arkhe_runtime import viability_observatory as vo
 from arkhe_runtime.experiment_contract import (
     ArtifactKind,
     ForecastRecord,
     sha256_jcs_canonical,
 )
-from arkhe_runtime.viability_observatory import (
+from arkhe_runtime.political_economy_observatory import (
     POL_G2_EVIDENCE_SCHEMA,
     POL_G2_REQUIRED_DIMENSIONS,
     POL_G2_SCHEMA_VERSION,
     EconomicRegimeKind,
     EconomicRegimeObservation,
-    ForecastMisuseError,
     MeasurementInstrument,
     PoliticalEconomyRegimeError,
     identify_economic_regime_pol_g2,
 )
+from arkhe_runtime.viability_observatory import ForecastMisuseError
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_PATH = (
@@ -297,6 +298,12 @@ def test_pol_g2_schema_is_closed_draft_2020_12() -> None:
         "uncertainty_bps",
         "collection_window_utc",
     }
+    # Garante re-export enxuto de compatibilidade em viability_observatory.py apontando para o módulo canônico.
+    assert vo.EconomicRegimeKind is EconomicRegimeKind
+    assert vo.MeasurementInstrument is MeasurementInstrument
+    assert vo.EconomicRegimeObservation is EconomicRegimeObservation
+    assert vo.PoliticalEconomyRegimeError is PoliticalEconomyRegimeError
+    assert vo.identify_economic_regime_pol_g2 is identify_economic_regime_pol_g2
 
 
 def _make_valid_tcb_manifest(**overrides: Any) -> dict[str, Any]:

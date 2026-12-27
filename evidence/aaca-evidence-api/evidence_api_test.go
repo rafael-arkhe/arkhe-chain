@@ -289,6 +289,67 @@ func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 		t.Fatal("contrato OpenAPI deve declarar components.schemas.ProblemDetails (RFC 9457)")
 	}
 
+	// Valida contrato OpenAPI 3.1 de caching HTTP condicional (AACA-I2).
+	var getByIDPath struct {
+		Get struct {
+			Parameters []struct {
+				Name     string `json:"name"`
+				In       string `json:"in"`
+				Required bool   `json:"required"`
+			} `json:"parameters"`
+			Responses map[string]struct {
+				Headers map[string]json.RawMessage `json:"headers"`
+			} `json:"responses"`
+		} `json:"get"`
+	}
+	if err := json.Unmarshal(doc.Paths["/v1/evidences/{id}"], &getByIDPath); err != nil {
+		t.Fatalf("falha ao decodificar path /v1/evidences/{id}: %v", err)
+	}
+	hasIfNoneMatch := false
+	for _, p := range getByIDPath.Get.Parameters {
+		if p.Name == "If-None-Match" && p.In == "header" && !p.Required {
+			hasIfNoneMatch = true
+			break
+		}
+	}
+	if !hasIfNoneMatch {
+		t.Fatal("contrato OpenAPI de GET /v1/evidences/{id} deve declarar parâmetro opcional de header If-None-Match")
+	}
+	for _, statusCode := range []string{"200", "304"} {
+		respSpec, ok := getByIDPath.Get.Responses[statusCode]
+		if !ok {
+			t.Fatalf("contrato OpenAPI de GET /v1/evidences/{id} deve declarar resposta %s", statusCode)
+		}
+		for _, hdr := range []string{"ETag", "Cache-Control", "Vary"} {
+			if _, ok := respSpec.Headers[hdr]; !ok {
+				t.Fatalf("contrato OpenAPI de GET /v1/evidences/{id} (%s) deve declarar header %s", statusCode, hdr)
+			}
+		}
+	}
+	for _, noStorePath := range []struct {
+		path     string
+		statuses []string
+	}{
+		{path: "/readyz", statuses: []string{"200", "503"}},
+		{path: "/metrics", statuses: []string{"200"}},
+	} {
+		var opPath struct {
+			Get struct {
+				Responses map[string]struct {
+					Headers map[string]json.RawMessage `json:"headers"`
+				} `json:"responses"`
+			} `json:"get"`
+		}
+		if err := json.Unmarshal(doc.Paths[noStorePath.path], &opPath); err != nil {
+			t.Fatalf("falha ao decodificar path %s: %v", noStorePath.path, err)
+		}
+		for _, sc := range noStorePath.statuses {
+			if _, ok := opPath.Get.Responses[sc].Headers["Cache-Control"]; !ok {
+				t.Fatalf("contrato OpenAPI de GET %s (%s) deve declarar header Cache-Control", noStorePath.path, sc)
+			}
+		}
+	}
+
 	// Valida alinhamento em runtime para 400, 403, 404, 409, 422 e 503.
 	handler, priv, store := helperNewTestAPI(t, PostgresRLSMigrationSQL)
 
@@ -322,6 +383,97 @@ func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 	if recSeed.Code != http.StatusCreated {
 		t.Fatalf("esperado 201 no seed de 409, obtido %d: %s", recSeed.Code, recSeed.Body.String())
 	}
+	var seededRecord EvidenceRecord
+	if err := json.Unmarshal(recSeed.Body.Bytes(), &seededRecord); err != nil {
+		t.Fatalf("falha ao decodificar registro seed: %v", err)
+	}
+	expectedETag := fmt.Sprintf(`"%s"`, seededRecord.PayloadSHA256)
+
+	// Caching HTTP condicional em GET /v1/evidences/{id}:
+	// 1) 200 OK emite ETag, Cache-Control e Vary: X-Arkhe-Tenant-ID.
+	reqGet200 := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+seededRecord.ID, nil)
+	reqGet200.Header.Set(HeaderTenantID, "tenant-alpha")
+	recGet200 := httptest.NewRecorder()
+	handler.ServeHTTP(recGet200, reqGet200)
+	if recGet200.Code != http.StatusOK {
+		t.Fatalf("esperado 200 em GET /v1/evidences/%s, obtido %d: %s", seededRecord.ID, recGet200.Code, recGet200.Body.String())
+	}
+	if got := recGet200.Header().Get("ETag"); got != expectedETag {
+		t.Fatalf("ETag inesperado em 200: esperado %q, obtido %q", expectedETag, got)
+	}
+	if got := recGet200.Header().Get("Cache-Control"); got != "private, max-age=60, must-revalidate" {
+		t.Fatalf("Cache-Control inesperado em 200: obtido %q", got)
+	}
+	if got := recGet200.Header().Get("Vary"); got != HeaderTenantID {
+		t.Fatalf("Vary inesperado em 200: esperado %q, obtido %q", HeaderTenantID, got)
+	}
+
+	// 2) If-None-Match correspondente (exato, lista separada por vírgula, forma fraca W/ e *) -> 304 Not Modified sem corpo.
+	for _, inm := range []string{
+		expectedETag,
+		fmt.Sprintf(`"%s", %s`, strings.Repeat("0", 64), expectedETag),
+		fmt.Sprintf(`"%s", W/%s`, strings.Repeat("0", 64), expectedETag),
+		"*",
+	} {
+		req304 := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+seededRecord.ID, nil)
+		req304.Header.Set(HeaderTenantID, "tenant-alpha")
+		req304.Header.Set("If-None-Match", inm)
+		rec304 := httptest.NewRecorder()
+		handler.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified {
+			t.Fatalf("esperado 304 Not Modified para If-None-Match=%q, obtido %d: %s", inm, rec304.Code, rec304.Body.String())
+		}
+		if rec304.Body.Len() != 0 {
+			t.Fatalf("304 Not Modified não deve conter corpo para If-None-Match=%q, obtido %q", inm, rec304.Body.String())
+		}
+		if got := rec304.Header().Get("ETag"); got != expectedETag {
+			t.Fatalf("304 deve preservar ETag %q, obtido %q", expectedETag, got)
+		}
+		if got := rec304.Header().Get("Cache-Control"); got != "private, max-age=60, must-revalidate" {
+			t.Fatalf("304 deve preservar Cache-Control, obtido %q", got)
+		}
+		if got := rec304.Header().Get("Vary"); got != HeaderTenantID {
+			t.Fatalf("304 deve preservar Vary %q, obtido %q", HeaderTenantID, got)
+		}
+	}
+
+	// 3) If-None-Match divergente -> 200 OK com corpo completo.
+	reqMiss := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+seededRecord.ID, nil)
+	reqMiss.Header.Set(HeaderTenantID, "tenant-alpha")
+	reqMiss.Header.Set("If-None-Match", fmt.Sprintf(`"%s"`, strings.Repeat("f", 64)))
+	recMiss := httptest.NewRecorder()
+	handler.ServeHTTP(recMiss, reqMiss)
+	if recMiss.Code != http.StatusOK || recMiss.Body.Len() == 0 {
+		t.Fatalf("esperado 200 com corpo para If-None-Match divergente, obtido %d (len=%d)", recMiss.Code, recMiss.Body.Len())
+	}
+
+	// 4) Isolamento multi-tenant/RLS fail-closed: tenant cruzado com If-None-Match válido ou * DEVE retornar 403 sem vazar ETag.
+	for _, inm := range []string{expectedETag, "*"} {
+		reqCrossINM := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+seededRecord.ID, nil)
+		reqCrossINM.Header.Set(HeaderTenantID, "tenant-beta")
+		reqCrossINM.Header.Set("If-None-Match", inm)
+		recCrossINM := httptest.NewRecorder()
+		handler.ServeHTTP(recCrossINM, reqCrossINM)
+		assertRFC9457Problem(t, recCrossINM, http.StatusForbidden, CodeRLSTenantViolation)
+		if gotETag := recCrossINM.Header().Get("ETag"); gotETag != "" {
+			t.Fatalf("403 cross-tenant não pode vazar ETag, obtido %q", gotETag)
+		}
+	}
+
+	// 5) /readyz (200) e /metrics (200) devem emitir Cache-Control: no-store.
+	reqReadyOK := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	recReadyOK := httptest.NewRecorder()
+	handler.ServeHTTP(recReadyOK, reqReadyOK)
+	if recReadyOK.Code != http.StatusOK || recReadyOK.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("esperado 200 e Cache-Control=no-store em /readyz, obtido %d / %q", recReadyOK.Code, recReadyOK.Header().Get("Cache-Control"))
+	}
+	reqMetricsOK := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	recMetricsOK := httptest.NewRecorder()
+	handler.ServeHTTP(recMetricsOK, reqMetricsOK)
+	if recMetricsOK.Code != http.StatusOK || recMetricsOK.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("esperado 200 e Cache-Control=no-store em /metrics, obtido %d / %q", recMetricsOK.Code, recMetricsOK.Header().Get("Cache-Control"))
+	}
+
 	envConflict := helperSignedEnvelope(t, priv, "tenant-alpha", "key-aaca-1", "idem-rfc9457-409", `{"v":2}`)
 	bodyConflict, _ := json.Marshal(envConflict)
 	req409 := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyConflict))
@@ -352,6 +504,17 @@ func TestConsumerOpenAPIContractAlignment(t *testing.T) {
 	rec503Readyz := httptest.NewRecorder()
 	handler.ServeHTTP(rec503Readyz, req503Readyz)
 	assertRFC9457Problem(t, rec503Readyz, http.StatusServiceUnavailable, CodeServiceNotReady)
+	if gotCC := rec503Readyz.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("esperado Cache-Control=no-store em /readyz 503, obtido %q", gotCC)
+	}
+
+	// GET /v1/evidences/{id} com If-None-Match válido e store indisponível DEVE falhar fechado com 503 (nunca 304).
+	req503Get := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+seededRecord.ID, nil)
+	req503Get.Header.Set(HeaderTenantID, "tenant-alpha")
+	req503Get.Header.Set("If-None-Match", expectedETag)
+	rec503Get := httptest.NewRecorder()
+	handler.ServeHTTP(rec503Get, req503Get)
+	assertRFC9457Problem(t, rec503Get, http.StatusServiceUnavailable, CodeServiceNotReady)
 }
 
 // TestConsumerMetricsBoundedCardinalityAndHistogramBuckets é o teste consumidor
@@ -518,6 +681,9 @@ func TestPositiveSubmitGetReadyzMetricsAndTraceparent(t *testing.T) {
 	if recReady.Code != http.StatusOK {
 		t.Fatalf("esperado 200 em /readyz, obtido %d: %s", recReady.Code, recReady.Body.String())
 	}
+	if gotCC := recReady.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("esperado Cache-Control=no-store em /readyz, obtido %q", gotCC)
+	}
 	if gotTP := recReady.Header().Get(HeaderTraceparent); !strings.Contains(gotTP, incomingTraceID) {
 		t.Fatalf("esperado traceparent propagando trace_id=%s, obtido %q", incomingTraceID, gotTP)
 	}
@@ -565,6 +731,36 @@ func TestPositiveSubmitGetReadyzMetricsAndTraceparent(t *testing.T) {
 	if fetched.ID != created.ID || fetched.PayloadSHA256 != created.PayloadSHA256 {
 		t.Fatalf("registro recuperado diverge do criado: %+v vs %+v", fetched, created)
 	}
+	expectedETag := fmt.Sprintf(`"%s"`, created.PayloadSHA256)
+	if gotETag := recGet.Header().Get("ETag"); gotETag != expectedETag {
+		t.Fatalf("ETag inesperado em GET /v1/evidences/%s: esperado %q, obtido %q", created.ID, expectedETag, gotETag)
+	}
+	if gotCC := recGet.Header().Get("Cache-Control"); gotCC != "private, max-age=60, must-revalidate" {
+		t.Fatalf("Cache-Control inesperado em GET /v1/evidences/%s: obtido %q", created.ID, gotCC)
+	}
+	if gotVary := recGet.Header().Get("Vary"); gotVary != HeaderTenantID {
+		t.Fatalf("Vary inesperado em GET /v1/evidences/%s: esperado %q, obtido %q", created.ID, HeaderTenantID, gotVary)
+	}
+
+	// 3b. Revalidação condicional com If-None-Match -> 304 Not Modified sem corpo.
+	reqGet304 := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+created.ID, nil)
+	reqGet304.Header.Set(HeaderTenantID, "tenant-alpha")
+	reqGet304.Header.Set(HeaderTraceparent, incomingTraceparent)
+	reqGet304.Header.Set("If-None-Match", expectedETag)
+	recGet304 := httptest.NewRecorder()
+	handler.ServeHTTP(recGet304, reqGet304)
+	if recGet304.Code != http.StatusNotModified {
+		t.Fatalf("esperado 304 Not Modified em revalidação condicional, obtido %d: %s", recGet304.Code, recGet304.Body.String())
+	}
+	if recGet304.Body.Len() != 0 {
+		t.Fatalf("esperado corpo vazio em 304 Not Modified, obtido %q", recGet304.Body.String())
+	}
+	if gotETag := recGet304.Header().Get("ETag"); gotETag != expectedETag {
+		t.Fatalf("ETag inesperado em 304: esperado %q, obtido %q", expectedETag, gotETag)
+	}
+	if gotVary := recGet304.Header().Get("Vary"); gotVary != HeaderTenantID {
+		t.Fatalf("Vary inesperado em 304: esperado %q, obtido %q", HeaderTenantID, gotVary)
+	}
 
 	// 4. GET /metrics -> Prometheus exposition + correlação de traceparent W3C.
 	reqMetrics := httptest.NewRequest(http.MethodGet, "/metrics", nil)
@@ -573,10 +769,14 @@ func TestPositiveSubmitGetReadyzMetricsAndTraceparent(t *testing.T) {
 	if recMetrics.Code != http.StatusOK {
 		t.Fatalf("esperado 200 em /metrics, obtido %d", recMetrics.Code)
 	}
+	if gotCC := recMetrics.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("esperado Cache-Control=no-store em /metrics, obtido %q", gotCC)
+	}
 	metricsBody := recMetrics.Body.String()
 	for _, needle := range []string{
 		`aaca_evidence_requests_total{method="POST",route="/v1/evidences",status="201"} 1`,
 		`aaca_evidence_requests_total{method="GET",route="/v1/evidences/{id}",status="200"} 1`,
+		`aaca_evidence_requests_total{method="GET",route="/v1/evidences/{id}",status="304"} 1`,
 		`# TYPE aaca_evidence_request_duration_seconds histogram`,
 		`aaca_evidence_request_duration_seconds_bucket{route="/v1/evidences",le="+Inf"} 1`,
 		`aaca_evidence_traceparent_propagated_total{valid="true"}`,
