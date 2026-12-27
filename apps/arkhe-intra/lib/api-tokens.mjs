@@ -216,6 +216,106 @@ function publicVerifyEndpoint() {
  * @property {number} activeCount
  */
 
+/**
+ * Enum fechado AACA/F0.1 para filtro de status de CallerTokens.
+ * @typedef {'all' | 'active' | 'revoked' | 'expired'} CallerTokenStatusFilter
+ */
+
+/**
+ * Classificação unívoca de estado de um CallerToken em um instante `nowMs`.
+ * @typedef {Exclude<CallerTokenStatusFilter, 'all'>} CallerTokenResolvedStatus
+ */
+
+/**
+ * Estado normalizado dos filtros de busca e status de CallerTokens.
+ * @typedef {Object} CallerTokenFilterState
+ * @property {string} query
+ * @property {CallerTokenStatusFilter} status
+ */
+
+/**
+ * @typedef {URLSearchParams | { get: (name: string) => string | null; toString?: () => string } | string | Record<string, string | string[] | null | undefined> | null | undefined} CallerTokenSearchParamsInput
+ * @typedef {URLSearchParams | { toString: () => string } | string | null | undefined} CallerTokenBaseSearchParamsInput
+ */
+
+/** @type {Readonly<CallerTokenFilterState>} */
+export const DEFAULT_CALLER_TOKEN_FILTERS = Object.freeze({
+  query: '',
+  status: 'all',
+});
+
+/**
+ * Classifica o estado de um CallerToken de forma unívoca dado `nowMs`:
+ * `revoked_at !== null` -> `'revoked'`;
+ * senão se `expires_at <= Math.floor(nowMs / 1000)` -> `'expired'`;
+ * senão -> `'active'`.
+ * @param {Pick<CallerTokenMetadata, 'revoked_at' | 'expires_at'> | null | undefined} token
+ * @param {number} [nowMs]
+ * @returns {CallerTokenResolvedStatus}
+ */
+export function classifyCallerTokenStatus(token, nowMs = Date.now()) {
+  void token;
+  void nowMs;
+  throw new Error('NOT_IMPLEMENTED: classifyCallerTokenStatus');
+}
+
+/**
+ * Lê e normaliza em modo fail-closed os parâmetros `ctQ` e `ctStatus` da URL.
+ * Valores arbitrários em `ctStatus` fazem fallback determinístico para `'all'`.
+ * @param {CallerTokenSearchParamsInput} params
+ * @returns {CallerTokenFilterState}
+ */
+export function parseCallerTokenFiltersFromSearchParams(params) {
+  void params;
+  throw new Error('NOT_IMPLEMENTED: parseCallerTokenFiltersFromSearchParams');
+}
+
+/**
+ * Clona `baseParams` preservando parâmetros externos (ex.: `tab=tokens`),
+ * escrevendo `ctQ`/`ctStatus` quando ativos e removendo chaves que voltam ao padrão.
+ * @param {CallerTokenBaseSearchParamsInput} baseParams
+ * @param {Partial<CallerTokenFilterState> | null | undefined} [filters]
+ * @returns {URLSearchParams}
+ */
+export function serializeCallerTokenFiltersToSearchParams(
+  baseParams,
+  filters = DEFAULT_CALLER_TOKEN_FILTERS,
+) {
+  void baseParams;
+  void filters;
+  throw new Error('NOT_IMPLEMENTED: serializeCallerTokenFiltersToSearchParams');
+}
+
+/**
+ * Indica se há busca textual ou filtro de status ativo para CallerTokens.
+ * @param {Partial<CallerTokenFilterState> | null | undefined} [filters]
+ * @returns {boolean}
+ */
+export function hasActiveCallerTokenFilters(filters) {
+  void filters;
+  throw new Error('NOT_IMPLEMENTED: hasActiveCallerTokenFilters');
+}
+
+/**
+ * Filtra CallerTokens em passagem única `O(N · L)` por `token_id`, `label`, `seat` ou `scopes`
+ * e pelo enum fechado `CallerTokenStatusFilter` avaliado em `nowMs`.
+ * @template {CallerTokenMetadata} T
+ * @param {readonly T[] | null | undefined} tokens
+ * @param {Partial<CallerTokenFilterState> | null | undefined} [filter]
+ * @param {number} [nowMs]
+ * @returns {T[]}
+ */
+export function filterCallerTokens(
+  tokens,
+  filter = DEFAULT_CALLER_TOKEN_FILTERS,
+  nowMs = Date.now(),
+) {
+  void tokens;
+  void filter;
+  void nowMs;
+  throw new Error('NOT_IMPLEMENTED: filterCallerTokens');
+}
+
 export const CALLER_TOKEN_LIST_UNAVAILABLE_MESSAGE =
   'A listagem de CallerTokens não está disponível no serviço configurado (endpoint de listagem ausente).';
 
