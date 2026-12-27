@@ -99,6 +99,7 @@ BUNDLE_SYMLINK_FORBIDDEN_CODE = "BUNDLE_SYMLINK_FORBIDDEN"
 INCIDENT_METADATA_ALERT_MISSING_CODE = "INCIDENT_METADATA_ALERT_MISSING"
 MULTI_TARGET_COUNT_MISMATCH_CODE = "MULTI_TARGET_COUNT_MISMATCH"
 QUARANTINE_TARGET_MISMATCH_CODE = "QUARANTINE_TARGET_MISMATCH"
+RECOVERY_DRILL_INVALID_CODE = "RECOVERY_DRILL_INVALID"
 CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
 
 VALID_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3", "L4", "L5"})
@@ -129,6 +130,16 @@ INCIDENT_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
         "additional_alerts",
     }
 )
+RECOVERY_DRILL_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "at",
+        "scope",
+        "sqliteBackupRestore",
+        "integrityCheck",
+        "syntheticCredentialReplacement",
+        "backupSha256",
+    }
+)
 ALERT_META_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "alertname",
@@ -154,6 +165,7 @@ QUARANTINE_PLAN_ALLOWED_KEYS: frozenset[str] = frozenset(
         "target_scope",
         "applied",
         "target",
+        "tripwire",
         "destructive_actions_prohibited",
         "label_patch",
         "network_policy",
@@ -213,6 +225,68 @@ QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
         "label",
         "removed_label",
         "quarantined_app_label",
+    }
+)
+QUARANTINE_NETWORK_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "apiVersion",
+        "kind",
+        "metadata",
+        "spec",
+    }
+)
+QUARANTINE_NETWORK_POLICY_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "namespace",
+        "labels",
+        "annotations",
+    }
+)
+QUARANTINE_NETWORK_POLICY_SPEC_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "podSelector",
+        "policyTypes",
+        "ingress",
+        "egress",
+    }
+)
+QUARANTINE_LABEL_PATCH_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "metadata",
+    }
+)
+QUARANTINE_LABEL_PATCH_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "namespace",
+        "labels",
+    }
+)
+QUARANTINE_RUNTIME_HALT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "emergency_halt",
+        "planned_only",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+        "halt_file",
+        "session_revocation_file",
+        "session_revocation_action",
+        "target_instance",
+    }
+)
+QUARANTINE_TENANT_CONTAINMENT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "fail_closed",
+        "planned_only",
+        "tenant_id",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+        "containment_file",
+        "session_revocation_file",
+        "actions",
     }
 )
 TIMELINE_ALLOWED_KEYS: frozenset[str] = frozenset(
