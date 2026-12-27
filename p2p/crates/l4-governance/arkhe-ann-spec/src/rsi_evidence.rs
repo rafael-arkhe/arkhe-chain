@@ -275,7 +275,7 @@ impl RsiNostrEvent {
     /// escapes/colisões Unicode NFC), campos desconhecidos e *trailing bytes*, retornando
     /// [`RsiEvidenceError::Serialization`].
     pub fn parsed_content(&self) -> Result<RsiNostrContent, RsiEvidenceError> {
-        serde_json::from_str(&self.content)
+        arkhe_core::from_strict_json_slice(self.content.as_bytes())
             .map_err(|err| RsiEvidenceError::Serialization(err.to_string()))
     }
 
@@ -930,9 +930,12 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     }
     verify_bip340_signature(&nostr.id, &nostr.pubkey, &nostr.sig)?;
 
-    let content: RsiNostrContent = serde_json::from_str(&nostr.content).map_err(|_| {
-        RsiEvidenceError::UnsignedOrUnboundTelemetry("invalid_nostr_content_json".to_string())
-    })?;
+    let content: RsiNostrContent = arkhe_core::from_strict_json_slice(nostr.content.as_bytes())
+        .map_err(|err| {
+            RsiEvidenceError::UnsignedOrUnboundTelemetry(format!(
+                "invalid_nostr_content_json: {err}"
+            ))
+        })?;
 
     match content.schema_version.as_deref() {
         Some(v) if v == RSI_STEP_DELTA_SCHEMA_VERSION => {}

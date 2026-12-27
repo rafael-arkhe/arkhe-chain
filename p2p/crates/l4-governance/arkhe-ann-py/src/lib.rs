@@ -731,8 +731,9 @@ impl PyWindingAccumulatorState {
     /// duplicadas, colisões Unicode NFC ou *trailing bytes*.
     #[staticmethod]
     fn from_json(payload: &str) -> PyResult<Self> {
-        let inner: RustWindingAccumulatorState = serde_json::from_str(payload)
-            .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+        let inner: RustWindingAccumulatorState =
+            arkhe_core::from_strict_json_slice(payload.as_bytes())
+                .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
         Ok(Self { inner })
     }
 
@@ -765,7 +766,7 @@ fn verify_rsi_evidence_bundle_json(
     policy_ceiling: Option<PyConvergenceBounds>,
     max_grad_norm_fp: u64,
 ) -> PyResult<String> {
-    let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
+    let bundle: RsiEvidenceBundle = arkhe_core::from_strict_json_slice(bundle_json.as_bytes())
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
     let acc = rust_verify_rsi_evidence_bundle_with_policy(
@@ -801,8 +802,9 @@ fn verify_rsi_evidence_envelope_json(
     policy_ceiling: Option<PyConvergenceBounds>,
     max_grad_norm_fp: u64,
 ) -> PyResult<String> {
-    let envelope: SignedRsiEvidenceEnvelope = serde_json::from_str(envelope_json)
-        .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+    let envelope: SignedRsiEvidenceEnvelope =
+        arkhe_core::from_strict_json_slice(envelope_json.as_bytes())
+            .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let mut trust_roots = Vec::with_capacity(trusted_ed25519_pubkeys.len());
     for pk_hex in &trusted_ed25519_pubkeys {
         let trimmed = pk_hex.trim();
@@ -959,7 +961,7 @@ fn verify_gate_decision_lease(
         AnnVerificationError::new_err(format!("[InvalidDigest] invalid Ed25519 key: {e}"))
     })?;
 
-    let lease: RawGateDecisionLease = serde_json::from_str(lease_json)
+    let lease: RawGateDecisionLease = arkhe_core::from_strict_json_slice(lease_json.as_bytes())
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
 
     if !lease.decision.allowed {
@@ -1036,7 +1038,7 @@ fn verify_rsi_evidence_bundle_with_policy(
     policy_ceiling: Option<PyConvergenceBounds>,
     max_grad_norm_fp: u64,
 ) -> PyResult<PyWindingAccumulatorState> {
-    let bundle: RsiEvidenceBundle = serde_json::from_str(bundle_json)
+    let bundle: RsiEvidenceBundle = arkhe_core::from_strict_json_slice(bundle_json.as_bytes())
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
     let state = rust_verify_rsi_evidence_bundle_with_policy(
@@ -1097,7 +1099,7 @@ fn acal_schema_error_to_py(err: AcalSchemaError) -> PyErr {
 /// e *trailing bytes* com `AnnVerificationError` (`[Serialization]`).
 #[pyfunction]
 fn validate_acal_telemetry_ipc(py: Python<'_>, telemetry_json: &str) -> PyResult<Py<PyDict>> {
-    let telemetry: AcalTelemetryIpc = serde_json::from_str(telemetry_json)
+    let telemetry: AcalTelemetryIpc = arkhe_core::from_strict_json_slice(telemetry_json.as_bytes())
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     telemetry.validate().map_err(acal_schema_error_to_py)?;
 
@@ -1162,7 +1164,7 @@ fn verify_acal_rsi_calibration(
     max_ece_bps: Option<u16>,
     max_brier_ppm: Option<u32>,
 ) -> PyResult<Py<PyDict>> {
-    let telemetry: AcalTelemetryIpc = serde_json::from_str(telemetry_json)
+    let telemetry: AcalTelemetryIpc = arkhe_core::from_strict_json_slice(telemetry_json.as_bytes())
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     telemetry.validate().map_err(acal_schema_error_to_py)?;
 
@@ -1629,7 +1631,8 @@ mod tests {
 
         // 2 e 3. verify_rsi_evidence_bundle_json & verify_rsi_evidence_bundle_with_policy
         let bundle_obj: RsiEvidenceBundle =
-            serde_json::from_str(REAL_RSI_FIXTURE).expect("fixture RSI válido");
+            arkhe_core::from_strict_json_slice(REAL_RSI_FIXTURE.as_bytes())
+                .expect("fixture RSI válido");
         let compact_bundle_json =
             serde_json::to_string(&bundle_obj).expect("serializar fixture RSI");
         let dim_needle = format!("\"dim\":{}", bundle_obj.dim);
