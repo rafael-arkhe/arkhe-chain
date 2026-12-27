@@ -848,6 +848,38 @@ test('billing UI surface contracts: portal pop-up fallback via openExternalPorta
   );
 });
 
+test('billing UI surface contracts: handleStartCheckout and invoice links enforce sanitizeExternalHttpUrl', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.ok(
+    page.includes('navigateToCheckoutUrl('),
+    'handleStartCheckout must delegate checkout redirects to navigateToCheckoutUrl',
+  );
+  assert.equal(
+    page.includes('window.location.assign('),
+    false,
+    'app/faturamento/page.tsx must not call window.location.assign(...) directly without http(s) sanitization',
+  );
+  assert.ok(
+    page.includes('sanitizeExternalHttpUrl(inv.invoicePdfUrl)'),
+    'invoice PDF link must sanitize inv.invoicePdfUrl via sanitizeExternalHttpUrl',
+  );
+  assert.ok(
+    page.includes('sanitizeExternalHttpUrl(inv.hostedInvoiceUrl)'),
+    'hosted invoice link must sanitize inv.hostedInvoiceUrl via sanitizeExternalHttpUrl',
+  );
+  assert.equal(
+    page.includes('href={inv.invoicePdfUrl}'),
+    false,
+    'app/faturamento/page.tsx must not bind raw inv.invoicePdfUrl directly to <a href>',
+  );
+  assert.equal(
+    page.includes('href={inv.hostedInvoiceUrl}'),
+    false,
+    'app/faturamento/page.tsx must not bind raw inv.hostedInvoiceUrl directly to <a href>',
+  );
+});
+
 test('billing UI surface contracts: billingStateQuery inline retry and no duplicate usage error notice', () => {
   const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
 
