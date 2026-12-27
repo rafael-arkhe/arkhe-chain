@@ -259,7 +259,8 @@
         "20261227000036_broker_ap2_risk_ledger.sql": "84a5024c4dbbc1220fef95ad087c3f804909cb24b232e847ebd33d165467095d",
         "20261227000037_broker_ap2_risk_ledger_window_idx.sql": "6a046d09633b6ff774d5ddb3ec012608d81a2c4010d280783eefbf4f92849892",
         "20261227000038_broker_ap2_risk_ledger_reserved_op_idx.sql": "2ce80b4563b4eb6a18d1742c86a23dfca82d6febaab12dbab7b01f7307cd3b29",
-        "20261227000039_broker_ap2_risk_drawdown_state.sql": "f408242b789e890571ff48ef1474a2e8bfa5a960b7aaf2373dd5926d2e99e152"
+        "20261227000039_broker_ap2_risk_drawdown_state.sql": "f408242b789e890571ff48ef1474a2e8bfa5a960b7aaf2373dd5926d2e99e152",
+        "20261227000040_broker_ap2_risk_drawdown_resets_idx.sql": "9c15690cba2905a9d440337900b6b8a472174b96a19a44994596d7e48064cf0f"
       }
     }
   }
