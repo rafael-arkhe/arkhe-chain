@@ -1782,6 +1782,252 @@ def test_quarantine_and_recover_segment_has_no_redundant_if_true_ast() -> None:
             )
 
 
+def test_h181_verify_integrity_read_only_vs_writable_state_separation(tmp_path: Path) -> None:
+    """H-181 (P1-06): separa verify_integrity_read_only() vs verify_writable_state() nos 6 estados válidos."""
+    signers, ts = _build_signers_and_trust_store()
+    root = str(tmp_path)
+    anc = AnchorAuthorityService(
+        os.path.join(root, "anchor_registry.json"),
+        ts,
+        authority_signer=signers["anchor"],
+        allowed_root=root,
+    )
+    anc.initialize_empty_registry()
+
+    # 1. RESERVED -> read_only OK (writable=False), writable_state falha fechado
+    res_p = os.path.join(root, "reserved.jsonl")
+    reserve_new_ledger(res_p, anc, ledger_id="led-h181-reserved")
+    l_res = LedgerV0616(res_p, anc)
+    assert isinstance(l_res, LedgerV0616Protocol)
+
+    ro_res = l_res.verify_integrity_read_only()
+    assert ro_res["verified"] is True
+    assert ro_res["anchor_status"] == "RESERVED"
+    assert ro_res["writable"] is False
+    assert ro_res["event_count"] == 0
+    assert ro_res["head_digest"] == "GENESIS"
+    with pytest.raises(IntegrityError, match="ANCHOR_RESERVED_NOT_INITIALIZED"):
+        l_res.verify_writable_state()
+
+    # 2. REGISTERED_CLEAN -> ambos retornam verified=True e writable=True
+    activate_reserved_ledger(res_p, anc)
+    l_res.transition("c1", "H-181", "CREATE", "INIT", signer=signers["orchestrator"])
+    ro_clean = l_res.verify_integrity_read_only()
+    wr_clean = l_res.verify_writable_state()
+    assert ro_clean["verified"] is True
+    assert ro_clean["anchor_status"] == "REGISTERED_CLEAN"
+    assert ro_clean["writable"] is True
+    assert ro_clean["event_count"] == 1
+    assert ro_clean["head_digest"] == wr_clean["head_digest"]
+    assert wr_clean["writable"] is True
+
+    # 3. CLEAN_VERIFIED -> ambos retornam verified=True e writable=True; origem -> QUARANTINED_SUPERSEDED
+    cv_q = os.path.join(root, "cv.quar.jsonl")
+    cv_r = os.path.join(root, "cv.rec.jsonl")
+    quarantine_and_recover_segment(res_p, cv_q, cv_r, anc, recovered_ledger_id="led-h181-cv")
+
+    # 4. QUARANTINED_SUPERSEDED -> read_only OK (writable=False), writable_state falha fechado
+    ro_quar = l_res.verify_integrity_read_only()
+    assert ro_quar["verified"] is True
+    assert ro_quar["anchor_status"] == "QUARANTINED_SUPERSEDED"
+    assert ro_quar["writable"] is False
+    assert ro_quar["event_count"] == 1
+    assert ro_quar["head_digest"] == ro_clean["head_digest"]
+    with pytest.raises(IntegrityError, match="LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE"):
+        l_res.verify_writable_state()
+
+    l_cv = LedgerV0616(cv_r, anc)
+    ro_cv = l_cv.verify_integrity_read_only()
+    wr_cv = l_cv.verify_writable_state()
+    assert ro_cv["verified"] is True
+    assert ro_cv["anchor_status"] == "CLEAN_VERIFIED"
+    assert ro_cv["writable"] is True
+    assert ro_cv["event_count"] == 1
+    assert wr_cv["anchor_status"] == "CLEAN_VERIFIED"
+
+    # 5. PENDING -> read_only OK (writable=False), writable_state & verify_ledger_integrity falham fechado
+    pd_src = os.path.join(root, "pending_src.jsonl")
+    register_new_ledger(pd_src, anc, ledger_id="led-h181-pd-src")
+    l_pd_src = LedgerV0616(pd_src, anc)
+    ev1 = l_pd_src.transition("c1", "H-PD", "CREATE", "INIT", signer=signers["orchestrator"])
+    write_append_fsync(pd_src, b'{"corrupt_tail')
+    pd_q = os.path.join(root, "pending.quar.jsonl")
+    pd_r = os.path.join(root, "pending.rec.jsonl")
+    quarantine_and_recover_segment(pd_src, pd_q, pd_r, anc, recovered_ledger_id="led-h181-pd-rec")
+
+    # Origem com cauda corrompida em QUARANTINED_SUPERSEDED continua auditável em read_only!
+    ro_pd_src = l_pd_src.verify_integrity_read_only()
+    assert ro_pd_src["verified"] is True
+    assert ro_pd_src["anchor_status"] == "QUARANTINED_SUPERSEDED"
+    assert ro_pd_src["writable"] is False
+    assert ro_pd_src["event_count"] == 1
+    assert ro_pd_src["head_digest"] == ev1["event_digest"]
+
+    l_pd = LedgerV0616(pd_r, anc)
+    ro_pd = l_pd.verify_integrity_read_only()
+    assert ro_pd["verified"] is True
+    assert ro_pd["anchor_status"] == "PENDING"
+    assert ro_pd["writable"] is False
+    assert ro_pd["event_count"] == 1
+    assert ro_pd["head_digest"] == ev1["event_digest"]
+    with pytest.raises(IntegrityError, match="ANCHOR_PENDING_NOT_WRITABLE"):
+        l_pd.verify_writable_state()
+    with pytest.raises(IntegrityError, match="ANCHOR_PENDING_NOT_WRITABLE"):
+        l_pd.verify_ledger_integrity()
+
+    # Adulteração do marcador .pending_recovery em PENDING deve falhar fechado no read_only!
+    mk_p = pending_marker_path(pd_r)
+    saved_mk = Path(mk_p).read_bytes()
+    Path(mk_p).write_bytes(b"0" * 64)
+    with pytest.raises(IntegrityError, match="MARKER_MANIFEST_HASH_MISMATCH"):
+        l_pd.verify_integrity_read_only()
+    Path(mk_p).write_bytes(saved_mk)
+
+    # 6. APPROVED -> ambos retornam verified=True e writable=True
+    l_pd.resume_from_recovery(signers["approver"], True)
+    ro_ap = l_pd.verify_integrity_read_only()
+    wr_ap = l_pd.verify_writable_state()
+    assert ro_ap["verified"] is True
+    assert ro_ap["anchor_status"] == "APPROVED"
+    assert ro_ap["writable"] is True
+    assert ro_ap["event_count"] == 1
+    assert ro_ap["head_digest"] == ev1["event_digest"]
+    assert wr_ap["writable"] is True
+    assert l_pd.verify_ledger_integrity() == wr_ap
+
+
+def test_h182_strict_json_loads_rejects_duplicate_keys_nan_and_extra_event_keys(
+    tmp_path: Path,
+) -> None:
+    """H-182 (F0.1): strict_json_loads rejeita chaves duplicadas/NaN/Infinity, chaves extras em eventos, symlinks e NFS."""
+    from arkhe_runtime.ledger_v0616 import (
+        EVENT_ALLOWED_KEYS_BY_KIND,
+        StrictJsonLoaderProtocol,
+        strict_json_loads,
+        write_atomic_exclusive_link,
+    )
+    from arkhe_runtime.ledger_v0616 import (
+        domain_semantics_v0616 as ds_mod,
+    )
+    from arkhe_runtime.ledger_v0616 import (
+        ledger_v0616 as ledger_mod,
+    )
+
+    assert isinstance(strict_json_loads, StrictJsonLoaderProtocol)
+    assert strict_json_loads('{"ok": 1, "nested": {"x": true}}') == {
+        "ok": 1,
+        "nested": {"x": True},
+    }
+
+    # 1. Chaves duplicadas (topo e aninhadas)
+    with pytest.raises(IntegrityError, match="DUPLICATE_JSON_KEY_REJECTED"):
+        strict_json_loads('{"k": 1, "k": 2}')
+    with pytest.raises(IntegrityError, match="DUPLICATE_JSON_KEY_REJECTED"):
+        strict_json_loads('{"outer": {"dup": "a", "dup": "b"}}')
+
+    # 2. Constantes não-JSON (NaN / Infinity / -Infinity)
+    for bad_token in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(IntegrityError, match="NON_JSON_CONSTANT_REJECTED"):
+            strict_json_loads(f'{{"metric": {bad_token}}}')
+
+    # 3. Replay JSONL rejeita chaves duplicadas e NaN no arquivo em disco
+    signers, ts = _build_signers_and_trust_store()
+    dup_jsonl = tmp_path / "dup.jsonl"
+    dup_jsonl.write_text('{"event_id":"e1","event_id":"e2"}\n', encoding="utf-8")
+    with pytest.raises(IntegrityError, match="DUPLICATE_JSON_KEY_REJECTED"):
+        replay_v0616(str(dup_jsonl), ts)
+
+    nan_jsonl = tmp_path / "nan.jsonl"
+    nan_jsonl.write_text('{"event_id":"e1","score":NaN}\n', encoding="utf-8")
+    with pytest.raises(IntegrityError, match="NON_JSON_CONSTANT_REJECTED"):
+        replay_v0616(str(nan_jsonl), ts)
+
+    # 4. Conjunto fechado de chaves por event_kind em apply_event_semantic()
+    assert set(EVENT_ALLOWED_KEYS_BY_KIND.keys()) == set(ds_mod.KNOWN_EVENT_KINDS)
+    extra_dep_core = {
+        "event_id": "dep-extra-01",
+        "event_kind": "DEPENDENCY_REGISTERED",
+        "depends_on": "H1",
+        "dependent": "H2",
+        "policy_version": POLICY_VERSION,
+        "injected_extra_field": "forged",
+    }
+    signed_extra_ev = sign_and_finalize_event(extra_dep_core, "GENESIS", signers["operator"])
+    with pytest.raises(IntegrityError, match="UNEXPECTED_EVENT_KEYS"):
+        apply_event_semantic(ProjectionV0616(), signed_extra_ev, "GENESIS", ts)
+
+    # 5. Guarda anti-symlink em write_atomic_exclusive_link() e write_atomic_replace()
+    real_target = tmp_path / "real_target.txt"
+    real_target.write_bytes(b"original")
+    sym_target = tmp_path / "symlink_target.txt"
+    os.symlink(str(real_target), str(sym_target))
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        write_atomic_exclusive_link(str(sym_target), b"blocked")
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        write_atomic_replace(str(sym_target), b"blocked")
+    assert real_target.read_bytes() == b"original"
+
+    # 6. Guarda anti-NFS fail-closed em KernelFileLock
+    nfs_lock = tmp_path / "nfs_test.lock"
+    for fs_name in ("nfs", "nfs4"):
+        with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
+            with pytest.raises(IntegrityError, match="NFS_UNSUPPORTED_FAIL_CLOSED"):
+                with KernelFileLock(str(nfs_lock), timeout_sec=0.1):
+                    pass
+
+    # 7. Guarda AST: zero chamadas brutas `json.loads` / `json.load` em domain_semantics e ledger
+    for mod in (ds_mod, ledger_mod):
+        tree = ast.parse(inspect.getsource(mod))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "json"
+                and node.func.attr in {"load", "loads"}
+            ):
+                pytest.fail(
+                    f"Chamada bruta json.{node.func.attr} proibida encontrada em {mod.__name__}"
+                )
+
+
+def test_authority_trust_store_protocol_signature_parity() -> None:
+    """Verifica paridade exata via inspect.signature entre AuthorityTrustStoreProtocol e AuthorityTrustStore."""
+    for method_name in ("register_principal", "trust_store_digest", "verify_action_signature"):
+        proto_params = list(
+            inspect.signature(getattr(AuthorityTrustStoreProtocol, method_name)).parameters.keys()
+        )
+        impl_params = list(
+            inspect.signature(getattr(AuthorityTrustStore, method_name)).parameters.keys()
+        )
+        assert proto_params == impl_params, (
+            f"Divergência de assinatura em {method_name}: protocolo={proto_params} != impl={impl_params}"
+        )
+
+    assert list(
+        inspect.signature(AuthorityTrustStoreProtocol.verify_action_signature).parameters.keys()
+    ) == [
+        "self",
+        "operation",
+        "principal_id",
+        "claimed_role",
+        "domain_tag",
+        "signed_payload",
+        "signature_hex",
+    ]
+
+    for method_name in (
+        "verify_integrity_read_only",
+        "verify_writable_state",
+        "verify_ledger_integrity",
+    ):
+        proto_params = list(
+            inspect.signature(getattr(LedgerV0616Protocol, method_name)).parameters.keys()
+        )
+        impl_params = list(inspect.signature(getattr(LedgerV0616, method_name)).parameters.keys())
+        assert proto_params == impl_params
+
+
 if __name__ == "__main__":
     base_dir = os.path.dirname(os.path.abspath(__file__))
     ev_dir = os.path.join(base_dir, "evidence")
