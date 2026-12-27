@@ -127,16 +127,27 @@ impl StripeHttps {
 }
 
 /// Lê o corpo HTTP da resposta Stripe de forma incremental até `max_bytes`.
-#[allow(dead_code)]
 async fn read_stripe_body_bounded(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> StripeResult<Vec<u8>> {
-    let bytes = resp.bytes().await.map_err(|_| StripeError::Transport)?;
-    if bytes.len() > max_bytes {
-        return Err(StripeError::Protocol("oversized provider response"));
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(StripeError::Protocol("oversized provider response"));
+        }
     }
-    Ok(bytes.to_vec())
+    let initial_capacity = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes));
+    let mut body = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = resp.chunk().await.map_err(|_| StripeError::Transport)? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(StripeError::Protocol("oversized provider response"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[async_trait]
@@ -170,6 +181,16 @@ impl StripeTransport for StripeHttps {
                     .get(format!("{}/v1/payment_intents/{id}", self.base_url))
             }
         };
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |builder, name| {
+                builder
+                    .try_clone()
+                    .and_then(|cloned| cloned.build().ok())
+                    .is_some_and(|built| built.headers().contains_key(name))
+            },
+            |builder, name, value| builder.header(name, value),
+        );
         let response = req.send().await.map_err(|_| StripeError::Transport)?;
         let status = response.status().as_u16();
         let request_id = response
@@ -181,10 +202,7 @@ impl StripeTransport for StripeHttps {
             return Err(StripeError::Http(status));
         }
         // Raw body may contain client_secret: never log or persist it.
-        let bytes = response.bytes().await.map_err(|_| StripeError::Transport)?;
-        if bytes.len() > 1_048_576 {
-            return Err(StripeError::Protocol("oversized provider response"));
-        }
+        let bytes = read_stripe_body_bounded(response, MAX_STRIPE_RESPONSE_BYTES).await?;
         let body = serde_json::from_slice(&bytes)?;
         Ok(StripeResponse {
             status,
@@ -470,8 +488,8 @@ mod tests {
             .await
             .expect("bind mock Stripe HTTP server");
         let addr = listener.local_addr().unwrap();
-        let captured: Arc<Mutex<Vec<(String, HashMap<String, String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type CapturedRequest = (String, HashMap<String, String>);
+        let captured: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = Arc::clone(&captured);
 
         let server = tokio::spawn(async move {
