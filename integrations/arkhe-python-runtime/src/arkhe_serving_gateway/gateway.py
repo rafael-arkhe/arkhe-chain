@@ -1201,18 +1201,38 @@ class GatewayConfig:
     allow_private_upstreams: bool = False
 
     def __post_init__(self) -> None:
-        validate_upstream_url(self.vllm_base_url, field_name="vllm_base_url")
-        validate_upstream_url(self.ollama_base_url, field_name="ollama_base_url")
-        validate_upstream_url(self.arkhe_ask_url, field_name="arkhe_ask_url")
+        validate_upstream_url(
+            self.vllm_base_url,
+            field_name="vllm_base_url",
+            allow_private=self.allow_private_upstreams,
+        )
+        validate_upstream_url(
+            self.ollama_base_url,
+            field_name="ollama_base_url",
+            allow_private=self.allow_private_upstreams,
+        )
+        validate_upstream_url(
+            self.arkhe_ask_url,
+            field_name="arkhe_ask_url",
+            allow_private=self.allow_private_upstreams,
+        )
         if self.algorithm_card_digest is not None:
             normalized_card = _validate_sha256_hex(
                 self.algorithm_card_digest, "algorithm_card_digest"
             )
             object.__setattr__(self, "algorithm_card_digest", normalized_card)
         if self.whisper_base_url is not None:
-            validate_upstream_url(self.whisper_base_url, field_name="whisper_base_url")
+            validate_upstream_url(
+                self.whisper_base_url,
+                field_name="whisper_base_url",
+                allow_private=self.allow_private_upstreams,
+            )
         if self.piper_base_url is not None:
-            validate_upstream_url(self.piper_base_url, field_name="piper_base_url")
+            validate_upstream_url(
+                self.piper_base_url,
+                field_name="piper_base_url",
+                allow_private=self.allow_private_upstreams,
+            )
         if self.max_stream_bytes < 1:
             raise ValueError("FAIL_CLOSED: max_stream_bytes deve ser >= 1.")
         if self.policy_epoch < 1 or self.safety_plane_epoch < 1:
@@ -1276,6 +1296,19 @@ def _default_httpx_limits() -> httpx.Limits:
         max_connections=100,
         max_keepalive_connections=20,
         keepalive_expiry=30.0,
+    )
+
+
+def _build_upstream_async_client(
+    timeout: float,
+    limits: httpx.Limits | None = None,
+) -> httpx.AsyncClient:
+    """Constrói `httpx.AsyncClient` fail-closed sem redirecionamentos nem proxy de ambiente."""
+    return httpx.AsyncClient(
+        timeout=timeout,
+        limits=limits or _default_httpx_limits(),
+        follow_redirects=False,
+        trust_env=False,
     )
 
 
@@ -1602,10 +1635,9 @@ class ArkheAskCitationVerifier:
             shared = self._client_provider()
             if shared is not None and not shared.is_closed:
                 return shared
-        self._client = httpx.AsyncClient(
+        self._client = _build_upstream_async_client(
             timeout=self._timeout_seconds,
             limits=self._limits,
-            follow_redirects=False,
         )
         return self._client
 
@@ -1949,10 +1981,9 @@ class UpstreamInferenceProxy:
             shared = self._client_provider()
             if shared is not None and not shared.is_closed:
                 return shared
-        self._client = httpx.AsyncClient(
+        self._client = _build_upstream_async_client(
             timeout=self._timeout_seconds,
             limits=self._limits,
-            follow_redirects=False,
         )
         return self._client
 
@@ -2645,10 +2676,9 @@ class WhisperStreamingSttAdapter:
             shared = self._client_provider()
             if shared is not None and not shared.is_closed:
                 return shared
-        self._client = httpx.AsyncClient(
+        self._client = _build_upstream_async_client(
             timeout=self._timeout_seconds,
             limits=self._limits,
-            follow_redirects=False,
         )
         return self._client
 
@@ -3192,10 +3222,9 @@ class PiperStreamingTtsAdapter:
             shared = self._client_provider()
             if shared is not None and not shared.is_closed:
                 return shared
-        self._client = httpx.AsyncClient(
+        self._client = _build_upstream_async_client(
             timeout=self._timeout_seconds,
             limits=self._limits,
-            follow_redirects=False,
         )
         return self._client
 
@@ -4180,6 +4209,7 @@ def create_serving_gateway_app(
         client_provider=_get_shared_upstream_client,
         timeout_seconds=cfg.default_timeout_seconds,
         limits=upstream_limits,
+        allow_private_upstreams=cfg.allow_private_upstreams,
     )
     if verifier is not None:
         active_verifier: CitationVerifierProtocol = verifier
@@ -4195,6 +4225,7 @@ def create_serving_gateway_app(
             timeout_seconds=cfg.default_timeout_seconds,
             algorithm_card_digest=cfg.algorithm_card_digest,
             limits=upstream_limits,
+            allow_private_upstreams=cfg.allow_private_upstreams,
         )
 
     def _derive_verified_proof(
@@ -4236,6 +4267,7 @@ def create_serving_gateway_app(
             client_provider=_get_shared_upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
             limits=upstream_limits,
+            allow_private_upstreams=cfg.allow_private_upstreams,
         )
     )
     tts_gate = TtsAntiDeepfakeGate(cfg.tts_voice_policy)
@@ -4249,6 +4281,7 @@ def create_serving_gateway_app(
             timeout_seconds=cfg.default_timeout_seconds,
             tts_gate=tts_gate,
             limits=upstream_limits,
+            allow_private_upstreams=cfg.allow_private_upstreams,
         )
     )
 
@@ -4262,10 +4295,9 @@ def create_serving_gateway_app(
     async def _lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         owns_http_client = upstream_client is None
         if owns_http_client:
-            active_http_client = httpx.AsyncClient(
+            active_http_client = _build_upstream_async_client(
                 timeout=cfg.default_timeout_seconds,
                 limits=upstream_limits,
-                follow_redirects=False,
             )
         else:
             active_http_client = upstream_client

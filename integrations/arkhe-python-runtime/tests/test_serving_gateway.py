@@ -10,6 +10,7 @@ import hmac
 import json
 import logging
 import re
+import socket
 import struct
 import zlib
 from collections.abc import AsyncIterator
@@ -63,6 +64,8 @@ from arkhe_serving_gateway import (
     create_serving_gateway_app,
     derive_serving_epistemic_state,
 )
+from arkhe_serving_gateway.contracts import validate_upstream_url
+from arkhe_serving_gateway.gateway import _build_upstream_async_client
 from pydantic import ValidationError
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -1613,12 +1616,17 @@ def test_serving_gateway_fail_closed_auth_ws_and_job_tenant_isolation() -> None:
     with pytest.raises(ValueError, match="FAIL_CLOSED"):
         create_serving_gateway_app()
 
-    # 2) Validação de URLs upstream rejeita metadados/link-local, credenciais embutidas e esquemas não-HTTP(S).
+    # 2) Validação de URLs upstream rejeita metadados/link-local/IMDS IPv6, redes privadas/CGNAT/ULA, credenciais embutidas e esquemas não-HTTP(S).
     bad_urls = [
         "http://169.254.169.254/latest/meta-data/",
         "http://169.254.10.20:8000",
         "http://[fe80::1]:8000",
         "http://[::ffff:169.254.169.254]:8000",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[::ffff:10.0.0.1]:8000",
+        "http://100.64.0.1:8000",
+        "http://10.0.0.1:8000",
+        "http://[fd12:3456:789a::1]:8000",
         "http://metadata.google.internal",
         "http://0.0.0.0:8000",
         "http://user:pass@vllm.local:8000",
@@ -1633,6 +1641,28 @@ def test_serving_gateway_fail_closed_auth_ws_and_job_tenant_isolation() -> None:
             GatewayConfig(ollama_base_url=bad_url, api_bearer_token="tok-ok")
         with pytest.raises(ValueError, match="FAIL_CLOSED"):
             GatewayConfig(arkhe_ask_url=bad_url, api_bearer_token="tok-ok")
+
+    # Opt-in explícito allow_private_upstreams=True libera RFC1918/CGNAT/ULA internos,
+    # mas NUNCA libera IMDS IPv4 (169.254.169.254) nem AWS IPv6 IMDS (fd00:ec2::254).
+    private_cfg = GatewayConfig(
+        vllm_base_url="http://10.0.0.5:8000",
+        ollama_base_url="http://100.64.0.1:11434",
+        arkhe_ask_url="http://[fd12:3456:789a::1]:8080",
+        api_bearer_token="tok-ok",
+        allow_private_upstreams=True,
+    )
+    assert private_cfg.allow_private_upstreams is True
+    for always_blocked_imds in (
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fe80::1]:8000",
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            GatewayConfig(
+                vllm_base_url=always_blocked_imds,
+                api_bearer_token="tok-ok",
+                allow_private_upstreams=True,
+            )
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -5339,3 +5369,113 @@ def test_serving_gateway_ast_forbids_permissive_json_calls() -> None:
         "Chamadas JSON permissivas proibidas (F0.1) em arkhe_serving_gateway:\n"
         + "\n".join(violations)
     )
+
+
+def test_serving_gateway_blocks_dns_rebinding_to_imds_and_ignores_http_proxy_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejeita DNS rebinding para AWS IPv6/IPv4 IMDS e garante trust_env=False ignorando HTTP_PROXY."""
+    for target_ip, family in (
+        ("fd00:ec2::254", socket.AF_INET6),
+        ("169.254.169.254", socket.AF_INET),
+    ):
+
+        def _fake_getaddrinfo(
+            host: str,
+            port: int,
+            *args: Any,
+            _ip: str = target_ip,
+            _family: int = family,
+            **kwargs: Any,
+        ) -> list[tuple[Any, ...]]:
+            _ = (host, args, kwargs)
+            sockaddr: tuple[Any, ...] = (
+                (_ip, port, 0, 0) if _family == socket.AF_INET6 else (_ip, port)
+            )
+            return [(_family, socket.SOCK_STREAM, 6, "", sockaddr)]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_upstream_url("http://rebind.internal.test:8000", resolve_dns=True)
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            validate_upstream_url(
+                "http://rebind.internal.test:8000",
+                allow_private=True,
+                resolve_dns=True,
+            )
+
+    def _fake_private_dns(host: str, port: int, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        _ = (host, args, kwargs)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.42", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_private_dns)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_upstream_url("http://cluster-vllm.internal:8000", resolve_dns=True)
+    assert (
+        validate_upstream_url(
+            "http://cluster-vllm.internal:8000",
+            allow_private=True,
+            resolve_dns=True,
+        )
+        == "http://cluster-vllm.internal:8000"
+    )
+
+    def _fake_dns_failure(host: str, port: int, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        _ = (host, port, args, kwargs)
+        raise socket.gaierror("Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_dns_failure)
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        validate_upstream_url("http://nonexistent.invalid:8000", resolve_dns=True)
+
+    # Garante que todos os clientes httpx.AsyncClient do gateway ignoram HTTP_PROXY/HTTPS_PROXY.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+    factory_client = _build_upstream_async_client(timeout=5.0)
+    verifier = ArkheAskCitationVerifier("http://127.0.0.1:8080")
+    proxy = UpstreamInferenceProxy(
+        vllm_base_url="http://127.0.0.1:8000",
+        ollama_base_url="http://127.0.0.1:11434",
+    )
+    stt = WhisperStreamingSttAdapter("http://127.0.0.1:9000")
+    tts = PiperStreamingTtsAdapter("http://127.0.0.1:9001")
+
+    created_clients = [
+        factory_client,
+        verifier._get_client(),
+        proxy._get_client(),
+        stt._get_client(),
+        tts._get_client(),
+    ]
+    try:
+        for client in created_clients:
+            assert client._trust_env is False
+            assert client.follow_redirects is False
+            assert not client._mounts
+
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                api_bearer_token="tok-proxy-env",
+            ),
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        with TestClient(app):
+            shared_client = app.state.shared_upstream_client
+            assert isinstance(shared_client, httpx.AsyncClient)
+            assert shared_client._trust_env is False
+            assert shared_client.follow_redirects is False
+            assert not shared_client._mounts
+    finally:
+
+        async def _close_all() -> None:
+            await factory_client.aclose()
+            await verifier.aclose()
+            await proxy.aclose()
+            await stt.aclose()
+            await tts.aclose()
+
+        asyncio.run(_close_all())
