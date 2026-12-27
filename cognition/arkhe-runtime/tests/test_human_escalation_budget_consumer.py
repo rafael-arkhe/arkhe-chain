@@ -31,6 +31,8 @@ from arkhe_runtime.fleet_quarantine import (
     HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
     HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
     HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+    HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+    HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
     HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
     DiscreteVerdict,
     HumanEscalationBudget,
@@ -91,6 +93,75 @@ def test_human_escalation_budget_rejects_non_int_and_invalid_bounds_inv_arkhe_02
             review_sla_ms=5_000,
             max_pending_reviews=0,
         )
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_delib_float:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            min_deliberation_ms=3_000.0,  # type: ignore[arg-type]
+        )
+    assert exc_delib_float.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    with pytest.raises(HumanEscalationBudgetError):
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            min_deliberation_ms=-1,
+        )
+
+    with pytest.raises(HumanEscalationBudgetError):
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            min_deliberation_ms=True,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_fatigue_zero:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            max_resolutions_per_reviewer_per_window=0,
+        )
+    assert exc_fatigue_zero.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    with pytest.raises(HumanEscalationBudgetError):
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            max_resolutions_per_reviewer_per_window=2.0,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(HumanEscalationBudgetError):
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=5_000,
+            max_resolutions_per_reviewer_per_window=False,  # type: ignore[arg-type]
+        )
+
+    base_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=4,
+        review_sla_ms=10_000,
+    )
+    guarded_budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=4,
+        review_sla_ms=10_000,
+        min_deliberation_ms=3_000,
+        max_resolutions_per_reviewer_per_window=2,
+        enforce_min_deliberation=True,
+    )
+    assert base_budget.to_dict()["enforce_min_deliberation"] is False
+    assert guarded_budget.to_dict()["enforce_min_deliberation"] is True
+    assert guarded_budget.to_dict()["min_deliberation_ms"] == 3_000
+    assert guarded_budget.to_dict()["max_resolutions_per_reviewer_per_window"] == 2
+    assert guarded_budget.canonical_digest() != base_budget.canonical_digest()
 
 
 def test_l10_coordinator_transitions_to_hold_on_window_budget_exhaustion_and_blocks_authority_token(
@@ -890,6 +961,96 @@ def test_authorize_stage_promotion_asi2_blocked_when_human_escalation_budget_exh
         escalation_now_unix_ms=now_sec * 1000 + 1_000,
     )
     assert controller.autonomy_stage is AutonomyStage.ASI_2
+
+
+def test_quarantine_controller_blocks_rubber_stamp_and_reviewer_fatigue(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor L10: bloqueia rubber-stamping (< min_deliberation_ms) e fadiga de revisor na janela."""
+    budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=5,
+        review_sla_ms=20_000,
+        max_pending_reviews=5,
+        min_deliberation_ms=3_000,
+        max_resolutions_per_reviewer_per_window=2,
+        enforce_min_deliberation=True,
+    )
+    tracker = HumanEscalationWindowTracker(budget)
+    controller = _make_l10_controller(tmp_path, tracker)
+
+    # 1. Registra escalação 1 e tenta resolver instantaneamente (0 ms) e abaixo do piso (500 ms).
+    d1 = controller.record_human_escalation("esc-rs-1", scope="fleet:act", now_unix_ms=120_000)
+    assert d1.allowed is True
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_instant:
+        controller.resolve_human_escalation(
+            "esc-rs-1", reviewer_id="human-ops-a", now_unix_ms=120_000
+        )
+    assert exc_instant.value.reason_code == HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+    assert controller.last_escalation_decision is not None
+    assert (
+        controller.last_escalation_decision.reason_code
+        == HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE
+    )
+    assert len(tracker.pending_escalations()) == 1
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_fast:
+        controller.resolve_human_escalation(
+            "esc-rs-1", reviewer_id="human-ops-a", now_unix_ms=120_500
+        )
+    assert exc_fast.value.reason_code == HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+    assert len(tracker.pending_escalations()) == 1
+
+    # 2. Após atingir o piso de deliberação (3_000 ms), a resolução é aceita e o L10 volta a NOMINAL.
+    resolved_1 = controller.resolve_human_escalation(
+        "esc-rs-1", reviewer_id="human-ops-a", now_unix_ms=123_000
+    )
+    assert resolved_1.is_resolved is True
+    assert resolved_1.reviewer_id == "human-ops-a"
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+    # 3. Segunda resolução pelo mesmo revisor na mesma janela ainda respeita o teto (2/2).
+    controller.record_human_escalation("esc-rs-2", scope="fleet:act", now_unix_ms=124_000)
+    resolved_2 = controller.resolve_human_escalation(
+        "esc-rs-2", reviewer_id="human-ops-a", now_unix_ms=127_000
+    )
+    assert resolved_2.is_resolved is True
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+    # 4. Terceira resolução pelo mesmo revisor na mesma janela excede o teto (2) -> OOD_HOLD fail-closed.
+    controller.record_human_escalation("esc-rs-3", scope="fleet:act", now_unix_ms=128_000)
+    with pytest.raises(HumanEscalationBudgetError) as exc_fatigue:
+        controller.resolve_human_escalation(
+            "esc-rs-3", reviewer_id="human-ops-a", now_unix_ms=131_000
+        )
+    assert exc_fatigue.value.reason_code == HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE
+    assert controller.ood_hold_state is OodHoldState.OOD_HOLD
+    assert controller.last_escalation_decision is not None
+    assert (
+        controller.last_escalation_decision.reason_code
+        == HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE
+    )
+    assert len(tracker.pending_escalations()) == 1
+
+    # 5. Rotação para outro revisor na mesma janela desbloqueia a escalação e restaura NOMINAL.
+    resolved_3 = controller.resolve_human_escalation(
+        "esc-rs-3", reviewer_id="human-ops-b", now_unix_ms=131_500
+    )
+    assert resolved_3.is_resolved is True
+    assert resolved_3.reviewer_id == "human-ops-b"
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+    # 6. Na próxima janela (180_000 -> window_id=3), o revisor original recupera a cota.
+    controller.record_human_escalation("esc-rs-4", scope="fleet:act", now_unix_ms=180_000)
+    resolved_4 = controller.resolve_human_escalation(
+        "esc-rs-4", reviewer_id="human-ops-a", now_unix_ms=183_000
+    )
+    assert resolved_4.is_resolved is True
+    assert controller.ood_hold_state is OodHoldState.NOMINAL
 
 
 def test_escalation_record_exposes_deliberation_ms_and_reviewer_load(tmp_path: Path) -> None:

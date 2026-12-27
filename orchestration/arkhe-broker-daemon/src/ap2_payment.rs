@@ -17,12 +17,19 @@ use crate::{
     daemon::BrokerEffectExecutor,
     kms::BrokerReceiptSigner,
     providers::ProviderAdapterRegistry,
-    queue::{LeasedBrokerJob, UncertainJob},
+    queue::{LeasedBrokerJob, PersistentRiskLedger, RiskReservationRequest, UncertainJob},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
     temporal_guard::{
         is_med2_blocking_status, DefaultTemporalReconciliationGuard, TemporalGuardDecision,
         TemporalReconciliationGuard,
     },
+};
+
+pub use crate::queue::{
+    PersistentRiskLedger as Ap2PersistentRiskLedger,
+    RiskExposureSnapshot as Ap2RiskExposureSnapshot,
+    RiskLedgerEntryStatus as Ap2RiskLedgerEntryStatus, RiskLedgerError as Ap2RiskLedgerError,
+    RiskReservationRequest as Ap2RiskReservationRequest,
 };
 use arkhe_barrier::MediatedGrant;
 use arkhe_core::{formal_proof::PaymentExecution, Digest32};
@@ -48,6 +55,10 @@ fn default_timeout_ms() -> u64 {
     15_000
 }
 
+fn default_cumulative_window_secs() -> u64 {
+    86_400
+}
+
 /// Host-only AP2 payment channel configuration held exclusively by `arkhe-broker-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +82,12 @@ pub struct Ap2PaymentChannel {
     pub allowed_currencies: Vec<String>,
     /// Maximum single payment amount in minor units.
     pub max_amount_minor: u64,
+    /// Teto opcional de exposição acumulada durável por `(channel_id, currency)` na janela configurada.
+    #[serde(default)]
+    pub max_cumulative_amount_minor: Option<u64>,
+    /// Duração da janela de exposição acumulada durável em segundos (padrão: 86.400s / 24h).
+    #[serde(default = "default_cumulative_window_secs")]
+    pub cumulative_window_secs: u64,
     /// Duração da janela deslizante em segundos para orçamento acumulado e velocidade.
     #[serde(default)]
     pub window_secs: u64,
@@ -445,6 +462,8 @@ struct BoundPaymentChannel {
     status_url: String,
     credential_secret: String,
     allowed_currencies: Vec<String>,
+    max_cumulative_amount_minor: Option<u64>,
+    cumulative_window_secs: u64,
     risk_budget: ChannelRiskBudget,
     client: reqwest::Client,
 }
@@ -541,6 +560,7 @@ fn unix_now_ns() -> i64 {
 pub struct Ap2PaymentExecutor {
     channels: BTreeMap<String, BoundPaymentChannel>,
     receipt_signer: Arc<dyn BrokerReceiptSigner>,
+    risk_ledger: Option<Arc<dyn PersistentRiskLedger>>,
 }
 
 impl Ap2PaymentExecutor {
@@ -560,6 +580,8 @@ impl Ap2PaymentExecutor {
             if network.trim().is_empty()
                 || ch.channel_id.trim().is_empty()
                 || ch.allowed_currencies.is_empty()
+                || ch.cumulative_window_secs == 0
+                || ch.max_cumulative_amount_minor == Some(0)
             {
                 return Err(format!(
                     "FAIL_CLOSED: invalid AP2 payment channel configuration for network '{network}'"
@@ -594,6 +616,8 @@ impl Ap2PaymentExecutor {
                     status_url,
                     credential_secret,
                     allowed_currencies: ch.allowed_currencies.clone(),
+                    max_cumulative_amount_minor: ch.max_cumulative_amount_minor,
+                    cumulative_window_secs: ch.cumulative_window_secs,
                     risk_budget: ChannelRiskBudget::new(ch.channel_id.clone(), risk_limits),
                     client,
                 },
@@ -602,7 +626,14 @@ impl Ap2PaymentExecutor {
         Ok(Self {
             channels,
             receipt_signer,
+            risk_ledger: None,
         })
+    }
+
+    /// Associa o [`PersistentRiskLedger`] durável do store do broker-daemon ao executor AP2.
+    pub fn with_risk_ledger(mut self, risk_ledger: Arc<dyn PersistentRiskLedger>) -> Self {
+        self.risk_ledger = Some(risk_ledger);
+        self
     }
 
     pub fn receipt_public_key(&self) -> [u8; 32] {
@@ -862,6 +893,14 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             }
         }
 
+        // Reserva exposição acumulada no store durável antes de acionar o trilho externo.
+        if channel.max_cumulative_amount_minor.is_some() && self.risk_ledger.is_none() {
+            return Err(format!(
+                "FAIL_CLOSED: canal AP2 '{}' exige PersistentRiskLedger para aplicar teto acumulado",
+                channel.channel_id
+            ));
+        }
+
         // Substitui a checagem isolada de teto por transação pelo avaliador composto
         // de orçamento de risco (teto por tx, janela deslizante, velocidade e drawdown)
         // com reserva pré-envio antes de qualquer POST ao trilho de liquidação.
@@ -871,6 +910,28 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             execution.amount_minor,
             now_unix,
         )?;
+
+        if let Some(risk_ledger) = &self.risk_ledger {
+            let max_cumulative_amount_minor =
+                channel.max_cumulative_amount_minor.unwrap_or(u64::MAX);
+            if let Err(e) = risk_ledger
+                .reserve_exposure(&RiskReservationRequest {
+                    tenant_id: job.tenant_id.clone(),
+                    requested_by: job.requested_by.clone(),
+                    channel_id: channel.channel_id.clone(),
+                    currency: execution.currency.clone(),
+                    operation_id: job.operation_id,
+                    amount_minor: execution.amount_minor,
+                    max_cumulative_amount_minor,
+                    window_seconds: channel.cumulative_window_secs,
+                    now_unix,
+                })
+                .await
+            {
+                channel.risk_budget.release(&reservation);
+                return Err(e.to_string());
+            }
+        }
 
         let op_hex = job.operation_id.to_hex();
         let rail_req = SettlementRailRequest {
@@ -926,6 +987,18 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             return Err("settlement rail returned empty rail_receipt_id".into());
         }
 
+        if let Some(risk_ledger) = &self.risk_ledger {
+            risk_ledger
+                .settle_exposure(
+                    &job.tenant_id,
+                    &channel.channel_id,
+                    &execution.currency,
+                    job.operation_id,
+                    &parsed.rail_receipt_id,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         channel.risk_budget.commit(&reservation)?;
 
         self.sign_payment_receipt(

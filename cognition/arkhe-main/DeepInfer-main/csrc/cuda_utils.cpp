@@ -23,10 +23,9 @@ static void direct_cuda_close_ipc_handle(void *ptr) {
 }
 
 size_t checked_round_up_page_size(size_t sz) {
-    constexpr size_t page_size = kCudaPageSize;
     TORCH_CHECK(sz > 0, "FAIL_CLOSED: round_up_page_size requires sz > 0, got ", sz);
-    TORCH_CHECK(sz <= std::numeric_limits<size_t>::max() - (page_size - 1), "FAIL_CLOSED: round_up_page_size overflow for sz=", sz);
-    return ((sz + page_size - 1) / page_size) * page_size;
+    TORCH_CHECK(sz <= kMaxAllocBytes, "FAIL_CLOSED: round_up_page_size overflow for sz=", sz, " (max=", kMaxAllocBytes, ")");
+    return ((sz + kCudaPageSize - 1) / kCudaPageSize) * kCudaPageSize;
 }
 
 static size_t round_up_page_size(size_t sz) { return checked_round_up_page_size(sz); }
@@ -45,8 +44,8 @@ std::optional<torch::Tensor> import_ipc_tensor(py::bytes data) {
         TORCH_CHECK(size >= 0 && static_cast<size_t>(size) == sizeof(info), "FAIL_CLOSED: import_ipc_tensor invalid payload size: got ",
             size, ", expected ", sizeof(info));
         memcpy((void *)&info, buffer, sizeof(info));
-        TORCH_CHECK(info.nbytes > 0, "FAIL_CLOSED: import_ipc_tensor requires nbytes > 0, got ", info.nbytes);
     }
+    TORCH_CHECK(info.nbytes > 0, "FAIL_CLOSED: import_ipc_tensor requires nbytes > 0, got ", info.nbytes);
     cudaError_t result = cudaIpcOpenMemHandle(&ptr, info.handle, cudaIpcMemLazyEnablePeerAccess);
     if (result == cudaSuccess && ptr != nullptr) {
         LOG_INFO("opened CUDA memory IPC handle of size {} at {}", info.nbytes, ptr);
@@ -87,7 +86,9 @@ static void direct_cuda_free(void *ptr) {
 
 std::optional<torch::Tensor> alloc_tensor(ssize_t size) {
     TORCH_CHECK(size > 0, "FAIL_CLOSED: alloc_tensor requires size > 0, got ", size);
-    const size_t alloc_bytes = round_up_page_size(static_cast<size_t>(size));
+    const size_t raw_size = static_cast<size_t>(size);
+    TORCH_CHECK(raw_size <= kMaxAllocBytes, "FAIL_CLOSED: alloc_tensor size exceeds SIZE_MAX - 4095, got ", size);
+    const size_t alloc_bytes = round_up_page_size(raw_size);
     void *ptr = nullptr;
     CUresult result = cuMemAlloc(reinterpret_cast<CUdeviceptr *>(&ptr), alloc_bytes);
     if (result == CUDA_SUCCESS && ptr != nullptr) {
