@@ -296,6 +296,152 @@ class TestGpuRentalKit(unittest.TestCase):
         self.assertTrue(rec["verified"])
         self.assertEqual(len(rec["kernel_sha256"]), 64)
 
+    def test_tiled_matmul_cuda_and_triton_parity(self) -> None:
+        triton_path = REPO_ROOT / "ops" / "gpu" / "kernels" / "triton_matmul.py"
+        self.assertTrue(triton_path.is_file())
+        triton_src = triton_path.read_text(encoding="utf-8")
+        for token in (
+            "@triton.autotune",
+            "@triton.jit",
+            "BLOCK_SIZE_M",
+            "BLOCK_SIZE_N",
+            "BLOCK_SIZE_K",
+            "num_warps",
+            "num_stages",
+            "torch.matmul",
+            "a_mask",
+            "b_mask",
+            "c_mask",
+        ):
+            self.assertIn(token, triton_src)
+
+        # Valida fail-closed quando --require-gpu e exigido sem GPU disponivel
+        no_gpu_env = {
+            "gpu": {"available": False, "gpus": [], "reason": "sem GPU"},
+            "optional_runtimes": {"torch": False, "triton": False},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(runner.ValidationError):
+                runner.run_kernel_parity_suite(
+                    Path(tmp),
+                    m=129,
+                    n=131,
+                    k=67,
+                    require_gpu_backends=True,
+                    env=no_gpu_env,
+                )
+
+        # Se GPU + nvcc + torch + triton estiverem disponiveis, executa paridade real em GPU
+        real_env = runner.collect_environment(Path(tempfile.gettempdir()))
+        real_gpu = (
+            bool(real_env["gpu"]["available"])
+            and bool(runner.shutil.which("nvcc"))
+            and bool(real_env["optional_runtimes"].get("torch"))
+            and bool(real_env["optional_runtimes"].get("triton"))
+        )
+        if real_gpu:
+            with tempfile.TemporaryDirectory() as tmp:
+                suite = runner.run_kernel_parity_suite(
+                    Path(tmp),
+                    m=129,
+                    n=131,
+                    k=67,
+                    require_gpu_backends=True,
+                )
+            self.assertTrue(suite["gpu_kernels_verified"])
+            by_backend = {r["backend"]: r for r in suite["records"]}
+            self.assertLessEqual(by_backend["cuda"]["max_abs_err"], 1e-3)
+            self.assertLessEqual(by_backend["triton"]["max_abs_err"], 1e-3)
+            return
+
+        # Em CI CPU-only: valida referencia CPU real (M=129, N=131, K=67) + orquestracao CUDA e Triton
+        fake_gpu_env = {
+            "gpu": {
+                "available": True,
+                "gpus": [
+                    {
+                        "name": "NVIDIA A100",
+                        "driver_version": "550.54",
+                        "memory_total_mb": 40960,
+                        "compute_cap": "8.0",
+                    }
+                ],
+                "reason": "ok",
+            },
+            "optional_runtimes": {"torch": True, "triton": True},
+        }
+        fake_cuda = {
+            "schema": "arkhe-gpu-kernel-parity/v1",
+            "backend": "cuda",
+            "reference_backend": "cpu-ref",
+            "M": 129,
+            "N": 131,
+            "K": 67,
+            "tile_m": 32,
+            "tile_n": 32,
+            "tile_k": 32,
+            "shared_mem_bytes": 8448,
+            "atol": 1e-3,
+            "rtol": 1e-3,
+            "max_abs_err": 2.4e-5,
+            "tflops": 2.1,
+            "gb_s": 175.0,
+            "latency_ms": 0.11,
+            "verified": True,
+        }
+        fake_triton = {
+            "schema": "arkhe-gpu-kernel-parity/v1",
+            "backend": "triton",
+            "reference_backend": "torch",
+            "M": 129,
+            "N": 131,
+            "K": 67,
+            "tile_m": 64,
+            "tile_n": 64,
+            "tile_k": 32,
+            "shared_mem_bytes": 49152,
+            "atol": 1e-3,
+            "rtol": 1e-3,
+            "max_abs_err": 1.8e-5,
+            "tflops": 2.8,
+            "gb_s": 210.0,
+            "latency_ms": 0.082,
+            "verified": True,
+            "autotune_config": {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": 64,
+                "BLOCK_SIZE_K": 32,
+                "num_warps": 4,
+                "num_stages": 3,
+            },
+            "cuda_comparison": {
+                "cuda_latency_ms": 0.11,
+                "triton_latency_ms": 0.082,
+                "speedup_vs_cuda": 1.3415,
+            },
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner.shutil, "which", return_value="/usr/local/cuda/bin/nvcc"),
+            mock.patch.object(runner, "run_cuda_tiled_matmul_parity", return_value=fake_cuda),
+            mock.patch.object(runner, "run_triton_matmul_parity", return_value=fake_triton),
+        ):
+            suite = runner.run_kernel_parity_suite(
+                Path(tmp),
+                m=129,
+                n=131,
+                k=67,
+                require_gpu_backends=True,
+                env=fake_gpu_env,
+            )
+        self.assertTrue(suite["gpu_kernels_verified"])
+        by_backend = {r["backend"]: r for r in suite["records"]}
+        self.assertEqual(set(by_backend), {"cpu-ref", "cuda", "triton"})
+        for backend_name, rec in by_backend.items():
+            validated = runner.validate_kernel_parity_record(rec, require_verified=True)
+            self.assertLessEqual(validated["max_abs_err"], 1e-3, msg=backend_name)
+            self.assertEqual((validated["M"], validated["N"], validated["K"]), (129, 131, 67))
+
 
 if __name__ == "__main__":
     unittest.main()

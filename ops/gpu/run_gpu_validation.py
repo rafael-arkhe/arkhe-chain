@@ -507,10 +507,29 @@ def run_triton_matmul_parity(
     cuda_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Executa o kernel Triton triton_matmul.py e valida paridade contra PyTorch e CUDA."""
-    del m, n, k, seed, atol, rtol, cuda_result
     if not TRITON_KERNEL_PATH.is_file():
         raise ValidationError(f"kernel Triton nao encontrado: {TRITON_KERNEL_PATH}")
-    raise ValidationError("executor Triton ainda nao integrado neste commit de contrato")
+    spec = importlib.util.spec_from_file_location("arkhe_triton_matmul", TRITON_KERNEL_PATH)
+    if spec is None or spec.loader is None:
+        raise ValidationError(f"nao foi possivel carregar modulo Triton: {TRITON_KERNEL_PATH}")
+    triton_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(triton_mod)
+    try:
+        record = triton_mod.run_triton_parity(
+            m,
+            n,
+            k,
+            seed=seed,
+            atol=atol,
+            rtol=rtol,
+            cuda_result=cuda_result,
+        )
+    except (RuntimeError, ValueError) as exc:
+        raise ValidationError(f"falha na execucao do kernel Triton: {exc}") from exc
+    if not isinstance(record, dict) or record.get("backend") != "triton":
+        raise ValidationError("saida do kernel Triton invalida ou com backend inesperado")
+    record["kernel_sha256"] = sha256_file(TRITON_KERNEL_PATH)
+    return validate_kernel_parity_record(record, require_verified=True)
 
 
 def run_kernel_parity_suite(

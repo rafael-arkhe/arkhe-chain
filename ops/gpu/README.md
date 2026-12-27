@@ -12,7 +12,9 @@ Este diretório prepara o `rafael-arkhe/arkhe-chain` para ser testado de forma *
 | [`Dockerfile.gpu`](Dockerfile.gpu) | Imagem CUDA 12.4.1 runtime + Python 3 + usuário não-root (`arkhe`, UID `10001`), sem segredos nem pesos |
 | [`docker-compose.gpu.yml`](docker-compose.gpu.yml) | Execução isolada com `read_only: true`, `no-new-privileges:true`, reserva de GPU e mounts separados para `/models` e `/output` |
 | [`gpu-eval-manifest.example.json`](gpu-eval-manifest.example.json) | Manifesto declarativo de orçamento (`max_tokens`, `output_cap`, `max_wall_clock_seconds`), VRAM mínima e digest esperado dos pesos |
-| [`run_gpu_validation.py`](run_gpu_validation.py) | Runner stdlib com modos `probe`, `dry-run` e `run`, emitindo `environment.json`, `run-summary.json` e `MANIFEST.sha256` |
+| [`run_gpu_validation.py`](run_gpu_validation.py) | Runner stdlib com modos `probe`, `dry-run`, `run` e `kernel-parity` (`arkhe-gpu-kernel-parity/v1`), emitindo `environment.json`, `run-summary.json`, `kernel-parity.json` e `MANIFEST.sha256` |
+| [`kernels/tiled_matmul.cu`](kernels/tiled_matmul.cu) | Kernel CUDA Stage 2 (`TILE=32`, `__shared__ float As[32][33]` / `Bs[32][33]`, leitura coalescente por *warp*, `__syncthreads()` fora de ramos divergentes e guarda `row < M && col < N`) |
+| [`kernels/triton_matmul.py`](kernels/triton_matmul.py) | Kernel Triton Stage 2 com `@triton.autotune` + `@triton.jit`, mascaramento de borda e comparação de latência/paridade contra `torch.matmul` e CUDA |
 | [`ocioso_runner.py`](ocioso_runner.py) | Adaptador stdlib *fail-closed* para a API do [Ocioso](https://ocioso.genesisinnovation.io/docs) (`GET /api/gpus`, `POST /api/tarefas/orcamento`, `POST /api/tarefas` com confirmação explícita de preço e log + `MANIFEST.sha256` local) |
 
 ## 1.1 Uso rápido via Ocioso (`ocioso_runner.py`)
