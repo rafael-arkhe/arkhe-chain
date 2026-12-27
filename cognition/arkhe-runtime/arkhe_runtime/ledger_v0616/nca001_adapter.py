@@ -30,6 +30,7 @@ from .contracts import (
     NCA001GateStatus,
     NCA001SignedGateReport,
     PrincipalSignerProtocol,
+    V0617ManifestFailureReason,
 )
 from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
@@ -64,7 +65,21 @@ def write_v0617_sha256_manifest(evidence_root: str) -> str:
 
 
 def verify_v0617_sha256_manifest(evidence_root: str) -> dict[str, str]:
-    """Verifica cada entrada de `MANIFEST.sha256` contra o conteúdo em disco (fail-closed)."""
+    """Verifica `MANIFEST.sha256` contra `evidence_root` em modo estritamente fail-closed (`M1–M24` / `G11`).
+
+    Contrato de interface e razões canônicas de falha (`V0617ManifestFailureReason`):
+      - `PATH_TRAVERSAL`: caminho absoluto, segmento `..`, caractere nulo ou escape fora de `evidence_root`.
+      - `SYMLINK_REJECTED`: symlink detectado na raiz, no manifesto, em componente intermediário ou em arquivo alvo/diretório.
+      - `INVALID_SHA256_FORMAT`: digest que não satisfaz `is_hex64(digest)` (64 dígitos hexadecimais minúsculos).
+      - `DUPLICATE_ENTRY`: mesmo caminho relativo normalizado listado mais de uma vez no manifesto.
+      - `UNMANIFESTED_EXTRA_FILE`: arquivo regular presente em `evidence_root` (exceto `MANIFEST.sha256`) ausente do manifesto.
+      - `MISSING_FILE`: arquivo listado no manifesto ausente em disco ou que não é arquivo regular.
+      - `DIGEST_MISMATCH`: divergência entre o SHA-256 calculado em disco e o digest declarado no manifesto.
+
+    Retorna o mapeamento canônico `{caminho_relativo_normalizado: sha256_hex}` quando a bijeção
+    e todos os digests são válidos; caso contrário, levanta `IntegrityError` contendo o código
+    correspondente de `V0617ManifestFailureReason`.
+    """
     mf_path = os.path.join(evidence_root, "MANIFEST.sha256")
     if not os.path.isfile(mf_path):
         raise IntegrityError("V0617_MANIFEST_MISSING")
@@ -502,6 +517,7 @@ class NCA001LedgerAdapter:
 
 __all__ = [
     "NCA001LedgerAdapter",
+    "V0617ManifestFailureReason",
     "evaluate_platform_lock_matrix",
     "verify_signed_nca001_report",
     "verify_v0617_sha256_manifest",
