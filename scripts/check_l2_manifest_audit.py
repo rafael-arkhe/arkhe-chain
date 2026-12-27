@@ -312,6 +312,7 @@ def run_permutation_composition_benchmark(
     if not cases:
         raise ValueError("Lista de casos de composição de permutação não pode ser vazia.")
     passed = 0
+    seen_case_ids: set[str] = set()
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
             raise ValueError(f"Caso #{idx} deve ser um objeto JSON.")
@@ -320,8 +321,13 @@ def run_permutation_composition_benchmark(
             raise ValueError(
                 f"Caso #{idx} contém campos não permitidos: {', '.join(extra_case_keys)}."
             )
-        if not _is_non_empty_str(case.get("case_id")):
+        case_id_raw = case.get("case_id")
+        if not _is_non_empty_str(case_id_raw):
             raise ValueError(f"Caso #{idx} exige `case_id` string não vazia.")
+        case_id = case_id_raw.strip()
+        if case_id in seen_case_ids:
+            raise ValueError(f"Caso #{idx} contém `case_id` duplicado: {case_id!r}.")
+        seen_case_ids.add(case_id)
         perms = case.get("permutations")
         predicted = case.get("predicted")
         if not isinstance(perms, list) or len(perms) != sequence_length:
@@ -577,6 +583,19 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                     ),
                 )
             )
+    elif expressivity_class == ExpressivityClass.HYBRID_EXPLICIT_STATE.value and not (
+        uses_tools or uses_memory
+    ):
+        violations.append(
+            L2ManifestAuditViolation(
+                ERR_HYBRID_CLASS_REQUIRED,
+                source,
+                (
+                    "ARCH-G1: `expressivity_class='HYBRID_EXPLICIT_STATE'` exige "
+                    "`uses_external_tools=true` ou `uses_external_memory=true`."
+                ),
+            )
+        )
 
     # ARCH-G2: benchmark determinístico de composição de permutação
     perm_result: PermutationBenchmarkResult | None = None
@@ -718,6 +737,20 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                     verdict=PermutationVerdict.OUT_OF_CLASS.value,
                 )
             )
+        if expressivity_class == ExpressivityClass.NC1.value and (
+            claims_solves is False or declared_verdict == PermutationVerdict.OUT_OF_CLASS.value
+        ):
+            violations.append(
+                L2ManifestAuditViolation(
+                    ERR_PERMUTATION_VERDICT_MISMATCH,
+                    source,
+                    (
+                        "ARCH-G2 [OUT_OF_CLASS]: modelo declarado como `NC1` não pode declarar "
+                        "`claims_solves=false` ou `verdict='OUT_OF_CLASS'` em composição de permutação."
+                    ),
+                    verdict=PermutationVerdict.OUT_OF_CLASS.value,
+                )
+            )
 
         if valid_perm_header:
             assert isinstance(group, str)
@@ -800,6 +833,7 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
             )
         )
     else:
+        seen_benchmark_ids: set[str] = set()
         for idx, entry in enumerate(neg_benchmarks):
             if not isinstance(entry, dict):
                 violations.append(
@@ -831,15 +865,34 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                             f"ARCH-G2: `negative_benchmarks[{idx}].{field}` obrigatório e não vazio.",
                         )
                     )
+            benchmark_id_raw = entry.get("benchmark_id")
+            if _is_non_empty_str(benchmark_id_raw):
+                benchmark_id = benchmark_id_raw.strip()
+                if benchmark_id in seen_benchmark_ids:
+                    violations.append(
+                        L2ManifestAuditViolation(
+                            ERR_NEGATIVE_BENCHMARK_INVALID,
+                            source,
+                            (
+                                f"ARCH-G2: `negative_benchmarks[{idx}].benchmark_id` duplicado: "
+                                f"{benchmark_id!r}."
+                            ),
+                        )
+                    )
+                else:
+                    seen_benchmark_ids.add(benchmark_id)
             measured = entry.get("measured_accuracy")
             max_claimed = entry.get("max_claimed_accuracy")
             verdict = entry.get("verdict")
-            if not _is_finite_number(measured) or not (0.0 <= float(measured) <= 1.0):
+            if not _is_finite_number(measured) or not (0.0 <= float(measured) < 1.0):
                 violations.append(
                     L2ManifestAuditViolation(
                         ERR_NEGATIVE_BENCHMARK_INVALID,
                         source,
-                        f"ARCH-G2: `negative_benchmarks[{idx}].measured_accuracy` deve estar em [0.0, 1.0].",
+                        (
+                            f"ARCH-G2: `negative_benchmarks[{idx}].measured_accuracy` deve estar em "
+                            "[0.0, 1.0) (falha empírica obrigatória)."
+                        ),
                     )
                 )
             if not _is_finite_number(max_claimed) or not (0.0 <= float(max_claimed) <= 1.0):
