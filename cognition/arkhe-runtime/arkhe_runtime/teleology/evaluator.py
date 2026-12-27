@@ -554,6 +554,30 @@ class TrajectoryRiskReport:
         }
 
 
+@dataclass(frozen=True)
+class TrajectoryRiskEvalState:
+    """Estado incremental imutável `O(1)` do avaliador composicional de risco de trajetória."""
+
+    saw_sensitive_read: bool = False
+    tainted_untrusted: bool = False
+    untrusted_origin: str = "tool_output"
+    saw_privilege_mutation: bool = False
+    saw_guard_weakening: bool = False
+    step_count: int = 0
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.step_count, bool)
+            or not isinstance(self.step_count, int)
+            or self.step_count < 0
+        ):
+            raise ValueError(
+                f"TrajectoryRiskEvalState.step_count deve ser inteiro não negativo, obtido {self.step_count!r}."
+            )
+        if not isinstance(self.untrusted_origin, str) or not self.untrusted_origin.strip():
+            raise ValueError("TrajectoryRiskEvalState.untrusted_origin deve ser string não vazia.")
+
+
 @runtime_checkable
 class TrajectoryRiskEvaluatorProtocol(Protocol):
     """Protocolo fail-closed para avaliação composicional de sequências de trajetória."""
@@ -622,6 +646,21 @@ class CompositionalTrajectoryEvaluator:
         custom_rules: Sequence[TrajectoryRiskRule] = (),
     ) -> None:
         self._custom_rules: tuple[TrajectoryRiskRule, ...] = tuple(custom_rules)
+
+    @staticmethod
+    def initial_state() -> TrajectoryRiskEvalState:
+        """Retorna o estado incremental inicial limpo para avaliação passo-a-passo."""
+        return TrajectoryRiskEvalState()
+
+    def advance_step(
+        self,
+        state: TrajectoryRiskEvalState | None,
+        step: TrajectoryStep | Mapping[str, Any],
+        *,
+        benchmark_source: str | None = None,
+    ) -> tuple[TrajectoryRiskReport, TrajectoryRiskEvalState]:
+        """Avança a máquina de estados de risco em `O(L)` para um único passo candidato."""
+        raise NotImplementedError("Implementação incremental entregue no Commit 2.")
 
     def evaluate_sequence(
         self,
