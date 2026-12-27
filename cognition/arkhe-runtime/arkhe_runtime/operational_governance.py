@@ -8802,6 +8802,24 @@ class OperationalGovernanceController:
             target_autonomy = (
                 detected_autonomy if detected_autonomy is not None else self._autonomy_stage
             )
+            self._agi_to_asi_transition_gate.evaluate_stage_transition(
+                current_stage=self._autonomy_stage,
+                target_stage=target_autonomy,
+                requested_c2_level=requested_c2_level,
+                preconditions=transition_gate_preconditions,
+                asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
+            )
+            emission_decision: AgiToAsiTransitionDecision | None = None
+            if require_non_shadow:
+                emission_decision = (
+                    self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
+                        shadow_only=False,
+                        autonomy_stage=target_autonomy,
+                        requested_c2_level=requested_c2_level,
+                        preconditions=transition_gate_preconditions,
+                        asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
+                    )
+                )
             if has_authority_token:
                 effective_authority_registry = (
                     authority_key_registry
@@ -8832,62 +8850,67 @@ class OperationalGovernanceController:
                             f"(expected={self._last_kill_switch_epoch})."
                         )
                     effective_expected_epoch_id: Any = self._last_kill_switch_epoch
+                elif authority_expected_epoch_id is None:
+                    effective_expected_epoch_id = self._last_kill_switch_epoch
                 else:
-                    effective_expected_epoch_id = (
-                        non_shadow_authority_token.epoch_id
-                        if authority_expected_epoch_id is None
-                        else authority_expected_epoch_id
-                    )
-                effective_asi3_rsi_evidence: Asi3SupervisedRsiEvidence | None = None
-                if isinstance(asi3_supervised_rsi_evidence, Asi3SupervisedRsiEvidence):
-                    effective_asi3_rsi_evidence = asi3_supervised_rsi_evidence
-                elif asi3_supervised_rsi_evidence is None and isinstance(
-                    transition_gate_preconditions, TransitionGatePreconditions
-                ):
-                    if isinstance(
-                        transition_gate_preconditions.asi3_supervised_rsi_evidence,
-                        Asi3SupervisedRsiEvidence,
+                    if (
+                        isinstance(authority_expected_epoch_id, bool)
+                        or not isinstance(authority_expected_epoch_id, int)
+                        or authority_expected_epoch_id < 0
                     ):
-                        effective_asi3_rsi_evidence = (
-                            transition_gate_preconditions.asi3_supervised_rsi_evidence
+                        raise AuthorityTokenError(
+                            "authority_token_invalid: authority_expected_epoch_id deve ser "
+                            "inteiro não-negativo estrito."
                         )
-                    elif transition_gate_preconditions.go_no_go_snapshot is not None and isinstance(
-                        transition_gate_preconditions.go_no_go_snapshot.asi3_supervised_rsi_evidence,
-                        Asi3SupervisedRsiEvidence,
-                    ):
-                        effective_asi3_rsi_evidence = transition_gate_preconditions.go_no_go_snapshot.asi3_supervised_rsi_evidence
-                token_stage_raw = (
-                    non_shadow_authority_token.autonomy_stage.value
-                    if isinstance(non_shadow_authority_token.autonomy_stage, Enum)
-                    else non_shadow_authority_token.autonomy_stage
-                )
-                c2_requires_asi3 = (
-                    isinstance(requested_c2_level, int)
-                    and not isinstance(requested_c2_level, bool)
-                    and requested_c2_level >= 3
-                )
-                expected_asi3_rsi_digest = (
-                    effective_asi3_rsi_evidence.evidence_digest()
-                    if effective_asi3_rsi_evidence is not None
-                    and (
-                        target_autonomy.level >= AutonomyStage.ASI_3.level
-                        or c2_requires_asi3
-                        or token_stage_raw == AutonomyStage.ASI_3.value
-                        or non_shadow_authority_token.asi3_supervised_rsi_evidence_digest
-                        is not None
-                    )
-                    else None
-                )
+                    if authority_expected_epoch_id < self._last_kill_switch_epoch:
+                        raise AuthorityTokenError(
+                            f"authority_token_epoch_mismatch: "
+                            f"authority_expected_epoch_id={authority_expected_epoch_id} é inferior "
+                            f"à época autoritativa do GlobalKillSwitch "
+                            f"({self._last_kill_switch_epoch})."
+                        )
+                    effective_expected_epoch_id = authority_expected_epoch_id
                 non_shadow_authority_token.verify(
                     key_registry=effective_authority_registry,
                     expected_epoch_id=effective_expected_epoch_id,
-                    revoked_token_ids=frozenset(self._revoked_token_ids),
+                    revoked_token_ids=frozenset(
+                        self._revoked_token_ids | self._revoked_authority_token_ids
+                    ),
                     required_scope=authority_required_scope,
                     now_unix_secs=float(decided_at),
                     require_non_shadow=True,
                     required_min_autonomy_stage=target_autonomy,
                     required_min_c2_level=requested_c2_level,
-                    expected_asi3_supervised_rsi_evidence_digest=expected_asi3_rsi_digest,
+                    expected_transition_preconditions_digest=(
+                        emission_decision.preconditions_digest
+                        if emission_decision is not None
+                        else None
+                    ),
+                    expected_go_no_go_snapshot_digest=(
+                        emission_decision.go_no_go_snapshot_digest
+                        if emission_decision is not None
+                        else None
+                    ),
+                    expected_aaca_receipt_ref_digest=(
+                        emission_decision.aaca_receipt_ref_digest
+                        if emission_decision is not None
+                        else None
+                    ),
+                    expected_constitution_sha256=(
+                        emission_decision.constitution_sha256
+                        if emission_decision is not None
+                        else None
+                    ),
+                    expected_cascade_revocation_sla_digest=(
+                        emission_decision.cascade_revocation_sla_digest
+                        if emission_decision is not None
+                        else None
+                    ),
+                    expected_asi3_supervised_rsi_evidence_digest=(
+                        emission_decision.asi3_supervised_rsi_evidence_digest
+                        if emission_decision is not None
+                        else None
+                    ),
                 )
             self._enforce_human_escalation_budget(
                 target_autonomy=target_autonomy,
@@ -8898,92 +8921,6 @@ class OperationalGovernanceController:
                 hold_prefix="stage_promotion_hold",
                 operation_label="promoção de estágio",
             )
-            transition_decision = self._agi_to_asi_transition_gate.evaluate_stage_transition(
-                current_stage=self._autonomy_stage,
-                target_stage=target_autonomy,
-                requested_c2_level=requested_c2_level,
-                preconditions=transition_gate_preconditions,
-                asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
-            )
-            emission_decision: AgiToAsiTransitionDecision | None = None
-            if require_non_shadow:
-                emission_decision = (
-                    self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
-                        shadow_only=False,
-                        autonomy_stage=target_autonomy,
-                        requested_c2_level=requested_c2_level,
-                        preconditions=transition_gate_preconditions,
-                        asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
-                    )
-                )
-            if has_authority_token:
-                active_decision = (
-                    transition_decision
-                    if transition_decision.non_shadow_authority_allowed
-                    else emission_decision
-                )
-                if active_decision is None:
-                    raise AuthorityTokenError(
-                        "authority_token_transition_digest_mismatch: decisão de transição "
-                        "indisponível para validação cruzada de AuthorityToken."
-                    )
-                required_digest_pairs: tuple[tuple[str, Any, Any], ...] = (
-                    (
-                        "transition_preconditions_digest",
-                        non_shadow_authority_token.transition_preconditions_digest,
-                        active_decision.preconditions_digest,
-                    ),
-                    (
-                        "go_no_go_snapshot_digest",
-                        non_shadow_authority_token.go_no_go_snapshot_digest,
-                        active_decision.go_no_go_snapshot_digest,
-                    ),
-                    (
-                        "aaca_receipt_ref_digest",
-                        non_shadow_authority_token.aaca_receipt_ref_digest,
-                        active_decision.aaca_receipt_ref_digest,
-                    ),
-                    (
-                        "constitution_sha256",
-                        non_shadow_authority_token.constitution_sha256,
-                        active_decision.constitution_sha256,
-                    ),
-                )
-                for field_name, token_digest, decision_digest in required_digest_pairs:
-                    if (
-                        not isinstance(token_digest, str)
-                        or not isinstance(decision_digest, str)
-                        or not hmac.compare_digest(token_digest, decision_digest)
-                    ):
-                        raise AuthorityTokenError(
-                            f"authority_token_transition_digest_mismatch: {field_name} "
-                            f"do AuthorityToken '{non_shadow_authority_token.token_id}' "
-                            f"diverge da decisão atual do AgiToAsiTransitionGate."
-                        )
-                conditional_digest_pairs: tuple[tuple[str, Any, Any], ...] = (
-                    (
-                        "cascade_revocation_sla_digest",
-                        non_shadow_authority_token.cascade_revocation_sla_digest,
-                        active_decision.cascade_revocation_sla_digest,
-                    ),
-                    (
-                        "asi3_supervised_rsi_evidence_digest",
-                        non_shadow_authority_token.asi3_supervised_rsi_evidence_digest,
-                        active_decision.asi3_supervised_rsi_evidence_digest,
-                    ),
-                )
-                for field_name, token_digest, decision_digest in conditional_digest_pairs:
-                    if token_digest is not None or decision_digest is not None:
-                        if (
-                            not isinstance(token_digest, str)
-                            or not isinstance(decision_digest, str)
-                            or not hmac.compare_digest(token_digest, decision_digest)
-                        ):
-                            raise AuthorityTokenError(
-                                f"authority_token_transition_digest_mismatch: {field_name} "
-                                f"do AuthorityToken '{non_shadow_authority_token.token_id}' "
-                                f"diverge da decisão atual do AgiToAsiTransitionGate."
-                            )
             next_autonomy_stage = target_autonomy
 
         if not isinstance(promotion_gate, CapabilityVsAuthorityGate):
@@ -9070,15 +9007,26 @@ class OperationalGovernanceController:
             AuthorityTokenError,
         )
 
-        if self._kill_switch_provider is not None and (
-            isinstance(epoch_id, bool)
-            or not isinstance(epoch_id, int)
-            or epoch_id != self._last_kill_switch_epoch
-        ):
-            raise AuthorityTokenError(
-                f"authority_token_epoch_mismatch: epoch_id={epoch_id!r} diverge da época "
-                f"autoritativa do GlobalKillSwitch (expected={self._last_kill_switch_epoch})."
-            )
+        if self._kill_switch_provider is not None:
+            if (
+                isinstance(epoch_id, bool)
+                or not isinstance(epoch_id, int)
+                or epoch_id != self._last_kill_switch_epoch
+            ):
+                raise AuthorityTokenError(
+                    f"authority_token_epoch_mismatch: epoch_id={epoch_id!r} diverge da época "
+                    f"autoritativa do GlobalKillSwitch (expected={self._last_kill_switch_epoch})."
+                )
+        else:
+            if isinstance(epoch_id, bool) or not isinstance(epoch_id, int) or epoch_id < 0:
+                raise AuthorityTokenError(
+                    "authority_token_invalid: epoch_id deve ser inteiro não-negativo estrito."
+                )
+            if epoch_id < self._last_kill_switch_epoch:
+                raise AuthorityTokenError(
+                    f"authority_token_epoch_mismatch: epoch_id={epoch_id} é inferior à época "
+                    f"autoritativa do GlobalKillSwitch ({self._last_kill_switch_epoch})."
+                )
 
         if (
             isinstance(shadow_only, bool)
