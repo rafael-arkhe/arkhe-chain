@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from arkhe_runtime.action_gate_client import (
     _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR,
     _EXECUTE_REQUEST_V2_SELECTOR,
@@ -3328,3 +3329,327 @@ def test_execute_action_with_bitllm_enforces_caution_without_stop_session_budget
     assert len(gateway_calls) == 1
     assert bitllm_exec_calls == ["inspect_nodes"]
     assert len(memory.v1_tripwire_log) == 4
+
+
+def test_execute_action_with_bitllm_blocks_advisory_only_client_and_per_call_registry() -> None:
+    """Guardrail #1 (fail-first): execute_action_with_bitllm bloqueia modelos ADVISORY_ONLY antes do gateway/executor."""
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
+        TERMINAL_STATE_G_FAIL,
+    )
+    from arkhe_runtime.model_artifact_manifest import AgencyThreshold
+
+    model_id = keccak256_hex(b"model:open-weight-bitllm-advisory-01")
+    gateway_calls: list[str] = []
+    bitllm_exec_calls: list[str] = []
+
+    class _ForbiddenGateway:
+        def infer_and_sign(self, **kwargs: Any) -> Any:
+            gateway_calls.append(str(kwargs.get("proposal_hash", "")))
+            raise AssertionError("gateway BitLLM não pode ser invocado para modelo ADVISORY_ONLY")
+
+    def _forbidden_bitllm_exec(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes, envelope: Any
+    ) -> Any:
+        bitllm_exec_calls.append(action)
+        raise AssertionError("bitllm_executor não pode ser invocado para modelo ADVISORY_ONLY")
+
+    class _AdvisoryOnlyRegistry:
+        def is_open_weight_advisory_only(self, candidate_model_id: str) -> bool:
+            return candidate_model_id == model_id
+
+        def model_weights_hash(self, candidate_model_id: str) -> str:
+            return keccak256_hex(f"weights:{candidate_model_id}".encode())
+
+    # 1. Bloqueio via flags de cliente (is_open_weight / allowed_interface / advisory_only_models).
+    for client_kwargs in (
+        {"is_open_weight": True},
+        {"allowed_interface": AgencyThreshold.ADVISORY_ONLY},
+        {"advisory_only_models": (model_id,)},
+        {"model_registry": _AdvisoryOnlyRegistry()},
+    ):
+        client = ActionGateClient(
+            model_id=model_id,
+            bitllm_gateway=_ForbiddenGateway(),  # type: ignore[arg-type]
+            bitllm_executor=_forbidden_bitllm_exec,
+            **client_kwargs,
+        )
+        receipt = client.execute_action_with_bitllm(
+            action="drain_hot_shard",
+            goal="ops_bitllm_advisory",
+            anchor="state:live",
+            telemetry={"cpu_usage": 0.2},
+            step_index=0,
+            seed=keccak256_hex(b"seed:bitllm-advisory-client"),
+        )
+        assert receipt.approved is False
+        assert receipt.reason_code == REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX
+        assert receipt.terminal_state == TERMINAL_STATE_G_FAIL
+        assert client._nonce == 0
+
+    # 2. Bloqueio via model_registry passado por chamada em execute_action_with_bitllm().
+    per_call_client = ActionGateClient(
+        model_id=model_id,
+        bitllm_gateway=_ForbiddenGateway(),  # type: ignore[arg-type]
+        bitllm_executor=_forbidden_bitllm_exec,
+    )
+    per_call_receipt = per_call_client.execute_action_with_bitllm(
+        action="drain_hot_shard",
+        goal="ops_bitllm_per_call_registry",
+        anchor="state:live",
+        telemetry={"cpu_usage": 0.2},
+        step_index=0,
+        seed=keccak256_hex(b"seed:bitllm-advisory-per-call"),
+        model_registry=_AdvisoryOnlyRegistry(),  # type: ignore[arg-type]
+    )
+    assert per_call_receipt.approved is False
+    assert per_call_receipt.reason_code == REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX
+    assert per_call_receipt.terminal_state == TERMINAL_STATE_G_FAIL
+    assert per_call_client._nonce == 0
+    assert gateway_calls == []
+    assert bitllm_exec_calls == []
+
+
+def test_execute_state_candidate_act_enforces_state_transition_open_weight_proof_gate() -> None:
+    """Guardrail #1 (fail-first): execute_state_candidate_act propaga STATE_TRANSITION e exige prova OW-G2."""
+    from arkhe_runtime.action_gate_client import (
+        CAP_PROOF_ENVELOPE,
+        REASON_AGENCY_THRESHOLD_DENIED,
+        TERMINAL_STATE_G_FAIL,
+        ActionType,
+        InMemoryModelWeightsRegistry,
+    )
+    from arkhe_runtime.autonomous_state_management import AsmDecisionKind, StateCandidateAct
+
+    sim = LocalActionGateSimulator()
+    weights_hash = keccak256_hex(b"weights:open-weight-asm-state-candidate")
+    registry = InMemoryModelWeightsRegistry({sim.model_id: weights_hash})
+    executor_calls: list[str] = []
+
+    def _tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> Any:
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        model_registry=registry,
+        executor=_tracking_executor,
+    )
+    candidate_act = StateCandidateAct.build(
+        act_id="asm-ow-g2-state-001",
+        decision_kind=AsmDecisionKind.RETIRE,
+        state_id="st-ow-g2-1",
+        goal="asm:retire_stale_state",
+        anchor_state="anchor:asm:0",
+        step_index=0,
+        uncertainty=0.1,
+        relevance=0.2,
+        rationale="aposentar estado obsoleto",
+        proposed_state_digest="a" * 64,
+    )
+
+    # Sem CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE: deve falhar fechado com REASON_AGENCY_THRESHOLD_DENIED.
+    rejected = client.execute_state_candidate_act(candidate_act)
+    assert rejected.approved is False
+    assert rejected.reason_code == REASON_AGENCY_THRESHOLD_DENIED
+    assert rejected.terminal_state == TERMINAL_STATE_G_FAIL
+    assert executor_calls == []
+    assert client._nonce == 0
+
+    # Com CAP_PROOF_ENVELOPE explícito: aprovado e registrado com ActionType.STATE_TRANSITION.
+    approved = client.execute_state_candidate_act(
+        candidate_act,
+        capability_flags=CAP_PROOF_ENVELOPE,
+    )
+    assert approved.approved is True
+    assert approved.action_type == int(ActionType.STATE_TRANSITION)
+    assert executor_calls == ["ASM:RETIRE:st-ow-g2-1"]
+    assert client._nonce == 1
+
+
+@pytest.mark.parametrize(
+    "entry_point",
+    [
+        "execute_action",
+        "execute_action_with_bitllm",
+        "execute_state_transition",
+        "submit_asm_candidate_act",
+        "execute_state_candidate_act",
+    ],
+)
+def test_all_five_action_gate_entry_points_enforce_unified_open_weight_pre_exec_gates(
+    entry_point: str,
+) -> None:
+    """Guardrail #1 (parametrizado): todos os 5 pontos de entrada de ActionGateClient enforçam OW-G1..G3."""
+    from arkhe_runtime.action_gate_client import (
+        REASON_AGENCY_THRESHOLD_DENIED,
+        REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
+        REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+        TERMINAL_STATE_G_FAIL,
+        ActionType,
+        AsmCandidateAct,
+        AsmTransitionKind,
+        InMemoryModelWeightsRegistry,
+    )
+    from arkhe_runtime.autonomous_state_management import AsmDecisionKind, StateCandidateAct
+    from arkhe_runtime.model_artifact_manifest import (
+        AgencyThreshold,
+        AllowedInterface,
+        OpenWeightBundleSpec,
+        compute_weights_sha256,
+    )
+    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
+
+    model_id = keccak256_hex(f"model:ow-unified:{entry_point}".encode())
+    weights_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-ow-unified-5-entry"
+    weights_sha = compute_weights_sha256(weights_bytes)
+    weights_hash32 = keccak256_hex(weights_bytes)
+    exec_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-unified@cafe1234",
+        integrity_hash=weights_sha,
+        allowed_interface=AllowedInterface.EXECUTABLE_WITH_TEE,
+    )
+
+    executor_calls: list[str] = []
+    gateway_calls: list[str] = []
+    bitllm_exec_calls: list[str] = []
+
+    def _forbidden_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> Any:
+        executor_calls.append(action)
+        raise AssertionError(f"executor não pode ser invocado em {entry_point} sob bloqueio OW")
+
+    class _ForbiddenGateway:
+        def infer_and_sign(self, **kwargs: Any) -> Any:
+            gateway_calls.append(str(kwargs.get("proposal_hash", "")))
+            raise AssertionError(f"gateway não pode ser invocado em {entry_point} sob bloqueio OW")
+
+    def _forbidden_bitllm_exec(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes, envelope: Any
+    ) -> Any:
+        bitllm_exec_calls.append(action)
+        raise AssertionError(
+            f"bitllm_executor não pode ser invocado em {entry_point} sob bloqueio OW"
+        )
+
+    def _invoke(
+        client: ActionGateClient,
+        *,
+        agency_threshold: AgencyThreshold | None = None,
+        capability_flags: int | None = None,
+    ) -> Any:
+        if entry_point == "execute_action":
+            return client.execute_action(
+                action="run_tool_ow",
+                goal="ow_unified_goal",
+                anchor="state:live",
+                telemetry={"cpu_usage": 0.1},
+                step_index=0,
+                action_type=ActionType.TOOL_CALL,
+                agency_threshold=agency_threshold,
+                capability_flags=capability_flags,
+            )
+        if entry_point == "execute_action_with_bitllm":
+            kwargs: dict[str, Any] = {
+                "action": "run_tool_ow",
+                "goal": "ow_unified_goal",
+                "anchor": "state:live",
+                "telemetry": {"cpu_usage": 0.1},
+                "step_index": 0,
+                "seed": keccak256_hex(b"seed:ow-unified"),
+                "action_type": ActionType.TOOL_CALL,
+                "agency_threshold": agency_threshold,
+            }
+            if capability_flags is not None:
+                kwargs["capability_flags"] = capability_flags
+            return client.execute_action_with_bitllm(**kwargs)
+        if entry_point == "execute_state_transition":
+            cand = AsmCandidateAct(
+                transition_kind=AsmTransitionKind.ASM_RETIRE,
+                target_keys=("wm:entry:ow-unified",),
+                rationale_digest=keccak256_hex(b"rationale:ow-unified"),
+                action_scope=keccak256_hex(b"scope:asm:ow-unified"),
+                causal_parents=(keccak256_hex(b"parent:ow-unified"),),
+            )
+            kwargs = {"step_index": 0}
+            if agency_threshold is not None:
+                kwargs["agency_threshold"] = agency_threshold
+            if capability_flags is not None:
+                kwargs["capability_flags"] = capability_flags
+            return client.execute_state_transition(cand, **kwargs)
+        if entry_point == "submit_asm_candidate_act":
+            slot_act = AsmSlotCandidateAct.build(
+                op="ASM_RETIRE",
+                target_slot_id="wm-slot-ow-unified",
+                rationale_tau="tau:ow_unified",
+            )
+            kwargs = {"step_index": 0, "agency_threshold": agency_threshold}
+            if capability_flags is not None:
+                kwargs["capability_flags"] = capability_flags
+            return client.submit_asm_candidate_act(slot_act, **kwargs)
+        if entry_point == "execute_state_candidate_act":
+            state_act = StateCandidateAct.build(
+                act_id="asm-ow-unified-001",
+                decision_kind=AsmDecisionKind.RETIRE,
+                state_id="st-ow-unified",
+                goal="ow_unified_goal",
+                anchor_state="state:live",
+                step_index=0,
+                uncertainty=0.1,
+                relevance=0.2,
+                rationale="teste unificado OW-G1..G3",
+                proposed_state_digest="b" * 64,
+            )
+            kwargs = {}
+            if agency_threshold is not None:
+                kwargs["agency_threshold"] = agency_threshold
+            if capability_flags is not None:
+                kwargs["capability_flags"] = capability_flags
+            return client.execute_state_candidate_act(state_act, **kwargs)
+        raise AssertionError(f"entry_point inesperado: {entry_point}")
+
+    # Gate 1 (OW-G1): modelo ADVISORY_ONLY rejeitado em todos os 5 pontos de entrada.
+    advisory_client = ActionGateClient(
+        model_id=model_id,
+        is_open_weight=True,
+        executor=_forbidden_executor,
+        bitllm_gateway=_ForbiddenGateway(),  # type: ignore[arg-type]
+        bitllm_executor=_forbidden_bitllm_exec,
+    )
+    r_g1 = _invoke(advisory_client)
+    assert r_g1.approved is False
+    assert r_g1.reason_code == REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX
+    assert r_g1.terminal_state == TERMINAL_STATE_G_FAIL
+    assert advisory_client._nonce == 0
+
+    # Gate 2 (OW-G2/OW-G3a): open_weight_bundle sem agency_threshold rejeitado em todos os 5 pontos de entrada.
+    bundle_client = ActionGateClient(
+        model_id=model_id,
+        open_weight_bundle=exec_bundle,
+        executor=_forbidden_executor,
+        bitllm_gateway=_ForbiddenGateway(),  # type: ignore[arg-type]
+        bitllm_executor=_forbidden_bitllm_exec,
+    )
+    r_g2 = _invoke(bundle_client, agency_threshold=None)
+    assert r_g2.approved is False
+    assert r_g2.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert r_g2.terminal_state == TERMINAL_STATE_G_FAIL
+    assert bundle_client._nonce == 0
+
+    # Gate 3 (OW-G2/OW-G3b): ModelRegistry com weights_hash + sem CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE.
+    registry_client = ActionGateClient(
+        model_id=model_id,
+        model_registry=InMemoryModelWeightsRegistry({model_id: weights_hash32}),
+        executor=_forbidden_executor,
+        bitllm_gateway=_ForbiddenGateway(),  # type: ignore[arg-type]
+        bitllm_executor=_forbidden_bitllm_exec,
+    )
+    r_g3 = _invoke(registry_client, capability_flags=0)
+    assert r_g3.approved is False
+    assert r_g3.reason_code == REASON_AGENCY_THRESHOLD_DENIED
+    assert r_g3.terminal_state == TERMINAL_STATE_G_FAIL
+    assert registry_client._nonce == 0
+
+    assert executor_calls == []
+    assert gateway_calls == []
+    assert bitllm_exec_calls == []
+
