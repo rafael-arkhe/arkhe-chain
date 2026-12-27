@@ -70,6 +70,8 @@ from specs import SPECS  # noqa: E402
 DOM_SPEC = b"ARKHE/LEARN/SPEC/v1"
 DOM_ITEM = b"ARKHE/LEARN/ITEM/v1"
 DOM_ATTEMPT = b"ARKHE/LEARN/ATTEMPT/v1"
+DOM_CARD_STATE = b"ARKHE/LEARN/CARD_STATE/v1"
+DOM_FEYNMAN_CE = b"ARKHE/LEARN/FEYNMAN_CE/v1"
 CREATOR_KEY_ID = "arkhe:learn:creator:local"
 CONF_BUCKETS = (0.5, 0.7, 0.9, 1.0)
 CALIBRATION_TOLERANCE = 1e-4
@@ -88,6 +90,14 @@ def h(*parts):
 
 def canon(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _card_state_hash(card_state: dict) -> str:
+    return h(DOM_CARD_STATE, canon(card_state))
+
+
+def _feynman_counterexample_hash(feynman_ce) -> str:
+    return h(DOM_FEYNMAN_CE, canon(feynman_ce))
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +313,7 @@ def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
             reject_reason=reason,
             feynman_result=feynman_result,
         )
+        card_state_dict = card_state.to_dict()
 
         content = canon(
             {
@@ -314,6 +325,8 @@ def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
                 "nonce": nonce,
                 "gabarito": "correto" if item["correto"] else "incorreto",
                 "feynman_gate_passed": feynman_result.passed,
+                "card_state_hash": _card_state_hash(card_state_dict),
+                "feynman_counterexample_hash": _feynman_counterexample_hash(feynman_ce),
             }
         )
         state_id = h(content)
@@ -349,7 +362,7 @@ def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
                 "feynman_counterexample": feynman_ce,
                 "feynman_gate_passed": feynman_result.passed,
                 "feynman_gate_reason": feynman_result.reason,
-                "card_state": card_state.to_dict(),
+                "card_state": card_state_dict,
                 "node_id": node["node_id"],
             }
         )
@@ -396,12 +409,22 @@ def calibration(attempts):
 
 def build_retention_summary(bank, attempts, *, policy: str = "spaced"):
     """Monta o resumo deterministico de metodos de retencao da sessao."""
-    paradox_items = sum(1 for item in bank if item["tipo"] == "paradoxo_tensao")
+    del bank  # flags sao derivadas das evidencias efetivamente executadas na sessao
+    paradox_items = {a["item_id"] for a in attempts if a["tipo"] == "paradoxo_tensao"}
     retention_methods = {
-        "spaced_repetition": policy == "spaced",
-        "active_recall_falso_aprovado": True,
-        "feynman_gate": True,
-        "paradox_tension_exercises": paradox_items >= 2,
+        "spaced_repetition": policy == "spaced"
+        and any(
+            a["card_state"]["interval"] > 0 and a["card_state"]["due_step"] > a["k"]
+            for a in attempts
+        ),
+        "active_recall_falso_aprovado": any(
+            a["reject_reason"] == "falso_aprovado"
+            and a["card_state"]["last_error_kind"] == "falso_aprovado"
+            and a["card_state"]["falso_aprovado_count"] > 0
+            for a in attempts
+        ),
+        "feynman_gate": any(a["feynman_gate_passed"] for a in attempts),
+        "paradox_tension_exercises": len(paradox_items) >= 2,
     }
     active_count = sum(1 for active in retention_methods.values() if active)
     return {
@@ -527,6 +550,32 @@ def _calibration_matches(actual, expected, tol: float = CALIBRATION_TOLERANCE) -
     return True
 
 
+def _card_state_bound_valid(a, c) -> bool:
+    if not isinstance(a, dict) or not isinstance(c, dict):
+        return False
+    expected_hash = c.get("card_state_hash")
+    cs = a.get("card_state")
+    if not isinstance(expected_hash, str) or len(expected_hash) != 64 or not isinstance(cs, dict):
+        return False
+    return hmac.compare_digest(_card_state_hash(cs), expected_hash)
+
+
+def _feynman_counterexample_bound_valid(a, c) -> bool:
+    if not isinstance(a, dict) or not isinstance(c, dict):
+        return False
+    if "feynman_counterexample" not in a:
+        return False
+    expected_hash = c.get("feynman_counterexample_hash")
+    if not isinstance(expected_hash, str) or len(expected_hash) != 64:
+        return False
+    ce = a["feynman_counterexample"]
+    if ce is not None and not isinstance(ce, dict):
+        return False
+    if c.get("feynman_gate_passed") is True and not isinstance(ce, dict):
+        return False
+    return hmac.compare_digest(_feynman_counterexample_hash(ce), expected_hash)
+
+
 def _feynman_attempt_valid(a, c, acertou: bool) -> bool:
     if not isinstance(a, dict) or not isinstance(c, dict):
         return False
@@ -558,9 +607,38 @@ def _feynman_attempt_valid(a, c, acertou: bool) -> bool:
     return cs_consolidated is expected_consolidated
 
 
+def _derive_retention_flags(parsed_nodes, nodes, attempts) -> dict[str, bool]:
+    """Deriva as 4 flags de retencao exclusivamente dos nos verificados e estados selados."""
+    spaced_repetition = any(
+        _is_strict_int(a["card_state"].get("interval"))
+        and a["card_state"]["interval"] > 0
+        and _is_strict_int(a["card_state"].get("due_step"))
+        and a["card_state"]["due_step"] > a["k"]
+        for a in attempts
+    )
+    active_recall_falso_aprovado = any(
+        nd["reject_reason"] == "falso_aprovado"
+        and a["card_state"].get("last_error_kind") == "falso_aprovado"
+        and _is_strict_int(a["card_state"].get("falso_aprovado_count"))
+        and a["card_state"]["falso_aprovado_count"] > 0
+        for nd, a in zip(nodes, attempts)
+    )
+    feynman_gate = any(c["feynman_gate_passed"] for c, _commit, _acertou in parsed_nodes)
+    paradox_items = {
+        c["item_id"] for c, _commit, _acertou in parsed_nodes if c["tipo"] == "paradoxo_tensao"
+    }
+    return {
+        "spaced_repetition": spaced_repetition,
+        "active_recall_falso_aprovado": active_recall_falso_aprovado,
+        "feynman_gate": feynman_gate,
+        "paradox_tension_exercises": len(paradox_items) >= 2,
+    }
+
+
 def _retention_matches(
     actual,
     parsed_nodes,
+    nodes,
     attempts,
     *,
     policy=None,
@@ -568,13 +646,14 @@ def _retention_matches(
 ) -> bool:
     if not isinstance(actual, dict):
         return False
+    expected_flags = _derive_retention_flags(parsed_nodes, nodes, attempts)
     for method_key in RETENTION_METHOD_KEYS:
-        if not isinstance(actual.get(method_key), bool):
+        if actual.get(method_key) is not expected_flags[method_key]:
             return False
-    if policy is not None and actual["spaced_repetition"] is not (policy == "spaced"):
+    if policy is not None and expected_flags["spaced_repetition"] is not (policy == "spaced"):
         return False
 
-    expected_active_count = sum(1 for k in RETENTION_METHOD_KEYS if actual[k])
+    expected_active_count = sum(1 for active in expected_flags.values() if active)
     expected_total_count = len(RETENTION_METHOD_KEYS)
     expected_percent = round(100.0 * expected_active_count / expected_total_count, 1)
     expected_feynman_passed = sum(
@@ -773,16 +852,32 @@ def verify(
                 attempts_consistent = False
                 break
 
+    card_state_bound_ok = attempts_consistent and all(
+        _card_state_bound_valid(a, c)
+        for a, (c, _expected_commit, _acertou) in zip(attempts, parsed_nodes)
+    )
+    feynman_counterexample_bound_ok = attempts_consistent and all(
+        _feynman_counterexample_bound_valid(a, c)
+        for a, (c, _expected_commit, _acertou) in zip(attempts, parsed_nodes)
+    )
+
     if feynman_bijection_ok:
         feynman_bijection_ok = all(
             _feynman_attempt_valid(a, c, acertou)
             for a, (c, _expected_commit, acertou) in zip(attempts, parsed_nodes)
         )
 
-    if commits_ok and feynman_bijection_ok and len(parsed_nodes) == len(nodes):
+    if (
+        commits_ok
+        and feynman_bijection_ok
+        and card_state_bound_ok
+        and feynman_counterexample_bound_ok
+        and len(parsed_nodes) == len(nodes)
+    ):
         retention_recomputed_ok = _retention_matches(
             ovb.get("retention_methods"),
             parsed_nodes,
+            nodes,
             attempts,
             policy=ovb.get("policy"),
         )
@@ -805,6 +900,8 @@ def verify(
                 calibration_ok,
                 attempts_consistent,
                 feynman_bijection_ok,
+                card_state_bound_ok,
+                feynman_counterexample_bound_ok,
                 retention_recomputed_ok,
                 signature_ok,
             ]
@@ -825,8 +922,8 @@ def verify(
         "attempts_match_nodes": attempts_consistent,
         "attempts_bijection_ok": attempts_consistent,
         "feynman_bijection_ok": feynman_bijection_ok,
-        "card_state_bound_ok": True,
-        "feynman_counterexample_bound_ok": True,
+        "card_state_bound_ok": card_state_bound_ok,
+        "feynman_counterexample_bound_ok": feynman_counterexample_bound_ok,
         "retention_recomputed_ok": retention_recomputed_ok,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
