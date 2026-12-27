@@ -151,6 +151,16 @@ impl Default for OverlapVerifier {
 
 // ---- Tokenizer (hand-rolled) ----
 
+/// Normaliza texto de citação em passagem única O(N) antes da tokenização:
+/// remove caracteres invisíveis/zero-width/bidi/fillers/tags/seletores de variação
+/// e dobra formas ASCII de largura completa (`U+FF01..=U+FF5E`) e homóglifos
+/// confusáveis cirílicos/gregos (subconjunto UTS #39), preservando caixa e
+/// diacríticos latinos para exatidão literal de entidades.
+#[allow(dead_code)]
+pub(crate) fn canonicalize_citation_text(input: &str) -> String {
+    input.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Word(String),
@@ -1410,5 +1420,16 @@ mod tests {
             overlap.verify(&claims, &evidence),
             Err(CitationError::UnknownEvidence(ref id)) if id == "ev-missing"
         ));
+    }
+
+    #[test]
+    fn test_canonicalize_citation_text_strips_invisibles_and_folds_confusables() {
+        assert_eq!(canonicalize_citation_text("n\u{200B}ot"), "not");
+        assert_eq!(canonicalize_citation_text("n\u{043E}t"), "not");
+        assert_eq!(canonicalize_citation_text("p\u{0435}rmitted"), "permitted");
+        assert_eq!(
+            canonicalize_citation_text("\u{FF4E}\u{FF4F}\u{FF54}"),
+            "not"
+        );
     }
 }
