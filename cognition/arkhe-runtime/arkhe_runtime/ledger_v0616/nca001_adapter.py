@@ -23,10 +23,13 @@ from .contracts import (
     NCA001_GATE_IDS,
     NCA001_GATE_REPORT_SCHEMA,
     NCA001_REPORT_SIGN_DOMAIN,
+    NCA_001_CONTROLLED_PROFILE,
     POLICY_VERSION,
+    AntiRollbackPolicy,
     EpistemicPromotionStatus,
     FaultRecoveryStatus,
     IntegrityError,
+    MonotonicEpochWitnessProtocol,
     NCA001GateStatus,
     NCA001SignedGateReport,
     PrincipalSignerProtocol,
@@ -35,10 +38,14 @@ from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
     KernelFileLock,
     PrincipalSigner,
+    assert_safe_path_no_symlinks,
     canonical_bytes,
     canonical_json,
+    is_hex64,
+    is_nonneg_int,
     sha256_file,
     sha256_json,
+    strict_json_loads,
     validate_identifier,
     write_atomic_replace,
 )
@@ -239,6 +246,53 @@ def verify_signed_nca001_report(
     return computed_sha
 
 
+class FileMonotonicEpochWitness:
+    """Testemunha monotônica persistida em disco (`MonotonicEpochWitnessProtocol`) sem mocks."""
+
+    def __init__(
+        self,
+        witness_path: str,
+        allowed_root: str | None = None,
+        lock_timeout_sec: float = 5.0,
+    ) -> None:
+        self.witness_path = assert_safe_path_no_symlinks(
+            os.path.abspath(witness_path), allowed_root, "monotonic_witness_path"
+        )
+        self.lock_path = self.witness_path + ".lock"
+        self.lock_timeout_sec = lock_timeout_sec
+
+    def _read_epoch_unlocked(self) -> int:
+        if not os.path.exists(self.witness_path):
+            return 0
+        with open(self.witness_path, "rb") as fh:
+            doc = strict_json_loads(fh.read())
+        if not isinstance(doc, dict) or set(doc.keys()) != {"min_epoch", "last_registry_digest"}:
+            raise IntegrityError("CORRUPT_MONOTONIC_WITNESS_FILE")
+        epoch = doc["min_epoch"]
+        digest = doc["last_registry_digest"]
+        if not is_nonneg_int(epoch) or not is_hex64(digest):
+            raise IntegrityError("CORRUPT_MONOTONIC_WITNESS_FIELDS")
+        return epoch
+
+    def read_min_epoch(self) -> int:
+        with KernelFileLock(self.lock_path, self.lock_timeout_sec):
+            return self._read_epoch_unlocked()
+
+    def advance_epoch(self, new_epoch: int, registry_digest: str) -> None:
+        if not is_nonneg_int(new_epoch) or new_epoch < 1:
+            raise IntegrityError(f"INVALID_WITNESS_NEW_EPOCH ({new_epoch!r})")
+        if not is_hex64(registry_digest):
+            raise IntegrityError("INVALID_WITNESS_REGISTRY_DIGEST")
+        with KernelFileLock(self.lock_path, self.lock_timeout_sec):
+            current = self._read_epoch_unlocked()
+            if new_epoch <= current:
+                raise IntegrityError(
+                    f"WITNESS_NON_MONOTONIC_EPOCH (new={new_epoch} <= current={current})"
+                )
+            payload = {"min_epoch": new_epoch, "last_registry_digest": registry_digest}
+            write_atomic_replace(self.witness_path, canonical_bytes(payload))
+
+
 class NCA001LedgerAdapter:
     """Adaptador mínimo conectando `LedgerV0616` real a um ciclo controlado `NCA-001` (sem mocks)."""
 
@@ -248,6 +302,7 @@ class NCA001LedgerAdapter:
         signers: dict[str, PrincipalSigner],
         trust_store: AuthorityTrustStore,
         lock_timeout_sec: float = 5.0,
+        monotonic_witness: MonotonicEpochWitnessProtocol | None = None,
     ) -> None:
         self.workspace_dir = os.path.abspath(workspace_dir)
         os.makedirs(self.workspace_dir, exist_ok=True)
@@ -255,12 +310,25 @@ class NCA001LedgerAdapter:
         self.trust_store = trust_store
         self.lock_timeout_sec = lock_timeout_sec
         self.anchor_path = os.path.join(self.workspace_dir, "nca001_anchor_registry.json")
+        self.witness_path = os.path.join(self.workspace_dir, "nca001_monotonic_epoch_witness.json")
+        self.monotonic_witness: MonotonicEpochWitnessProtocol = (
+            monotonic_witness
+            if monotonic_witness is not None
+            else FileMonotonicEpochWitness(
+                self.witness_path,
+                allowed_root=self.workspace_dir,
+                lock_timeout_sec=self.lock_timeout_sec,
+            )
+        )
         self.anchor_service = AnchorAuthorityService(
             self.anchor_path,
             self.trust_store,
             authority_signer=self.signers["anchor"],
             allowed_root=self.workspace_dir,
             lock_timeout_sec=self.lock_timeout_sec,
+            monotonic_witness=self.monotonic_witness,
+            anti_rollback_policy=AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED,
+            deployment_profile=NCA_001_CONTROLLED_PROFILE,
         )
 
     def run_controlled_cycle(self, cycle_id: str) -> dict[str, Any]:
@@ -422,6 +490,10 @@ class NCA001LedgerAdapter:
             "ledger_id": ledger_id,
             "ledger_path": ledger_path,
             "anchor_path": self.anchor_path,
+            "witness_path": self.witness_path,
+            "witness_min_epoch": self.monotonic_witness.read_min_epoch(),
+            "anti_rollback_policy": self.anchor_service.anti_rollback_policy.value,
+            "deployment_profile": self.anchor_service.deployment_profile,
             "trust_store_path": ts_path,
             "arm_c_hypothesis_id": h_arm_c,
             "primary_hypothesis_id": h_primary,
@@ -501,6 +573,7 @@ class NCA001LedgerAdapter:
 
 
 __all__ = [
+    "FileMonotonicEpochWitness",
     "NCA001LedgerAdapter",
     "evaluate_platform_lock_matrix",
     "verify_signed_nca001_report",

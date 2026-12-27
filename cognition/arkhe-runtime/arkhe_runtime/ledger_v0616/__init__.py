@@ -118,6 +118,7 @@ from .ledger_v0616 import (
     validate_manifest_v0616,
 )
 from .nca001_adapter import (
+    FileMonotonicEpochWitness,
     NCA001LedgerAdapter,
     evaluate_platform_lock_matrix,
     verify_signed_nca001_report,
@@ -154,6 +155,7 @@ __all__ = [
     "FaultInjectedError",
     "FaultInjectionOutcome",
     "FaultRecoveryStatus",
+    "FileMonotonicEpochWitness",
     "H173_H184_CHECK_IDS",
     "IntegrityError",
     "KernelFileLock",

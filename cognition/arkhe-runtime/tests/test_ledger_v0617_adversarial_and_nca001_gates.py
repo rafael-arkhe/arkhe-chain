@@ -35,17 +35,21 @@ from arkhe_runtime.ledger_v0616 import (
     EVENT_SIGN_DOMAIN,
     H173_H184_CHECK_IDS,
     NCA001_GATE_IDS,
+    NCA_001_CONTROLLED_PROFILE,
     POLICY_VERSION,
     RESTRICTED_PROMOTION_STATUSES,
     AdjudicationError,
     AnchorAuthorityService,
+    AntiRollbackPolicy,
     AuthorityTrustStore,
     EpistemicPromotionStatus,
     FaultInjectedError,
     FaultRecoveryStatus,
+    FileMonotonicEpochWitness,
     IntegrityError,
     KernelFileLock,
     LedgerV0616,
+    MonotonicEpochWitnessProtocol,
     MultiKernelFileLock,
     NCA001AdapterProtocol,
     NCA001GateStatus,
@@ -983,14 +987,37 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
         str(tmp_path / "platform_matrix")
     )
 
-    # G7: Ciclo controlado NCA-001 sobre LedgerV0616 real (zero mocks)
+    # G7: Ciclo controlado NCA-001 sobre LedgerV0616 real + AnchorAuthorityService + MonotonicEpochWitnessProtocol (zero mocks)
     signers, ts = _make_real_pki()
     nca_ws = str(tmp_path / "nca001_cycle")
+
+    # Sem testemunha monotônica, perfil NCA_001_CONTROLLED deve falhar fechado
+    with pytest.raises(
+        IntegrityError, match="ANCHOR_EXTERNAL_WITNESS_REQUIRED_FOR_NCA_001_CONTROLLED"
+    ):
+        AnchorAuthorityService(
+            os.path.join(nca_ws, "no_witness_anchor.json"),
+            ts,
+            authority_signer=signers["anchor"],
+            allowed_root=nca_ws,
+            deployment_profile=NCA_001_CONTROLLED_PROFILE,
+        )
+
     adapter = NCA001LedgerAdapter(nca_ws, signers=signers, trust_store=ts)
     assert isinstance(adapter, NCA001AdapterProtocol)
+    assert isinstance(adapter.monotonic_witness, MonotonicEpochWitnessProtocol)
+    assert isinstance(adapter.monotonic_witness, FileMonotonicEpochWitness)
+    assert adapter.anchor_service.deployment_profile == NCA_001_CONTROLLED_PROFILE
+    assert (
+        adapter.anchor_service.anti_rollback_policy == AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED
+    )
 
     cycle_res = adapter.run_controlled_cycle("cycle01")
     assert cycle_res["no_mocks_verified"] is True
+    assert cycle_res["anti_rollback_policy"] == AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED.value
+    assert cycle_res["deployment_profile"] == NCA_001_CONTROLLED_PROFILE
+    assert cycle_res["witness_min_epoch"] >= 16
+    assert os.path.isfile(cycle_res["witness_path"])
     assert cycle_res["receipt_arm_c"]["all_pass"] is True
     assert cycle_res["receipt_primary"]["all_pass"] is True
     assert cycle_res["read_only_audit"]["verified"] is True
@@ -998,6 +1025,23 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
     assert cycle_res["event_count"] == 14
     assert os.path.isfile(cycle_res["ledger_path"])
     assert os.path.isfile(cycle_res["anchor_path"])
+
+    # Rollback de âncora contra testemunha monotônica persistida deve falhar fechado
+    reloaded_witness = FileMonotonicEpochWitness(cycle_res["witness_path"], allowed_root=nca_ws)
+    assert reloaded_witness.read_min_epoch() == cycle_res["witness_min_epoch"]
+    with pytest.raises(IntegrityError, match="WITNESS_NON_MONOTONIC_EPOCH"):
+        reloaded_witness.advance_epoch(cycle_res["witness_min_epoch"], "0" * 64)
+    stale_anchor_bytes = Path(cycle_res["anchor_path"]).read_bytes()
+    extra_led_path = os.path.join(nca_ws, "nca001_rollback_probe.jsonl")
+    register_new_ledger(extra_led_path, adapter.anchor_service, ledger_id="led-nca001-rb-probe")
+    advanced_anchor_bytes = Path(cycle_res["anchor_path"]).read_bytes()
+    write_atomic_replace(cycle_res["anchor_path"], stale_anchor_bytes)
+    with pytest.raises(IntegrityError, match="ANCHOR_ROLLBACK_DETECTED"):
+        adapter.anchor_service.load_verified_unlocked()
+    write_atomic_replace(cycle_res["anchor_path"], advanced_anchor_bytes)
+    assert adapter.anchor_service.load_verified_unlocked()["registry_epoch"] == (
+        reloaded_witness.read_min_epoch()
+    )
 
     # Montagem explícita de G1..G8
     gates: dict[str, NCA001GateStatus] = {
