@@ -190,7 +190,8 @@ class MuonOptimizer(torch.optim.Optimizer):
         defaults = dict(lr=lr, momentum=momentum, weight_decay=weight_decay)
         super().__init__(params, defaults)
 
-    def step(self, closure=None):
+    def step(self, closure: Optional[Callable[[], torch.Tensor]] = None) -> Optional[torch.Tensor]:
+        loss: Optional[torch.Tensor] = None
         for group in self.param_groups:
             lr, mom = group["lr"], group["momentum"]
             for p in group["params"]:
@@ -208,10 +209,19 @@ class MuonOptimizer(torch.optim.Optimizer):
                 p.data.add_(buf, alpha=-lr)
                 if group["weight_decay"] != 0:
                     p.data.add_(p.data, alpha=-lr * group["weight_decay"])
+        return loss
 
 
-class UBAScheduler(torch.optim.lr_scheduler._LRScheduler):
-    def __init__(self, optimizer, total_steps, phi=0.5, last_epoch=-1):
+class UBAScheduler(torch.optim.lr_scheduler.LRScheduler):
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        total_steps: int,
+        phi: float = 0.5,
+        last_epoch: int = -1,
+    ):
+        if total_steps <= 0:
+            raise ValueError(f"total_steps must be positive, got {total_steps}")
         self.total_steps, self.phi = total_steps, phi
         super().__init__(optimizer, last_epoch)
 
@@ -240,13 +250,36 @@ class TopologicalSparseTrainer:
     it resurrects the most important pruned weights to heal the topology.
     """
 
-    def __init__(self, model: nn.Module, config: TrainingConfig, seifert: SeifertFormMonitor):
+    def __init__(
+        self,
+        model: nn.Module,
+        config: TrainingConfig,
+        seifert: SeifertFormMonitor,
+        resurrection_quantile: float = 0.95,
+    ):
         self.model, self.config, self.seifert = model, config, seifert
         self.sparsity = config.sparsity_level
-        self.masks = {}
+        self.resurrection_quantile = resurrection_quantile
+        self.masks: dict[str, torch.Tensor] = {}
+        self.shadow_weights: dict[str, torch.Tensor] = {}
         for n, p in model.named_parameters():
             if p.dim() >= 2:
-                self.masks[n] = torch.ones_like(p) > self.sparsity
+                self.masks[n] = torch.ones_like(p, dtype=torch.bool)
+                self.shadow_weights[n] = p.detach().clone()
+
+    def device(self) -> torch.device:
+        """Return the primary device of the managed model parameters."""
+        param = next(self.model.parameters(), None)
+        return param.device if param is not None else torch.device("cpu")
+
+    def resurrection_scores(self, name: str, param: torch.Tensor) -> torch.Tensor:
+        """Score pruned connections by gradient magnitude, falling back to pre-mask shadow weights."""
+        pruned_mask = ~self.masks[name].to(param.device)
+        if param.grad is not None:
+            grad_scores = param.grad.detach().abs()
+            if bool((grad_scores[pruned_mask] > 0).any()):
+                return grad_scores
+        return self.shadow_weights[name].to(device=param.device, dtype=param.dtype).abs()
 
     def extract_graph(self) -> np.ndarray:
         for name, param in self.model.named_parameters():
