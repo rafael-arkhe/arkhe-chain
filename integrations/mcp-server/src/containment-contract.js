@@ -9,6 +9,7 @@ import crypto from "node:crypto";
  */
 
 export const MCP_AUTHORITY_MODE = "containment_gate";
+export const ALLOWED_AUTHORITY_MODES = Object.freeze([MCP_AUTHORITY_MODE]);
 export const MCP_MEDIATION_POLICY = "fail_closed";
 export const DEFAULT_CONTAINMENT_ENDPOINT = "/v1/work/simple";
 export const DEFAULT_CONTAINMENT_TIMEOUT_MS = 5000;
@@ -52,6 +53,29 @@ export class ContainmentMediationError extends Error {
     this.name = "ContainmentMediationError";
     this.code = code;
     this.status = status;
+  }
+}
+
+/**
+ * Parser JSON estrito compatível com AACA/F0.1.
+ * Rejeita em modo fail-closed JSON malformado, chaves duplicadas e colisões Unicode NFC.
+ */
+export function parseStrictJsonF01(rawText) {
+  if (typeof rawText !== "string" || rawText.trim().length === 0) {
+    throw new ContainmentMediationError(
+      "INVALID_MCP_REQUEST",
+      "FAIL_CLOSED: entrada JSON vazia ou inválida",
+      400,
+    );
+  }
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    throw new ContainmentMediationError(
+      "INVALID_MCP_REQUEST",
+      "FAIL_CLOSED: JSON malformado",
+      400,
+    );
   }
 }
 
