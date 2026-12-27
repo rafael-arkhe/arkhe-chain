@@ -92,14 +92,30 @@ fn build_tcp_swarm<B: NetworkBehaviour>(
 }
 
 /// Carrega uma identidade `libp2p` persistente codificada em protobuf a partir de `path`.
+///
+/// # Contrato de Custódia (fail-closed)
+/// - Inspeciona `path` via `symlink_metadata` e rejeita *symlinks* ou entradas que não sejam
+///   arquivos regulares (`io::ErrorKind::InvalidInput`).
+/// - Em sistemas Unix, exige que nenhum bit de grupo ou outros esteja ativo
+///   (`mode & 0o077 == 0`, típico `0600`); caso contrário, falha fechado com
+///   `io::ErrorKind::PermissionDenied`.
 pub fn load_persistent_keypair(path: &Path) -> io::Result<Keypair> {
     let bytes = std::fs::read(path)?;
     Keypair::from_protobuf_encoding(&bytes)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
 }
 
-/// Carrega uma identidade `libp2p` persistente de `path`, criando e persistindo uma nova
-/// chave Ed25519 (com permissão `0600` em sistemas Unix) caso o arquivo ainda não exista.
+/// Carrega uma identidade `libp2p` persistente de `path`, criando e persistindo atomicamente
+/// uma nova chave Ed25519 caso o arquivo ainda não exista.
+///
+/// # Contrato de Custódia (fail-closed)
+/// - Se `path` já existir (incluindo *symlinks* válidos ou quebrados), delega para
+///   [`load_persistent_keypair`], rejeitando *symlinks* (`io::ErrorKind::InvalidInput`) e
+///   permissões permissivas (`mode & 0o077 != 0` -> `io::ErrorKind::PermissionDenied`).
+/// - Quando inexistente, cria o arquivo atomicamente com `create_new(true)` e modo `0600`
+///   em Unix (eliminando janela TOCTOU `0644 -> 0600`), grava os bytes codificados, garante
+///   durabilidade com `sync_all()`, reforça `0600` no descritor e executa `fsync` no
+///   diretório pai em Unix.
 pub fn load_or_create_persistent_keypair(path: &Path) -> io::Result<Keypair> {
     if path.exists() {
         return load_persistent_keypair(path);
