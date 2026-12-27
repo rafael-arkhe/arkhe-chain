@@ -43,13 +43,16 @@ from .contracts import (
     NCA001SignedGateReport,
     PrincipalSignerProtocol,
     SignedPlatformAttestation,
+    V0617ManifestVerificationResult,
 )
 from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
     KernelFileLock,
     PrincipalSigner,
+    assert_safe_path_no_symlinks,
     canonical_bytes,
     canonical_json,
+    is_hex64,
     sha256_file,
     sha256_json,
     strict_json_loads,
@@ -77,28 +80,78 @@ def write_v0617_sha256_manifest(evidence_root: str) -> str:
     return mf_path
 
 
-def verify_v0617_sha256_manifest(evidence_root: str) -> dict[str, str]:
-    """Verifica cada entrada de `MANIFEST.sha256` contra o conteúdo em disco (fail-closed)."""
-    mf_path = os.path.join(evidence_root, "MANIFEST.sha256")
+def verify_v0617_sha256_manifest(evidence_root: str) -> V0617ManifestVerificationResult:
+    """Verifica cada entrada de `MANIFEST.sha256` contra o conteúdo em disco (fail-closed).
+
+    Bloqueia path traversal (`../`), caminhos absolutos, symlinks (na raiz, no manifesto
+    ou em qualquer componente de entrada), entradas duplicadas e digests fora de `is_hex64`.
+    Arquivos extras presentes sob `evidence_root` fora do manifesto são registrados em
+    `unmanifested_files` e `warnings` sem falha dura.
+    """
+    root_abs = assert_safe_path_no_symlinks(
+        os.path.abspath(evidence_root),
+        label="evidence_root",
+    )
+    mf_path = assert_safe_path_no_symlinks(
+        os.path.join(root_abs, "MANIFEST.sha256"),
+        allowed_root=root_abs,
+        label="manifest_path",
+    )
     if not os.path.isfile(mf_path):
         raise IntegrityError("V0617_MANIFEST_MISSING")
     verified: dict[str, str] = {}
+    seen_canonical_paths: set[str] = set()
     with open(mf_path, encoding="utf-8") as mf:
-        lines = [line.rstrip("\n") for line in mf if line.strip()]
+        lines = [line.rstrip("\r\n") for line in mf if line.strip()]
     if not lines:
         raise IntegrityError("V0617_MANIFEST_EMPTY")
     for line in lines:
         if "  " not in line:
             raise IntegrityError(f"V0617_MANIFEST_MALFORMED_LINE ({line!r})")
         expected_hex, rel_path = line.split("  ", 1)
-        full_path = os.path.join(evidence_root, rel_path)
+        if not is_hex64(expected_hex):
+            raise IntegrityError(f"V0617_MANIFEST_INVALID_HEX64 ({expected_hex!r})")
+        if not rel_path or "\x00" in rel_path:
+            raise IntegrityError(f"V0617_MANIFEST_INVALID_REL_PATH ({rel_path!r})")
+        if os.path.isabs(rel_path) or rel_path.startswith(("/", "\\")):
+            raise IntegrityError(f"V0617_MANIFEST_ABSOLUTE_PATH_REJECTED ({rel_path!r})")
+        rel_parts = rel_path.replace("\\", "/").split("/")
+        if ".." in rel_parts:
+            raise IntegrityError(f"V0617_MANIFEST_PARENT_TRAVERSAL ({rel_path!r})")
+        full_path = assert_safe_path_no_symlinks(
+            os.path.join(root_abs, rel_path),
+            allowed_root=root_abs,
+            label=f"manifest_entry:{rel_path}",
+        )
+        canon_rel = os.path.relpath(full_path, root_abs).replace("\\", "/")
+        canon_key = os.path.normcase(full_path)
+        if rel_path in verified or canon_rel in verified or canon_key in seen_canonical_paths:
+            raise IntegrityError(f"V0617_MANIFEST_DUPLICATE_ENTRY ({rel_path!r})")
+        seen_canonical_paths.add(canon_key)
         if not os.path.isfile(full_path):
             raise IntegrityError(f"V0617_MANIFEST_MISSING_FILE ({rel_path})")
         actual_hex = sha256_file(full_path)
         if actual_hex != expected_hex:
             raise IntegrityError(f"V0617_MANIFEST_HASH_MISMATCH ({rel_path})")
-        verified[rel_path] = actual_hex
-    return verified
+        verified[canon_rel] = actual_hex
+
+    unmanifested: list[str] = []
+    for root, dirs, files in os.walk(root_abs, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+        for fn in sorted(files):
+            if fn == "MANIFEST.sha256" or fn.endswith(".lock"):
+                continue
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, root_abs).replace("\\", "/")
+            if rel not in verified:
+                unmanifested.append(rel)
+    unmanifested.sort()
+    warnings_tuple = tuple(f"V0617_MANIFEST_UNMANIFESTED_FILE ({rel})" for rel in unmanifested)
+    return V0617ManifestVerificationResult(
+        verified_files=verified,
+        unmanifested_files=tuple(unmanifested),
+        warnings=warnings_tuple,
+    )
 
 
 def sign_platform_attestation(

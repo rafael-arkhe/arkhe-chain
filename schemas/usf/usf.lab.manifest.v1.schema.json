@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:usf:schema:usf.lab.manifest.v1",
+  "title": "USF Laboratory Manifest v1",
+  "description": "Manifesto fechado de laboratório da Universal Systems Foundry (LAB-01..LAB-25) com explicitação de dependências B (Host), H, S e I e vínculo ao plano P1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifest_kind",
+    "contract_version",
+    "lab_id",
+    "display_name",
+    "lab_class",
+    "default_sandbox_plane",
+    "execution_profile_ref",
+    "baseline_host_dependencies",
+    "hard_dependencies",
+    "soft_integrations",
+    "interoperability_integrations",
+    "components"
+  ],
+  "properties": {
+    "manifest_kind": {
+      "const": "usf.lab.manifest.v1"
+    },
+    "contract_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "lab_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/LabId"
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "lab_class": {
+      "type": "string",
+      "enum": [
+        "SISTEMA",
+        "PERSISTENCIA",
+        "EXECUCAO",
+        "SERVICO",
+        "ENGINE",
+        "TOOLCHAIN",
+        "LINGUAGEM",
+        "APLICACAO",
+        "SISTEMA_DISTRIBUIDO",
+        "CRIPTOGRAFIA_EXPERIMENTAL",
+        "SIMULACAO",
+        "INTERFACE_DE_COMANDO",
+        "INTERFACE_GRAFICA",
+        "FERRAMENTA_INTEGRADA",
+        "GESTAO_DE_FONTES",
+        "COMUNICACAO",
+        "SISTEMA_DE_BAIXO_NIVEL",
+        "GESTAO_DE_EXECUCAO",
+        "GESTAO_DE_MEMORIA",
+        "VIRTUALIZACAO"
+      ]
+    },
+    "default_sandbox_plane": {
+      "const": "P1"
+    },
+    "execution_profile_ref": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "baseline_host_dependencies": {
+      "description": "Coluna B — Dependências baseline do host (P0 via P1 HostBridge) exigidas na v1.0.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["capability", "host_plane", "bridge_plane"],
+        "properties": {
+          "capability": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "host_plane": {
+            "const": "P0"
+          },
+          "bridge_plane": {
+            "const": "P1"
+          }
+        }
+      }
+    },
+    "hard_dependencies": {
+      "description": "Coluna H — Dependências obrigatórias intra-Foundry no perfil declarado (sem ciclos de build).",
+      "type": "array",
+      "items": {
+        "$ref": "urn:usf:schema:usf.common.v1#/$defs/LabId"
+      },
+      "uniqueItems": true
+    },
+    "soft_integrations": {
+      "description": "Coluna S — Integrações recomendadas e substituíveis por contrato.",
+      "type": "array",
+      "items": {
+        "$ref": "urn:usf:schema:usf.common.v1#/$defs/LabId"
+      },
+      "uniqueItems": true
+    },
+    "interoperability_integrations": {
+      "description": "Coluna I — Conexões de interoperabilidade por Port Contract sem dependência de implementação.",
+      "type": "array",
+      "items": {
+        "$ref": "urn:usf:schema:usf.common.v1#/$defs/LabId"
+      },
+      "uniqueItems": true
+    },
+    "bootstrap_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile_id", "allows_seed_toolchain"],
+      "properties": {
+        "profile_id": {
+          "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+        },
+        "allows_seed_toolchain": {
+          "type": "boolean"
+        }
+      }
+    },
+    "components": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["component_id", "ucc_schema_uri", "ucc_digest"],
+        "properties": {
+          "component_id": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+          },
+          "ucc_schema_uri": {
+            "const": "urn:usf:schema:usf.contract.ucc.v1"
+          },
+          "ucc_digest": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+          }
+        }
+      }
+    }
+  }
+}
