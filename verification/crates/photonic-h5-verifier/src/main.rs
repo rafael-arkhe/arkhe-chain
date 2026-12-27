@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 const PHOTONIC_H5_BUNDLE_SCHEMA: &str = "arkhe-photonic-h5-bundle/v1";
@@ -32,12 +32,9 @@ const REJECTION_UNTRUSTED_SIGNER_PUBKEY: &str = "UNTRUSTED_SIGNER_PUBKEY";
 const REJECTION_FRESHNESS_EXPIRED: &str = "FRESHNESS_EXPIRED";
 const REJECTION_IETF_PROFILE_NOT_ALLOWED: &str = "IETF_PROFILE_NOT_ALLOWED";
 const REJECTION_TIMESTAMP_INCOHERENT: &str = "TIMESTAMP_INCOHERENT";
-#[allow(dead_code)]
 const REJECTION_INPUT_TOO_LARGE: &str = "INPUT_TOO_LARGE";
 
-#[allow(dead_code)]
 const MAX_H5_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
-#[allow(dead_code)]
 const MAX_TRUSTED_PUBKEY_FILE_BYTES: u64 = 4096;
 
 const RING6_PHOTONIC_ESCALATION_PATH: &str = "L4 -> RING 6 (R1-R9)";
@@ -1911,8 +1908,33 @@ struct CliConfig {
 enum CliError {
     MissingTrustedPubkey(String),
     InvalidArgs(String),
-    #[allow(dead_code)]
     InputTooLarge(String),
+}
+
+enum BoundedReadError {
+    TooLarge { max_bytes: u64 },
+    Io(io::Error),
+    InvalidUtf8(std::string::FromUtf8Error),
+}
+
+/// Lê no máximo `max_bytes` de um `Read` em tempo O(min(N, MAX)) e espaço O(min(N, MAX)),
+/// falhando fechado com `BoundedReadError::TooLarge` caso a entrada exceda o teto.
+fn read_bounded_utf8<R: Read>(reader: R, max_bytes: u64) -> Result<String, BoundedReadError> {
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(BoundedReadError::TooLarge { max_bytes });
+    }
+    String::from_utf8(buf).map_err(BoundedReadError::InvalidUtf8)
+}
+
+fn read_bounded_file_utf8(path: &str, max_bytes: u64) -> Result<String, BoundedReadError> {
+    let file = fs::File::open(path).map_err(BoundedReadError::Io)?;
+    read_bounded_utf8(file, max_bytes)
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
@@ -1989,11 +2011,18 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
 
     let pubkey = match (trusted_pubkey_hex, trusted_pubkey_file) {
         (Some(hex_str), None) => hex_str,
-        (None, Some(path)) => fs::read_to_string(&path).map_err(|e| {
-            CliError::MissingTrustedPubkey(format!(
-                "falha ao ler --trusted-pubkey-file '{path}': {e}"
-            ))
-        })?,
+        (None, Some(path)) => read_bounded_file_utf8(&path, MAX_TRUSTED_PUBKEY_FILE_BYTES)
+            .map_err(|err| match err {
+                BoundedReadError::TooLarge { max_bytes } => CliError::InputTooLarge(format!(
+                    "arquivo --trusted-pubkey-file '{path}' excede o limite máximo de {max_bytes} bytes"
+                )),
+                BoundedReadError::Io(e) => CliError::MissingTrustedPubkey(format!(
+                    "falha ao ler --trusted-pubkey-file '{path}': {e}"
+                )),
+                BoundedReadError::InvalidUtf8(e) => CliError::MissingTrustedPubkey(format!(
+                    "arquivo --trusted-pubkey-file '{path}' não é UTF-8 válido: {e}"
+                )),
+            })?,
         (Some(_), Some(_)) => {
             return Err(CliError::InvalidArgs(
                 "informe apenas --trusted-pubkey-hex OU --trusted-pubkey-file, não ambos"
@@ -2016,11 +2045,31 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
     })
 }
 
+fn write_atomic_file(path: &str, payload: &[u8]) -> Result<(), io::Error> {
+    let tmp_path = format!("{path}.tmp.{}", std::process::id());
+    let write_result = (|| -> Result<(), io::Error> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn emit_verdict(verdict: &Value, out_path: Option<&str>) -> Result<(), String> {
     let serialized = serde_json::to_string(verdict)
         .map_err(|err| format!("falha ao serializar veredito JSON: {err}"))?;
     if let Some(path) = out_path {
-        if let Err(err) = fs::write(path, format!("{serialized}\n")) {
+        let payload = format!("{serialized}\n");
+        if let Err(err) = write_atomic_file(path, payload.as_bytes()) {
             let msg = format!("falha ao gravar --verdict-json em '{path}': {err}");
             eprintln!("FAIL_CLOSED: {msg}");
             return Err(msg);
@@ -2030,9 +2079,8 @@ fn emit_verdict(verdict: &Value, out_path: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let cfg = match parse_cli_args(&args) {
+fn evaluate_cli<R: Read>(args: &[String], stdin: R) -> (Value, ExitCode) {
+    let cfg = match parse_cli_args(args) {
         Ok(parsed) => parsed,
         Err(CliError::MissingTrustedPubkey(err)) => {
             let verdict = fail_verdict(
@@ -2045,20 +2093,18 @@ fn main() -> ExitCode {
                 vec![REJECTION_TRUSTED_PUBKEY_MISSING.to_string()],
             );
             let _ = emit_verdict(&verdict, None);
-            return ExitCode::from(1);
+            return (verdict, ExitCode::from(1));
         }
         Err(CliError::InputTooLarge(err)) => {
             let verdict = fail_verdict(
-                vec![format!(
-                    "FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: {err}"
-                )],
+                vec![format!("FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: {err}")],
                 Vec::new(),
                 None,
                 None,
                 vec![REJECTION_INPUT_TOO_LARGE.to_string()],
             );
             let _ = emit_verdict(&verdict, None);
-            return ExitCode::from(1);
+            return (verdict, ExitCode::from(1));
         }
         Err(CliError::InvalidArgs(err)) => {
             let verdict = fail_verdict(
@@ -2069,43 +2115,61 @@ fn main() -> ExitCode {
                 Vec::new(),
             );
             let _ = emit_verdict(&verdict, None);
-            return ExitCode::from(1);
+            return (verdict, ExitCode::from(1));
         }
     };
 
-    let raw_bundle = if cfg.bundle_path == "-" {
-        let mut buf = String::new();
-        match io::stdin().read_to_string(&mut buf) {
-            Ok(_) => buf,
-            Err(err) => {
-                let verdict = fail_verdict(
-                    vec![format!("FAIL_CLOSED: falha ao ler bundle via stdin: {err}")],
-                    Vec::new(),
-                    None,
-                    None,
-                    Vec::new(),
-                );
-                let _ = emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
-                return ExitCode::from(1);
-            }
-        }
+    let read_result = if cfg.bundle_path == "-" {
+        read_bounded_utf8(stdin, MAX_H5_BUNDLE_BYTES)
     } else {
-        match fs::read_to_string(&cfg.bundle_path) {
-            Ok(content) => content,
-            Err(err) => {
-                let verdict = fail_verdict(
-                    vec![format!(
-                        "FAIL_CLOSED: falha ao ler arquivo de bundle '{}': {err}",
-                        cfg.bundle_path
-                    )],
-                    Vec::new(),
-                    None,
-                    None,
-                    Vec::new(),
-                );
-                let _ = emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
-                return ExitCode::from(1);
-            }
+        read_bounded_file_utf8(&cfg.bundle_path, MAX_H5_BUNDLE_BYTES)
+    };
+
+    let raw_bundle = match read_result {
+        Ok(content) => content,
+        Err(BoundedReadError::TooLarge { max_bytes }) => {
+            let source = if cfg.bundle_path == "-" {
+                "stdin".to_string()
+            } else {
+                format!("arquivo de bundle '{}'", cfg.bundle_path)
+            };
+            let verdict = fail_verdict(
+                vec![format!(
+                    "FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: {source} excede o limite máximo de {max_bytes} bytes"
+                )],
+                Vec::new(),
+                None,
+                None,
+                vec![REJECTION_INPUT_TOO_LARGE.to_string()],
+            );
+            let _ = emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
+            return (verdict, ExitCode::from(1));
+        }
+        Err(BoundedReadError::Io(err)) => {
+            let msg = if cfg.bundle_path == "-" {
+                format!("FAIL_CLOSED: falha ao ler bundle via stdin: {err}")
+            } else {
+                format!(
+                    "FAIL_CLOSED: falha ao ler arquivo de bundle '{}': {err}",
+                    cfg.bundle_path
+                )
+            };
+            let verdict = fail_verdict(vec![msg], Vec::new(), None, None, Vec::new());
+            let _ = emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
+            return (verdict, ExitCode::from(1));
+        }
+        Err(BoundedReadError::InvalidUtf8(err)) => {
+            let msg = if cfg.bundle_path == "-" {
+                format!("FAIL_CLOSED: bundle via stdin não é UTF-8 válido: {err}")
+            } else {
+                format!(
+                    "FAIL_CLOSED: arquivo de bundle '{}' não é UTF-8 válido: {err}",
+                    cfg.bundle_path
+                )
+            };
+            let verdict = fail_verdict(vec![msg], Vec::new(), None, None, Vec::new());
+            let _ = emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
+            return (verdict, ExitCode::from(1));
         }
     };
 
@@ -2116,13 +2180,18 @@ fn main() -> ExitCode {
     );
     let passed = verdict.get("status").and_then(Value::as_str) == Some("PASS");
     if emit_verdict(&verdict, cfg.verdict_json_out.as_deref()).is_err() {
-        return ExitCode::from(1);
+        return (verdict, ExitCode::from(1));
     }
     if passed {
-        ExitCode::SUCCESS
+        (verdict, ExitCode::SUCCESS)
     } else {
-        ExitCode::from(1)
+        (verdict, ExitCode::from(1))
     }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    evaluate_cli(&args, io::stdin()).1
 }
 
 #[cfg(test)]
@@ -2865,5 +2934,126 @@ mod tests {
                 .any(|c| c == REJECTION_TIMESTAMP_INCOHERENT),
             "issued_at_ns fora de max_freshness_window_ns deve emitir {REJECTION_TIMESTAMP_INCOHERENT}: {verdict_tight}"
         );
+    }
+
+    #[test]
+    fn rejects_oversized_bundle_and_pubkey_fail_closed() {
+        // 1. Leitura limitada direta rejeita fluxo com MAX_H5_BUNDLE_BYTES + 1 bytes
+        let bounded_err = read_bounded_utf8(io::repeat(b'a'), MAX_H5_BUNDLE_BYTES);
+        assert!(matches!(
+            bounded_err,
+            Err(BoundedReadError::TooLarge {
+                max_bytes: MAX_H5_BUNDLE_BYTES
+            })
+        ));
+
+        // 2. CLI via stdin rejeita bundle acima do limite com FAIL_CLOSED + INPUT_TOO_LARGE
+        let args_stdin: Vec<String> = vec![
+            "--bundle".into(),
+            "-".into(),
+            "--trusted-pubkey-hex".into(),
+            "a".repeat(64),
+        ];
+        let (verdict_bundle, exit_bundle) = evaluate_cli(&args_stdin, io::repeat(b'a'));
+        assert_eq!(exit_bundle, ExitCode::from(1));
+        assert_eq!(verdict_bundle["status"], "FAIL_CLOSED", "{verdict_bundle}");
+        assert!(
+            verdict_bundle["rejection_codes"]
+                .as_array()
+                .expect("rejection_codes deve ser array")
+                .iter()
+                .any(|c| c == REJECTION_INPUT_TOO_LARGE),
+            "bundle excedendo MAX_H5_BUNDLE_BYTES deve emitir {REJECTION_INPUT_TOO_LARGE}: {verdict_bundle}"
+        );
+
+        // 3. CLI rejeita --trusted-pubkey-file com MAX_TRUSTED_PUBKEY_FILE_BYTES + 1 bytes
+        let oversized_pk_path = env::temp_dir().join(format!(
+            "photonic-h5-oversized-pubkey-{}.txt",
+            std::process::id()
+        ));
+        let oversized_pk_bytes = vec![b'a'; (MAX_TRUSTED_PUBKEY_FILE_BYTES + 1) as usize];
+        fs::write(&oversized_pk_path, &oversized_pk_bytes)
+            .expect("gravação de arquivo temporário de pubkey");
+
+        let args_pk: Vec<String> = vec![
+            "--bundle".into(),
+            "-".into(),
+            "--trusted-pubkey-file".into(),
+            oversized_pk_path.to_string_lossy().into_owned(),
+        ];
+        let (verdict_pk, exit_pk) = evaluate_cli(&args_pk, io::empty());
+        let _ = fs::remove_file(&oversized_pk_path);
+
+        assert_eq!(exit_pk, ExitCode::from(1));
+        assert_eq!(verdict_pk["status"], "FAIL_CLOSED", "{verdict_pk}");
+        assert!(
+            verdict_pk["rejection_codes"]
+                .as_array()
+                .expect("rejection_codes deve ser array")
+                .iter()
+                .any(|c| c == REJECTION_INPUT_TOO_LARGE),
+            "pubkey excedendo MAX_TRUSTED_PUBKEY_FILE_BYTES deve emitir {REJECTION_INPUT_TOO_LARGE}: {verdict_pk}"
+        );
+    }
+
+    #[test]
+    fn fails_closed_when_verdict_json_path_is_unwritable() {
+        let (bundle, pubkey) = build_valid_bundle("IETF-204", [42u8; 32]);
+        let bundle_raw = bundle.to_string();
+
+        // 1. Caminho inexistente em --verdict-json deve retornar ExitCode != 0 mesmo para bundle PASS
+        let unwritable_path = env::temp_dir()
+            .join(format!(
+                "photonic-h5-nonexistent-dir-{}",
+                std::process::id()
+            ))
+            .join("verdict.json");
+        let args_unwritable: Vec<String> = vec![
+            "--bundle".into(),
+            "-".into(),
+            "--trusted-pubkey-hex".into(),
+            pubkey.clone(),
+            "--verdict-json".into(),
+            unwritable_path.to_string_lossy().into_owned(),
+        ];
+        let (verdict_unwritable, exit_unwritable) =
+            evaluate_cli(&args_unwritable, bundle_raw.as_bytes());
+        assert_eq!(
+            verdict_unwritable["status"], "PASS",
+            "bundle de entrada deve ser válido: {verdict_unwritable}"
+        );
+        assert_eq!(
+            exit_unwritable,
+            ExitCode::from(1),
+            "falha ao gravar --verdict-json deve retornar exit code != 0 (fail-closed)"
+        );
+        assert!(!unwritable_path.exists());
+
+        // 2. Caminho gravável deve persistir atomicamente sem deixar arquivo .tmp.<pid> órfão
+        let writable_path = env::temp_dir().join(format!(
+            "photonic-h5-atomic-verdict-{}.json",
+            std::process::id()
+        ));
+        let writable_str = writable_path.to_string_lossy().into_owned();
+        let tmp_path = format!("{writable_str}.tmp.{}", std::process::id());
+        let args_writable: Vec<String> = vec![
+            "--bundle".into(),
+            "-".into(),
+            "--trusted-pubkey-hex".into(),
+            pubkey,
+            "--verdict-json".into(),
+            writable_str.clone(),
+        ];
+        let (verdict_ok, exit_ok) = evaluate_cli(&args_writable, bundle_raw.as_bytes());
+        assert_eq!(verdict_ok["status"], "PASS", "{verdict_ok}");
+        assert_eq!(exit_ok, ExitCode::SUCCESS);
+        assert!(writable_path.is_file());
+        assert!(!std::path::Path::new(&tmp_path).exists());
+
+        let persisted: Value =
+            serde_json::from_str(&fs::read_to_string(&writable_path).expect("leitura do veredito"))
+                .expect("JSON válido no arquivo de veredito");
+        assert_eq!(persisted["status"], "PASS");
+        let _ = fs::remove_file(&writable_path);
     }
 }
