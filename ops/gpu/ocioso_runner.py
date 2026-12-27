@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -64,10 +64,34 @@ def write_strict_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
 
 
+def _reject_non_finite_constant(value: str) -> Any:
+    raise OciosoError(f"valor JSON nao finito: {value}")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise OciosoError(f"chave JSON duplicada: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def parse_strict_json(raw: str, *, context: str = "payload JSON") -> Any:
+    try:
+        return json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except json.JSONDecodeError as exc:
+        raise OciosoError(f"resposta nao-JSON de {context}: {exc}") from exc
+
+
 def write_manifest(output_dir: Path, filenames: list[str]) -> Path:
     manifest = output_dir / "MANIFEST.sha256"
     lines = [
-        f"# MANIFEST.sha256 — ocioso_runner ({datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')})"
+        f"# MANIFEST.sha256 — ocioso_runner ({datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')})"
     ]
     for name in sorted(set(filenames)):
         target = output_dir / name
@@ -106,10 +130,7 @@ def http_json(
     except urllib.error.URLError as exc:
         raise OciosoError(f"erro de rede em {method} {url}: {redact_secrets(str(exc.reason))}") from exc
 
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise OciosoError(f"resposta nao-JSON de {method} {url}: {exc}") from exc
+    parsed = parse_strict_json(raw, context=f"{method} {url}")
     if not isinstance(parsed, dict):
         raise OciosoError(f"resposta inesperada de {method} {url}: esperado objeto JSON")
     return parsed
@@ -169,7 +190,10 @@ def build_task_payload(args: argparse.Namespace) -> dict[str, Any]:
 def save_task_bundle(output_dir: Path, task: dict[str, Any], extra_files: list[str] | None = None) -> list[str]:
     output_dir.mkdir(parents=True, exist_ok=True)
     emitted = list(extra_files or [])
-    sanitized_task = json.loads(redact_secrets(json.dumps(task, ensure_ascii=False, allow_nan=False)))
+    sanitized_task = parse_strict_json(
+        redact_secrets(json.dumps(task, ensure_ascii=False, allow_nan=False)),
+        context="save_task_bundle",
+    )
     write_strict_json(output_dir / "task.json", sanitized_task)
     emitted.append("task.json")
 
@@ -238,13 +262,13 @@ def cmd_submit(args: argparse.Namespace) -> int:
         write_manifest(out, ["quote.json"])
         raise OciosoError(
             "saldo insuficiente para este modo/placa (saldo_ok=false; GPU exige saldo_pago_cent > 0) "
-            f"(resumo={json.dumps(summary, ensure_ascii=False)})"
+            f"(resumo={json.dumps(summary, ensure_ascii=False, allow_nan=False)})"
         )
     if not args.confirm_price:
         write_manifest(out, ["quote.json"])
         raise OciosoError(
             "confirmacao explicita obrigatoria: revise quote.json e repita com --confirm-price "
-            f"(resumo={json.dumps(summary, ensure_ascii=False)})"
+            f"(resumo={json.dumps(summary, ensure_ascii=False, allow_nan=False)})"
         )
     if args.max_tempo_cent is not None:
         if tempo_cent is None:
@@ -284,7 +308,14 @@ def cmd_submit(args: argparse.Namespace) -> int:
             task = http_json("GET", f"{base_url}/api/tarefas/{task_id}", api_key=api_key)
 
     save_task_bundle(out, task, extra_files=["quote.json"])
-    print(json.dumps({"id": task_id, "estado": task.get("estado"), "output_dir": str(out)}, indent=2, ensure_ascii=False))
+    print(
+        json.dumps(
+            {"id": task_id, "estado": task.get("estado"), "output_dir": str(out)},
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    )
     return 0
 
 

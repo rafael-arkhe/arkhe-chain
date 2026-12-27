@@ -113,6 +113,54 @@ class TestGpuRentalKit(unittest.TestCase):
                     runner.execute("run", tmp_path / "out", manifest, model)
             self.assertIn("VRAM insuficiente", str(ctx.exception))
 
+    def test_manifest_rejects_unknown_and_duplicate_keys_fail_closed(self) -> None:
+        base_manifest = json.loads(MANIFEST_EXAMPLE.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            unknown_root = dict(base_manifest)
+            unknown_root["unexpected_root_key"] = True
+            p_root = tmp_path / "unknown_root.json"
+            p_root.write_text(json.dumps(unknown_root), encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_manifest(p_root)
+            self.assertIn("desconhecidos", str(ctx.exception))
+
+            unknown_budget = json.loads(json.dumps(base_manifest))
+            unknown_budget["budget"]["unexpected_budget_key"] = 1
+            p_budget = tmp_path / "unknown_budget.json"
+            p_budget.write_text(json.dumps(unknown_budget), encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_manifest(p_budget)
+            self.assertIn("budget", str(ctx.exception))
+
+            unknown_ep = json.loads(json.dumps(base_manifest))
+            unknown_ep["epistemic_limits"]["unexpected_epistemic_key"] = False
+            p_ep = tmp_path / "unknown_ep.json"
+            p_ep.write_text(json.dumps(unknown_ep), encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_manifest(p_ep)
+            self.assertIn("epistemic_limits", str(ctx.exception))
+
+            raw_example = MANIFEST_EXAMPLE.read_text(encoding="utf-8")
+            dup_root = raw_example.replace('"seed": 42,', '"seed": 42,\n  "seed": 43,', 1)
+            p_dup_root = tmp_path / "dup_root.json"
+            p_dup_root.write_text(dup_root, encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_manifest(p_dup_root)
+            self.assertIn("duplicada", str(ctx.exception))
+
+            dup_nested = raw_example.replace(
+                '"max_tokens": 1024,',
+                '"max_tokens": 1024,\n    "max_tokens": 2048,',
+                1,
+            )
+            p_dup_nested = tmp_path / "dup_nested.json"
+            p_dup_nested.write_text(dup_nested, encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_manifest(p_dup_nested)
+            self.assertIn("duplicada", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
