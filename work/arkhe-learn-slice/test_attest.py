@@ -32,6 +32,7 @@ for _extra_path in (
 import attest_progress as A  # noqa: E402
 import scheduler as S  # noqa: E402
 from arkhe_native import MmrV2, verify_mmr_v2_inclusion  # noqa: E402
+
 from specs import SPECS  # noqa: E402
 
 _passed, _failed = [], []
@@ -261,7 +262,7 @@ def main():
 
     print("\nviolacao 1: inflar a confianca depois de ver o veredito")
     t = copy.deepcopy(ovb)
-    nd = t["wormgraph_nodes"][5]
+    nd = next(x for x in t["wormgraph_nodes"] if json.loads(x["content"])["confianca"] < 1.0)
     c = json.loads(nd["content"])
     c["confianca"] = 1.0
     nd["content"] = A.canon(c)

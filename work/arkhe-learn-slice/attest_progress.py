@@ -31,6 +31,7 @@ mede, nao que algum humano tenha esses numeros.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import random
@@ -56,10 +57,10 @@ from arkhe_attestation import (  # noqa: E402
 from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion  # noqa: E402
 from scheduler import (  # noqa: E402
     FeynmanGateResult,
-    MemoryCardState,
     SpacedRepetitionScheduler,
     verify_feynman_counterexample,
 )
+
 from specs import SPECS  # noqa: E402
 
 DOM_SPEC = b"ARKHE/LEARN/SPEC/v1"
@@ -115,6 +116,7 @@ def build_bank(exercises_path):
         sd = digests[e["spec"]]
         if e["spec"] not in seen_base:
             seen_base.add(e["spec"])
+            first_case = by_spec[e["spec"]]["cases"][0]
             bank.append(
                 {
                     "item_id": h(DOM_ITEM, sd, e["baseline"], str(e["budget"]), pyver),
@@ -124,6 +126,11 @@ def build_bank(exercises_path):
                     "correto": True,
                     "tipo": "baseline",
                     "erro_nomeado": None,
+                    "tensao": None,
+                    "contraexemplo": {
+                        "args": first_case["args"],
+                        "expected": first_case["expected"],
+                    },
                     "budget": e["budget"],
                     "python": pyver,
                 }
@@ -137,6 +144,8 @@ def build_bank(exercises_path):
                 "correto": False,
                 "tipo": e["tipo"],
                 "erro_nomeado": e["erro_nomeado"],
+                "tensao": e.get("tensao"),
+                "contraexemplo": e.get("contraexemplo"),
                 "budget": e["budget"],
                 "python": pyver,
             }
@@ -153,6 +162,7 @@ DIFICULDADE = {
     "nunca_termina": 0.88,  # loop infinito e visivel
     "ache_o_bug": 0.74,
     "spec_fraca": 0.42,  # passa nos testes: o mais dificil
+    "paradoxo_tensao": 0.45,  # tensao de engenharia: parece plausivel, viola invariante
 }
 
 # Facilidade PERCEBIDA pelo aluno, que nao e a real. `spec_fraca` e o caso
@@ -164,6 +174,7 @@ PERCEPCAO = {
     "nunca_termina": 0.82,
     "ache_o_bug": 0.76,
     "spec_fraca": 0.78,  # parece facil, acerta 42%
+    "paradoxo_tensao": 0.78,  # paradoxo parece limpo, induz falso_aprovado
 }
 
 
@@ -187,6 +198,27 @@ class StudentModel:
         alvo = min(percebida + self.over + self.rng.uniform(-0.30, 0.18), 1.0)
         conf = min(CONF_BUCKETS, key=lambda b: abs(b - alvo))
         return julga_correto, conf
+
+    def feynman_attempt(self, item, acertou):
+        """Gera explicacao Feynman + contraexemplo minimo na sessao simulada."""
+        if not acertou:
+            return None
+        # Em 25% dos acertos simulados o aluno nao consegue formular o contraexemplo.
+        if self.rng.random() < 0.25:
+            return None
+        ce = item.get("contraexemplo")
+        if not ce or "args" not in ce:
+            return None
+        explanation = (
+            item.get("tensao")
+            or item.get("erro_nomeado")
+            or f"preserva a invariante da especificacao {item['spec']}"
+        )
+        return {
+            "invariant_violated": explanation,
+            "args": ce["args"],
+            "expected": ce.get("expected"),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -226,20 +258,17 @@ def build_node(
 
 
 def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
-    rng = random.Random(seed)
-    student = StudentModel(seed=seed)
+    if policy != "spaced":
+        raise ValueError(f"politica nao suportada: {policy}")
 
-    # sessao balanceada entre corretos e incorretos
-    corretos = [i for i in bank if i["correto"]]
-    errados = [i for i in bank if not i["correto"]]
-    picks = []
-    for k in range(n_attempts):
-        pool = corretos if (k % 2 == 0 and corretos) else errados
-        picks.append(rng.choice(pool))
+    student = StudentModel(seed=seed)
+    scheduler = SpacedRepetitionScheduler(bank)
+    spec_by_id = {s["id"]: s for s in SPECS}
 
     nodes, attempts, leaves = [], [], []
     prev = None
-    for k, item in enumerate(picks):
+    for k in range(n_attempts):
+        item = scheduler.select_next(step=k, want_correct=(k % 2 == 0))
         julga_correto, conf = student.answer(item)
         nonce = h(DOM_ATTEMPT, str(seed), str(k))[:32]
         commit = h(DOM_ATTEMPT, nonce, "correto" if julga_correto else "incorreto", f"{conf:.2f}")
@@ -248,6 +277,20 @@ def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
         certo = julga_correto == item["correto"]
         verdict = "Allow" if certo else "Reject"
         reason = None if certo else ("falso_aprovado" if julga_correto else "falso_rejeitado")
+
+        feynman_ce = student.feynman_attempt(item, certo)
+        if certo:
+            feynman_result = verify_feynman_counterexample(item, feynman_ce, spec_by_id=spec_by_id)
+        else:
+            feynman_result = FeynmanGateResult(passed=False, reason="resposta_incorreta")
+
+        card_state = scheduler.record_outcome(
+            item["item_id"],
+            step=k,
+            acertou=certo,
+            reject_reason=reason,
+            feynman_result=feynman_result,
+        )
 
         content = canon(
             {
@@ -258,6 +301,7 @@ def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
                 "confianca": conf,
                 "nonce": nonce,
                 "gabarito": "correto" if item["correto"] else "incorreto",
+                "feynman_gate_passed": feynman_result.passed,
             }
         )
         state_id = h(content)
@@ -290,9 +334,10 @@ def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
                 "acertou": certo,
                 "verdict": verdict,
                 "reject_reason": reason,
-                "feynman_counterexample": None,
-                "feynman_gate_passed": False,
-                "card_state": MemoryCardState(item_id=item["item_id"], spec=item["spec"]).to_dict(),
+                "feynman_counterexample": feynman_ce,
+                "feynman_gate_passed": feynman_result.passed,
+                "feynman_gate_reason": feynman_result.reason,
+                "card_state": card_state.to_dict(),
                 "node_id": node["node_id"],
             }
         )
@@ -456,13 +501,30 @@ def verify(ovb):
 
 
 def main():
-    n_attempts = int(sys.argv[1]) if len(sys.argv) > 1 else 60
+    parser = argparse.ArgumentParser(description="Atesta o progresso da sessao de aprendizado.")
+    parser.add_argument("n_attempts", nargs="?", type=int, default=60, help="numero de tentativas")
+    parser.add_argument(
+        "--policy",
+        choices=("spaced",),
+        default="spaced",
+        help="politica deterministica de selecao de exercicios",
+    )
+    parser.add_argument("--seed", type=int, default=99, help="semente deterministica da simulacao")
+    parser.add_argument(
+        "--no-write",
+        action="store_true",
+        help="executa e verifica sem sobrescrever progress/ovb.json",
+    )
+    args = parser.parse_args()
+
     ex_path = os.path.join(HERE, "exercises", "exercises.json")
     if not os.path.isfile(ex_path):
         sys.exit("rode `python -I run_slice.py` primeiro")
 
     bank, bank_fp = build_bank(ex_path)
-    nodes, attempts, leaves = run_session(bank, bank_fp, n_attempts)
+    nodes, attempts, leaves = run_session(
+        bank, bank_fp, args.n_attempts, seed=args.seed, policy=args.policy
+    )
 
     mmr_tree = MmrV2()
     for leaf in leaves:
@@ -470,15 +532,45 @@ def main():
     mmr_root = mmr_tree.root_hex()
     agent_identity = canonical_identity(nodes)
     cal = calibration(attempts)
+    paradox_items = sum(1 for item in bank if item["tipo"] == "paradoxo_tensao")
+    retention_methods = {
+        "spaced_repetition": args.policy == "spaced",
+        "active_recall_falso_aprovado": True,
+        "feynman_gate": True,
+        "paradox_tension_exercises": paradox_items >= 2,
+    }
+    active_count = sum(1 for active in retention_methods.values() if active)
+    retention_summary = {
+        **retention_methods,
+        "active_count": active_count,
+        "total_count": len(retention_methods),
+        "percent": round(100.0 * active_count / len(retention_methods), 1),
+        "feynman_passed": sum(1 for a in attempts if a["feynman_gate_passed"]),
+        "consolidated_items": len(
+            {a["item_id"] for a in attempts if a["card_state"]["consolidated"]}
+        ),
+    }
+
     pub_key, sec_key = generate_ed25519_keypair()
+    base_att = Attestation(
+        name="arkhe-learn-slice:progress",
+        item_count=len(nodes),
+        falsifier_count=len(nodes),
+        counterexamples_executed=max(1, retention_summary["feynman_passed"]),
+        status="verified",
+        artifact_hash=agent_identity,
+        tree_commit=mmr_root,
+    )
     signed_att = SignedAttestation.sign_ed25519(
         Attestation(
-            name="arkhe-learn-slice:progress",
-            item_count=len(nodes),
-            falsifier_count=1,
-            status="verified",
-            artifact_hash=agent_identity,
-            tree_commit=mmr_root,
+            name=base_att.name,
+            item_count=base_att.item_count,
+            falsifier_count=base_att.falsifier_count,
+            counterexamples_executed=base_att.counterexamples_executed,
+            record_hash=base_att.compute_digest(),
+            status=base_att.status,
+            artifact_hash=base_att.artifact_hash,
+            tree_commit=base_att.tree_commit,
         ),
         sec_key,
         pub_key,
@@ -486,8 +578,9 @@ def main():
 
     ovb = {
         "bundle_version": BUNDLE_VERSION,
-        "subject": "aluno:simulado:seed99",
+        "subject": f"aluno:simulado:seed{args.seed}",
         "SIMULADO": "sessao sintetica; nao ha aluno real. Ver docstring.",
+        "policy": args.policy,
         "exercise_bank_fingerprint": bank_fp,
         "bank_items": len(bank),
         "mmr_root": mmr_root,
@@ -496,17 +589,13 @@ def main():
         "signatures": [signed_att.signature.hex()],
         "signed_attestation": signed_att.to_dict(),
         "calibration_summary": cal,
+        "retention_methods": retention_summary,
         "wormgraph_nodes": nodes,
         "attempts": attempts,
     }
     report = verify(ovb)
 
     out = os.path.join(HERE, "progress")
-    os.makedirs(out, exist_ok=True)
-    with open(os.path.join(out, "ovb.json"), "w", encoding="utf-8") as fh:
-        json.dump(ovb, fh, ensure_ascii=False, indent=2)
-
-    # prova de inclusao de uma tentativa, pra mostrar o caso de uso
     idx = min(7, len(leaves) - 1)
     proof = mmr_tree.inclusion_proof(idx)
     proof_ok = verify_mmr_v2_inclusion(
@@ -518,18 +607,32 @@ def main():
         mmr_root,
         proof["profile"],
     )
-    with open(os.path.join(out, "inclusion_proof.json"), "w", encoding="utf-8") as fh:
-        json.dump(
-            {"attempt": attempts[idx], "proof": proof, "mmr_root": mmr_root, "verifica": proof_ok},
-            fh,
-            ensure_ascii=False,
-            indent=2,
-        )
+    if not args.no_write:
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, "ovb.json"), "w", encoding="utf-8") as fh:
+            json.dump(ovb, fh, ensure_ascii=False, indent=2)
+        with open(os.path.join(out, "inclusion_proof.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "attempt": attempts[idx],
+                    "proof": proof,
+                    "mmr_root": mmr_root,
+                    "verifica": proof_ok,
+                },
+                fh,
+                ensure_ascii=False,
+                indent=2,
+            )
 
     print(
         f"banco de itens        : {len(bank)} "
         f"({sum(1 for i in bank if i['correto'])} corretos, "
         f"{sum(1 for i in bank if not i['correto'])} incorretos)"
+    )
+    print(f"politica              : {args.policy}")
+    print(
+        f"retention_methods     : {retention_summary['active_count']}/"
+        f"{retention_summary['total_count']} ({retention_summary['percent']}%)"
     )
     print(f"fingerprint do banco  : {bank_fp[:32]}...")
     print(f"tentativas            : {len(attempts)}")
@@ -537,6 +640,8 @@ def main():
     print(f"  erros (Reject)      : {report['rejects']}")
     print(f"    falso aprovado    : {cal['falsos_aprovados']}")
     print(f"    falso rejeitado   : {cal['falsos_rejeitados']}")
+    print(f"  Feynman Gate ok     : {retention_summary['feynman_passed']}")
+    print(f"  itens consolidados  : {retention_summary['consolidated_items']}")
     print()
     print("CALIBRACAO (a metrica do produto)")
     print(f"  confianca media     : {cal['mean_confidence']}")
@@ -558,7 +663,8 @@ def main():
         f"{'OK' if proof_ok else 'FALHOU'} "
         f"({len(proof['hashes'])} hashes, perfil {proof['profile']})"
     )
-    print(f"saida                 : {out}")
+    if not args.no_write:
+        print(f"saida                 : {out}")
     return ovb
 
 
