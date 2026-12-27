@@ -389,7 +389,7 @@ def build():
     if _ATTEST_IMPORT_ERROR is not None:
         raise _ATTEST_IMPORT_ERROR
     bank, fp = A.build_bank(os.path.join(HERE, "exercises", "exercises.json"))
-    nodes, attempts, leaves = A.run_session(bank, fp, 48)
+    nodes, attempts, leaves, scheduler = A.run_session(bank, fp, 48)
     tree = MmrV2()
     for leaf in leaves:
         tree.append(leaf)
@@ -410,6 +410,8 @@ def build():
         "signed_attestation": signed_att.to_dict(),
         "calibration_summary": A.calibration(attempts),
         "retention_methods": A.build_retention_summary(bank, attempts, policy="spaced"),
+        "curiosity_hypotheses": A.collect_curiosity_hypotheses(scheduler),
+        "review_closable": scheduler.can_close_review(),
         "wormgraph_nodes": nodes,
         "attempts": attempts,
     }
@@ -608,6 +610,8 @@ def main():
     check("bijecao attempts <-> wormgraph_nodes confere", r["attempts_bijection_ok"])
     check("bijecao Feynman + card_state confere", r["feynman_bijection_ok"])
     check("retention_methods recomputado confere", r["retention_recomputed_ok"])
+    check("memorization_cue coerente com MEMORIZATION_CUES", r["memorization_cues_ok"])
+    check("curiosity_hypotheses e review_closable conferem", r["curiosity_hypotheses_ok"])
     check("assinatura confiavel vinculada confere", r["signature_ok"])
     check(
         "calibracao foi medida, nao zerada",
@@ -842,6 +846,8 @@ class TestAttestProgress(unittest.TestCase):
         self.assertTrue(report["attempts_match_nodes"])
         self.assertTrue(report["feynman_bijection_ok"])
         self.assertTrue(report["retention_recomputed_ok"])
+        self.assertTrue(report["memorization_cues_ok"])
+        self.assertTrue(report["curiosity_hypotheses_ok"])
         self.assertTrue(report["signature_ok"])
 
     def test_verify_rejects_forged_calibration_summary(self):
@@ -990,6 +996,8 @@ class TestAttestProgress(unittest.TestCase):
                 self.assertTrue(report_signed["attempts_bijection_ok"])
                 self.assertTrue(report_signed["feynman_bijection_ok"])
                 self.assertTrue(report_signed["retention_recomputed_ok"])
+                self.assertTrue(report_signed["memorization_cues_ok"])
+                self.assertTrue(report_signed["curiosity_hypotheses_ok"])
         unsigned = copy.deepcopy(ovb)
         unsigned["signed_attestation"] = None
         # Modo padrao (fail-closed) rejeita bundle sem signed_attestation.
@@ -1005,6 +1013,8 @@ class TestAttestProgress(unittest.TestCase):
             self.assertTrue(report_offline["attempts_bijection_ok"])
             self.assertTrue(report_offline["feynman_bijection_ok"])
             self.assertTrue(report_offline["retention_recomputed_ok"])
+            self.assertTrue(report_offline["memorization_cues_ok"])
+            self.assertTrue(report_offline["curiosity_hypotheses_ok"])
 
     def test_verify_rejects_forged_retention_and_feynman_fields(self):
         ovb, trusted_pub = self._build_signed_ovb()

@@ -5,6 +5,12 @@
     "spec": "binary_search",
     "tipo": "ache_o_bug",
     "erro_nomeado": "limite trocado: <= virou <",
+    "memorization_cue": {
+      "error_class": "limite trocado",
+      "chunk_cue": "Fronteira inclusiva vs estrita (<= vs <, >= vs >)",
+      "invariant": "Elementos exatamente na fronteira do intervalo ou laço devem permanecer alcançáveis.",
+      "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
+    },
     "answer_commit": "43af43b8f8fa5a8ad06a5648ae076be51b31cfef4b48133476c6f27697dd793f",
     "nonce": "b3292756165fa2060d192ce436a96cbc",
     "resposta": "incorreto",

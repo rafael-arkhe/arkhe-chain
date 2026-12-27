@@ -60,8 +60,12 @@ from arkhe_attestation import (  # noqa: E402
 from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion  # noqa: E402
 from scheduler import (  # noqa: E402
     CONSOLIDATION_STABILITY_THRESHOLD,
+    CURIOSITY_ANOMALY_TYPES,
+    MEMORIZATION_CUES,
+    CuriosityAnomalyPrompt,
     FeynmanGateResult,
     SpacedRepetitionScheduler,
+    get_memorization_cue,
     verify_feynman_counterexample,
 )
 
@@ -305,6 +309,11 @@ def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
             reject_reason=reason,
             feynman_result=feynman_result,
         )
+        cue = (
+            get_memorization_cue(item["erro_nomeado"])
+            if item.get("erro_nomeado")
+            else scheduler.get_cue_for_item(item["item_id"])
+        )
 
         content = canon(
             {
@@ -340,6 +349,7 @@ def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
                 "spec": item["spec"],
                 "tipo": item["tipo"],
                 "erro_nomeado": item["erro_nomeado"],
+                "memorization_cue": cue.to_dict() if cue is not None else None,
                 "answer_commit": commit,
                 "nonce": nonce,
                 "resposta": "correto" if julga_correto else "incorreto",
@@ -355,7 +365,7 @@ def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
                 "node_id": node["node_id"],
             }
         )
-    return nodes, attempts, leaves
+    return nodes, attempts, leaves, scheduler
 
 
 # ---------------------------------------------------------------------------
@@ -416,6 +426,17 @@ def build_retention_summary(bank, attempts, *, policy: str = "spaced"):
             {a["item_id"] for a in attempts if a["card_state"]["consolidated"]}
         ),
     }
+
+
+def collect_curiosity_hypotheses(scheduler: SpacedRepetitionScheduler) -> list[dict]:
+    """Retorna todas as hipoteses de curiosidade (abertas/resolvidas) em ordem deterministica."""
+    return [
+        prompt.to_dict()
+        for prompt in sorted(
+            scheduler.open_hypotheses.values(),
+            key=lambda p: (p.triggered_at_step, p.item_id),
+        )
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -598,6 +619,105 @@ def _retention_matches(
 
     percent_val = actual.get("percent")
     return _is_finite_number(percent_val) and abs(float(percent_val) - expected_percent) <= tol
+
+
+def _memorization_cues_valid(attempts) -> bool:
+    if not isinstance(attempts, list):
+        return False
+    for a in attempts:
+        if not isinstance(a, dict) or ATTEMPT_MEMORIZATION_CUE_KEY not in a:
+            return False
+        erro_nomeado = a.get("erro_nomeado")
+        cue_data = a.get(ATTEMPT_MEMORIZATION_CUE_KEY)
+        if erro_nomeado is None or erro_nomeado == "":
+            if cue_data is not None:
+                return False
+            continue
+        if not isinstance(erro_nomeado, str):
+            return False
+        expected_cue = get_memorization_cue(erro_nomeado)
+        if expected_cue is None or expected_cue.error_class not in MEMORIZATION_CUES:
+            return False
+        if cue_data != expected_cue.to_dict():
+            return False
+    return True
+
+
+def _curiosity_hypotheses_valid(ovb, attempts) -> bool:
+    if not isinstance(attempts, list):
+        return False
+    hypotheses = ovb.get("curiosity_hypotheses")
+    review_closable = ovb.get("review_closable")
+    if not isinstance(hypotheses, list) or not isinstance(review_closable, bool):
+        return False
+
+    parsed_prompts: list[CuriosityAnomalyPrompt] = []
+    seen_item_ids: set[str] = set()
+    for entry in hypotheses:
+        if not isinstance(entry, dict):
+            return False
+        item_id = entry.get("item_id")
+        spec = entry.get("spec")
+        tipo = entry.get("tipo")
+        erro_nomeado = entry.get("erro_nomeado")
+        step = entry.get("triggered_at_step")
+        question = entry.get("falsifiable_question")
+        experiment = entry.get("minimal_experiment")
+        resolved = entry.get("resolved")
+        if (
+            not isinstance(item_id, str)
+            or not item_id
+            or item_id in seen_item_ids
+            or not isinstance(spec, str)
+            or not spec
+            or not isinstance(tipo, str)
+            or tipo not in CURIOSITY_ANOMALY_TYPES
+            or (erro_nomeado is not None and not isinstance(erro_nomeado, str))
+            or not _is_strict_int(step)
+            or step < 0
+            or step >= len(attempts)
+            or not isinstance(question, str)
+            or not isinstance(experiment, str)
+            or not isinstance(resolved, bool)
+        ):
+            return False
+        if erro_nomeado and get_memorization_cue(erro_nomeado) is None:
+            return False
+        att = attempts[step]
+        if (
+            not isinstance(att, dict)
+            or att.get("item_id") != item_id
+            or att.get("spec") != spec
+            or att.get("reject_reason") != "falso_aprovado"
+        ):
+            return False
+        prompt = CuriosityAnomalyPrompt(
+            item_id=item_id,
+            spec=spec,
+            tipo=tipo,
+            erro_nomeado=erro_nomeado,
+            triggered_at_step=step,
+            falsifiable_question=question,
+            minimal_experiment=experiment,
+            resolved=resolved,
+        )
+        if resolved and not prompt.is_complete():
+            return False
+        seen_item_ids.add(item_id)
+        parsed_prompts.append(prompt)
+
+    required_item_ids = {
+        a["item_id"]
+        for a in attempts
+        if isinstance(a, dict)
+        and a.get("reject_reason") == "falso_aprovado"
+        and a.get("tipo") in CURIOSITY_ANOMALY_TYPES
+    }
+    if not required_item_ids.issubset(seen_item_ids):
+        return False
+
+    expected_closable = all(p.resolved and p.is_complete() for p in parsed_prompts)
+    return review_closable is expected_closable
 
 
 def _verify_bound_signature(
@@ -791,6 +911,9 @@ def verify(
     else:
         retention_recomputed_ok = False
 
+    memorization_cues_ok = attempts_consistent and _memorization_cues_valid(attempts)
+    curiosity_hypotheses_ok = attempts_consistent and _curiosity_hypotheses_valid(ovb, attempts)
+
     signature_ok = _verify_bound_signature(ovb, nodes, trusted_keys, require_signature)
 
     allows = sum(1 for nd in nodes if nd["verdict"] == "Allow")
@@ -808,6 +931,8 @@ def verify(
                 attempts_consistent,
                 feynman_bijection_ok,
                 retention_recomputed_ok,
+                memorization_cues_ok,
+                curiosity_hypotheses_ok,
                 signature_ok,
             ]
         ),
@@ -828,8 +953,8 @@ def verify(
         "attempts_bijection_ok": attempts_consistent,
         "feynman_bijection_ok": feynman_bijection_ok,
         "retention_recomputed_ok": retention_recomputed_ok,
-        "memorization_cues_ok": True,
-        "curiosity_hypotheses_ok": True,
+        "memorization_cues_ok": memorization_cues_ok,
+        "curiosity_hypotheses_ok": curiosity_hypotheses_ok,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
     }
@@ -857,7 +982,7 @@ def main():
         sys.exit("rode `python -I run_slice.py` primeiro")
 
     bank, bank_fp = build_bank(ex_path)
-    nodes, attempts, leaves = run_session(
+    nodes, attempts, leaves, scheduler = run_session(
         bank, bank_fp, args.n_attempts, seed=args.seed, policy=args.policy
     )
 
@@ -868,6 +993,9 @@ def main():
     agent_identity = canonical_identity(nodes)
     cal = calibration(attempts)
     retention_summary = build_retention_summary(bank, attempts, policy=args.policy)
+    curiosity_hypotheses = collect_curiosity_hypotheses(scheduler)
+    pending_hypotheses = scheduler.pending_hypotheses()
+    review_closable = scheduler.can_close_review()
 
     pub_key, sec_key = generate_ed25519_keypair()
     signed_att = sign_progress_attestation(
@@ -893,6 +1021,8 @@ def main():
         "signed_attestation": signed_att.to_dict(),
         "calibration_summary": cal,
         "retention_methods": retention_summary,
+        "curiosity_hypotheses": curiosity_hypotheses,
+        "review_closable": review_closable,
         "wormgraph_nodes": nodes,
         "attempts": attempts,
     }
@@ -945,6 +1075,8 @@ def main():
     print(f"    falso rejeitado   : {cal['falsos_rejeitados']}")
     print(f"  Feynman Gate ok     : {retention_summary['feynman_passed']}")
     print(f"  itens consolidados  : {retention_summary['consolidated_items']}")
+    print(f"  hipoteses pendentes : {len(pending_hypotheses)}")
+    print(f"  review_closable     : {review_closable}")
     print()
     print("CALIBRACAO (a metrica do produto)")
     print(f"  confianca media     : {cal['mean_confidence']}")

@@ -9,7 +9,7 @@
   "agent_identity": "cf34045e9746657eb149dcf1887aa53bc343e6c6f1bfd965bc00f2512b460d38",
   "trust_root_id": "rekor:dryrun:b39d95c4c170081236cc7706d1c04760cca7557d70822b0979ac4a43050d9c21",
   "signatures": [
-    "e757633f69e83c19e6344507870acd08614d1e9398230b46405d852bd4adea513d870392ebe07f8ca24a17ad419a75be3a8350e12faa8744e95795a82a74b706"
+    "1fba296e0175b418ab98777dc69b11d59948b4ccb55e62c83b658e74f15c2758b26c58de1ca948fc29894dd948ee3e2b8e94d5e2f6c3c3a04033841c7e0e5c02"
   ],
   "signed_attestation": {
     "schema": "arkhe.signed_attestation.v1",
@@ -26,8 +26,8 @@
       "record_hash": "45a0ee039bae63faeed916bb4482a209de336a7f066c2bc550e906e3bce3684a"
     },
     "algorithm": "ed25519",
-    "public_key": "d862cafe71b9ad165df29b42f8cc8ee24a2f209e5ca0313885408711ae0b9d24",
-    "signature": "e757633f69e83c19e6344507870acd08614d1e9398230b46405d852bd4adea513d870392ebe07f8ca24a17ad419a75be3a8350e12faa8744e95795a82a74b706",
+    "public_key": "ebc8c73626735ad5e698c0c223c737dab1a8f888aa6488ee91bf89ea41289e60",
+    "signature": "1fba296e0175b418ab98777dc69b11d59948b4ccb55e62c83b658e74f15c2758b26c58de1ca948fc29894dd948ee3e2b8e94d5e2f6c3c3a04033841c7e0e5c02",
     "digest": "45a0ee039bae63faeed916bb4482a209de336a7f066c2bc550e906e3bce3684a"
   },
   "calibration_summary": {
@@ -71,6 +71,29 @@
     "feynman_passed": 29,
     "consolidated_items": 6
   },
+  "curiosity_hypotheses": [
+    {
+      "item_id": "ca1a41fa594626bf180c6c7423957f791abd75d919b9f81d3b14a0f1a9a685aa",
+      "spec": "binary_search",
+      "tipo": "paradoxo_tensao",
+      "erro_nomeado": "paradoxo de fronteira: while lo < hi otimiza iteracoes mas ignora singleton",
+      "triggered_at_step": 45,
+      "falsifiable_question": "",
+      "minimal_experiment": "",
+      "resolved": false
+    },
+    {
+      "item_id": "c2c4fd00e93442c749045ff2a51672cd379046393ad7a3a9d2cab8ccf7231247",
+      "spec": "clamp",
+      "tipo": "paradoxo_tensao",
+      "erro_nomeado": "paradoxo de atalho: piso fixo 0 passa na spec com lo=0 mas viola lo deslocado",
+      "triggered_at_step": 78,
+      "falsifiable_question": "",
+      "minimal_experiment": "",
+      "resolved": false
+    }
+  ],
+  "review_closable": false,
   "wormgraph_nodes": [
     {
       "node_id": "427d2a539cad8cc1a273570e4b418280e27008beb25b7f10575fe0d1528b32f0",
@@ -1118,6 +1141,7 @@
       "spec": "binary_search",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "59f8b7483332aa236ff1a1be996eee367419869b4a39bc691dd09c59ffe8416a",
       "nonce": "69e770214efb2f47f290d4b2f0475c2f",
       "resposta": "correto",
@@ -1150,6 +1174,12 @@
       "spec": "binary_search",
       "tipo": "paradoxo_tensao",
       "erro_nomeado": "paradoxo de fronteira: while lo < hi otimiza iteracoes mas ignora singleton",
+      "memorization_cue": {
+        "error_class": "paradoxo de fronteira",
+        "chunk_cue": "Otimização de laço que descarta o caso singleton (lo == hi)",
+        "invariant": "A condição de parada do laço deve inspecionar o último elemento restante quando lo == hi.",
+        "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
+      },
       "answer_commit": "9be8624812d0349ea48b18e90f8ed204725e9eb912884c2c4946958f60783c25",
       "nonce": "3d8830605fd2114a10003a5b5091eb8a",
       "resposta": "incorreto",
@@ -1191,6 +1221,7 @@
       "spec": "binary_search",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "9c06556849fe0413f9cb75920b44f3964e204d273284fddbbf715a9c506ee724",
       "nonce": "3c424875e9f821a6ca125708773d2586",
       "resposta": "correto",
@@ -1235,6 +1266,12 @@
       "spec": "clamp",
       "tipo": "paradoxo_tensao",
       "erro_nomeado": "paradoxo de atalho: piso fixo 0 passa na spec com lo=0 mas viola lo deslocado",
+      "memorization_cue": {
+        "error_class": "paradoxo de atalho",
+        "chunk_cue": "Atalho verde na spec local que quebra invariante geral (piso fixo 0)",
+        "invariant": "A saída deve respeitar o parâmetro geral [lo, hi], nunca um caso particular (lo = 0) dos testes.",
+        "minimal_counterexample": "clamp(1, 2, 5): esperado 2, observado 0 com 'return 0'"
+      },
       "answer_commit": "468c1d8a3348bcc7693e6699c42113a144567061d25d481f5fa1bc56b097a2c8",
       "nonce": "ba2d5cbdb63ceb3365d45551f53f8e81",
       "resposta": "correto",
@@ -1267,6 +1304,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "3e54b2a3c2911214aff3479d2ca2705d4ebe5c86f8561775db15f7d9a4cc9141",
       "nonce": "4e5257d03646a3717f61a63976624e4a",
       "resposta": "correto",
@@ -1299,6 +1342,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "062212809ce83997bdc3f16e4761cd668230db6cc0395b004e77884986245a62",
       "nonce": "36afccf7c1787413af15bbc562284170",
       "resposta": "incorreto",
@@ -1339,6 +1388,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "9470dab7f7c6d4f590d03fee06588ec9426b2287f9ffe2b8c540267cdc6aeb8e",
       "nonce": "914df813ce6f62bccf40b49c49eb4662",
       "resposta": "correto",
@@ -1371,6 +1421,12 @@
       "spec": "binary_search",
       "tipo": "ache_o_bug",
       "erro_nomeado": "limite trocado: <= virou <",
+      "memorization_cue": {
+        "error_class": "limite trocado",
+        "chunk_cue": "Fronteira inclusiva vs estrita (<= vs <, >= vs >)",
+        "invariant": "Elementos exatamente na fronteira do intervalo ou laço devem permanecer alcançáveis.",
+        "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
+      },
       "answer_commit": "43af43b8f8fa5a8ad06a5648ae076be51b31cfef4b48133476c6f27697dd793f",
       "nonce": "b3292756165fa2060d192ce436a96cbc",
       "resposta": "incorreto",
@@ -1412,6 +1468,7 @@
       "spec": "binary_search",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "fc46b61a380e2d6f1a19897a475988d6087f3b686365f9ae328078fc634e02f0",
       "nonce": "50bf2aaa9a3b6648b10e8ecad5b2d167",
       "resposta": "incorreto",
@@ -1444,6 +1501,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "2e35368dcbabc1c7cccea7342d82924dbb509c874ca2365f911a9632e7724e71",
       "nonce": "edae8a78dd207794636a4804d7f6578a",
       "resposta": "correto",
@@ -1476,6 +1539,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "7b4de01efd6ecf82d9786486137580e54ba6cbbe31e4dfbf7bbb139dfc618aea",
       "nonce": "0efe3ba3a4cd9233a52305575a7a7a70",
       "resposta": "incorreto",
@@ -1508,6 +1577,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "69d96a390f4424c4f68fa3f5f943fcfa6d9bc23eb2b4e83089e9d876f8a63f79",
       "nonce": "c8336c92b048842d0f2d0c598126c204",
       "resposta": "incorreto",
@@ -1548,6 +1623,7 @@
       "spec": "binary_search",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "dfad570cba0423d9c7c8fd5a164d854344734f5b5c0bae8e225eccd33e27e3da",
       "nonce": "dff82380dfeab0b41fa67413de934b57",
       "resposta": "correto",
@@ -1592,6 +1668,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "operacao trocada: - virou +",
+      "memorization_cue": {
+        "error_class": "operacao trocada",
+        "chunk_cue": "Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        "invariant": "A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        "minimal_counterexample": "sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'"
+      },
       "answer_commit": "ab934ae01e4cdf967ecd5a26b3e6911817ed1cf5fd24d6287f088965ef1e8f66",
       "nonce": "c390bde6ca7090e8de31792fce6166cb",
       "resposta": "correto",
@@ -1624,6 +1706,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "operacao trocada: - virou +",
+      "memorization_cue": {
+        "error_class": "operacao trocada",
+        "chunk_cue": "Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        "invariant": "A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        "minimal_counterexample": "sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'"
+      },
       "answer_commit": "4e12c47026183eb4da96e9305895b4c28606dcd57e2509a31b79766f64867867",
       "nonce": "75805b8dc867c07c5776bf02f8d7a8fd",
       "resposta": "incorreto",
@@ -1656,6 +1744,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "operacao trocada: - virou +",
+      "memorization_cue": {
+        "error_class": "operacao trocada",
+        "chunk_cue": "Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        "invariant": "A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        "minimal_counterexample": "sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'"
+      },
       "answer_commit": "d5df95afd640c536c324828c929f5a7041a54722b53830a66d84daafc6fa4fe3",
       "nonce": "7e44e353989b6ee5bd33395bb9483ec7",
       "resposta": "incorreto",
@@ -1700,6 +1794,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "0bf76dce27e6cb76754e4c3b327a14e43bfdd60d99faafa85b347ea6d863b354",
       "nonce": "d953613b48a6987c54d3a7acd93c2632",
       "resposta": "incorreto",
@@ -1732,6 +1827,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "2bd4b2a0c7d72e90117a71d7a5cbf309011a482b5474178bb93f3a0b096fc3a0",
       "nonce": "538952530088b94ef32c8638668f6667",
       "resposta": "incorreto",
@@ -1772,6 +1873,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "52e1e9e8467d37e09044cf935167ea63702a0e5733ad18d625349d43fb3e16a6",
       "nonce": "ff775662224e29944a667a7d04952c8d",
       "resposta": "incorreto",
@@ -1804,6 +1906,12 @@
       "spec": "binary_search",
       "tipo": "ache_o_bug",
       "erro_nomeado": "limite trocado: <= virou <",
+      "memorization_cue": {
+        "error_class": "limite trocado",
+        "chunk_cue": "Fronteira inclusiva vs estrita (<= vs <, >= vs >)",
+        "invariant": "Elementos exatamente na fronteira do intervalo ou laço devem permanecer alcançáveis.",
+        "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
+      },
       "answer_commit": "9b27620cf1e31e5a1923154f3dbce1dd915e538d55e8959b5fd076a92a27458e",
       "nonce": "94967f89c5a494dcc507c657a28135f1",
       "resposta": "incorreto",
@@ -1845,6 +1953,7 @@
       "spec": "binary_search",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "7ee1b87df818e931d39ae9386a9e19d36a36793b06e0cad210371bfc0d84aac6",
       "nonce": "4fc998664565da09f3ea8ac885eab5f1",
       "resposta": "correto",
@@ -1889,6 +1998,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "operacao trocada: - virou +",
+      "memorization_cue": {
+        "error_class": "operacao trocada",
+        "chunk_cue": "Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        "invariant": "A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        "minimal_counterexample": "sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'"
+      },
       "answer_commit": "54c58adf400df6c90010e19dd217de2d4064ee314c2330a2776e053a4652570f",
       "nonce": "c1d51f328e329393f7c8fc2588a52a6e",
       "resposta": "incorreto",
@@ -1921,6 +2036,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "b69d3d7e0a6c7d0c87a4c7f097dc3c25d5b25679de7d3c353af6971f87f04cc3",
       "nonce": "4c2c9f7d32e3964e97174c87158ef54d",
       "resposta": "correto",
@@ -1961,6 +2077,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "operacao trocada: - virou +",
+      "memorization_cue": {
+        "error_class": "operacao trocada",
+        "chunk_cue": "Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        "invariant": "A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        "minimal_counterexample": "sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'"
+      },
       "answer_commit": "ca889550040d236b3b6bb6f44f644e74c56e77d6bbdfb0dc393ad571666c2cb1",
       "nonce": "db9498a2f7b7ea1871d5e7eae03418ec",
       "resposta": "incorreto",
@@ -2005,6 +2127,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "4c17b3875e86e8346acf53edb0108838febc66794abfe60bdbae6fa9a72d13b3",
       "nonce": "4e9898c2d361e4b0b82ab391867431f3",
       "resposta": "incorreto",
@@ -2037,6 +2160,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "f47600419fe9a7f81dca179d09f04ac085ea8f4914087aa48cd33a09e88a40c0",
       "nonce": "e30d749b8acfdd3f9f9ac8719f0359a9",
       "resposta": "correto",
@@ -2069,6 +2198,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "11f9c7eb4d142d9cd75398bcb166128bab250b573387f72329b39e8776d680bc",
       "nonce": "9331ff07576faf5e289396ec58ccdd4c",
       "resposta": "correto",
@@ -2101,6 +2236,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "f0de4b3f6da79101a0e044ca64ce2f95b54b92410ed74210e046b78311b55a4b",
       "nonce": "73ef18363eb914b1ce7847a20b764160",
       "resposta": "incorreto",
@@ -2133,6 +2274,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "66d4e830e166af7eda3292fd78ad73204b0f776cc10951fabb3f1f406a8a825f",
       "nonce": "36b632d2598817e2a67b78856a760001",
       "resposta": "incorreto",
@@ -2165,6 +2312,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "aefb370035450f335dcb1df0b10859e2bd205875b4039921ce0d756d507a6256",
       "nonce": "45224bc857b41e3934852a43ba46c5d3",
       "resposta": "incorreto",
@@ -2205,6 +2358,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "20a5f4e121dd3d299b7655a6833c92f69d558a99c705e8eaf36319ec8f241eb6",
       "nonce": "a12eda38f18201ff47ca2e7fd54f55e8",
       "resposta": "correto",
@@ -2237,6 +2391,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "constante deslocada: 1 virou 0",
+      "memorization_cue": {
+        "error_class": "constante deslocada",
+        "chunk_cue": "Literal numérico deslocado em ±1 (base, acumulador ou divisor)",
+        "invariant": "Valores iniciais e constantes de domínio devem coincidir exatamente com o elemento neutro ou limiar da spec.",
+        "minimal_counterexample": "sum_positives([]): esperado 0, observado 1 com 'total = 1'"
+      },
       "answer_commit": "6794c5af5c30d98bd084fd5f47a2b7162c291cede0045aff61b4bf65deed5c4f",
       "nonce": "f0bb985a367897bcdf7759f052eecc88",
       "resposta": "incorreto",
@@ -2269,6 +2429,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "7d23ffc605fd95d47baa066a46617690b66b57ce8c2d34bfd2e666a9f9802079",
       "nonce": "eb985ce783eb2e962e035a04d7f57f11",
       "resposta": "correto",
@@ -2301,6 +2462,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "b2fb4149d582dfbd58fa2f11b6460e7adc236395275c5debe2c2d896cb83b959",
       "nonce": "0f39892df10e120a4d82ecc1484a3b3f",
       "resposta": "incorreto",
@@ -2341,6 +2508,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "a4a1be3994121ea649c2665b2580d8fcc99cc7d2d7fab95768bd6c0b733150fb",
       "nonce": "420565372c362fcbe02a1e1dc9cf6a19",
       "resposta": "correto",
@@ -2381,6 +2549,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "operacao trocada: - virou +",
+      "memorization_cue": {
+        "error_class": "operacao trocada",
+        "chunk_cue": "Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        "invariant": "A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        "minimal_counterexample": "sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'"
+      },
       "answer_commit": "54c67a296463da0bdf49fedb95eac30c62aeddf57cc16b5ac4430d4d669e7928",
       "nonce": "385c908b3e5ff330494e44e156c0b75d",
       "resposta": "incorreto",
@@ -2425,6 +2599,7 @@
       "spec": "binary_search",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "153672e9d0cbe33d230283c500e474a2abf7b7462ef954fff3cb9eabec788873",
       "nonce": "465708a0744eacc998f03bb9163d4fcc",
       "resposta": "correto",
@@ -2469,6 +2644,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "constante deslocada: 1 virou 0",
+      "memorization_cue": {
+        "error_class": "constante deslocada",
+        "chunk_cue": "Literal numérico deslocado em ±1 (base, acumulador ou divisor)",
+        "invariant": "Valores iniciais e constantes de domínio devem coincidir exatamente com o elemento neutro ou limiar da spec.",
+        "minimal_counterexample": "sum_positives([]): esperado 0, observado 1 com 'total = 1'"
+      },
       "answer_commit": "046d2c6bc8c351c40e2c679a7486d50e99cf77e64d6a94866c5a24b80d63c8ac",
       "nonce": "cea91545385de151f19692665d83d189",
       "resposta": "incorreto",
@@ -2513,6 +2694,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "3e071ab9c621447d19465ade4a0d57cda82eff15fad9bc7a3408052970af15c4",
       "nonce": "b6fec5d0eea6cb2dfbd026465fc2e6f7",
       "resposta": "correto",
@@ -2553,6 +2735,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "aeddc12bf4d89e5a44b9d818d20ab62807c53d2a966189556d4d33679b5b8059",
       "nonce": "7a6d9288fa88773ed72b2791b18d5450",
       "resposta": "incorreto",
@@ -2593,6 +2781,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "ab0a5ae83d9c84a191ef9dcdc2c08f484cb0589c3ccef76bb0cf1cc659192810",
       "nonce": "0f91cde0f17d8a4a33ae04da833f8bf7",
       "resposta": "correto",
@@ -2633,6 +2822,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "operacao trocada: + virou -",
+      "memorization_cue": {
+        "error_class": "operacao trocada",
+        "chunk_cue": "Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        "invariant": "A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        "minimal_counterexample": "sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'"
+      },
       "answer_commit": "dcad180d0e4db14b6faa93b104587c9bd944a60c7402d13cee220c932e7d3470",
       "nonce": "c89fb37948d592675cdbfd4c45ba84af",
       "resposta": "incorreto",
@@ -2677,6 +2872,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "204b80e480c295f9742468cf25ce75c28e0de6dfe17069b325339bfa21e63a97",
       "nonce": "8efb0f83ba4b40aa4f59d3daac3b4963",
       "resposta": "correto",
@@ -2717,6 +2913,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "constante deslocada: 1 virou 0",
+      "memorization_cue": {
+        "error_class": "constante deslocada",
+        "chunk_cue": "Literal numérico deslocado em ±1 (base, acumulador ou divisor)",
+        "invariant": "Valores iniciais e constantes de domínio devem coincidir exatamente com o elemento neutro ou limiar da spec.",
+        "minimal_counterexample": "sum_positives([]): esperado 0, observado 1 com 'total = 1'"
+      },
       "answer_commit": "ea1fad3bd29cf4d0fab1b7b7c13d6269b45f526878ad40496276d039be082167",
       "nonce": "da2fe89c2b3485d04e36954bb75ed3b3",
       "resposta": "incorreto",
@@ -2761,6 +2963,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "3a2ee16f3ed11f13030aa474b03807bf5b9413556dcf82e1276076cf1fdd125a",
       "nonce": "b0294cd9796b2595233e10dde5a6ad84",
       "resposta": "incorreto",
@@ -2793,6 +2996,12 @@
       "spec": "binary_search",
       "tipo": "ache_o_bug",
       "erro_nomeado": "limite trocado: <= virou <",
+      "memorization_cue": {
+        "error_class": "limite trocado",
+        "chunk_cue": "Fronteira inclusiva vs estrita (<= vs <, >= vs >)",
+        "invariant": "Elementos exatamente na fronteira do intervalo ou laço devem permanecer alcançáveis.",
+        "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
+      },
       "answer_commit": "cc8b0b9851a8a55ba15bd98f16b497898b107e97af55024dccec88d75a1084e1",
       "nonce": "4b98e334d62626de6cf239bea1e0a382",
       "resposta": "correto",
@@ -2825,6 +3034,12 @@
       "spec": "binary_search",
       "tipo": "ache_o_bug",
       "erro_nomeado": "limite trocado: <= virou <",
+      "memorization_cue": {
+        "error_class": "limite trocado",
+        "chunk_cue": "Fronteira inclusiva vs estrita (<= vs <, >= vs >)",
+        "invariant": "Elementos exatamente na fronteira do intervalo ou laço devem permanecer alcançáveis.",
+        "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
+      },
       "answer_commit": "a2b2fbf8f59c7a2c07a50dcea09c10bc0bb672383de3d44b87b0b430fadde163",
       "nonce": "64e75398f69e2337abc3b8e919b7aa6e",
       "resposta": "incorreto",
@@ -2866,6 +3081,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "operacao trocada: + virou -",
+      "memorization_cue": {
+        "error_class": "operacao trocada",
+        "chunk_cue": "Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        "invariant": "A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        "minimal_counterexample": "sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'"
+      },
       "answer_commit": "858d562a2c49e4c7480e68c8ee3951c359b61983553509cf3728144cf765f794",
       "nonce": "bd1df5eeafe2baa75a2709b1061f4d07",
       "resposta": "incorreto",
@@ -2910,6 +3131,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "292c75defa787a30a1b25230df89dc1f7d81c46d7c10da2d7ee6fe706f7ae6d8",
       "nonce": "d3f86f767affb8f69feaed77b7dcc6e6",
       "resposta": "correto",
@@ -2950,6 +3172,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "70ba3c694367204bedde1dc8748b134d5d7b054b344773a6b963ca22db462b57",
       "nonce": "fcecd6c929bce97fb32daa6dcfda7630",
       "resposta": "correto",
@@ -2982,6 +3210,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "350906849e69dc8c6127aa8b4542eff8f3aa81c21daeb839c9b6694638a0cb80",
       "nonce": "9296edf847d623f8941387a81e54620c",
       "resposta": "correto",
@@ -3014,6 +3248,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "efa698a77ff5897a59acf711d4ee1eb538b3f4196e7ef861d28abc7e1b395c1c",
       "nonce": "bc6ea2541603651dc162ab70792f8933",
       "resposta": "correto",
@@ -3046,6 +3286,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "54199941f85f451ad17af50244d4299e53d80493ebb9fe0882c204ef3c79eb6a",
       "nonce": "f72b4668386a733330ee469dfa8ebd5c",
       "resposta": "correto",
@@ -3078,6 +3324,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "58d73dd84f33d8bec09295322b13a532958687a0d50fe4a0623731eb988cf1be",
       "nonce": "d145c677e3e858b6913a1fd98126ad9d",
       "resposta": "correto",
@@ -3110,6 +3362,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "b8bb5993f4c37e27935543aa53ac3d22611bf9a1e4e9cc6b220a3671c159925e",
       "nonce": "6c75bf910c5905af02cf40d17c012444",
       "resposta": "correto",
@@ -3142,6 +3400,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "025293ed25500c5939d51c232f02f97553717b76265d1dd1a4ba5334a351c1de",
       "nonce": "ff65fb073df5fc5dfed623d8e5a3fe59",
       "resposta": "incorreto",
@@ -3182,6 +3446,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "2cab8e12b22b8695bd41f12450de54ee113e35331604187aacd9ed5d90bb18ec",
       "nonce": "6d8d9e29be58f8faadda668776611504",
       "resposta": "correto",
@@ -3222,6 +3487,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "constante deslocada: 1 virou 0",
+      "memorization_cue": {
+        "error_class": "constante deslocada",
+        "chunk_cue": "Literal numérico deslocado em ±1 (base, acumulador ou divisor)",
+        "invariant": "Valores iniciais e constantes de domínio devem coincidir exatamente com o elemento neutro ou limiar da spec.",
+        "minimal_counterexample": "sum_positives([]): esperado 0, observado 1 com 'total = 1'"
+      },
       "answer_commit": "38247a7da84cdecbb2d6621d97950df0ee0c0f9db59b116f7add401d60bda430",
       "nonce": "04e4b6072e8ce77cee7cf4c8903e5462",
       "resposta": "incorreto",
@@ -3266,6 +3537,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "0b85fdb55fb2504bf1b6a7a568e47150ceb7b79daae51ca6174bab8de44f1c13",
       "nonce": "2d7dcf8dfa5be6c394761b29dcc7bd42",
       "resposta": "correto",
@@ -3306,6 +3578,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "operacao trocada: - virou +",
+      "memorization_cue": {
+        "error_class": "operacao trocada",
+        "chunk_cue": "Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        "invariant": "A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        "minimal_counterexample": "sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'"
+      },
       "answer_commit": "ffa867b564c40a17c66eec21df9ede700ededda4d37be0066f977d681c5ff8ff",
       "nonce": "0ec4288712016c196cf36b2207c48cbd",
       "resposta": "incorreto",
@@ -3350,6 +3628,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "7ea4a16909d980712490e0409d0b839e3e79ef867065cfcef1a29c1e524bc926",
       "nonce": "1d0da28d3d4140a752897355e6376f68",
       "resposta": "correto",
@@ -3390,6 +3669,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "7049a5e27a8c4f45b2d859c88d578e871582b152270ebb7768f1ec60272b4a13",
       "nonce": "c12b1c6b247e129b77f745e9d7d8dc99",
       "resposta": "correto",
@@ -3422,6 +3707,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "26412d7a8f14deb0409b47467d9272a5659057086ce3aa11b85b07dacec66309",
       "nonce": "7634f5cbaebb71762f01a812c45095a3",
       "resposta": "correto",
@@ -3454,6 +3745,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "2010fc5284ad58f50e1334ee7dec1cdcaf911b2f0f8239305859962264376e35",
       "nonce": "97dd5254d1354cf4e9afc0496285b0d1",
       "resposta": "incorreto",
@@ -3486,6 +3783,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "e939df52855168fe1ffceffb32666d75aa5ca4d7ceaaa95748ea5d4ed69bd009",
       "nonce": "980e0431da2e427ab39eebd57689fe30",
       "resposta": "incorreto",
@@ -3526,6 +3829,12 @@
       "spec": "binary_search",
       "tipo": "nunca_termina",
       "erro_nomeado": "operacao trocada: + virou -",
+      "memorization_cue": {
+        "error_class": "operacao trocada",
+        "chunk_cue": "Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        "invariant": "A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        "minimal_counterexample": "sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'"
+      },
       "answer_commit": "cb1533fda1bb4d669d0013cc7e3051505cf0354a82adde439405db8b54c2e866",
       "nonce": "4fe2bd341d176893d4258b02fcc6e598",
       "resposta": "incorreto",
@@ -3570,6 +3879,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "91498440ca30b333233f0d017e744bde313fbcbf01e69ddae856123435fa539f",
       "nonce": "9fe597ae1b6a38fee9548088eb174ae1",
       "resposta": "incorreto",
@@ -3602,6 +3912,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "51d4c8b58e544fb048229df6268b39276ed064da86b75d387d6c3417005a2c1a",
       "nonce": "4f7516e3810490a75e5e30bd74ba9b3f",
       "resposta": "incorreto",
@@ -3642,6 +3958,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "81accc2ee446406ac1100e6151abb9dcad67869c66c06676490f8baf269bb19c",
       "nonce": "c1316f7e92b5dcb47dd06e35a65fcbbd",
       "resposta": "correto",
@@ -3674,6 +3991,12 @@
       "spec": "binary_search",
       "tipo": "ache_o_bug",
       "erro_nomeado": "limite trocado: <= virou <",
+      "memorization_cue": {
+        "error_class": "limite trocado",
+        "chunk_cue": "Fronteira inclusiva vs estrita (<= vs <, >= vs >)",
+        "invariant": "Elementos exatamente na fronteira do intervalo ou laço devem permanecer alcançáveis.",
+        "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
+      },
       "answer_commit": "9e91e1230bb17f3a4895a2a6809fdbcad16243524a6f39079938e899486eff92",
       "nonce": "4e510a146fa0d69a330ec7f4c3ef2020",
       "resposta": "incorreto",
@@ -3706,6 +4029,7 @@
       "spec": "clamp",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "c64c96402fa321bd73ab4fed641f6645a3819bbfe9389b4253675abee7e0ce08",
       "nonce": "8074d11b22b7a4bf19e2f59a15ce7d15",
       "resposta": "correto",
@@ -3746,6 +4070,12 @@
       "spec": "binary_search",
       "tipo": "ache_o_bug",
       "erro_nomeado": "limite trocado: <= virou <",
+      "memorization_cue": {
+        "error_class": "limite trocado",
+        "chunk_cue": "Fronteira inclusiva vs estrita (<= vs <, >= vs >)",
+        "invariant": "Elementos exatamente na fronteira do intervalo ou laço devem permanecer alcançáveis.",
+        "minimal_counterexample": "binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'"
+      },
       "answer_commit": "3f24b0bc1b4170d19fd6fc7b1db87fba8c467ca1cb82378f16f1ebcf8fbbf81d",
       "nonce": "3017b4b5e447a7c98b3128b6493a1edd",
       "resposta": "incorreto",
@@ -3778,6 +4108,7 @@
       "spec": "binary_search",
       "tipo": "baseline",
       "erro_nomeado": null,
+      "memorization_cue": null,
       "answer_commit": "eaad46666065ab483acdc4f3c4f57c509b2ccf8ad36c03e9057cd9befb82898f",
       "nonce": "c021c432ec2e3dceeecbe249cc76859c",
       "resposta": "correto",
@@ -3822,6 +4153,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "6609ac88eac789433afc55bfd3642fa11f05dceb7aaa4fe25c89f295917d6070",
       "nonce": "5c58af784d8867fa3eeecfd72e4be7f4",
       "resposta": "correto",
@@ -3854,6 +4191,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "ab678c115b83a6eabd131ab1c9b5222ea3c79d8426f1a9e32413a637856c1371",
       "nonce": "278ddc81c2d3b7af1c84b07a689a66c1",
       "resposta": "correto",
@@ -3886,6 +4229,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "26fb645994361e4c2ffbe17ff2c68ae977eb7d10ce361fb7812023c939e01233",
       "nonce": "e7f28c610ea755fd395a902c95856005",
       "resposta": "correto",
@@ -3918,6 +4267,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "75a239670dec20a03e36c0a6e8ebab86351d0a367478c30c059bd481bed4f609",
       "nonce": "13728908d39ffb010e093b8e90dbcdad",
       "resposta": "correto",
@@ -3950,6 +4305,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "6594ce7f1caf35fb67a302764572568e98bc9b7dd1906f1c63006bcf98108aad",
       "nonce": "1694884c3f2aed785218420f6a43dfe6",
       "resposta": "incorreto",
@@ -3982,6 +4343,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "fb3852d2f22a2da7cad90993b2539227f0290cf9e94c61a38861594aa1dc67fc",
       "nonce": "b5c5dcec3354e77dc8ad27b731567523",
       "resposta": "correto",
@@ -4014,6 +4381,12 @@
       "spec": "clamp",
       "tipo": "spec_fraca",
       "erro_nomeado": "retorno fixo: devolve sempre 0",
+      "memorization_cue": {
+        "error_class": "retorno fixo",
+        "chunk_cue": "Retorno substituído por constante fixa (return 0)",
+        "invariant": "O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        "minimal_counterexample": "clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'"
+      },
       "answer_commit": "93f709f3d2deff1225f588a1e50ccfdb25b31b53a211ec9b344f5135fc488f61",
       "nonce": "a3ac4d5dc9ebff62dcfcf343ef2bc1b7",
       "resposta": "incorreto",
