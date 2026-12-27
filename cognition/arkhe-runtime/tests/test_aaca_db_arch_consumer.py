@@ -28,6 +28,13 @@ from arkhe_runtime.aaca_db_arch_contracts import (
     AACA_DB_ARCH_SCHEMA_FILENAMES,
     AACA_DB_ARCH_SCHEMAS,
     JSON_SCHEMA_DRAFT_2020_12,
+    REASON_DB_ASI_I03_WAL_DURABILITY_FAILED,
+    REASON_DB_ASI_I08_ISOLATION_CORRECTNESS_FAILED,
+    REASON_DB_ASI_I09_LOCK_SAFETY_FAILED,
+    REASON_DB_ASI_I11_REPLICATION_CONSISTENCY_FAILED,
+    REASON_DB_ASI_I12_PARTITION_OWNERSHIP_FAILED,
+    REASON_DB_ASI_I15_RECLAMATION_SAFETY_FAILED,
+    REASON_DB_ASI_I15_TM_DB_19_WALL_CLOCK_VIOLATION,
     REQUIRED_DB_ASI_INVARIANT_COUNT,
     AacaDbArchError,
     CommitReceipt,
@@ -456,6 +463,21 @@ def test_replicated_control_plane_forbids_isolated_local_wal_fsync_on_f3() -> No
     )
     assert covered == frozenset({FailureClass.F1, FailureClass.F2})
 
+    # No motor de veredito (v1.2-draft), WAL_fsync_local isolado em F3 viola DB-ASI-I03 (WAL Durability)
+    f3_bundle = replace(
+        _build_complete_bundle(),
+        durability_mechanisms=(DurabilityMechanism.WAL_FSYNC_LOCAL,),
+        declared_digest=None,
+    )
+    f3_verdict = evaluate_db_asi_architecture(f3_bundle)
+    assert f3_verdict.verified is False
+    assert f3_verdict.status == DbAsiVerdictStatus.REJECTED
+    assert DbAsiInvariantId.DB_ASI_I03 in f3_verdict.invariants_violated
+    assert DbAsiInvariantId.DB_ASI_I01 in f3_verdict.invariants_satisfied
+    assert DbAsiInvariantId.DB_ASI_I02 in f3_verdict.invariants_satisfied
+    assert "ERR_PROHIBITED_LOCAL_FSYNC_IN_F3" in f3_verdict.reason_codes
+    assert REASON_DB_ASI_I03_WAL_DURABILITY_FAILED in f3_verdict.reason_codes
+
 
 def test_control_ctx_aborts_with_err_stale_commit_seq_on_out_of_order_commit() -> None:
     """Deletar o check commit_seq <= last_applied_commit_seq faz este teste falhar."""
@@ -582,6 +604,32 @@ def test_safe_reclaim_seq_blocks_vacuum_above_acir_or_snapshot_watermark_under_c
             use_wall_clock=True,
         )
 
+    # No motor de veredito (v1.2-draft), safe_reclaim_seq adulterado e TM-DB-19 violam DB-ASI-I15
+    base_bundle = _build_complete_bundle()
+    forged_wm = replace(
+        base_bundle.safe_reclaim_watermark,
+        safe_reclaim_seq=MonotonicSeq(protocol_epoch=1, commit_seq=999),
+    )
+    forged_wm_verdict = evaluate_db_asi_architecture(
+        replace(base_bundle, safe_reclaim_watermark=forged_wm, declared_digest=None)
+    )
+    assert forged_wm_verdict.verified is False
+    assert DbAsiInvariantId.DB_ASI_I15 in forged_wm_verdict.invariants_violated
+    assert DbAsiInvariantId.DB_ASI_I08 in forged_wm_verdict.invariants_satisfied
+    assert DbAsiInvariantId.DB_ASI_I09 in forged_wm_verdict.invariants_satisfied
+    assert DbAsiInvariantId.DB_ASI_I10 in forged_wm_verdict.invariants_satisfied
+    assert REASON_DB_ASI_I15_RECLAMATION_SAFETY_FAILED in forged_wm_verdict.reason_codes
+
+    tm_db_19_verdict = evaluate_db_asi_architecture(
+        replace(base_bundle, wall_clock_comparison_attempted=True, declared_digest=None)
+    )
+    assert tm_db_19_verdict.verified is False
+    assert tm_db_19_verdict.status == DbAsiVerdictStatus.REJECTED
+    assert DbAsiInvariantId.DB_ASI_I15 in tm_db_19_verdict.invariants_violated
+    assert DbAsiInvariantId.DB_ASI_I08 in tm_db_19_verdict.invariants_satisfied
+    assert REASON_DB_ASI_I15_TM_DB_19_WALL_CLOCK_VIOLATION in tm_db_19_verdict.reason_codes
+    assert REASON_DB_ASI_I15_RECLAMATION_SAFETY_FAILED in tm_db_19_verdict.reason_codes
+
 
 def test_agi_validation_gate_rejects_unverified_db_asi_invariants() -> None:
     """Deletar o acoplamento em independent_assurance.py faz este teste falhar."""
@@ -609,7 +657,18 @@ def test_agi_validation_gate_rejects_unverified_db_asi_invariants() -> None:
     unverified_decision = gate.evaluate_db_asi(unverified_bundle, now=1_700_000_000)
     assert unverified_decision.protocol_assurance_passed is False
     assert unverified_decision.global_agi_validated is False
-    assert "DB_ASI_I09_SAFE_RECLAIM_WATERMARK_FAILED" in unverified_decision.reasons
+    assert REASON_DB_ASI_I09_LOCK_SAFETY_FAILED in unverified_decision.reasons
+
+    unverified_i15_attestations = dict(valid_bundle.invariant_attestations)
+    unverified_i15_attestations[DbAsiInvariantId.DB_ASI_I15] = False
+    unverified_i15_decision = gate.evaluate_db_asi(
+        replace(
+            valid_bundle, invariant_attestations=unverified_i15_attestations, declared_digest=None
+        ),
+        now=1_700_000_000,
+    )
+    assert unverified_i15_decision.protocol_assurance_passed is False
+    assert REASON_DB_ASI_I15_RECLAMATION_SAFETY_FAILED in unverified_i15_decision.reasons
 
     # 3. Pacote com violação F3 (WAL_fsync_local isolado) -> FAILED
     f3_violating_bundle = replace(
@@ -842,7 +901,7 @@ def test_every_single_db_asi_invariant_is_enforced_fail_closed(
 def test_structural_violations_across_partition_isolation_lp_jcs_o0_and_maturity() -> None:
     bundle = _build_complete_bundle()
 
-    # DB-ASI-I03: isolamento inferior a SERIALIZABLE em control_ctx
+    # DB-ASI-I08: isolamento inferior a SERIALIZABLE em control_ctx
     authority = CommitSequenceAuthority(
         partition_id="control-p0",
         durability_profile=DurabilityProfile.REPLICATED_CONTROL_PLANE,
@@ -862,6 +921,14 @@ def test_structural_violations_across_partition_isolation_lp_jcs_o0_and_maturity
         )
     assert iso_exc.value.reason_code == "CONTROL_CTX_REQUIRES_SERIALIZABLE"
 
+    non_serializable_verdict = evaluate_db_asi_architecture(
+        replace(bundle, isolation_level=IsolationLevel.SNAPSHOT, declared_digest=None)
+    )
+    assert non_serializable_verdict.verified is False
+    assert DbAsiInvariantId.DB_ASI_I08 in non_serializable_verdict.invariants_violated
+    assert DbAsiInvariantId.DB_ASI_I03 in non_serializable_verdict.invariants_satisfied
+    assert REASON_DB_ASI_I08_ISOLATION_CORRECTNESS_FAILED in non_serializable_verdict.reason_codes
+
     # DB-ASI-I04: divergência commit_seq != lp_commit_seq
     with pytest.raises(ErrStaleCommitSeq):
         authority.authorize_commit(
@@ -877,7 +944,22 @@ def test_structural_violations_across_partition_isolation_lp_jcs_o0_and_maturity
             acir_anchor_seq=MonotonicSeq(1, 2),
         )
 
-    # DB-ASI-I07: roteamento para partição incorreta -> ErrWrongPartition
+    # DB-ASI-I11: regressão de monotonicidade de commit_seq viola Replication Consistency
+    regressed_seq_verdict = evaluate_db_asi_architecture(
+        replace(
+            bundle,
+            commit_receipts=(bundle.commit_receipts[1], bundle.commit_receipts[0]),
+            declared_digest=None,
+        )
+    )
+    assert regressed_seq_verdict.verified is False
+    assert regressed_seq_verdict.status == DbAsiVerdictStatus.REJECTED
+    assert DbAsiInvariantId.DB_ASI_I11 in regressed_seq_verdict.invariants_violated
+    assert DbAsiInvariantId.DB_ASI_I05 in regressed_seq_verdict.invariants_satisfied
+    assert "ERR_STALE_COMMIT_SEQ" in regressed_seq_verdict.reason_codes
+    assert REASON_DB_ASI_I11_REPLICATION_CONSISTENCY_FAILED in regressed_seq_verdict.reason_codes
+
+    # DB-ASI-I12: roteamento para partição incorreta -> ErrWrongPartition e fencing obsoleto
     with pytest.raises(ErrWrongPartition) as part_exc:
         authority.authorize_commit(
             tx_id="tx-wrong-part",
@@ -892,6 +974,31 @@ def test_structural_violations_across_partition_isolation_lp_jcs_o0_and_maturity
             acir_anchor_seq=MonotonicSeq(1, 1),
         )
     assert part_exc.value.reason_code == "ERR_WRONG_PARTITION"
+
+    wrong_partition_verdict = evaluate_db_asi_architecture(
+        replace(bundle, partition_id="control-p999", declared_digest=None)
+    )
+    assert wrong_partition_verdict.verified is False
+    assert wrong_partition_verdict.status == DbAsiVerdictStatus.REJECTED
+    assert DbAsiInvariantId.DB_ASI_I12 in wrong_partition_verdict.invariants_violated
+    assert DbAsiInvariantId.DB_ASI_I07 in wrong_partition_verdict.invariants_satisfied
+    assert "ERR_WRONG_PARTITION" in wrong_partition_verdict.reason_codes
+    assert REASON_DB_ASI_I12_PARTITION_OWNERSHIP_FAILED in wrong_partition_verdict.reason_codes
+
+    regressed_fence_receipt = replace(bundle.commit_receipts[1], fencing_token=0)
+    regressed_fence_verdict = evaluate_db_asi_architecture(
+        replace(
+            bundle,
+            commit_receipts=(bundle.commit_receipts[0], regressed_fence_receipt),
+            declared_digest=None,
+        )
+    )
+    assert regressed_fence_verdict.verified is False
+    assert regressed_fence_verdict.status == DbAsiVerdictStatus.REJECTED
+    assert DbAsiInvariantId.DB_ASI_I12 in regressed_fence_verdict.invariants_violated
+    assert DbAsiInvariantId.DB_ASI_I06 in regressed_fence_verdict.invariants_satisfied
+    assert "ERR_STALE_COMMIT_SEQ" in regressed_fence_verdict.reason_codes
+    assert REASON_DB_ASI_I12_PARTITION_OWNERSHIP_FAILED in regressed_fence_verdict.reason_codes
 
     # DB-ASI-I11: StrictJSON + JCS determinístico via aema_p30_primitives
     parsed = parse_db_arch_strict_json('{"b": 1, "a": 2}')
