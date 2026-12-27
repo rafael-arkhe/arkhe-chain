@@ -46,6 +46,15 @@ from .contracts import (
     FaultInjectedError,
     IntegrityError,
 )
+from .contracts import (
+    DEFAULT_MAX_JSON_BYTES as DEFAULT_MAX_JSON_BYTES,
+)
+from .contracts import (
+    DEFAULT_MAX_JSON_DEPTH as DEFAULT_MAX_JSON_DEPTH,
+)
+from .contracts import (
+    JSON_DOS_LIMIT_EXCEEDED as JSON_DOS_LIMIT_EXCEEDED,
+)
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -89,8 +98,12 @@ def _reject_non_json_constant(token: str) -> Any:
     raise IntegrityError(f"NON_JSON_CONSTANT_REJECTED ({token!r})")
 
 
-def strict_json_loads(raw: str | bytes | bytearray) -> Any:
-    """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
+def strict_json_loads(
+    raw: str | bytes | bytearray,
+    max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+) -> Any:
+    """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas, NaN/Infinity e DoS."""
     if isinstance(raw, (bytes, bytearray)):
         try:
             text = raw.decode("utf-8", errors="strict")

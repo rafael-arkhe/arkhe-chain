@@ -101,6 +101,13 @@ QUARANTINE_BLOCKED_SOURCE_STATUSES = frozenset(
 SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR = "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR"
 APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH"
 
+# Limites anti-DoS fail-closed de desserialização JSON estrita (K1–K24) e teto de segmento
+DEFAULT_MAX_JSON_BYTES: int = 1_048_576
+DEFAULT_MAX_JSON_DEPTH: int = 32
+JSON_DOS_LIMIT_EXCEEDED: str = "JSON_DOS_LIMIT_EXCEEDED"
+MAX_EVENTS_PER_SEGMENT: int = 1_000
+SEGMENT_EVENT_LIMIT_EXCEEDED: str = "SEGMENT_EVENT_LIMIT_EXCEEDED"
+
 
 @dataclass(frozen=True)
 class SourceRecoveryPreconditionResult:
@@ -603,9 +610,14 @@ def classify_quarantined_superseded_variant_v0617(
 
 @runtime_checkable
 class StrictJsonLoaderProtocol(Protocol):
-    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas e NaN/Infinity)."""
+    """Contrato F0.1 de desserialização JSON estrita com limites anti-DoS (bytes e profundidade)."""
 
-    def __call__(self, raw: str | bytes | bytearray) -> Any: ...
+    def __call__(
+        self,
+        raw: str | bytes | bytearray,
+        max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+        max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    ) -> Any: ...
 
 
 @runtime_checkable
@@ -614,7 +626,12 @@ class SerializationContractProtocol(Protocol):
 
     def canonical_json(self, obj: Any) -> str: ...
 
-    def strict_json_loads(self, raw: str | bytes | bytearray) -> Any: ...
+    def strict_json_loads(
+        self,
+        raw: str | bytes | bytearray,
+        max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+        max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    ) -> Any: ...
 
 
 @runtime_checkable
@@ -704,6 +721,7 @@ class LedgerV0616Protocol(Protocol):
     """Contrato operacional público do LedgerV0616 (H-172)."""
 
     persist_path: str
+    max_events_per_segment: int
 
     def register_evidence(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
 
