@@ -21,7 +21,7 @@ contract DeployArkheZkVerifier {
     /// @notice `image_id` determinístico do ELF `arkhe-zkvm-guest` compilado com RISC Zero 3.1.0
     ///         (pareado com `PINNED_GUEST_IMAGE_ID` em `arkhe-zkvm-prover`).
     bytes32 public constant DEFAULT_ARKHE_GUEST_VKEY =
-        0xe47d8fe12284451a03801e5e7653cb9e28eb9f0d4b30d3ba89c650c97737cedf;
+        0x3a6c8d2669d4183c1ec1678893a6cc9a53c13f6611b0f69444472773afec22db;
 
     bytes32 public constant PROGRAM_SETTLEMENT = keccak256("ARKHE_SETTLEMENT");
     bytes32 public constant PROGRAM_BFT_GOVERNANCE = keccak256("ARKHE_BFT_GOVERNANCE");
