@@ -142,7 +142,19 @@ impl RiskLedgerEntryStatus {
     }
 }
 
-/// Parâmetros para reserva atômica de exposição acumulada por canal/moeda.
+/// Registro auditado de reset explícito do circuit-breaker de drawdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawdownResetAudit {
+    pub tenant_id: String,
+    pub channel_id: String,
+    pub currency: String,
+    pub operator_id: String,
+    pub reason: String,
+    pub reset_at_unix: i64,
+    pub previous_drawdown_minor: u64,
+}
+
+/// Parâmetros para reserva atômica de exposição acumulada, velocidade e drawdown por canal/moeda.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskReservationRequest {
     pub tenant_id: String,
@@ -152,6 +164,8 @@ pub struct RiskReservationRequest {
     pub operation_id: Digest32,
     pub amount_minor: u64,
     pub max_cumulative_amount_minor: u64,
+    pub max_tx_per_window: u32,
+    pub max_drawdown_minor: u64,
     pub window_seconds: u64,
     pub now_unix: i64,
 }
@@ -166,18 +180,36 @@ pub struct RiskExposureSnapshot {
     pub reserved_minor: u64,
     pub settled_minor: u64,
     pub total_exposure_minor: u64,
+    pub active_tx_count: u32,
+    pub cumulative_drawdown_minor: u64,
+    pub drawdown_halted: bool,
 }
 
 /// Erro fail-closed ao reservar ou atualizar exposição acumulada no [`PersistentRiskLedger`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RiskLedgerError {
-    #[error("FAIL_CLOSED: teto acumulado de exposição excedido no canal '{channel_id}' ({currency}): atual={current_exposure_minor}, solicitado={requested_minor}, limite={limit_minor}")]
-    CumulativeLimitExceeded {
+    #[error("FAIL_CLOSED: cumulative spend/velocity ceiling exceeded (teto acumulado) no canal '{channel_id}' ({currency}): atual={current_exposure_minor}, solicitado={requested_minor}, limite={limit_minor}")]
+    CumulativeCapExceeded {
         channel_id: String,
         currency: String,
         current_exposure_minor: u64,
         requested_minor: u64,
         limit_minor: u64,
+    },
+    #[error("FAIL_CLOSED: cumulative spend/velocity ceiling exceeded (velocidade) no canal '{channel_id}' ({currency}): tx_ativas={active_tx_count} >= max_tx_per_window={max_tx_per_window}")]
+    VelocityExceeded {
+        channel_id: String,
+        currency: String,
+        active_tx_count: u32,
+        max_tx_per_window: u32,
+    },
+    #[error("FAIL_CLOSED: drawdown circuit-breaker halted channel '{channel_id}' currency '{currency}': {reason} (drawdown={cumulative_drawdown_minor}, limite={max_drawdown_minor})")]
+    DrawdownHalted {
+        channel_id: String,
+        currency: String,
+        cumulative_drawdown_minor: u64,
+        max_drawdown_minor: u64,
+        reason: String,
     },
     #[error("FAIL_CLOSED: requisição inválida para o ledger de risco AP2: {0}")]
     InvalidRequest(String),
@@ -185,14 +217,18 @@ pub enum RiskLedgerError {
     Storage(String),
 }
 
-/// Contrato durável do ledger de exposição acumulada por canal/moeda no store do
-/// `arkhe-broker-daemon` (mesmo store transacional da fila de reconciliação).
+/// Contrato durável do ledger de exposição acumulada, velocidade e circuit-breaker de drawdown
+/// por canal/moeda no store do `arkhe-broker-daemon` (mesmo store transacional da fila de reconciliação).
 #[async_trait]
 pub trait PersistentRiskLedger: Send + Sync {
     /// Reserva atomicamente `amount_minor` na janela ativa para `(tenant_id, channel_id, currency)`.
     ///
     /// - Idempotente para o mesmo `operation_id` já reservado ou liquidado com o mesmo valor.
-    /// - Falha fechada com [`RiskLedgerError::CumulativeLimitExceeded`] quando
+    /// - Falha fechada com [`RiskLedgerError::DrawdownHalted`] quando o circuit-breaker está aberto
+    ///   ou quando `drawdown_atual + amount_minor > max_drawdown_minor`.
+    /// - Falha fechada com [`RiskLedgerError::VelocityExceeded`] quando
+    ///   `tx_ativas_na_janela >= max_tx_per_window`.
+    /// - Falha fechada com [`RiskLedgerError::CumulativeCapExceeded`] quando
     ///   `exposição_ativa + amount_minor > max_cumulative_amount_minor`.
     async fn reserve_exposure(
         &self,
@@ -220,7 +256,7 @@ pub trait PersistentRiskLedger: Send + Sync {
         reason: &str,
     ) -> Result<bool, RiskLedgerError>;
 
-    /// Consulta a exposição acumulada ativa (`RESERVED + SETTLED`) na janela atual.
+    /// Consulta a exposição acumulada ativa (`RESERVED + SETTLED`), velocidade e estado de drawdown na janela atual.
     async fn current_exposure(
         &self,
         tenant_id: &str,
@@ -229,6 +265,28 @@ pub trait PersistentRiskLedger: Send + Sync {
         window_seconds: u64,
         now_unix: i64,
     ) -> Result<RiskExposureSnapshot, RiskLedgerError>;
+
+    /// Executa reset explícito e auditado do circuit-breaker de drawdown para `(tenant_id, channel_id, currency)`.
+    async fn reset_drawdown_halt(
+        &self,
+        audit: &DrawdownResetAudit,
+    ) -> Result<DrawdownResetAudit, RiskLedgerError>;
+
+    /// Indica se `(tenant_id, channel_id, currency)` está em quarentena fail-closed por drawdown acumulado.
+    async fn is_drawdown_halted(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+    ) -> Result<bool, RiskLedgerError>;
+
+    /// Retorna o histórico auditado de resets explícitos de drawdown para `(tenant_id, channel_id, currency)`.
+    async fn drawdown_reset_audits(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+    ) -> Result<Vec<DrawdownResetAudit>, RiskLedgerError>;
 }
 
 /// Calcula o início determinístico da janela fixa alinhada a `window_seconds`.
@@ -1029,7 +1087,7 @@ impl PersistentRiskLedger for PgBrokerDispatchStore {
             })?;
             let projected = current_exposure.checked_add(req.amount_minor);
             if projected.is_none() || projected.unwrap() > req.max_cumulative_amount_minor {
-                return Err(RiskLedgerError::CumulativeLimitExceeded {
+                return Err(RiskLedgerError::CumulativeCapExceeded {
                     channel_id: req.channel_id.clone(),
                     currency: req.currency.clone(),
                     current_exposure_minor: current_exposure,
@@ -1091,6 +1149,9 @@ impl PersistentRiskLedger for PgBrokerDispatchStore {
             reserved_minor,
             settled_minor,
             total_exposure_minor: reserved_minor.saturating_add(settled_minor),
+            active_tx_count: 0,
+            cumulative_drawdown_minor: 0,
+            drawdown_halted: false,
         })
     }
 
@@ -1224,7 +1285,37 @@ impl PersistentRiskLedger for PgBrokerDispatchStore {
             reserved_minor,
             settled_minor,
             total_exposure_minor: reserved_minor.saturating_add(settled_minor),
+            active_tx_count: 0,
+            cumulative_drawdown_minor: 0,
+            drawdown_halted: false,
         })
+    }
+
+    async fn reset_drawdown_halt(
+        &self,
+        _audit: &DrawdownResetAudit,
+    ) -> Result<DrawdownResetAudit, RiskLedgerError> {
+        Err(RiskLedgerError::Storage(
+            "reset_drawdown_halt ainda não implementado no store SQL".into(),
+        ))
+    }
+
+    async fn is_drawdown_halted(
+        &self,
+        _tenant_id: &str,
+        _channel_id: &str,
+        _currency: &str,
+    ) -> Result<bool, RiskLedgerError> {
+        Ok(false)
+    }
+
+    async fn drawdown_reset_audits(
+        &self,
+        _tenant_id: &str,
+        _channel_id: &str,
+        _currency: &str,
+    ) -> Result<Vec<DrawdownResetAudit>, RiskLedgerError> {
+        Ok(Vec::new())
     }
 }
 
@@ -1603,6 +1694,9 @@ impl InMemoryBrokerDispatchStore {
             reserved_minor,
             settled_minor,
             total_exposure_minor: reserved_minor.saturating_add(settled_minor),
+            active_tx_count: 0,
+            cumulative_drawdown_minor: 0,
+            drawdown_halted: false,
         }
     }
 }
@@ -1660,7 +1754,7 @@ impl PersistentRiskLedger for InMemoryBrokerDispatchStore {
         );
         let projected = current.total_exposure_minor.checked_add(req.amount_minor);
         if projected.is_none() || projected.unwrap() > req.max_cumulative_amount_minor {
-            return Err(RiskLedgerError::CumulativeLimitExceeded {
+            return Err(RiskLedgerError::CumulativeCapExceeded {
                 channel_id: req.channel_id.clone(),
                 currency: req.currency.clone(),
                 current_exposure_minor: current.total_exposure_minor,
@@ -1771,6 +1865,33 @@ impl PersistentRiskLedger for InMemoryBrokerDispatchStore {
             window_start_unix,
             window_seconds,
         ))
+    }
+
+    async fn reset_drawdown_halt(
+        &self,
+        _audit: &DrawdownResetAudit,
+    ) -> Result<DrawdownResetAudit, RiskLedgerError> {
+        Err(RiskLedgerError::Storage(
+            "reset_drawdown_halt ainda não implementado no store em memória".into(),
+        ))
+    }
+
+    async fn is_drawdown_halted(
+        &self,
+        _tenant_id: &str,
+        _channel_id: &str,
+        _currency: &str,
+    ) -> Result<bool, RiskLedgerError> {
+        Ok(false)
+    }
+
+    async fn drawdown_reset_audits(
+        &self,
+        _tenant_id: &str,
+        _channel_id: &str,
+        _currency: &str,
+    ) -> Result<Vec<DrawdownResetAudit>, RiskLedgerError> {
+        Ok(Vec::new())
     }
 }
 

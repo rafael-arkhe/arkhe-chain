@@ -8,7 +8,7 @@
 //! - Escalates unresolved entries to `manual_reconciliation_requests`.
 
 use crate::{
-    queue::{BrokerDispatchStore, UncertainJob},
+    queue::{BrokerDispatchStore, PersistentRiskLedger, UncertainJob},
     temporal_guard::{
         DefaultTemporalReconciliationGuard, TemporalGuardDecision, TemporalReconciliationGuard,
     },
@@ -98,6 +98,7 @@ pub struct ReconcilerWorker<S: BrokerDispatchStore, P: ProviderIdempotencyClient
     store: Arc<S>,
     provider: Arc<P>,
     temporal_guard: Arc<dyn TemporalReconciliationGuard>,
+    risk_ledger: Option<Arc<dyn PersistentRiskLedger>>,
     state_kind: StateKind,
     state_path: PathBuf,
     max_attempts: u32,
@@ -120,6 +121,7 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
             store,
             provider,
             temporal_guard: Arc::new(DefaultTemporalReconciliationGuard),
+            risk_ledger: None,
             state_kind,
             state_path,
             max_attempts: max_attempts.max(1),
@@ -135,6 +137,13 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
         temporal_guard: Arc<dyn TemporalReconciliationGuard>,
     ) -> Self {
         self.temporal_guard = temporal_guard;
+        self
+    }
+
+    /// Associa o [`PersistentRiskLedger`] durável para liberar reservas `RESERVED`
+    /// quando o provedor confirmar `ProviderQueryOutcome::ConfirmedNotExecuted`.
+    pub fn with_risk_ledger(mut self, risk_ledger: Arc<dyn PersistentRiskLedger>) -> Self {
+        self.risk_ledger = Some(risk_ledger);
         self
     }
 

@@ -1723,6 +1723,8 @@ async fn test_ap2_cumulative_budget_survives_daemon_restart() {
             operation_id: op_uncertain,
             amount_minor: 50_000,
             max_cumulative_amount_minor: 50_000,
+            max_tx_per_window: 100,
+            max_drawdown_minor: 10_000_000,
             window_seconds: 86_400,
             now_unix,
         })

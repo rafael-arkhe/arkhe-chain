@@ -26,7 +26,7 @@ use crate::{
 };
 
 pub use crate::queue::{
-    PersistentRiskLedger as Ap2PersistentRiskLedger,
+    DrawdownResetAudit, PersistentRiskLedger as Ap2PersistentRiskLedger,
     RiskExposureSnapshot as Ap2RiskExposureSnapshot,
     RiskLedgerEntryStatus as Ap2RiskLedgerEntryStatus, RiskLedgerError as Ap2RiskLedgerError,
     RiskReservationRequest as Ap2RiskReservationRequest,
@@ -144,17 +144,6 @@ pub struct RiskBudgetReservation {
     pub currency: String,
     pub amount_minor: u64,
     pub reserved_at_unix: i64,
-}
-
-/// Registro auditado de reset explícito do circuit-breaker de drawdown.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DrawdownResetAudit {
-    pub channel_id: String,
-    pub currency: String,
-    pub operator_id: String,
-    pub reason: String,
-    pub reset_at_unix: i64,
-    pub previous_drawdown_minor: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +356,7 @@ impl ChannelRiskBudget {
             .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
         let state = guard.entry(currency_key.clone()).or_default();
         let audit = DrawdownResetAudit {
+            tenant_id: String::new(),
             channel_id: self.channel_id.clone(),
             currency: currency_key,
             operator_id: operator.to_owned(),
@@ -923,6 +913,8 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
                     operation_id: job.operation_id,
                     amount_minor: execution.amount_minor,
                     max_cumulative_amount_minor,
+                    max_tx_per_window: channel.risk_budget.limits().max_tx_per_window,
+                    max_drawdown_minor: channel.risk_budget.limits().drawdown_halt_threshold_minor,
                     window_seconds: channel.cumulative_window_secs,
                     now_unix,
                 })
