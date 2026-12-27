@@ -108,7 +108,7 @@
     "version": "0.1.0"
   },
   "arkhe-agi-lean-bridge": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292",
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3",
     "version": "0.1.0"
   },
   "arkhe-cognition-bridge": {
@@ -142,7 +142,7 @@
     "version": "0.1.0"
   },
   "arkhe-mmr": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292",
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3",
     "version": "0.3.0"
   },
   "arkhe-perception": {
@@ -156,7 +156,7 @@
     "version": "0.1.0"
   },
   "arkhe-pqc-core": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292",
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3",
     "version": "0.2.0"
   },
   "arkhe-rag": {
@@ -180,7 +180,7 @@
     "version": "0.1.0"
   },
   "arkhe-verify-primitives": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292",
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3",
     "version": "0.2.0"
   },
   "arkhe-world-model": {
