@@ -268,7 +268,12 @@ pub struct RsiNostrEvent {
 }
 
 impl RsiNostrEvent {
-    /// Desserializa o campo `content` JSON canônico em [`RsiNostrContent`].
+    /// Desserializa o campo `content` JSON canônico em [`RsiNostrContent`] sob contrato
+    /// fail-closed AACA F0.1 (`arkhe_core::from_strict_json_slice`).
+    ///
+    /// Rejeita deterministicamente chaves JSON duplicadas (inclusive após decodificação de
+    /// escapes/colisões Unicode NFC), campos desconhecidos e *trailing bytes*, retornando
+    /// [`RsiEvidenceError::Serialization`].
     pub fn parsed_content(&self) -> Result<RsiNostrContent, RsiEvidenceError> {
         serde_json::from_str(&self.content)
             .map_err(|err| RsiEvidenceError::Serialization(err.to_string()))
