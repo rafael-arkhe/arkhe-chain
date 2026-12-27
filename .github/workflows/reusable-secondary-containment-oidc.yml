@@ -68,6 +68,7 @@ jobs:
           path: .canonical-humanoid-spec
           sparse-checkout: |
             docs/humanoid/architecture-spec-v1.md
+            docs/humanoid/humanoid-33dof.urdf
             docs/humanoid/humanoid-invariants-v1.json
             scripts/verify_spec_lock.py
           persist-credentials: false

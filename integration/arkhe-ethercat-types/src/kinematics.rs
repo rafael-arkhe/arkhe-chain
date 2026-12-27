@@ -809,6 +809,11 @@ const CANONICAL_TOPOLOGY: [CanonicalJointTopology; DOF_COUNT] = [
 ];
 
 impl KinematicModel33Dof {
+    /// Alias canônico explícito para [`Self::canonical`] utilizado por exportadores URDF/JSON.
+    pub fn canonical_humanoid_33dof() -> Self {
+        Self::canonical()
+    }
+
     /// Constrói o modelo cinemático e dinâmico canônico 33-DOF derivando todos os
     /// nomes e limites físicos diretamente de [`ActuatorMap::humanoid_33dof()`].
     pub fn canonical() -> Self {
@@ -1419,6 +1424,109 @@ impl HumanoidModelValidator for KinematicModel33Dof {
                 expected_mcu.max_torque_nm(),
                 max_trq,
             )?;
+        }
+
+        // 4. Validar aciclicidade, conectividade e raiz única em O(V + E) = O(34)
+        //    via mapa de adjacência indexado (`HashMap<&str, usize>`) e array fixo `[u8; 34]`.
+        let node_count = self.links.len();
+        let mut link_index: HashMap<&str, usize> = HashMap::with_capacity(node_count);
+        for (idx, link) in self.links.iter().enumerate() {
+            link_index.insert(link.name.as_str(), idx);
+        }
+        let Some(&root_idx) = link_index.get(self.root_link.as_str()) else {
+            return Err(ModelValidationError::MissingRootLink {
+                expected: CANONICAL_ROOT_LINK.to_string(),
+                actual: self.root_link.clone(),
+            });
+        };
+
+        let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+        let mut in_degree_fixed = [0u8; CANONICAL_LINK_COUNT];
+        let mut in_degree_extra: Vec<u8> = if node_count > CANONICAL_LINK_COUNT {
+            vec![0u8; node_count]
+        } else {
+            Vec::new()
+        };
+        for joint in &self.joints {
+            let p_idx = link_index[joint.parent_link.as_str()];
+            let c_idx = link_index[joint.child_link.as_str()];
+            adjacency[p_idx].push(c_idx);
+            if node_count <= CANONICAL_LINK_COUNT {
+                in_degree_fixed[c_idx] = in_degree_fixed[c_idx].saturating_add(1);
+            } else {
+                in_degree_extra[c_idx] = in_degree_extra[c_idx].saturating_add(1);
+            }
+        }
+
+        let in_degree: &[u8] = if node_count <= CANONICAL_LINK_COUNT {
+            &in_degree_fixed[..node_count]
+        } else {
+            &in_degree_extra[..node_count]
+        };
+        for (idx, &deg) in in_degree.iter().enumerate() {
+            if idx == root_idx && deg != 0 {
+                return Err(ModelValidationError::MalformedDocument {
+                    reason: format!(
+                        "elo raiz {:?} possui grau de entrada {deg} (esperado 0)",
+                        self.links[idx].name
+                    ),
+                });
+            }
+            if idx != root_idx && deg != 1 {
+                return Err(ModelValidationError::MalformedDocument {
+                    reason: format!(
+                        "elo {:?} possui grau de entrada {deg} (esperado 1)",
+                        self.links[idx].name
+                    ),
+                });
+            }
+        }
+
+        let mut color_fixed = [0u8; CANONICAL_LINK_COUNT];
+        let mut color_extra: Vec<u8> = if node_count > CANONICAL_LINK_COUNT {
+            vec![0u8; node_count]
+        } else {
+            Vec::new()
+        };
+        let color: &mut [u8] = if node_count <= CANONICAL_LINK_COUNT {
+            &mut color_fixed[..node_count]
+        } else {
+            &mut color_extra[..node_count]
+        };
+
+        let mut dfs_stack: Vec<(usize, usize)> = Vec::with_capacity(node_count);
+        color[root_idx] = 1;
+        dfs_stack.push((root_idx, 0));
+        let mut visited_count = 1usize;
+
+        while let Some((node, edge_idx)) = dfs_stack.pop() {
+            if edge_idx < adjacency[node].len() {
+                let child = adjacency[node][edge_idx];
+                dfs_stack.push((node, edge_idx + 1));
+                if color[child] == 0 {
+                    color[child] = 1;
+                    visited_count += 1;
+                    dfs_stack.push((child, 0));
+                } else {
+                    return Err(ModelValidationError::MalformedDocument {
+                        reason: format!(
+                            "ciclo detectado na árvore cinemática envolvendo o elo {:?}",
+                            self.links[child].name
+                        ),
+                    });
+                }
+            } else {
+                color[node] = 2;
+            }
+        }
+
+        if visited_count != node_count {
+            return Err(ModelValidationError::MalformedDocument {
+                reason: format!(
+                    "árvore cinemática desconexa: alcançados {visited_count} de {node_count} elos a partir de {:?}",
+                    self.root_link
+                ),
+            });
         }
 
         Ok(())
@@ -2147,4 +2255,169 @@ fn collect_mjcf_body(
         }
     }
     Ok(())
+}
+
+/// Configuração determinística para exportação cinemática URDF do humanóide de 33 DOF.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KinematicExportConfig {
+    /// Nome do robô declarado no elemento raiz `<robot name="...">`.
+    pub robot_name: String,
+    /// Mantido por compatibilidade de contrato: o modelo canônico sempre inclui `<inertial>`.
+    pub include_inertial: bool,
+    /// Amortecimento viscoso padrão (N·m·s/rad) para consumidores legados.
+    pub default_damping: f64,
+    /// Atrito estático padrão (N·m) para consumidores legados.
+    pub default_friction: f64,
+}
+
+impl Default for KinematicExportConfig {
+    fn default() -> Self {
+        Self {
+            robot_name: CANONICAL_MODEL_NAME.to_string(),
+            include_inertial: true,
+            default_damping: 0.1,
+            default_friction: 0.05,
+        }
+    }
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+const fn group_label(group: ActuatorGroup) -> &'static str {
+    match group {
+        ActuatorGroup::UpperBody => "upper_body",
+        ActuatorGroup::LowerBody => "lower_body",
+    }
+}
+
+/// Exporta de forma determinística o modelo URDF 1.0 canônico (33 juntas `revolute`,
+/// 34 links com `<inertial>` e `<collision>`) delegando integralmente a
+/// [`KinematicModel33Dof::canonical_humanoid_33dof`].
+pub fn export_humanoid_33dof_urdf(config: &KinematicExportConfig) -> String {
+    let mut model = KinematicModel33Dof::canonical_humanoid_33dof();
+    let trimmed = config.robot_name.trim();
+    if !trimmed.is_empty() && trimmed != CANONICAL_MODEL_NAME {
+        model.name = escape_xml_attr(trimmed);
+    }
+    model.to_urdf_xml()
+}
+
+/// Exporta o mapa canônico [`crate::ActuatorMap::humanoid_33dof`] acoplado à topologia
+/// de [`KinematicModel33Dof::canonical_humanoid_33dof`] em formato JSON determinístico
+/// para validação cruzada externa (ex.: `scripts/verify_urdf_parity.py`).
+pub fn export_humanoid_33dof_actuator_map_json() -> String {
+    let map = ActuatorMap::humanoid_33dof();
+    let model = KinematicModel33Dof::canonical_humanoid_33dof();
+    let mut out = String::with_capacity(8 * 1024);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": \"arkhe-actuator-map/v1\",");
+    let _ = writeln!(out, "  \"root_link\": \"{}\",", model.root_link);
+    let _ = writeln!(out, "  \"dof_count\": {DOF_COUNT},");
+    let _ = writeln!(out, "  \"upper_dof_count\": {UPPER_DOF_COUNT},");
+    let _ = writeln!(out, "  \"lower_dof_count\": {LOWER_DOF_COUNT},");
+    let _ = writeln!(out, "  \"joints\": [");
+    for (idx, (spec, joint)) in map.specs().iter().zip(model.joints.iter()).enumerate() {
+        let comma = if idx + 1 < DOF_COUNT { "," } else { "" };
+        let axis_i8 = [
+            joint.axis[0].round() as i8,
+            joint.axis[1].round() as i8,
+            joint.axis[2].round() as i8,
+        ];
+        let _ = writeln!(out, "    {{");
+        let _ = writeln!(out, "      \"index\": {},", spec.id.index());
+        let _ = writeln!(out, "      \"name\": \"{}\",", spec.id.name());
+        let _ = writeln!(out, "      \"station_alias\": {},", spec.station_alias);
+        let _ = writeln!(out, "      \"group\": \"{}\",", group_label(spec.group));
+        let _ = writeln!(out, "      \"parent_link\": \"{}\",", joint.parent_link);
+        let _ = writeln!(out, "      \"child_link\": \"{}\",", joint.child_link);
+        let _ = writeln!(
+            out,
+            "      \"axis\": [{}, {}, {}],",
+            axis_i8[0], axis_i8[1], axis_i8[2]
+        );
+        let _ = writeln!(out, "      \"limits\": {{");
+        let _ = writeln!(
+            out,
+            "        \"min_position_rad\": {:.6},",
+            spec.limits.min_position_rad
+        );
+        let _ = writeln!(
+            out,
+            "        \"max_position_rad\": {:.6},",
+            spec.limits.max_position_rad
+        );
+        let _ = writeln!(
+            out,
+            "        \"max_velocity_rad_s\": {:.6},",
+            spec.limits.max_velocity_rad_s
+        );
+        let _ = writeln!(
+            out,
+            "        \"max_torque_nm\": {:.6},",
+            spec.limits.max_torque_nm
+        );
+        let _ = writeln!(
+            out,
+            "        \"max_temperature_c\": {:.6}",
+            spec.limits.max_temperature_c
+        );
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "    }}{comma}");
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn export_humanoid_33dof_urdf_delegates_to_canonical_model() {
+        let exported = export_humanoid_33dof_urdf(&KinematicExportConfig::default());
+        let canonical = KinematicModel33Dof::canonical_humanoid_33dof().to_urdf_xml();
+        assert_eq!(exported, canonical);
+        assert_eq!(exported.matches("<joint ").count(), DOF_COUNT);
+        assert_eq!(exported.matches("<link ").count(), CANONICAL_LINK_COUNT);
+        assert!(exported.contains("<collision>"));
+    }
+
+    #[test]
+    fn export_humanoid_33dof_actuator_map_json_matches_canonical_topology() {
+        let json = export_humanoid_33dof_actuator_map_json();
+        assert!(json.contains("\"dof_count\": 33"));
+        assert!(json.contains("\"upper_dof_count\": 18"));
+        assert!(json.contains("\"lower_dof_count\": 15"));
+        assert!(json.contains("\"root_link\": \"base_link\""));
+        for id in JointId::ALL {
+            assert!(json.contains(&format!("\"name\": \"{}\"", id.name())));
+        }
+    }
+
+    #[test]
+    fn validate_parity_rejects_kinematic_cycle_in_o_v_plus_e() {
+        let map = ActuatorMap::humanoid_33dof();
+        let mcu_limits = KinematicModel33Dof::safety_limits_from_actuator_map(&map);
+        let mut cyclic = KinematicModel33Dof::canonical_humanoid_33dof();
+        // Cria ciclo torso_yaw_link -> torso_pitch_link -> torso_yaw_link
+        cyclic.joints[0].parent_link = "torso_pitch_link".to_string();
+        assert!(matches!(
+            cyclic.validate_parity(&map, &mcu_limits),
+            Err(ModelValidationError::MalformedDocument { .. })
+        ));
+    }
 }

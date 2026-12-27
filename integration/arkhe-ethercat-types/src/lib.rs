@@ -12,7 +12,6 @@ pub mod ring;
 pub mod sdo;
 pub mod sim_to_real;
 pub mod telemetry;
-pub mod urdf;
 
 pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
@@ -39,8 +38,9 @@ pub use kinematic_parity::{
     CANONICAL_URDF_REL_PATH,
 };
 pub use kinematics::{
-    CollisionEnvelope, CollisionGeometry, HumanoidModelValidator, InertiaTensor, InertialSpec,
-    JointKinematicSpec, KinematicJointType, KinematicModel33Dof, LinkSpec, ModelValidationError,
+    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_urdf, CollisionEnvelope,
+    CollisionGeometry, HumanoidModelValidator, InertiaTensor, InertialSpec, JointKinematicSpec,
+    KinematicExportConfig, KinematicJointType, KinematicModel33Dof, LinkSpec, ModelValidationError,
     CANONICAL_LINK_COUNT, CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
 };
 pub use ring::{
@@ -67,9 +67,6 @@ pub use telemetry::{
     DEFAULT_FOXGLOVE_SCHEMA_NAME, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EVIDENCE_RING_CAPACITY,
     MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
     NOMINAL_CYCLE_PERIOD_US,
-};
-pub use urdf::{
-    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_urdf, KinematicExportConfig,
 };
 
 #[cfg(test)]
@@ -120,7 +117,8 @@ mod tests {
     fn exported_urdf_is_byte_identical_to_checked_in_model() {
         let generated = export_humanoid_33dof_urdf(&KinematicExportConfig::default());
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/humanoid/models/humanoid_33dof.urdf");
+            .join("../..")
+            .join(CANONICAL_URDF_REL_PATH);
         let checked_in = std::fs::read_to_string(&model_path).unwrap_or_else(|err| {
             panic!(
                 "modelo URDF canônico ausente ou ilegível em {}: {err}",
@@ -129,7 +127,7 @@ mod tests {
         });
         assert_eq!(
             generated, checked_in,
-            "docs/humanoid/models/humanoid_33dof.urdf divergiu de export_humanoid_33dof_urdf()"
+            "{CANONICAL_URDF_REL_PATH} divergiu de export_humanoid_33dof_urdf()"
         );
     }
 }

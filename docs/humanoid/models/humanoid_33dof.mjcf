@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Modelo MJCF canônico do humanóide Arkhe de 33 DOF (18 superiores + 15 inferiores). -->
-<!-- Espelho 1:1 de docs/humanoid/models/humanoid_33dof.urdf e ActuatorMap::humanoid_33dof(),
+<!-- Espelho 1:1 de docs/humanoid/humanoid-33dof.urdf e ActuatorMap::humanoid_33dof(),
      com passo de integração de 1 kHz (0.001 s) acoplado ao SafetyPlane33Dof do arkhe-safety-daemon. -->
 <mujoco model="arkhe_humanoid_33dof">
   <compiler angle="radian" inertiafromgeom="false"/>
@@ -18,146 +18,164 @@
     <geom name="floor" type="plane" pos="0 0 0" size="20 20 0.1" friction="0.8 0.005 0.0001" rgba="0.85 0.88 0.9 1"/>
     <body name="base_link" pos="0 0 0.98">
       <freejoint name="root_free"/>
-      <inertial pos="0.000000 0.000000 0.000000" mass="1.000000" diaginertia="0.010000 0.010000 0.010000"/>
-      <geom name="base_link_geom" type="box" size="0.10 0.12 0.05" rgba="0.2 0.35 0.55 1"/>
-      <body name="pelvis_yaw_link" pos="0.000000 0.000000 0.000000">
-        <inertial pos="0.000000 0.000000 0.000000" mass="1.200000" diaginertia="0.008000 0.008000 0.008000"/>
+      <inertial pos="0.000000 0.000000 0.000000" mass="4.000000" diaginertia="0.02400000 0.02093333 0.03533333"/>
+      <geom name="base_link_col" type="box" pos="0.000000 0.000000 0.000000" size="0.110000 0.120000 0.060000"/>
+      <body name="torso_yaw_link" pos="0.000000 0.000000 0.080000">
+        <inertial pos="0.000000 0.000000 0.030000" mass="1.800000" diaginertia="0.00418500 0.00418500 0.00729000"/>
+        <joint name="torso_yaw" type="hinge" axis="0 0 1" limited="true" range="-0.900000 0.900000"/>
+        <geom name="torso_yaw_link_col" type="cylinder" pos="0.000000 0.000000 0.030000" size="0.090000 0.030000"/>
+        <body name="torso_pitch_link" pos="0.000000 0.000000 0.060000">
+          <inertial pos="0.000000 0.000000 0.030000" mass="1.800000" diaginertia="0.00418500 0.00418500 0.00729000"/>
+          <joint name="torso_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.900000 0.900000"/>
+          <geom name="torso_pitch_link_col" type="cylinder" pos="0.000000 0.000000 0.030000" size="0.090000 0.030000"/>
+          <body name="torso_link" pos="0.000000 0.000000 0.060000">
+            <inertial pos="0.000000 0.000000 0.160000" mass="12.500000" diaginertia="0.24083333 0.17083333 0.17083333"/>
+            <joint name="torso_roll" type="hinge" axis="1 0 0" limited="true" range="-0.900000 0.900000"/>
+            <geom name="torso_link_col" type="box" pos="0.000000 0.000000 0.160000" size="0.110000 0.170000 0.170000"/>
+            <body name="neck_yaw_link" pos="0.000000 0.000000 0.340000">
+              <inertial pos="0.000000 0.000000 0.020000" mass="0.500000" diaginertia="0.00031979 0.00031979 0.00050625"/>
+              <joint name="neck_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.100000 1.100000"/>
+              <geom name="neck_yaw_link_col" type="cylinder" pos="0.000000 0.000000 0.020000" size="0.045000 0.020000"/>
+              <body name="neck_pitch_link" pos="0.000000 0.000000 0.040000">
+                <inertial pos="0.000000 0.000000 0.020000" mass="0.500000" diaginertia="0.00031979 0.00031979 0.00050625"/>
+                <joint name="neck_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.100000 1.100000"/>
+                <geom name="neck_pitch_link_col" type="cylinder" pos="0.000000 0.000000 0.020000" size="0.045000 0.020000"/>
+                <body name="head_link" pos="0.000000 0.000000 0.040000">
+                  <inertial pos="0.000000 0.000000 0.090000" mass="3.200000" diaginertia="0.01411200 0.01411200 0.01411200"/>
+                  <joint name="neck_roll" type="hinge" axis="1 0 0" limited="true" range="-1.100000 1.100000"/>
+                  <geom name="head_link_col" type="sphere" pos="0.000000 0.000000 0.090000" size="0.105000"/>
+                </body>
+              </body>
+            </body>
+            <body name="left_shoulder_pitch_link" pos="0.000000 0.210000 0.270000">
+              <inertial pos="0.000000 0.020000 0.000000" mass="0.900000" diaginertia="0.00108900 0.00108900 0.00108900"/>
+              <joint name="left_shoulder_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.600000 2.600000"/>
+              <geom name="left_shoulder_pitch_link_col" type="sphere" pos="0.000000 0.020000 0.000000" size="0.055000"/>
+              <body name="left_shoulder_roll_link" pos="0.000000 0.040000 0.000000">
+                <inertial pos="0.000000 0.000000 -0.020000" mass="0.800000" diaginertia="0.00080000 0.00080000 0.00080000"/>
+                <joint name="left_shoulder_roll" type="hinge" axis="1 0 0" limited="true" range="-2.600000 2.600000"/>
+                <geom name="left_shoulder_roll_link_col" type="sphere" pos="0.000000 0.000000 -0.020000" size="0.050000"/>
+                <body name="left_upper_arm_link" pos="0.000000 0.000000 -0.050000">
+                  <inertial pos="0.000000 0.000000 -0.140000" mass="2.200000" diaginertia="0.01564053 0.01564053 0.00253440"/>
+                  <joint name="left_shoulder_yaw" type="hinge" axis="0 0 1" limited="true" range="-2.600000 2.600000"/>
+                  <geom name="left_upper_arm_link_col" type="cylinder" pos="0.000000 0.000000 -0.140000" size="0.048000 0.140000"/>
+                  <body name="left_forearm_link" pos="0.000000 0.000000 -0.280000">
+                    <inertial pos="0.000000 0.000000 -0.120000" mass="1.600000" diaginertia="0.00838560 0.00838560 0.00141120"/>
+                    <joint name="left_elbow_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.400000 0.200000"/>
+                    <geom name="left_forearm_link_col" type="cylinder" pos="0.000000 0.000000 -0.120000" size="0.042000 0.120000"/>
+                    <body name="left_wrist_yaw_link" pos="0.000000 0.000000 -0.240000">
+                      <inertial pos="0.000000 0.000000 -0.020000" mass="0.400000" diaginertia="0.00015573 0.00015573 0.00020480"/>
+                      <joint name="left_wrist_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.600000 1.600000"/>
+                      <geom name="left_wrist_yaw_link_col" type="cylinder" pos="0.000000 0.000000 -0.020000" size="0.032000 0.020000"/>
+                      <body name="left_hand_link" pos="0.000000 0.000000 -0.040000">
+                        <inertial pos="0.000000 0.000000 -0.060000" mass="0.650000" diaginertia="0.00086667 0.00112667 0.00043333"/>
+                        <joint name="left_wrist_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.600000 1.600000"/>
+                        <geom name="left_hand_link_col" type="box" pos="0.000000 0.000000 -0.060000" size="0.040000 0.020000 0.060000"/>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+            <body name="right_shoulder_pitch_link" pos="0.000000 -0.210000 0.270000">
+              <inertial pos="0.000000 -0.020000 0.000000" mass="0.900000" diaginertia="0.00108900 0.00108900 0.00108900"/>
+              <joint name="right_shoulder_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.600000 2.600000"/>
+              <geom name="right_shoulder_pitch_link_col" type="sphere" pos="0.000000 -0.020000 0.000000" size="0.055000"/>
+              <body name="right_shoulder_roll_link" pos="0.000000 -0.040000 0.000000">
+                <inertial pos="0.000000 0.000000 -0.020000" mass="0.800000" diaginertia="0.00080000 0.00080000 0.00080000"/>
+                <joint name="right_shoulder_roll" type="hinge" axis="1 0 0" limited="true" range="-2.600000 2.600000"/>
+                <geom name="right_shoulder_roll_link_col" type="sphere" pos="0.000000 0.000000 -0.020000" size="0.050000"/>
+                <body name="right_upper_arm_link" pos="0.000000 0.000000 -0.050000">
+                  <inertial pos="0.000000 0.000000 -0.140000" mass="2.200000" diaginertia="0.01564053 0.01564053 0.00253440"/>
+                  <joint name="right_shoulder_yaw" type="hinge" axis="0 0 1" limited="true" range="-2.600000 2.600000"/>
+                  <geom name="right_upper_arm_link_col" type="cylinder" pos="0.000000 0.000000 -0.140000" size="0.048000 0.140000"/>
+                  <body name="right_forearm_link" pos="0.000000 0.000000 -0.280000">
+                    <inertial pos="0.000000 0.000000 -0.120000" mass="1.600000" diaginertia="0.00838560 0.00838560 0.00141120"/>
+                    <joint name="right_elbow_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.400000 0.200000"/>
+                    <geom name="right_forearm_link_col" type="cylinder" pos="0.000000 0.000000 -0.120000" size="0.042000 0.120000"/>
+                    <body name="right_wrist_yaw_link" pos="0.000000 0.000000 -0.240000">
+                      <inertial pos="0.000000 0.000000 -0.020000" mass="0.400000" diaginertia="0.00015573 0.00015573 0.00020480"/>
+                      <joint name="right_wrist_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.600000 1.600000"/>
+                      <geom name="right_wrist_yaw_link_col" type="cylinder" pos="0.000000 0.000000 -0.020000" size="0.032000 0.020000"/>
+                      <body name="right_hand_link" pos="0.000000 0.000000 -0.040000">
+                        <inertial pos="0.000000 0.000000 -0.060000" mass="0.650000" diaginertia="0.00086667 0.00112667 0.00043333"/>
+                        <joint name="right_wrist_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.600000 1.600000"/>
+                        <geom name="right_hand_link_col" type="box" pos="0.000000 0.000000 -0.060000" size="0.040000 0.020000 0.060000"/>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="pelvis_yaw_link" pos="0.000000 0.000000 -0.060000">
+        <inertial pos="0.000000 0.000000 -0.020000" mass="2.000000" diaginertia="0.00492917 0.00492917 0.00902500"/>
         <joint name="pelvis_yaw" type="hinge" axis="0 0 1" limited="true" range="-0.700000 0.700000"/>
-        <body name="pelvis_pitch_link" pos="0.000000 0.000000 0.000000">
-          <inertial pos="0.000000 0.000000 0.000000" mass="1.200000" diaginertia="0.008000 0.008000 0.008000"/>
+        <geom name="pelvis_yaw_link_col" type="cylinder" pos="0.000000 0.000000 -0.020000" size="0.095000 0.025000"/>
+        <body name="pelvis_pitch_link" pos="0.000000 0.000000 -0.040000">
+          <inertial pos="0.000000 0.000000 -0.020000" mass="2.000000" diaginertia="0.00492917 0.00492917 0.00902500"/>
           <joint name="pelvis_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.700000 0.700000"/>
-          <body name="pelvis_link" pos="0.000000 0.000000 0.000000">
-            <inertial pos="0.000000 0.000000 0.000000" mass="6.500000" diaginertia="0.075000 0.065000 0.080000"/>
+          <geom name="pelvis_pitch_link_col" type="cylinder" pos="0.000000 0.000000 -0.020000" size="0.095000 0.025000"/>
+          <body name="pelvis_link" pos="0.000000 0.000000 -0.040000">
+            <inertial pos="0.000000 0.000000 -0.040000" mass="6.500000" diaginertia="0.05655000 0.02946667 0.07041667"/>
             <joint name="pelvis_roll" type="hinge" axis="1 0 0" limited="true" range="-0.700000 0.700000"/>
-            <geom name="pelvis_geom" type="capsule" fromto="0 0 0 0 0 0.12" size="0.09" rgba="0.25 0.4 0.6 1"/>
-            <body name="torso_yaw_link" pos="0.000000 0.000000 0.120000">
-              <inertial pos="0.000000 0.000000 0.000000" mass="1.500000" diaginertia="0.010000 0.010000 0.010000"/>
-              <joint name="torso_yaw" type="hinge" axis="0 0 1" limited="true" range="-0.900000 0.900000"/>
-              <body name="torso_pitch_link" pos="0.000000 0.000000 0.000000">
-                <inertial pos="0.000000 0.000000 0.000000" mass="1.500000" diaginertia="0.010000 0.010000 0.010000"/>
-                <joint name="torso_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.900000 0.900000"/>
-                <body name="torso_link" pos="0.000000 0.000000 0.000000">
-                  <inertial pos="0.000000 0.000000 0.000000" mass="14.000000" diaginertia="0.220000 0.180000 0.120000"/>
-                  <joint name="torso_roll" type="hinge" axis="1 0 0" limited="true" range="-0.900000 0.900000"/>
-                  <geom name="torso_geom" type="box" pos="0 0 0.18" size="0.11 0.15 0.18" rgba="0.2 0.45 0.7 1"/>
-                  <body name="neck_yaw_link" pos="0.000000 0.000000 0.420000">
-                    <inertial pos="0.000000 0.000000 0.000000" mass="0.400000" diaginertia="0.002000 0.002000 0.002000"/>
-                    <joint name="neck_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.100000 1.100000"/>
-                    <body name="neck_pitch_link" pos="0.000000 0.000000 0.000000">
-                      <inertial pos="0.000000 0.000000 0.000000" mass="0.400000" diaginertia="0.002000 0.002000 0.002000"/>
-                      <joint name="neck_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.100000 1.100000"/>
-                      <body name="head_link" pos="0.000000 0.000000 0.080000">
-                        <inertial pos="0.000000 0.000000 0.000000" mass="3.200000" diaginertia="0.025000 0.025000 0.020000"/>
-                        <joint name="neck_roll" type="hinge" axis="1 0 0" limited="true" range="-1.100000 1.100000"/>
-                        <geom name="head_geom" type="sphere" pos="0 0 0.09" size="0.09" rgba="0.8 0.82 0.85 1"/>
-                      </body>
-                    </body>
-                  </body>
-                  <body name="left_shoulder_pitch_link" pos="0.000000 0.200000 0.360000">
-                    <inertial pos="0.000000 0.000000 0.000000" mass="0.700000" diaginertia="0.004000 0.004000 0.004000"/>
-                    <joint name="left_shoulder_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.600000 2.600000"/>
-                    <body name="left_shoulder_roll_link" pos="0.000000 0.000000 0.000000">
-                      <inertial pos="0.000000 0.000000 0.000000" mass="0.700000" diaginertia="0.004000 0.004000 0.004000"/>
-                      <joint name="left_shoulder_roll" type="hinge" axis="1 0 0" limited="true" range="-2.600000 2.600000"/>
-                      <body name="left_upper_arm_link" pos="0.000000 0.000000 0.000000">
-                        <inertial pos="0.000000 0.000000 0.000000" mass="2.100000" diaginertia="0.018000 0.018000 0.006000"/>
-                        <joint name="left_shoulder_yaw" type="hinge" axis="0 0 1" limited="true" range="-2.600000 2.600000"/>
-                        <geom name="left_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 -0.28" size="0.045" rgba="0.3 0.5 0.75 1"/>
-                        <body name="left_forearm_link" pos="0.000000 0.000000 -0.300000">
-                          <inertial pos="0.000000 0.000000 0.000000" mass="1.600000" diaginertia="0.012000 0.012000 0.004000"/>
-                          <joint name="left_elbow_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.400000 0.200000"/>
-                          <geom name="left_forearm_geom" type="capsule" fromto="0 0 0 0 0 -0.24" size="0.038" rgba="0.35 0.55 0.8 1"/>
-                          <body name="left_wrist_yaw_link" pos="0.000000 0.000000 -0.260000">
-                            <inertial pos="0.000000 0.000000 0.000000" mass="0.350000" diaginertia="0.001000 0.001000 0.001000"/>
-                            <joint name="left_wrist_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.600000 1.600000"/>
-                            <body name="left_hand_link" pos="0.000000 0.000000 0.000000">
-                              <inertial pos="0.000000 0.000000 0.000000" mass="0.650000" diaginertia="0.003000 0.003000 0.002000"/>
-                              <joint name="left_wrist_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.600000 1.600000"/>
-                              <geom name="left_hand_geom" type="box" pos="0 0 -0.05" size="0.03 0.04 0.05" rgba="0.8 0.82 0.85 1"/>
-                            </body>
-                          </body>
-                        </body>
-                      </body>
-                    </body>
-                  </body>
-                  <body name="right_shoulder_pitch_link" pos="0.000000 -0.200000 0.360000">
-                    <inertial pos="0.000000 0.000000 0.000000" mass="0.700000" diaginertia="0.004000 0.004000 0.004000"/>
-                    <joint name="right_shoulder_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.600000 2.600000"/>
-                    <body name="right_shoulder_roll_link" pos="0.000000 0.000000 0.000000">
-                      <inertial pos="0.000000 0.000000 0.000000" mass="0.700000" diaginertia="0.004000 0.004000 0.004000"/>
-                      <joint name="right_shoulder_roll" type="hinge" axis="1 0 0" limited="true" range="-2.600000 2.600000"/>
-                      <body name="right_upper_arm_link" pos="0.000000 0.000000 0.000000">
-                        <inertial pos="0.000000 0.000000 0.000000" mass="2.100000" diaginertia="0.018000 0.018000 0.006000"/>
-                        <joint name="right_shoulder_yaw" type="hinge" axis="0 0 1" limited="true" range="-2.600000 2.600000"/>
-                        <geom name="right_upper_arm_geom" type="capsule" fromto="0 0 0 0 0 -0.28" size="0.045" rgba="0.3 0.5 0.75 1"/>
-                        <body name="right_forearm_link" pos="0.000000 0.000000 -0.300000">
-                          <inertial pos="0.000000 0.000000 0.000000" mass="1.600000" diaginertia="0.012000 0.012000 0.004000"/>
-                          <joint name="right_elbow_pitch" type="hinge" axis="0 1 0" limited="true" range="-2.400000 0.200000"/>
-                          <geom name="right_forearm_geom" type="capsule" fromto="0 0 0 0 0 -0.24" size="0.038" rgba="0.35 0.55 0.8 1"/>
-                          <body name="right_wrist_yaw_link" pos="0.000000 0.000000 -0.260000">
-                            <inertial pos="0.000000 0.000000 0.000000" mass="0.350000" diaginertia="0.001000 0.001000 0.001000"/>
-                            <joint name="right_wrist_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.600000 1.600000"/>
-                            <body name="right_hand_link" pos="0.000000 0.000000 0.000000">
-                              <inertial pos="0.000000 0.000000 0.000000" mass="0.650000" diaginertia="0.003000 0.003000 0.002000"/>
-                              <joint name="right_wrist_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.600000 1.600000"/>
-                              <geom name="right_hand_geom" type="box" pos="0 0 -0.05" size="0.03 0.04 0.05" rgba="0.8 0.82 0.85 1"/>
-                            </body>
-                          </body>
-                        </body>
-                      </body>
-                    </body>
-                  </body>
-                </body>
-              </body>
-            </body>
-            <body name="left_hip_yaw_link" pos="0.000000 0.100000 -0.060000">
-              <inertial pos="0.000000 0.000000 0.000000" mass="1.100000" diaginertia="0.007000 0.007000 0.007000"/>
+            <geom name="pelvis_link_col" type="box" pos="0.000000 0.000000 -0.040000" size="0.100000 0.150000 0.060000"/>
+            <body name="left_hip_yaw_link" pos="0.000000 0.110000 -0.060000">
+              <inertial pos="0.000000 0.000000 -0.020000" mass="1.400000" diaginertia="0.00236600 0.00236600 0.00236600"/>
               <joint name="left_hip_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.900000 1.900000"/>
-              <body name="left_hip_roll_link" pos="0.000000 0.000000 0.000000">
-                <inertial pos="0.000000 0.000000 0.000000" mass="1.100000" diaginertia="0.007000 0.007000 0.007000"/>
+              <geom name="left_hip_yaw_link_col" type="sphere" pos="0.000000 0.000000 -0.020000" size="0.065000"/>
+              <body name="left_hip_roll_link" pos="0.000000 0.000000 -0.040000">
+                <inertial pos="0.000000 0.000000 -0.020000" mass="1.400000" diaginertia="0.00236600 0.00236600 0.00236600"/>
                 <joint name="left_hip_roll" type="hinge" axis="1 0 0" limited="true" range="-1.900000 1.900000"/>
-                <body name="left_thigh_link" pos="0.000000 0.000000 0.000000">
-                  <inertial pos="0.000000 0.000000 0.000000" mass="6.200000" diaginertia="0.095000 0.095000 0.020000"/>
+                <geom name="left_hip_roll_link_col" type="sphere" pos="0.000000 0.000000 -0.020000" size="0.065000"/>
+                <body name="left_thigh_link" pos="0.000000 0.000000 -0.040000">
+                  <inertial pos="0.000000 0.000000 -0.200000" mass="6.200000" diaginertia="0.09070187 0.09070187 0.01607040"/>
                   <joint name="left_hip_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.900000 1.900000"/>
-                  <geom name="left_thigh_geom" type="capsule" fromto="0 0 0 0 0 -0.38" size="0.06" rgba="0.2 0.35 0.55 1"/>
+                  <geom name="left_thigh_link_col" type="cylinder" pos="0.000000 0.000000 -0.200000" size="0.072000 0.200000"/>
                   <body name="left_shin_link" pos="0.000000 0.000000 -0.400000">
-                    <inertial pos="0.000000 0.000000 0.000000" mass="3.800000" diaginertia="0.055000 0.055000 0.010000"/>
+                    <inertial pos="0.000000 0.000000 -0.190000" mass="3.800000" diaginertia="0.04892247 0.04892247 0.00639160"/>
                     <joint name="left_knee_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.050000 2.350000"/>
-                    <geom name="left_shin_geom" type="capsule" fromto="0 0 0 0 0 -0.38" size="0.05" rgba="0.25 0.4 0.6 1"/>
+                    <geom name="left_shin_link_col" type="cylinder" pos="0.000000 0.000000 -0.190000" size="0.058000 0.190000"/>
                     <body name="left_ankle_pitch_link" pos="0.000000 0.000000 -0.380000">
-                      <inertial pos="0.000000 0.000000 0.000000" mass="0.450000" diaginertia="0.002000 0.002000 0.002000"/>
+                      <inertial pos="0.000000 0.000000 -0.020000" mass="0.700000" diaginertia="0.00056700 0.00056700 0.00056700"/>
                       <joint name="left_ankle_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.850000 0.850000"/>
-                      <body name="left_foot_link" pos="0.000000 0.000000 0.000000">
-                        <inertial pos="0.000000 0.000000 0.000000" mass="1.250000" diaginertia="0.004000 0.012000 0.014000"/>
+                      <geom name="left_ankle_pitch_link_col" type="sphere" pos="0.000000 0.000000 -0.020000" size="0.045000"/>
+                      <body name="left_foot_link" pos="0.000000 0.000000 -0.040000">
+                        <inertial pos="0.040000 0.000000 -0.020000" mass="1.300000" diaginertia="0.00153021 0.00645937 0.00755083"/>
                         <joint name="left_ankle_roll" type="hinge" axis="1 0 0" limited="true" range="-0.850000 0.850000"/>
-                        <geom name="left_foot_geom" type="box" pos="0.03 0 -0.035" size="0.11 0.055 0.035" friction="0.8 0.005 0.0001" rgba="0.15 0.2 0.25 1"/>
+                        <geom name="left_foot_link_col" type="box" pos="0.040000 0.000000 -0.020000" size="0.120000 0.055000 0.022500"/>
                       </body>
                     </body>
                   </body>
                 </body>
               </body>
             </body>
-            <body name="right_hip_yaw_link" pos="0.000000 -0.100000 -0.060000">
-              <inertial pos="0.000000 0.000000 0.000000" mass="1.100000" diaginertia="0.007000 0.007000 0.007000"/>
+            <body name="right_hip_yaw_link" pos="0.000000 -0.110000 -0.060000">
+              <inertial pos="0.000000 0.000000 -0.020000" mass="1.400000" diaginertia="0.00236600 0.00236600 0.00236600"/>
               <joint name="right_hip_yaw" type="hinge" axis="0 0 1" limited="true" range="-1.900000 1.900000"/>
-              <body name="right_hip_roll_link" pos="0.000000 0.000000 0.000000">
-                <inertial pos="0.000000 0.000000 0.000000" mass="1.100000" diaginertia="0.007000 0.007000 0.007000"/>
+              <geom name="right_hip_yaw_link_col" type="sphere" pos="0.000000 0.000000 -0.020000" size="0.065000"/>
+              <body name="right_hip_roll_link" pos="0.000000 0.000000 -0.040000">
+                <inertial pos="0.000000 0.000000 -0.020000" mass="1.400000" diaginertia="0.00236600 0.00236600 0.00236600"/>
                 <joint name="right_hip_roll" type="hinge" axis="1 0 0" limited="true" range="-1.900000 1.900000"/>
-                <body name="right_thigh_link" pos="0.000000 0.000000 0.000000">
-                  <inertial pos="0.000000 0.000000 0.000000" mass="6.200000" diaginertia="0.095000 0.095000 0.020000"/>
+                <geom name="right_hip_roll_link_col" type="sphere" pos="0.000000 0.000000 -0.020000" size="0.065000"/>
+                <body name="right_thigh_link" pos="0.000000 0.000000 -0.040000">
+                  <inertial pos="0.000000 0.000000 -0.200000" mass="6.200000" diaginertia="0.09070187 0.09070187 0.01607040"/>
                   <joint name="right_hip_pitch" type="hinge" axis="0 1 0" limited="true" range="-1.900000 1.900000"/>
-                  <geom name="right_thigh_geom" type="capsule" fromto="0 0 0 0 0 -0.38" size="0.06" rgba="0.2 0.35 0.55 1"/>
+                  <geom name="right_thigh_link_col" type="cylinder" pos="0.000000 0.000000 -0.200000" size="0.072000 0.200000"/>
                   <body name="right_shin_link" pos="0.000000 0.000000 -0.400000">
-                    <inertial pos="0.000000 0.000000 0.000000" mass="3.800000" diaginertia="0.055000 0.055000 0.010000"/>
+                    <inertial pos="0.000000 0.000000 -0.190000" mass="3.800000" diaginertia="0.04892247 0.04892247 0.00639160"/>
                     <joint name="right_knee_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.050000 2.350000"/>
-                    <geom name="right_shin_geom" type="capsule" fromto="0 0 0 0 0 -0.38" size="0.05" rgba="0.25 0.4 0.6 1"/>
+                    <geom name="right_shin_link_col" type="cylinder" pos="0.000000 0.000000 -0.190000" size="0.058000 0.190000"/>
                     <body name="right_ankle_pitch_link" pos="0.000000 0.000000 -0.380000">
-                      <inertial pos="0.000000 0.000000 0.000000" mass="0.450000" diaginertia="0.002000 0.002000 0.002000"/>
+                      <inertial pos="0.000000 0.000000 -0.020000" mass="0.700000" diaginertia="0.00056700 0.00056700 0.00056700"/>
                       <joint name="right_ankle_pitch" type="hinge" axis="0 1 0" limited="true" range="-0.850000 0.850000"/>
-                      <body name="right_foot_link" pos="0.000000 0.000000 0.000000">
-                        <inertial pos="0.000000 0.000000 0.000000" mass="1.250000" diaginertia="0.004000 0.012000 0.014000"/>
+                      <geom name="right_ankle_pitch_link_col" type="sphere" pos="0.000000 0.000000 -0.020000" size="0.045000"/>
+                      <body name="right_foot_link" pos="0.000000 0.000000 -0.040000">
+                        <inertial pos="0.040000 0.000000 -0.020000" mass="1.300000" diaginertia="0.00153021 0.00645937 0.00755083"/>
                         <joint name="right_ankle_roll" type="hinge" axis="1 0 0" limited="true" range="-0.850000 0.850000"/>
-                        <geom name="right_foot_geom" type="box" pos="0.03 0 -0.035" size="0.11 0.055 0.035" friction="0.8 0.005 0.0001" rgba="0.15 0.2 0.25 1"/>
+                        <geom name="right_foot_link_col" type="box" pos="0.040000 0.000000 -0.020000" size="0.120000 0.055000 0.022500"/>
                       </body>
                     </body>
                   </body>
