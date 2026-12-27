@@ -1043,7 +1043,7 @@ def _find_bare_json_loads_calls(source: str, filename: str) -> list[str]:
     return violations
 
 
-def _find_unhardened_json_dumps_calls(source: str, filename: str) -> list[str]:
+def _find_permissive_json_dumps_calls(source: str, filename: str) -> list[str]:
     """Inspeciona AST Python e retorna violações de `json.dumps`/`json.dump` sem `allow_nan=False`."""
     tree = ast.parse(source, filename=filename)
     json_module_aliases: set[str] = set()
@@ -1076,9 +1076,10 @@ def _find_unhardened_json_dumps_calls(source: str, filename: str) -> list[str]:
             continue
 
         kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
-        allow_nan_node = kw_map.get("allow_nan")
         has_allow_nan_false = (
-            isinstance(allow_nan_node, ast.Constant) and allow_nan_node.value is False
+            "allow_nan" in kw_map
+            and isinstance(kw_map["allow_nan"], ast.Constant)
+            and kw_map["allow_nan"].value is False
         )
         if not has_allow_nan_false:
             violations.append(f"{filename}:{node.lineno}")
@@ -1089,7 +1090,7 @@ class VerifyFederationContractTests(unittest.TestCase):
     """Guarda AST F0.1, contrato JSON estrito/NFC-JCS e cobertura dos 5 espelhos federados."""
 
     def test_verify_scripts_ast_forbids_bare_json_loads(self) -> None:
-        """Guarda estrutural (AST): proíbe `json.loads`/`json.load` nu e `json.dumps` sem `allow_nan=False`."""
+        """Guarda estrutural (AST): proíbe `json.loads`/`json.load` nu em verificadores."""
         # Anti-vacuidade: o próprio detector deve sinalizar `json.loads` / `json.load` nu ou incompleto.
         self.assertEqual(
             _find_bare_json_loads_calls("import json\nx = json.loads(raw)\n", "<synthetic>"),
@@ -1116,33 +1117,6 @@ class VerifyFederationContractTests(unittest.TestCase):
                 "import json\n"
                 "x = json.loads(raw, object_pairs_hook=hook, parse_constant=fn)\n"
                 "y = json.load(fp, object_pairs_hook=hook, parse_constant=fn)\n",
-                "<synthetic>",
-            ),
-            [],
-        )
-
-        # Anti-vacuidade: o detector de `json.dumps`/`json.dump` deve sinalizar ausência ou `allow_nan!=False`.
-        self.assertEqual(
-            _find_unhardened_json_dumps_calls("import json\nx = json.dumps(obj)\n", "<synthetic>"),
-            ["<synthetic>:2"],
-        )
-        self.assertEqual(
-            _find_unhardened_json_dumps_calls(
-                "import json\njson.dump(obj, fp, allow_nan=True)\n", "<synthetic>"
-            ),
-            ["<synthetic>:2"],
-        )
-        self.assertEqual(
-            _find_unhardened_json_dumps_calls(
-                "from json import dumps as jd\nx = jd(obj)\n", "<synthetic>"
-            ),
-            ["<synthetic>:2"],
-        )
-        self.assertEqual(
-            _find_unhardened_json_dumps_calls(
-                "import json\n"
-                "x = json.dumps(obj, allow_nan=False)\n"
-                "json.dump(obj, fp, allow_nan=False)\n",
                 "<synthetic>",
             ),
             [],
@@ -1177,19 +1151,87 @@ class VerifyFederationContractTests(unittest.TestCase):
             f"{violations}",
         )
 
-        dumps_audit_targets = [http_egress_guard_path, arkhe_preflight_path]
-        dumps_violations: list[str] = []
-        for path in dumps_audit_targets:
+    def test_verify_scripts_ast_forbids_permissive_json_dumps(self) -> None:
+        """Guarda estrutural (AST): proíbe `json.dumps`/`json.dump` sem `allow_nan=False` em verificadores."""
+        # Anti-vacuidade: o próprio detector deve sinalizar `json.dumps` / `json.dump` sem `allow_nan=False`.
+        self.assertEqual(
+            _find_permissive_json_dumps_calls("import json\nx = json.dumps(obj)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls("import json\njson.dump(obj, fp)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dumps as jd\nx = jd(obj, sort_keys=True)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dump as jdump\njdump(obj, fp, allow_nan=True)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\nx = json.dumps(obj, allow_nan=flag)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\nx = json.dumps(obj, allow_nan=0)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\n"
+                "x = json.dumps(obj, allow_nan=False)\n"
+                "json.dump(obj, fp, allow_nan=False)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dumps as jd, dump as jdump\n"
+                "x = jd(obj, allow_nan=False)\n"
+                "jdump(obj, fp, allow_nan=False)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+
+        verifier_files = sorted(SCRIPTS_DIR.glob("verify_*.py"))
+        verify_vectors_path = REPO_ROOT / "verification" / "scripts" / "verify-vectors.py"
+        http_egress_guard_path = REPO_ROOT / "verification" / "http_egress_guard.py"
+        arkhe_preflight_path = REPO_ROOT / "verification" / "preflight" / "arkhe_preflight.py"
+        self.assertTrue(verifier_files, "Nenhum script `scripts/verify_*.py` encontrado")
+        self.assertTrue(verify_vectors_path.is_file(), f"Ausente: {verify_vectors_path}")
+        self.assertTrue(http_egress_guard_path.is_file(), f"Ausente: {http_egress_guard_path}")
+        self.assertTrue(arkhe_preflight_path.is_file(), f"Ausente: {arkhe_preflight_path}")
+
+        audit_targets = [
+            *verifier_files,
+            verify_vectors_path,
+            http_egress_guard_path,
+            arkhe_preflight_path,
+        ]
+        violations: list[str] = []
+        for path in audit_targets:
             rel = path.relative_to(REPO_ROOT).as_posix()
-            dumps_violations.extend(
-                _find_unhardened_json_dumps_calls(path.read_text(encoding="utf-8"), rel)
+            violations.extend(
+                _find_permissive_json_dumps_calls(path.read_text(encoding="utf-8"), rel)
             )
 
         self.assertEqual(
-            dumps_violations,
+            violations,
             [],
-            "Chamadas diretas a `json.dumps`/`json.dump` sem `allow_nan=False` detectadas em "
-            f"`verification/` (exigência F0.1): {dumps_violations}",
+            "Chamadas a `json.dumps`/`json.dump` sem `allow_nan=False` detectadas em "
+            f"verificadores (AACA/F0.1 exige serialização JSON estrita): {violations}",
         )
 
     def test_photonic_receipt_wrapper_enforces_strict_json_f01(self) -> None:
