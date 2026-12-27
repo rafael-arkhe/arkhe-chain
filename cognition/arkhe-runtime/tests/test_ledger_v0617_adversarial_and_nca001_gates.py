@@ -30,25 +30,31 @@ from unittest import mock
 
 import pytest
 from arkhe_runtime.ledger_v0616 import (
+    ANCHOR_DEPLOYMENT_SCOPE,
+    ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     ANCHOR_SIGN_DOMAIN,
     APPROVAL_SIGN_DOMAIN,
     EVENT_ALLOWED_KEYS_BY_KIND,
     EVENT_SIGN_DOMAIN,
     H173_H184_CHECK_IDS,
     NCA001_GATE_IDS,
+    NCA_001_CONTROLLED_PROFILE,
     PLATFORM_ATTESTATION_SCHEMA,
     PLATFORM_ATTESTATION_SIGN_DOMAIN,
     POLICY_VERSION,
     RESTRICTED_PROMOTION_STATUSES,
     AdjudicationError,
     AnchorAuthorityService,
+    AntiRollbackPolicy,
     AuthorityTrustStore,
     EpistemicPromotionStatus,
     FaultInjectedError,
     FaultRecoveryStatus,
+    FilesystemTypeDetectorProtocol,
     IntegrityError,
     KernelFileLock,
     LedgerV0616,
+    MonotonicEpochWitnessProtocol,
     MultiKernelFileLock,
     NCA001AdapterProtocol,
     NCA001GateStatus,
@@ -89,6 +95,47 @@ from arkhe_runtime.ledger_v0616 import crypto_and_locks_v0616 as cl_mod
 from arkhe_runtime.ledger_v0616 import domain_semantics_v0616 as ds_mod
 from arkhe_runtime.ledger_v0616 import ledger_v0616 as ledger_mod
 from arkhe_runtime.ledger_v0616 import nca001_adapter as nca_mod
+
+
+class _FileMonotonicEpochWitness:
+    """Testemunha monotônica determinística persistida em disco (sem mock) para testes NCA-001."""
+
+    def __init__(self, state_path: str) -> None:
+        self.state_path = os.path.abspath(state_path)
+        self.lock_path = self.state_path + ".lock"
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        if not os.path.exists(self.state_path):
+            write_atomic_replace(
+                self.state_path,
+                canonical_bytes({"min_epoch": 0, "history": []}),
+            )
+
+    def _read_state_unlocked(self) -> dict[str, Any]:
+        with open(self.state_path, encoding="utf-8") as fh:
+            doc = strict_json_loads(fh.read())
+        if not isinstance(doc, dict) or not isinstance(doc.get("min_epoch"), int):
+            raise IntegrityError("WITNESS_STATE_CORRUPT")
+        return doc
+
+    def read_min_epoch(self) -> int:
+        with KernelFileLock(self.lock_path, timeout_sec=5.0):
+            return int(self._read_state_unlocked()["min_epoch"])
+
+    def advance_epoch(self, new_epoch: int, registry_digest: str) -> None:
+        with KernelFileLock(self.lock_path, timeout_sec=5.0):
+            state = self._read_state_unlocked()
+            current_min = int(state["min_epoch"])
+            if new_epoch < current_min:
+                raise IntegrityError(
+                    "WITNESS_NON_MONOTONIC_ADVANCE "
+                    f"(new_epoch={new_epoch} < min_epoch={current_min})"
+                )
+            history = list(state.get("history", []))
+            history.append({"epoch": new_epoch, "registry_digest": registry_digest})
+            write_atomic_replace(
+                self.state_path,
+                canonical_bytes({"min_epoch": new_epoch, "history": history}),
+            )
 
 
 def _make_real_pki() -> tuple[dict[str, PrincipalSigner], AuthorityTrustStore]:
@@ -963,14 +1010,45 @@ def test_fault_injection_matrix_all_persistence_boundaries_consistent_or_fail_cl
 
 
 def test_windows_posix_matrix_explicit_partial_and_nfs_rejection(tmp_path: Path) -> None:
-    """Matriz Windows/POSIX sem NFS: marca G3=PARTIAL explicitamente quando Windows não rodou."""
+    """Matriz Windows/POSIX sem NFS: exige G3=PARTIAL em SO único, valida guarda de NCA001SignedGateReport, fs_type_detector e promoção via SignedPlatformAttestation."""
+    assert isinstance(evaluate_platform_lock_matrix, PlatformLockMatrixEvaluatorProtocol)
+
     g3_status, matrix, detail = evaluate_platform_lock_matrix(str(tmp_path / "plat_only_current"))
     assert matrix["nfs_negative"] == "PASS"
+    assert g3_status is NCA001GateStatus.PARTIAL
+    assert "G3=PARTIAL" in detail
     if os.name == "posix":
         assert matrix["posix"] == "EXECUTED_PASS"
         assert matrix["windows"] == "NOT_EXECUTED"
-        assert g3_status is NCA001GateStatus.PARTIAL
-        assert "G3=PARTIAL" in detail
+    elif os.name == "nt":
+        assert matrix["windows"] == "EXECUTED_PASS"
+        assert matrix["posix"] == "NOT_EXECUTED"
+
+    # Contrato NCA001SignedGateReport também bloqueia G3=PASS com matriz de SO único
+    with pytest.raises(
+        IntegrityError, match="G3_CANNOT_PASS_WITHOUT_BOTH_PLATFORMS_AND_NFS_NEGATIVE"
+    ):
+        NCA001SignedGateReport(
+            gates={g: NCA001GateStatus.PASS for g in NCA001_GATE_IDS},
+            h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+            fault_injection_outcomes={},
+            promotion_status=EpistemicPromotionStatus.VERIFIED_IN_SCOPE_ONLY,
+            platform_matrix=matrix,
+        )
+
+    # Injeção explícita de fs_type_detector em KernelFileLock (sem unittest.mock)
+    nfs_probe = str(tmp_path / "explicit_detector_nfs.lock")
+    for fs_name in ("nfs", "nfs4"):
+
+        def _detector(_path: str, detected: str = fs_name) -> str | None:
+            return detected
+
+        assert isinstance(_detector, FilesystemTypeDetectorProtocol)
+        with pytest.raises(IntegrityError, match="NFS_UNSUPPORTED_FAIL_CLOSED"):
+            with KernelFileLock(nfs_probe, timeout_sec=0.05, fs_type_detector=_detector):
+                pass
+    with pytest.raises(IntegrityError, match="FS_TYPE_DETECTOR_MUST_BE_CALLABLE"):
+        KernelFileLock(nfs_probe, timeout_sec=0.05, fs_type_detector="not-callable")  # type: ignore[arg-type]
 
     # Com SignedPlatformAttestation assinado em Ed25519 por principal autorizado, G3 atinge PASS
     signers, ts = _make_real_pki()
@@ -1187,6 +1265,8 @@ def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_
             for alias in node.names:
                 if alias.name in {"unittest", "mock"}:
                     forbidden_imports.append(f"{mod_name}.{alias.name}")
+        elif isinstance(node, ast.Attribute) and node.attr in {"patch", "MagicMock", "Mock"}:
+            forbidden_imports.append(f"attr:{node.attr}")
     assert forbidden_imports == [], (
         f"nca001_adapter.py não pode importar unittest/mock: {forbidden_imports}"
     )
@@ -1257,11 +1337,27 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
     # G7: Ciclo controlado NCA-001 sobre LedgerV0616 real (zero mocks)
     signers, ts = _make_real_pki()
     nca_ws = str(tmp_path / "nca001_cycle")
-    adapter = NCA001LedgerAdapter(nca_ws, signers=signers, trust_store=ts)
+    witness = _FileMonotonicEpochWitness(str(tmp_path / "nca001_monotonic_witness.json"))
+    assert isinstance(witness, MonotonicEpochWitnessProtocol)
+    adapter = NCA001LedgerAdapter(
+        nca_ws,
+        signers=signers,
+        trust_store=ts,
+        monotonic_witness=witness,
+    )
     assert isinstance(adapter, NCA001AdapterProtocol)
 
     cycle_res = adapter.run_controlled_cycle("cycle01")
     assert cycle_res["no_mocks_verified"] is True
+    assert cycle_res["deployment_profile"] == NCA_001_CONTROLLED_PROFILE
+    assert cycle_res["deployment_scope"] == ANCHOR_DEPLOYMENT_SCOPE
+    assert cycle_res["anti_rollback_policy"] == AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED.value
+    assert cycle_res["witness_checkpoint"] is not None
+    assert cycle_res["witness_checkpoint"]["witness_min_epoch"] == witness.read_min_epoch()
+    assert cycle_res["witness_checkpoint"]["registry_epoch"] == witness.read_min_epoch()
+    assert cycle_res["witness_checkpoint"]["deployment_scope"] == ANCHOR_DEPLOYMENT_SCOPE
+    assert cycle_res["anti_rollback_gate_verdict"]["g2_status"] == "PASS"
+    assert cycle_res["anti_rollback_gate_verdict"]["g10_status"] == "APPROVED"
     assert cycle_res["receipt_arm_c"]["all_pass"] is True
     assert cycle_res["receipt_primary"]["all_pass"] is True
     assert cycle_res["read_only_audit"]["verified"] is True
@@ -1474,6 +1570,161 @@ def test_sync_parent_dir_invokes_f_fullfsync_on_darwin(tmp_path: Path) -> None:
     assert fcntl_calls_linux == []
 
 
+def test_nca001_adapter_fails_closed_without_monotonic_witness_in_controlled_profile(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: NCA001LedgerAdapter falha fechado sem testemunha em NCA_001_CONTROLLED e rebaixa G2/G10 em opt-in local."""
+    signers, ts = _make_real_pki()
+
+    # 1. Padrão do adaptador (NCA_001_CONTROLLED) exige monotonic_witness obrigatório
+    with pytest.raises(
+        IntegrityError, match="ANCHOR_EXTERNAL_WITNESS_REQUIRED_FOR_NCA_001_CONTROLLED"
+    ):
+        NCA001LedgerAdapter(str(tmp_path / "default_no_witness"), signers=signers, trust_store=ts)
+
+    with pytest.raises(
+        IntegrityError, match="ANCHOR_EXTERNAL_WITNESS_REQUIRED_FOR_NCA_001_CONTROLLED"
+    ):
+        NCA001LedgerAdapter(
+            str(tmp_path / "explicit_controlled_no_witness"),
+            signers=signers,
+            trust_store=ts,
+            deployment_profile=NCA_001_CONTROLLED_PROFILE,
+        )
+
+    # 2. Perfil desconhecido falha fechado
+    with pytest.raises(IntegrityError, match="INVALID_NCA001_DEPLOYMENT_PROFILE"):
+        NCA001LedgerAdapter(
+            str(tmp_path / "invalid_profile"),
+            signers=signers,
+            trust_store=ts,
+            deployment_profile="UNVERIFIED_CUSTOM_PROFILE",
+        )
+
+    # 3. Modo local permitido apenas com opt-in explícito e G2/G10 emitindo TESTED_FAIL / NOT_APPROVED
+    local_ws = str(tmp_path / "local_dev_opt_in")
+    local_adapter = NCA001LedgerAdapter(
+        local_ws,
+        signers=signers,
+        trust_store=ts,
+        deployment_profile=ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+    )
+    verdict = local_adapter.evaluate_anti_rollback_gate_verdict()
+    assert verdict.approved is False
+    assert verdict.g2_status == "TESTED_FAIL"
+    assert verdict.g10_status == "NOT_APPROVED"
+    assert verdict.deployment_scope == ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY
+
+    cycle_res = local_adapter.run_controlled_cycle("local01")
+    assert cycle_res["deployment_profile"] == ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY
+    assert cycle_res["deployment_scope"] == ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY
+    assert cycle_res["witness_checkpoint"] is None
+    assert cycle_res["anti_rollback_gate_verdict"]["g2_status"] == "TESTED_FAIL"
+    assert cycle_res["anti_rollback_gate_verdict"]["g10_status"] == "NOT_APPROVED"
+
+    all_pass_gates = {g: NCA001GateStatus.PASS for g in NCA001_GATE_IDS}
+    all_pass_h = {c: True for c in H173_H184_CHECK_IDS}
+    fault_outcomes = {"tx:AFTER_APPEND": FaultRecoveryStatus.CONSISTENT}
+    gate_details = {g: "PASS" for g in NCA001_GATE_IDS}
+
+    signed_report, _, _ = local_adapter.emit_signed_gate_report(
+        gates=all_pass_gates,
+        h173_h184_results=all_pass_h,
+        fault_injection_outcomes=fault_outcomes,
+        platform_matrix={
+            "posix": "EXECUTED_PASS",
+            "windows": "EXECUTED_PASS",
+            "nfs_negative": "PASS",
+        },
+        gate_details=gate_details,
+        signer=signers["m4_gate"],
+        output_dir=local_ws,
+    )
+    assert signed_report.gates["G2"] is NCA001GateStatus.FAIL
+    assert "TESTED_FAIL" in signed_report.gate_details["G2"]
+    assert "NOT_APPROVED" in signed_report.gate_details["G2"]
+    assert "TESTED_FAIL" in signed_report.gate_details["G10"]
+    assert "NOT_APPROVED" in signed_report.gate_details["G10"]
+    assert signed_report.promotion_status is EpistemicPromotionStatus.BLOCKED_INCOMPLETE_GATES
+    assert signed_report.can_promote() is False
+
+    for restricted in RESTRICTED_PROMOTION_STATUSES:
+        with pytest.raises(
+            IntegrityError, match="EPISTEMIC_PROMOTION_BLOCKED_INCOMPLETE_GATES_OR_CHECKS"
+        ):
+            local_adapter.emit_signed_gate_report(
+                gates=all_pass_gates,
+                h173_h184_results=all_pass_h,
+                fault_injection_outcomes=fault_outcomes,
+                platform_matrix={
+                    "posix": "EXECUTED_PASS",
+                    "windows": "EXECUTED_PASS",
+                    "nfs_negative": "PASS",
+                },
+                gate_details=gate_details,
+                signer=signers["m4_gate"],
+                output_dir=local_ws,
+                requested_promotion=restricted,
+            )
+
+
+def test_nca001_adapter_rejects_snapshot_rollback_against_monotonic_witness(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: vínculo anti-rollback no NCA001LedgerAdapter rejeita restauração de snapshot antigo da âncora."""
+    signers, ts = _make_real_pki()
+    nca_ws = str(tmp_path / "nca001_rollback_ws")
+    witness = _FileMonotonicEpochWitness(str(tmp_path / "external_monotonic_witness.json"))
+    adapter = NCA001LedgerAdapter(
+        nca_ws,
+        signers=signers,
+        trust_store=ts,
+        monotonic_witness=witness,
+    )
+
+    cycle1 = adapter.run_controlled_cycle("cycle01")
+    checkpoint1 = cycle1["witness_checkpoint"]
+    assert checkpoint1 is not None
+    assert checkpoint1["deployment_profile"] == NCA_001_CONTROLLED_PROFILE
+    assert checkpoint1["deployment_scope"] == ANCHOR_DEPLOYMENT_SCOPE
+    epoch_before = checkpoint1["registry_epoch"]
+    assert witness.read_min_epoch() == epoch_before
+    stale_anchor_bytes = Path(adapter.anchor_path).read_bytes()
+
+    cycle2 = adapter.run_controlled_cycle("cycle02")
+    checkpoint2 = cycle2["witness_checkpoint"]
+    assert checkpoint2 is not None
+    assert checkpoint2["registry_epoch"] > epoch_before
+    assert witness.read_min_epoch() == checkpoint2["registry_epoch"]
+
+    # Atacante restaura snapshot assinado válido da época anterior no disco do adaptador
+    write_atomic_replace(adapter.anchor_path, stale_anchor_bytes)
+
+    with pytest.raises(IntegrityError, match="ANCHOR_ROLLBACK_DETECTED"):
+        adapter.anchor_service.load_verified_unlocked()
+
+    with pytest.raises(IntegrityError, match="ANCHOR_ROLLBACK_DETECTED"):
+        LedgerV0616(cycle1["ledger_path"], adapter.anchor_service).verify_ledger_integrity()
+
+    with pytest.raises(IntegrityError, match="ANCHOR_ROLLBACK_DETECTED"):
+        adapter.run_controlled_cycle("cycle03")
+
+    with pytest.raises(IntegrityError, match="ANCHOR_ROLLBACK_DETECTED"):
+        adapter.emit_signed_gate_report(
+            gates={g: NCA001GateStatus.PASS for g in NCA001_GATE_IDS},
+            h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
+            fault_injection_outcomes={"tx:AFTER_APPEND": FaultRecoveryStatus.CONSISTENT},
+            platform_matrix={
+                "posix": "EXECUTED_PASS",
+                "windows": "EXECUTED_PASS",
+                "nfs_negative": "PASS",
+            },
+            gate_details={g: "PASS" for g in NCA001_GATE_IDS},
+            signer=signers["m4_gate"],
+            output_dir=nca_ws,
+        )
+
+
 def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:
     """Runner reproduzível v0.6.17 que gera relatório assinado + `MANIFEST.sha256`."""
     os.makedirs(output_dir, exist_ok=True)
@@ -1483,7 +1734,13 @@ def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:
             os.path.join(scratch, "platform_matrix")
         )
     signers, ts = _make_real_pki()
-    adapter = NCA001LedgerAdapter(output_dir, signers=signers, trust_store=ts)
+    witness = _FileMonotonicEpochWitness(os.path.join(output_dir, "nca001_monotonic_witness.json"))
+    adapter = NCA001LedgerAdapter(
+        output_dir,
+        signers=signers,
+        trust_store=ts,
+        monotonic_witness=witness,
+    )
     cycle_res = adapter.run_controlled_cycle("v0617run01")
 
     gates = {

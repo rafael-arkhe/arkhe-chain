@@ -30,7 +30,6 @@ import hmac
 import math
 import re
 import socket
-import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -1150,10 +1149,22 @@ class KillSwitchStateProvider(Protocol):
         ...
 
 
+MAX_KILL_SWITCH_IPC_LINE_BYTES: int = 16_384
+_KILL_SWITCH_RESPONSE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"ok", "engaged", "epoch", "operator", "error", "preempted_operations"}
+)
+
+
 class UnixSocketKillSwitchProvider:
     """Cliente Unix domain socket fail-closed para consultar `KillSwitchCommand::Status` no `KillSwitchController` Rust."""
 
-    def __init__(self, socket_path: str | Path, *, timeout_s: float = 1.0) -> None:
+    def __init__(
+        self,
+        socket_path: str | Path,
+        *,
+        timeout_s: float = 1.0,
+        max_line_bytes: int = MAX_KILL_SWITCH_IPC_LINE_BYTES,
+    ) -> None:
         self._socket_path = Path(socket_path)
         if (
             isinstance(timeout_s, bool)
@@ -1165,35 +1176,82 @@ class UnixSocketKillSwitchProvider:
                 "timeout_s do UnixSocketKillSwitchProvider deve ser finito e positivo.",
                 reason="invalid_kill_switch_timeout",
             )
+        if (
+            isinstance(max_line_bytes, bool)
+            or not isinstance(max_line_bytes, int)
+            or max_line_bytes <= 0
+            or max_line_bytes > MAX_KILL_SWITCH_IPC_LINE_BYTES
+        ):
+            raise OperationalGovernanceError(
+                f"max_line_bytes do UnixSocketKillSwitchProvider deve estar entre 1 e {MAX_KILL_SWITCH_IPC_LINE_BYTES}.",
+                reason="invalid_kill_switch_max_line_bytes",
+            )
         self._timeout_s = float(timeout_s)
+        self._max_line_bytes = max_line_bytes
 
     @property
     def socket_path(self) -> Path:
         """Retorna o caminho do socket Unix do `KillSwitchController`."""
         return self._socket_path
 
+    @property
+    def max_line_bytes(self) -> int:
+        """Retorna o teto máximo de bytes aceitos por linha IPC do `GlobalKillSwitch`."""
+        return self._max_line_bytes
+
     def get_kill_switch_status(self) -> KillSwitchStatus:
         """Consulta `{"command":"status"}` no socket Unix e falha fechado em caso de indisponibilidade ou resposta inválida."""
+        raw_line_bytes: bytes
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(self._timeout_s)
                 sock.connect(str(self._socket_path))
                 sock.sendall(b'{"command":"status"}\n')
                 chunks: list[bytes] = []
+                total_bytes = 0
+                line_limit_exceeded = False
                 while True:
-                    chunk = sock.recv(4096)
+                    remaining = (self._max_line_bytes + 1) - total_bytes
+                    if remaining <= 0:
+                        line_limit_exceeded = True
+                        break
+                    chunk = sock.recv(min(4096, remaining))
                     if not chunk:
                         break
-                    chunks.append(chunk)
-                    if b"\n" in chunk:
+                    newline_idx = chunk.find(b"\n")
+                    if newline_idx != -1:
+                        before_newline = chunk[:newline_idx]
+                        if total_bytes + len(before_newline) > self._max_line_bytes:
+                            line_limit_exceeded = True
+                        else:
+                            chunks.append(before_newline)
                         break
+                    total_bytes += len(chunk)
+                    if total_bytes > self._max_line_bytes:
+                        line_limit_exceeded = True
+                        break
+                    chunks.append(chunk)
         except OSError as exc:
             raise ContainmentActiveError(
                 f"INT-10 FAIL_CLOSED: socket Unix do GlobalKillSwitch indisponível ({self._socket_path}): {exc}",
                 reason="global_kill_switch_unreachable",
             ) from exc
 
-        raw_line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if line_limit_exceeded:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: linha IPC do GlobalKillSwitch excedeu o teto de {self._max_line_bytes} bytes ({self._socket_path}).",
+                reason="global_kill_switch_invalid_response",
+            )
+
+        raw_line_bytes = b"".join(chunks)
+        try:
+            raw_line = raw_line_bytes.decode("utf-8", errors="strict").strip()
+        except UnicodeDecodeError as exc:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: resposta UTF-8 inválida do socket GlobalKillSwitch ({self._socket_path}): {exc}",
+                reason="global_kill_switch_invalid_response",
+            ) from exc
+
         if not raw_line:
             raise ContainmentActiveError(
                 f"INT-10 FAIL_CLOSED: resposta vazia do socket GlobalKillSwitch ({self._socket_path}).",
@@ -1209,6 +1267,12 @@ class UnixSocketKillSwitchProvider:
         if not isinstance(parsed, Mapping):
             raise ContainmentActiveError(
                 "INT-10 FAIL_CLOSED: resposta do GlobalKillSwitch deve ser objeto JSON.",
+                reason="global_kill_switch_invalid_response",
+            )
+        unknown_keys = set(parsed.keys()) - _KILL_SWITCH_RESPONSE_ALLOWED_KEYS
+        if unknown_keys:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: resposta do GlobalKillSwitch contém chaves desconhecidas: {sorted(unknown_keys)!r}",
                 reason="global_kill_switch_invalid_response",
             )
         ok = parsed.get("ok")
@@ -1227,11 +1291,30 @@ class UnixSocketKillSwitchProvider:
                 f"INT-10 FAIL_CLOSED: resposta não confiável do GlobalKillSwitch: {parsed!r}",
                 reason="global_kill_switch_invalid_response",
             )
+        if operator is not None and not isinstance(operator, str):
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: campo 'operator' da resposta do GlobalKillSwitch deve ser str ou None: {operator!r}",
+                reason="global_kill_switch_invalid_response",
+            )
+        if error is not None and not isinstance(error, str):
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: campo 'error' da resposta do GlobalKillSwitch deve ser str ou None: {error!r}",
+                reason="global_kill_switch_invalid_response",
+            )
+        if "preempted_operations" in parsed:
+            preempted_operations = parsed["preempted_operations"]
+            if not isinstance(preempted_operations, list) or any(
+                not isinstance(item, str) for item in preempted_operations
+            ):
+                raise ContainmentActiveError(
+                    f"INT-10 FAIL_CLOSED: campo 'preempted_operations' da resposta do GlobalKillSwitch deve ser list[str]: {preempted_operations!r}",
+                    reason="global_kill_switch_invalid_response",
+                )
         return KillSwitchStatus(
             engaged=engaged,
             epoch=epoch,
-            operator=operator if isinstance(operator, str) else None,
-            error=error if isinstance(error, str) else None,
+            operator=operator,
+            error=error,
         )
 
 
@@ -2191,8 +2274,16 @@ class ConstitutionalReceipt:
         )
 
 
-_ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK = threading.RLock()
-_ISSUED_CONSTITUTIONAL_RECEIPTS: dict[str, ConstitutionalReceipt] = {}
+def _canonical_phi_c_for_receipt(phi_c: Any) -> float | str | None:
+    """Normaliza `Φ_C` de forma determinística para o payload canônico do recibo constitucional."""
+    if phi_c is None:
+        return None
+    if isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
+        return repr(phi_c)
+    value = float(phi_c)
+    if math.isfinite(value):
+        return 0.0 if value == 0.0 else value
+    return str(value)
 
 
 def issue_constitutional_receipt(
@@ -2205,8 +2296,10 @@ def issue_constitutional_receipt(
 ) -> ConstitutionalReceipt:
     """Emite recibo constitucional canônico vinculando `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
 
-    Apenas recibos aprovados em ambos os portões discretos (`PhiCBoundaryVerdict.PASS`)
-    são registrados como digests válidos para verificação pelo `L4MetacognitiveGate`.
+    O digest vincula deterministicamente o valor canônico de `phi_c`, o `declared_effect`
+    normalizado, o `target_scope`, o hash da constituição (`constitution_sha256`) e os
+    veredictos discretos, permitindo verificação stateless e reproduzível entre processos
+    distintos via `verify_constitutional_receipt_digest`.
     """
     phi_verdict = evaluate_phi_c_boundary(phi_c)
     if anchor is not None:
@@ -2231,11 +2324,12 @@ def issue_constitutional_receipt(
         "constitution_sha256": non_predatory.constitution_sha256,
         "declared_effect": normalized_effect,
         "non_predatory_verdict": non_predatory.verdict.value,
+        "phi_c": _canonical_phi_c_for_receipt(phi_c),
         "phi_c_verdict": phi_verdict.value,
         "target_scope": target_scope,
     }
     digest = f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
-    receipt = ConstitutionalReceipt(
+    return ConstitutionalReceipt(
         phi_c_verdict=phi_verdict,
         non_predatory_verdict=non_predatory.verdict,
         constitution_policy_id=non_predatory.constitution_policy_id,
@@ -2244,21 +2338,38 @@ def issue_constitutional_receipt(
         target_scope=target_scope,
         receipt_digest=digest,
     )
-    if receipt.is_valid_pass:
-        with _ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK:
-            _ISSUED_CONSTITUTIONAL_RECEIPTS[digest] = receipt
-    return receipt
 
 
-def verify_constitutional_receipt_digest(receipt_digest: Any) -> bool:
-    """Valida em modo fail-closed se o digest corresponde a um recibo constitucional PASS emitido."""
+def verify_constitutional_receipt_digest(
+    receipt_digest: Any,
+    *,
+    phi_c: float | None,
+    declared_effect: str,
+    target_scope: str | None = None,
+    anchor: Camada0ConstitutionAnchor | None = None,
+    constitution_path: Path | None = None,
+) -> bool:
+    """Valida em modo stateless e fail-closed se o digest corresponde a um recibo constitucional PASS.
+
+    Recomputa deterministicamente o recibo a partir de `phi_c`, `declared_effect`,
+    `target_scope` opcional e da âncora canônica `Camada0ConstitutionAnchor`
+    (`governance/camada0/CONSTITUTION-v1.json`), rejeitando qualquer divergência
+    de `phi_c`, efeito declarado, escopo, constituição ou veredicto não-PASS.
+    """
     if not isinstance(receipt_digest, str) or not _CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(
         receipt_digest
     ):
         return False
-    with _ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK:
-        receipt = _ISSUED_CONSTITUTIONAL_RECEIPTS.get(receipt_digest)
-    return receipt is not None and receipt.is_valid_pass
+    expected = issue_constitutional_receipt(
+        phi_c=phi_c,
+        declared_effect=declared_effect,
+        target_scope=target_scope,
+        anchor=anchor,
+        constitution_path=constitution_path,
+    )
+    if not expected.is_valid_pass:
+        return False
+    return hmac.compare_digest(receipt_digest, expected.receipt_digest)
 
 
 @dataclass(frozen=True)
