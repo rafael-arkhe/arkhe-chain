@@ -7285,7 +7285,7 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
         assert revoke_event.previous_autonomy_stage is AutonomyStage.ASI_1
         assert revoke_event.new_autonomy_stage is AutonomyStage.ASI_0
 
-        # 3. Controle de HOLD: contenção HOLD preserva autonomy_stage e registra trilha sem downgrade.
+        # 3. Controle de HOLD: contenção HOLD também rebaixa autonomy_stage para ASI-0 e drena AuthorityToken ativo.
         server_state["engaged"] = False
         server_state["epoch"] = 3
         hold_controller = OperationalGovernanceController(
@@ -7349,9 +7349,11 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
         )
         assert hold_event is not None
         assert hold_event.new_status == AuthorityStatus.HOLD
-        assert hold_controller.autonomy_stage is AutonomyStage.ASI_1
+        assert hold_controller.autonomy_stage is AutonomyStage.ASI_0
         assert hold_event.previous_autonomy_stage is AutonomyStage.ASI_1
-        assert hold_event.new_autonomy_stage is AutonomyStage.ASI_1
+        assert hold_event.new_autonomy_stage is AutonomyStage.ASI_0
+        assert tok_asi1_epoch3.token_id in hold_event.revoked_token_ids
+        assert tok_asi1_epoch3.token_id in hold_controller.revoked_authority_token_ids
     finally:
         stop_event.set()
         server_sock.close()
@@ -9780,3 +9782,236 @@ def test_issue_authority_token_rejects_stale_policy_and_provider_epoch() -> None
         required_min_autonomy_stage=AutonomyStage.ASI_1,
         required_min_c2_level=1,
     )
+
+
+def test_hold_containment_and_verifiable_recovery_downgrade_autonomy_stage_to_asi0_and_revoke_authority_tokens() -> (
+    None
+):
+    """Teste consumidor fail-closed: contenção HOLD rebaixa ASI-1 -> ASI-0, drena AuthorityToken e exige promoção fresca pós-recuperação."""
+    from arkhe_runtime.operational_governance import RecoveryRecord
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    verifier_priv, verifier_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=[authority_pub, prereg_pub, verifier_pub, l8_pub]
+    )
+
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-hold-autonomy-downgrade-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+        kill_switch_epoch=1,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-hold-autonomy-downgrade")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    l7_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+    asi1_preconditions = replace(
+        _make_full_agi_preconditions(),
+        cascade_revocation_sla_evidence=None,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            cascade_revocation_sla_evidence=None,
+        ),
+    )
+
+    def _issue_l7_cap_token(token_id: str, nonce: str, issued_at: int) -> CapabilityToken:
+        return issue_capability_token(
+            token_id=token_id,
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-hold",
+            allowed_scopes=("asi_l7_promotion",),
+            allowed_actions=("promote_stage_l7",),
+            qualified_environment="sandbox-qualified",
+            issued_at=issued_at,
+            expires_at=issued_at + 600,
+            nonce=nonce,
+            issuer_private_key_hex=authority_priv,
+            target_stage="L7",
+            promotion_gate=l7_gate,
+            key_registry=registry,
+            expected_manifest_digest=manifest_digest,
+            precondition_snapshot=asi1_preconditions.go_no_go_snapshot,
+        )
+
+    ctrl = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+
+    # (a) Promove ASI-0 -> ASI-1 com AuthorityToken válido e aciona HOLD por ENVELOPE_BREACH.
+    cap_tok_pre = _issue_l7_cap_token("cap-tok-l7-pre-hold", "nonce-pre-hold", NOW - 10)
+    pre_hold_auth_tok = ctrl.issue_authority_token(
+        token_id="auth-tok-pre-hold-promote",
+        subject_did="did:arkhe:agent-hold-recovery",
+        capability_scope="asi.promote",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=600.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+    ctrl.authorize_stage_promotion(
+        target_stage="L7",
+        promotion_gate=l7_gate,
+        manifest=manifest,
+        capability_token=cap_tok_pre,
+        now=NOW + 5,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        non_shadow_authority_token=pre_hold_auth_tok,
+    )
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_1
+
+    envelope = OperationalEnvelope(
+        envelope_id="env-hold-autonomy-downgrade",
+        scope="asi_l7_promotion",
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        valid_from=NOW - 100,
+        valid_until=NOW + 1000,
+        max_rate_per_minute=10,
+        max_cost_usd=100.0,
+        max_latency_ms=500.0,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=_hex64("e"),
+    )
+    hold_evt = ctrl.evaluate_monitoring_signal(
+        MonitoringSignal(
+            signal_id="sig-hold-envelope-breach-001",
+            envelope_id=envelope.envelope_id,
+            environment=envelope.qualified_environment,
+            observed_at=NOW + 10,
+            rate_per_minute=99.0,
+            cost_usd=1.0,
+            latency_ms=10.0,
+            anomaly_detected=False,
+        ),
+        envelope=envelope,
+    )
+    assert hold_evt is not None
+    assert hold_evt.trigger == ContainmentTrigger.ENVELOPE_BREACH
+    assert hold_evt.new_status == AuthorityStatus.HOLD
+    assert ctrl.authority_status == AuthorityStatus.HOLD
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_0
+    assert hold_evt.previous_autonomy_stage is AutonomyStage.ASI_1
+    assert hold_evt.new_autonomy_stage is AutonomyStage.ASI_0
+    assert pre_hold_auth_tok.token_id in hold_evt.revoked_token_ids
+    assert pre_hold_auth_tok.token_id in ctrl.revoked_authority_token_ids
+
+    # (b) Recuperação verificável restaura ACTIVE mantendo autonomy_stage em ASI-0 e registrando RecoveryRecord.
+    cap_tok_post = _issue_l7_cap_token("cap-tok-l7-post-hold", "nonce-post-hold", NOW + 15)
+    recovery_ev = sign_recovery_evidence(
+        recovery_id="rec-post-hold-001",
+        environment="sandbox-qualified",
+        rollback_snapshot_digest=_hex64("c"),
+        restored_state_digest=_hex64("d"),
+        reconciled_operation_ids=(),
+        verifier_id="independent-recovery-verifier",
+        verified_at=NOW + 15,
+        verifier_private_key_hex=verifier_priv,
+    )
+    reauth = sign_reauthorization_attestation(
+        reauthorization_id="reauth-post-hold-001",
+        policy_id=root_policy.policy_id,
+        authority_id="p0-governance-authority",
+        recovery_id="rec-post-hold-001",
+        new_token_id=cap_tok_post.token_id,
+        issued_at=NOW + 15,
+        reason="envelope_breach_resolved_and_verified",
+        authority_private_key_hex=authority_priv,
+    )
+    rec = ctrl.execute_verifiable_recovery(
+        recovery_evidence=recovery_ev,
+        reauthorization=reauth,
+        new_capability_token=cap_tok_post,
+        executor_actor_id="ops-executor-hold",
+        now=NOW + 20,
+        promotion_gate=l7_gate,
+    )
+    assert ctrl.authority_status == AuthorityStatus.ACTIVE
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_0
+    assert rec.restored_autonomy_stage is AutonomyStage.ASI_0
+
+    # Invariante fail-closed de RecoveryRecord: nunca pode declarar restored_autonomy_stage != ASI-0.
+    with pytest.raises(ScopeAuthorityViolationError) as exc_rec:
+        RecoveryRecord(
+            recovery_id="rec-forged-asi1",
+            reauthorization_id="reauth-forged-asi1",
+            environment="sandbox-qualified",
+            previous_status=AuthorityStatus.HOLD,
+            new_status=AuthorityStatus.ACTIVE,
+            new_token_id=cap_tok_post.token_id,
+            rollback_snapshot_digest=_hex64("c"),
+            restored_state_digest=_hex64("d"),
+            reconciled_operation_ids=(),
+            completed_at=NOW + 20,
+            restored_autonomy_stage=AutonomyStage.ASI_1,
+        )
+    assert exc_rec.value.reason == "recovery_autonomy_stage_not_asi0"
+
+    # (c) Reapresentação do AuthorityToken pré-HOLD em authorize_stage_promotion() falha com authority_token_revoked.
+    with pytest.raises(AuthorityTokenError, match="authority_token_revoked"):
+        ctrl.authorize_stage_promotion(
+            target_stage="L7",
+            promotion_gate=l7_gate,
+            manifest=manifest,
+            capability_token=cap_tok_post,
+            now=NOW + 25,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=asi1_preconditions,
+            non_shadow_authority_token=pre_hold_auth_tok,
+        )
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_0
+
+    # Retorno legítimo a ASI-1 exige novo AuthorityToken fresco pós-recuperação.
+    post_hold_auth_tok = ctrl.issue_authority_token(
+        token_id="auth-tok-post-hold-promote",
+        subject_did="did:arkhe:agent-hold-recovery",
+        capability_scope="asi.promote",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW + 30),
+        ttl_secs=600.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        escalation_now_unix_ms=(NOW + 30) * 1000,
+    )
+    ctrl.authorize_stage_promotion(
+        target_stage="L7",
+        promotion_gate=l7_gate,
+        manifest=manifest,
+        capability_token=cap_tok_post,
+        now=NOW + 35,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        non_shadow_authority_token=post_hold_auth_tok,
+    )
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_1
