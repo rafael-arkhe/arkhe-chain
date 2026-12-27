@@ -2011,6 +2011,43 @@ GAP1_UPPER: float = 0.999900
 CAMADA0_CONSTITUTION_PATH: str = "governance/camada0/CONSTITUTION-v1.json"
 CAMADA0_CONSTITUTION_SCHEMA: str = "arkhe.governance.constitution/1"
 CAMADA0_CONSTITUTION_POLICY_ID: str = "arkhe-constitution"
+# Esquema fechado F0.1 em paridade 1:1 com `RawCamada0Constitution*` (`#[serde(deny_unknown_fields)]`)
+# em `cognition/arkhe-metacognition/src/gate.rs`.
+CAMADA0_ALLOWED_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "payload",
+        "version",
+        "min_version",
+        "issuer",
+        "key_id",
+        "issued_at",
+        "expires_at",
+        "signature",
+    }
+)
+CAMADA0_ALLOWED_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "policy_id",
+        "statements",
+    }
+)
+CAMADA0_ALLOWED_STATEMENTS_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "effects",
+        "reserved",
+        "ceilings",
+        "jurisdictions",
+        "max_mandate_seconds",
+    }
+)
+CAMADA0_ALLOWED_CEILINGS_KEYS: frozenset[str] = frozenset(
+    {
+        "currency",
+        "per_action_minor",
+        "daily_minor",
+    }
+)
 REASON_REJECTED_PHI_C_OUT_OF_BAND: str = "REJECTED_PHI_C_OUT_OF_BAND"
 REASON_REJECTED_PHI_C_INCONCLUSIVE: str = "REJECTED_PHI_C_INCONCLUSIVE"
 REASON_REJECTED_NON_PREDATORY_VIOLATION: str = "REJECTED_NON_PREDATORY_VIOLATION"
@@ -2088,6 +2125,20 @@ def _default_camada0_constitution_path() -> Path:
     return Path(__file__).resolve().parents[3] / CAMADA0_CONSTITUTION_PATH
 
 
+def _reject_unknown_camada0_keys(
+    mapping: Mapping[str, Any],
+    allowed_keys: frozenset[str],
+    *,
+    section: str,
+) -> None:
+    """Rejeita chaves desconhecidas em modo fail-closed (esquema fechado F0.1)."""
+    unknown_keys = sorted(set(mapping.keys()) - allowed_keys)
+    if unknown_keys:
+        raise ValueError(
+            f"CONSTITUTION-v1.json contém chaves desconhecidas em {section} (F0.1): {unknown_keys}"
+        )
+
+
 @dataclass(frozen=True)
 class Camada0ConstitutionAnchor:
     """Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json`."""
@@ -2108,9 +2159,11 @@ class Camada0ConstitutionAnchor:
             raise ValueError(f"falha ao desserializar CONSTITUTION-v1.json: {exc}") from exc
         if not isinstance(parsed, Mapping):
             raise ValueError("CONSTITUTION-v1.json deve ser um objeto JSON")
+        _reject_unknown_camada0_keys(parsed, CAMADA0_ALLOWED_ROOT_KEYS, section="raiz")
         payload = parsed.get("payload")
         if not isinstance(payload, Mapping):
             raise ValueError("CONSTITUTION-v1.json ausente de payload")
+        _reject_unknown_camada0_keys(payload, CAMADA0_ALLOWED_PAYLOAD_KEYS, section="payload")
         policy_id = payload.get("policy_id")
         if policy_id != CAMADA0_CONSTITUTION_POLICY_ID:
             raise ValueError(
@@ -2120,6 +2173,22 @@ class Camada0ConstitutionAnchor:
         statements = payload.get("statements")
         if not isinstance(statements, Mapping):
             raise ValueError("CONSTITUTION-v1.json ausente de statements")
+        _reject_unknown_camada0_keys(
+            statements,
+            CAMADA0_ALLOWED_STATEMENTS_KEYS,
+            section="statements",
+        )
+        ceilings = statements.get("ceilings")
+        if ceilings is not None:
+            if not isinstance(ceilings, Mapping):
+                raise ValueError(
+                    "CONSTITUTION-v1.json declara statements.ceilings inválido: esperado objeto JSON"
+                )
+            _reject_unknown_camada0_keys(
+                ceilings,
+                CAMADA0_ALLOWED_CEILINGS_KEYS,
+                section="statements.ceilings",
+            )
         schema = statements.get("schema")
         if schema != CAMADA0_CONSTITUTION_SCHEMA:
             raise ValueError(

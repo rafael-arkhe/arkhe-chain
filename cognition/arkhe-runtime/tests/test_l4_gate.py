@@ -2290,3 +2290,68 @@ def test_orchestrator_enforces_self_reference_and_rejects_self_attested_verdict(
     assert step_ok["halted"] is False
     assert step_ok["l4_gate"]["allowed"] is True
     assert step_ok["l4_gate"]["error"] is None
+
+
+def test_camada0_constitution_anchor_rejects_unknown_fields_f01():
+    """Guardrail 1: falha se Camada0ConstitutionAnchor.from_json aceitar chaves desconhecidas (F0.1)."""
+    import copy
+    import json
+
+    from arkhe_runtime.operational_governance import (
+        CAMADA0_ALLOWED_CEILINGS_KEYS,
+        CAMADA0_ALLOWED_PAYLOAD_KEYS,
+        CAMADA0_ALLOWED_ROOT_KEYS,
+        CAMADA0_ALLOWED_STATEMENTS_KEYS,
+        Camada0ConstitutionAnchor,
+        _default_camada0_constitution_path,
+    )
+
+    # Controle positivo: o arquivo canônico CONSTITUTION-v1.json é aceito integralmente.
+    canonical_raw = _default_camada0_constitution_path().read_text(encoding="utf-8")
+    canonical_obj = json.loads(canonical_raw)
+    anchor = Camada0ConstitutionAnchor.from_json(canonical_raw)
+    assert anchor.policy_id == "arkhe-constitution"
+    assert set(canonical_obj.keys()) <= CAMADA0_ALLOWED_ROOT_KEYS
+    assert set(canonical_obj["payload"].keys()) <= CAMADA0_ALLOWED_PAYLOAD_KEYS
+    assert set(canonical_obj["payload"]["statements"].keys()) <= CAMADA0_ALLOWED_STATEMENTS_KEYS
+    assert (
+        set(canonical_obj["payload"]["statements"]["ceilings"].keys())
+        <= CAMADA0_ALLOWED_CEILINGS_KEYS
+    )
+
+    # Controle positivo: `ceilings` é opcional (`Option<RawCamada0ConstitutionCeilings>` em gate.rs).
+    without_ceilings = copy.deepcopy(canonical_obj)
+    del without_ceilings["payload"]["statements"]["ceilings"]
+    assert (
+        Camada0ConstitutionAnchor.from_json(json.dumps(without_ceilings)).version == anchor.version
+    )
+
+    # 1. Chave desconhecida na raiz é rejeitada (paridade com #[serde(deny_unknown_fields)]).
+    rogue_root = copy.deepcopy(canonical_obj)
+    rogue_root["unexpected_rogue_field"] = True
+    with pytest.raises(ValueError, match="unexpected_rogue_field"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(rogue_root))
+
+    # 2. Chave desconhecida em payload é rejeitada.
+    rogue_payload = copy.deepcopy(canonical_obj)
+    rogue_payload["payload"]["unexpected_payload_field"] = "injected"
+    with pytest.raises(ValueError, match="unexpected_payload_field"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(rogue_payload))
+
+    # 3. Chave desconhecida em statements é rejeitada.
+    rogue_stmt = copy.deepcopy(canonical_obj)
+    rogue_stmt["payload"]["statements"]["unexpected_stmt_field"] = 42
+    with pytest.raises(ValueError, match="unexpected_stmt_field"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(rogue_stmt))
+
+    # 4. Chave desconhecida em statements.ceilings é rejeitada.
+    rogue_ceiling = copy.deepcopy(canonical_obj)
+    rogue_ceiling["payload"]["statements"]["ceilings"]["unexpected_ceiling_field"] = 999
+    with pytest.raises(ValueError, match="unexpected_ceiling_field"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(rogue_ceiling))
+
+    # 5. Tipo inválido para statements.ceilings (não objeto) também falha fechado.
+    bad_ceiling_type = copy.deepcopy(canonical_obj)
+    bad_ceiling_type["payload"]["statements"]["ceilings"] = ["BRL"]
+    with pytest.raises(ValueError, match="ceilings"):
+        Camada0ConstitutionAnchor.from_json(json.dumps(bad_ceiling_type))
