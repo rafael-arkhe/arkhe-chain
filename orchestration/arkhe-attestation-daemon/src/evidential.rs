@@ -29,7 +29,8 @@ pub use crate::evidential_ipc::{
     send_evidential_ipc_command_pinned, serve_evidential_unix_socket_with_shutdown,
 };
 use crate::evidential_persistence::{
-    sync_parent_dir, EvidentialPersistenceActor, PersistAppendPayload,
+    read_secret_file_strict_0600, sync_parent_dir, write_secret_file_atomic_0600,
+    EvidentialPersistenceActor, PersistAppendPayload, MAX_MLDSA65_KEY_FILE_BYTES,
 };
 pub use crate::evidential_persistence::{AnchorPersistence, FileAnchorStore};
 
@@ -416,10 +417,27 @@ impl EvidentialSigningKey {
 
     /// Carrega ou cria par de chaves `ML-DSA-65` persistido em `path` com permissão `0o600`.
     pub fn load_or_create(path: &Path) -> Result<Self, EvidentialError> {
-        if path.exists() {
-            let raw = std::fs::read_to_string(path).map_err(|e| {
+        let key_exists = match std::fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(EvidentialError::InvalidKeyMaterial(format!(
+                    "falha ao inspecionar metadados da chave ML-DSA-65 em '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
+        if key_exists {
+            let raw_bytes = read_secret_file_strict_0600(path, MAX_MLDSA65_KEY_FILE_BYTES)
+                .map_err(|e| {
+                    EvidentialError::InvalidKeyMaterial(format!(
+                        "falha ao ler chave ML-DSA-65 em '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+            let raw = String::from_utf8(raw_bytes).map_err(|e| {
                 EvidentialError::InvalidKeyMaterial(format!(
-                    "falha ao ler chave ML-DSA-65 em '{}': {e}",
+                    "codificação UTF-8 inválida na chave ML-DSA-65 em '{}': {e}",
                     path.display()
                 ))
             })?;
@@ -456,16 +474,6 @@ impl EvidentialSigningKey {
             });
         }
 
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    EvidentialError::InvalidKeyMaterial(format!(
-                        "falha ao criar diretório '{}': {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-        }
         let generated = Self::generate()?;
         let persisted = PersistedMlDsa65KeyFile {
             public_key_hex: hex::encode(generated.public_key.to_bytes()),
@@ -473,23 +481,12 @@ impl EvidentialSigningKey {
         };
         let encoded = serde_json::to_string(&persisted)
             .map_err(|e| EvidentialError::InvalidKeyMaterial(e.to_string()))?;
-        std::fs::write(path, encoded).map_err(|e| {
+        write_secret_file_atomic_0600(path, encoded.as_bytes()).map_err(|e| {
             EvidentialError::InvalidKeyMaterial(format!(
                 "falha ao persistir chave ML-DSA-65 em '{}': {e}",
                 path.display()
             ))
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
-                |e| {
-                    EvidentialError::InvalidKeyMaterial(format!(
-                        "falha ao aplicar permissão 0600 na chave ML-DSA-65: {e}"
-                    ))
-                },
-            )?;
-        }
         Ok(generated)
     }
 
