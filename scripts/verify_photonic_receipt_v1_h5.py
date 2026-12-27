@@ -24,17 +24,18 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
+
 BUNDLE_SCHEMA_V1 = "arkhe-photonic-h5-bundle/v1"
 VERDICT_SCHEMA_V1 = "arkhe-photonic-h5-verification-verdict/v1"
 MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS = 5_000_000_000
 REJECTION_FRESHNESS_EXPIRED = "FRESHNESS_EXPIRED"
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 # Vetor determinístico pré-assinado de `PhotonicH5BundleV1` usado apenas para o
 # auto-teste do wrapper fino, sem qualquer lógica criptográfica em Python.
@@ -317,7 +318,7 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         self.assertIn(REJECTION_FRESHNESS_EXPIRED, oversized_window["rejection_codes"])
 
         # Chave JSON duplicada deve falhar fechado
-        compact = json.dumps(base, separators=(",", ":"))
+        compact = json.dumps(base, separators=(",", ":"), allow_nan=False)
         dup_json = '{"h5_root_hex":"' + ("c" * 64) + '",' + compact[1:]
         dup_verdict = verify_bundle_json_text(dup_json, trusted_pubkey_hex=trusted_pk)
         self.assertEqual(dup_verdict["status"], "FAIL_CLOSED", dup_verdict)

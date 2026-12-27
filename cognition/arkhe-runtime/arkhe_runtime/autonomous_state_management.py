@@ -2668,6 +2668,7 @@ class AutonomousStateManager:
                 lineage_hashes=(*prev_env.lineage_hashes, lineage_entry),
                 phi_c=prev_env.phi_c,
                 declared_effect=prev_env.declared_effect,
+                constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
             )
             validated_env = deserialize_self_reference_envelope(
                 candidate_env,
@@ -2675,11 +2676,19 @@ class AutonomousStateManager:
                 max_state_depth=eff_state_depth,
             )
         else:
+            from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+            receipt = issue_constitutional_receipt(
+                phi_c=0.85,
+                declared_effect="prepare_evidence_bundle",
+                target_scope=f"asm:{clean_instance}",
+            )
             root_env = envelope_cls(
                 recursion_depth=0,
                 lineage_hashes=(lineage_entry,),
                 phi_c=0.85,
                 declared_effect="prepare_evidence_bundle",
+                constitutional_receipt_digest=receipt.receipt_digest,
             )
             validated_env = deserialize_self_reference_envelope(
                 root_env,

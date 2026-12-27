@@ -1338,3 +1338,78 @@ async fn evidential_io_envelope_and_synthetic_huge_mmr_preview() {
         "prévia incremental O(log N) para 2^30 folhas demorou demais: {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn rejects_unbounded_evidential_ipc_stream_without_newline_immediately() {
+    use arkhe_attestation_daemon::evidential::MAX_EVIDENTIAL_IPC_LINE_BYTES;
+    use arkhe_attestation_daemon::EvidentialIpcResponse;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    use tokio::sync::oneshot;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let my_uid = current_uid(tmp.path());
+    let my_pid = current_pid();
+
+    let att_sock = tmp.path().join("att-bounded.sock");
+    let att_db = tmp.path().join("att-bounded.sqlite");
+    let att_key = tmp.path().join("att-bounded.key");
+    let ev_sock = tmp.path().join("ev-bounded.sock");
+    let ev_db = tmp.path().join("ev-bounded.sqlite");
+    let ev_key = tmp.path().join("ev-bounded.mldsa65");
+    let ev_anchor = tmp.path().join("ev-bounded.anchor");
+
+    let daemon = EvidentialDaemonGuard::spawn(
+        &att_sock,
+        &att_db,
+        &att_key,
+        &ev_sock,
+        &ev_db,
+        &ev_key,
+        &ev_anchor,
+        &[my_uid],
+        Some(&[my_pid]),
+    );
+    wait_for_socket(&ev_sock).await;
+
+    let stream = UnixStream::connect(&ev_sock)
+        .await
+        .expect("conectar ao socket Unix evidencial");
+    let (read_half, mut write_half) = stream.into_split();
+
+    // Mantém o lado de escrita aberto (sem EOF e sem '\n') após enviar MAX_EVIDENTIAL_IPC_LINE_BYTES + 4096 bytes.
+    let (release_writer_tx, release_writer_rx) = oneshot::channel::<()>();
+    let writer_task = tokio::spawn(async move {
+        let oversized = vec![b'a'; MAX_EVIDENTIAL_IPC_LINE_BYTES + 4096];
+        let _ = write_half.write_all(&oversized).await;
+        let _ = release_writer_rx.await;
+        drop(write_half);
+    });
+
+    let mut reader = BufReader::new(read_half);
+    let mut response_line = String::new();
+    let read_res =
+        tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut response_line))
+            .await
+            .expect(
+                "servidor IPC evidencial deve rejeitar payload sem '\\n' em <= 1s sem esperar EOF",
+            );
+    let bytes = read_res.expect("ler resposta IPC evidencial");
+    assert!(bytes > 0, "resposta IPC evidencial não pode estar vazia");
+
+    let resp: EvidentialIpcResponse =
+        serde_json::from_str(response_line.trim()).expect("desserializar EvidentialIpcResponse");
+    assert!(
+        !resp.ok,
+        "payload evidencial acima do limite deve falhar fechado: {resp:?}"
+    );
+    let err_msg = resp.error.as_deref().expect("mensagem de erro ausente");
+    assert!(
+        err_msg.contains("FAIL_CLOSED") && err_msg.contains("excede limite"),
+        "erro deve indicar FAIL_CLOSED e limite excedido: {err_msg}"
+    );
+
+    let _ = release_writer_tx.send(());
+    let _ = writer_task.await;
+    daemon.stop();
+}
