@@ -361,6 +361,7 @@ impl KinematicModelSpec {
 
         let mut body_stack: Vec<MjcfBodyFrame> = Vec::new();
         let mut root_link: Option<String> = None;
+        let mut in_actuator = false;
 
         for token in tokens {
             match token {
@@ -453,7 +454,12 @@ impl KinematicModelSpec {
                             max_position_rad: range[1],
                         });
                     }
-                    "motor" => {
+                    "actuator" => {
+                        if !self_closing {
+                            in_actuator = true;
+                        }
+                    }
+                    "motor" if in_actuator => {
                         let joint_name = require_attr(&attrs, "joint", "motor", ModelFormat::Mjcf)?;
                         let force_range = parse_vec2(
                             &require_attr(&attrs, "forcerange", "motor", ModelFormat::Mjcf)?,
@@ -490,6 +496,8 @@ impl KinematicModelSpec {
                         if let Some(frame) = body_stack.pop() {
                             links.push(frame.finish()?);
                         }
+                    } else if name == "actuator" {
+                        in_actuator = false;
                     }
                 }
             }
@@ -1329,10 +1337,11 @@ mod tests {
     #[test]
     fn tampered_torque_limit_triggers_limit_and_cross_model_violation() {
         let tampered_urdf = CANONICAL_HUMANOID_33DOF_URDF.replacen(
-            r#"<limit lower="-0.05" upper="2.35" effort="200.0" velocity="8.5"/>"#,
-            r#"<limit lower="-0.05" upper="2.35" effort="199.0" velocity="8.5"/>"#,
+            r#"<limit lower="-0.050000" upper="2.350000" effort="200.000000" velocity="8.500000"/>"#,
+            r#"<limit lower="-0.050000" upper="2.350000" effort="199.000000" velocity="8.500000"/>"#,
             1,
         );
+        assert_ne!(tampered_urdf, CANONICAL_HUMANOID_33DOF_URDF);
         let err = validate_urdf_mjcf_parity(
             &tampered_urdf,
             CANONICAL_HUMANOID_33DOF_MJCF,
@@ -1357,6 +1366,7 @@ mod tests {
             r#"<joint name="left_knee_pitch" type="hinge" axis="1 0 0""#,
             1,
         );
+        assert_ne!(tampered_mjcf, CANONICAL_HUMANOID_33DOF_MJCF);
         let err = validate_urdf_mjcf_parity(
             CANONICAL_HUMANOID_33DOF_URDF,
             &tampered_mjcf,
@@ -1372,10 +1382,11 @@ mod tests {
     #[test]
     fn non_positive_mass_is_rejected_fail_closed() {
         let tampered_urdf = CANONICAL_HUMANOID_33DOF_URDF.replacen(
-            r#"<mass value="6.8"/>"#,
-            r#"<mass value="0.0"/>"#,
+            r#"<mass value="1.000000"/>"#,
+            r#"<mass value="0.000000"/>"#,
             1,
         );
+        assert_ne!(tampered_urdf, CANONICAL_HUMANOID_33DOF_URDF);
         let err = validate_urdf_mjcf_parity(
             &tampered_urdf,
             CANONICAL_HUMANOID_33DOF_MJCF,
@@ -1400,6 +1411,7 @@ mod tests {
     <child link="neck_yaw_link"/>"#,
             1,
         );
+        assert_ne!(tampered_urdf, CANONICAL_HUMANOID_33DOF_URDF);
         let err = validate_urdf_mjcf_parity(
             &tampered_urdf,
             CANONICAL_HUMANOID_33DOF_MJCF,
