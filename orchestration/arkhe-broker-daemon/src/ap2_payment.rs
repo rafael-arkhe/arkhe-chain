@@ -17,7 +17,7 @@ use crate::{
     daemon::BrokerEffectExecutor,
     kms::BrokerReceiptSigner,
     providers::ProviderAdapterRegistry,
-    queue::{LeasedBrokerJob, PersistentRiskLedger, UncertainJob},
+    queue::{LeasedBrokerJob, PersistentRiskLedger, RiskReservationRequest, UncertainJob},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
     temporal_guard::{
         is_med2_blocking_status, DefaultTemporalReconciliationGuard, TemporalGuardDecision,
@@ -161,9 +161,7 @@ struct BoundPaymentChannel {
     credential_secret: String,
     allowed_currencies: Vec<String>,
     max_amount_minor: u64,
-    #[allow(dead_code)]
     max_cumulative_amount_minor: Option<u64>,
-    #[allow(dead_code)]
     cumulative_window_secs: u64,
     client: reqwest::Client,
 }
@@ -260,7 +258,6 @@ fn unix_now_ns() -> i64 {
 pub struct Ap2PaymentExecutor {
     channels: BTreeMap<String, BoundPaymentChannel>,
     receipt_signer: Arc<dyn BrokerReceiptSigner>,
-    #[allow(dead_code)]
     risk_ledger: Option<Arc<dyn PersistentRiskLedger>>,
 }
 
@@ -553,6 +550,32 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             }
         }
 
+        // Reserva exposição acumulada no store durável antes de acionar o trilho externo.
+        if channel.max_cumulative_amount_minor.is_some() && self.risk_ledger.is_none() {
+            return Err(format!(
+                "FAIL_CLOSED: canal AP2 '{}' exige PersistentRiskLedger para aplicar teto acumulado",
+                channel.channel_id
+            ));
+        }
+        if let Some(risk_ledger) = &self.risk_ledger {
+            let max_cumulative_amount_minor =
+                channel.max_cumulative_amount_minor.unwrap_or(u64::MAX);
+            risk_ledger
+                .reserve_exposure(&RiskReservationRequest {
+                    tenant_id: job.tenant_id.clone(),
+                    requested_by: job.requested_by.clone(),
+                    channel_id: channel.channel_id.clone(),
+                    currency: execution.currency.clone(),
+                    operation_id: job.operation_id,
+                    amount_minor: execution.amount_minor,
+                    max_cumulative_amount_minor,
+                    window_seconds: channel.cumulative_window_secs,
+                    now_unix,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
         let op_hex = job.operation_id.to_hex();
         let rail_req = SettlementRailRequest {
             operation_id: op_hex.clone(),
@@ -597,6 +620,19 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             .map_err(|e| format!("invalid settlement rail response JSON: {e}"))?;
         if parsed.rail_receipt_id.trim().is_empty() {
             return Err("settlement rail returned empty rail_receipt_id".into());
+        }
+
+        if let Some(risk_ledger) = &self.risk_ledger {
+            risk_ledger
+                .settle_exposure(
+                    &job.tenant_id,
+                    &channel.channel_id,
+                    &execution.currency,
+                    job.operation_id,
+                    &parsed.rail_receipt_id,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
         }
 
         self.sign_payment_receipt(
