@@ -74,12 +74,16 @@ MANDATORY_L5_CATEGORIES: frozenset[str] = frozenset(
         "l10-quarantine",
     }
 )
+VALID_TRIPWIRE_IDS: frozenset[str] = frozenset({"TW1", "TW2", "TW3", "TW4", "TW5"})
+MANDATORY_L5_TRIPWIRES: frozenset[str] = frozenset({"TW4", "TW5"})
 L5_TRACE_LEVEL_INVALID_CODE = "L5_TRACE_LEVEL_INVALID"
 L5_AUDIT_ANCHOR_MISSING_CODE = "L5_AUDIT_ANCHOR_MISSING"
 V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
 V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
 FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
 FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
+FORENSIC_UNKNOWN_FIELD_CODE = "FORENSIC_UNKNOWN_FIELD"
+INVALID_TRIPWIRE_CODE = "INVALID_TRIPWIRE"
 NO_FIRING_ALERTS_CODE = "NO_FIRING_ALERTS"
 NO_FIRING_ALERTS_ERROR_CODE = NO_FIRING_ALERTS_CODE
 TIMELINE_CEILING_INFLATED_CODE = "TIMELINE_CEILING_INFLATED"
@@ -103,6 +107,113 @@ V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS: tuple[str, ...] = (
     "required",
     "targets",
     "preserve_before_termination",
+)
+V1_H5_INTEGRITY_CHECK_ALLOWED_KEYS: frozenset[str] = frozenset(
+    V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS
+)
+INCIDENT_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "incident_id",
+        "mode",
+        "preserve_evidence_before_termination",
+        "alert",
+        "firing_alerts_count",
+        "resolved_alerts_ignored",
+        "suppressed_alerts_count",
+        "secondary_alertnames",
+        "playbook_containment_ceiling_seconds",
+        "playbook_mttr_ceiling_seconds",
+        "recovery_drill",
+        "additional_alerts",
+    }
+)
+ALERT_META_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "alertname",
+        "severity",
+        "severity_level",
+        "category",
+        "target_scope",
+        "instance",
+        "tenant_id",
+        "k8s_ns_name",
+        "k8s_pod_name",
+        "startsAt",
+        "summary",
+        "description",
+        "decision",
+        "tripwire",
+    }
+)
+QUARANTINE_PLAN_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "mode",
+        "target_scope",
+        "applied",
+        "target",
+        "destructive_actions_prohibited",
+        "label_patch",
+        "network_policy",
+        "commands",
+        "containment_actions",
+        "runtime_halt",
+        "tenant_containment",
+        "additional_targets",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+    }
+)
+QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "alertname",
+        "severity",
+        "severity_level",
+        "category",
+        "tripwire",
+        "target_scope",
+        "applied",
+        "target",
+        "label_patch",
+        "network_policy",
+        "commands",
+        "containment_actions",
+        "runtime_halt",
+        "tenant_containment",
+        "trace_level",
+        "audit_anchor",
+        "v1_h5_integrity_check",
+    }
+)
+TIMELINE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "detected_at",
+        "alerted_at",
+        "contained_at",
+        "mttd_seconds",
+        "mttr_containment_seconds",
+        "playbook_containment_ceiling_seconds",
+        "playbook_mttr_ceiling_seconds",
+        "within_mttr_sla",
+    }
+)
+SHA256SUMS_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "algorithm",
+        "generated_at",
+        "bundle_files",
+        "manifest_digest_sha256",
+    }
+)
+SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "sha256",
+        "size_bytes",
+    }
 )
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
@@ -269,6 +380,7 @@ class AlertContext:
     target_scope: AlertTargetScope = AlertTargetScope.KUBERNETES_POD
     instance: str = ""
     decision: str = ""
+    tripwire: str = ""
     tenant_id: str = ""
     firing_alerts_count: int = 1
     resolved_alerts_ignored: int = 0
@@ -278,7 +390,11 @@ class AlertContext:
     @property
     def requires_l5(self) -> bool:
         """Indica se o alerta exige contenção obrigatória TRACE L5."""
-        return self.category in MANDATORY_L5_CATEGORIES or self.alertname in MANDATORY_L5_ALERTNAMES
+        return (
+            self.category in MANDATORY_L5_CATEGORIES
+            or self.alertname in MANDATORY_L5_ALERTNAMES
+            or self.tripwire in MANDATORY_L5_TRIPWIRES
+        )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -297,6 +413,8 @@ class AlertContext:
         }
         if self.decision:
             payload["decision"] = self.decision
+        if self.tripwire:
+            payload["tripwire"] = self.tripwire
         return payload
 
 
