@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import copy
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.verify_urdf_parity import (
     DEFAULT_URDF_PATH,
     REPO_ROOT,
     load_actuator_map_from_crate,
+    main,
     verify_urdf_parity,
 )
 
@@ -72,6 +76,62 @@ class TestUrdfParity(unittest.TestCase):
                 any("right_ankle_roll" in err for err in errors),
                 f"esperada detecção de junta removida, obtido: {errors}",
             )
+
+    def test_load_actuator_map_from_crate_rejects_non_strict_json(self) -> None:
+        """Rejeita fail-closed chaves duplicadas, colisão NFC, NaN/Infinity e raiz não-objeto."""
+        invalid_payloads = (
+            ("duplicate_key", '{"root_link": "base_link", "root_link": "base_link", "joints": []}'),
+            ("nfc_collision", '{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("nan_constant", '{"root_link": "base_link", "extra": NaN, "joints": []}'),
+            ("infinity_constant", '{"root_link": "base_link", "extra": Infinity, "joints": []}'),
+            (
+                "neg_infinity_constant",
+                '{"root_link": "base_link", "extra": -Infinity, "joints": []}',
+            ),
+            ("non_object_root", "[1, 2, 3]"),
+        )
+        for label, payload in invalid_payloads:
+            with self.subTest(case=label):
+                fake_proc = subprocess.CompletedProcess(
+                    args=["cargo"],
+                    returncode=0,
+                    stdout=payload,
+                    stderr="",
+                )
+                with mock.patch(
+                    "scripts.verify_urdf_parity.subprocess.run", return_value=fake_proc
+                ):
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        load_actuator_map_from_crate(REPO_ROOT)
+
+    def test_main_actuator_map_json_rejects_non_strict_json(self) -> None:
+        """Rejeita fail-closed manifesto `--actuator-map-json` com chaves duplicadas, NaN/Infinity ou raiz não-objeto."""
+        valid_json = json.dumps(self._actuator_map(), allow_nan=False)
+        assert valid_json.startswith("{") and valid_json.endswith("}")
+        body = valid_json[1:-1]
+
+        invalid_payloads = (
+            ("duplicate_key", f'{{"root_link": "base_link", {body}}}'),
+            ("nfc_collision", f'{{"caf\\u00e9": 1, "cafe\\u0301": 2, {body}}}'),
+            ("nan_constant", f'{{"extra": NaN, {body}}}'),
+            ("infinity_constant", f'{{"extra": Infinity, {body}}}'),
+            ("neg_infinity_constant", f'{{"extra": -Infinity, {body}}}'),
+            ("non_object_root", "[1, 2, 3]"),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, payload in invalid_payloads:
+                with self.subTest(case=label):
+                    manifest_path = Path(tmpdir) / f"{label}.json"
+                    manifest_path.write_text(payload, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "FAIL_CLOSED"):
+                        main(
+                            [
+                                "--urdf",
+                                str(DEFAULT_URDF_PATH),
+                                "--actuator-map-json",
+                                str(manifest_path),
+                            ]
+                        )
 
 
 if __name__ == "__main__":
