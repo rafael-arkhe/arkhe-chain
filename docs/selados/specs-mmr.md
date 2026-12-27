@@ -19,7 +19,7 @@ O diretório `specs/mmr/` congela a especificação normativa do **perfil MMR v1
 Além dos documentos Markdown, o mesmo `MANIFEST.sha256` sela:
 - `specs/mmr/spec/mmr-profile-v1.json` — representação estruturada em JSON do perfil v1;
 - `specs/mmr/schemas/golden-vectors-v1.schema.json` — esquema dos vetores dourados;
-- `specs/mmr/scripts/generate_vectors.py`, `specs/mmr/tests/golden_vectors.json`, `specs/mmr/tests/golden_vectors.rs` e `specs/mmr/tests/verify_mmr_vectors.py` — geração e validação cruzada dos vetores.
+- `specs/mmr/tests/golden_vectors.json`, `specs/mmr/tests/golden_vectors.rs` e `specs/mmr/tests/verify_mmr_vectors.py` — vetores dourados e validação cruzada.
 
 ## Verificação de integridade
 
