@@ -116,6 +116,7 @@ pub struct SimTickResponse {
 #[derive(Debug, Clone)]
 pub struct SimBridgeSession {
     plane: SafetyPlane33Dof,
+    last_sim_time_ms: Option<f64>,
 }
 
 impl SimBridgeSession {
@@ -126,6 +127,7 @@ impl SimBridgeSession {
         }
         Ok(Self {
             plane: SafetyPlane33Dof::new(joint_limits),
+            last_sim_time_ms: None,
         })
     }
 
@@ -134,6 +136,7 @@ impl SimBridgeSession {
         validate_limits(0, limits)?;
         Ok(Self {
             plane: SafetyPlane33Dof::with_uniform_limits(limits),
+            last_sim_time_ms: None,
         })
     }
 
@@ -150,13 +153,21 @@ impl SimBridgeSession {
     ///   tick aceito nesta sessão; regressões temporais falham fechadas com
     ///   [`REJECTED_INVALID_SIM_TIME`].
     pub fn process_tick(&mut self, req: &SimTickRequest) -> SimTickResponse {
+        if req.hardware_estop {
+            self.plane.core_mut().trip_hardware_estop();
+        }
+        if !req.sim_time_ms.is_finite()
+            || req.sim_time_ms < 0.0
+            || self
+                .last_sim_time_ms
+                .is_some_and(|prev| req.sim_time_ms < prev)
+        {
+            return self.fail_closed_response(req.tick, REJECTED_INVALID_SIM_TIME);
+        }
         if req.operator_reset && !req.hardware_estop {
             self.plane
                 .core_mut()
                 .release_hardware_estop_by_physical_key();
-        }
-        if req.hardware_estop {
-            self.plane.core_mut().trip_hardware_estop();
         }
 
         if req.commands.len() != DOF_COUNT {
@@ -188,6 +199,7 @@ impl SimBridgeSession {
             .clamp_all_joints(&ordered, req.elapsed_since_heartbeat_ms, &mut out)
         {
             Ok(clamped_count) => {
+                self.last_sim_time_ms = Some(req.sim_time_ms);
                 let stage = self.plane.core().stage();
                 let estop_active = self.plane.core().estop_state() == HardwareEStopState::Tripped;
                 let de_energized_latched = self.plane.core().is_de_energized_latched();
@@ -256,7 +268,9 @@ impl SimBridgeSession {
                         if trimmed.is_empty() {
                             continue;
                         }
-                        let resp = match serde_json::from_str::<SimTickRequest>(trimmed) {
+                        let resp = match arkhe_safety_protocol::decode_json_line::<SimTickRequest>(
+                            trimmed,
+                        ) {
                             Ok(req) => self.process_tick(&req),
                             Err(_) => {
                                 self.fail_closed_response(processed_ticks, REJECTED_MALFORMED_FRAME)

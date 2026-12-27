@@ -2444,12 +2444,30 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
 /// Lê uma linha NDJSON de resposta Unix IPC respeitando o limite máximo
 /// [`MAX_SAFETY_IPC_LINE_BYTES`] e o timeout fail-closed [`SAFETY_IPC_READ_TIMEOUT`].
 async fn read_bounded_ipc_response_line(stream: UnixStream) -> Result<String, String> {
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(MAX_SAFETY_IPC_LINE_BYTES as u64 + 1));
     let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
+    let read_bytes =
+        match tokio::time::timeout(SAFETY_IPC_READ_TIMEOUT, reader.read_line(&mut line)).await {
+            Ok(Ok(0)) => {
+                return Err(
+                    "FAIL_CLOSED_IPC_EOF: safety daemon closed connection without response"
+                        .to_string(),
+                );
+            }
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => return Err(format!("FAIL_CLOSED_IPC_READ_ERROR: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "FAIL_CLOSED_IPC_READ_TIMEOUT: ipc_read_timeout_exceeded: {}ms",
+                    SAFETY_IPC_READ_TIMEOUT.as_millis()
+                ));
+            }
+        };
+    if read_bytes > MAX_SAFETY_IPC_LINE_BYTES {
+        return Err(format!(
+            "FAIL_CLOSED_PAYLOAD_TOO_LARGE: ipc_response_too_large: max={MAX_SAFETY_IPC_LINE_BYTES}"
+        ));
+    }
     Ok(line)
 }
 
