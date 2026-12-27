@@ -39,10 +39,11 @@ pub use kinematic_parity::{
 };
 pub use kinematics::{
     export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_mjcf,
-    export_humanoid_33dof_urdf, CollisionEnvelope, CollisionGeometry, HumanoidModelValidator,
-    InertiaTensor, InertialSpec, JointKinematicSpec, KinematicExportConfig, KinematicJointType,
-    KinematicModel33Dof, LinkSpec, ModelValidationError, CANONICAL_LINK_COUNT,
-    CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
+    export_humanoid_33dof_urdf, validate_kinematic_tree_acyclicity, CollisionEnvelope,
+    CollisionGeometry, HumanoidModelValidator, InertiaTensor, InertialSpec, JointKinematicSpec,
+    KinematicExportConfig, KinematicJointType, KinematicModel33Dof, KinematicParityInvariants,
+    LinkSpec, ModelValidationError, ParsedJointSpec, ParsedKinematicModel33Dof, ParsedLinkSpec,
+    CANONICAL_LINK_COUNT, CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
 };
 pub use ring::{
     reconcile_domain_ring_cycle, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,
@@ -58,7 +59,7 @@ pub use sdo::{
 pub use sim_to_real::{
     ContainmentGateHook, ContainmentVetoVerdict, DeterministicSimClock, DomainPerturbationProfile,
     DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
-    PhysicsBackend33Dof, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
+    PassThroughContainmentGate, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
     SimClockMode, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
     SimStepOutput, SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock, CONTROL_BUDGET_P99_NS,
     DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, MAX_BUS_DELAY_CYCLES,
@@ -125,7 +126,8 @@ mod tests {
     fn exported_urdf_is_byte_identical_to_checked_in_model() {
         let generated = export_humanoid_33dof_urdf(&KinematicExportConfig::default());
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/humanoid/models/humanoid_33dof.urdf");
+            .join("../..")
+            .join(CANONICAL_URDF_REL_PATH);
         let checked_in = std::fs::read_to_string(&model_path).unwrap_or_else(|err| {
             panic!(
                 "modelo URDF canônico ausente ou ilegível em {}: {err}",
@@ -134,7 +136,7 @@ mod tests {
         });
         assert_eq!(
             generated, checked_in,
-            "docs/humanoid/models/humanoid_33dof.urdf divergiu de export_humanoid_33dof_urdf()"
+            "{CANONICAL_URDF_REL_PATH} divergiu de export_humanoid_33dof_urdf()"
         );
     }
 }

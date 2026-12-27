@@ -4,6 +4,8 @@ pub enum ChainError {
     MempoolEmpty,
     #[error("FAIL_CLOSED: MEMPOOL_FULL")]
     MempoolFull,
+    #[error("FAIL_CLOSED: SENDER_MEMPOOL_QUOTA_EXCEEDED")]
+    SenderMempoolQuotaExceeded,
     #[error("FAIL_CLOSED: EMPTY_VALIDATORS")]
     EmptyValidators,
     #[error("FAIL_CLOSED: NOT_PROPOSER")]
@@ -28,6 +30,8 @@ pub enum ChainError {
     BadNonce,
     #[error("FAIL_CLOSED: SELF_TRANSFER")]
     SelfTransfer,
+    #[error("FAIL_CLOSED: ZERO_TRANSFER")]
+    ZeroTransfer,
     #[error("FAIL_CLOSED: INSUFFICIENT_BALANCE")]
     InsufficientBalance,
     #[error("FAIL_CLOSED: OVERFLOW")]
@@ -121,6 +125,7 @@ impl ChainError {
         match self {
             Self::MempoolEmpty => "MEMPOOL_EMPTY",
             Self::MempoolFull => "MEMPOOL_FULL",
+            Self::SenderMempoolQuotaExceeded => "SENDER_MEMPOOL_QUOTA_EXCEEDED",
             Self::EmptyValidators => "EMPTY_VALIDATORS",
             Self::NotProposer => "NOT_PROPOSER",
             Self::BadProposerKey => "BAD_PROPOSER_KEY",
@@ -133,6 +138,7 @@ impl ChainError {
             Self::Attest(_) => "ATTEST",
             Self::BadNonce => "BAD_NONCE",
             Self::SelfTransfer => "SELF_TRANSFER",
+            Self::ZeroTransfer => "ZERO_TRANSFER",
             Self::InsufficientBalance => "INSUFFICIENT_BALANCE",
             Self::Overflow => "OVERFLOW",
             Self::Mmr => "MMR",
@@ -246,6 +252,7 @@ mod tests {
         let samples = [
             ChainError::MempoolEmpty,
             ChainError::MempoolFull,
+            ChainError::SenderMempoolQuotaExceeded,
             ChainError::EmptyValidators,
             ChainError::NotProposer,
             ChainError::BadProposerKey,
@@ -258,6 +265,7 @@ mod tests {
             ChainError::Attest("bad_quote"),
             ChainError::BadNonce,
             ChainError::SelfTransfer,
+            ChainError::ZeroTransfer,
             ChainError::InsufficientBalance,
             ChainError::Overflow,
             ChainError::Mmr,

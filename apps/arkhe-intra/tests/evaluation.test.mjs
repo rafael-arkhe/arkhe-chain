@@ -1964,3 +1964,44 @@ test('avaliacoes page uses resolveGovernanceAccessState for pending/session_erro
     'app/avaliacoes/page.tsx deve usar formatUiError(..., \'Operação indisponível.\') nas operações de avaliação e confirmação',
   );
 });
+
+test('canonical() e hash() impõem pipeline fail-closed UTF-8 -> NFC -> JCS', () => {
+  const nfcTitle = 'Avaliação de café e proteção'.normalize('NFC');
+  const nfdTitle = 'Avaliação de café e proteção'.normalize('NFD');
+  assert.notEqual(nfcTitle, nfdTitle);
+
+  // (a) Paridade NFC/NFD para objetos e strings, Buffer direto e rejeição de surrogates isolados
+  assert.equal(hash({ title: nfcTitle }), hash({ title: nfdTitle }));
+  assert.equal(hash(nfcTitle), hash(nfdTitle));
+  assert.equal(canonical({ title: nfcTitle }), canonical({ title: nfdTitle }));
+  assert.equal(canonical(-0), '0');
+
+  const rawBytes = Buffer.from([0x00, 0xff, 0xfe, 0x41]);
+  assert.equal(hash(rawBytes), hash(Buffer.from([0x00, 0xff, 0xfe, 0x41])));
+  assert.throws(() => hash('\uD800'), TypeError);
+  assert.throws(() => hash('prefixo\uDC00sufixo'), TypeError);
+
+  // (b) Rejeição fail-closed de números não finitos (NaN, ±Infinity) com RangeError
+  assert.throws(() => canonical({ score: NaN }), RangeError);
+  assert.throws(() => canonical({ score: Infinity }), RangeError);
+  assert.throws(() => canonical({ score: -Infinity }), RangeError);
+
+  // (c) Rejeição fail-closed de undefined, tipos não-JSON, array esparso, ciclo e objeto não plano com TypeError
+  assert.throws(() => canonical({ a: 1, b: undefined }), TypeError);
+  assert.throws(() => canonical(undefined), TypeError);
+  assert.throws(() => canonical({ big: 1n }), TypeError);
+  assert.throws(() => canonical({ sym: Symbol('s') }), TypeError);
+  assert.throws(() => canonical({ fn: () => {} }), TypeError);
+  // eslint-disable-next-line no-sparse-arrays
+  assert.throws(() => canonical([1, , 3]), TypeError);
+  assert.throws(() => canonical(new Date('2026-12-27T00:00:00.000Z')), TypeError);
+  const cyclic = { self: null };
+  cyclic.self = cyclic;
+  assert.throws(() => canonical(cyclic), TypeError);
+
+  // (d) Rejeição fail-closed de colisão de chaves pós-NFC
+  assert.throws(
+    () => canonical({ ['caf\u00e9']: 1, ['cafe\u0301']: 2 }),
+    /colisão de chaves pós-NFC/i,
+  );
+});

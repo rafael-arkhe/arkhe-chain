@@ -9,6 +9,9 @@ import {
   MAX_REPRESENTATION_CERT_PEM_BYTES,
   MAX_REPRESENTATION_KEY_PEM_BYTES,
   PROFILE_PREFERENCE_STORAGE_KEY,
+  buildDocumentsDeepLink,
+  buildExecutiveFocusRows,
+  buildFinanceFocusRows,
   buildProfilesSearchHref,
   describeEvidenceVerdict,
   executeRepresentationFlow,
@@ -28,6 +31,8 @@ import {
   validateRepresentationPemInputs,
 } from '../lib/onboarding-draft.ts';
 import { ApiError, resolveSessionBootstrapState } from '../../arkhe-intra/lib/client.ts';
+import { parseDocumentListQuery } from '../../arkhe-intra/lib/document-drafts.ts';
+import { stateNames } from '../../arkhe-intra/lib/types.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(root, '../..');
@@ -1869,5 +1874,206 @@ test('enterprise context renders session_error with retry instead of login CTA o
     errorBranch.includes('Entrar no Arkhe Enterprise'),
     false,
     'painel session_error não deve renderizar CTA de login em falha 5xx/rede',
+  );
+
+  // 3. Conformidade WCAG 2.2 SC 4.1.2 / 1.3.1 e W3C ARIA in HTML (#el-main):
+  // <main> não pode sobrescrever role=; todos os estados de bootstrap devem possuir <main> e ícones decorativos aria-hidden="true".
+  assert.doesNotMatch(
+    ctxSrc,
+    /<main\b[^>]*\brole\s*=/i,
+    'enterprise-context.tsx não deve sobrescrever role= diretamente em <main> (W3C ARIA in HTML #el-main)',
+  );
+
+  const loadingBranchMatch = ctxSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'loading'\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(loadingBranchMatch, 'enterprise-context.tsx deve tratar explicitamente sessionState === "loading"');
+  assert.match(
+    loadingBranchMatch[1],
+    /<main\s+className="loading">\s*<div\s+role="status"\s+aria-live="polite"\s+aria-atomic="true">/,
+    'ramo loading de enterprise-context.tsx deve manter <main className="loading"> com filho interno role="status" aria-live="polite" aria-atomic="true"',
+  );
+  assert.match(
+    errorBranch,
+    /<main\s+className="loading">\s*<div\s+role="alert"\s+aria-live="assertive"\s+aria-atomic="true">/,
+    'ramo session_error de enterprise-context.tsx deve manter <main className="loading"> com filho interno role="alert" aria-live="assertive" aria-atomic="true"',
+  );
+
+  const unauthBranchMatch = ctxSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\|\|\s*!userQuery\.data\s*\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(unauthBranchMatch, 'enterprise-context.tsx deve tratar explicitamente sessionState === "unauthenticated"');
+  assert.match(
+    unauthBranchMatch[1],
+    /<ShieldCheck\s+size=\{40\}\s+aria-hidden="true"\s*\/>/,
+    'ramo unauthenticated de enterprise-context.tsx deve marcar <ShieldCheck size={40} /> decorativo com aria-hidden="true"',
+  );
+
+  const entPendingMatch = ctxSrc.match(
+    /if\s*\(\s*enterpriseQuery\.isPending\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(entPendingMatch, 'enterprise-context.tsx deve tratar explicitamente enterpriseQuery.isPending');
+  assert.match(
+    entPendingMatch[1],
+    /<main>\s*<div\s+className="enterprise-loading"\s+role="status"/,
+    'ramo enterpriseQuery.isPending deve envolver .enterprise-loading em landmark <main>',
+  );
+  assert.match(
+    entPendingMatch[1],
+    /<span\s+className="spinner"\s+aria-hidden="true"\s*\/>/,
+    'ramo enterpriseQuery.isPending deve marcar .spinner decorativo com aria-hidden="true"',
+  );
+
+  const entErrorMatch = ctxSrc.match(
+    /if\s*\(\s*enterpriseQuery\.isError\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(entErrorMatch, 'enterprise-context.tsx deve tratar explicitamente enterpriseQuery.isError');
+  assert.match(
+    entErrorMatch[1],
+    /<main>\s*<div\s+className="enterprise-error"\s+role="alert"/,
+    'ramo enterpriseQuery.isError deve envolver .enterprise-error em landmark <main>',
+  );
+});
+
+test('PersonaFocus gera deep-links ?state=/?dept= e agrega documentos em passagem única O(D)', () => {
+  const coreUrl = 'http://127.0.0.1:3003/';
+
+  // 1. buildDocumentsDeepLink normaliza barra final, usa URLSearchParams e aplica fallback fail-closed.
+  assert.equal(
+    buildDocumentsDeepLink(coreUrl, { state: 'published' }),
+    'http://127.0.0.1:3003/documentos?state=published',
+  );
+  assert.equal(
+    buildDocumentsDeepLink('http://127.0.0.1:3003///', { dept: 'Jurídico & Compliance' }),
+    'http://127.0.0.1:3003/documentos?dept=Jur%C3%ADdico+%26+Compliance',
+  );
+  assert.equal(
+    buildDocumentsDeepLink('http://127.0.0.1:3003', {
+      state: 'review',
+      dept: '  Governança  ',
+    }),
+    'http://127.0.0.1:3003/documentos?state=review&dept=Governan%C3%A7a',
+  );
+
+  // Entradas inválidas ou vazias caem fail-closed em ${normalizedCoreUrl}/documentos.
+  assert.equal(
+    buildDocumentsDeepLink(coreUrl, { state: 'estado_invalido' }),
+    'http://127.0.0.1:3003/documentos',
+  );
+  assert.equal(
+    buildDocumentsDeepLink(coreUrl, { state: 'toString', dept: '   ' }),
+    'http://127.0.0.1:3003/documentos',
+  );
+  assert.equal(
+    buildDocumentsDeepLink(coreUrl, {}),
+    'http://127.0.0.1:3003/documentos',
+  );
+  assert.equal(
+    buildDocumentsDeepLink(coreUrl),
+    'http://127.0.0.1:3003/documentos',
+  );
+
+  // 2. buildFinanceFocusRows agrega em passagem única O(D), mantém paridade com stateNames e gera ?state= compatível com parseDocumentListQuery.
+  const sampleDocs = [
+    { state: 'draft', department: 'Jurídico & Compliance' },
+    { state: 'published', department: 'Jurídico & Compliance' },
+    { state: 'published', department: 'Governança' },
+    { state: 'review', department: 'Tecnologia' },
+    { state: 'approved', department: 'Recursos Humanos' },
+    { state: 'anchoring', department: 'Comunicação' },
+    { state: 'published', department: 'Operações' },
+    { state: 'draft', department: 'Auditoria Externa' },
+    { state: 'unknown_state', department: '   ' },
+  ];
+
+  const financeRows = buildFinanceFocusRows(sampleDocs, coreUrl);
+  const canonicalStates = Object.entries(stateNames);
+  assert.equal(financeRows.length, canonicalStates.length);
+  assert.deepEqual(
+    financeRows.map(row => row.label),
+    canonicalStates.map(([, label]) => label),
+  );
+
+  const expectedCounts = {
+    draft: 2,
+    review: 1,
+    reviewed: 0,
+    changes_requested: 0,
+    approved: 1,
+    anchoring: 1,
+    published: 3,
+  };
+  canonicalStates.forEach(([state, label], index) => {
+    const row = financeRows[index];
+    assert.equal(row.label, label);
+    assert.equal(row.detail, `${expectedCounts[state]} documento(s)`);
+    assert.equal(row.href, `http://127.0.0.1:3003/documentos?state=${state}`);
+    const parsed = parseDocumentListQuery(new URL(row.href).searchParams);
+    assert.equal(parsed.state, state);
+    assert.equal(parsed.dept, 'all');
+  });
+
+  // 3. buildExecutiveFocusRows agrega em passagem única O(D), limita a 6 departamentos em ordem determinística e gera ?dept= compatível com parseDocumentListQuery.
+  const executiveRows = buildExecutiveFocusRows(sampleDocs, coreUrl);
+  assert.equal(executiveRows.length, 6);
+  assert.deepEqual(
+    executiveRows.map(row => ({ label: row.label, detail: row.detail })),
+    [
+      { label: 'Jurídico & Compliance', detail: '1 publicado(s) / 2 documento(s)' },
+      { label: 'Governança', detail: '1 publicado(s) / 1 documento(s)' },
+      { label: 'Tecnologia', detail: '0 publicado(s) / 1 documento(s)' },
+      { label: 'Recursos Humanos', detail: '0 publicado(s) / 1 documento(s)' },
+      { label: 'Comunicação', detail: '0 publicado(s) / 1 documento(s)' },
+      { label: 'Operações', detail: '1 publicado(s) / 1 documento(s)' },
+    ],
+  );
+  assert.equal(
+    executiveRows[0].href,
+    'http://127.0.0.1:3003/documentos?dept=Jur%C3%ADdico+%26+Compliance',
+  );
+  const parsedLegal = parseDocumentListQuery(new URL(executiveRows[0].href).searchParams);
+  assert.equal(parsedLegal.dept, 'Jurídico & Compliance');
+  assert.equal(parsedLegal.state, 'all');
+
+  const parsedGov = parseDocumentListQuery(new URL(executiveRows[1].href).searchParams);
+  assert.equal(parsedGov.dept, 'Governança');
+
+  assert.deepEqual(buildExecutiveFocusRows([], coreUrl), []);
+
+  // 4. Contrato consumidor em apps/arkhe-enterprise/components/enterprise-persona-focus.tsx:
+  // deve importar os helpers puros O(D), memoizar com useMemo e remover scans inline O(K×D) e links estáticos /documentos.
+  const personaFocusSrc = readFileSync(
+    join(root, 'components/enterprise-persona-focus.tsx'),
+    'utf8',
+  );
+  assert.match(
+    personaFocusSrc,
+    /import\s*\{[^}]*\bbuildFinanceFocusRows\b[^}]*\}\s*from\s*['"]\.\.\/lib\/onboarding-draft['"]/,
+    'enterprise-persona-focus.tsx deve importar buildFinanceFocusRows de ../lib/onboarding-draft',
+  );
+  assert.match(
+    personaFocusSrc,
+    /import\s*\{[^}]*\bbuildExecutiveFocusRows\b[^}]*\}\s*from\s*['"]\.\.\/lib\/onboarding-draft['"]/,
+    'enterprise-persona-focus.tsx deve importar buildExecutiveFocusRows de ../lib/onboarding-draft',
+  );
+  assert.match(
+    personaFocusSrc,
+    /\buseMemo\s*\(/,
+    'enterprise-persona-focus.tsx deve memoizar a agregação de PersonaFocus com useMemo',
+  );
+  assert.doesNotMatch(
+    personaFocusSrc,
+    /docs\.filter\(\s*doc\s*=>\s*doc\.state\s*===\s*state\s*\)/,
+    'enterprise-persona-focus.tsx não deve manter scan O(S×D) inline docs.filter(doc => doc.state === state)',
+  );
+  assert.doesNotMatch(
+    personaFocusSrc,
+    /docs\.filter\(\s*doc\s*=>\s*doc\.department\s*===\s*department/,
+    'enterprise-persona-focus.tsx não deve manter scans O(K×D) inline docs.filter(doc => doc.department === department ...)',
+  );
+  assert.doesNotMatch(
+    personaFocusSrc,
+    /href:\s*`\$\{coreUrl\}\/documentos`/,
+    'enterprise-persona-focus.tsx não deve manter links estáticos `${coreUrl}/documentos` sem deep-link ?state=/?dept=',
   );
 });

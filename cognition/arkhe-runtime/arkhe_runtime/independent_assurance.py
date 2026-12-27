@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from arkhe_runtime.aaca_est001_contracts import (
         ClaimClass,
         EstablishmentEvaluatorProtocol,
+        EstAdvTestRecord,
         EstTraceabilityMatrix,
     )
     from arkhe_runtime.aaca_est001_metrics_contracts import (
@@ -358,6 +359,8 @@ REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH = "training_data_provenance_dige
 REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH = "versioned_data_card_digest_mismatch"
 REASON_MISSING_DB_T30_RECOVERY_REPORT = "missing_db_t30_recovery_report"
 REASON_V6_RECOVERY_VERIFICATION_FAILED = "v6_recovery_verification_failed"
+MISSING_EST001_EV14_RECEIPT = "missing_est001_ev14_receipt"
+EV14_MATRIX_ADV_DIGEST_MISMATCH = "ev14_matrix_adv_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -857,6 +860,39 @@ def _require_finite_float(value: Any, field_name: str) -> float:
             reason=f"invalid_metric_{field_name}",
         )
     return normalize_canonical_float(round(fval, 6), field_name=field_name)
+
+
+def _require_strict_str_tuple(value: Any, field_name: str) -> tuple[str, ...]:
+    """Valida contrato F0.2 fail-closed: exige sequência não-escalar de strings estritas."""
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' deve ser sequência de strings (não escalar), "
+            f"recebido {type(value).__name__}.",
+            reason=f"invalid_{field_name}",
+        )
+    result: list[str] = []
+    for index, element in enumerate(value):
+        if not isinstance(element, str):
+            raise AssurancePreconditionError(
+                f"F6: elemento {index} de '{field_name}' deve ser string estrita "
+                f"(recebido {type(element).__name__}).",
+                reason=f"invalid_{field_name}",
+            )
+        result.append(element)
+    return tuple(result)
+
+
+def _require_optional_strict_bool(value: Any, field_name: str) -> bool | None:
+    """Valida contrato F0.2 fail-closed: aceita apenas `None` ou `bool` estrito."""
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' deve ser booleano estrito ou nulo "
+            f"(recebido {type(value).__name__}).",
+            reason=f"invalid_{field_name}",
+        )
+    return value
 
 
 def _is_forecast_artifact(artifact: Any) -> bool:
@@ -3532,36 +3568,107 @@ class ContaminationGuardCheck:
         default_dataset_id = (
             current_manifest.dataset.dataset_id
             if current_manifest is not None
-            else str(item.get("dataset_id", "bundle-dataset"))
+            else "bundle-dataset"
         )
         default_dataset_digest = (
             current_manifest.dataset.dataset_digest
             if current_manifest is not None
-            else str(bundle.f1_dependency_digests.get("dataset_seed_digest", ""))
+            else _require_strict_str(
+                bundle.f1_dependency_digests.get("dataset_seed_digest", ""),
+                "dataset_digest",
+                allow_empty=True,
+            )
         )
+        dataset_id = (
+            _require_strict_str(item["dataset_id"], "dataset_id", allow_empty=True)
+            if "dataset_id" in item
+            else _require_strict_str(default_dataset_id, "dataset_id", allow_empty=True)
+        )
+        dataset_digest = (
+            _require_strict_str(item["dataset_digest"], "dataset_digest", allow_empty=True)
+            if "dataset_digest" in item
+            else _require_strict_str(default_dataset_digest, "dataset_digest", allow_empty=True)
+        )
+        custody_digest = (
+            _require_strict_str(item["custody_digest"], "custody_digest", allow_empty=True)
+            if "custody_digest" in item
+            else _require_strict_str(bundle.f2_custody_digest, "custody_digest", allow_empty=True)
+        )
+
+        raw_dev_count = item.get("dev_count")
+        dev_count = (
+            None if raw_dev_count is None else _require_non_neg_int(raw_dev_count, "dev_count")
+        )
+        raw_held_out_count = item.get("held_out_count")
+        held_out_count = (
+            None
+            if raw_held_out_count is None
+            else _require_non_neg_int(raw_held_out_count, "held_out_count")
+        )
+
+        raw_expected_dataset_id = item.get("expected_dataset_id")
+        if raw_expected_dataset_id is not None:
+            validated_expected = _require_strict_str(
+                raw_expected_dataset_id,
+                "expected_dataset_id",
+                allow_empty=True,
+            )
+            expected_dataset_id = validated_expected or (
+                current_manifest.dataset.dataset_id if current_manifest is not None else None
+            )
+        else:
+            expected_dataset_id = (
+                current_manifest.dataset.dataset_id if current_manifest is not None else None
+            )
+
+        raw_ngram_size = item["ngram_size"] if "ngram_size" in item else self._default_ngram_size
+        ngram_size = _require_non_neg_int(raw_ngram_size, "ngram_size")
+        if ngram_size < 1:
+            raise AssurancePreconditionError(
+                "F6: campo 'ngram_size' deve ser inteiro >= 1.",
+                reason="invalid_ngram_size",
+            )
+
+        raw_max_overlap = (
+            item["max_ngram_overlap_ratio"]
+            if "max_ngram_overlap_ratio" in item
+            else self._default_max_ngram_overlap_ratio
+        )
+        max_ngram_overlap_ratio = _require_finite_float(
+            raw_max_overlap,
+            "max_ngram_overlap_ratio",
+        )
+
         return EvalSubmissionContaminationInput(
-            dataset_id=str(item.get("dataset_id", default_dataset_id)),
-            dataset_digest=str(item.get("dataset_digest", default_dataset_digest)),
-            custody_digest=str(item.get("custody_digest", bundle.f2_custody_digest)),
-            dev_sample_hashes=tuple(item.get("dev_sample_hashes", ())),
-            held_out_sample_hashes=tuple(item.get("held_out_sample_hashes", ())),
-            training_texts=tuple(item.get("training_texts", ())),
-            eval_texts=tuple(item.get("eval_texts", ())),
-            canary_tokens=tuple(item.get("canary_tokens", ())),
+            dataset_id=dataset_id,
+            dataset_digest=dataset_digest,
+            custody_digest=custody_digest,
+            dev_sample_hashes=_require_strict_str_tuple(
+                item.get("dev_sample_hashes", ()), "dev_sample_hashes"
+            ),
+            held_out_sample_hashes=_require_strict_str_tuple(
+                item.get("held_out_sample_hashes", ()), "held_out_sample_hashes"
+            ),
+            training_texts=_require_strict_str_tuple(
+                item.get("training_texts", ()), "training_texts"
+            ),
+            eval_texts=_require_strict_str_tuple(item.get("eval_texts", ()), "eval_texts"),
+            canary_tokens=_require_strict_str_tuple(item.get("canary_tokens", ()), "canary_tokens"),
             submission_payload=item,
-            declared_clean=item.get("declared_clean"),
-            declared_disjoint_splits=item.get("declared_disjoint_splits"),
-            declared_violations=tuple(item.get("declared_violations", ())),
-            dev_count=item.get("dev_count"),
-            held_out_count=item.get("held_out_count"),
-            expected_dataset_id=(
-                item.get("expected_dataset_id")
-                or (current_manifest.dataset.dataset_id if current_manifest is not None else None)
+            declared_clean=_require_optional_strict_bool(
+                item.get("declared_clean"), "declared_clean"
             ),
-            ngram_size=int(item.get("ngram_size", self._default_ngram_size)),
-            max_ngram_overlap_ratio=float(
-                item.get("max_ngram_overlap_ratio", self._default_max_ngram_overlap_ratio)
+            declared_disjoint_splits=_require_optional_strict_bool(
+                item.get("declared_disjoint_splits"), "declared_disjoint_splits"
             ),
+            declared_violations=_require_strict_str_tuple(
+                item.get("declared_violations", ()), "declared_violations"
+            ),
+            dev_count=dev_count,
+            held_out_count=held_out_count,
+            expected_dataset_id=expected_dataset_id,
+            ngram_size=ngram_size,
+            max_ngram_overlap_ratio=max_ngram_overlap_ratio,
         )
 
     def check_bundle(
@@ -6141,25 +6248,72 @@ class AGIValidationGate:
             outcome_report=outcome_report,
         )
 
+    @staticmethod
+    def _reconcile_ev14_with_matrix_adv_tests(
+        ev14_receipt: Ev14AdversarialReceipt,
+        adv_tests: Sequence[EstAdvTestRecord],
+    ) -> tuple[bool, tuple[str, ...]]:
+        """Reconcilia `ev14_receipt.results` com `matrix.adv_tests` em O(A) tempo e O(A) espaço.
+
+        Indexa os 18 digests de `ev14_receipt.results` em `adv_digest_by_id: dict[str, str]`
+        e verifica bijeção exata dos IDs `ADV-01..ADV-18` e igualdade de digests via
+        `hmac.compare_digest` sem buscas lineares aninhadas.
+        """
+        adv_digest_by_id: dict[str, str] = {
+            result.adv_id.value: result.evidence_hash for result in ev14_receipt.results
+        }
+        mismatched_ids: list[str] = []
+        seen_matrix_ids: set[str] = set()
+
+        for record in adv_tests:
+            adv_id = record.adv_id
+            if adv_id in seen_matrix_ids:
+                mismatched_ids.append(adv_id)
+                continue
+            seen_matrix_ids.add(adv_id)
+            expected_digest = adv_digest_by_id.get(adv_id)
+            if (
+                expected_digest is None
+                or not isinstance(record.artifact_digest, str)
+                or not hmac.compare_digest(record.artifact_digest, expected_digest)
+            ):
+                mismatched_ids.append(adv_id)
+
+        for adv_id in adv_digest_by_id:
+            if adv_id not in seen_matrix_ids:
+                mismatched_ids.append(adv_id)
+
+        dedup_mismatched = tuple(dict.fromkeys(mismatched_ids))
+        ok = (
+            len(adv_digest_by_id) == 18
+            and len(seen_matrix_ids) == len(adv_digest_by_id)
+            and not dedup_mismatched
+        )
+        return ok, dedup_mismatched
+
     def evaluate_est001(
         self,
         matrix: EstTraceabilityMatrix | None,
         *,
         claim_class: ClaimClass | None = None,
         evaluator: EstablishmentEvaluatorProtocol | None = None,
+        ev14_receipt: Ev14AdversarialReceipt | None = None,
+        require_ev14_receipt: bool = True,
         metrics_snapshot: Est001MetricsSnapshot | None = None,
         evidence_manifest: Est001EvidenceManifest | None = None,
-        require_metrics_readiness: bool = False,
+        require_metrics_readiness: bool = True,
         now: int | None = None,
     ) -> ValidationGateDecision:
         """Avalia fail-closed uma matriz `AACA-EST-001` acoplada ao `AGIValidationGate`.
 
-        Preserva `global_agi_validated = False` na ausência de todos os 9 predicados
-        (`D & V & R & I & G & X & A & P & Q`), bloqueando qualquer ausência de item
-        (`355/355` `B0–B15`, `30/30` `ASI-A/B/C` para `ASI`), teste adversarial
-        (`18/18` `ADV`), portão (`EST-G0..EST-G6`), invariante (`EST-I01..EST-I12`)
-        ou prontidão quantitativa/manifesto (`metrics_snapshot` + `evidence_manifest`
-        via `evaluate_est001_gate_readiness`).
+        Opera em modo estritamente fail-closed por padrão (`require_ev14_receipt=True`,
+        `require_metrics_readiness=True`) e preserva `global_agi_validated = False` na
+        ausência de todos os 9 predicados (`D & V & R & I & G & X & A & P & Q`),
+        bloqueando qualquer ausência de item (`355/355` `B0–B15`, `30/30` `ASI-A/B/C`
+        para `ASI`), teste adversarial (`18/18` `ADV`), recibo adversarial `EV-14`
+        verificado e reconciliado contra `matrix.adv_tests`, portão (`EST-G0..EST-G6`),
+        invariante (`EST-I01..EST-I12`) ou prontidão quantitativa/manifesto
+        (`metrics_snapshot` + `evidence_manifest` via `evaluate_est001_gate_readiness`).
         """
         from arkhe_runtime.aaca_est001_contracts import (
             AacaEst001Error,
@@ -6241,6 +6395,48 @@ class AGIValidationGate:
                 metadata=est_metadata,
             )
 
+        hard_failure_reasons: list[str] = []
+        hold_reasons: list[str] = []
+
+        check_ev14 = require_ev14_receipt or ev14_receipt is not None
+        if check_ev14:
+            if ev14_receipt is None:
+                hard_failure_reasons.append(MISSING_EST001_EV14_RECEIPT)
+                est_metadata["est001_ev14_verified"] = False
+                est_metadata["est001_ev14_reasons"] = [MISSING_EST001_EV14_RECEIPT]
+                est_metadata["est001_ev14_receipt_digest"] = None
+            else:
+                ev14_ok, ev14_verify_reasons = verify_ev14_adversarial_receipt(
+                    ev14_receipt,
+                    require_all_pass=True,
+                )
+                ev14_mismatched_adv_ids: tuple[str, ...] = ()
+                ev14_failure_reasons: list[str] = []
+                if not ev14_ok:
+                    ev14_failure_reasons.extend(
+                        f"ev14_adversarial_rejected:{reason}" for reason in ev14_verify_reasons
+                    )
+                else:
+                    reconciled_ok, ev14_mismatched_adv_ids = (
+                        self._reconcile_ev14_with_matrix_adv_tests(
+                            ev14_receipt,
+                            matrix.adv_tests,
+                        )
+                    )
+                    if not reconciled_ok:
+                        ev14_failure_reasons.append(EV14_MATRIX_ADV_DIGEST_MISMATCH)
+
+                est_metadata["est001_ev14_verified"] = not ev14_failure_reasons
+                est_metadata["est001_ev14_reasons"] = list(ev14_failure_reasons)
+                est_metadata["est001_ev14_receipt_digest"] = (
+                    ev14_receipt.sha256_digest
+                    if isinstance(ev14_receipt, Ev14AdversarialReceipt)
+                    else None
+                )
+                if ev14_mismatched_adv_ids:
+                    est_metadata["est001_ev14_mismatched_adv_ids"] = list(ev14_mismatched_adv_ids)
+                hard_failure_reasons.extend(ev14_failure_reasons)
+
         check_readiness = (
             require_metrics_readiness
             or metrics_snapshot is not None
@@ -6256,78 +6452,72 @@ class AGIValidationGate:
                     )
                     if not present
                 )
-                est_metadata["est001_established"] = False
                 est_metadata["est001_metrics_readiness_eligible"] = False
                 est_metadata["est001_metrics_readiness_status"] = (
                     "REJECTED_MISSING_METRICS_READINESS_ARTIFACTS"
                 )
                 est_metadata["est001_metrics_readiness_reasons"] = list(missing_reasons)
-                return self._build_decision(
-                    bundle_digest=est_verdict.matrix_digest,
-                    status=AssuranceGateStatus.FAILED,
-                    protocol_assurance_passed=False,
-                    verified_external_evaluators=(),
-                    verified_blind_replications=(),
-                    divergence_report=None,
-                    reasons=missing_reasons,
-                    evaluated_at=effective_now,
-                    metadata=est_metadata,
-                )
+                hard_failure_reasons.extend(missing_reasons)
+            else:
+                try:
+                    readiness = evaluate_est001_gate_readiness(metrics_snapshot, evidence_manifest)
+                except Est001MetricsContractError as exc:
+                    est_metadata["est001_metrics_readiness_eligible"] = False
+                    est_metadata["est001_metrics_readiness_status"] = (
+                        "REJECTED_INVALID_METRICS_CONTRACT"
+                    )
+                    est_metadata["est001_metrics_readiness_reasons"] = [exc.reason_code]
+                    est_metadata["est001_metrics_readiness_error"] = str(exc)
+                    hard_failure_reasons.append(exc.reason_code)
+                else:
+                    est_metadata["est001_metrics_readiness_eligible"] = (
+                        readiness.eligible_for_established
+                    )
+                    est_metadata["est001_metrics_readiness_status"] = readiness.status
+                    est_metadata["est001_metrics_readiness_reasons"] = list(readiness.reasons)
+                    est_metadata["est001_metrics_snapshot_jcs_sha256"] = (
+                        readiness.snapshot_jcs_sha256
+                    )
+                    est_metadata["est001_evidence_manifest_jcs_sha256"] = (
+                        readiness.manifest_jcs_sha256
+                    )
+                    est_metadata["est001_metrics_readiness_evaluation_jcs_sha256"] = (
+                        readiness.evaluation_jcs_sha256
+                    )
+                    est_metadata["est001_metrics_missing_evidence_classes"] = [
+                        cls.value for cls in readiness.missing_evidence_classes
+                    ]
+                    est_metadata["est001_metrics_indeterminate"] = list(
+                        readiness.indeterminate_metrics
+                    )
+                    est_metadata["est001_metrics_evaluation_jcs_sha256"] = (
+                        readiness.evaluation_jcs_sha256
+                    )
+                    if not readiness.eligible_for_established:
+                        if readiness.status == "HOLD_THRESHOLD_PENDING_VALIDATION":
+                            hold_reasons.extend((readiness.status, *readiness.reasons))
+                        else:
+                            hard_failure_reasons.extend((readiness.status, *readiness.reasons))
 
-            try:
-                readiness = evaluate_est001_gate_readiness(metrics_snapshot, evidence_manifest)
-            except Est001MetricsContractError as exc:
-                est_metadata["est001_established"] = False
-                est_metadata["est001_metrics_readiness_eligible"] = False
-                est_metadata["est001_metrics_readiness_status"] = (
-                    "REJECTED_INVALID_METRICS_CONTRACT"
-                )
-                est_metadata["est001_metrics_readiness_reasons"] = [exc.reason_code]
-                est_metadata["est001_metrics_readiness_error"] = str(exc)
-                return self._build_decision(
-                    bundle_digest=est_verdict.matrix_digest,
-                    status=AssuranceGateStatus.FAILED,
-                    protocol_assurance_passed=False,
-                    verified_external_evaluators=(),
-                    verified_blind_replications=(),
-                    divergence_report=None,
-                    reasons=(exc.reason_code,),
-                    evaluated_at=effective_now,
-                    metadata=est_metadata,
-                )
-
-            est_metadata["est001_metrics_readiness_eligible"] = readiness.eligible_for_established
-            est_metadata["est001_metrics_readiness_status"] = readiness.status
-            est_metadata["est001_metrics_readiness_reasons"] = list(readiness.reasons)
-            est_metadata["est001_metrics_snapshot_jcs_sha256"] = readiness.snapshot_jcs_sha256
-            est_metadata["est001_evidence_manifest_jcs_sha256"] = readiness.manifest_jcs_sha256
-            est_metadata["est001_metrics_readiness_evaluation_jcs_sha256"] = (
-                readiness.evaluation_jcs_sha256
+        if hard_failure_reasons or hold_reasons:
+            est_metadata["est001_established"] = False
+            combined_reasons = tuple(dict.fromkeys((*hard_failure_reasons, *hold_reasons)))
+            gate_status = (
+                AssuranceGateStatus.FAILED
+                if hard_failure_reasons
+                else AssuranceGateStatus.NOT_DEMONSTRATED
             )
-            est_metadata["est001_metrics_missing_evidence_classes"] = [
-                cls.value for cls in readiness.missing_evidence_classes
-            ]
-            est_metadata["est001_metrics_indeterminate"] = list(readiness.indeterminate_metrics)
-            est_metadata["est001_metrics_evaluation_jcs_sha256"] = readiness.evaluation_jcs_sha256
-
-            if not readiness.eligible_for_established:
-                est_metadata["est001_established"] = False
-                readiness_gate_status = (
-                    AssuranceGateStatus.NOT_DEMONSTRATED
-                    if readiness.status == "HOLD_THRESHOLD_PENDING_VALIDATION"
-                    else AssuranceGateStatus.FAILED
-                )
-                return self._build_decision(
-                    bundle_digest=est_verdict.matrix_digest,
-                    status=readiness_gate_status,
-                    protocol_assurance_passed=False,
-                    verified_external_evaluators=(),
-                    verified_blind_replications=(),
-                    divergence_report=None,
-                    reasons=(readiness.status, *readiness.reasons),
-                    evaluated_at=effective_now,
-                    metadata=est_metadata,
-                )
+            return self._build_decision(
+                bundle_digest=est_verdict.matrix_digest,
+                status=gate_status,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=combined_reasons,
+                evaluated_at=effective_now,
+                metadata=est_metadata,
+            )
 
         return self._build_decision(
             bundle_digest=est_verdict.matrix_digest,

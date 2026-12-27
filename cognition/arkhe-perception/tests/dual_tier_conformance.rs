@@ -2361,10 +2361,9 @@ fn consumidor_pc5_separa_validacao_cpu_de_hardware_orin_e_bloqueia_forjamento() 
 
 #[test]
 fn dual_tier_engine_fuses_33dof_encoders_and_rejects_stale_depth_without_blocking_1khz() {
-    use arkhe_ethercat_types::{Cia402State, JointFeedback, JointId};
     use arkhe_perception::{
-        DepthFilterConfig, DepthFrame, DepthIntrinsics, JointEncoderVector33, SensorFusionError,
-        JOINT_DOF_COUNT,
+        DepthFilterConfig, DepthFrame, DepthIntrinsics, JointEncoderVector33,
+        ProprioceptiveJointEncoderSample, SensorFusionError, JOINT_DOF_COUNT,
     };
 
     let config = DualTierConfig {
@@ -2396,9 +2395,8 @@ fn dual_tier_engine_fuses_33dof_encoders_and_rejects_stale_depth_without_blockin
     );
 
     let make_33dof = |ts_ns: u64, base_pos: f32| -> JointEncoderVector33 {
-        let joints = core::array::from_fn(|i| JointFeedback {
-            joint: JointId::ALL[i],
-            state: Cia402State::OperationEnabled,
+        let joints = core::array::from_fn(|i| ProprioceptiveJointEncoderSample {
+            joint_index: i as u8,
             position_rad: base_pos + (i as f32) * 0.015,
             velocity_rad_s: 0.05 + (i as f32) * 0.002,
             torque_nm: 1.2,
@@ -2558,10 +2556,10 @@ fn dual_tier_engine_fuses_33dof_encoders_and_rejects_stale_depth_without_blockin
 
 #[test]
 fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed() {
-    use arkhe_ethercat_types::{JointFeedback, JointId};
     use arkhe_perception::{
-        DepthFrame, DepthIntrinsics, EncoderFrameSource, JointEncoderVector33, SensorFusionError,
-        FLAG_ENCODERS_AVAILABLE, FLAG_ENCODERS_STALE,
+        DepthFrame, DepthIntrinsics, EncoderFrameSource, JointEncoderVector33,
+        ProprioceptiveJointEncoderSample, SensorFusionError, FLAG_ENCODERS_AVAILABLE,
+        FLAG_ENCODERS_STALE,
     };
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Arc;
@@ -2580,7 +2578,7 @@ fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed(
             match self.mode.load(Ordering::Acquire) {
                 MODE_FRESH => {
                     let joints = core::array::from_fn(|idx| {
-                        let mut fb = JointFeedback::initial(JointId::ALL[idx]);
+                        let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
                         fb.position_rad = 0.15 + (idx as f32) * 0.01;
                         fb.velocity_rad_s = 0.05 + (idx as f32) * 0.002;
                         fb
@@ -2591,7 +2589,7 @@ fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed(
                     // Feedback 20 ms atrasado (> 5 ms DEFAULT_ENCODER_MAX_STALE_NS) com valores
                     // discrepantes que NÃO podem contaminar o estado articular do EKF.
                     let joints = core::array::from_fn(|idx| {
-                        let mut fb = JointFeedback::initial(JointId::ALL[idx]);
+                        let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
                         fb.position_rad = 3.0;
                         fb.velocity_rad_s = -4.0;
                         fb
@@ -2764,4 +2762,152 @@ fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed(
     assert!(metrics.ekf_cycles >= 20);
     assert_eq!(metrics.depth_frames_processed, 1);
     assert_eq!(metrics.depth_frames_rejected, 2);
+}
+
+#[test]
+fn proprioceptive_ekf_rejeita_encoder_timestamp_zero_e_regressivo_nos_primeiros_5ms() {
+    use arkhe_perception::{
+        CaptureTiming, ImuSample, JointEncoderVector33, ProprioceptiveJointEncoderSample,
+        SensorFusionError, SensorModality, DEFAULT_ENCODER_MAX_STALE_NS,
+    };
+
+    let make_imu = |seq: u64, captured_at_ns: u64| ImuSample {
+        sequence: seq,
+        timing: CaptureTiming {
+            captured_at_ns,
+            stamped_at_ns: captured_at_ns.saturating_add(1_000),
+            capture_to_timestamp_ns: 1_000,
+        },
+        accel_mps2: [0.02, -0.01, 9.80665],
+        gyro_radps: [0.001, -0.002, 0.0005],
+    };
+    let make_encoders = |captured_at_ns: u64, base_pos: f32, base_vel: f32| {
+        let joints = core::array::from_fn(|idx| {
+            let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
+            fb.position_rad = base_pos + (idx as f32) * 0.01;
+            fb.velocity_rad_s = base_vel + (idx as f32) * 0.002;
+            fb
+        });
+        JointEncoderVector33::new(captured_at_ns, joints)
+    };
+
+    // 1. Estabelece estado articular válido ainda nos primeiros 5 ms do relógio monotônico.
+    let mut ekf = ProprioceptiveEkf::new();
+    let initial_now_ns = 2_000_000u64; // 2 ms (< 5 ms DEFAULT_ENCODER_MAX_STALE_NS)
+    let imu_nominal = make_imu(1, 1_900_000);
+    let encoders_nominal = make_encoders(1_800_000, 0.15, 0.05);
+    let baseline = ekf
+        .step_with_encoders(
+            &imu_nominal,
+            &encoders_nominal,
+            0.001,
+            initial_now_ns,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect("encoders nominais nos primeiros 5 ms devem ser fundidos");
+    assert_eq!(baseline.joint_feedback_timestamp_ns, 1_800_000);
+    assert!(baseline.joint_positions_rad[0] > 0.05);
+
+    // 2. Reproduz `now_ns.saturating_sub(20_000_000) == 0` com `reference_ns < 5_000_000`:
+    //    deve falhar fechado com `StaleEncoderFeedback` sem sobrescrever `joint_pos`/`joint_vel`.
+    let reference_under_5ms = 2_500_000u64; // 2,5 ms (< 5 ms)
+    let imu_step2 = make_imu(2, reference_under_5ms - 100_000);
+    let zero_ts_encoders = make_encoders(reference_under_5ms.saturating_sub(20_000_000), 3.0, -4.0);
+    assert_eq!(zero_ts_encoders.captured_at_ns, 0);
+
+    let validate_err = zero_ts_encoders
+        .validate_against_timestamp(reference_under_5ms, DEFAULT_ENCODER_MAX_STALE_NS)
+        .expect_err("captured_at_ns == 0 deve falhar fechado mesmo com reference_ns < 5 ms");
+    assert!(
+        matches!(validate_err, SensorFusionError::StaleEncoderFeedback { .. }),
+        "esperado StaleEncoderFeedback para captured_at_ns == 0, obtido: {validate_err:?}"
+    );
+
+    let zero_err = ekf
+        .step_with_encoders(
+            &imu_step2,
+            &zero_ts_encoders,
+            0.001,
+            reference_under_5ms,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect_err("step_with_encoders deve rejeitar captured_at_ns == 0 nos primeiros 5 ms");
+    assert!(
+        matches!(zero_err, SensorFusionError::StaleEncoderFeedback { .. }),
+        "esperado StaleEncoderFeedback, obtido: {zero_err:?}"
+    );
+    assert_eq!(
+        ekf.current_state(),
+        baseline,
+        "timestamp zero não pode mutar joint_positions_rad nem joint_velocities_rad_s"
+    );
+
+    // 3. Timestamp duplicado (`captured_at_ns == last_joint_timestamp_ns`) dentro da janela de 5 ms:
+    //    deve falhar fechado com `RegressiveTimestamp` sem sobrescrever o estado.
+    let duplicate_encoders = make_encoders(1_800_000, 3.0, -4.0);
+    let dup_err = ekf
+        .step_with_encoders(
+            &imu_step2,
+            &duplicate_encoders,
+            0.001,
+            reference_under_5ms,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect_err("timestamp duplicado deve violar monotonicidade estrita");
+    assert_eq!(
+        dup_err,
+        SensorFusionError::RegressiveTimestamp {
+            modality: SensorModality::JointEncoder,
+            previous_ns: 1_800_000,
+            received_ns: 1_800_000,
+        }
+    );
+    assert_eq!(
+        ekf.current_state(),
+        baseline,
+        "timestamp duplicado não pode sobrescrever o estado do EKF"
+    );
+
+    // 4. Timestamp regressivo não nulo (`captured_at_ns < last_joint_timestamp_ns`) ainda dentro de 5 ms:
+    //    deve falhar fechado com `RegressiveTimestamp` sem sobrescrever o estado.
+    let regressive_encoders = make_encoders(1_200_000, 3.0, -4.0);
+    let reg_err = ekf
+        .step_with_encoders(
+            &imu_step2,
+            &regressive_encoders,
+            0.001,
+            reference_under_5ms,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect_err("timestamp regressivo deve falhar fechado mesmo dentro da janela de 5 ms");
+    assert_eq!(
+        reg_err,
+        SensorFusionError::RegressiveTimestamp {
+            modality: SensorModality::JointEncoder,
+            previous_ns: 1_800_000,
+            received_ns: 1_200_000,
+        }
+    );
+    assert_eq!(
+        ekf.current_state(),
+        baseline,
+        "timestamp regressivo não pode sobrescrever o estado do EKF"
+    );
+
+    // 5. Após rejeições fail-closed, novo vetor estritamente monotônico deve fundir normalmente.
+    let next_now_ns = 3_000_000u64;
+    let imu_step3 = make_imu(3, 2_900_000);
+    let next_encoders = make_encoders(2_800_000, 0.20, 0.06);
+    let recovered = ekf
+        .step_with_encoders(
+            &imu_step3,
+            &next_encoders,
+            0.001,
+            next_now_ns,
+            DEFAULT_ENCODER_MAX_STALE_NS,
+        )
+        .expect("timestamp estritamente crescente deve retomar fusão nominal");
+    assert_eq!(recovered.joint_feedback_timestamp_ns, 2_800_000);
+    assert!(recovered.joint_positions_rad[0] > baseline.joint_positions_rad[0]);
+    assert!(recovered.joint_positions_rad[0] < 1.0);
 }

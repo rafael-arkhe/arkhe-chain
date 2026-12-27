@@ -31,6 +31,7 @@ on:
       - 'integration/arkhe-ritual/migrations/**'
       - 'kernel/arkhe-core/**'
       - 'kernel/arkhe-safety-core/**'
+      - 'orchestration/arkhe-telemetry/**'
       - 'p2p/crates/common/arkhe-tee/**'
       - 'packaging/core/deploy/cloud/**'
       - 'packaging/core/deploy/cloud/migrations/**'

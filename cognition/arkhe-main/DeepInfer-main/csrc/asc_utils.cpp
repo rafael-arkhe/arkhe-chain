@@ -1,4 +1,5 @@
 #include "cuda_utils.hpp"
+#include "tensor_boundary_utils.hpp"
 
 #include <cstring>
 #include <optional>
@@ -54,6 +55,8 @@ std::optional<torch::Tensor> import_ipc_tensor(py::bytes data) {
 }
 
 py::bytes export_ipc_tensor(size_t ptr, ssize_t nbytes) {
+    TORCH_CHECK(
+        ptr != 0 && nbytes > 0, "export_ipc_tensor requires non-null ptr and positive nbytes, got ptr=", (void *)ptr, ", nbytes=", nbytes);
     // ACL 要求被导出的地址 2MB 对齐，否则 aclrtIpcMemGetExportKey 返回
     // ACL_ERROR_RT_DRV_INTERNAL_ERROR(507899)，且不区分大小写仅看地址。
     // 生产环境 KV cache 均为大块分配，天然对齐；这里显式校验以便快速定位。
@@ -80,14 +83,17 @@ static void free_npu_memory(void *ptr) {
     }
 }
 
-static size_t round_up_page_size(size_t sz) {
-    const size_t page_size = 4096;
-    return (sz + page_size - 1) / page_size * page_size;
+size_t checked_round_up_page_size(size_t sz) {
+    return deepinfer::checked_round_up_page_size(sz, kCudaPageSize, kMaxAllocBytes);
 }
 
 std::optional<torch::Tensor> alloc_tensor(ssize_t size) {
+    TORCH_CHECK(size > 0, "FAIL_CLOSED: alloc_tensor requires positive size, got ", size);
+    const size_t raw_size = static_cast<size_t>(size);
+    TORCH_CHECK(raw_size <= kMaxAllocBytes, "FAIL_CLOSED: alloc_tensor size exceeds kMaxAllocBytes, got ", size);
+    const size_t alloc_bytes = checked_round_up_page_size(raw_size);
     void *ptr = nullptr;
-    aclError ret = aclrtMalloc(&ptr, round_up_page_size(size), ACL_MEM_MALLOC_HUGE_FIRST);
+    aclError ret = aclrtMalloc(&ptr, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST);
     if (ret == ACL_SUCCESS && ptr != nullptr) {
         LOG_INFO("aclrtMalloc: allocated NPU memory of size {} at {}", size, ptr);
         return {make_from_blob(

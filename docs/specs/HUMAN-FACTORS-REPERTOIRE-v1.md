@@ -230,7 +230,7 @@ O bloco JSON abaixo é a fonte estruturada consumida automaticamente por `script
       "hitl_implication": "Reduzir carga extrínseca em revisões humanas, impedir aprovação em lote sem leitura ativa (docs/E01-OPERATOR-INTAKE.md) e sinalizar incerteza com HOLD e INDETERMINATE para conter complacência em automação.",
       "non_anthropomorphism_boundary": "Heurísticas e carga cognitiva humanas não equivalem a limites de janela de contexto ou latência algorítmica; comparações devem ser declaradas como analogias funcionais (HCADG-I08, HCADG-I09, HCADG-I11).",
       "hcadg_invariants": ["HCADG-I08", "HCADG-I09", "HCADG-I11"],
-      "hcadg_domain_ids": ["H09", "H10", "H16", "H24"]
+      "hcadg_domain_ids": ["H09", "H10", "H16", "H24", "H88"]
     },
     {
       "id": "HF-02",
@@ -267,7 +267,7 @@ O bloco JSON abaixo é a fonte estruturada consumida automaticamente por `script
       "hitl_implication": "Exigir evidência verificável e registros auditáveis em docs/E01-OPERATOR-INTAKE.md para neutralizar heurísticas humanas de confiança disparadas por fluência verbal artificial.",
       "non_anthropomorphism_boundary": "Algoritmos de otimização ou busca evolutiva em software não constituem seleção natural biológica nem conferem interesses próprios ou sobrevivência orgânica ao sistema (HCADG-I09, HCADG-I10, HCADG-I13).",
       "hcadg_invariants": ["HCADG-I09", "HCADG-I10", "HCADG-I13"],
-      "hcadg_domain_ids": ["H35", "H37"]
+      "hcadg_domain_ids": ["H35", "H37", "H85"]
     },
     {
       "id": "HF-04",
@@ -305,7 +305,7 @@ O bloco JSON abaixo é a fonte estruturada consumida automaticamente por `script
       "hitl_implication": "Evitar exposição repetida a alertas ruidosos que condicionam aprovação automática, preservando distinção clara entre VERIFICADO, HOLD, INDETERMINATE e NAO_DEMONSTRADO.",
       "non_anthropomorphism_boundary": "Atualização de parâmetros por gradiente ou regularização EWC é apenas analogia funcional e não equivale à plasticidade sináptica biológica (HCADG-I09, HCADG-I10, HCADG-I13).",
       "hcadg_invariants": ["HCADG-I09", "HCADG-I10", "HCADG-I13"],
-      "hcadg_domain_ids": ["H29", "H36", "H40"]
+      "hcadg_domain_ids": ["H29", "H36", "H40", "H84"]
     },
     {
       "id": "HF-06",
@@ -323,7 +323,7 @@ O bloco JSON abaixo é a fonte estruturada consumida automaticamente por `script
       "hitl_implication": "Adotar redação técnica neutra em pt-BR no cockpit e na documentação, evitando simulação de vínculo pessoal ou deferência emocional que degrade a auditoria crítica do operador.",
       "non_anthropomorphism_boundary": "Apego e parassocialidade ocorrem apenas no polo humano; sistemas algorítmicos não formam vínculo afetivo, lealdade pessoal nem reciprocidade emocional (HCADG-I08, HCADG-I12, HCADG-I14).",
       "hcadg_invariants": ["HCADG-I08", "HCADG-I12", "HCADG-I14"],
-      "hcadg_domain_ids": ["H65"]
+      "hcadg_domain_ids": ["H65", "H83"]
     },
     {
       "id": "HF-07",
@@ -341,7 +341,7 @@ O bloco JSON abaixo é a fonte estruturada consumida automaticamente por `script
       "hitl_implication": "Impor portões fail-closed (HOLD) e formulários estruturados (docs/E01-OPERATOR-INTAKE.md) que introduzem atrito deliberado contra decisões impulsivas sob pressão ou incidente.",
       "non_anthropomorphism_boundary": "Sinais numéricos de penalidade, recompensa ou risco em agentes computacionais são parâmetros de controle e não estados emocionais ou regulação afetiva (HCADG-I08, HCADG-I11, HCADG-I12).",
       "hcadg_invariants": ["HCADG-I08", "HCADG-I11", "HCADG-I12"],
-      "hcadg_domain_ids": ["H13", "H14", "H15"]
+      "hcadg_domain_ids": ["H13", "H14", "H15", "H81", "H82"]
     },
     {
       "id": "HF-08",
@@ -360,7 +360,7 @@ O bloco JSON abaixo é a fonte estruturada consumida automaticamente por `script
       "hitl_implication": "Exigir registros individuais rastreáveis e declaração explícita de independent_review (docs/E01-OPERATOR-INTAKE.md) para mitigar conformidade e pensamento de grupo.",
       "non_anthropomorphism_boundary": "Protocolos de consenso distribuído e coordenação multiagente são mecanismos computacionais formais, distintos de dinâmicas sociais humanas de pertencimento ou prestígio (HCADG-I08, HCADG-I09, HCADG-I14).",
       "hcadg_invariants": ["HCADG-I08", "HCADG-I09", "HCADG-I14"],
-      "hcadg_domain_ids": ["H65"]
+      "hcadg_domain_ids": ["H65", "H86"]
     },
     {
       "id": "HF-09",
@@ -379,7 +379,7 @@ O bloco JSON abaixo é a fonte estruturada consumida automaticamente por `script
       "hitl_implication": "Expor explicitamente estados NAO_DEMONSTRADO e INDETERMINATE (epistemic-tau.ts) e exigir evidência documental verificável em docs/E01-OPERATOR-INTAKE.md em vez de confiar em certeza subjetiva do operador.",
       "non_anthropomorphism_boundary": "Métricas computacionais de calibração (Brier, ECE, abstenção ou automodelo funcional auditável) quantificam apenas desempenho estatístico verificável e nunca implicam autoconsciência subjetiva em sistemas algorítmicos (HCADG-I08, HCADG-I11, HCADG-I12, HCADG-I14).",
       "hcadg_invariants": ["HCADG-I08", "HCADG-I11", "HCADG-I12", "HCADG-I14"],
-      "hcadg_domain_ids": ["H50", "H53"]
+      "hcadg_domain_ids": ["H50", "H53", "H87"]
     }
   ]
 }

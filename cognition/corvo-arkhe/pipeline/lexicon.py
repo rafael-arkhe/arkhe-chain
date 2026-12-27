@@ -61,6 +61,13 @@ FIRST_ALPHA = re.compile(r"[A-Za-zÀ-ÿ]")
 STOP_FOR_NGRAM = {"https", "http", "www"}
 
 
+def _ratio_pct(numerator: int, denominator: int) -> float | None:
+    """Percentual arredondado ou None quando o denominador é zero."""
+    if denominator == 0:
+        return None
+    return round(100.0 * numerator / denominator, 1)
+
+
 def run(out_dir):
     pdir = os.path.join(out_dir, "persona")
     os.makedirs(pdir, exist_ok=True)
@@ -171,7 +178,7 @@ def run(out_dir):
             k: {
                 "reduzido": v[0],
                 "padrao": v[1],
-                "preferencia_reduzido_pct": round(100.0 * v[0] / max(v[0] + v[1], 1), 1),
+                "preferencia_reduzido_pct": _ratio_pct(v[0], v[0] + v[1]),
             }
             for k, v in sorted(ortho.items(), key=lambda x: -(x[1][0] + x[1][1]))
             if k != "nao"
@@ -181,7 +188,7 @@ def run(out_dir):
             k: {
                 "com_acento": v[0],
                 "sem_acento": v[1],
-                "mantem_acento_pct": round(100.0 * v[0] / max(v[0] + v[1], 1), 1),
+                "mantem_acento_pct": _ratio_pct(v[0], v[0] + v[1]),
             }
             for k, v in accents.items()
         },

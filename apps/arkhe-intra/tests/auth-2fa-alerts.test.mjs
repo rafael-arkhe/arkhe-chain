@@ -23,6 +23,10 @@ const {
   registerSuspiciousActivitySink,
   clearSuspiciousActivitySinks,
   sanitizeAlertMetadata,
+  SECURITY_ALERT_SEVERITIES,
+  filterSecurityAlerts,
+  summarizeSecurityAlertsBySeverity,
+  formatSecurityAlertsCsv,
 } = await import('../lib/auth-security.mjs');
 const { login } = await import('../lib/auth.mjs');
 const { handle } = await import('../lib/http.mjs');
@@ -598,4 +602,179 @@ test('consumer_lgpd_retention_purges_expired_login_history_and_security_alerts_a
     'alertas expirados (> 90 dias) não devem permanecer após expurgo LGPD',
   );
   assert.equal(auditIntegrity(), true, 'trilha de auditoria encadeada deve permanecer íntegra após expurgo LGPD');
+});
+
+test('test_security_alerts_panel_filters_csv_export_and_ip_copy', () => {
+  // 1. Contrato fechado de severidades
+  assert.deepEqual([...SECURITY_ALERT_SEVERITIES], ['high', 'medium', 'low']);
+  assert.equal(Object.isFrozen(SECURITY_ALERT_SEVERITIES), true);
+
+  const sampleAlerts = [
+    {
+      id: 'alert-high-1',
+      kind: 'totp_replay_attempt',
+      severity: 'high',
+      userId: 'u-1',
+      email: 'owner@arkhe.local',
+      message: "=CMD|'/C calc'!A0",
+      detectedAt: '2026-12-27T10:00:00.000Z',
+      ip: '203.0.113.10',
+      userAgent: 'SuspiciousBot/1.0',
+      origin: 'https://evil.example',
+      metadata: {},
+    },
+    {
+      id: 'alert-medium-1',
+      kind: 'new_ip_or_user_agent',
+      severity: 'medium',
+      userId: 'u-1',
+      email: 'owner@arkhe.local',
+      message: '+SUM(1,2) novo acesso com "aspas", vírgula',
+      detectedAt: '2026-12-27T11:00:00.000Z',
+      ip: '198.51.100.42',
+      userAgent: 'ArkheBrowser/2.0',
+      origin: 'http://127.0.0.1:3003',
+      metadata: {},
+    },
+    {
+      id: 'alert-low-1',
+      kind: 'anomalous_login_time',
+      severity: 'low',
+      userId: 'u-1',
+      email: 'owner@arkhe.local',
+      message: 'Login autenticado em horário anômalo (03h UTC).',
+      detectedAt: '2026-12-27T03:15:00.000Z',
+      ip: null,
+      userAgent: 'ArkheBrowser/2.0',
+      origin: '\t@HYPERLINK("http://evil.example")',
+      metadata: {},
+    },
+    {
+      id: 'alert-low-2',
+      kind: 'anomalous_origin',
+      severity: 'low',
+      userId: 'u-1',
+      email: 'owner@arkhe.local',
+      message: '-2+3 tentativa com prefixo negativo',
+      detectedAt: '2026-12-27T04:00:00.000Z',
+      ip: '\r=1+1',
+      userAgent: 'ArkheBrowser/2.0',
+      origin: 'https://untrusted.example',
+      metadata: {},
+    },
+  ];
+
+  // 2. Resumo em passagem única O(N) por severidade
+  assert.deepEqual(summarizeSecurityAlertsBySeverity(sampleAlerts), {
+    total: 4,
+    high: 1,
+    medium: 1,
+    low: 2,
+  });
+  assert.deepEqual(summarizeSecurityAlertsBySeverity([]), {
+    total: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+  });
+
+  // 3. Filtragem por severidade, busca livre e fallback fail-closed de severidade inválida para 'all'
+  assert.deepEqual(
+    filterSecurityAlerts(sampleAlerts, { severity: 'high' }).map(a => a.id),
+    ['alert-high-1'],
+  );
+  assert.deepEqual(
+    filterSecurityAlerts(sampleAlerts, { severity: 'medium' }).map(a => a.id),
+    ['alert-medium-1'],
+  );
+  assert.deepEqual(
+    filterSecurityAlerts(sampleAlerts, { severity: 'low' }).map(a => a.id),
+    ['alert-low-1', 'alert-low-2'],
+  );
+  assert.deepEqual(
+    filterSecurityAlerts(sampleAlerts, { q: '198.51.100.42' }).map(a => a.id),
+    ['alert-medium-1'],
+  );
+  assert.deepEqual(
+    filterSecurityAlerts(sampleAlerts, { q: 'horário anômalo', severity: 'low' }).map(a => a.id),
+    ['alert-low-1'],
+  );
+  assert.equal(
+    filterSecurityAlerts(sampleAlerts, { severity: 'critical-invalid' }).length,
+    sampleAlerts.length,
+    'severidade inválida deve cair em fallback fail-closed para all',
+  );
+  assert.equal(
+    filterSecurityAlerts(sampleAlerts, { severity: 'HIGH' }).length,
+    sampleAlerts.length,
+    'severidade fora do conjunto fechado deve cair em fallback fail-closed para all',
+  );
+
+  // 4. Serialização CSV sanitizada contra formula injection (RFC 4180 + prefixo ')
+  const csv = formatSecurityAlertsCsv(sampleAlerts);
+  const csvLines = csv.split('\n');
+  assert.equal(csvLines[0], 'id,detectedAt,kind,severity,message,ip,origin,email,userAgent');
+  assert.equal(csvLines.length, 5);
+  assert.ok(
+    csvLines[1].includes("'=CMD|'/C calc'!A0"),
+    'payload =CMD deve ser neutralizado com prefixo apóstrofo antes do escape CSV',
+  );
+  assert.equal(
+    csvLines[1].includes(",=CMD|'/C calc'!A0"),
+    false,
+    'célula maliciosa nunca pode começar diretamente com =',
+  );
+  assert.ok(
+    csvLines[2].includes(`"'+SUM(1,2) novo acesso com ""aspas"", vírgula"`),
+    'célula com + e aspas/vírgula deve receber prefixo apóstrofo e escape RFC 4180',
+  );
+  assert.ok(
+    csvLines[3].includes(`"'\t@HYPERLINK(""http://evil.example"")"`),
+    'célula iniciada por tab/@ deve ser neutralizada com apóstrofo',
+  );
+  assert.ok(
+    csvLines[4].includes("'-2+3 tentativa com prefixo negativo") &&
+      csvLines[4].includes(`"'\r=1+1"`),
+    'células iniciadas por - e \\r devem ser neutralizadas com apóstrofo',
+  );
+
+  // 5. Contrato consumidor em AccountSecurityPanel (falha imediatamente se controles forem removidos)
+  const securityPanelSrc = readFileSync(
+    fileURLToPath(new URL('../components/account-security-panel.tsx', import.meta.url)),
+    'utf8',
+  );
+  assert.ok(
+    securityPanelSrc.includes('filterSecurityAlerts'),
+    'account-security-panel.tsx deve consumir filterSecurityAlerts',
+  );
+  assert.ok(
+    securityPanelSrc.includes('summarizeSecurityAlertsBySeverity'),
+    'account-security-panel.tsx deve consumir summarizeSecurityAlertsBySeverity',
+  );
+  assert.ok(
+    securityPanelSrc.includes('formatSecurityAlertsCsv'),
+    'account-security-panel.tsx deve consumir formatSecurityAlertsCsv',
+  );
+  assert.ok(
+    securityPanelSrc.includes('SearchFilterField'),
+    'account-security-panel.tsx deve reutilizar SearchFilterField',
+  );
+  assert.ok(
+    securityPanelSrc.includes('CopyButton') &&
+      securityPanelSrc.includes('Copiar origem/IP do alerta'),
+    'account-security-panel.tsx deve renderizar CopyButton com aria-label descritivo na coluna Origem / IP',
+  );
+  assert.ok(
+    securityPanelSrc.includes('@arkhe/offline-web-policy/blob-download') &&
+      securityPanelSrc.includes('triggerBlobDownload'),
+    'account-security-panel.tsx deve exportar CSV via triggerBlobDownload compartilhado',
+  );
+  assert.ok(
+    securityPanelSrc.includes('Limpar filtros'),
+    'account-security-panel.tsx deve expor botão Limpar filtros no estado filtrado',
+  );
+  assert.ok(
+    securityPanelSrc.includes('aria-live="polite"'),
+    'account-security-panel.tsx deve fornecer feedback acessível aria-live="polite" ao exportar CSV',
+  );
 });

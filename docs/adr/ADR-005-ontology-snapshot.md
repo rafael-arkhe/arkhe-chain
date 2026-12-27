@@ -119,6 +119,30 @@ assinatura, logger durável ou executor de replay. A API de carga recebe conteú
 tipado e verifica sua versão; armazenar/recuperar os bytes continua sendo trabalho
 de integração. Nenhuma mesclagem do grafo é executada.
 
+## Alternativas Rejeitadas
+
+- **Serializar o snapshot em JSON com ordenação ad-hoc:** rejeitada por ambiguidade de canonicalização e ausência de paridade com o encoder `AKG-CBOR-v1` já presente em `arkhe-core::canonical`.
+- **Emitir um digest simulando grafo completo com arestas/cobertura vazias:** rejeitada por violar honestidade epistêmica, fazendo parecer que arestas e cobertura foram verificadas quando ainda não existem no modelo atual.
+- **Permitir construção de `OntologySnapshot` com versão informada externamente sem recomputação:** rejeitada por abrir vetor de descompasso silencioso entre conteúdo e `OntologyVersion`.
+
+## Premissas & Incertezas
+
+- **Premissas verificadas:** `AKG-CBOR-v1` com separação de domínio BLAKE3 (`AKG:ONTO:INVARIANT-SNAPSHOT:v1\0`) produz identidade independente da ordem de entrada do chamador e reproduzida por encoder Python independente nos testes de vetores.
+- **Incertezas declaradas:** não há garantia de equivalência bit a bit do posterior EM entre arquiteturas/toolchains distintas, nem armazenamento *content-addressed*, retenção ou executor de replay implementados nesta etapa.
+
+## Tensões / Paradoxos Aceitos
+
+- **Escopo restrito e honesto (`arkhe-invariant-snapshot-v1`) vs. completude do grafo constitucional:** aceitamos congelar primeiro a identidade verificável da coleção de invariantes sem arestas/cobertura, assumindo a necessidade de novo perfil/domínio quando a Frente B (`ConstitutionGraph` completo) for especificada.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** divergência de bytes canônicos ou digests entre implementações independentes para o mesmo conjunto de invariantes, ou necessidade de representar arestas/cobertura tipadas no snapshot de produção.
+- **Gatilho de revisão:** início da especificação da Frente B (`ConstitutionGraph` com arestas/cobertura), introdução de armazenamento *content-addressed* de snapshots, ou revisão semestral em `2027-06-30`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Governança & Canonicalização (`governance/arkhe-governance` e `kernel/arkhe-core`), com revisão semestral.
+
 ## Validação
 
 Oito testes de integração cobrem permutação, todos os campos do invariante,
