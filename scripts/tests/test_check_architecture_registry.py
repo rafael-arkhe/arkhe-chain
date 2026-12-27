@@ -2328,6 +2328,279 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         self.assertEqual(tcb_spec["canonical_path"], "verification/crates/photonic-h5-verifier")
         self.assertEqual(tcb_spec["trust_tier"], "core-tcb")
 
+    def test_constitutional_manifest_accepts_legitimate_arkhe_core_descendant(self) -> None:
+        """Aceita rev de arkhe-core descendente legítimo de min_arkhe_core_rev via ancestralidade Git."""
+        git_env = {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            canonical_root = tmp_path / "arkhe-chain"
+            canonical_root.mkdir()
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "init", "-b", "main"],
+                check=True,
+                capture_output=True,
+            )
+            (canonical_root / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "add", "README.md"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "commit", "-m", "base"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            min_core_rev = subprocess.check_output(
+                ["git", "-C", str(canonical_root), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            (canonical_root / "README.md").write_text("descendant\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "add", "README.md"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "commit", "-m", "descendant"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            descendant_rev = subprocess.check_output(
+                ["git", "-C", str(canonical_root), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            consumer_root = tmp_path / "arkhe-solana"
+            consumer_root.mkdir()
+            (consumer_root / "Cargo.toml").write_text(
+                '[package]\nname = "consumer"\nversion = "0.1.0"\n\n'
+                "[dependencies]\n"
+                'arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", '
+                f'rev = "{descendant_rev}" }}\n',
+                encoding="utf-8",
+            )
+
+            registry = {
+                "constitutional_manifest": {
+                    "version": "1.0.0",
+                    "canonical_repo": "rafael-arkhe/arkhe-chain",
+                    "canonical_path": "formal/constitutional_invariants.json",
+                    "sha256": "a" * 64,
+                    "min_arkhe_core_rev": min_core_rev,
+                }
+            }
+
+            # 1. Aceitação via ancestry_checker explícito (is_ancestor(min_core_rev, rev) == True).
+            calls: list[tuple[str, str]] = []
+
+            def _fake_is_ancestor(ancestor_rev: str, rev: str) -> bool:
+                calls.append((ancestor_rev, rev))
+                return ancestor_rev == min_core_rev and rev == descendant_rev
+
+            errors_checker = check_architecture_registry.validate_constitutional_manifest(
+                consumer_root,
+                "rafael-arkhe/arkhe-solana",
+                registry,
+                ancestry_checker=_fake_is_ancestor,
+            )
+            self.assertEqual(errors_checker, [], msg=errors_checker)
+            self.assertEqual(calls, [(min_core_rev, descendant_rev)])
+
+            # 2. Aceitação via repositório Git canônico real em known_repo_roots.
+            errors_git = check_architecture_registry.validate_constitutional_manifest(
+                consumer_root,
+                "rafael-arkhe/arkhe-solana",
+                registry,
+                known_repo_roots={"rafael-arkhe/arkhe-chain": canonical_root},
+            )
+            self.assertEqual(errors_git, [], msg=errors_git)
+
+    def test_constitutional_manifest_rejects_non_descendant_arkhe_core_rev_fail_closed(
+        self,
+    ) -> None:
+        """Rejeita fail-closed rev que não é descendente de min_arkhe_core_rev ou sem repositório canônico."""
+        git_env = {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            canonical_root = tmp_path / "arkhe-chain"
+            canonical_root.mkdir()
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "init", "-b", "main"],
+                check=True,
+                capture_output=True,
+            )
+            (canonical_root / "README.md").write_text("older\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "add", "README.md"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "commit", "-m", "older"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            older_rev = subprocess.check_output(
+                ["git", "-C", str(canonical_root), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            (canonical_root / "README.md").write_text("min\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "add", "README.md"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(canonical_root), "commit", "-m", "min"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            min_core_rev = subprocess.check_output(
+                ["git", "-C", str(canonical_root), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            unknown_rev = "deadbeef" * 5
+            registry = {
+                "constitutional_manifest": {
+                    "version": "1.0.0",
+                    "canonical_repo": "rafael-arkhe/arkhe-chain",
+                    "canonical_path": "formal/constitutional_invariants.json",
+                    "sha256": "a" * 64,
+                    "min_arkhe_core_rev": min_core_rev,
+                }
+            }
+
+            for label, bad_rev in (("obsoleto", older_rev), ("inexistente", unknown_rev)):
+                with self.subTest(case=label):
+                    consumer_root = tmp_path / f"consumer-{label}"
+                    consumer_root.mkdir()
+                    (consumer_root / "Cargo.toml").write_text(
+                        '[package]\nname = "consumer"\nversion = "0.1.0"\n\n'
+                        "[dependencies]\n"
+                        'arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", '
+                        f'rev = "{bad_rev}" }}\n',
+                        encoding="utf-8",
+                    )
+
+                    # 1. Rejeição fail-closed via git merge-base --is-ancestor real.
+                    errors_git = check_architecture_registry.validate_constitutional_manifest(
+                        consumer_root,
+                        "rafael-arkhe/arkhe-solana",
+                        registry,
+                        known_repo_roots={"rafael-arkhe/arkhe-chain": canonical_root},
+                    )
+                    self.assertTrue(
+                        any(
+                            "pino obsoleto ou divergente de arkhe-core" in err for err in errors_git
+                        ),
+                        msg=errors_git,
+                    )
+
+                    # 2. Rejeição fail-closed via ancestry_checker retornando False.
+                    errors_checker = check_architecture_registry.validate_constitutional_manifest(
+                        consumer_root,
+                        "rafael-arkhe/arkhe-solana",
+                        registry,
+                        ancestry_checker=lambda _a, _b: False,
+                    )
+                    self.assertTrue(
+                        any(
+                            "pino obsoleto ou divergente de arkhe-core" in err
+                            for err in errors_checker
+                        ),
+                        msg=errors_checker,
+                    )
+
+                    # 3. Fallback estrito para allowed_revs quando repositório canônico local não é fornecido.
+                    errors_fallback = check_architecture_registry.validate_constitutional_manifest(
+                        consumer_root,
+                        "rafael-arkhe/arkhe-solana",
+                        registry,
+                    )
+                    self.assertTrue(
+                        any(
+                            "pino obsoleto ou divergente de arkhe-core" in err
+                            for err in errors_fallback
+                        ),
+                        msg=errors_fallback,
+                    )
+
+    def test_constitutional_manifest_allows_converged_arkhe_core_rev_and_rejects_invalid_sha(
+        self,
+    ) -> None:
+        """Aceita rev convergido de arkhe-core (483459d8...), preserva legado (ed9f2a49...) e rejeita SHA inválido."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+
+        def _manifest_with_rev(rev: str) -> list[tuple[str, str, dict]]:
+            return [
+                (
+                    "workspace-root",
+                    ".",
+                    {
+                        "workspace": {
+                            "dependencies": {
+                                "arkhe-core": {
+                                    "git": "https://github.com/rafael-arkhe/arkhe-chain",
+                                    "rev": rev,
+                                }
+                            }
+                        }
+                    },
+                )
+            ]
+
+        converged_errors = check_architecture_registry.validate_constitutional_manifest(
+            ROOT,
+            "rafael-arkhe/arkhe-os",
+            registry,
+            parsed_manifests=_manifest_with_rev("483459d8d339cf4cbb31b023bcc44213671b56ab"),
+        )
+        self.assertEqual(converged_errors, [], msg=converged_errors)
+
+        arkhe_os_errors = check_architecture_registry.validate_constitutional_manifest(
+            ROOT,
+            "rafael-arkhe/arkhe-os",
+            registry,
+            parsed_manifests=_manifest_with_rev("ed9f2a4918998b196b3b2b1ad0be9043c8968412"),
+        )
+        self.assertEqual(arkhe_os_errors, [], msg=arkhe_os_errors)
+
+        divergent_errors = check_architecture_registry.validate_constitutional_manifest(
+            ROOT,
+            "rafael-arkhe/arkhe-os",
+            registry,
+            parsed_manifests=_manifest_with_rev("0000000000000000000000000000000000000000"),
+        )
+        self.assertTrue(
+            any("pino obsoleto ou divergente de arkhe-core" in err for err in divergent_errors),
+            msg=divergent_errors,
+        )
+
+        malformed_errors = check_architecture_registry.validate_constitutional_manifest(
+            ROOT,
+            "rafael-arkhe/arkhe-os",
+            registry,
+            parsed_manifests=_manifest_with_rev("not-a-valid-sha"),
+        )
+        self.assertTrue(
+            any("deve fixar 'rev' Git completo de 40 hex" in err for err in malformed_errors),
+            msg=malformed_errors,
+        )
+
 
 def test_aaca_canonical_contracts_have_single_definition() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
