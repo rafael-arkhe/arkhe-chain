@@ -182,6 +182,8 @@ struct BlockManager : public deepinfer::Lockable {
 
     void unlock() { unlock_(); }
 
+    int unlock_nothrow() noexcept { return unlock_nothrow_(); }
+
     int num_blocks;
     Blocks blocks;
 };
