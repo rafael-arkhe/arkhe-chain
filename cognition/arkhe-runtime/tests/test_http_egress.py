@@ -30,26 +30,19 @@ def _start_test_server() -> tuple[HTTPServer, str, list[dict[str, Any]], list[st
             del format, args
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/rpc-dup-and-nan":
-                body = b'{"jsonrpc":"2.0","id":1,"result":"0x00","result":"0x01","gas":NaN}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            if self.path == "/rpc-dup-only":
-                body = b'{"jsonrpc":"2.0","id":1,"result":"0x00","result":"0x01"}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            if self.path == "/rpc-nan-only":
-                body = b'{"jsonrpc":"2.0","id":1,"result":"0x01","gas":NaN}'
+            routes: dict[str, bytes] = {
+                "/ok": b'{"status":"admitted","ok":true}',
+                "/dup-keys": b'{"a":1,"a":2}',
+                "/nfc-collision": b'{"caf\\u00e9":1,"cafe\\u0301":2}',
+                "/nan": b'{"metric": NaN}',
+                "/inf": b'{"metric": Infinity}',
+                "/neg-inf": b'{"metric": -Infinity}',
+                "/rpc-dup-and-nan": b'{"jsonrpc":"2.0","id":1,"result":"0x00","result":"0x01","gas":NaN}',
+                "/rpc-dup-only": b'{"jsonrpc":"2.0","id":1,"result":"0x00","result":"0x01"}',
+                "/rpc-nan-only": b'{"jsonrpc":"2.0","id":1,"result":"0x01","gas":NaN}',
+            }
+            if self.path in routes:
+                body = routes[self.path]
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -134,17 +127,16 @@ def _start_test_server() -> tuple[HTTPServer, str, list[dict[str, Any]], list[st
                 self.wfile.write(body)
                 return
 
-            if self.path == "/dup-key-and-nan-response":
-                body = b'{"ok":false,"ok":true,"score":NaN}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            if self.path == "/dup-key-response":
-                body = b'{"ok":false,"ok":true}'
+            post_f01_routes: dict[str, bytes] = {
+                "/dup-key-and-nan-response": b'{"ok":false,"ok":true,"score":NaN}',
+                "/dup-key-response": b'{"ok":false,"ok":true}',
+                "/dup-keys": b'{"status":"admitted","status":"rejected"}',
+                "/nfc-collision": b'{"caf\\u00e9":1,"cafe\\u0301":2}',
+                "/nan-response": b'{"score": NaN}',
+                "/inf-response": b'{"score": Infinity}',
+            }
+            if self.path in post_f01_routes:
+                body = post_f01_routes[self.path]
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -239,29 +231,58 @@ def test_post_bounded_json_object_blocks_redirects_oversized_and_bad_responses()
 
 
 def test_fetch_bounded_json_rejects_duplicate_keys_and_nan() -> None:
-    """Falha fechada sob F0.1 ao receber chave duplicada ou NaN em `fetch_bounded_json`."""
+    """Contrato F0.1: fetch_bounded_json rejeita chaves duplicadas, colisão NFC e NaN/Infinity."""
     server, base_url, _, _ = _start_test_server()
     try:
-        for path in ("/rpc-dup-and-nan", "/rpc-dup-only", "/rpc-nan-only"):
+        assert fetch_bounded_json(f"{base_url}/ok", timeout_secs=2.0) == {
+            "status": "admitted",
+            "ok": True,
+        }
+        for bad_path in (
+            "/dup-keys",
+            "/nfc-collision",
+            "/nan",
+            "/inf",
+            "/neg-inf",
+            "/rpc-dup-and-nan",
+            "/rpc-dup-only",
+            "/rpc-nan-only",
+        ):
             with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
-                fetch_bounded_json(f"{base_url}{path}", timeout_secs=2.0)
+                fetch_bounded_json(f"{base_url}{bad_path}", timeout_secs=2.0)
     finally:
         server.shutdown()
         server.server_close()
 
 
 def test_post_bounded_json_object_rejects_nan_request_and_duplicate_key_response() -> None:
-    """Falha fechada sob F0.1 para payload com NaN/Infinity e resposta com chave duplicada/NaN."""
+    """Contrato F0.1: post_bounded_json_object rejeita NaN/Inf na requisição e resposta ambígua."""
     server, base_url, received, _ = _start_test_server()
     try:
-        for bad_payload in ({"val": float("nan")}, {"val": float("inf")}, {"val": float("-inf")}):
+        for bad_value in (float("nan"), float("inf"), float("-inf")):
             with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
-                post_bounded_json_object(f"{base_url}/ok", bad_payload, timeout_secs=2.0)
+                post_bounded_json_object(
+                    f"{base_url}/ok",
+                    {"metric": bad_value},
+                    timeout_secs=2.0,
+                )
+        # Rejeição deve ocorrer antes de qualquer envio de rede.
         assert received == []
 
-        for path in ("/dup-key-and-nan-response", "/dup-key-response"):
+        for bad_path in (
+            "/dup-keys",
+            "/nfc-collision",
+            "/nan-response",
+            "/inf-response",
+            "/dup-key-and-nan-response",
+            "/dup-key-response",
+        ):
             with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
-                post_bounded_json_object(f"{base_url}{path}", {"ping": True}, timeout_secs=2.0)
+                post_bounded_json_object(
+                    f"{base_url}{bad_path}",
+                    {"ping": True},
+                    timeout_secs=2.0,
+                )
     finally:
         server.shutdown()
         server.server_close()

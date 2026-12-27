@@ -4879,7 +4879,7 @@ def test_orchestrator_decide_rejects_lgpd_tombstoned_belief_premise(tmp_path):
 
 
 def test_bridge_worker_main_rejects_duplicate_keys_and_nan_stdin(monkeypatch) -> None:
-    """Falha fechada sob F0.1 no IPC `bridge_worker.main()` para chaves duplicadas e `NaN`."""
+    """Contrato F0.1: bridge_worker.main() rejeita chaves duplicadas, colisão NFC e NaN/Infinity."""
     import io
     import os
     import subprocess
@@ -4887,7 +4887,27 @@ def test_bridge_worker_main_rejects_duplicate_keys_and_nan_stdin(monkeypatch) ->
     from pathlib import Path
 
     from arkhe_runtime import bridge_worker
+    from arkhe_runtime.experiment_contract import strict_json_loads
 
+    monkeypatch.setattr(bridge_worker, "_apply_cpu_limit", lambda: None)
+
+    def _run_main(raw_stdin: str) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        monkeypatch.setattr(sys, "stdin", io.StringIO(raw_stdin))
+        monkeypatch.setattr(sys, "stdout", out_buf)
+        monkeypatch.setattr(sys, "stderr", err_buf)
+        rc = bridge_worker.main()
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    # 1) Entrada nominal válida produz resposta JSON canônica parseável via strict_json_loads.
+    rc_ok, out_ok, err_ok = _run_main(json.dumps({"telemetry": NOMINAL}, allow_nan=False))
+    assert rc_ok == 0
+    assert err_ok == ""
+    parsed_ok = strict_json_loads(out_ok)
+    assert parsed_ok["l4_gate"]["allowed"] is True
+
+    # 2) Subprocesso real rejeita chaves duplicadas e NaN/Infinity em stdin com rc=1 e stdout vazio.
     runtime_dir = str(Path(__file__).resolve().parents[1])
     env = dict(os.environ)
     env["ARKHE_BRIDGE_CPU_LIMIT_SECS"] = "10"
@@ -4895,13 +4915,11 @@ def test_bridge_worker_main_rejects_duplicate_keys_and_nan_stdin(monkeypatch) ->
     env["PYTHONPATH"] = (
         f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
     )
-
-    malicious_inputs = (
+    for raw_stdin in (
         '{"op":"propose","op":"snapshot_layers","telemetry":{"cpu_usage":35.0,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}',
         '{"op":"snapshot_layers","telemetry":{"cpu_usage":NaN,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}',
         '{"op":"propose","op":"snapshot_layers","telemetry":{"cpu_usage":Infinity}}',
-    )
-    for raw_stdin in malicious_inputs:
+    ):
         proc = subprocess.run(
             [sys.executable, "-m", "arkhe_runtime.bridge_worker"],
             input=raw_stdin,
@@ -4915,8 +4933,7 @@ def test_bridge_worker_main_rejects_duplicate_keys_and_nan_stdin(monkeypatch) ->
         assert proc.stdout == ""
         assert "bridge_worker error:" in proc.stderr
 
-    # Garante também que nenhum handler é despachado quando o stdin viola F0.1
-    # e que uma resposta com NaN falha fechado na serialização de saída.
+    # 3) Entradas ambíguas/não finitas em stdin falham fechado sem despachar nenhum handler.
     dispatched: list[dict] = []
 
     def _spy_handle_request(payload: dict) -> dict:
@@ -4924,24 +4941,25 @@ def test_bridge_worker_main_rejects_duplicate_keys_and_nan_stdin(monkeypatch) ->
         return {"score": float("nan")}
 
     monkeypatch.setattr(bridge_worker, "handle_request", _spy_handle_request)
-    monkeypatch.setattr(bridge_worker, "_apply_cpu_limit", lambda: None)
 
-    stderr_dup = io.StringIO()
-    stdout_dup = io.StringIO()
-    monkeypatch.setattr(sys, "stdin", io.StringIO('{"op":"propose","op":"snapshot_layers"}'))
-    monkeypatch.setattr(sys, "stdout", stdout_dup)
-    monkeypatch.setattr(sys, "stderr", stderr_dup)
-    assert bridge_worker.main() == 1
+    bad_inputs = (
+        '{"op":"propose","op":"propose","telemetry":{"cpu_usage":35.0}}',
+        '{"telemetry":{"cpu_usage":35.0,"cpu_usage":99.0}}',
+        '{"caf\\u00e9":1,"cafe\\u0301":2}',
+        '{"telemetry":{"cpu_usage":NaN}}',
+        '{"telemetry":{"cpu_usage":Infinity}}',
+        '{"telemetry":{"cpu_usage":-Infinity}}',
+    )
+    for bad_raw in bad_inputs:
+        rc, out, err = _run_main(bad_raw)
+        assert rc == 1, f"Esperado rc=1 para entrada F0.1 inválida: {bad_raw!r}"
+        assert out == ""
+        assert "bridge_worker error:" in err
     assert dispatched == []
-    assert stdout_dup.getvalue() == ""
-    assert "bridge_worker error:" in stderr_dup.getvalue()
 
-    stderr_nan_out = io.StringIO()
-    stdout_nan_out = io.StringIO()
-    monkeypatch.setattr(sys, "stdin", io.StringIO('{"op":"propose"}'))
-    monkeypatch.setattr(sys, "stdout", stdout_nan_out)
-    monkeypatch.setattr(sys, "stderr", stderr_nan_out)
-    assert bridge_worker.main() == 1
+    # 4) Resposta contendo float não finito também falha fechado na serialização de saída.
+    rc_nan, out_nan, err_nan = _run_main('{"op":"propose"}')
+    assert rc_nan == 1
     assert len(dispatched) == 1
-    assert stdout_nan_out.getvalue() == ""
-    assert "bridge_worker error:" in stderr_nan_out.getvalue()
+    assert out_nan == ""
+    assert "bridge_worker error:" in err_nan

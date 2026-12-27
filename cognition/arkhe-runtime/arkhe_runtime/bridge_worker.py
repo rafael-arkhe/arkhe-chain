@@ -7,7 +7,6 @@ applies RLIMIT_CPU to bound worst-case CPU consumption.
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 
@@ -120,7 +119,7 @@ def _handle_propose_rsi_jax(
     if not isinstance(scenario_metadata, dict):
         scenario_metadata = {}
 
-    scenario_bytes = json.dumps(
+    scenario_bytes = jcs_canonical_bytes(
         {
             "cpu_usage": cpu_usage,
             "network_latency": network_latency,
@@ -129,10 +128,8 @@ def _handle_propose_rsi_jax(
             "external_goal": external_goal,
             "scenario_id": scenario_id,
             "scenario_metadata": scenario_metadata,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+        }
+    )
 
     forecast, world_record = world_model_simulate(scenario_bytes)
     worker_record = build_worker_execution_record(
@@ -439,7 +436,7 @@ def _handle_verify_rsi_evidence(payload: dict) -> dict:
     if isinstance(bundle, str):
         bundle_json = bundle
     elif isinstance(bundle, dict):
-        bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+        bundle_json = jcs_canonical_bytes(bundle).decode("utf-8")
     else:
         raise ValueError("bundle must be a JSON object or string")
 
@@ -508,11 +505,11 @@ def main() -> int:
         if not isinstance(payload, dict):
             raise ValueError("request must be a JSON object")
         response = handle_request(payload)
-        encoded = jcs_canonical_bytes(response).decode("utf-8")
+        encoded_response = jcs_canonical_bytes(response).decode("utf-8")
     except Exception as exc:
         sys.stderr.write(f"bridge_worker error: {exc}\n")
         return 1
-    sys.stdout.write(encoded)
+    sys.stdout.write(encoded_response)
     sys.stdout.flush()
     return 0
 
