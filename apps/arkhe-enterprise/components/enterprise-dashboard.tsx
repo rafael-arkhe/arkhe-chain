@@ -21,9 +21,14 @@ import { api } from '@intra/lib/client';
 import type { Dashboard, Document, User } from '@intra/lib/types';
 import { stateNames } from '@intra/lib/types';
 import {
+  ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
   describeEvidenceVerdict,
+  formatEnterpriseError,
   formatProfileStatusNote,
+  resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
+  type EnterpriseDashboardQueryState,
+  type EnterpriseDashboardViewState,
   type EvidenceDialogQueryState,
   type EvidenceDialogViewState,
   type EvidenceVerdictPresentation,
@@ -34,9 +39,13 @@ import { useEnterprise, useVocabulary } from './enterprise-context';
 import { PersonaFocus } from './enterprise-persona-focus';
 
 export {
+  ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
   describeEvidenceVerdict,
   formatProfileStatusNote,
+  resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
+  type EnterpriseDashboardQueryState,
+  type EnterpriseDashboardViewState,
   type EvidenceDialogQueryState,
   type EvidenceDialogViewState,
   type EvidenceVerdictPresentation,
@@ -217,11 +226,37 @@ export function EnterpriseDashboard() {
   const [selected, setSelected] = useState<Document | null>(null);
 
   const value = dashboard.data;
+  const viewState = resolveEnterpriseDashboardViewState(dashboard);
+  const dashboardErrorMessage = dashboard.isError
+    ? formatEnterpriseError(dashboard.error, ENTERPRISE_DASHBOARD_ERROR_FALLBACK)
+    : null;
   const sector = data.profile?.sectorSnapshot;
   const published = value?.counts.published || 0;
   const total = value?.counts.documents || 0;
   const coverage = total ? Math.round((published / total) * 100) : 0;
   const metrics = [value?.counts.pending, value?.counts.published, value?.counts.documents];
+  const auditIntegrityLabel =
+    viewState === 'loading'
+      ? 'Consultando…'
+      : viewState === 'error'
+        ? 'Indisponível'
+        : value?.auditIntegrity
+          ? 'Íntegra'
+          : 'Falha detectada';
+  const rekorLabel =
+    viewState === 'loading'
+      ? 'Consultando…'
+      : viewState === 'error'
+        ? 'Indisponível'
+        : value?.rekorConfigured
+          ? 'Configurado'
+          : 'Não configurado';
+  const coverageSummary =
+    viewState === 'loading'
+      ? 'Aguardando dados'
+      : viewState === 'error'
+        ? 'Indisponível'
+        : `${published} de ${total} documentos`;
 
   return (
     <>
@@ -252,9 +287,10 @@ export function EnterpriseDashboard() {
 
       {dashboard.isError ? (
         <div className="ent-alert" role="alert">
-          {dashboard.error?.message?.trim() || 'Não foi possível carregar os dados do painel.'}
+          <p>{dashboardErrorMessage}</p>
           <button
             type="button"
+            className="ent-button secondary"
             disabled={dashboard.isFetching}
             onClick={() => void dashboard.refetch()}
           >
@@ -303,27 +339,13 @@ export function EnterpriseDashboard() {
             <span className="ent-eyebrow">INTEGRIDADE DA TRILHA LOCAL</span>
             <strong className={value?.auditIntegrity ? 'ent-big' : 'ent-label'}>
               <ShieldCheck size={15} aria-hidden="true" />
-              {value
-                ? value.auditIntegrity
-                  ? 'Íntegra'
-                  : 'Falha detectada'
-                : dashboard.isError
-                  ? 'Indisponível'
-                  : 'Consultando…'}
+              {auditIntegrityLabel}
             </strong>
           </div>
           <p>Consistência do encadeamento de eventos da aplicação.</p>
           <div className="ent-service">
             <span>Rekor</span>
-            <b>
-              {value
-                ? value.rekorConfigured
-                  ? 'Configurado'
-                  : 'Não configurado'
-                : dashboard.isError
-                  ? 'Indisponível'
-                  : 'Consultando…'}
-            </b>
+            <b>{rekorLabel}</b>
           </div>
           <div className="ent-service">
             <span>Cadastro CNPJ</span>
@@ -346,7 +368,7 @@ export function EnterpriseDashboard() {
         </div>
       </section>
 
-      <div className="ent-metrics" aria-busy={dashboard.isPending}>
+      <div className="ent-metrics" aria-busy={viewState === 'loading'}>
         {persona.widgets.map((label, index) => (
           <section key={label} className="ent-panel ent-metric">
             <span>{label}</span>
@@ -371,18 +393,40 @@ export function EnterpriseDashboard() {
               <ArrowRight size={14} />
             </a>
           </div>
-          {dashboard.isPending ? (
+          {viewState === 'loading' ? (
             <p role="status">Carregando registros…</p>
-          ) : dashboard.isError ? (
+          ) : viewState === 'error' ? (
             <div className="ent-empty">
               <Fingerprint size={36} aria-hidden="true" />
               <h3>Não foi possível carregar os registros</h3>
-              <p>
-                {dashboard.error?.message?.trim() ||
-                  'A consulta dos registros recentes falhou. Tente novamente para atualizar o painel.'}
-              </p>
+              <p>{dashboardErrorMessage}</p>
+              <button
+                type="button"
+                className="ent-button secondary"
+                disabled={dashboard.isFetching}
+                onClick={() => void dashboard.refetch()}
+              >
+                {dashboard.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+              </button>
             </div>
-          ) : value?.documents.length ? (
+          ) : viewState === 'empty' ? (
+            <div className="ent-empty">
+              <Fingerprint size={36} />
+              <h3>O primeiro registro começa aqui</h3>
+              <p>Sua biblioteca aparecerá aqui conforme os documentos forem criados.</p>
+              <a
+                className="ent-button secondary"
+                href={
+                  user.data?.role === 'author'
+                    ? `${urls.core}/documentos/novo`
+                    : `${urls.core}/documentos`
+                }
+              >
+                Abrir documentos
+                <ArrowRight size={16} />
+              </a>
+            </div>
+          ) : value ? (
             <div className="ent-records">
               {value.documents.slice(0, 6).map(doc => (
                 <article key={doc.id} className="ent-record">
@@ -418,24 +462,7 @@ export function EnterpriseDashboard() {
                 </article>
               ))}
             </div>
-          ) : (
-            <div className="ent-empty">
-              <Fingerprint size={36} />
-              <h3>O primeiro registro começa aqui</h3>
-              <p>Sua biblioteca aparecerá aqui conforme os documentos forem criados.</p>
-              <a
-                className="ent-button secondary"
-                href={
-                  user.data?.role === 'author'
-                    ? `${urls.core}/documentos/novo`
-                    : `${urls.core}/documentos`
-                }
-              >
-                Abrir documentos
-                <ArrowRight size={16} />
-              </a>
-            </div>
-          )}
+          ) : null}
         </div>
 
         <aside>
@@ -448,13 +475,7 @@ export function EnterpriseDashboard() {
             </div>
             <div className="ent-coverage">
               <strong>{value ? `${coverage}%` : '—'}</strong>
-              <span>
-                {value
-                  ? `${published} de ${total} documentos`
-                  : dashboard.isError
-                    ? 'Indisponível'
-                    : 'Aguardando dados'}
-              </span>
+              <span>{coverageSummary}</span>
             </div>
             <progress
               value={value ? coverage : undefined}

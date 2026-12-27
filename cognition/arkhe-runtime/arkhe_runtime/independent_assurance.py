@@ -6449,7 +6449,12 @@ def evaluate_model_promotion_assurance_gate(
 
 @dataclass(frozen=True)
 class PretrainingPromotionBundle:
-    """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`."""
+    """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`.
+
+    Contrato ARCH-G2: `permutation_composition_status` (IN_CLASS ou OUT_OF_CLASS) e
+    `permutation_composition_digest` devem ser declarados explicitamente; `None` é rejeitado
+    em modo fail-closed para todas as classes de expressividade (`TC0`, `NC1`, `HYBRID_EXPLICIT_STATE`).
+    """
 
     f1_experiment_hash: str
     isoflop_forecast_id: str
@@ -6904,9 +6909,10 @@ def _validate_arch_g1_bundle_fields(
     expressivity_class: ExpressivityClass | str | None,
     uses_external_tools: bool,
     uses_external_memory: bool,
+    arch_g1_digest: str | None,
+    architecture_family: str | None = None,
     uses_explicit_state_scratchpad: bool = False,
     external_capabilities: Sequence[str] = (),
-    arch_g1_digest: str | None,
     expected_expressivity_class: ExpressivityClass | str | None = None,
     expected_arch_g1_digest: str | None = None,
 ) -> tuple[ExpressivityClass | None, str | None, list[str]]:
@@ -6918,6 +6924,7 @@ def _validate_arch_g1_bundle_fields(
     try:
         parsed_class = validate_expressivity_class_arch_g1(
             expressivity_class=expressivity_class,
+            architecture_family=architecture_family,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
@@ -6930,6 +6937,7 @@ def _validate_arch_g1_bundle_fields(
             arch_reasons.append(REASON_ARCH_G1_OUT_OF_CLASS_REJECTED)
         computed_digest = compute_arch_g1_digest(
             expressivity_class=parsed_class,
+            architecture_family=architecture_family,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
@@ -7009,16 +7017,15 @@ def _validate_arch_g2_bundle_fields(
                 arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     clean_status: str | None = None
-    if permutation_composition_status is not None:
-        if (
-            not isinstance(permutation_composition_status, str)
-            or not permutation_composition_status.strip()
-        ):
+    if (
+        not isinstance(permutation_composition_status, str)
+        or not permutation_composition_status.strip()
+    ):
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+    else:
+        clean_status = permutation_composition_status.strip().upper()
+        if clean_status not in ALLOWED_PERMUTATION_DECLARED_STATUSES:
             arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
-        else:
-            clean_status = permutation_composition_status.strip().upper()
-            if clean_status not in ALLOWED_PERMUTATION_DECLARED_STATUSES:
-                arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     # Consistência teórica entre expressivity_class (ARCH-G1) e status S5 (ARCH-G2)
     if (
@@ -7279,6 +7286,7 @@ def verify_pretraining_promotion_eligibility(
     bundle_expressivity_class, bundle_computed_arch_g1_digest, arch_g1_reasons = (
         _validate_arch_g1_bundle_fields(
             expressivity_class=bundle.expressivity_class,
+            architecture_family=bundle.architecture_family,
             uses_external_tools=bundle.uses_external_tools,
             uses_external_memory=bundle.uses_external_memory,
             uses_explicit_state_scratchpad=bundle.uses_explicit_state_scratchpad,
@@ -8296,6 +8304,8 @@ class FineTuningPromotionBundle:
     s5_permutation_verdict: S5PermutationVerdict | None = None
     out_of_class_declared: bool = False
     negative_boundary_cases: tuple[NegativeBoundaryCase, ...] = ()
+    permutation_composition_status: str | None = None
+    permutation_composition_digest: str | None = None
     expressivity_class: ExpressivityClass | str | None = None
     generalization_hypothesis_digest: str | None = None
     generalization_gate_passed: bool = False
@@ -8379,6 +8389,14 @@ class FineTuningPromotionBundle:
                 )
                 for case in self.negative_boundary_cases
             ]
+        if self.permutation_composition_status is not None:
+            payload["permutation_composition_status"] = (
+                str(self.permutation_composition_status).strip().upper()
+            )
+        if self.permutation_composition_digest is not None:
+            payload["permutation_composition_digest"] = (
+                str(self.permutation_composition_digest).strip().lower()
+            )
         if self.expressivity_class is not None:
             payload["expressivity_class"] = (
                 self.expressivity_class.value
@@ -8454,6 +8472,7 @@ class FineTuningPromotionBundle:
         mup_evidence_digest: str,
         isoflop_forecast_id: str | None = None,
         expressivity_class: ExpressivityClass | str | None = None,
+        architecture_family: str | None = None,
         uses_external_tools: bool = False,
         uses_external_memory: bool = False,
         uses_explicit_state_scratchpad: bool = False,
@@ -8493,6 +8512,16 @@ class FineTuningPromotionBundle:
             if versioned_data_card_digest is not None
             else self.versioned_data_card_digest
         )
+        resolved_perm_status = (
+            permutation_composition_status
+            if permutation_composition_status is not None
+            else self.permutation_composition_status
+        )
+        resolved_perm_digest = (
+            permutation_composition_digest
+            if permutation_composition_digest is not None
+            else self.permutation_composition_digest
+        )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
             isoflop_forecast_id=isoflop_forecast_id or f"finetune-{forecast_suffix}",
@@ -8510,13 +8539,14 @@ class FineTuningPromotionBundle:
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
             expressivity_class=resolved_expressivity,
+            architecture_family=architecture_family,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
             external_capabilities=tuple(external_capabilities),
             arch_g1_digest=arch_g1_digest,
-            permutation_composition_status=permutation_composition_status,
-            permutation_composition_digest=permutation_composition_digest,
+            permutation_composition_status=resolved_perm_status,
+            permutation_composition_digest=resolved_perm_digest,
             negative_boundary_digest=negative_boundary_digest,
             generalization_hypothesis_digest=resolved_gen_digest,
             generalization_gate_passed=resolved_gen_passed,

@@ -19,13 +19,16 @@ Verifica de forma fail-closed (usando exclusivamente stdlib Python 3.12 / `unitt
 
 from __future__ import annotations
 
+import json
 import re
+import sys
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCS_SPECS_DIR = REPO_ROOT / "docs" / "specs"
 SPEC_PATH = DOCS_SPECS_DIR / "AACA-ASI-DB-ARCH-CANONICAL.md"
+RUST_DB_T_MAPPING_PATH = REPO_ROOT / "config" / "rust-db-t-mapping.json"
 
 EXPECTED_DB_ASI_INVARIANT_COUNT = 15
 EXPECTED_O0_ROW_COUNT = 15
@@ -37,66 +40,6 @@ EXPECTED_PROTOCOL_COUNT = 32  # DB-T01..DB-T31 (31) + DB-T14b (1)
 EXPECTED_RECOVERY_LEVELS = 3
 
 VALID_ACVR_CELL_CODES: frozenset[str] = frozenset({"P", "S", "—"})
-
-EXPECTED_DB_ASI_CANONICAL_NAMES: dict[str, str] = {
-    "DB-ASI-I01": "Ordered Index Integrity",
-    "DB-ASI-I02": "LSM Visibility Integrity",
-    "DB-ASI-I03": "WAL Durability",
-    "DB-ASI-I04": "Snapshot Consistency",
-    "DB-ASI-I05": "Index–Table Equivalence",
-    "DB-ASI-I06": "Cache Coherence",
-    "DB-ASI-I07": "ACID Contract",
-    "DB-ASI-I08": "Isolation Correctness",
-    "DB-ASI-I09": "Lock Safety",
-    "DB-ASI-I10": "Query Semantic Integrity",
-    "DB-ASI-I11": "Replication Consistency",
-    "DB-ASI-I12": "Partition Ownership",
-    "DB-ASI-I13": "Recovery Correctness",
-    "DB-ASI-I14": "Probabilistic Filter Safety",
-    "DB-ASI-I15": "Reclamation Safety",
-}
-
-EXPECTED_EXPANDED_THREAT_KEYWORDS: dict[str, str] = {
-    "TM-DB-16": "bizantin",
-    "TM-DB-17": "credencia",
-    "TM-DB-18": "hardware",
-    "TM-DB-19": "relógio",
-    "TM-DB-20": "partições de rede",
-    "TM-DB-21": "operadores privilegiados",
-}
-
-EXPECTED_ACVR_DOMAINS: tuple[str, ...] = (
-    "VRAM",
-    "KV Cache",
-    "Prefill / Decode",
-    "Continuous Batching",
-    "Prefix Cache",
-    "Speculative Decoding",
-    "Disaggregated Serving",
-    "Quantization",
-    "Inference Engines",
-    "Latency",
-    "Parallelism",
-    "Utilization",
-    "Autoscaling",
-    "Cold Starts",
-    "Scheduling",
-    "Resource Sharing",
-    "DDP / FSDP",
-    "LoRA / QLoRA",
-    "NCCL",
-    "Checkpointing",
-    "Model Formats",
-    "Retrieval",
-    "AI Gateway",
-    "Fallbacks",
-    "Retries",
-    "Load Testing",
-    "Observability",
-    "Evals CI/CD",
-    "Secrets",
-    "Unit Economics",
-)
 
 FORBIDDEN_PLACEHOLDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("todo_tbd_fixme_marker", re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b")),
@@ -352,14 +295,9 @@ def validate_aaca_asi_db_arch_canonical_spec(spec_text: str) -> list[str]:
         if len(row) < 6:
             violations.append(f"invariante {row[0]} com colunas incompletas")
             continue
-        inv_id, inv_name, predicate, authority, blocking, status = row[:6]
+        inv_id, _name, predicate, authority, blocking, status = row[:6]
         if not predicate or not authority or not blocking or status != "`CLOSED`":
             violations.append(f"invariante {inv_id} incompleto ou sem status CLOSED")
-        expected_name = EXPECTED_DB_ASI_CANONICAL_NAMES.get(inv_id)
-        if expected_name and expected_name not in inv_name:
-            violations.append(
-                f"invariante {inv_id} divergente da taxonomia v1.2: esperado {expected_name!r}, encontrado {inv_name!r}"
-            )
 
     # 5. Seção 3: matriz O0 × DB-ASI com O0-I01..O0-I15 (incluindo O0-I15 explícito)
     sec3 = _extract_section(spec_text, 3)
@@ -430,11 +368,6 @@ def validate_aaca_asi_db_arch_canonical_spec(spec_text: str) -> list[str]:
             violations.append(
                 f"ameaça {row[0]} deve vincular invariante DB-ASI-I* e protocolo DB-T*"
             )
-        expected_kw = EXPECTED_EXPANDED_THREAT_KEYWORDS.get(row[0])
-        if expected_kw and expected_kw not in row[2].lower():
-            violations.append(
-                f"ameaça expandida {row[0]} divergente do draft v1.2 (esperado marcador {expected_kw!r}): {row[2]!r}"
-            )
 
     # 10. Seção 8: matriz literal 30 × 15 (450 células ACVR × DB-ASI)
     sec8 = _extract_section(spec_text, 8)
@@ -458,7 +391,7 @@ def validate_aaca_asi_db_arch_canonical_spec(spec_text: str) -> list[str]:
         )
 
     total_cells = 0
-    for row_idx, row in enumerate(acvr_rows):
+    for row in acvr_rows:
         if len(row) != 2 + EXPECTED_ACVR_COLS:
             violations.append(
                 f"linha {row[0]} da matriz ACVR × DB-ASI deve ter exatamente {EXPECTED_ACVR_COLS} células, encontrado: {len(row) - 2}"
@@ -466,10 +399,6 @@ def validate_aaca_asi_db_arch_canonical_spec(spec_text: str) -> list[str]:
             continue
         if not row[1]:
             violations.append(f"linha {row[0]} da matriz ACVR sem descrição do requisito")
-        elif row_idx < len(EXPECTED_ACVR_DOMAINS) and row[1] != EXPECTED_ACVR_DOMAINS[row_idx]:
-            violations.append(
-                f"linha {row[0]} divergente do domínio ACVR v1.2: esperado {EXPECTED_ACVR_DOMAINS[row_idx]!r}, encontrado {row[1]!r}"
-            )
         matrix_cells = row[2:]
         for col_idx, cell in enumerate(matrix_cells, start=1):
             code = cell.strip("`").strip()
@@ -504,18 +433,6 @@ def validate_aaca_asi_db_arch_canonical_spec(spec_text: str) -> list[str]:
         proto_id, title, target, stimulus, rule_text = row[:5]
         if not title or not target or not stimulus:
             violations.append(f"protocolo {proto_id} sem título, alvo ou estímulo")
-        if proto_id == "DB-T14b" and (
-            "DB-ASI-I14" not in target or "bloom" not in (title + stimulus).lower()
-        ):
-            violations.append(
-                "protocolo DB-T14b deve cobrir corrupção de filtro probabilístico Bloom vinculado a DB-ASI-I14"
-            )
-        if proto_id == "DB-T30" and (
-            "DB-ASI-I13" not in target or "recovery_determinism" not in title
-        ):
-            violations.append(
-                "protocolo DB-T30 deve cobrir recovery_determinism vinculado a DB-ASI-I13"
-            )
         _validate_falsifiable_rule(proto_id, rule_text, violations)
 
     # 12. Seção 10: recovery_determinism em exatamente 3 níveis (RD-L1, RD-L2, RD-L3)
@@ -697,6 +614,151 @@ def test_aaca_asi_db_arch_mutation_and_deletion_fail_closed() -> None:
         assert validate_no_placeholders_or_ptpt(spec_text + forbidden_sample)
 
 
+def _strip_markdown_emphasis(value: str) -> str:
+    return value.strip().strip("*").strip("`").strip()
+
+
+def validate_aaca_asi_db_arch_cross_artifact_taxonomy_parity(
+    spec_text: str,
+    *,
+    mapping_doc: dict[str, object] | None = None,
+) -> list[str]:
+    """Valida paridade fail-closed entre spec canônica, contratos Python, agregador e manifesto JSON."""
+    runtime_dir = str(REPO_ROOT / "cognition" / "arkhe-runtime")
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if runtime_dir not in sys.path:
+        sys.path.insert(0, runtime_dir)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    import rust_db_t_aggregator as agg
+    from arkhe_runtime import aaca_db_arch_adversarial_contracts as adv_contracts
+    from arkhe_runtime import aaca_db_arch_contracts as contracts
+
+    violations: list[str] = []
+
+    # 1. Paridade de códigos de célula ACVR × DB-ASI (exclusivamente P / S / —)
+    if VALID_ACVR_CELL_CODES != contracts.ACVR_CELL_CODES:
+        violations.append(
+            f"ACVR_CELL_CODES divergente entre teste ({VALID_ACVR_CELL_CODES}) e contratos ({contracts.ACVR_CELL_CODES})"
+        )
+    if adv_contracts.ACVR_CELL_CODES != contracts.ACVR_CELL_CODES:
+        violations.append("ACVR_CELL_CODES divergente entre contratos e contratos adversariais")
+
+    # 2. Paridade de DB-ASI-I01..I15 (IDs e títulos canônicos v1.2-draft)
+    sec2 = _extract_section(spec_text, 2)
+    spec_invariants = {
+        row[0]: _strip_markdown_emphasis(row[1])
+        for row in _parse_markdown_table_rows(sec2, r"DB-ASI-I\d{2}")
+    }
+    contract_invariants = {
+        inv.value: title for inv, title in contracts.DB_ASI_INVARIANT_TITLES.items()
+    }
+    adv_invariants = {
+        inv.value: title for inv, title in adv_contracts.DB_ASI_INVARIANT_TITLES.items()
+    }
+    if spec_invariants != contract_invariants:
+        violations.append(
+            f"DB-ASI-I01..I15 divergentes entre spec e aaca_db_arch_contracts: "
+            f"spec={spec_invariants!r} vs contracts={contract_invariants!r}"
+        )
+    if adv_invariants != contract_invariants:
+        violations.append(
+            "DB-ASI-I01..I15 divergentes entre aaca_db_arch_contracts e aaca_db_arch_adversarial_contracts"
+        )
+
+    # 3. Paridade de TM-DB-01..TM-DB-21 (IDs e descrições canônicas v1.2-draft)
+    sec7 = _extract_section(spec_text, 7)
+    spec_threats = {
+        row[0]: row[2].strip() for row in _parse_markdown_table_rows(sec7, r"TM-DB-\d{2}")
+    }
+    contract_threats = {
+        tm_id.value: title for tm_id, title in adv_contracts.TM_DB_THREAT_TITLES.items()
+    }
+    if spec_threats != contract_threats:
+        violations.append(
+            f"TM-DB-01..21 divergentes entre spec e aaca_db_arch_adversarial_contracts: "
+            f"spec={spec_threats!r} vs contracts={contract_threats!r}"
+        )
+
+    # 4. Paridade de DB-T01..DB-T31 + DB-T14b (ordem, títulos e ausência de DB-T32)
+    sec9 = _extract_section(spec_text, 9)
+    spec_proto_rows = _parse_markdown_table_rows(sec9, r"DB-T\d{2}b?")
+    spec_proto_ids = tuple(row[0] for row in spec_proto_rows)
+    spec_proto_titles = {row[0]: _strip_markdown_emphasis(row[1]) for row in spec_proto_rows}
+
+    catalog_proto_ids = tuple(pid.value for pid in adv_contracts.DB_PROTOCOL_CATALOG)
+    catalog_proto_titles = {
+        pid.value: spec.title for pid, spec in adv_contracts.DB_PROTOCOL_CATALOG.items()
+    }
+
+    if spec_proto_ids != contracts.EXPECTED_PROTOCOL_IDS:
+        violations.append(
+            f"IDs de protocolo na spec ({spec_proto_ids}) diferem de contracts.EXPECTED_PROTOCOL_IDS"
+        )
+    if catalog_proto_ids != contracts.EXPECTED_PROTOCOL_IDS:
+        violations.append(
+            f"IDs em DB_PROTOCOL_CATALOG ({catalog_proto_ids}) diferem de contracts.EXPECTED_PROTOCOL_IDS"
+        )
+    if spec_proto_titles != catalog_proto_titles:
+        violations.append(
+            f"Títulos de protocolos DB-T divergentes entre spec e DB_PROTOCOL_CATALOG: "
+            f"spec={spec_proto_titles!r} vs catalog={catalog_proto_titles!r}"
+        )
+    if agg.EXPECTED_PROTOCOL_IDS != contracts.EXPECTED_PROTOCOL_IDS:
+        violations.append(
+            f"rust_db_t_aggregator.EXPECTED_PROTOCOL_IDS ({agg.EXPECTED_PROTOCOL_IDS}) difere de contracts.EXPECTED_PROTOCOL_IDS"
+        )
+
+    doc = (
+        mapping_doc
+        if mapping_doc is not None
+        else json.loads(RUST_DB_T_MAPPING_PATH.read_text(encoding="utf-8"))
+    )
+    protocols_raw = doc.get("protocols", [])
+    manifest_proto_ids = tuple(
+        str(entry["protocol_id"]) for entry in protocols_raw if isinstance(entry, dict)
+    )
+    if manifest_proto_ids != contracts.EXPECTED_PROTOCOL_IDS:
+        violations.append(
+            f"config/rust-db-t-mapping.json ({manifest_proto_ids}) difere de contracts.EXPECTED_PROTOCOL_IDS"
+        )
+    if (
+        "DB-T32" in spec_proto_ids
+        or "DB-T32" in manifest_proto_ids
+        or "DB-T32" in agg.EXPECTED_PROTOCOL_IDS
+    ):
+        violations.append("ID inválido DB-T32 detectado em artefato canônico")
+
+    return violations
+
+
+def test_aaca_asi_db_arch_cross_artifact_taxonomy_parity() -> None:
+    """Teste consumidor obrigatório: garante paridade 1:1 fail-closed entre spec canônica,
+    contratos Python (`aaca_db_arch_contracts.py`, `aaca_db_arch_adversarial_contracts.py`),
+    agregador Rust (`scripts/rust_db_t_aggregator.py`) e manifesto (`config/rust-db-t-mapping.json`).
+    """
+    spec_text = SPEC_PATH.read_text(encoding="utf-8")
+    violations = validate_aaca_asi_db_arch_cross_artifact_taxonomy_parity(spec_text)
+    assert violations == [], (
+        "Divergência taxonômica cross-artifact em AACA-ASI-DB-ARCH v1.2-draft:\n"
+        + "\n".join(violations)
+    )
+
+    # Teste negativo fail-closed: mutar título de invariante ou ameaça na spec deve falhar
+    mutated_inv = spec_text.replace("Ordered Index Integrity", "Renumbered Index Integrity", 1)
+    assert mutated_inv != spec_text
+    assert validate_aaca_asi_db_arch_cross_artifact_taxonomy_parity(mutated_inv)
+
+    mutated_tm = spec_text.replace(
+        "Corrupção estrutural ou inversão de ordem em índice ordenado",
+        "Vetor de ameaça renumerado",
+        1,
+    )
+    assert mutated_tm != spec_text
+    assert validate_aaca_asi_db_arch_cross_artifact_taxonomy_parity(mutated_tm)
+
+
 class TestAacaAsiDbArchCanonicalSpec(unittest.TestCase):
     """Compatibilidade com execução via `python3 -m unittest` sem dependências externas."""
 
@@ -711,6 +773,9 @@ class TestAacaAsiDbArchCanonicalSpec(unittest.TestCase):
 
     def test_aaca_asi_db_arch_mutation_and_deletion_fail_closed(self) -> None:
         test_aaca_asi_db_arch_mutation_and_deletion_fail_closed()
+
+    def test_aaca_asi_db_arch_cross_artifact_taxonomy_parity(self) -> None:
+        test_aaca_asi_db_arch_cross_artifact_taxonomy_parity()
 
 
 if __name__ == "__main__":
