@@ -1613,4 +1613,3 @@ def test_incremental_trajectory_state_matches_full_replay_and_scales_linearly() 
         f"Comportamento não-linear detectado em advance_state: "
         f"T(500)={t_500 * 1000:.2f}ms, T(2000)={t_2000 * 1000:.2f}ms, razão={ratio:.2f}x (>= 6.0x)."
     )
-
