@@ -41,8 +41,11 @@ from arkhe_runtime.ledger_v0616 import (
     PLATFORM_ATTESTATION_SCHEMA,
     PLATFORM_ATTESTATION_SIGN_DOMAIN,
     POLICY_VERSION,
+    PRINCIPAL_ALREADY_REGISTERED,
     PRINCIPAL_ALREADY_REGISTERED_ERROR,
+    PRINCIPAL_ALREADY_REVOKED,
     PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR,
+    PRINCIPAL_REVOKED_REUSE_FORBIDDEN,
     RESTRICTED_PROMOTION_STATUSES,
     TRUST_STORE_SEALED_ERROR,
     AdjudicationError,
@@ -1441,7 +1444,7 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
 
 
 def test_trust_store_rejects_silent_reactivation_of_revoked_principal(tmp_path: Path) -> None:
-    """Garante bloqueio fail-closed de reativação/sobrescrita e imutabilidade após a primeira âncora."""
+    """G1 / NIST SP 800-57: bloqueia reativação/sobrescrita de principal e sela imutabilidade após primeira âncora."""
     signers, ts = _make_real_pki()
     assert ts.is_sealed is False
 
@@ -1456,9 +1459,9 @@ def test_trust_store_rejects_silent_reactivation_of_revoked_principal(tmp_path: 
         )
     assert ts.to_dict()["principals"][revoked_approver.principal_id]["active"] is False
 
-    # Revogar um principal antes da primeira âncora e tentar reativá-lo com a mesma ou nova chave
+    # Revogar um principal antes da primeira âncora (com época monotônica) e tentar reativá-lo com mesma ou nova chave
     operator = signers["operator"]
-    ts.revoke_principal(operator.principal_id)
+    ts.revoke_principal(operator.principal_id, revoked_at_anchor_seq=3)
     replacement_operator = PrincipalSigner.generate(operator.principal_id, operator.role)
     for candidate_key in (operator.public_key_hex(), replacement_operator.public_key_hex()):
         with pytest.raises(TrustStoreMutationError, match=PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR):
@@ -1468,6 +1471,17 @@ def test_trust_store_rejects_silent_reactivation_of_revoked_principal(tmp_path: 
                 roles=[operator.role],
                 active=True,
             )
+        with pytest.raises(IntegrityError, match=PRINCIPAL_REVOKED_REUSE_FORBIDDEN):
+            ts.register_principal(
+                principal_id=operator.principal_id,
+                public_key_hex=candidate_key,
+                roles=[operator.role],
+                active=True,
+            )
+    # Tentativa de re-revogar para empurrar a época de revogação adiante falha fechado
+    with pytest.raises(IntegrityError, match=PRINCIPAL_ALREADY_REVOKED):
+        ts.revoke_principal(operator.principal_id, revoked_at_anchor_seq=99)
+
     assert ts.to_dict()["principals"][operator.principal_id]["active"] is False
     sig_revoked = operator.sign_obj(EVENT_SIGN_DOMAIN, {"op": "post-revoke"})
     with pytest.raises(AdjudicationError, match="REVOKED_PRINCIPAL"):
@@ -1490,12 +1504,29 @@ def test_trust_store_rejects_silent_reactivation_of_revoked_principal(tmp_path: 
             roles=[orchestrator.role],
             active=True,
         )
+    with pytest.raises(IntegrityError, match=PRINCIPAL_ALREADY_REGISTERED):
+        ts.register_principal(
+            principal_id=orchestrator.principal_id,
+            public_key_hex=orchestrator.public_key_hex(),
+            roles=[orchestrator.role],
+            active=True,
+        )
     assert (
         ts.to_dict()["principals"][orchestrator.principal_id]["public_key_hex"]
         == orchestrator.public_key_hex()
     )
 
-    # 3. Após a primeira âncora do segmento, AuthorityTrustStore torna-se estritamente imutável
+    # Rotação explícita com novo principal_id distinto antes da primeira âncora é aceita
+    rotated = PrincipalSigner.generate("core-orchestrator-v0617-rot2", "orchestrator")
+    ts.register_principal(
+        principal_id=rotated.principal_id,
+        public_key_hex=rotated.public_key_hex(),
+        roles=[rotated.role],
+        active=True,
+    )
+    assert rotated.principal_id in ts.to_dict()["principals"]
+
+    # 3. Após a primeira âncora do segmento, AuthorityTrustStore torna-se selado contra registro e revogação sem época
     root = str(tmp_path)
     anc_path = os.path.join(root, "anchor_sealed.json")
     anc = AnchorAuthorityService(
@@ -1550,6 +1581,122 @@ def test_trust_store_rejects_silent_reactivation_of_revoked_principal(tmp_path: 
     anc_next.initialize_empty_registry()
     assert ts_next.is_sealed is True
     assert anc_next.load_verified_unlocked()["trust_store_digest"] == ts_next.trust_store_digest()
+
+
+def test_verify_integrity_read_only_preserves_pre_revocation_history_and_rejects_post_revocation_signatures(
+    tmp_path: Path,
+) -> None:
+    """G3 / continuidade causal: preserva histórico pré-revogação e rejeita assinaturas pós-revogação."""
+    signers, ts = _make_real_pki()
+    root = str(tmp_path)
+    anc_p = os.path.join(root, "epoch_revocation_anchor.json")
+    anc = AnchorAuthorityService(anc_p, ts, authority_signer=signers["anchor"], allowed_root=root)
+    anc.initialize_empty_registry()
+
+    led_p = os.path.join(root, "epoch_revocation.jsonl")
+    register_new_ledger(led_p, anc, ledger_id="led-epoch-rev")
+    led = LedgerV0616(led_p, anc)
+
+    # Emite eventos 1 (orchestrator) e 2 (observer) antes da revogação
+    led.transition("ev-pre-1", "H-EPOCH", "CREATE", "INIT", signer=signers["orchestrator"])
+    led.register_evidence(
+        "ev-pre-2",
+        "H-EPOCH",
+        "SUPPORT",
+        "evidencia-pre-revogacao",
+        signer=signers["observer"],
+    )
+    pre_revocation_digest = ts.trust_store_digest()
+
+    # Revoga orchestrator a partir da sequência 3 (eventos 1..2 continuam válidos)
+    ts.revoke_principal(signers["orchestrator"].principal_id, revoked_at_anchor_seq=3)
+    assert ts.trust_store_digest() != pre_revocation_digest
+    assert ts.trust_store_digest_at_epoch(2) == pre_revocation_digest
+    assert ts.trust_store_digest_at_epoch(3) == ts.trust_store_digest()
+
+    # 1. Auditoria somente-leitura preserva histórico pré-revogação (eventos + âncora)
+    ro = led.verify_integrity_read_only()
+    assert ro["verified"] is True
+    assert ro["event_count"] == 2
+
+    # 2. Nova assinatura do principal revogado a partir da época de revogação falha fechado
+    with pytest.raises(AdjudicationError, match="REVOKED_PRINCIPAL"):
+        led.transition(
+            "ev-post-revoked",
+            "H-EPOCH",
+            "ARCHIVE",
+            "PRUNE",
+            signer=signers["orchestrator"],
+        )
+
+    # 3. Principal ativo continua operando normalmente após a revogação (evento 3)
+    led.register_evidence(
+        "ev-post-3",
+        "H-EPOCH",
+        "SUPPORT",
+        "evidencia-pos-revogacao",
+        signer=signers["observer"],
+    )
+    ro_after_active = led.verify_integrity_read_only()
+    assert ro_after_active["verified"] is True
+    assert ro_after_active["event_count"] == 3
+
+    # 4. Injeção direta de evento 4 assinado pela chave revogada (>= época 3) falha fechado em verify_integrity_read_only()
+    prev_head = ro_after_active["head_digest"]
+    forged_ev = sign_and_finalize_event(
+        {
+            "event_id": "ev-forged-post-4",
+            "event_kind": "HYPOTHESIS_TRANSITION",
+            "hypothesis_id": "H-EPOCH",
+            "episode_id": "H-EPOCH-ep1",
+            "from_state_version": 1,
+            "to_state_version": 2,
+            "to_state_digest": "0" * 64,
+            "state_version_record": {"hypothesis_id": "H-EPOCH"},
+            "transition_type": "ARCHIVE",
+            "reason_code": "PRUNE",
+            "receipt_id": None,
+            "receipt_digest": None,
+            "evidence_ids": [],
+            "policy_version": POLICY_VERSION,
+        },
+        prev_head,
+        signers["orchestrator"],
+    )
+    orig_ledger_bytes = Path(led_p).read_bytes()
+    forged_bytes = orig_ledger_bytes + (canonical_json(forged_ev) + "\n").encode("utf-8")
+    write_atomic_replace(led_p, forged_bytes)
+
+    # Atualiza a âncora manualmente com a autoridade de âncora ativa para testar o replay em si
+    anc_doc = anc.load_verified_unlocked()
+    anc_doc_entries = copy.deepcopy(anc_doc["entries"])
+    canon_led_key = anc._canon_key(led_p)
+    anc_doc_entries[canon_led_key]["entry_epoch"] += 1
+    anc_doc_entries[canon_led_key]["current_event_count"] = 4
+    anc_doc_entries[canon_led_key]["current_head_digest"] = forged_ev["event_digest"]
+    anc_doc_entries[canon_led_key]["current_file_sha256"] = sha256_bytes(forged_bytes)
+    re_signed_anc = anc._sign_registry_doc(anc_doc["registry_epoch"] + 1, anc_doc_entries)
+    write_atomic_replace(anc_p, canonical_bytes(re_signed_anc))
+
+    with pytest.raises(AdjudicationError, match="REVOKED_PRINCIPAL"):
+        led.verify_integrity_read_only()
+
+    # 5. Revogação da própria autoridade de âncora em época futura preserva âncora anterior e bloqueia novas mutações
+    write_atomic_replace(led_p, orig_ledger_bytes)
+    write_atomic_replace(anc_p, canonical_bytes(anc_doc))
+    ts.revoke_principal(
+        signers["anchor"].principal_id,
+        revoked_at_anchor_seq=anc_doc["registry_epoch"] + 1,
+    )
+    assert led.verify_integrity_read_only()["verified"] is True
+    with pytest.raises(AdjudicationError, match="REVOKED_PRINCIPAL"):
+        led.register_evidence(
+            "ev-after-anchor-revoked",
+            "H-EPOCH",
+            "SUPPORT",
+            "bloqueado",
+            signer=signers["observer"],
+        )
 
 
 def test_nca001_adapter_fails_closed_without_monotonic_witness_in_controlled_profile(

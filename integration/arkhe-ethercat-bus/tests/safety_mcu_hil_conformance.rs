@@ -23,14 +23,7 @@ use arkhe_core::{
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     Digest32,
 };
-#[cfg(feature = "sim-test-only")]
 use arkhe_ethercat_bus::InMemoryRedundantRing;
-#[cfg(not(feature = "sim-test-only"))]
-use arkhe_ethercat_bus::{
-    ActuatorGroup, Cia402State, GroupRingCycleReport, RedundantRingTransport, RingCycleReport,
-    RingHealth, RxPdo, SdoError, SdoRequest, SdoResponse, TransportMode, TxPdo, EXPECTED_LOWER_WKC,
-    EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
-};
 use arkhe_ethercat_bus::{
     EtherCatMaster, JointCommand, OperationMode, SafetyMcuBusError, SafetyMcuEtherCatBridge,
     DOF_COUNT,
@@ -101,107 +94,11 @@ fn sample_intent(tag: u8) -> WorkIntent {
     }
 }
 
-#[cfg(not(feature = "sim-test-only"))]
-struct HilTestRingTransport {
-    states: [Cia402State; DOF_COUNT],
-}
-
-#[cfg(not(feature = "sim-test-only"))]
-impl HilTestRingTransport {
-    fn new() -> Self {
-        Self {
-            states: [Cia402State::SwitchOnDisabled; DOF_COUNT],
-        }
-    }
-}
-
-#[cfg(not(feature = "sim-test-only"))]
-impl RedundantRingTransport for HilTestRingTransport {
-    fn exchange_pdo_ring(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> RingCycleReport {
-        for i in 0..DOF_COUNT {
-            self.states[i] = self.states[i].transition(tx_commands[i].controlword);
-            let torque = if self.states[i] == Cia402State::OperationEnabled {
-                tx_commands[i].target_torque_nm
-            } else {
-                0.0
-            };
-            rx_feedback[i] = TxPdo {
-                statusword: self.states[i].to_statusword(),
-                error_code: 0,
-                actual_position_rad: tx_commands[i].target_position_rad,
-                actual_velocity_rad_s: tx_commands[i].target_velocity_rad_s,
-                actual_torque_nm: torque,
-                temperature_c: 30.0,
-            };
-        }
-        let upper = GroupRingCycleReport {
-            group: ActuatorGroup::UpperBody,
-            primary_wkc: EXPECTED_UPPER_WKC,
-            secondary_wkc: EXPECTED_UPPER_WKC,
-            reconciled_wkc: EXPECTED_UPPER_WKC,
-            expected_wkc: EXPECTED_UPPER_WKC,
-            health: RingHealth::Healthy,
-            bidirectional_active: false,
-            dc_offset_ns: 0,
-            timed_out_ports: 0,
-        };
-        let lower = GroupRingCycleReport {
-            group: ActuatorGroup::LowerBody,
-            primary_wkc: EXPECTED_LOWER_WKC,
-            secondary_wkc: EXPECTED_LOWER_WKC,
-            reconciled_wkc: EXPECTED_LOWER_WKC,
-            expected_wkc: EXPECTED_LOWER_WKC,
-            health: RingHealth::Healthy,
-            bidirectional_active: false,
-            dc_offset_ns: 0,
-            timed_out_ports: 0,
-        };
-        RingCycleReport {
-            cycle_seq,
-            primary_wkc: EXPECTED_RING_WKC,
-            secondary_wkc: EXPECTED_RING_WKC,
-            reconciled_wkc: EXPECTED_RING_WKC,
-            expected_wkc: EXPECTED_RING_WKC,
-            health: RingHealth::Healthy,
-            bidirectional_active: false,
-            dc_offset_ns: 0,
-            upper,
-            lower,
-        }
-    }
-
-    fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {
-        SdoResponse {
-            request_id: request.request_id,
-            address: request.address,
-            result: Err(SdoError::SlaveUnreachable),
-        }
-    }
-
-    fn ring_health(&self) -> RingHealth {
-        RingHealth::Healthy
-    }
-
-    fn transport_mode(&self) -> TransportMode {
-        TransportMode::InMemorySimulation
-    }
-}
-
-#[cfg(feature = "sim-test-only")]
-type HilTestRing = InMemoryRedundantRing;
-#[cfg(not(feature = "sim-test-only"))]
-type HilTestRing = HilTestRingTransport;
-
 #[test]
 fn hil_cg2_pre_pwm_clamps_bound_all_33_dofs_before_ethercat_pdo() {
     let mcu_key = SigningKey::from_bytes(&[0x11; 32]);
     let gov_key = SigningKey::from_bytes(&[0x22; 32]);
-    let master = EtherCatMaster::new(HilTestRing::new());
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
     let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
     assert_eq!(bridge.mcu().stage(), WatchdogStage::DeEnergized);
     assert!(!bridge.mcu().is_contactor_energized());
@@ -249,7 +146,7 @@ fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_a
 {
     let mcu_key = SigningKey::from_bytes(&[0x12; 32]);
     let gov_key = SigningKey::from_bytes(&[0x23; 32]);
-    let master = EtherCatMaster::new(HilTestRing::new());
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
     let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
     bridge.mcu_mut().physical_key_reset_estop();
 
@@ -290,7 +187,7 @@ fn hil_cg4_cg7_host_soc_power_off_triggers_hardware_watchdog_10ms_500ms_2000ms_a
 fn hil_cg5_hardware_estop_overrides_valid_ed25519_proceed_token_immediately() {
     let mcu_key = SigningKey::from_bytes(&[0x13; 32]);
     let gov_key = SigningKey::from_bytes(&[0x24; 32]);
-    let master = EtherCatMaster::new(HilTestRing::new());
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
     let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
     bridge.mcu_mut().physical_key_reset_estop();
 
@@ -627,7 +524,7 @@ fn hil_authorized_step_request_enforces_proceed_token_and_pre_pdo_clamps() {
     let mcu_key = SigningKey::from_bytes(&[0x51; 32]);
     let gov_key = SigningKey::from_bytes(&[0x52; 32]);
     let wrong_key = SigningKey::from_bytes(&[0x53; 32]);
-    let master = EtherCatMaster::new(HilTestRing::new());
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
     let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
     bridge.reset_after_operator_reconciliation();
 
