@@ -1846,6 +1846,100 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
 
+    def test_pol_g1_rejects_forged_hhi_bps(self) -> None:
+        """Falha fechado quando hhi_bps diverge das participações reais ou dimensions diverge das participações."""
+        import copy
+
+        # 1. HHI declarado menor que o HHI real recomputado de participant_shares_bps (bypass de limiar).
+        forged_low = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        forged_low["segments"][0]["dimensions"]["market_share_bps"] = 2000
+        forged_low["segments"][0]["participant_shares_bps"]["market_share_bps"] = [
+            2000,
+            8000,
+        ]
+        # HHI real de [2000, 8000] = (4_000_000 + 64_000_000) / 10_000 = 6800 bps, mas declara 2000.
+        forged_low["segments"][0]["hhi_bps"] = 2000
+        signed_low, pubkey_low = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(forged_low)
+        res_low = ev.verify_evidence_bundle(
+            signed_low, trusted_pubkeys={"acme-kms-key-01": pubkey_low}
+        )
+        self.assertFalse(res_low["ok"])
+        self.assertIn(rgc.POL_G1_HHI_MISMATCH, res_low["error_codes"])
+
+        # 2. HHI declarado divergente (mesmo abaixo de max_hhi_bps) deve falhar fechado.
+        forged_drift = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        forged_drift["segments"][0]["hhi_bps"] = 1999
+        signed_drift, pubkey_drift = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(forged_drift)
+        res_drift = ev.verify_evidence_bundle(
+            signed_drift, trusted_pubkeys={"acme-kms-key-01": pubkey_drift}
+        )
+        self.assertFalse(res_drift["ok"])
+        self.assertIn(rgc.POL_G1_HHI_MISMATCH, res_drift["error_codes"])
+
+        # 3. Valor em dimensions inconsistente com participant_shares_bps da mesma dimensão.
+        inconsistent_dim = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        inconsistent_dim["segments"][0]["dimensions"]["compute_control_bps"] = 1777
+        signed_dim, pubkey_dim = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(inconsistent_dim)
+        res_dim = ev.verify_evidence_bundle(
+            signed_dim, trusted_pubkeys={"acme-kms-key-01": pubkey_dim}
+        )
+        self.assertFalse(res_dim["ok"])
+        self.assertIn(rgc.POL_G1_HHI_MISMATCH, res_dim["error_codes"])
+
+    def test_pol_g1_rejects_incomplete_participant_shares_sum(self) -> None:
+        """Falha fechado quando sum(participant_shares_bps[dim]) != 10_000 (paridade com political_economy.rs)."""
+        import copy
+
+        for dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(dimension=dim, case="incomplete_sum"):
+                payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+                declared_val = payload["segments"][0]["dimensions"][dim]
+                payload["segments"][0]["participant_shares_bps"][dim] = [declared_val, 2000, 2000]
+                signed, pubkey_hex = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G1_SHARES_SUM_INVALID, res["error_codes"])
+
+        # Soma > 10_000 também deve sinalizar POL_G1_SHARES_SUM_INVALID.
+        over_payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        over_payload["segments"][0]["participant_shares_bps"]["market_share_bps"] = [6000, 4001]
+        over_signed, pubkey_over = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(over_payload)
+        res_over = ev.verify_evidence_bundle(
+            over_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_over}
+        )
+        self.assertFalse(res_over["ok"])
+        self.assertIn(rgc.POL_G1_SHARES_SUM_INVALID, res_over["error_codes"])
+
+    def test_pol_g1_rejects_unlisted_region_and_sector_codes(self) -> None:
+        """Falha fechado para códigos de região/setor que casam com regex mas estão fora das allowlists canônicas."""
+        import copy
+
+        for unlisted_region in ("ZZ", "BR-RJ", "999"):
+            with self.subTest(unlisted_region=unlisted_region):
+                self.assertNotIn(unlisted_region, rgc.POL_G1_ALLOWED_REGIONS)
+                payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+                payload["segments"][0]["region_code"] = unlisted_region
+                signed, pubkey_hex = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G1_REGION_NOT_ALLOWED, res["error_codes"])
+
+        for unlisted_sector in ("CNAE-9999", "ISIC-A01", "ISIC-G47"):
+            with self.subTest(unlisted_sector=unlisted_sector):
+                self.assertNotIn(unlisted_sector, rgc.POL_G1_ALLOWED_SECTORS)
+                payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+                payload["segments"][0]["sector_code"] = unlisted_sector
+                signed, pubkey_hex = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G1_SECTOR_NOT_ALLOWED, res["error_codes"])
+
 
 def _make_pol_g2_legacy_payload(**overrides: object) -> dict:
     """Constrói payload legado do PR #2088 (`arkhe-evidence-political-economy-regime/v1`) para teste negativo."""
