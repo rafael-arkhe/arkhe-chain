@@ -4,8 +4,6 @@ import subprocess
 import unittest
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[3]
 CHART = ROOT / "ops/multicloud/charts/arkhe-service"
 DATA_PLANE_APPSET = ROOT / "ops/multicloud/gitops/applicationsets/data-plane.yaml"
@@ -155,6 +153,45 @@ class AdmissionPolicyTests(unittest.TestCase):
             )
 
     def test_applicationset_layers_cloud_base_values_before_staging_overlay(self):
+        appset_text = DATA_PLANE_APPSET.read_text(encoding="utf-8")
+        self.assertRegex(
+            appset_text,
+            r"(?m)^\s*ignoreMissingValueFiles:\s*false\b",
+            "data-plane.yaml deve definir ignoreMissingValueFiles: false (fail-closed).",
+        )
+        value_files_match = re.search(
+            r"(?ms)^\s*valueFiles:\s*\n((?:\s+-\s+.*\n)+)",
+            appset_text,
+        )
+        self.assertIsNotNone(
+            value_files_match,
+            "data-plane.yaml deve declarar lista helm.valueFiles.",
+        )
+        raw_value_files = [
+            line.strip().removeprefix("-").strip().strip("'")
+            for line in value_files_match.group(1).splitlines()
+            if line.strip().startswith("-")
+        ]
+        self.assertGreaterEqual(
+            len(raw_value_files),
+            3,
+            f"data-plane.yaml deve empilhar values.yaml, values-<cloud>.yaml e overlay staging; obtido: {raw_value_files!r}",
+        )
+        self.assertEqual(raw_value_files[0], "values.yaml")
+        self.assertEqual(
+            raw_value_files[1],
+            'values-{{ index .metadata.labels "arkhe.io/cloud" }}.yaml',
+            "values-<cloud>.yaml deve ser empilhado como base fixa antes do overlay de staging.",
+        )
+        self.assertIn("arkhe.io/environment", raw_value_files[2])
+        self.assertIn('"staging"', raw_value_files[2])
+        self.assertIn("-staging.yaml", raw_value_files[2])
+
+        try:
+            import yaml  # type: ignore[import-not-found]
+        except ImportError:
+            return
+
         def _deep_merge(base: dict, overlay: dict) -> dict:
             merged = dict(base)
             for key, value in overlay.items():
@@ -164,7 +201,7 @@ class AdmissionPolicyTests(unittest.TestCase):
                     merged[key] = value
             return merged
 
-        appset = yaml.safe_load(DATA_PLANE_APPSET.read_text(encoding="utf-8"))
+        appset = yaml.safe_load(appset_text)
         helm_cfg = appset["spec"]["template"]["spec"]["source"]["helm"]
         self.assertIs(
             helm_cfg.get("ignoreMissingValueFiles"),
