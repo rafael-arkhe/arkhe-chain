@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -19,6 +20,8 @@ from typing import Any, Literal, Protocol, runtime_checkable
 # ---------------------------------------------------------------------------
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 POLICY_VERSION = "ocrh-policy-v0.6.16"
@@ -31,6 +34,7 @@ EVENT_SIGN_DOMAIN = "AACA-LEDGER-EVENT-v0.6.16"
 ANCHOR_SIGN_DOMAIN = "AACA-ANCHOR-REGISTRY-v0.6.16"
 APPROVAL_SIGN_DOMAIN = "AACA-RECOVERY-APPROVAL-v0.6.16"
 NCA001_REPORT_SIGN_DOMAIN = "AACA-NCA001-GATE-REPORT-v0.6.17"
+PLATFORM_ATTESTATION_SIGN_DOMAIN = "AACA-PLATFORM-LOCK-ATTESTATION-v0.6.17"
 
 ANCHOR_SCHEMA = "aaca-anchor-registry-v0.6.16"
 MANIFEST_SCHEMA = "aaca-recovery-manifest-v0.6.16"
@@ -38,6 +42,23 @@ APPROVAL_SCHEMA = "aaca-recovery-approval-v0.6.16"
 RECOVERY_OP_SCHEMA = "aaca-recovery-op-journal-v0.6.16"
 APPROVAL_OP_SCHEMA = "aaca-approval-op-journal-v0.6.16"
 TX_INTENT_SCHEMA = "aaca-tx-intent-journal-v0.6.16"
+PLATFORM_ATTESTATION_SCHEMA = "aaca-platform-lock-attestation-v0.6.17"
+PLATFORM_ATTESTATION_OS_NAMES: frozenset[str] = frozenset({"posix", "nt"})
+PLATFORM_ATTESTATION_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "policy_version",
+        "os_name",
+        "platform_info",
+        "commit_sha",
+        "executed",
+        "passed",
+        "lock_probe_sha256",
+        "signer_principal_id",
+        "signer_role",
+        "signature_ed25519",
+    }
+)
 H173_H184_CHECK_IDS: tuple[str, ...] = tuple(f"H-{idx}" for idx in range(173, 185))
 
 VALID_ROLES = frozenset(
@@ -62,6 +83,7 @@ OPERATION_ROLES: dict[str, frozenset[str]] = {
     "APPROVE_RECOVERY": frozenset({"recovery_approver"}),
     "SIGN_ANCHOR_REGISTRY": frozenset({"anchor_authority"}),
     "SIGN_NCA001_REPORT": frozenset({"m4_gate", "anchor_authority"}),
+    "SIGN_PLATFORM_ATTESTATION": frozenset({"m4_gate", "anchor_authority"}),
 }
 
 RETENTION_ENUM = frozenset({"REQUIRED", "NOT_RETAINED"})
@@ -344,6 +366,106 @@ RESTRICTED_PROMOTION_STATUSES: frozenset[EpistemicPromotionStatus] = frozenset(
         EpistemicPromotionStatus.FROZEN,
     }
 )
+
+
+FsTypeDetector = Callable[[str], str | None]
+
+
+@dataclass(frozen=True)
+class SignedPlatformAttestation:
+    """Contrato imutável de atestação criptográfica Ed25519 da matriz de travas G3 (v0.6.17).
+
+    Substitui dicts crus não assinados na promoção de `G3=PASS`, vinculando
+    plataforma (`posix|nt`), commit git, hash SHA-256 da sonda de trava e
+    assinatura Ed25519 emitida por principal autorizado no `AuthorityTrustStore`.
+    """
+
+    os_name: Literal["posix", "nt"]
+    platform_info: str
+    commit_sha: str
+    executed: bool
+    passed: bool
+    lock_probe_sha256: str
+    signer_principal_id: str
+    signer_role: str
+    signature_ed25519: str
+    schema: str = PLATFORM_ATTESTATION_SCHEMA
+    policy_version: str = POLICY_VERSION
+
+    def __post_init__(self) -> None:
+        if self.schema != PLATFORM_ATTESTATION_SCHEMA:
+            raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_SCHEMA ({self.schema!r})")
+        if self.policy_version != POLICY_VERSION:
+            raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_POLICY ({self.policy_version!r})")
+        if self.os_name not in PLATFORM_ATTESTATION_OS_NAMES:
+            raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_OS_NAME ({self.os_name!r})")
+        if not isinstance(self.platform_info, str) or not self.platform_info.strip():
+            raise IntegrityError(
+                f"INVALID_PLATFORM_ATTESTATION_PLATFORM_INFO ({self.platform_info!r})"
+            )
+        if not isinstance(self.commit_sha, str) or not _COMMIT_SHA_RE.match(self.commit_sha):
+            raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_COMMIT_SHA ({self.commit_sha!r})")
+        if not isinstance(self.executed, bool):
+            raise IntegrityError(f"PLATFORM_ATTESTATION_EXECUTED_MUST_BE_BOOL ({self.executed!r})")
+        if not isinstance(self.passed, bool):
+            raise IntegrityError(f"PLATFORM_ATTESTATION_PASSED_MUST_BE_BOOL ({self.passed!r})")
+        if self.passed and not self.executed:
+            raise IntegrityError("PLATFORM_ATTESTATION_PASSED_WITHOUT_EXECUTION")
+        if not isinstance(self.lock_probe_sha256, str) or not _HEX64_RE.match(
+            self.lock_probe_sha256
+        ):
+            raise IntegrityError(
+                f"INVALID_PLATFORM_ATTESTATION_LOCK_PROBE_SHA256 ({self.lock_probe_sha256!r})"
+            )
+        if not isinstance(self.signer_principal_id, str) or not _SAFE_ID_RE.match(
+            self.signer_principal_id
+        ):
+            raise IntegrityError(
+                f"INVALID_PLATFORM_ATTESTATION_SIGNER_ID ({self.signer_principal_id!r})"
+            )
+        if not isinstance(self.signer_role, str) or self.signer_role not in VALID_ROLES:
+            raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_SIGNER_ROLE ({self.signer_role!r})")
+        if not isinstance(self.signature_ed25519, str) or not _HEX128_RE.match(
+            self.signature_ed25519
+        ):
+            raise IntegrityError("INVALID_PLATFORM_ATTESTATION_SIGNATURE_HEX")
+
+    def unsigned_payload_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "os_name": self.os_name,
+            "platform_info": self.platform_info,
+            "commit_sha": self.commit_sha,
+            "executed": self.executed,
+            "passed": self.passed,
+            "lock_probe_sha256": self.lock_probe_sha256,
+            "signer_principal_id": self.signer_principal_id,
+            "signer_role": self.signer_role,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.unsigned_payload_dict()
+        payload["signature_ed25519"] = self.signature_ed25519
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: object) -> SignedPlatformAttestation:
+        if not isinstance(data, dict) or set(data.keys()) != PLATFORM_ATTESTATION_KEYS:
+            raise IntegrityError("INVALID_PLATFORM_ATTESTATION_KEYS")
+        return cls(
+            os_name=data["os_name"],
+            platform_info=data["platform_info"],
+            commit_sha=data["commit_sha"],
+            executed=data["executed"],
+            passed=data["passed"],
+            lock_probe_sha256=data["lock_probe_sha256"],
+            signer_principal_id=data["signer_principal_id"],
+            signer_role=data["signer_role"],
+            signature_ed25519=data["signature_ed25519"],
+            schema=data["schema"],
+            policy_version=data["policy_version"],
+        )
 
 
 @dataclass(frozen=True)
@@ -759,14 +881,21 @@ class FilesystemTypeDetectorProtocol(Protocol):
 
 @runtime_checkable
 class PlatformLockMatrixEvaluatorProtocol(Protocol):
-    """Contrato fail-closed da matriz de travas POSIX/Windows (Gate G3).
+    """Contrato público de `evaluate_platform_lock_matrix()` (v0.6.17).
 
-    Não aceita parâmetros de atestação não assinada (`windows_attestation` ou
-    `posix_attestation`) até a introdução de atestação criptográfica assinada,
-    mantendo `G3=PARTIAL` sempre que executado em SO único.
+    Exige `trust_store` sempre que `windows_attestation` ou `posix_attestation`
+    for fornecido e aceita injeção explícita de `fs_type_detector` sem monkey-patching.
     """
 
-    def __call__(self, work_dir: str) -> tuple[NCA001GateStatus, dict[str, str], str]: ...
+    def __call__(
+        self,
+        work_dir: str,
+        windows_attestation: SignedPlatformAttestation | str | bytes | None = None,
+        posix_attestation: SignedPlatformAttestation | str | bytes | None = None,
+        trust_store: AuthorityTrustStoreProtocol | None = None,
+        expected_commit_sha: str | None = None,
+        fs_type_detector: FsTypeDetector | None = None,
+    ) -> tuple[NCA001GateStatus, dict[str, str], str]: ...
 
 
 @runtime_checkable
@@ -973,6 +1102,7 @@ __all__ = [
     "FaultInjectionOutcome",
     "FaultRecoveryStatus",
     "FilesystemTypeDetectorProtocol",
+    "FsTypeDetector",
     "H173_H184_CHECK_IDS",
     "IntegrityError",
     "LedgerV0616Protocol",
@@ -989,6 +1119,10 @@ __all__ = [
     "NCA001_REPORT_SIGN_DOMAIN",
     "NCA_001_CONTROLLED_PROFILE",
     "OPERATION_ROLES",
+    "PLATFORM_ATTESTATION_KEYS",
+    "PLATFORM_ATTESTATION_OS_NAMES",
+    "PLATFORM_ATTESTATION_SCHEMA",
+    "PLATFORM_ATTESTATION_SIGN_DOMAIN",
     "POLICY_VERSION",
     "PlatformLockMatrixEvaluatorProtocol",
     "PrincipalSignerProtocol",
@@ -1004,6 +1138,7 @@ __all__ = [
     "RETENTION_ENUM",
     "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
     "SerializationContractProtocol",
+    "SignedPlatformAttestation",
     "SourceRecoveryPreconditionResult",
     "StrictJsonLoaderProtocol",
     "TX_INTENT_KEYS",

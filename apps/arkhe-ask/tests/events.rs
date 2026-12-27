@@ -2987,3 +2987,171 @@ async fn buffered_batch_prepare_preserves_deterministic_offset_order_under_varia
         assert_eq!(item.outcome, format!("prepared-offset-{expected_idx}"));
     }
 }
+
+#[tokio::test]
+async fn prefetch_partition_batches_runs_concurrently_preserves_partition_order_and_fails_closed_on_retention_gap(
+) {
+    use arkhe_ask::events::{
+        prefetch_partition_batches, PartitionFetchClient, DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+    };
+    use rskafka::record::{Record, RecordAndOffset};
+    use std::collections::{BTreeMap, HashMap};
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct FakePartitionFetchClient {
+        partition_id: i32,
+        earliest: i64,
+        high_watermark: i64,
+        delay: Duration,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        fetch_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PartitionFetchClient for FakePartitionFetchClient {
+        async fn earliest_offset(&self) -> Result<i64, String> {
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(self.earliest)
+        }
+
+        async fn fetch_records(
+            &self,
+            offset: i64,
+            _bytes: Range<i32>,
+            _max_wait_ms: i32,
+        ) -> Result<(Vec<RecordAndOffset>, i64), String> {
+            self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+            let record = RecordAndOffset {
+                record: Record {
+                    key: Some(format!("p{}", self.partition_id).into_bytes()),
+                    value: Some(format!("payload-p{}-o{offset}", self.partition_id).into_bytes()),
+                    headers: BTreeMap::new(),
+                    timestamp: rskafka::chrono::Utc::now(),
+                },
+                offset,
+            };
+            Ok((vec![record], self.high_watermark))
+        }
+    }
+
+    // 4 partições com atraso >= 50 ms cada (invertido para que partições maiores terminem antes):
+    // execução sequencial levaria >= 215 ms; paralela deve concluir em < 150 ms.
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let delays_ms: [(i32, u64); 4] = [(0, 58), (1, 55), (2, 52), (3, 50)];
+
+    let mut partitions: BTreeMap<i32, Arc<FakePartitionFetchClient>> = BTreeMap::new();
+    let mut cursors: HashMap<i32, i64> = HashMap::new();
+    for (pid, delay_ms) in delays_ms {
+        let cursor = i64::from(pid) * 10 + 5;
+        cursors.insert(pid, cursor);
+        partitions.insert(
+            pid,
+            Arc::new(FakePartitionFetchClient {
+                partition_id: pid,
+                earliest: cursor,
+                high_watermark: cursor + 3,
+                delay: Duration::from_millis(delay_ms),
+                in_flight: Arc::clone(&in_flight),
+                max_in_flight: Arc::clone(&max_in_flight),
+                fetch_calls: Arc::clone(&fetch_calls),
+            }),
+        );
+    }
+
+    let started = Instant::now();
+    let prefetched = prefetch_partition_batches(
+        &partitions,
+        &cursors,
+        Duration::from_secs(2),
+        DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+    )
+    .await
+    .expect("pré-fetch multi-partição paralelo deve concluir sem erros");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "pré-fetch multi-partição deve executar concorrentemente (< 150 ms vs >= 200 ms sequencial); observado: {elapsed:?}"
+    );
+    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+    let observed_peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2,
+        "pré-fetch multi-partição deve manter concorrência real (pico observado = {observed_peak})"
+    );
+    assert!(
+        observed_peak <= DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+        "pico de concorrência ({observed_peak}) não pode exceder limite ({DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY})"
+    );
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 4);
+
+    // Ordenação determinística por partition_id preservada independentemente da ordem de término.
+    let observed_ids: Vec<i32> = prefetched.iter().map(|p| p.partition_id).collect();
+    assert_eq!(observed_ids, vec![0, 1, 2, 3]);
+    for item in &prefetched {
+        let expected_offset = i64::from(item.partition_id) * 10 + 5;
+        assert_eq!(item.current_offset, expected_offset);
+        assert_eq!(item.earliest_offset, expected_offset);
+        assert_eq!(item.high_watermark, expected_offset + 3);
+        assert_eq!(item.records.len(), 1);
+        assert_eq!(item.records[0].offset, expected_offset);
+    }
+
+    // Contrato fail-closed: retention gap (current_offset < earliest_offset) deve falhar fechado
+    // sem invocar fetch_records na partição afetada.
+    let gap_fetch_calls = Arc::new(AtomicUsize::new(0));
+    let mut gap_partitions: BTreeMap<i32, Arc<FakePartitionFetchClient>> = BTreeMap::new();
+    let mut gap_cursors: HashMap<i32, i64> = HashMap::new();
+    gap_cursors.insert(0, 10);
+    gap_cursors.insert(1, 4);
+    gap_partitions.insert(
+        0,
+        Arc::new(FakePartitionFetchClient {
+            partition_id: 0,
+            earliest: 10,
+            high_watermark: 12,
+            delay: Duration::from_millis(10),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            fetch_calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    gap_partitions.insert(
+        1,
+        Arc::new(FakePartitionFetchClient {
+            partition_id: 1,
+            earliest: 12,
+            high_watermark: 20,
+            delay: Duration::from_millis(5),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            fetch_calls: Arc::clone(&gap_fetch_calls),
+        }),
+    );
+
+    let err = prefetch_partition_batches(
+        &gap_partitions,
+        &gap_cursors,
+        Duration::from_secs(2),
+        DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+    )
+    .await
+    .expect_err("retention gap (current_offset < earliest) deve falhar fechado");
+    assert!(
+        err.contains("Kafka retention gap"),
+        "erro esperado de retention gap, obtido: {err}"
+    );
+    assert_eq!(
+        gap_fetch_calls.load(Ordering::SeqCst),
+        0,
+        "fetch_records não deve ser invocado em partição com retention gap"
+    );
+}
