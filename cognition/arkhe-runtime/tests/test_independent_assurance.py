@@ -8993,6 +8993,342 @@ def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed(
     assert dec_ok.global_agi_validated is False
 
 
+def test_arch_g1_digest_canonical_rejects_mutated_scratchpad_or_external_capabilities() -> None:
+    """Teste consumidor ARCH-G1: mutação de scratchpad ou external_capabilities invalida arch_g1_digest no Gate e ModelRegistry."""
+    import hashlib
+
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.aaca_gates import (
+        AacaGateId,
+        AacaGateVerdict,
+        GateEvidenceBundle,
+        derive_epistemic_state,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.agi_eval_protocol import GeneralizationGateReport
+    from arkhe_runtime.arch_expressivity_contract import (
+        compute_arch_g1_digest as compute_canonical_arch_g1_digest,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.model_artifact_manifest import (
+        AiArtifactPin,
+        AibomDocument,
+        ModelArtifactManifest,
+        ModelRegistryLifecycleError,
+        NegativeBenchmarkReport,
+        PretrainingArchitectureMetadata,
+        QatProfileMetadata,
+        sign_model_artifact_manifest,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_DIGEST_MISMATCH,
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        ExpressivityClass,
+    )
+    from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    registry = PretrainingModelRegistry(key_registry=key_registry, promotion_gate=gate)
+
+    weights_bytes = b"ARKHE_WEIGHTS_V1_ARCH_G1_SCRATCHPAD_CAPS_TEST"
+    weights_sha256 = hashlib.sha256(weights_bytes).hexdigest()
+    shard_digest = _hex64("5")
+    mup_digest = _hex64("6")
+    tokenizer_digest = _hex64("1")
+    gen_hyp_digest = _hex64("8")
+    valid_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=gen_hyp_digest,
+    )
+
+    def _make_manifest(
+        *,
+        model_id: str,
+        expressivity_class: str,
+        architecture_family: str = "hybrid_tool_transformer",
+        uses_external_tools: bool = True,
+        uses_external_memory: bool = False,
+        uses_explicit_state_scratchpad: bool = True,
+        external_capabilities: tuple[str, ...] = ("python_repl", "wormgraph_memory"),
+    ) -> ModelArtifactManifest:
+        return ModelArtifactManifest(
+            model_id=model_id,
+            model_version="v1.0.0-arch-g1-caps",
+            scale_tier="10M",
+            architecture=PretrainingArchitectureMetadata(
+                attention_type="GQA",
+                qk_norm=True,
+                rope_enabled=True,
+                rope_theta=10_000.0,
+                d_model=256,
+                n_layers=4,
+                n_heads=8,
+                n_kv_heads=2,
+                ffn_hidden_dim=768,
+                vocab_size=32_000,
+                max_seq_len=1024,
+                total_params=10_000_000,
+                active_params=10_000_000,
+                mup_enabled=True,
+                expressivity_class=expressivity_class,
+                architecture_family=architecture_family,
+                uses_external_tools=uses_external_tools,
+                uses_external_memory=uses_external_memory,
+                uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+                external_capabilities=external_capabilities,
+            ),
+            qat_profile=QatProfileMetadata(
+                scheme="1.58-bit/BitLLM",
+                weight_bits=1.58,
+                quantization_levels=(-1, 0, 1),
+                absmean_scaling=True,
+                quantized_layer_count=4,
+                quantized_params=8_000_000,
+                export_digest=_hex64("b"),
+            ),
+            weights_sha256=weights_sha256,
+            dataset_manifest_blake3=_hex64("a"),
+            mup_coordinate_digest=mup_digest,
+            shard_report_digest=shard_digest,
+            arch_contract_digest=_hex64("e"),
+            tokenizer_digest=tokenizer_digest,
+            seed=42,
+            expressivity_class=expressivity_class,
+        )
+
+    # 1. Híbrido disfarçado via scratchpad ou external_capabilities sob TC0 -> bloqueado no pin
+    disguised_scratchpad = _make_manifest(
+        model_id="arkhe-arch-g1-disguised-scratchpad",
+        expressivity_class=ExpressivityClass.TC0.value,
+        architecture_family="dense_transformer",
+        uses_external_tools=False,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=(),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_pin_scratchpad:
+        registry.pin(
+            disguised_scratchpad,
+            actor_id="arch-g1-auditor",
+            weights_bytes=weights_bytes,
+            now=NOW,
+        )
+    assert exc_pin_scratchpad.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    # 2. Manifesto híbrido válido com scratchpad=True e external_capabilities -> pinado com digest canônico
+    hybrid_manifest = sign_model_artifact_manifest(
+        _make_manifest(
+            model_id="arkhe-arch-g1-hybrid-scratchpad-10m",
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+            architecture_family="hybrid_tool_transformer",
+            uses_external_tools=True,
+            uses_external_memory=False,
+            uses_explicit_state_scratchpad=True,
+            external_capabilities=("python_repl", "wormgraph_memory"),
+        ),
+        private_key_hex=eval_priv,
+        signer_id="arch-g1-signer",
+        signed_at=NOW - 10,
+    )
+    expected_digest = compute_canonical_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_repl", "wormgraph_memory"),
+    )
+    assert hybrid_manifest.architecture.arch_g1_digest() == expected_digest
+    registry.pin(hybrid_manifest, actor_id="arch-g1-auditor", weights_bytes=weights_bytes, now=NOW)
+
+    card_a21 = replace(
+        build_canonical_competence_graph().card_by_id("A21"),
+        evidence_digests=(_hex64("c"),),
+    )
+    dep_graph = DependencyGraph(
+        model_digest=_hex64("a"),
+        code_digest=_hex64("b"),
+        prompt_config_digest=_hex64("c"),
+        dataset_seed_digest=_hex64("d"),
+        environment_digest=_hex64("e"),
+        evaluator_digest=_hex64("f"),
+    )
+    signed_ag8 = sign_gate_evidence(
+        evidence_id="ev-arch-g1-caps-ag8",
+        algorithm_id="A21",
+        gate_id=AacaGateId.A_G8,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_graph.root_digest(),
+        artifact_digest=_hex64("c"),
+        metrics={"ood_score": 0.86, "ece": 0.03},
+        evaluated_at=NOW - 5,
+        expires_at=NOW + 3600,
+        evaluator_id="eval-arch-g1",
+        executor_id="exec-arch-g1",
+        evaluator_private_key_hex=eval_priv,
+    )
+    gate_evidence_bundle = GateEvidenceBundle(
+        algorithm_id="A21",
+        dependency_graph=dep_graph,
+        gate_evidences={AacaGateId.A_G8: signed_ag8},
+    )
+    derived = derive_epistemic_state(
+        gate_evidence_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    valid_aibom = AibomDocument(
+        artifacts=(
+            AiArtifactPin(
+                model_id=hybrid_manifest.model_id,
+                hf_commit_sha="1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+                weights_sha256=weights_sha256,
+                policy_epoch=3,
+                safety_plane_epoch=5,
+                signature_ref="sig:ed25519:arch-g1-caps-aibom",
+            ),
+        ),
+        v0_formal_anchor_digest=_hex64("9"),
+        signature_ref="sig:ed25519:arch-g1-caps-aibom",
+    )
+    valid_negative_benchmark = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-arch-g1-caps-s5-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.94,
+        chance_baseline=0.0083,
+        claims_permutation_composition=True,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_latency_budget_exceeded_at_seq_len_4096",),
+    )
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("2"),
+        isoflop_forecast_id="isoflop-fc-arch-g1-caps-001",
+        f2_independent_eval_digest=_hex64("3"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("d"),
+        shard_report_digest=shard_digest,
+        mup_evidence_digest=mup_digest,
+        tokenizer_digest=tokenizer_digest,
+        algorithm_card_digest=card_a21.canonical_digest(),
+        algorithm_id="A21",
+        derived_epistemic_state=derived.epistemic_state.value,
+        epistemic_derivation_digest=derived.derivation_digest,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        architecture_family="hybrid_tool_transformer",
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_repl", "wormgraph_memory"),
+        arch_g1_digest=expected_digest,
+        permutation_composition_status="IN_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=gen_hyp_digest,
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("5"),
+        versioned_data_card_digest=_hex64("6"),
+        global_agi_validated=False,
+    )
+
+    # 3. Mutação de uses_explicit_state_scratchpad mantendo arch_g1_digest -> rejeitada no Gate e no Registry
+    mutated_scratchpad_bundle = replace(valid_bundle, uses_explicit_state_scratchpad=False)
+    with pytest.raises(PretrainingPromotionError) as exc_gate_scratchpad:
+        gate.assert_eligible(
+            mutated_scratchpad_bundle,
+            expected_weights_sha256=weights_sha256,
+            expected_arch_g1_digest=expected_digest,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in exc_gate_scratchpad.value.reasons
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg_scratchpad:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=mutated_scratchpad_bundle,
+            actor_id="arch-g1-promoter",
+            weights_bytes=weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=card_a21,
+            gate_evidence_bundle=gate_evidence_bundle,
+            negative_benchmark_report=valid_negative_benchmark,
+            generalization_gate_report=valid_gen_report,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in (
+        exc_reg_scratchpad.value.reason,
+        *exc_reg_scratchpad.value.reasons,
+    )
+
+    # 4. Mutação de external_capabilities mantendo arch_g1_digest -> rejeitada no Gate e no Registry
+    mutated_caps_bundle = replace(
+        valid_bundle,
+        external_capabilities=("python_repl", "bash_exec"),
+    )
+    with pytest.raises(PretrainingPromotionError) as exc_gate_caps:
+        gate.assert_eligible(
+            mutated_caps_bundle,
+            expected_weights_sha256=weights_sha256,
+            expected_arch_g1_digest=expected_digest,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in exc_gate_caps.value.reasons
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg_caps:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=mutated_caps_bundle,
+            actor_id="arch-g1-promoter",
+            weights_bytes=weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=card_a21,
+            gate_evidence_bundle=gate_evidence_bundle,
+            negative_benchmark_report=valid_negative_benchmark,
+            generalization_gate_report=valid_gen_report,
+            now=NOW,
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in (
+        exc_reg_caps.value.reason,
+        *exc_reg_caps.value.reasons,
+    )
+
+    # 5. Controle positivo: bundle íntegro com scratchpad e external_capabilities idênticos passa no Gate e Registry
+    gate_ok = gate.assert_eligible(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=expected_digest,
+        now=NOW,
+    )
+    assert gate_ok.eligible is True
+    assert gate_ok.global_agi_validated is False
+
+    promo_ok = registry.promote(
+        hybrid_manifest.model_id,
+        promotion_bundle=valid_bundle,
+        actor_id="arch-g1-promoter",
+        weights_bytes=weights_bytes,
+        aibom_document=valid_aibom,
+        algorithm_card=card_a21,
+        gate_evidence_bundle=gate_evidence_bundle,
+        negative_benchmark_report=valid_negative_benchmark,
+        generalization_gate_report=valid_gen_report,
+        now=NOW,
+    )
+    assert promo_ok.expressivity_class == ExpressivityClass.HYBRID_EXPLICIT_STATE.value
+    assert promo_ok.global_agi_validated is False
+
+
 def test_pretraining_promotion_gate_rejects_missing_data_g1_g3_digests_without_expected_args() -> (
     None
 ):

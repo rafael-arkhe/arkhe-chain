@@ -1127,6 +1127,7 @@ class PretrainingModelRegistry:
                 manifest.open_weight_bundle.verify_weights_bytes(weights_bytes or b"")
             pinned_expressivity = validate_expressivity_class_arch_g1(
                 expressivity_class=manifest.architecture.expressivity_class,
+                architecture_family=manifest.architecture.architecture_family,
                 uses_external_tools=manifest.architecture.uses_external_tools,
                 uses_external_memory=manifest.architecture.uses_external_memory,
                 uses_explicit_state_scratchpad=manifest.architecture.uses_explicit_state_scratchpad,
@@ -1813,6 +1814,7 @@ class PretrainingModelRegistry:
                         if promotion_bundle.expressivity_class is not None
                         else pinned_manifest.architecture.expressivity_class
                     ),
+                    architecture_family=pinned_manifest.architecture.architecture_family,
                     uses_external_tools=pinned_manifest.architecture.uses_external_tools,
                     uses_external_memory=pinned_manifest.architecture.uses_external_memory,
                     uses_explicit_state_scratchpad=(
@@ -2047,6 +2049,7 @@ class PretrainingModelRegistry:
         try:
             pinned_expressivity = validate_expressivity_class_arch_g1(
                 expressivity_class=pinned_manifest.architecture.expressivity_class,
+                architecture_family=pinned_manifest.architecture.architecture_family,
                 uses_external_tools=pinned_manifest.architecture.uses_external_tools,
                 uses_external_memory=pinned_manifest.architecture.uses_external_memory,
                 uses_explicit_state_scratchpad=(
@@ -2114,9 +2117,16 @@ class PretrainingModelRegistry:
                 ),
             )
 
+        if effective_promotion_bundle.architecture_family is None:
+            effective_promotion_bundle = replace(
+                effective_promotion_bundle,
+                architecture_family=pinned_manifest.architecture.architecture_family,
+            )
+
         try:
             bundle_expressivity = validate_expressivity_class_arch_g1(
                 expressivity_class=effective_promotion_bundle.expressivity_class,
+                architecture_family=effective_promotion_bundle.architecture_family,
                 uses_external_tools=effective_promotion_bundle.uses_external_tools,
                 uses_external_memory=effective_promotion_bundle.uses_external_memory,
                 uses_explicit_state_scratchpad=(

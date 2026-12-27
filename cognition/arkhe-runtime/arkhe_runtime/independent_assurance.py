@@ -6909,9 +6909,10 @@ def _validate_arch_g1_bundle_fields(
     expressivity_class: ExpressivityClass | str | None,
     uses_external_tools: bool,
     uses_external_memory: bool,
+    arch_g1_digest: str | None,
+    architecture_family: str | None = None,
     uses_explicit_state_scratchpad: bool = False,
     external_capabilities: Sequence[str] = (),
-    arch_g1_digest: str | None,
     expected_expressivity_class: ExpressivityClass | str | None = None,
     expected_arch_g1_digest: str | None = None,
 ) -> tuple[ExpressivityClass | None, str | None, list[str]]:
@@ -6923,6 +6924,7 @@ def _validate_arch_g1_bundle_fields(
     try:
         parsed_class = validate_expressivity_class_arch_g1(
             expressivity_class=expressivity_class,
+            architecture_family=architecture_family,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
@@ -6935,6 +6937,7 @@ def _validate_arch_g1_bundle_fields(
             arch_reasons.append(REASON_ARCH_G1_OUT_OF_CLASS_REJECTED)
         computed_digest = compute_arch_g1_digest(
             expressivity_class=parsed_class,
+            architecture_family=architecture_family,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
@@ -7283,6 +7286,7 @@ def verify_pretraining_promotion_eligibility(
     bundle_expressivity_class, bundle_computed_arch_g1_digest, arch_g1_reasons = (
         _validate_arch_g1_bundle_fields(
             expressivity_class=bundle.expressivity_class,
+            architecture_family=bundle.architecture_family,
             uses_external_tools=bundle.uses_external_tools,
             uses_external_memory=bundle.uses_external_memory,
             uses_explicit_state_scratchpad=bundle.uses_explicit_state_scratchpad,
@@ -8468,6 +8472,7 @@ class FineTuningPromotionBundle:
         mup_evidence_digest: str,
         isoflop_forecast_id: str | None = None,
         expressivity_class: ExpressivityClass | str | None = None,
+        architecture_family: str | None = None,
         uses_external_tools: bool = False,
         uses_external_memory: bool = False,
         uses_explicit_state_scratchpad: bool = False,
@@ -8534,6 +8539,7 @@ class FineTuningPromotionBundle:
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
             expressivity_class=resolved_expressivity,
+            architecture_family=architecture_family,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
