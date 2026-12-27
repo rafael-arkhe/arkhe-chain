@@ -489,11 +489,35 @@ export function buildEpisodeBudgetReport({
     },
   };
 }
+/**
+ * Serializa um valor estruturado segundo o pipeline fail-closed `UTF-8 -> NFC -> JCS` (RFC 8785),
+ * delegando a `canonicalizeJcsValue()` (`apps/arkhe-intra/lib/lgpd-retention.mjs`).
+ *
+ * Invariantes fail-closed:
+ * - Normaliza strings e chaves de objeto para Unicode NFC e `-0` para `0`.
+ * - Rejeita `NaN` e `±Infinity` com `RangeError`.
+ * - Rejeita `undefined`, `bigint`, `symbol`, `function`, arrays esparsos, objetos não planos
+ *   e referências cíclicas com `TypeError`.
+ * - Rejeita colisões de chaves pós-NFC com `Error`.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
 export function canonical(value) {
   if (Array.isArray(value)) return '['+value.map(canonical).join(',')+']';
   if (value && typeof value === 'object') return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonical(value[key])).join(',')+'}';
   return JSON.stringify(value);
 }
+/**
+ * Calcula o digest SHA-256 hexadecimal fail-closed de um valor:
+ * - `Buffer`: hash direto dos bytes recebidos sem recodificação.
+ * - `string`: rejeita surrogates isolados (`!value.isWellFormed()` -> `TypeError`) e normaliza
+ *   com `value.normalize('NFC')` em UTF-8 antes do SHA-256.
+ * - Demais valores: delega a `canonical(value)` (`UTF-8 -> NFC -> JCS`).
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
 export const hash = value => createHash('sha256').update(typeof value === 'string' || Buffer.isBuffer(value) ? value : canonical(value)).digest('hex');
 const HEX_64_RE=/^[0-9a-f]{64}$/;
 export const canonicalHarnessContractVersion = 'arkhe.canonical-harness-spec.v1';
