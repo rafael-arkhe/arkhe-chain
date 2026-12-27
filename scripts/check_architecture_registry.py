@@ -1207,6 +1207,8 @@ def validate_constitutional_manifest(
     registry: dict,
     manifest_override: Path | None = None,
     parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    known_repo_roots: dict[str, Path] | None = None,
+    ancestry_checker=None,
 ) -> list[str]:
     """Valida integridade do manifesto constitucional, locales/ARCHITECTURE.md e pinos Cargo de arkhe-core."""
     errors: list[str] = []
