@@ -60,9 +60,11 @@ from arkhe_attestation import (  # noqa: E402
 from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion  # noqa: E402
 from scheduler import (  # noqa: E402
     CONSOLIDATION_STABILITY_THRESHOLD,
+    CURIOSITY_ANOMALY_TYPES,
     CuriosityAnomalyPrompt,
     FeynmanGateResult,
     SpacedRepetitionScheduler,
+    get_memorization_cue,
     verify_feynman_counterexample,
 )
 
@@ -103,6 +105,14 @@ def _card_state_hash(card_state: dict) -> str:
 
 def _feynman_counterexample_hash(feynman_ce) -> str:
     return h(DOM_FEYNMAN_CE, canon(feynman_ce))
+
+
+def _memorization_cue_hash(memorization_cue) -> str:
+    return h(DOM_MEMORIZATION_CUE, canon(memorization_cue))
+
+
+def _curiosity_hypothesis_hash(curiosity_hypothesis) -> str:
+    return h(DOM_CURIOSITY_HYPOTHESIS, canon(curiosity_hypothesis))
 
 
 # ---------------------------------------------------------------------------
@@ -255,8 +265,32 @@ class StudentModel:
         cue=None,
     ) -> tuple[str, str] | None:
         """Submete (falsifiable_question, minimal_experiment) para fechar anomalia aberta."""
-        del item, prompt, cue
-        return None
+        if not self.resolve_curiosity:
+            return None
+        invariant = (
+            cue.invariant
+            if cue is not None
+            else (
+                item.get("tensao")
+                or item.get("erro_nomeado")
+                or f"invariante da especificacao {prompt.spec}"
+            )
+        )
+        falsifiable_question = f"Por que o caso {prompt.tipo} em {prompt.spec} viola: {invariant}?"
+        ce = item.get("contraexemplo")
+        if isinstance(ce, dict) and "args" in ce:
+            minimal_experiment = (
+                f"Executar {prompt.spec}{tuple(ce['args'])!r} e comparar saida observada "
+                f"com esperada {ce.get('expected')!r}."
+            )
+        elif cue is not None:
+            minimal_experiment = f"Reproduzir contraexemplo minimo: {cue.minimal_counterexample}."
+        else:
+            minimal_experiment = (
+                f"Executar caso de fronteira em {prompt.spec} para refutar "
+                f"{prompt.erro_nomeado or prompt.tipo}."
+            )
+        return falsifiable_question, minimal_experiment
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +378,21 @@ def run_session(
         )
         card_state_dict = card_state.to_dict()
 
+        cue = get_memorization_cue(item.get("erro_nomeado"))
+        memorization_cue_dict = cue.to_dict() if cue is not None else None
+
+        curiosity_hypothesis_dict = None
+        prompt = scheduler.open_hypotheses.get(item["item_id"])
+        if prompt is not None and prompt.triggered_at_step == k:
+            submission = student.curiosity_hypothesis_attempt(item, prompt, cue=cue)
+            if submission is not None:
+                try:
+                    question, experiment = submission
+                    prompt = scheduler.resolve_hypothesis(item["item_id"], question, experiment)
+                except (TypeError, ValueError):
+                    prompt = scheduler.open_hypotheses[item["item_id"]]
+            curiosity_hypothesis_dict = prompt.to_dict()
+
         content = canon(
             {
                 "item_id": item["item_id"],
@@ -356,6 +405,8 @@ def run_session(
                 "feynman_gate_passed": feynman_result.passed,
                 "card_state_hash": _card_state_hash(card_state_dict),
                 "feynman_counterexample_hash": _feynman_counterexample_hash(feynman_ce),
+                "memorization_cue_hash": _memorization_cue_hash(memorization_cue_dict),
+                "curiosity_hypothesis_hash": _curiosity_hypothesis_hash(curiosity_hypothesis_dict),
             }
         )
         state_id = h(content)
@@ -392,6 +443,8 @@ def run_session(
                 "feynman_gate_passed": feynman_result.passed,
                 "feynman_gate_reason": feynman_result.reason,
                 "card_state": card_state_dict,
+                "memorization_cue": memorization_cue_dict,
+                "curiosity_hypothesis": curiosity_hypothesis_dict,
                 "node_id": node["node_id"],
             }
         )
@@ -468,23 +521,55 @@ def build_retention_summary(bank, attempts, *, policy: str = "spaced"):
     }
 
 
+def _is_hypothesis_resolved(hypothesis: dict) -> bool:
+    if not isinstance(hypothesis, dict) or hypothesis.get("resolved") is not True:
+        return False
+    question = hypothesis.get("falsifiable_question")
+    experiment = hypothesis.get("minimal_experiment")
+    return (
+        isinstance(question, str)
+        and len(question.strip()) >= 10
+        and "?" in question
+        and isinstance(experiment, str)
+        and len(experiment.strip()) >= 10
+    )
+
+
 def build_curiosity_hypotheses_summary(attempts) -> dict:
     """Monta o resumo deterministico de hipoteses/anomalias de curiosidade da sessao."""
-    del attempts
+    latest_by_item: dict[str, dict] = {}
+    for attempt in attempts:
+        hyp = attempt.get("curiosity_hypothesis")
+        if isinstance(hyp, dict) and isinstance(hyp.get("item_id"), str):
+            latest_by_item[hyp["item_id"]] = hyp
+
+    hypotheses = sorted(
+        latest_by_item.values(),
+        key=lambda p: (p.get("triggered_at_step", -1), p.get("item_id", "")),
+    )
+    pending = [p for p in hypotheses if not _is_hypothesis_resolved(p)]
+    resolved = [p for p in hypotheses if _is_hypothesis_resolved(p)]
     return {
-        "can_close_review": True,
-        "total_count": 0,
-        "resolved_count": 0,
-        "pending_count": 0,
-        "pending": [],
-        "hypotheses": [],
+        "can_close_review": len(pending) == 0,
+        "total_count": len(hypotheses),
+        "resolved_count": len(resolved),
+        "pending_count": len(pending),
+        "pending": pending,
+        "hypotheses": hypotheses,
     }
 
 
 def resolve_bundle_status(curiosity_hypotheses: dict | None) -> str:
-    """Resolve o status do OVB a partir do estado de fechamento das hipoteses."""
-    del curiosity_hypotheses
-    return STATUS_VERIFIED
+    """Resolve o status do OVB em modo fail-closed conforme hipoteses abertas."""
+    if (
+        isinstance(curiosity_hypotheses, dict)
+        and curiosity_hypotheses.get("can_close_review") is True
+        and _is_strict_int(curiosity_hypotheses.get("pending_count"))
+        and curiosity_hypotheses["pending_count"] == 0
+        and curiosity_hypotheses.get("pending") == []
+    ):
+        return STATUS_VERIFIED
+    return STATUS_REVIEW_BLOCKED_OPEN_HYPOTHESES
 
 
 # ---------------------------------------------------------------------------
@@ -687,6 +772,56 @@ def _feynman_counterexample_bound_valid(a, c) -> bool:
     if c.get("feynman_gate_passed") is True and not isinstance(ce, dict):
         return False
     return hmac.compare_digest(_feynman_counterexample_hash(ce), expected_hash)
+
+
+def _memorization_cue_bound_valid(a, c) -> bool:
+    if not isinstance(a, dict) or not isinstance(c, dict):
+        return False
+    if "memorization_cue" not in a:
+        return False
+    expected_hash = c.get("memorization_cue_hash")
+    if not isinstance(expected_hash, str) or len(expected_hash) != 64:
+        return False
+    cue = a["memorization_cue"]
+    if cue is not None and not isinstance(cue, dict):
+        return False
+    erro_nomeado = a.get("erro_nomeado")
+    if erro_nomeado:
+        expected_cue = get_memorization_cue(erro_nomeado)
+        if expected_cue is None or cue != expected_cue.to_dict():
+            return False
+    return hmac.compare_digest(_memorization_cue_hash(cue), expected_hash)
+
+
+def _curiosity_hypothesis_bound_valid(k: int, a, nd, c) -> bool:
+    if not isinstance(a, dict) or not isinstance(nd, dict) or not isinstance(c, dict):
+        return False
+    if "curiosity_hypothesis" not in a:
+        return False
+    expected_hash = c.get("curiosity_hypothesis_hash")
+    if not isinstance(expected_hash, str) or len(expected_hash) != 64:
+        return False
+    hyp = a["curiosity_hypothesis"]
+    if hyp is not None and not isinstance(hyp, dict):
+        return False
+    if not hmac.compare_digest(_curiosity_hypothesis_hash(hyp), expected_hash):
+        return False
+    if nd.get("reject_reason") == "falso_aprovado" and c.get("tipo") in CURIOSITY_ANOMALY_TYPES:
+        if not isinstance(hyp, dict):
+            return False
+    if hyp is not None:
+        if (
+            hyp.get("item_id") != c.get("item_id")
+            or hyp.get("spec") != c.get("spec")
+            or hyp.get("tipo") not in CURIOSITY_ANOMALY_TYPES
+            or not _is_strict_int(hyp.get("triggered_at_step"))
+            or hyp["triggered_at_step"] != k
+            or not isinstance(hyp.get("resolved"), bool)
+        ):
+            return False
+        if hyp["resolved"] and not _is_hypothesis_resolved(hyp):
+            return False
+    return True
 
 
 def _feynman_attempt_valid(a, c, acertou: bool) -> bool:
@@ -973,6 +1108,39 @@ def verify(
         _feynman_counterexample_bound_valid(a, c)
         for a, (c, _expected_commit, _acertou) in zip(attempts, parsed_nodes)
     )
+    memorization_cue_bound_ok = attempts_consistent and all(
+        _memorization_cue_bound_valid(a, c)
+        for a, (c, _expected_commit, _acertou) in zip(attempts, parsed_nodes)
+    )
+    curiosity_attempts_bound_ok = attempts_consistent and all(
+        _curiosity_hypothesis_bound_valid(k, a, nd, c)
+        for k, (a, nd, (c, _expected_commit, _acertou)) in enumerate(
+            zip(attempts, nodes, parsed_nodes)
+        )
+    )
+    if curiosity_attempts_bound_ok:
+        expected_curiosity = build_curiosity_hypotheses_summary(attempts)
+        curiosity_hypotheses_ok = ovb.get("curiosity_hypotheses") == expected_curiosity
+    else:
+        expected_curiosity = None
+        curiosity_hypotheses_ok = False
+
+    if curiosity_hypotheses_ok and expected_curiosity is not None:
+        expected_status = resolve_bundle_status(expected_curiosity)
+        signed_env = ovb.get("signed_attestation")
+        signed_status_ok = signed_env is None or (
+            isinstance(signed_env, dict)
+            and isinstance(signed_env.get("attestation"), dict)
+            and signed_env["attestation"].get("status") == expected_status
+        )
+        review_closure_ok = (
+            expected_curiosity["can_close_review"] is True
+            and expected_status == STATUS_VERIFIED
+            and ovb.get("status") == STATUS_VERIFIED
+            and signed_status_ok
+        )
+    else:
+        review_closure_ok = False
 
     if feynman_bijection_ok:
         feynman_bijection_ok = all(
@@ -1015,6 +1183,9 @@ def verify(
                 feynman_bijection_ok,
                 card_state_bound_ok,
                 feynman_counterexample_bound_ok,
+                memorization_cue_bound_ok,
+                curiosity_hypotheses_ok,
+                review_closure_ok,
                 retention_recomputed_ok,
                 signature_ok,
             ]
@@ -1037,9 +1208,9 @@ def verify(
         "feynman_bijection_ok": feynman_bijection_ok,
         "card_state_bound_ok": card_state_bound_ok,
         "feynman_counterexample_bound_ok": feynman_counterexample_bound_ok,
-        "memorization_cue_bound_ok": True,
-        "curiosity_hypotheses_ok": True,
-        "review_closure_ok": True,
+        "memorization_cue_bound_ok": memorization_cue_bound_ok,
+        "curiosity_hypotheses_ok": curiosity_hypotheses_ok,
+        "review_closure_ok": review_closure_ok,
         "retention_recomputed_ok": retention_recomputed_ok,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
@@ -1072,42 +1243,24 @@ def main():
         bank, bank_fp, args.n_attempts, seed=args.seed, policy=args.policy
     )
 
-    mmr_tree = MmrV2()
-    for leaf in leaves:
-        mmr_tree.append(leaf)
-    mmr_root = mmr_tree.root_hex()
-    agent_identity = canonical_identity(nodes)
-    cal = calibration(attempts)
-    retention_summary = build_retention_summary(bank, attempts, policy=args.policy)
-
-    pub_key, sec_key = generate_ed25519_keypair()
-    signed_att = sign_progress_attestation(
+    retention_preview = build_retention_summary(bank, attempts, policy=args.policy)
+    ovb, mmr_tree, pub_hex = build_ovb(
+        bank,
+        bank_fp,
         nodes,
-        agent_identity,
-        mmr_root,
-        sec_key,
-        pub_key,
-        counterexamples_executed=max(1, retention_summary["feynman_passed"]),
+        attempts,
+        leaves,
+        policy=args.policy,
+        seed=args.seed,
+        include_simulado=True,
+        counterexamples_executed=max(1, retention_preview["feynman_passed"]),
     )
-
-    ovb = {
-        "bundle_version": BUNDLE_VERSION,
-        "subject": f"aluno:simulado:seed{args.seed}",
-        "SIMULADO": "sessao sintetica; nao ha aluno real. Ver docstring.",
-        "policy": args.policy,
-        "exercise_bank_fingerprint": bank_fp,
-        "bank_items": len(bank),
-        "mmr_root": mmr_root,
-        "agent_identity": agent_identity,
-        "trust_root_id": "rekor:dryrun:" + h(mmr_root),
-        "signatures": [signed_att.signature.hex()],
-        "signed_attestation": signed_att.to_dict(),
-        "calibration_summary": cal,
-        "retention_methods": retention_summary,
-        "wormgraph_nodes": nodes,
-        "attempts": attempts,
-    }
-    report = verify(ovb, trusted_keys=[pub_key.hex()])
+    mmr_root = ovb["mmr_root"]
+    agent_identity = ovb["agent_identity"]
+    cal = ovb["calibration_summary"]
+    retention_summary = ovb["retention_methods"]
+    curiosity_summary = ovb["curiosity_hypotheses"]
+    report = verify(ovb, trusted_keys=[pub_hex])
 
     out = os.path.join(HERE, "progress")
     idx = min(7, len(leaves) - 1)
@@ -1156,6 +1309,11 @@ def main():
     print(f"    falso rejeitado   : {cal['falsos_rejeitados']}")
     print(f"  Feynman Gate ok     : {retention_summary['feynman_passed']}")
     print(f"  itens consolidados  : {retention_summary['consolidated_items']}")
+    print(
+        f"  curiosity_hypotheses: {curiosity_summary['resolved_count']}/"
+        f"{curiosity_summary['total_count']} resolvidas "
+        f"(pendentes={curiosity_summary['pending_count']}, status={ovb['status']})"
+    )
     print()
     print("CALIBRACAO (a metrica do produto)")
     print(f"  confianca media     : {cal['mean_confidence']}")

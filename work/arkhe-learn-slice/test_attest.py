@@ -392,30 +392,8 @@ def build():
         raise _ATTEST_IMPORT_ERROR
     bank, fp = A.build_bank(os.path.join(HERE, "exercises", "exercises.json"))
     nodes, attempts, leaves = A.run_session(bank, fp, 48)
-    tree = MmrV2()
-    for leaf in leaves:
-        tree.append(leaf)
-    root = tree.root_hex()
-    ident = A.canonical_identity(nodes)
-    pub_key, sec_key = A.generate_ed25519_keypair()
-    signed_att = A.sign_progress_attestation(nodes, ident, root, sec_key, pub_key)
-    ovb = {
-        "bundle_version": A.BUNDLE_VERSION,
-        "subject": "aluno:simulado:seed99",
-        "policy": "spaced",
-        "exercise_bank_fingerprint": fp,
-        "bank_items": len(bank),
-        "mmr_root": root,
-        "agent_identity": ident,
-        "trust_root_id": "rekor:dryrun:" + A.h(root),
-        "signatures": [signed_att.signature.hex()],
-        "signed_attestation": signed_att.to_dict(),
-        "calibration_summary": A.calibration(attempts),
-        "retention_methods": A.build_retention_summary(bank, attempts, policy="spaced"),
-        "wormgraph_nodes": nodes,
-        "attempts": attempts,
-    }
-    return ovb, leaves, pub_key.hex()
+    ovb, _tree, pub_hex = A.build_ovb(bank, fp, nodes, attempts, leaves, seed=99)
+    return ovb, leaves, pub_hex
 
 
 class TestSpacedActiveRecall(unittest.TestCase):
