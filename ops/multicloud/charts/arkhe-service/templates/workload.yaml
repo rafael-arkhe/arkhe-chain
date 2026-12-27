@@ -214,13 +214,21 @@ template:
           - { name: tmp, mountPath: /tmp }
       {{- end }}
     volumes:
-      - { name: tmp, emptyDir: {} }
+      {{- $tmpSizeLimit := required "tmpSizeLimit is required" .Values.tmpSizeLimit -}}
+      {{- if not (regexMatch "^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)?$" $tmpSizeLimit) }}
+      {{- fail (printf "tmpSizeLimit must be a positive Kubernetes quantity (got %q)" $tmpSizeLimit) }}
+      {{- end }}
+      - { name: tmp, emptyDir: { sizeLimit: {{ $tmpSizeLimit | quote }} } }
       {{- if .Values.healthSidecar.enabled }}
       - name: health-config
         configMap:
           name: {{ printf "%s-health-config" $name | quote }}
       {{- if .Values.healthSidecar.sharedRunVolume }}
-      - { name: arkhe-run, emptyDir: {} }
+      {{- $sharedRunSizeLimit := required "healthSidecar.sharedRunSizeLimit is required when healthSidecar.sharedRunVolume=true" .Values.healthSidecar.sharedRunSizeLimit -}}
+      {{- if not (regexMatch "^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)?$" $sharedRunSizeLimit) }}
+      {{- fail (printf "healthSidecar.sharedRunSizeLimit must be a positive Kubernetes quantity (got %q)" $sharedRunSizeLimit) }}
+      {{- end }}
+      - { name: arkhe-run, emptyDir: { sizeLimit: {{ $sharedRunSizeLimit | quote }} } }
       {{- end }}
       {{- end }}
 {{- end -}}

@@ -2,8 +2,9 @@
 //! e ator bloqueante dedicado ao SQLite WAL (`synchronous = FULL`).
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader as StdBufReader, Write};
+use std::io::{BufRead, BufReader as StdBufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use arkhe_core::{Digest32, WorkloadIdentity};
@@ -12,6 +13,14 @@ use serde::Serialize;
 use tokio::sync::oneshot;
 
 use crate::evidential::EvidentialError;
+
+/// Teto máximo de tamanho (16 KiB) permitido na leitura do arquivo de chave `ML-DSA-65`.
+pub const MAX_MLDSA65_KEY_FILE_BYTES: usize = 16 * 1024;
+
+/// Teto máximo de tamanho (256 bytes) permitido na leitura do arquivo de chave `Ed25519`.
+pub const MAX_ED25519_KEY_FILE_BYTES: usize = 256;
+
+static SECRET_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de arquivos
 /// recém-criados ou substituídos atomicamente.
@@ -34,6 +43,207 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
         let _ = path;
     }
     Ok(())
+}
+
+/// Persiste material secreto em `path` atomicamente com permissão `0o600` desde a criação:
+/// cria arquivo temporário exclusivo no mesmo diretório (`create_new(true)` + `mode(0o600)`),
+/// grava os bytes, chama `sync_all`, renomeia atomicamente para `path` e executa `sync_parent_dir`.
+///
+/// Rejeita em modo fail-closed caso `path` já exista como symlink.
+pub fn write_secret_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "FAIL_CLOSED: destino de chave '{}' não pode ser symlink",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "FAIL_CLOSED: caminho de chave '{}' sem nome de arquivo válido",
+                    path.display()
+                ),
+            )
+        })?;
+
+    let mut opened: Option<(PathBuf, File)> = None;
+    for _ in 0..16 {
+        let seq = SECRET_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{base_name}.tmp.{}.{seq}", std::process::id());
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    let (tmp_path, mut tmp_file) = opened.ok_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "FAIL_CLOSED: esgotadas tentativas para criar arquivo temporário 0600 de '{}'",
+                path.display()
+            ),
+        )
+    })?;
+
+    let write_and_sync = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all());
+    drop(tmp_file);
+    if let Err(e) = write_and_sync {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    sync_parent_dir(path)?;
+    Ok(())
+}
+
+/// Lê arquivo de chave privada em `path` em modo fail-closed, rejeitando:
+/// - symlinks (`symlink_metadata().file_type().is_symlink()`) e arquivos não regulares;
+/// - permissões excessivas em Unix (`mode & 0o077 != 0`, exigindo acesso restrito ao proprietário);
+/// - arquivos cujo tamanho exceda `max_bytes` (validado antes e durante a leitura limitada).
+pub fn read_secret_file_strict_0600(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, std::io::Error> {
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "FAIL_CLOSED: arquivo de chave '{}' não pode ser symlink",
+                path.display()
+            ),
+        ));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "FAIL_CLOSED: caminho de chave '{}' deve ser arquivo regular",
+                path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = lmeta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "FAIL_CLOSED: permissões excessivas ({mode:#o}) no arquivo de chave '{}'; exigido 0o600",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if lmeta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "FAIL_CLOSED: arquivo de chave '{}' excede o teto permitido de {max_bytes} bytes ({} bytes)",
+                path.display(),
+                lmeta.len()
+            ),
+        ));
+    }
+
+    let file = File::open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "FAIL_CLOSED: descritor aberto de chave '{}' não é arquivo regular",
+                path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "FAIL_CLOSED: alteração concorrente detectada (TOCTOU) ao abrir arquivo de chave '{}'",
+                    path.display()
+                ),
+            ));
+        }
+        let mode = fmeta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "FAIL_CLOSED: permissões excessivas ({mode:#o}) no descritor de chave '{}'; exigido 0o600",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if fmeta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "FAIL_CLOSED: arquivo de chave '{}' excede o teto permitido de {max_bytes} bytes ({} bytes)",
+                path.display(),
+                fmeta.len()
+            ),
+        ));
+    }
+
+    let mut buf = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "FAIL_CLOSED: leitura do arquivo de chave '{}' excedeu o teto permitido de {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
 }
 
 /// Contrato de persistência de âncora executada obrigatoriamente antes do commit no SQLite WAL.

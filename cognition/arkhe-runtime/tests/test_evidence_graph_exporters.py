@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import unicodedata
 
 import pytest
 from arkhe_runtime import (
@@ -35,6 +36,7 @@ from arkhe_runtime import (
     get_evidence_graph_validator,
     validate_evidence_graph_export,
 )
+from arkhe_runtime.evidence_graph_exporters import _dumps_canonical_json
 
 
 def _sha256_hex(label: str) -> str:
@@ -354,3 +356,141 @@ def test_digest_tampering_and_duplicate_json_keys_rejected_fail_closed() -> None
     empty_res = validate_evidence_graph_export("   ", EvidenceGraphFormat.OG)
     assert empty_res.valid is False
     assert empty_res.rejection_code is EvidenceGraphRejectionCode.EMPTY_PAYLOAD
+
+
+def test_canonical_digest_parity_between_nfc_and_nfd_labels() -> None:
+    """Exige paridade exata de digest e payload canônico entre strings NFC e NFD."""
+    nfc_text = unicodedata.normalize("NFC", "extração_café")
+    nfd_text = unicodedata.normalize("NFD", "extração_café")
+    assert nfc_text != nfd_text
+
+    graph_nfc = EvidenceGraphF04(
+        graph_id=f"eg-{nfc_text}",
+        nodes=(
+            EvidenceGraphNode(
+                node_id=f"node-{nfc_text}",
+                kind="artifact",
+                label=nfc_text,
+                attributes=((nfc_text, nfc_text),),
+            ),
+        ),
+        metadata=((nfc_text, nfc_text),),
+    )
+    graph_nfd = EvidenceGraphF04(
+        graph_id=f"eg-{nfd_text}",
+        nodes=(
+            EvidenceGraphNode(
+                node_id=f"node-{nfd_text}",
+                kind="artifact",
+                label=nfd_text,
+                attributes=((nfd_text, nfd_text),),
+            ),
+        ),
+        metadata=((nfd_text, nfd_text),),
+    )
+
+    assert graph_nfc.canonical_digest() == graph_nfd.canonical_digest()
+    gai_nfc = GaiEvidenceExporter().export(graph_nfc)
+    gai_nfd = GaiEvidenceExporter().export(graph_nfd)
+    assert gai_nfc.payload == gai_nfd.payload
+    assert gai_nfc.payload_sha256 == gai_nfd.payload_sha256
+
+    # Ordenação JCS (RFC 8785) por unidades de código UTF-16-BE: U+1F600 precede U+FF00
+    jcs_ordered = _dumps_canonical_json({"\uff00": 1, "\U0001f600": 2, "zero": -0.0})
+    assert jcs_ordered == '{"zero":0,"\U0001f600":2,"\uff00":1}'
+
+
+def test_post_nfc_metadata_and_json_key_collision_fails_closed() -> None:
+    """Rejeita colisões de chaves pós-NFC em metadados, atributos e payload JSON `.gai`."""
+    nfc_key = unicodedata.normalize("NFC", "café")
+    nfd_key = unicodedata.normalize("NFD", "café")
+    assert nfc_key != nfd_key
+
+    colliding_graph = EvidenceGraphF04(
+        graph_id="eg-nfc-collision",
+        nodes=(EvidenceGraphNode(node_id="n1", kind="claim", label="Nó 1"),),
+        metadata=((nfc_key, "1"), (nfd_key, "2")),
+    )
+    with pytest.raises(EvidenceGraphExportError) as exc_info:
+        GaiEvidenceExporter().export(colliding_graph)
+    assert exc_info.value.code is EvidenceGraphRejectionCode.METADATA_TYPE_INVALID
+
+    # Colisão pós-NFC em objeto JSON do envelope `.gai`
+    base_graph = EvidenceGraphF04(
+        graph_id="eg-gai-nfc-collision",
+        nodes=(EvidenceGraphNode(node_id="n1", kind="claim", label="Nó 1"),),
+    )
+    gai_payload = GaiEvidenceExporter().export(base_graph).payload
+    colliding_gai = gai_payload.replace(
+        '"metadata":{}',
+        f'"metadata":{{"{nfc_key}":"1","{nfd_key}":"2"}}',
+    )
+    res = GaiEvidenceValidator().validate(colliding_gai)
+    assert res.valid is False
+    assert res.rejection_code is EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD
+
+
+def test_gai_validator_and_from_mapping_reject_unknown_fields() -> None:
+    """Semântica fechada (F0.2): rejeita campos desconhecidos no envelope `.gai` e em `from_mapping()`."""
+    graph = _sample_evidence_graph()
+    gai_artifact = GaiEvidenceExporter().export(graph)
+    base_envelope = json.loads(gai_artifact.payload)
+
+    # 1. Campo extra no envelope `.gai`
+    env_extra = dict(base_envelope)
+    env_extra["unexpected_envelope_field"] = "boom"
+    env_res = GaiEvidenceValidator().validate(json.dumps(env_extra))
+    assert env_res.valid is False
+    assert env_res.rejection_code == "REJECTED_UNEXPECTED_FIELD"
+
+    # 2. Campo extra no grafo via `.gai` e `EvidenceGraphF04.from_mapping()`
+    graph_extra = dict(base_envelope["graph"])
+    graph_extra["unexpected_graph_field"] = "boom"
+    with pytest.raises(EvidenceGraphExportError) as graph_exc:
+        EvidenceGraphF04.from_mapping(graph_extra)
+    assert graph_exc.value.code == "REJECTED_UNEXPECTED_FIELD"
+
+    env_graph_extra = dict(base_envelope)
+    env_graph_extra["graph"] = graph_extra
+    env_graph_res = GaiEvidenceValidator().validate(json.dumps(env_graph_extra))
+    assert env_graph_res.valid is False
+    assert env_graph_res.rejection_code == "REJECTED_UNEXPECTED_FIELD"
+
+    # 3. Campo extra no nó via `EvidenceGraphNode.from_mapping()` e `.gai`
+    node_extra = dict(base_envelope["graph"]["nodes"][0])
+    node_extra["unexpected_node_field"] = "boom"
+    with pytest.raises(EvidenceGraphExportError) as node_exc:
+        EvidenceGraphNode.from_mapping(node_extra)
+    assert node_exc.value.code == "REJECTED_UNEXPECTED_FIELD"
+
+    # 4. Campo extra na aresta via `EvidenceGraphEdge.from_mapping()`
+    edge_extra = dict(base_envelope["graph"]["edges"][0])
+    edge_extra["unexpected_edge_field"] = "boom"
+    with pytest.raises(EvidenceGraphExportError) as edge_exc:
+        EvidenceGraphEdge.from_mapping(edge_extra)
+    assert edge_exc.value.code == "REJECTED_UNEXPECTED_FIELD"
+
+
+def test_canonical_json_rejects_nan_infinity_and_lone_surrogates() -> None:
+    """Rejeita fail-closed NaN, Infinity, -Infinity e lone surrogates UTF-8 com EvidenceGraphExportError."""
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(EvidenceGraphExportError):
+            _dumps_canonical_json({"metric": bad_float})
+
+    with pytest.raises(EvidenceGraphExportError) as surrogate_json_exc:
+        _dumps_canonical_json({"label": "\ud800"})
+    assert "invalid_utf8_surrogate" in str(surrogate_json_exc.value)
+
+    surrogate_node = EvidenceGraphNode(
+        node_id="n1",
+        kind="claim",
+        label="texto-\ud800-invalido",
+    )
+    with pytest.raises(EvidenceGraphExportError) as surrogate_node_exc:
+        surrogate_node.canonicalized()
+    assert "invalid_utf8_surrogate" in str(surrogate_node_exc.value)
+
+    # Validador `.gai` também deve falhar fechado (sem vazar UnicodeEncodeError) para surrogate isolado
+    surrogate_res = GaiEvidenceValidator().validate('{"format":"\ud800"}')
+    assert surrogate_res.valid is False
+    assert surrogate_res.rejection_code is not None

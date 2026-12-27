@@ -516,6 +516,9 @@ fn store_entitlement(raw: &[u8]) -> anyhow::Result<()> {
 const MAX_LICENSE_ISSUER_URL_LEN: usize = 2048;
 const MAX_ACTIVATION_ERROR_BODY_BYTES: u64 = 4096;
 
+/// Valida a URL base do emissor de licença sob a política canônica anti-SSRF
+/// (HTTPS-only em produção, sem `userinfo`, sem IPs privados/loopback/IMDS e sem query/fragmento)
+/// e retorna o endpoint normalizado `/v1/activate`.
 fn validate_license_issuer_url_with_policy(
     issuer: &str,
     allow_loopback: bool,
@@ -1288,14 +1291,30 @@ mod tests {
 
         let secret_key = "arkhe-secret-license-key-do-not-leak-9f8e7d";
 
-        // 1. Rejeição fail-closed de HTTP em texto claro, IMDS IPv4/IPv6, userinfo e loopback em produção.
+        assert_eq!(
+            validate_license_issuer_url("https://license.arkhe.os/").unwrap(),
+            "https://license.arkhe.os/v1/activate"
+        );
+        assert_eq!(
+            validate_license_issuer_url("https://license.arkhe.os/api").unwrap(),
+            "https://license.arkhe.os/api/v1/activate"
+        );
+
+        // 1. Rejeição fail-closed de HTTP em texto claro, IMDS IPv4/IPv6, RFC1918, userinfo, query/fragmento e loopback em produção.
         for forbidden_issuer in [
             "http://issuer.example",
+            "http://license.arkhe.os",
+            "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254",
             "https://[fd00:ec2::254]",
-            "https://user:pass@issuer.example",
+            "https://metadata.google.internal",
+            "https://10.0.0.1",
+            "https://127.0.0.1",
             "http://127.0.0.1:8080",
             "https://localhost:8443",
+            "https://user:pass@issuer.example",
+            "https://license.arkhe.os?redirect=1",
+            "https://license.arkhe.os#frag",
         ] {
             let url_err = validate_license_issuer_url(forbidden_issuer).expect_err(&format!(
                 "validate_license_issuer_url deve rejeitar {forbidden_issuer}"
@@ -1318,10 +1337,27 @@ mod tests {
                 !msg.contains(secret_key),
                 "mensagem de erro não deve vazar a chave para {forbidden_issuer}"
             );
+
+            let cmd_err = license(LicenseCommand::Activate {
+                key: secret_key.to_string(),
+                issuer: Some(forbidden_issuer.to_string()),
+                name: Some("test-node".to_string()),
+            })
+            .expect_err(&format!(
+                "license(Activate) deve rejeitar {forbidden_issuer} antes da rede"
+            ));
+            assert!(
+                cmd_err.to_string().contains("license issuer URL rejected"),
+                "license(Activate) deve rejeitar {forbidden_issuer} via política de egresso, obtido: {cmd_err:#}"
+            );
         }
 
-        // 2. Rejeição fail-closed de redirecionamentos HTTP 307/308 sem seguir Location nem vazar `key`.
-        for status_line in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+        // 2. Rejeição fail-closed de redirecionamentos HTTP 302/307/308 sem seguir Location nem vazar `key`.
+        for status_line in [
+            "302 Found",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
             let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
             sink_listener.set_nonblocking(true).unwrap();
             let sink_addr = sink_listener.local_addr().unwrap();

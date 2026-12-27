@@ -1055,6 +1055,86 @@
       "path": "scripts/check_agievm_abi_drift.py",
       "symbol": "check_parity",
       "symbol_kind": "function"
+    },
+    {
+      "id": "SB-103",
+      "ring": "ring-6",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "IPC/Unix Socket & MCP",
+      "path": "orchestration/arkhe-runtime/src/fleet_quarantine.rs",
+      "symbol": "QuarantineController",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-104",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "orchestration/arkhe-runtime/src/exec_dispatch.rs",
+      "symbol": "load_outbox_file",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-105",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "evidence/arkhe-wormgraph/src/roster.rs",
+      "symbol": "GovernanceRoster",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-106",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "P2P/Consensus & Signers",
+      "path": "kernel/arkhe-chain/src/anchor.rs",
+      "symbol": "PsbtSigner",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-107",
+      "ring": "ring-1",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "P2P/Consensus & Signers",
+      "path": "p2p/services/hyperspace-node/src/handshake.rs",
+      "symbol": "IpConnectionLimiter",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-108",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/rvf_rvqs_codec.py",
+      "symbol": "validate_rvf_container",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-109",
+      "ring": "ring-2",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "IPC/Unix Socket & MCP",
+      "path": "arkhe-jules/crates/arkhe-jules-daemon/src/service.rs",
+      "symbol": "handle_reconcile_journal_hold",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-110",
+      "ring": "ring-2",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "RAG & Cognition Boundary",
+      "path": "packages/agi-core/src/agi_core/langgraph_contract.py",
+      "symbol": "triage_nested_payload",
+      "symbol_kind": "function"
     }
   ]
 }

@@ -444,7 +444,7 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "hex",
  "serde",
@@ -720,7 +720,7 @@ dependencies = [
 [[package]]
 name = "arkhe-catedral-v152"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1388,7 +1388,7 @@ dependencies = [
 [[package]]
 name = "arkhe-mmr"
 version = "0.3.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "blake3",
  "hex",
@@ -1898,7 +1898,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "fips204",
  "fips205",
@@ -2199,7 +2199,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-lease-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2596,7 +2596,7 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "arkhe-pqc-core",
  "blake3",

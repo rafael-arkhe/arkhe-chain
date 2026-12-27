@@ -16,6 +16,11 @@
         { "type": "integer", "minimum": 0 }
       ]
     },
+    "sizeLimitQuantity": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)?$"
+    },
     "resourceMap": {
       "type": "object",
       "required": ["cpu", "memory"],
@@ -115,7 +120,7 @@
     "headGroupSpec": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["serviceType", "resources"],
+      "required": ["serviceType", "resources", "tmpSizeLimit"],
       "properties": {
         "serviceType": {
           "type": "string",
@@ -124,6 +129,7 @@
         "allowUnsafeExternalExposure": {
           "type": "boolean"
         },
+        "tmpSizeLimit": { "$ref": "#/definitions/sizeLimitQuantity" },
         "rayStartParams": {
           "type": "object",
           "additionalProperties": { "type": "string" }
@@ -251,13 +257,14 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["groupName", "replicas", "minReplicas", "maxReplicas", "resources"],
+        "required": ["groupName", "replicas", "minReplicas", "maxReplicas", "resources", "tmpSizeLimit"],
         "properties": {
           "groupName": {
             "type": "string",
             "minLength": 1,
             "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
           },
+          "tmpSizeLimit": { "$ref": "#/definitions/sizeLimitQuantity" },
           "replicas": {
             "type": "integer",
             "minimum": 0

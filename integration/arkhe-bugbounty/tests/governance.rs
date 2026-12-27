@@ -170,21 +170,63 @@ impl EvidenceReader for Admitted {
 #[test]
 fn quorum_registry_pin_scope_expiry_and_tampering_are_enforced() {
     let (signed, registry, keys) = fixture();
-    assert!(VerifiedTriagePolicy::verify(signed.clone(), &registry, registry.digest()).is_ok());
-    assert!(VerifiedTriagePolicy::verify(signed.clone(), &registry, Digest32::ZERO).is_err());
-    assert!(VerifiedTriagePolicy::verify(signed.clone(), &registry, Digest32([9; 32])).is_err());
+    assert!(VerifiedTriagePolicy::verify(
+        signed.clone(),
+        &registry,
+        registry.digest(),
+        registry.revocation_epoch,
+    )
+    .is_ok());
+    assert!(VerifiedTriagePolicy::verify(
+        signed.clone(),
+        &registry,
+        Digest32::ZERO,
+        registry.revocation_epoch,
+    )
+    .is_err());
+    assert!(VerifiedTriagePolicy::verify(
+        signed.clone(),
+        &registry,
+        Digest32([9; 32]),
+        registry.revocation_epoch,
+    )
+    .is_err());
     let mut single = signed.clone();
     single.approvals.pop();
-    assert!(VerifiedTriagePolicy::verify(single, &registry, registry.digest()).is_err());
+    assert!(VerifiedTriagePolicy::verify(
+        single,
+        &registry,
+        registry.digest(),
+        registry.revocation_epoch,
+    )
+    .is_err());
     let mut duplicate = signed.clone();
     duplicate.approvals[1] = duplicate.approvals[0].clone();
-    assert!(VerifiedTriagePolicy::verify(duplicate, &registry, registry.digest()).is_err());
+    assert!(VerifiedTriagePolicy::verify(
+        duplicate,
+        &registry,
+        registry.digest(),
+        registry.revocation_epoch,
+    )
+    .is_err());
     let mut tampered = signed.clone();
     tampered.profile.requested_by = "attacker".into();
-    assert!(VerifiedTriagePolicy::verify(tampered, &registry, registry.digest()).is_err());
+    assert!(VerifiedTriagePolicy::verify(
+        tampered,
+        &registry,
+        registry.digest(),
+        registry.revocation_epoch,
+    )
+    .is_err());
     let mut forged = signed.clone();
     forged.approvals[0].signature_hex = "00".repeat(64);
-    assert!(VerifiedTriagePolicy::verify(forged, &registry, registry.digest()).is_err());
+    assert!(VerifiedTriagePolicy::verify(
+        forged,
+        &registry,
+        registry.digest(),
+        registry.revocation_epoch,
+    )
+    .is_err());
     for mutation in 0..4 {
         let mut registry = registry.clone();
         let mut signed = signed.clone();
@@ -195,7 +237,13 @@ fn quorum_registry_pin_scope_expiry_and_tampering_are_enforced() {
             _ => signed.profile.valid_until_ms = now_ms() - 1,
         }
         resign(&mut signed, &registry, &keys);
-        assert!(VerifiedTriagePolicy::verify(signed, &registry, registry.digest()).is_err());
+        assert!(VerifiedTriagePolicy::verify(
+            signed,
+            &registry,
+            registry.digest(),
+            registry.revocation_epoch,
+        )
+        .is_err());
     }
     let mut duplicate = registry.clone();
     duplicate.keys[1].public_key = duplicate.keys[0].public_key;
@@ -215,14 +263,21 @@ fn quorum_registry_pin_scope_expiry_and_tampering_are_enforced() {
     assert!(VerifiedTriagePolicy::verify(
         self_custody_signed,
         &self_custody_only,
-        self_custody_only.digest()
+        self_custody_only.digest(),
+        self_custody_only.revocation_epoch,
     )
     .is_err());
 }
 #[tokio::test]
 async fn gate_requires_typed_classification_and_never_parses_note_as_authority() {
     let (signed, registry, _) = fixture();
-    let policy = VerifiedTriagePolicy::verify(signed, &registry, registry.digest()).unwrap();
+    let policy = VerifiedTriagePolicy::verify(
+        signed,
+        &registry,
+        registry.digest(),
+        registry.revocation_epoch,
+    )
+    .unwrap();
     let binding = policy.binding();
     let w = worker(policy.classification_policy().digest());
     let i = intent(&w);
@@ -325,7 +380,13 @@ fn typed_binding_roundtrips_and_changes_signed_preimage() {
 #[test]
 fn verified_profile_denies_other_intent_and_binding() {
     let (signed, registry, _) = fixture();
-    let policy = VerifiedTriagePolicy::verify(signed, &registry, registry.digest()).unwrap();
+    let policy = VerifiedTriagePolicy::verify(
+        signed,
+        &registry,
+        registry.digest(),
+        registry.revocation_epoch,
+    )
+    .unwrap();
     let w = worker(policy.classification_policy().digest());
     let mut i = intent(&w);
     let b = policy.binding();
@@ -379,6 +440,190 @@ fn cli_verifies_detached_quorum_files_and_rejects_unsigned_candidate() {
     assert!(digest.status.success());
     let output: serde_json::Value = serde_json::from_slice(&digest.stdout).unwrap();
     assert_eq!(output["profile_digest"], signed.profile.digest().to_hex());
+}
+
+#[test]
+fn min_revocation_epoch_and_institutional_quorum_cli_contract() {
+    let (signed_epoch_1, registry_epoch_1, keys) = fixture();
+    assert_eq!(registry_epoch_1.revocation_epoch, 1);
+
+    // Rollback check via library API: epoch 1 must be rejected when pinned_min_epoch == 2.
+    let rollback_err = VerifiedTriagePolicy::verify(
+        signed_epoch_1.clone(),
+        &registry_epoch_1,
+        registry_epoch_1.digest(),
+        2,
+    )
+    .err()
+    .expect("snapshot de época 1 deve ser rejeitado quando pinned_min_epoch == 2");
+    assert!(
+        rollback_err.contains("revocation_epoch"),
+        "erro inesperado para rollback de época: {rollback_err}"
+    );
+
+    // Build epoch 2 snapshot and re-sign approvals against it.
+    let mut registry_epoch_2 = registry_epoch_1.clone();
+    registry_epoch_2.revocation_epoch = 2;
+    let mut signed_epoch_2 = signed_epoch_1.clone();
+    resign(&mut signed_epoch_2, &registry_epoch_2, &keys);
+
+    let verified = VerifiedTriagePolicy::verify(
+        signed_epoch_2.clone(),
+        &registry_epoch_2,
+        registry_epoch_2.digest(),
+        2,
+    )
+    .expect("snapshot de época 2 deve ser aceito quando pinned_min_epoch == 2");
+    assert_eq!(verified.distinct_orgs(), 2);
+    assert_eq!(verified.distinct_jurisdictions(), 2);
+    assert_eq!(verified.independent_custody_signers(), 2);
+    assert_eq!(verified.revocation_epoch(), 2);
+    assert_eq!(verified.quorum().revocation_epoch, 2);
+
+    // Prepare temporary files for CLI verify-files and verify subcommands.
+    let directory =
+        std::env::temp_dir().join(format!("governance-cli-epoch-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let profile_path = directory.join("profile.json");
+    let approvals_e1_path = directory.join("profile-e1.sig");
+    let registry_e1_path = directory.join("registry-e1.json");
+    let signed_e1_path = directory.join("signed-e1.json");
+    let approvals_e2_path = directory.join("profile-e2.sig");
+    let registry_e2_path = directory.join("registry-e2.json");
+    let signed_e2_path = directory.join("signed-e2.json");
+
+    std::fs::write(
+        &profile_path,
+        serde_json::to_vec(&signed_epoch_1.profile).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &approvals_e1_path,
+        serde_json::to_vec(&serde_json::json!({
+            "registry_digest": signed_epoch_1.registry_digest,
+            "approvals": signed_epoch_1.approvals
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &registry_e1_path,
+        serde_json::to_vec(&registry_epoch_1).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &signed_e1_path,
+        serde_json::to_vec(&signed_epoch_1).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &approvals_e2_path,
+        serde_json::to_vec(&serde_json::json!({
+            "registry_digest": signed_epoch_2.registry_digest,
+            "approvals": signed_epoch_2.approvals
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &registry_e2_path,
+        serde_json::to_vec(&registry_epoch_2).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &signed_e2_path,
+        serde_json::to_vec(&signed_epoch_2).unwrap(),
+    )
+    .unwrap();
+
+    // CLI verify-files --min-revocation-epoch 2 against epoch 1 must fail with rollback error.
+    let stale_cli = std::process::Command::new(env!("CARGO_BIN_EXE_triage_policy"))
+        .arg("verify-files")
+        .arg("--min-revocation-epoch")
+        .arg("2")
+        .arg(&profile_path)
+        .arg(&approvals_e1_path)
+        .arg(&registry_e1_path)
+        .arg(registry_epoch_1.digest().to_hex())
+        .output()
+        .unwrap();
+    assert!(
+        !stale_cli.status.success(),
+        "CLI verify-files deve rejeitar snapshot de época 1 quando --min-revocation-epoch 2"
+    );
+    let stale_stderr = String::from_utf8_lossy(&stale_cli.stderr);
+    assert!(
+        stale_stderr.contains("revocation_epoch"),
+        "stderr esperado com erro de rollback de época, obtido: {stale_stderr}"
+    );
+
+    // CLI verify-files --min-revocation-epoch 2 against epoch 2 must succeed with institutional quorum fields.
+    let ok_files = std::process::Command::new(env!("CARGO_BIN_EXE_triage_policy"))
+        .arg("verify-files")
+        .arg("--min-revocation-epoch")
+        .arg("2")
+        .arg(&profile_path)
+        .arg(&approvals_e2_path)
+        .arg(&registry_e2_path)
+        .arg(registry_epoch_2.digest().to_hex())
+        .output()
+        .unwrap();
+    assert!(
+        ok_files.status.success(),
+        "CLI verify-files falhou para época 2: {}",
+        String::from_utf8_lossy(&ok_files.stderr)
+    );
+    let files_json: serde_json::Value = serde_json::from_slice(&ok_files.stdout).unwrap();
+    assert_eq!(files_json["distinct_orgs"], 2);
+    assert_eq!(files_json["distinct_jurisdictions"], 2);
+    assert_eq!(files_json["independent_custody_signers"], 2);
+    assert_eq!(files_json["revocation_epoch"], 2);
+
+    // CLI verify --min-revocation-epoch=2 against epoch 1 fails and against epoch 2 succeeds.
+    let stale_verify = std::process::Command::new(env!("CARGO_BIN_EXE_triage_policy"))
+        .arg("verify")
+        .arg("--min-revocation-epoch=2")
+        .arg(&signed_e1_path)
+        .arg(&registry_e1_path)
+        .arg(registry_epoch_1.digest().to_hex())
+        .output()
+        .unwrap();
+    assert!(!stale_verify.status.success());
+
+    let ok_verify = std::process::Command::new(env!("CARGO_BIN_EXE_triage_policy"))
+        .arg("verify")
+        .arg(&signed_e2_path)
+        .arg(&registry_e2_path)
+        .arg(registry_epoch_2.digest().to_hex())
+        .arg("--min-revocation-epoch")
+        .arg("2")
+        .output()
+        .unwrap();
+    assert!(
+        ok_verify.status.success(),
+        "CLI verify falhou para época 2: {}",
+        String::from_utf8_lossy(&ok_verify.stderr)
+    );
+    let verify_json: serde_json::Value = serde_json::from_slice(&ok_verify.stdout).unwrap();
+    assert_eq!(verify_json["distinct_orgs"], 2);
+    assert_eq!(verify_json["distinct_jurisdictions"], 2);
+    assert_eq!(verify_json["independent_custody_signers"], 2);
+    assert_eq!(verify_json["revocation_epoch"], 2);
+
+    // Invalid flag value must fail closed.
+    let bad_flag = std::process::Command::new(env!("CARGO_BIN_EXE_triage_policy"))
+        .arg("verify-files")
+        .arg("--min-revocation-epoch")
+        .arg("not-a-number")
+        .arg(&profile_path)
+        .arg(&approvals_e2_path)
+        .arg(&registry_e2_path)
+        .arg(registry_epoch_2.digest().to_hex())
+        .output()
+        .unwrap();
+    assert!(!bad_flag.status.success());
+
+    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[derive(Default)]
@@ -506,8 +751,13 @@ async fn executor_verified_profile_blocks_legacy_and_conflicts_before_second_dis
     let journal = Arc::new(OperationJournal::default());
     let calls = Arc::new(AtomicUsize::new(0));
     let make = |classification: Option<Digest32>| {
-        let policy =
-            VerifiedTriagePolicy::verify(signed.clone(), &registry, registry.digest()).unwrap();
+        let policy = VerifiedTriagePolicy::verify(
+            signed.clone(),
+            &registry,
+            registry.digest(),
+            registry.revocation_epoch,
+        )
+        .unwrap();
         let binding = policy.binding();
         arkhe_bugbounty::TriageExecutor {
             client: TestClient(calls.clone()),
@@ -580,7 +830,13 @@ async fn postgres_typed_binding_survives_reconnect_and_classification_change_con
         std::env::var("ARKHE_TEST_DATABASE_URL").expect("real PostgreSQL runtime role required");
     let tenant = format!("classified-{}", uuid::Uuid::new_v4());
     let (signed, registry, _) = fixture();
-    let policy = VerifiedTriagePolicy::verify(signed, &registry, registry.digest()).unwrap();
+    let policy = VerifiedTriagePolicy::verify(
+        signed,
+        &registry,
+        registry.digest(),
+        registry.revocation_epoch,
+    )
+    .unwrap();
     let binding = policy.binding();
     let w = worker(policy.classification_policy().digest());
     let i = intent(&w);

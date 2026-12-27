@@ -607,6 +607,8 @@ def main():
     check("calibration_summary recomputado confere", r["calibration_recomputed_ok"])
     check("bijecao attempts <-> wormgraph_nodes confere", r["attempts_bijection_ok"])
     check("bijecao Feynman + card_state confere", r["feynman_bijection_ok"])
+    check("card_state selado nos nos confere", r["card_state_bound_ok"])
+    check("feynman_counterexample selado nos nos confere", r["feynman_counterexample_bound_ok"])
     check("retention_methods recomputado confere", r["retention_recomputed_ok"])
     check("assinatura confiavel vinculada confere", r["signature_ok"])
     check(
@@ -841,6 +843,8 @@ class TestAttestProgress(unittest.TestCase):
         self.assertTrue(report["attempts_bijection_ok"])
         self.assertTrue(report["attempts_match_nodes"])
         self.assertTrue(report["feynman_bijection_ok"])
+        self.assertTrue(report["card_state_bound_ok"])
+        self.assertTrue(report["feynman_counterexample_bound_ok"])
         self.assertTrue(report["retention_recomputed_ok"])
         self.assertTrue(report["signature_ok"])
 
@@ -989,6 +993,8 @@ class TestAttestProgress(unittest.TestCase):
                 self.assertTrue(report_signed["calibration_recomputed_ok"])
                 self.assertTrue(report_signed["attempts_bijection_ok"])
                 self.assertTrue(report_signed["feynman_bijection_ok"])
+                self.assertTrue(report_signed["card_state_bound_ok"])
+                self.assertTrue(report_signed["feynman_counterexample_bound_ok"])
                 self.assertTrue(report_signed["retention_recomputed_ok"])
         unsigned = copy.deepcopy(ovb)
         unsigned["signed_attestation"] = None
@@ -1004,6 +1010,8 @@ class TestAttestProgress(unittest.TestCase):
             self.assertTrue(report_offline["calibration_recomputed_ok"])
             self.assertTrue(report_offline["attempts_bijection_ok"])
             self.assertTrue(report_offline["feynman_bijection_ok"])
+            self.assertTrue(report_offline["card_state_bound_ok"])
+            self.assertTrue(report_offline["feynman_counterexample_bound_ok"])
             self.assertTrue(report_offline["retention_recomputed_ok"])
 
     def test_verify_rejects_forged_retention_and_feynman_fields(self):
@@ -1078,6 +1086,75 @@ class TestAttestProgress(unittest.TestCase):
         r6 = A.verify(forged_consolidated_low_stab, trusted_keys=[trusted_pub])
         self.assertFalse(r6["ok"])
         self.assertFalse(r6["feynman_bijection_ok"])
+
+    def test_verify_rejects_forged_card_state_counterexample_and_retention_flags(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+        baseline = A.verify(ovb, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertTrue(baseline["ok"], f"baseline deveria verificar: {baseline}")
+        self.assertTrue(baseline["card_state_bound_ok"])
+        self.assertTrue(baseline["feynman_counterexample_bound_ok"])
+        self.assertTrue(baseline["retention_recomputed_ok"])
+
+        # Mutacao A: forjar card_state.stability=99.0 + consolidated=True mantendo consistencia local
+        mut_a = copy.deepcopy(ovb)
+        idx_a = next(
+            i
+            for i, a in enumerate(mut_a["attempts"])
+            if a["feynman_gate_passed"] and not a["card_state"]["consolidated"]
+        )
+        mut_a["attempts"][idx_a]["card_state"]["stability"] = 99.0
+        mut_a["attempts"][idx_a]["card_state"]["consolidated"] = True
+        mut_a["retention_methods"]["consolidated_items"] = len(
+            {a["item_id"] for a in mut_a["attempts"] if a["card_state"]["consolidated"]}
+        )
+        ra = A.verify(mut_a, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(ra["ok"])
+        self.assertFalse(ra["card_state_bound_ok"])
+
+        # Mutacao A2: alterar apenas card_state.stability em card ja consolidado
+        mut_a2 = copy.deepcopy(ovb)
+        idx_a2 = next(
+            i for i, a in enumerate(mut_a2["attempts"]) if a["card_state"]["consolidated"]
+        )
+        mut_a2["attempts"][idx_a2]["card_state"]["stability"] = 99.0
+        ra2 = A.verify(mut_a2, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(ra2["ok"])
+        self.assertFalse(ra2["card_state_bound_ok"])
+
+        # Mutacao B: forjar feynman_counterexample em tentativa valida
+        mut_b = copy.deepcopy(ovb)
+        idx_b = next(
+            i for i, a in enumerate(mut_b["attempts"]) if a["feynman_counterexample"] is not None
+        )
+        mut_b["attempts"][idx_b]["feynman_counterexample"] = {
+            "invariant_violated": "FAKE",
+            "args": [],
+        }
+        rb = A.verify(mut_b, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(rb["ok"])
+        self.assertFalse(rb["feynman_counterexample_bound_ok"])
+
+        # Mutacao C1: zerar flags booleanas de retention_methods (mantendo active_count/percent coerentes)
+        mut_c1 = copy.deepcopy(ovb)
+        mut_c1["retention_methods"]["active_recall_falso_aprovado"] = False
+        mut_c1["retention_methods"]["feynman_gate"] = False
+        mut_c1["retention_methods"]["paradox_tension_exercises"] = False
+        mut_c1["retention_methods"]["active_count"] = 1
+        mut_c1["retention_methods"]["percent"] = 25.0
+        rc1 = A.verify(mut_c1, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(rc1["ok"])
+        self.assertFalse(rc1["retention_recomputed_ok"])
+
+        # Mutacao C2: zerar todas as 4 flags booleanas de retention_methods (mesmo adulterando policy)
+        mut_c2 = copy.deepcopy(ovb)
+        mut_c2["policy"] = "none"
+        for key in A.RETENTION_METHOD_KEYS:
+            mut_c2["retention_methods"][key] = False
+        mut_c2["retention_methods"]["active_count"] = 0
+        mut_c2["retention_methods"]["percent"] = 0.0
+        rc2 = A.verify(mut_c2, trusted_keys=[trusted_pub], require_signature=True)
+        self.assertFalse(rc2["ok"])
+        self.assertFalse(rc2["retention_recomputed_ok"])
 
     def test_curriculum_doc_reflects_spaced_scheduler(self):
         text = CURRICULUM_PATH.read_text(encoding="utf-8")

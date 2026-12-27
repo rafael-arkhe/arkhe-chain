@@ -2352,3 +2352,131 @@ async fn test_authenticated_duplicate_json_keys_rejected_fail_closed() {
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
 }
+
+#[tokio::test]
+async fn test_gateway_rejects_duplicate_json_keys_in_signed_nostr_content() {
+    use k256::schnorr::{signature::hazmat::PrehashSigner, SigningKey};
+    use k256::sha2::{Digest, Sha256};
+    use tokio::net::TcpListener;
+
+    let store_path = temp_store_path("dup_nostr_content").with_extension("sqlite");
+    let mut bundle = load_fixture();
+
+    // Injeta chave duplicada `"dim"` no JSON de `nostr_event.content` preservando o último
+    // valor válido para que um parser permissivo (`serde_json::from_str`) aceite via last-write-wins,
+    // e assina novamente o evento NIP-01 BIP-340 com a chave confiável.
+    let dim_needle = format!("\"dim\":{}", bundle.dim);
+    let dup_dim_pair = format!("\"dim\":64,\"dim\":{}", bundle.dim);
+    let forged_content = bundle
+        .nostr_event
+        .content
+        .replacen(&dim_needle, &dup_dim_pair, 1);
+    assert_ne!(
+        forged_content, bundle.nostr_event.content,
+        "fixture deve conter o campo dim em nostr_event.content"
+    );
+
+    let signing_key =
+        SigningKey::from_bytes((&TRUSTED_PRIVKEY_BYTES).into()).expect("chave BIP-340 confiável");
+    let pubkey = hex::encode(signing_key.verifying_key().to_bytes());
+    assert_eq!(pubkey, TRUSTED_PUBKEY_HEX);
+
+    let preimage = serde_json::to_string(&(
+        0u8,
+        &pubkey,
+        bundle.nostr_event.created_at,
+        bundle.nostr_event.kind,
+        &bundle.nostr_event.tags,
+        &forged_content,
+    ))
+    .expect("serializar pré-imagem NIP-01");
+    let id_bytes: [u8; 32] = Sha256::digest(preimage.as_bytes()).into();
+    let sig = signing_key
+        .sign_prehash(&id_bytes)
+        .expect("assinar pré-hash NIP-01");
+
+    bundle.nostr_event.content = forged_content;
+    bundle.nostr_event.pubkey = pubkey;
+    bundle.nostr_event.id = hex::encode(id_bytes);
+    bundle.nostr_event.sig = hex::encode(sig.to_bytes());
+
+    // 1. `RsiNostrEvent::parsed_content()` deve falhar fechado sob AACA F0.1.
+    match bundle.nostr_event.parsed_content() {
+        Err(arkhe_ann_spec::RsiEvidenceError::Serialization(msg)) => {
+            assert!(
+                msg.contains("duplicada") && msg.contains("dim"),
+                "parsed_content deve reportar erro estrito AACA F0.1 de chave duplicada `dim`, obtido: {msg}"
+            );
+        }
+        other => panic!(
+            "parsed_content deve rejeitar chave JSON duplicada em nostr_event.content, obtido: {other:?}"
+        ),
+    }
+
+    // 2. `L4GatewayService::ingest_and_certify` deve rejeitar com `UnsignedOrUnboundTelemetry`.
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+    let service = Arc::new(
+        L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-dup-nostr-content"),
+            policy,
+            &store_path,
+        )
+        .unwrap(),
+    );
+    let req = IngestRsiRequest {
+        bundle,
+        proposer_id: "trainer-dup-nostr".into(),
+        description: "signed nostr content with duplicate dim key".into(),
+        new_weights_cid: "bafk2-blake3-dup-nostr".into(),
+        scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
+    };
+    let direct_err = service.ingest_and_certify(req.clone()).expect_err(
+        "evento NIP-01 assinado com chave duplicada em content deve ser rejeitado pelo gateway",
+    );
+    match &direct_err {
+        GatewayError::Evidence(arkhe_ann_spec::RsiEvidenceError::UnsignedOrUnboundTelemetry(
+            reason,
+        )) => {
+            assert!(
+                reason.contains("invalid_nostr_content_json")
+                    && reason.contains("duplicada")
+                    && reason.contains("dim"),
+                "razão deve preservar erro estrito AACA F0.1 de chave duplicada `dim`, obtido: {reason}"
+            );
+        }
+        other => panic!("esperado RsiEvidenceError::UnsignedOrUnboundTelemetry, obtido: {other:?}"),
+    }
+
+    // 3. Endpoint HTTP POST /v2/rsi/ingest deve retornar 422 Unprocessable Entity.
+    let token = "dup-nostr-content-token";
+    let app = build_router(HttpGatewayState::new(
+        Arc::clone(&service),
+        token.to_string(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let body_json = serde_json::to_string(&req).unwrap();
+    let (status, resp_body) =
+        send_raw_http_post(addr, "/v2/rsi/ingest", Some(token), &body_json).await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+        "chave duplicada em nostr_event.content assinado deve retornar HTTP 422: {resp_body}"
+    );
+    assert!(
+        resp_body.contains("duplicada") && resp_body.contains("dim"),
+        "resposta HTTP 422 deve identificar rejeição estrita da chave duplicada `dim`: {resp_body}"
+    );
+    assert_eq!(service.verified_event_count(), 0);
+
+    server_task.abort();
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
+}

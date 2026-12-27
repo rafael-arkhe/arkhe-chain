@@ -14,7 +14,7 @@ import {
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
-import { api, ApiError, resolveGovernanceAccessState } from '@/lib/client';
+import { api, ApiError, formatUiError, resolveGovernanceAccessState } from '@/lib/client';
 import {
   canAccessRoute,
   type BillingCheckoutResponse,
@@ -28,6 +28,7 @@ import { LoadingCards, Notice, QueryPanelState } from '@/components/ui';
 import {
   MAX_BILLING_ALERT_THRESHOLDS,
   aggregateMonthlySeries,
+  buildAlertValidationLookup,
   buildBillingViewQuery,
   buildStripePath,
   computeQuotaBarSegments,
@@ -43,6 +44,7 @@ import {
   validateAlertRowDrafts,
   type AlertRowDraft,
   type AlertThresholdRow,
+  type AlertValidationLookup,
   type BillingGranularity,
   type BillingUsagePoint,
   type BillingViewQuery,
@@ -637,9 +639,10 @@ function FaturamentoPageContent() {
       queryClient.setQueryData(['billing', 'usage', selectedCycle, apiGranularity], fresh);
     } catch (err) {
       setReconcileError(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível reconciliar o consumo com o Stripe. Tente novamente.',
+        formatUiError(
+          err,
+          'Não foi possível reconciliar o consumo com o Stripe. Tente novamente.',
+        ),
       );
     } finally {
       setReconciling(false);
@@ -736,9 +739,7 @@ function FaturamentoPageContent() {
       }
       setCheckoutError('O gateway não retornou uma URL válida do Stripe Checkout.');
     } catch (err) {
-      setCheckoutError(
-        err instanceof Error ? err.message : 'Não foi possível iniciar o Stripe Checkout.',
-      );
+      setCheckoutError(formatUiError(err, 'Não foi possível iniciar o Stripe Checkout.'));
     } finally {
       setCheckoutPlan(null);
     }
@@ -769,9 +770,7 @@ function FaturamentoPageContent() {
           'Nenhuma assinatura ativa foi encontrada para este ambiente. Escolha um plano abaixo para iniciar sua assinatura antes de abrir o portal Stripe.',
         );
       } else {
-        setPortalError(
-          err instanceof Error ? err.message : 'Não foi possível abrir o portal Stripe.',
-        );
+        setPortalError(formatUiError(err, 'Não foi possível abrir o portal Stripe.'));
       }
     } finally {
       setPortalLoading(false);
@@ -865,7 +864,7 @@ function FaturamentoPageContent() {
     } catch (err) {
       setAlertFeedback({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Não foi possível salvar os alertas.',
+        text: formatUiError(err, 'Não foi possível salvar os alertas.'),
       });
     } finally {
       setSavingAlerts(false);
@@ -953,6 +952,8 @@ function FaturamentoPageContent() {
     alertsQuery.isError ||
     savingAlerts;
   const alertValidation = validateAlertRowDrafts(alertRows);
+  const alertValidationLookup: AlertValidationLookup =
+    buildAlertValidationLookup(alertValidation);
 
   const catalogSection = (
     <section
@@ -1636,8 +1637,8 @@ function FaturamentoPageContent() {
                           ? 'billing-pill--ok'
                           : 'billing-pill--muted';
                       const isRowInvalid =
-                        alertValidation.invalidIndices.includes(index) ||
-                        alertValidation.duplicatePercents.includes(Number(row.thresholdPercent));
+                        alertValidationLookup.invalidRowIndexSet.has(index) ||
+                        alertValidationLookup.duplicateThresholdSet.has(Number(row.thresholdPercent));
                       return (
                         <div className="billing-alert-row" key={row.clientId}>
                           <div className="billing-alert-left">

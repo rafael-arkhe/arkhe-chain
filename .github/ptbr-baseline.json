@@ -2,6 +2,10 @@
   "schemaVersion": "1.0.0",
   "glossaryVersion": "1.0.0",
   "entries": [
+    "epistemic-tau-taxonomy:apps/preflight/src/app/models/epistemic-tau.contract.ts:EPISTEMIC_TAU_STATES:hold",
+    "epistemic-tau-taxonomy:apps/preflight/src/app/models/epistemic-tau.contract.ts:EPISTEMIC_TAU_STATES:indeterminate",
+    "epistemic-tau-taxonomy:apps/preflight/src/app/models/epistemic-tau.contract.ts:EPISTEMIC_TAU_STATES:nao_demonstrado",
+    "epistemic-tau-taxonomy:apps/preflight/src/app/models/epistemic-tau.contract.ts:EPISTEMIC_TAU_STATES:verificado",
     "html-lang:packaging/skills/claims-ledger-workspace/review-iteration-1.html",
     "html-lang:packaging/skills/claims-ledger-workspace/review-iteration-2.html"
   ]
