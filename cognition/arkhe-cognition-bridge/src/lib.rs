@@ -47,6 +47,66 @@ pub const DEFAULT_CPU_LIMIT_SECS: u64 = 2;
 pub const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
 /// Janela padrão de abertura do circuit breaker antes de tentar reconectar ao sidecar.
 pub const DEFAULT_CIRCUIT_OPEN_COOLDOWN: Duration = Duration::from_secs(10);
+/// Limite máximo em bytes aceito por resposta IPC do sidecar Unix ou `stdout` do worker Python.
+pub const MAX_COGNITION_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Limite máximo em bytes capturado do fluxo `stderr` do worker Python para diagnóstico.
+pub const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
+
+/// Lê uma única linha delimitada por `\n` até `max_bytes` bytes em modo fail-closed.
+#[allow(dead_code)]
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    wall_timeout: Duration,
+) -> Result<String, BridgeError> {
+    let mut line = String::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.take(limit).read_line(&mut line).map_err(|err| {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            BridgeError::Timeout(wall_timeout)
+        } else if err.kind() == std::io::ErrorKind::InvalidData {
+            BridgeError::InvalidResponse(format!("sidecar returned invalid UTF-8: {err}"))
+        } else {
+            BridgeError::SidecarTransport(err.to_string())
+        }
+    })?;
+    if n == 0 || line.trim().is_empty() {
+        return Err(BridgeError::InvalidResponse(
+            "sidecar returned empty response".into(),
+        ));
+    }
+    if n > max_bytes {
+        return Err(BridgeError::InvalidResponse(format!(
+            "sidecar response exceeded maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    if !line.ends_with('\n') {
+        return Err(BridgeError::InvalidResponse(
+            "sidecar response missing newline delimiter".into(),
+        ));
+    }
+    Ok(line)
+}
+
+/// Lê um fluxo de bytes limitado a `max_bytes`, sinalizando se houve truncamento (`exceeded`).
+#[allow(dead_code)]
+fn read_bounded_stream<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+        Ok((buf, true))
+    } else {
+        Ok((buf, false))
+    }
+}
 
 /// Configuração do circuit breaker aplicado ao transporte persistente por socket Unix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1227,5 +1287,206 @@ mod tests {
             decode_strict_f01_json_slice::<CheckpointHandleToken>(extra_token.as_bytes()).is_err(),
             "CheckpointHandleToken com campo extra desconhecido deve falhar fechado"
         );
+    }
+
+    #[test]
+    fn sidecar_and_worker_reject_oversized_responses_fail_closed() {
+        struct TempCleanup(PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = if self.0.is_dir() {
+                    std::fs::remove_dir_all(&self.0)
+                } else {
+                    std::fs::remove_file(&self.0)
+                };
+            }
+        }
+
+        let intent = sample_intent();
+        let telemetry = nominal_telemetry();
+        let valid_json_prefix = r#"{"anchor":"NOMINAL_ACTIVE","action":"MAINTAIN_STEADY_STATE","saturation":0.2,"goal":"VIABILITY","prediction_error":0.1,"horizon":2}"#;
+        let oversized_len = MAX_COGNITION_IPC_RESPONSE_BYTES + 4096;
+
+        // 1. Sidecar UnixListener emitindo > MAX_COGNITION_IPC_RESPONSE_BYTES sem '\n'.
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixListener;
+
+            let socket_path = std::env::temp_dir().join(format!(
+                "arkhe-cognition-bridge-oversized-{}-{:?}.sock",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_file(&socket_path);
+            let _sock_cleanup = TempCleanup(socket_path.clone());
+
+            let listener = UnixListener::bind(&socket_path).expect("bind local UnixListener");
+            let prefix_bytes = valid_json_prefix.as_bytes().to_vec();
+            let server_handle = std::thread::spawn(move || {
+                let chunk = vec![b' '; 8192];
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().expect("accept sidecar client");
+                    let mut req_reader = BufReader::new(&stream);
+                    let mut req_line = String::new();
+                    let _ = req_reader.read_line(&mut req_line);
+
+                    if stream.write_all(&prefix_bytes).is_err() {
+                        continue;
+                    }
+                    let mut remaining = oversized_len.saturating_sub(prefix_bytes.len());
+                    while remaining > 0 {
+                        let to_write = remaining.min(chunk.len());
+                        if stream.write_all(&chunk[..to_write]).is_err() {
+                            break;
+                        }
+                        remaining -= to_write;
+                    }
+                    let _ = stream.flush();
+                }
+            });
+
+            let sidecar_cfg = BridgeConfig {
+                sidecar_socket: Some(socket_path),
+                wall_timeout: Duration::from_secs(5),
+                circuit_breaker: CircuitBreakerConfig {
+                    failure_threshold: 2,
+                    open_cooldown: Duration::from_secs(30),
+                },
+                ..BridgeConfig::default()
+            };
+            let sidecar_bridge = PythonCognitionBridge::new(sidecar_cfg);
+
+            let err = sidecar_bridge.propose(&intent, &telemetry).expect_err(
+                "sidecar response above MAX_COGNITION_IPC_RESPONSE_BYTES must fail closed",
+            );
+            assert!(
+                matches!(err, BridgeError::InvalidResponse(_)),
+                "expected BridgeError::InvalidResponse from oversized sidecar, got: {err:?}"
+            );
+            assert_eq!(sidecar_bridge.consecutive_failures(), 1);
+
+            let (fallback, record) = sidecar_bridge.propose_or_fallback(&intent, &telemetry);
+            assert!(
+                fallback.fallback_used,
+                "propose_or_fallback must fall back deterministically on oversized sidecar response"
+            );
+            assert_eq!(fallback.action, "MAINTAIN_STEADY_STATE");
+            assert_eq!(record.input_digest, intent.digest());
+            assert!(
+                sidecar_bridge.circuit_is_open(),
+                "circuit breaker must open after consecutive oversized sidecar failures"
+            );
+
+            server_handle
+                .join()
+                .expect("sidecar server thread should finish cleanly");
+        }
+
+        // 2. Worker Python emitindo > MAX_COGNITION_IPC_RESPONSE_BYTES em stdout e
+        //    > MAX_WORKER_STDERR_BYTES em stderr.
+        let temp_runtime = std::env::temp_dir().join(format!(
+            "arkhe-cognition-bridge-worker-oversized-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_runtime);
+        std::fs::create_dir_all(&temp_runtime).expect("create temp worker runtime dir");
+        let _dir_cleanup = TempCleanup(temp_runtime.clone());
+
+        let stdout_worker_src = format!(
+            "import sys\n\
+             prefix = {valid_json_prefix:?}.encode('utf-8')\n\
+             chunk = b' ' * 8192\n\
+             remaining = {oversized_len} - len(prefix)\n\
+             try:\n\
+                 sys.stdout.buffer.write(prefix)\n\
+                 while remaining > 0:\n\
+                     n = min(remaining, len(chunk))\n\
+                     sys.stdout.buffer.write(chunk[:n])\n\
+                     remaining -= n\n\
+                 sys.stdout.buffer.flush()\n\
+             except BrokenPipeError:\n\
+                 pass\n"
+        );
+        std::fs::write(
+            temp_runtime.join("oversized_stdout_worker.py"),
+            stdout_worker_src,
+        )
+        .expect("write oversized_stdout_worker.py");
+
+        let worker_cfg = BridgeConfig {
+            runtime_dir: temp_runtime.clone(),
+            worker_module: "oversized_stdout_worker".to_string(),
+            wall_timeout: Duration::from_secs(5),
+            sidecar_socket: None,
+            ..BridgeConfig::default()
+        };
+        let worker_bridge = PythonCognitionBridge::new(worker_cfg);
+
+        let err = worker_bridge
+            .propose(&intent, &telemetry)
+            .expect_err("worker stdout above MAX_COGNITION_IPC_RESPONSE_BYTES must fail closed");
+        assert!(
+            matches!(err, BridgeError::InvalidResponse(_)),
+            "expected BridgeError::InvalidResponse from oversized worker stdout, got: {err:?}"
+        );
+
+        let (fallback, record) = worker_bridge.propose_or_fallback(&intent, &telemetry);
+        assert!(
+            fallback.fallback_used,
+            "propose_or_fallback must fall back deterministically on oversized worker stdout"
+        );
+        assert_eq!(fallback.action, "MAINTAIN_STEADY_STATE");
+        assert_eq!(record.input_digest, intent.digest());
+
+        let stderr_oversized_len = MAX_WORKER_STDERR_BYTES + 4096;
+        let stderr_worker_src = format!(
+            "import sys\n\
+             chunk = b'E' * 4096\n\
+             remaining = {stderr_oversized_len}\n\
+             try:\n\
+                 while remaining > 0:\n\
+                     n = min(remaining, len(chunk))\n\
+                     sys.stderr.buffer.write(chunk[:n])\n\
+                     remaining -= n\n\
+                 sys.stderr.buffer.flush()\n\
+             except BrokenPipeError:\n\
+                 pass\n\
+             sys.exit(1)\n"
+        );
+        std::fs::write(
+            temp_runtime.join("oversized_stderr_worker.py"),
+            stderr_worker_src,
+        )
+        .expect("write oversized_stderr_worker.py");
+
+        let stderr_cfg = BridgeConfig {
+            runtime_dir: temp_runtime,
+            worker_module: "oversized_stderr_worker".to_string(),
+            wall_timeout: Duration::from_secs(5),
+            sidecar_socket: None,
+            ..BridgeConfig::default()
+        };
+        let stderr_bridge = PythonCognitionBridge::new(stderr_cfg);
+
+        let stderr_err = stderr_bridge
+            .propose(&intent, &telemetry)
+            .expect_err("worker exiting non-zero with oversized stderr must fail");
+        match stderr_err {
+            BridgeError::WorkerFailed(msg) => {
+                assert!(
+                    msg.contains("truncated"),
+                    "oversized stderr error must include explicit truncation marker, got: {msg}"
+                );
+                assert!(
+                    msg.len() <= MAX_WORKER_STDERR_BYTES + 256,
+                    "oversized stderr error must stay bounded, got len={}",
+                    msg.len()
+                );
+            }
+            other => {
+                panic!("expected BridgeError::WorkerFailed with truncated stderr, got: {other:?}")
+            }
+        }
     }
 }
