@@ -328,6 +328,7 @@ fn update_frames_hasher(
 pub struct McapEpisodeWriter {
     episode_id: String,
     schema: McapChannelSchema,
+    max_file_bytes: u64,
     buffer: Vec<u8>,
     frames_hasher: blake3::Hasher,
     frame_count: u64,
@@ -339,19 +340,49 @@ pub struct McapEpisodeWriter {
 }
 
 impl McapEpisodeWriter {
-    /// Cria um gravador determinístico usando o esquema canônico [`McapChannelSchema::canonical_robotics_telemetry`].
+    /// Overhead fixo em bytes gravado na finalização do container MCAP v0:
+    /// `DataEnd` (13 B) + `Statistics` (65 B) + `Footer` (29 B) + `MCAP_MAGIC` final (8 B) = 115 B.
+    pub const FIXED_TRAILER_BYTES: u64 = 13 + 65 + 29 + (MCAP_MAGIC.len() as u64);
+
+    /// Cria um gravador determinístico usando o esquema canônico [`McapChannelSchema::canonical_robotics_telemetry`]
+    /// e o teto padrão [`MAX_MCAP_FILE_BYTES`].
     pub fn new_canonical(episode_id: impl Into<String>) -> Result<Self, McapReplayError> {
-        Self::with_schema(
+        Self::with_schema_and_max_bytes(
             episode_id,
             McapChannelSchema::canonical_robotics_telemetry(),
+            MAX_MCAP_FILE_BYTES,
         )
     }
 
-    /// Cria um gravador determinístico com esquema/tópico MCAP explícito.
+    /// Cria um gravador determinístico usando o esquema canônico e teto explícito de bytes
+    /// (limitado fail-closed a [`MAX_MCAP_FILE_BYTES`]).
+    pub fn with_max_bytes(
+        episode_id: impl Into<String>,
+        max_file_bytes: u64,
+    ) -> Result<Self, McapReplayError> {
+        Self::with_schema_and_max_bytes(
+            episode_id,
+            McapChannelSchema::canonical_robotics_telemetry(),
+            max_file_bytes,
+        )
+    }
+
+    /// Cria um gravador determinístico com esquema/tópico MCAP explícito e teto padrão [`MAX_MCAP_FILE_BYTES`].
     pub fn with_schema(
         episode_id: impl Into<String>,
         schema: McapChannelSchema,
     ) -> Result<Self, McapReplayError> {
+        Self::with_schema_and_max_bytes(episode_id, schema, MAX_MCAP_FILE_BYTES)
+    }
+
+    /// Cria um gravador determinístico com esquema/tópico MCAP e teto de bytes explícitos
+    /// (limitado fail-closed a [`MAX_MCAP_FILE_BYTES`]).
+    pub fn with_schema_and_max_bytes(
+        episode_id: impl Into<String>,
+        schema: McapChannelSchema,
+        max_file_bytes: u64,
+    ) -> Result<Self, McapReplayError> {
+        let max_file_bytes = max_file_bytes.min(MAX_MCAP_FILE_BYTES);
         let episode_id = episode_id.into();
         if episode_id.trim().is_empty() {
             return Err(McapReplayError::InvalidSchema(
@@ -415,6 +446,7 @@ impl McapEpisodeWriter {
         Ok(Self {
             episode_id,
             schema,
+            max_file_bytes,
             buffer,
             frames_hasher,
             frame_count: 0,
@@ -424,6 +456,11 @@ impl McapEpisodeWriter {
             first_cycle_seq: None,
             last_cycle_seq: None,
         })
+    }
+
+    /// Retorna o teto máximo efetivo de bytes configurado para o container MCAP final.
+    pub fn max_file_bytes(&self) -> u64 {
+        self.max_file_bytes
     }
 
     /// Valida e grava um [`TelemetrySampleBundle`] (33 juntas finitas e IMU opcional finita)

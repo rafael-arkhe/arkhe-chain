@@ -605,6 +605,8 @@ pub enum McapReplayError {
     FileTooLarge { actual: u64, max: u64 },
     #[error("caminho MCAP não aponta para um arquivo regular (fail-closed)")]
     NonRegularFile,
+    #[error("ordem de seção MCAP inválida: opcode=0x{opcode:02x} não permitido no estado {state}")]
+    InvalidSectionOrder { opcode: u8, state: &'static str },
 }
 
 /// Contrato de gravador determinístico de episódios robóticos em formato MCAP/Foxglove.
