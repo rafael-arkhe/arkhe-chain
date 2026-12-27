@@ -24,6 +24,48 @@ use thiserror::Error;
 /// Idade máxima permitida para comandos entrantes de tópicos ROS 2 (10 ms em nanossegundos).
 pub const MAX_ROS2_COMMAND_AGE_NS: u64 = 10_000_000;
 
+/// Capacidade máxima rígida de nonces anti-replay ativos em memória na ponte ROS 2.
+pub const MAX_ACTIVE_ROS2_NONCES: usize = 16_384;
+
+/// Configuração da ponte ROS 2 fail-closed com tetos rígidos de segurança e memória.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ros2BridgeConfig {
+    /// Janela máxima de frescor de comando em nanossegundos (limitada a [`MAX_ROS2_COMMAND_AGE_NS`]).
+    pub max_command_age_ns: u64,
+    /// Capacidade máxima de nonces ativos simultaneamente no cache anti-replay
+    /// (limitada a [`MAX_ACTIVE_ROS2_NONCES`]).
+    pub max_active_nonces: usize,
+}
+
+impl Default for Ros2BridgeConfig {
+    fn default() -> Self {
+        Self {
+            max_command_age_ns: MAX_ROS2_COMMAND_AGE_NS,
+            max_active_nonces: MAX_ACTIVE_ROS2_NONCES,
+        }
+    }
+}
+
+impl Ros2BridgeConfig {
+    /// Retorna a janela máxima de frescor limitada ao teto rígido [`MAX_ROS2_COMMAND_AGE_NS`].
+    pub const fn effective_max_command_age_ns(self) -> u64 {
+        if self.max_command_age_ns > MAX_ROS2_COMMAND_AGE_NS {
+            MAX_ROS2_COMMAND_AGE_NS
+        } else {
+            self.max_command_age_ns
+        }
+    }
+
+    /// Retorna a capacidade máxima de nonces limitada ao teto rígido [`MAX_ACTIVE_ROS2_NONCES`].
+    pub const fn effective_max_active_nonces(self) -> usize {
+        if self.max_active_nonces > MAX_ACTIVE_ROS2_NONCES {
+            MAX_ACTIVE_ROS2_NONCES
+        } else {
+            self.max_active_nonces
+        }
+    }
+}
+
 /// Tópico ROS 2 de transformações geométricas (`/tf`).
 pub const TOPIC_TF: &str = "/tf";
 
@@ -130,6 +172,8 @@ pub enum BridgeRejectReason {
     InvalidAuthorizationToken,
     #[error("nonce {nonce} do ProceedToken já foi consumido (proteção anti-replay)")]
     ReplayedAuthorizationNonce { nonce: u64 },
+    #[error("cache anti-replay de nonces ROS 2 saturado ({active}/{max} entradas ativas): rejeição fail-closed")]
+    NonceCacheSaturated { active: usize, max: usize },
     #[error("E-stop físico ativo no SafetyPlane33Dof (bloqueio irrevogável)")]
     HardwareEStopActive,
     #[error("SafetyPlane33Dof em estado DeEnergized: atuação bloqueada fail-closed")]
@@ -190,6 +234,7 @@ pub struct FailClosedRos2Bridge {
     governance_verifying_key: VerifyingKey,
     safety_plane: SafetyPlane33Dof,
     max_command_age_ns: u64,
+    max_active_nonces: usize,
     consumed_nonces: HashSet<u64>,
     published_frames_count: u64,
     accepted_commands_count: u64,
@@ -200,10 +245,25 @@ impl FailClosedRos2Bridge {
     /// Cria uma ponte ROS 2 fail-closed com a chave verificadora do `AuthorizedActionExecutor`
     /// e o [`SafetyPlane33Dof`] imutável de 33 DOF.
     pub fn new(governance_verifying_key: VerifyingKey, safety_plane: SafetyPlane33Dof) -> Self {
+        Self::with_config(
+            governance_verifying_key,
+            safety_plane,
+            Ros2BridgeConfig::default(),
+        )
+    }
+
+    /// Cria uma ponte ROS 2 fail-closed com [`Ros2BridgeConfig`] explícita, respeitando
+    /// os tetos rígidos [`MAX_ROS2_COMMAND_AGE_NS`] e [`MAX_ACTIVE_ROS2_NONCES`].
+    pub fn with_config(
+        governance_verifying_key: VerifyingKey,
+        safety_plane: SafetyPlane33Dof,
+        config: Ros2BridgeConfig,
+    ) -> Self {
         Self {
             governance_verifying_key,
             safety_plane,
-            max_command_age_ns: MAX_ROS2_COMMAND_AGE_NS,
+            max_command_age_ns: config.effective_max_command_age_ns(),
+            max_active_nonces: config.effective_max_active_nonces(),
             consumed_nonces: HashSet::new(),
             published_frames_count: 0,
             accepted_commands_count: 0,
@@ -215,6 +275,22 @@ impl FailClosedRos2Bridge {
     pub fn with_max_command_age_ns(mut self, max_age_ns: u64) -> Self {
         self.max_command_age_ns = max_age_ns.min(MAX_ROS2_COMMAND_AGE_NS);
         self
+    }
+
+    /// Ajusta a capacidade máxima de nonces anti-replay ativos (limitada ao teto de [`MAX_ACTIVE_ROS2_NONCES`]).
+    pub fn with_max_active_nonces(mut self, max_active_nonces: usize) -> Self {
+        self.max_active_nonces = max_active_nonces.min(MAX_ACTIVE_ROS2_NONCES);
+        self
+    }
+
+    /// Quantidade atual de nonces anti-replay ativos mantidos em memória.
+    pub fn active_nonce_count(&self) -> usize {
+        self.consumed_nonces.len()
+    }
+
+    /// Capacidade máxima efetiva de nonces anti-replay ativos na ponte.
+    pub fn max_active_nonces(&self) -> usize {
+        self.max_active_nonces
     }
 
     /// Acesso somente leitura ao [`SafetyPlane33Dof`] embarcado.
