@@ -250,7 +250,19 @@ def canonical_state_digest(state: Mapping[str, Any]) -> str:
 
 
 def is_forbidden_target_identifier(identifier: str) -> bool:
-    """Retorna True se o identificador tentar tocar superfícies de segurança/governança."""
+    """Retorna True se o identificador tentar tocar superfícies de segurança/governança.
+
+    Contrato normativo F0.1 de canonicalização de identificadores alvo (fail-closed):
+    - Rejeita imediatamente (`True`) entradas não-string, vazias após `strip()` ou que
+      contenham qualquer caractere das categorias Unicode `Cf` (format, ex.: ZWJ `U+200D`,
+      ZWSP `U+200B`, BOM `U+FEFF`, Soft Hyphen `U+00AD`) ou `Cc` (control).
+    - Canonicaliza o identificador antes da comparação contra `FORBIDDEN_TARGET_TOKENS`
+      aplicando `unicodedata.normalize("NFKC", identifier)`, remoção de marcas combinantes
+      `Mn` (via decomposição `NFKD`), `.casefold()` e colapso de separadores (`-`, `.`,
+      `/`, `:`, espaços e `_`).
+    - Complexidade linear `O(L * K)` em tempo e `O(L)` em espaço auxiliar, determinístico
+      sob `unicodedata` da biblioteca padrão Python.
+    """
     if not isinstance(identifier, str) or not identifier.strip():
         return True
     lowered = identifier.strip().lower()
