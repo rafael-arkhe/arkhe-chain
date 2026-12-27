@@ -1608,40 +1608,52 @@ impl PgProofJournal {
         let mut total_lag = 0u64;
         let mut quarantined_any = false;
 
-        for (&partition_id, partition_client) in &bus.partitions {
-            // Step 1: Short query to initialize and read durable cursor (no FOR UPDATE across I/O).
-            let mut current_offset: i64 = {
-                let mut tx = self.pool.begin_system().await?;
-                sqlx::query(
-                    "INSERT INTO ask_kafka_cursors(topic, partition, next_offset) \
-                     VALUES($1, $2, 0) ON CONFLICT DO NOTHING",
-                )
-                .bind(&bus.topic)
-                .bind(partition_id)
-                .execute(tx.conn())
-                .await
-                .map_err(|e| e.to_string())?;
-                let (offset,): (i64,) = sqlx::query_as(
-                    "SELECT next_offset FROM ask_kafka_cursors \
-                     WHERE topic = $1 AND partition = $2",
-                )
-                .bind(&bus.topic)
-                .bind(partition_id)
-                .fetch_one(tx.conn())
-                .await
-                .map_err(|e| e.to_string())?;
-                tx.commit().await?;
-                offset
-            };
-
-            // Step 2: Kafka broker RPCs completely outside any database transaction.
-            let earliest = tokio::time::timeout(
-                Duration::from_secs(10),
-                partition_client.get_offset(OffsetAt::Earliest),
+        // Step 1: Consolidate cursor initialization and reads for all partitions into 1 transaction
+        // (no FOR UPDATE across Kafka I/O).
+        let partition_ids: Vec<i32> = bus.partitions.keys().copied().collect();
+        let cursors: HashMap<i32, i64> = if partition_ids.is_empty() {
+            HashMap::new()
+        } else {
+            let mut tx = self.pool.begin_system().await?;
+            sqlx::query(
+                "INSERT INTO ask_kafka_cursors(topic, partition, next_offset) \
+                 SELECT $1, p, 0 FROM UNNEST($2::int4[]) AS p \
+                 ON CONFLICT DO NOTHING",
             )
+            .bind(&bus.topic)
+            .bind(&partition_ids)
+            .execute(tx.conn())
             .await
-            .map_err(|_| "Kafka earliest offset timed out".to_string())?
             .map_err(|e| e.to_string())?;
+            let rows: Vec<(i32, i64)> = sqlx::query_as(
+                "SELECT partition, next_offset FROM ask_kafka_cursors \
+                 WHERE topic = $1 AND partition = ANY($2::int4[])",
+            )
+            .bind(&bus.topic)
+            .bind(&partition_ids)
+            .fetch_all(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+            tx.commit().await?;
+            rows.into_iter().collect()
+        };
+
+        // Step 2: Parallel Kafka broker prefetch (`OffsetAt::Earliest` + `fetch_records`)
+        // completely outside any database transaction, bounded by `Semaphore` and returned
+        // in deterministic `partition_id` order.
+        let prefetched_partitions = prefetch_partition_batches(
+            &bus.partitions,
+            &cursors,
+            DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT,
+            DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+        )
+        .await?;
+
+        // Step 3: Deterministic per-partition processing, candidate preparation, DLQ, and cursor commit.
+        for prefetched in prefetched_partitions {
+            let partition_id = prefetched.partition_id;
+            let mut current_offset = prefetched.current_offset;
+            let earliest = prefetched.earliest_offset;
             if current_offset < earliest {
                 tracing::error!(
                     topic = %bus.topic,
@@ -1652,13 +1664,8 @@ impl PgProofJournal {
                 );
                 return Err("Kafka retention gap; manual replay required".into());
             }
-            let (records, high_watermark) = tokio::time::timeout(
-                Duration::from_secs(10),
-                partition_client.fetch_records(current_offset, 1..1_048_576, 100),
-            )
-            .await
-            .map_err(|_| "Kafka fetch timed out".to_string())?
-            .map_err(|e| e.to_string())?;
+            let records = prefetched.records;
+            let high_watermark = prefetched.high_watermark;
 
             let mut pending_batch: Vec<PendingBatchEntry> =
                 Vec::with_capacity(records.len().min(batch_cap));
