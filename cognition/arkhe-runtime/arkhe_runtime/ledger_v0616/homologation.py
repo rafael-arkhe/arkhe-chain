@@ -637,6 +637,7 @@ class HomologationMatrixReport:
     platform_lock_matrix: dict[str, str] | None = None
     adversarial_coverage: dict[str, Any] | None = None
     manifest_verification: dict[str, Any] | None = None
+    benchmark_k1_k24: dict[str, Any] | None = None
     agi_status: str = AGI_STATUS_NOT_DEMONSTRATED
     schema: str = HOMOLOGATION_SCHEMA
     policy_version: str = POLICY_VERSION
@@ -703,6 +704,7 @@ class HomologationMatrixReport:
             "platform_lock_matrix": self.platform_lock_matrix,
             "adversarial_coverage": self.adversarial_coverage,
             "manifest_verification": self.manifest_verification,
+            "benchmark_k1_k24": self.benchmark_k1_k24,
         }
 
 
@@ -1748,14 +1750,18 @@ def evaluate_homologation_matrix(
     fs_type_detector: FsTypeDetector | None = None,
     adversarial_report: AdversarialCoverageReport | None = None,
     manifest_verification: V0617ManifestVerificationResult | None = None,
+    benchmark_report: BenchmarkK1K24Report | None = None,
+    platform_probes: Sequence[PlatformNativeProbeResult] = (),
 ) -> HomologationMatrixReport:
     """Avalia deterministicamente a matriz de homologação ``G0–G12`` em tempo ``O(G + E)``.
 
     Rejeita evidência declarada sem ``artifact_sha256`` válido, bloqueia fechamento
     sem qualquer campo obrigatório, impõe ``NFS/SMB = NOT_ESTABLISHED``, exige as 4
-    plataformas em ``G9``, bloqueia ``G8`` quando ``MANIFEST.sha256`` contiver arquivos
-    não manifestados ou falhar, exige ``115/115`` sem falhas em ``G11`` quando
-    ``adversarial_report`` for fornecido, bloqueia auto-aprovação em ``G12`` e preserva
+    plataformas em ``G9`` (aceitando ``platform_probes`` nativos ``J1–J12``), bloqueia
+    ``G8`` quando ``MANIFEST.sha256`` contiver arquivos não manifestados ou falhar,
+    exige ``115/115`` sem falhas em ``G11`` quando ``adversarial_report`` for fornecido,
+    bloqueia ``G11`` em falha ``K1–K24`` ou regressão quadrática quando
+    ``benchmark_report`` for fornecido, bloqueia auto-aprovação em ``G12`` e preserva
     ``agi_status == "NOT_DEMONSTRATED"``.
     """
     if adversarial_report is not None and not isinstance(
@@ -1770,6 +1776,13 @@ def evaluate_homologation_matrix(
         raise IntegrityError(
             f"INVALID_MANIFEST_VERIFICATION_TYPE ({type(manifest_verification).__name__})"
         )
+    if benchmark_report is not None and not isinstance(benchmark_report, BenchmarkK1K24Report):
+        raise IntegrityError(f"INVALID_BENCHMARK_REPORT_TYPE ({type(benchmark_report).__name__})")
+    if isinstance(platform_probes, (str, bytes)) or not isinstance(platform_probes, Sequence):
+        raise IntegrityError(f"INVALID_PLATFORM_PROBES_SEQUENCE ({type(platform_probes).__name__})")
+    for probe in platform_probes:
+        if not isinstance(probe, PlatformNativeProbeResult):
+            raise IntegrityError(f"INVALID_PLATFORM_PROBE_TYPE ({type(probe).__name__})")
     # 1. Indexação única O(E) por GateId (zero varreduras quadráticas)
     evidence_by_gate: dict[GateId, list[EvidenceRecord]] = {gid: [] for gid in ALL_GATE_IDS}
     for rec in evidence:
@@ -2034,6 +2047,7 @@ def evaluate_homologation_matrix(
         manifest_verification=manifest_verification.to_dict()
         if manifest_verification is not None
         else None,
+        benchmark_k1_k24=benchmark_report.to_dict() if benchmark_report is not None else None,
         agi_status=AGI_STATUS_NOT_DEMONSTRATED,
         checklist_states=checklist_states,
         manifest_coverage=manifest_coverage,
