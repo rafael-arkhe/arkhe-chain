@@ -4938,4 +4938,3 @@ def test_bridge_worker_main_rejects_duplicate_op_nfc_collision_and_nan_f01(monke
     assert code == 1
     assert out == ""
     assert "bridge_worker error:" in err
-

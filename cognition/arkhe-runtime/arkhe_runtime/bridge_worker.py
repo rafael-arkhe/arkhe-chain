@@ -16,6 +16,7 @@ try:
 except ImportError:  # pragma: no cover - non-Unix fallback
     resource = None  # type: ignore[assignment]
 
+from arkhe_runtime.experiment_contract import strict_json_loads
 from arkhe_runtime.metacognition.rollback import _compute_live_digest
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.self_model import SelfModel
@@ -131,6 +132,7 @@ def _handle_propose_rsi_jax(
         },
         sort_keys=True,
         separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
 
     forecast, world_record = world_model_simulate(scenario_bytes)
@@ -438,7 +440,7 @@ def _handle_verify_rsi_evidence(payload: dict) -> dict:
     if isinstance(bundle, str):
         bundle_json = bundle
     elif isinstance(bundle, dict):
-        bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+        bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"), allow_nan=False)
     else:
         raise ValueError("bundle must be a JSON object or string")
 
@@ -489,14 +491,14 @@ def handle_request(payload: dict) -> dict:
 
 
 def _decode_request_payload(raw: str) -> dict:
-    payload = json.loads(raw)
+    payload = strict_json_loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("request must be a JSON object")
     return payload
 
 
 def _encode_json_response(response: dict) -> str:
-    return json.dumps(response, sort_keys=True)
+    return json.dumps(response, sort_keys=True, allow_nan=False)
 
 
 def main() -> int:

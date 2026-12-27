@@ -14,9 +14,8 @@ pub use acal::{
     AcalBridgeIngestReport, AcalBroadcastEventIpc, AcalCompetingSignalIpc, AcalLesionMode,
     AcalProcessObservationIpc, AcalProvenance, AcalSchemaError, AcalSelfReportIpc, AcalTauLabel,
     AcalTelemetryIpc, ContextPolicy, ACAL_IPC_SCHEMA_VERSION, ACAL_TAU_STATUS_HARDWARE_ATTESTED,
-    ACAL_TAU_STATUS_IN_MEMORY, ACAL_TAU_STATUS_RUNTIME_UNATTESTED,
-    ACAL_TELEMETRY_FIPS204_CONTEXT, ACAL_TELEMETRY_FIPS204_CONTEXT_STR,
-    ACAL_TELEMETRY_IPC_ALLOWED_KEYS,
+    ACAL_TAU_STATUS_IN_MEMORY, ACAL_TAU_STATUS_RUNTIME_UNATTESTED, ACAL_TELEMETRY_FIPS204_CONTEXT,
+    ACAL_TELEMETRY_FIPS204_CONTEXT_STR, ACAL_TELEMETRY_IPC_ALLOWED_KEYS,
 };
 pub use arkhe_agi_lean_bridge::{
     default_library_path, AgiBridgeError, AgiCausalInterventionMetrics,
@@ -151,6 +150,7 @@ impl Default for BridgeConfig {
 
 /// Telemetry snapshot passed from Rust orchestration into the Python cognitive engine.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TelemetryInput {
     pub cpu_usage: f64,
     pub network_latency: f64,
@@ -215,6 +215,7 @@ struct RestoreWorkerRequest<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkerResponse {
     anchor: String,
     action: String,
@@ -223,24 +224,50 @@ struct WorkerResponse {
     prediction_error: f64,
     horizon: u32,
     #[serde(default)]
+    #[allow(dead_code)]
+    l4_gate: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    backend: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    scenario_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    world_model_forecast: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    world_model_record: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    worker_record: Option<Value>,
+    #[serde(default)]
     acal_telemetry: Option<AcalTelemetryIpc>,
     #[serde(default)]
     env_keys_seen: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SnapshotWorkerResponse {
     layer_names: Vec<String>,
     layer_states: BTreeMap<String, Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    live_state_digest: Option<String>,
     #[serde(default)]
     env_keys_seen: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RestoreWorkerResponse {
     checkpoint_handle: String,
     restored_layer_names: Vec<String>,
     post_restore_layer_states: BTreeMap<String, Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    post_restore_digest: Option<String>,
     #[serde(default)]
     env_keys_seen: Vec<String>,
 }
@@ -250,16 +277,23 @@ struct RestoreWorkerResponse {
 pub fn decode_strict_f01_json_slice<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
 ) -> Result<T, BridgeError> {
-    serde_json::from_slice(bytes).map_err(|err| BridgeError::InvalidResponse(err.to_string()))
+    let text = acal::scan_strict_f01_json_slice(bytes).map_err(BridgeError::InvalidResponse)?;
+    serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))
 }
 
-#[allow(dead_code)]
 fn decode_strict_worker_response(bytes: &[u8]) -> Result<WorkerResponse, BridgeError> {
-    decode_strict_f01_json_slice(bytes)
+    let text = acal::scan_strict_f01_json_slice(bytes).map_err(BridgeError::InvalidResponse)?;
+    let raw: Value =
+        serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+    if let Some(Value::Object(acal_obj)) = raw.get("acal_telemetry") {
+        validate_acal_telemetry_ipc_keys(acal_obj)?;
+    }
+    serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))
 }
 
 /// Read-only opaque checkpoint handle token issued by Rust authority for Python IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckpointHandleToken {
     pub checkpoint_id: String,
     pub handle_token: String,
@@ -634,8 +668,7 @@ impl PythonCognitionBridge {
             None => self.invoke_worker(&payload)?,
         };
 
-        let parsed: WorkerResponse = serde_json::from_slice(&stdout_buf)
-            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let parsed = decode_strict_worker_response(&stdout_buf)?;
 
         if !parsed.saturation.is_finite()
             || !(0.0..=1.0).contains(&parsed.saturation)
@@ -685,8 +718,7 @@ impl PythonCognitionBridge {
             .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
         let stdout_buf = self.invoke_worker(&payload)?;
 
-        let parsed: SnapshotWorkerResponse = serde_json::from_slice(&stdout_buf)
-            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let parsed: SnapshotWorkerResponse = decode_strict_f01_json_slice(&stdout_buf)?;
         if parsed.layer_states.is_empty() {
             return Err(BridgeError::InvalidResponse(
                 "worker returned empty layer_states snapshot".into(),
@@ -727,8 +759,7 @@ impl PythonCognitionBridge {
             .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
         let stdout_buf = self.invoke_worker(&payload)?;
 
-        let parsed: RestoreWorkerResponse = serde_json::from_slice(&stdout_buf)
-            .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        let parsed: RestoreWorkerResponse = decode_strict_f01_json_slice(&stdout_buf)?;
         if parsed.checkpoint_handle != handle.handle_token {
             return Err(BridgeError::InvalidResponse(format!(
                 "worker echoed unexpected checkpoint_handle: {}",
