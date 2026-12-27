@@ -168,3 +168,145 @@ export function resolveDevelopmentViewState(input = {}) {
     useDetailData,
   };
 }
+
+/**
+ * @typedef {'loading' | 'error' | 'empty_filtered' | 'ready'} DevelopmentCatalogStateKind
+ */
+
+/**
+ * @typedef {{
+ *   isPending?: boolean,
+ *   isError?: boolean,
+ *   error?: unknown,
+ *   catalog?: { modules?: ReadonlyArray<unknown> } | ReadonlyArray<unknown> | null,
+ *   filteredCount?: number,
+ * }} DevelopmentCatalogStateInput
+ */
+
+/**
+ * @typedef {{
+ *   kind: DevelopmentCatalogStateKind,
+ *   isPending: boolean,
+ *   isError: boolean,
+ *   isEmptyFiltered: boolean,
+ *   isReady: boolean,
+ *   canSelectModule: boolean,
+ *   canSubmit: boolean,
+ *   showCount: boolean,
+ *   showCatalogGrid: boolean,
+ *   totalCount: number,
+ *   filteredCount: number,
+ * }} DevelopmentCatalogState
+ */
+
+/**
+ * Resolve a máquina de estados fechada (AACA/F0.1) para a consulta do catálogo
+ * de módulos (`GET /api/development/catalog`) na bancada de desenvolvimento.
+ *
+ * Precedência fail-closed:
+ * 1. `error`: quando `error` está presente ou `isError === true`, ou quando não
+ *    está pendente e a lista de módulos do catálogo não foi carregada.
+ * 2. `loading`: enquanto `isPending === true` (bloqueia `<select>` e envio;
+ *    oculta `0 de 0`).
+ * 3. `empty_filtered`: quando o catálogo está carregado mas `filteredCount === 0`.
+ * 4. `ready`: quando o catálogo está carregado e há módulos filtrados visíveis.
+ *
+ * @param {DevelopmentCatalogStateInput} [input]
+ * @returns {DevelopmentCatalogState}
+ */
+export function resolveDevelopmentCatalogState(input = {}) {
+  const { isPending, isError, error, catalog, filteredCount } = input ?? {};
+  const hasError = Boolean(error) || isError === true;
+
+  if (hasError) {
+    return {
+      kind: 'error',
+      isPending: false,
+      isError: true,
+      isEmptyFiltered: false,
+      isReady: false,
+      canSelectModule: false,
+      canSubmit: false,
+      showCount: false,
+      showCatalogGrid: false,
+      totalCount: 0,
+      filteredCount: 0,
+    };
+  }
+
+  if (isPending === true) {
+    return {
+      kind: 'loading',
+      isPending: true,
+      isError: false,
+      isEmptyFiltered: false,
+      isReady: false,
+      canSelectModule: false,
+      canSubmit: false,
+      showCount: false,
+      showCatalogGrid: false,
+      totalCount: 0,
+      filteredCount: 0,
+    };
+  }
+
+  const modules = Array.isArray(catalog)
+    ? catalog
+    : catalog && typeof catalog === 'object' && 'modules' in catalog && Array.isArray(catalog.modules)
+      ? catalog.modules
+      : null;
+
+  if (!modules) {
+    return {
+      kind: 'error',
+      isPending: false,
+      isError: true,
+      isEmptyFiltered: false,
+      isReady: false,
+      canSelectModule: false,
+      canSubmit: false,
+      showCount: false,
+      showCatalogGrid: false,
+      totalCount: 0,
+      filteredCount: 0,
+    };
+  }
+
+  const totalCount = modules.length;
+  const resolvedFilteredCount =
+    typeof filteredCount === 'number' && Number.isFinite(filteredCount)
+      ? Math.max(0, Math.min(totalCount, Math.trunc(filteredCount)))
+      : totalCount;
+  const hasLoadedModules = totalCount > 0;
+
+  if (resolvedFilteredCount === 0) {
+    return {
+      kind: 'empty_filtered',
+      isPending: false,
+      isError: false,
+      isEmptyFiltered: true,
+      isReady: false,
+      canSelectModule: hasLoadedModules,
+      canSubmit: hasLoadedModules,
+      showCount: true,
+      showCatalogGrid: false,
+      totalCount,
+      filteredCount: 0,
+    };
+  }
+
+  return {
+    kind: 'ready',
+    isPending: false,
+    isError: false,
+    isEmptyFiltered: false,
+    isReady: true,
+    canSelectModule: hasLoadedModules,
+    canSubmit: hasLoadedModules,
+    showCount: true,
+    showCatalogGrid: true,
+    totalCount,
+    filteredCount: resolvedFilteredCount,
+  };
+}
+
