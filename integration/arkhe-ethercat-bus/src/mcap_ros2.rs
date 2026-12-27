@@ -17,7 +17,9 @@ use arkhe_ethercat_types::telemetry::{
     Ros2PublishedMessage, Ros2ReadOnlySink, TelemetrySeqlock, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC,
     MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
 };
-pub use arkhe_ethercat_types::telemetry::{DeterministicMcapReader, DeterministicMcapWriter};
+pub use arkhe_ethercat_types::telemetry::{
+    DeterministicMcapReader, DeterministicMcapWriter, McapReadPolicy, MAX_MCAP_FILE_BYTES,
+};
 use arkhe_safety_core::{HardwareEStopState, SafetyPlane33Dof};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -432,6 +434,7 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
             last_cycle_seq,
             frames_digest_blake3,
             container_digest_blake3,
+            unverified_crc: false,
         };
 
         Ok((self.buffer, summary))
@@ -441,20 +444,57 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
 /// Leitor/reprodutor determinístico offline de episódios em formato MCAP v0 / Foxglove.
 pub struct McapEpisodeReader {
     bytes: Vec<u8>,
+    policy: McapReadPolicy,
 }
 
 impl McapEpisodeReader {
-    /// Cria um leitor a partir de bytes MCAP v0 em memória.
+    /// Cria um leitor a partir de bytes MCAP v0 em memória usando a política padrão [`McapReadPolicy::Strict`].
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Self {
         Self {
             bytes: bytes.into(),
+            policy: McapReadPolicy::Strict,
         }
     }
 
-    /// Carrega um container MCAP v0 diretamente do sistema de arquivos para replay offline.
+    /// Cria um leitor em memória explicitamente autorizado a auditar gravações legadas com CRC=0
+    /// (`McapReadPolicy::LegacyOptionalCrc`), mantendo F0.1 e limite `MAX_MCAP_FILE_BYTES`.
+    pub fn from_bytes_allow_unverified_crc(bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            policy: McapReadPolicy::LegacyOptionalCrc,
+        }
+    }
+
+    /// Carrega um container MCAP v0 do sistema de arquivos para replay offline usando [`McapReadPolicy::Strict`].
     pub fn from_path(path: &Path) -> Result<Self, McapReplayError> {
+        Self::from_path_with_policy(path, McapReadPolicy::Strict)
+    }
+
+    /// Carrega um container MCAP v0 do sistema de arquivos aplicando a política de leitura informada.
+    pub fn from_path_with_policy(
+        path: &Path,
+        policy: McapReadPolicy,
+    ) -> Result<Self, McapReplayError> {
         let bytes = fs::read(path).map_err(|e| McapReplayError::Io(e.to_string()))?;
-        Ok(Self { bytes })
+        Ok(Self { bytes, policy })
+    }
+
+    /// Carrega um container MCAP v0 explicitamente autorizado a auditar gravações legadas com CRC=0
+    /// (`McapReadPolicy::LegacyOptionalCrc`), mantendo F0.1, verificação de arquivo regular e `MAX_MCAP_FILE_BYTES`.
+    pub fn from_path_allow_unverified_crc(path: &Path) -> Result<Self, McapReplayError> {
+        Self::from_path_with_policy(path, McapReadPolicy::LegacyOptionalCrc)
+    }
+
+    /// Habilita explicitamente a política legada [`McapReadPolicy::LegacyOptionalCrc`] nesta instância
+    /// para auditoria de gravações externas com CRC=0.
+    pub fn allow_unverified_crc(mut self) -> Self {
+        self.policy = McapReadPolicy::LegacyOptionalCrc;
+        self
+    }
+
+    /// Retorna a política de leitura ativa neste leitor MCAP.
+    pub fn policy(&self) -> McapReadPolicy {
+        self.policy
     }
 }
 
@@ -689,6 +729,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
             last_cycle_seq: last.cycle_seq,
             frames_digest_blake3,
             container_digest_blake3,
+            unverified_crc: false,
         };
 
         Ok((frames, summary))
