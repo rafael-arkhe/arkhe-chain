@@ -293,6 +293,10 @@ export function billingStore(connection = db()) {
         amount_minor INTEGER NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'usd',
         hosted_invoice_url TEXT, invoice_pdf_url TEXT,
         settled_at INTEGER, period_start INTEGER, period_end INTEGER);
+      CREATE INDEX IF NOT EXISTS idx_billing_invoices_tenant_status_due
+        ON billing_invoices (tenant_id, status, due_date, valid_until);
+      CREATE INDEX IF NOT EXISTS idx_billing_invoices_tenant_created
+        ON billing_invoices (tenant_id, created DESC, id DESC);
       CREATE TABLE IF NOT EXISTS billing_operations (
         id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS billing_usage_events (

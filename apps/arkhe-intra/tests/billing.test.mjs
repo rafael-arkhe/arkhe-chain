@@ -1492,3 +1492,103 @@ test('billingAction(checkout|portal) and billingInvoices fail closed on non-http
   }
 });
 
+test('billing_invoices usa índices compostos (SEARCH billing_invoices USING, sem SCAN) nos 3 queries de faturamento', () => {
+  const conn = new DatabaseSync(':memory:');
+  try {
+    billingStore(conn);
+
+    // Popula faturas em múltiplos tenants para exercício realista do otimizador SQLite
+    const insertInvoice = conn.prepare(
+      `INSERT INTO billing_invoices(
+         id, tenant_id, status, due_date, created, valid_until, amount_minor, currency, settled_at
+       ) VALUES(?,?,?,?,?,?,?,?,?)`,
+    );
+    const baseTs = 1_760_000_000;
+    for (let t = 0; t < 4; t += 1) {
+      const tenantId = `tenant-${t}`;
+      for (let i = 0; i < 20; i += 1) {
+        const status = i % 5 === 0 ? 'open' : i % 7 === 0 ? 'uncollectible' : 'paid';
+        const created = baseTs + i * 3600;
+        const dueDate = status === 'open' ? created + 86400 : null;
+        const settledAt = status === 'paid' ? created + 60 : null;
+        const validUntil = status === 'paid' ? created + 2_592_000 : 0;
+        insertInvoice.run(
+          `in_${t}_${String(i).padStart(3, '0')}`,
+          tenantId,
+          status,
+          dueDate,
+          created,
+          validUntil,
+          29900,
+          'usd',
+          settledAt,
+        );
+      }
+    }
+
+    const indexNames = conn
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='billing_invoices' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name",
+      )
+      .all()
+      .map(r => r.name);
+    assert.ok(
+      indexNames.includes('idx_billing_invoices_tenant_status_due'),
+      `índice idx_billing_invoices_tenant_status_due deve existir em billing_invoices; encontrados: ${indexNames.join(', ')}`,
+    );
+    assert.ok(
+      indexNames.includes('idx_billing_invoices_tenant_created'),
+      `índice idx_billing_invoices_tenant_created deve existir em billing_invoices; encontrados: ${indexNames.join(', ')}`,
+    );
+
+    const queries = [
+      {
+        name: 'localBillingState (verificação de débito por tenant/status/due_date)',
+        sql: "SELECT id FROM billing_invoices WHERE tenant_id=? AND (status='uncollectible' OR (status='open' AND (due_date IS NULL OR due_date<=?))) LIMIT 1",
+      },
+      {
+        name: 'processStripeEvent (MAX(valid_until) por tenant e status=paid)',
+        sql: "SELECT MAX(valid_until) AS value FROM billing_invoices WHERE tenant_id=? AND status='paid'",
+      },
+      {
+        name: 'billingInvoices (primeira página sem cursor)',
+        sql: `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                     hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+              FROM billing_invoices
+              WHERE tenant_id=?
+              ORDER BY COALESCE(settled_at, created) DESC, id DESC
+              LIMIT ?`,
+      },
+      {
+        name: 'billingInvoices (página seguinte com cursor)',
+        sql: `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                     hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+              FROM billing_invoices
+              WHERE tenant_id=?
+                AND (COALESCE(settled_at, created) < ? OR (COALESCE(settled_at, created) = ? AND id < ?))
+              ORDER BY COALESCE(settled_at, created) DESC, id DESC
+              LIMIT ?`,
+      },
+    ];
+
+    for (const { name, sql } of queries) {
+      const details = conn
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all()
+        .map(row => String(row.detail || ''));
+      assert.ok(
+        details.some(d => d.includes('SEARCH billing_invoices USING')),
+        `${name} deve usar índice (SEARCH billing_invoices USING), obtido: ${JSON.stringify(details)}`,
+      );
+      assert.equal(
+        details.some(d => d.includes('SCAN billing_invoices')),
+        false,
+        `${name} não pode fazer varredura completa (SCAN billing_invoices), obtido: ${JSON.stringify(details)}`,
+      );
+    }
+  } finally {
+    conn.close();
+  }
+});
+
+
