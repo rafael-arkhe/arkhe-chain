@@ -58,6 +58,7 @@ from .contracts import (
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_JSON_DEPTH_TOKEN_RE = re.compile(r'\\.|["{}\[\]]', re.DOTALL)
 _O_BIN = getattr(os, "O_BINARY", 0)
 
 
@@ -98,21 +99,69 @@ def _reject_non_json_constant(token: str) -> Any:
     raise IntegrityError(f"NON_JSON_CONSTANT_REJECTED ({token!r})")
 
 
+def _assert_json_max_depth(text: str, max_depth: int) -> None:
+    """Valida a profundidade estrutural JSON em O(n) e pilha O(1) antes de `json.loads()`."""
+    in_string = False
+    depth = 0
+    for match in _JSON_DEPTH_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        if in_string:
+            if tok == '"':
+                in_string = False
+            continue
+        if tok == '"':
+            in_string = True
+        elif tok == "{" or tok == "[":
+            depth += 1
+            if depth > max_depth:
+                raise IntegrityError(
+                    f"{JSON_DOS_LIMIT_EXCEEDED}: MAX_DEPTH_EXCEEDED (depth={depth} > {max_depth})"
+                )
+        elif tok == "}" or tok == "]":
+            if depth > 0:
+                depth -= 1
+
+
 def strict_json_loads(
     raw: str | bytes | bytearray,
     max_bytes: int = DEFAULT_MAX_JSON_BYTES,
     max_depth: int = DEFAULT_MAX_JSON_DEPTH,
 ) -> Any:
     """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas, NaN/Infinity e DoS."""
+    if not is_pos_int(max_bytes):
+        raise IntegrityError(f"{JSON_DOS_LIMIT_EXCEEDED}: INVALID_MAX_BYTES ({max_bytes!r})")
+    if not is_pos_int(max_depth):
+        raise IntegrityError(f"{JSON_DOS_LIMIT_EXCEEDED}: INVALID_MAX_DEPTH ({max_depth!r})")
+
     if isinstance(raw, (bytes, bytearray)):
+        raw_len = len(raw)
+        if raw_len > max_bytes:
+            raise IntegrityError(
+                f"{JSON_DOS_LIMIT_EXCEEDED}: PAYLOAD_BYTES_EXCEEDED ({raw_len} > {max_bytes})"
+            )
         try:
             text = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise IntegrityError("INVALID_JSON_UTF8") from exc
     elif isinstance(raw, str):
+        if len(raw) > max_bytes:
+            raise IntegrityError(
+                f"{JSON_DOS_LIMIT_EXCEEDED}: PAYLOAD_BYTES_EXCEEDED (> {max_bytes})"
+            )
+        try:
+            encoded_len = len(raw.encode("utf-8", errors="strict"))
+        except UnicodeEncodeError as exc:
+            raise IntegrityError("INVALID_JSON_UTF8") from exc
+        if encoded_len > max_bytes:
+            raise IntegrityError(
+                f"{JSON_DOS_LIMIT_EXCEEDED}: PAYLOAD_BYTES_EXCEEDED ({encoded_len} > {max_bytes})"
+            )
         text = raw
     else:
         raise IntegrityError(f"INVALID_JSON_INPUT_TYPE ({type(raw).__name__})")
+
+    _assert_json_max_depth(text, max_depth)
+
     try:
         return json.loads(
             text,
@@ -121,6 +170,10 @@ def strict_json_loads(
         )
     except IntegrityError:
         raise
+    except RecursionError as exc:
+        raise IntegrityError(
+            f"{JSON_DOS_LIMIT_EXCEEDED}: MAX_DEPTH_EXCEEDED (max_depth={max_depth})"
+        ) from exc
     except json.JSONDecodeError as exc:
         raise IntegrityError(f"INVALID_JSON_SYNTAX ({exc})") from exc
 

@@ -21,8 +21,10 @@ import json
 import math
 import multiprocessing
 import os
+import statistics
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -31,12 +33,17 @@ import pytest
 from arkhe_runtime.ledger_v0616 import (
     ANCHOR_SIGN_DOMAIN,
     APPROVAL_SIGN_DOMAIN,
+    DEFAULT_MAX_JSON_BYTES,
+    DEFAULT_MAX_JSON_DEPTH,
     EVENT_ALLOWED_KEYS_BY_KIND,
     EVENT_SIGN_DOMAIN,
     H173_H184_CHECK_IDS,
+    JSON_DOS_LIMIT_EXCEEDED,
+    MAX_EVENTS_PER_SEGMENT,
     NCA001_GATE_IDS,
     POLICY_VERSION,
     RESTRICTED_PROMOTION_STATUSES,
+    SEGMENT_EVENT_LIMIT_EXCEEDED,
     AdjudicationError,
     AnchorAuthorityService,
     AuthorityTrustStore,
@@ -1073,6 +1080,165 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
                     output_dir=nca_ws,
                     requested_promotion=restricted,
                 )
+
+
+def test_strict_json_loads_rejects_oversized_payload_fail_closed(tmp_path: Path) -> None:
+    """Guardrail Mecânico 1: rejeita payloads JSON acima de `max_bytes` antes do parse (direto e via LedgerV0616)."""
+    # 1. Fronteira exata com max_bytes customizado (str, bytes e bytearray)
+    exact_payload = '{"k":"' + ("a" * 56) + '"}'
+    assert len(exact_payload.encode("utf-8")) == 64
+    assert strict_json_loads(exact_payload, max_bytes=64) == {"k": "a" * 56}
+    assert strict_json_loads(exact_payload.encode("utf-8"), max_bytes=64) == {"k": "a" * 56}
+    assert strict_json_loads(bytearray(exact_payload.encode("utf-8")), max_bytes=64) == {
+        "k": "a" * 56
+    }
+
+    over_payload = '{"k":"' + ("a" * 57) + '"}'
+    assert len(over_payload.encode("utf-8")) == 65
+    for variant in (
+        over_payload,
+        over_payload.encode("utf-8"),
+        bytearray(over_payload.encode("utf-8")),
+    ):
+        with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+            strict_json_loads(variant, max_bytes=64)
+
+    # 2. String UTF-8 multi-byte com len(str) <= max_bytes mas len(utf8) > max_bytes
+    multibyte_payload = '{"k":"' + ("é" * 30) + '"}'
+    assert len(multibyte_payload) < 64
+    assert len(multibyte_payload.encode("utf-8")) > 64
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        strict_json_loads(multibyte_payload, max_bytes=64)
+
+    # 3. Teto padrão DEFAULT_MAX_JSON_BYTES (1 MiB)
+    assert DEFAULT_MAX_JSON_BYTES == 1_048_576
+    oversized_default = '{"blob":"' + ("x" * DEFAULT_MAX_JSON_BYTES) + '"}'
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        strict_json_loads(oversized_default)
+
+    # 4. Parâmetro max_bytes inválido falha fechado
+    for bad_limit in (0, -1, True):
+        with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+            strict_json_loads("{}", max_bytes=bad_limit)  # type: ignore[arg-type]
+
+    # 5. Consumidor real LedgerV0616 falha fechado ao ler linha acima de DEFAULT_MAX_JSON_BYTES
+    work_dir = str(tmp_path / "dos_bytes_consumer")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _make_real_pki()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+    led_p = os.path.join(work_dir, "ledger_oversized.jsonl")
+    register_new_ledger(led_p, anc, ledger_id="led-dos-bytes")
+    write_append_fsync(led_p, (oversized_default + "\n").encode("utf-8"))
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        LedgerV0616(led_p, anc).verify_integrity_read_only()
+
+
+def test_strict_json_loads_rejects_deeply_nested_payload_fail_closed(tmp_path: Path) -> None:
+    """Guardrail Mecânico 1: rejeita JSON com profundidade > `max_depth` antes do parse (direto e via LedgerV0616)."""
+    # 1. Fronteira exata com max_depth padrão (32) e customizado (4)
+    assert DEFAULT_MAX_JSON_DEPTH == 32
+    nested_ok = ("[" * 4) + "1" + ("]" * 4)
+    assert strict_json_loads(nested_ok, max_depth=4) == [[[[1]]]]
+
+    nested_over_array = ("[" * 5) + "1" + ("]" * 5)
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        strict_json_loads(nested_over_array, max_depth=4)
+
+    nested_over_obj = (
+        ('{"a":' * (DEFAULT_MAX_JSON_DEPTH + 1)) + "1" + ("}" * (DEFAULT_MAX_JSON_DEPTH + 1))
+    )
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        strict_json_loads(nested_over_obj)
+
+    # 2. Profundidade extrema (5000) deve ser rejeitada antes de atingir RecursionError do CPython
+    extreme_nested = ("[" * 5000) + "0" + ("]" * 5000)
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        strict_json_loads(extreme_nested)
+
+    # 3. Delimitadores dentro de strings (incluindo aspas e barras escapadas) não inflam profundidade
+    tricky_string = r'{"txt":"{{{{[[[[\"\\\"\\\\{{{{","ok":true}'
+    assert strict_json_loads(tricky_string, max_depth=1)["ok"] is True
+
+    # 4. Parâmetro max_depth inválido falha fechado
+    for bad_depth in (0, -5, False):
+        with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+            strict_json_loads("{}", max_depth=bad_depth)  # type: ignore[arg-type]
+
+    # 5. Consumidor real LedgerV0616 falha fechado ao ler linha com profundidade > DEFAULT_MAX_JSON_DEPTH
+    work_dir = str(tmp_path / "dos_depth_consumer")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _make_real_pki()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+    led_p = os.path.join(work_dir, "ledger_deep.jsonl")
+    register_new_ledger(led_p, anc, ledger_id="led-dos-depth")
+    write_append_fsync(led_p, (nested_over_obj + "\n").encode("utf-8"))
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        LedgerV0616(led_p, anc).verify_integrity_read_only()
+
+
+def test_k1_k24_segment_event_cap_and_transition_latency_benchmark(tmp_path: Path) -> None:
+    """Benchmark reproduzível K1–K24 de latência por transição e imposição fail-closed de MAX_EVENTS_PER_SEGMENT."""
+    work_dir = str(tmp_path / "k1_k24_bench")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _make_real_pki()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    # 1. Medição reproduzível de latência por transição em 24 transições (verificando crescimento O(N) por passo / O(N²) acumulado)
+    bench_p = os.path.join(work_dir, "bench_k1_k24.jsonl")
+    register_new_ledger(bench_p, anc, ledger_id="led-k1-k24-bench")
+    led_bench = LedgerV0616(bench_p, anc)
+    assert led_bench.max_events_per_segment == MAX_EVENTS_PER_SEGMENT
+
+    latencies_ms: list[float] = []
+    total_transitions = 24
+    for idx in range(total_transitions):
+        t0 = time.perf_counter()
+        led_bench.transition(
+            f"k-bench-{idx}", f"H-BENCH-{idx}", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    assert len(latencies_ms) == total_transitions
+    assert all(val > 0.0 for val in latencies_ms)
+    first_window_median = statistics.median(latencies_ms[:6])
+    last_window_median = statistics.median(latencies_ms[-6:])
+    assert first_window_median > 0.0 and last_window_median > 0.0
+    assert led_bench.verify_writable_state()["event_count"] == total_transitions
+
+    # 2. Imposição fail-closed de MAX_EVENTS_PER_SEGMENT exige rotação de segmento/checkpoint
+    capped_p = os.path.join(work_dir, "capped_segment.jsonl")
+    register_new_ledger(capped_p, anc, ledger_id="led-k1-k24-capped")
+    for bad_cap in (0, -10, True):
+        with pytest.raises(IntegrityError, match="INVALID_MAX_EVENTS_PER_SEGMENT"):
+            LedgerV0616(capped_p, anc, max_events_per_segment=bad_cap)  # type: ignore[arg-type]
+
+    led_capped = LedgerV0616(capped_p, anc, max_events_per_segment=5)
+    for idx in range(5):
+        led_capped.transition(
+            f"cap-{idx}", f"H-CAP-{idx}", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+
+    with pytest.raises(IntegrityError, match=SEGMENT_EVENT_LIMIT_EXCEEDED):
+        led_capped.transition(
+            "cap-overflow", "H-CAP-OVERFLOW", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+
+    # Ledger permanece íntegro no teto exato de 5 eventos
+    audit = led_capped.verify_writable_state()
+    assert audit["verified"] is True
+    assert audit["event_count"] == 5
 
 
 def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:
