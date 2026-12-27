@@ -109,6 +109,369 @@ impl TrustStore {
     }
 }
 
+/// Modelo de custódia declarado para uma chave do Trust Registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CustodyModel {
+    SelfCustody,
+    IndependentCustodian,
+    HsmQuorum,
+}
+
+/// Entrada de chave pública de governança no esquema v2 do Trust Registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedGovernanceKey {
+    pub key_id: String,
+    pub public_key: [u8; 32],
+    pub active: bool,
+    pub policy_ids: Vec<String>,
+    pub valid_from_ms: i64,
+    pub valid_until_ms: i64,
+    pub org_id: String,
+    pub custody_model: CustodyModel,
+    pub jurisdiction: String,
+}
+
+/// Cabeçalho e conjunto de chaves do Trust Registry com separação institucional,
+/// diversidade jurisdicional e frescor de revogação verificável.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceTrustRegistry {
+    pub version: u16,
+    pub registry_id: String,
+    pub threshold: u16,
+    pub min_distinct_orgs: u32,
+    pub min_distinct_jurisdictions: u32,
+    pub revocation_epoch: u64,
+    pub snapshot_issued_at: i64,
+    pub snapshot_ttl_seconds: u64,
+    pub keys: Vec<TrustedGovernanceKey>,
+}
+
+/// Aprovação assinada por um signatário identificado no Trust Registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuorumApproval {
+    pub key_id: String,
+    pub signature_hex: String,
+}
+
+/// Resultado verificado de um quórum do Trust Registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedQuorum {
+    pub approval_valid_until_ms: i64,
+    pub distinct_orgs: u32,
+    pub distinct_jurisdictions: u32,
+    pub revocation_epoch: u64,
+}
+
+/// Erros tipados na validação e verificação de quórum do Trust Registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustRegistryError {
+    InvalidRegistry(&'static str),
+    InvalidKey(&'static str),
+    RegistryDigestMismatch,
+    QuorumNotMet {
+        required: usize,
+        found: usize,
+    },
+    DuplicateSigner(String),
+    UnknownSigner(String),
+    SignerInactiveOrOutOfScope(String),
+    InvalidSignature(String),
+    InsufficientInstitutionalSeparation {
+        required: u32,
+        found: u32,
+    },
+    InsufficientJurisdictionalDiversity {
+        required: u32,
+        found: u32,
+    },
+    StaleRevocationEpoch {
+        pinned_min_epoch: u64,
+        found_epoch: u64,
+    },
+    SnapshotExpired {
+        snapshot_issued_at: i64,
+        snapshot_ttl_seconds: u64,
+        now: i64,
+    },
+}
+
+impl std::fmt::Display for TrustRegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRegistry(msg) => write!(f, "registro inválido: {msg}"),
+            Self::InvalidKey(msg) => write!(f, "chave de registro inválida: {msg}"),
+            Self::RegistryDigestMismatch => {
+                write!(f, "digest do registro não corresponde ao pin independente")
+            }
+            Self::QuorumNotMet { required, found } => {
+                write!(f, "quórum insuficiente: exigido {required}, obtido {found}")
+            }
+            Self::DuplicateSigner(id) => write!(f, "signatário duplicado: {id}"),
+            Self::UnknownSigner(id) => write!(f, "signatário desconhecido: {id}"),
+            Self::SignerInactiveOrOutOfScope(id) => {
+                write!(f, "signatário revogado, expirado ou fora de escopo: {id}")
+            }
+            Self::InvalidSignature(id) => write!(f, "assinatura inválida para signatário: {id}"),
+            Self::InsufficientInstitutionalSeparation { required, found } => write!(
+                f,
+                "separação institucional insuficiente: exigido {required} organizações distintas, obtido {found}"
+            ),
+            Self::InsufficientJurisdictionalDiversity { required, found } => write!(
+                f,
+                "diversidade jurisdicional insuficiente: exigido {required} jurisdições distintas, obtido {found}"
+            ),
+            Self::StaleRevocationEpoch {
+                pinned_min_epoch,
+                found_epoch,
+            } => write!(
+                f,
+                "revocation_epoch obsoleto: mínimo pinado {pinned_min_epoch}, obtido {found_epoch}"
+            ),
+            Self::SnapshotExpired {
+                snapshot_issued_at,
+                snapshot_ttl_seconds,
+                now,
+            } => write!(
+                f,
+                "snapshot do registro expirado ou inválido temporalmente (issued_at={snapshot_issued_at}, ttl={snapshot_ttl_seconds}s, now={now})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TrustRegistryError {}
+
+impl GovernanceTrustRegistry {
+    /// Identidade canônica BLAKE3 do snapshot do Trust Registry v2.
+    pub fn digest(&self) -> Digest32 {
+        let keys: Vec<_> = self
+            .keys
+            .iter()
+            .map(|key| {
+                serde_json::json!({
+                    "key_id": key.key_id,
+                    "public_key": key.public_key,
+                    "active": if key.active { "true" } else { "false" },
+                    "policy_ids": key.policy_ids,
+                    "valid_from_ms": key.valid_from_ms,
+                    "valid_until_ms": key.valid_until_ms,
+                    "org_id": key.org_id,
+                    "custody_model": key.custody_model,
+                    "jurisdiction": key.jurisdiction,
+                })
+            })
+            .collect();
+        Digest32::blake3(
+            b"AKG:TRIAGE:GOVERNANCE-REGISTRY:v2\0",
+            &arkhe_core::canonical::encode_value(&serde_json::json!({
+                "version": self.version,
+                "registry_id": self.registry_id,
+                "threshold": self.threshold,
+                "min_distinct_orgs": self.min_distinct_orgs,
+                "min_distinct_jurisdictions": self.min_distinct_jurisdictions,
+                "revocation_epoch": self.revocation_epoch,
+                "snapshot_issued_at": self.snapshot_issued_at,
+                "snapshot_ttl_seconds": self.snapshot_ttl_seconds,
+                "keys": keys,
+            })),
+        )
+    }
+
+    /// Valida invariantes estruturais do Trust Registry v2 (fail-closed).
+    pub fn validate(&self) -> Result<(), TrustRegistryError> {
+        if self.version != 2
+            || self.registry_id.trim().is_empty()
+            || self.registry_id.len() > 128
+            || self.threshold < 2
+            || usize::from(self.threshold) > self.keys.len()
+            || self.keys.len() > 32
+            || self.min_distinct_orgs < 1
+            || (self.min_distinct_orgs as usize) > self.keys.len()
+            || (self.min_distinct_jurisdictions as usize) > self.keys.len()
+            || self.snapshot_issued_at < 0
+            || self.snapshot_ttl_seconds == 0
+        {
+            return Err(TrustRegistryError::InvalidRegistry(
+                "registro v2 exige versão 2, quórum >= 2, min_distinct_orgs >= 1, snapshot_ttl_seconds > 0 e chaves suficientes",
+            ));
+        }
+        for (i, key) in self.keys.iter().enumerate() {
+            let public = VerifyingKey::from_bytes(&key.public_key)
+                .map_err(|_| TrustRegistryError::InvalidKey("chave pública Ed25519 malformada"))?;
+            if key.key_id.trim().is_empty()
+                || key.key_id != key.key_id.trim()
+                || key.key_id.len() > 128
+                || public.is_weak()
+                || key.policy_ids.is_empty()
+                || key.policy_ids.len() > 32
+                || key
+                    .policy_ids
+                    .iter()
+                    .any(|id| id.trim().is_empty() || id.len() > 128)
+                || key.valid_from_ms < 0
+                || key.valid_until_ms <= key.valid_from_ms
+                || key.org_id.trim().is_empty()
+                || key.org_id != key.org_id.trim()
+                || key.org_id.len() > 128
+                || key.jurisdiction.trim().is_empty()
+                || key.jurisdiction != key.jurisdiction.trim()
+                || key.jurisdiction.len() > 64
+                || self.keys[..i]
+                    .iter()
+                    .any(|other| other.key_id == key.key_id || other.public_key == key.public_key)
+            {
+                return Err(TrustRegistryError::InvalidKey(
+                    "chave duplicada, fraca, sem escopo ou sem metadados válidos de org_id/jurisdiction",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifica um quórum de aprovações com tempo em segundos Unix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_quorum<F>(
+        &self,
+        policy_id: &str,
+        approvals: &[QuorumApproval],
+        independently_pinned_registry_digest: Digest32,
+        pinned_min_epoch: u64,
+        now_secs: i64,
+        signing_bytes_for_key: F,
+    ) -> Result<VerifiedQuorum, TrustRegistryError>
+    where
+        F: Fn(&str) -> Vec<u8>,
+    {
+        self.verify_quorum_ms(
+            policy_id,
+            approvals,
+            independently_pinned_registry_digest,
+            pinned_min_epoch,
+            now_secs.saturating_mul(1_000),
+            signing_bytes_for_key,
+        )
+    }
+
+    /// Verifica um quórum de aprovações com tempo em milissegundos Unix, impondo:
+    /// - pin independente do digest do registro;
+    /// - frescor de revogação (`revocation_epoch >= pinned_min_epoch`);
+    /// - validade do snapshot (`snapshot_issued_at <= now <= snapshot_issued_at + snapshot_ttl_seconds`);
+    /// - quórum mínimo (`threshold`) com assinaturas Ed25519 estritas e chaves ativas no escopo;
+    /// - separação institucional (`distinct_orgs >= min_distinct_orgs`);
+    /// - diversidade jurisdicional (`distinct_jurisdictions >= min_distinct_jurisdictions`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_quorum_ms<F>(
+        &self,
+        policy_id: &str,
+        approvals: &[QuorumApproval],
+        independently_pinned_registry_digest: Digest32,
+        pinned_min_epoch: u64,
+        now_ms: i64,
+        signing_bytes_for_key: F,
+    ) -> Result<VerifiedQuorum, TrustRegistryError>
+    where
+        F: Fn(&str) -> Vec<u8>,
+    {
+        self.validate()?;
+        if independently_pinned_registry_digest == Digest32::ZERO
+            || self.digest() != independently_pinned_registry_digest
+        {
+            return Err(TrustRegistryError::RegistryDigestMismatch);
+        }
+        if self.revocation_epoch < pinned_min_epoch {
+            return Err(TrustRegistryError::StaleRevocationEpoch {
+                pinned_min_epoch,
+                found_epoch: self.revocation_epoch,
+            });
+        }
+        let now_secs = now_ms.div_euclid(1_000);
+        let issued_at_ms = i128::from(self.snapshot_issued_at) * 1_000;
+        let expires_at_ms = i128::from(self.snapshot_issued_at)
+            .checked_add(i128::from(self.snapshot_ttl_seconds))
+            .and_then(|s| s.checked_mul(1_000))
+            .ok_or(TrustRegistryError::SnapshotExpired {
+                snapshot_issued_at: self.snapshot_issued_at,
+                snapshot_ttl_seconds: self.snapshot_ttl_seconds,
+                now: now_secs,
+            })?;
+        if i128::from(now_ms) < issued_at_ms || i128::from(now_ms) > expires_at_ms {
+            return Err(TrustRegistryError::SnapshotExpired {
+                snapshot_issued_at: self.snapshot_issued_at,
+                snapshot_ttl_seconds: self.snapshot_ttl_seconds,
+                now: now_secs,
+            });
+        }
+        if approvals.len() < usize::from(self.threshold) || approvals.len() > self.keys.len() {
+            return Err(TrustRegistryError::QuorumNotMet {
+                required: usize::from(self.threshold),
+                found: approvals.len(),
+            });
+        }
+
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut distinct_orgs = std::collections::HashSet::new();
+        let mut distinct_jurisdictions = std::collections::HashSet::new();
+        let mut approval_valid_until_ms = i64::MAX;
+
+        for approval in approvals {
+            if !seen_keys.insert(approval.key_id.as_str()) {
+                return Err(TrustRegistryError::DuplicateSigner(approval.key_id.clone()));
+            }
+            let root = self
+                .keys
+                .iter()
+                .find(|key| key.key_id == approval.key_id)
+                .ok_or_else(|| TrustRegistryError::UnknownSigner(approval.key_id.clone()))?;
+            if !root.active
+                || !root.policy_ids.iter().any(|id| id == policy_id)
+                || now_ms < root.valid_from_ms
+                || now_ms >= root.valid_until_ms
+            {
+                return Err(TrustRegistryError::SignerInactiveOrOutOfScope(
+                    approval.key_id.clone(),
+                ));
+            }
+            let key = VerifyingKey::from_bytes(&root.public_key)
+                .map_err(|_| TrustRegistryError::InvalidKey("chave pública Ed25519 inválida"))?;
+            let sig_bytes = hex::decode(&approval.signature_hex)
+                .map_err(|_| TrustRegistryError::InvalidSignature(approval.key_id.clone()))?;
+            let signature = Signature::from_slice(&sig_bytes)
+                .map_err(|_| TrustRegistryError::InvalidSignature(approval.key_id.clone()))?;
+            key.verify_strict(&signing_bytes_for_key(&approval.key_id), &signature)
+                .map_err(|_| TrustRegistryError::InvalidSignature(approval.key_id.clone()))?;
+
+            distinct_orgs.insert(root.org_id.to_ascii_lowercase());
+            distinct_jurisdictions.insert(root.jurisdiction.to_ascii_uppercase());
+            approval_valid_until_ms = approval_valid_until_ms.min(root.valid_until_ms);
+        }
+
+        let found_orgs = distinct_orgs.len() as u32;
+        if found_orgs < self.min_distinct_orgs {
+            return Err(TrustRegistryError::InsufficientInstitutionalSeparation {
+                required: self.min_distinct_orgs,
+                found: found_orgs,
+            });
+        }
+        let found_jurisdictions = distinct_jurisdictions.len() as u32;
+        if found_jurisdictions < self.min_distinct_jurisdictions {
+            return Err(TrustRegistryError::InsufficientJurisdictionalDiversity {
+                required: self.min_distinct_jurisdictions,
+                found: found_jurisdictions,
+            });
+        }
+
+        Ok(VerifiedQuorum {
+            approval_valid_until_ms,
+            distinct_orgs: found_orgs,
+            distinct_jurisdictions: found_jurisdictions,
+            revocation_epoch: self.revocation_epoch,
+        })
+    }
+}
+
 /// The policy body. Opaque here: consumers (`PolicyResolver`) interpret the
 /// statements; this module only authenticates them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

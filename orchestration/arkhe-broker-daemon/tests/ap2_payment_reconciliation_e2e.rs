@@ -13,7 +13,10 @@ use arkhe_broker_daemon::{
     kill_switch::KillSwitchController,
     kms::KmsSignerConfig,
     providers::{ProviderAdapterRegistry, MAX_BROKER_HTTP_RESPONSE_BYTES},
-    queue::{BrokerDispatchStore, InMemoryBrokerDispatchStore, LeasedBrokerJob},
+    queue::{
+        BrokerDispatchStore, InMemoryBrokerDispatchStore, LeasedBrokerJob, PersistentRiskLedger,
+        RiskReservationRequest,
+    },
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
 };
 use arkhe_core::{formal_proof::PaymentExecution, Digest32};
@@ -302,6 +305,8 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
             credential_secret: None,
             allowed_currencies: vec!["BRL".into()],
             max_amount_minor: 1_000_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
             window_secs: 3_600,
             window_max_amount_minor: 5_000_000,
             max_tx_per_window: 100,
@@ -527,6 +532,8 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
                 credential_secret: None,
                 allowed_currencies: vec!["BRL".into()],
                 max_amount_minor: 1_000_000,
+                max_cumulative_amount_minor: None,
+                cumulative_window_secs: 86_400,
                 window_secs: 3_600,
                 window_max_amount_minor: 5_000_000,
                 max_tx_per_window: 100,
@@ -589,6 +596,8 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
             credential_secret: None,
             allowed_currencies: vec!["BRL".into()],
             max_amount_minor: 1_000_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
             window_secs: 3_600,
             window_max_amount_minor: 5_000_000,
             max_tx_per_window: 100,
@@ -666,6 +675,8 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
             credential_secret: None,
             allowed_currencies: vec!["BRL".into()],
             max_amount_minor: 1_000_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
             window_secs: 3_600,
             window_max_amount_minor: 5_000_000,
             max_tx_per_window: 100,
@@ -753,6 +764,8 @@ async fn test_stripe_24h_boundary_and_pix_post_21h_guard() {
             credential_secret: None,
             allowed_currencies: vec!["USD".into(), "BRL".into()],
             max_amount_minor: 1_000_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
             window_secs: 3_600,
             window_max_amount_minor: 5_000_000,
             max_tx_per_window: 100,
@@ -771,6 +784,8 @@ async fn test_stripe_24h_boundary_and_pix_post_21h_guard() {
             credential_secret: None,
             allowed_currencies: vec!["BRL".into()],
             max_amount_minor: 1_000_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
             window_secs: 3_600,
             window_max_amount_minor: 5_000_000,
             max_tx_per_window: 100,
@@ -1049,6 +1064,8 @@ async fn ap2_payment_executor_rejects_ssrf_urls_redirects_and_oversized_response
                 credential_secret: Some("rail-secret-token-0123456789".into()),
                 allowed_currencies: vec!["BRL".into()],
                 max_amount_minor: 1_000_000,
+                max_cumulative_amount_minor: None,
+                cumulative_window_secs: 86_400,
                 window_secs: 3_600,
                 window_max_amount_minor: 5_000_000,
                 max_tx_per_window: 100,
@@ -1251,6 +1268,8 @@ async fn test_ap2_cumulative_window_and_velocity_cap_fail_closed() {
         credential_secret: Some("rail-secret-token-risk-budget-01".into()),
         allowed_currencies: vec!["BRL".into(), "USD".into()],
         max_amount_minor: 10_000,
+        max_cumulative_amount_minor: None,
+        cumulative_window_secs: 86_400,
         window_secs,
         window_max_amount_minor: window_max,
         max_tx_per_window: max_tx,
@@ -1449,6 +1468,8 @@ async fn test_ap2_drawdown_circuit_breaker_halts_channel() {
             credential_secret: Some("rail-secret-token-drawdown-01".into()),
             allowed_currencies: vec!["BRL".into()],
             max_amount_minor: 15_000,
+            max_cumulative_amount_minor: None,
+            cumulative_window_secs: 86_400,
             window_secs: 3_600,
             window_max_amount_minor: 100_000,
             max_tx_per_window: 100,
@@ -1562,4 +1583,191 @@ async fn test_ap2_drawdown_circuit_breaker_halts_channel() {
     assert_eq!(settle_calls.load(Ordering::SeqCst), 3);
 
     server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ap2_cumulative_budget_survives_daemon_restart() {
+    use arkhe_broker_daemon::daemon::BrokerEffectExecutor;
+
+    let dir = temp_dir("cumulative-budget-restart");
+    let kms_key = SigningKey::from_bytes(&[0x52u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+
+    let rail_status = Arc::new(Mutex::new("not_found".to_string()));
+    let (base_url, settle_calls, _status_calls, server_task) = spawn_mock_kms_and_rail(
+        kms_key,
+        "rail-secret-token-risk-ledger-01".into(),
+        rail_status.clone(),
+    )
+    .await;
+
+    let kms_cfg = KmsSignerConfig {
+        endpoint_url: format!("{base_url}/kms/sign"),
+        key_id: "kms-ap2-risk-ledger-key".into(),
+        public_key_hex: hex::encode(kms_pk),
+        bearer_token_env: None,
+    };
+    let kms_signer = kms_cfg.build_signer().unwrap();
+
+    let mut channels = BTreeMap::new();
+    channels.insert(
+        "pix".to_string(),
+        Ap2PaymentChannel {
+            channel_id: "ch-pix-budget".into(),
+            settlement_rail: format!("{base_url}/ap2/settle"),
+            status_url: Some(format!("{base_url}/ap2/settle/status")),
+            credential_file: None,
+            bearer_token_env: None,
+            credential_secret: Some("rail-secret-token-risk-ledger-01".into()),
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 100_000,
+            max_cumulative_amount_minor: Some(150_000),
+            cumulative_window_secs: 86_400,
+            window_secs: 3_600,
+            window_max_amount_minor: 5_000_000,
+            max_tx_per_window: 100,
+            drawdown_halt_threshold_minor: 10_000_000,
+            timeout_ms: 5_000,
+        },
+    );
+    let payment_cfg = Ap2PaymentChannelConfig { channels };
+
+    // Store durável compartilhado entre instâncias do daemon/executor (sobrevive ao restart).
+    let shared_store = Arc::new(InMemoryBrokerDispatchStore::default());
+
+    let make_job = |label: &[u8], amount_minor: u64| LeasedBrokerJob {
+        tenant_id: "tenant-prod".into(),
+        requested_by: "agent-prod".into(),
+        operation_id: Digest32::blake3(b"op-risk", label),
+        policy_digest: Digest32([0x11; 32]),
+        authorization_ref: Digest32([0x12; 32]),
+        action: AP2_PAYMENT_ACTION.into(),
+        scope: "pix".into(),
+        required_channels: vec![Channel::Network],
+        payload: serde_json::to_value(PaymentExecution {
+            network: "pix".into(),
+            payee: "merchant@arkhe.br".into(),
+            currency: "BRL".into(),
+            amount_minor,
+            instrument_digest: Digest32([0x44; 32]),
+            checkout_sha256: [0x55; 32],
+        })
+        .unwrap(),
+        admission_digest: Digest32([0x13; 32]),
+        fence: 1,
+        attempts: 1,
+        owner_token: uuid::Uuid::new_v4(),
+    };
+
+    // 1. Antes do restart: executa pagamento de 90_000 (dentro do teto por tx de 100_000 e acumulado de 150_000).
+    {
+        let executor_before_restart =
+            Ap2PaymentExecutor::from_config(&payment_cfg, None, kms_signer.clone(), true)
+                .unwrap()
+                .with_risk_ledger(shared_store.clone());
+
+        let job_before = make_job(b"before-restart-90k", 90_000);
+        executor_before_restart
+            .execute(&job_before, &[])
+            .await
+            .expect("primeiro pagamento dentro do orçamento acumulado deve liquidar");
+        assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+    }
+
+    // 2. Simula restart/crash-loop: instancia um NOVO Ap2PaymentExecutor apontando para o mesmo store.
+    let executor_after_restart =
+        Ap2PaymentExecutor::from_config(&payment_cfg, None, kms_signer.clone(), true)
+            .unwrap()
+            .with_risk_ledger(shared_store.clone());
+
+    // 3. Novo pagamento de 70_000 respeita max_amount_minor (100_000), mas estoura o acumulado
+    //    (90_000 + 70_000 = 160_000 > 150_000). Deve falhar fechado SEM chamar o trilho.
+    let job_over_budget = make_job(b"after-restart-70k-over", 70_000);
+    let err = executor_after_restart
+        .execute(&job_over_budget, &[])
+        .await
+        .expect_err(
+            "orçamento gasto antes do restart deve permanecer contabilizado e bloquear excesso",
+        );
+    assert!(
+        err.contains("FAIL_CLOSED") && err.contains("teto acumulado"),
+        "erro esperado de teto acumulado excedido após restart, obtido: {err}"
+    );
+    assert_eq!(
+        settle_calls.load(Ordering::SeqCst),
+        1,
+        "trilho de liquidação não pode ser chamado quando o teto acumulado é excedido"
+    );
+
+    // 4. Novo pagamento de 60_000 cabe exatamente no saldo restante (90_000 + 60_000 = 150_000).
+    let job_within_remaining = make_job(b"after-restart-60k-ok", 60_000);
+    executor_after_restart
+        .execute(&job_within_remaining, &[])
+        .await
+        .expect("pagamento dentro do saldo restante após restart deve liquidar");
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 2);
+
+    // 5. Verifica que uma reserva UNCERTAIN liberada na mesma transação da reconciliação
+    //    (reconcile_failed) restaura o orçamento disponível.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let op_uncertain = Digest32::blake3(b"op-risk", b"uncertain-reconcile-release");
+    shared_store
+        .reserve_exposure(&RiskReservationRequest {
+            tenant_id: "tenant-prod".into(),
+            requested_by: "agent-prod".into(),
+            channel_id: "ch-pix-budget".into(),
+            currency: "USD".into(),
+            operation_id: op_uncertain,
+            amount_minor: 50_000,
+            max_cumulative_amount_minor: 50_000,
+            window_seconds: 86_400,
+            now_unix,
+        })
+        .await
+        .unwrap();
+    shared_store.enqueue_ready(
+        "tenant-prod",
+        "agent-prod",
+        op_uncertain,
+        Digest32([0x21; 32]),
+        Digest32([0x22; 32]),
+        AP2_PAYMENT_ACTION,
+        "pix",
+        vec![Channel::Network],
+        json!({}),
+        Digest32([0x23; 32]),
+    );
+    let claimed = shared_store.claim(30).await.unwrap().unwrap();
+    shared_store
+        .mark_uncertain_recovered(
+            &claimed.requested_by,
+            claimed.operation_id,
+            claimed.fence,
+            "crash após reserva",
+        )
+        .await
+        .unwrap();
+    let uncertain = shared_store.list_uncertain().await.unwrap();
+    let uncertain_job = uncertain
+        .iter()
+        .find(|u| u.operation_id == op_uncertain)
+        .expect("job incerto deve estar listado para reconciliação");
+    assert!(shared_store
+        .reconcile_failed(uncertain_job, "confirmed_not_executed")
+        .await
+        .unwrap());
+    let exposure_after_release = shared_store
+        .current_exposure("tenant-prod", "ch-pix-budget", "USD", 86_400, now_unix)
+        .await
+        .unwrap();
+    assert_eq!(
+        exposure_after_release.total_exposure_minor, 0,
+        "reconcile_failed deve liberar reserva RESERVED na mesma transação"
+    );
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&dir);
 }

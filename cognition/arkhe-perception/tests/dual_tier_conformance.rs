@@ -2361,10 +2361,9 @@ fn consumidor_pc5_separa_validacao_cpu_de_hardware_orin_e_bloqueia_forjamento() 
 
 #[test]
 fn dual_tier_engine_fuses_33dof_encoders_and_rejects_stale_depth_without_blocking_1khz() {
-    use arkhe_ethercat_types::{Cia402State, JointFeedback, JointId};
     use arkhe_perception::{
-        DepthFilterConfig, DepthFrame, DepthIntrinsics, JointEncoderVector33, SensorFusionError,
-        JOINT_DOF_COUNT,
+        DepthFilterConfig, DepthFrame, DepthIntrinsics, JointEncoderVector33,
+        ProprioceptiveJointEncoderSample, SensorFusionError, JOINT_DOF_COUNT,
     };
 
     let config = DualTierConfig {
@@ -2396,9 +2395,8 @@ fn dual_tier_engine_fuses_33dof_encoders_and_rejects_stale_depth_without_blockin
     );
 
     let make_33dof = |ts_ns: u64, base_pos: f32| -> JointEncoderVector33 {
-        let joints = core::array::from_fn(|i| JointFeedback {
-            joint: JointId::ALL[i],
-            state: Cia402State::OperationEnabled,
+        let joints = core::array::from_fn(|i| ProprioceptiveJointEncoderSample {
+            joint_index: i as u8,
             position_rad: base_pos + (i as f32) * 0.015,
             velocity_rad_s: 0.05 + (i as f32) * 0.002,
             torque_nm: 1.2,
@@ -2558,10 +2556,10 @@ fn dual_tier_engine_fuses_33dof_encoders_and_rejects_stale_depth_without_blockin
 
 #[test]
 fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed() {
-    use arkhe_ethercat_types::{JointFeedback, JointId};
     use arkhe_perception::{
-        DepthFrame, DepthIntrinsics, EncoderFrameSource, JointEncoderVector33, SensorFusionError,
-        FLAG_ENCODERS_AVAILABLE, FLAG_ENCODERS_STALE,
+        DepthFrame, DepthIntrinsics, EncoderFrameSource, JointEncoderVector33,
+        ProprioceptiveJointEncoderSample, SensorFusionError, FLAG_ENCODERS_AVAILABLE,
+        FLAG_ENCODERS_STALE,
     };
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Arc;
@@ -2580,7 +2578,7 @@ fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed(
             match self.mode.load(Ordering::Acquire) {
                 MODE_FRESH => {
                     let joints = core::array::from_fn(|idx| {
-                        let mut fb = JointFeedback::initial(JointId::ALL[idx]);
+                        let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
                         fb.position_rad = 0.15 + (idx as f32) * 0.01;
                         fb.velocity_rad_s = 0.05 + (idx as f32) * 0.002;
                         fb
@@ -2591,7 +2589,7 @@ fn dual_tier_propaga_flags_encoders_33dof_e_ingere_depth_pointcloud_fail_closed(
                     // Feedback 20 ms atrasado (> 5 ms DEFAULT_ENCODER_MAX_STALE_NS) com valores
                     // discrepantes que NÃO podem contaminar o estado articular do EKF.
                     let joints = core::array::from_fn(|idx| {
-                        let mut fb = JointFeedback::initial(JointId::ALL[idx]);
+                        let mut fb = ProprioceptiveJointEncoderSample::initial(idx as u8);
                         fb.position_rad = 3.0;
                         fb.velocity_rad_s = -4.0;
                         fb
