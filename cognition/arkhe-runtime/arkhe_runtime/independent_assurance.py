@@ -7596,7 +7596,6 @@ def _validate_arch_g2_bundle_fields(
     ):
         arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
-    s5_report_failed = False
     if permutation_composition_report is not None:
         try:
             verified_perm_digest = verify_permutation_composition_report(
@@ -7604,15 +7603,12 @@ def _validate_arch_g2_bundle_fields(
             )
         except ArchExpressivityBenchError as exc:
             arch_g2_reasons.append(exc.reason)
-            if isinstance(permutation_composition_report, PermutationCompositionReport):
-                s5_report_failed = not bool(permutation_composition_report.passed)
         else:
             if norm_perm_digest is not None and not hmac.compare_digest(
                 verified_perm_digest, norm_perm_digest
             ):
                 arch_g2_reasons.append(REASON_ARCH_G2_DIGEST_MISMATCH)
             if not permutation_composition_report.passed:
-                s5_report_failed = True
                 if (
                     clean_expressivity == EXPRESSIVITY_CLASS_NC1
                     or clean_status != PERMUTATION_STATUS_OUT_OF_CLASS
@@ -7626,15 +7622,10 @@ def _validate_arch_g2_bundle_fields(
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     if negative_boundary_report is not None:
-        is_sub_nc1 = (
-            clean_expressivity != EXPRESSIVITY_CLASS_NC1
-            or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
-            or s5_report_failed
-        )
         try:
             verified_neg_digest = verify_negative_boundary_report(
                 negative_boundary_report,
-                require_confirmed_failure=is_sub_nc1,
+                require_confirmed_failure=True,
             )
         except ArchExpressivityBenchError as exc:
             arch_g2_reasons.append(exc.reason)
