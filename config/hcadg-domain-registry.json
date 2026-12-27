@@ -8,8 +8,8 @@
     "H53",
     "H65"
   ],
-  "family_count": 10,
-  "domain_count": 80,
+  "family_count": 11,
+  "domain_count": 88,
   "families": [
     {
       "family_id": "A",
@@ -159,6 +159,21 @@
         "H78",
         "H79",
         "H80"
+      ]
+    },
+    {
+      "family_id": "K",
+      "name": "Processos afetivos, vínculo relacional e restrições neurobiológicas",
+      "domain_count": 8,
+      "domain_ids": [
+        "H81",
+        "H82",
+        "H83",
+        "H84",
+        "H85",
+        "H86",
+        "H87",
+        "H88"
       ]
     }
   ],
@@ -879,6 +894,78 @@
       "family_id": "J",
       "name": "Integração cognitiva e social",
       "research_question": "Integra informação social, contextual e cognitiva sem perder proveniência?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H81",
+      "family_id": "K",
+      "name": "Regulação emocional e modulação afetiva",
+      "research_question": "Modela estados de valência e regulação emocional humana como variáveis externas sem atribuir experiência subjetiva ao sistema?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H82",
+      "family_id": "K",
+      "name": "Estresse e carga alostática",
+      "research_question": "Incorpora restrições de sobrecarga, recuperação e limites operacionais análogos à alostase humana sem pressupor fisiologia biológica?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H83",
+      "family_id": "K",
+      "name": "Teoria do apego e risco parassocial",
+      "research_question": "Detecta e mitiga padrões de dependência afetiva e vínculo parassocial na interação humano-agente respeitando limites relacionais?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H84",
+      "family_id": "K",
+      "name": "Neuroplasticidade dependente de experiência",
+      "research_question": "Caracteriza diferenças entre adaptação sináptica dependente de experiência e atualização paramétrica ou de memória em sistemas artificiais?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H85",
+      "family_id": "K",
+      "name": "Restrições evolutivas de grupo e confiança",
+      "research_question": "Considera limites humanos de tamanho de grupo, reciprocidade e calibração de confiança social sem extrapolar automaticamente para arquiteturas artificiais?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H86",
+      "family_id": "K",
+      "name": "Contágio afetivo social",
+      "research_question": "Identifica dinâmicas de propagação emocional em interações sociais e evita amplificação indevida ou simulação enganosa de afeto?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H87",
+      "family_id": "K",
+      "name": "Autoconsciência interoceptiva e metacognitiva",
+      "research_question": "Distingue monitoramento interoceptivo biológico humano de telemetria operacional interna do agente sem alegar senciência?",
+      "epistemic_status": "UNASSESSED",
+      "acceptance_card_status": "PENDING",
+      "applicable": null
+    },
+    {
+      "domain_id": "H88",
+      "family_id": "K",
+      "name": "Fadiga decisória e depleção de controle",
+      "research_question": "Avalia degradação de qualidade decisória humana sob alta carga sequencial e sua diferença estrutural em relação a limites computacionais?",
       "epistemic_status": "UNASSESSED",
       "acceptance_card_status": "PENDING",
       "applicable": null
