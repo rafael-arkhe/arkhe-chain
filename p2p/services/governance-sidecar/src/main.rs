@@ -39,6 +39,8 @@ struct SidecarFileConfig {
     trusted_evaluator_pubkeys: Vec<String>,
     #[serde(default)]
     revoked_evaluator_pubkeys: Vec<String>,
+    #[serde(default)]
+    allowed_weights_dir: Option<PathBuf>,
 }
 
 fn default_lease_ttl() -> u64 {
@@ -82,6 +84,7 @@ fn build_ephemeral_dev_config(
         trusted_telemetry_pubkeys: vec![default_validator_pk.to_bytes()],
         policy_manifest: None,
         gateway_policy: GatewayTrustPolicy::default(),
+        allowed_weights_dir: None,
     }
 }
 #[tokio::main]
@@ -465,6 +468,7 @@ async fn main() {
                 trusted_telemetry_pubkeys,
                 policy_manifest: file_cfg.policy_manifest,
                 gateway_policy: file_cfg.gateway_policy,
+                allowed_weights_dir: file_cfg.allowed_weights_dir,
             },
             evaluator_registry,
         )

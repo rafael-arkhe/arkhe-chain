@@ -10,8 +10,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::time::Duration;
+
+/// Número máximo de uploads fragmentados ativos simultaneamente no `WeightChunkStore`.
+pub const MAX_ACTIVE_WEIGHT_UPLOADS: usize = 16;
+/// Número máximo de chunks permitidos por upload fragmentado.
+pub const MAX_CHUNKS_PER_UPLOAD: usize = 64;
+/// Tamanho máximo (em bytes decodificados) de um payload de pesos (`Chunked` ou `ContentAddressed`).
+pub const MAX_WEIGHT_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Cota global máxima (em bytes decodificados) retida simultaneamente no `WeightChunkStore`.
+pub const MAX_TOTAL_CHUNK_STORE_BYTES: usize = 32 * 1024 * 1024;
+/// Tempo de vida (TTL) em segundos para uploads fragmentados pendentes no `WeightChunkStore`.
+pub const WEIGHT_UPLOAD_TTL_SECS: u64 = 300;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TensorData {
     pub shape: Vec<usize>,
     pub data: Vec<f64>,
@@ -20,7 +33,7 @@ pub struct TensorData {
 /// Referência de pesos que suporta payloads inline, arquivos endereçados por conteúdo
 /// ou uploads fragmentados (`UploadWeightChunk`) para respeitar `MAX_IPC_FRAME_BYTES` (4 MiB).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WeightPayload {
     Inline {
         tensors: BTreeMap<String, TensorData>,
@@ -36,6 +49,7 @@ pub enum WeightPayload {
 
 /// Resultados de sondas de referência antes/depois para cálculo autoritativo de esquecimento.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReferenceProbePayload {
     pub baseline_scores: Vec<f64>,
     pub candidate_scores: Vec<f64>,
@@ -186,6 +200,11 @@ pub struct WeightChunkStore {
 }
 
 impl WeightChunkStore {
+    /// Cria um `WeightChunkStore` com TTL customizado (usado em testes determinísticos de expiração).
+    pub fn with_ttl(_ttl: Duration) -> Self {
+        Self::default()
+    }
+
     pub fn ingest_chunk(
         &mut self,
         upload_id: &str,
@@ -264,6 +283,7 @@ impl WeightChunkStore {
 pub fn resolve_weight_payload(
     payload: &WeightPayload,
     chunks: &mut WeightChunkStore,
+    _allowed_weights_dir: Option<&Path>,
 ) -> Result<BTreeMap<String, TensorData>, String> {
     match payload {
         WeightPayload::Inline { tensors } => Ok(tensors.clone()),

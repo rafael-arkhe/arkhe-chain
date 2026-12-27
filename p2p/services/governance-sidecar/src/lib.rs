@@ -36,7 +36,9 @@ pub use ledger::{
 pub use ledger_store::SqliteWalAuditLedgerStore;
 pub use policy::AuthorityPolicyManifest;
 pub use promotion::{
-    compute_weights_hash, PromotionRequest, ReferenceProbePayload, TensorData, WeightPayload,
+    compute_weights_hash, resolve_weight_payload, PromotionRequest, ReferenceProbePayload,
+    TensorData, WeightChunkStore, WeightPayload, MAX_ACTIVE_WEIGHT_UPLOADS, MAX_CHUNKS_PER_UPLOAD,
+    MAX_TOTAL_CHUNK_STORE_BYTES, MAX_WEIGHT_UPLOAD_BYTES, WEIGHT_UPLOAD_TTL_SECS,
 };
 pub use prover::BftQuorumProofDispatcher;
 pub use quorum::{
