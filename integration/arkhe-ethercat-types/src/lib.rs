@@ -55,9 +55,14 @@ pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
 pub use sim_to_real::{
-    ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
-    SceneDescriptor, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend,
-    SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
+    ContainmentGateHook, ContainmentVetoVerdict, DeterministicSimClock, DomainPerturbationProfile,
+    DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
+    PhysicsBackend33Dof, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
+    SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
+    SimStepOutput, SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock, CONTROL_BUDGET_P99_NS,
+    DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, MAX_BUS_DELAY_CYCLES,
+    MAX_GROUND_FRICTION, MAX_MASS_SCALE, MIN_GROUND_FRICTION, MIN_MASS_SCALE, NOMINAL_GRAVITY_MPS2,
+    NOMINAL_PELVIS_HEIGHT_M, NOMINAL_SIM_DT_S, SIM_CONTROL_BUDGET_US,
 };
 pub use telemetry::{
     encode_transport_kind, BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter,
