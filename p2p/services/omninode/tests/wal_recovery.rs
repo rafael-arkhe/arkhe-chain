@@ -2179,3 +2179,184 @@ async fn omninode_persists_inference_chain_and_blocks_afir_replay_across_restart
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn omninode_rejects_permissive_identity_keyfile_and_creates_0600_atomically() {
+    let dir = unique_temp_dir("identity-keyfile-custody");
+    let db_path = dir.join("omninode_chunks.db");
+    let bin = env!("CARGO_BIN_EXE_omninode-service");
+
+    // 1. Em Unix, arquivo de identidade existente com permissão 0644 deve ser rejeitado fail-closed (exit 1).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let permissive_key_path = dir.join("permissive-identity.key");
+        let kp = Libp2pKeypair::generate_ed25519();
+        let encoded = kp
+            .to_protobuf_encoding()
+            .expect("codificar chave Ed25519 em protobuf");
+        std::fs::write(&permissive_key_path, &encoded).expect("gravar chave de teste");
+        std::fs::set_permissions(&permissive_key_path, std::fs::Permissions::from_mode(0o644))
+            .expect("definir permissão 0644");
+
+        let mut permissive_child = Command::new(bin)
+            .env("OMNINODE_STORAGE_PATH", &db_path)
+            .env("OMNINODE_IDENTITY_KEY_PATH", &permissive_key_path)
+            .env("OMNINODE_BIND_ADDR", free_loopback_addr().to_string())
+            .env("OMNINODE_HEALTH_ADDR", free_loopback_addr().to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("iniciar omninode-service com chave 0644");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let permissive_status = loop {
+            if let Some(status) = permissive_child
+                .try_wait()
+                .expect("consultar saída do omninode-service com chave 0644")
+            {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = permissive_child.kill();
+                let _ = permissive_child.wait();
+                panic!(
+                    "omninode-service deveria rejeitar arquivo de identidade 0644 (fail-closed), mas permaneceu em execução"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(
+            permissive_status.code(),
+            Some(1),
+            "omninode-service deve abortar com código 1 para chave de identidade 0644"
+        );
+
+        // 2. Symlink apontando para chave 0600 também deve ser rejeitado fail-closed (exit 1).
+        let target_key_path = dir.join("target-0600-identity.key");
+        std::fs::write(&target_key_path, &encoded).expect("gravar chave alvo 0600");
+        std::fs::set_permissions(&target_key_path, std::fs::Permissions::from_mode(0o600))
+            .expect("definir permissão 0600 no alvo");
+        let symlink_key_path = dir.join("symlink-identity.key");
+        symlink(&target_key_path, &symlink_key_path).expect("criar symlink de identidade");
+
+        let mut symlink_child = Command::new(bin)
+            .env("OMNINODE_STORAGE_PATH", &db_path)
+            .env("OMNINODE_IDENTITY_KEY_PATH", &symlink_key_path)
+            .env("OMNINODE_BIND_ADDR", free_loopback_addr().to_string())
+            .env("OMNINODE_HEALTH_ADDR", free_loopback_addr().to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("iniciar omninode-service com symlink de identidade");
+
+        let symlink_deadline = Instant::now() + Duration::from_secs(5);
+        let symlink_status = loop {
+            if let Some(status) = symlink_child
+                .try_wait()
+                .expect("consultar saída do omninode-service com symlink")
+            {
+                break status;
+            }
+            if Instant::now() >= symlink_deadline {
+                let _ = symlink_child.kill();
+                let _ = symlink_child.wait();
+                panic!(
+                    "omninode-service deveria rejeitar symlink de identidade (fail-closed), mas permaneceu em execução"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(
+            symlink_status.code(),
+            Some(1),
+            "omninode-service deve abortar com código 1 para symlink de identidade"
+        );
+    }
+
+    // 3. Quando criada do zero, a chave de identidade deve ser persistida em modo 0600 e reutilizável no reinício.
+    let fresh_key_path = dir.join("fresh-identity.key");
+    let bind_addr = free_loopback_addr();
+    let health_addr = free_loopback_addr();
+    let mut child = Command::new(bin)
+        .env("OMNINODE_STORAGE_PATH", &db_path)
+        .env("OMNINODE_IDENTITY_KEY_PATH", &fresh_key_path)
+        .env("OMNINODE_BIND_ADDR", bind_addr.to_string())
+        .env("OMNINODE_HEALTH_ADDR", health_addr.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar omninode-service criando chave do zero");
+
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < ready_deadline {
+        if let Ok((200, _)) = http_get(health_addr, "/readyz").await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready,
+        "omninode-service não ficou pronto em /readyz ao criar chave do zero"
+    );
+
+    let sym_meta = std::fs::symlink_metadata(&fresh_key_path)
+        .expect("ler metadados da chave de identidade recém-criada");
+    assert!(
+        !sym_meta.file_type().is_symlink(),
+        "chave de identidade criada não deve ser symlink"
+    );
+    assert!(
+        sym_meta.file_type().is_file(),
+        "chave de identidade criada deve ser arquivo regular"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = sym_meta.permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "chave de identidade criada do zero deve possuir permissão estrita 0600, obtido {mode:o}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("enviar SIGTERM ao omninode-service");
+        assert!(kill_status.success());
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        let exit_status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .expect("aguardar saída do omninode-service")
+            {
+                break status;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "omninode-service não encerrou após SIGTERM"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            exit_status.code(),
+            Some(0),
+            "omninode-service deve sair com código 0 após SIGTERM"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
