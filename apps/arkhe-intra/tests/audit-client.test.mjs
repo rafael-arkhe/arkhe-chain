@@ -60,20 +60,61 @@ test('formatAuditResource and isDocumentResourceId safely handle null and prefix
   assert.equal(isDocumentResourceId(null), false);
   assert.equal(isDocumentResourceId(''), false);
   assert.equal(isDocumentResourceId('credential:abc123456789'), false);
+  assert.equal(isDocumentResourceId('../etc/passwd'), false);
+  assert.equal(isDocumentResourceId('doc/123'), false);
   assert.equal(isDocumentResourceId('11111111-2222-3333-4444-555555555555'), true);
 
   const nullRes = formatAuditResource(null);
   assert.equal(nullRes.href, null);
   assert.equal(nullRes.label, '—');
 
-  assert.equal(formatAuditResource('credential:abc123456789').href, '/credenciais');
-  assert.equal(formatAuditResource('account:owner-12345678').href, '/equipe');
-  assert.equal(formatAuditResource('api-key:key12345678').href, '/credenciais');
+  const credRes = formatAuditResource('credential:abc123456789');
+  assert.equal(credRes.href, '/credenciais');
+  assert.ok(credRes.label.startsWith('Credencial '));
+
+  const accountRes = formatAuditResource('account:owner-12345678');
+  assert.equal(accountRes.href, '/equipe?tab=members&q=owner-12345678');
+  assert.equal(formatAuditResource('account:').href, '/equipe?tab=members');
+  assert.equal(formatAuditResource('account:../evil').href, '/equipe?tab=members');
+
+  const apiKeyRes = formatAuditResource('api-key:key12345678');
+  assert.equal(apiKeyRes.href, '/credenciais?tab=api-keys');
+  assert.ok(apiKeyRes.label.startsWith('Chave API '));
+
   assert.equal(formatAuditResource('evaluation:eval-1234').href, '/avaliacoes');
-  assert.equal(formatAuditResource('development:run-1234').href, '/desenvolvimento');
+
+  assert.equal(formatAuditResource('development:run-1234').href, '/desenvolvimento?run=run-1234');
+  assert.equal(formatAuditResource('development:').href, '/desenvolvimento');
+  assert.equal(formatAuditResource('development:../escape').href, '/desenvolvimento');
+  assert.equal(formatAuditResource('development:run/1234').href, '/desenvolvimento');
+  assert.equal(formatAuditResource('development:run\u00001234').href, '/desenvolvimento');
+
+  const exportRes = formatAuditResource('audit-export:exp-12345678');
+  assert.equal(exportRes.href, null);
+  assert.ok(exportRes.label.startsWith('Exportação '));
+
   assert.equal(
     formatAuditResource('11111111-2222-3333-4444-555555555555').href,
     '/documentos/11111111-2222-3333-4444-555555555555',
+  );
+
+  // Sanitização fail-closed rejeita path traversal, barras e caracteres de controle
+  assert.equal(formatAuditResource('../secret').href, null);
+  assert.equal(formatAuditResource('a/b').href, null);
+  assert.equal(formatAuditResource('doc\u0007id').href, null);
+  assert.equal(formatAuditResource('unknown:foo').href, null);
+
+  // Verificação de consumidor: app/auditoria/page.tsx importa formatAuditResource e não duplica resourceLink
+  const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /import\s*\{[\s\S]*\bformatAuditResource\b[\s\S]*\}\s*from\s*['"]@\/lib\/audit-client['"]/,
+    'app/auditoria/page.tsx deve importar formatAuditResource de @/lib/audit-client',
+  );
+  assert.equal(
+    /\bfunction\s+resourceLink\b/.test(pageSource),
+    false,
+    'app/auditoria/page.tsx não deve definir function resourceLink duplicada',
   );
 });
 
