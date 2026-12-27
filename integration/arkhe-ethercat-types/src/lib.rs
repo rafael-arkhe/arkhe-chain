@@ -39,7 +39,11 @@ pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
 pub use telemetry::{
-    encode_transport_kind, BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState,
-    TelemetrySeqlock, EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
+    encode_transport_kind, BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter,
+    McapChannelSchema, McapReplayError, McapReplaySummary, NonBlockingBusMailbox,
+    ReadOnlyRos2Bridge, RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError,
+    Ros2BridgeMetrics, Ros2PublishedMessage, Ros2ReadOnlySink, RtTelemetryState, TelemetrySeqlock,
+    DEFAULT_FOXGLOVE_SCHEMA_NAME, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EVIDENCE_RING_CAPACITY,
+    MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
     NOMINAL_CYCLE_PERIOD_US,
 };
