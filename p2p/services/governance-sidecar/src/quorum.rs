@@ -339,6 +339,8 @@ pub struct GovernanceEngine {
     chunk_store: WeightChunkStore,
     allowed_weights_dir: Option<PathBuf>,
     lean_kernel: Option<AgiKernelValidator>,
+    #[cfg(feature = "risc0-prover")]
+    bft_proof_dispatcher: Option<Arc<crate::zk_prover::BftQuorumProofDispatcher>>,
 }
 
 impl GovernanceEngine {
@@ -477,7 +479,25 @@ impl GovernanceEngine {
             chunk_store: WeightChunkStore::default(),
             allowed_weights_dir: config.allowed_weights_dir,
             lean_kernel,
+            #[cfg(feature = "risc0-prover")]
+            bft_proof_dispatcher: None,
         })
+    }
+
+    /// Injeta opcionalmente o despachante assíncrono RISC Zero 3.1.0 de provas de quórum BFT.
+    #[cfg(feature = "risc0-prover")]
+    pub fn with_bft_proof_dispatcher(
+        mut self,
+        dispatcher: Option<Arc<crate::zk_prover::BftQuorumProofDispatcher>>,
+    ) -> Self {
+        self.bft_proof_dispatcher = dispatcher;
+        self
+    }
+
+    /// Retorna o despachante assíncrono RISC Zero 3.1.0 de provas de quórum BFT, se configurado.
+    #[cfg(feature = "risc0-prover")]
+    pub fn bft_proof_dispatcher(&self) -> Option<&Arc<crate::zk_prover::BftQuorumProofDispatcher>> {
+        self.bft_proof_dispatcher.as_ref()
     }
 
     pub fn policy_manifest(&self) -> &AuthorityPolicyManifest {
@@ -1623,6 +1643,24 @@ impl GovernanceEngine {
         let verdict = self
             .pipeline
             .proposal_verdict(&proposal.proposal_id, round)?;
+
+        #[cfg(feature = "risc0-prover")]
+        if let (Some(dispatcher), Some(qc)) = (
+            &self.bft_proof_dispatcher,
+            self.pipeline
+                .quorum_certificate(&proposal.proposal_id, round)
+                .cloned(),
+        ) {
+            if let Err(err) = dispatcher.try_enqueue_quorum_certificate(&self.validator_set, &qc) {
+                tracing::warn!(
+                    service = "governance-sidecar",
+                    proposal_id = %proposal.proposal_id.to_hex(),
+                    round,
+                    error = %err,
+                    "Falha ao enfileirar prova RISC Zero de certificado de quórum BFT"
+                );
+            }
+        }
 
         let ledger_entry = self.append_ledger(
             AuditEventType::ProposalSubmitted,
