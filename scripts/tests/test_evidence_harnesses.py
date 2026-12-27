@@ -1609,56 +1609,90 @@ def test_verify_softspace2_contract_registry_section_tamper_vs_unrelated_edit() 
         )
 
 
-def test_verify_softspace2_contract_requires_numpy_prerequisite_fail_closed() -> None:
-    """Teste consumidor/integração (`SS-I19` Rank 2): garante que `numpy` é documentado e
-    exigido em modo fail-closed por `scripts/verify_softspace2_contract.py`.
-    Falha imediatamente caso a verificação explícita de `numpy` seja removida.
+def test_verify_softspace2_contract_enforces_minimal_tcb_prerequisites_fail_closed() -> None:
+    """Teste consumidor/integração (`SS-I19` Rank 2): garante que o verificador exige
+    estritamente o TCB mínimo (`cryptography`, sem `numpy`), falha fechado quando
+    `cryptography` está ausente e confirma que a suíte `test_softspace2_*.py` não
+    importa `numpy` nem `orchestrator`.
     """
+    import ast
     import subprocess
     from unittest import mock
 
     script_path = ROOT / "scripts" / "verify_softspace2_contract.py"
-    vsc = _load_module("_test_verify_softspace2_contract_numpy_prereq", script_path)
+    vsc = _load_module("_test_verify_softspace2_contract_minimal_tcb_prereq", script_path)
 
-    # 1. Contrato explícito de documentação e schema para pré-requisito `numpy`.
+    # 1. Contrato explícito de TCB mínimo (`cryptography`, sem `numpy`) e schema preservado.
     assert hasattr(vsc, "REQUIRED_PYTHON_PREREQUISITES")
-    assert "numpy" in vsc.REQUIRED_PYTHON_PREREQUISITES
-    assert "cryptography" in vsc.REQUIRED_PYTHON_PREREQUISITES
-    assert vsc.__doc__ is not None and "numpy" in vsc.__doc__
+    assert vsc.REQUIRED_PYTHON_PREREQUISITES == ("cryptography",)
+    assert "numpy" not in vsc.REQUIRED_PYTHON_PREREQUISITES
+    assert vsc.__doc__ is not None and "cryptography" in vsc.__doc__
     suite_schema = vsc.CONTRACT_OUTPUT_SCHEMA["sections"]["test_suite"]
     for field in ("required_prerequisites", "missing_prerequisites", "prerequisite_error"):
         assert field in suite_schema, f"campo {field!r} ausente em CONTRACT_OUTPUT_SCHEMA"
 
-    # 2. Preserva o teste de continuidade/retração em test_softspace2_persistence_continuity.py.
-    continuity_test = (
-        ROOT / "cognition" / "arkhe-runtime" / "tests" / "test_softspace2_persistence_continuity.py"
-    ).read_text(encoding="utf-8")
+    # 2. Preserva o teste de continuidade/retração e confirma ausência de imports de
+    # `numpy` ou `orchestrator` em toda a suíte `test_softspace2_*.py`.
+    tests_dir = ROOT / "cognition" / "arkhe-runtime" / "tests"
+    softspace2_test_files = sorted(tests_dir.glob("test_softspace2_*.py"))
+    assert softspace2_test_files, f"nenhum test_softspace2_*.py encontrado em {tests_dir}"
+
+    continuity_test = (tests_dir / "test_softspace2_persistence_continuity.py").read_text(
+        encoding="utf-8"
+    )
     assert (
         "def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mmr("
         in continuity_test
     )
 
-    # 3. Verificação unitária fail-closed quando `numpy` está ausente.
+    forbidden_imports: list[str] = []
+    for test_file in softspace2_test_files:
+        tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = alias.name.split(".")
+                    if "numpy" in parts or "orchestrator" in parts:
+                        forbidden_imports.append(f"{test_file.name}:{node.lineno}:{alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                module_parts = (node.module or "").split(".")
+                imported_names = [alias.name for alias in node.names]
+                if (
+                    "numpy" in module_parts
+                    or "orchestrator" in module_parts
+                    or "numpy" in imported_names
+                    or "orchestrator" in imported_names
+                ):
+                    forbidden_imports.append(
+                        f"{test_file.name}:{node.lineno}:{node.module}:{','.join(imported_names)}"
+                    )
+    assert not forbidden_imports, (
+        f"suíte test_softspace2_*.py não deve importar numpy ou orchestrator: {forbidden_imports}"
+    )
+
+    # 3. Verificação unitária fail-closed quando `cryptography` está ausente.
     orig_find_spec = vsc.importlib.util.find_spec
 
-    def _find_spec_without_numpy(name: str, package: str | None = None):
-        if name == "numpy" or name.startswith("numpy."):
+    def _find_spec_without_cryptography(name: str, package: str | None = None):
+        if name == "cryptography" or name.startswith("cryptography."):
             return None
         return orig_find_spec(name, package)
 
-    with mock.patch.object(vsc.importlib.util, "find_spec", side_effect=_find_spec_without_numpy):
+    with mock.patch.object(
+        vsc.importlib.util, "find_spec", side_effect=_find_spec_without_cryptography
+    ):
         prereqs = vsc._check_python_prerequisites()
         assert prereqs["satisfied"] is False
-        assert "numpy" in prereqs["missing"]
-        assert prereqs["error"] is not None and "numpy" in prereqs["error"]
+        assert prereqs["missing"] == ["cryptography"]
+        assert prereqs["error"] is not None and "cryptography" in prereqs["error"]
 
         suite_missing = vsc._collect_test_suite(ROOT)
         assert suite_missing["passed"] is False
         assert suite_missing["returncode"] == 2
-        assert "numpy" in suite_missing["required_prerequisites"]
-        assert "numpy" in suite_missing["missing_prerequisites"]
+        assert suite_missing["required_prerequisites"] == ["cryptography"]
+        assert suite_missing["missing_prerequisites"] == ["cryptography"]
         assert suite_missing["prerequisite_error"] is not None
-        assert "numpy" in suite_missing["prerequisite_error"]
+        assert "cryptography" in suite_missing["prerequisite_error"]
 
     # Mesmo que `passed` seja forjado como True, `missing_prerequisites` não vazio falha fechado.
     vsc._ensure_repo_import_paths(ROOT)
@@ -1689,13 +1723,13 @@ def test_verify_softspace2_contract_requires_numpy_prerequisite_fail_closed() ->
         "files": ["cognition/arkhe-runtime/tests/test_softspace2_persistence_continuity.py"],
         "returncode": 0,
         "passed": True,
-        "passed_count": 35,
+        "passed_count": 38,
         "failed_count": 0,
         "skipped_count": 0,
         "errors_count": 0,
-        "required_prerequisites": ["cryptography", "numpy"],
-        "missing_prerequisites": ["numpy"],
-        "prerequisite_error": "Pré-requisito Python obrigatório ausente para SS-I19: numpy.",
+        "required_prerequisites": ["cryptography"],
+        "missing_prerequisites": ["cryptography"],
+        "prerequisite_error": "Pré-requisito Python obrigatório ausente para SS-I19: cryptography.",
     }
     m7_blocked, _ = vsc._build_m7_governance(
         phase0=valid_phase0,
@@ -1704,6 +1738,7 @@ def test_verify_softspace2_contract_requires_numpy_prerequisite_fail_closed() ->
         test_suite=forged_suite,
         independent_run_path=None,
     )
+    assert m7_blocked["effective_state"] != "VERIFIED"
     assert m7_blocked["effective_state"] not in {"TESTED", "VERIFIED", "INDEPENDENTLY_REPRODUCED"}
     forged_bundle = {
         "phase0": valid_phase0,
@@ -1714,8 +1749,8 @@ def test_verify_softspace2_contract_requires_numpy_prerequisite_fail_closed() ->
     }
     assert vsc._evaluate_exit_code(forged_bundle, strict=True, independent_run_requested=False) == 1
 
-    # 4. Integração CLI em subprocesso: `--json --strict` sem `numpy` falha fechado (EXIT=1),
-    # emite JSON determinístico com `missing_prerequisites == ["numpy"]` e diagnóstico em stderr.
+    # 4. Integração CLI em subprocesso: `--json --strict` sem `cryptography` falha fechado (EXIT=1),
+    # emite JSON determinístico com `missing_prerequisites == ["cryptography"]` e diagnóstico em stderr.
     env = dict(os.environ)
     runtime_dir = str(ROOT / "cognition" / "arkhe-runtime")
     existing_pythonpath = env.get("PYTHONPATH", "")
@@ -1725,11 +1760,11 @@ def test_verify_softspace2_contract_requires_numpy_prerequisite_fail_closed() ->
     blocker_code = (
         "import importlib.util, runpy, sys\n"
         "_orig_find_spec = importlib.util.find_spec\n"
-        "def _block_numpy(name, package=None):\n"
-        "    if name == 'numpy' or name.startswith('numpy.'):\n"
+        "def _block_cryptography(name, package=None):\n"
+        "    if name == 'cryptography' or name.startswith('cryptography.'):\n"
         "        return None\n"
         "    return _orig_find_spec(name, package)\n"
-        "importlib.util.find_spec = _block_numpy\n"
+        "importlib.util.find_spec = _block_cryptography\n"
         "target = sys.argv[1]\n"
         "sys.argv = [target, '--json', '--strict']\n"
         "runpy.run_path(target, run_name='__main__')\n"
@@ -1743,14 +1778,15 @@ def test_verify_softspace2_contract_requires_numpy_prerequisite_fail_closed() ->
         check=False,
     )
     assert proc.returncode == 1, f"stderr={proc.stderr!r}\nstdout={proc.stdout!r}"
-    assert "numpy" in proc.stderr
+    assert "cryptography" in proc.stderr
     bundle = json.loads(proc.stdout)
     assert bundle["source_manifest"]["manifest_identity_verified"] is True
     assert bundle["test_suite"]["passed"] is False
-    assert "numpy" in bundle["test_suite"]["required_prerequisites"]
-    assert "numpy" in bundle["test_suite"]["missing_prerequisites"]
+    assert bundle["test_suite"]["required_prerequisites"] == ["cryptography"]
+    assert bundle["test_suite"]["missing_prerequisites"] == ["cryptography"]
     assert bundle["test_suite"]["prerequisite_error"] is not None
-    assert "numpy" in bundle["test_suite"]["prerequisite_error"]
+    assert "cryptography" in bundle["test_suite"]["prerequisite_error"]
+    assert bundle["m7_governance"]["effective_state"] != "VERIFIED"
     assert bundle["m7_governance"]["effective_state"] not in {
         "TESTED",
         "VERIFIED",

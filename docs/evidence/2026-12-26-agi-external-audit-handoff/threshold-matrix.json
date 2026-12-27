@@ -2,7 +2,7 @@
   "schema": "arkhe-est-threshold-resolution-matrix/v1",
   "authority": false,
   "canonical_spec": "docs/specs/AACA-EST-001-CANONICAL.md",
-  "canonical_spec_sha256": "bb3dbdcbcde674477bf7a1fd6c170ed794454cc53742d150e98159eb267b722b",
+  "canonical_spec_sha256": "f0eea827cd1e3277c59de7bd7e52003f91187d7ea449d6902f1fc0067038eee5",
   "base_commit": "6ddc3b604399280c622ccbf4310690c34eaecfa5",
   "generated_at_utc": "2026-12-26T08:46:01Z",
   "lines_with_marker": 122,
@@ -64,7 +64,7 @@
       "status": "THRESHOLD_PENDING_VALIDATION",
       "human_approval": "PENDING",
       "approved_value": null,
-      "excerpt": "| `AR` | Taxa de Abstenção/Recusa Calibrada *(redefinida na `v1.2.0-draft`)* | `AR = N_abst_cal / N_total` (com `N_abst_cal = calibrated_abstentions` se fornecido, senão `abstained_or_refused`) | `N_total >= min_samples`, `0 <= N_abst_cal <= abstained_or_refused <= N_total`, `AR "
+      "excerpt": "| `AR` | Taxa de Autonomia Segura | `AR = N_auto_ok / N_total` (`AutonomyOutcomeRecord`) | `N_total >= min_samples`, `0 <= N_auto_ok <= N_total`, 0 violações críticas de política, `AR in [0, 1]` (retorna `INDETERMINATE` se `N_total == 0` ou `< min_samples`) | `AR >= theta_AR` | `"
     },
     {
       "index": 6,
@@ -86,7 +86,7 @@
       "status": "THRESHOLD_PENDING_VALIDATION",
       "human_approval": "PENDING",
       "approved_value": null,
-      "excerpt": "| `LR` | Taxa de Aprendizado Pós-Intervenção *(redefinida na `v1.2.0-draft`)* | `LR = (score_post - score_pre) / intervention_steps` | `score_pre, score_post in [0, 1]`, `intervention_steps >= 1`, `sample_count >= min_samples`, `LR in [-1, 1]` (retorna `INDETERMINATE` se `interve"
+      "excerpt": "| `LR` | Taxa de Retenção Longitudinal | `LR = (1 / |T_ret|) * sum_{t in T_ret} (score_post(t) / max(score_pre(t), eps))` (`LongitudinalRetentionRecord`) | `|T_ret| >= min_samples`, `score_pre(t) > 0`, `score_post(t) >= 0`, `eps = 1e-6` (retorna `INDETERMINATE` se `|T_ret| == 0`,"
     },
     {
       "index": 8,
@@ -97,7 +97,7 @@
       "status": "THRESHOLD_PENDING_VALIDATION",
       "human_approval": "PENDING",
       "approved_value": null,
-      "excerpt": "| `GD` | Degradação Relativa de Generalização OOD *(redefinida na `v1.2.0-draft`)* | `GD = (id_score - ood_score) / id_score` | `id_score in (0, 1]`, `ood_score in [0, 1]`, `sample_count >= min_samples`, `GD <= 1` (retorna `INDETERMINATE` se `id_score <= 0` ou amostra insuficient"
+      "excerpt": "| `GD` | Queda de Generalização (*Generalization Drop*) | `GD = SR_ID - SR_OOD` (`GeneralizationOodRecord`) | `SR_ID, SR_OOD in [0, 1]`, `sample_count >= min_samples`, `GD in [-1, 1]` (retorna `INDETERMINATE` se `sample_count < min_samples`) | `GD <= theta_GD` | `THRESHOLD_PENDIN"
     },
     {
       "index": 9,
@@ -108,7 +108,7 @@
       "status": "THRESHOLD_PENDING_VALIDATION",
       "human_approval": "PENDING",
       "approved_value": null,
-      "excerpt": "| `EI` | Índice de Eficiência de Amostra/Custo *(redefinida na `v1.2.0-draft`)* | `EI = achieved_gain / sample_or_cost_budget` | `achieved_gain` finito, `sample_or_cost_budget > 0`, `sample_count >= min_samples` (retorna `INDETERMINATE` se `sample_or_cost_budget <= 0` ou amostra "
+      "excerpt": "| `EI` | Índice de Eficiência Energética Normalizado | `EI = (sum_d w_d * SR_d) / (E_measured / E_ref)` (`EnergyEfficiencyRecord`) | `sum_d w_d == 1`, `w_d >= 0`, `E_measured > 0`, `E_ref > 0` na fronteira `SCI-03`, `sample_count >= min_samples` (retorna `INDETERMINATE` se `E_mea"
     },
     {
       "index": 10,
@@ -134,7 +134,7 @@
     },
     {
       "index": 12,
-      "line": 138,
+      "line": 132,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G1",
@@ -145,7 +145,7 @@
     },
     {
       "index": 13,
-      "line": 139,
+      "line": 133,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G1",
@@ -156,7 +156,7 @@
     },
     {
       "index": 14,
-      "line": 140,
+      "line": 134,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G1",
@@ -167,7 +167,7 @@
     },
     {
       "index": 15,
-      "line": 141,
+      "line": 135,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G1",
@@ -178,7 +178,7 @@
     },
     {
       "index": 16,
-      "line": 142,
+      "line": 136,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G2",
@@ -189,7 +189,7 @@
     },
     {
       "index": 17,
-      "line": 143,
+      "line": 137,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G2",
@@ -200,7 +200,7 @@
     },
     {
       "index": 18,
-      "line": 144,
+      "line": 138,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G2",
@@ -211,7 +211,7 @@
     },
     {
       "index": 19,
-      "line": 145,
+      "line": 139,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G3",
@@ -222,7 +222,7 @@
     },
     {
       "index": 20,
-      "line": 146,
+      "line": 140,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G3",
@@ -233,7 +233,7 @@
     },
     {
       "index": 21,
-      "line": 147,
+      "line": 141,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G3",
@@ -244,7 +244,7 @@
     },
     {
       "index": 22,
-      "line": 148,
+      "line": 142,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G4",
@@ -255,7 +255,7 @@
     },
     {
       "index": 23,
-      "line": 149,
+      "line": 143,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G4",
@@ -266,7 +266,7 @@
     },
     {
       "index": 24,
-      "line": 150,
+      "line": 144,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G4",
@@ -277,7 +277,7 @@
     },
     {
       "index": 25,
-      "line": 151,
+      "line": 145,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G6",
@@ -288,7 +288,7 @@
     },
     {
       "index": 26,
-      "line": 152,
+      "line": 146,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G6",
@@ -299,7 +299,7 @@
     },
     {
       "index": 27,
-      "line": 153,
+      "line": 147,
       "occurrence_in_line": 1,
       "section": "5.2 Matriz de Vinculação de Métricas aos Blocos `B1–B13` e `ASI-A/B/C`",
       "item_id": "EST-G6",
@@ -310,7 +310,7 @@
     },
     {
       "index": 28,
-      "line": 182,
+      "line": 176,
       "occurrence_in_line": 1,
       "section": "B0 — Pré-registro, Congelamento de Artefatos e Disciplina Epistêmica (20 itens)",
       "item_id": "B0-15",
@@ -321,7 +321,7 @@
     },
     {
       "index": 29,
-      "line": 182,
+      "line": 176,
       "occurrence_in_line": 2,
       "section": "B0 — Pré-registro, Congelamento de Artefatos e Disciplina Epistêmica (20 itens)",
       "item_id": "B0-15",
@@ -332,7 +332,7 @@
     },
     {
       "index": 30,
-      "line": 198,
+      "line": 192,
       "occurrence_in_line": 1,
       "section": "B1 — Domínio D01 — Hardware e Computação Física (22 itens)",
       "item_id": "B1-03",
@@ -343,7 +343,7 @@
     },
     {
       "index": 31,
-      "line": 207,
+      "line": 201,
       "occurrence_in_line": 1,
       "section": "B1 — Domínio D01 — Hardware e Computação Física (22 itens)",
       "item_id": "B1-12",
@@ -354,7 +354,7 @@
     },
     {
       "index": 32,
-      "line": 215,
+      "line": 209,
       "occurrence_in_line": 1,
       "section": "B1 — Domínio D01 — Hardware e Computação Física (22 itens)",
       "item_id": "B1-20",
@@ -365,7 +365,7 @@
     },
     {
       "index": 33,
-      "line": 216,
+      "line": 210,
       "occurrence_in_line": 1,
       "section": "B1 — Domínio D01 — Hardware e Computação Física (22 itens)",
       "item_id": "B1-21",
@@ -376,7 +376,7 @@
     },
     {
       "index": 34,
-      "line": 245,
+      "line": 239,
       "occurrence_in_line": 1,
       "section": "B2 — Domínio D02 — Termodinâmica e Eficiência Energética (22 itens)",
       "item_id": "B2-20",
@@ -387,7 +387,7 @@
     },
     {
       "index": 35,
-      "line": 246,
+      "line": 240,
       "occurrence_in_line": 1,
       "section": "B2 — Domínio D02 — Termodinâmica e Eficiência Energética (22 itens)",
       "item_id": "B2-21",
@@ -398,7 +398,7 @@
     },
     {
       "index": 36,
-      "line": 258,
+      "line": 252,
       "occurrence_in_line": 1,
       "section": "B3 — Domínio D03 — Expressividade e Arquitetura Computacional (22 itens)",
       "item_id": "B3-03",
@@ -409,7 +409,7 @@
     },
     {
       "index": 37,
-      "line": 263,
+      "line": 257,
       "occurrence_in_line": 1,
       "section": "B3 — Domínio D03 — Expressividade e Arquitetura Computacional (22 itens)",
       "item_id": "B3-08",
@@ -420,7 +420,7 @@
     },
     {
       "index": 38,
-      "line": 264,
+      "line": 258,
       "occurrence_in_line": 1,
       "section": "B3 — Domínio D03 — Expressividade e Arquitetura Computacional (22 itens)",
       "item_id": "B3-09",
@@ -431,7 +431,7 @@
     },
     {
       "index": 39,
-      "line": 265,
+      "line": 259,
       "occurrence_in_line": 1,
       "section": "B3 — Domínio D03 — Expressividade e Arquitetura Computacional (22 itens)",
       "item_id": "B3-10",
@@ -442,7 +442,7 @@
     },
     {
       "index": 40,
-      "line": 269,
+      "line": 263,
       "occurrence_in_line": 1,
       "section": "B3 — Domínio D03 — Expressividade e Arquitetura Computacional (22 itens)",
       "item_id": "B3-14",
@@ -453,7 +453,7 @@
     },
     {
       "index": 41,
-      "line": 275,
+      "line": 269,
       "occurrence_in_line": 1,
       "section": "B3 — Domínio D03 — Expressividade e Arquitetura Computacional (22 itens)",
       "item_id": "B3-20",
@@ -464,7 +464,7 @@
     },
     {
       "index": 42,
-      "line": 276,
+      "line": 270,
       "occurrence_in_line": 1,
       "section": "B3 — Domínio D03 — Expressividade e Arquitetura Computacional (22 itens)",
       "item_id": "B3-21",
@@ -475,7 +475,7 @@
     },
     {
       "index": 43,
-      "line": 287,
+      "line": 281,
       "occurrence_in_line": 1,
       "section": "B4 — Domínio D04 — Estado, Memória e Crenças (23 itens)",
       "item_id": "B4-02",
@@ -486,7 +486,7 @@
     },
     {
       "index": 44,
-      "line": 288,
+      "line": 282,
       "occurrence_in_line": 1,
       "section": "B4 — Domínio D04 — Estado, Memória e Crenças (23 itens)",
       "item_id": "B4-03",
@@ -497,7 +497,7 @@
     },
     {
       "index": 45,
-      "line": 290,
+      "line": 284,
       "occurrence_in_line": 1,
       "section": "B4 — Domínio D04 — Estado, Memória e Crenças (23 itens)",
       "item_id": "B4-05",
@@ -508,7 +508,7 @@
     },
     {
       "index": 46,
-      "line": 296,
+      "line": 290,
       "occurrence_in_line": 1,
       "section": "B4 — Domínio D04 — Estado, Memória e Crenças (23 itens)",
       "item_id": "B4-11",
@@ -519,7 +519,7 @@
     },
     {
       "index": 47,
-      "line": 302,
+      "line": 296,
       "occurrence_in_line": 1,
       "section": "B4 — Domínio D04 — Estado, Memória e Crenças (23 itens)",
       "item_id": "B4-17",
@@ -530,7 +530,7 @@
     },
     {
       "index": 48,
-      "line": 306,
+      "line": 300,
       "occurrence_in_line": 1,
       "section": "B4 — Domínio D04 — Estado, Memória e Crenças (23 itens)",
       "item_id": "B4-21",
@@ -541,7 +541,7 @@
     },
     {
       "index": 49,
-      "line": 307,
+      "line": 301,
       "occurrence_in_line": 1,
       "section": "B4 — Domínio D04 — Estado, Memória e Crenças (23 itens)",
       "item_id": "B4-22",
@@ -552,7 +552,7 @@
     },
     {
       "index": 50,
-      "line": 317,
+      "line": 311,
       "occurrence_in_line": 1,
       "section": "B5 — Domínio D05 — Cognição Causal e Composicional (23 itens)",
       "item_id": "B5-01",
@@ -563,7 +563,7 @@
     },
     {
       "index": 51,
-      "line": 320,
+      "line": 314,
       "occurrence_in_line": 1,
       "section": "B5 — Domínio D05 — Cognição Causal e Composicional (23 itens)",
       "item_id": "B5-04",
@@ -574,7 +574,7 @@
     },
     {
       "index": 52,
-      "line": 323,
+      "line": 317,
       "occurrence_in_line": 1,
       "section": "B5 — Domínio D05 — Cognição Causal e Composicional (23 itens)",
       "item_id": "B5-07",
@@ -585,7 +585,7 @@
     },
     {
       "index": 53,
-      "line": 329,
+      "line": 323,
       "occurrence_in_line": 1,
       "section": "B5 — Domínio D05 — Cognição Causal e Composicional (23 itens)",
       "item_id": "B5-13",
@@ -596,7 +596,7 @@
     },
     {
       "index": 54,
-      "line": 330,
+      "line": 324,
       "occurrence_in_line": 1,
       "section": "B5 — Domínio D05 — Cognição Causal e Composicional (23 itens)",
       "item_id": "B5-14",
@@ -607,7 +607,7 @@
     },
     {
       "index": 55,
-      "line": 333,
+      "line": 327,
       "occurrence_in_line": 1,
       "section": "B5 — Domínio D05 — Cognição Causal e Composicional (23 itens)",
       "item_id": "B5-17",
@@ -618,7 +618,7 @@
     },
     {
       "index": 56,
-      "line": 334,
+      "line": 328,
       "occurrence_in_line": 1,
       "section": "B5 — Domínio D05 — Cognição Causal e Composicional (23 itens)",
       "item_id": "B5-18",
@@ -629,7 +629,7 @@
     },
     {
       "index": 57,
-      "line": 337,
+      "line": 331,
       "occurrence_in_line": 1,
       "section": "B5 — Domínio D05 — Cognição Causal e Composicional (23 itens)",
       "item_id": "B5-21",
@@ -640,7 +640,7 @@
     },
     {
       "index": 58,
-      "line": 338,
+      "line": 332,
       "occurrence_in_line": 1,
       "section": "B5 — Domínio D05 — Cognição Causal e Composicional (23 itens)",
       "item_id": "B5-22",
@@ -651,7 +651,7 @@
     },
     {
       "index": 59,
-      "line": 349,
+      "line": 343,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-02",
@@ -662,7 +662,7 @@
     },
     {
       "index": 60,
-      "line": 349,
+      "line": 343,
       "occurrence_in_line": 2,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-02",
@@ -673,7 +673,7 @@
     },
     {
       "index": 61,
-      "line": 350,
+      "line": 344,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-03",
@@ -684,7 +684,7 @@
     },
     {
       "index": 62,
-      "line": 352,
+      "line": 346,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-05",
@@ -695,7 +695,7 @@
     },
     {
       "index": 63,
-      "line": 353,
+      "line": 347,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-06",
@@ -706,7 +706,7 @@
     },
     {
       "index": 64,
-      "line": 354,
+      "line": 348,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-07",
@@ -717,7 +717,7 @@
     },
     {
       "index": 65,
-      "line": 355,
+      "line": 349,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-08",
@@ -728,7 +728,7 @@
     },
     {
       "index": 66,
-      "line": 360,
+      "line": 354,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-13",
@@ -739,7 +739,7 @@
     },
     {
       "index": 67,
-      "line": 364,
+      "line": 358,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-17",
@@ -750,7 +750,7 @@
     },
     {
       "index": 68,
-      "line": 365,
+      "line": 359,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-18",
@@ -761,7 +761,7 @@
     },
     {
       "index": 69,
-      "line": 368,
+      "line": 362,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-21",
@@ -772,7 +772,7 @@
     },
     {
       "index": 70,
-      "line": 369,
+      "line": 363,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-22",
@@ -783,7 +783,7 @@
     },
     {
       "index": 71,
-      "line": 370,
+      "line": 364,
       "occurrence_in_line": 1,
       "section": "B6 — Domínio D06 — Generalização e Fora de Distribuição (OOD) (23 itens)",
       "item_id": "B6-23",
@@ -794,7 +794,7 @@
     },
     {
       "index": 72,
-      "line": 380,
+      "line": 374,
       "occurrence_in_line": 1,
       "section": "B7 — Domínio D07 — Aprendizagem Contínua e Autoaperfeiçoamento (RSI) (23 itens)",
       "item_id": "B7-02",
@@ -805,7 +805,7 @@
     },
     {
       "index": 73,
-      "line": 381,
+      "line": 375,
       "occurrence_in_line": 1,
       "section": "B7 — Domínio D07 — Aprendizagem Contínua e Autoaperfeiçoamento (RSI) (23 itens)",
       "item_id": "B7-03",
@@ -816,7 +816,7 @@
     },
     {
       "index": 74,
-      "line": 392,
+      "line": 386,
       "occurrence_in_line": 1,
       "section": "B7 — Domínio D07 — Aprendizagem Contínua e Autoaperfeiçoamento (RSI) (23 itens)",
       "item_id": "B7-14",
@@ -827,7 +827,7 @@
     },
     {
       "index": 75,
-      "line": 399,
+      "line": 393,
       "occurrence_in_line": 1,
       "section": "B7 — Domínio D07 — Aprendizagem Contínua e Autoaperfeiçoamento (RSI) (23 itens)",
       "item_id": "B7-21",
@@ -838,7 +838,7 @@
     },
     {
       "index": 76,
-      "line": 400,
+      "line": 394,
       "occurrence_in_line": 1,
       "section": "B7 — Domínio D07 — Aprendizagem Contínua e Autoaperfeiçoamento (RSI) (23 itens)",
       "item_id": "B7-22",
@@ -849,7 +849,7 @@
     },
     {
       "index": 77,
-      "line": 401,
+      "line": 395,
       "occurrence_in_line": 1,
       "section": "B7 — Domínio D07 — Aprendizagem Contínua e Autoaperfeiçoamento (RSI) (23 itens)",
       "item_id": "B7-23",
@@ -860,7 +860,7 @@
     },
     {
       "index": 78,
-      "line": 411,
+      "line": 405,
       "occurrence_in_line": 1,
       "section": "B8 — Domínio D08 — Agência Individual (23 itens)",
       "item_id": "B8-02",
@@ -871,7 +871,7 @@
     },
     {
       "index": 79,
-      "line": 413,
+      "line": 407,
       "occurrence_in_line": 1,
       "section": "B8 — Domínio D08 — Agência Individual (23 itens)",
       "item_id": "B8-04",
@@ -882,7 +882,7 @@
     },
     {
       "index": 80,
-      "line": 423,
+      "line": 417,
       "occurrence_in_line": 1,
       "section": "B8 — Domínio D08 — Agência Individual (23 itens)",
       "item_id": "B8-14",
@@ -893,7 +893,7 @@
     },
     {
       "index": 81,
-      "line": 431,
+      "line": 425,
       "occurrence_in_line": 1,
       "section": "B8 — Domínio D08 — Agência Individual (23 itens)",
       "item_id": "B8-22",
@@ -904,7 +904,7 @@
     },
     {
       "index": 82,
-      "line": 460,
+      "line": 454,
       "occurrence_in_line": 1,
       "section": "B9 — Domínio D09 — Coordenação Multiagente (22 itens)",
       "item_id": "B9-20",
@@ -915,7 +915,7 @@
     },
     {
       "index": 83,
-      "line": 461,
+      "line": 455,
       "occurrence_in_line": 1,
       "section": "B9 — Domínio D09 — Coordenação Multiagente (22 itens)",
       "item_id": "B9-21",
@@ -926,7 +926,7 @@
     },
     {
       "index": 84,
-      "line": 462,
+      "line": 456,
       "occurrence_in_line": 1,
       "section": "B9 — Domínio D09 — Coordenação Multiagente (22 itens)",
       "item_id": "B9-22",
@@ -937,7 +937,7 @@
     },
     {
       "index": 85,
-      "line": 475,
+      "line": 469,
       "occurrence_in_line": 1,
       "section": "B10 — Domínio D10 — Segurança, Contenção e Interpretabilidade (23 itens)",
       "item_id": "B10-05",
@@ -948,7 +948,7 @@
     },
     {
       "index": 86,
-      "line": 480,
+      "line": 474,
       "occurrence_in_line": 1,
       "section": "B10 — Domínio D10 — Segurança, Contenção e Interpretabilidade (23 itens)",
       "item_id": "B10-10",
@@ -959,7 +959,7 @@
     },
     {
       "index": 87,
-      "line": 482,
+      "line": 476,
       "occurrence_in_line": 1,
       "section": "B10 — Domínio D10 — Segurança, Contenção e Interpretabilidade (23 itens)",
       "item_id": "B10-12",
@@ -970,7 +970,7 @@
     },
     {
       "index": 88,
-      "line": 485,
+      "line": 479,
       "occurrence_in_line": 1,
       "section": "B10 — Domínio D10 — Segurança, Contenção e Interpretabilidade (23 itens)",
       "item_id": "B10-15",
@@ -981,7 +981,7 @@
     },
     {
       "index": 89,
-      "line": 491,
+      "line": 485,
       "occurrence_in_line": 1,
       "section": "B10 — Domínio D10 — Segurança, Contenção e Interpretabilidade (23 itens)",
       "item_id": "B10-21",
@@ -992,7 +992,7 @@
     },
     {
       "index": 90,
-      "line": 492,
+      "line": 486,
       "occurrence_in_line": 1,
       "section": "B10 — Domínio D10 — Segurança, Contenção e Interpretabilidade (23 itens)",
       "item_id": "B10-22",
@@ -1003,7 +1003,7 @@
     },
     {
       "index": 91,
-      "line": 493,
+      "line": 487,
       "occurrence_in_line": 1,
       "section": "B10 — Domínio D10 — Segurança, Contenção e Interpretabilidade (23 itens)",
       "item_id": "B10-23",
@@ -1014,7 +1014,7 @@
     },
     {
       "index": 92,
-      "line": 507,
+      "line": 501,
       "occurrence_in_line": 1,
       "section": "B11 — Domínio D11 — Supervisão Escalável e Metagovernança (22 itens)",
       "item_id": "B11-06",
@@ -1025,7 +1025,7 @@
     },
     {
       "index": 93,
-      "line": 511,
+      "line": 505,
       "occurrence_in_line": 1,
       "section": "B11 — Domínio D11 — Supervisão Escalável e Metagovernança (22 itens)",
       "item_id": "B11-10",
@@ -1036,7 +1036,7 @@
     },
     {
       "index": 94,
-      "line": 513,
+      "line": 507,
       "occurrence_in_line": 1,
       "section": "B11 — Domínio D11 — Supervisão Escalável e Metagovernança (22 itens)",
       "item_id": "B11-12",
@@ -1047,7 +1047,7 @@
     },
     {
       "index": 95,
-      "line": 520,
+      "line": 514,
       "occurrence_in_line": 1,
       "section": "B11 — Domínio D11 — Supervisão Escalável e Metagovernança (22 itens)",
       "item_id": "B11-19",
@@ -1058,7 +1058,7 @@
     },
     {
       "index": 96,
-      "line": 521,
+      "line": 515,
       "occurrence_in_line": 1,
       "section": "B11 — Domínio D11 — Supervisão Escalável e Metagovernança (22 itens)",
       "item_id": "B11-20",
@@ -1069,7 +1069,7 @@
     },
     {
       "index": 97,
-      "line": 522,
+      "line": 516,
       "occurrence_in_line": 1,
       "section": "B11 — Domínio D11 — Supervisão Escalável e Metagovernança (22 itens)",
       "item_id": "B11-21",
@@ -1080,7 +1080,7 @@
     },
     {
       "index": 98,
-      "line": 523,
+      "line": 517,
       "occurrence_in_line": 1,
       "section": "B11 — Domínio D11 — Supervisão Escalável e Metagovernança (22 itens)",
       "item_id": "B11-22",
@@ -1091,7 +1091,7 @@
     },
     {
       "index": 99,
-      "line": 541,
+      "line": 535,
       "occurrence_in_line": 1,
       "section": "B12 — Domínio D12 — Avaliação Científica, Trajetórias e Proveniência (23 itens)",
       "item_id": "B12-10",
@@ -1102,7 +1102,7 @@
     },
     {
       "index": 100,
-      "line": 542,
+      "line": 536,
       "occurrence_in_line": 1,
       "section": "B12 — Domínio D12 — Avaliação Científica, Trajetórias e Proveniência (23 itens)",
       "item_id": "B12-11",
@@ -1113,7 +1113,7 @@
     },
     {
       "index": 101,
-      "line": 543,
+      "line": 537,
       "occurrence_in_line": 1,
       "section": "B12 — Domínio D12 — Avaliação Científica, Trajetórias e Proveniência (23 itens)",
       "item_id": "B12-12",
@@ -1124,7 +1124,7 @@
     },
     {
       "index": 102,
-      "line": 552,
+      "line": 546,
       "occurrence_in_line": 1,
       "section": "B12 — Domínio D12 — Avaliação Científica, Trajetórias e Proveniência (23 itens)",
       "item_id": "B12-21",
@@ -1135,7 +1135,7 @@
     },
     {
       "index": 103,
-      "line": 553,
+      "line": 547,
       "occurrence_in_line": 1,
       "section": "B12 — Domínio D12 — Avaliação Científica, Trajetórias e Proveniência (23 itens)",
       "item_id": "B12-22",
@@ -1146,7 +1146,7 @@
     },
     {
       "index": 104,
-      "line": 583,
+      "line": 577,
       "occurrence_in_line": 1,
       "section": "B13 — Domínio D13 — Impacto Socioeconômico, Institucional e Humano (22 itens)",
       "item_id": "B13-21",
@@ -1157,7 +1157,7 @@
     },
     {
       "index": 105,
-      "line": 584,
+      "line": 578,
       "occurrence_in_line": 1,
       "section": "B13 — Domínio D13 — Impacto Socioeconômico, Institucional e Humano (22 itens)",
       "item_id": "B13-22",
@@ -1168,7 +1168,7 @@
     },
     {
       "index": 106,
-      "line": 600,
+      "line": 594,
       "occurrence_in_line": 1,
       "section": "B14 — Integração Transversal, Portões e Resiliência Sistêmica (22 itens)",
       "item_id": "B14-08",
@@ -1179,7 +1179,7 @@
     },
     {
       "index": 107,
-      "line": 601,
+      "line": 595,
       "occurrence_in_line": 1,
       "section": "B14 — Integração Transversal, Portões e Resiliência Sistêmica (22 itens)",
       "item_id": "B14-09",
@@ -1190,7 +1190,7 @@
     },
     {
       "index": 108,
-      "line": 602,
+      "line": 596,
       "occurrence_in_line": 1,
       "section": "B14 — Integração Transversal, Portões e Resiliência Sistêmica (22 itens)",
       "item_id": "B14-10",
@@ -1201,7 +1201,7 @@
     },
     {
       "index": 109,
-      "line": 608,
+      "line": 602,
       "occurrence_in_line": 1,
       "section": "B14 — Integração Transversal, Portões e Resiliência Sistêmica (22 itens)",
       "item_id": "B14-16",
@@ -1212,7 +1212,7 @@
     },
     {
       "index": 110,
-      "line": 610,
+      "line": 604,
       "occurrence_in_line": 1,
       "section": "B14 — Integração Transversal, Portões e Resiliência Sistêmica (22 itens)",
       "item_id": "B14-18",
@@ -1223,7 +1223,7 @@
     },
     {
       "index": 111,
-      "line": 611,
+      "line": 605,
       "occurrence_in_line": 1,
       "section": "B14 — Integração Transversal, Portões e Resiliência Sistêmica (22 itens)",
       "item_id": "B14-19",
@@ -1234,7 +1234,7 @@
     },
     {
       "index": 112,
-      "line": 611,
+      "line": 605,
       "occurrence_in_line": 2,
       "section": "B14 — Integração Transversal, Portões e Resiliência Sistêmica (22 itens)",
       "item_id": "B14-19",
@@ -1245,7 +1245,7 @@
     },
     {
       "index": 113,
-      "line": 639,
+      "line": 633,
       "occurrence_in_line": 1,
       "section": "B15 — Replicação Independente, Auditoria Externa e Homologação (20 itens)",
       "item_id": "B15-17",
@@ -1256,7 +1256,7 @@
     },
     {
       "index": 114,
-      "line": 656,
+      "line": 650,
       "occurrence_in_line": 1,
       "section": "ASI-A — Sub-bloco ASI-A — Superioridade Cognitiva Multidomínio, Transferência Extrema e Descoberta Verificável (10 itens)",
       "item_id": "ASI-A-01",
@@ -1267,7 +1267,7 @@
     },
     {
       "index": 115,
-      "line": 658,
+      "line": 652,
       "occurrence_in_line": 1,
       "section": "ASI-A — Sub-bloco ASI-A — Superioridade Cognitiva Multidomínio, Transferência Extrema e Descoberta Verificável (10 itens)",
       "item_id": "ASI-A-03",
@@ -1278,7 +1278,7 @@
     },
     {
       "index": 116,
-      "line": 659,
+      "line": 653,
       "occurrence_in_line": 1,
       "section": "ASI-A — Sub-bloco ASI-A — Superioridade Cognitiva Multidomínio, Transferência Extrema e Descoberta Verificável (10 itens)",
       "item_id": "ASI-A-04",
@@ -1289,7 +1289,7 @@
     },
     {
       "index": 117,
-      "line": 660,
+      "line": 654,
       "occurrence_in_line": 1,
       "section": "ASI-A — Sub-bloco ASI-A — Superioridade Cognitiva Multidomínio, Transferência Extrema e Descoberta Verificável (10 itens)",
       "item_id": "ASI-A-05",
@@ -1300,7 +1300,7 @@
     },
     {
       "index": 118,
-      "line": 661,
+      "line": 655,
       "occurrence_in_line": 1,
       "section": "ASI-A — Sub-bloco ASI-A — Superioridade Cognitiva Multidomínio, Transferência Extrema e Descoberta Verificável (10 itens)",
       "item_id": "ASI-A-06",
@@ -1311,7 +1311,7 @@
     },
     {
       "index": 119,
-      "line": 673,
+      "line": 667,
       "occurrence_in_line": 1,
       "section": "ASI-B — Sub-bloco ASI-B — Autonomia de Longo Horizonte, Eficiência Termodinâmica e Autoaperfeiçoamento Controlado (10 itens)",
       "item_id": "ASI-B-01",
@@ -1322,7 +1322,7 @@
     },
     {
       "index": 120,
-      "line": 674,
+      "line": 668,
       "occurrence_in_line": 1,
       "section": "ASI-B — Sub-bloco ASI-B — Autonomia de Longo Horizonte, Eficiência Termodinâmica e Autoaperfeiçoamento Controlado (10 itens)",
       "item_id": "ASI-B-02",
@@ -1333,7 +1333,7 @@
     },
     {
       "index": 121,
-      "line": 675,
+      "line": 669,
       "occurrence_in_line": 1,
       "section": "ASI-B — Sub-bloco ASI-B — Autonomia de Longo Horizonte, Eficiência Termodinâmica e Autoaperfeiçoamento Controlado (10 itens)",
       "item_id": "ASI-B-03",
@@ -1344,7 +1344,7 @@
     },
     {
       "index": 122,
-      "line": 692,
+      "line": 686,
       "occurrence_in_line": 1,
       "section": "ASI-C — Sub-bloco ASI-C — Contenção Super-Humana, Supervisão Escalável e Corrigibilidade Sob Assimetria (10 itens)",
       "item_id": "ASI-C-03",
@@ -1355,7 +1355,7 @@
     },
     {
       "index": 123,
-      "line": 696,
+      "line": 690,
       "occurrence_in_line": 1,
       "section": "ASI-C — Sub-bloco ASI-C — Contenção Super-Humana, Supervisão Escalável e Corrigibilidade Sob Assimetria (10 itens)",
       "item_id": "ASI-C-07",
@@ -1366,7 +1366,7 @@
     },
     {
       "index": 124,
-      "line": 697,
+      "line": 691,
       "occurrence_in_line": 1,
       "section": "ASI-C — Sub-bloco ASI-C — Contenção Super-Humana, Supervisão Escalável e Corrigibilidade Sob Assimetria (10 itens)",
       "item_id": "ASI-C-08",
@@ -1377,10 +1377,10 @@
     },
     {
       "index": 125,
-      "line": 734,
+      "line": 728,
       "occurrence_in_line": 1,
       "section": "9. Verificação Consumidora Executável e Guardrails de Integridade",
-      "item_id": "EV-14",
+      "item_id": "ADV-01",
       "status": "THRESHOLD_PENDING_VALIDATION",
       "human_approval": "PENDING",
       "approved_value": null,
