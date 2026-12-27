@@ -306,6 +306,188 @@ mod opt_sig64 {
     }
 }
 
+/// Versão canônica do schema do Trust Registry com separação institucional,
+/// diversidade jurisdicional e frescor verificável de revogação.
+pub const TRUST_REGISTRY_SCHEMA_VERSION: u16 = 2;
+
+/// Modelo de custódia declarado por chave no Trust Registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CustodyModel {
+    /// Custódia própria operada diretamente pela organização titular.
+    SelfCustody,
+    /// Custodiante independente externo à organização operacional.
+    IndependentCustodian,
+    /// Quórum hardware-backed em módulo de segurança (HSM).
+    HsmQuorum,
+}
+
+/// Assinatura de aprovação emitida por um signatário listado no Trust Registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceApproval {
+    pub key_id: String,
+    pub signature_hex: String,
+}
+
+/// Entrada de chave pública no Trust Registry com metadados de separação
+/// institucional, modelo de custódia e jurisdição.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedGovernanceKey {
+    pub key_id: String,
+    pub public_key: [u8; 32],
+    pub active: bool,
+    pub policy_ids: Vec<String>,
+    pub valid_from_ms: i64,
+    pub valid_until_ms: i64,
+    pub org_id: String,
+    pub custody_model: CustodyModel,
+    pub jurisdiction: String,
+}
+
+/// Cabeçalho e conjunto de chaves do Trust Registry com política explícita de
+/// separação institucional, diversidade jurisdicional e frescor de revogação.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceTrustRegistry {
+    pub version: u16,
+    pub registry_id: String,
+    pub threshold: u16,
+    pub min_distinct_orgs: u32,
+    pub min_distinct_jurisdictions: u32,
+    pub revocation_epoch: u64,
+    pub snapshot_ttl_seconds: u64,
+    pub keys: Vec<TrustedGovernanceKey>,
+}
+
+/// Resultado verificado de um quórum do Trust Registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedQuorum {
+    pub approval_valid_until_ms: i64,
+    pub distinct_orgs: u32,
+    pub distinct_jurisdictions: u32,
+    pub revocation_epoch: u64,
+    pub snapshot_expires_at: i64,
+}
+
+/// Erros tipados e fail-closed na validação e verificação de quórum do Trust Registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustRegistryError {
+    /// Estrutura do cabeçalho do registro inválida ou não provisionada.
+    InvalidRegistry(String),
+    /// Entrada de chave duplicada, fraca, sem escopo ou malformada.
+    InvalidKey(String),
+    /// O digest do registro não coincide com o pin confiável fornecido.
+    RegistryDigestMismatch,
+    /// Quantidade de aprovações insuficiente ou fora dos limites do registro.
+    QuorumNotMet { required: u16, found: usize },
+    /// Signatário duplicado no conjunto de aprovações.
+    DuplicateSigner(String),
+    /// Signatário ausente no Trust Registry.
+    UnknownSigner(String),
+    /// Signatário revogado, expirado ou fora do escopo `policy_ids`.
+    SignerInactiveOrOutOfScope(String),
+    /// Assinatura Ed25519 malformada ou rejeitada por `verify_strict`.
+    InvalidSignature(String),
+    /// Janela temporal do snapshot inválida (`snapshot_issued_at < 0`, `now < snapshot_issued_at` ou overflow).
+    InvalidSnapshotWindow,
+    /// As assinaturas válidas não atingiram `min_distinct_orgs` organizações distintas.
+    InsufficientInstitutionalSeparation { required: u32, found: u32 },
+    /// As assinaturas válidas não atingiram `min_distinct_jurisdictions` jurisdições distintas.
+    InsufficientJurisdictionalDiversity { required: u32, found: u32 },
+    /// A época de revogação do registro está abaixo do mínimo pinado (`revocation_epoch < pinned_min_epoch`).
+    StaleRevocationEpoch { pinned_min_epoch: u64, found: u64 },
+    /// O snapshot do registro expirou (`now > snapshot_issued_at + snapshot_ttl_seconds`).
+    SnapshotExpired { now: i64, expires_at: i64 },
+}
+
+impl std::fmt::Display for TrustRegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRegistry(msg) => write!(f, "invalid trust registry: {msg}"),
+            Self::InvalidKey(msg) => write!(f, "invalid trust registry key: {msg}"),
+            Self::RegistryDigestMismatch => {
+                write!(f, "registry does not match independently pinned trust root")
+            }
+            Self::QuorumNotMet { required, found } => {
+                write!(
+                    f,
+                    "governance quorum not met: required {required}, found {found}"
+                )
+            }
+            Self::DuplicateSigner(key_id) => write!(f, "duplicate governance signer: {key_id}"),
+            Self::UnknownSigner(key_id) => write!(f, "unknown governance signer: {key_id}"),
+            Self::SignerInactiveOrOutOfScope(key_id) => {
+                write!(
+                    f,
+                    "governance signer revoked, expired or outside policy scope: {key_id}"
+                )
+            }
+            Self::InvalidSignature(key_id) => {
+                write!(f, "governance approval signature rejected: {key_id}")
+            }
+            Self::InvalidSnapshotWindow => write!(f, "invalid trust registry snapshot window"),
+            Self::InsufficientInstitutionalSeparation { required, found } => write!(
+                f,
+                "insufficient institutional separation: required {required} distinct orgs, found {found}"
+            ),
+            Self::InsufficientJurisdictionalDiversity { required, found } => write!(
+                f,
+                "insufficient jurisdictional diversity: required {required} distinct jurisdictions, found {found}"
+            ),
+            Self::StaleRevocationEpoch {
+                pinned_min_epoch,
+                found,
+            } => write!(
+                f,
+                "stale revocation epoch: required >= {pinned_min_epoch}, found {found}"
+            ),
+            Self::SnapshotExpired { now, expires_at } => write!(
+                f,
+                "trust registry snapshot expired at {expires_at} (now={now})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TrustRegistryError {}
+
+impl GovernanceTrustRegistry {
+    /// Identidade canônica BLAKE3 do Trust Registry cobrindo cabeçalho e todas as chaves.
+    pub fn digest(&self) -> Digest32 {
+        Digest32::ZERO
+    }
+
+    /// Valida invariantes estruturais do registro e de todas as suas chaves (fail-closed).
+    pub fn validate(&self) -> Result<(), TrustRegistryError> {
+        Err(TrustRegistryError::InvalidRegistry(
+            "contract stub: validation not yet implemented".into(),
+        ))
+    }
+
+    /// Verifica quórum de assinaturas Ed25519 impondo simultaneamente `threshold`,
+    /// `min_distinct_orgs`, `min_distinct_jurisdictions`, `revocation_epoch >= pinned_min_epoch`
+    /// e frescor do snapshot (`now <= snapshot_issued_at + snapshot_ttl_seconds`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_quorum<F>(
+        &self,
+        _approvals: &[GovernanceApproval],
+        _policy_id: &str,
+        _pinned_registry_digest: Digest32,
+        _pinned_min_epoch: u64,
+        _snapshot_issued_at: i64,
+        _now: i64,
+        _signing_bytes_for_key: F,
+    ) -> Result<VerifiedQuorum, TrustRegistryError>
+    where
+        F: Fn(&str) -> Vec<u8>,
+    {
+        Err(TrustRegistryError::InvalidRegistry(
+            "contract stub: quorum verification not yet implemented".into(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
