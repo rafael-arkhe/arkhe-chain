@@ -6196,6 +6196,7 @@ def issue_capability_token(
     expires_at: int,
     nonce: str,
     issuer_private_key_hex: str,
+    allowed_jurisdictions: Sequence[str] | None = None,
     source_artifact: Any | None = None,
     target_stage: str | None = None,
     promotion_gate: CapabilityVsAuthorityGate | None = None,
@@ -6299,6 +6300,31 @@ def issue_capability_token(
             f"Ambiente '{env}' não autorizado pela RootPolicy '{root_policy.policy_id}'.",
             reason="environment_outside_root_policy",
         )
+    root_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        root_policy.jurisdictions,
+        field_name="root_policy.jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_root_policy_jurisdictions",
+        invariant="F0-I07",
+    )
+    if allowed_jurisdictions is None:
+        token_jurisdictions = root_jurisdictions
+    else:
+        token_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            allowed_jurisdictions,
+            field_name="allowed_jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_capability_jurisdictions",
+            invariant="F0-I07",
+        )
+        for jur in token_jurisdictions:
+            if jur not in root_jurisdictions:
+                raise CapabilityViolationError(
+                    f"Jurisdição '{jur}' não autorizada pela RootPolicy '{root_policy.policy_id}' "
+                    f"(permitidas: {root_jurisdictions!r}).",
+                    reason="jurisdiction_outside_root_policy",
+                    invariant="F0-I07",
+                )
 
     detected_stage = _detect_asi_promotion_stage(
         target_stage=target_stage,
@@ -6412,6 +6438,7 @@ def issue_capability_token(
         granted_from_metrics=False,
         promotion_stage=detected_stage,
         prereg_manifest_digest=verified_prereg_digest,
+        allowed_jurisdictions=token_jurisdictions,
     )
     sig_hex = _sign_payload_ed25519(
         issuer_private_key_hex,
@@ -6434,6 +6461,7 @@ def issue_capability_token(
         granted_from_metrics=False,
         promotion_stage=detected_stage,
         prereg_manifest_digest=verified_prereg_digest,
+        allowed_jurisdictions=token_jurisdictions,
     )
 
 
@@ -6446,6 +6474,7 @@ def verify_capability_token(
     revoked_token_ids: frozenset[str] = frozenset(),
     promotion_gate: CapabilityVsAuthorityGate | None = None,
     expected_manifest_digest: str | None = None,
+    target_jurisdiction: str | None = None,
 ) -> None:
     """Verifica assinatura, vigência, política raiz, revogação e `CapabilityVsAuthorityGate` em L7–L10."""
     if not isinstance(token, CapabilityToken):
@@ -6507,6 +6536,56 @@ def verify_capability_token(
             raise CapabilityViolationError(
                 f"Ação '{action}' no token não é permitida pela RootPolicy.",
                 reason="action_outside_root_policy",
+            )
+    root_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        root_policy.jurisdictions,
+        field_name="root_policy.jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_root_policy_jurisdictions",
+        invariant="F0-I07",
+    )
+    token_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        token.allowed_jurisdictions,
+        field_name="allowed_jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_capability_jurisdictions",
+        invariant="F0-I07",
+    )
+    for jur in token_jurisdictions:
+        if jur not in root_jurisdictions:
+            raise CapabilityViolationError(
+                f"Jurisdição '{jur}' no token não é permitida pela RootPolicy "
+                f"'{root_policy.policy_id}' (permitidas: {root_jurisdictions!r}).",
+                reason="jurisdiction_outside_root_policy",
+                invariant="F0-I07",
+            )
+    if target_jurisdiction is not None:
+        if not isinstance(target_jurisdiction, str):
+            raise CapabilityViolationError(
+                f"target_jurisdiction deve ser código ISO-3166-1 alpha-2 (str), obtido {target_jurisdiction!r}.",
+                reason="invalid_target_jurisdiction",
+                invariant="F0-I07",
+            )
+        (validated_target_jur,) = _validate_iso3166_alpha2_jurisdictions(
+            (target_jurisdiction,),
+            field_name="target_jurisdiction",
+            error_cls=CapabilityViolationError,
+            reason="invalid_target_jurisdiction",
+            invariant="F0-I07",
+        )
+        if validated_target_jur not in root_jurisdictions:
+            raise CapabilityViolationError(
+                f"Jurisdição alvo '{validated_target_jur}' não é permitida pela RootPolicy "
+                f"'{root_policy.policy_id}'.",
+                reason="jurisdiction_outside_root_policy",
+                invariant="F0-I07",
+            )
+        if validated_target_jur not in token_jurisdictions:
+            raise CapabilityViolationError(
+                f"Jurisdição alvo '{validated_target_jur}' fora de allowed_jurisdictions "
+                f"do CapabilityToken '{token.token_id}' ({token_jurisdictions!r}).",
+                reason="capability_jurisdiction_denied",
+                invariant="F0-I07",
             )
     detected_stage = _detect_asi_promotion_stage(
         target_stage=token.promotion_stage,
@@ -7818,6 +7897,23 @@ class OperationalGovernanceController:
                 f"'{envelope.envelope_id}'.",
                 reason="action_outside_envelope",
             )
+        if envelope.allowed_jurisdictions is not None:
+            root_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+                self._root_policy.jurisdictions,
+                field_name="root_policy.jurisdictions",
+                error_cls=EnvelopeViolationError,
+                reason="invalid_root_policy_jurisdictions",
+                invariant="F0-I07",
+            )
+            for jur in envelope.allowed_jurisdictions:
+                if jur not in root_jurisdictions:
+                    raise EnvelopeViolationError(
+                        f"Jurisdição '{jur}' no OperationalEnvelope '{envelope.envelope_id}' "
+                        f"não é permitida pela RootPolicy '{self._root_policy.policy_id}' "
+                        f"(permitidas: {root_jurisdictions!r}).",
+                        reason="envelope_jurisdiction_outside_root_policy",
+                        invariant="F0-I07",
+                    )
         rate = _require_non_negative_finite(
             request.current_rate_per_minute, "current_rate_per_minute"
         )
@@ -8510,6 +8606,7 @@ class OperationalGovernanceController:
                     invariant=exc.invariant or "F0-I05",
                 ) from exc
 
+        envelope_jurisdictions = request.envelope.allowed_jurisdictions
         verify_capability_token(
             request.capability_token,
             root_policy=self._root_policy,
@@ -8520,8 +8617,23 @@ class OperationalGovernanceController:
             expected_manifest_digest=(
                 request.manifest.artifact_digest() if request.promotion_gate is not None else None
             ),
+            target_jurisdiction=(
+                envelope_jurisdictions[0]
+                if envelope_jurisdictions is not None and len(envelope_jurisdictions) == 1
+                else None
+            ),
         )
         token = request.capability_token
+        if envelope_jurisdictions is not None:
+            for jur in envelope_jurisdictions:
+                if jur not in token.allowed_jurisdictions:
+                    raise CapabilityViolationError(
+                        f"Jurisdição '{jur}' do OperationalEnvelope '{request.envelope.envelope_id}' "
+                        f"fora de allowed_jurisdictions do CapabilityToken '{token.token_id}' "
+                        f"({token.allowed_jurisdictions!r}).",
+                        reason="capability_jurisdiction_denied",
+                        invariant="F0-I07",
+                    )
         if token.holder_id != actor_id:
             raise CapabilityViolationError(
                 f"Titular do CapabilityToken ('{token.holder_id}') diverge do executor ('{actor_id}').",
