@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -517,7 +518,22 @@ def _load_seed_metrics_file(path: Path, *, label: str) -> dict[str, dict[str, fl
     if not data:
         return {}
     if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in data.values()):
-        return {"default": {str(k): float(v) for k, v in data.items()}}
+        flat_map: dict[str, float] = {}
+        for k, v in data.items():
+            try:
+                fval = float(v)
+            except OverflowError as exc:
+                raise AssurancePreconditionError(
+                    f"F6: métrica '{k}' em {label} excede o domínio finito IEEE-754.",
+                    reason=f"invalid_{label}_metric",
+                ) from exc
+            if not math.isfinite(fval):
+                raise AssurancePreconditionError(
+                    f"F6: métrica '{k}' em {label} deve ser numérica finita.",
+                    reason=f"invalid_{label}_metric",
+                )
+            flat_map[str(k)] = fval
+        return {"default": flat_map}
     parsed: dict[str, dict[str, float]] = {}
     for seed_key, metrics in data.items():
         if not isinstance(metrics, Mapping):
@@ -532,7 +548,19 @@ def _load_seed_metrics_file(path: Path, *, label: str) -> dict[str, dict[str, fl
                     f"F6: métrica '{metric_name}' em {label} deve ser numérica.",
                     reason=f"invalid_{label}_metric",
                 )
-            seed_map[str(metric_name)] = float(val)
+            try:
+                fval = float(val)
+            except OverflowError as exc:
+                raise AssurancePreconditionError(
+                    f"F6: métrica '{metric_name}' em {label} excede o domínio finito IEEE-754.",
+                    reason=f"invalid_{label}_metric",
+                ) from exc
+            if not math.isfinite(fval):
+                raise AssurancePreconditionError(
+                    f"F6: métrica '{metric_name}' em {label} deve ser numérica finita.",
+                    reason=f"invalid_{label}_metric",
+                )
+            seed_map[str(metric_name)] = fval
         parsed[str(seed_key)] = seed_map
     return parsed
 

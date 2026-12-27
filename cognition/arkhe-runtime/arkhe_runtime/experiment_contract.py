@@ -838,6 +838,17 @@ def strict_json_loads(raw: str) -> Any:
             invariant="F0-I03",
         )
 
+    def _parse_strict_finite_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ExperimentContractError(
+                "Literal numérico JSON não finito (overflow IEEE-754) proibido sob disciplina F0.1: "
+                f"{token!r}",
+                reason="invalid_jcs_non_finite_number",
+                invariant="F0-I03",
+            )
+        return val
+
     def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         seen_raw_keys: set[str] = set()
@@ -864,6 +875,7 @@ def strict_json_loads(raw: str) -> Any:
         parsed = json.loads(
             raw,
             parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_strict_finite_float,
             object_pairs_hook=_strict_object_pairs_hook,
         )
     except ExperimentContractError:

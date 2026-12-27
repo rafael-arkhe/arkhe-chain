@@ -4656,5 +4656,3 @@ def test_strict_json_loaders_reject_ieee754_float_overflow_f01(tmp_path: Path) -
             _loads_ood_prereg_json_strict(payload, path=dummy_path)
         assert exc_ood.value.reason == OOD_PREREG_INVALID_FILE_REASON
         assert "invalid_jcs_non_finite_number" in str(exc_ood.value)
-
-

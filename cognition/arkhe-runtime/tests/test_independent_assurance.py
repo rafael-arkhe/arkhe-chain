@@ -10153,12 +10153,16 @@ def test_blind_replication_cli_rejects_non_finite_json_constants(tmp_path) -> No
         for bad_val in (float("inf"), float("-inf"), float("nan")):
             cli_mod._load_json_object = lambda _path, *, label: {"ood_score": bad_val}  # noqa: ARG005
             with pytest.raises(AssurancePreconditionError) as exc_def_flat:
-                cli_mod._load_seed_metrics_file(Path(tmp_path) / "unused.json", label="reference_metrics")
+                cli_mod._load_seed_metrics_file(
+                    Path(tmp_path) / "unused.json", label="reference_metrics"
+                )
             assert exc_def_flat.value.reason == "invalid_reference_metrics_metric"
 
             cli_mod._load_json_object = lambda _path, *, label: {"seed_1": {"ood_score": bad_val}}  # noqa: ARG005
             with pytest.raises(AssurancePreconditionError) as exc_def_nested:
-                cli_mod._load_seed_metrics_file(Path(tmp_path) / "unused.json", label="reference_metrics")
+                cli_mod._load_seed_metrics_file(
+                    Path(tmp_path) / "unused.json", label="reference_metrics"
+                )
             assert exc_def_nested.value.reason == "invalid_reference_metrics_metric"
     finally:
         cli_mod._load_json_object = original_loader
