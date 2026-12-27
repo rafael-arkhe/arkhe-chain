@@ -42,15 +42,15 @@ from arkhe_runtime.ledger_v0616 import (
     AuthorityTrustStore,
     EpistemicPromotionStatus,
     FaultInjectedError,
-    FaultInjectionOutcome,
+    FaultRecoveryStatus,
     IntegrityError,
     KernelFileLock,
     LedgerV0616,
     MultiKernelFileLock,
     NCA001AdapterProtocol,
-    NCA001GateReport,
     NCA001GateStatus,
     NCA001LedgerAdapter,
+    NCA001SignedGateReport,
     PrincipalSigner,
     ProjectionV0616,
     activate_reserved_ledger,
@@ -180,10 +180,10 @@ def _mp_same_hypothesis_race_worker(
 # ---------------------------------------------------------------------------
 
 
-def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultInjectionOutcome]:
+def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultRecoveryStatus]:
     """Executa injeção de falha em TODAS as 16 fronteiras de persistência.
 
-    Garante `Recovery(f) ∈ {FaultInjectionOutcome.CONSISTENT, FaultInjectionOutcome.FAIL_CLOSED}`:
+    Garante `Recovery(f) ∈ {FaultRecoveryStatus.CONSISTENT, FaultRecoveryStatus.FAIL_CLOSED}`:
       - 6 fronteiras de `quarantine_and_recover_segment`
       - 5 fronteiras de `resume_from_recovery` (4 fases + crash entre publish e journal)
       - 5 fronteiras de `_run_tx` (`AFTER_TX_INTENT`, `DURING_APPEND_PARTIAL_WRITE`,
@@ -197,7 +197,7 @@ def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultInjectionOutcome
     )
     anc.initialize_empty_registry()
 
-    outcomes: dict[str, FaultInjectionOutcome] = {}
+    outcomes: dict[str, FaultRecoveryStatus] = {}
 
     # 1. Recovery (6 fronteiras)
     rec_points = (
@@ -231,7 +231,7 @@ def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultInjectionOutcome
         assert not os.path.exists(recovery_op_journal_path(r_p))
         ro = LedgerV0616(r_p, anc).verify_integrity_read_only()
         assert ro["verified"] is True and ro["anchor_status"] == "PENDING"
-        outcomes[f"recovery:{fp}"] = FaultInjectionOutcome.CONSISTENT
+        outcomes[f"recovery:{fp}"] = FaultRecoveryStatus.CONSISTENT
 
     # 2. Approval (4 fases padrão + 1 crash entre publish do sidecar e atualização do journal)
     ap_points = (
@@ -264,7 +264,7 @@ def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultInjectionOutcome
             "c2", "H-FM-AP2", "CREATE", "POST_RECOVERY", signer=signers["orchestrator"]
         )
         assert led_r.verify_writable_state()["event_count"] == 2
-        outcomes[f"approval:{fp}"] = FaultInjectionOutcome.CONSISTENT
+        outcomes[f"approval:{fp}"] = FaultRecoveryStatus.CONSISTENT
 
     # 2b. Approval crash entre write_atomic_exclusive_link(ap_p) e atualização do journal para APPROVAL_PUBLISHED
     brb_src = os.path.join(work_dir, "fm_ap_between_pub_and_journal.jsonl")
@@ -293,7 +293,7 @@ def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultInjectionOutcome
     assert _expect_err(lambda: LedgerV0616(brb_r, anc).verify_writable_state())
     LedgerV0616(brb_r, anc).resume_from_recovery(signers["approver"], True)
     assert LedgerV0616(brb_r, anc).verify_writable_state()["anchor_status"] == "APPROVED"
-    outcomes["approval:BETWEEN_PUBLISH_AND_JOURNAL_UPDATE"] = FaultInjectionOutcome.CONSISTENT
+    outcomes["approval:BETWEEN_PUBLISH_AND_JOURNAL_UPDATE"] = FaultRecoveryStatus.CONSISTENT
 
     # 3. Transações `_run_tx` (5 fronteiras)
     tx_points = (
@@ -325,7 +325,7 @@ def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultInjectionOutcome
                 lambda: led_tx.reconcile_in_flight_tx(),
                 substr="TX_CORRUPT_TAIL_REQUIRES_QUARANTINE_RECOVERY",
             )
-            outcomes[f"tx:{fp}"] = FaultInjectionOutcome.FAIL_CLOSED
+            outcomes[f"tx:{fp}"] = FaultRecoveryStatus.FAIL_CLOSED
             # Além disso, quarentena + aprovação humana restaura integridade plena
             q_tx, r_tx = tx_p + ".quar", tx_p + ".rec"
             mf_tx = quarantine_and_recover_segment(tx_p, q_tx, r_tx, anc)
@@ -341,10 +341,10 @@ def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultInjectionOutcome
             }
             audit_tx = led_tx.verify_writable_state()
             assert audit_tx["verified"] is True
-            outcomes[f"tx:{fp}"] = FaultInjectionOutcome.CONSISTENT
+            outcomes[f"tx:{fp}"] = FaultRecoveryStatus.CONSISTENT
 
     assert len(outcomes) == 16
-    assert all(isinstance(v, FaultInjectionOutcome) for v in outcomes.values())
+    assert all(isinstance(v, FaultRecoveryStatus) for v in outcomes.values())
     return outcomes
 
 
@@ -355,7 +355,7 @@ def run_fault_injection_matrix(work_dir: str) -> dict[str, FaultInjectionOutcome
 
 def run_h173_to_h184_battery(
     work_dir: str,
-) -> tuple[dict[str, bool], dict[str, FaultInjectionOutcome]]:
+) -> tuple[dict[str, bool], dict[str, FaultRecoveryStatus]]:
     """Executa integralmente os 12 checks `H-173..H-184` sobre `LedgerV0616` real."""
     os.makedirs(work_dir, exist_ok=True)
     signers, ts = _make_real_pki()
@@ -854,10 +854,10 @@ def run_h173_to_h184_battery(
     results["H-183"] = (
         len(fault_outcomes) == 16
         and all(
-            v in {FaultInjectionOutcome.CONSISTENT, FaultInjectionOutcome.FAIL_CLOSED}
+            v in {FaultRecoveryStatus.CONSISTENT, FaultRecoveryStatus.FAIL_CLOSED}
             for v in fault_outcomes.values()
         )
-        and fault_outcomes["tx:DURING_APPEND_PARTIAL_WRITE"] is FaultInjectionOutcome.FAIL_CLOSED
+        and fault_outcomes["tx:DURING_APPEND_PARTIAL_WRITE"] is FaultRecoveryStatus.FAIL_CLOSED
     )
 
     # H-184: Guarda epistêmico de promoção (ALL_P0_RESOLVED / HOMOLOGATED / FROZEN bloqueados se incompleto)
@@ -869,7 +869,7 @@ def run_h173_to_h184_battery(
 
     blocks_partial = all(
         _expect_err(
-            lambda st=status: NCA001GateReport(
+            lambda st=status: NCA001SignedGateReport(
                 gates=partial_g3_gates,
                 h173_h184_results=all_pass_h,
                 fault_injection_outcomes=fault_outcomes,
@@ -880,7 +880,7 @@ def run_h173_to_h184_battery(
         for status in RESTRICTED_PROMOTION_STATUSES
     )
     blocks_not_exec = _expect_err(
-        lambda: NCA001GateReport(
+        lambda: NCA001SignedGateReport(
             gates=not_exec_g7_gates,
             h173_h184_results=all_pass_h,
             fault_injection_outcomes=fault_outcomes,
@@ -889,7 +889,7 @@ def run_h173_to_h184_battery(
         substr="EPISTEMIC_PROMOTION_BLOCKED_INCOMPLETE_GATES_OR_CHECKS",
     )
     blocks_h_fail = _expect_err(
-        lambda: NCA001GateReport(
+        lambda: NCA001SignedGateReport(
             gates=all_pass_gates,
             h173_h184_results=one_fail_h,
             fault_injection_outcomes=fault_outcomes,
@@ -898,7 +898,7 @@ def run_h173_to_h184_battery(
         substr="EPISTEMIC_PROMOTION_BLOCKED_INCOMPLETE_GATES_OR_CHECKS",
     )
     allows_honest_partial = (
-        NCA001GateReport(
+        NCA001SignedGateReport(
             gates=partial_g3_gates,
             h173_h184_results=all_pass_h,
             fault_injection_outcomes=fault_outcomes,
@@ -907,7 +907,7 @@ def run_h173_to_h184_battery(
         is False
     )
     allows_full_green = (
-        NCA001GateReport(
+        NCA001SignedGateReport(
             gates=all_pass_gates,
             h173_h184_results=all_pass_h,
             fault_injection_outcomes=fault_outcomes,
@@ -940,14 +940,12 @@ def test_fault_injection_matrix_all_persistence_boundaries_consistent_or_fail_cl
     assert len(outcomes) == 16
     for boundary, outcome in outcomes.items():
         assert outcome in {
-            FaultInjectionOutcome.CONSISTENT,
-            FaultInjectionOutcome.FAIL_CLOSED,
+            FaultRecoveryStatus.CONSISTENT,
+            FaultRecoveryStatus.FAIL_CLOSED,
         }, f"Fronteira {boundary} retornou estado inválido: {outcome}"
-    assert outcomes["tx:DURING_APPEND_PARTIAL_WRITE"] is FaultInjectionOutcome.FAIL_CLOSED
-    assert outcomes["recovery:AFTER_ANCHOR_COMMITTED"] is FaultInjectionOutcome.CONSISTENT
-    assert (
-        outcomes["approval:BETWEEN_PUBLISH_AND_JOURNAL_UPDATE"] is FaultInjectionOutcome.CONSISTENT
-    )
+    assert outcomes["tx:DURING_APPEND_PARTIAL_WRITE"] is FaultRecoveryStatus.FAIL_CLOSED
+    assert outcomes["recovery:AFTER_ANCHOR_COMMITTED"] is FaultRecoveryStatus.CONSISTENT
+    assert outcomes["approval:BETWEEN_PUBLISH_AND_JOURNAL_UPDATE"] is FaultRecoveryStatus.CONSISTENT
 
 
 def test_windows_posix_matrix_explicit_partial_and_nfs_rejection(tmp_path: Path) -> None:

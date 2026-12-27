@@ -5,7 +5,7 @@ Conecta `LedgerV0616`, `AnchorAuthorityService`, `AuthorityTrustStore` (Ed25519)
   - Executar um ciclo controlado do experimento `NCA-001` (Gate `G7`, sem mocks).
   - Avaliar a matriz de travas POSIX/Windows sem mascarar ausência de Windows com skip
     silencioso (`G3=PARTIAL` explícito quando Windows não rodou) e rejeitar NFS fail-closed.
-  - Emitir e verificar relatório `NCA001GateReport` assinado em Ed25519 com `SHA-256` e
+  - Emitir e verificar relatório `NCA001SignedGateReport` assinado em Ed25519 com `SHA-256` e
     gerar `MANIFEST.sha256` reproduzível das evidências `v0.6.17` (Gate `G8`).
 """
 
@@ -25,10 +25,10 @@ from .contracts import (
     NCA001_REPORT_SIGN_DOMAIN,
     POLICY_VERSION,
     EpistemicPromotionStatus,
-    FaultInjectionOutcome,
+    FaultRecoveryStatus,
     IntegrityError,
-    NCA001GateReport,
     NCA001GateStatus,
+    NCA001SignedGateReport,
     PrincipalSignerProtocol,
 )
 from .crypto_and_locks_v0616 import (
@@ -174,7 +174,7 @@ def verify_signed_nca001_report(
     report_doc: dict[str, Any],
     trust_store: AuthorityTrustStore,
 ) -> str:
-    """Verifica `report_sha256` e assinatura Ed25519 de um relatório `NCA001GateReport`."""
+    """Verifica `report_sha256` e assinatura Ed25519 de um relatório `NCA001SignedGateReport`."""
     if not isinstance(report_doc, dict):
         raise IntegrityError("NCA001_REPORT_MUST_BE_DICT")
     if report_doc.get("schema") != NCA001_GATE_REPORT_SCHEMA:
@@ -207,13 +207,13 @@ def verify_signed_nca001_report(
         raise IntegrityError("NCA001_REPORT_SHA256_MISMATCH")
 
     # Reinstancia contrato para enforçar invariantes epistêmicas na leitura também
-    NCA001GateReport(
+    NCA001SignedGateReport(
         gates={g: NCA001GateStatus(unsigned_payload["gates"][g]) for g in NCA001_GATE_IDS},
         h173_h184_results={
             c: unsigned_payload["h173_h184_results"][c] for c in H173_H184_CHECK_IDS
         },
         fault_injection_outcomes={
-            k: FaultInjectionOutcome(v)
+            k: FaultRecoveryStatus(v)
             for k, v in unsigned_payload["fault_injection_outcomes"].items()
         },
         promotion_status=EpistemicPromotionStatus(unsigned_payload["promotion_status"]),
@@ -439,13 +439,13 @@ class NCA001LedgerAdapter:
         self,
         gates: dict[str, NCA001GateStatus],
         h173_h184_results: dict[str, bool],
-        fault_injection_outcomes: dict[str, FaultInjectionOutcome],
+        fault_injection_outcomes: dict[str, FaultRecoveryStatus],
         platform_matrix: dict[str, str],
         gate_details: dict[str, str],
         signer: PrincipalSignerProtocol,
         output_dir: str,
         requested_promotion: EpistemicPromotionStatus | None = None,
-    ) -> tuple[NCA001GateReport, str, str]:
+    ) -> tuple[NCA001SignedGateReport, str, str]:
         """Constrói, assina em Ed25519, persiste em SHA-256 e gera `MANIFEST.sha256`."""
         os.makedirs(output_dir, exist_ok=True)
         all_gates_pass = all(gates.get(g) is NCA001GateStatus.PASS for g in NCA001_GATE_IDS)
@@ -461,7 +461,7 @@ class NCA001LedgerAdapter:
         else:
             promo = EpistemicPromotionStatus.BLOCKED_INCOMPLETE_GATES
 
-        unsigned = NCA001GateReport(
+        unsigned = NCA001SignedGateReport(
             gates=gates,
             h173_h184_results=h173_h184_results,
             fault_injection_outcomes=fault_injection_outcomes,
@@ -474,7 +474,7 @@ class NCA001LedgerAdapter:
         signed_payload = {**unsigned_payload, "report_sha256": report_sha}
         sig_hex = signer.sign_obj(NCA001_REPORT_SIGN_DOMAIN, signed_payload)
 
-        signed_report = NCA001GateReport(
+        signed_report = NCA001SignedGateReport(
             gates=gates,
             h173_h184_results=h173_h184_results,
             fault_injection_outcomes=fault_injection_outcomes,

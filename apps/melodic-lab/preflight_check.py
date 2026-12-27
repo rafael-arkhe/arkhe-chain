@@ -15,10 +15,25 @@ Uso:
 
 import argparse
 import hashlib
-import json
 import re
 import sys
 from pathlib import Path
+
+try:
+    from arkhe_melodic_pipeline import (
+        canonical,
+        is_strict_finite_number,
+        loads_strict_json,
+    )
+except ImportError:
+    _melodic_lab_dir = str(Path(__file__).resolve().parent)
+    if _melodic_lab_dir not in sys.path:
+        sys.path.insert(0, _melodic_lab_dir)
+    from arkhe_melodic_pipeline import (
+        canonical,
+        is_strict_finite_number,
+        loads_strict_json,
+    )
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -33,11 +48,6 @@ def sha256_file(path):
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def canonicalize(obj):
-    """Canonicalização simples (compatível com o corpo sem anchor/c2pa/report_hash)."""
-    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def check_audio(label, expected, actual):
@@ -73,7 +83,11 @@ def main():
     args = parser.parse_args()
 
     try:
-        raw = json.loads(args.report.read_bytes())
+        raw_bytes = args.report.read_bytes()
+        raw_text = raw_bytes.decode("utf-8")
+        raw = loads_strict_json(raw_text)
+        if not isinstance(raw, dict):
+            raise ValueError(f"Raiz JSON deve ser objeto, recebido: {type(raw).__name__}")
     except Exception as e:
         print(f"[FAIL] JSON inválido: {e}")
         return 2
@@ -108,7 +122,7 @@ def main():
 
     # Recompute sobre corpo sem anchor/c2pa/report_hash
     body = {k: v for k, v in raw.items() if k not in ("anchor", "c2pa", "report_hash")}
-    computed = hashlib.sha256(canonicalize(body).encode()).hexdigest()
+    computed = hashlib.sha256(canonical(body).encode("utf-8")).hexdigest()
     if computed == claimed:
         print(f"[OK] report_hash == sha256(canonical(corpo)): {computed[:16]}…")
         checks.append(True)
@@ -207,7 +221,7 @@ def main():
     score = raw.get("similarity", {}).get("melodic", {}).get("similarity", {}).get("score")
     if score is None:
         score = raw.get("similarity", {}).get("score")
-    if isinstance(score, (int, float)) and 0 <= score <= 1:
+    if is_strict_finite_number(score) and 0 <= score <= 1:
         print(f"[OK] similarity.score entre 0 e 1: {score}")
         checks.append(True)
     else:

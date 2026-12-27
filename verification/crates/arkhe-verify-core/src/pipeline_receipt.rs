@@ -23,6 +23,7 @@ pub const EXECUTION_RECEIPT_ENVELOPE_DOMAIN: &[u8] = b"AKG:RUNTIME:RECEIPT:v1\0"
 
 /// Bundle of causally linked envelopes persisted during a governed AGI run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgiPipelineReceiptBundle {
     pub intent_digest: Digest32,
     pub policy_digest: Digest32,
@@ -35,6 +36,7 @@ pub struct AgiPipelineReceiptBundle {
 
 /// Deterministic verification report returned by [`verify_agi_pipeline_receipt`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedAgiPipelineReceipt {
     pub intent_digest: Digest32,
     pub policy_digest: Digest32,
@@ -193,5 +195,25 @@ mod tests {
         let mut broken_chain = sample_bundle();
         broken_chain.execution_receipt.causal_parents.clear();
         assert!(verify_agi_pipeline_receipt(&broken_chain).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_fields_on_pipeline_receipt_structs() {
+        let bundle = sample_bundle();
+        let verified = verify_agi_pipeline_receipt(&bundle).expect("valid chain");
+
+        let mut bundle_json = serde_json::to_value(&bundle).expect("serialize bundle");
+        bundle_json
+            .as_object_mut()
+            .expect("json object")
+            .insert("campo_desconhecido".to_string(), serde_json::json!(true));
+        assert!(serde_json::from_value::<AgiPipelineReceiptBundle>(bundle_json).is_err());
+
+        let mut verified_json = serde_json::to_value(&verified).expect("serialize verified");
+        verified_json
+            .as_object_mut()
+            .expect("json object")
+            .insert("campo_desconhecido".to_string(), serde_json::json!(true));
+        assert!(serde_json::from_value::<VerifiedAgiPipelineReceipt>(verified_json).is_err());
     }
 }

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 # ---------------------------------------------------------------------------
 # Constantes de política, escopo e schemas canônicos (v0.6.16)
@@ -31,9 +31,6 @@ APPROVAL_SCHEMA = "aaca-recovery-approval-v0.6.16"
 RECOVERY_OP_SCHEMA = "aaca-recovery-op-journal-v0.6.16"
 APPROVAL_OP_SCHEMA = "aaca-approval-op-journal-v0.6.16"
 TX_INTENT_SCHEMA = "aaca-tx-intent-journal-v0.6.16"
-NCA001_GATE_REPORT_SCHEMA = "aaca-nca001-gate-report-v0.6.17"
-
-NCA001_GATE_IDS: tuple[str, ...] = ("G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8")
 H173_H184_CHECK_IDS: tuple[str, ...] = tuple(f"H-{idx}" for idx in range(173, 185))
 
 VALID_ROLES = frozenset(
@@ -72,6 +69,15 @@ ANCHOR_STATUSES = frozenset(
     }
 )
 BRANCH_B_RESUMABLE_APPROVAL_PHASES = frozenset({"JOURNAL_RECORDED", "APPROVAL_PUBLISHED"})
+
+FAULT_RECOVERY_OUTCOMES: frozenset[str] = frozenset({"CONSISTENT", "FAIL_CLOSED"})
+NCA001_GATE_IDS: frozenset[str] = frozenset({"G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8"})
+NCA001_GATE_VERDICTS: frozenset[str] = frozenset({"PASS", "FAIL"})
+NCA001_GATE_REPORT_SCHEMA = "aaca-nca001-gate-report-v0.6.17"
+NCA001_DEFAULT_EPISTEMIC_BOUNDARY = (
+    "LEDGER_V0617_PHASE1_ADVERSARIAL_ONLY | NCA001_DRAFT_NOT_PREREGISTERED | "
+    "G7_FAIL_PENDING_NCA001_INTEGRATION | AGI_NOT_DEMONSTRATED"
+)
 
 EVENT_COMMON_KEYS: frozenset[str] = frozenset(
     {
@@ -159,7 +165,7 @@ class NCA001GateStatus(str, Enum):
     PARTIAL = "PARTIAL"
 
 
-class FaultInjectionOutcome(str, Enum):
+class FaultRecoveryStatus(str, Enum):
     """Resultado permitido de recuperação sob injeção de falha: Recovery(f) ∈ {CONSISTENT, FAIL_CLOSED}."""
 
     CONSISTENT = "CONSISTENT"
@@ -186,8 +192,8 @@ RESTRICTED_PROMOTION_STATUSES: frozenset[EpistemicPromotionStatus] = frozenset(
 
 
 @dataclass(frozen=True)
-class NCA001GateReport:
-    """Relatório tipado e fail-closed dos gates G1..G8 do NCA-001 e checks H-173..H-184.
+class NCA001SignedGateReport:
+    """Relatório tipado, assinado em Ed25519 e fail-closed dos gates G1..G8 do NCA-001 e checks H-173..H-184.
 
     Bloqueia estruturalmente a emissão de `ALL_P0_RESOLVED`, `HOMOLOGATED` ou `FROZEN`
     enquanto qualquer gate `G1..G8` não estiver em `PASS` ou qualquer check `H-173..H-184`
@@ -196,7 +202,7 @@ class NCA001GateReport:
 
     gates: dict[str, NCA001GateStatus]
     h173_h184_results: dict[str, bool]
-    fault_injection_outcomes: dict[str, FaultInjectionOutcome]
+    fault_injection_outcomes: dict[str, FaultRecoveryStatus]
     promotion_status: EpistemicPromotionStatus
     platform_matrix: dict[str, str] = field(default_factory=dict)
     gate_details: dict[str, str] = field(default_factory=dict)
@@ -213,7 +219,7 @@ class NCA001GateReport:
         if self.policy_version != POLICY_VERSION:
             raise IntegrityError(f"INVALID_NCA001_REPORT_POLICY ({self.policy_version!r})")
 
-        if not isinstance(self.gates, dict) or set(self.gates.keys()) != set(NCA001_GATE_IDS):
+        if not isinstance(self.gates, dict) or set(self.gates.keys()) != NCA001_GATE_IDS:
             raise IntegrityError(
                 f"NCA001_GATES_INCOMPLETE_OR_EXTRA (got={sorted(self.gates.keys()) if isinstance(self.gates, dict) else type(self.gates).__name__})"
             )
@@ -234,7 +240,7 @@ class NCA001GateReport:
         for boundary, outcome in self.fault_injection_outcomes.items():
             if not isinstance(boundary, str) or not boundary.strip():
                 raise IntegrityError(f"INVALID_FAULT_BOUNDARY_KEY ({boundary!r})")
-            if not isinstance(outcome, FaultInjectionOutcome):
+            if not isinstance(outcome, FaultRecoveryStatus):
                 raise IntegrityError(f"INVALID_FAULT_INJECTION_OUTCOME ({boundary}={outcome!r})")
 
         if not isinstance(self.promotion_status, EpistemicPromotionStatus):
@@ -242,7 +248,7 @@ class NCA001GateReport:
 
         if self.promotion_status in RESTRICTED_PROMOTION_STATUSES and not self.can_promote():
             failing_gates = [
-                g for g in NCA001_GATE_IDS if self.gates[g] is not NCA001GateStatus.PASS
+                g for g in sorted(NCA001_GATE_IDS) if self.gates[g] is not NCA001GateStatus.PASS
             ]
             failing_checks = [c for c in H173_H184_CHECK_IDS if not self.h173_h184_results[c]]
             raise IntegrityError(
@@ -263,7 +269,7 @@ class NCA001GateReport:
         return {
             "schema": self.schema,
             "policy_version": self.policy_version,
-            "gates": {g: self.gates[g].value for g in NCA001_GATE_IDS},
+            "gates": {g: self.gates[g].value for g in sorted(NCA001_GATE_IDS)},
             "h173_h184_results": {c: self.h173_h184_results[c] for c in H173_H184_CHECK_IDS},
             "fault_injection_outcomes": {
                 k: v.value for k, v in sorted(self.fault_injection_outcomes.items())
@@ -406,13 +412,171 @@ class NCA001AdapterProtocol(Protocol):
         self,
         gates: dict[str, NCA001GateStatus],
         h173_h184_results: dict[str, bool],
-        fault_injection_outcomes: dict[str, FaultInjectionOutcome],
+        fault_injection_outcomes: dict[str, FaultRecoveryStatus],
         platform_matrix: dict[str, str],
         gate_details: dict[str, str],
         signer: PrincipalSignerProtocol,
         output_dir: str,
         requested_promotion: EpistemicPromotionStatus | None = None,
-    ) -> tuple[NCA001GateReport, str, str]: ...
+    ) -> tuple[NCA001SignedGateReport, str, str]: ...
+
+
+# ---------------------------------------------------------------------------
+# Contratos da Fase 1 v0.6.17 — Matriz de Falhas e Relatório de Gates NCA-001
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FaultInjectionOutcome:
+    """Resultado estruturado de injeção de falha em uma fronteira de persistência.
+
+    Enforça o invariante fail-closed ``Recovery(f) ∈ {CONSISTENT, FAIL_CLOSED}``:
+    qualquer outro estado de recuperação é rejeitado imediatamente com ``IntegrityError``.
+    """
+
+    boundary: str
+    operation: str
+    fault_point: str
+    fault_injected: bool
+    mid_state_fail_closed: bool
+    recovery_status: Literal["CONSISTENT", "FAIL_CLOSED"]
+    recovered_event_count: int | None = None
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        for field_name in ("boundary", "operation", "fault_point"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value.strip():
+                raise IntegrityError(f"INVALID_FAULT_OUTCOME_FIELD ({field_name}={value!r})")
+        if not isinstance(self.fault_injected, bool):
+            raise IntegrityError("FAULT_INJECTED_MUST_BE_BOOL")
+        if not isinstance(self.mid_state_fail_closed, bool):
+            raise IntegrityError("MID_STATE_FAIL_CLOSED_MUST_BE_BOOL")
+        if self.recovery_status not in FAULT_RECOVERY_OUTCOMES:
+            raise IntegrityError(
+                f"INVALID_FAULT_RECOVERY_STATUS ({self.recovery_status!r} not in {sorted(FAULT_RECOVERY_OUTCOMES)})"
+            )
+        if self.recovered_event_count is not None and (
+            isinstance(self.recovered_event_count, bool)
+            or not isinstance(self.recovered_event_count, int)
+            or self.recovered_event_count < 0
+        ):
+            raise IntegrityError(f"INVALID_RECOVERED_EVENT_COUNT ({self.recovered_event_count!r})")
+        if not isinstance(self.detail, str):
+            raise IntegrityError("FAULT_OUTCOME_DETAIL_MUST_BE_STR")
+
+    def is_safe_outcome(self) -> bool:
+        """Retorna ``True`` sse a falha foi injetada, o estado intermediário falhou fechado e a recuperação foi segura."""
+        return (
+            self.fault_injected
+            and self.mid_state_fail_closed
+            and self.recovery_status in FAULT_RECOVERY_OUTCOMES
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado em dicionário canônico JSON-compatível."""
+        return {
+            "boundary": self.boundary,
+            "operation": self.operation,
+            "fault_point": self.fault_point,
+            "fault_injected": self.fault_injected,
+            "mid_state_fail_closed": self.mid_state_fail_closed,
+            "recovery_status": self.recovery_status,
+            "recovered_event_count": self.recovered_event_count,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class NCA001GateReport:
+    """Relatório fail-closed dos gates G1–G8 do contrato experimental NCA-001 (v0.6.17).
+
+    Enforça conjunto fechado de gates ``G1..G8`` com vereditos ``PASS``/``FAIL`` e
+    proíbe a promoção de ``G7`` para ``PASS`` enquanto ``nca001_preregistration_status``
+    não for ``PREREGISTERED``.
+    """
+
+    gates: dict[str, str]
+    nca001_preregistration_status: str = "NOT_PREREGISTERED"
+    h173_h184_passed: int = 0
+    h173_h184_total: int = 12
+    fault_matrix_outcomes: tuple[FaultInjectionOutcome, ...] = ()
+    schema: str = NCA001_GATE_REPORT_SCHEMA
+    policy_version: str = POLICY_VERSION
+    epistemic_boundary: str = NCA001_DEFAULT_EPISTEMIC_BOUNDARY
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.gates, dict) or set(self.gates.keys()) != NCA001_GATE_IDS:
+            raise IntegrityError(
+                f"INVALID_NCA001_GATE_KEYS (expected={sorted(NCA001_GATE_IDS)}, got={sorted(self.gates.keys()) if isinstance(self.gates, dict) else type(self.gates).__name__})"
+            )
+        for gate_id, verdict in self.gates.items():
+            if verdict not in NCA001_GATE_VERDICTS:
+                raise IntegrityError(f"INVALID_NCA001_GATE_VERDICT ({gate_id}={verdict!r})")
+        if (
+            not isinstance(self.nca001_preregistration_status, str)
+            or not self.nca001_preregistration_status.strip()
+        ):
+            raise IntegrityError("INVALID_NCA001_PREREGISTRATION_STATUS")
+        if self.nca001_preregistration_status != "PREREGISTERED" and self.gates["G7"] != "FAIL":
+            raise IntegrityError(
+                "NCA001_G7_CANNOT_PASS_WITHOUT_PREREGISTRATION "
+                f"(status={self.nca001_preregistration_status!r})"
+            )
+        for count_name in ("h173_h184_passed", "h173_h184_total"):
+            count_val = getattr(self, count_name)
+            if isinstance(count_val, bool) or not isinstance(count_val, int) or count_val < 0:
+                raise IntegrityError(f"INVALID_NCA001_COUNT ({count_name}={count_val!r})")
+        if self.h173_h184_passed > self.h173_h184_total:
+            raise IntegrityError(
+                f"INVALID_NCA001_PASSED_EXCEEDS_TOTAL ({self.h173_h184_passed} > {self.h173_h184_total})"
+            )
+        if not isinstance(self.fault_matrix_outcomes, tuple):
+            raise IntegrityError("FAULT_MATRIX_OUTCOMES_MUST_BE_TUPLE")
+        for outcome in self.fault_matrix_outcomes:
+            if not isinstance(outcome, FaultInjectionOutcome) or not outcome.is_safe_outcome():
+                raise IntegrityError(f"UNSAFE_OR_INVALID_FAULT_OUTCOME ({outcome!r})")
+        if self.schema != NCA001_GATE_REPORT_SCHEMA:
+            raise IntegrityError(f"INVALID_NCA001_GATE_REPORT_SCHEMA ({self.schema!r})")
+
+    @property
+    def passed_gates(self) -> int:
+        return sum(1 for verdict in self.gates.values() if verdict == "PASS")
+
+    @property
+    def total_gates(self) -> int:
+        return len(self.gates)
+
+    @property
+    def g7_status(self) -> str:
+        return self.gates["G7"]
+
+    @property
+    def all_gates_passed(self) -> bool:
+        return all(verdict == "PASS" for verdict in self.gates.values())
+
+    @property
+    def release_ready(self) -> bool:
+        return self.all_gates_passed and self.nca001_preregistration_status == "PREREGISTERED"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o relatório de gates em dicionário canônico JSON-compatível."""
+        return {
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "nca001_preregistration_status": self.nca001_preregistration_status,
+            "gates": {k: self.gates[k] for k in sorted(self.gates.keys())},
+            "passed_gates": self.passed_gates,
+            "total_gates": self.total_gates,
+            "g7_status": self.g7_status,
+            "all_gates_passed": self.all_gates_passed,
+            "release_ready": self.release_ready,
+            "h173_h184_passed": self.h173_h184_passed,
+            "h173_h184_total": self.h173_h184_total,
+            "fault_matrix_count": len(self.fault_matrix_outcomes),
+            "fault_matrix_outcomes": [o.to_dict() for o in self.fault_matrix_outcomes],
+            "epistemic_boundary": self.epistemic_boundary,
+        }
 
 
 __all__ = [
@@ -432,8 +596,10 @@ __all__ = [
     "EVENT_COMMON_KEYS",
     "EVENT_SIGN_DOMAIN",
     "EpistemicPromotionStatus",
+    "FAULT_RECOVERY_OUTCOMES",
     "FaultInjectedError",
     "FaultInjectionOutcome",
+    "FaultRecoveryStatus",
     "H173_H184_CHECK_IDS",
     "IntegrityError",
     "LedgerV0616Protocol",
@@ -441,8 +607,11 @@ __all__ = [
     "NCA001AdapterProtocol",
     "NCA001GateReport",
     "NCA001GateStatus",
+    "NCA001SignedGateReport",
+    "NCA001_DEFAULT_EPISTEMIC_BOUNDARY",
     "NCA001_GATE_IDS",
     "NCA001_GATE_REPORT_SCHEMA",
+    "NCA001_GATE_VERDICTS",
     "NCA001_REPORT_SIGN_DOMAIN",
     "OPERATION_ROLES",
     "POLICY_VERSION",
