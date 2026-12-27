@@ -1418,53 +1418,38 @@ def check_ncu_profiling_permissions(
     return {"allowed": True, "checked": True, "reason": "ok"}
 
 
-def parse_ncu_csv_metrics(
-    csv_text: str,
-    *,
-    sm_clock_hz: float | None = None,
-    kernel_filter: str | None = None,
-) -> dict[str, float | None]:
-    """Extrai metricas roofline obrigatorias da saida CSV de `ncu --import <report> --csv`."""
-    _ = kernel_filter
-    if sm_clock_hz is not None and (
-        isinstance(sm_clock_hz, bool)
-        or not isinstance(sm_clock_hz, (int, float))
-        or not math.isfinite(float(sm_clock_hz))
-        or float(sm_clock_hz) <= 0.0
-    ):
-        raise ValidationError(f"sm_clock_hz invalido: {sm_clock_hz!r}")
-    lines = [
-        line
-        for line in csv_text.splitlines()
-        if line.strip() and not line.lstrip().startswith("==")
-    ]
-    if not lines:
-        return {}
-    reader = csv.DictReader(io.StringIO("\n".join(lines)))
-    if not reader.fieldnames:
-        return {}
-    parsed: dict[str, float | None] = {}
-    explicit_achieved_tflops = False
-    for row in reader:
-        metric_name = (row.get("Metric Name") or row.get("metric_name") or "").strip()
-        canonical = NCU_METRIC_ALIASES.get(metric_name)
-        if not canonical:
-            continue
-        raw_val = row.get("Metric Value") or row.get("metric_value") or ""
-        val = _parse_numeric_str(raw_val)
-        if val is None:
-            continue
-        unit = (row.get("Metric Unit") or row.get("metric_unit") or "").strip().lower()
-        if canonical == "achieved_tflops":
-            if "gflop" in unit:
-                val /= 1000.0
-            explicit_achieved_tflops = True
-            parsed[canonical] = round(val, 4)
-        elif canonical == "sm_clock_hz":
-            parsed[canonical] = round(_normalize_clock_to_hz(val, unit), 4)
-        else:
-            parsed[canonical] = round(val, 4)
+def _record_ncu_metric(
+    parsed: dict[str, float | None],
+    metric_name: str,
+    raw_val: str,
+    unit: str,
+) -> bool:
+    """Registra uma metrica NCU normalizada e indica se `achieved_tflops` foi explicito."""
+    canonical = NCU_METRIC_ALIASES.get(metric_name)
+    if not canonical:
+        return False
+    val = _parse_numeric_str(raw_val)
+    if val is None:
+        return False
+    norm_unit = unit.strip().lower()
+    if canonical == "achieved_tflops":
+        if "gflop" in norm_unit:
+            val /= 1000.0
+        parsed[canonical] = round(val, 4)
+        return True
+    if canonical == "sm_clock_hz":
+        parsed[canonical] = round(_normalize_clock_to_hz(val, norm_unit), 4)
+        return False
+    parsed[canonical] = round(val, 4)
+    return False
 
+
+def _finalize_ncu_kernel_metrics(
+    parsed: dict[str, float | None],
+    *,
+    explicit_achieved_tflops: bool,
+    sm_clock_hz: float | None,
+) -> dict[str, float | None]:
     ffma_val = parsed.get("ffma_per_cycle")
     if not explicit_achieved_tflops and ffma_val is not None:
         clock_hz = parsed.get("sm_clock_hz")
@@ -1474,7 +1459,139 @@ def parse_ncu_csv_metrics(
             parsed["achieved_tflops"] = round(tflops, 4)
         else:
             parsed["achieved_tflops"] = None
+    elif "achieved_tflops" not in parsed and parsed.get("sm_throughput_pct") is not None:
+        parsed["achieved_tflops"] = None
     return parsed
+
+
+def parse_ncu_csv_metrics(
+    csv_text: str,
+    *,
+    sm_clock_hz: float | None = None,
+    kernel_filter: str | None = None,
+) -> dict[str, float | None]:
+    """Extrai metricas roofline obrigatorias da saida CSV de `ncu --import <report> --csv`."""
+    if sm_clock_hz is not None and (
+        isinstance(sm_clock_hz, bool)
+        or not isinstance(sm_clock_hz, (int, float))
+        or not math.isfinite(float(sm_clock_hz))
+        or float(sm_clock_hz) <= 0.0
+    ):
+        raise ValidationError(f"sm_clock_hz invalido: {sm_clock_hz!r}")
+
+    compiled_filter: re.Pattern[str] | None = None
+    if kernel_filter is not None:
+        if not isinstance(kernel_filter, str) or not kernel_filter.strip():
+            raise ValidationError(f"kernel_filter invalido: {kernel_filter!r}")
+        try:
+            compiled_filter = re.compile(kernel_filter)
+        except re.error as exc:
+            raise ValidationError(
+                f"kernel_filter regex invalido ({kernel_filter!r}): {exc}"
+            ) from exc
+
+    lines = [
+        line
+        for line in csv_text.splitlines()
+        if line.strip() and not line.lstrip().startswith("==")
+    ]
+    if not lines:
+        if compiled_filter is not None:
+            raise ValidationError(
+                f"FAIL_CLOSED: nenhum kernel NCU correspondeu ao filtro {kernel_filter!r}"
+            )
+        return {}
+    reader = csv.DictReader(io.StringIO("\n".join(lines)))
+    if not reader.fieldnames:
+        if compiled_filter is not None:
+            raise ValidationError(
+                f"FAIL_CLOSED: nenhum kernel NCU correspondeu ao filtro {kernel_filter!r}"
+            )
+        return {}
+
+    fieldnames_set = {name.strip() for name in reader.fieldnames if name}
+    grouped: dict[tuple[str, str], dict[str, float | None]] = {}
+    explicit_tflops_by_kernel: dict[tuple[str, str], bool] = {}
+
+    if "Metric Name" in fieldnames_set or "metric_name" in fieldnames_set:
+        for row in reader:
+            kernel_id = (row.get("ID") or "0").strip() or "0"
+            kernel_name = (row.get("Kernel Name") or row.get("kernel_name") or "").strip()
+            kernel_key = (kernel_id, kernel_name)
+            metric_name = (row.get("Metric Name") or row.get("metric_name") or "").strip()
+            raw_val = row.get("Metric Value") or row.get("metric_value") or ""
+            unit = row.get("Metric Unit") or row.get("metric_unit") or ""
+            bucket = grouped.setdefault(kernel_key, {})
+            if _record_ncu_metric(bucket, metric_name, raw_val, unit):
+                explicit_tflops_by_kernel[kernel_key] = True
+    else:
+        metric_columns = [
+            col for col in reader.fieldnames if col and col.strip() in NCU_METRIC_ALIASES
+        ]
+        if metric_columns:
+            rows = list(reader)
+            units_by_col: dict[str, str] = {}
+            data_rows = rows
+            if rows:
+                first_id = (rows[0].get("ID") or "").strip()
+                first_name = (
+                    rows[0].get("Kernel Name") or rows[0].get("kernel_name") or ""
+                ).strip()
+                if not first_id and not first_name:
+                    units_by_col = {col: (rows[0].get(col) or "").strip() for col in metric_columns}
+                    data_rows = rows[1:]
+            for idx, row in enumerate(data_rows):
+                kernel_id = (row.get("ID") or str(idx)).strip() or str(idx)
+                kernel_name = (row.get("Kernel Name") or row.get("kernel_name") or "").strip()
+                kernel_key = (kernel_id, kernel_name)
+                bucket = grouped.setdefault(kernel_key, {})
+                for col in metric_columns:
+                    raw_val = row.get(col) or ""
+                    if _record_ncu_metric(bucket, col.strip(), raw_val, units_by_col.get(col, "")):
+                        explicit_tflops_by_kernel[kernel_key] = True
+
+    finalized_kernels: list[tuple[int, tuple[str, str], dict[str, float | None]]] = []
+    for idx, (kernel_key, bucket) in enumerate(grouped.items()):
+        if not bucket:
+            continue
+        finalized = _finalize_ncu_kernel_metrics(
+            bucket,
+            explicit_achieved_tflops=explicit_tflops_by_kernel.get(kernel_key, False),
+            sm_clock_hz=sm_clock_hz,
+        )
+        finalized_kernels.append((idx, kernel_key, finalized))
+
+    if not finalized_kernels:
+        if compiled_filter is not None:
+            raise ValidationError(
+                f"FAIL_CLOSED: nenhum kernel NCU correspondeu ao filtro {kernel_filter!r}"
+            )
+        return {}
+
+    if compiled_filter is not None:
+        for _idx, (kernel_id, kernel_name), metrics in finalized_kernels:
+            if compiled_filter.search(kernel_name) or compiled_filter.search(kernel_id):
+                return metrics
+        raise ValidationError(
+            f"FAIL_CLOSED: nenhum kernel NCU correspondeu ao filtro {kernel_filter!r}"
+        )
+
+    def _kernel_rank(
+        item: tuple[int, tuple[str, str], dict[str, float | None]],
+    ) -> tuple[int, float, float, int]:
+        idx, _key, metrics = item
+        required_coverage = sum(1 for m in REQUIRED_NSIGHT_METRICS if m in metrics)
+        sm_tp = metrics.get("sm_throughput_pct")
+        tflops = metrics.get("achieved_tflops")
+        return (
+            required_coverage,
+            float(sm_tp) if sm_tp is not None else -1.0,
+            float(tflops) if tflops is not None else -1.0,
+            -idx,
+        )
+
+    _, _, selected_metrics = max(finalized_kernels, key=_kernel_rank)
+    return selected_metrics
 
 
 def parse_nsys_stats_metrics(stats_text: str) -> dict[str, float]:
@@ -1519,7 +1636,6 @@ def run_nsight_profiling(
     ncu_kernel_filter: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Executa profiling deterministico fail-closed com `ncu` (-o + --import --csv) e `nsys profile --stats=true`."""
-    _ = ncu_kernel_filter
     toolchain = env.get("toolchain", {})
     missing_tools = [
         tool for tool in ("ncu", "nsys") if not toolchain.get(tool, {}).get("available")
@@ -1547,11 +1663,11 @@ def run_nsight_profiling(
     nsys_base = output_dir / "profile"
     nsys_report = output_dir / "profile.nsys-rep"
 
+    # Passo 1: captura binaria do relatorio .ncu-rep (sem --csv, pois -o suprime tabela CSV no stdout).
     ncu_invocation = [
         ncu_bin,
         "--set",
         "full",
-        "--csv",
         "--force-overwrite",
         "-o",
         str(ncu_base),
@@ -1580,6 +1696,35 @@ def run_nsight_profiling(
         raise ValidationError(
             f"FAIL_CLOSED: artefato obrigatorio nao gerado pelo ncu: {ncu_report.name}"
         )
+
+    # Passo 2: exportacao CSV deterministica a partir do .ncu-rep gerado.
+    ncu_export_invocation = [
+        ncu_bin,
+        "--import",
+        str(ncu_report),
+        "--csv",
+        "--page",
+        "raw",
+    ]
+    try:
+        ncu_export_proc = subprocess.run(
+            ncu_export_invocation,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValidationError(f"FAIL_CLOSED: falha ao executar ncu --import: {exc}") from exc
+    if ncu_export_proc.returncode != 0:
+        detail = (
+            ncu_export_proc.stderr or ncu_export_proc.stdout
+        ).strip() or f"exit={ncu_export_proc.returncode}"
+        raise ValidationError(
+            f"FAIL_CLOSED: ncu --import retornou erro ({ncu_export_proc.returncode}): {detail}"
+        )
+    if not ncu_export_proc.stdout.strip():
+        raise ValidationError("FAIL_CLOSED: ncu --import nao produziu saida CSV")
 
     nsys_invocation = [
         nsys_bin,
@@ -1613,18 +1758,20 @@ def run_nsight_profiling(
         "ncu_report": ncu_report.name,
         "nsys_report": nsys_report.name,
     }
-    if ncu_proc.stdout.strip():
-        ncu_csv_path = output_dir / "ncu-metrics.csv"
-        ncu_csv_path.write_text(ncu_proc.stdout, encoding="utf-8")
-        artifacts_map["ncu_csv"] = ncu_csv_path.name
-        emitted_artifacts.append(ncu_csv_path.name)
+    ncu_csv_path = output_dir / "ncu-metrics.csv"
+    ncu_csv_path.write_text(ncu_export_proc.stdout, encoding="utf-8")
+    artifacts_map["ncu_csv"] = ncu_csv_path.name
+    emitted_artifacts.append(ncu_csv_path.name)
     if nsys_proc.stdout.strip():
         nsys_stats_path = output_dir / "nsys-stats.txt"
         nsys_stats_path.write_text(nsys_proc.stdout, encoding="utf-8")
         artifacts_map["nsys_stats"] = nsys_stats_path.name
         emitted_artifacts.append(nsys_stats_path.name)
 
-    metrics = parse_ncu_csv_metrics(ncu_proc.stdout)
+    metrics = parse_ncu_csv_metrics(
+        ncu_export_proc.stdout,
+        kernel_filter=ncu_kernel_filter,
+    )
     metrics.update(parse_nsys_stats_metrics(nsys_proc.stdout))
 
     profile_payload: dict[str, Any] = {
