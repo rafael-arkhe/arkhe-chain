@@ -1606,7 +1606,12 @@ impl DefaultEvalTaskExecutor {
                 })
             }
             GenericTaskKind::AcalAblation => {
-                let acal_case: AcalBenchmarkCase = serde_json::from_value(case.clone())
+                let mut acal_obj = case.as_object().cloned().ok_or_else(|| {
+                    format!("invalid acal_ablation case {case_id}: expected JSON object")
+                })?;
+                acal_obj.remove("suite_version");
+                acal_obj.remove("domain");
+                let acal_case: AcalBenchmarkCase = serde_json::from_value(Value::Object(acal_obj))
                     .map_err(|e| format!("invalid acal_ablation case {case_id}: {e}"))?;
                 let record_in_process =
                     self.emit_compute_accounting && self.seed_mode == SeedExecutionMode::InProcess;
@@ -2660,6 +2665,7 @@ enum SeedExecutionMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SeedDissociationBits {
     seed: u64,
     first_order_task_completion_bits: u64,
@@ -2719,6 +2725,7 @@ enum AcalSeedOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum AcalSeedOutcomeWire {
     GwtHotCoupled {
         ok: bool,
@@ -2808,6 +2815,7 @@ impl From<AcalSeedOutcomeWire> for AcalSeedOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SingleSeedResponse {
     seed: u64,
     outcome: Result<AcalSeedOutcomeWire, String>,
