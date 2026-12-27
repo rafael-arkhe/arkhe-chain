@@ -21,13 +21,31 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Notify,
 };
+
+/// Tamanho máximo em bytes de uma linha IPC no socket Unix do kill switch (64 KiB).
+pub const MAX_KILL_SWITCH_IPC_LINE_BYTES: usize = 64 * 1024;
+
+/// Timeout padrão para leitura de linhas IPC no socket Unix do kill switch.
+pub const DEFAULT_KILL_SWITCH_IPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[allow(dead_code)]
+async fn read_bounded_ipc_line<R>(
+    _reader: R,
+    _max_bytes: usize,
+    _timeout: Duration,
+) -> Result<Option<String>, String>
+where
+    R: AsyncRead + Unpin,
+{
+    Err("read_bounded_ipc_line_unimplemented".to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -594,7 +612,6 @@ mod health_tests {
     use crate::config::current_effective_uid;
     use arkhe_barrier::preempt::{PreemptionDriver, PreemptionTarget, TerminationResult};
     use arkhe_health::heartbeat::{HeartbeatCheck, HeartbeatLease};
-    use std::time::Duration;
 
     struct DummyPreemptionDriver;
 
@@ -659,6 +676,200 @@ mod health_tests {
         );
 
         handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kill_switch_ipc_rejects_oversized_line_and_times_out_idle_peer_fail_closed() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-broker-ipc-hardening-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("broker.sock");
+        let db_path = dir.join("kill_switch.db");
+        let unauth_socket_path = dir.join("broker-unauth.sock");
+        let idle_socket_path = dir.join("broker-idle.sock");
+        let mock_socket_path = dir.join("mock-oversized.sock");
+
+        let controller =
+            Arc::new(KillSwitchController::open(&db_path, InitialKillSwitchMode::Open).unwrap());
+        let ctrl_check = Arc::clone(&controller);
+        let registry = Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-broker-daemon").with_check(
+                arkhe_health::SyncHealthCheck::new("kill_switch", move || {
+                    ctrl_check.state().is_ok()
+                }),
+            ),
+        );
+
+        let uid = current_effective_uid().unwrap();
+
+        // 1. Sobe serve_unix_socket_with_health e envia payload > MAX_KILL_SWITCH_IPC_LINE_BYTES sem '\n'.
+        let server_handle = serve_unix_socket_with_health(
+            &socket_path,
+            vec![uid],
+            Arc::clone(&controller),
+            Arc::new(DummyPreemptionDriver),
+            Arc::clone(&registry),
+        )
+        .await
+        .unwrap();
+
+        {
+            let mut stream = UnixStream::connect(&socket_path).await.unwrap();
+            let oversized = vec![b'a'; MAX_KILL_SWITCH_IPC_LINE_BYTES + 1024];
+            let _ = stream.write_all(&oversized).await;
+
+            let mut resp_line = String::new();
+            let mut reader = BufReader::new(stream);
+            let read_res =
+                tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut resp_line))
+                    .await
+                    .expect("server must reject oversized line without waiting for newline or OOM")
+                    .expect("reading fail-closed rejection response should not fail");
+
+            assert!(
+                read_res > 0,
+                "expected fail-closed JSON rejection for oversized payload"
+            );
+            let resp: KillSwitchResponse =
+                serde_json::from_str(resp_line.trim()).expect("valid fail-closed JSON response");
+            assert!(!resp.ok, "oversized payload must be rejected fail-closed");
+            assert!(
+                resp.error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("ipc_line_too_large"),
+                "expected ipc_line_too_large error, got {:?}",
+                resp.error
+            );
+        }
+
+        // Servidor continua responsivo após rejeição fail-closed.
+        let status_after = send_unix_command(&socket_path, &KillSwitchCommand::Status)
+            .await
+            .expect("server must remain responsive after rejecting oversized line");
+        assert!(status_after.ok);
+        server_handle.abort();
+
+        // 2. Peer não autorizado deve ser rejeitado via SO_PEERCRED antes de ler bytes do socket.
+        let unauth_handle = serve_unix_socket_with_health(
+            &unauth_socket_path,
+            vec![uid.wrapping_add(1)],
+            Arc::clone(&controller),
+            Arc::new(DummyPreemptionDriver),
+            Arc::clone(&registry),
+        )
+        .await
+        .unwrap();
+        {
+            let stream = UnixStream::connect(&unauth_socket_path).await.unwrap();
+            let mut resp_line = String::new();
+            let mut reader = BufReader::new(stream);
+            let read_res =
+                tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut resp_line))
+                    .await
+                    .expect("unauthorized peer must be rejected immediately before reading bytes")
+                    .expect("reading unauthorized response should succeed");
+            assert!(read_res > 0);
+            let resp: KillSwitchResponse = serde_json::from_str(resp_line.trim()).unwrap();
+            assert!(!resp.ok);
+            assert!(
+                resp.error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("unauthorized_os_peer_uid"),
+                "expected unauthorized_os_peer_uid, got {:?}",
+                resp.error
+            );
+        }
+        unauth_handle.abort();
+
+        // 3. Peer ocioso (sem enviar '\n') não pode travar shutdown gracioso além do orçamento de timeout.
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let idle_handle = serve_unix_socket_with_health_and_watch(
+            &idle_socket_path,
+            vec![uid],
+            Arc::clone(&controller),
+            Arc::new(DummyPreemptionDriver),
+            Arc::clone(&registry),
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        let _idle_peer = UnixStream::connect(&idle_socket_path).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shutdown_tx.send(true).unwrap();
+
+        tokio::time::timeout(
+            DEFAULT_KILL_SWITCH_IPC_TIMEOUT + Duration::from_secs(2),
+            idle_handle,
+        )
+        .await
+        .expect("server shutdown must complete within IPC timeout budget even with idle peer")
+        .expect("server task should exit cleanly");
+        drop(_idle_peer);
+
+        // 4. Listener mock retornando resposta > MAX_KILL_SWITCH_IPC_LINE_BYTES faz send_unix_command e send_health_probe falharem fechados.
+        let mock_listener = UnixListener::bind(&mock_socket_path).unwrap();
+        let mock_server = tokio::spawn(async move {
+            // Conexão 1: resposta gigante para send_unix_command
+            if let Ok((mut stream, _)) = mock_listener.accept().await {
+                let mut req = String::new();
+                let (r, mut w) = stream.split();
+                let _ = BufReader::new(r).read_line(&mut req).await;
+                let oversized_resp = KillSwitchResponse {
+                    ok: true,
+                    engaged: false,
+                    operator: Some("mock".to_string()),
+                    epoch: Some(1),
+                    preempted_operations: Vec::new(),
+                    error: Some("x".repeat(MAX_KILL_SWITCH_IPC_LINE_BYTES + 1024)),
+                };
+                let mut out = serde_json::to_vec(&oversized_resp).unwrap();
+                out.push(b'\n');
+                let _ = w.write_all(&out).await;
+            }
+            // Conexão 2: resposta gigante para send_health_probe
+            if let Ok((mut stream, _)) = mock_listener.accept().await {
+                let mut req = String::new();
+                let (r, mut w) = stream.split();
+                let _ = BufReader::new(r).read_line(&mut req).await;
+                let oversized_health = serde_json::json!({
+                    "service": "s".repeat(MAX_KILL_SWITCH_IPC_LINE_BYTES + 1024),
+                    "alive": true,
+                    "ready": true,
+                    "components": {}
+                });
+                let mut out = serde_json::to_vec(&oversized_health).unwrap();
+                out.push(b'\n');
+                let _ = w.write_all(&out).await;
+            }
+        });
+
+        let cmd_err = send_unix_command(&mock_socket_path, &KillSwitchCommand::Status)
+            .await
+            .expect_err("send_unix_command must fail closed on oversized response");
+        assert!(
+            cmd_err.contains("ipc_line_too_large"),
+            "expected ipc_line_too_large from send_unix_command, got: {cmd_err}"
+        );
+
+        let health_err = send_health_probe(&mock_socket_path)
+            .await
+            .expect_err("send_health_probe must fail closed on oversized response");
+        assert!(
+            health_err.contains("ipc_line_too_large"),
+            "expected ipc_line_too_large from send_health_probe, got: {health_err}"
+        );
+
+        let _ = mock_server.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
