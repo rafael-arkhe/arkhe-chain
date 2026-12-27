@@ -38,17 +38,45 @@ const MCAP_OP_DATA_END: u8 = 0x0F;
 
 const MCAP_LIBRARY_ID: &str = "arkhe-ethercat-bus/0.1.0";
 
-/// Calcula CRC32 IEEE-802.3 (polinômio refletido `0xEDB88320`) conforme especificação MCAP v0.
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+/// Constrói em tempo de compilação a tabela de consulta CRC-32 IEEE-802.3 (`[u32; 256]`).
+const fn build_crc32_ieee_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    !crc
+    table
+}
+
+/// Tabela de consulta estática `[u32; 256]` para CRC-32 IEEE-802.3 (`O(n)` tempo, `O(1)` espaço auxiliar).
+const CRC32_IEEE_TABLE: [u32; 256] = build_crc32_ieee_table();
+
+#[inline]
+fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_IEEE_TABLE[idx];
+    }
+    crc
+}
+
+/// Calcula CRC-32 IEEE-802.3 (polinômio refletido `0xEDB88320`) conforme especificação MCAP v0,
+/// usando tabela estática `[u32; 256]` sem alocações por frame.
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    !crc32_ieee_update(0xFFFF_FFFFu32, bytes)
+}
+
+/// Retorna os 3 schemas Foxglove/Arkhe canônicos (`/joint_states`, `/imu`, `/arkhe/safety_state`).
+pub fn canonical_foxglove_schemas() -> [McapChannelSchema; 3] {
+    McapChannelSchema::canonical_foxglove_schemas()
 }
 
 fn push_string(buf: &mut Vec<u8>, s: &str) {
@@ -280,6 +308,7 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
                 self.episode_id, frame.episode_id
             )));
         }
+        frame.snapshot.validate_finite()?;
         if let Some(prev_log) = self.last_log_time_ns {
             if frame.log_time_ns < prev_log {
                 return Err(McapReplayError::NonMonotonicTimestamp {
@@ -373,17 +402,16 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
 
         // 7. Registro Footer (0x02): summary_start + summary_offset_start + summary_crc
         let summary_offset_start: u64 = 0;
-        let mut footer_prefix = Vec::with_capacity(25);
-        footer_prefix.push(MCAP_OP_FOOTER);
-        footer_prefix.extend_from_slice(&20u64.to_le_bytes());
-        footer_prefix.extend_from_slice(&summary_start.to_le_bytes());
-        footer_prefix.extend_from_slice(&summary_offset_start.to_le_bytes());
+        let mut footer_prefix = [0u8; 25];
+        footer_prefix[0] = MCAP_OP_FOOTER;
+        footer_prefix[1..9].copy_from_slice(&20u64.to_le_bytes());
+        footer_prefix[9..17].copy_from_slice(&summary_start.to_le_bytes());
+        footer_prefix[17..25].copy_from_slice(&summary_offset_start.to_le_bytes());
 
-        let mut summary_crc_input =
-            Vec::with_capacity(self.buffer.len() - (summary_start as usize) + footer_prefix.len());
-        summary_crc_input.extend_from_slice(&self.buffer[(summary_start as usize)..]);
-        summary_crc_input.extend_from_slice(&footer_prefix);
-        let summary_crc = crc32_ieee(&summary_crc_input);
+        let summary_crc = {
+            let crc = crc32_ieee_update(0xFFFF_FFFFu32, &self.buffer[(summary_start as usize)..]);
+            !crc32_ieee_update(crc, &footer_prefix)
+        };
 
         self.buffer.extend_from_slice(&footer_prefix);
         self.buffer.extend_from_slice(&summary_crc.to_le_bytes());
@@ -546,6 +574,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
 
                     let frame: RoboticsTelemetryFrame = serde_json::from_slice(payload)
                         .map_err(|e| McapReplayError::Serialization(e.to_string()))?;
+                    frame.snapshot.validate_finite()?;
 
                     if let Some(prev_seq) = last_cycle_seq {
                         if frame.cycle_seq < prev_seq {

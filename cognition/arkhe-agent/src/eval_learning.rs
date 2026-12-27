@@ -1404,7 +1404,7 @@ fn read_and_verify_checkpoint(path: &Path) -> Result<RsiConvergenceCheckpoint, S
             path.display()
         ));
     }
-    let checkpoint: RsiConvergenceCheckpoint = serde_json::from_slice(&bytes)
+    let checkpoint: RsiConvergenceCheckpoint = arkhe_rag::from_strict_json_slice(&bytes)
         .map_err(|e| format!("JSON de checkpoint inválido em '{}': {e}", path.display()))?;
     checkpoint
         .verify_integrity()

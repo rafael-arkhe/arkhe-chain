@@ -1017,7 +1017,8 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
         primary_log = list(committed_records)
         sync_replica_log = list(committed_records)
         promoted_replica_log = list(sync_replica_log)
-        lost_commits = [rec for rec in primary_log if rec not in promoted_replica_log]
+        promoted_set = set(promoted_replica_log)
+        lost_commits = [rec for rec in primary_log if rec not in promoted_set]
         rpo = len(lost_commits)
         return {
             "committed_count": len(primary_log),

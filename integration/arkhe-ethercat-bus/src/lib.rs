@@ -21,8 +21,8 @@ pub use actuators::{
 };
 pub use arkhe_ethercat_types::sim_to_real::{
     ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
-    SceneDescriptor, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend,
-    SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
+    SceneDescriptor, SimClockMode, SimContractError, SimFaultReason, SimJointState,
+    SimPhysicsBackend, SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
 };
 #[cfg(feature = "sim-test-only")]
 pub use barrier::SimulatedFsoePlcBridge;
@@ -43,12 +43,12 @@ pub use ipc::{
 };
 pub use master::{EtherCatMaster, MasterError};
 pub use mcap_ros2::{
-    build_imu_message, build_joint_states_message, build_safety_state_message, crc32_ieee,
-    read_telemetry_frame_from_seqlock, validate_bus_snapshot_for_export, BoundedReadOnlyRos2Bridge,
-    FoxgloveImuMessage, FoxgloveJointStatesMessage, FoxgloveQuaternion, FoxgloveTimestamp,
-    FoxgloveVector3, InMemoryRos2ReadOnlySink, McapEpisodeReader, McapEpisodeWriter,
-    ProprioceptiveImuSnapshot, SafetyPlaneStateMessage, SafetyPlaneTelemetryState,
-    TelemetrySampleBundle,
+    build_imu_message, build_joint_states_message, build_safety_state_message,
+    canonical_foxglove_schemas, crc32_ieee, read_telemetry_frame_from_seqlock,
+    validate_bus_snapshot_for_export, BoundedReadOnlyRos2Bridge, FoxgloveImuMessage,
+    FoxgloveJointStatesMessage, FoxgloveQuaternion, FoxgloveTimestamp, FoxgloveVector3,
+    InMemoryRos2ReadOnlySink, McapEpisodeReader, McapEpisodeWriter, ProprioceptiveImuSnapshot,
+    SafetyPlaneStateMessage, SafetyPlaneTelemetryState, TelemetrySampleBundle,
 };
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use ring::InMemoryRedundantRing;
@@ -93,6 +93,8 @@ pub use telemetry::{
     RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError, Ros2BridgeMetrics,
     Ros2PublishedMessage, Ros2ReadOnlySink, RtTelemetryState, TelemetrySeqlock,
     DEFAULT_FOXGLOVE_SCHEMA_NAME, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EVIDENCE_RING_CAPACITY,
-    MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
-    NOMINAL_CYCLE_PERIOD_US,
+    MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_MESSAGE_ENCODING_JSON,
+    MCAP_PROFILE_ROBOTICS, MCAP_SCHEMA_ENCODING_JSONSCHEMA, NOMINAL_CYCLE_PERIOD_US,
+    SCHEMA_ARKHE_SAFETY_STATE, SCHEMA_FOXGLOVE_IMU, SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU,
+    TOPIC_JOINT_STATES, TOPIC_SAFETY_STATE,
 };

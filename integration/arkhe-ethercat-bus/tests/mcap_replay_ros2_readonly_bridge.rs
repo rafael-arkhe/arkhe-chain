@@ -1,17 +1,19 @@
 //! Testes de consumidor e integração para gravação/replay determinístico MCAP/Foxglove
 //! e ponte ROS 2 estritamente somente-leitura isolada do laço determinístico de 1 kHz.
 
+use arkhe_ethercat_bus::{
+    canonical_foxglove_schemas, crc32_ieee, ActuatorGroup, BoundedReadOnlyRos2Bridge,
+    BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter, GroupRingCycleReport,
+    InMemoryRos2ReadOnlySink, JointFeedback, JointId, McapEpisodeReader, McapEpisodeWriter,
+    McapReplayError, ProprioceptiveImuSnapshot, ReadOnlyRos2Bridge, RingCycleReport, RingHealth,
+    RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError, SafetyPlaneTelemetryState,
+    TelemetrySampleBundle, TransportMode, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EXPECTED_LOWER_WKC,
+    EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, MAX_JITTER_BUDGET_NS, MCAP_MAGIC,
+    NOMINAL_CYCLE_PERIOD_US, SCHEMA_ARKHE_SAFETY_STATE, SCHEMA_FOXGLOVE_IMU,
+    SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU, TOPIC_JOINT_STATES, TOPIC_SAFETY_STATE,
+};
 #[cfg(feature = "sim-test-only")]
 use arkhe_ethercat_bus::{read_telemetry_frame_from_seqlock, DaemonConfig, EtherCatDaemonHandle};
-use arkhe_ethercat_bus::{
-    ActuatorGroup, BoundedReadOnlyRos2Bridge, BusTelemetrySnapshot, DeterministicMcapReader,
-    DeterministicMcapWriter, GroupRingCycleReport, InMemoryRos2ReadOnlySink, JointFeedback,
-    JointId, McapEpisodeReader, McapEpisodeWriter, ProprioceptiveImuSnapshot, ReadOnlyRos2Bridge,
-    RingCycleReport, RingHealth, RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError,
-    SafetyPlaneTelemetryState, TelemetrySampleBundle, TransportMode,
-    DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
-    MAX_JITTER_BUDGET_NS, MCAP_MAGIC, NOMINAL_CYCLE_PERIOD_US,
-};
 #[cfg(feature = "sim-test-only")]
 use ed25519_dalek::SigningKey;
 use std::sync::Arc;
@@ -502,4 +504,115 @@ fn ros2_signed_commands_bridge_rejects_unsigned_and_stale_fail_closed() {
         bridge.ingest_external_command(&stale, now_ns),
         Err(BridgeRejectReason::StaleTimestamp { .. })
     ));
+}
+
+#[test]
+fn crc32_ieee_matches_standard_check_vector_and_rejects_data_and_summary_crc_corruption() {
+    assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    assert_eq!(crc32_ieee(b""), 0x0000_0000);
+
+    let mut writer = McapEpisodeWriter::new_canonical("ep-crc-neg").expect("writer válido");
+    writer
+        .record_frame(&sample_frame("ep-crc-neg", 1))
+        .expect("gravação válida");
+    let (valid_bytes, _) = writer.finish().expect("finalização válida");
+
+    // 1. Corrompe um byte no início da seção de dados (Header/Schema) -> deve falhar fail-closed.
+    let mut bad_data = valid_bytes.clone();
+    bad_data[MCAP_MAGIC.len() + 12] ^= 0xFF;
+    let err_data = McapEpisodeReader::from_bytes(bad_data)
+        .replay_frames()
+        .expect_err("corrupção na seção de dados deve falhar fail-closed");
+    assert!(
+        matches!(
+            err_data,
+            McapReplayError::ChecksumMismatch { .. }
+                | McapReplayError::TruncatedRecord
+                | McapReplayError::Serialization(_)
+        ),
+        "erro inesperado ao corromper seção de dados: {err_data:?}"
+    );
+
+    // 2. Corrompe o byte do summary_crc no Footer (imediatamente antes do magic final de 8 bytes).
+    let mut bad_summary = valid_bytes;
+    let crc_idx = bad_summary.len() - MCAP_MAGIC.len() - 1;
+    bad_summary[crc_idx] ^= 0x01;
+    let err_summary = McapEpisodeReader::from_bytes(bad_summary)
+        .replay_frames()
+        .expect_err("corrupção de summary_crc no Footer deve falhar fail-closed");
+    assert!(
+        matches!(err_summary, McapReplayError::ChecksumMismatch { .. }),
+        "corrupção do summary_crc deve retornar ChecksumMismatch, obtido: {err_summary:?}"
+    );
+}
+
+#[test]
+fn mcap_writer_rejects_non_finite_telemetry_fail_closed() {
+    let mut writer = McapEpisodeWriter::new_canonical("ep-nan-neg").expect("writer válido");
+
+    let mut nan_pos = sample_frame("ep-nan-neg", 1);
+    nan_pos.snapshot.joints[4].position_rad = f32::NAN;
+    assert_eq!(
+        writer.record_frame(&nan_pos),
+        Err(McapReplayError::NonFiniteTelemetry {
+            field: "joints[].position_rad"
+        })
+    );
+
+    let mut nan_torque = sample_frame("ep-nan-neg", 2);
+    nan_torque.snapshot.joints[0].torque_nm = f32::NAN;
+    assert_eq!(
+        writer.record_frame(&nan_torque),
+        Err(McapReplayError::NonFiniteTelemetry {
+            field: "joints[].torque_nm"
+        })
+    );
+
+    let mut inf_vel = sample_frame("ep-nan-neg", 3);
+    inf_vel.snapshot.joints[17].velocity_rad_s = f32::INFINITY;
+    assert_eq!(
+        writer.record_frame(&inf_vel),
+        Err(McapReplayError::NonFiniteTelemetry {
+            field: "joints[].velocity_rad_s"
+        })
+    );
+
+    let mut neg_inf_temp = sample_frame("ep-nan-neg", 4);
+    neg_inf_temp.snapshot.joints[32].temperature_c = f32::NEG_INFINITY;
+    assert_eq!(
+        writer.record_frame(&neg_inf_temp),
+        Err(McapReplayError::NonFiniteTelemetry {
+            field: "joints[].temperature_c"
+        })
+    );
+}
+
+#[test]
+fn mcap_ros2_exposes_canonical_foxglove_schemas_for_joint_states_imu_and_safety_state() {
+    let schemas = canonical_foxglove_schemas();
+    assert_eq!(schemas.len(), 3);
+    assert_eq!(schemas[0].topic, TOPIC_JOINT_STATES);
+    assert_eq!(schemas[0].schema_name, SCHEMA_FOXGLOVE_JOINT_STATES);
+    assert_eq!(schemas[1].topic, TOPIC_IMU);
+    assert_eq!(schemas[1].schema_name, SCHEMA_FOXGLOVE_IMU);
+    assert_eq!(schemas[2].topic, TOPIC_SAFETY_STATE);
+    assert_eq!(schemas[2].schema_name, SCHEMA_ARKHE_SAFETY_STATE);
+
+    // Cada schema Foxglove canônico pode instanciar o gravador MCAP único e reproduzir offline.
+    for schema in schemas {
+        let topic = schema.topic.clone();
+        let mut writer =
+            McapEpisodeWriter::with_schema("ep-foxglove-schema", schema).expect("writer válido");
+        writer
+            .record_frame(&sample_frame("ep-foxglove-schema", 1))
+            .expect("gravação válida");
+        let (bytes, summary) = writer.finish().expect("finalização válida");
+        assert_eq!(summary.topic, topic);
+
+        let (frames, replay_summary) = McapEpisodeReader::from_bytes(bytes)
+            .replay_frames()
+            .expect("replay válido");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(replay_summary, summary);
+    }
 }

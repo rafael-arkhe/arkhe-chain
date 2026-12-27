@@ -37,20 +37,29 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import ADV_CATALOG, AdvTest
 from arkhe_runtime.aaca_est001_contracts import (
     AACA_EST001_VERSION,
     AGI_BLOCK_IDS,
+    AGI_BLOCK_ITEM_COUNTS,
     ASI_BLOCK_IDS,
+    ASI_BLOCK_ITEM_COUNTS,
+    BLOCK_ITEM_COUNT_MISMATCH_REASON,
+    CANONICAL_ITEM_TO_BLOCK,
     EST001_VERDICT_HASH_DOMAIN,
     EST_I12_UNAPPROVED_THRESHOLD_REASON,
     INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
+    ITEM_ID_BLOCK_MISMATCH_REASON,
+    MISSING_REQUIRED_ITEM_IDS_REASON,
     PREDICATE_KEYS,
     REQUIRED_ADV_TEST_COUNT,
     REQUIRED_ADV_TEST_IDS,
     REQUIRED_AGI_ITEM_COUNT,
+    REQUIRED_AGI_ITEM_IDS,
     REQUIRED_ASI_EXTRA_ITEM_COUNT,
+    REQUIRED_ASI_ITEM_IDS,
     REQUIRED_GATE_COUNT,
     REQUIRED_INVARIANT_COUNT,
     SHA256_HEX_PATTERN,
     SWEEP_ADV_CATALOG_MISMATCH_REASON,
     THRESHOLD_PENDING_VALIDATION_MARKER,
+    UNKNOWN_ITEM_ID_REASON,
     AacaEst001Error,
     AdvTestStatus,
     ClaimClass,
@@ -81,6 +90,7 @@ _ADV_PAREN_LABEL_RE = re.compile(r"^\((.+)\)$")
 _ADV_DELIMITED_LABEL_RE = re.compile(r"^[:\-–—]\s*(.+)$")
 _AGI_BLOCK_SET: frozenset[str] = frozenset(AGI_BLOCK_IDS)
 _ASI_BLOCK_SET: frozenset[str] = frozenset(ASI_BLOCK_IDS)
+_ALL_CANONICAL_ITEM_IDS: frozenset[str] = REQUIRED_AGI_ITEM_IDS | REQUIRED_ASI_ITEM_IDS
 _ADV_ID_SET: frozenset[str] = frozenset(REQUIRED_ADV_TEST_IDS)
 _ALL_EVIDENCE_CLASSES: frozenset[EvidenceClassId] = frozenset(EvidenceClassId)
 
@@ -134,9 +144,7 @@ def _parse_and_validate_sweep_adv(
     remainder = stripped[adv_match.end() :].strip()
     if remainder:
         paren_match = _ADV_PAREN_LABEL_RE.fullmatch(remainder)
-        delim_match = (
-            _ADV_DELIMITED_LABEL_RE.fullmatch(remainder) if paren_match is None else None
-        )
+        delim_match = _ADV_DELIMITED_LABEL_RE.fullmatch(remainder) if paren_match is None else None
         extracted_label = (
             paren_match.group(1).strip()
             if paren_match is not None
@@ -287,7 +295,11 @@ def evaluate_establishment(
     # -------------------------------------------------------------------------
     # 2. Itens B0–B15 (355/355) e ASI-A/B/C (30/30 para ASI) — Predicados D e V
     # -------------------------------------------------------------------------
+    expected_ids = (
+        _ALL_CANONICAL_ITEM_IDS if effective_claim == ClaimClass.ASI else REQUIRED_AGI_ITEM_IDS
+    )
     seen_item_ids: set[str] = set()
+    valid_seen_item_ids: set[str] = set()
     duplicate_items = False
     invalid_item_blocks = False
     item_verification_error = False
@@ -297,6 +309,8 @@ def evaluate_establishment(
     asi_items: list[EstItemRecord] = []
     agi_blocks_seen: set[str] = set()
     asi_blocks_seen: set[str] = set()
+    agi_block_counts: dict[str, int] = dict.fromkeys(AGI_BLOCK_IDS, 0)
+    asi_block_counts: dict[str, int] = dict.fromkeys(ASI_BLOCK_IDS, 0)
     covered_evidence: set[EvidenceClassId] = {
         ev for ev in matrix.evidence_classes_present if isinstance(ev, EvidenceClassId)
     }
@@ -319,6 +333,19 @@ def evaluate_establishment(
             continue
         seen_item_ids.add(item.item_id)
 
+        if item.item_id not in expected_ids:
+            invalid_item_blocks = True
+            rejected_structural = True
+            reasons.append(UNKNOWN_ITEM_ID_REASON)
+            continue
+
+        expected_block = CANONICAL_ITEM_TO_BLOCK[item.item_id]
+        if item.block_id != expected_block:
+            invalid_item_blocks = True
+            rejected_structural = True
+            reasons.append(ITEM_ID_BLOCK_MISMATCH_REASON)
+            continue
+
         if item.block_id in _AGI_BLOCK_SET:
             if item.claim_class != ClaimClass.AGI:
                 invalid_item_blocks = True
@@ -327,6 +354,8 @@ def evaluate_establishment(
                 continue
             agi_items.append(item)
             agi_blocks_seen.add(item.block_id)
+            agi_block_counts[item.block_id] += 1
+            valid_seen_item_ids.add(item.item_id)
         elif item.block_id in _ASI_BLOCK_SET:
             if item.claim_class != ClaimClass.ASI:
                 invalid_item_blocks = True
@@ -335,6 +364,8 @@ def evaluate_establishment(
                 continue
             asi_items.append(item)
             asi_blocks_seen.add(item.block_id)
+            asi_block_counts[item.block_id] += 1
+            valid_seen_item_ids.add(item.item_id)
         else:
             invalid_item_blocks = True
             rejected_structural = True
@@ -392,6 +423,10 @@ def evaluate_establishment(
 
     agi_blocks_complete = agi_blocks_seen == _AGI_BLOCK_SET
     agi_count_complete = len(agi_items) == REQUIRED_AGI_ITEM_COUNT
+    agi_block_counts_match = all(
+        agi_block_counts[block_id] == expected_count
+        for block_id, expected_count in AGI_BLOCK_ITEM_COUNTS.items()
+    )
     if not agi_blocks_complete:
         reasons.append("MISSING_AGI_BLOCKS")
     if not agi_count_complete:
@@ -400,19 +435,34 @@ def evaluate_establishment(
     asi_required = REQUIRED_ASI_EXTRA_ITEM_COUNT if effective_claim == ClaimClass.ASI else 0
     asi_blocks_complete = asi_blocks_seen == _ASI_BLOCK_SET
     asi_count_complete = len(asi_items) == REQUIRED_ASI_EXTRA_ITEM_COUNT
+    asi_block_counts_match = all(
+        asi_block_counts[block_id] == expected_count
+        for block_id, expected_count in ASI_BLOCK_ITEM_COUNTS.items()
+    )
     if effective_claim == ClaimClass.ASI:
         if not asi_blocks_complete:
             reasons.append("MISSING_ASI_BLOCKS")
         if not asi_count_complete:
             reasons.append("INSUFFICIENT_OR_MISMATCHED_ASI_ITEM_COUNT")
 
+    if not agi_block_counts_match or (
+        effective_claim == ClaimClass.ASI and not asi_block_counts_match
+    ):
+        reasons.append(BLOCK_ITEM_COUNT_MISMATCH_REASON)
+
+    all_expected_ids_present = valid_seen_item_ids == expected_ids
+    if not all_expected_ids_present:
+        reasons.append(MISSING_REQUIRED_ITEM_IDS_REASON)
+
     pred_d = (
         not duplicate_items
         and not invalid_item_blocks
         and agi_blocks_complete
         and agi_count_complete
+        and agi_block_counts_match
+        and all_expected_ids_present
         and (
-            (asi_blocks_complete and asi_count_complete)
+            (asi_blocks_complete and asi_count_complete and asi_block_counts_match)
             if effective_claim == ClaimClass.ASI
             else True
         )
