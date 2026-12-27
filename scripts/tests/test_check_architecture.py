@@ -22,6 +22,7 @@ from check_architecture import (  # noqa: E402
     REQUIRED_SLO_SERVICES,
     RUST_CRATE_ROOTS,
     SLO_BUDGETS_REL_PATH,
+    _parse_yaml_scalar,
     check_adr_catalog,
     check_adr_template_geopolitical_power_section,
     check_connector_blueprints,
@@ -35,6 +36,7 @@ from check_architecture import (  # noqa: E402
     validate_slo_budgets_parity,
 )
 from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
+from strict_io import StrictInvalidUtf8Error, strict_json_loads  # noqa: E402
 
 
 def _valid_madr_body(
@@ -620,7 +622,7 @@ class AdrCatalogCheckTests(unittest.TestCase):
         """Fail closed when a new ADR (>= ADR-032) omits Reversibilidade, uses invalid value, or lacks structural pre-mortem section."""
         valid_frontmatter = (
             "---\n"
-            "reversibility: reversible\n"
+            "reversibility: partially_reversible\n"
             "confidence_p: 0.8\n"
             "premortem_failure_modes:\n"
             '  - "Deriva silenciosa sem alerta em CI"\n'
@@ -711,6 +713,105 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 msg=f"expected missing pre-mortem section error, got: {no_premortem_errors}",
             )
 
+    def test_adr_rejects_contradictory_reversibility_and_cromwell_extremes(self):
+        """ADRs >= ADR-032 devem rejeitar contradições entre frontmatter reversibility e Reversibilidade:, além de extremos 0.0/1.0 em confidence_p (regra de Cromwell)."""
+        schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
+        schema_obj = json.loads(schema_src.read_text(encoding="utf-8"))
+        confidence_schema = schema_obj["properties"]["confidence_p"]
+        self.assertEqual(confidence_schema.get("minimum"), 0.01)
+        self.assertEqual(confidence_schema.get("maximum"), 0.99)
+
+        def _make_adr(fm_reversibility: str, header_reversibility: str, confidence_p: float) -> str:
+            frontmatter = (
+                "---\n"
+                f"reversibility: {fm_reversibility}\n"
+                f"confidence_p: {confidence_p}\n"
+                "premortem_failure_modes:\n"
+                '  - "Falha de calibração ou reversibilidade contraditória não bloqueada em CI"\n'
+                "second_order_effects:\n"
+                '  - "Decisões irreversíveis classificadas com precisão antes da aprovação"\n'
+                'steelman_alternative: "Validar apenas revisão humana reduz rigidez inicial"\n'
+                'revisit_trigger: "Revisar após 10 ADRs publicados caso falso positivo > 5%"\n'
+                "---\n\n"
+            )
+            return frontmatter + _valid_madr_body(
+                "ADR-032 — Consistência de Reversibilidade e Cromwell",
+                reversibility=header_reversibility,
+                include_geopolitical_context=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).write_text(
+                schema_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            adr_path = "docs/adr/ADR-032-consistencia-reversibilidade.md"
+            (root / adr_path).parent.mkdir(parents=True, exist_ok=True)
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-032` | Consistência de Reversibilidade | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-consistencia-reversibilidade.md](ADR-032-consistencia-reversibilidade.md) |"
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+            # 1. Combinações válidas da tabela de compatibilidade + limites de Cromwell (0.01 e 0.99) devem passar.
+            for fm_rev, header_rev, conf in (
+                ("reversible", "2-way", 0.01),
+                ("irreversible", "1-way", 0.99),
+                ("partially_reversible", "1-way", 0.5),
+                ("partially_reversible", "2-way", 0.75),
+            ):
+                (root / adr_path).write_text(_make_adr(fm_rev, header_rev, conf), encoding="utf-8")
+                self.assertEqual(
+                    check_adr_catalog(root, legacy_exempt=frozenset()),
+                    [],
+                    msg=f"expected valid combination ({fm_rev}, {header_rev}, {conf}) to pass",
+                )
+
+            # 2. Contradições entre frontmatter reversibility e cabeçalho Reversibilidade: devem falhar fechado.
+            for fm_rev, header_rev in (
+                ("irreversible", "2-way"),
+                ("reversible", "1-way"),
+            ):
+                (root / adr_path).write_text(_make_adr(fm_rev, header_rev, 0.75), encoding="utf-8")
+                contradiction_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+                self.assertTrue(
+                    any(
+                        adr_path in err and "contradictory reversibility" in err
+                        for err in contradiction_errors
+                    ),
+                    msg=(
+                        f"expected contradictory reversibility error for "
+                        f"({fm_rev!r}, {header_rev!r}), got: {contradiction_errors}"
+                    ),
+                )
+
+            # 3. Extremos de Cromwell (confidence_p=0.0 e confidence_p=1.0) devem falhar fechado.
+            (root / adr_path).write_text(_make_adr("irreversible", "1-way", 0.0), encoding="utf-8")
+            zero_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    "$.confidence_p" in err and "less than minimum 0.01" in err
+                    for err in zero_errors
+                ),
+                msg=f"expected Cromwell lower-bound error for confidence_p=0.0, got: {zero_errors}",
+            )
+
+            (root / adr_path).write_text(_make_adr("irreversible", "1-way", 1.0), encoding="utf-8")
+            one_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    "$.confidence_p" in err and "exceeds maximum 0.99" in err for err in one_errors
+                ),
+                msg=f"expected Cromwell upper-bound error for confidence_p=1.0, got: {one_errors}",
+            )
+
     def test_adr_template_has_epistemic_sections(self):
         """Garante que docs/adr/0000-template.md mantém as quatro seções epistêmicas obrigatórias (fail-closed)."""
         template_path = ROOT / ADR_TEMPLATE_REL_PATH
@@ -743,6 +844,25 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 any(f"empty epistemic section '{heading}'" in err for err in empty_errors),
                 msg=f"esvaziamento de '{heading}' deve falhar fechado, obtido: {empty_errors}",
             )
+
+    def test_parse_yaml_scalar_rejects_escaped_surrogate(self):
+        """_parse_yaml_scalar e strict_json_loads devem rejeitar surrogates UTF-16 escapados isolados (fail-closed)."""
+        for raw_surrogate in ('"\\ud800"', '"\\udc00"'):
+            with self.assertRaises(ValueError):
+                _parse_yaml_scalar(raw_surrogate)
+            with self.assertRaises(StrictInvalidUtf8Error):
+                strict_json_loads(raw_surrogate, source="<test-surrogate>")
+
+        for nested_payload in (
+            '{"\\ud800": "chave"}',
+            '{"a": [{"b": "\\udc00"}]}',
+        ):
+            with self.assertRaises(StrictInvalidUtf8Error):
+                strict_json_loads(nested_payload, source="<test-nested-surrogate>")
+
+        # Par surrogate UTF-16 válido deve continuar sendo decodificado normalmente.
+        self.assertEqual(_parse_yaml_scalar('"\\ud83d\\ude00"'), "😀")
+        self.assertEqual(strict_json_loads('"\\ud83d\\ude00"', source="<test-pair>"), "😀")
 
 
 class WorkspaceArchitectureRegistrationTests(unittest.TestCase):
@@ -1358,6 +1478,12 @@ def test_adr_template_has_epistemic_sections():
     AdrCatalogCheckTests(
         "test_adr_template_has_epistemic_sections"
     ).test_adr_template_has_epistemic_sections()
+
+
+def test_parse_yaml_scalar_rejects_escaped_surrogate():
+    AdrCatalogCheckTests(
+        "test_parse_yaml_scalar_rejects_escaped_surrogate"
+    ).test_parse_yaml_scalar_rejects_escaped_surrogate()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():

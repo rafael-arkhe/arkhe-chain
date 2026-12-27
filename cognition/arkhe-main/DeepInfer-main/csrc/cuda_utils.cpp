@@ -1,4 +1,5 @@
 #include "cuda_utils.hpp"
+#include "tensor_boundary_utils.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -23,9 +24,7 @@ static void direct_cuda_close_ipc_handle(void *ptr) {
 }
 
 size_t checked_round_up_page_size(size_t sz) {
-    TORCH_CHECK(sz > 0, "FAIL_CLOSED: round_up_page_size requires sz > 0, got ", sz);
-    TORCH_CHECK(sz <= kMaxAllocBytes, "FAIL_CLOSED: round_up_page_size overflow for sz=", sz, " (max=", kMaxAllocBytes, ")");
-    return ((sz + kCudaPageSize - 1) / kCudaPageSize) * kCudaPageSize;
+    return deepinfer::checked_round_up_page_size(sz, kCudaPageSize, kMaxAllocBytes);
 }
 
 static size_t round_up_page_size(size_t sz) { return checked_round_up_page_size(sz); }

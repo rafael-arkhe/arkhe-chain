@@ -383,3 +383,134 @@ test('POST /api/recovery/request derives password asynchronously without blockin
   assert.equal(grantRow.consumed, 1);
  });
 });
+
+test('test_account_management_filters_url_sync_and_linear_recovery_index', async () => {
+ const {
+  DEFAULT_ACCOUNT_DIRECTORY_FILTERS,
+  parseAccountDirectoryFilters,
+  serializeAccountDirectoryFilters,
+  filterDirectoryAccounts,
+  indexRecoveryRequestsByAccount,
+ } = await import('../lib/account-state.mjs');
+
+ assert.deepEqual(DEFAULT_ACCOUNT_DIRECTORY_FILTERS, {
+  q: '',
+  status: 'all',
+  role: 'all',
+ });
+
+ // 1. Parse fail-closed de dirQ, dirStatus e dirRole
+ assert.deepEqual(
+  parseAccountDirectoryFilters(new URLSearchParams('tab=identidade&dirQ=+Maria+&dirStatus=revoked&dirRole=reviewer')),
+  { q: 'Maria', status: 'revoked', role: 'reviewer' },
+ );
+ assert.deepEqual(
+  parseAccountDirectoryFilters(new URLSearchParams('dirStatus=suspended&dirRole=superadmin&dirQ=')),
+  { q: '', status: 'all', role: 'all' },
+ );
+ assert.deepEqual(parseAccountDirectoryFilters(null), DEFAULT_ACCOUNT_DIRECTORY_FILTERS);
+
+ // 2. Serialização preserva parâmetros existentes (tab=identidade) e limpa padrões / valores inválidos
+ const preserved = serializeAccountDirectoryFilters(
+  { q: 'ana', status: 'active', role: 'author' },
+  new URLSearchParams('tab=identidade&foo=bar'),
+ );
+ assert.equal(preserved.get('tab'), 'identidade');
+ assert.equal(preserved.get('foo'), 'bar');
+ assert.equal(preserved.get('dirQ'), 'ana');
+ assert.equal(preserved.get('dirStatus'), 'active');
+ assert.equal(preserved.get('dirRole'), 'author');
+
+ const cleared = serializeAccountDirectoryFilters(
+  { q: '   ', status: 'invalid-status', role: 'invalid-role' },
+  preserved,
+ );
+ assert.equal(cleared.get('tab'), 'identidade');
+ assert.equal(cleared.get('foo'), 'bar');
+ assert.equal(cleared.has('dirQ'), false);
+ assert.equal(cleared.has('dirStatus'), false);
+ assert.equal(cleared.has('dirRole'), false);
+
+ // 3. Filtragem combinada (q + status + role + rótulos pt-BR e fingerprint)
+ const sampleAccounts = [
+  { id: 'u1', name: 'Ana Silva', email: 'ana@arkhe.local', role: 'owner', status: 'active', fingerprint: 'abcdef1234567890', revision: 0 },
+  { id: 'u2', name: 'Bruno Costa', email: 'bruno@arkhe.local', role: 'reviewer', status: 'revoked', fingerprint: '1122334455667788', revision: 2 },
+  { id: 'u3', name: 'Carla Dias', email: 'carla@arkhe.local', role: 'author', status: 'active', fingerprint: '9988776655443322', revision: 1 },
+  { id: 'u4', name: 'Diego Lima', email: 'diego@arkhe.local', role: 'reviewer', status: 'active', fingerprint: 'fedcba0987654321', revision: 0 },
+ ];
+
+ assert.deepEqual(
+  filterDirectoryAccounts(sampleAccounts, { q: '', status: 'revoked', role: 'reviewer' }).map(a => a.id),
+  ['u2'],
+ );
+ assert.deepEqual(
+  filterDirectoryAccounts(sampleAccounts, { q: 'revisão', status: 'active', role: 'all' }).map(a => a.id),
+  ['u4'],
+ );
+ assert.deepEqual(
+  filterDirectoryAccounts(sampleAccounts, { q: 'b3:998877', status: 'all', role: 'author' }).map(a => a.id),
+  ['u3'],
+ );
+ assert.deepEqual(
+  filterDirectoryAccounts(sampleAccounts, { q: 'governança', status: 'all', role: 'owner' }).map(a => a.id),
+  ['u1'],
+ );
+
+ // 4. Lookup O(1) via Map composto `${targetId}:${revision}`
+ const reqA1 = { id: 'r1', targetId: 'u2', publicKey: 'pk-1', revision: 2 };
+ const reqA2 = { id: 'r2', targetId: 'u2', publicKey: 'pk-2', revision: 2 };
+ const reqStale = { id: 'r3', targetId: 'u2', publicKey: 'pk-old', revision: 1 };
+ const reqOther = { id: 'r4', targetId: 'u3', publicKey: 'pk-3', revision: 1 };
+ const index = indexRecoveryRequestsByAccount([reqA1, reqA2, reqStale, reqOther]);
+ assert.ok(index instanceof Map);
+ assert.deepEqual(index.get('u2:2'), [reqA1, reqA2]);
+ assert.deepEqual(index.get('u2:1'), [reqStale]);
+ assert.deepEqual(index.get('u3:1'), [reqOther]);
+ assert.equal(index.get('u1:0'), undefined);
+
+ // 5. Wiring da UI em AccountManagement: SearchFilterField, URL sync e ausência de O(A*R)
+ const componentSource = readFileSync(
+  fileURLToPath(new URL('../components/account-management.tsx', import.meta.url)),
+  'utf8',
+ );
+ assert.match(
+  componentSource,
+  /<SearchFilterField\b/,
+  'AccountManagement deve usar SearchFilterField no lugar de <input type="search"> cru',
+ );
+ assert.doesNotMatch(
+  componentSource,
+  /<input[^>]*type="search"/,
+  'AccountManagement não deve manter <input type="search"> cru',
+ );
+ assert.match(
+  componentSource,
+  /parseAccountDirectoryFilters\(/,
+  'AccountManagement deve sincronizar filtros a partir de parseAccountDirectoryFilters',
+ );
+ assert.match(
+  componentSource,
+  /serializeAccountDirectoryFilters\(/,
+  'AccountManagement deve serializar filtros via serializeAccountDirectoryFilters',
+ );
+ assert.match(
+  componentSource,
+  /router\.replace\([\s\S]*?\{\s*scroll:\s*false\s*\}/,
+  'AccountManagement deve atualizar a URL via router.replace(..., { scroll: false })',
+ );
+ assert.match(
+  componentSource,
+  /indexRecoveryRequestsByAccount\(/,
+  'AccountManagement deve indexar recoveryRequests em O(R) via indexRecoveryRequestsByAccount',
+ );
+ assert.doesNotMatch(
+  componentSource,
+  /\.recoveryRequests\.filter\(/,
+  'AccountManagement não deve executar .recoveryRequests.filter(...) inline (O(A*R))',
+ );
+ assert.match(
+  componentSource,
+  /Limpar filtros/,
+  'AccountManagement deve oferecer botão Limpar filtros na barra e no estado vazio',
+ );
+});
