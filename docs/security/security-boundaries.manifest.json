@@ -915,6 +915,66 @@
       "path": "ops/merge_gate/readonly_actiongate.py",
       "symbol": "evaluate_merge_gate",
       "symbol_kind": "function"
+    },
+    {
+      "id": "SB-089",
+      "ring": "ring-2",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "IPC/Unix Socket & MCP",
+      "path": "integrations/mcp-server/src/containment-contract.js",
+      "symbol": "validateMediationRequest",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-090",
+      "ring": "ring-0",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/crypto_and_locks_v0616.py",
+      "symbol": "AuthorityTrustStore",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-091",
+      "ring": "ring-5",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/nca001_adapter.py",
+      "symbol": "verify_v0617_sha256_manifest",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-092",
+      "ring": "ring-2",
+      "repo": "arkhe-chain",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "RAG & Cognition Boundary",
+      "path": "cognition/arkhe-runtime/arkhe_runtime/metacognition/graduated_response.py",
+      "symbol": "AuthorityToken",
+      "symbol_kind": "type"
+    },
+    {
+      "id": "SB-093",
+      "ring": "ring-2",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
+      "zero_trust_boundary": "RAG & Cognition Boundary",
+      "path": "packages/agi-core/src/agi_core/artifact_guard.py",
+      "symbol": "validate_artifact_bytes",
+      "symbol_kind": "function"
+    },
+    {
+      "id": "SB-094",
+      "ring": "ring-5",
+      "repo": "quadratic-agi",
+      "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
+      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "path": "packages/agi-core/src/agi_core/release_manifest.py",
+      "symbol": "verify_local_release_manifest",
+      "symbol_kind": "function"
     }
   ]
 }
