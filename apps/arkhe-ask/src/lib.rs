@@ -13,6 +13,7 @@ pub mod events;
 pub mod events_custody;
 pub mod events_outbox;
 pub mod events_pg;
+pub mod events_pool_config;
 pub mod events_saga;
 pub mod pipeline;
 pub mod providers;
