@@ -22,6 +22,9 @@ use arkhe_supervisor::WorkerSupervisor;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
+/// Limite máximo de bytes aceito para respostas JSON do assinador HTTP KMS do Rekor.
+const MAX_KMS_SIGN_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// Remote HTTP KMS signer adapter for Rekor `hashedrekord` entries (zero raw keys in env).
 struct HttpRekorKmsSigner {
     endpoint: String,
@@ -851,5 +854,69 @@ mod tests {
         );
 
         provider.shutdown().unwrap();
+    }
+
+    #[test]
+    fn rekor_kms_signer_rejects_oversized_response_fail_closed() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_loopback = std::env::var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS").ok();
+        std::env::set_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS", "1");
+
+        let valid_json = r#"{"signature_b64":"U0lH"}"#;
+        let oversized_body = format!(
+            "{}{valid_json}",
+            " ".repeat(MAX_KMS_SIGN_RESPONSE_BYTES + 1)
+        );
+
+        for (label, use_content_length) in [("content-length", true), ("stream-close", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = oversized_body.clone().into_bytes();
+
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if use_content_length {
+                    let resp_head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    if stream.write_all(resp_head.as_bytes()).is_ok() {
+                        let _ = stream.write_all(&payload);
+                    }
+                } else {
+                    let resp_head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(resp_head.as_bytes()).is_ok() {
+                        let _ = stream.write_all(&payload);
+                    }
+                }
+            });
+
+            let signer = HttpRekorKmsSigner {
+                endpoint: format!("http://{addr}/v1/sign"),
+                bearer_token: "rekor-kms-token".into(),
+                key_id: "rekor-key-1".into(),
+                public_key_pem_b64: "UEVN".into(),
+            };
+
+            let err = signer.sign_hashedrekord_digest(&[0x55; 32]).expect_err(
+                "HttpRekorKmsSigner deve rejeitar resposta acima de MAX_KMS_SIGN_RESPONSE_BYTES",
+            );
+            assert!(
+                matches!(err, ChainError::RpcUnavailable),
+                "HttpRekorKmsSigner ({label}) deve retornar ChainError::RpcUnavailable, obtido: {err:?}"
+            );
+
+            let _ = server.join();
+        }
+
+        match prev_loopback {
+            Some(v) => std::env::set_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS", v),
+            None => std::env::remove_var("ARKHE_ALLOW_LOOPBACK_UPSTREAMS"),
+        }
     }
 }
