@@ -667,6 +667,7 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
         lineage_hashes=tuple(f"sha256:hop-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=snap_b.self_reference.constitutional_receipt_digest,
     )
     with pytest.raises(SelfReferenceContinuityError, match="self_reference_depth_exceeded"):
         asm_b.export_snapshot(instance_id="instance-beta", self_reference=too_deep_env)
@@ -677,6 +678,7 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
         lineage_hashes=("sha256:a", "sha256:b", "sha256:a"),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=snap_b.self_reference.constitutional_receipt_digest,
     )
     with pytest.raises(SelfReferenceContinuityError, match="self_reference_lineage_cycle"):
         asm_b.export_snapshot(instance_id="instance-beta", self_reference=cyclic_env)
@@ -694,6 +696,7 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
             lineage_hashes=("sha256:root",),
             phi_c=bad_phi_c,
             declared_effect=bad_effect,
+            constitutional_receipt_digest=snap_b.self_reference.constitutional_receipt_digest,
         )
         with pytest.raises(SelfReferenceContinuityError):
             asm_b.export_snapshot(instance_id="instance-beta", self_reference=bad_env)
@@ -842,11 +845,19 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
     )
 
     # Snapshot com envelope inválido falha fechado ANTES de gravar WAL ou âncora.
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+    valid_digest = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+        target_scope="test:softspace2",
+    ).receipt_digest
     bad_env = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
         lineage_hashes=tuple(f"sha256:h-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=valid_digest,
     )
     with pytest.raises(SelfReferenceContinuityError, match="self_reference_depth_exceeded"):
         wg_s1.commit_atomic_snapshot(timestamp_unix=1_000, self_reference=bad_env)
@@ -919,6 +930,7 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
         lineage_hashes=tuple(f"sha256:lim-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH)),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=valid_digest,
     )
     wg_s2.commit_atomic_snapshot(timestamp_unix=1_100, self_reference=at_limit_env)
     with pytest.raises(SelfReferenceContinuityError, match="self_reference_depth_exceeded"):
@@ -968,11 +980,19 @@ def test_softspace2_recovery_rejects_corrupted_envelope_and_deep_nesting_above_m
         session_id="session-rec",
         replay_secret=replay_secret,
     )
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+    root_digest = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+        target_scope="test:softspace2_recovery",
+    ).receipt_digest
     root_env = SelfReferenceEnvelope(
         recursion_depth=1,
         lineage_hashes=("sha256:root-rec",),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=root_digest,
     )
     anchor_good = wg.commit_atomic_snapshot(timestamp_unix=2_000, self_reference=root_env)
     good_anchor_bytes = (storage_dir / "commit.anchor").read_bytes()
@@ -1116,39 +1136,78 @@ def test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mm
 
 
 def test_deserialize_self_reference_rejects_unknown_keys() -> None:
-    """Guardrail 1: falha se `deserialize_self_reference_envelope` aceitar chaves desconhecidas (schema aberto)."""
+    """Guardrail 1: falha se `deserialize_self_reference_envelope` aceitar chaves desconhecidas ou recibo inválido."""
     from arkhe_runtime.episodic_memory import (
         ALLOWED_SELF_REFERENCE_KEYS,
         SelfReferenceContinuityError,
         deserialize_self_reference_envelope,
+        serialize_self_reference_envelope,
     )
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
 
     assert ALLOWED_SELF_REFERENCE_KEYS == frozenset(
-        {"recursion_depth", "lineage_hashes", "phi_c", "declared_effect"}
+        {
+            "recursion_depth",
+            "lineage_hashes",
+            "phi_c",
+            "declared_effect",
+            "constitutional_receipt_digest",
+        }
     )
+
+    receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+        target_scope="test:episodic_closed_schema",
+    )
+    assert receipt.is_valid_pass is True
 
     valid_payload = {
         "recursion_depth": 1,
-        "lineage_hashes": ["sha256:root"],
+        "lineage_hashes": ["sha256:root-closed-schema"],
         "phi_c": 0.85,
         "declared_effect": "simulate",
+        "constitutional_receipt_digest": receipt.receipt_digest,
     }
-    envelope = deserialize_self_reference_envelope(valid_payload)
-    assert envelope.recursion_depth == 1
-    assert envelope.phi_c == 0.85
-    assert envelope.declared_effect == "simulate"
+    assert set(valid_payload.keys()) == set(ALLOWED_SELF_REFERENCE_KEYS)
 
-    # Chave desconhecida genérica deve falhar fechado.
+    # Payload canônico fechado é aceito e preserva round-trip exato.
+    parsed = deserialize_self_reference_envelope(valid_payload)
+    assert parsed.recursion_depth == 1
+    assert parsed.phi_c == 0.85
+    assert parsed.declared_effect == "simulate"
+    assert parsed.constitutional_receipt_digest == receipt.receipt_digest
+    assert serialize_self_reference_envelope(parsed) == valid_payload
+
+    # Chave desconhecida/extra é rejeitada fail-closed.
+    payload_with_extra = {**valid_payload, "injected_bypass": True}
     with pytest.raises(
-        SelfReferenceContinuityError, match="FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS"
+        SelfReferenceContinuityError,
+        match="FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS",
     ):
-        deserialize_self_reference_envelope({**valid_payload, "extra_field": "bypass"})
+        deserialize_self_reference_envelope(payload_with_extra)
 
     # Campo legado auto-atestado `non_predatory_verdict` também deve ser rejeitado como chave desconhecida.
     with pytest.raises(
-        SelfReferenceContinuityError, match="FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS"
+        SelfReferenceContinuityError,
+        match="FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS",
     ):
         deserialize_self_reference_envelope({**valid_payload, "non_predatory_verdict": "pass"})
+
+    # Ausência de constitutional_receipt_digest é rejeitada fail-closed.
+    payload_missing_digest = {
+        k: v for k, v in valid_payload.items() if k != "constitutional_receipt_digest"
+    }
+    with pytest.raises(SelfReferenceContinuityError, match="missing_keys"):
+        deserialize_self_reference_envelope(payload_missing_digest)
+
+    # Digest forjado (nunca emitido por operational_governance) é rejeitado fail-closed.
+    payload_forged = {**valid_payload, "constitutional_receipt_digest": "sha256:" + "f" * 64}
+    with pytest.raises(
+        SelfReferenceContinuityError,
+        match="self_reference_invalid_constitutional_receipt",
+    ):
+        deserialize_self_reference_envelope(payload_forged)
 
 
 def test_episodic_json_loads_and_dumps_reject_non_finite_constants_fail_closed(

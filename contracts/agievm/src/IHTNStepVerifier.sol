@@ -108,11 +108,14 @@ interface IHTNOodStepVerifier is IHTNStepVerifier {
 
 /// @title IHTNCompositionalStepVerifier
 /// @notice Extensão da interface `IHTNStepVerifier` para acumulação on-chain de `cumulativeRiskBps`
-///         e `trajectoryMask` e interrupção fail-closed com `PlanHorizonHalted`.
+///         e `trajectoryMask` e interrupção fail-closed de horizonte composicional.
 interface IHTNCompositionalStepVerifier is IHTNOodStepVerifier {
     /// @notice Valida se o passo descrito por `ctx` respeita a política composicional da trajetória.
-    /// @dev Reverte em modo fail-closed com `PlanHorizonHalted` quando a composição acumulada
-    ///      excede `maxCumulativeRiskBps`, ativa uma `forbiddenTrajectoryMask` ou encontra o plano interrompido.
+    /// @dev Retorna `(false, nextRisk, nextMask, REJECTED_COMPOSITIONAL_RISK)` quando a composição
+    ///      acumulada excede `maxCumulativeRiskBps` ou ativa uma `forbiddenTrajectoryMask` (ou
+    ///      `ReasonCodes.REJECTED_PLAN_HALTED` se o plano já estiver interrompido), em vez de reverter,
+    ///      permitindo que `ActionGate` persista `planHalted[planId] = true` via `_haltPlanHorizon`
+    ///      e emita `GateResult(false, ...)` sem rollback de estado.
     function verifyCompositionalStep(CompositionalStepContext calldata ctx)
         external
         view

@@ -39,7 +39,8 @@ pub use policy::AuthorityPolicyManifest;
 pub use promotion::{
     compute_weights_hash, resolve_weight_payload, PromotionRequest, ReferenceProbePayload,
     TensorData, WeightChunkStore, WeightPayload, MAX_ACTIVE_WEIGHT_UPLOADS, MAX_CHUNKS_PER_UPLOAD,
-    MAX_TOTAL_CHUNK_STORE_BYTES, MAX_WEIGHT_UPLOAD_BYTES, WEIGHT_UPLOAD_TTL_SECS,
+    MAX_TOTAL_CHUNK_STORE_BYTES, MAX_WEIGHT_UPLOAD_BYTES, REJECTED_NON_PREDATORY_VIOLATION,
+    REJECTED_PHI_C_INCONCLUSIVE, REJECTED_PHI_C_OUT_OF_BAND, WEIGHT_UPLOAD_TTL_SECS,
 };
 pub use quorum::{
     current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
