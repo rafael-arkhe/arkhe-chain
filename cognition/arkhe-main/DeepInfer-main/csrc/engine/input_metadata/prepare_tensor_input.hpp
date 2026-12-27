@@ -136,6 +136,17 @@ struct PrepareArgs {
 
 torch::TensorOptions pinned(torch::ScalarType dtype);
 
+/// Validates that a caller-supplied output tensor is defined, on CPU, contiguous,
+/// and matches the expected shape and dtype before any raw pointer write via
+/// mutable_data_ptr<T>(). Fails closed with TORCH_CHECK on any violation.
+inline void validate_cpu_contiguous_out(const torch::Tensor &tensor, torch::IntArrayRef expected_size, torch::ScalarType expected_dtype) {
+    TORCH_CHECK(tensor.defined(), "out tensor must be defined");
+    TORCH_CHECK(tensor.device().is_cpu(), "out tensor must be on CPU, got device=", tensor.device());
+    TORCH_CHECK(tensor.is_contiguous(), "out tensor must be contiguous");
+    TORCH_CHECK(tensor.sizes() == expected_size, "ret.sizes()=", tensor.sizes(), " vs expected size=", expected_size);
+    TORCH_CHECK(tensor.scalar_type() == expected_dtype, "ret.scalar_type()=", tensor.scalar_type(), " vs expected dtype=", expected_dtype);
+}
+
 torch::Tensor get_or_create_tensor(
     const py::dict &dict, bool has_out, const py::str &name, const torch::IntArrayRef &size, const torch::ScalarType &dtype);
 
@@ -144,6 +155,11 @@ BlockLoadPlan make_paged_block_load_plan(const PrepareArgs &args, int compress_r
 const std::vector<int> &get_engram_lookup_table();
 void set_engram_lookup_table(std::vector<int> lookup_table);
 
+/// Populates one row of ngram_token_ids.
+/// Preconditions (enforced fail-closed with TORCH_CHECK):
+///  - max_ngram_size >= 0 and out_row.size() >= static_cast<size_t>(max_ngram_size)
+///  - whenever s = pos - r >= compressed.size(), 0 <= s - compressed.size() < last_next_n_token.size()
+///  - when lookup_table is non-empty, 0 <= raw < lookup_table.size()
 void fill_engram_row(std::span<int32_t> out_row, int pos, const std::vector<int> &compressed, const std::vector<int> &last_next_n_token,
     const std::vector<int> &lookup_table, int max_ngram_size, int32_t engram_compressed_pad_token, int32_t image_sentinel);
 

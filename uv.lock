@@ -804,6 +804,9 @@ wheels = [
 name = "catedral-os"
 version = "0.1.0"
 source = { editable = "python/packages/catedral-os" }
+dependencies = [
+    { name = "arkhe-native" },
+]
 
 [package.optional-dependencies]
 crypto = [
@@ -849,6 +852,7 @@ v304 = [
 requires-dist = [
     { name = "aiohttp", marker = "extra == 'v304'", specifier = ">=3.9.0" },
     { name = "amaranth", marker = "extra == 'hdl'", specifier = ">=0.5" },
+    { name = "arkhe-native", editable = "python/arkhe-native" },
     { name = "cryptography", marker = "extra == 'crypto'", specifier = ">=42.0" },
     { name = "cryptography", marker = "extra == 'dev'", specifier = ">=42.0" },
     { name = "dash", marker = "extra == 'dashboard'", specifier = ">=2.14" },

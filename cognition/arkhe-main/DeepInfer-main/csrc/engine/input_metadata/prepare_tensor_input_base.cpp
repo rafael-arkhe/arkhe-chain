@@ -26,17 +26,14 @@ void fill_engram_row(std::span<int32_t> out_row, int pos, const std::vector<int>
         } else if (s < L) {
             v = compressed[static_cast<size_t>(s)];
         } else {
-            const int draft_idx = s - L;
-            TORCH_CHECK_GE(draft_idx, 0);
-            TORCH_CHECK_LT(static_cast<size_t>(draft_idx), last_next_n_token.size())
-                << "fill_engram_row draft_idx out of bounds: draft_idx=" << draft_idx << ", size=" << last_next_n_token.size();
-            const int raw = last_next_n_token[static_cast<size_t>(draft_idx)];
+            TORCH_CHECK(s >= L && static_cast<size_t>(s - L) < last_next_n_token.size(),
+                "fill_engram_row: draft token index out of bounds (s=", s, ", L=", L, ", draft_size=", last_next_n_token.size(), ")");
+            const int raw = last_next_n_token[static_cast<size_t>(s - L)];
             if (lookup_table.empty()) {
                 v = raw;
             } else {
-                TORCH_CHECK_GE(raw, 0) << "fill_engram_row lookup_table index negative: raw=" << raw;
-                TORCH_CHECK_LT(static_cast<size_t>(raw), lookup_table.size())
-                    << "fill_engram_row lookup_table index out of bounds: raw=" << raw << ", size=" << lookup_table.size();
+                TORCH_CHECK(raw >= 0 && static_cast<size_t>(raw) < lookup_table.size(),
+                    "fill_engram_row: lookup_table index out of bounds (raw=", raw, ", lookup_table_size=", lookup_table.size(), ")");
                 v = lookup_table[static_cast<size_t>(raw)];
             }
         }
@@ -53,11 +50,7 @@ torch::Tensor get_or_create_tensor(
     torch::Tensor ret;
     if (has_out) {
         ret = dict[name].cast<torch::Tensor>();
-        TORCH_CHECK(ret.defined(), "out tensor must be defined");
-        TORCH_CHECK(ret.device().is_cpu(), "out tensor must be on CPU, got device=", ret.device());
-        TORCH_CHECK(ret.is_contiguous(), "out tensor must be contiguous");
-        TORCH_CHECK(ret.sizes() == size, "ret.sizes()=", ret.sizes(), " vs expected size=", size);
-        TORCH_CHECK(ret.scalar_type() == dtype);
+        validate_cpu_contiguous_out(ret, size, dtype);
     } else {
         ret = torch::empty(size, pinned(dtype));
         dict[name] = ret;

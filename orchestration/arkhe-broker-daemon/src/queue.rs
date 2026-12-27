@@ -121,6 +121,159 @@ pub trait BrokerDispatchStore: Send + Sync {
     ) -> Result<Option<JobSnapshot>, String>;
 }
 
+/// Estado durável de uma reserva/liquidação no ledger de exposição AP2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RiskLedgerEntryStatus {
+    Reserved,
+    Settled,
+    Released,
+}
+
+impl RiskLedgerEntryStatus {
+    fn from_db(raw: &str) -> Result<Self, RiskLedgerError> {
+        match raw {
+            "RESERVED" => Ok(Self::Reserved),
+            "SETTLED" => Ok(Self::Settled),
+            "RELEASED" => Ok(Self::Released),
+            other => Err(RiskLedgerError::Storage(format!(
+                "estado inválido em broker_ap2_risk_ledger: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Parâmetros para reserva atômica de exposição acumulada por canal/moeda.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RiskReservationRequest {
+    pub tenant_id: String,
+    pub requested_by: String,
+    pub channel_id: String,
+    pub currency: String,
+    pub operation_id: Digest32,
+    pub amount_minor: u64,
+    pub max_cumulative_amount_minor: u64,
+    pub window_seconds: u64,
+    pub now_unix: i64,
+}
+
+/// Resumo retornado após consulta ou reserva no [`PersistentRiskLedger`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RiskExposureSnapshot {
+    pub channel_id: String,
+    pub currency: String,
+    pub window_start_unix: i64,
+    pub window_seconds: u64,
+    pub reserved_minor: u64,
+    pub settled_minor: u64,
+    pub total_exposure_minor: u64,
+}
+
+/// Erro fail-closed ao reservar ou atualizar exposição acumulada no [`PersistentRiskLedger`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RiskLedgerError {
+    #[error("FAIL_CLOSED: teto acumulado de exposição excedido no canal '{channel_id}' ({currency}): atual={current_exposure_minor}, solicitado={requested_minor}, limite={limit_minor}")]
+    CumulativeLimitExceeded {
+        channel_id: String,
+        currency: String,
+        current_exposure_minor: u64,
+        requested_minor: u64,
+        limit_minor: u64,
+    },
+    #[error("FAIL_CLOSED: requisição inválida para o ledger de risco AP2: {0}")]
+    InvalidRequest(String),
+    #[error("FAIL_CLOSED: falha de persistência no ledger de risco AP2: {0}")]
+    Storage(String),
+}
+
+/// Contrato durável do ledger de exposição acumulada por canal/moeda no store do
+/// `arkhe-broker-daemon` (mesmo store transacional da fila de reconciliação).
+#[async_trait]
+pub trait PersistentRiskLedger: Send + Sync {
+    /// Reserva atomicamente `amount_minor` na janela ativa para `(tenant_id, channel_id, currency)`.
+    ///
+    /// - Idempotente para o mesmo `operation_id` já reservado ou liquidado com o mesmo valor.
+    /// - Falha fechada com [`RiskLedgerError::CumulativeLimitExceeded`] quando
+    ///   `exposição_ativa + amount_minor > max_cumulative_amount_minor`.
+    async fn reserve_exposure(
+        &self,
+        req: &RiskReservationRequest,
+    ) -> Result<RiskExposureSnapshot, RiskLedgerError>;
+
+    /// Promove uma reserva `RESERVED` para `SETTLED` após confirmação do trilho de liquidação.
+    async fn settle_exposure(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+        operation_id: Digest32,
+        rail_receipt_id: &str,
+    ) -> Result<bool, RiskLedgerError>;
+
+    /// Libera uma reserva `RESERVED` para `RELEASED` somente quando houver confirmação
+    /// determinística de que o pagamento não foi executado.
+    async fn release_exposure(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+        operation_id: Digest32,
+        reason: &str,
+    ) -> Result<bool, RiskLedgerError>;
+
+    /// Consulta a exposição acumulada ativa (`RESERVED + SETTLED`) na janela atual.
+    async fn current_exposure(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+        window_seconds: u64,
+        now_unix: i64,
+    ) -> Result<RiskExposureSnapshot, RiskLedgerError>;
+}
+
+/// Calcula o início determinístico da janela fixa alinhada a `window_seconds`.
+pub fn compute_risk_window_start(
+    now_unix: i64,
+    window_seconds: u64,
+) -> Result<i64, RiskLedgerError> {
+    if window_seconds == 0 {
+        return Err(RiskLedgerError::InvalidRequest(
+            "window_seconds deve ser maior que zero".into(),
+        ));
+    }
+    if now_unix < 0 {
+        return Err(RiskLedgerError::InvalidRequest(
+            "now_unix não pode ser negativo".into(),
+        ));
+    }
+    let window_i64 = i64::try_from(window_seconds)
+        .map_err(|_| RiskLedgerError::InvalidRequest("window_seconds excede i64::MAX".into()))?;
+    Ok(now_unix - now_unix.rem_euclid(window_i64))
+}
+
+fn validate_reservation_request(req: &RiskReservationRequest) -> Result<i64, RiskLedgerError> {
+    if req.tenant_id.trim().is_empty()
+        || req.requested_by.trim().is_empty()
+        || req.channel_id.trim().is_empty()
+        || req.currency.trim().is_empty()
+    {
+        return Err(RiskLedgerError::InvalidRequest(
+            "tenant_id, requested_by, channel_id e currency são obrigatórios".into(),
+        ));
+    }
+    if req.amount_minor == 0 {
+        return Err(RiskLedgerError::InvalidRequest(
+            "amount_minor deve ser maior que zero".into(),
+        ));
+    }
+    if req.max_cumulative_amount_minor == 0 {
+        return Err(RiskLedgerError::InvalidRequest(
+            "max_cumulative_amount_minor deve ser maior que zero".into(),
+        ));
+    }
+    compute_risk_window_start(req.now_unix, req.window_seconds)
+}
+
 /// PostgreSQL implementation backed by `broker_admissions`, `broker_daemon_dispatches`,
 /// `broker_execution_events`, and `broker_reconciliation_escalations` /
 /// `manual_reconciliation_requests` under `arkhe_broker_execute` + FORCE RLS.
@@ -603,6 +756,19 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
         .map_err(db_err)?
         .rows_affected();
         if n == 1 {
+            sqlx::query(
+                "UPDATE broker_ap2_risk_ledger
+                 SET status = 'SETTLED',
+                     updated_at = clock_timestamp()
+                 WHERE tenant_id = arkhe_assert_tenant()
+                   AND operation_id = $1
+                   AND status = 'RESERVED'",
+            )
+            .bind(job.operation_id.0.as_slice())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
             self.record_event(
                 &mut tx,
                 &job.requested_by,
@@ -637,6 +803,19 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
         .map_err(db_err)?
         .rows_affected();
         if n == 1 {
+            sqlx::query(
+                "UPDATE broker_ap2_risk_ledger
+                 SET status = 'RELEASED',
+                     updated_at = clock_timestamp()
+                 WHERE tenant_id = arkhe_assert_tenant()
+                   AND operation_id = $1
+                   AND status = 'RESERVED'",
+            )
+            .bind(job.operation_id.0.as_slice())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
             self.record_event(
                 &mut tx,
                 &job.requested_by,
@@ -755,6 +934,300 @@ impl BrokerDispatchStore for PgBrokerDispatchStore {
     }
 }
 
+#[async_trait]
+impl PersistentRiskLedger for PgBrokerDispatchStore {
+    async fn reserve_exposure(
+        &self,
+        req: &RiskReservationRequest,
+    ) -> Result<RiskExposureSnapshot, RiskLedgerError> {
+        let window_start_unix = validate_reservation_request(req)?;
+        if req.tenant_id != self.tenant_id {
+            return Err(RiskLedgerError::InvalidRequest(format!(
+                "tenant_id '{}' diverge do store do broker '{}'",
+                req.tenant_id, self.tenant_id
+            )));
+        }
+        let amount_i64 = i64::try_from(req.amount_minor)
+            .map_err(|_| RiskLedgerError::InvalidRequest("amount_minor excede i64::MAX".into()))?;
+        let window_i64 = i64::try_from(req.window_seconds).map_err(|_| {
+            RiskLedgerError::InvalidRequest("window_seconds excede i64::MAX".into())
+        })?;
+
+        let mut tx = self.begin().await.map_err(RiskLedgerError::Storage)?;
+
+        // Serializa reservas concorrentes por (tenant_id, channel_id, currency) na mesma transação.
+        let lock_key = format!("{}:{}:{}", self.tenant_id, req.channel_id, req.currency);
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RiskLedgerError::Storage(db_err(e)))?;
+
+        let existing = sqlx::query(
+            "SELECT amount_minor, status, window_start_unix
+             FROM broker_ap2_risk_ledger
+             WHERE tenant_id = arkhe_assert_tenant()
+               AND channel_id = $1
+               AND currency = $2
+               AND operation_id = $3",
+        )
+        .bind(&req.channel_id)
+        .bind(&req.currency)
+        .bind(req.operation_id.0.as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| RiskLedgerError::Storage(db_err(e)))?;
+
+        let mut target_window_start = window_start_unix;
+        if let Some(row) = existing {
+            let existing_amount_i64: i64 = row.get("amount_minor");
+            let existing_status = RiskLedgerEntryStatus::from_db(row.get("status"))?;
+            let existing_window_start: i64 = row.get("window_start_unix");
+            if existing_status == RiskLedgerEntryStatus::Released {
+                return Err(RiskLedgerError::InvalidRequest(format!(
+                    "operation_id {} já foi liberada (RELEASED) e não pode ser reutilizada",
+                    req.operation_id.to_hex()
+                )));
+            }
+            if existing_amount_i64 != amount_i64 {
+                return Err(RiskLedgerError::InvalidRequest(format!(
+                    "operation_id {} já registrada com amount_minor={existing_amount_i64}, divergindo de {}",
+                    req.operation_id.to_hex(),
+                    req.amount_minor
+                )));
+            }
+            target_window_start = existing_window_start;
+        } else {
+            let (reserved_i64, settled_i64): (i64, i64) = sqlx::query_as(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status = 'RESERVED' THEN amount_minor ELSE 0 END), 0)::bigint,
+                    COALESCE(SUM(CASE WHEN status = 'SETTLED' THEN amount_minor ELSE 0 END), 0)::bigint
+                 FROM broker_ap2_risk_ledger
+                 WHERE tenant_id = arkhe_assert_tenant()
+                   AND channel_id = $1
+                   AND currency = $2
+                   AND window_start_unix = $3
+                   AND window_seconds = $4
+                   AND status IN ('RESERVED', 'SETTLED')",
+            )
+            .bind(&req.channel_id)
+            .bind(&req.currency)
+            .bind(window_start_unix)
+            .bind(window_i64)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| RiskLedgerError::Storage(db_err(e)))?;
+
+            let reserved_u64 = u64::try_from(reserved_i64).map_err(|_| {
+                RiskLedgerError::Storage("soma negativa de reservas no ledger de risco".into())
+            })?;
+            let settled_u64 = u64::try_from(settled_i64).map_err(|_| {
+                RiskLedgerError::Storage("soma negativa de liquidações no ledger de risco".into())
+            })?;
+            let current_exposure = reserved_u64.checked_add(settled_u64).ok_or_else(|| {
+                RiskLedgerError::Storage("overflow de exposição acumulada".into())
+            })?;
+            let projected = current_exposure.checked_add(req.amount_minor);
+            if projected.is_none() || projected.unwrap() > req.max_cumulative_amount_minor {
+                return Err(RiskLedgerError::CumulativeLimitExceeded {
+                    channel_id: req.channel_id.clone(),
+                    currency: req.currency.clone(),
+                    current_exposure_minor: current_exposure,
+                    requested_minor: req.amount_minor,
+                    limit_minor: req.max_cumulative_amount_minor,
+                });
+            }
+
+            sqlx::query(
+                "INSERT INTO broker_ap2_risk_ledger(
+                    tenant_id, channel_id, currency, operation_id, requested_by,
+                    amount_minor, status, window_start_unix, window_seconds
+                 ) VALUES ($1, $2, $3, $4, $5, $6, 'RESERVED', $7, $8)",
+            )
+            .bind(&self.tenant_id)
+            .bind(&req.channel_id)
+            .bind(&req.currency)
+            .bind(req.operation_id.0.as_slice())
+            .bind(&req.requested_by)
+            .bind(amount_i64)
+            .bind(window_start_unix)
+            .bind(window_i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RiskLedgerError::Storage(db_err(e)))?;
+        }
+
+        let (reserved_i64, settled_i64): (i64, i64) = sqlx::query_as(
+            "SELECT
+                COALESCE(SUM(CASE WHEN status = 'RESERVED' THEN amount_minor ELSE 0 END), 0)::bigint,
+                COALESCE(SUM(CASE WHEN status = 'SETTLED' THEN amount_minor ELSE 0 END), 0)::bigint
+             FROM broker_ap2_risk_ledger
+             WHERE tenant_id = arkhe_assert_tenant()
+               AND channel_id = $1
+               AND currency = $2
+               AND window_start_unix = $3
+               AND window_seconds = $4
+               AND status IN ('RESERVED', 'SETTLED')",
+        )
+        .bind(&req.channel_id)
+        .bind(&req.currency)
+        .bind(target_window_start)
+        .bind(window_i64)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| RiskLedgerError::Storage(db_err(e)))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| RiskLedgerError::Storage(db_err(e)))?;
+
+        let reserved_minor = u64::try_from(reserved_i64).unwrap_or(0);
+        let settled_minor = u64::try_from(settled_i64).unwrap_or(0);
+        Ok(RiskExposureSnapshot {
+            channel_id: req.channel_id.clone(),
+            currency: req.currency.clone(),
+            window_start_unix: target_window_start,
+            window_seconds: req.window_seconds,
+            reserved_minor,
+            settled_minor,
+            total_exposure_minor: reserved_minor.saturating_add(settled_minor),
+        })
+    }
+
+    async fn settle_exposure(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+        operation_id: Digest32,
+        rail_receipt_id: &str,
+    ) -> Result<bool, RiskLedgerError> {
+        if tenant_id != self.tenant_id {
+            return Err(RiskLedgerError::InvalidRequest(format!(
+                "tenant_id '{tenant_id}' diverge do store do broker '{}'",
+                self.tenant_id
+            )));
+        }
+        let mut tx = self.begin().await.map_err(RiskLedgerError::Storage)?;
+        let n = sqlx::query(
+            "UPDATE broker_ap2_risk_ledger
+             SET status = 'SETTLED',
+                 rail_receipt_id = $4,
+                 updated_at = clock_timestamp()
+             WHERE tenant_id = arkhe_assert_tenant()
+               AND channel_id = $1
+               AND currency = $2
+               AND operation_id = $3
+               AND status = 'RESERVED'",
+        )
+        .bind(channel_id)
+        .bind(currency)
+        .bind(operation_id.0.as_slice())
+        .bind(rail_receipt_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RiskLedgerError::Storage(db_err(e)))?
+        .rows_affected();
+        tx.commit()
+            .await
+            .map_err(|e| RiskLedgerError::Storage(db_err(e)))?;
+        Ok(n == 1)
+    }
+
+    async fn release_exposure(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+        operation_id: Digest32,
+        _reason: &str,
+    ) -> Result<bool, RiskLedgerError> {
+        if tenant_id != self.tenant_id {
+            return Err(RiskLedgerError::InvalidRequest(format!(
+                "tenant_id '{tenant_id}' diverge do store do broker '{}'",
+                self.tenant_id
+            )));
+        }
+        let mut tx = self.begin().await.map_err(RiskLedgerError::Storage)?;
+        let n = sqlx::query(
+            "UPDATE broker_ap2_risk_ledger
+             SET status = 'RELEASED',
+                 updated_at = clock_timestamp()
+             WHERE tenant_id = arkhe_assert_tenant()
+               AND channel_id = $1
+               AND currency = $2
+               AND operation_id = $3
+               AND status = 'RESERVED'",
+        )
+        .bind(channel_id)
+        .bind(currency)
+        .bind(operation_id.0.as_slice())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RiskLedgerError::Storage(db_err(e)))?
+        .rows_affected();
+        tx.commit()
+            .await
+            .map_err(|e| RiskLedgerError::Storage(db_err(e)))?;
+        Ok(n == 1)
+    }
+
+    async fn current_exposure(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+        window_seconds: u64,
+        now_unix: i64,
+    ) -> Result<RiskExposureSnapshot, RiskLedgerError> {
+        if tenant_id != self.tenant_id {
+            return Err(RiskLedgerError::InvalidRequest(format!(
+                "tenant_id '{tenant_id}' diverge do store do broker '{}'",
+                self.tenant_id
+            )));
+        }
+        let window_start_unix = compute_risk_window_start(now_unix, window_seconds)?;
+        let window_i64 = i64::try_from(window_seconds).map_err(|_| {
+            RiskLedgerError::InvalidRequest("window_seconds excede i64::MAX".into())
+        })?;
+        let mut tx = self.begin().await.map_err(RiskLedgerError::Storage)?;
+        let (reserved_i64, settled_i64): (i64, i64) = sqlx::query_as(
+            "SELECT
+                COALESCE(SUM(CASE WHEN status = 'RESERVED' THEN amount_minor ELSE 0 END), 0)::bigint,
+                COALESCE(SUM(CASE WHEN status = 'SETTLED' THEN amount_minor ELSE 0 END), 0)::bigint
+             FROM broker_ap2_risk_ledger
+             WHERE tenant_id = arkhe_assert_tenant()
+               AND channel_id = $1
+               AND currency = $2
+               AND window_start_unix = $3
+               AND window_seconds = $4
+               AND status IN ('RESERVED', 'SETTLED')",
+        )
+        .bind(channel_id)
+        .bind(currency)
+        .bind(window_start_unix)
+        .bind(window_i64)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| RiskLedgerError::Storage(db_err(e)))?;
+        tx.commit()
+            .await
+            .map_err(|e| RiskLedgerError::Storage(db_err(e)))?;
+
+        let reserved_minor = u64::try_from(reserved_i64).unwrap_or(0);
+        let settled_minor = u64::try_from(settled_i64).unwrap_or(0);
+        Ok(RiskExposureSnapshot {
+            channel_id: channel_id.to_owned(),
+            currency: currency.to_owned(),
+            window_start_unix,
+            window_seconds,
+            reserved_minor,
+            settled_minor,
+            total_exposure_minor: reserved_minor.saturating_add(settled_minor),
+        })
+    }
+}
+
 /// Deterministic in-memory fenced dispatch store mirroring the exact PostgreSQL
 /// state machine (`READY -> LEASED -> RUNNING -> SUCCEEDED/FAILED/UNCERTAIN`,
 /// monotonic fencing, and `manual_reconciliation_requests` escalations) for
@@ -768,6 +1241,20 @@ pub struct InMemoryBrokerDispatchStore {
 struct InMemoryInner {
     jobs: HashMap<(String, Digest32), StoredJob>,
     escalations: HashMap<(String, Digest32), ManualEscalation>,
+    risk_ledger: HashMap<(String, String, String, Digest32), StoredRiskEntry>,
+}
+
+#[derive(Clone)]
+struct StoredRiskEntry {
+    tenant_id: String,
+    channel_id: String,
+    currency: String,
+    operation_id: Digest32,
+    amount_minor: u64,
+    status: RiskLedgerEntryStatus,
+    window_start_unix: i64,
+    window_seconds: u64,
+    rail_receipt_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -996,6 +1483,14 @@ impl BrokerDispatchStore for InMemoryBrokerDispatchStore {
             stored.fence += 1;
             stored.receipt = Some(receipt.to_vec());
             stored.result = Some(json!({"reconciled": true, "outcome": "confirmed_completed"}));
+            for entry in guard.risk_ledger.values_mut() {
+                if entry.tenant_id == job.tenant_id
+                    && entry.operation_id == job.operation_id
+                    && entry.status == RiskLedgerEntryStatus::Reserved
+                {
+                    entry.status = RiskLedgerEntryStatus::Settled;
+                }
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -1014,6 +1509,14 @@ impl BrokerDispatchStore for InMemoryBrokerDispatchStore {
             stored.state = "FAILED".into();
             stored.fence += 1;
             stored.result = Some(json!({"reconciled": true, "reason": reason}));
+            for entry in guard.risk_ledger.values_mut() {
+                if entry.tenant_id == job.tenant_id
+                    && entry.operation_id == job.operation_id
+                    && entry.status == RiskLedgerEntryStatus::Reserved
+                {
+                    entry.status = RiskLedgerEntryStatus::Released;
+                }
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -1060,6 +1563,214 @@ impl BrokerDispatchStore for InMemoryBrokerDispatchStore {
                 receipt: j.receipt.clone(),
                 result: j.result.clone(),
             }))
+    }
+}
+
+impl InMemoryBrokerDispatchStore {
+    fn summarize_risk_window(
+        inner: &InMemoryInner,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+        window_start_unix: i64,
+        window_seconds: u64,
+    ) -> RiskExposureSnapshot {
+        let mut reserved_minor = 0u64;
+        let mut settled_minor = 0u64;
+        for entry in inner.risk_ledger.values() {
+            if entry.tenant_id == tenant_id
+                && entry.channel_id == channel_id
+                && entry.currency == currency
+                && entry.window_start_unix == window_start_unix
+                && entry.window_seconds == window_seconds
+            {
+                match entry.status {
+                    RiskLedgerEntryStatus::Reserved => {
+                        reserved_minor = reserved_minor.saturating_add(entry.amount_minor);
+                    }
+                    RiskLedgerEntryStatus::Settled => {
+                        settled_minor = settled_minor.saturating_add(entry.amount_minor);
+                    }
+                    RiskLedgerEntryStatus::Released => {}
+                }
+            }
+        }
+        RiskExposureSnapshot {
+            channel_id: channel_id.to_owned(),
+            currency: currency.to_owned(),
+            window_start_unix,
+            window_seconds,
+            reserved_minor,
+            settled_minor,
+            total_exposure_minor: reserved_minor.saturating_add(settled_minor),
+        }
+    }
+}
+
+#[async_trait]
+impl PersistentRiskLedger for InMemoryBrokerDispatchStore {
+    async fn reserve_exposure(
+        &self,
+        req: &RiskReservationRequest,
+    ) -> Result<RiskExposureSnapshot, RiskLedgerError> {
+        let window_start_unix = validate_reservation_request(req)?;
+        let mut guard = self.inner.lock().map_err(|_| {
+            RiskLedgerError::Storage("mutex do InMemoryBrokerDispatchStore envenenado".into())
+        })?;
+        let key = (
+            req.tenant_id.clone(),
+            req.channel_id.clone(),
+            req.currency.clone(),
+            req.operation_id,
+        );
+        if let Some(existing) = guard.risk_ledger.get(&key) {
+            if existing.status == RiskLedgerEntryStatus::Released {
+                return Err(RiskLedgerError::InvalidRequest(format!(
+                    "operation_id {} já foi liberada (RELEASED) e não pode ser reutilizada",
+                    req.operation_id.to_hex()
+                )));
+            }
+            if existing.amount_minor != req.amount_minor {
+                return Err(RiskLedgerError::InvalidRequest(format!(
+                    "operation_id {} já registrada com amount_minor={}, divergindo de {}",
+                    req.operation_id.to_hex(),
+                    existing.amount_minor,
+                    req.amount_minor
+                )));
+            }
+            let existing_window = existing.window_start_unix;
+            let existing_window_secs = existing.window_seconds;
+            return Ok(Self::summarize_risk_window(
+                &guard,
+                &req.tenant_id,
+                &req.channel_id,
+                &req.currency,
+                existing_window,
+                existing_window_secs,
+            ));
+        }
+
+        let current = Self::summarize_risk_window(
+            &guard,
+            &req.tenant_id,
+            &req.channel_id,
+            &req.currency,
+            window_start_unix,
+            req.window_seconds,
+        );
+        let projected = current.total_exposure_minor.checked_add(req.amount_minor);
+        if projected.is_none() || projected.unwrap() > req.max_cumulative_amount_minor {
+            return Err(RiskLedgerError::CumulativeLimitExceeded {
+                channel_id: req.channel_id.clone(),
+                currency: req.currency.clone(),
+                current_exposure_minor: current.total_exposure_minor,
+                requested_minor: req.amount_minor,
+                limit_minor: req.max_cumulative_amount_minor,
+            });
+        }
+
+        guard.risk_ledger.insert(
+            key,
+            StoredRiskEntry {
+                tenant_id: req.tenant_id.clone(),
+                channel_id: req.channel_id.clone(),
+                currency: req.currency.clone(),
+                operation_id: req.operation_id,
+                amount_minor: req.amount_minor,
+                status: RiskLedgerEntryStatus::Reserved,
+                window_start_unix,
+                window_seconds: req.window_seconds,
+                rail_receipt_id: None,
+            },
+        );
+
+        Ok(Self::summarize_risk_window(
+            &guard,
+            &req.tenant_id,
+            &req.channel_id,
+            &req.currency,
+            window_start_unix,
+            req.window_seconds,
+        ))
+    }
+
+    async fn settle_exposure(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+        operation_id: Digest32,
+        rail_receipt_id: &str,
+    ) -> Result<bool, RiskLedgerError> {
+        let mut guard = self.inner.lock().map_err(|_| {
+            RiskLedgerError::Storage("mutex do InMemoryBrokerDispatchStore envenenado".into())
+        })?;
+        let key = (
+            tenant_id.to_owned(),
+            channel_id.to_owned(),
+            currency.to_owned(),
+            operation_id,
+        );
+        let Some(entry) = guard.risk_ledger.get_mut(&key) else {
+            return Ok(false);
+        };
+        if entry.status == RiskLedgerEntryStatus::Reserved {
+            entry.status = RiskLedgerEntryStatus::Settled;
+            entry.rail_receipt_id = Some(rail_receipt_id.to_owned());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn release_exposure(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+        operation_id: Digest32,
+        _reason: &str,
+    ) -> Result<bool, RiskLedgerError> {
+        let mut guard = self.inner.lock().map_err(|_| {
+            RiskLedgerError::Storage("mutex do InMemoryBrokerDispatchStore envenenado".into())
+        })?;
+        let key = (
+            tenant_id.to_owned(),
+            channel_id.to_owned(),
+            currency.to_owned(),
+            operation_id,
+        );
+        let Some(entry) = guard.risk_ledger.get_mut(&key) else {
+            return Ok(false);
+        };
+        if entry.status == RiskLedgerEntryStatus::Reserved {
+            entry.status = RiskLedgerEntryStatus::Released;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn current_exposure(
+        &self,
+        tenant_id: &str,
+        channel_id: &str,
+        currency: &str,
+        window_seconds: u64,
+        now_unix: i64,
+    ) -> Result<RiskExposureSnapshot, RiskLedgerError> {
+        let window_start_unix = compute_risk_window_start(now_unix, window_seconds)?;
+        let guard = self.inner.lock().map_err(|_| {
+            RiskLedgerError::Storage("mutex do InMemoryBrokerDispatchStore envenenado".into())
+        })?;
+        Ok(Self::summarize_risk_window(
+            &guard,
+            tenant_id,
+            channel_id,
+            currency,
+            window_start_unix,
+            window_seconds,
+        ))
     }
 }
 
