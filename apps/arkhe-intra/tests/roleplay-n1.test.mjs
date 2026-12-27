@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scryptSync, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { aggregateQueryPanelStates, ApiError } from '../lib/client.ts';
 
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-roleplay-n1-'));
 
@@ -1919,7 +1920,7 @@ test('resolveRoleplayChainState and avaliacoes page surface roleplayChain error 
     'Pontuação abaixo do limiar mínimo exigido para a fila N1.',
   );
 
-  // 3. Consumidor app/avaliacoes/page.tsx: sem fallback implícito, erro com alerta + retry inline e isolamento de seções 1–4
+  // 3. Consumidor app/avaliacoes/page.tsx: sem fallback implícito, erro com alerta + retry inline e propagação fail-closed
   const src = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
   assert.equal(
     /const\s+activeChain\s*=\s*chainVerification\s*\|\|\s*roleplayChain\.data\s*\|\|\s*null/.test(src),
@@ -1928,8 +1929,8 @@ test('resolveRoleplayChainState and avaliacoes page surface roleplayChain error 
   );
   assert.match(
     src,
-    /aggregateQueryPanelStates\(\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\)/,
-    'roleplayChain não deve bloquear as seções 1–4 em rootQueryState',
+    /aggregateQueryPanelStates\(\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*,\s*roleplayChain\s*\]\)/,
+    'app/avaliacoes/page.tsx deve manter roleplayChain agregado em rootQueryState',
   );
   assert.match(
     src,
@@ -1945,6 +1946,60 @@ test('resolveRoleplayChainState and avaliacoes page surface roleplayChain error 
     src,
     /resolveQueueEligibilityReason\(\s*receipt\s*,\s*roleplayChainState\s*\)/,
     'Lista de recibos pré-fila N1 deve propagar roleplayChainState para resolveQueueEligibilityReason',
+  );
+});
+
+test('avaliacoes rootQueryState includes roleplayChain to prevent silent chain errors', () => {
+  const makeQuery = (overrides = {}) => {
+    const query = {
+      isPending: false,
+      isFetching: false,
+      isError: false,
+      error: null,
+      refetchCount: 0,
+      refetch() {
+        query.refetchCount += 1;
+        return Promise.resolve();
+      },
+      ...overrides,
+    };
+    return query;
+  };
+
+  // 1. Contrato executável: falha isolada em roleplayChain não pode ser silenciada por overview/runs/roleplay saudáveis
+  const chainErr = new ApiError(503, 'Falha ao verificar a cadeia criptográfica de recibos N1.');
+  const overview = makeQuery({ isFetching: true });
+  const runs = makeQuery();
+  const roleplay = makeQuery();
+  const roleplayChain = makeQuery({ isError: true, error: chainErr });
+
+  const state = aggregateQueryPanelStates([overview, runs, roleplay, roleplayChain]);
+  assert.equal(state.isError, true, 'erro em roleplayChain deve acionar isError no rootQueryState');
+  assert.equal(state.isPending, false, 'erro ativo em roleplayChain não deve ser mascarado por isPending');
+  assert.strictEqual(state.error, chainErr, 'rootQueryState deve propagar o erro de roleplayChain');
+  assert.equal(state.retryDisabled, false, 'polling de query saudável não deve desabilitar retry de roleplayChain');
+  state.onRetry();
+  assert.equal(overview.refetchCount, 0, 'onRetry não deve refazer overview saudável');
+  assert.equal(runs.refetchCount, 0, 'onRetry não deve refazer runs saudável');
+  assert.equal(roleplay.refetchCount, 0, 'onRetry não deve refazer roleplay saudável');
+  assert.equal(roleplayChain.refetchCount, 1, 'onRetry deve refazer roleplayChain com erro');
+
+  // 2. Contrato consumidor em app/avaliacoes/page.tsx: roleplayChain incluído em aggregateQueryPanelStates
+  const avaliacoesSrc = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    avaliacoesSrc,
+    /const\s+roleplayChain\s*=\s*useQuery\(\s*\{[\s\S]*?evaluations\/roleplay\/chain[\s\S]*?\}\s*\)/,
+    'app/avaliacoes/page.tsx deve consultar GET /api/evaluations/roleplay/chain via roleplayChain',
+  );
+  assert.match(
+    avaliacoesSrc,
+    /const\s+rootQueryState\s*=\s*aggregateQueryPanelStates\(\s*\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*,\s*roleplayChain\s*\]\s*\)/,
+    'app/avaliacoes/page.tsx deve incluir roleplayChain em aggregateQueryPanelStates([overview, runs, roleplay, roleplayChain])',
+  );
+  assert.match(
+    avaliacoesSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{rootQueryState\.isPending\}[\s\S]*?isError=\{rootQueryState\.isError\}[\s\S]*?error=\{rootQueryState\.error\}[\s\S]*?onRetry=\{rootQueryState\.onRetry\}[\s\S]*?retryDisabled=\{rootQueryState\.retryDisabled\}/,
+    'QueryPanelState raiz em app/avaliacoes/page.tsx deve expor erro e retry unificado de rootQueryState',
   );
 });
 

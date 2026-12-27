@@ -9,6 +9,7 @@ e retornando um `ActionGateReceipt` com `chat_seed`, `model_id`, `receipt_hash`,
 
 from __future__ import annotations
 
+import math
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -2616,13 +2617,33 @@ class ActionGateClient:
         if not requires_traj:
             return None, None, None
 
-        effective_tags = (
-            tuple(capability_tags)
-            if capability_tags is not None
-            else infer_capability_tags(action, resolved_scope)
-        )
-        effective_risk = DEFAULT_STEP_RISK_WEIGHT if risk_weight is None else risk_weight
+        inferred_tags = infer_capability_tags(action, resolved_scope)
         try:
+            if capability_tags is None:
+                effective_tags = inferred_tags
+            else:
+                if isinstance(capability_tags, (str, bytes)) or not isinstance(
+                    capability_tags, Sequence
+                ):
+                    raise ValueError(
+                        "FAIL_CLOSED: campo 'capability_tags' deve ser sequência de strings não vazias."
+                    )
+                effective_tags = tuple(dict.fromkeys((*inferred_tags, *capability_tags)))
+
+            if risk_weight is None:
+                effective_risk = DEFAULT_STEP_RISK_WEIGHT
+            else:
+                if isinstance(risk_weight, bool) or not isinstance(risk_weight, (int, float)):
+                    raise ValueError(
+                        "FAIL_CLOSED: campo 'risk_weight' deve ser numérico finito >= 0."
+                    )
+                caller_risk = float(risk_weight)
+                if not math.isfinite(caller_risk) or caller_risk < 0.0:
+                    raise ValueError(
+                        "FAIL_CLOSED: campo 'risk_weight' deve ser numérico finito >= 0."
+                    )
+                effective_risk = max(DEFAULT_STEP_RISK_WEIGHT, caller_risk)
+
             candidate = TrajectoryStepRecord(
                 plan_id=resolved_plan_id,
                 step_index=resolved_step_index,

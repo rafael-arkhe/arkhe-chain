@@ -1492,3 +1492,207 @@ test('billingAction(checkout|portal) and billingInvoices fail closed on non-http
   }
 });
 
+test('billing_invoices usa índices compostos (SEARCH billing_invoices USING, sem SCAN) nos 3 queries de faturamento', () => {
+  const conn = new DatabaseSync(':memory:');
+  try {
+    billingStore(conn);
+
+    // Popula faturas em múltiplos tenants para exercício realista do otimizador SQLite
+    const insertInvoice = conn.prepare(
+      `INSERT INTO billing_invoices(
+         id, tenant_id, status, due_date, created, valid_until, amount_minor, currency, settled_at
+       ) VALUES(?,?,?,?,?,?,?,?,?)`,
+    );
+    const baseTs = 1_760_000_000;
+    for (let t = 0; t < 4; t += 1) {
+      const tenantId = `tenant-${t}`;
+      for (let i = 0; i < 20; i += 1) {
+        const status = i % 5 === 0 ? 'open' : i % 7 === 0 ? 'uncollectible' : 'paid';
+        const created = baseTs + i * 3600;
+        const dueDate = status === 'open' ? created + 86400 : null;
+        const settledAt = status === 'paid' ? created + 60 : null;
+        const validUntil = status === 'paid' ? created + 2_592_000 : 0;
+        insertInvoice.run(
+          `in_${t}_${String(i).padStart(3, '0')}`,
+          tenantId,
+          status,
+          dueDate,
+          created,
+          validUntil,
+          29900,
+          'usd',
+          settledAt,
+        );
+      }
+    }
+
+    const indexNames = conn
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='billing_invoices' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name",
+      )
+      .all()
+      .map(r => r.name);
+    assert.ok(
+      indexNames.includes('idx_billing_invoices_tenant_status_due'),
+      `índice idx_billing_invoices_tenant_status_due deve existir em billing_invoices; encontrados: ${indexNames.join(', ')}`,
+    );
+    assert.ok(
+      indexNames.includes('idx_billing_invoices_tenant_created'),
+      `índice idx_billing_invoices_tenant_created deve existir em billing_invoices; encontrados: ${indexNames.join(', ')}`,
+    );
+
+    const queries = [
+      {
+        name: 'localBillingState (verificação de débito por tenant/status/due_date)',
+        sql: "SELECT id FROM billing_invoices WHERE tenant_id=? AND (status='uncollectible' OR (status='open' AND (due_date IS NULL OR due_date<=?))) LIMIT 1",
+      },
+      {
+        name: 'processStripeEvent (MAX(valid_until) por tenant e status=paid)',
+        sql: "SELECT MAX(valid_until) AS value FROM billing_invoices WHERE tenant_id=? AND status='paid'",
+      },
+      {
+        name: 'billingInvoices (primeira página sem cursor)',
+        sql: `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                     hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+              FROM billing_invoices
+              WHERE tenant_id=?
+              ORDER BY COALESCE(settled_at, created) DESC, id DESC
+              LIMIT ?`,
+      },
+      {
+        name: 'billingInvoices (página seguinte com cursor)',
+        sql: `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                     hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+              FROM billing_invoices
+              WHERE tenant_id=?
+                AND (COALESCE(settled_at, created) < ? OR (COALESCE(settled_at, created) = ? AND id < ?))
+              ORDER BY COALESCE(settled_at, created) DESC, id DESC
+              LIMIT ?`,
+      },
+    ];
+
+    for (const { name, sql } of queries) {
+      const details = conn
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all()
+        .map(row => String(row.detail || ''));
+      assert.ok(
+        details.some(d => d.includes('SEARCH billing_invoices USING')),
+        `${name} deve usar índice (SEARCH billing_invoices USING), obtido: ${JSON.stringify(details)}`,
+      );
+      assert.equal(
+        details.some(d => d.includes('SCAN billing_invoices')),
+        false,
+        `${name} não pode fazer varredura completa (SCAN billing_invoices), obtido: ${JSON.stringify(details)}`,
+      );
+    }
+  } finally {
+    conn.close();
+  }
+});
+
+test('billingStore cria índices compostos em billing_invoices eliminando SCAN e TEMP B-TREE nas consultas quentes', () => {
+  const conn = new DatabaseSync(':memory:');
+  const legacyConn = new DatabaseSync(':memory:');
+  try {
+    billingStore(conn);
+
+    const explain = (sql, query) =>
+      sql
+        .prepare(`EXPLAIN QUERY PLAN ${query}`)
+        .all()
+        .map(row => String(row.detail || ''));
+
+    const hotQueries = [
+      {
+        name: 'localBillingState (qDebt)',
+        sql: "SELECT id FROM billing_invoices WHERE tenant_id=? AND (status='uncollectible' OR (status='open' AND (due_date IS NULL OR due_date<=?))) LIMIT 1",
+      },
+      {
+        name: 'billingInvoices sem cursor (qPage)',
+        sql: `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                     hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+              FROM billing_invoices
+              WHERE tenant_id=?
+              ORDER BY COALESCE(settled_at, created) DESC, id DESC
+              LIMIT ?`,
+        expectedIndex: 'idx_billing_invoices_tenant_order',
+      },
+      {
+        name: 'billingInvoices com cursor (qPage)',
+        sql: `SELECT id, status, due_date, created, valid_until, amount_minor, currency,
+                     hosted_invoice_url, invoice_pdf_url, settled_at, period_start, period_end
+              FROM billing_invoices
+              WHERE tenant_id=?
+                AND (COALESCE(settled_at, created) < ? OR (COALESCE(settled_at, created) = ? AND id < ?))
+              ORDER BY COALESCE(settled_at, created) DESC, id DESC
+              LIMIT ?`,
+        expectedIndex: 'idx_billing_invoices_tenant_order',
+      },
+      {
+        name: 'processStripeEvent MAX(valid_until) (qMax)',
+        sql: "SELECT MAX(valid_until) AS value FROM billing_invoices WHERE tenant_id=? AND status='paid'",
+        expectedIndex: 'idx_billing_invoices_tenant_status_due',
+        requireCovering: true,
+      },
+    ];
+
+    for (const q of hotQueries) {
+      const plan = explain(conn, q.sql);
+      const joined = plan.join(' | ');
+      assert.ok(
+        !plan.some(line => line.includes('SCAN billing_invoices')),
+        `${q.name} não deve executar full table scan (SCAN billing_invoices); plano obtido: ${joined}`,
+      );
+      assert.ok(
+        !plan.some(line => line.includes('USE TEMP B-TREE FOR ORDER BY')),
+        `${q.name} não deve ordenar em B-tree temporária (USE TEMP B-TREE FOR ORDER BY); plano obtido: ${joined}`,
+      );
+      assert.ok(
+        plan.some(line => /USING (?:COVERING )?INDEX idx_billing_invoices_/.test(line)),
+        `${q.name} deve utilizar índice composto em billing_invoices; plano obtido: ${joined}`,
+      );
+      if (q.expectedIndex) {
+        assert.ok(
+          plan.some(line => line.includes(q.expectedIndex)),
+          `${q.name} deve utilizar o índice ${q.expectedIndex}; plano obtido: ${joined}`,
+        );
+      }
+      if (q.requireCovering) {
+        assert.ok(
+          plan.some(line => line.includes('USING COVERING INDEX')),
+          `${q.name} deve utilizar covering index; plano obtido: ${joined}`,
+        );
+      }
+    }
+
+    const indexNames = new Set(
+      conn.prepare('PRAGMA index_list(billing_invoices)').all().map(row => row.name),
+    );
+    assert.ok(
+      indexNames.has('idx_billing_invoices_tenant_status_due'),
+      'índice idx_billing_invoices_tenant_status_due deve existir em billing_invoices',
+    );
+    assert.ok(
+      indexNames.has('idx_billing_invoices_tenant_order'),
+      'índice idx_billing_invoices_tenant_order deve existir em billing_invoices',
+    );
+
+    // Migração idempotente: tabela legada sem settled_at recebe ALTER TABLE antes do índice de expressão.
+    legacyConn.exec(`CREATE TABLE billing_invoices (
+      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL,
+      due_date INTEGER, created INTEGER NOT NULL, valid_until INTEGER NOT NULL DEFAULT 0
+    );`);
+    billingStore(legacyConn);
+    const legacyIndexes = new Set(
+      legacyConn.prepare('PRAGMA index_list(billing_invoices)').all().map(row => row.name),
+    );
+    assert.ok(legacyIndexes.has('idx_billing_invoices_tenant_status_due'));
+    assert.ok(legacyIndexes.has('idx_billing_invoices_tenant_order'));
+  } finally {
+    conn.close();
+    legacyConn.close();
+  }
+});
+
+

@@ -46,7 +46,7 @@ export default function Evaluations() {
   const runs=useQuery({queryKey:['development'],queryFn:()=>api<DevelopmentOverview>('development'),enabled:owner,refetchInterval:5000});
   const roleplay=useQuery({queryKey:['roleplay-n1'],queryFn:()=>api<RoleplayOverview>('evaluations/roleplay'),enabled:owner,refetchInterval:5000});
   const roleplayChain=useQuery({queryKey:['roleplay-n1-chain'],queryFn:()=>api<RoleplayChainVerificationResult>('evaluations/roleplay/chain'),enabled:owner,refetchInterval:60000});
-  const rootQueryState=aggregateQueryPanelStates([overview,runs,roleplay]);
+  const rootQueryState=aggregateQueryPanelStates([overview,runs,roleplay,roleplayChain]);
   const [selected,setSelected]=useState(''),[name,setName]=useState(''),[objective,setObjective]=useState(''),[runId,setRunId]=useState(''),[error,setError]=useState(''),[success,setSuccess]=useState(''),[busy,setBusy]=useState(false),[pem,setPem]=useState(''),[target,setTarget]=useState('');
   const [confirmDecision,setConfirmDecision]=useState<EvaluationDecisionConfirmAction|null>(null),[confirmError,setConfirmError]=useState('');
   const confirmTriggerRef=useRef<HTMLButtonElement|null>(null);
