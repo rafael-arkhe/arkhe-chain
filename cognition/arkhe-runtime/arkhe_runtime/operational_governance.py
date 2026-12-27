@@ -1413,6 +1413,7 @@ class OperationalEnvelope:
     require_scalable_oversight: bool = False
     require_inner_probing: bool = False
     session_identity: SessionIdentityBinding | None = None
+    jurisdiction: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.envelope_id, "envelope_id", error_cls=EnvelopeViolationError)
@@ -5529,6 +5530,7 @@ class OperationalActionRequest:
     evaluator_capability_bps: int | None = None
     oversight_chain: MetaSupervisionChain | None = None
     high_impact: bool = False
+    jurisdiction: str | None = None
 
 
 @dataclass(frozen=True)
@@ -6432,6 +6434,7 @@ def verify_capability_token(
     revoked_token_ids: frozenset[str] = frozenset(),
     promotion_gate: CapabilityVsAuthorityGate | None = None,
     expected_manifest_digest: str | None = None,
+    jurisdiction: str | None = None,
 ) -> None:
     """Verifica assinatura, vigência, política raiz, revogação e `CapabilityVsAuthorityGate` em L7–L10."""
     if not isinstance(token, CapabilityToken):
@@ -7766,6 +7769,7 @@ class OperationalGovernanceController:
         request: OperationalActionRequest,
         *,
         now: int,
+        jurisdiction: str | None = None,
     ) -> str:
         envelope = request.envelope
         if not isinstance(envelope, OperationalEnvelope):

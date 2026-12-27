@@ -130,6 +130,7 @@ from arkhe_runtime.operational_governance import (
     sign_reauthorization_attestation,
     sign_recovery_evidence,
     validate_effect_ledger_transition,
+    verify_capability_token,
     verify_frontier_stability,
 )
 from arkhe_runtime.viability_observatory import (
@@ -11236,3 +11237,105 @@ def test_prepare_action_post_promotion_requires_valid_authority_token_fail_close
         assert decision.approved is True
         assert decision.autonomy_transition_decision is not None
         assert decision.autonomy_transition_decision.target_stage is stage
+
+
+def test_verify_capability_token_rejects_out_of_policy_jurisdiction() -> None:
+    """Valida jurisdição alvo contra `root_policy.jurisdictions` sem alterar payload assinado."""
+    fx = _make_fixture()
+    token: CapabilityToken = fx["token"]
+    root_policy: RootPolicy = fx["root_policy"]
+    registry: EvaluatorKeyRegistry = fx["registry"]
+    controller: OperationalGovernanceController = fx["controller"]
+
+    # 1. O payload assinado do CapabilityToken permanece inalterado (Rank 2: sem campo jurisdiction).
+    assert "jurisdiction" not in token.canonical_signing_payload()
+    assert root_policy.jurisdictions == ("BR",)
+
+    # 2. Jurisdição autorizada na RootPolicy passa sem erro em verify_capability_token.
+    verify_capability_token(
+        token,
+        root_policy=root_policy,
+        key_registry=registry,
+        now=NOW,
+        jurisdiction="BR",
+    )
+
+    # 3. Jurisdição fora da RootPolicy é rejeitada fail-closed em verify_capability_token.
+    with pytest.raises(CapabilityViolationError) as exc_out:
+        verify_capability_token(
+            token,
+            root_policy=root_policy,
+            key_registry=registry,
+            now=NOW,
+            jurisdiction="US",
+        )
+    assert exc_out.value.reason == "jurisdiction_outside_root_policy"
+    assert exc_out.value.invariant == "F0-I07"
+
+    # 4. Códigos ISO-3166-1 alpha-2 malformados são rejeitados fail-closed.
+    for invalid_jurisdiction in ("", "br", "BRA", "B1"):
+        with pytest.raises(CapabilityViolationError) as exc_invalid:
+            verify_capability_token(
+                token,
+                root_policy=root_policy,
+                key_registry=registry,
+                now=NOW,
+                jurisdiction=invalid_jurisdiction,
+            )
+        assert exc_invalid.value.reason == "invalid_jurisdiction"
+        assert exc_invalid.value.invariant == "F0-I07"
+
+    # 5. Integração consumidor (ActionGate / OperationalEnvelope):
+    #    - Jurisdição fora da RootPolicy no envelope ou request é bloqueada fail-closed.
+    out_of_policy_envelope = replace(fx["envelope"], jurisdiction="US")
+    out_of_policy_req = _make_request(
+        fx,
+        op_char="8",
+        idem_key="idem-jur-out-env",
+        envelope=out_of_policy_envelope,
+    )
+    with pytest.raises(CapabilityViolationError) as exc_gate_env:
+        controller.prepare_action(out_of_policy_req, now=NOW)
+    assert exc_gate_env.value.reason == "jurisdiction_outside_root_policy"
+    assert exc_gate_env.value.invariant == "F0-I07"
+
+    out_of_policy_req_only = _make_request(
+        fx,
+        op_char="9",
+        idem_key="idem-jur-out-req",
+        jurisdiction="US",
+    )
+    with pytest.raises(CapabilityViolationError) as exc_gate_req:
+        controller.prepare_action(out_of_policy_req_only, now=NOW)
+    assert exc_gate_req.value.reason == "jurisdiction_outside_root_policy"
+    assert exc_gate_req.value.invariant == "F0-I07"
+
+    #    - Divergência entre jurisdição do request e do envelope bloqueia fail-closed.
+    br_envelope = replace(fx["envelope"], jurisdiction="BR")
+    mismatch_req = _make_request(
+        fx,
+        op_char="a",
+        idem_key="idem-jur-mismatch",
+        envelope=br_envelope,
+        jurisdiction="US",
+    )
+    with pytest.raises(EnvelopeViolationError) as exc_mismatch:
+        controller.prepare_action(mismatch_req, now=NOW)
+    assert exc_mismatch.value.reason == "envelope_jurisdiction_mismatch"
+    assert exc_mismatch.value.invariant == "F0-I07"
+
+    #    - Envelope com código de jurisdição malformado falha na construção.
+    with pytest.raises(EnvelopeViolationError) as exc_env_invalid:
+        replace(fx["envelope"], jurisdiction="br")
+    assert exc_env_invalid.value.reason == "invalid_envelope_jurisdiction"
+
+    #    - Caminho válido no consumidor aprova normalmente com jurisdição autorizada ("BR").
+    valid_req = _make_request(
+        fx,
+        op_char="b",
+        idem_key="idem-jur-valid",
+        envelope=br_envelope,
+        jurisdiction="BR",
+    )
+    decision = controller.prepare_action(valid_req, now=NOW)
+    assert decision.approved is True
