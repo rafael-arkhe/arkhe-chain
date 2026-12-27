@@ -437,10 +437,63 @@ def run_cuda_tiled_matmul_parity(
     rtol: float = 1e-3,
 ) -> dict[str, Any]:
     """Compila e executa o kernel CUDA tiled_matmul.cu via nvcc com checagem fail-closed."""
-    del m, n, k, output_dir, seed, atol, rtol
     if not CUDA_KERNEL_PATH.is_file():
         raise ValidationError(f"kernel CUDA nao encontrado: {CUDA_KERNEL_PATH}")
-    raise ValidationError("executor CUDA ainda nao integrado neste commit de contrato")
+    nvcc = shutil.which("nvcc")
+    if not nvcc:
+        raise ValidationError("compilador nvcc nao encontrado no PATH")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = output_dir / "tiled_matmul_cuda"
+    compile_proc = subprocess.run(
+        [nvcc, "-O3", "-std=c++17", str(CUDA_KERNEL_PATH), "-o", str(bin_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if compile_proc.returncode != 0:
+        raise ValidationError(
+            f"falha na compilacao nvcc de tiled_matmul.cu: "
+            f"{compile_proc.stderr.strip() or f'exit={compile_proc.returncode}'}"
+        )
+
+    run_proc = subprocess.run(
+        [
+            str(bin_path),
+            "--m",
+            str(m),
+            "--n",
+            str(n),
+            "--k",
+            str(k),
+            "--seed",
+            str(seed),
+            "--atol",
+            str(atol),
+            "--rtol",
+            str(rtol),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if run_proc.returncode != 0:
+        raise ValidationError(
+            f"falha na execucao do kernel CUDA tiled_matmul: "
+            f"{run_proc.stderr.strip() or f'exit={run_proc.returncode}'}"
+        )
+
+    record = parse_strict_json(run_proc.stdout)
+    if not isinstance(record, dict):
+        raise ValidationError("saida do kernel CUDA deve ser um objeto JSON")
+    if record.get("backend") != "cuda":
+        raise ValidationError(f"backend inesperado na saida CUDA: {record.get('backend')!r}")
+    if (record.get("M"), record.get("N"), record.get("K")) != (m, n, k):
+        raise ValidationError("dimensoes retornadas pelo kernel CUDA divergem da solicitacao")
+    record["kernel_sha256"] = sha256_file(CUDA_KERNEL_PATH)
+    return validate_kernel_parity_record(record, require_verified=True)
 
 
 def run_triton_matmul_parity(

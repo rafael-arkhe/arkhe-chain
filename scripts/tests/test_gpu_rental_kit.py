@@ -247,6 +247,55 @@ class TestGpuRentalKit(unittest.TestCase):
             manifest_text = (out / "MANIFEST.sha256").read_text(encoding="utf-8")
             self.assertIn("kernel-parity.json", manifest_text)
 
+    def test_cuda_tiled_matmul_source_invariants_and_nvcc_integration(self) -> None:
+        cu_path = REPO_ROOT / "ops" / "gpu" / "kernels" / "tiled_matmul.cu"
+        self.assertTrue(cu_path.is_file())
+        source = cu_path.read_text(encoding="utf-8")
+        self.assertIn("constexpr int TILE = 32;", source)
+        self.assertIn("__shared__ float As[32][33];", source)
+        self.assertIn("__shared__ float Bs[32][33];", source)
+        self.assertGreaterEqual(source.count("__syncthreads();"), 2)
+        self.assertIn("if (row < M && col < N)", source)
+        self.assertIn("arkhe-gpu-kernel-parity/v1", source)
+
+        fake_cuda_json = json.dumps(
+            {
+                "schema": "arkhe-gpu-kernel-parity/v1",
+                "backend": "cuda",
+                "reference_backend": "cpu-ref",
+                "M": 129,
+                "N": 131,
+                "K": 67,
+                "tile_m": 32,
+                "tile_n": 32,
+                "tile_k": 32,
+                "shared_mem_bytes": 8448,
+                "atol": 1e-3,
+                "rtol": 1e-3,
+                "max_abs_err": 1.5e-5,
+                "tflops": 2.35,
+                "gb_s": 180.0,
+                "latency_ms": 0.095,
+                "verified": True,
+            }
+        )
+        fake_ok = mock.Mock(returncode=0, stdout=fake_cuda_json, stderr="")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner.shutil, "which", return_value="/usr/local/cuda/bin/nvcc"),
+            mock.patch.object(
+                runner.subprocess,
+                "run",
+                side_effect=[mock.Mock(returncode=0, stdout="", stderr=""), fake_ok],
+            ),
+        ):
+            rec = runner.run_cuda_tiled_matmul_parity(129, 131, 67, output_dir=Path(tmp))
+        self.assertEqual(rec["backend"], "cuda")
+        self.assertEqual(rec["shared_mem_bytes"], 8448)
+        self.assertLessEqual(rec["max_abs_err"], 1e-3)
+        self.assertTrue(rec["verified"])
+        self.assertEqual(len(rec["kernel_sha256"]), 64)
+
 
 if __name__ == "__main__":
     unittest.main()
