@@ -122,8 +122,17 @@ PERCENT_NSIGHT_METRICS = frozenset(
         "sm_occupancy_pct",
         "dram_throughput_pct",
         "warp_stall_long_scoreboard_pct",
+        "sm_throughput_pct",
     )
 )
+OPTIONAL_NSIGHT_METRICS = frozenset(
+    (
+        "ffma_per_cycle",
+        "sm_clock_hz",
+        "sm_throughput_pct",
+    )
+)
+ALLOWED_NSIGHT_METRICS = frozenset((*REQUIRED_NSIGHT_METRICS, *OPTIONAL_NSIGHT_METRICS))
 REQUIRED_NSIGHT_PROFILE_KEYS = (
     "schema",
     "authority",
@@ -147,7 +156,12 @@ NCU_METRIC_ALIASES: dict[str, str] = {
     "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed": "dram_throughput_pct",
     "dram__throughput.avg.pct_of_peak_sustained_elapsed": "dram_throughput_pct",
     "achieved_tflops": "achieved_tflops",
-    "sm__sass_thread_inst_executed_op_ffma_pred_on.sum.per_cycle_elapsed": "achieved_tflops",
+    "ffma_per_cycle": "ffma_per_cycle",
+    "sm__sass_thread_inst_executed_op_ffma_pred_on.sum.per_cycle_elapsed": "ffma_per_cycle",
+    "sm_clock_hz": "sm_clock_hz",
+    "sm__cycles_elapsed.avg.per_second": "sm_clock_hz",
+    "sm_throughput_pct": "sm_throughput_pct",
+    "sm__throughput.avg.pct_of_peak_sustained_elapsed": "sm_throughput_pct",
     "warp_stall_long_scoreboard_pct": "warp_stall_long_scoreboard_pct",
     "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": "warp_stall_long_scoreboard_pct",
 }
@@ -799,7 +813,7 @@ def validate_nsight_profile(data: dict[str, Any]) -> dict[str, Any]:
     metrics = data["metrics"]
     if not isinstance(metrics, dict):
         raise ValidationError("metrics deve ser um objeto JSON")
-    unknown_metrics = sorted(set(metrics) - set(REQUIRED_NSIGHT_METRICS))
+    unknown_metrics = sorted(set(metrics) - ALLOWED_NSIGHT_METRICS)
     if unknown_metrics:
         raise ValidationError(f"metricas desconhecidas em perfil Nsight: {unknown_metrics}")
     missing_metrics = [m for m in REQUIRED_NSIGHT_METRICS if m not in metrics]
@@ -807,8 +821,10 @@ def validate_nsight_profile(data: dict[str, Any]) -> dict[str, Any]:
         raise ValidationError(
             f"metricas obrigatorias de roofline ausentes em {NSIGHT_PROFILE_SCHEMA}: {missing_metrics}"
         )
-    for metric_name in REQUIRED_NSIGHT_METRICS:
-        raw_val = metrics[metric_name]
+    has_sm_throughput = "sm_throughput_pct" in metrics and metrics["sm_throughput_pct"] is not None
+    for metric_name, raw_val in metrics.items():
+        if metric_name == "achieved_tflops" and raw_val is None and has_sm_throughput:
+            continue
         if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
             raise ValidationError(f"metrics.{metric_name} deve ser numero finito")
         val = float(raw_val)
@@ -961,8 +977,72 @@ def _parse_numeric_str(raw: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def parse_ncu_csv_metrics(csv_text: str) -> dict[str, float]:
+def _normalize_clock_to_hz(value: float, unit: str) -> float:
+    lowered = unit.strip().lower()
+    if "ghz" in lowered or "cycle/nsecond" in lowered or "cycle/ns" in lowered:
+        return value * 1e9
+    if "mhz" in lowered or "cycle/usecond" in lowered or "cycle/us" in lowered:
+        return value * 1e6
+    if "khz" in lowered or "cycle/msecond" in lowered or "cycle/ms" in lowered:
+        return value * 1e3
+    return value
+
+
+def check_ncu_profiling_permissions(
+    nvidia_params_path: Path = Path("/proc/driver/nvidia/params"),
+    *,
+    euid: int | None = None,
+) -> dict[str, Any]:
+    """Verifica preflight de permissao de contadores de GPU (ERR_NVGPUCTRPERM)."""
+    if not nvidia_params_path.is_file():
+        return {
+            "allowed": True,
+            "checked": False,
+            "reason": "parametros do driver NVIDIA indisponiveis neste host",
+        }
+    try:
+        raw_params = nvidia_params_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {
+            "allowed": True,
+            "checked": False,
+            "reason": f"nao foi possivel ler {nvidia_params_path}: {exc}",
+        }
+    match = re.search(r"^\s*RmProfilingAdminOnly\s*:\s*(\d+)\s*$", raw_params, re.MULTILINE)
+    if not match:
+        return {
+            "allowed": True,
+            "checked": True,
+            "reason": "RmProfilingAdminOnly nao declarado no driver",
+        }
+    restricted = int(match.group(1)) != 0
+    effective_uid = euid if euid is not None else (os.geteuid() if hasattr(os, "geteuid") else 0)
+    if restricted and effective_uid != 0:
+        return {
+            "allowed": False,
+            "checked": True,
+            "reason": (
+                "ERR_NVGPUCTRPERM: contadores de performance NVIDIA restritos a root "
+                "(RmProfilingAdminOnly=1); configure NVreg_RestrictProfilingToAdminUsers=0 "
+                "no modulo nvidia do host para perfilar sem root"
+            ),
+        }
+    return {"allowed": True, "checked": True, "reason": "ok"}
+
+
+def parse_ncu_csv_metrics(
+    csv_text: str,
+    *,
+    sm_clock_hz: float | None = None,
+) -> dict[str, float | None]:
     """Extrai metricas roofline obrigatorias da saida CSV de `ncu --set full --csv`."""
+    if sm_clock_hz is not None and (
+        isinstance(sm_clock_hz, bool)
+        or not isinstance(sm_clock_hz, (int, float))
+        or not math.isfinite(float(sm_clock_hz))
+        or float(sm_clock_hz) <= 0.0
+    ):
+        raise ValidationError(f"sm_clock_hz invalido: {sm_clock_hz!r}")
     lines = [
         line
         for line in csv_text.splitlines()
@@ -973,7 +1053,8 @@ def parse_ncu_csv_metrics(csv_text: str) -> dict[str, float]:
     reader = csv.DictReader(io.StringIO("\n".join(lines)))
     if not reader.fieldnames:
         return {}
-    parsed: dict[str, float] = {}
+    parsed: dict[str, float | None] = {}
+    explicit_achieved_tflops = False
     for row in reader:
         metric_name = (row.get("Metric Name") or row.get("metric_name") or "").strip()
         canonical = NCU_METRIC_ALIASES.get(metric_name)
@@ -984,9 +1065,25 @@ def parse_ncu_csv_metrics(csv_text: str) -> dict[str, float]:
         if val is None:
             continue
         unit = (row.get("Metric Unit") or row.get("metric_unit") or "").strip().lower()
-        if canonical == "achieved_tflops" and "gflop" in unit:
-            val /= 1000.0
-        parsed[canonical] = round(val, 4)
+        if canonical == "achieved_tflops":
+            if "gflop" in unit:
+                val /= 1000.0
+            explicit_achieved_tflops = True
+            parsed[canonical] = round(val, 4)
+        elif canonical == "sm_clock_hz":
+            parsed[canonical] = round(_normalize_clock_to_hz(val, unit), 4)
+        else:
+            parsed[canonical] = round(val, 4)
+
+    ffma_val = parsed.get("ffma_per_cycle")
+    if not explicit_achieved_tflops and ffma_val is not None:
+        clock_hz = parsed.get("sm_clock_hz")
+        effective_clock_hz = clock_hz if clock_hz is not None else sm_clock_hz
+        if effective_clock_hz is not None and effective_clock_hz > 0.0:
+            tflops = float(ffma_val) * 2.0 * float(effective_clock_hz) / 1e12
+            parsed["achieved_tflops"] = round(tflops, 4)
+        else:
+            parsed["achieved_tflops"] = None
     return parsed
 
 
@@ -1044,6 +1141,10 @@ def run_nsight_profiling(
             f"FAIL_CLOSED: GPU NVIDIA indisponivel para profiling Nsight: {reason}"
         )
 
+    ncu_perm = check_ncu_profiling_permissions()
+    if not ncu_perm["allowed"]:
+        raise ValidationError(f"FAIL_CLOSED: {ncu_perm['reason']}")
+
     ncu_bin = toolchain["ncu"]["path"]
     nsys_bin = toolchain["nsys"]["path"]
     target_cmd = list(profile_cmd) if profile_cmd else list(DEFAULT_PROFILE_CMD)
@@ -1075,6 +1176,12 @@ def run_nsight_profiling(
         raise ValidationError(f"FAIL_CLOSED: falha ao executar ncu: {exc}") from exc
     if ncu_proc.returncode != 0:
         detail = (ncu_proc.stderr or ncu_proc.stdout).strip() or f"exit={ncu_proc.returncode}"
+        if "ERR_NVGPUCTRPERM" in f"{ncu_proc.stderr}\n{ncu_proc.stdout}":
+            raise ValidationError(
+                "FAIL_CLOSED: ncu bloqueado por ERR_NVGPUCTRPERM; "
+                "configure NVreg_RestrictProfilingToAdminUsers=0 no modulo nvidia do host "
+                f"({detail})"
+            )
         raise ValidationError(f"FAIL_CLOSED: ncu retornou erro ({ncu_proc.returncode}): {detail}")
     if not ncu_report.is_file():
         raise ValidationError(

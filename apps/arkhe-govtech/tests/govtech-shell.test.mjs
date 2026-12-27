@@ -2856,6 +2856,48 @@ test('govtech shell does not redirect to login on 5xx /api/me error and exposes 
     /<button[^>]*type="button"[^>]*disabled=\{userQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+userQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
     'painel session_error deve expor botão Tentar novamente chamando userQuery.refetch() desabilitado durante userQuery.isFetching',
   );
+
+  // 3. Conformidade WCAG 2.2 SC 4.1.2 / 1.3.1 e W3C ARIA in HTML (#el-main):
+  // <main> não pode sobrescrever role=; os 3 ramos de bootstrap devem envolver .gov-loading em <main> e marcar ícones decorativos com aria-hidden="true".
+  assert.doesNotMatch(
+    shellSrc,
+    /<main\b[^>]*\brole\s*=/i,
+    'govtech-shell.tsx não deve sobrescrever role= diretamente em <main> (W3C ARIA in HTML #el-main)',
+  );
+
+  const loadingBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'loading'\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(loadingBranchMatch, 'govtech-shell.tsx deve renderizar painel explícito quando sessionState === "loading"');
+  assert.match(
+    loadingBranchMatch[1],
+    /<main\b[^>]*>\s*<div\s+className="gov-loading"\s+role="status"\s+aria-live="polite"\s+aria-atomic="true">/,
+    'ramo loading de govtech-shell.tsx deve envolver .gov-loading em landmark <main>',
+  );
+  assert.match(
+    loadingBranchMatch[1],
+    /<ShieldCheck\s+size=\{28\}\s+aria-hidden="true"\s*\/>/,
+    'ramo loading de govtech-shell.tsx deve marcar <ShieldCheck size={28} /> decorativo com aria-hidden="true"',
+  );
+
+  assert.match(
+    errorBranch,
+    /<main\b[^>]*>\s*<div\s+className="gov-loading"\s+role="alert"\s+aria-live="assertive"\s+aria-atomic="true">/,
+    'ramo session_error de govtech-shell.tsx deve envolver .gov-loading em landmark <main>',
+  );
+
+  const unauthBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\|\|\s*!userQuery\.data\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(
+    unauthBranchMatch,
+    'govtech-shell.tsx deve renderizar painel explícito quando sessionState === "unauthenticated"',
+  );
+  assert.match(
+    unauthBranchMatch[1],
+    /<main\b[^>]*>\s*<div\s+className="gov-loading"\s+role="alert"\s+aria-live="assertive"\s+aria-atomic="true">/,
+    'ramo unauthenticated de govtech-shell.tsx deve envolver .gov-loading em landmark <main>',
+  );
 });
 
 test('test_govtech_queue_filters_url_sync_and_linear_grouping', () => {
@@ -3228,7 +3270,7 @@ test('govtech error normalization, paginated empty state, GovConfirm button type
   );
   assert.match(
     govQueueSrc,
-    /agenciesById\.get\(c\.agency\)/,
+    /agenciesById\.get\(\s*c\.agency\s*\)/,
     'GovQueue deve resolver o órgão em O(1) via agenciesById.get(c.agency)',
   );
   assert.doesNotMatch(
@@ -3251,5 +3293,138 @@ test('govtech error normalization, paginated empty state, GovConfirm button type
     appSrc,
     /data\.agencies\.find\(|data\.kinds\.find\(/,
     'GovtechApp não deve executar buscas lineares data.agencies.find() ou data.kinds.find()',
+  );
+});
+
+test('test_govtech_queue_local_filters_and_linear_grouping', () => {
+  // 1. Contrato fechado O(C + A) em groupGovQueueCases com Map e validação fail-closed de agency
+  const sampleAgencies = Object.freeze([
+    { id: 'semed', name: 'Secretaria Municipal de Educação', short: 'SEMED' },
+    { id: 'sesau', name: 'Secretaria Municipal de Saúde', short: 'SESAU' },
+    { id: 'seinf', name: 'Secretaria de Infraestrutura', short: 'SEINF' },
+  ]);
+
+  const sampleCases = Object.freeze([
+    { id: 'c-draft', title: 'Rascunho merenda', reference: 'PROC-001', agency: 'semed', status: 'draft' },
+    { id: 'c-rev-1', title: 'Aquisição de Merenda Escolar', reference: 'PROC-101', agency: 'semed', status: 'review' },
+    { id: 'c-rev-2', title: 'Insumos Hospitalares', reference: 'PROC-102', agency: 'sesau', status: 'review' },
+    { id: 'c-reval-1', title: 'Reforma Escolar Bloco A', reference: 'PROC-201', agency: 'semed', status: 'revalidation_required' },
+    { id: 'c-auth-1', title: 'Pavimentação Avenida Norte', reference: 'PROC-301', agency: 'seinf', status: 'authorized' },
+    { id: 'c-exec-1', title: 'Contrato Executado', reference: 'PROC-401', agency: 'sesau', status: 'executed' },
+    { id: 'c-rej-1', title: 'Licitação Suspensa Saúde', reference: 'PROC-501', agency: 'sesau', status: 'rejected' },
+    { id: 'c-proto', title: 'Status Proto', reference: 'PROC-999', agency: 'semed', status: '__proto__' },
+  ]);
+
+  // Sem filtros: retorna todas as etapas em ordem determinística, exclui draft/executed/__proto__
+  const allResult = groupGovQueueCases(sampleCases, sampleAgencies);
+  assert.ok(allResult.agenciesById instanceof Map, 'agenciesById deve ser Map');
+  assert.ok(allResult.casesByStage instanceof Map, 'casesByStage deve ser Map');
+  assert.equal(allResult.agenciesById.size, 3);
+  assert.equal(allResult.agenciesById.get('semed')?.short, 'SEMED');
+  assert.deepEqual([...allResult.casesByStage.keys()], [...GOV_QUEUE_STAGES]);
+  assert.deepEqual(allResult.casesByStage.get('review')?.map(c => c.id), ['c-rev-1', 'c-rev-2']);
+  assert.deepEqual(allResult.casesByStage.get('revalidation_required')?.map(c => c.id), ['c-reval-1']);
+  assert.deepEqual(allResult.casesByStage.get('authorized')?.map(c => c.id), ['c-auth-1']);
+  assert.deepEqual(allResult.casesByStage.get('rejected')?.map(c => c.id), ['c-rej-1']);
+  assert.equal(allResult.queueTotalCount, 5);
+  assert.equal(allResult.matchedCount, 5);
+  assert.equal(allResult.normalizedAgency, DEFAULT_GOVTECH_FILTER_ALL);
+  assert.equal(allResult.normalizedQuery, '');
+  assert.equal(allResult.hasActiveFilters, false);
+
+  // Filtro por órgão válido
+  const semedOnly = groupGovQueueCases(sampleCases, sampleAgencies, {
+    query: '',
+    agency: 'semed',
+  });
+  assert.deepEqual(semedOnly.casesByStage.get('review')?.map(c => c.id), ['c-rev-1']);
+  assert.deepEqual(semedOnly.casesByStage.get('revalidation_required')?.map(c => c.id), ['c-reval-1']);
+  assert.deepEqual(semedOnly.casesByStage.get('authorized'), []);
+  assert.deepEqual(semedOnly.casesByStage.get('rejected'), []);
+  assert.equal(semedOnly.matchedCount, 2);
+  assert.equal(semedOnly.queueTotalCount, 5);
+  assert.equal(semedOnly.hasActiveFilters, true);
+
+  // Busca textual case-insensitive em título, referência e sigla/nome do órgão
+  const byTitle = groupGovQueueCases(sampleCases, sampleAgencies, {
+    query: '  ESCOLAR ',
+    agency: DEFAULT_GOVTECH_FILTER_ALL,
+  });
+  assert.deepEqual(byTitle.casesByStage.get('review')?.map(c => c.id), ['c-rev-1']);
+  assert.deepEqual(byTitle.casesByStage.get('revalidation_required')?.map(c => c.id), ['c-reval-1']);
+  assert.equal(byTitle.matchedCount, 2);
+  assert.equal(byTitle.hasActiveFilters, true);
+
+  const byRef = groupGovQueueCases(sampleCases, sampleAgencies, { query: 'proc-301' });
+  assert.deepEqual(byRef.casesByStage.get('authorized')?.map(c => c.id), ['c-auth-1']);
+  assert.equal(byRef.matchedCount, 1);
+
+  const byAgencyShort = groupGovQueueCases(sampleCases, sampleAgencies, { query: 'SESAU' });
+  assert.deepEqual(byAgencyShort.casesByStage.get('review')?.map(c => c.id), ['c-rev-2']);
+  assert.deepEqual(byAgencyShort.casesByStage.get('rejected')?.map(c => c.id), ['c-rej-1']);
+  assert.equal(byAgencyShort.matchedCount, 2);
+
+  // Combinação de busca + órgão
+  const combined = groupGovQueueCases(sampleCases, sampleAgencies, {
+    query: 'merenda',
+    agency: 'semed',
+  });
+  assert.deepEqual(combined.casesByStage.get('review')?.map(c => c.id), ['c-rev-1']);
+  assert.equal(combined.matchedCount, 1);
+
+  // Validação fail-closed de agency desconhecida ou chave de protótipo (nunca abre para todos os órgãos)
+  for (const invalidAgency of ['orgao-inexistente', '__proto__', 'constructor', 'toString']) {
+    const failClosed = groupGovQueueCases(sampleCases, sampleAgencies, {
+      query: '',
+      agency: invalidAgency,
+    });
+    assert.equal(
+      failClosed.matchedCount,
+      0,
+      `agency inválida (${invalidAgency}) deve falhar fechado com 0 correspondências`,
+    );
+    assert.equal(failClosed.queueTotalCount, 5);
+    assert.equal(failClosed.hasActiveFilters, true);
+    for (const stage of GOV_QUEUE_STAGES) {
+      assert.deepEqual(failClosed.casesByStage.get(stage), []);
+    }
+  }
+
+  // 2. Consumidor GovQueue em govtech-operations.tsx (props sincronizadas com URL + agrupamento linear)
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  const queueStart = operationsSrc.indexOf('export function GovQueue');
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  assert.ok(queueStart !== -1 && execStart > queueStart, 'GovQueue deve existir antes de GovExecution');
+  const govQueueSrc = operationsSrc.slice(queueStart, execStart);
+
+  assert.match(
+    operationsSrc,
+    /import\s*\{[^}]*\bgroupGovQueueCases\b[^}]*\}\s*from\s*'@\/lib\/govtech-tabs'/,
+    'govtech-operations.tsx deve importar groupGovQueueCases de @/lib/govtech-tabs',
+  );
+  assert.match(
+    govQueueSrc,
+    /groupGovQueueCases\(\s*data\.cases\s*,\s*data\.agencies\s*,\s*\{\s*query\s*,\s*agency\s*\}\s*\)/,
+    'GovQueue deve agrupar e filtrar via groupGovQueueCases(data.cases, data.agencies, { query, agency })',
+  );
+  assert.match(
+    govQueueSrc,
+    /casesByStage\.get\(\s*stage\s*\)/,
+    'GovQueue deve ler colunas em O(1) via casesByStage.get(stage)',
+  );
+  assert.match(
+    govQueueSrc,
+    /agenciesById\.get\(\s*c\.agency\s*\)/,
+    'GovQueue deve ler sigla do órgão em O(1) via agenciesById.get(c.agency)',
+  );
+  assert.match(
+    govQueueSrc,
+    /hasActiveFilters\s*&&\s*<button[^>]*type="button"[^>]*>[\s\S]*?Limpar<\/button>/,
+    'GovQueue deve expor botão Limpar quando houver filtros ativos',
+  );
+  assert.doesNotMatch(
+    govQueueSrc,
+    /data\.cases\.filter\(|data\.cases\.some\(|data\.agencies\.find\(/,
+    'GovQueue não deve usar data.cases.filter/some nem data.agencies.find inline',
   );
 });

@@ -163,13 +163,15 @@ impl JsonRpcEvmTransport {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .http
-            .post(&self.config.rpc_url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} request failed: {e}")))?;
+        let http_req = self.http.post(&self.config.rpc_url).json(&body);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            http_req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} request failed: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(AnchorError(format!(
@@ -747,5 +749,106 @@ mod tests {
             "erro esperado de limite de 2 MiB (chunked), obtido: {err_chunked:?}"
         );
         chunked_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn json_rpc_evm_transport_propagates_w3c_traceparent() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tracing::Instrument;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-wormgraph-evm-anchor-test", "info").await;
+            })
+            .await;
+
+        let captured: Arc<Mutex<Option<HashMap<String, String>>>> = Arc::new(Mutex::new(None));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cap_srv = Arc::clone(&captured);
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let head = text.split("\r\n\r\n").next().unwrap_or("");
+                let mut headers = HashMap::new();
+                for line in head.lines().skip(1) {
+                    if let Some((name, value)) = line.split_once(':') {
+                        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                    }
+                }
+                *cap_srv.lock().unwrap() = Some(headers);
+
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let expected_trace_id = "aa11bb22cc33dd44ee55ff6677889900";
+        let expected_tracestate = "arkhe=wormgraph-evm-anchor";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("wormgraph.evm_anchor.w3c_rpc");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let cfg = EvmAnchorConfig::new(format!("http://{addr}"), SAMPLE_CONTRACT)
+            .expect("config loopback válida");
+        let transport = JsonRpcEvmTransport::new(cfg).expect("transporte loopback válido");
+
+        let fetched = transport
+            .fetch_checkpoint("tenant-w3c", "stream-w3c", 1)
+            .instrument(span)
+            .await
+            .expect("fetch_checkpoint deve suceder");
+        assert!(fetched.is_none());
+
+        let _ = srv.await;
+
+        let headers = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("requisição EVM JSON-RPC não recebida");
+        let tp = headers.get("traceparent").unwrap_or_else(|| {
+            panic!("JsonRpcEvmTransport::rpc_call: cabeçalho traceparent ausente: {headers:?}")
+        });
+        let parts: Vec<&str> = tp.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "traceparent deve seguir 00-<trace_id>-<span_id>-01, obtido: {tp}"
+        );
+        assert_eq!(parts[0], "00", "versão W3C inválida em {tp}");
+        assert_eq!(parts[1], expected_trace_id, "trace_id divergente em {tp}");
+        assert_eq!(parts[2].len(), 16, "span_id deve ter 16 hex em {tp}");
+        assert!(
+            parts[2].chars().all(|c| c.is_ascii_hexdigit()) && parts[2] != "0000000000000000",
+            "span_id inválido em {tp}"
+        );
+        assert_eq!(parts[3], "01", "trace-flags esperado 01 em {tp}");
+        assert_eq!(
+            headers.get("tracestate").map(String::as_str),
+            Some(expected_tracestate),
+            "tracestate divergente"
+        );
     }
 }

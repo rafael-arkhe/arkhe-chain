@@ -75,6 +75,111 @@ export function groupGovCasesByStage<TCase extends { status: string }>(
   return grouped;
 }
 
+export type GovQueueCaseLike = {
+  id: string;
+  title: string;
+  reference: string;
+  agency: string;
+  status: string;
+};
+
+export type GovQueueAgencyLike = {
+  id: string;
+  name?: string;
+  short: string;
+};
+
+export type GovQueueFilterInput = {
+  query?: string | null;
+  agency?: string | null;
+};
+
+export type GovQueueGroupedResult<
+  TCase extends GovQueueCaseLike,
+  TAgency extends GovQueueAgencyLike = GovQueueAgencyLike,
+> = {
+  agenciesById: Map<string, TAgency>;
+  casesByStage: Map<GovQueueStage, TCase[]>;
+  filteredCount: number;
+  matchedCount: number;
+  queueTotalCount: number;
+  normalizedAgency: string;
+  normalizedQuery: string;
+  hasActiveFilters: boolean;
+};
+
+export function groupGovQueueCases<
+  TCase extends GovQueueCaseLike,
+  TAgency extends GovQueueAgencyLike = GovQueueAgencyLike,
+>(
+  cases: readonly TCase[],
+  agencies: readonly TAgency[],
+  filter?: GovQueueFilterInput,
+): GovQueueGroupedResult<TCase, TAgency> {
+  const agenciesById = new Map<string, TAgency>();
+  for (const agencyItem of agencies) {
+    if (agencyItem && typeof agencyItem.id === 'string' && agencyItem.id.trim().length > 0) {
+      agenciesById.set(agencyItem.id, agencyItem);
+    }
+  }
+
+  const casesByStage = new Map<GovQueueStage, TCase[]>(
+    GOV_QUEUE_STAGES.map(stage => [stage, []]),
+  );
+
+  const normalizedQuery =
+    typeof filter?.query === 'string' ? filter.query.trim().toLowerCase() : '';
+  const rawAgency =
+    typeof filter?.agency === 'string' ? filter.agency.trim() : DEFAULT_GOVTECH_FILTER_ALL;
+  const normalizedAgency =
+    rawAgency.length > 0 ? rawAgency : DEFAULT_GOVTECH_FILTER_ALL;
+  const isAllAgencies = normalizedAgency === DEFAULT_GOVTECH_FILTER_ALL;
+  // Fail-closed: an unknown agency never widens to 'all' and matches zero cases.
+  const isUnknownAgency = !isAllAgencies && !agenciesById.has(normalizedAgency);
+  const hasActiveFilters = normalizedQuery.length > 0 || !isAllAgencies;
+
+  let queueTotalCount = 0;
+  let matchedCount = 0;
+
+  for (const item of cases) {
+    const bucket = casesByStage.get(item.status as GovQueueStage);
+    if (!bucket) continue;
+
+    queueTotalCount += 1;
+
+    if (isUnknownAgency) continue;
+    if (!isAllAgencies && item.agency !== normalizedAgency) continue;
+
+    if (normalizedQuery.length > 0) {
+      const agencyRecord = agenciesById.get(item.agency);
+      const haystack = [
+        item.title,
+        item.reference,
+        agencyRecord?.short ?? '',
+        agencyRecord?.name ?? '',
+        item.agency,
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (!haystack.includes(normalizedQuery)) continue;
+    }
+
+    bucket.push(item);
+    matchedCount += 1;
+  }
+
+  return {
+    agenciesById,
+    casesByStage,
+    filteredCount: matchedCount,
+    matchedCount,
+    queueTotalCount,
+    normalizedAgency,
+    normalizedQuery,
+    hasActiveFilters,
+  };
+}
+
 export type GovTechQueryState = {
   tab: GovTechTab;
   caseId: string | null;
@@ -1135,78 +1240,5 @@ export function resolveGovTechSelectedCaseState<T>({
   }
 
   return { kind: 'idle' };
-}
-
-export type GovQueueAgencyLike = {
-  id: string;
-  short: string;
-  name?: string;
-};
-
-export type GovQueueCaseLike = {
-  id: string;
-  title: string;
-  reference: string;
-  agency: string;
-  status: string;
-};
-
-export type GovQueueFilterInput = {
-  query?: string | null;
-  agency?: string | null;
-};
-
-export type GovQueueGroupedResult<
-  TCase extends GovQueueCaseLike = GovQueueCaseLike,
-  TAgency extends GovQueueAgencyLike = GovQueueAgencyLike,
-> = {
-  agenciesById: Map<string, TAgency>;
-  casesByStage: Map<GovQueueStage, TCase[]>;
-  filteredCount: number;
-};
-
-export function groupGovQueueCases<
-  TCase extends GovQueueCaseLike,
-  TAgency extends GovQueueAgencyLike,
->(
-  cases: readonly TCase[],
-  agencies: readonly TAgency[],
-  filter?: GovQueueFilterInput,
-): GovQueueGroupedResult<TCase, TAgency> {
-  const agenciesById = new Map<string, TAgency>();
-  for (const agencyItem of agencies) {
-    agenciesById.set(agencyItem.id, agencyItem);
-  }
-
-  const casesByStage = new Map<GovQueueStage, TCase[]>();
-  for (const stage of GOV_QUEUE_STAGES) {
-    casesByStage.set(stage, []);
-  }
-
-  const normalizedQuery = typeof filter?.query === 'string' ? filter.query.trim().toLowerCase() : '';
-  const rawAgency = typeof filter?.agency === 'string' ? filter.agency.trim() : DEFAULT_GOVTECH_FILTER_ALL;
-  const normalizedAgency = rawAgency.length > 0 ? rawAgency : DEFAULT_GOVTECH_FILTER_ALL;
-
-  let filteredCount = 0;
-
-  for (const item of cases) {
-    const bucket = casesByStage.get(item.status as GovQueueStage);
-    if (!bucket) continue;
-
-    if (normalizedAgency !== DEFAULT_GOVTECH_FILTER_ALL && item.agency !== normalizedAgency) {
-      continue;
-    }
-
-    if (normalizedQuery) {
-      const agencyInfo = agenciesById.get(item.agency);
-      const haystack = `${item.title} ${item.reference} ${item.agency} ${agencyInfo?.short ?? ''} ${agencyInfo?.name ?? ''}`.toLowerCase();
-      if (!haystack.includes(normalizedQuery)) continue;
-    }
-
-    bucket.push(item);
-    filteredCount += 1;
-  }
-
-  return { agenciesById, casesByStage, filteredCount };
 }
 

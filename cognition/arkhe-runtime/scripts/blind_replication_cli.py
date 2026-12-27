@@ -27,7 +27,10 @@ from arkhe_runtime.agi_eval_protocol import (  # noqa: E402
     ReplicationDivergenceReport,
     reconcile_independent_replication,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry  # noqa: E402
+from arkhe_runtime.eval_receipt import (  # noqa: E402
+    EvaluationReceiptError,
+    EvaluatorKeyRegistry,
+)
 from arkhe_runtime.experiment_contract import (  # noqa: E402
     AcceptanceCriteria,
     ActorIdentity,
@@ -108,6 +111,85 @@ DIVERGENCE_REPORT_REQUIRED_FIELDS: tuple[str, ...] = (
 DEFAULT_PATCHWORK_INTERNAL_ORGS: tuple[str, ...] = ("arkhe internal research",)
 DEFAULT_PATCHWORK_CREATED_AT = 1_760_200_000
 _KEY_REGISTRY_ALLOWED_FIELDS: frozenset[str] = frozenset({"trusted_pubkeys", "revoked_pubkeys"})
+_INPUT_SPEC_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "bundle_digest",
+        "cost_hash",
+        "created_at",
+        "dataset_id",
+        "dependency_root_digest",
+        "experiment_id",
+        "global_agi_validated",
+        "harness_hash",
+        "internal_actor_ids",
+        "internal_credential_ids",
+        "internal_organizations",
+        "internal_process_ids",
+        "internal_pubkeys",
+        "manifest_digest",
+        "model_hash",
+        "package_version",
+        "seeds_hash",
+    }
+)
+
+
+def _require_strict_optional_str(
+    value: Any,
+    *,
+    field_name: str,
+    label: str,
+) -> str | None:
+    """Exige estritamente `str | None` sem coerção implícita de primitivos (F0.2 fail-closed)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' em {label} deve ser string (recebido {type(value).__name__}).",
+            reason=f"invalid_{label}_{field_name}",
+        )
+    return value
+
+
+def _require_strict_str_sequence(
+    value: Any,
+    *,
+    field_name: str,
+    label: str,
+) -> tuple[str, ...]:
+    """Exige sequência não-escalar contendo estritamente `str`, sem coerção ou descarte silencioso."""
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' em {label} deve ser lista de strings.",
+            reason=f"invalid_{label}_{field_name}",
+        )
+    items: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise AssurancePreconditionError(
+                f"F6: elemento inválido em '{field_name}' de {label}: "
+                f"esperado string, recebido {type(item).__name__}.",
+                reason=f"invalid_{label}_{field_name}",
+            )
+        if item.strip():
+            items.append(item)
+    return tuple(items)
+
+
+def _require_strict_non_neg_int(
+    value: Any,
+    *,
+    field_name: str,
+    label: str,
+) -> int:
+    """Exige inteiro não negativo estrito, rejeitando booleanos e strings (F0.2 fail-closed)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' em {label} deve ser inteiro não negativo "
+            f"(recebido {type(value).__name__}).",
+            reason=f"invalid_{label}_{field_name}",
+        )
+    return value
 
 
 def _sha256_label(label: str) -> str:
@@ -158,7 +240,14 @@ def _load_key_registry(
     inline_pubkeys: Sequence[str],
     label: str,
 ) -> EvaluatorKeyRegistry | None:
-    trusted: set[str] = {k.strip().lower() for k in inline_pubkeys if k.strip()}
+    trusted: set[str] = {
+        k.strip().lower()
+        for k in _require_strict_str_sequence(
+            inline_pubkeys,
+            field_name="inline_pubkeys",
+            label=label,
+        )
+    }
     revoked: set[str] = set()
     if registry_path is not None:
         data = _load_json_object(registry_path, label=label)
@@ -170,24 +259,30 @@ def _load_key_registry(
             )
         raw_trusted = data.get("trusted_pubkeys", ())
         raw_revoked = data.get("revoked_pubkeys", ())
-        if not isinstance(raw_trusted, Sequence) or isinstance(raw_trusted, (str, bytes)):
-            raise AssurancePreconditionError(
-                f"F6: 'trusted_pubkeys' inválido em {label}.",
-                reason=f"invalid_{label}_trusted_pubkeys",
-            )
-        if not isinstance(raw_revoked, Sequence) or isinstance(raw_revoked, (str, bytes)):
-            raise AssurancePreconditionError(
-                f"F6: 'revoked_pubkeys' inválido em {label}.",
-                reason=f"invalid_{label}_revoked_pubkeys",
-            )
-        trusted.update(str(k).strip().lower() for k in raw_trusted if str(k).strip())
-        revoked.update(str(k).strip().lower() for k in raw_revoked if str(k).strip())
+        trusted_items = _require_strict_str_sequence(
+            raw_trusted,
+            field_name="trusted_pubkeys",
+            label=label,
+        )
+        revoked_items = _require_strict_str_sequence(
+            raw_revoked,
+            field_name="revoked_pubkeys",
+            label=label,
+        )
+        trusted.update(k.strip().lower() for k in trusted_items)
+        revoked.update(k.strip().lower() for k in revoked_items)
     if not trusted and not revoked:
         return None
-    return EvaluatorKeyRegistry(
-        trusted_pubkeys=frozenset(trusted),
-        revoked_pubkeys=frozenset(revoked),
-    )
+    try:
+        return EvaluatorKeyRegistry(
+            trusted_pubkeys=frozenset(trusted),
+            revoked_pubkeys=frozenset(revoked),
+        )
+    except EvaluationReceiptError as exc:
+        raise AssurancePreconditionError(
+            f"F6: registro de chaves inválido em {label} ({exc.reason}): {exc}",
+            reason=exc.reason,
+        ) from exc
 
 
 def _sha256_canonical(payload: Any) -> str:
@@ -763,24 +858,78 @@ def export_package_from_args(args: argparse.Namespace) -> BlindReplicationPackag
         scorecard = build_default_patchwork_scorecard_v2()
         spec.update(build_patchwork_replication_package(scorecard).canonical_payload())
     if args.input_spec is not None:
-        spec.update(_load_json_object(Path(args.input_spec), label="input_spec"))
+        raw_input_spec = _load_json_object(Path(args.input_spec), label="input_spec")
+        unknown = sorted(
+            str(key) for key in raw_input_spec.keys() if key not in _INPUT_SPEC_ALLOWED_FIELDS
+        )
+        if unknown:
+            raise AssurancePreconditionError(
+                f"F6: campos desconhecidos rejeitados em input_spec: {unknown}",
+                reason="unknown_field",
+            )
+        spec.update(raw_input_spec)
+
+    if "global_agi_validated" in spec:
+        raw_global = spec["global_agi_validated"]
+        if not isinstance(raw_global, bool) or raw_global is not False:
+            raise AssurancePreconditionError(
+                "F6: campo 'global_agi_validated' em input_spec deve ser estritamente False.",
+                reason="invalid_input_spec_global_agi_validated",
+            )
+    if "package_version" in spec:
+        _require_strict_optional_str(
+            spec["package_version"],
+            field_name="package_version",
+            label="input_spec",
+        )
 
     def _pick_str(cli_val: str | None, key: str) -> str | None:
+        spec_val = _require_strict_optional_str(
+            spec.get(key),
+            field_name=key,
+            label="input_spec",
+        )
         if cli_val is not None:
-            return cli_val
-        raw = spec.get(key)
-        return str(raw) if raw is not None else None
+            return _require_strict_optional_str(cli_val, field_name=key, label="cli_args")
+        return spec_val
 
     def _pick_list(cli_vals: Sequence[str] | None, key: str) -> list[str]:
         items: list[str] = []
-        raw = spec.get(key, ())
-        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-            items.extend(str(item) for item in raw if str(item).strip())
+        if key in spec:
+            items.extend(
+                _require_strict_str_sequence(
+                    spec[key],
+                    field_name=key,
+                    label="input_spec",
+                )
+            )
         if cli_vals:
-            items.extend(str(item) for item in cli_vals if str(item).strip())
+            items.extend(
+                _require_strict_str_sequence(
+                    cli_vals,
+                    field_name=key,
+                    label="cli_args",
+                )
+            )
         return items
 
-    created_at = args.created_at if args.created_at is not None else int(spec.get("created_at", 0))
+    if "created_at" in spec:
+        spec_created_at = _require_strict_non_neg_int(
+            spec["created_at"],
+            field_name="created_at",
+            label="input_spec",
+        )
+    else:
+        spec_created_at = 0
+    created_at = (
+        _require_strict_non_neg_int(
+            args.created_at,
+            field_name="created_at",
+            label="cli_args",
+        )
+        if args.created_at is not None
+        else spec_created_at
+    )
     return build_blind_replication_package(
         manifest_digest=_pick_str(args.manifest_digest, "manifest_digest"),
         harness_hash=_pick_str(args.harness_hash, "harness_hash"),

@@ -102,10 +102,12 @@ export function GovtechShell({ children }: { children: ReactNode }) {
   if (sessionState === 'loading') {
     return (
       <div className="gov-shell">
-        <div className="gov-loading" role="status" aria-live="polite" aria-atomic="true">
-          <ShieldCheck size={28} />
-          <p>Verificando sessão Arkhe GovTech…</p>
-        </div>
+        <main id="conteudo" className="gov-main" tabIndex={-1}>
+          <div className="gov-loading" role="status" aria-live="polite" aria-atomic="true">
+            <ShieldCheck size={28} aria-hidden="true" />
+            <p>Verificando sessão Arkhe GovTech…</p>
+          </div>
+        </main>
       </div>
     );
   }
@@ -113,20 +115,22 @@ export function GovtechShell({ children }: { children: ReactNode }) {
   if (sessionState === 'session_error') {
     return (
       <div className="gov-shell">
-        <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">
-          <ShieldCheck size={28} aria-hidden="true" />
-          <h1>Não foi possível verificar sua sessão</h1>
-          <p>{formatUiError(userQuery.error, 'Não foi possível verificar sua sessão agora.')}</p>
-          <button
-            type="button"
-            className="gov-primary"
-            disabled={userQuery.isFetching}
-            aria-busy={userQuery.isFetching || undefined}
-            onClick={() => void userQuery.refetch()}
-          >
-            {userQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
-          </button>
-        </div>
+        <main id="conteudo" className="gov-main" tabIndex={-1}>
+          <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">
+            <ShieldCheck size={28} aria-hidden="true" />
+            <h1>Não foi possível verificar sua sessão</h1>
+            <p>{formatUiError(userQuery.error, 'Não foi possível verificar sua sessão agora.')}</p>
+            <button
+              type="button"
+              className="gov-primary"
+              disabled={userQuery.isFetching}
+              aria-busy={userQuery.isFetching || undefined}
+              onClick={() => void userQuery.refetch()}
+            >
+              {userQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+            </button>
+          </div>
+        </main>
       </div>
     );
   }
@@ -134,16 +138,18 @@ export function GovtechShell({ children }: { children: ReactNode }) {
   if (sessionState === 'unauthenticated' || !userQuery.data) {
     return (
       <div className="gov-shell">
-        <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">
-          <h1>Arkhe GovTech</h1>
-          <p>Entre com sua conta Arkhe para acessar operações públicas verificáveis.</p>
-          <a
-            className="gov-primary"
-            href={`${surfaces.core}/login?next=${encodeURIComponent(govtechUrl)}`}
-          >
-            Entrar pelo Arkhe Core
-          </a>
-        </div>
+        <main id="conteudo" className="gov-main" tabIndex={-1}>
+          <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">
+            <h1>Arkhe GovTech</h1>
+            <p>Entre com sua conta Arkhe para acessar operações públicas verificáveis.</p>
+            <a
+              className="gov-primary"
+              href={`${surfaces.core}/login?next=${encodeURIComponent(govtechUrl)}`}
+            >
+              Entrar pelo Arkhe Core
+            </a>
+          </div>
+        </main>
       </div>
     );
   }

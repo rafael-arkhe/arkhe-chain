@@ -27,8 +27,8 @@ A ordem em `apply_tx` é formato (shape), chave Ed25519, verificação Ed25519, 
 
 O nonce deve ser o próximo da conta. Qualquer outro valor é `BadNonce`. Um veredito diferente de allow não consome nonce, mas a transação ainda precisa de assinaturas válidas para alcançar `Admission("not-allow")`.
 
-Valor zero não altera saldos e ainda anexa uma folha à MMR. Transferência para a mesma conta é `SelfTransfer`. Saldo insuficiente é `InsufficientBalance` e a transação não entra no mempool.
+Valor zero é rejeitado com `ZeroTransfer` e não entra no mempool. Transferência para a mesma conta é `SelfTransfer`. Saldo insuficiente é `InsufficientBalance` e a transação não entra no mempool.
 
-O mempool comporta 1000 transações. O payload comporta até 4096 bytes. Um bloco sela no máximo 250 transações. `propose_and_seal_block` estende o tip deste nó em apenas uma unidade. O timestamp deve ser maior que zero e maior que o do pai.
+O mempool comporta 1000 transações, com cota máxima de 64 transações pendentes por remetente (`MAX_MEMPOOL_PER_SENDER`; excesso retorna `SenderMempoolQuotaExceeded`). O payload comporta até 4096 bytes. Um bloco sela no máximo 250 transações. `propose_and_seal_block` estende o tip deste nó em apenas uma unidade. O timestamp deve ser maior que zero e maior que o do pai.
 
 `emergency.halt=true` em `arkhe-chain.properties` bloqueia ingestão, selagem e importação. Qualquer texto que não seja exatamente `true` ou `false` é `HaltConfig` e o nó permanece parado.

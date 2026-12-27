@@ -2286,3 +2286,457 @@ async fn outbox_lookup_uses_checksummed_bloom_filter_with_authoritative_fallback
     let _ = fs::remove_file(&outbox_path);
     let _ = fs::remove_file(&anchor_path);
 }
+
+#[tokio::test]
+async fn outbox_bloom_filter_builds_linearly_and_detects_block_corruption_in_constant_time() {
+    use arkhe_runtime::exec_dispatch::{
+        ChecksummedBloomFilter, FilterLookupOutcome, OutboxWalTailAnchor,
+        ERR_DB_ASI_FILTER_CORRUPTION,
+    };
+    use std::time::Instant;
+
+    const ENTRY_COUNT: usize = 5_000;
+    let target_bits = (ENTRY_COUNT * 16).next_multiple_of(8);
+    let expected_blocks = (target_bits / 8).div_ceil(ChecksummedBloomFilter::BLOCK_BYTES);
+
+    let keys: Vec<String> = (0..ENTRY_COUNT)
+        .map(|i| Digest32::blake3(b"TEST:BLOOM:SCALE\0", &i.to_le_bytes()).to_hex())
+        .collect();
+
+    // 1. Construção em lote O(N) para N = 5.000 entradas (incluindo bloco final parcial de 16 bytes).
+    let build_start = Instant::now();
+    let mut filter =
+        ChecksummedBloomFilter::from_keys(target_bits, 4, keys.iter().map(String::as_str))
+            .expect("construção em lote do ChecksummedBloomFilter deve suceder");
+    let build_elapsed = build_start.elapsed();
+    assert_eq!(filter.block_count(), expected_blocks);
+    assert!(
+        build_elapsed < Duration::from_secs(5),
+        "construção em lote O(N) para N={ENTRY_COUNT} excedeu o limite linear esperado: {build_elapsed:?}"
+    );
+    filter
+        .verify_integrity()
+        .expect("filtro recém-construído deve passar na auditoria completa de integridade");
+
+    // 2. Detecção de bit-flip em qualquer bloco (primeiro, intermediário e último bloco parcial)
+    //    via verify_block_integrity(), verify_integrity(), may_contain() e fallback autoritativo.
+    let authoritative_map: BTreeMap<&str, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(idx, k)| (k.as_str(), idx))
+        .collect();
+
+    for &corrupted_block in &[0usize, expected_blocks / 2, expected_blocks - 1] {
+        let affected_key =
+            keys.iter()
+                .find(|key| {
+                    filter.probe_positions(key).into_iter().any(|pos| {
+                        (pos / 8) / ChecksummedBloomFilter::BLOCK_BYTES == corrupted_block
+                    })
+                })
+                .expect("deve existir chave sondando o bloco alvo");
+        let unaffected_key =
+            keys.iter()
+                .find(|key| {
+                    filter.probe_positions(key).into_iter().all(|pos| {
+                        (pos / 8) / ChecksummedBloomFilter::BLOCK_BYTES != corrupted_block
+                    })
+                })
+                .expect("deve existir chave sem sobreposição com o bloco corrompido");
+
+        let flip_bit = corrupted_block * ChecksummedBloomFilter::BLOCK_BYTES * 8;
+        filter.flip_bit_without_rechecksum(flip_bit);
+
+        // Auditoria de bloco e auditoria completa devem rejeitar com ERR_DB_ASI_FILTER_CORRUPTION.
+        let block_err = filter
+            .verify_block_integrity(corrupted_block)
+            .expect_err("bloco corrompido deve falhar em verify_block_integrity");
+        assert_eq!(block_err.code, ERR_DB_ASI_FILTER_CORRUPTION);
+
+        let full_err = filter
+            .verify_integrity()
+            .expect_err("auditoria completa deve detectar corrupção em qualquer bloco");
+        assert_eq!(full_err.code, ERR_DB_ASI_FILTER_CORRUPTION);
+
+        // Chave sondando o bloco corrompido falha fechado e aciona fallback autoritativo.
+        let probe_err = filter
+            .may_contain(affected_key)
+            .expect_err("may_contain deve falhar fechado ao sondar bloco corrompido");
+        assert_eq!(probe_err.code, ERR_DB_ASI_FILTER_CORRUPTION);
+
+        let fallback = filter.lookup_with_authoritative_fallback(affected_key, |k| {
+            authoritative_map.get(k).copied()
+        });
+        match fallback {
+            FilterLookupOutcome::CorruptionDetectedFallback {
+                error,
+                authoritative_value,
+            } => {
+                assert_eq!(error.code, ERR_DB_ASI_FILTER_CORRUPTION);
+                assert_eq!(
+                    authoritative_value,
+                    authoritative_map.get(affected_key.as_str()).copied(),
+                    "fallback autoritativo deve recuperar valor exato para o bloco {corrupted_block}"
+                );
+            }
+            other => panic!(
+                "esperado CorruptionDetectedFallback para bloco {corrupted_block}, obtido: {other:?}"
+            ),
+        }
+
+        // Verificação em O(1): chave cujos blocos sondados estão íntegros continua respondendo
+        // sem varrer o bloco corrompido não relacionado.
+        assert_eq!(
+            filter.may_contain(unaffected_key),
+            Ok(true),
+            "chave com blocos sondados íntegros deve responder em O(1) sem varrer bloco {corrupted_block}"
+        );
+
+        // Restaura o bit invertido antes da próxima iteração.
+        filter.flip_bit_without_rechecksum(flip_bit);
+        filter
+            .verify_block_integrity(corrupted_block)
+            .expect("restauração do bit deve restabelecer integridade do bloco");
+    }
+
+    // 3. Integração ponta a ponta no consumidor FileDurableDispatchOutbox com N = 5.000 entradas:
+    //    FileDurableDispatchOutbox::open reconstrói o filtro via build_outbox_bloom_filter() em O(N),
+    //    detecta bit-flip via ERR_DB_ASI_FILTER_CORRUPTION e executa fallback autoritativo.
+    let outbox_path = temp_outbox_path("db-t14b-scale-5000");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+
+    let mut persisted_entries = BTreeMap::new();
+    for key in &keys {
+        let receipt = ExternalProviderReceipt {
+            provider_id: "scale-provider".into(),
+            receipt_id: format!("rcpt-{key}"),
+            status: Some("settled".into()),
+            raw: json!({"ok": true}),
+        };
+        let receipt_digest = compute_provider_receipt_digest(&receipt)
+            .expect("digest de recibo sintético deve ser válido");
+        persisted_entries.insert(
+            key.clone(),
+            DispatchOutboxEntry {
+                idempotency_key: key.clone(),
+                state: EffectLedgerState::Commit,
+                fence: 2,
+                request: ExternalProviderRequest {
+                    intent_digest: key.clone(),
+                    operation_id: key.clone(),
+                    idempotency_key: key.clone(),
+                    requested_by: "scale-tester".into(),
+                    intent_type: "DraftDocument".into(),
+                    target: "scale-target".into(),
+                    parameters_digest: "00".repeat(32),
+                    analysis_digest: "11".repeat(32),
+                    source_digest: "22".repeat(32),
+                    output_digest: "33".repeat(32),
+                    invariant_id: "INV-ARKHE-14".into(),
+                    module_id: "arkhe-runtime".into(),
+                },
+                receipt_digest: Some(receipt_digest.clone()),
+                receipt: Some(receipt),
+                reason: None,
+                transitions: vec![
+                    EffectLedgerTransitionRecord::new(
+                        key,
+                        EffectLedgerState::Prepare,
+                        EffectLedgerState::Execute,
+                        1,
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                    EffectLedgerTransitionRecord::new(
+                        key,
+                        EffectLedgerState::Execute,
+                        EffectLedgerState::Commit,
+                        2,
+                        Some(receipt_digest),
+                        None,
+                    )
+                    .unwrap(),
+                ],
+            },
+        );
+    }
+    fs::write(
+        &outbox_path,
+        serde_json::to_string(&persisted_entries)
+            .expect("serialização do snapshot de 5.000 entradas"),
+    )
+    .expect("gravação do snapshot de 5.000 entradas");
+
+    let open_start = Instant::now();
+    let outbox = FileDurableDispatchOutbox::open(&outbox_path)
+        .expect("abertura do FileDurableDispatchOutbox com 5.000 entradas deve suceder");
+    let open_elapsed = open_start.elapsed();
+    assert!(
+        open_elapsed < Duration::from_secs(5),
+        "abertura do outbox com N={ENTRY_COUNT} (build_outbox_bloom_filter) excedeu limite linear: {open_elapsed:?}"
+    );
+
+    let sample_key = &keys[ENTRY_COUNT / 2];
+    let hit = outbox
+        .lookup_entry_with_filter_diagnostics(sample_key)
+        .await
+        .expect("consulta diagnóstica em outbox de 5.000 entradas deve suceder");
+    assert!(
+        matches!(hit, FilterLookupOutcome::AuthoritativeHit(ref entry) if entry.idempotency_key == *sample_key),
+        "esperado AuthoritativeHit para chave persistida, obtido: {hit:?}"
+    );
+
+    let _flipped = outbox
+        .inject_bloom_filter_bit_corruption(sample_key)
+        .await
+        .expect("injeção de corrupção de 1 bit no filtro do actor deve suceder");
+
+    let corrupted = outbox
+        .lookup_entry_with_filter_diagnostics(sample_key)
+        .await
+        .expect("consulta diagnóstica sob corrupção deve retornar fallback");
+    match corrupted {
+        FilterLookupOutcome::CorruptionDetectedFallback {
+            error,
+            authoritative_value,
+        } => {
+            assert_eq!(error.code, ERR_DB_ASI_FILTER_CORRUPTION);
+            let recovered = authoritative_value
+                .expect("fallback autoritativo deve recuperar entrada de 5.000 registros");
+            assert_eq!(recovered.idempotency_key, *sample_key);
+            assert_eq!(recovered.state, EffectLedgerState::Commit);
+        }
+        other => panic!(
+            "esperado CorruptionDetectedFallback com ERR_DB_ASI_FILTER_CORRUPTION, obtido: {other:?}"
+        ),
+    }
+
+    let via_get = outbox
+        .get_entry(sample_key)
+        .await
+        .expect("get_entry deve suceder via fallback autoritativo")
+        .expect("get_entry nunca pode retornar falso negativo silencioso");
+    assert_eq!(via_get.idempotency_key, *sample_key);
+
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}
+
+#[tokio::test]
+async fn outbox_reopen_rejects_missing_tail_anchor_sidecar_on_non_empty_wal_fail_closed() {
+    use arkhe_runtime::exec_dispatch::{OutboxWalTailAnchor, ERR_WAL_TAIL_SUPPRESSION};
+
+    let outbox_path = temp_outbox_path("db-t02-missing-sidecar");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t02-missing-11";
+    let no_compaction = OutboxWalCompactionConfig {
+        min_obsolete_records: 64,
+    };
+
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(&outbox_path, no_compaction)
+            .expect("abertura inicial do outbox durável deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(outbox.clone());
+
+    let intent_1 = local_intent("db-t02-missing-alice", b"req-db-t02-missing-1");
+    let intent_2 = local_intent("db-t02-missing-bob", b"req-db-t02-missing-2");
+    executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve confirmar Commit");
+    executor
+        .execute(&intent_2)
+        .await
+        .expect("intent_2 deve confirmar Commit");
+    drop(executor);
+    drop(outbox);
+
+    assert!(
+        anchor_path.exists(),
+        "sidecar de âncora deve existir após appends duráveis"
+    );
+
+    // 1. Remove o sidecar .anchor.json de um WAL AppendOnlyWal não vazio:
+    //    reabertura DEVE falhar fechado com FAIL_CLOSED e ERR_WAL_TAIL_SUPPRESSION.
+    fs::remove_file(&anchor_path).expect("remoção do sidecar de teste deve suceder");
+    assert!(!anchor_path.exists());
+
+    let err_missing_only = FileDurableDispatchOutbox::open(&outbox_path)
+        .expect_err("WAL não vazio sem sidecar .anchor.json deve falhar fechado na reabertura");
+    let err_missing_msg = err_missing_only.to_string();
+    assert!(
+        matches!(err_missing_only, DispatchOutboxError::Storage(_))
+            && err_missing_msg.contains("FAIL_CLOSED")
+            && err_missing_msg.contains(ERR_WAL_TAIL_SUPPRESSION),
+        "erro esperado com FAIL_CLOSED e {ERR_WAL_TAIL_SUPPRESSION}, obtido: {err_missing_msg}"
+    );
+
+    // 2. Ataque combinado DB-T02: deletar .anchor.json + truncar a cauda do WAL não pode
+    //    contornar a detecção de supressão da cauda.
+    let intact_wal = fs::read_to_string(&outbox_path).unwrap();
+    let lines: Vec<&str> = intact_wal
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    let mut truncated_wal = lines[..3].join("\n");
+    truncated_wal.push('\n');
+    fs::write(&outbox_path, &truncated_wal).unwrap();
+
+    let err_combined = FileDurableDispatchOutbox::open(&outbox_path)
+        .expect_err("truncamento da cauda sem sidecar deve falhar fechado na reabertura");
+    let err_combined_msg = err_combined.to_string();
+    assert!(
+        matches!(err_combined, DispatchOutboxError::Storage(_))
+            && err_combined_msg.contains("FAIL_CLOSED")
+            && err_combined_msg.contains(ERR_WAL_TAIL_SUPPRESSION),
+        "erro combinado esperado com FAIL_CLOSED e {ERR_WAL_TAIL_SUPPRESSION}, obtido: {err_combined_msg}"
+    );
+
+    // 3. Arquivo vazio/inexistente sem sidecar continua permitido.
+    let empty_path = temp_outbox_path("db-t02-empty-no-sidecar");
+    let empty_outbox = FileDurableDispatchOutbox::open(&empty_path)
+        .expect("outbox inexistente/vazio sem sidecar deve abrir normalmente");
+    drop(empty_outbox);
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+    let _ = fs::remove_file(&empty_path);
+}
+
+#[tokio::test]
+async fn outbox_append_partial_anchor_failure_preserves_wal_and_anchor_consistency() {
+    use arkhe_runtime::exec_dispatch::{compute_outbox_wal_tail_anchor, OutboxWalTailAnchor};
+
+    let outbox_path = temp_outbox_path("db-t02-partial-anchor-failure");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t02-partial-12";
+    let no_compaction = OutboxWalCompactionConfig {
+        min_obsolete_records: 64,
+    };
+
+    // 1. Grava intent_1 normalmente (2 registros no WAL + âncora persistida).
+    let initial_outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(&outbox_path, no_compaction)
+            .expect("abertura inicial do outbox durável deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, calls, server_handle) =
+        spawn_mock_provider(token, behavior, initial_outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let initial_executor = ExecAdapterCapabilityExecutor::default_with_store(store.clone())
+        .with_provider(client.clone())
+        .with_outbox(initial_outbox.clone());
+
+    let intent_1 = local_intent("db-t02-partial-alice", b"req-db-t02-partial-1");
+    let key_1 = deterministic_idempotency_key(&intent_1);
+    initial_executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve confirmar Commit");
+    drop(initial_executor);
+    drop(initial_outbox);
+
+    let wal_before_fault = fs::read_to_string(&outbox_path).unwrap();
+    let anchor_before_fault: OutboxWalTailAnchor =
+        serde_json::from_str(&fs::read_to_string(&anchor_path).unwrap()).unwrap();
+    assert_eq!(anchor_before_fault.expected_wal_record_count, 2);
+
+    // 2. Reabre com falha determinística após file.sync_data() e antes da persistência do sidecar.
+    let (fault_hook, fault_hits) = single_shot_fault_hook(
+        OutboxWalFaultPoint::AfterAppendSyncBeforeAnchorPersist,
+        "falha simulada na persistência atômica do sidecar de âncora",
+    );
+    let faulty_outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction_and_fault_hook(
+            &outbox_path,
+            no_compaction,
+            Some(fault_hook),
+        )
+        .expect("reabertura com hook AfterAppendSyncBeforeAnchorPersist deve suceder"),
+    );
+    let faulty_executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(faulty_outbox.clone());
+
+    let intent_2 = local_intent("db-t02-partial-bob", b"req-db-t02-partial-2");
+    let key_2 = deterministic_idempotency_key(&intent_2);
+    let calls_before = calls.lock().unwrap().len();
+
+    let partial_err = faulty_executor
+        .execute(&intent_2)
+        .await
+        .expect_err("falha após sync_data antes do sidecar deve falhar fechado");
+    assert!(
+        partial_err.contains("AfterAppendSyncBeforeAnchorPersist"),
+        "erro deve citar AfterAppendSyncBeforeAnchorPersist, obtido: {partial_err}"
+    );
+    assert_eq!(
+        *fault_hits.lock().unwrap(),
+        vec![OutboxWalFaultPoint::AfterAppendSyncBeforeAnchorPersist]
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        calls_before,
+        "falha no begin_execute não pode disparar chamada HTTP externa"
+    );
+
+    // 3. Confirma rollback atômico do WAL em disco, do sidecar e do estado em memória.
+    assert_eq!(
+        fs::read_to_string(&outbox_path).unwrap(),
+        wal_before_fault,
+        "WAL em disco deve ser truncado de volta ao offset anterior após falha do sidecar"
+    );
+    let anchor_after_fault: OutboxWalTailAnchor =
+        serde_json::from_str(&fs::read_to_string(&anchor_path).unwrap()).unwrap();
+    assert_eq!(anchor_after_fault, anchor_before_fault);
+    assert!(
+        faulty_outbox.get_entry(&key_2).await.unwrap().is_none(),
+        "entrada revertida não pode permanecer em memória após falha do sidecar"
+    );
+
+    // 4. Escrita subsequente no MESMO actor vivo deve manter wal_record_count e
+    //    tail_chain_digest 100% sincronizados com o WAL em disco e o sidecar.
+    faulty_executor
+        .execute(&intent_2)
+        .await
+        .expect("reenvio de intent_2 após rollback atômico deve confirmar Commit");
+    drop(faulty_executor);
+    drop(faulty_outbox);
+
+    let wal_after_retry = fs::read_to_string(&outbox_path).unwrap();
+    let expected_anchor_after_retry = compute_outbox_wal_tail_anchor(&wal_after_retry)
+        .expect("WAL após escrita subsequente deve ser válido");
+    let persisted_anchor_after_retry: OutboxWalTailAnchor =
+        serde_json::from_str(&fs::read_to_string(&anchor_path).unwrap()).unwrap();
+    assert_eq!(persisted_anchor_after_retry, expected_anchor_after_retry);
+    assert_eq!(persisted_anchor_after_retry.expected_wal_record_count, 4);
+
+    // 5. Reabertura do outbox a partir do disco deve passar em verify_outbox_wal_tail_continuity.
+    let reopened = FileDurableDispatchOutbox::open(&outbox_path)
+        .expect("reabertura após rollback atômico e nova escrita deve suceder");
+    assert_eq!(
+        reopened.get_entry(&key_1).await.unwrap().unwrap().state,
+        EffectLedgerState::Commit
+    );
+    assert_eq!(
+        reopened.get_entry(&key_2).await.unwrap().unwrap().state,
+        EffectLedgerState::Commit
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}

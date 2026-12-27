@@ -201,29 +201,33 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
 
   if (sessionState === 'loading') {
     return (
-      <main className="loading" role="status">
-        <span className="spinner" aria-hidden="true" />
-        <strong>Abrindo Arkhe Enterprise</strong>
-        <p>Consultando sua sessão e preparando o portal corporativo.</p>
+      <main className="loading">
+        <div role="status" aria-live="polite" aria-atomic="true">
+          <span className="spinner" aria-hidden="true" />
+          <strong>Abrindo Arkhe Enterprise</strong>
+          <p>Consultando sua sessão e preparando o portal corporativo.</p>
+        </div>
       </main>
     );
   }
 
   if (sessionState === 'session_error') {
     return (
-      <main className="loading" role="alert" aria-live="assertive" aria-atomic="true">
-        <ShieldCheck size={40} aria-hidden="true" />
-        <h1>Não foi possível verificar sua sessão</h1>
-        <p>{formatUiError(userQuery.error, 'Não foi possível verificar sua sessão agora.')}</p>
-        <button
-          type="button"
-          className="ent-button secondary"
-          disabled={userQuery.isFetching}
-          aria-busy={userQuery.isFetching || undefined}
-          onClick={() => void userQuery.refetch()}
-        >
-          {userQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
-        </button>
+      <main className="loading">
+        <div role="alert" aria-live="assertive" aria-atomic="true">
+          <ShieldCheck size={40} aria-hidden="true" />
+          <h1>Não foi possível verificar sua sessão</h1>
+          <p>{formatUiError(userQuery.error, 'Não foi possível verificar sua sessão agora.')}</p>
+          <button
+            type="button"
+            className="ent-button secondary"
+            disabled={userQuery.isFetching}
+            aria-busy={userQuery.isFetching || undefined}
+            onClick={() => void userQuery.refetch()}
+          >
+            {userQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+          </button>
+        </div>
       </main>
     );
   }
@@ -232,7 +236,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
     const loginHref = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
     return (
       <main className="loading">
-        <ShieldCheck size={40} />
+        <ShieldCheck size={40} aria-hidden="true" />
         <h1>Arkhe Enterprise</h1>
         <p>Entre com sua conta Arkhe para acessar governança, personas e evidências.</p>
         <a className="ent-button" href={loginHref}>
@@ -244,27 +248,31 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
 
   if (enterpriseQuery.isPending) {
     return (
-      <div className="enterprise-loading" role="status">
-        <span className="spinner" />
-        Carregando o portal Enterprise…
-      </div>
+      <main>
+        <div className="enterprise-loading" role="status" aria-live="polite" aria-atomic="true">
+          <span className="spinner" aria-hidden="true" />
+          Carregando o portal Enterprise…
+        </div>
+      </main>
     );
   }
 
   if (enterpriseQuery.isError) {
     return (
-      <div className="enterprise-error" role="alert">
-        <h1>Não foi possível abrir o portal</h1>
-        <p>{enterpriseQuery.error.message}</p>
-        <button
-          type="button"
-          className="ent-button secondary"
-          disabled={enterpriseQuery.isFetching}
-          onClick={() => void enterpriseQuery.refetch()}
-        >
-          {enterpriseQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
-        </button>
-      </div>
+      <main>
+        <div className="enterprise-error" role="alert" aria-live="assertive" aria-atomic="true">
+          <h1>Não foi possível abrir o portal</h1>
+          <p>{enterpriseQuery.error.message}</p>
+          <button
+            type="button"
+            className="ent-button secondary"
+            disabled={enterpriseQuery.isFetching}
+            onClick={() => void enterpriseQuery.refetch()}
+          >
+            {enterpriseQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+          </button>
+        </div>
+      </main>
     );
   }
 
