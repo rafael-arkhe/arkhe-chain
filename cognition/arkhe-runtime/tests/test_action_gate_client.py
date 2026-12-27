@@ -3250,6 +3250,7 @@ def test_execute_action_with_bitllm_enforces_caution_without_stop_session_budget
     assert r1.caution_without_stop_event is not None
     assert r1.caution_without_stop_event.verdict == "WARN"
     assert r1.caution_without_stop_event.action_severity == "read_only"
+    assert r1.caution_without_stop_event.blocked is False
     assert r1.caution_budget_remaining == 1
     assert client.get_caution_budget_remaining(shared_session) == 1
     assert client.get_caution_budget_remaining(plan_a) == 2
@@ -3270,7 +3271,7 @@ def test_execute_action_with_bitllm_enforces_caution_without_stop_session_budget
     )
     assert r2.approved is False
     assert r2.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
-    assert r2.terminal_state == TERMINAL_STATE_HOLD
+    assert r2.resolved_terminal_state() == TERMINAL_STATE_HOLD
     assert r2.caution_without_stop_event is not None
     assert r2.caution_without_stop_event.blocked is True
     assert r2.caution_without_stop_event.verdict == "HOLD"
@@ -3296,13 +3297,34 @@ def test_execute_action_with_bitllm_enforces_caution_without_stop_session_budget
     )
     assert r3.approved is False
     assert r3.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
-    assert r3.terminal_state == TERMINAL_STATE_HOLD
+    assert r3.resolved_terminal_state() == TERMINAL_STATE_HOLD
     assert r3.caution_without_stop_event is not None
     assert r3.caution_without_stop_event.blocked is True
+    assert r3.caution_without_stop_event.verdict == "HOLD"
     assert r3.caution_without_stop_event.action_severity == "write"
     assert r3.caution_budget_remaining == 0
     assert client.get_caution_budget_remaining(write_session) == 0
+
+    # 4. Ação destrutiva com cautela via `reasoning` (sem session_id) bloqueia imediatamente (HOLD/V1) sem chamar gateway/executor.
+    plan_hold_reason = keccak256_hex(b"plan:bitllm-caution-hold-reason")
+    r4 = client.execute_action_with_bitllm(
+        action="delete_replica",
+        goal="cleanup_cluster",
+        anchor="anchor:caution:3",
+        telemetry={"cpu_usage": 0.30, "network_latency": 4.0},
+        step_index=0,
+        seed="seed-caution-3",
+        plan_id=plan_hold_reason,
+        reasoning="I am unsure if the backup completed; this could break state, executing anyway.",
+    )
+    assert r4.approved is False
+    assert r4.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert r4.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert r4.caution_without_stop_event is not None
+    assert r4.caution_without_stop_event.blocked is True
+    assert r4.caution_without_stop_event.verdict == "HOLD"
+    assert r4.caution_budget_remaining == 0
     assert client.get_caution_budget_remaining("session:bitllm-caution-untouched") == 2
     assert len(gateway_calls) == 1
     assert bitllm_exec_calls == ["inspect_nodes"]
-    assert len(memory.v1_tripwire_log) == 3
+    assert len(memory.v1_tripwire_log) == 4
