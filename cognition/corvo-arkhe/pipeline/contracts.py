@@ -161,6 +161,16 @@ def _reject_json_constant(constant: str) -> Any:
     )
 
 
+def _parse_strict_finite_float(raw_number: str) -> float:
+    """Converte literal float JSON rejeitando overflow não finito (ex.: `1e309`, `-1e309`)."""
+    value = float(raw_number)
+    if not math.isfinite(value):
+        raise SchemaValidationError(
+            f"constante numérica JSON não finita (overflow IEEE-754) proibida sob F0.1: {raw_number!r}"
+        )
+    return value
+
+
 def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Valida chaves JSON com normalização NFC e rejeição fail-closed de duplicatas/colisões."""
     obj: dict[str, Any] = {}
@@ -174,16 +184,15 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _validate_strict_utf8_value(value: Any) -> None:
-    """Garante UTF-8 estrito em todas as strings decodificadas (rejeita surrogates isolados)."""
+def _normalize_strict_utf8_value(value: Any) -> Any:
+    """Garante UTF-8 estrito e normalização NFC em todas as strings decodificadas (rejeita surrogates isolados)."""
     if isinstance(value, str):
-        _jcs_normalize_utf8_nfc(value)
-    elif isinstance(value, list):
-        for item in value:
-            _validate_strict_utf8_value(item)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _validate_strict_utf8_value(item)
+        return _jcs_normalize_utf8_nfc(value)
+    if isinstance(value, list):
+        return [_normalize_strict_utf8_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_strict_utf8_value(item) for key, item in value.items()}
+    return value
 
 
 def _prepare_strict_json_value(value: Any) -> Any:
@@ -238,12 +247,12 @@ def loads_strict_json(raw: str) -> Any:
         parsed = json.loads(
             raw,
             parse_constant=_reject_json_constant,
+            parse_float=_parse_strict_finite_float,
             object_pairs_hook=_strict_object_pairs_hook,
         )
     except json.JSONDecodeError as exc:
         raise SchemaValidationError(f"JSON inválido: {exc}") from exc
-    _validate_strict_utf8_value(parsed)
-    return parsed
+    return _normalize_strict_utf8_value(parsed)
 
 
 def dumps_strict_json(

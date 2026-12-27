@@ -760,6 +760,17 @@ def _reject_json_constant(token: str) -> Any:
     )
 
 
+def _parse_strict_finite_float(token: str) -> float:
+    """Converte literal float JSON rejeitando overflow IEEE-754 (ex.: `1e309`, `-1e309`)."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise EvidenceGraphExportError(
+            f"Valor numérico JSON não finito (overflow IEEE-754) proibido: {token!r}.",
+            code=EvidenceGraphRejectionCode.NON_FINITE_NUMBER,
+        )
+    return value
+
+
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Rejeita chaves duplicadas (incluindo colisões pós-NFC) em objetos JSON em modo fail-closed."""
     seen_nfc: set[str] = set()
@@ -776,6 +787,17 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _normalize_strict_utf8_value(value: Any) -> Any:
+    """Valida UTF-8 estrito (sem surrogates isolados) e normaliza strings decodificadas em NFC."""
+    if isinstance(value, str):
+        return _require_strict_utf8_nfc(value, field_name="json_string")
+    if isinstance(value, list):
+        return [_normalize_strict_utf8_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_strict_utf8_value(item) for key, item in value.items()}
+    return value
+
+
 def _loads_strict_json(
     raw: str,
     *,
@@ -789,12 +811,26 @@ def _loads_strict_json(
     - Normalização Unicode NFC de todas as chaves e valores string decodificados;
     - Rejeição de chaves duplicadas e colisões pós-NFC.
     """
+    if not isinstance(raw, str):
+        raise EvidenceGraphExportError(
+            "Entrada JSON deve ser string.",
+            code=error_code,
+        )
     try:
-        return json.loads(
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise EvidenceGraphExportError(
+            "invalid_utf8_surrogate: Entrada JSON contém sequência UTF-8/surrogate inválida.",
+            code=error_code,
+        ) from exc
+    try:
+        parsed = json.loads(
             raw,
             parse_constant=_reject_json_constant,
+            parse_float=_parse_strict_finite_float,
             object_pairs_hook=_reject_duplicate_json_keys,
         )
+        return _normalize_strict_utf8_value(parsed)
     except EvidenceGraphExportError as exc:
         raise EvidenceGraphExportError(exc.details, code=error_code) from exc
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
