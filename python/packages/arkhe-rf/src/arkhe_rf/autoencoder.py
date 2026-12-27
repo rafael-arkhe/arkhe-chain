@@ -175,7 +175,7 @@ if TORCH_AVAILABLE:  # pragma: no cover
             if len(rf) < 8:
                 raise ValueError("poucos exemplos para treino+validação")
 
-            perm = np.random.default_rng(0).permutation(len(rf))
+            perm = self._rng.permutation(len(rf))
             n_tr = max(4, int(len(rf) * (1.0 - val_fraction)))
             tr_idx = perm[:n_tr]
             va_idx = perm[n_tr:]
@@ -185,15 +185,16 @@ if TORCH_AVAILABLE:  # pragma: no cover
             self.elf_mean = elf[tr_idx].mean(axis=0)
             self.elf_std = elf[tr_idx].std(axis=0) + 1e-12
 
-            t_tr = self._standardize(rf[tr_idx], elf[tr_idx])
+            t_tr_rf, t_tr_elf = self._standardize(rf[tr_idx], elf[tr_idx])
             history = train_autoencoder(
                 self.model,
-                t_tr[0].cpu().numpy(),
-                t_tr[1].cpu().numpy(),
+                t_tr_rf,
+                t_tr_elf,
                 epochs=epochs,
                 batch_size=batch_size,
                 lr=lr,
                 verbose=verbose,
+                rng=self._rng,
             )
             # Distribuição do erro em validação (operacão normal real de teste).
             t_va = self._standardize(rf[va_idx], elf[va_idx])
@@ -205,6 +206,7 @@ if TORCH_AVAILABLE:  # pragma: no cover
             return history
 
         def _model_errors(self, t_rf, t_elf):
+            self.model.eval()
             with torch.no_grad():
                 return self.model.reconstruction_error(t_rf, t_elf)
 
@@ -265,24 +267,35 @@ if TORCH_AVAILABLE:  # pragma: no cover
     ) -> dict:
         """
         Treina o modelo com SGD/Adam em minilotes. `rf`/`elf` devem estar
-        padronizados (z-score). Retorna histórico {epoch: loss}.
+        padronizados (z-score) como `np.ndarray` ou `torch.Tensor` já no
+        dispositivo do modelo. Retorna histórico {epoch: loss}.
         """
-        rf = np.asarray(rf, dtype=np.float32)
-        elf = np.asarray(elf, dtype=np.float32)
-        n = len(rf)
         device = next(model.parameters()).device
+        t_rf_all = (
+            rf.to(device=device, dtype=torch.float32)
+            if isinstance(rf, torch.Tensor)
+            else torch.from_numpy(np.asarray(rf, dtype=np.float32)).to(device)
+        )
+        t_elf_all = (
+            elf.to(device=device, dtype=torch.float32)
+            if isinstance(elf, torch.Tensor)
+            else torch.from_numpy(np.asarray(elf, dtype=np.float32)).to(device)
+        )
+        n = len(t_rf_all)
+        local_rng = rng if rng is not None else np.random.default_rng(seed)
         optimizer = torch.optim.Adam(model.parameters(), lr=lr)
         history: dict[int, float] = {}
         n_batches = max(1, int(np.ceil(n / batch_size)))
+        model.train()
         for epoch in range(1, int(epochs) + 1):
-            perm = np.random.permutation(n)
+            perm = torch.as_tensor(local_rng.permutation(n), dtype=torch.long, device=device)
             losses = []
             for b in range(n_batches):
                 idx = perm[b * batch_size : (b + 1) * batch_size]
-                if idx.size == 0:
+                if idx.numel() == 0:
                     continue
-                t_rf = torch.from_numpy(rf[idx]).to(device)
-                t_elf = torch.from_numpy(elf[idx]).to(device)
+                t_rf = t_rf_all[idx]
+                t_elf = t_elf_all[idx]
                 optimizer.zero_grad()
                 loss = model.reconstruction_loss(t_rf, t_elf)
                 loss.backward()
