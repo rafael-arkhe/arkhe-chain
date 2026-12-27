@@ -2743,6 +2743,8 @@ class EpisodicMemoryWormGraphAdapter:
                 exported_wm_snapshot = working_memory.export_snapshot(
                     instance_id=active_session,
                     self_reference=self_reference,
+                    phi_c=phi_c,
+                    declared_effect=declared_effect,
                     max_state_depth=self._max_state_depth,
                     max_self_reference_depth=self._max_self_reference_depth,
                 )
