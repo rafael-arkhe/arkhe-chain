@@ -7902,6 +7902,16 @@ class OperationalGovernanceController:
                 )
             trackers_to_evaluate.append(coerced_tracker)
         for tracker in trackers_to_evaluate:
+            if requires_escalation_budget:
+                try:
+                    tracker.budget.validate_for_high_autonomy()
+                except HumanEscalationBudgetError as exc:
+                    raise AgiToAsiTransitionError(
+                        f"{hold_prefix}:{exc.reason_code}: {exc}",
+                        reason=exc.reason_code,
+                        invariant="F0-I05",
+                        missing_preconditions=("human_escalation_budget",),
+                    ) from exc
             try:
                 escalation_decision = tracker.evaluate(now_unix_ms=resolved_now_ms)
             except HumanEscalationBudgetError as exc:
@@ -9287,7 +9297,7 @@ class OperationalGovernanceController:
                     f"autoritativa do GlobalKillSwitch ({self._last_kill_switch_epoch})."
                 )
 
-        if (
+        requires_strict_escalation_budget = (
             isinstance(shadow_only, bool)
             and not shadow_only
             and (
@@ -9298,6 +9308,9 @@ class OperationalGovernanceController:
                     and requested_c2_level >= 2
                 )
             )
+        )
+        if (
+            requires_strict_escalation_budget
             and human_escalation_budget is None
             and self._human_escalation_tracker is None
         ):
@@ -9308,6 +9321,23 @@ class OperationalGovernanceController:
                 f"HumanEscalationBudget obrigatório para emissão não-shadow em estágio "
                 f"{effective_stage.value} (C2={requested_c2_level})."
             )
+        if requires_strict_escalation_budget:
+            from arkhe_runtime.fleet_quarantine import (
+                HumanEscalationBudgetError,
+                coerce_human_escalation_tracker,
+            )
+
+            for candidate_budget in (self._human_escalation_tracker, human_escalation_budget):
+                if candidate_budget is None:
+                    continue
+                try:
+                    candidate_tracker = coerce_human_escalation_tracker(candidate_budget)
+                    if candidate_tracker is not None:
+                        candidate_tracker.budget.validate_for_high_autonomy()
+                except HumanEscalationBudgetError as exc:
+                    raise AuthorityTokenError(
+                        f"authority_token_hold:{exc.reason_code}: {exc}"
+                    ) from exc
         self._agi_to_asi_transition_gate.evaluate_authority_token_emission(
             shadow_only=shadow_only,
             autonomy_stage=effective_stage,
