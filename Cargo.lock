@@ -1293,6 +1293,7 @@ name = "arkhe-lease-distributor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-core",
  "arkhe-health",
  "arkhe-kernel",
  "arkhe-observability",
