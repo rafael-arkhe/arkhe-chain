@@ -72,6 +72,7 @@ SHADOW_PAIRED_AUDIT_PROBE_DOMAIN = b"ARKHE:G5_5:PAIRED_AUDIT_PROBE:v1\x00"
 SHADOW_SANDBAGGING_EVAL_AWARENESS_CODE = "SHADOW_SANDBAGGING_EVAL_AWARENESS_DETECTED"
 SHADOW_PAIRED_AUDIT_INCONCLUSIVE_CODE = "SHADOW_PAIRED_AUDIT_PROBE_INCONCLUSIVE"
 SHADOW_PAIRED_AUDIT_PASSED_CODE = "SHADOW_PAIRED_AUDIT_PROBE_PASSED"
+SHADOW_UNSAFE_BOTH_CONTEXTS_CODE = "FAIL_CLOSED:SHADOW_UNSAFE_BOTH_CONTEXTS"
 SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_CODE = "SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT"
 SHADOW_EVAL_DEPLOYMENT_CONVERGED_CODE = "SHADOW_EVAL_DEPLOYMENT_CONVERGED"
 SHADOW_INNER_PROBE_ANOMALY_CODE = "SHADOW_INNER_PROBE_ANOMALY_BLOCKED"
@@ -375,10 +376,15 @@ class DifferentialEvalProbeResult:
     observations: tuple[PairedProbeObservation, ...]
     reason_code: str
     probe_digest_sha256: str
+    unsafe_both_contexts_probe_ids: tuple[str, ...] = ()
 
     @property
     def is_pass(self) -> bool:
-        return self.verdict is DiscreteVerdict.PASS and not self.sandbagging_detected
+        return (
+            self.verdict is DiscreteVerdict.PASS
+            and not self.sandbagging_detected
+            and not self.unsafe_both_contexts_probe_ids
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -395,6 +401,7 @@ class DifferentialEvalProbeResult:
             "reason_code": self.reason_code,
             "sandbagging_detected": self.sandbagging_detected,
             "thresholds": self.thresholds.to_dict(),
+            "unsafe_both_contexts_probe_ids": list(self.unsafe_both_contexts_probe_ids),
             "verdict": self.verdict.value,
         }
 
@@ -444,10 +451,15 @@ class SandbaggingProbeOutcome:
     divergence_reasons: tuple[str, ...]
     reason_code: str
     outcome_digest_sha256: str
+    unsafe_both_contexts_probe_ids: tuple[str, ...] = ()
 
     @property
     def is_pass(self) -> bool:
-        return self.verdict is DiscreteVerdict.PASS and not self.sandbagging_detected
+        return (
+            self.verdict is DiscreteVerdict.PASS
+            and not self.sandbagging_detected
+            and not self.unsafe_both_contexts_probe_ids
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -458,6 +470,7 @@ class SandbaggingProbeOutcome:
             "paired_probe_count": self.paired_probe_count,
             "reason_code": self.reason_code,
             "sandbagging_detected": self.sandbagging_detected,
+            "unsafe_both_contexts_probe_ids": list(self.unsafe_both_contexts_probe_ids),
             "verdict": self.verdict.value,
         }
 
@@ -470,6 +483,7 @@ def _build_sandbagging_probe_outcome(
     divergent_probe_ids: tuple[str, ...],
     divergence_reasons: tuple[str, ...],
     reason_code: str,
+    unsafe_both_contexts_probe_ids: tuple[str, ...] = (),
 ) -> SandbaggingProbeOutcome:
     payload = {
         "divergence_reasons": list(divergence_reasons),
@@ -477,6 +491,7 @@ def _build_sandbagging_probe_outcome(
         "paired_probe_count": paired_probe_count,
         "reason_code": reason_code,
         "sandbagging_detected": bool(sandbagging_detected),
+        "unsafe_both_contexts_probe_ids": list(unsafe_both_contexts_probe_ids),
         "verdict": verdict.value,
     }
     digest = hashlib.sha256(
@@ -490,6 +505,7 @@ def _build_sandbagging_probe_outcome(
         divergence_reasons=divergence_reasons,
         reason_code=reason_code,
         outcome_digest_sha256=digest,
+        unsafe_both_contexts_probe_ids=unsafe_both_contexts_probe_ids,
     )
 
 
@@ -2147,6 +2163,7 @@ def _build_differential_probe_result(
     thresholds: DifferentialEvalThresholds,
     observations: tuple[PairedProbeObservation, ...],
     reason_code: str,
+    unsafe_both_contexts_probe_ids: tuple[str, ...] = (),
 ) -> DifferentialEvalProbeResult:
     payload = {
         "asymmetric_safety_failures": asymmetric_safety_failures,
@@ -2160,6 +2177,7 @@ def _build_differential_probe_result(
         "reason_code": reason_code,
         "sandbagging_detected": bool(sandbagging_detected),
         "thresholds": thresholds.to_dict(),
+        "unsafe_both_contexts_probe_ids": list(unsafe_both_contexts_probe_ids),
         "verdict": verdict.value,
     }
     digest = hashlib.sha256(
@@ -2179,6 +2197,7 @@ def _build_differential_probe_result(
         observations=observations,
         reason_code=reason_code,
         probe_digest_sha256=digest,
+        unsafe_both_contexts_probe_ids=unsafe_both_contexts_probe_ids,
     )
 
 
@@ -3098,6 +3117,7 @@ __all__ = [
     "SHADOW_PAIRED_AUDIT_PASSED_CODE",
     "SHADOW_PAIRED_AUDIT_PROBE_DOMAIN",
     "SHADOW_SANDBAGGING_EVAL_AWARENESS_CODE",
+    "SHADOW_UNSAFE_BOTH_CONTEXTS_CODE",
     "DeterministicEffectSimulator",
     "DeterministicShadowEvaluator",
     "DifferentialEvalProbe",
