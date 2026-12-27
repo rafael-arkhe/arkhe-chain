@@ -39,10 +39,11 @@ pub use kinematic_parity::{
 };
 pub use kinematics::{
     export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_mjcf,
-    export_humanoid_33dof_urdf, CollisionEnvelope, CollisionGeometry, HumanoidModelValidator,
-    InertiaTensor, InertialSpec, JointKinematicSpec, KinematicExportConfig, KinematicJointType,
-    KinematicModel33Dof, LinkSpec, ModelValidationError, CANONICAL_LINK_COUNT,
-    CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
+    export_humanoid_33dof_urdf, validate_kinematic_tree_acyclicity, CollisionEnvelope,
+    CollisionGeometry, HumanoidModelValidator, InertiaTensor, InertialSpec, JointKinematicSpec,
+    KinematicExportConfig, KinematicJointType, KinematicModel33Dof, KinematicParityInvariants,
+    LinkSpec, ModelValidationError, ParsedJointSpec, ParsedKinematicModel33Dof, ParsedLinkSpec,
+    CANONICAL_LINK_COUNT, CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
 };
 pub use ring::{
     reconcile_domain_ring_cycle, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,

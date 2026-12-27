@@ -4,12 +4,13 @@
 //! e [`arkhe_safety_mcu::SafetyLimits`].
 
 use crate::actuators::{
-    ActuatorGroup, ActuatorMap, JointId, JointLimits, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
+    ActuatorGroup, ActuatorMap, JointId, JointLimits, JointSpec, DOF_COUNT, LOWER_DOF_COUNT,
+    UPPER_DOF_COUNT,
 };
 use arkhe_safety_core::CANONICAL_JOINT_ACTUATOR_IDS;
 use arkhe_safety_mcu::SafetyLimits;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use thiserror::Error;
 
@@ -258,6 +259,197 @@ pub struct KinematicModel33Dof {
     pub root_link: String,
     pub links: Vec<LinkSpec>,
     pub joints: Vec<JointKinematicSpec>,
+}
+
+/// Representação normalizada de um elo extraído pelo parser único URDF/MJCF.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedLinkSpec {
+    pub name: String,
+    pub mass_kg: f64,
+    pub inertial_origin_xyz: [f64; 3],
+    pub inertia: InertiaTensor,
+    pub collision: Option<CollisionEnvelope>,
+}
+
+/// Representação normalizada de uma junta revoluta/hinge extraída pelo parser único URDF/MJCF.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedJointSpec {
+    pub name: String,
+    pub parent_link: String,
+    pub child_link: String,
+    pub origin_xyz: [f64; 3],
+    pub axis: [f64; 3],
+    pub min_position_rad: f64,
+    pub max_position_rad: f64,
+    pub max_velocity_rad_s: f64,
+    pub max_torque_nm: f64,
+    pub damping_nms_rad: f64,
+    pub friction_nm: f64,
+}
+
+/// Modelo cinemático 33-DOF parseado por uma única fonte XML (URDF ou MJCF),
+/// indexado em `BTreeMap` para consultas determinísticas sem buscas lineares aninhadas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedKinematicModel33Dof {
+    pub model_name: String,
+    pub root_link: String,
+    pub links: Vec<ParsedLinkSpec>,
+    pub joints: Vec<ParsedJointSpec>,
+    pub link_indices: BTreeMap<String, usize>,
+    pub joint_indices: BTreeMap<String, usize>,
+}
+
+/// Tabela canônica de invariantes de paridade para as 33 juntas em índice fixo
+/// `[JointSpec; DOF_COUNT]` e mapa ordenado `BTreeMap<&'static str, usize>` ($O(V)$).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KinematicParityInvariants {
+    canonical_specs: [JointSpec; DOF_COUNT],
+    index_by_name: BTreeMap<&'static str, usize>,
+}
+
+impl KinematicParityInvariants {
+    /// Constrói a tabela de invariantes de paridade a partir de um [`ActuatorMap`] em $O(V \log V)$.
+    pub fn from_actuator_map(map: &ActuatorMap) -> Self {
+        let canonical_specs = *map.specs();
+        let mut index_by_name = BTreeMap::new();
+        for (idx, spec) in canonical_specs.iter().enumerate() {
+            index_by_name.insert(spec.id.name(), idx);
+        }
+        Self {
+            canonical_specs,
+            index_by_name,
+        }
+    }
+
+    /// Constrói a tabela canônica para [`ActuatorMap::humanoid_33dof`].
+    pub fn canonical() -> Self {
+        Self::from_actuator_map(&ActuatorMap::humanoid_33dof())
+    }
+
+    /// Retorna o arranjo fixo de 33 especificações de atuadores.
+    pub const fn specs(&self) -> &[JointSpec; DOF_COUNT] {
+        &self.canonical_specs
+    }
+
+    /// Consulta a especificação de uma junta pelo nome canônico sem varredura linear.
+    pub fn spec_by_name(&self, name: &str) -> Option<&JointSpec> {
+        self.index_by_name
+            .get(name)
+            .map(|&idx| &self.canonical_specs[idx])
+    }
+
+    /// Resolve o [`JointId`] canônico pelo nome da junta sem varredura linear.
+    pub fn joint_id_by_name(&self, name: &str) -> Option<JointId> {
+        self.index_by_name
+            .get(name)
+            .copied()
+            .and_then(JointId::from_index)
+    }
+}
+
+/// Valida integridade da árvore cinemática (grau de entrada, aciclicidade e conectividade)
+/// em $O(V + E)$ usando índice ordenado e arranjo fixo `[u8; CANONICAL_LINK_COUNT]`.
+pub fn validate_kinematic_tree_acyclicity<'a, I>(
+    unique_link_names: &[&'a str],
+    root_link: &str,
+    edges: I,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let node_count = unique_link_names.len();
+    let mut link_index: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, &name) in unique_link_names.iter().enumerate() {
+        link_index.insert(name, idx);
+    }
+
+    let Some(&root_idx) = link_index.get(root_link) else {
+        return Err(format!("link raiz '{root_link}' não declarado"));
+    };
+
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+    let mut in_degree_fixed = [0u8; CANONICAL_LINK_COUNT];
+    let mut in_degree_extra: Vec<u8> = if node_count > CANONICAL_LINK_COUNT {
+        vec![0u8; node_count]
+    } else {
+        Vec::new()
+    };
+
+    for (parent, child) in edges {
+        if let (Some(&p_idx), Some(&c_idx)) = (link_index.get(parent), link_index.get(child)) {
+            adjacency[p_idx].push(c_idx);
+            if node_count <= CANONICAL_LINK_COUNT {
+                in_degree_fixed[c_idx] = in_degree_fixed[c_idx].saturating_add(1);
+            } else {
+                in_degree_extra[c_idx] = in_degree_extra[c_idx].saturating_add(1);
+            }
+        }
+    }
+
+    let in_degree: &[u8] = if node_count <= CANONICAL_LINK_COUNT {
+        &in_degree_fixed[..node_count]
+    } else {
+        &in_degree_extra[..node_count]
+    };
+
+    for (idx, &deg) in in_degree.iter().enumerate() {
+        let link_name = unique_link_names[idx];
+        if idx == root_idx {
+            if deg != 0 {
+                return Err(format!(
+                    "link raiz '{link_name}' possui grau de entrada {deg} (esperado 0)"
+                ));
+            }
+        } else if deg != 1 {
+            return Err(format!(
+                "link '{link_name}' possui grau de entrada {deg} (esperado 1)"
+            ));
+        }
+    }
+
+    let mut color_fixed = [0u8; CANONICAL_LINK_COUNT];
+    let mut color_extra: Vec<u8> = if node_count > CANONICAL_LINK_COUNT {
+        vec![0u8; node_count]
+    } else {
+        Vec::new()
+    };
+    let color: &mut [u8] = if node_count <= CANONICAL_LINK_COUNT {
+        &mut color_fixed[..node_count]
+    } else {
+        &mut color_extra[..node_count]
+    };
+
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(node_count);
+    color[root_idx] = 1;
+    stack.push((root_idx, 0));
+    let mut visited_count = 1usize;
+
+    while let Some((node, edge_idx)) = stack.pop() {
+        if edge_idx < adjacency[node].len() {
+            let child = adjacency[node][edge_idx];
+            stack.push((node, edge_idx + 1));
+            if color[child] == 0 {
+                color[child] = 1;
+                visited_count += 1;
+                stack.push((child, 0));
+            } else {
+                return Err(format!(
+                    "ciclo detectado envolvendo o link '{}'",
+                    unique_link_names[child]
+                ));
+            }
+        } else {
+            color[node] = 2;
+        }
+    }
+
+    if visited_count != node_count {
+        return Err(format!(
+            "árvore desconexa: alcançados {visited_count} de {node_count} links a partir de '{root_link}'"
+        ));
+    }
+
+    Ok(())
 }
 
 /// Erros fail-closed de validação estrutural, física e de paridade do modelo 33-DOF.
@@ -1812,6 +2004,573 @@ fn parse_vec_n<const N: usize>(
         out[idx] = parse_f64(part, context, field)?;
     }
     Ok(out)
+}
+
+impl ParsedKinematicModel33Dof {
+    /// Analisa um documento URDF XML usando o parser único canônico.
+    pub fn parse_urdf(urdf_xml: &str) -> Result<Self, ModelValidationError> {
+        let root = parse_xml_document(urdf_xml)?;
+        if root.tag != "robot" {
+            return Err(ModelValidationError::MalformedDocument {
+                reason: format!(
+                    "elemento raiz URDF esperado <robot>, encontrado <{}>",
+                    root.tag
+                ),
+            });
+        }
+        let model_name = root.attr("name")?.to_string();
+        if model_name.is_empty() {
+            return Err(ModelValidationError::MalformedDocument {
+                reason: "elemento raiz <robot name=\"...\"> ausente ou vazio".to_string(),
+            });
+        }
+
+        let mut links = Vec::new();
+        let mut joints = Vec::new();
+        let mut link_indices = BTreeMap::new();
+        let mut joint_indices = BTreeMap::new();
+        let mut child_links = HashSet::new();
+
+        for node in &root.children {
+            match node.tag.as_str() {
+                "link" => {
+                    let name = node.attr("name")?.to_string();
+                    let inertial_node = node.child("inertial").ok_or_else(|| {
+                        ModelValidationError::InvalidInertia {
+                            link: name.clone(),
+                            reason: "bloco <inertial> ausente no elo".to_string(),
+                        }
+                    })?;
+                    let inertial_origin_xyz = if let Some(orig) = inertial_node.child("origin") {
+                        parse_vec_n::<3>(orig.attr("xyz")?, &name, "inertial.origin.xyz")?
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    let mass_node = inertial_node.child("mass").ok_or_else(|| {
+                        ModelValidationError::InvalidMass {
+                            link: name.clone(),
+                            mass_kg: 0.0,
+                        }
+                    })?;
+                    let mass_kg = parse_f64(mass_node.attr("value")?, &name, "inertial.mass")?;
+                    let inertia_node = inertial_node.child("inertia").ok_or_else(|| {
+                        ModelValidationError::InvalidInertia {
+                            link: name.clone(),
+                            reason: "bloco <inertia> ausente no elo".to_string(),
+                        }
+                    })?;
+                    let inertia = InertiaTensor {
+                        ixx: parse_f64(inertia_node.attr("ixx")?, &name, "inertia.ixx")?,
+                        ixy: match inertia_node.attrs.get("ixy") {
+                            Some(raw) => parse_f64(raw, &name, "inertia.ixy")?,
+                            None => 0.0,
+                        },
+                        ixz: match inertia_node.attrs.get("ixz") {
+                            Some(raw) => parse_f64(raw, &name, "inertia.ixz")?,
+                            None => 0.0,
+                        },
+                        iyy: parse_f64(inertia_node.attr("iyy")?, &name, "inertia.iyy")?,
+                        iyz: match inertia_node.attrs.get("iyz") {
+                            Some(raw) => parse_f64(raw, &name, "inertia.iyz")?,
+                            None => 0.0,
+                        },
+                        izz: parse_f64(inertia_node.attr("izz")?, &name, "inertia.izz")?,
+                    };
+
+                    let collision = if let Some(collision_node) = node.child("collision") {
+                        let col_origin = if let Some(orig) = collision_node.child("origin") {
+                            parse_vec_n::<3>(orig.attr("xyz")?, &name, "collision.origin.xyz")?
+                        } else {
+                            [0.0, 0.0, 0.0]
+                        };
+                        let geom_node = collision_node.child("geometry").ok_or_else(|| {
+                            ModelValidationError::InvalidCollisionEnvelope {
+                                link: name.clone(),
+                                reason: "bloco <geometry> ausente na colisão".to_string(),
+                            }
+                        })?;
+                        let geometry = if let Some(b) = geom_node.child("box") {
+                            CollisionGeometry::Box {
+                                size_xyz: parse_vec_n::<3>(
+                                    b.attr("size")?,
+                                    &name,
+                                    "collision.box.size",
+                                )?,
+                            }
+                        } else if let Some(c) = geom_node.child("cylinder") {
+                            CollisionGeometry::Cylinder {
+                                radius_m: parse_f64(
+                                    c.attr("radius")?,
+                                    &name,
+                                    "collision.cylinder.radius",
+                                )?,
+                                length_m: parse_f64(
+                                    c.attr("length")?,
+                                    &name,
+                                    "collision.cylinder.length",
+                                )?,
+                            }
+                        } else if let Some(s) = geom_node.child("sphere") {
+                            CollisionGeometry::Sphere {
+                                radius_m: parse_f64(
+                                    s.attr("radius")?,
+                                    &name,
+                                    "collision.sphere.radius",
+                                )?,
+                            }
+                        } else {
+                            return Err(ModelValidationError::InvalidCollisionEnvelope {
+                                link: name,
+                                reason: "primitiva geométrica de colisão ausente ou não suportada"
+                                    .to_string(),
+                            });
+                        };
+                        Some(CollisionEnvelope {
+                            origin_xyz: col_origin,
+                            geometry,
+                        })
+                    } else {
+                        None
+                    };
+
+                    let idx = links.len();
+                    link_indices.entry(name.clone()).or_insert(idx);
+                    links.push(ParsedLinkSpec {
+                        name,
+                        mass_kg,
+                        inertial_origin_xyz,
+                        inertia,
+                        collision,
+                    });
+                }
+                "joint" => {
+                    let name = node.attr("name")?.to_string();
+                    let jtype = node.attr("type")?;
+                    if jtype != "revolute" {
+                        return Err(ModelValidationError::MalformedDocument {
+                            reason: format!(
+                                "tipo de junta não suportado em {name:?}: esperado \"revolute\", encontrado {jtype:?}"
+                            ),
+                        });
+                    }
+                    let parent_link = node
+                        .child("parent")
+                        .ok_or_else(|| ModelValidationError::MalformedDocument {
+                            reason: format!("junta {name:?} sem <parent>"),
+                        })?
+                        .attr("link")?
+                        .to_string();
+                    let child_link = node
+                        .child("child")
+                        .ok_or_else(|| ModelValidationError::MalformedDocument {
+                            reason: format!("junta {name:?} sem <child>"),
+                        })?
+                        .attr("link")?
+                        .to_string();
+                    child_links.insert(child_link.clone());
+
+                    let origin_xyz = if let Some(orig) = node.child("origin") {
+                        parse_vec_n::<3>(orig.attr("xyz")?, &name, "joint.origin.xyz")?
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    let axis_node = node.child("axis").ok_or_else(|| {
+                        ModelValidationError::MalformedDocument {
+                            reason: format!("junta {name:?} sem <axis>"),
+                        }
+                    })?;
+                    let axis = parse_vec_n::<3>(axis_node.attr("xyz")?, &name, "joint.axis.xyz")?;
+                    let limit_node = node.child("limit").ok_or_else(|| {
+                        ModelValidationError::MalformedDocument {
+                            reason: format!("junta {name:?} sem <limit>"),
+                        }
+                    })?;
+                    let min_position_rad =
+                        parse_f64(limit_node.attr("lower")?, &name, "limit.lower")?;
+                    let max_position_rad =
+                        parse_f64(limit_node.attr("upper")?, &name, "limit.upper")?;
+                    let max_torque_nm =
+                        parse_f64(limit_node.attr("effort")?, &name, "limit.effort")?;
+                    let max_velocity_rad_s =
+                        parse_f64(limit_node.attr("velocity")?, &name, "limit.velocity")?;
+
+                    let (damping_nms_rad, friction_nm) =
+                        if let Some(dyn_node) = node.child("dynamics") {
+                            (
+                                parse_f64(dyn_node.attr("damping")?, &name, "dynamics.damping")?,
+                                parse_f64(dyn_node.attr("friction")?, &name, "dynamics.friction")?,
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+
+                    let idx = joints.len();
+                    joint_indices.entry(name.clone()).or_insert(idx);
+                    joints.push(ParsedJointSpec {
+                        name,
+                        parent_link,
+                        child_link,
+                        origin_xyz,
+                        axis,
+                        min_position_rad,
+                        max_position_rad,
+                        max_velocity_rad_s,
+                        max_torque_nm,
+                        damping_nms_rad,
+                        friction_nm,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let root_link = links
+            .iter()
+            .find(|link| !child_links.contains(&link.name))
+            .map(|link| link.name.clone())
+            .unwrap_or_default();
+
+        Ok(Self {
+            model_name,
+            root_link,
+            links,
+            joints,
+            link_indices,
+            joint_indices,
+        })
+    }
+
+    /// Analisa um documento MJCF (MuJoCo XML) usando o parser único canônico.
+    pub fn parse_mjcf(mjcf_xml: &str) -> Result<Self, ModelValidationError> {
+        let root = parse_xml_document(mjcf_xml)?;
+        if root.tag != "mujoco" {
+            return Err(ModelValidationError::MalformedDocument {
+                reason: format!(
+                    "elemento raiz MJCF esperado <mujoco>, encontrado <{}>",
+                    root.tag
+                ),
+            });
+        }
+        let model_name = root.attr("model")?.to_string();
+        if model_name.is_empty() {
+            return Err(ModelValidationError::MalformedDocument {
+                reason: "elemento raiz <mujoco model=\"...\"> ausente ou vazio".to_string(),
+            });
+        }
+
+        let actuator_node =
+            root.child("actuator")
+                .ok_or_else(|| ModelValidationError::MalformedDocument {
+                    reason: "bloco <actuator> ausente no MJCF".to_string(),
+                })?;
+        let mut motor_limits: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+        for motor in &actuator_node.children {
+            if motor.tag != "motor" {
+                continue;
+            }
+            let joint_name = motor.attr("joint")?.to_string();
+            let ctrl_range = parse_vec_n::<2>(motor.attr("ctrlrange")?, &joint_name, "ctrlrange")?;
+            let force_range =
+                parse_vec_n::<2>(motor.attr("forcerange")?, &joint_name, "forcerange")?;
+            if (ctrl_range[0] + ctrl_range[1]).abs() > 1e-9
+                || (force_range[0] + force_range[1]).abs() > 1e-9
+                || (ctrl_range[1] - force_range[1]).abs() > 1e-9
+            {
+                return Err(ModelValidationError::InvalidTorqueLimit {
+                    joint: joint_name,
+                    value: force_range[1],
+                });
+            }
+            let raw_vel = motor
+                .attr("user")
+                .or_else(|_| motor.attr("arkhe_velocity_limit"))?;
+            let vel = parse_f64(raw_vel, &joint_name, "user")?;
+            if motor_limits
+                .insert(joint_name.clone(), (force_range[1], vel))
+                .is_some()
+            {
+                return Err(ModelValidationError::DuplicateJoint { name: joint_name });
+            }
+        }
+
+        let worldbody =
+            root.child("worldbody")
+                .ok_or_else(|| ModelValidationError::MalformedDocument {
+                    reason: "bloco <worldbody> ausente no MJCF".to_string(),
+                })?;
+        let root_body =
+            worldbody
+                .child("body")
+                .ok_or_else(|| ModelValidationError::MissingRootLink {
+                    expected: CANONICAL_ROOT_LINK.to_string(),
+                    actual: "<worldbody sem body>".to_string(),
+                })?;
+
+        let mut links = Vec::new();
+        let mut joints = Vec::new();
+        let mut link_indices = BTreeMap::new();
+        let mut joint_indices = BTreeMap::new();
+        collect_parsed_mjcf_body(
+            root_body,
+            None,
+            &motor_limits,
+            &mut links,
+            &mut joints,
+            &mut link_indices,
+            &mut joint_indices,
+        )?;
+
+        let root_link = links.first().map(|l| l.name.clone()).unwrap_or_default();
+
+        Ok(Self {
+            model_name,
+            root_link,
+            links,
+            joints,
+            link_indices,
+            joint_indices,
+        })
+    }
+
+    /// Converte o modelo parseado para [`KinematicModel33Dof`] estrito, exigindo
+    /// envoltórios de colisão completos e identificadores canônicos via [`KinematicParityInvariants`].
+    pub fn into_strict_model(
+        self,
+        invariants: &KinematicParityInvariants,
+    ) -> Result<KinematicModel33Dof, ModelValidationError> {
+        let mut links = Vec::with_capacity(self.links.len());
+        for link in self.links {
+            let collision =
+                link.collision
+                    .ok_or_else(|| ModelValidationError::InvalidCollisionEnvelope {
+                        link: link.name.clone(),
+                        reason: "bloco de colisão ausente no elo".to_string(),
+                    })?;
+            links.push(LinkSpec {
+                name: link.name,
+                inertial: InertialSpec {
+                    mass_kg: link.mass_kg,
+                    origin_xyz: link.inertial_origin_xyz,
+                    inertia: link.inertia,
+                },
+                collision,
+            });
+        }
+
+        let mut joints = Vec::with_capacity(self.joints.len());
+        for (idx, joint) in self.joints.into_iter().enumerate() {
+            let id = invariants.joint_id_by_name(&joint.name).ok_or_else(|| {
+                ModelValidationError::JointNameMismatch {
+                    index: idx,
+                    expected: CANONICAL_JOINT_ACTUATOR_IDS
+                        .get(idx)
+                        .copied()
+                        .unwrap_or("<fora_de_faixa>")
+                        .to_string(),
+                    actual: joint.name.clone(),
+                }
+            })?;
+            let base_temp = invariants.specs()[id.index()].limits.max_temperature_c;
+            joints.push(JointKinematicSpec {
+                id,
+                name: joint.name,
+                group: id.group(),
+                joint_type: KinematicJointType::Revolute,
+                parent_link: joint.parent_link,
+                child_link: joint.child_link,
+                origin_xyz: joint.origin_xyz,
+                axis: joint.axis,
+                limits: JointLimits {
+                    min_position_rad: joint.min_position_rad as f32,
+                    max_position_rad: joint.max_position_rad as f32,
+                    max_velocity_rad_s: joint.max_velocity_rad_s as f32,
+                    max_torque_nm: joint.max_torque_nm as f32,
+                    max_temperature_c: base_temp,
+                },
+                damping_nms_rad: joint.damping_nms_rad,
+                friction_nm: joint.friction_nm,
+            });
+        }
+
+        Ok(KinematicModel33Dof {
+            name: self.model_name,
+            root_link: self.root_link,
+            links,
+            joints,
+        })
+    }
+}
+
+fn collect_parsed_mjcf_body(
+    body: &XmlNode,
+    parent_link: Option<&str>,
+    motor_limits: &BTreeMap<String, (f64, f64)>,
+    links: &mut Vec<ParsedLinkSpec>,
+    joints: &mut Vec<ParsedJointSpec>,
+    link_indices: &mut BTreeMap<String, usize>,
+    joint_indices: &mut BTreeMap<String, usize>,
+) -> Result<(), ModelValidationError> {
+    let name = body.attr("name")?.to_string();
+    let body_pos = match body.attrs.get("pos") {
+        Some(raw) => parse_vec_n::<3>(raw, &name, "body.pos")?,
+        None => [0.0, 0.0, 0.0],
+    };
+
+    let inertial_node =
+        body.child("inertial")
+            .ok_or_else(|| ModelValidationError::InvalidInertia {
+                link: name.clone(),
+                reason: "bloco <inertial> ausente no corpo MJCF".to_string(),
+            })?;
+    let com_pos = match inertial_node.attrs.get("pos") {
+        Some(raw) => parse_vec_n::<3>(raw, &name, "inertial.pos")?,
+        None => [0.0, 0.0, 0.0],
+    };
+    let mass_kg = parse_f64(inertial_node.attr("mass")?, &name, "inertial.mass")?;
+    let inertia = if let Some(raw_full) = inertial_node.attrs.get("fullinertia") {
+        let full = parse_vec_n::<6>(raw_full, &name, "inertial.fullinertia")?;
+        InertiaTensor {
+            ixx: full[0],
+            iyy: full[1],
+            izz: full[2],
+            ixy: full[3],
+            ixz: full[4],
+            iyz: full[5],
+        }
+    } else if let Some(raw_diag) = inertial_node.attrs.get("diaginertia") {
+        let diag = parse_vec_n::<3>(raw_diag, &name, "inertial.diaginertia")?;
+        InertiaTensor {
+            ixx: diag[0],
+            ixy: 0.0,
+            ixz: 0.0,
+            iyy: diag[1],
+            iyz: 0.0,
+            izz: diag[2],
+        }
+    } else {
+        return Err(ModelValidationError::InvalidInertia {
+            link: name,
+            reason: "atributo obrigatório 'fullinertia' ou 'diaginertia' ausente em <inertial>"
+                .to_string(),
+        });
+    };
+
+    let collision = if let Some(geom_node) = body.child("geom") {
+        let geom_pos = match geom_node.attrs.get("pos") {
+            Some(raw) => parse_vec_n::<3>(raw, &name, "geom.pos")?,
+            None => [0.0, 0.0, 0.0],
+        };
+        let geom_type = geom_node.attr("type")?;
+        let geometry = match geom_type {
+            "box" => {
+                let half = parse_vec_n::<3>(geom_node.attr("size")?, &name, "geom.box.size")?;
+                CollisionGeometry::Box {
+                    size_xyz: [half[0] * 2.0, half[1] * 2.0, half[2] * 2.0],
+                }
+            }
+            "cylinder" => {
+                let sz = parse_vec_n::<2>(geom_node.attr("size")?, &name, "geom.cylinder.size")?;
+                CollisionGeometry::Cylinder {
+                    radius_m: sz[0],
+                    length_m: sz[1] * 2.0,
+                }
+            }
+            "sphere" => {
+                let r = parse_f64(geom_node.attr("size")?, &name, "geom.sphere.size")?;
+                CollisionGeometry::Sphere { radius_m: r }
+            }
+            other => {
+                return Err(ModelValidationError::InvalidCollisionEnvelope {
+                    link: name,
+                    reason: format!("tipo geométrico MJCF não suportado: {other:?}"),
+                });
+            }
+        };
+        Some(CollisionEnvelope {
+            origin_xyz: geom_pos,
+            geometry,
+        })
+    } else {
+        None
+    };
+
+    let link_idx = links.len();
+    link_indices.entry(name.clone()).or_insert(link_idx);
+    links.push(ParsedLinkSpec {
+        name: name.clone(),
+        mass_kg,
+        inertial_origin_xyz: com_pos,
+        inertia,
+        collision,
+    });
+
+    if let Some(parent) = parent_link {
+        let joint_node =
+            body.child("joint")
+                .ok_or_else(|| ModelValidationError::MalformedDocument {
+                    reason: format!("corpo filho {name:?} sem <joint> no MJCF"),
+                })?;
+        let jname = joint_node.attr("name")?.to_string();
+        let jtype = joint_node
+            .attrs
+            .get("type")
+            .map(String::as_str)
+            .unwrap_or("hinge");
+        if jtype != "hinge" {
+            return Err(ModelValidationError::MalformedDocument {
+                reason: format!(
+                    "tipo de junta MJCF não suportado em {jname:?}: esperado \"hinge\", encontrado {jtype:?}"
+                ),
+            });
+        }
+        let axis = parse_vec_n::<3>(joint_node.attr("axis")?, &jname, "joint.axis")?;
+        let range = parse_vec_n::<2>(joint_node.attr("range")?, &jname, "joint.range")?;
+        let damping_nms_rad = match joint_node.attrs.get("damping") {
+            Some(raw) => parse_f64(raw, &jname, "joint.damping")?,
+            None => 0.0,
+        };
+        let friction_nm = match joint_node.attrs.get("frictionloss") {
+            Some(raw) => parse_f64(raw, &jname, "joint.frictionloss")?,
+            None => 0.0,
+        };
+        let &(max_torque_nm, max_velocity_rad_s) =
+            motor_limits
+                .get(&jname)
+                .ok_or_else(|| ModelValidationError::MalformedDocument {
+                    reason: format!("atuador <motor> ausente para junta MJCF {jname:?}"),
+                })?;
+
+        let joint_idx = joints.len();
+        joint_indices.entry(jname.clone()).or_insert(joint_idx);
+        joints.push(ParsedJointSpec {
+            name: jname,
+            parent_link: parent.to_string(),
+            child_link: name.clone(),
+            origin_xyz: body_pos,
+            axis,
+            min_position_rad: range[0],
+            max_position_rad: range[1],
+            max_velocity_rad_s,
+            max_torque_nm,
+            damping_nms_rad,
+            friction_nm,
+        });
+    }
+
+    for child in &body.children {
+        if child.tag == "body" {
+            collect_parsed_mjcf_body(
+                child,
+                Some(&name),
+                motor_limits,
+                links,
+                joints,
+                link_indices,
+                joint_indices,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn joint_id_from_name(name: &str) -> Option<JointId> {
