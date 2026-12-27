@@ -242,6 +242,7 @@ pub struct GovernanceTrustRegistry {
     pub threshold: u16,
     pub min_distinct_orgs: u32,
     pub min_distinct_jurisdictions: u32,
+    pub min_independent_custody: u32,
     pub revocation_epoch: u64,
     pub snapshot_issued_at: i64,
     pub snapshot_ttl_seconds: u64,
@@ -262,6 +263,7 @@ pub struct VerifiedQuorum {
     pub approval_valid_until_ms: i64,
     pub distinct_orgs: u32,
     pub distinct_jurisdictions: u32,
+    pub independent_custody_signers: u32,
     pub revocation_epoch: u64,
 }
 
@@ -284,6 +286,10 @@ pub enum TrustRegistryError {
         found: u32,
     },
     InsufficientJurisdictionalDiversity {
+        required: u32,
+        found: u32,
+    },
+    InsufficientCustodyIndependence {
         required: u32,
         found: u32,
     },
@@ -322,6 +328,10 @@ impl std::fmt::Display for TrustRegistryError {
             Self::InsufficientJurisdictionalDiversity { required, found } => write!(
                 f,
                 "diversidade jurisdicional insuficiente: exigido {required} jurisdições distintas, obtido {found}"
+            ),
+            Self::InsufficientCustodyIndependence { required, found } => write!(
+                f,
+                "independência de custódia insuficiente: exigido {required} signatários com custódia independente, obtido {found}"
             ),
             Self::StaleRevocationEpoch {
                 pinned_min_epoch,
@@ -372,6 +382,7 @@ impl GovernanceTrustRegistry {
                 "threshold": self.threshold,
                 "min_distinct_orgs": self.min_distinct_orgs,
                 "min_distinct_jurisdictions": self.min_distinct_jurisdictions,
+                "min_independent_custody": self.min_independent_custody,
                 "revocation_epoch": self.revocation_epoch,
                 "snapshot_issued_at": self.snapshot_issued_at,
                 "snapshot_ttl_seconds": self.snapshot_ttl_seconds,
@@ -391,11 +402,12 @@ impl GovernanceTrustRegistry {
             || self.min_distinct_orgs < 1
             || (self.min_distinct_orgs as usize) > self.keys.len()
             || (self.min_distinct_jurisdictions as usize) > self.keys.len()
+            || (self.min_independent_custody as usize) > self.keys.len()
             || self.snapshot_issued_at < 0
             || self.snapshot_ttl_seconds == 0
         {
             return Err(TrustRegistryError::InvalidRegistry(
-                "registro v2 exige versão 2, quórum >= 2, min_distinct_orgs >= 1, snapshot_ttl_seconds > 0 e chaves suficientes",
+                "registro v2 exige versão 2, quórum >= 2, min_distinct_orgs >= 1, min_independent_custody <= total de chaves, snapshot_ttl_seconds > 0 e chaves suficientes",
             ));
         }
         for (i, key) in self.keys.iter().enumerate() {
@@ -461,7 +473,8 @@ impl GovernanceTrustRegistry {
     /// - validade do snapshot (`snapshot_issued_at <= now <= snapshot_issued_at + snapshot_ttl_seconds`);
     /// - quórum mínimo (`threshold`) com assinaturas Ed25519 estritas e chaves ativas no escopo;
     /// - separação institucional (`distinct_orgs >= min_distinct_orgs`);
-    /// - diversidade jurisdicional (`distinct_jurisdictions >= min_distinct_jurisdictions`).
+    /// - diversidade jurisdicional (`distinct_jurisdictions >= min_distinct_jurisdictions`);
+    /// - independência de custódia (`independent_custody_signers >= min_independent_custody`).
     #[allow(clippy::too_many_arguments)]
     pub fn verify_quorum_ms<F>(
         &self,
@@ -514,6 +527,7 @@ impl GovernanceTrustRegistry {
         let mut seen_keys = std::collections::HashSet::new();
         let mut distinct_orgs = std::collections::HashSet::new();
         let mut distinct_jurisdictions = std::collections::HashSet::new();
+        let mut independent_custody_signers: u32 = 0;
         let mut approval_valid_until_ms = i64::MAX;
 
         for approval in approvals {
@@ -545,6 +559,12 @@ impl GovernanceTrustRegistry {
 
             distinct_orgs.insert(root.org_id.to_ascii_lowercase());
             distinct_jurisdictions.insert(root.jurisdiction.to_ascii_uppercase());
+            if matches!(
+                root.custody_model,
+                CustodyModel::IndependentCustodian | CustodyModel::HsmQuorum
+            ) {
+                independent_custody_signers += 1;
+            }
             approval_valid_until_ms = approval_valid_until_ms.min(root.valid_until_ms);
         }
 
@@ -562,11 +582,18 @@ impl GovernanceTrustRegistry {
                 found: found_jurisdictions,
             });
         }
+        if independent_custody_signers < self.min_independent_custody {
+            return Err(TrustRegistryError::InsufficientCustodyIndependence {
+                required: self.min_independent_custody,
+                found: independent_custody_signers,
+            });
+        }
 
         Ok(VerifiedQuorum {
             approval_valid_until_ms,
             distinct_orgs: found_orgs,
             distinct_jurisdictions: found_jurisdictions,
+            independent_custody_signers,
             revocation_epoch: self.revocation_epoch,
         })
     }
