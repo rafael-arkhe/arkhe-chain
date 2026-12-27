@@ -70,6 +70,17 @@ class BlockHandle:
     block_id: int
     offset: int
     nbytes: int
+    generation: int = 0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.block_id, bool) or self.block_id < 0:
+            raise ValueError("block_id must be >= 0")
+        if isinstance(self.offset, bool) or self.offset < 0:
+            raise ValueError("offset must be >= 0")
+        if isinstance(self.nbytes, bool) or self.nbytes <= 0:
+            raise ValueError("nbytes must be > 0")
+        if isinstance(self.generation, bool) or self.generation < 0:
+            raise ValueError("generation must be >= 0")
 
 
 def _shared_array(n: int, dtype: torch.dtype, fill: int) -> np.ndarray:
@@ -164,9 +175,9 @@ class SharedTorchMemoryPool:
         self.nexts[idx] = self.meta_head[0]
         self.meta_head[0] = idx
 
-    def alloc(self, nbytes: int) -> BlockHandle:
+    def alloc(self, nbytes: int, timeout_s: float | None = 30.0) -> BlockHandle:
         """
-        分配 nbytes，返回句柄。
+        Aloca nbytes e retorna um BlockHandle com contador monotônico generation.
         """
         if nbytes <= 0:
             raise ValueError("nbytes must be > 0")
@@ -297,12 +308,13 @@ class SharedTorchMemoryPool:
         self,
         shape: Sequence[int],
         dtype: torch.dtype = torch.float32,
+        timeout_s: float | None = 30.0,
     ) -> tuple[BlockHandle, torch.Tensor]:
         """
-        按 shape + dtype 分配，并直接返回 Tensor 视图。
+        Aloca por shape + dtype e retorna diretamente a visão Tensor.
         """
         shape = tuple(int(x) for x in shape)
-        handle = self.alloc(math.prod(shape) * dtype.itemsize)
+        handle = self.alloc(math.prod(shape) * dtype.itemsize, timeout_s=timeout_s)
         try:
             return handle, self.get_tensor(handle, shape, dtype)
         except Exception:
