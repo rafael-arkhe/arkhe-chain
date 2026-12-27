@@ -342,6 +342,13 @@ min_rev = "5d519c460c4cec5cd91ed66116b518ccf7957bd8"
 license = "MIT OR Apache-2.0"
 description = "CLI nativo de auditoria/oráculo e verificação offline (acoplado a arkhe-verify e arkhe-safe-verify-wasm) desambiguado de arkhe-cli"
 
+[domain_crates.arkhe-usf]
+owner_repo = "rafael-arkhe/arkhe-os"
+canonical_path = "crates/arkhe-usf"
+min_rev = "e7412fb72b04a40bf4a9fdb45e4d8d52f9045995"
+license = "AGPL-3.0-only"
+description = "Universal Systems Foundry (USF) do Arkhe OS: contratos fechados (UCC/PC/EC/AC/EVC/LC), canonicalização RFC 8785 JCS, ArtifactStore, BuildOrchestrator, PolicyEngine, ExecutionBroker e laboratórios executáveis"
+
 [workspaces."rafael-arkhe/rbb-arkhe"]
 root = "arkhe/protocol"
 ci_workflows = [".github/workflows/arkhe-tests.yml"]
