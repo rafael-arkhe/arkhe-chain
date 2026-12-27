@@ -1,10 +1,201 @@
+import json
 import re
 import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from typing import Any
 
-import yaml
+try:
+    import yaml  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    yaml = None  # type: ignore[assignment]
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            if i == 0 or line[i - 1] != "\\":
+                in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or line[i - 1].isspace():
+                return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
+def _split_top_level(text: str, sep: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single and (i == 0 or text[i - 1] != "\\"):
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+            elif ch == sep and depth == 0:
+                parts.append("".join(buf).strip())
+                buf = []
+                continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _find_key_colon(text: str) -> int:
+    in_single = False
+    in_double = False
+    for i, ch in enumerate(text):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single and (i == 0 or text[i - 1] != "\\"):
+            in_double = not in_double
+        elif ch == ":" and not in_single and not in_double:
+            if i + 1 == len(text) or text[i + 1].isspace():
+                return i
+    return -1
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if not val:
+        return None
+    if val == "{}":
+        return {}
+    if val == "[]":
+        return []
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            return val[1:-1]
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_scalar(item) for item in _split_top_level(inner, ",")]
+    if val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return {}
+        out: dict[str, Any] = {}
+        for item in _split_top_level(inner, ","):
+            colon = _find_key_colon(item)
+            if colon != -1:
+                k = str(_parse_yaml_scalar(item[:colon]))
+                v = _parse_yaml_scalar(item[colon + 1 :])
+                out[k] = v
+        return out
+    if val in ("true", "True"):
+        return True
+    if val in ("false", "False"):
+        return False
+    if val in ("null", "Null", "NULL", "~"):
+        return None
+    if re.fullmatch(r"-?\d+", val):
+        return int(val)
+    if re.fullmatch(r"-?\d+\.\d+", val):
+        return float(val)
+    return val
+
+
+def _parse_yaml_stdlib(text: str) -> Any:
+    entries: list[tuple[int, str]] = []
+    for raw_line in text.splitlines():
+        cleaned = _strip_yaml_comment(raw_line)
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        entries.append((indent, cleaned.lstrip(" ")))
+
+    def parse_block(idx: int, min_indent: int) -> tuple[Any, int]:
+        if idx >= len(entries):
+            return None, idx
+        indent, content = entries[idx]
+        if indent < min_indent:
+            return None, idx
+        if content.startswith("- ") or content == "-":
+            items: list[Any] = []
+            list_indent = indent
+            while idx < len(entries):
+                cur_indent, cur_content = entries[idx]
+                if cur_indent != list_indent or not (
+                    cur_content.startswith("- ") or cur_content == "-"
+                ):
+                    break
+                rest = cur_content[2:].strip() if cur_content.startswith("- ") else ""
+                idx += 1
+                if not rest:
+                    child, idx = parse_block(idx, list_indent + 1)
+                    items.append(child)
+                    continue
+                colon = _find_key_colon(rest)
+                if colon != -1:
+                    item_dict: dict[str, Any] = {}
+                    k = str(_parse_yaml_scalar(rest[:colon]))
+                    v_raw = rest[colon + 1 :].strip()
+                    if v_raw:
+                        item_dict[k] = _parse_yaml_scalar(v_raw)
+                    else:
+                        child, idx = parse_block(idx, list_indent + 2)
+                        item_dict[k] = child
+                    if idx < len(entries) and entries[idx][0] > list_indent:
+                        extra, idx = parse_block(idx, list_indent + 1)
+                        if isinstance(extra, dict):
+                            item_dict.update(extra)
+                    items.append(item_dict)
+                else:
+                    items.append(_parse_yaml_scalar(rest))
+            return items, idx
+
+        mapping: dict[str, Any] = {}
+        map_indent = indent
+        while idx < len(entries):
+            cur_indent, cur_content = entries[idx]
+            if cur_indent != map_indent or cur_content.startswith("- "):
+                break
+            colon = _find_key_colon(cur_content)
+            if colon == -1:
+                break
+            k = str(_parse_yaml_scalar(cur_content[:colon]))
+            v_raw = cur_content[colon + 1 :].strip()
+            idx += 1
+            if v_raw:
+                mapping[k] = _parse_yaml_scalar(v_raw)
+            else:
+                if idx < len(entries) and entries[idx][0] > map_indent:
+                    child, idx = parse_block(idx, entries[idx][0])
+                    mapping[k] = child
+                else:
+                    mapping[k] = None
+        return mapping, idx
+
+    parsed, _ = parse_block(0, 0)
+    return parsed
+
+
+def _load_yaml_text(text: str) -> Any:
+    if yaml is not None:
+        return yaml.safe_load(text)
+    return _parse_yaml_stdlib(text)
+
 
 ROOT = Path(__file__).resolve().parents[3]
 CHART = ROOT / "ops/multicloud/charts/arkhe-service"
@@ -164,7 +355,7 @@ class AdmissionPolicyTests(unittest.TestCase):
                     merged[key] = value
             return merged
 
-        appset = yaml.safe_load(DATA_PLANE_APPSET.read_text(encoding="utf-8"))
+        appset = _load_yaml_text(DATA_PLANE_APPSET.read_text(encoding="utf-8"))
         helm_cfg = appset["spec"]["template"]["spec"]["source"]["helm"]
         self.assertIs(
             helm_cfg.get("ignoreMissingValueFiles"),
@@ -193,9 +384,9 @@ class AdmissionPolicyTests(unittest.TestCase):
         self.assertIn('"staging"', staging_overlay_entry)
         self.assertIn("-staging.yaml", staging_overlay_entry)
 
-        base_values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
-        azure_base = yaml.safe_load((CHART / "values-azure.yaml").read_text(encoding="utf-8"))
-        azure_staging = yaml.safe_load(
+        base_values = _load_yaml_text((CHART / "values.yaml").read_text(encoding="utf-8"))
+        azure_base = _load_yaml_text((CHART / "values-azure.yaml").read_text(encoding="utf-8"))
+        azure_staging = _load_yaml_text(
             (CHART / "values-azure-staging.yaml").read_text(encoding="utf-8")
         )
         merged_azure = _deep_merge(_deep_merge(base_values, azure_base), azure_staging)
@@ -209,8 +400,8 @@ class AdmissionPolicyTests(unittest.TestCase):
         self.assertTrue(merged_azure["serviceMesh"]["enabled"])
         self.assertTrue(merged_azure["ciliumL7"]["enabled"])
 
-        aws_base = yaml.safe_load((CHART / "values-aws.yaml").read_text(encoding="utf-8"))
-        aws_staging = yaml.safe_load(
+        aws_base = _load_yaml_text((CHART / "values-aws.yaml").read_text(encoding="utf-8"))
+        aws_staging = _load_yaml_text(
             (CHART / "values-aws-staging.yaml").read_text(encoding="utf-8")
         )
         merged_aws = _deep_merge(_deep_merge(base_values, aws_base), aws_staging)
