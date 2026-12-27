@@ -1498,31 +1498,19 @@ impl PgProofJournal {
         let mut total_lag = 0u64;
         let mut quarantined_any = false;
 
+        let partition_ids: Vec<i32> = bus.partitions.keys().copied().collect();
+        // Step 1: Consolidate cursor initialization and read for all partitions in a single UNNEST transaction.
+        let cursors = self
+            .ensure_and_fetch_topic_cursors(&bus.topic, &partition_ids)
+            .await?;
+
         for (&partition_id, partition_client) in &bus.partitions {
-            // Step 1: Short query to initialize and read durable cursor (no FOR UPDATE across I/O).
-            let mut current_offset: i64 = {
-                let mut tx = self.pool.begin_system().await?;
-                sqlx::query(
-                    "INSERT INTO ask_kafka_cursors(topic, partition, next_offset) \
-                     VALUES($1, $2, 0) ON CONFLICT DO NOTHING",
+            let mut current_offset: i64 = cursors.get(&partition_id).copied().ok_or_else(|| {
+                format!(
+                    "cursor ausente em ask_kafka_cursors para tópico '{}' partição {}",
+                    bus.topic, partition_id
                 )
-                .bind(&bus.topic)
-                .bind(partition_id)
-                .execute(tx.conn())
-                .await
-                .map_err(|e| e.to_string())?;
-                let (offset,): (i64,) = sqlx::query_as(
-                    "SELECT next_offset FROM ask_kafka_cursors \
-                     WHERE topic = $1 AND partition = $2",
-                )
-                .bind(&bus.topic)
-                .bind(partition_id)
-                .fetch_one(tx.conn())
-                .await
-                .map_err(|e| e.to_string())?;
-                tx.commit().await?;
-                offset
-            };
+            })?;
 
             // Step 2: Kafka broker RPCs completely outside any database transaction.
             let earliest = tokio::time::timeout(

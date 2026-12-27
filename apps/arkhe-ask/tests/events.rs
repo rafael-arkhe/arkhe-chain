@@ -2987,3 +2987,244 @@ async fn buffered_batch_prepare_preserves_deterministic_offset_order_under_varia
         assert_eq!(item.outcome, format!("prepared-offset-{expected_idx}"));
     }
 }
+
+struct CountingTopicCursorExecutor {
+    ensure_calls: usize,
+    fetch_calls: usize,
+    executed_sql: Vec<&'static str>,
+    store: std::collections::HashMap<(String, i32), i64>,
+    drop_partition_on_fetch: Option<i32>,
+    override_offset_on_fetch: Option<(i32, i64)>,
+}
+
+impl CountingTopicCursorExecutor {
+    fn new(seed: &[(String, i32, i64)]) -> Self {
+        let mut store = std::collections::HashMap::new();
+        for (topic, partition, offset) in seed {
+            store.insert((topic.clone(), *partition), *offset);
+        }
+        Self {
+            ensure_calls: 0,
+            fetch_calls: 0,
+            executed_sql: Vec::new(),
+            store,
+            drop_partition_on_fetch: None,
+            override_offset_on_fetch: None,
+        }
+    }
+}
+
+#[async_trait]
+impl arkhe_ask::events::TopicCursorBatchSqlExecutor for CountingTopicCursorExecutor {
+    async fn execute_ensure_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<(), String> {
+        self.ensure_calls += 1;
+        self.executed_sql.push(sql);
+        for &partition in partitions {
+            self.store
+                .entry((topic.to_string(), partition))
+                .or_insert(0);
+        }
+        Ok(())
+    }
+
+    async fn execute_fetch_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<Vec<(i32, i64)>, String> {
+        self.fetch_calls += 1;
+        self.executed_sql.push(sql);
+        let mut rows = Vec::new();
+        for &partition in partitions {
+            if self.drop_partition_on_fetch == Some(partition) {
+                continue;
+            }
+            if let Some((target_part, forced_offset)) = self.override_offset_on_fetch {
+                if target_part == partition {
+                    rows.push((partition, forced_offset));
+                    continue;
+                }
+            }
+            if let Some(&offset) = self.store.get(&(topic.to_string(), partition)) {
+                rows.push((partition, offset));
+            }
+        }
+        Ok(rows)
+    }
+}
+
+#[tokio::test]
+async fn ensure_and_fetch_topic_cursors_uses_single_unnest_batch_and_fails_closed_on_missing_partition(
+) {
+    use arkhe_ask::events::{ENSURE_TOPIC_CURSORS_BATCH_SQL, FETCH_TOPIC_CURSORS_BATCH_SQL};
+
+    assert!(ENSURE_TOPIC_CURSORS_BATCH_SQL.contains("INSERT INTO ask_kafka_cursors"));
+    assert!(ENSURE_TOPIC_CURSORS_BATCH_SQL.contains("FROM UNNEST($2::int4[])"));
+    assert!(ENSURE_TOPIC_CURSORS_BATCH_SQL.contains("ON CONFLICT (topic, partition) DO NOTHING"));
+    assert!(FETCH_TOPIC_CURSORS_BATCH_SQL.contains("FROM ask_kafka_cursors"));
+    assert!(FETCH_TOPIC_CURSORS_BATCH_SQL.contains("partition = ANY($2::int4[])"));
+
+    // Lista vazia não deve emitir nenhuma consulta SQL.
+    let mut empty_exec = CountingTopicCursorExecutor::new(&[]);
+    let empty_cursors = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut empty_exec,
+        "topic-a",
+        &[],
+    )
+    .await
+    .expect("lista vazia de partições deve retornar mapa vazio");
+    assert!(empty_cursors.is_empty());
+    assert_eq!(empty_exec.ensure_calls, 0);
+    assert_eq!(empty_exec.fetch_calls, 0);
+
+    // Múltiplas partições devem executar exatamente 1 INSERT UNNEST + 1 SELECT ANY,
+    // preservando offsets pré-existentes e inicializando partições novas em 0.
+    let mut exec = CountingTopicCursorExecutor::new(&[("topic-a".into(), 1, 42)]);
+    let cursors = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut exec,
+        "topic-a",
+        &[0, 1, 2, 3],
+    )
+    .await
+    .expect("inicialização e leitura em lote de cursores deve concluir");
+
+    assert_eq!(
+        exec.ensure_calls, 1,
+        "inicialização de cursores deve usar exatamente 1 instrução INSERT ... UNNEST (falha se reverter para N transações)"
+    );
+    assert_eq!(
+        exec.fetch_calls, 1,
+        "leitura de cursores deve usar exatamente 1 instrução SELECT ... ANY"
+    );
+    assert_eq!(
+        exec.executed_sql,
+        vec![
+            ENSURE_TOPIC_CURSORS_BATCH_SQL,
+            FETCH_TOPIC_CURSORS_BATCH_SQL
+        ]
+    );
+    assert_eq!(cursors.len(), 4);
+    assert_eq!(cursors.get(&0), Some(&0));
+    assert_eq!(cursors.get(&1), Some(&42));
+    assert_eq!(cursors.get(&2), Some(&0));
+    assert_eq!(cursors.get(&3), Some(&0));
+
+    // Fail-closed: partição solicitada ausente no retorno deve retornar erro.
+    let mut missing_exec = CountingTopicCursorExecutor::new(&[]);
+    missing_exec.drop_partition_on_fetch = Some(2);
+    let missing_err = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut missing_exec,
+        "topic-a",
+        &[0, 1, 2],
+    )
+    .await
+    .expect_err("partição ausente no retorno de cursores deve falhar fechado");
+    assert!(missing_err.contains("cursor ausente"));
+
+    // Fail-closed: offset negativo retornado deve falhar fechado.
+    let mut negative_offset_exec = CountingTopicCursorExecutor::new(&[]);
+    negative_offset_exec.override_offset_on_fetch = Some((1, -5));
+    let neg_offset_err = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut negative_offset_exec,
+        "topic-a",
+        &[0, 1],
+    )
+    .await
+    .expect_err("offset negativo deve falhar fechado");
+    assert!(neg_offset_err.contains("offset negativo"));
+
+    // Fail-closed: partição negativa na entrada deve falhar antes de emitir SQL.
+    let mut invalid_part_exec = CountingTopicCursorExecutor::new(&[]);
+    let invalid_part_err = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut invalid_part_exec,
+        "topic-a",
+        &[0, -1],
+    )
+    .await
+    .expect_err("partição negativa deve falhar fechado");
+    assert!(invalid_part_err.contains("partição Kafka inválida"));
+    assert_eq!(invalid_part_exec.ensure_calls, 0);
+    assert_eq!(invalid_part_exec.fetch_calls, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn ensure_and_fetch_topic_cursors_uses_single_unnest_statement_in_postgres() {
+    let (journal, admin, schema) = fixture().await;
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.test_cursor_insert_stmts (cnt INT NOT NULL)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.test_cursor_insert_stmts VALUES (0)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {schema}.count_cursor_insert_stmt() RETURNS TRIGGER AS $$ \
+         BEGIN \
+           UPDATE {schema}.test_cursor_insert_stmts SET cnt = cnt + 1; \
+           RETURN NULL; \
+         END; $$ LANGUAGE plpgsql"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER trg_count_cursor_insert_stmt \
+         AFTER INSERT ON {schema}.ask_kafka_cursors \
+         FOR EACH STATEMENT EXECUTE FUNCTION {schema}.count_cursor_insert_stmt()"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let topic = "ask-batch-cursor-init-test";
+    // Pre-seed partition 1 with offset 7 to confirm ON CONFLICT DO NOTHING preserves it.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.ask_kafka_cursors(topic, partition, next_offset) VALUES($1, 1, 7)"
+    )))
+    .bind(topic)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {schema}.test_cursor_insert_stmts SET cnt = 0"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let cursors = journal
+        .ensure_and_fetch_topic_cursors(topic, &[0, 1, 2])
+        .await
+        .expect("inicialização em lote via UNNEST deve concluir no Postgres");
+
+    let (insert_stmts,): (i32,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT cnt FROM {schema}.test_cursor_insert_stmts"
+    )))
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+
+    cleanup(&journal, admin, schema).await;
+
+    assert_eq!(
+        insert_stmts, 1,
+        "esperada exatamente 1 instrução SQL INSERT via UNNEST para 3 partições, obtido {insert_stmts}"
+    );
+    assert_eq!(cursors.len(), 3);
+    assert_eq!(cursors.get(&0), Some(&0));
+    assert_eq!(cursors.get(&1), Some(&7));
+    assert_eq!(cursors.get(&2), Some(&0));
+}
