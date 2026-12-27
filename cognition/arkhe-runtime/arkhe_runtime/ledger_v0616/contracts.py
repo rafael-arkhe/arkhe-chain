@@ -30,6 +30,9 @@ ANCHOR_DEPLOYMENT_SCOPE = "LOCAL_SIGNED_ANCHOR_FILE_NOT_REMOTE_IMMUTABLE_SERVICE
 ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY = "LOCAL_DEV_ONLY_NO_EXTERNAL_WITNESS"
 NCA_001_CONTROLLED_PROFILE = "NCA_001_CONTROLLED"
 
+DEFAULT_MAX_JSON_BYTES: int = 1_048_576  # 1 MiB (AACA-F0.1 MAX_PAYLOAD_BYTES)
+DEFAULT_MAX_JSON_DEPTH: int = 32  # Raiz = nível 1 (AACA-F0.1 MAX_JSON_DEPTH)
+
 EVENT_SIGN_DOMAIN = "AACA-LEDGER-EVENT-v0.6.16"
 ANCHOR_SIGN_DOMAIN = "AACA-ANCHOR-REGISTRY-v0.6.16"
 APPROVAL_SIGN_DOMAIN = "AACA-RECOVERY-APPROVAL-v0.6.16"
@@ -738,9 +741,14 @@ def classify_quarantined_superseded_variant_v0617(
 
 @runtime_checkable
 class StrictJsonLoaderProtocol(Protocol):
-    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas e NaN/Infinity)."""
+    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas, NaN/Infinity e limites anti-DoS)."""
 
-    def __call__(self, raw: str | bytes | bytearray) -> Any: ...
+    def __call__(
+        self,
+        raw: str | bytes | bytearray,
+        max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+        max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    ) -> Any: ...
 
 
 @runtime_checkable
@@ -749,7 +757,12 @@ class SerializationContractProtocol(Protocol):
 
     def canonical_json(self, obj: Any) -> str: ...
 
-    def strict_json_loads(self, raw: str | bytes | bytearray) -> Any: ...
+    def strict_json_loads(
+        self,
+        raw: str | bytes | bytearray,
+        max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+        max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    ) -> Any: ...
 
 
 @runtime_checkable
