@@ -8,9 +8,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 import arkhe_validators
+import pytest
 from arkhe_validators import (
     cluster_client,
     governance_validators,
@@ -443,4 +442,3 @@ def test_cluster_client_transport_hardening_trust_env_redirects_and_content_leng
     with pytest.raises(cluster_client.ClusterError) as stream_exc:
         list(client.stream_chunks([{"role": "user", "content": "ping"}]))
     assert stream_exc.value.status_code == 413
-
