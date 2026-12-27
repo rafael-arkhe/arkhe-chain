@@ -30,12 +30,13 @@ from check_architecture import (  # noqa: E402
 from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
 
 
-def _valid_madr_body(title: str, status: str = "Aceito") -> str:
+def _valid_madr_body(title: str, status: str = "Aceito", reversibility: str = "2-way") -> str:
     return (
         f"# {title}\n\n"
         f"Status: {status}\n"
         "Data: 2026-12-20\n"
-        "Escopo: GLOBAL\n\n"
+        "Escopo: GLOBAL\n"
+        f"Reversibilidade: {reversibility}\n\n"
         "## Contexto\n\n"
         "Contexto resumido da decisão.\n\n"
         "## Decisão\n\n"
@@ -44,6 +45,8 @@ def _valid_madr_body(title: str, status: str = "Aceito") -> str:
         "- Alternativa descartada.\n\n"
         "## Consequências\n\n"
         "- Consequência verificável.\n\n"
+        "## Análise Estrutural, Pre-mortem e Vieses\n\n"
+        "- Premissas, steelman, pre-mortem (3 causas + probabilidade), 2ª ordem e gatilho de revisão.\n\n"
         "## Validação e Testes Consumidores\n\n"
         "- `python3 -m unittest scripts/tests/test_check_architecture.py -v`\n"
     )
@@ -151,6 +154,91 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     for err in bad_errors
                 ),
                 msg=f"expected missing validation section error, got: {bad_errors}",
+            )
+
+    def test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem(self):
+        """Fail closed when a new ADR (>= ADR-032) omits Reversibilidade or Análise Estrutural, Pre-mortem e Vieses."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adr32 = "docs/adr/ADR-032-nova-decisao.md"
+            (root / adr32).parent.mkdir(parents=True, exist_ok=True)
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-032` | Nova decisão | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-nova-decisao.md](ADR-032-nova-decisao.md) |"
+                ],
+            )
+
+            # 1. ADR-032 completo com Reversibilidade: 1-way e seção Pre-mortem deve passar.
+            (root / adr32).write_text(
+                _valid_madr_body(
+                    "ADR-032 — Nova decisão", status="Proposto", reversibility="1-way"
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_adr_catalog(root), [])
+
+            # 2. ADR-032 sem cabeçalho Reversibilidade: deve falhar fechado.
+            no_reversibility = (
+                "# ADR-032 — Sem Reversibilidade\n\n"
+                "Status: Proposto\n"
+                "Data: 2026-12-27\n"
+                "Escopo: GLOBAL\n\n"
+                "## Contexto\n\nCtx.\n\n"
+                "## Decisão\n\nDec.\n\n"
+                "## Alternativas Rejeitadas\n\n- Alt.\n\n"
+                "## Consequências\n\n- Cons.\n\n"
+                "## Análise Estrutural, Pre-mortem e Vieses\n\n- Pre-mortem.\n\n"
+                "## Validação e Testes Consumidores\n\n- Teste.\n"
+            )
+            (root / adr32).write_text(no_reversibility, encoding="utf-8")
+            missing_rev_errors = check_adr_catalog(root)
+            self.assertTrue(
+                any(
+                    "missing mandatory 'Reversibilidade:' header" in err
+                    for err in missing_rev_errors
+                ),
+                msg=f"expected missing Reversibilidade error, got: {missing_rev_errors}",
+            )
+
+            # 3. ADR-032 com valor inválido ou placeholder não preenchido (1-way | 2-way) deve falhar fechado.
+            for invalid_value in ("1-way | 2-way", "3-way"):
+                (root / adr32).write_text(
+                    _valid_madr_body(
+                        "ADR-032 — Reversibilidade inválida",
+                        status="Proposto",
+                        reversibility=invalid_value,
+                    ),
+                    encoding="utf-8",
+                )
+                invalid_rev_errors = check_adr_catalog(root)
+                self.assertTrue(
+                    any("invalid Reversibilidade value" in err for err in invalid_rev_errors),
+                    msg=f"expected invalid Reversibilidade error for {invalid_value!r}, got: {invalid_rev_errors}",
+                )
+
+            # 4. ADR-032 com Reversibilidade válida mas sem seção Análise Estrutural, Pre-mortem e Vieses deve falhar fechado.
+            no_premortem = (
+                "# ADR-032 — Sem Pre-mortem\n\n"
+                "Status: Proposto\n"
+                "Data: 2026-12-27\n"
+                "Escopo: GLOBAL\n"
+                "Reversibilidade: 2-way\n\n"
+                "## Contexto\n\nCtx.\n\n"
+                "## Decisão\n\nDec.\n\n"
+                "## Alternativas Rejeitadas\n\n- Alt.\n\n"
+                "## Consequências\n\n- Cons.\n\n"
+                "## Validação e Testes Consumidores\n\n- Teste.\n"
+            )
+            (root / adr32).write_text(no_premortem, encoding="utf-8")
+            missing_premortem_errors = check_adr_catalog(root)
+            self.assertTrue(
+                any(
+                    "missing mandatory section '## Análise Estrutural, Pre-mortem e Vieses'" in err
+                    for err in missing_premortem_errors
+                ),
+                msg=f"expected missing pre-mortem section error, got: {missing_premortem_errors}",
             )
 
 
@@ -674,6 +762,12 @@ def test_adr_catalog_rejects_unindexed_or_duplicate_id():
     AdrCatalogCheckTests(
         "test_adr_catalog_rejects_unindexed_or_duplicate_id"
     ).test_adr_catalog_rejects_unindexed_or_duplicate_id()
+
+
+def test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem():
+    AdrCatalogCheckTests(
+        "test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem"
+    ).test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():
