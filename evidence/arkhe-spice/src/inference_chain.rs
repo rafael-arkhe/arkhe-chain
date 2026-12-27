@@ -93,6 +93,7 @@ pub enum SiblingSide {
 
 /// Single step in an [`InferenceInclusionProof`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MerkleProofStep {
     pub sibling: Digest32,
     pub side: SiblingSide,
@@ -100,6 +101,7 @@ pub struct MerkleProofStep {
 
 /// Merkle inclusion proof binding a step at `step_index` into a tree of `leaf_count` steps.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InferenceInclusionProof {
     pub step_index: u64,
     pub leaf_count: u64,
@@ -107,6 +109,7 @@ pub struct InferenceInclusionProof {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InferenceStepNode {
     step_index: u64,
     input_digest: Digest32,
@@ -150,6 +153,7 @@ impl InferenceStepNode {
 
 /// Append-only Merkle tree for SPICE Inference Chain.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InferenceChain {
     steps: Vec<InferenceStepNode>,
 }
@@ -749,6 +753,95 @@ mod tests {
         assert_eq!(
             InferenceChain::verify_inclusion_proof(&empty_proof, &step0, &root),
             Err(InferenceChainError::EmptyChain)
+        );
+    }
+
+    #[test]
+    fn test_inference_chain_incremental_root_matches_full_recompute_and_rejects_unknown_fields() {
+        let mut chain = InferenceChain::new();
+        let mut prev = sample_digest(b"genesis-step");
+
+        for n in 1usize..=257 {
+            let next = sample_digest(format!("inference-step-{n}").as_bytes());
+            let preview_root = chain.preview_append_root(prev, next);
+            assert_eq!(chain.len(), n - 1, "preview não deve mutar a cadeia");
+
+            let append_root = chain.append_step(prev, next);
+            let full_recompute_root = chain.compute_root();
+            assert_eq!(preview_root, append_root, "preview divergiu em N={n}");
+            assert_eq!(
+                append_root, full_recompute_root,
+                "append_step divergiu de compute_root em N={n}"
+            );
+            assert!(chain.verify_chain(&append_root).is_ok());
+            prev = next;
+        }
+
+        // Roundtrip serde: fronteira reconstruída sob demanda mantém paridade em preview e append
+        let serialized = serde_json::to_string(&chain).expect("serializar InferenceChain");
+        let mut restored: InferenceChain =
+            serde_json::from_str(&serialized).expect("desserializar InferenceChain");
+        assert_eq!(restored, chain);
+        let next_after_restore = sample_digest(b"inference-step-258");
+        let preview_restored = restored.preview_append_root(prev, next_after_restore);
+        assert_eq!(restored.len(), 257);
+        let append_restored = restored.append_step(prev, next_after_restore);
+        assert_eq!(preview_restored, append_restored);
+        assert_eq!(append_restored, restored.compute_root());
+        assert!(restored.verify_chain(&append_restored).is_ok());
+
+        let next_after_second = sample_digest(b"inference-step-259");
+        let preview_second = restored.preview_append_root(next_after_restore, next_after_second);
+        let append_second = restored.append_step(next_after_restore, next_after_second);
+        assert_eq!(preview_second, append_second);
+        assert_eq!(append_second, restored.compute_root());
+
+        // F0.1: rejeição de campos desconhecidos nos 4 structs da InferenceChain
+        let proof = restored
+            .generate_inclusion_proof(0)
+            .expect("gerar prova de inclusão");
+        let step0 = restored.get(0).expect("passo 0");
+
+        let mut proof_step_json =
+            serde_json::to_value(proof.siblings[0]).expect("serializar MerkleProofStep");
+        proof_step_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        assert!(
+            serde_json::from_value::<MerkleProofStep>(proof_step_json).is_err(),
+            "MerkleProofStep deve rejeitar campos desconhecidos (F0.1)"
+        );
+
+        let mut proof_json =
+            serde_json::to_value(&proof).expect("serializar InferenceInclusionProof");
+        proof_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<InferenceInclusionProof>(proof_json).is_err(),
+            "InferenceInclusionProof deve rejeitar campos desconhecidos (F0.1)"
+        );
+
+        let mut step_json = serde_json::to_value(step0).expect("serializar InferenceStepNode");
+        step_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!("extra"));
+        assert!(
+            serde_json::from_value::<InferenceStepNode>(step_json).is_err(),
+            "InferenceStepNode deve rejeitar campos desconhecidos (F0.1)"
+        );
+
+        let mut chain_json = serde_json::to_value(&restored).expect("serializar InferenceChain");
+        chain_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(42));
+        assert!(
+            serde_json::from_value::<InferenceChain>(chain_json).is_err(),
+            "InferenceChain deve rejeitar campos desconhecidos (F0.1)"
         );
     }
 }
