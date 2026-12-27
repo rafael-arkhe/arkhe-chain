@@ -1,5 +1,11 @@
+mod release_spdx;
+
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use release_spdx::{
+    bounded_release_read, run_sign_license_policy, run_sign_sbom, run_verify_spdx,
+    SigstoreVerifyOpts,
+};
 
 #[derive(Parser)]
 #[command(name = "arkhe-verify")]
@@ -560,7 +566,7 @@ fn license(command: LicenseCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn bounded_release_read(path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+fn bounded_release_read_impl(path: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -594,13 +600,6 @@ fn load_signing_key(
         .try_into()
         .map_err(|_| anyhow::anyhow!("Ed25519 signing seed must be 32 bytes (64 hex chars)"))?;
     Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
-}
-
-struct SigstoreVerifyOpts<'a> {
-    bundle_path: &'a str,
-    trusted_root_path: Option<&'a str>,
-    policy_path: Option<&'a str>,
-    cosign_verifier_path: Option<&'a str>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -733,7 +732,7 @@ fn verify_sbom_sigstore_oidc(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_verify_spdx(
+fn run_verify_spdx_impl(
     policy_bundle_path: &str,
     trust_store_path: &str,
     spdx_path: Option<&str>,
@@ -851,7 +850,7 @@ fn run_verify_spdx(
     Ok(result)
 }
 
-fn run_sign_sbom(
+fn run_sign_sbom_impl(
     spdx_path: &str,
     artifact_path: &str,
     key_id: &str,
@@ -893,7 +892,7 @@ fn run_sign_sbom(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sign_license_policy(
+fn run_sign_license_policy_impl(
     key_id: &str,
     issuer: &str,
     sbom_issuer_key_id: &str,
