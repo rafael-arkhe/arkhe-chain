@@ -679,13 +679,14 @@ REASONING_MOVES = {
         "pede ou cita evidencia",
     ),
     "steelman": (
-        r"\bo lado dele\b|\bpor outro [aâ]ngulo\b|\bentendo quem\b|"
-        r"\bd[aá] pra ver por\b",
+        r"\bo lado del[ea]\b|\bpor outro [aâ]ngulo\b|\bentendo quem\b|"
+        r"\bd[aá] pra ver por\b|\bpor um lado\b|"
+        r"\bfaz sentido o argumento\b|\bdo ponto de vista d[eoa]\b",
         "reconstroi o argumento alheio antes de responder",
     ),
     "refuse_certainty": (
-        r"\bn[aã]o sei\b|\bn[aã]o tenho certeza\b|\bn[aã]o manjo\b|"
-        r"\bn[aã]o domino\b|\bchuto\b",
+        r"\b(?:n[aã]o|num) sei\b|\b(?:n[aã]o|num) tenho certeza\b|"
+        r"\b(?:n[aã]o|num) manjo\b|\b(?:n[aã]o|num) domino\b|\bchuto\b",
         "declara ignorancia em vez de inventar",
     ),
 }
