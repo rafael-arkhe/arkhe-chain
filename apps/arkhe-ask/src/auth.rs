@@ -15,6 +15,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// Limite máximo de bytes aceito para o documento JSON de descoberta OIDC do Keycloak (`64 KiB`).
+pub const MAX_OIDC_DISCOVERY_BODY_BYTES: usize = 64 * 1024;
+
 #[derive(Clone)]
 pub struct Tenant(pub String);
 
@@ -204,4 +207,229 @@ pub async fn dev_identity(mut request: Request, next: Next) -> Response {
         .to_string();
     request.extensions_mut().insert(Tenant(tenant));
     next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tracing::Instrument;
+
+    fn valid_oidc_metadata(server: &str) -> String {
+        serde_json::json!({
+            "issuer": format!("{server}/realms/test"),
+            "authorization_endpoint": format!("{server}/auth"),
+            "jwks_uri": format!("{server}/keys"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"]
+        })
+        .to_string()
+    }
+
+    fn is_valid_w3c_traceparent(value: &str) -> bool {
+        let parts: Vec<&str> = value.split('-').collect();
+        if parts.len() != 4 {
+            return false;
+        }
+        parts[0] == "00"
+            && parts[1].len() == 32
+            && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
+            && parts[2].len() == 16
+            && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
+            && parts[3].len() == 2
+            && parts[3].bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    async fn read_http_head(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, HashMap<String, String>) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let head = text.split("\r\n\r\n").next().unwrap_or("");
+        let mut lines = head.lines();
+        let request_line = lines.next().unwrap_or("").to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        (request_line, headers)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_with_policy_rejects_oversized_oidc_discovery_body() {
+        let jwks = include_str!("../tests/fixtures/jwks.json");
+
+        for (label, use_content_length) in [("content-length", true), ("chunked-stream", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock OIDC oversized");
+            let server_url = format!("http://{}", listener.local_addr().unwrap());
+            let valid_json = valid_oidc_metadata(&server_url);
+            let pad_len = (MAX_OIDC_DISCOVERY_BODY_BYTES + 1).saturating_sub(valid_json.len());
+            let oversized_body = format!("{}{valid_json}", " ".repeat(pad_len)).into_bytes();
+            assert_eq!(oversized_body.len(), MAX_OIDC_DISCOVERY_BODY_BYTES + 1);
+
+            let jwks_bytes = jwks.as_bytes().to_vec();
+            let server = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let payload = oversized_body.clone();
+                    let jwks_body = jwks_bytes.clone();
+                    tokio::spawn(async move {
+                        let (request_line, _) = read_http_head(&mut stream).await;
+                        if request_line.starts_with("GET /keys ") {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                jwks_body.len()
+                            );
+                            if stream.write_all(head.as_bytes()).await.is_ok() {
+                                let _ = stream.write_all(&jwks_body).await;
+                            }
+                            return;
+                        }
+                        if use_content_length {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            if stream.write_all(head.as_bytes()).await.is_ok() {
+                                let _ = stream.write_all(&payload).await;
+                            }
+                        } else {
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            if stream.write_all(head.as_bytes()).await.is_ok() {
+                                for chunk in payload.chunks(16 * 1024) {
+                                    let chunk_head = format!("{:x}\r\n", chunk.len());
+                                    if stream.write_all(chunk_head.as_bytes()).await.is_err()
+                                        || stream.write_all(chunk).await.is_err()
+                                        || stream.write_all(b"\r\n").await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                let _ = stream.write_all(b"0\r\n\r\n").await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let err = match KeycloakAuth::connect_with_policy(&server_url, "test", "arkhe-ask", true)
+                .await
+            {
+                Ok(_) => panic!(
+                    "KeycloakAuth::connect_with_policy ({label}) deve rejeitar corpo de descoberta OIDC acima de MAX_OIDC_DISCOVERY_BODY_BYTES"
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("exceeds maximum allowed size"),
+                "KeycloakAuth::connect_with_policy ({label}) deve falhar fechado por excesso de tamanho, obtido: {err}"
+            );
+
+            server.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_with_policy_propagates_w3c_traceparent_header() {
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-ask-auth-test", "info").await;
+            })
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock OIDC W3C");
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let discovery_body = valid_oidc_metadata(&server_url).into_bytes();
+        let jwks_body = include_str!("../tests/fixtures/jwks.json")
+            .as_bytes()
+            .to_vec();
+
+        type CapturedRequests = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
+        let captured: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let captured = Arc::clone(&captured_clone);
+                let discovery = discovery_body.clone();
+                let jwks = jwks_body.clone();
+                tokio::spawn(async move {
+                    let (request_line, headers) = read_http_head(&mut stream).await;
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push((request_line.clone(), headers));
+                    let body = if request_line.starts_with("GET /keys ") {
+                        &jwks
+                    } else {
+                        &discovery
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if stream.write_all(head.as_bytes()).await.is_ok() {
+                        let _ = stream.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let expected_trace_id = "0123456789abcdef0123456789abcdef";
+        let expected_tracestate = "arkhe=oidc-discovery";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("arkhe_ask.auth.oidc_discovery");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let result = KeycloakAuth::connect_with_policy(&server_url, "test", "arkhe-ask", true)
+            .instrument(span)
+            .await;
+        assert!(
+            result.is_ok(),
+            "KeycloakAuth::connect_with_policy deve suceder contra mock OIDC local"
+        );
+        server.abort();
+
+        let requests = captured.lock().unwrap();
+        let (_, discovery_headers) = requests
+            .iter()
+            .find(|(line, _)| {
+                line.starts_with("GET /realms/test/.well-known/openid-configuration ")
+            })
+            .expect("mock OIDC deve receber requisição GET /.well-known/openid-configuration");
+        let tp = discovery_headers
+            .get("traceparent")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            is_valid_w3c_traceparent(&tp) && tp.starts_with(&format!("00-{expected_trace_id}-")),
+            "descoberta OIDC deve propagar header W3C traceparent válido (00-<32-hex>-<16-hex>-<2-hex>), obtido: {tp:?}"
+        );
+        assert_eq!(
+            discovery_headers.get("tracestate").map(String::as_str),
+            Some(expected_tracestate),
+            "descoberta OIDC deve propagar header W3C tracestate"
+        );
+    }
 }
