@@ -8,6 +8,7 @@
 
 pub mod audit;
 pub mod clock;
+pub mod depth;
 pub mod encoder;
 pub mod engine;
 pub mod lockfree;
@@ -21,6 +22,10 @@ use arkhe_cognition_sdk::{
 pub use clock::{
     CaptureTiming, MonotonicClock, SkewRejectionEvent, TemporalAlignmentValidator,
     DEFAULT_MAX_SKEW_NS, MAX_CAPTURE_TO_TIMESTAMP_NS,
+};
+pub use depth::{
+    DepthFilterConfig, DepthFrame, DepthIntrinsics, Point3D, PointCloud3D,
+    DEFAULT_DEPTH_MAX_AGE_NS, MAX_INVALID_DEPTH_RATIO,
 };
 pub use encoder::{
     EncodingError, FeatureEncoder, FeatureVector, StatisticalFeatureEncoder,
@@ -38,9 +43,11 @@ pub use lockfree::{AtomicSnapshotBus, FixedWords, McuStateRing};
 pub use proprioceptive::SyntheticImuFrameSource;
 pub use proprioceptive::{
     fuse_proprioceptive_and_vision, EkfState, FusedProprioceptiveState, ImuCaptureAdapter,
-    ImuFrameSource, ImuSample, ProprioceptiveEkf, RecordedImuFrameSource, FLAG_IMU_INVALID,
-    FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE, FLAG_VISION_STALE, FUSED_STATE_WORDS,
-    MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS, MAX_PHYSICAL_DT_S,
+    ImuFrameSource, ImuSample, JointEncoderVector33, ProprioceptiveEkf, RecordedImuFrameSource,
+    SensorFusionError, DEFAULT_ENCODER_MAX_STALE_NS, FLAG_ENCODERS_AVAILABLE,
+    FLAG_ENCODERS_INVALID, FLAG_ENCODERS_STALE, FLAG_IMU_INVALID, FLAG_SKEW_REJECTED,
+    FLAG_VISION_AVAILABLE, FLAG_VISION_STALE, FUSED_STATE_WORDS, MAX_IMU_ACCEL_MPS2,
+    MAX_IMU_GYRO_RADPS, MAX_PHYSICAL_DT_S,
 };
 use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},

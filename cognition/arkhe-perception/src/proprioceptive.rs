@@ -3,7 +3,9 @@
 use crate::clock::{CaptureTiming, MonotonicClock, TemporalAlignmentValidator};
 use crate::lockfree::FixedWords;
 use crate::vision::VisionSnapshot;
+use arkhe_ethercat_types::{JointFeedback, DOF_COUNT};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// Flag indicando que há snapshot de visão válido associado.
 pub const FLAG_VISION_AVAILABLE: u64 = 1 << 0;
@@ -13,6 +15,140 @@ pub const FLAG_VISION_STALE: u64 = 1 << 1;
 pub const FLAG_SKEW_REJECTED: u64 = 1 << 2;
 /// Flag indicando que a leitura da IMU continha valores não finitos ou fora dos limites físicos (`PC-4`).
 pub const FLAG_IMU_INVALID: u64 = 1 << 3;
+/// Flag indicando que o vetor de 33 encoders articulares foi fundido com sucesso.
+pub const FLAG_ENCODERS_AVAILABLE: u64 = 1 << 4;
+/// Flag indicando que o feedback dos 33 encoders foi rejeitado por obsolescência (> 5 ms).
+pub const FLAG_ENCODERS_STALE: u64 = 1 << 5;
+/// Flag indicando que o feedback dos 33 encoders continha valor não finito ou ordenação inválida.
+pub const FLAG_ENCODERS_INVALID: u64 = 1 << 6;
+
+/// Limite máximo padrão de deriva/idade aceito para feedback dos 33 encoders (5 ms em ns).
+pub const DEFAULT_ENCODER_MAX_STALE_NS: u64 = 5_000_000;
+
+/// Erro fail-closed de fusão sensorial (IMU 6-eixos + 33 encoders articulares + Depth/PointCloud).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SensorFusionError {
+    /// Amostra IMU contém `NaN`, `±∞` ou ultrapassa limites físicos de aceleração/giroscópio.
+    NonFiniteImu,
+    /// Passo temporal `dt_s` inválido (não finito, `<= 0` ou acima do teto físico).
+    InvalidDt { dt_s: f64 },
+    /// Encoder articular contém valor não finito (`NaN` ou `±∞`).
+    NonFiniteEncoder { joint_index: usize, field: String },
+    /// Ordem do vetor `[JointFeedback; 33]` diverge do mapa canônico `JointId::ALL`.
+    JointOrderMismatch {
+        expected_index: usize,
+        actual_index: usize,
+    },
+    /// Feedback dos encoders excedeu o limite de obsolescência (`age_ns > max_stale_ns`).
+    StaleEncoderFeedback { age_ns: u64, max_stale_ns: u64 },
+    /// Timestamp dos encoders está adiantado além do limite de skew permitido.
+    EncoderClockSkew { skew_ns: u64, max_stale_ns: u64 },
+    /// Dimensões do `DepthFrame` são nulas ou incompatíveis com o tamanho do buffer.
+    InvalidDepthDimensions { width: u16, height: u16, len: usize },
+    /// Configuração ou intrínsecos de profundidade inválidos.
+    InvalidDepthConfig(String),
+    /// Pixel de profundidade não finito (`NaN` ou `±∞`) detectado em modo fail-closed.
+    NonFiniteDepthPixel { index: usize },
+    /// Proporção de pixels inválidos excedeu o teto fail-closed (> 50%).
+    ExcessiveInvalidDepthPixels {
+        invalid_count: usize,
+        total_count: usize,
+    },
+    /// Quadro de profundidade excedeu a idade máxima permitida.
+    StaleDepthFrame { age_ns: u64, max_age_ns: u64 },
+    /// Timestamp do quadro de profundidade adiantado além do skew permitido.
+    DepthClockSkew { skew_ns: u64, max_skew_ns: u64 },
+}
+
+impl fmt::Display for SensorFusionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFiniteImu => {
+                write!(f, "FAIL_CLOSED: amostra IMU não finita ou fora dos limites físicos")
+            }
+            Self::InvalidDt { dt_s } => {
+                write!(f, "FAIL_CLOSED: passo temporal dt_s inválido ({dt_s})")
+            }
+            Self::NonFiniteEncoder { joint_index, field } => write!(
+                f,
+                "FAIL_CLOSED: encoder da junta {joint_index} contém valor não finito em '{field}'"
+            ),
+            Self::JointOrderMismatch {
+                expected_index,
+                actual_index,
+            } => write!(
+                f,
+                "FAIL_CLOSED: ordem de junta inválida no vetor 33-DOF (esperado {expected_index}, recebido {actual_index})"
+            ),
+            Self::StaleEncoderFeedback {
+                age_ns,
+                max_stale_ns,
+            } => write!(
+                f,
+                "FAIL_CLOSED: feedback de encoders obsoleto (idade={age_ns} ns > limite={max_stale_ns} ns)"
+            ),
+            Self::EncoderClockSkew {
+                skew_ns,
+                max_stale_ns,
+            } => write!(
+                f,
+                "FAIL_CLOSED: skew temporal de encoders (skew={skew_ns} ns > limite={max_stale_ns} ns)"
+            ),
+            Self::InvalidDepthDimensions { width, height, len } => write!(
+                f,
+                "FAIL_CLOSED: dimensões de profundidade inválidas ({width}x{height}, len={len})"
+            ),
+            Self::InvalidDepthConfig(reason) => {
+                write!(f, "FAIL_CLOSED: configuração de profundidade inválida: {reason}")
+            }
+            Self::NonFiniteDepthPixel { index } => write!(
+                f,
+                "FAIL_CLOSED: pixel de profundidade não finito (NaN/Inf) no índice {index}"
+            ),
+            Self::ExcessiveInvalidDepthPixels {
+                invalid_count,
+                total_count,
+            } => write!(
+                f,
+                "FAIL_CLOSED: proporção excessiva de pixels inválidos ({invalid_count}/{total_count})"
+            ),
+            Self::StaleDepthFrame { age_ns, max_age_ns } => write!(
+                f,
+                "FAIL_CLOSED: quadro de profundidade obsoleto (idade={age_ns} ns > limite={max_age_ns} ns)"
+            ),
+            Self::DepthClockSkew {
+                skew_ns,
+                max_skew_ns,
+            } => write!(
+                f,
+                "FAIL_CLOSED: skew temporal de profundidade (skew={skew_ns} ns > limite={max_skew_ns} ns)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SensorFusionError {}
+
+/// Vetor determinístico de feedback dos 33 encoders articulares (`arkhe-ethercat-types`)
+/// carimbado no relógio monotônico comum.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JointEncoderVector33 {
+    /// Timestamp monotônico da captura do quadro PDO de 33 DOF (ns).
+    pub captured_at_ns: u64,
+    /// Telemetria articular canônica das 33 juntas do humanóide.
+    pub joints: [JointFeedback; DOF_COUNT],
+}
+
+impl JointEncoderVector33 {
+    /// Constrói um vetor de encoders 33-DOF a partir do timestamp monotônico e dos 33 feedbacks PDO.
+    #[inline]
+    pub const fn new(captured_at_ns: u64, joints: [JointFeedback; DOF_COUNT]) -> Self {
+        Self {
+            captured_at_ns,
+            joints,
+        }
+    }
+}
 
 /// Limite físico superior para aceleração linear da IMU (m/s², ~20 g).
 pub const MAX_IMU_ACCEL_MPS2: f64 = 200.0;

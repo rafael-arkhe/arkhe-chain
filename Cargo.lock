@@ -1696,6 +1696,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
+ "arkhe-ethercat-types",
  "arkhe-metacognition",
  "arkhe-perception-posix",
  "llguidance",
