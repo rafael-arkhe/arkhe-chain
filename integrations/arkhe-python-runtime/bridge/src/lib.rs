@@ -70,6 +70,7 @@ pub fn fuse_perception_snapshot_json(bytes: &[u8]) -> Result<String, String> {
         depth_cloud: None,
         depth_stale: true,
         depth_rejections_total: 0,
+        point_cloud: None,
         skew_rejections_total: validator.rejected_count(),
         camera_fault_count: u64::from(req.vision.as_ref().is_some_and(|v| !v.camera_online)),
         mcu_packets_produced: fused.sequence,

@@ -41,6 +41,7 @@ pub struct ClaimData {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NcmLevel {
     pub level: u8,
     pub claims: Vec<ClaimData>,
@@ -48,6 +49,7 @@ pub struct NcmLevel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NcmOutput {
     pub levels: Vec<NcmLevel>,
 }
@@ -136,9 +138,10 @@ where
                     "unattested remote snapshot rejected: local model digest required".into(),
                 )
             })?;
-        let output: NcmOutput = serde_json::from_str(&proposal.output_payload).map_err(|e| {
-            NcmError::GeneratorFailed(format!("invalid NCM output payload JSON: {e}"))
-        })?;
+        let output: NcmOutput = crate::retrieval::from_strict_json_str(&proposal.output_payload)
+            .map_err(|e| {
+                NcmError::GeneratorFailed(format!("invalid NCM output payload JSON: {e}"))
+            })?;
 
         // 2. Per level: digest first, then citation verification.
         let mut verified = Vec::with_capacity(output.levels.len());

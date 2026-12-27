@@ -16,6 +16,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -81,6 +82,35 @@ SUB_NC1_TC0_CLASSES: frozenset[str] = TC0_EXPRESSIVITY_CLASSES
 ALLOWED_PERMUTATION_VERDICTS: frozenset[str] = frozenset(item.value for item in PermutationVerdict)
 ALLOWED_NEGATIVE_VERDICTS: frozenset[str] = frozenset(
     item.value for item in NegativeBenchmarkVerdict
+)
+_ALLOWED_PERMUTATION_KEYS: frozenset[str] = frozenset(
+    {
+        "group",
+        "degree",
+        "sequence_length",
+        "claims_solves",
+        "verdict",
+        "claimed_accuracy",
+        "min_pass_accuracy",
+        "cases",
+    }
+)
+_ALLOWED_PERMUTATION_CASE_KEYS: frozenset[str] = frozenset(
+    {
+        "case_id",
+        "permutations",
+        "predicted",
+    }
+)
+_ALLOWED_NEGATIVE_BENCHMARK_KEYS: frozenset[str] = frozenset(
+    {
+        "benchmark_id",
+        "task_family",
+        "expected_failure_mode",
+        "measured_accuracy",
+        "max_claimed_accuracy",
+        "verdict",
+    }
 )
 
 ERR_SCHEMA_MISSING = "L2_MANIFEST_SCHEMA_MISSING"
@@ -175,12 +205,39 @@ class L2ManifestAuditReport:
         }
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Constrói objeto JSON em O(K) rejeitando chaves duplicadas ou colisão NFC."""
+    obj: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        normalized = unicodedata.normalize("NFC", key)
+        if normalized in seen_nfc:
+            raise ValueError(f"Chave JSON duplicada (ou colisão NFC): {key!r}.")
+        seen_nfc.add(normalized)
+        obj[key] = value
+    return obj
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    """Rejeita constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(f"Constante JSON não-finita proibida: {token!r}.")
+
+
+def _loads_strict_json(raw: str) -> Any:
+    """Carrega JSON em modo fail-closed sem chaves duplicadas nem constantes não-finitas."""
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
+
+
 def load_l2_manifest_schema(root: Path = ROOT) -> dict[str, Any]:
     """Carrega e valida minimamente o arquivo JSON Schema canônico de manifesto L2."""
     schema_path = root / L2_MANIFEST_SCHEMA_REL
     if not schema_path.is_file():
         raise FileNotFoundError(f"Schema L2 ausente: {schema_path}")
-    raw = json.loads(schema_path.read_text(encoding="utf-8"))
+    raw = _loads_strict_json(schema_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("Schema L2 deve ser um objeto JSON.")
     return raw
@@ -246,6 +303,13 @@ def run_permutation_composition_benchmark(
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
             raise ValueError(f"Caso #{idx} deve ser um objeto JSON.")
+        extra_case_keys = sorted(k for k in case if k not in _ALLOWED_PERMUTATION_CASE_KEYS)
+        if extra_case_keys:
+            raise ValueError(
+                f"Caso #{idx} contém campos não permitidos: {', '.join(extra_case_keys)}."
+            )
+        if not _is_non_empty_str(case.get("case_id")):
+            raise ValueError(f"Caso #{idx} exige `case_id` string não vazia.")
         perms = case.get("permutations")
         predicted = case.get("predicted")
         if not isinstance(perms, list) or len(perms) != sequence_length:
@@ -514,6 +578,18 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
             )
         )
     else:
+        extra_perm_keys = sorted(k for k in perm_cfg if k not in _ALLOWED_PERMUTATION_KEYS)
+        if extra_perm_keys:
+            violations.append(
+                L2ManifestAuditViolation(
+                    ERR_SCHEMA_VIOLATION,
+                    source,
+                    (
+                        "Campos não permitidos em `permutation_composition`: "
+                        f"{', '.join(extra_perm_keys)}."
+                    ),
+                )
+            )
         group = perm_cfg.get("group")
         degree = perm_cfg.get("degree")
         sequence_length = perm_cfg.get("sequence_length")
@@ -599,6 +675,23 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                     "ARCH-G2: `permutation_composition.cases` deve conter ao menos um caso.",
                 )
             )
+        else:
+            for idx, case in enumerate(cases):
+                if isinstance(case, dict):
+                    extra_case_keys = sorted(
+                        k for k in case if k not in _ALLOWED_PERMUTATION_CASE_KEYS
+                    )
+                    if extra_case_keys:
+                        violations.append(
+                            L2ManifestAuditViolation(
+                                ERR_SCHEMA_VIOLATION,
+                                source,
+                                (
+                                    f"Campos não permitidos em `permutation_composition.cases[{idx}]`: "
+                                    f"{', '.join(extra_case_keys)}."
+                                ),
+                            )
+                        )
 
         # Regra teórica ARCH-G1 + ARCH-G2: classes sub-NC1 (TC0 / TC0_SSM_LINEAR) não podem alegar resolver composição de permutação S_n (n>=5)
         if expressivity_class in SUB_NC1_TC0_CLASSES and claims_solves is True:
@@ -705,6 +798,18 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                     )
                 )
                 continue
+            extra_neg_keys = sorted(k for k in entry if k not in _ALLOWED_NEGATIVE_BENCHMARK_KEYS)
+            if extra_neg_keys:
+                violations.append(
+                    L2ManifestAuditViolation(
+                        ERR_SCHEMA_VIOLATION,
+                        source,
+                        (
+                            f"Campos não permitidos em `negative_benchmarks[{idx}]`: "
+                            f"{', '.join(extra_neg_keys)}."
+                        ),
+                    )
+                )
             for field in ("benchmark_id", "task_family", "expected_failure_mode"):
                 if not _is_non_empty_str(entry.get(field)):
                     violations.append(
@@ -788,8 +893,8 @@ def audit_l2_manifest_file(path: Path, *, root: Path = ROOT) -> L2ManifestAuditR
             ),
         )
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
         return L2ManifestAuditReport(
             source=source,
             model_id=None,

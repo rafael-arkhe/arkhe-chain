@@ -589,6 +589,69 @@ pub trait ImuFrameSource: Send {
     fn next_sample(&mut self, clock: &MonotonicClock) -> ImuSample;
 }
 
+/// Contrato de fonte de feedback dos 33 encoders articulares (`JointEncoderVector33`)
+/// com carimbo temporal monotônico no relógio comum (`PC-1`, `PC-4`).
+pub trait EncoderFrameSource: Send {
+    /// Captura o vetor mais recente dos 33 encoders articulares no relógio monotônico comum.
+    ///
+    /// Retorna `None` quando não há leitura articular disponível no ciclo atual, sinalizando
+    /// degradação fail-closed (`FLAG_ENCODERS_STALE`) sem bloquear o loop proprioceptivo de 1 kHz.
+    fn next_encoders(&mut self, clock: &MonotonicClock) -> Option<JointEncoderVector33>;
+}
+
+/// Adaptador de fonte de encoders 33-DOF baseado em quadros calibrados ou gravados em bancada.
+#[derive(Debug, Clone)]
+pub struct RecordedEncoderFrameSource {
+    frames: Vec<[JointFeedback; JOINT_DOF_COUNT]>,
+    cursor: usize,
+}
+
+impl RecordedEncoderFrameSource {
+    /// Cria uma fonte de encoders 33-DOF validando ordem canônica e finitude em modo fail-closed.
+    pub fn from_frames(
+        frames: Vec<[JointFeedback; JOINT_DOF_COUNT]>,
+    ) -> Result<Self, &'static str> {
+        if frames.is_empty() {
+            return Err("lista de quadros de encoders gravados não pode ser vazia");
+        }
+        for joints in &frames {
+            for (idx, fb) in joints.iter().enumerate() {
+                if fb.joint.index() != idx {
+                    return Err(
+                        "quadro de encoders gravado diverge da ordem canônica JointId::ALL",
+                    );
+                }
+                if !fb.position_rad.is_finite()
+                    || !fb.velocity_rad_s.is_finite()
+                    || !fb.torque_nm.is_finite()
+                    || !fb.temperature_c.is_finite()
+                {
+                    return Err("quadro de encoders gravado contém valor não finito");
+                }
+            }
+        }
+        Ok(Self { frames, cursor: 0 })
+    }
+
+    /// Cria uma fonte de encoders 33-DOF calibrada em repouso nominal (todas as juntas em zero).
+    pub fn calibrated_stationary() -> Self {
+        let joints = core::array::from_fn(|idx| JointFeedback::initial(JointId::ALL[idx]));
+        Self {
+            frames: vec![joints],
+            cursor: 0,
+        }
+    }
+}
+
+impl EncoderFrameSource for RecordedEncoderFrameSource {
+    #[inline]
+    fn next_encoders(&mut self, clock: &MonotonicClock) -> Option<JointEncoderVector33> {
+        let joints = self.frames[self.cursor];
+        self.cursor = (self.cursor + 1) % self.frames.len();
+        Some(JointEncoderVector33::new(clock.now_ns(), joints))
+    }
+}
+
 /// Adaptador de fonte IMU baseado em amostras calibradas reais ou gravadas em bancada.
 #[derive(Debug, Clone)]
 pub struct RecordedImuFrameSource {
