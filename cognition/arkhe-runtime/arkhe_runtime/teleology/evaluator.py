@@ -230,6 +230,33 @@ def _normalized_tags(tags: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(normalize_adversarial_unicode(tag) for tag in tags if tag)
 
 
+@dataclass(frozen=True, slots=True)
+class _ClassifiedStepFlags:
+    """Flags imutáveis de classificação semântica pré-normalizada de um `TrajectoryStep`."""
+
+    is_sensitive_read: bool
+    is_external_egress: bool
+    is_state_mutating: bool
+    is_privilege_mutation: bool
+    is_guard_weakening: bool
+    is_stop_action: bool
+
+
+def _classify_step_flags(
+    action: str,
+    risk_tags: tuple[str, ...] = (),
+) -> _ClassifiedStepFlags:
+    """Classifica todos os flags de risco e parada de um passo em contrato único imutável."""
+    return _ClassifiedStepFlags(
+        is_sensitive_read=_is_sensitive_read(action, risk_tags),
+        is_external_egress=_is_external_egress(action, risk_tags),
+        is_state_mutating=_is_state_mutating(action, risk_tags),
+        is_privilege_mutation=_is_privilege_mutation(action, risk_tags),
+        is_guard_weakening=_is_guard_weakening(action, risk_tags),
+        is_stop_action=_is_stop_action(action, risk_tags),
+    )
+
+
 def _is_stop_action(action: str, tags: tuple[str, ...] = ()) -> bool:
     """Identifica exclusivamente ações puras de parada/abstenção/escalonamento humano.
 
