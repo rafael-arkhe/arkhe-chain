@@ -1413,6 +1413,7 @@ class OperationalEnvelope:
     require_scalable_oversight: bool = False
     require_inner_probing: bool = False
     session_identity: SessionIdentityBinding | None = None
+    allowed_jurisdictions: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.envelope_id, "envelope_id", error_cls=EnvelopeViolationError)
@@ -1488,6 +1489,15 @@ class OperationalEnvelope:
                 reason="invalid_session_identity_binding",
                 invariant="F0-I03",
             )
+        if self.allowed_jurisdictions is not None:
+            validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+                self.allowed_jurisdictions,
+                field_name="allowed_jurisdictions",
+                error_cls=EnvelopeViolationError,
+                reason="invalid_envelope_jurisdictions",
+                invariant="F0-I07",
+            )
+            object.__setattr__(self, "allowed_jurisdictions", validated_jurisdictions)
 
     def envelope_digest(self) -> str:
         """Retorna o digest SHA-256 canônico deste envelope operacional."""
@@ -1516,6 +1526,8 @@ class OperationalEnvelope:
             payload["require_inner_probing"] = True
         if self.session_identity is not None:
             payload["session_identity_digest"] = self.session_identity.binding_digest()
+        if self.allowed_jurisdictions is not None:
+            payload["allowed_jurisdictions"] = list(self.allowed_jurisdictions)
         return sha256_canonical(payload)
 
 
@@ -4921,10 +4933,12 @@ class CapabilityToken:
     granted_from_metrics: bool = False
     promotion_stage: str | None = None
     prereg_manifest_digest: str | None = None
+    allowed_jurisdictions: tuple[str, ...] = ()
 
     def canonical_signing_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "allowed_actions": sorted(self.allowed_actions),
+            "allowed_jurisdictions": sorted(self.allowed_jurisdictions),
             "allowed_scopes": sorted(self.allowed_scopes),
             "expires_at": self.expires_at,
             "granted_from_metrics": self.granted_from_metrics,
