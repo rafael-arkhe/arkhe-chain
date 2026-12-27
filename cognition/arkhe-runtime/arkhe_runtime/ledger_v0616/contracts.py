@@ -1061,6 +1061,18 @@ class AntiRollbackPolicy(str, Enum):
     LOCAL_DEV_ONLY_RESTRICTED = "LOCAL_DEV_ONLY_RESTRICTED"
 
 
+class V0617ManifestFailureReason(str, Enum):
+    """Razões canônicas de falha fail-closed na verificação de `MANIFEST.sha256` (M1–M24 / G11)."""
+
+    PATH_TRAVERSAL = "PATH_TRAVERSAL"
+    SYMLINK_REJECTED = "SYMLINK_REJECTED"
+    INVALID_SHA256_FORMAT = "INVALID_SHA256_FORMAT"
+    DUPLICATE_ENTRY = "DUPLICATE_ENTRY"
+    UNMANIFESTED_EXTRA_FILE = "UNMANIFESTED_EXTRA_FILE"
+    MISSING_FILE = "MISSING_FILE"
+    DIGEST_MISMATCH = "DIGEST_MISMATCH"
+
+
 @runtime_checkable
 class MonotonicEpochWitnessProtocol(Protocol):
     """Contrato de testemunha monotônica externa anti-rollback para `registry_epoch`."""
@@ -1498,6 +1510,7 @@ __all__ = [
     "StrictJsonLoaderProtocol",
     "TX_INTENT_KEYS",
     "TX_INTENT_SCHEMA",
+    "V0617ManifestFailureReason",
     "V0617ManifestVerificationResult",
     "VALID_ROLES",
     "WITNESS_DIRECTORY_NOT_DISJOINT",

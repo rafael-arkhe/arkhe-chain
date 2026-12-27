@@ -776,11 +776,20 @@ def test_homologation_matrix_blocks_g8_with_unmanifested_file_and_passes_clean_m
     report_file.write_text('{"schema": "v0.6.17", "ok": true}\n', encoding="utf-8")
 
     write_v0617_sha256_manifest(str(evidence_dir))
+    baseline_mf = verify_v0617_sha256_manifest(str(evidence_dir))
 
-    # 1. Arquivo extra não manifestado em disco -> G8 = BLOCKED e G12 bloqueado
+    # 1. Arquivo extra não manifestado em disco -> verify_v0617_sha256_manifest falha fechado
+    # e a matriz G8 também bloqueia defensivamente qualquer resultado com unmanifested_files.
     extra_file = evidence_dir / "rogue_unmanifested.txt"
     extra_file.write_text("fora do manifesto", encoding="utf-8")
-    dirty_mf = verify_v0617_sha256_manifest(str(evidence_dir))
+    with pytest.raises(IntegrityError, match="V0617_MANIFEST_UNMANIFESTED_EXTRA_FILE"):
+        verify_v0617_sha256_manifest(str(evidence_dir))
+
+    dirty_mf = V0617ManifestVerificationResult(
+        verified_files=dict(baseline_mf.verified_files),
+        unmanifested_files=("rogue_unmanifested.txt",),
+        warnings=("V0617_MANIFEST_UNMANIFESTED_FILE (rogue_unmanifested.txt)",),
+    )
     assert dirty_mf.unmanifested_files == ("rogue_unmanifested.txt",)
 
     dirty_matrix = evaluate_homologation_matrix(
