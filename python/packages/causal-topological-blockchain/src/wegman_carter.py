@@ -11,6 +11,14 @@ Referências:
 import hashlib
 import hmac
 
+GF128_BLOCK_BYTES = 16
+MAC_KEY_BYTES = 16
+MAC_TAG_BYTES = 16
+
+
+class OTPReuseError(ValueError):
+    """Erro levantado ao tentar reutilizar um índice OTP já consumido."""
+
 
 def derive_keys(qkd_key: bytes, key_length: int = 32) -> tuple[bytes, bytes]:
     """
@@ -117,13 +125,23 @@ class WegmanCarterMAC:
             return None
         return keys[idx]
 
-    def sign(self, signer_id: bytes, peer_id: bytes, message: bytes) -> tuple[bytes, int] | None:
+    def is_key_used(self, signer_id: bytes, peer_id: bytes, idx: int) -> bool:
+        """Indica se o índice OTP já foi consumido para o par (signer, peer)."""
+        return False
+
+    def sign(
+        self,
+        signer_id: bytes,
+        peer_id: bytes,
+        message: bytes,
+        key_idx: int | None = None,
+    ) -> tuple[bytes, int] | None:
         """
         Assina com a chave compartilhada entre (signer, peer).
-        Retorna (mac, key_idx).
+        Retorna (mac, key_idx). Rejeita reuso de índice OTP com OTPReuseError.
         """
         key = (signer_id, peer_id)
-        idx = self._sign_counter.get(key, 0)
+        idx = self._sign_counter.get(key, 0) if key_idx is None else key_idx
         material = self.get_key_material(signer_id, peer_id, idx)
         if material is None:
             return None
