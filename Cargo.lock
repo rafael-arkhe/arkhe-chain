@@ -1742,6 +1742,7 @@ dependencies = [
 name = "arkhe-pix-bcb-native"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "arkhe-pix-bcb",
  "base64 0.22.1",
  "const-oid 0.9.6",
@@ -1764,6 +1765,7 @@ dependencies = [
  "spki 0.7.3",
  "thiserror 2.0.21",
  "ureq 3.6.0",
+ "url",
  "x509-cert 0.2.5",
  "x509-ocsp",
 ]
@@ -1961,6 +1963,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
+ "arkhe-core",
  "arkhe-governance",
  "arkhe-verify-core",
  "async-trait",
@@ -1973,6 +1976,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "unicode-normalization",
+ "url",
  "xgrammar",
 ]
 
@@ -2081,6 +2085,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber 0.3.23",
+ "url",
  "uuid",
 ]
 

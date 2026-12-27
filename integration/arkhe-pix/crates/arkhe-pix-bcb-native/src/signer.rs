@@ -336,6 +336,7 @@ pub mod aws_kms {
             let agent_config = Agent::config_builder()
                 .tls_config(tls)
                 .timeout_global(Some(config.timeout))
+                .max_redirects(0)
                 .http_status_as_error(false)
                 .build();
 
@@ -654,7 +655,8 @@ pub mod remote {
 
             let transport = match config.endpoint {
                 RemoteSignerEndpoint::Url(url) => {
-                    if url.starts_with("https://") {
+                    let is_https = super::validate_remote_signer_url(&url)?;
+                    if is_https {
                         let ca_pem = config.server_ca_certs_pem.ok_or_else(|| {
                             SignerError::BackendError(
                                 "HTTPS remote signer requires pinned server_ca_certs_pem".into(),
@@ -690,6 +692,7 @@ pub mod remote {
                         let agent_config = Agent::config_builder()
                             .tls_config(tls)
                             .timeout_global(Some(config.timeout))
+                            .max_redirects(0)
                             .http_status_as_error(false)
                             .build();
 
@@ -697,24 +700,16 @@ pub mod remote {
                             agent: Agent::new_with_config(agent_config),
                             url,
                         }
-                    } else if url.starts_with("http://") {
-                        if !is_loopback_http_url(&url) {
-                            return Err(SignerError::BackendError(
-                                "remote signer rejects plain http:// on non-loopback hosts".into(),
-                            ));
-                        }
+                    } else {
                         let agent_config = Agent::config_builder()
                             .timeout_global(Some(config.timeout))
+                            .max_redirects(0)
                             .http_status_as_error(false)
                             .build();
                         RemoteTransport::Http {
                             agent: Agent::new_with_config(agent_config),
                             url,
                         }
-                    } else {
-                        return Err(SignerError::BackendError(
-                            "remote signer URL must use https:// or loopback http://".into(),
-                        ));
                     }
                 }
                 #[cfg(unix)]
@@ -846,40 +841,6 @@ pub mod remote {
         }
     }
 
-    fn is_loopback_http_url(url: &str) -> bool {
-        let Some(rest) = url.strip_prefix("http://") else {
-            return false;
-        };
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.is_empty() || authority.contains('@') {
-            return false;
-        }
-        if let Some(after_bracket) = authority.strip_prefix('[') {
-            let Some((host, remainder)) = after_bracket.split_once(']') else {
-                return false;
-            };
-            if host != "::1" {
-                return false;
-            }
-            if remainder.is_empty() {
-                return true;
-            }
-            return remainder
-                .strip_prefix(':')
-                .is_some_and(|port| port.parse::<u16>().is_ok());
-        }
-        let (host, port) = match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        };
-        if let Some(p) = port {
-            if p.parse::<u16>().is_err() {
-                return false;
-            }
-        }
-        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
-    }
-
     #[cfg(unix)]
     fn send_unix_http_post(
         socket_path: &std::path::Path,
@@ -968,17 +929,108 @@ pub mod remote {
 }
 
 #[cfg(any(feature = "psp-http", feature = "kms-aws"))]
-pub(crate) fn extract_host_header(endpoint_url: &str) -> Result<String, SignerError> {
-    let rest = endpoint_url.strip_prefix("https://").ok_or_else(|| {
-        SignerError::BackendError("AWS KMS endpoint_url must use https://".into())
-    })?;
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() {
+fn parse_and_validate_signer_url(
+    endpoint_url: &str,
+    policy: arkhe_core::egress::EgressUrlPolicy,
+) -> Result<(url::Url, String, bool), SignerError> {
+    if endpoint_url.is_empty()
+        || endpoint_url
+            .bytes()
+            .any(|b| b <= 0x1F || b == 0x7F || b.is_ascii_whitespace())
+    {
         return Err(SignerError::BackendError(
-            "AWS KMS endpoint_url missing host".into(),
+            "signer endpoint_url empty or contains control characters".into(),
         ));
     }
-    Ok(authority.to_string())
+    let parsed = url::Url::parse(endpoint_url)
+        .map_err(|err| SignerError::BackendError(format!("invalid signer endpoint_url: {err}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SignerError::BackendError(
+            "signer endpoint_url must not contain userinfo credentials".into(),
+        ));
+    }
+    if !policy.allow_query_and_fragment && (parsed.query().is_some() || parsed.fragment().is_some())
+    {
+        return Err(SignerError::BackendError(
+            "signer endpoint_url must not contain query or fragment".into(),
+        ));
+    }
+
+    let scheme = parsed.scheme();
+    let is_https = match scheme {
+        "https" => true,
+        "http" if policy.allow_loopback_http => false,
+        _ => {
+            return Err(SignerError::BackendError(
+                "signer endpoint_url scheme not permitted by egress policy".into(),
+            ));
+        }
+    };
+
+    let (host_str, is_loopback) = match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let host_lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if host_lower.is_empty() {
+                return Err(SignerError::BackendError(
+                    "signer endpoint_url missing host".into(),
+                ));
+            }
+            if arkhe_core::egress::is_metadata_hostname(&host_lower) {
+                return Err(SignerError::BackendError(format!(
+                    "signer endpoint_url metadata host blocked: {host_lower}"
+                )));
+            }
+            let is_localhost = host_lower == "localhost" || host_lower.ends_with(".localhost");
+            (domain.to_string(), is_localhost)
+        }
+        Some(url::Host::Ipv4(v4)) => {
+            let ip = std::net::IpAddr::V4(v4);
+            arkhe_core::egress::validate_outbound_ip(ip, true)
+                .map_err(SignerError::BackendError)?;
+            (v4.to_string(), arkhe_core::egress::is_loopback_ip(ip))
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            let ip = std::net::IpAddr::V6(v6);
+            arkhe_core::egress::validate_outbound_ip(ip, true)
+                .map_err(SignerError::BackendError)?;
+            (format!("[{v6}]"), arkhe_core::egress::is_loopback_ip(ip))
+        }
+        None => {
+            return Err(SignerError::BackendError(
+                "signer endpoint_url missing host".into(),
+            ));
+        }
+    };
+
+    if !is_https && !is_loopback {
+        return Err(SignerError::BackendError(
+            "remote signer rejects plain http:// on non-loopback hosts".into(),
+        ));
+    }
+
+    let host_header = match parsed.port() {
+        Some(port) => format!("{host_str}:{port}"),
+        None => host_str,
+    };
+    Ok((parsed, host_header, is_https))
+}
+
+#[cfg(any(feature = "kms-aws", all(test, feature = "psp-http")))]
+pub(crate) fn extract_host_header(endpoint_url: &str) -> Result<String, SignerError> {
+    let (_, host_header, _) = parse_and_validate_signer_url(
+        endpoint_url,
+        arkhe_core::egress::EgressUrlPolicy::STRICT_HTTPS_NO_QUERY,
+    )?;
+    Ok(host_header)
+}
+
+#[cfg(feature = "psp-http")]
+pub(crate) fn validate_remote_signer_url(endpoint_url: &str) -> Result<bool, SignerError> {
+    let (_, _, is_https) = parse_and_validate_signer_url(
+        endpoint_url,
+        arkhe_core::egress::EgressUrlPolicy::HTTPS_OR_LOOPBACK_HTTP,
+    )?;
+    Ok(is_https)
 }
 
 #[cfg(feature = "psp-http")]
