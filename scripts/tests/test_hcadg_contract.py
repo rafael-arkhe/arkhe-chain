@@ -32,6 +32,52 @@ CONTRACT_PATH = REPO_ROOT / "docs" / "specs" / "AACA-HCADG-LOOP-CONTRACT-v1.0-dr
 DOMAIN_REG_PATH = REPO_ROOT / "config" / "hcadg-domain-registry.json"
 INV_REG_PATH = REPO_ROOT / "config" / "hcadg-invariant-registry.json"
 SCHEMA_PATH = REPO_ROOT / "schemas" / "cognitive-gap-record-v1.schema.json"
+HUMAN_FACTORS_REPERTOIRE_PATH = REPO_ROOT / "docs" / "specs" / "HUMAN-FACTORS-REPERTOIRE-v1.md"
+OPERATOR_INTAKE_REL_PATH = "docs/E01-OPERATOR-INTAKE.md"
+
+HUMAN_FACTORS_REGISTRY_START = "<!-- HUMAN-FACTORS-REGISTRY:START -->"
+HUMAN_FACTORS_REGISTRY_END = "<!-- HUMAN-FACTORS-REGISTRY:END -->"
+
+EXPECTED_HUMAN_FACTORS_TOPICS: tuple[tuple[str, str], ...] = (
+    ("HF-01", "Psicologia"),
+    ("HF-02", "Natureza humana"),
+    ("HF-03", "Biologia evolutiva"),
+    ("HF-04", "Neurociência"),
+    ("HF-05", "Neuroplasticidade"),
+    ("HF-06", "Teoria do apego"),
+    ("HF-07", "Regulação emocional"),
+    ("HF-08", "Dinâmicas sociais"),
+    ("HF-09", "Autoconsciência"),
+)
+
+REQUIRED_HUMAN_FACTORS_FIELDS: tuple[str, ...] = (
+    "id",
+    "topic",
+    "construct",
+    "primary_sources",
+    "limitations",
+    "hitl_implication",
+    "non_anthropomorphism_boundary",
+)
+
+REQUIRED_ANTI_ANTHROPOMORPHISM_INVARIANTS: tuple[str, ...] = tuple(
+    f"HCADG-I{i:02d}" for i in range(8, 15)
+)
+
+ANTHROPOMORPHIC_ATTRIBUTION_RE = re.compile(
+    r"\b(?:"
+    r"(?:o\s+|um\s+)?(?:sistema|modelo|agente|algoritmo)(?:\s+algor[íi]tmico|\s+de\s+ia)?\s+"
+    r"(?:sente|possui\s+(?:emo[çc][õo]es|sentimentos|apego|consci[eê]ncia|experi[eê]ncia\s+subjetiva)|"
+    r"tem\s+(?:emo[çc][õo]es|sentimentos|apego|consci[eê]ncia|experi[eê]ncia\s+subjetiva)|"
+    r"[ée]\s+(?:consciente|senciente|autoconsciente)|"
+    r"desenvolve\s+apego(?:\s+emocional)?)|"
+    r"(?:sou|estou)\s+(?:consciente|senciente|autoconsciente)|"
+    r"(?:eu\s+)?(?:sinto|sofro)\s+(?:dor|sofrimento|medo|alegria|tristeza)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+PRIMARY_SOURCE_YEAR_RE = re.compile(r"\b(?:18|19|20)\d{2}\b")
 
 DOMAIN_ID_PATTERN = r"^H(0[1-9]|[1-7][0-9]|8[0-8])$"
 DOMAIN_ID_RE = re.compile(DOMAIN_ID_PATTERN)
@@ -569,6 +615,130 @@ def test_family_k_affective_relational_domains_and_anti_anthropomorphism_invaria
     _run_family_k_and_anti_anthropomorphism_checks()
 
 
+def extract_human_factors_registry(document_text: str) -> dict[str, Any]:
+    """Extrai o registro JSON estruturado embutido em HUMAN-FACTORS-REPERTOIRE-v1.md."""
+    start_idx = document_text.find(HUMAN_FACTORS_REGISTRY_START)
+    end_idx = document_text.find(HUMAN_FACTORS_REGISTRY_END)
+    if start_idx == -1 or end_idx == -1 or end_idx <= start_idx:
+        raise ValueError(
+            "Bloco de registro estruturado ausente ou delimitado de forma inválida "
+            f"({HUMAN_FACTORS_REGISTRY_START} .. {HUMAN_FACTORS_REGISTRY_END})."
+        )
+    section = document_text[start_idx + len(HUMAN_FACTORS_REGISTRY_START) : end_idx]
+    match = re.search(r"```json\s*(\{.*?\})\s*```", section, re.DOTALL)
+    if match is None:
+        raise ValueError("Bloco ```json``` canônico não encontrado no registro estruturado.")
+    registry = json.loads(match.group(1))
+    if not isinstance(registry, dict):
+        raise ValueError("Registro estruturado deve ser um objeto JSON.")
+    return registry
+
+
+def validate_human_factors_repertoire(
+    document_text: str,
+    *,
+    repo_root: Path = REPO_ROOT,
+    valid_domain_ids: set[str] | None = None,
+    valid_invariant_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Valida de forma fail-closed o repertório canônico de fatores humanos (HF-01..HF-09)."""
+    for label, pat in FORBIDDEN_PATTERNS:
+        m = pat.search(document_text)
+        if m is not None:
+            raise ValueError(f"{label} encontrado no repertório: {m.group(0)!r}")
+
+    anthro = ANTHROPOMORPHIC_ATTRIBUTION_RE.search(document_text)
+    if anthro is not None:
+        raise ValueError(
+            f"linguagem antropomórfica proibida encontrada no repertório: {anthro.group(0)!r}"
+        )
+
+    if OPERATOR_INTAKE_REL_PATH not in document_text:
+        raise ValueError(
+            f"referência obrigatória ausente no repertório: {OPERATOR_INTAKE_REL_PATH}"
+        )
+    if not (repo_root / OPERATOR_INTAKE_REL_PATH).is_file():
+        raise ValueError(
+            f"documento referenciado não existe no repositório: {OPERATOR_INTAKE_REL_PATH}"
+        )
+
+    missing_invs = [
+        inv_id
+        for inv_id in REQUIRED_ANTI_ANTHROPOMORPHISM_INVARIANTS
+        if inv_id not in document_text
+    ]
+    if missing_invs:
+        raise ValueError(f"invariantes anti-antropomórficos ausentes no repertório: {missing_invs}")
+
+    registry = extract_human_factors_registry(document_text)
+    if registry.get("schema") != "arkhe-human-factors-repertoire/v1":
+        raise ValueError(f"schema inválido no registro: {registry.get('schema')!r}")
+    if registry.get("authority") is not False or registry.get("frozen") is not False:
+        raise ValueError("registro deve declarar authority=false e frozen=false")
+    if registry.get("topic_count") != len(EXPECTED_HUMAN_FACTORS_TOPICS):
+        raise ValueError(
+            f"topic_count deve ser {len(EXPECTED_HUMAN_FACTORS_TOPICS)}, obtido: {registry.get('topic_count')!r}"
+        )
+    if OPERATOR_INTAKE_REL_PATH not in registry.get("references", []):
+        raise ValueError(f"registro deve listar {OPERATOR_INTAKE_REL_PATH} em references")
+
+    topics = registry.get("topics")
+    if not isinstance(topics, list) or len(topics) != len(EXPECTED_HUMAN_FACTORS_TOPICS):
+        raise ValueError(
+            f"topics deve conter exatamente {len(EXPECTED_HUMAN_FACTORS_TOPICS)} entradas"
+        )
+
+    observed_pairs = [(entry.get("id"), entry.get("topic")) for entry in topics]
+    if tuple(observed_pairs) != EXPECTED_HUMAN_FACTORS_TOPICS:
+        raise ValueError(f"IDs/tópicos divergentes do contrato canônico: obtido={observed_pairs!r}")
+
+    for entry in topics:
+        entry_id = entry["id"]
+        topic_name = entry["topic"]
+        if f"### {entry_id}" not in document_text:
+            raise ValueError(f"seção Markdown obrigatória ausente para {entry_id} ({topic_name})")
+        for field in REQUIRED_HUMAN_FACTORS_FIELDS:
+            if field not in entry:
+                raise ValueError(f"campo obrigatório ausente em {entry_id}: {field}")
+            value = entry[field]
+            if isinstance(value, str):
+                if not value.strip():
+                    raise ValueError(f"campo {field} vazio em {entry_id}")
+            elif isinstance(value, list):
+                if not value or any(
+                    not isinstance(item, str) or not item.strip() for item in value
+                ):
+                    raise ValueError(f"lista {field} vazia ou inválida em {entry_id}")
+            else:
+                raise ValueError(f"tipo inválido para {field} em {entry_id}")
+
+        sources = entry["primary_sources"]
+        if not isinstance(sources, list) or len(sources) < 2:
+            raise ValueError(f"{entry_id} deve listar ao menos 2 fontes científicas primárias")
+        for src in sources:
+            if PRIMARY_SOURCE_YEAR_RE.search(src) is None:
+                raise ValueError(f"fonte primária sem ano verificável em {entry_id}: {src!r}")
+
+        limitations = entry["limitations"]
+        if not isinstance(limitations, list) or len(limitations) < 1:
+            raise ValueError(f"{entry_id} deve declarar limitações explícitas em lista não vazia")
+
+        entry_invs = entry.get("hcadg_invariants", [])
+        if not isinstance(entry_invs, list) or not entry_invs:
+            raise ValueError(f"{entry_id} deve vincular invariantes HCADG em hcadg_invariants")
+        if valid_invariant_ids is not None:
+            unknown_invs = [i for i in entry_invs if i not in valid_invariant_ids]
+            if unknown_invs:
+                raise ValueError(f"invariantes HCADG desconhecidos em {entry_id}: {unknown_invs}")
+
+        if valid_domain_ids is not None and "hcadg_domain_ids" in entry:
+            unknown_domains = [d for d in entry["hcadg_domain_ids"] if d not in valid_domain_ids]
+            if unknown_domains:
+                raise ValueError(f"domínios HCADG desconhecidos em {entry_id}: {unknown_domains}")
+
+    return registry
+
+
 class TestHcadgContract(unittest.TestCase):
     def setUp(self) -> None:
         self.domain_reg = json.loads(DOMAIN_REG_PATH.read_text(encoding="utf-8"))
@@ -689,6 +859,65 @@ class TestHcadgContract(unittest.TestCase):
         self.assertIn("EST-I09", self.contract_text)
         self.assertIn("EST-I11", self.contract_text)
         self.assertIn("NOT_AUTHORIZED", self.contract_text)
+
+    def test_human_factors_repertoire_covers_all_nine_topics_and_boundaries(self) -> None:
+        self.assertTrue(
+            HUMAN_FACTORS_REPERTOIRE_PATH.is_file(),
+            f"repertório canônico ausente: {HUMAN_FACTORS_REPERTOIRE_PATH}",
+        )
+        repertoire_text = HUMAN_FACTORS_REPERTOIRE_PATH.read_text(encoding="utf-8")
+        valid_domains = {d["domain_id"] for d in self.domain_reg["domains"]}
+        valid_invariants = {inv["invariant_id"] for inv in self.inv_reg["invariants"]}
+
+        registry = validate_human_factors_repertoire(
+            repertoire_text,
+            repo_root=REPO_ROOT,
+            valid_domain_ids=valid_domains,
+            valid_invariant_ids=valid_invariants,
+        )
+        self.assertEqual(registry["topic_count"], 9)
+        self.assertEqual(len(registry["topics"]), 9)
+
+        # Casos negativos (fail-closed): remoção de fronteira, referência ou tópico, e antropomorfismo
+        with self.assertRaises(ValueError):
+            validate_human_factors_repertoire(
+                repertoire_text.replace("HCADG-I12", "REMOVED-INV"),
+                repo_root=REPO_ROOT,
+                valid_domain_ids=valid_domains,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        with self.assertRaises(ValueError):
+            validate_human_factors_repertoire(
+                repertoire_text.replace(OPERATOR_INTAKE_REL_PATH, "docs/INEXISTENTE.md"),
+                repo_root=REPO_ROOT,
+                valid_domain_ids=valid_domains,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        with self.assertRaises(ValueError):
+            validate_human_factors_repertoire(
+                repertoire_text + "\nNota inválida: o sistema algorítmico sente medo real.\n",
+                repo_root=REPO_ROOT,
+                valid_domain_ids=valid_domains,
+                valid_invariant_ids=valid_invariants,
+            )
+
+        truncated_registry = json.loads(json.dumps(registry))
+        truncated_registry["topics"] = truncated_registry["topics"][:-1]
+        truncated_text = (
+            repertoire_text[: repertoire_text.find(HUMAN_FACTORS_REGISTRY_START)]
+            + f"{HUMAN_FACTORS_REGISTRY_START}\n```json\n"
+            + json.dumps(truncated_registry, ensure_ascii=False, indent=2)
+            + f"\n```\n{HUMAN_FACTORS_REGISTRY_END}\n"
+        )
+        with self.assertRaises(ValueError):
+            validate_human_factors_repertoire(
+                truncated_text,
+                repo_root=REPO_ROOT,
+                valid_domain_ids=valid_domains,
+                valid_invariant_ids=valid_invariants,
+            )
 
 
 if __name__ == "__main__":
