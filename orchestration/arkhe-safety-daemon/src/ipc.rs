@@ -27,7 +27,7 @@ use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use opentelemetry::KeyValue;
+use opentelemetry::{metrics::Counter, KeyValue};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -408,6 +408,30 @@ struct SafetyPlaneInner {
     external_heartbeat_deadline_ns: Option<u64>,
 }
 
+/// Instrumentos OpenTelemetry cacheados uma única vez na construção de [`SafetyPlaneEngine`]
+/// para evitar reconstrução por tick de watchdog ou por comando IPC.
+#[allow(dead_code)]
+struct SafetyPlaneMetrics {
+    watchdog_ticks_counter: Counter<u64>,
+    commands_counter: Counter<u64>,
+}
+
+impl SafetyPlaneMetrics {
+    fn new() -> Self {
+        let meter = arkhe_telemetry::meter("arkhe-safety-daemon");
+        Self {
+            watchdog_ticks_counter: meter
+                .u64_counter("safety.watchdog.ticks")
+                .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
+                .build(),
+            commands_counter: meter
+                .u64_counter("safety.commands")
+                .with_description("Total safety-plane IPC commands evaluated")
+                .build(),
+        }
+    }
+}
+
 /// Lock-minimal, zero-blocking-disk-I/O unified safety plane engine.
 pub struct SafetyPlaneEngine {
     instance_id: String,
@@ -428,6 +452,7 @@ pub struct SafetyPlaneEngine {
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
     lease_bus: Option<Arc<SharedMemoryLeaseBus>>,
     lease_revocation_signer: Option<(String, SigningKey)>,
+    metrics: SafetyPlaneMetrics,
     inner: Mutex<SafetyPlaneInner>,
 }
 
@@ -473,6 +498,7 @@ impl SafetyPlaneEngine {
             lease_verifier: None,
             lease_bus: None,
             lease_revocation_signer: None,
+            metrics: SafetyPlaneMetrics::new(),
             inner: Mutex::new(SafetyPlaneInner {
                 safety_state: EStopState::Nominal,
                 watchdog: HierarchicalWatchdog::new(now_ns, config.watchdog_thresholds),
