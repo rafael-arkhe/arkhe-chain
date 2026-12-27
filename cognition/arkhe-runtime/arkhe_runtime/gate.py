@@ -294,7 +294,9 @@ class RustAuthorityClient:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Delega avaliação de promoção à autoridade Rust e retorna `(lease, metrics)`."""
         phi_c_value: float | None = (
-            float(proposal.phi_c) if _is_valid_real_number(proposal.phi_c) else None
+            float(proposal.phi_c)
+            if proposal.phi_c is not None and _is_valid_real_number(proposal.phi_c)
+            else None
         )
         req: dict[str, Any] = {
             "runtime_id": self.runtime_id,
