@@ -781,7 +781,14 @@ def _loads_strict_json(
     *,
     error_code: EvidenceGraphRejectionCode,
 ) -> Any:
-    """Decodifica JSON rejeitando NaN/Infinity e chaves duplicadas pós-NFC."""
+    """Decodifica JSON sob disciplina F0.1 na fronteira de entrada.
+
+    Invariantes fail-closed aplicados na decodificação:
+    - UTF-8 estrito (rejeita surrogates isolados literais ou escapados como `\\ud800`);
+    - Números finitos IEEE-754 (rejeita `NaN`, `Infinity`, `-Infinity` e overflow como `1e309`/`-1e309`);
+    - Normalização Unicode NFC de todas as chaves e valores string decodificados;
+    - Rejeição de chaves duplicadas e colisões pós-NFC.
+    """
     try:
         return json.loads(
             raw,

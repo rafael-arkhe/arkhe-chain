@@ -220,7 +220,14 @@ def _prepare_strict_json_value(value: Any) -> Any:
 
 
 def loads_strict_json(raw: str) -> Any:
-    """Decodifica JSON sob disciplina F0.1: UTF-8 estrito, sem NaN/Inf e sem chaves duplicadas/colisões NFC."""
+    """Decodifica JSON sob disciplina F0.1 na fronteira de entrada.
+
+    Invariantes fail-closed aplicados na decodificação:
+    - UTF-8 estrito (rejeita surrogates isolados literais ou escapados como `\\ud800`);
+    - Números finitos IEEE-754 (rejeita `NaN`, `Infinity`, `-Infinity` e overflow como `1e309`/`-1e309`);
+    - Normalização Unicode NFC de todas as chaves e valores string decodificados;
+    - Rejeição de chaves duplicadas e colisões pós-NFC.
+    """
     if not isinstance(raw, str):
         raise SchemaValidationError("entrada de loads_strict_json deve ser string")
     try:
