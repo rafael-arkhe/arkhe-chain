@@ -67,6 +67,8 @@ pub struct Mandate {
     pub purpose: String,
     pub effects: Vec<String>,
     pub ceilings: Ceilings,
+    /// Jurisdições em que esta delegação está autorizada a atuar (ISO-3166-1 alpha-2 em caixa alta).
+    pub jurisdictions: Vec<String>,
     /// Who answers for this delegation. A name, not a key.
     pub responsible: String,
 }
@@ -99,6 +101,12 @@ pub enum MandateError {
     WindowTooLong { maximum: i64, requested: i64 },
     /// `issued_at > expires_at`.
     MalformedWindow,
+    /// Lista de jurisdições vazia (invariante fail-closed exige ao menos uma jurisdição válida).
+    EmptyJurisdictions,
+    /// Código de jurisdição inválido ou duplicado (esperado ISO-3166-1 alpha-2 em caixa alta, ex.: `BR`, `US`, `EU`).
+    InvalidJurisdiction(String),
+    /// Jurisdição solicitada não permitida pela Constituição ou pelo mandato-pai.
+    JurisdictionNotPermitted(String),
 }
 
 impl Constitution {

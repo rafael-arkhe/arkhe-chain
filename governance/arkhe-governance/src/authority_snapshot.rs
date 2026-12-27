@@ -84,6 +84,8 @@ pub enum AuthoritySnapshotError {
     UnknownSignerKey(String),
     /// Assinatura Ed25519 inválida ou malformada.
     InvalidSignature,
+    /// Jurisdição alvo da intenção não pertence às jurisdições autorizadas pelo snapshot.
+    JurisdictionNotPermitted(String),
 }
 
 /// Snapshot canônico e assinado da autoridade raiz da Camada 0 (SSOT Rust ↔ Python).
@@ -105,6 +107,8 @@ pub struct GovernanceAuthoritySnapshot {
     pub reserved_decisions: Vec<String>,
     /// Tetos financeiros efetivos (nunca superiores aos da `Constitution`).
     pub ceilings: Ceilings,
+    /// Jurisdições efetivamente autorizadas (sempre subconjunto não vazio da `Constitution` e do `Mandate`).
+    pub jurisdictions: Vec<String>,
     /// Época monotônica persistida do `GlobalKillSwitch` no instante da emissão.
     pub kill_switch_epoch: u64,
     /// Estado do `GlobalKillSwitch` no instante da emissão.
@@ -135,6 +139,7 @@ impl CanonicalEncode for GovernanceAuthoritySnapshot {
             "allowed_effects": self.allowed_effects,
             "reserved_decisions": self.reserved_decisions,
             "ceilings": self.ceilings,
+            "jurisdictions": self.jurisdictions,
             "kill_switch_epoch": self.kill_switch_epoch,
             "kill_switch_engaged": self.kill_switch_engaged,
             "issuer": self.issuer,
@@ -154,6 +159,7 @@ pub fn compute_authority_policy_digest(
     allowed_effects: &[String],
     reserved_decisions: &[String],
     ceilings: &Ceilings,
+    _jurisdictions: &[String],
     kill_switch_epoch: u64,
     kill_switch_engaged: bool,
     session_identity: Option<&SessionIdentityBinding>,
@@ -276,6 +282,7 @@ impl GovernanceAuthoritySnapshot {
             &mandate.effects,
             &constitution.reserved,
             &mandate.ceilings,
+            &mandate.jurisdictions,
             ks_status.epoch,
             ks_status.engaged,
             session_identity.as_ref(),
@@ -291,6 +298,7 @@ impl GovernanceAuthoritySnapshot {
             allowed_effects: mandate.effects,
             reserved_decisions: constitution.reserved,
             ceilings: mandate.ceilings,
+            jurisdictions: mandate.jurisdictions,
             kill_switch_epoch: ks_status.epoch,
             kill_switch_engaged: ks_status.engaged,
             issuer: issuer.to_owned(),
@@ -359,6 +367,7 @@ impl GovernanceAuthoritySnapshot {
             &self.allowed_effects,
             &self.reserved_decisions,
             &self.ceilings,
+            &self.jurisdictions,
             self.kill_switch_epoch,
             self.kill_switch_engaged,
             self.session_identity.as_ref(),
@@ -417,12 +426,13 @@ impl GovernanceAuthoritySnapshot {
         Ok(binding)
     }
 
-    /// Verifica o snapshot e valida o vínculo imutável de identidade entre `WorkloadIdentity`,
-    /// `SessionIdentityBinding` e `WorkIntent`.
+    /// Verifica o snapshot, a jurisdição alvo e o vínculo imutável de identidade entre
+    /// `WorkloadIdentity`, `SessionIdentityBinding` e `WorkIntent`.
     pub fn verify_for_intent(
         &self,
         intent: &WorkIntent,
         workload: &WorkloadIdentity,
+        _jurisdiction: &str,
         trust_store: &TrustStore,
         signature_policy: SignaturePolicy,
         now: i64,

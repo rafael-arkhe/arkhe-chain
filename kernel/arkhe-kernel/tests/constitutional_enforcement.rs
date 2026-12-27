@@ -2032,6 +2032,7 @@ fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identi
             per_action_minor: 25_000,
             daily_minor: 100_000,
         },
+        jurisdictions: vec!["BR".into()],
         responsible: "operador-m0".into(),
     };
     let valid_mandate_bundle = sign_policy_bundle(
@@ -2101,6 +2102,7 @@ fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identi
         .verify_for_intent(
             &bound_intent,
             &workload,
+            "BR",
             &trust_store,
             SignaturePolicy::Required,
             now,
@@ -2123,6 +2125,7 @@ fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identi
         snapshot.verify_for_intent(
             &unbound_intent,
             &workload,
+            "BR",
             &trust_store,
             SignaturePolicy::Required,
             now,
@@ -2143,6 +2146,7 @@ fn test_m0_authority_snapshot_rejects_mandate_widening_and_binds_workload_identi
         snapshot.verify_for_intent(
             &bound_intent,
             &other_workload,
+            "BR",
             &trust_store,
             SignaturePolicy::Required,
             now,
