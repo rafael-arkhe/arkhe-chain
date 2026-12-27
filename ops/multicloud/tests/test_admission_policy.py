@@ -1,12 +1,16 @@
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from check_workflow_permissions import load_yaml_document  # noqa: E402
+
 CHART = ROOT / "ops/multicloud/charts/arkhe-service"
 DATA_PLANE_APPSET = ROOT / "ops/multicloud/gitops/applicationsets/data-plane.yaml"
 POLICY_TEMPLATE = CHART / "templates/cluster-image-policy.yaml"
@@ -164,7 +168,7 @@ class AdmissionPolicyTests(unittest.TestCase):
                     merged[key] = value
             return merged
 
-        appset = yaml.safe_load(DATA_PLANE_APPSET.read_text(encoding="utf-8"))
+        appset = load_yaml_document(DATA_PLANE_APPSET.read_text(encoding="utf-8"))
         helm_cfg = appset["spec"]["template"]["spec"]["source"]["helm"]
         self.assertIs(
             helm_cfg.get("ignoreMissingValueFiles"),
@@ -193,9 +197,9 @@ class AdmissionPolicyTests(unittest.TestCase):
         self.assertIn('"staging"', staging_overlay_entry)
         self.assertIn("-staging.yaml", staging_overlay_entry)
 
-        base_values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
-        azure_base = yaml.safe_load((CHART / "values-azure.yaml").read_text(encoding="utf-8"))
-        azure_staging = yaml.safe_load(
+        base_values = load_yaml_document((CHART / "values.yaml").read_text(encoding="utf-8"))
+        azure_base = load_yaml_document((CHART / "values-azure.yaml").read_text(encoding="utf-8"))
+        azure_staging = load_yaml_document(
             (CHART / "values-azure-staging.yaml").read_text(encoding="utf-8")
         )
         merged_azure = _deep_merge(_deep_merge(base_values, azure_base), azure_staging)
@@ -209,8 +213,8 @@ class AdmissionPolicyTests(unittest.TestCase):
         self.assertTrue(merged_azure["serviceMesh"]["enabled"])
         self.assertTrue(merged_azure["ciliumL7"]["enabled"])
 
-        aws_base = yaml.safe_load((CHART / "values-aws.yaml").read_text(encoding="utf-8"))
-        aws_staging = yaml.safe_load(
+        aws_base = load_yaml_document((CHART / "values-aws.yaml").read_text(encoding="utf-8"))
+        aws_staging = load_yaml_document(
             (CHART / "values-aws-staging.yaml").read_text(encoding="utf-8")
         )
         merged_aws = _deep_merge(_deep_merge(base_values, aws_base), aws_staging)
