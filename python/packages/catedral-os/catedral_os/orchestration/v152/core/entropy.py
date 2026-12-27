@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 
-from .spectral import compute_anti_flatness, godel_threshold
+from .spectral import _validate_spectrum, compute_anti_flatness, godel_threshold
 
 
 def log2_ceil(n: int) -> int:
@@ -27,11 +27,12 @@ def spectral_entropy(spectrum: list[float], n_total: int) -> float:
     Requer todos os elementos finitos e >= 0.0 (lança ``ValueError`` caso contrário),
     garantindo H(P) >= 0.0.
     """
+    _validate_spectrum(spectrum)
     total = sum(spectrum)
-    if total <= 0.0:
+    if not math.isfinite(total) or total <= 0.0:
         return 0.0
     p = [x / total for x in spectrum]
-    shannon = -sum(pi * math.log2(pi) for pi in p if pi > 0.0)
+    shannon = max(0.0, -sum(pi * math.log2(pi) for pi in p if pi > 0.0))
     log_n = math.log2(n_total) if n_total > 0 else 0.0
     return shannon + log_n
 
