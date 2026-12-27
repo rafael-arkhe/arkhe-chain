@@ -3069,6 +3069,19 @@ def test_build_prompt_and_json_rpc_reject_nan_infinity_fail_closed(monkeypatch: 
     assert prompt_bytes == expected_prompt
     assert strict_json_loads(prompt_bytes.decode("utf-8"))["cpu_usage"] == 0.25
 
+    # Disciplina UTF-8 -> NFC -> JCS: "e\u0301" (NFD) normalizado para "\u00e9" (NFC) e 0.0 -> 0.
+    canonical_nfc = ActionGateClient.build_prompt(
+        action="read_status",
+        goal="cafe\u0301",
+        anchor="anchor:f01",
+        telemetry={"cpu_usage": 0.0, "network_latency": 1.5},
+        step_index=2,
+    )
+    assert canonical_nfc == (
+        b'{"action":"read_status","anchor":"anchor:f01","cpu_usage":0,'
+        b'"goal":"caf\xc3\xa9","network_latency":1.5,"step_index":2}'
+    )
+
     captured_requests: list[Any] = []
 
     def _recording_fetch(req: Any, *, timeout_secs: float = 10.0) -> dict[str, Any]:
