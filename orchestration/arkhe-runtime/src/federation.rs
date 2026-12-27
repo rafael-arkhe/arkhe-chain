@@ -689,43 +689,30 @@ impl FederationCoordinator {
         })
     }
 
-    /// Dispara revogação em cascata fail-closed no `SeamS7AuthorityVerifier.sol` para todos os
-    /// tokens L8/S7 ativos quando uma ordem de quarentena L10 ou revogação L9 é aplicada.
-    pub async fn cascade_revoke_seam_s7_authorities(
+    /// Motor paralelo canônico de revogação Seam S7 com teto de SLA fail-closed, ordenação
+    /// determinística (`O(M log M)`), registro de histograma e auditoria correlacionada.
+    async fn execute_parallel_seam_s7_revocations(
         &self,
+        tokens: &[PublishedSeamS7Authority],
         correlation_id: &str,
         trigger_digest: [u8; 32],
+        audit_stage: &str,
         trigger_reason: &str,
     ) -> Result<Vec<String>, FederationError> {
-        let active_tokens = match self.active_seam_s7_authorities() {
-            Ok(tokens) => tokens,
-            Err(err) => {
-                let _ = self
-                    .emit_correlated_audit(
-                        correlation_id,
-                        "seam_s7_cascade_revocation",
-                        trigger_digest,
-                        err.error_code(),
-                        &err.to_string(),
-                    )
-                    .await;
-                return Err(err);
-            }
-        };
-        if active_tokens.is_empty() {
+        if tokens.is_empty() {
             return Ok(Vec::new());
         }
         let Some(ref publisher) = self.seam_s7_publisher else {
             if self.require_seam_s7_publisher {
                 let err = FederationError::SeamS7RevocationFailed {
                     reason: format!(
-                        "strict Seam S7 mode active without publisher during cascade revocation ({trigger_reason})"
+                        "strict Seam S7 mode active without publisher during {audit_stage} ({trigger_reason})"
                     ),
                 };
                 let _ = self
                     .emit_correlated_audit(
                         correlation_id,
-                        "seam_s7_cascade_revocation",
+                        audit_stage,
                         trigger_digest,
                         err.error_code(),
                         &err.to_string(),
@@ -739,7 +726,7 @@ impl FederationCoordinator {
         let started_at = Instant::now();
         let sla_ms = self.config.cascade_revocation_sla_ms;
         let sla_budget = Duration::from_millis(sla_ms);
-        let total_tokens = active_tokens.len();
+        let total_tokens = tokens.len();
 
         if sla_ms == 0 {
             let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -761,7 +748,7 @@ impl FederationCoordinator {
             let _ = self
                 .emit_correlated_audit(
                     correlation_id,
-                    "seam_s7_cascade_revocation",
+                    audit_stage,
                     trigger_digest,
                     err.error_code(),
                     &detail,
@@ -771,7 +758,7 @@ impl FederationCoordinator {
         }
 
         let mut join_set = tokio::task::JoinSet::new();
-        for (idx, token) in active_tokens.iter().cloned().enumerate() {
+        for (idx, token) in tokens.iter().cloned().enumerate() {
             let publisher = Arc::clone(publisher);
             join_set.spawn(async move {
                 let outcome = tokio::time::timeout(
@@ -881,7 +868,7 @@ impl FederationCoordinator {
             let _ = self
                 .emit_correlated_audit(
                     correlation_id,
-                    "seam_s7_cascade_revocation",
+                    audit_stage,
                     trigger_digest,
                     err.error_code(),
                     &detail,
@@ -905,7 +892,7 @@ impl FederationCoordinator {
             let _ = self
                 .emit_correlated_audit(
                     correlation_id,
-                    "seam_s7_cascade_revocation",
+                    audit_stage,
                     trigger_digest,
                     err.error_code(),
                     &detail,
@@ -920,15 +907,42 @@ impl FederationCoordinator {
             revoked_txs.join(",")
         );
         let _ = self
-            .emit_correlated_audit(
-                correlation_id,
-                "seam_s7_cascade_revocation",
-                trigger_digest,
-                "",
-                &detail,
-            )
+            .emit_correlated_audit(correlation_id, audit_stage, trigger_digest, "", &detail)
             .await;
         Ok(revoked_txs)
+    }
+
+    /// Dispara revogação em cascata fail-closed no `SeamS7AuthorityVerifier.sol` para todos os
+    /// tokens L8/S7 ativos quando uma ordem de quarentena L10 ou revogação L9 é aplicada.
+    pub async fn cascade_revoke_seam_s7_authorities(
+        &self,
+        correlation_id: &str,
+        trigger_digest: [u8; 32],
+        trigger_reason: &str,
+    ) -> Result<Vec<String>, FederationError> {
+        let active_tokens = match self.active_seam_s7_authorities() {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                let _ = self
+                    .emit_correlated_audit(
+                        correlation_id,
+                        "seam_s7_cascade_revocation",
+                        trigger_digest,
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+        self.execute_parallel_seam_s7_revocations(
+            &active_tokens,
+            correlation_id,
+            trigger_digest,
+            "seam_s7_cascade_revocation",
+            trigger_reason,
+        )
+        .await
     }
 
     /// Revoga em cascata os tokens L8/S7 vinculados a uma proposta L9 (ou todos os tokens ativos
