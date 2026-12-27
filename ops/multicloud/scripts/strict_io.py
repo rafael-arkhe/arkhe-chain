@@ -99,6 +99,26 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _assert_no_surrogates(value: Any, *, source: str) -> None:
+    """Rejeita surrogates UTF-16 isolados em qualquer nó decodificado (travessia iterativa O(n))."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise StrictInvalidUtf8Error(
+                    f"Surrogate UTF-16 isolado detectado após decodificação JSON em '{source}': {exc}"
+                ) from exc
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                stack.append(key)
+                stack.append(item)
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
 def strict_json_loads(raw: str | bytes, *, source: str = "<json>") -> Any:
     """Analisa JSON em modo estrito AACA/F0.1.
 
@@ -115,7 +135,7 @@ def strict_json_loads(raw: str | bytes, *, source: str = "<json>") -> Any:
     """
     text = _read_strict_utf8(raw, source=source)
     try:
-        return json.loads(
+        decoded = json.loads(
             text,
             parse_constant=_reject_json_constant,
             object_pairs_hook=_reject_duplicate_json_keys,
@@ -124,6 +144,8 @@ def strict_json_loads(raw: str | bytes, *, source: str = "<json>") -> Any:
         raise
     except json.JSONDecodeError as exc:
         raise StrictParseError(f"JSON inválido em '{source}': {exc}") from exc
+    _assert_no_surrogates(decoded, source=source)
+    return decoded
 
 
 def strict_json_load_object(

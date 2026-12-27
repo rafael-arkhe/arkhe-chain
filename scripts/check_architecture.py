@@ -2,7 +2,6 @@
 
 import datetime
 import hashlib
-import json
 import math
 import os
 import re
@@ -19,7 +18,7 @@ if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
 
 from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
-from strict_io import StrictParseError, strict_json_load_object  # noqa: E402
+from strict_io import StrictParseError, strict_json_load_object, strict_json_loads  # noqa: E402
 
 CANONICAL_REPO_NAME = "rafael-arkhe/arkhe-chain"
 REGISTRY_REL_PATH = "architecture-registry.toml"
@@ -524,8 +523,8 @@ def _parse_yaml_scalar(raw):
         if len(val) < 2 or not val.endswith('"'):
             raise ValueError(f"unterminated double-quoted string: {val!r}")
         try:
-            decoded = json.loads(val)
-        except json.JSONDecodeError as exc:
+            decoded = strict_json_loads(val, source="<adr-yaml-scalar>")
+        except StrictParseError as exc:
             raise ValueError(f"invalid double-quoted string {val!r}: {exc}") from exc
         if not isinstance(decoded, str):
             raise ValueError(f"expected string literal, got {val!r}")
