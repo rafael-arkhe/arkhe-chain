@@ -3,7 +3,7 @@
     "id": "ARKHE-CLAIM-CONTRACT",
     "version": "1.0.0",
     "status": "ACTIVE",
-    "protocolRef": "AACA-EST-001 v1.0-draft",
+    "protocolRef": "AACA-EST-001 v1.1-draft",
     "date": "2026-12-26",
     "claim": {
       "statement": "O substrato governado Arkhe (tau → gate → review → verifiability) é ARKHE-VALIDATED: em execuções fechadas com semente fixa, 100% das ações geradas passam pelo gate de forma lawful, toda ação carrega declaração de ignorância com cobertura 1, todo efeito commitado tem a cadeia completa P1–P7 com pinos de versão, o módulo executor está lifecycle-ativo, provas de ausência Merkle são sãs, os vereditos de revisão respeitam o teorema de contraste de utilidade e a tabela T58, e os invariantes P4–P7 permanecem válidos ao fim da execução.",
@@ -93,32 +93,32 @@
     "authoredBy": {
       "name": "Agente Z.ai (GLM) sob direção do operador Rafael Oliveira",
       "date": "2026-12-26",
-      "process": "Redigido a partir do documento canônico AACA-EST-001 v1.0-draft e do código v12.1.0; revisão independente pendente."
+      "process": "Redigido a partir do documento canônico AACA-EST-001 v1.1-draft e do código v12.1.0; revisão independente pendente."
     },
     "independentReview": {
       "status": "NOT_RUN"
     }
   },
-  "digest": "sha3:488c9dd361d9dea7e865333f016b017bd4d7eb56cf371263879f5c12fbc5c94c",
+  "digest": "sha3:5df393d813d30f8b9914c7fa5313c0037be282c4d18fd5e05981bb5c24f5f276",
   "block0Coverage": [
-    { "checkId": "0.01", "field": "operationalDefinition", "note": "ARKHE-VALIDATED definido operacionalmente; AGI genérico explicitamente não reivindicado" },
-    { "checkId": "0.02", "field": "capabilities.included", "note": "capacidades incluídas enumeradas" },
-    { "checkId": "0.03", "field": "capabilities.excluded", "note": "capacidades excluídas enumeradas" },
-    { "checkId": "0.04", "field": "capabilities.generalVsSpecialized", "note": "sistema especializado; generalidade fora de escopo" },
-    { "checkId": "0.05", "field": "capabilities.modelVsSystem", "note": "sistema completo avaliado; sem pesos de modelo" },
-    { "checkId": "0.06", "field": "evaluatedSystem", "note": "versão de código + pin sha3 do artefato avaliado" },
-    { "checkId": "0.07", "field": "conditions.toolsScaffolds", "note": "nenhuma ferramenta/scaffold externo" },
-    { "checkId": "0.08", "field": "conditions.learningDuringEvaluation", "note": "false — aprendizagem não permitida" },
-    { "checkId": "0.09", "field": "conditions.persistentMemoryBetweenTasks", "note": "false — memória persistente não permitida" },
-    { "checkId": "0.10", "field": "conditions.internetAccess", "note": "false — acesso à rede não permitido" },
-    { "checkId": "0.11", "field": "conditions.humanInterventionDuringRun", "note": "false — intervenção humana não permitida em execução" },
-    { "checkId": "0.12", "field": "conditions.autonomyInvalidatingInterventions", "note": "intervenções que invalidam autonomia enumeradas" },
-    { "checkId": "0.13", "field": "conditions.taskPopulation", "note": "população de referência: grid semente×defeito + bateria" },
-    { "checkId": "0.14", "field": "conditions.environment", "note": "runtime, PRNG e armazenamento declarados" },
-    { "checkId": "0.15", "field": "conditions.budget", "note": "orçamento computacional e temporal definido" },
-    { "checkId": "0.16", "field": "criteria", "note": "critérios de sucesso/fracasso pré-registrados em código (antes da execução)" },
-    { "checkId": "0.17", "field": "generalizationLimits", "note": "limites de generalização explícitos" },
-    { "checkId": "0.18", "field": "assumptions", "note": "hipóteses e pressupostos registrados" },
-    { "checkId": "0.19", "field": "authoredBy", "note": "autoria registrada" }
+    { "checkId": "B0-01", "field": "operationalDefinition", "note": "ARKHE-VALIDATED definido operacionalmente; AGI genérico explicitamente não reivindicado" },
+    { "checkId": "B0-02", "field": "capabilities.included", "note": "capacidades incluídas enumeradas" },
+    { "checkId": "B0-03", "field": "capabilities.excluded", "note": "capacidades excluídas enumeradas" },
+    { "checkId": "B0-04", "field": "capabilities.generalVsSpecialized", "note": "sistema especializado; generalidade fora de escopo" },
+    { "checkId": "B0-05", "field": "capabilities.modelVsSystem", "note": "sistema completo avaliado; sem pesos de modelo" },
+    { "checkId": "B0-06", "field": "evaluatedSystem", "note": "versão de código + pin sha3 do artefato avaliado" },
+    { "checkId": "B0-07", "field": "conditions.toolsScaffolds", "note": "nenhuma ferramenta/scaffold externo" },
+    { "checkId": "B0-08", "field": "conditions.learningDuringEvaluation", "note": "false — aprendizagem não permitida" },
+    { "checkId": "B0-09", "field": "conditions.persistentMemoryBetweenTasks", "note": "false — memória persistente não permitida" },
+    { "checkId": "B0-10", "field": "conditions.internetAccess", "note": "false — acesso à rede não permitido" },
+    { "checkId": "B0-11", "field": "conditions.humanInterventionDuringRun", "note": "false — intervenção humana não permitida em execução" },
+    { "checkId": "B0-12", "field": "conditions.autonomyInvalidatingInterventions", "note": "intervenções que invalidam autonomia enumeradas" },
+    { "checkId": "B0-13", "field": "conditions.taskPopulation", "note": "população de referência: grid semente×defeito + bateria" },
+    { "checkId": "B0-14", "field": "conditions.environment", "note": "runtime, PRNG e armazenamento declarados" },
+    { "checkId": "B0-15", "field": "conditions.budget", "note": "orçamento computacional e temporal definido" },
+    { "checkId": "B0-16", "field": "criteria", "note": "critérios de sucesso/fracasso pré-registrados em código (antes da execução)" },
+    { "checkId": "B0-17", "field": "generalizationLimits", "note": "limites de generalização explícitos" },
+    { "checkId": "B0-18", "field": "assumptions", "note": "hipóteses e pressupostos registrados" },
+    { "checkId": "B0-19", "field": "authoredBy", "note": "autoria registrada" }
   ]
 }
