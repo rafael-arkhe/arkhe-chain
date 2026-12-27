@@ -2899,7 +2899,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_b}#{rev_b}"\n',
                 encoding="utf-8",
             )
-            registry = check_architecture_registry.load_registry(REGISTRY)
+            registry = check_architecture_registry.load_registry(REGISTRY_PATH)
             lock_errors = check_architecture_registry.validate_cargo_lock_duplicate_crates(
                 repo_root, "rafael-arkhe/arkhe-os", registry=registry
             )
@@ -2947,11 +2947,16 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 f'source = "git+https://github.com/rafael-arkhe/arkhe?rev={rev_b}#{rev_b}"\n',
                 encoding="utf-8",
             )
-            wave2_same_repo_errors = check_architecture_registry.validate_cargo_lock_duplicate_crates(
-                repo_root, "rafael-arkhe/quadratic-agi", registry=registry
+            wave2_same_repo_errors = (
+                check_architecture_registry.validate_cargo_lock_duplicate_crates(
+                    repo_root, "rafael-arkhe/quadratic-agi", registry=registry
+                )
             )
             self.assertTrue(
-                any("arkhe-tee" in err and "duplicado" in err.lower() for err in wave2_same_repo_errors),
+                any(
+                    "arkhe-tee" in err and "duplicado" in err.lower()
+                    for err in wave2_same_repo_errors
+                ),
                 msg=wave2_same_repo_errors,
             )
 
