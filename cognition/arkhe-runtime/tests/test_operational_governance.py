@@ -11085,4 +11085,3 @@ def test_prepare_action_post_promotion_requires_valid_authority_token_fail_close
         assert decision.approved is True
         assert decision.autonomy_transition_decision is not None
         assert decision.autonomy_transition_decision.target_stage is stage
-
