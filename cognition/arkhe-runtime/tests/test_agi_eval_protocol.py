@@ -3337,6 +3337,231 @@ def test_emit_patchwork_manifest_from_junit_xml_roundtrip_and_gate(tmp_path: Pat
     assert rc_check == 0
 
 
+def test_build_manifest_from_multiple_junit_xmls_aggregates_multi_file_item_h4_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Consumidor fail-closed: mantém isolamento por padrão e agrega item multi-arquivo H4 apenas com opt-in."""
+    from arkhe_runtime.eval_receipt import canonical_json_bytes
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        build_manifest_from_junit_xml,
+        derive_required_test_ids_by_item,
+        load_patchwork_evidence_manifest_file,
+        verify_patchwork_scorecard_gate,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        main as patchwork_audit_main,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    h4_ids = derive_required_test_ids_by_item()["H4"]
+    assert len(h4_ids) >= 2
+
+    xml_part1 = tmp_path / "h4_part1.xml"
+    xml_part2 = tmp_path / "h4_part2.xml"
+    _write_sample_junit_xml(xml_part1, h4_ids[:1])
+    _write_sample_junit_xml(xml_part2, h4_ids[1:])
+
+    # 1. Padrão (merge_across_xmls=False) preserva isolamento por arquivo e rejeita item distribuído entre XMLs.
+    with pytest.raises(PatchworkAuditError) as exc_isolated:
+        build_manifest_from_junit_xml(
+            [xml_part1, xml_part2],
+            item_ids=("H4",),
+            git_commit="deadbeef",
+            suite_name="dim-h-split",
+        )
+    assert exc_isolated.value.reason == "missing_required_junit_test_id"
+    assert exc_isolated.value.item_id == "H4"
+
+    # CLI sem --merge-junit-xmls também falha em modo fail-closed.
+    rc_isolated = patchwork_audit_main(
+        [
+            "--emit-manifest",
+            "--junit-xml",
+            str(xml_part1),
+            "--junit-xml",
+            str(xml_part2),
+            "--item-ids",
+            "H4",
+            "--git-commit",
+            "deadbeef",
+        ]
+    )
+    assert rc_isolated == 1
+
+    # Valor não booleano em merge_across_xmls é rejeitado fail-closed.
+    with pytest.raises(PatchworkAuditError) as exc_non_bool:
+        build_manifest_from_junit_xml(
+            [xml_part1, xml_part2],
+            item_ids=("H4",),
+            git_commit="deadbeef",
+            merge_across_xmls="true",  # type: ignore[arg-type]
+        )
+    assert exc_non_bool.value.reason == "invalid_execution_receipt_payload"
+
+    # 2. Opt-in merge_across_xmls=True agrega os relatórios em recibo determinístico único.
+    manifest_api = build_manifest_from_junit_xml(
+        [xml_part1, xml_part2],
+        item_ids=("H4",),
+        git_commit="deadbeef",
+        suite_name="dim-h-merged",
+        command="pytest --junitxml=h4_part1.xml,h4_part2.xml",
+        merge_across_xmls=True,
+    )
+    assert manifest_api.verify_digest()
+    assert len(manifest_api.receipts) == 1
+    assert manifest_api.receipts[0].verify_digest()
+    assert manifest_api.receipts[0].git_commit == "deadbeef"
+    assert manifest_api.receipts[0].passed_tests == tuple(sorted(h4_ids))
+    assert manifest_api.receipts[0].failed_tests == ()
+
+    # Auto-descoberta (item_ids=None) com merge_across_xmls=True também cobre H4.
+    manifest_auto = build_manifest_from_junit_xml(
+        [xml_part1, xml_part2],
+        git_commit="deadbeef",
+        suite_name="dim-h-merged",
+        merge_across_xmls=True,
+    )
+    assert manifest_auto.verify_digest()
+    assert len(manifest_auto.receipts) == 1
+    assert set(h4_ids).issubset(set(manifest_auto.receipts[0].passed_tests))
+
+    # 3. CLI `--emit-manifest --merge-junit-xmls` gera bytes canônicos idênticos à API.
+    manifest_path = tmp_path / "merged_h4_manifest.json"
+    rc_merged = patchwork_audit_main(
+        [
+            "--emit-manifest",
+            "--merge-junit-xmls",
+            "--junit-xml",
+            str(xml_part1),
+            "--junit-xml",
+            str(xml_part2),
+            "--item-ids",
+            "H4",
+            "--git-commit",
+            "deadbeef",
+            "--suite-name",
+            "dim-h-merged",
+            "--command",
+            "pytest --junitxml=h4_part1.xml,h4_part2.xml",
+            "--output",
+            str(manifest_path),
+        ]
+    )
+    assert rc_merged == 0
+    assert manifest_path.read_bytes() == canonical_json_bytes(manifest_api.to_dict())
+
+    # 4. Gate promove H4 ao nível 3 preservando C2=0 e global_agi_validated=False.
+    loaded_manifest = load_patchwork_evidence_manifest_file(manifest_path)
+    scorecard = verify_patchwork_scorecard_gate(repo_root, evidence_manifest=loaded_manifest)
+    assert scorecard.items["H4"].level == 3
+    assert all(len(ref.evidence_digest) == 64 for ref in scorecard.items["H4"].evidence)
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.global_agi_validated is False
+
+    # 5. CLI `--check --merge-junit-xmls` falha em modo fail-closed (argumento exclusivo de --emit-manifest).
+    rc_conflict = patchwork_audit_main(
+        [
+            "--check",
+            "--repo-root",
+            str(repo_root),
+            "--merge-junit-xmls",
+        ]
+    )
+    assert rc_conflict == 1
+
+
+def test_build_manifest_from_multiple_junit_xmls_rejects_any_failing_or_skipped_xml(
+    tmp_path: Path,
+) -> None:
+    """Consumidor fail-closed: mesmo com merge_across_xmls=True, qualquer XML com falha/erro/skip, malformado, vazio ou incompleto é rejeitado."""
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        build_manifest_from_junit_xml,
+        derive_required_test_ids_by_item,
+    )
+
+    h4_ids = derive_required_test_ids_by_item()["H4"]
+    assert len(h4_ids) >= 3
+
+    xml_part1 = tmp_path / "h4_clean_1.xml"
+    xml_part2 = tmp_path / "h4_clean_2.xml"
+    _write_sample_junit_xml(xml_part1, h4_ids[:1])
+    _write_sample_junit_xml(xml_part2, h4_ids[1:])
+
+    # 1. Qualquer <failure>, <error> ou <skipped> em um dos XMLs (inclusive em um 3º XML extra) -> fail-closed.
+    for tag in ("failure", "error", "skipped"):
+        bad_part2 = tmp_path / f"h4_bad_{tag}.xml"
+        _write_sample_junit_xml(
+            bad_part2,
+            h4_ids[1:],
+            extra_case_xml=(
+                f'<testcase classname="cognition.arkhe-runtime.tests.test_extra" name="test_bad_{tag}" time="0.001">'
+                f'<{tag} message="boom">details</{tag}>'
+                "</testcase>"
+            ),
+        )
+        with pytest.raises(PatchworkAuditError) as exc_bad:
+            build_manifest_from_junit_xml(
+                [xml_part1, bad_part2],
+                item_ids=("H4",),
+                git_commit="deadbeef",
+                merge_across_xmls=True,
+            )
+        assert exc_bad.value.reason == "junit_xml_contains_failures_or_skipped"
+
+        # Mesmo que part1+part2 já cubram H4 integralmente, um 3º XML com falha/erro/skip deve falhar.
+        with pytest.raises(PatchworkAuditError) as exc_bad_third:
+            build_manifest_from_junit_xml(
+                [xml_part1, xml_part2, bad_part2],
+                item_ids=("H4",),
+                git_commit="deadbeef",
+                merge_across_xmls=True,
+            )
+        assert exc_bad_third.value.reason == "junit_xml_contains_failures_or_skipped"
+
+    # 2. XML malformado em qualquer posição -> fail-closed.
+    malformed_xml = tmp_path / "malformed.xml"
+    malformed_xml.write_text("<testsuites><testsuite><testcase", encoding="utf-8")
+    with pytest.raises(PatchworkAuditError) as exc_malformed:
+        build_manifest_from_junit_xml(
+            [xml_part1, xml_part2, malformed_xml],
+            item_ids=("H4",),
+            git_commit="deadbeef",
+            merge_across_xmls=True,
+        )
+    assert exc_malformed.value.reason == "invalid_junit_xml"
+
+    # 3. Suíte vazia (tests="0") em qualquer posição -> fail-closed.
+    empty_xml = tmp_path / "empty.xml"
+    empty_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites><testsuite name="pytest" tests="0" failures="0" errors="0" skipped="0" /></testsuites>',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_empty:
+        build_manifest_from_junit_xml(
+            [xml_part1, xml_part2, empty_xml],
+            item_ids=("H4",),
+            git_commit="deadbeef",
+            merge_across_xmls=True,
+        )
+    assert exc_empty.value.reason == "empty_junit_testsuite"
+
+    # 4. Cobertura incompleta mesmo após agregação -> fail-closed.
+    xml_incomplete = tmp_path / "h4_incomplete.xml"
+    _write_sample_junit_xml(xml_incomplete, h4_ids[1:2])
+    with pytest.raises(PatchworkAuditError) as exc_incomplete:
+        build_manifest_from_junit_xml(
+            [xml_part1, xml_incomplete],
+            item_ids=("H4",),
+            git_commit="deadbeef",
+            merge_across_xmls=True,
+        )
+    assert exc_incomplete.value.reason == "missing_required_junit_test_id"
+    assert exc_incomplete.value.item_id == "H4"
+
+
 def test_strict_json_loads_ood_preregistration_and_run_ood_evaluation_fail_closed(
     tmp_path: Path,
 ) -> None:

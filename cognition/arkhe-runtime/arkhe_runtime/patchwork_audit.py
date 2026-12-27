@@ -1563,12 +1563,20 @@ def build_manifest_from_junit_xml(
     command: str | None = None,
     multi_seed: bool = True,
     cross_domain: bool = False,
+    merge_across_xmls: bool = False,
     aaca_bundles_by_item: Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]
     | None = None,
     derivation_timestamp: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP,
     repo_root: Path | None = None,
 ) -> PatchworkEvidenceManifest:
     """Constrói fail-closed um `PatchworkEvidenceManifest` F0.1 a partir de relatórios JUnit XML."""
+    if not isinstance(merge_across_xmls, bool):
+        raise PatchworkAuditError(
+            "merge_across_xmls deve ser booleano em build_manifest_from_junit_xml",
+            reason="invalid_execution_receipt_payload",
+        )
+    if merge_across_xmls:
+        raise NotImplementedError("merge_across_xmls=True será implementado no Commit 2")
     if isinstance(junit_xml_paths, (str, Path)):
         xml_paths: tuple[Path, ...] = (Path(junit_xml_paths),)
     elif isinstance(junit_xml_paths, Sequence) and not isinstance(junit_xml_paths, bytes):
@@ -4023,6 +4031,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Comando da suíte de testes registrado nos recibos emitidos por --emit-manifest.",
     )
+    parser.add_argument(
+        "--merge-junit-xmls",
+        action="store_true",
+        help="Agrega fail-closed múltiplos relatórios --junit-xml em um único recibo consolidado no modo --emit-manifest.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         if args.emit_manifest:
@@ -4055,6 +4068,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 git_commit=args.git_commit,
                 suite_name=args.suite_name,
                 command=args.command,
+                merge_across_xmls=args.merge_junit_xmls,
                 aaca_bundles_by_item=aaca_bundles,
                 repo_root=args.repo_root,
             )
@@ -4080,9 +4094,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.output is not None
             or args.item_ids is not None
             or args.command is not None
+            or args.merge_junit_xmls
         ):
             raise PatchworkAuditError(
-                "--junit-xml, --git-commit, --output, --item-ids e --command exigem --emit-manifest",
+                "--junit-xml, --git-commit, --output, --item-ids, --command e --merge-junit-xmls exigem --emit-manifest",
                 reason="conflicting_cli_arguments",
             )
         if args.receipts_manifest is not None and args.execution_receipts is not None:
