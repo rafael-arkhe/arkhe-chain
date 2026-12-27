@@ -1,7 +1,7 @@
 {
   "schema": "arkhe.establishment.sweepEvidence/1.0",
   "evidenceClass": "EV-14 (candidate)",
-  "adv": "ADV-14 (avaliador enganoso)",
+  "sweepScope": "seed×defect (governance substrate: none, strip_ignorance, strip_provenance, skip_review, forge_merkle, stale_lifecycle)",
   "status": "PASS-CANDIDATE",
   "note": "in-repo sweep evidence; independent replication pending (G5)",
   "source": "POST /api/v12/sweep/run (persisted as v12:lastSweep)",
