@@ -1307,6 +1307,23 @@ fn run_ipc_accept_loop(
     }
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedLineRead {
+    Eof,
+    Line,
+    FrameTooLarge,
+}
+
+#[allow(dead_code)]
+fn read_bounded_ipc_line<R: BufRead>(
+    _reader: &mut R,
+    _line: &mut String,
+    _max_bytes: usize,
+) -> std::io::Result<BoundedLineRead> {
+    unimplemented!("implementação limitada de quadro IPC será conectada no commit seguinte")
+}
+
 fn handle_ipc_client(
     stream: UnixStream,
     command_pool: Arc<FixedIpcCommandPool>,
