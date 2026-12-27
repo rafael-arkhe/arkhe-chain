@@ -1314,7 +1314,7 @@ pub struct CrossEncoderHttpReranker {
 impl CrossEncoderHttpReranker {
     pub fn new(endpoint: impl Into<String>, timeout: Duration) -> Result<Self, String> {
         let raw_endpoint = endpoint.into();
-        arkhe_core::egress::validate_ureq_endpoint(&raw_endpoint, true)
+        arkhe_cognition_sdk::egress::validate_ureq_endpoint(&raw_endpoint, true)
             .map_err(|err| format!("endpoint do CrossEncoderHttpReranker rejeitado: {err}"))?;
         if timeout.is_zero() {
             return Err("timeout do CrossEncoderHttpReranker deve ser > 0".into());
@@ -1326,7 +1326,7 @@ impl CrossEncoderHttpReranker {
             .http_status_as_error(false)
             .proxy(None)
             .build();
-        let agent = arkhe_core::egress::build_hardened_ureq_agent(agent_config, true);
+        let agent = arkhe_cognition_sdk::egress::build_hardened_ureq_agent(agent_config, true);
         Ok(Self {
             endpoint: raw_endpoint,
             bearer_token: None,
