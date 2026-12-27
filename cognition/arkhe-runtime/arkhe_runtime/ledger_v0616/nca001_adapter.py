@@ -30,6 +30,8 @@ from .contracts import (
     PLATFORM_ATTESTATION_SCHEMA,
     PLATFORM_ATTESTATION_SIGN_DOMAIN,
     POLICY_VERSION,
+    RESTRICTED_PROMOTION_STATUSES,
+    WITNESS_REQUIRED_FOR_NCA001_CONTROLLED,
     AntiRollbackPolicy,
     AuthorityTrustStoreProtocol,
     EpistemicPromotionStatus,
@@ -461,7 +463,10 @@ class NCA001LedgerAdapter:
         if deployment_profile not in ALLOWED_NCA001_DEPLOYMENT_PROFILES:
             raise IntegrityError(f"INVALID_NCA001_DEPLOYMENT_PROFILE ({deployment_profile!r})")
         if deployment_profile == NCA_001_CONTROLLED_PROFILE and monotonic_witness is None:
-            raise IntegrityError("ANCHOR_EXTERNAL_WITNESS_REQUIRED_FOR_NCA_001_CONTROLLED")
+            raise IntegrityError(
+                f"{WITNESS_REQUIRED_FOR_NCA001_CONTROLLED}: "
+                "ANCHOR_EXTERNAL_WITNESS_REQUIRED_FOR_NCA_001_CONTROLLED"
+            )
         if monotonic_witness is not None and not isinstance(
             monotonic_witness, MonotonicEpochWitnessProtocol
         ):
@@ -511,9 +516,29 @@ class NCA001LedgerAdapter:
             approved=is_controlled,
         )
 
+    def _assert_controlled_witness_ready(self) -> None:
+        """Impõe guarda fail-closed exigindo testemunha monotônica ativa em `NCA_001_CONTROLLED`."""
+        if self.deployment_profile != NCA_001_CONTROLLED_PROFILE:
+            return
+        if (
+            self.monotonic_witness is None
+            or self.anchor_service.monotonic_witness is None
+            or self.anchor_service.deployment_profile != NCA_001_CONTROLLED_PROFILE
+            or self.anchor_service.deployment_scope == ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY
+            or self.anchor_service.anti_rollback_policy
+            != AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED
+        ):
+            raise IntegrityError(
+                f"{WITNESS_REQUIRED_FOR_NCA001_CONTROLLED} "
+                f"(witness_present={self.monotonic_witness is not None}, "
+                f"deployment_profile={self.deployment_profile!r}, "
+                f"deployment_scope={self.anchor_service.deployment_scope!r})"
+            )
+
     def run_controlled_cycle(self, cycle_id: str) -> dict[str, Any]:
         """Executa ciclo controlado NCA-001 ponta a ponta em disco real sem mocks."""
         validate_identifier(cycle_id, "cycle_id")
+        self._assert_controlled_witness_ready()
         if not os.path.exists(self.anchor_path):
             self.anchor_service.initialize_empty_registry()
 
@@ -762,6 +787,13 @@ class NCA001LedgerAdapter:
         else:
             promo = EpistemicPromotionStatus.BLOCKED_INCOMPLETE_GATES
 
+        if (
+            gates.get("G2") is NCA001GateStatus.PASS
+            or gates.get("G7") is NCA001GateStatus.PASS
+            or promo in RESTRICTED_PROMOTION_STATUSES
+        ):
+            self._assert_controlled_witness_ready()
+
         unsigned = NCA001SignedGateReport(
             gates=effective_gates,
             h173_h184_results=h173_h184_results,
@@ -959,6 +991,7 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
         signers=signers,
         trust_store=ts,
         monotonic_witness=witness,
+        deployment_profile=NCA_001_CONTROLLED_PROFILE,
     )
     cycle_res = adapter.run_controlled_cycle(args.cycle_id)
 

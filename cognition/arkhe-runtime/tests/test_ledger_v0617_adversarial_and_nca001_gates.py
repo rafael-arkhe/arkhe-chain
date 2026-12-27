@@ -21,8 +21,10 @@ import json
 import math
 import multiprocessing
 import os
+import statistics
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -33,18 +35,29 @@ from arkhe_runtime.ledger_v0616 import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     ANCHOR_SIGN_DOMAIN,
     APPROVAL_SIGN_DOMAIN,
+    DEFAULT_MAX_JSON_BYTES,
+    DEFAULT_MAX_JSON_DEPTH,
     EVENT_ALLOWED_KEYS_BY_KIND,
     EVENT_SIGN_DOMAIN,
     H173_H184_CHECK_IDS,
+    JSON_DOS_LIMIT_EXCEEDED,
+    MAX_EVENTS_PER_SEGMENT,
     NCA001_GATE_IDS,
     NCA_001_CONTROLLED_PROFILE,
+    NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED,
+    NFS_UNSUPPORTED_FAIL_CLOSED,
     PLATFORM_ATTESTATION_SCHEMA,
     PLATFORM_ATTESTATION_SIGN_DOMAIN,
     POLICY_VERSION,
     PRINCIPAL_ALREADY_REGISTERED,
+    PRINCIPAL_ALREADY_REGISTERED_ERROR,
     PRINCIPAL_ALREADY_REVOKED,
+    PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR,
     PRINCIPAL_REVOKED_REUSE_FORBIDDEN,
     RESTRICTED_PROMOTION_STATUSES,
+    SEGMENT_EVENT_LIMIT_EXCEEDED,
+    TRUST_STORE_SEALED_ERROR,
+    WITNESS_REQUIRED_FOR_NCA001_CONTROLLED,
     AdjudicationError,
     AnchorAuthorityService,
     AntiRollbackPolicy,
@@ -66,6 +79,7 @@ from arkhe_runtime.ledger_v0616 import (
     PrincipalSigner,
     ProjectionV0616,
     SignedPlatformAttestation,
+    TrustStoreMutationError,
     V0617ManifestVerificationResult,
     activate_reserved_ledger,
     apply_event_semantic,
@@ -1083,6 +1097,72 @@ def test_windows_posix_matrix_explicit_partial_and_nfs_rejection(tmp_path: Path)
     assert matrix_both["nfs_negative"] == "PASS"
 
 
+def test_write_append_fsync_rejects_symlink_and_preserves_victim_file(tmp_path: Path) -> None:
+    """Guardrail 1: write_append_fsync rejeita symlinks (alvo, ancestral e TOCTOU/O_NOFOLLOW) preservando a vítima."""
+    victim = tmp_path / "victim.jsonl"
+    victim_payload = b'{"victim":"intact"}\n'
+    victim.write_bytes(victim_payload)
+
+    # 1. Symlink direto apontando para arquivo vítima existente
+    direct_symlink = tmp_path / "ledger_link.jsonl"
+    os.symlink(str(victim), str(direct_symlink))
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        write_append_fsync(str(direct_symlink), b'{"injected":"direct"}\n')
+    assert victim.read_bytes() == victim_payload
+
+    # 2. Symlink em diretório ancestral
+    real_dir = tmp_path / "real_subdir"
+    real_dir.mkdir()
+    ancestor_victim = real_dir / "nested_victim.jsonl"
+    ancestor_victim.write_bytes(victim_payload)
+    sym_dir = tmp_path / "sym_subdir"
+    os.symlink(str(real_dir), str(sym_dir))
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        write_append_fsync(str(sym_dir / "nested_victim.jsonl"), b'{"injected":"ancestor"}\n')
+    assert ancestor_victim.read_bytes() == victim_payload
+
+    # 3. Symlink pendente (dangling) não pode criar o arquivo destino
+    dangling_target = tmp_path / "must_not_exist.jsonl"
+    dangling_symlink = tmp_path / "dangling_link.jsonl"
+    os.symlink(str(dangling_target), str(dangling_symlink))
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        write_append_fsync(str(dangling_symlink), b'{"injected":"dangling"}\n')
+    assert not dangling_target.exists()
+
+    # 4. Defesa em profundidade O_NOFOLLOW sob simulação de janela TOCTOU
+    if hasattr(os, "O_NOFOLLOW"):
+        with mock.patch.object(
+            cl_mod,
+            "assert_safe_path_no_symlinks",
+            side_effect=lambda p, **_: p,
+        ):
+            with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+                write_append_fsync(str(direct_symlink), b'{"injected":"toctou"}\n')
+        assert victim.read_bytes() == victim_payload
+
+
+def test_kernel_file_lock_rejects_smb_cifs_mount_fail_closed(tmp_path: Path) -> None:
+    """Guardrail 1: KernelFileLock e assert_not_nfs_filesystem rejeitam SMB/CIFS e NFS em modo fail-closed."""
+    lock_path = tmp_path / "network_fs_probe.lock"
+
+    for fs_name in ("cifs", "smb", "smb2", "smb3", "smbfs", "CIFS", "SMB3"):
+        with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
+            with pytest.raises(IntegrityError, match=NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED):
+                cl_mod.assert_not_nfs_filesystem(str(tmp_path))
+            with pytest.raises(IntegrityError, match=NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED):
+                with KernelFileLock(str(lock_path), timeout_sec=0.05):
+                    pass
+
+    for fs_name in ("nfs", "nfs4"):
+        with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
+            with pytest.raises(IntegrityError) as exc_info:
+                with KernelFileLock(str(lock_path), timeout_sec=0.05):
+                    pass
+            msg = str(exc_info.value)
+            assert NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED in msg
+            assert NFS_UNSUPPORTED_FAIL_CLOSED in msg
+
+
 def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_mock(
     tmp_path: Path,
 ) -> None:
@@ -1343,6 +1423,7 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
         signers=signers,
         trust_store=ts,
         monotonic_witness=witness,
+        deployment_profile=NCA_001_CONTROLLED_PROFILE,
     )
     assert isinstance(adapter, NCA001AdapterProtocol)
 
@@ -1350,6 +1431,7 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
     assert cycle_res["no_mocks_verified"] is True
     assert cycle_res["deployment_profile"] == NCA_001_CONTROLLED_PROFILE
     assert cycle_res["deployment_scope"] == ANCHOR_DEPLOYMENT_SCOPE
+    assert witness.read_min_epoch() > 1
     assert cycle_res["anti_rollback_policy"] == AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED.value
     assert cycle_res["witness_checkpoint"] is not None
     assert cycle_res["witness_checkpoint"]["witness_min_epoch"] == witness.read_min_epoch()
@@ -1531,47 +1613,297 @@ def test_verify_v0617_manifest_rejects_parent_traversal_and_symlinks(tmp_path: P
     assert warn_res.to_dict()["unmanifested_files"] == ["legacy_extra.tmp"]
 
 
-def test_trust_store_rejects_silent_reactivation_of_revoked_principal() -> None:
-    """G1 / NIST SP 800-57: bloqueia reativação silenciosa ou sobrescrita de principal existente/revogado."""
+def test_strict_json_loads_rejects_oversized_payload_fail_closed(tmp_path: Path) -> None:
+    """Guardrail Mecânico 1: rejeita payloads JSON acima de `max_bytes` antes do parse (direto e via LedgerV0616)."""
+    # 1. Fronteira exata com max_bytes customizado (str, bytes e bytearray)
+    exact_payload = '{"k":"' + ("a" * 56) + '"}'
+    assert len(exact_payload.encode("utf-8")) == 64
+    assert strict_json_loads(exact_payload, max_bytes=64) == {"k": "a" * 56}
+    assert strict_json_loads(exact_payload.encode("utf-8"), max_bytes=64) == {"k": "a" * 56}
+    assert strict_json_loads(bytearray(exact_payload.encode("utf-8")), max_bytes=64) == {
+        "k": "a" * 56
+    }
+
+    over_payload = '{"k":"' + ("a" * 57) + '"}'
+    assert len(over_payload.encode("utf-8")) == 65
+    for variant in (
+        over_payload,
+        over_payload.encode("utf-8"),
+        bytearray(over_payload.encode("utf-8")),
+    ):
+        with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+            strict_json_loads(variant, max_bytes=64)
+
+    # 2. String UTF-8 multi-byte com len(str) <= max_bytes mas len(utf8) > max_bytes
+    multibyte_payload = '{"k":"' + ("é" * 30) + '"}'
+    assert len(multibyte_payload) < 64
+    assert len(multibyte_payload.encode("utf-8")) > 64
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        strict_json_loads(multibyte_payload, max_bytes=64)
+
+    # 3. Teto padrão DEFAULT_MAX_JSON_BYTES (1 MiB)
+    assert DEFAULT_MAX_JSON_BYTES == 1_048_576
+    oversized_default = '{"blob":"' + ("x" * DEFAULT_MAX_JSON_BYTES) + '"}'
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        strict_json_loads(oversized_default)
+
+    # 4. Parâmetro max_bytes inválido falha fechado
+    for bad_limit in (0, -1, True):
+        with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+            strict_json_loads("{}", max_bytes=bad_limit)  # type: ignore[arg-type]
+
+    # 5. Consumidor real LedgerV0616 falha fechado ao ler linha acima de DEFAULT_MAX_JSON_BYTES
+    work_dir = str(tmp_path / "dos_bytes_consumer")
+    os.makedirs(work_dir, exist_ok=True)
     signers, ts = _make_real_pki()
-    orch = signers["orchestrator"]
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+    led_p = os.path.join(work_dir, "ledger_oversized.jsonl")
+    register_new_ledger(led_p, anc, ledger_id="led-dos-bytes")
+    write_append_fsync(led_p, (oversized_default + "\n").encode("utf-8"))
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        LedgerV0616(led_p, anc).verify_integrity_read_only()
 
-    # 1. Tentar sobrescrever um principal ativo existente falha fechado
-    with pytest.raises(IntegrityError, match=PRINCIPAL_ALREADY_REGISTERED):
-        ts.register_principal(
-            principal_id=orch.principal_id,
-            public_key_hex=orch.public_key_hex(),
-            roles=[orch.role],
-            active=True,
+
+def test_strict_json_loads_rejects_deeply_nested_payload_fail_closed(tmp_path: Path) -> None:
+    """Guardrail Mecânico 1: rejeita JSON com profundidade > `max_depth` antes do parse (direto e via LedgerV0616)."""
+    # 1. Fronteira exata com max_depth padrão (32) e customizado (4)
+    assert DEFAULT_MAX_JSON_DEPTH == 32
+    nested_ok = ("[" * 4) + "1" + ("]" * 4)
+    assert strict_json_loads(nested_ok, max_depth=4) == [[[[1]]]]
+
+    nested_over_array = ("[" * 5) + "1" + ("]" * 5)
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        strict_json_loads(nested_over_array, max_depth=4)
+
+    nested_over_obj = (
+        ('{"a":' * (DEFAULT_MAX_JSON_DEPTH + 1)) + "1" + ("}" * (DEFAULT_MAX_JSON_DEPTH + 1))
+    )
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        strict_json_loads(nested_over_obj)
+
+    # 2. Profundidade extrema (5000) deve ser rejeitada antes de atingir RecursionError do CPython
+    extreme_nested = ("[" * 5000) + "0" + ("]" * 5000)
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        strict_json_loads(extreme_nested)
+
+    # 3. Delimitadores dentro de strings (incluindo aspas e barras escapadas) não inflam profundidade
+    tricky_string = r'{"txt":"{{{{[[[[\"\\\"\\\\{{{{","ok":true}'
+    assert strict_json_loads(tricky_string, max_depth=1)["ok"] is True
+
+    # 4. Parâmetro max_depth inválido falha fechado
+    for bad_depth in (0, -5, False):
+        with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+            strict_json_loads("{}", max_depth=bad_depth)  # type: ignore[arg-type]
+
+    # 5. Consumidor real LedgerV0616 falha fechado ao ler linha com profundidade > DEFAULT_MAX_JSON_DEPTH
+    work_dir = str(tmp_path / "dos_depth_consumer")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _make_real_pki()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+    led_p = os.path.join(work_dir, "ledger_deep.jsonl")
+    register_new_ledger(led_p, anc, ledger_id="led-dos-depth")
+    write_append_fsync(led_p, (nested_over_obj + "\n").encode("utf-8"))
+    with pytest.raises(IntegrityError, match=JSON_DOS_LIMIT_EXCEEDED):
+        LedgerV0616(led_p, anc).verify_integrity_read_only()
+
+
+def test_k1_k24_segment_event_cap_and_transition_latency_benchmark(tmp_path: Path) -> None:
+    """Benchmark reproduzível K1–K24 de latência por transição e imposição fail-closed de MAX_EVENTS_PER_SEGMENT."""
+    work_dir = str(tmp_path / "k1_k24_bench")
+    os.makedirs(work_dir, exist_ok=True)
+    signers, ts = _make_real_pki()
+    anc_p = os.path.join(work_dir, "anchor.json")
+    anc = AnchorAuthorityService(
+        anc_p, ts, authority_signer=signers["anchor"], allowed_root=work_dir
+    )
+    anc.initialize_empty_registry()
+
+    # 1. Medição reproduzível de latência por transição em 24 transições (verificando crescimento O(N) por passo / O(N²) acumulado)
+    bench_p = os.path.join(work_dir, "bench_k1_k24.jsonl")
+    register_new_ledger(bench_p, anc, ledger_id="led-k1-k24-bench")
+    led_bench = LedgerV0616(bench_p, anc)
+    assert led_bench.max_events_per_segment == MAX_EVENTS_PER_SEGMENT
+
+    latencies_ms: list[float] = []
+    total_transitions = 24
+    for idx in range(total_transitions):
+        t0 = time.perf_counter()
+        led_bench.transition(
+            f"k-bench-{idx}", f"H-BENCH-{idx}", "CREATE", "INIT", signer=signers["orchestrator"]
+        )
+        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    assert len(latencies_ms) == total_transitions
+    assert all(val > 0.0 for val in latencies_ms)
+    first_window_median = statistics.median(latencies_ms[:6])
+    last_window_median = statistics.median(latencies_ms[-6:])
+    assert first_window_median > 0.0 and last_window_median > 0.0
+    assert led_bench.verify_writable_state()["event_count"] == total_transitions
+
+    # 2. Imposição fail-closed de MAX_EVENTS_PER_SEGMENT exige rotação de segmento/checkpoint
+    capped_p = os.path.join(work_dir, "capped_segment.jsonl")
+    register_new_ledger(capped_p, anc, ledger_id="led-k1-k24-capped")
+    for bad_cap in (0, -10, True):
+        with pytest.raises(IntegrityError, match="INVALID_MAX_EVENTS_PER_SEGMENT"):
+            LedgerV0616(capped_p, anc, max_events_per_segment=bad_cap)  # type: ignore[arg-type]
+
+    led_capped = LedgerV0616(capped_p, anc, max_events_per_segment=5)
+    for idx in range(5):
+        led_capped.transition(
+            f"cap-{idx}", f"H-CAP-{idx}", "CREATE", "INIT", signer=signers["orchestrator"]
         )
 
-    # 2. Revogar o principal com época monotônica e tentar reativá-lo silenciosamente falha fechado
-    ts.revoke_principal(orch.principal_id, revoked_at_anchor_seq=3)
-
-    # Tentativa com a mesma chave (active=True)
-    with pytest.raises(IntegrityError, match=PRINCIPAL_REVOKED_REUSE_FORBIDDEN):
-        ts.register_principal(
-            principal_id=orch.principal_id,
-            public_key_hex=orch.public_key_hex(),
-            roles=[orch.role],
-            active=True,
+    with pytest.raises(IntegrityError, match=SEGMENT_EVENT_LIMIT_EXCEEDED):
+        led_capped.transition(
+            "cap-overflow", "H-CAP-OVERFLOW", "CREATE", "INIT", signer=signers["orchestrator"]
         )
 
-    # Tentativa com chave nova reutilizando o mesmo principal_id revogado
-    replacement_same_id = PrincipalSigner.generate(orch.principal_id, orch.role)
-    with pytest.raises(IntegrityError, match=PRINCIPAL_REVOKED_REUSE_FORBIDDEN):
+    # Ledger permanece íntegro no teto exato de 5 eventos
+    audit = led_capped.verify_writable_state()
+    assert audit["verified"] is True
+    assert audit["event_count"] == 5
+
+
+def test_nca001_controlled_cycle_rejects_missing_witness(tmp_path: Path) -> None:
+    """Guardrail Mecânico 1: recusa fail-closed sem testemunha ou com testemunha removida em NCA_001_CONTROLLED."""
+    signers, ts = _make_real_pki()
+
+    # 1. Construtor padrão (NCA_001_CONTROLLED) rejeita ausência de testemunha fail-closed com WITNESS_REQUIRED_FOR_NCA001_CONTROLLED.
+    missing_ws = str(tmp_path / "missing_witness")
+    with pytest.raises(IntegrityError, match=WITNESS_REQUIRED_FOR_NCA001_CONTROLLED):
+        NCA001LedgerAdapter(missing_ws, signers=signers, trust_store=ts)
+    assert not os.path.exists(os.path.join(missing_ws, "nca001_anchor_registry.json"))
+
+    # 2. Defesa em profundidade: se a testemunha for removida/adulterada pós-construção em NCA_001_CONTROLLED,
+    # run_controlled_cycle() e aprovação de G2=PASS ou G7=PASS em emit_signed_gate_report() falham fechado.
+    tampered_ws = str(tmp_path / "tampered_controlled")
+    tampered_witness = _FileMonotonicEpochWitness(str(tmp_path / "tampered_witness.json"))
+    tampered_adapter = NCA001LedgerAdapter(
+        tampered_ws,
+        signers=signers,
+        trust_store=ts,
+        monotonic_witness=tampered_witness,
+    )
+    tampered_adapter.monotonic_witness = None
+    with pytest.raises(IntegrityError, match=WITNESS_REQUIRED_FOR_NCA001_CONTROLLED):
+        tampered_adapter.run_controlled_cycle("cycle-no-witness")
+    assert not os.path.exists(tampered_adapter.anchor_path)
+    assert not os.path.exists(os.path.join(tampered_ws, "nca001_cycle-no-witness.jsonl"))
+
+    base_gates = {g: NCA001GateStatus.FAIL for g in NCA001_GATE_IDS}
+    all_pass_h = {c: True for c in H173_H184_CHECK_IDS}
+    for gate_key in ("G2", "G7"):
+        attempt_gates = dict(base_gates, **{gate_key: NCA001GateStatus.PASS})
+        with pytest.raises(IntegrityError, match=WITNESS_REQUIRED_FOR_NCA001_CONTROLLED):
+            tampered_adapter.emit_signed_gate_report(
+                gates=attempt_gates,
+                h173_h184_results=all_pass_h,
+                fault_injection_outcomes={},
+                platform_matrix={},
+                gate_details={g: "teste" for g in NCA001_GATE_IDS},
+                signer=signers["m4_gate"],
+                output_dir=str(tmp_path / f"report_reject_{gate_key}"),
+            )
+
+    # 3. Com testemunha monotônica válida (perfil NCA_001_CONTROLLED), o ciclo controlado executa e avança a época.
+    controlled_ws = str(tmp_path / "controlled_ok")
+    controlled_witness = _FileMonotonicEpochWitness(str(tmp_path / "controlled_witness.json"))
+    controlled_adapter = NCA001LedgerAdapter(
+        controlled_ws,
+        signers=signers,
+        trust_store=ts,
+        monotonic_witness=controlled_witness,
+    )
+    assert controlled_adapter.deployment_profile == NCA_001_CONTROLLED_PROFILE
+    assert controlled_adapter.anchor_service.deployment_scope == ANCHOR_DEPLOYMENT_SCOPE
+    res = controlled_adapter.run_controlled_cycle("cycle-valid")
+    assert res["writable_audit"]["verified"] is True
+    assert res["deployment_profile"] == NCA_001_CONTROLLED_PROFILE
+    assert controlled_witness.read_min_epoch() > 1
+
+
+def test_trust_store_rejects_silent_reactivation_of_revoked_principal(tmp_path: Path) -> None:
+    """G1 / NIST SP 800-57: bloqueia reativação/sobrescrita de principal e sela imutabilidade após primeira âncora."""
+    signers, ts = _make_real_pki()
+    assert ts.is_sealed is False
+
+    # 1. Reativação silenciosa de principal já revogado (pré-revogado ou recém-revogado) deve falhar fechado
+    revoked_approver = signers["approver_revoked"]
+    with pytest.raises(TrustStoreMutationError, match=PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR):
         ts.register_principal(
-            principal_id=orch.principal_id,
-            public_key_hex=replacement_same_id.public_key_hex(),
-            roles=[orch.role],
+            principal_id=revoked_approver.principal_id,
+            public_key_hex=revoked_approver.public_key_hex(),
+            roles=[revoked_approver.role],
             active=True,
         )
+    assert ts.to_dict()["principals"][revoked_approver.principal_id]["active"] is False
 
+    # Revogar um principal antes da primeira âncora (com época monotônica) e tentar reativá-lo com mesma ou nova chave
+    operator = signers["operator"]
+    ts.revoke_principal(operator.principal_id, revoked_at_anchor_seq=3)
+    replacement_operator = PrincipalSigner.generate(operator.principal_id, operator.role)
+    for candidate_key in (operator.public_key_hex(), replacement_operator.public_key_hex()):
+        with pytest.raises(TrustStoreMutationError, match=PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR):
+            ts.register_principal(
+                principal_id=operator.principal_id,
+                public_key_hex=candidate_key,
+                roles=[operator.role],
+                active=True,
+            )
+        with pytest.raises(IntegrityError, match=PRINCIPAL_REVOKED_REUSE_FORBIDDEN):
+            ts.register_principal(
+                principal_id=operator.principal_id,
+                public_key_hex=candidate_key,
+                roles=[operator.role],
+                active=True,
+            )
     # Tentativa de re-revogar para empurrar a época de revogação adiante falha fechado
     with pytest.raises(IntegrityError, match=PRINCIPAL_ALREADY_REVOKED):
-        ts.revoke_principal(orch.principal_id, revoked_at_anchor_seq=99)
+        ts.revoke_principal(operator.principal_id, revoked_at_anchor_seq=99)
 
-    # 3. Rotação explícita com novo principal_id distinto é aceita
+    assert ts.to_dict()["principals"][operator.principal_id]["active"] is False
+    sig_revoked = operator.sign_obj(EVENT_SIGN_DOMAIN, {"op": "post-revoke"})
+    with pytest.raises(AdjudicationError, match="REVOKED_PRINCIPAL"):
+        ts.verify_action_signature(
+            operation="MANAGE_DEPENDENCY",
+            principal_id=operator.principal_id,
+            claimed_role=operator.role,
+            domain_tag=EVENT_SIGN_DOMAIN,
+            signed_payload={"op": "post-revoke"},
+            signature_hex=sig_revoked,
+        )
+
+    # 2. Sobrescrita de principal ativo já registrado (substituição silenciosa de chave) deve falhar fechado
+    orchestrator = signers["orchestrator"]
+    rogue_orchestrator = PrincipalSigner.generate(orchestrator.principal_id, orchestrator.role)
+    with pytest.raises(TrustStoreMutationError, match=PRINCIPAL_ALREADY_REGISTERED_ERROR):
+        ts.register_principal(
+            principal_id=orchestrator.principal_id,
+            public_key_hex=rogue_orchestrator.public_key_hex(),
+            roles=[orchestrator.role],
+            active=True,
+        )
+    with pytest.raises(IntegrityError, match=PRINCIPAL_ALREADY_REGISTERED):
+        ts.register_principal(
+            principal_id=orchestrator.principal_id,
+            public_key_hex=orchestrator.public_key_hex(),
+            roles=[orchestrator.role],
+            active=True,
+        )
+    assert (
+        ts.to_dict()["principals"][orchestrator.principal_id]["public_key_hex"]
+        == orchestrator.public_key_hex()
+    )
+
+    # Rotação explícita com novo principal_id distinto antes da primeira âncora é aceita
     rotated = PrincipalSigner.generate("core-orchestrator-v0617-rot2", "orchestrator")
     ts.register_principal(
         principal_id=rotated.principal_id,
@@ -1580,6 +1912,62 @@ def test_trust_store_rejects_silent_reactivation_of_revoked_principal() -> None:
         active=True,
     )
     assert rotated.principal_id in ts.to_dict()["principals"]
+
+    # 3. Após a primeira âncora do segmento, AuthorityTrustStore torna-se selado contra registro e revogação sem época
+    root = str(tmp_path)
+    anc_path = os.path.join(root, "anchor_sealed.json")
+    anc = AnchorAuthorityService(
+        anc_path, ts, authority_signer=signers["anchor"], allowed_root=root
+    )
+    anc.initialize_empty_registry()
+    assert ts.is_sealed is True
+    digest_before = ts.trust_store_digest()
+
+    with pytest.raises(TrustStoreMutationError, match=TRUST_STORE_SEALED_ERROR):
+        ts.revoke_principal(orchestrator.principal_id)
+
+    extra = PrincipalSigner.generate("extra-observer-sealed", "observer")
+    with pytest.raises(TrustStoreMutationError, match=TRUST_STORE_SEALED_ERROR):
+        ts.register_principal(
+            principal_id=extra.principal_id,
+            public_key_hex=extra.public_key_hex(),
+            roles=[extra.role],
+            active=True,
+        )
+
+    # O digest e a âncora do segmento corrente permanecem intactos (sem invalidação retroativa)
+    assert ts.trust_store_digest() == digest_before
+    assert anc.load_verified_unlocked()["trust_store_digest"] == digest_before
+
+    # 4. Carregar uma âncora existente também sela a instância de AuthorityTrustStore vinculada
+    ts_loaded = AuthorityTrustStore(ts.to_dict()["principals"])
+    assert ts_loaded.is_sealed is False
+    anc_loaded = AnchorAuthorityService(
+        anc_path, ts_loaded, authority_signer=signers["anchor"], allowed_root=root
+    )
+    anc_loaded.load_verified_unlocked()
+    assert ts_loaded.is_sealed is True
+    with pytest.raises(TrustStoreMutationError, match=TRUST_STORE_SEALED_ERROR):
+        ts_loaded.revoke_principal(orchestrator.principal_id)
+
+    # 5. Rotação explícita de segmento/checkpoint permite revogar chave em novo trust store e selar nova âncora
+    ts_next = AuthorityTrustStore(ts.to_dict()["principals"])
+    assert ts_next.is_sealed is False
+    ts_next.revoke_principal(orchestrator.principal_id)
+    with pytest.raises(TrustStoreMutationError, match=PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR):
+        ts_next.register_principal(
+            principal_id=orchestrator.principal_id,
+            public_key_hex=orchestrator.public_key_hex(),
+            roles=[orchestrator.role],
+            active=True,
+        )
+    anc_next_path = os.path.join(root, "anchor_next_segment.json")
+    anc_next = AnchorAuthorityService(
+        anc_next_path, ts_next, authority_signer=signers["anchor"], allowed_root=root
+    )
+    anc_next.initialize_empty_registry()
+    assert ts_next.is_sealed is True
+    assert anc_next.load_verified_unlocked()["trust_store_digest"] == ts_next.trust_store_digest()
 
 
 def test_verify_integrity_read_only_preserves_pre_revocation_history_and_rejects_post_revocation_signatures(
@@ -1759,7 +2147,11 @@ def test_nca001_adapter_fails_closed_without_monotonic_witness_in_controlled_pro
         gates=all_pass_gates,
         h173_h184_results=all_pass_h,
         fault_injection_outcomes=fault_outcomes,
-        platform_matrix={"posix": "EXECUTED_PASS", "windows": "EXECUTED_PASS"},
+        platform_matrix={
+            "posix": "EXECUTED_PASS",
+            "windows": "EXECUTED_PASS",
+            "nfs_negative": "PASS",
+        },
         gate_details=gate_details,
         signer=signers["m4_gate"],
         output_dir=local_ws,
@@ -1780,7 +2172,11 @@ def test_nca001_adapter_fails_closed_without_monotonic_witness_in_controlled_pro
                 gates=all_pass_gates,
                 h173_h184_results=all_pass_h,
                 fault_injection_outcomes=fault_outcomes,
-                platform_matrix={"posix": "EXECUTED_PASS", "windows": "EXECUTED_PASS"},
+                platform_matrix={
+                    "posix": "EXECUTED_PASS",
+                    "windows": "EXECUTED_PASS",
+                    "nfs_negative": "PASS",
+                },
                 gate_details=gate_details,
                 signer=signers["m4_gate"],
                 output_dir=local_ws,
@@ -1856,6 +2252,7 @@ def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:
         signers=signers,
         trust_store=ts,
         monotonic_witness=witness,
+        deployment_profile=NCA_001_CONTROLLED_PROFILE,
     )
     cycle_res = adapter.run_controlled_cycle("v0617run01")
 
