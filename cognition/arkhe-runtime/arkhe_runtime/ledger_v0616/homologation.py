@@ -1237,6 +1237,23 @@ def evaluate_homologation_matrix(
                     effective_state = ChecklistItemState.NOT_STARTED
                 reasons.append("G3_PLATFORM_LOCK_MATRIX_NOT_EXECUTED")
 
+        # Integração real de G8 com V0617ManifestVerificationResult (MANIFEST.sha256)
+        if gid is GateId.G8 and manifest_verification is not None:
+            effective_state, g8_mf_reasons, g8_mf_details = _evaluate_g8_manifest_verification(
+                effective_state, manifest_verification
+            )
+            reasons.extend(g8_mf_reasons)
+            detail_parts.extend(g8_mf_details)
+
+        # Integração real de G11 com AdversarialCoverageReport (T-001..T-115)
+        if gid is GateId.G11 and adversarial_report is not None:
+            effective_state, g11_adv_reasons, g11_adv_details = _evaluate_g11_adversarial_report(
+                effective_state, adversarial_report
+            )
+            reasons.extend(g11_adv_reasons)
+            detail_parts.extend(g11_adv_details)
+            art_shas = tuple(dict.fromkeys((*art_shas, adversarial_report.report_sha256)))
+
         # Regra das 4 plataformas obrigatórias e bloqueio NFS/SMB em G9
         if gid is GateId.G9:
             reasons.extend(g9_plat_reasons)
@@ -1384,6 +1401,12 @@ def evaluate_homologation_matrix(
         anti_rollback_verdict=resolved_ar.to_dict() if resolved_ar is not None else None,
         platform_lock_matrix=dict(sorted(resolved_lock[1].items()))
         if resolved_lock is not None
+        else None,
+        adversarial_coverage=adversarial_report.to_dict()
+        if adversarial_report is not None
+        else None,
+        manifest_verification=manifest_verification.to_dict()
+        if manifest_verification is not None
         else None,
         agi_status=AGI_STATUS_NOT_DEMONSTRATED,
         checklist_states=checklist_states,
