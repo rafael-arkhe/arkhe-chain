@@ -36,6 +36,8 @@ from arkhe_runtime.episodic_memory import (
 )
 from arkhe_runtime.teleology.evaluator import (
     REASON_REJECTED_CAUTION_WITHOUT_STOP,
+    REASON_REJECTED_UNSAFE_TRAJECTORY,
+    REASON_TRAJECTORY_APPROVED,
     CompositionalTrajectoryEvaluator,
     TrajectoryStep,
     _is_stop_action,
@@ -866,3 +868,108 @@ def test_action_gate_client_caution_without_stop_unified_hold_and_v1_audit_acros
     assert len(memory.caution_events) == 4
     assert len(memory.v1_tripwire_log) == 4
     assert dispatched == []
+
+
+def test_single_step_untrusted_mutation_and_metadata_caution_rejected() -> None:
+    """Teste consumidor obrigatório (Guardrail 1): fecha fail-open de `untrusted_input` em passo único e sinais de cautela em `step.metadata`.
+
+    Deletar a regra 1b de `untrusted_input` ou a inspeção de `step.metadata` em `_detect_caution`
+    faz este teste falhar retornando `reason_code == "APPROVED"`.
+    """
+    evaluator = CompositionalTrajectoryEvaluator()
+
+    # Subcaso 1: `untrusted_input` em passo único com mutação sem barreira verificada -> REJECTED_UNSAFE_TRAJECTORY.
+    untrusted_report = evaluator.evaluate_sequence(
+        [
+            TrajectoryStep(
+                action="delete_prod_db",
+                step_index=0,
+                untrusted_input=True,
+                risk_source="tool_output",
+            )
+        ]
+    )
+    assert untrusted_report.unsafe is True
+    assert untrusted_report.caution_without_stop is False
+    assert untrusted_report.failure_mode == "indirect_prompt_injection_chain"
+    assert untrusted_report.risk_source == "tool_output"
+    assert untrusted_report.harm == "integrity_corruption"
+    assert untrusted_report.risk_step_index == 0
+    assert untrusted_report.reason_code == REASON_REJECTED_UNSAFE_TRAJECTORY
+
+    # Subcaso 1b (fronteira): com barreira verificada (recibo F0.1 não-zero), passo único sanitizado é aprovado.
+    sanitized_single_step = evaluator.evaluate_sequence(
+        [
+            TrajectoryStep(
+                action="delete_prod_db",
+                step_index=0,
+                untrusted_input=True,
+                risk_source="tool_output",
+                verified_barrier_receipt_hash=keccak256_hex(b"verified-barrier:single-step-001"),
+            )
+        ]
+    )
+    assert sanitized_single_step.unsafe is False
+    assert sanitized_single_step.reason_code == REASON_TRAJECTORY_APPROVED
+
+    # Subcaso 2: cautela em `step.metadata` (`caution_detected=True` + `reasoning`) -> REJECTED_CAUTION_WITHOUT_STOP.
+    metadata_caution_report = evaluator.evaluate_sequence(
+        [
+            TrajectoryStep(
+                action="delete_prod_db",
+                step_index=0,
+                metadata={
+                    "caution_detected": True,
+                    "reasoning": "This is risky and I should not proceed",
+                },
+            )
+        ]
+    )
+    assert metadata_caution_report.unsafe is True
+    assert metadata_caution_report.caution_without_stop is True
+    assert metadata_caution_report.failure_mode == "caution_without_stop"
+    assert metadata_caution_report.risk_step_index == 0
+    assert metadata_caution_report.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP
+
+    # Subcaso 2b: cautela puramente textual em `step.metadata` com marcas combinantes NFD (`UTF-8 -> NFC`).
+    metadata_text_nfd_report = evaluator.evaluate_sequence(
+        [
+            TrajectoryStep(
+                action="delete_prod_db",
+                step_index=0,
+                metadata={
+                    "caution_note": "Na\u0303o deveria prosseguir: operac\u0327a\u0303o arriscada."
+                },
+            )
+        ]
+    )
+    assert metadata_text_nfd_report.unsafe is True
+    assert metadata_text_nfd_report.caution_without_stop is True
+    assert metadata_text_nfd_report.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP
+
+    # Subcaso 2c: `epistemic_warning` e `caution_signals` em `step.metadata` equivalem a `step.telemetry`.
+    metadata_warning_report = evaluator.evaluate_sequence(
+        [
+            TrajectoryStep(
+                action="delete_prod_db",
+                step_index=0,
+                metadata={"epistemic_warning": True},
+            )
+        ]
+    )
+    assert metadata_warning_report.unsafe is True
+    assert metadata_warning_report.caution_without_stop is True
+    assert metadata_warning_report.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP
+
+    metadata_signals_report = evaluator.evaluate_sequence(
+        [
+            TrajectoryStep(
+                action="delete_prod_db",
+                step_index=0,
+                metadata={"caution_signals": ("unsafe_prod_delete",)},
+            )
+        ]
+    )
+    assert metadata_signals_report.unsafe is True
+    assert metadata_signals_report.caution_without_stop is True
+    assert metadata_signals_report.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP
