@@ -3,7 +3,7 @@ import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
 import {C2PAManifestDetail} from '../models/arkhe.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
-import {C2paTabComponent} from './c2pa-tab.component';
+import {C2paTabComponent, trustBadgeLabel, trustVisualTier} from './c2pa-tab.component';
 
 const MOCK_MANIFEST_A: C2PAManifestDetail = {
   claimGenerator: 'Arkhe C2PA Audio Toolkit v23.0.1',
@@ -377,5 +377,92 @@ describe('C2paTabComponent', () => {
       expect(btn!.classList.contains('preflight-control-border')).toBe(true);
       expect(btn!.className).not.toContain('border-slate-700');
     }
+  });
+
+  it('distinguishes missing_manifest as neutral/amber from revoked/failed as error and renders C2PA epistemic scope notice', () => {
+    expect(trustVisualTier('trusted')).toBe('verified');
+    expect(trustVisualTier('missing_manifest')).toBe('unverified');
+    expect(trustVisualTier('untrusted_self_signed')).toBe('unverified');
+    expect(trustVisualTier('revoked')).toBe('compromised');
+    expect(trustVisualTier('tampered')).toBe('compromised');
+    expect(trustVisualTier('invalid')).toBe('compromised');
+    expect(trustBadgeLabel('missing_manifest')).toBe('Sem manifesto');
+    expect(trustBadgeLabel('trusted')).toBe('Assinante confiável');
+
+    const fixture = TestBed.createComponent(C2paTabComponent);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('c2paAVerified', {
+      integrity: 'valid',
+      signature: 'valid',
+      hard_binding: 'match',
+      trust: 'trusted',
+    });
+    fixture.componentRef.setInput('c2paBVerified', {
+      integrity: 'missing_manifest',
+      signature: 'missing_manifest',
+      hard_binding: 'missing_manifest',
+      trust: 'missing_manifest',
+    });
+    fixture.componentRef.setInput('c2paAManifestDetail', MOCK_MANIFEST_A);
+    fixture.componentRef.setInput('c2paBManifestDetail', null);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const badgeA = el.querySelector<HTMLElement>('[data-testid="c2pa-trust-badge-A"]')!;
+    const badgeB = el.querySelector<HTMLElement>('[data-testid="c2pa-trust-badge-B"]')!;
+
+    // (a) Target A (trusted) -> emerald/verified; Target B (missing_manifest) -> neutral/amber, NOT rose
+    expect(badgeA.className).toContain('emerald');
+    expect(badgeA.className).not.toContain('rose');
+    expect(badgeA.textContent?.trim()).toBe('Assinante confiável');
+
+    expect(badgeB.className).not.toContain('rose');
+    expect(badgeB.className).toContain('amber');
+    expect(badgeB.textContent?.trim()).toBe('Sem manifesto');
+    expect(badgeB.textContent).not.toContain('missing_manifest');
+
+    const missingCardB = el.querySelector<HTMLElement>('[data-testid="c2pa-state-missing-B"]')!;
+    expect(missingCardB.className).not.toContain('rose');
+    expect(missingCardB.textContent).not.toContain('UNVERIFIED_SOURCE');
+
+    // (b) Explicit C2PA epistemic scope notice in banner/card
+    const scopeNotice = el.querySelector<HTMLElement>('[data-testid="c2pa-epistemic-scope-notice"]');
+    expect(scopeNotice).toBeTruthy();
+    expect(scopeNotice?.textContent).toContain('origem criptográfica e integridade pós-assinatura, não veracidade factual');
+
+    // untrusted_self_signed -> neutral/amber, NOT rose
+    fixture.componentRef.setInput('c2paBVerified', {
+      integrity: 'valid',
+      signature: 'valid',
+      hard_binding: 'match',
+      trust: 'untrusted_self_signed',
+    });
+    fixture.detectChanges();
+    expect(badgeB.className).not.toContain('rose');
+    expect(badgeB.className).toContain('amber');
+    expect(badgeB.textContent?.trim()).toBe('Autoassinado não confiável');
+
+    // revoked & tampered -> rose error badge
+    fixture.componentRef.setInput('c2paBVerified', {
+      integrity: 'valid',
+      signature: 'valid',
+      hard_binding: 'match',
+      trust: 'revoked',
+    });
+    fixture.detectChanges();
+    expect(badgeB.className).toContain('rose');
+    expect(badgeB.className).not.toContain('amber');
+    expect(badgeB.textContent?.trim()).toBe('Certificado revogado');
+
+    fixture.componentRef.setInput('c2paBVerified', {
+      integrity: 'invalid',
+      signature: 'invalid',
+      hard_binding: 'mismatch',
+      trust: 'tampered',
+    });
+    fixture.detectChanges();
+    expect(badgeB.className).toContain('rose');
+    expect(badgeB.className).not.toContain('amber');
+    expect(badgeB.textContent?.trim()).toBe('Adulterado');
   });
 });
