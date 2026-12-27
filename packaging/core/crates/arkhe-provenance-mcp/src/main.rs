@@ -10,18 +10,34 @@ use std::path::PathBuf;
 
 /// Tamanho máximo aceito para o arquivo JSON de configuração de boot de pricing
 /// (`ARKHE_PRICING_BOOT_CONFIG`, 1 MiB).
-#[allow(dead_code)]
 const MAX_PRICING_BOOT_CONFIG_BYTES: usize = 1024 * 1024;
 
 fn load_pricing_boot_config(
     path: &std::path::Path,
 ) -> anyhow::Result<arkhe_platform::PricingBootConfig> {
-    let raw = std::fs::read(path).map_err(|err| {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|err| {
         anyhow::anyhow!(
             "FAIL_CLOSED: falha ao ler ARKHE_PRICING_BOOT_CONFIG '{}': {err}",
             path.display()
         )
     })?;
+    let max_read = (MAX_PRICING_BOOT_CONFIG_BYTES as u64).saturating_add(1);
+    let mut raw = Vec::new();
+    file.take(max_read).read_to_end(&mut raw).map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: falha ao ler ARKHE_PRICING_BOOT_CONFIG '{}': {err}",
+            path.display()
+        )
+    })?;
+    if raw.len() > MAX_PRICING_BOOT_CONFIG_BYTES {
+        anyhow::bail!(
+            "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG '{}' excede o limite de {} bytes",
+            path.display(),
+            MAX_PRICING_BOOT_CONFIG_BYTES
+        );
+    }
     serde_json::from_slice(&raw).map_err(|err| {
         anyhow::anyhow!(
             "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG JSON inválido '{}': {err}",

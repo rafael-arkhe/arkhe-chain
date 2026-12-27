@@ -103,15 +103,35 @@ impl Sp1ProverConfig {
         })
     }
 
-    /// Carrega os bytes do ELF do guest a partir de `guest_elf_path`.
+    /// Carrega os bytes do ELF do guest a partir de `guest_elf_path`, rejeitando
+    /// fail-closed arquivos acima de [`MAX_GUEST_ELF_BYTES`].
     pub fn load_guest_elf(&self) -> Result<Vec<u8>, Sp1ProverError> {
+        use std::io::Read;
+
         let path = self
             .guest_elf_path
             .as_ref()
             .ok_or(Sp1ProverError::MissingGuestElfPath)?;
-        std::fs::read(path).map_err(|err| Sp1ProverError::ElfRead {
+        let file = std::fs::File::open(path).map_err(|err| Sp1ProverError::ElfRead {
             path: path.display().to_string(),
             reason: err.to_string(),
-        })
+        })?;
+        let max_read = (MAX_GUEST_ELF_BYTES as u64).saturating_add(1);
+        let mut raw = Vec::new();
+        file.take(max_read)
+            .read_to_end(&mut raw)
+            .map_err(|err| Sp1ProverError::ElfRead {
+                path: path.display().to_string(),
+                reason: err.to_string(),
+            })?;
+        if raw.len() > MAX_GUEST_ELF_BYTES {
+            return Err(Sp1ProverError::ElfRead {
+                path: path.display().to_string(),
+                reason: format!(
+                    "FAIL_CLOSED: ELF do guest excede o limite de {MAX_GUEST_ELF_BYTES} bytes"
+                ),
+            });
+        }
+        Ok(raw)
     }
 }

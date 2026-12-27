@@ -96,7 +96,20 @@ pub struct TenantRosters {
 
 impl TenantRosters {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let parsed: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        use std::io::Read;
+
+        let file = std::fs::File::open(path)?;
+        let max_read = (MAX_TENANT_ROSTERS_BYTES as u64).saturating_add(1);
+        let mut raw = Vec::new();
+        file.take(max_read).read_to_end(&mut raw)?;
+        if raw.len() > MAX_TENANT_ROSTERS_BYTES {
+            anyhow::bail!(
+                "FAIL_CLOSED: arquivo TenantRosters '{}' excede o limite de {} bytes",
+                path.display(),
+                MAX_TENANT_ROSTERS_BYTES
+            );
+        }
+        let parsed: Self = serde_json::from_slice(&raw)?;
         if parsed.schema != TENANT_ROSTERS_SCHEMA {
             anyhow::bail!("tenant rosters schema is not {TENANT_ROSTERS_SCHEMA}");
         }

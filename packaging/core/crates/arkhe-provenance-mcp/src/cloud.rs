@@ -45,7 +45,54 @@ impl OperatorSigningSeed {
     }
 
     pub fn load_file(path: &std::path::Path) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        use std::io::Read;
+
+        let meta = std::fs::symlink_metadata(path).map_err(|err| {
+            anyhow::anyhow!(
+                "FAIL_CLOSED: falha ao inspecionar metadados da semente de assinatura '{}': {err}",
+                path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "FAIL_CLOSED: arquivo de semente de assinatura '{}' não pode ser symlink",
+                path.display()
+            );
+        }
+        if !meta.file_type().is_file() {
+            anyhow::bail!(
+                "FAIL_CLOSED: caminho de semente de assinatura '{}' deve ser arquivo regular",
+                path.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                anyhow::bail!(
+                    "FAIL_CLOSED: permissões inseguras ({mode:04o}) em '{}'; exigido modo restrito ao proprietário (mode & 0o077 == 0)",
+                    path.display()
+                );
+            }
+        }
+        let file = std::fs::File::open(path)?;
+        let max_read = (MAX_SIGNING_SEED_BYTES as u64).saturating_add(1);
+        let mut raw = Vec::new();
+        file.take(max_read).read_to_end(&mut raw)?;
+        if raw.len() > MAX_SIGNING_SEED_BYTES {
+            anyhow::bail!(
+                "FAIL_CLOSED: arquivo de semente de assinatura '{}' excede o limite de {} bytes",
+                path.display(),
+                MAX_SIGNING_SEED_BYTES
+            );
+        }
+        let content = String::from_utf8(raw).map_err(|err| {
+            anyhow::anyhow!(
+                "FAIL_CLOSED: arquivo de semente de assinatura '{}' contém UTF-8 inválido: {err}",
+                path.display()
+            )
+        })?;
         Self::from_hex(&content)
     }
 
