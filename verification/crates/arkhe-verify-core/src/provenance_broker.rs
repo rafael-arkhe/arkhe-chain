@@ -25,12 +25,14 @@ pub const MAX_SOURCE_BYTES: usize = 1_048_576;
 pub const MAX_REPRESENTATION_BYTES: usize = 1_048_576;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostPin {
     pub authority: String,
     pub public_key_hex: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostEvaluation {
     pub host_audit: Value,
     pub agent_payload: Value,
@@ -747,4 +749,26 @@ pub fn decide(data: &Value) -> Value {
         "snapshot": snapshot,
         "delivery": delivery,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unknown_fields_on_host_pin_and_evaluation() {
+        let pin_json = json!({
+            "authority": "arkhe.local",
+            "public_key_hex": "00".repeat(32),
+            "campo_desconhecido": true,
+        });
+        assert!(serde_json::from_value::<HostPin>(pin_json).is_err());
+
+        let eval_json = json!({
+            "host_audit": {},
+            "agent_payload": {},
+            "campo_desconhecido": true,
+        });
+        assert!(serde_json::from_value::<HostEvaluation>(eval_json).is_err());
+    }
 }
