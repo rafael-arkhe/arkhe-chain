@@ -126,14 +126,20 @@ if TORCH_AVAILABLE:  # pragma: no cover
         ):
             if not TORCH_AVAILABLE:
                 raise ImportError("PyTorch é necessário. `pip install 'arkhe-rf[ml]'`")
-            if seed is not None:
-                torch.manual_seed(seed)
+            self._seed = seed
             self._rng = np.random.default_rng(seed)
             self.device = device
             self.sigma = float(sigma)
-            self.model = MultiModalAutoencoder(rf_dim=rf_dim, elf_dim=elf_dim, latent_dim=latent_dim).to(
-                device
-            )
+            if seed is not None:
+                with torch.random.fork_rng(devices=[]):
+                    torch.manual_seed(seed)
+                    self.model = MultiModalAutoencoder(
+                        rf_dim=rf_dim, elf_dim=elf_dim, latent_dim=latent_dim
+                    ).to(device)
+            else:
+                self.model = MultiModalAutoencoder(rf_dim=rf_dim, elf_dim=elf_dim, latent_dim=latent_dim).to(
+                    device
+                )
             self.rf_dim, self.elf_dim = rf_dim, elf_dim
             self.rf_mean = np.zeros(rf_dim, dtype=np.float64)
             self.rf_std = np.ones(rf_dim, dtype=np.float64)
@@ -195,6 +201,7 @@ if TORCH_AVAILABLE:  # pragma: no cover
                 lr=lr,
                 verbose=verbose,
                 rng=self._rng,
+                seed=self._seed,
             )
             # Distribuição do erro em validação (operacão normal real de teste).
             t_va = self._standardize(rf[va_idx], elf[va_idx])
@@ -271,39 +278,61 @@ if TORCH_AVAILABLE:  # pragma: no cover
         dispositivo do modelo. Retorna histórico {epoch: loss}.
         """
         device = next(model.parameters()).device
-        t_rf_all = (
-            rf.to(device=device, dtype=torch.float32)
-            if isinstance(rf, torch.Tensor)
-            else torch.from_numpy(np.asarray(rf, dtype=np.float32)).to(device)
-        )
-        t_elf_all = (
-            elf.to(device=device, dtype=torch.float32)
-            if isinstance(elf, torch.Tensor)
-            else torch.from_numpy(np.asarray(elf, dtype=np.float32)).to(device)
-        )
-        n = len(t_rf_all)
-        local_rng = rng if rng is not None else np.random.default_rng(seed)
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-        history: dict[int, float] = {}
-        n_batches = max(1, int(np.ceil(n / batch_size)))
+        if isinstance(rf, torch.Tensor):
+            rf_t = (
+                rf
+                if (rf.device == device and rf.dtype == torch.float32)
+                else rf.to(device=device, dtype=torch.float32)
+            )
+        else:
+            rf_t = torch.from_numpy(np.asarray(rf, dtype=np.float32)).to(device)
+        if isinstance(elf, torch.Tensor):
+            elf_t = (
+                elf
+                if (elf.device == device and elf.dtype == torch.float32)
+                else elf.to(device=device, dtype=torch.float32)
+            )
+        else:
+            elf_t = torch.from_numpy(np.asarray(elf, dtype=np.float32)).to(device)
+
+        n = rf_t.shape[0]
         model.train()
-        for epoch in range(1, int(epochs) + 1):
-            perm = torch.as_tensor(local_rng.permutation(n), dtype=torch.long, device=device)
-            losses = []
+        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+        generator = torch.Generator(device=device)
+        if rng is not None:
+            generator.manual_seed(int(rng.integers(0, 2**63 - 1)))
+        elif seed is not None:
+            generator.manual_seed(seed)
+
+        n_epochs = int(epochs)
+        n_batches = max(1, int(np.ceil(n / batch_size)))
+        epoch_means: list[torch.Tensor] = []
+
+        for _ in range(1, n_epochs + 1):
+            perm = torch.randperm(n, generator=generator, device=device)
+            epoch_loss = torch.zeros((), device=device, dtype=torch.float32)
+            batches_run = 0
             for b in range(n_batches):
                 idx = perm[b * batch_size : (b + 1) * batch_size]
                 if idx.numel() == 0:
                     continue
-                t_rf = t_rf_all[idx]
-                t_elf = t_elf_all[idx]
-                optimizer.zero_grad()
+                t_rf = rf_t[idx]
+                t_elf = elf_t[idx]
+                optimizer.zero_grad(set_to_none=True)
                 loss = model.reconstruction_loss(t_rf, t_elf)
                 loss.backward()
                 optimizer.step()
-                losses.append(float(loss.detach().cpu().item()))
-            history[epoch] = float(np.mean(losses))
-            if verbose and epoch % (epochs // 10 or 1) == 0:
-                print(f"epoch {epoch}/{epochs} loss {history[epoch]:.6f}")
+                epoch_loss = epoch_loss + loss.detach()
+                batches_run += 1
+            epoch_means.append(epoch_loss / max(1, batches_run))
+
+        mean_values = torch.stack(epoch_means).cpu().tolist() if epoch_means else []
+        history: dict[int, float] = {epoch: float(val) for epoch, val in enumerate(mean_values, start=1)}
+        if verbose:
+            step = max(1, n_epochs // 10)
+            for epoch in range(1, n_epochs + 1):
+                if epoch % step == 0:
+                    print(f"epoch {epoch}/{n_epochs} loss {history[epoch]:.6f}")
         return history
 
 
