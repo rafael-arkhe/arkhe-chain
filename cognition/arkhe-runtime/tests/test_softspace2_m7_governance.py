@@ -753,3 +753,63 @@ def test_m7_receipt_digest_enforces_utf8_nfc_jcs_and_rejects_non_finite_and_nfc_
     assert nfc_key != nfd_key
     with pytest.raises(ExperimentContractError):
         _compute_m7_receipt_digest({nfc_key: 1, nfd_key: 2})
+
+
+def test_softspace2_scoped_manifest_matches_repository_state() -> None:
+    """Teste consumidor obrigatório (`SS-I18`/`SS-I19`): valida que
+    `docs/contracts/SOFTSPACE2-MANIFEST.sha256` corresponde exatamente aos 10 arquivos
+    de `SOFTSPACE2_SCOPED_FILES` no estado atual do repositório.
+
+    Falha imediatamente ao rodar `pytest cognition/arkhe-runtime/tests/` com instrução
+    explícita de resselagem caso qualquer arquivo escopado (ex.: `episodic_memory.py`)
+    sofra drift silencioso.
+    """
+    import json
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[3]
+    source_manifest_script = repo_root / "scripts" / "source_manifest.py"
+    manifest_path = repo_root / "docs" / "contracts" / "SOFTSPACE2-MANIFEST.sha256"
+
+    assert source_manifest_script.is_file(), f"Script canônico ausente: {source_manifest_script}"
+    assert manifest_path.is_file(), (
+        "Manifesto escopado ausente: docs/contracts/SOFTSPACE2-MANIFEST.sha256. "
+        "Execute: python3 scripts/source_manifest.py --scope softspace2 --write"
+    )
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(source_manifest_script),
+            "--scope",
+            "softspace2",
+            "--emit-metadata",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        pytest.fail(
+            "Drift detectado em docs/contracts/SOFTSPACE2-MANIFEST.sha256 "
+            f"(exit={proc.returncode}): {detail}\n"
+            "Resselar o manifesto escopado executando:\n"
+            "  python3 scripts/source_manifest.py --scope softspace2 --write"
+        )
+
+    metadata = json.loads(proc.stdout)
+    assert metadata["signature_label"] == CryptoSignatureLabel.CLASSICAL_ED25519.value
+    assert metadata["algorithm"] == "ed25519"
+    assert metadata["claimed_pqc"] is False
+    assert metadata["manifest_digest_sha256"] == _sha256_hex(manifest_path.read_bytes())
+
+    manifest_entries = [
+        line for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    assert len(manifest_entries) == 10, (
+        f"SOFTSPACE2-MANIFEST.sha256 deve conter exatamente 10 arquivos escopados, "
+        f"encontrados: {len(manifest_entries)}"
+    )
