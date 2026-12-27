@@ -16,6 +16,10 @@ pub const DEFAULT_DEPTH_MAX_AGE_NS: u64 = DEFAULT_VISION_STALE_THRESHOLD_NS;
 /// Proporção máxima tolerada de pixels inválidos em um `DepthFrame` (50%).
 pub const MAX_INVALID_DEPTH_RATIO: f64 = 0.50;
 
+/// Aresta mínima permitida para downsampling por voxel em metros (0,1 mm),
+/// prevenindo explosão de grade e saturação de índices `i32` em `VoxelKey`.
+pub const MIN_VOXEL_SIZE_M: f32 = 1e-4;
+
 /// Parâmetros intrínsecos pinhole para reprojeção 2D -> 3D de mapas de profundidade.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DepthIntrinsics {
@@ -65,7 +69,7 @@ pub struct DepthFilterConfig {
     pub z_min_m: f32,
     /// Profundidade máxima válida em metros (`z_max > z_min`).
     pub z_max_m: f32,
-    /// Aresta cúbica do voxel de downsampling em metros (`> 0`).
+    /// Aresta cúbica do voxel de downsampling em metros (`>= MIN_VOXEL_SIZE_M`).
     pub voxel_size_m: f32,
     /// Idade máxima tolerada do quadro de profundidade (ns).
     pub max_age_ns: u64,
@@ -159,8 +163,30 @@ pub struct DepthCloudSummary {
     pub valid_pixels: u32,
     pub invalid_pixels: u32,
     pub point_count: u32,
+    /// Distância euclidiana (em metros) do ponto 3D mais próximo à origem da câmera.
+    ///
+    /// Contrato finito e fail-closed: assume `0.0` finito quando `point_count == 0`
+    /// (nunca `f32::INFINITY` nem `f32::NAN`), preservando o layout lock-free de
+    /// `DEPTH_CLOUD_SUMMARY_WORDS` (7 palavras `u64`). Consumidores que precisam
+    /// distinguir nuvem vazia de distância medida devem usar [`Self::has_points`]
+    /// ou [`Self::nearest_point_m_checked`].
     pub nearest_point_m: f32,
     pub centroid_m: [f32; 3],
+}
+
+impl DepthCloudSummary {
+    /// Retorna `true` quando o resumo contém ao menos um ponto 3D (`point_count > 0`).
+    #[inline]
+    pub const fn has_points(&self) -> bool {
+        self.point_count > 0
+    }
+
+    /// Retorna a distância do ponto mais próximo em metros quando há pontos válidos
+    /// (`point_count > 0`) e o valor é finito; caso contrário retorna `None`.
+    #[inline]
+    pub fn nearest_point_m_checked(&self) -> Option<f32> {
+        (self.has_points() && self.nearest_point_m.is_finite()).then_some(self.nearest_point_m)
+    }
 }
 
 impl PointCloud3D {
