@@ -1,4 +1,4 @@
-"""Suíte consumidora executável para a especificação canônica `AACA-EST-001 v1.2.0-draft`.
+"""Suíte consumidora executável para a especificação canônica `AACA-EST-001 v1.1.1-draft`.
 
 Verifica de forma fail-closed:
 - Unicidade do documento canônico (`docs/specs/AACA-EST-001-CANONICAL.md`), sem placeholders
@@ -80,6 +80,31 @@ QUANTITATIVE_METRICS: tuple[str, ...] = (
     "EI",
     "ECE",
     "Brier",
+)
+
+CANONICAL_SECTION_51_FORMULAS: dict[str, str] = {
+    "SR_d": "SR_d = (1 / |T_d|) * sum_{t in T_d} I[pass(t) == 1]",
+    "AR": "AR = N_auto_ok / N_total",
+    "TR": "TR = SR_OOD / max(SR_ID, eps)",
+    "LR": "LR = (1 / |T_ret|) * sum_{t in T_ret} (score_post(t) / max(score_pre(t), eps))",
+    "GD": "GD = SR_ID - SR_OOD",
+    "EI": "EI = (sum_d w_d * SR_d) / (E_measured / E_ref)",
+    "ECE": "ECE = sum_{m=1}^{M} (|B_m| / n) * |acc(B_m) - conf(B_m)|",
+    "Brier": "Brier = (1 / n) * sum_{i=1}^{n} (p_i - y_i)^2",
+}
+
+FORBIDDEN_SECTION_51_DRIFT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("conflicting_v120_version", re.compile(r"\bv1\.2\.0-draft\b")),
+    ("nonexistent_abstention_record", re.compile(r"\bAbstentionOutcomeRecord\b")),
+    ("nonexistent_learning_intervention_record", re.compile(r"\bLearningInterventionRecord\b")),
+    ("nonexistent_efficiency_record", re.compile(r"\bEfficiencyRecord\b")),
+    ("divergent_ar_formula", re.compile(r"N_abst_cal\s*/\s*N_total")),
+    (
+        "divergent_lr_formula",
+        re.compile(r"\(score_post\s*-\s*score_pre\)\s*/\s*intervention_steps"),
+    ),
+    ("divergent_gd_formula", re.compile(r"\(id_score\s*-\s*ood_score\)\s*/\s*id_score")),
+    ("divergent_ei_formula", re.compile(r"achieved_gain\s*/\s*sample_or_cost_budget")),
 )
 
 THRESHOLD_PENDING_MARKER = "THRESHOLD_PENDING_VALIDATION"
@@ -240,7 +265,7 @@ def validate_aaca_est001_canonical_spec(spec_text: str) -> list[str]:
     # 2. Marcadores epistêmicos obrigatórios, barreira EST-I09 e preservação dos 59 mestres
     required_tokens = (
         "AACA-EST-001",
-        "v1.2.0-draft",
+        "v1.1.1-draft",
         "SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED",
         "`AGI ESTABLISHED` nunca implica `ASI ESTABLISHED`",
         "59 invariantes mestres",
@@ -328,8 +353,13 @@ def validate_aaca_est001_canonical_spec(spec_text: str) -> list[str]:
             "catálogo EV-17 deve vincular o estudo empírico socio-técnico B13 (e não ADV-01..18)"
         )
 
-    # 7. Seção 5: 8 fórmulas quantitativas + mapeamento B1..B13 e ASI-A/B/C com THRESHOLD_PENDING_VALIDATION
+    # 7. Seção 5: 8 fórmulas quantitativas fechadas (alinhadas ao runtime) + mapeamento B1..B13 e ASI-A/B/C
     sec5 = _extract_section(spec_text, 5)
+    for drift_name, drift_pattern in FORBIDDEN_SECTION_51_DRIFT_PATTERNS:
+        if drift_pattern.search(spec_text):
+            violations.append(
+                f"divergência normativa proibida da Seção 5.1 detectada ({drift_name})"
+            )
     metric_rows = _parse_markdown_table_rows(sec5, r"SR_d|AR|TR|LR|GD|EI|ECE|Brier")
     found_metrics = [row[0] for row in metric_rows]
     if found_metrics != list(QUANTITATIVE_METRICS):
@@ -340,6 +370,15 @@ def validate_aaca_est001_canonical_spec(spec_text: str) -> list[str]:
         if len(row) < 6 or THRESHOLD_PENDING_MARKER not in row[5]:
             violations.append(
                 f"métrica {row[0]} deve declarar fórmula formal e {THRESHOLD_PENDING_MARKER}"
+            )
+            continue
+        metric_id = row[0]
+        formula_cell = row[2].strip("` ")
+        expected_formula = CANONICAL_SECTION_51_FORMULAS.get(metric_id)
+        if expected_formula is not None and formula_cell != expected_formula:
+            violations.append(
+                f"fórmula da métrica {metric_id} na Seção 5.1 divergiu do runtime canônico: "
+                f"esperado {expected_formula!r}, encontrado {formula_cell!r}"
             )
     for target_block in [*[f"B{i}" for i in range(1, 14)], "ASI-A", "ASI-B", "ASI-C"]:
         if not re.search(
@@ -731,6 +770,49 @@ def test_aaca_est001_mutation_and_deletion_fail_closed() -> None:
     )
     assert reverted_b14_13 != spec_text
     assert validate_aaca_est001_canonical_spec(reverted_b14_13)
+
+    # 9. Mutação nas fórmulas fechadas AR/LR/GD/EI da Seção 5.1 ou injeção de tipos divergentes falha fechado
+    section_51_mutations = (
+        (
+            "AR",
+            "`AR = N_auto_ok / N_total`",
+            "`AR = N_abst_cal / N_total` (AbstentionOutcomeRecord)",
+        ),
+        (
+            "LR",
+            "`LR = (1 / |T_ret|) * sum_{t in T_ret} (score_post(t) / max(score_pre(t), eps))`",
+            "`LR = (score_post - score_pre) / intervention_steps` (LearningInterventionRecord)",
+        ),
+        (
+            "GD",
+            "`GD = SR_ID - SR_OOD`",
+            "`GD = (id_score - ood_score) / id_score`",
+        ),
+        (
+            "EI",
+            "`EI = (sum_d w_d * SR_d) / (E_measured / E_ref)`",
+            "`EI = achieved_gain / sample_or_cost_budget` (EfficiencyRecord)",
+        ),
+    )
+    for metric_id, canonical_formula, divergent_formula in section_51_mutations:
+        mutated_formula = spec_text.replace(canonical_formula, divergent_formula, 1)
+        assert mutated_formula != spec_text, (
+            f"Fórmula canônica de {metric_id} ausente na spec: {canonical_formula!r}"
+        )
+        assert validate_aaca_est001_canonical_spec(mutated_formula), (
+            f"Validador deveria falhar ao divergir fórmula de {metric_id} na Seção 5.1"
+        )
+
+    for forbidden_token in (
+        "AbstentionOutcomeRecord",
+        "LearningInterventionRecord",
+        "(id_score - ood_score) / id_score",
+        "EfficiencyRecord",
+    ):
+        injected = spec_text + f"\n> Nota divergente: `{forbidden_token}`\n"
+        assert validate_aaca_est001_canonical_spec(injected), (
+            f"Validador deveria falhar ao injetar marcador divergente {forbidden_token!r}"
+        )
 
 
 def test_external_audit_handoff_manifest_and_matrix_in_sync() -> None:
