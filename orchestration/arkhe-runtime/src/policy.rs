@@ -297,11 +297,102 @@ impl TrustStoreLoadOptions {
     }
 }
 
+fn current_unix_timestamp() -> Result<i64, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "system clock before unix epoch".to_string())?
+        .as_secs();
+    i64::try_from(now).map_err(|_| "system clock overflow".to_string())
+}
+
+fn resolve_now(explicit: Option<i64>) -> Result<i64, String> {
+    match explicit {
+        Some(ts) => Ok(ts),
+        None => current_unix_timestamp(),
+    }
+}
+
+/// Decodifica uma chave pública Ed25519 em hexadecimal (64 caracteres) com validação estrita.
+pub fn decode_hex_verifying_key(
+    key_id: &str,
+    hex_key: &str,
+    label: &str,
+) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(hex_key.trim())
+        .map_err(|_| format!("{label}: invalid hex verifying key for key_id {key_id:?}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label}: verifying key for key_id {key_id:?} must be 32 bytes"))
+}
+
+fn decode_json_public_key(
+    key_id: &str,
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<[u8; 32], String> {
+    if let Some(hex_str) = value.as_str() {
+        return decode_hex_verifying_key(key_id, hex_str, label);
+    }
+    if let Some(arr) = value.as_array() {
+        if arr.len() != 32 {
+            return Err(format!(
+                "{label}: verifying key array for key_id {key_id:?} must have 32 bytes"
+            ));
+        }
+        let mut out = [0u8; 32];
+        for (idx, item) in arr.iter().enumerate() {
+            let byte = item
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or_else(|| {
+                    format!("{label}: invalid byte at index {idx} for key_id {key_id:?}")
+                })?;
+            out[idx] = byte;
+        }
+        return Ok(out);
+    }
+    Err(format!(
+        "{label}: verifying key for key_id {key_id:?} must be 64-char hex string or 32-byte array"
+    ))
+}
+
+fn parse_optional_u64_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    label: &str,
+) -> Result<Option<u64>, String> {
+    match obj.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("{label}: field {field:?} must be a non-negative integer"))
+            .map(Some),
+    }
+}
+
+fn parse_optional_i64_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    label: &str,
+) -> Result<Option<i64>, String> {
+    match obj.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| format!("{label}: field {field:?} must be a signed integer"))
+            .map(Some),
+    }
+}
+
 /// Constrói um [`TrustStore`] a partir de âncoras Ed25519 normalizadas e metadados de frescor.
+///
+/// Aplica `with_revocation_epoch`, `with_min_revocation_epoch` e `with_snapshot_ttl` e, em
+/// [`TrustStoreLoadMode::Production`], rejeita fail-closed configurações sem
+/// `snapshot_ttl_seconds > 0` ou reprovadas em [`TrustStore::check_freshness`].
 pub fn build_trust_store_from_anchors(
     label: &str,
     anchors: Vec<TrustStoreAnchorInput>,
-    _freshness: TrustStoreFreshness,
+    freshness: TrustStoreFreshness,
     options: TrustStoreLoadOptions,
 ) -> Result<TrustStore, String> {
     if anchors.is_empty() && !options.allow_empty {
@@ -315,6 +406,66 @@ pub fn build_trust_store_from_anchors(
             .insert(anchor.key_id, anchor.public_key)
             .map_err(|e| format!("{label}: trust store rejected anchor: {e:?}"))?;
     }
+
+    let revocation_epoch = freshness.revocation_epoch.unwrap_or(0);
+    let min_revocation_epoch = freshness
+        .min_revocation_epoch
+        .unwrap_or(0)
+        .max(options.min_revocation_epoch_override.unwrap_or(0));
+    let effective_ttl = match (
+        freshness.snapshot_ttl_seconds,
+        options.snapshot_ttl_seconds_override,
+    ) {
+        (Some(0), _) | (_, Some(0)) => Some(0),
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+
+    store = store.with_revocation_epoch(revocation_epoch);
+    if min_revocation_epoch > 0 {
+        store = store.with_min_revocation_epoch(min_revocation_epoch);
+    }
+
+    match effective_ttl {
+        Some(0) => {
+            if options.mode == TrustStoreLoadMode::Production {
+                return Err(format!(
+                    "{label}: FAIL_CLOSED snapshot_ttl_seconds must be > 0 in production mode"
+                ));
+            }
+            if let Some(fetched_at) = freshness.snapshot_fetched_at {
+                store = store.with_snapshot_ttl(fetched_at, 0);
+            }
+        }
+        Some(ttl) => {
+            let fetched_at = match freshness.snapshot_fetched_at {
+                Some(ts) => ts,
+                None => resolve_now(options.now)?,
+            };
+            store = store.with_snapshot_ttl(fetched_at, ttl);
+        }
+        None => {
+            if options.mode == TrustStoreLoadMode::Production {
+                return Err(format!(
+                    "{label}: FAIL_CLOSED snapshot_ttl_seconds > 0 is required in production mode"
+                ));
+            }
+            if let Some(fetched_at) = freshness.snapshot_fetched_at {
+                store.set_snapshot_fetched_at(fetched_at);
+            }
+        }
+    }
+
+    if options.mode == TrustStoreLoadMode::Production {
+        let now = resolve_now(options.now)?;
+        store.check_freshness(min_revocation_epoch, now).map_err(|e| {
+            format!(
+                "{label}: FAIL_CLOSED trust store freshness check failed (revocation_epoch={revocation_epoch}, min_revocation_epoch={min_revocation_epoch}, ttl={effective_ttl:?}, err={e:?})"
+            )
+        })?;
+    }
+
     Ok(store)
 }
 
@@ -322,31 +473,115 @@ pub fn build_trust_store_from_anchors(
 /// as opções de frescor informadas.
 pub fn parse_trust_store_json_with_options(
     raw: &str,
-    _options: TrustStoreLoadOptions,
+    options: TrustStoreLoadOptions,
 ) -> Result<TrustStore, String> {
-    parse_trust_store_json(raw)
+    const LABEL: &str = "trust_store";
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid trust store JSON: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "invalid trust store JSON: expected top-level JSON object".to_string())?;
+
+    let is_structured = obj.contains_key("keys")
+        || obj.contains_key("anchors")
+        || obj.contains_key("revocation_epoch")
+        || obj.contains_key("min_revocation_epoch")
+        || obj.contains_key("snapshot_ttl_seconds")
+        || obj.contains_key("snapshot_fetched_at")
+        || obj.contains_key("snapshot_issued_at")
+        || obj.contains_key("version");
+
+    if !is_structured {
+        let keys: BTreeMap<String, String> =
+            serde_json::from_value(value).map_err(|e| format!("invalid trust store JSON: {e}"))?;
+        let mut anchors = Vec::with_capacity(keys.len());
+        for (key_id, hex_key) in keys {
+            let public_key = decode_hex_verifying_key(&key_id, &hex_key, LABEL)?;
+            anchors.push(TrustStoreAnchorInput { key_id, public_key });
+        }
+        return build_trust_store_from_anchors(
+            LABEL,
+            anchors,
+            TrustStoreFreshness::default(),
+            options,
+        );
+    }
+
+    let snapshot_fetched_at = match parse_optional_i64_field(obj, "snapshot_fetched_at", LABEL)? {
+        Some(ts) => Some(ts),
+        None => parse_optional_i64_field(obj, "snapshot_issued_at", LABEL)?,
+    };
+    let freshness = TrustStoreFreshness {
+        revocation_epoch: parse_optional_u64_field(obj, "revocation_epoch", LABEL)?,
+        min_revocation_epoch: parse_optional_u64_field(obj, "min_revocation_epoch", LABEL)?,
+        snapshot_ttl_seconds: parse_optional_u64_field(obj, "snapshot_ttl_seconds", LABEL)?,
+        snapshot_fetched_at,
+    };
+
+    let keys_value = obj
+        .get("keys")
+        .or_else(|| obj.get("anchors"))
+        .ok_or_else(|| {
+            "invalid trust store JSON: structured payload must include \"keys\" or \"anchors\""
+                .to_string()
+        })?;
+
+    let mut anchors = Vec::new();
+    match keys_value {
+        serde_json::Value::Object(map) => {
+            for (key_id, key_val) in map {
+                let public_key = decode_json_public_key(key_id, key_val, LABEL)?;
+                anchors.push(TrustStoreAnchorInput {
+                    key_id: key_id.clone(),
+                    public_key,
+                });
+            }
+        }
+        serde_json::Value::Array(entries) => {
+            for (idx, entry) in entries.iter().enumerate() {
+                let entry_obj = entry
+                    .as_object()
+                    .ok_or_else(|| format!("{LABEL}: key entry #{idx} must be a JSON object"))?;
+                if let Some(active) = entry_obj.get("active") {
+                    let is_active = active.as_bool().ok_or_else(|| {
+                        format!("{LABEL}: key entry #{idx} field \"active\" must be boolean")
+                    })?;
+                    if !is_active {
+                        continue;
+                    }
+                }
+                let key_id = entry_obj
+                    .get("key_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("{LABEL}: key entry #{idx} missing string \"key_id\""))?
+                    .to_string();
+                let key_field = entry_obj
+                    .get("public_key_hex")
+                    .or_else(|| entry_obj.get("public_key"))
+                    .ok_or_else(|| {
+                        format!(
+                            "{LABEL}: key entry #{idx} ({key_id:?}) missing \"public_key_hex\" or \"public_key\""
+                        )
+                    })?;
+                let public_key = decode_json_public_key(&key_id, key_field, LABEL)?;
+                anchors.push(TrustStoreAnchorInput { key_id, public_key });
+            }
+        }
+        _ => {
+            return Err(
+                "invalid trust store JSON: \"keys\"/\"anchors\" must be a JSON object or array"
+                    .to_string(),
+            );
+        }
+    }
+
+    build_trust_store_from_anchors(LABEL, anchors, freshness, options)
 }
 
-/// Parse a JSON map `{ "<key_id>": "<64-hex-ed25519-verifying-key>" }` into a [`TrustStore`].
-/// Fails closed if the map is empty or any key is malformed.
+/// Analisa um JSON de Trust Store (mapa plano legado ou Trust Registry v2) em modo compatível.
+/// Falha fechada quando o conjunto de chaves é vazio ou contém chave malformada.
 pub fn parse_trust_store_json(raw: &str) -> Result<TrustStore, String> {
-    let keys: BTreeMap<String, String> =
-        serde_json::from_str(raw).map_err(|e| format!("invalid trust store JSON: {e}"))?;
-    if keys.is_empty() {
-        return Err("trust store must contain at least one verifying key".into());
-    }
-    let mut store = TrustStore::new();
-    for (key_id, hex_key) in keys {
-        let bytes = hex::decode(hex_key.trim())
-            .map_err(|_| format!("invalid hex verifying key for key_id {key_id:?}"))?;
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| format!("verifying key for key_id {key_id:?} must be 32 bytes"))?;
-        store
-            .insert(key_id, arr)
-            .map_err(|e| format!("trust store rejected anchor: {e:?}"))?;
-    }
-    Ok(store)
+    parse_trust_store_json_with_options(raw, TrustStoreLoadOptions::compat())
 }
 
 fn read_env_json(path_var: &str, inline_var: &str) -> Result<Option<String>, String> {
@@ -368,13 +603,17 @@ fn read_env_json(path_var: &str, inline_var: &str) -> Result<Option<String>, Str
 /// Load and verify the production signed policy bundle, deployment trust store,
 /// rollback floor, and optional authenticated policy profile from environment variables:
 /// - `ARKHE_TRUST_STORE_PATH` or `ARKHE_TRUST_STORE_JSON` (required, non-empty)
+/// - `ARKHE_TRUST_MIN_REVOCATION_EPOCH` (optional `u64`, monotonic floor)
+/// - `ARKHE_TRUST_SNAPSHOT_TTL_SECONDS` (required `> 0` unless provided in Trust Registry v2 JSON)
 /// - `ARKHE_POLICY_BUNDLE_PATH` or `ARKHE_POLICY_BUNDLE_JSON` (required, signed)
 /// - `ARKHE_POLICY_MIN_VERSION` (optional `u64`, defaults to `1`)
 /// - `ARKHE_AUTH_POLICY_CONTEXT_PATH` or `ARKHE_AUTH_POLICY_CONTEXT_JSON` (optional)
 pub fn load_runtime_policy_from_env() -> Result<(RuntimePolicyResolver, PolicyBinding), String> {
+    let now = current_unix_timestamp()?;
     let trust_raw = read_env_json("ARKHE_TRUST_STORE_PATH", "ARKHE_TRUST_STORE_JSON")?
         .ok_or("ARKHE_TRUST_STORE_PATH or ARKHE_TRUST_STORE_JSON is required")?;
-    let trust_store = parse_trust_store_json(&trust_raw)?;
+    let trust_opts = TrustStoreLoadOptions::production_from_env()?.with_now(now);
+    let trust_store = parse_trust_store_json_with_options(&trust_raw, trust_opts)?;
 
     let bundle_raw = read_env_json("ARKHE_POLICY_BUNDLE_PATH", "ARKHE_POLICY_BUNDLE_JSON")?
         .ok_or("ARKHE_POLICY_BUNDLE_PATH or ARKHE_POLICY_BUNDLE_JSON is required")?;
@@ -400,12 +639,6 @@ pub fn load_runtime_policy_from_env() -> Result<(RuntimePolicyResolver, PolicyBi
         }
         None => None,
     };
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock before unix epoch".to_string())?
-        .as_secs();
-    let now = i64::try_from(now).map_err(|_| "system clock overflow".to_string())?;
 
     RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, min_version, auth_ctx, now)
 }
@@ -564,5 +797,78 @@ mod tests {
         assert_eq!(key.to_bytes(), [0x42u8; 32]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_trust_store_json_propagates_v2_freshness_and_enforces_production_fail_closed() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let inactive_signer = SigningKey::from_bytes(&[8u8; 32]);
+        let pubkey_hex = hex::encode(signer.verifying_key().to_bytes());
+        let pubkey_bytes = signer.verifying_key().to_bytes();
+        let now = 1_750_000_000i64;
+
+        // 1. Formato legado plano aceito em modo compatível, rejeitado sem TTL em produção.
+        let flat = serde_json::json!({ "gov-1": pubkey_hex }).to_string();
+        let compat_store = parse_trust_store_json(&flat).expect("legacy flat map in compat mode");
+        assert!(compat_store.get("gov-1").is_some());
+        assert!(
+            parse_trust_store_json_with_options(&flat, TrustStoreLoadOptions::production(now))
+                .is_err()
+        );
+
+        // 2. Variáveis de ambiente dedicadas e rejeição fail-closed de valores inválidos.
+        assert!(
+            TrustStoreLoadOptions::from_env_with(TrustStoreLoadMode::Production, |k| {
+                (k == ENV_TRUST_MIN_REVOCATION_EPOCH).then(|| "not-a-number".to_string())
+            })
+            .is_err()
+        );
+        let env_opts =
+            TrustStoreLoadOptions::from_env_with(TrustStoreLoadMode::Production, |k| match k {
+                ENV_TRUST_MIN_REVOCATION_EPOCH => Some("2".to_string()),
+                ENV_TRUST_SNAPSHOT_TTL_SECONDS => Some("300".to_string()),
+                _ => None,
+            })
+            .expect("valid env options")
+            .with_now(now);
+        assert_eq!(env_opts.min_revocation_epoch_override, Some(2));
+        assert_eq!(env_opts.snapshot_ttl_seconds_override, Some(300));
+
+        // 3. Payload Trust Registry v2 (chaves como array com `active: false` ignorada e `snapshot_issued_at`).
+        let v2_payload = serde_json::json!({
+            "version": 2,
+            "registry_id": "arkhe-main",
+            "revocation_epoch": 3,
+            "snapshot_issued_at": now - 15,
+            "snapshot_ttl_seconds": 600,
+            "keys": [
+                {
+                    "key_id": "gov-active",
+                    "public_key": pubkey_bytes,
+                    "active": true
+                },
+                {
+                    "key_id": "gov-revoked",
+                    "public_key": inactive_signer.verifying_key().to_bytes(),
+                    "active": false
+                }
+            ]
+        })
+        .to_string();
+        let v2_store = parse_trust_store_json_with_options(&v2_payload, env_opts)
+            .expect("fresh Trust Registry v2 payload must load in production");
+        assert!(v2_store.get("gov-active").is_some());
+        assert!(v2_store.get("gov-revoked").is_none());
+        assert_eq!(v2_store.revocation_epoch(), 3);
+        assert_eq!(v2_store.min_revocation_epoch(), 2);
+        // TTL efetivo aplica o menor teto entre payload (600) e override de ambiente (300).
+        assert_eq!(v2_store.snapshot_ttl_seconds(), 300);
+        assert_eq!(v2_store.snapshot_fetched_at(), Some(now - 15));
+        assert!(v2_store.check_freshness(2, now).is_ok());
+        assert!(v2_store.check_freshness(2, now + 300).is_err());
+
+        // 4. TTL = 0 rejeitado fail-closed em produção.
+        let zero_ttl = env_opts.with_snapshot_ttl_seconds(0);
+        assert!(parse_trust_store_json_with_options(&v2_payload, zero_ttl).is_err());
     }
 }
