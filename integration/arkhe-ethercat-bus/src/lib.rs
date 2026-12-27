@@ -7,6 +7,7 @@ pub use arkhe_ethercat_types::{actuators, barrier, cia402, ipc, sdo, telemetry};
 
 pub mod daemon;
 pub mod master;
+pub mod mcap_export;
 pub mod ring;
 pub mod safety_mcu;
 
@@ -32,6 +33,17 @@ pub use ipc::{
     PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use master::{EtherCatMaster, MasterError};
+pub use mcap_export::{
+    canonical_foxglove_schemas, validate_bus_telemetry_snapshot, FoxgloveSchemaSpec,
+    McapExportError, ProprioceptiveTelemetryRecord, RecordingStats, SafetyJointLimitSnapshot,
+    SafetyPlane33DofSnapshot, TelemetryRecorder, BUS_TELEMETRY_SCHEMA_JSON,
+    CHANNEL_ID_BUS_TELEMETRY, CHANNEL_ID_PROPRIOCEPTIVE, CHANNEL_ID_SAFETY_PLANE,
+    FOXGLOVE_MESSAGE_ENCODING_JSON, FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA,
+    PROPRIOCEPTIVE_SCHEMA_JSON, SAFETY_PLANE_SCHEMA_JSON, SCHEMA_ID_BUS_TELEMETRY,
+    SCHEMA_ID_PROPRIOCEPTIVE, SCHEMA_ID_SAFETY_PLANE, SCHEMA_NAME_BUS_TELEMETRY,
+    SCHEMA_NAME_PROPRIOCEPTIVE, SCHEMA_NAME_SAFETY_PLANE, TOPIC_BUS_TELEMETRY,
+    TOPIC_PROPRIOCEPTIVE_STATE, TOPIC_SAFETY_PLANE_33DOF,
+};
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use ring::InMemoryRedundantRing;
 pub use ring::{
