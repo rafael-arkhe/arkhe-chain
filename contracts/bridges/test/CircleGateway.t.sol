@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
 import {ArkheRoyaltyGateway as CircleArkheRoyaltyGateway} from "../src/circle-gateway/ArkheRoyaltyGateway.sol";
 import {MockERC20, MockMessageTransmitter, MockTokenMessenger} from "./mocks/BridgeMocks.sol";
 
@@ -446,7 +447,7 @@ contract CircleGatewayTest is Test {
         (
             bytes32 storedReceiptId,
             bytes32 storedWorkId,
-            bytes32 storedProvenanceHash,
+            bytes32 storedProvenanceHash,,,
             bytes32 storedSourceTxHash,
             uint32 storedSourceDomain,
             bytes32 storedSourceNonce,
@@ -595,8 +596,180 @@ contract CircleGatewayTest is Test {
         );
 
         assertFalse(gateway.processedReceipts(secondReceiptId));
-        (,,,,,,, uint64 secondSettledAt) = gateway.inboundReceipts(secondReceiptId);
+        (,,,,,,,,, uint64 secondSettledAt) = gateway.inboundReceipts(secondReceiptId);
         assertEq(secondSettledAt, 0);
         assertEq(usdc.balanceOf(creator), amount);
+    }
+
+    function testTreasuryRoleUpdatesFeeAndFinalityWithinBounds() public {
+        address treasury = makeAddr("treasury");
+        bytes32 treasuryRole = gateway.TREASURY_ROLE();
+        uint256 maxAllowedFee = gateway.MAX_DEFAULT_CCTP_FEE();
+        uint32 minThreshold = gateway.MIN_CCTP_FINALITY_THRESHOLD();
+        uint32 maxThreshold = gateway.MAX_CCTP_FINALITY_THRESHOLD();
+
+        vm.prank(admin);
+        gateway.grantRole(treasuryRole, treasury);
+
+        // Unauthorized callers (non-TREASURY_ROLE) must revert.
+        vm.prank(unauthorized);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, unauthorized, treasuryRole)
+        );
+        gateway.setDefaultFeePolicy(500_000, 1000);
+
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, relayer, treasuryRole)
+        );
+        gateway.setDefaultFeePolicy(500_000, 1000);
+
+        // Fee above immutable cap must revert.
+        vm.prank(treasury);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                CircleArkheRoyaltyGateway.MaxFeeExceedsCap.selector, maxAllowedFee + 1, maxAllowedFee
+            )
+        );
+        gateway.setDefaultFeePolicy(maxAllowedFee + 1, 2000);
+
+        // Finality threshold below CCTP V2 minimum (1000) must revert.
+        vm.prank(treasury);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                CircleArkheRoyaltyGateway.InvalidFinalityThreshold.selector,
+                minThreshold - 1,
+                minThreshold,
+                maxThreshold
+            )
+        );
+        gateway.setDefaultFeePolicy(0, minThreshold - 1);
+
+        // Finality threshold above CCTP V2 maximum (2000) must revert.
+        vm.prank(treasury);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                CircleArkheRoyaltyGateway.InvalidFinalityThreshold.selector,
+                maxThreshold + 1,
+                minThreshold,
+                maxThreshold
+            )
+        );
+        gateway.setDefaultFeePolicy(0, maxThreshold + 1);
+
+        // Valid update by TREASURY_ROLE updates state, emits event, and propagates to outbound burns.
+        uint256 updatedMaxFee = 250_000;
+        uint32 updatedMinFinality = 1000;
+        vm.expectEmit(false, false, false, true, address(gateway));
+        emit CircleArkheRoyaltyGateway.TreasuryParametersUpdated(0, updatedMaxFee, 2000, updatedMinFinality);
+
+        vm.prank(treasury);
+        gateway.setDefaultFeePolicy(updatedMaxFee, updatedMinFinality);
+
+        assertEq(gateway.defaultMaxFee(), updatedMaxFee);
+        assertEq(gateway.defaultMinFinalityThreshold(), updatedMinFinality);
+
+        CircleArkheRoyaltyGateway.RoyaltySplit[] memory splits = new CircleArkheRoyaltyGateway.RoyaltySplit[](1);
+        splits[0] = CircleArkheRoyaltyGateway.RoyaltySplit({recipient: MINT_RECIPIENT, bps: 10_000});
+
+        vm.prank(licensee);
+        gateway.settleRoyaltyViaCCTP(
+            WORK_ID,
+            PROVENANCE_HASH,
+            1_000_000,
+            SOLANA_DOMAIN,
+            MINT_RECIPIENT,
+            DEST_CALLER,
+            splits,
+            keccak256("treasury-policy-nonce")
+        );
+
+        assertEq(tokenMessenger.lastMaxFee(), updatedMaxFee);
+        assertEq(tokenMessenger.lastMinFinalityThreshold(), updatedMinFinality);
+
+        // Upper boundary values (exact cap and max finality) are accepted.
+        vm.expectEmit(false, false, false, true, address(gateway));
+        emit CircleArkheRoyaltyGateway.TreasuryParametersUpdated(
+            updatedMaxFee, maxAllowedFee, updatedMinFinality, maxThreshold
+        );
+
+        vm.prank(treasury);
+        gateway.setDefaultFeePolicy(maxAllowedFee, maxThreshold);
+
+        assertEq(gateway.defaultMaxFee(), maxAllowedFee);
+        assertEq(gateway.defaultMinFinalityThreshold(), maxThreshold);
+    }
+
+    function testInboundReceiptRecordsAmountAndSplitsHashForReconciliation() public {
+        CircleArkheRoyaltyGateway.RoyaltySplit[] memory splits = new CircleArkheRoyaltyGateway.RoyaltySplit[](2);
+        splits[0] = CircleArkheRoyaltyGateway.RoyaltySplit({recipient: MINT_RECIPIENT, bps: 7000});
+        splits[1] = CircleArkheRoyaltyGateway.RoyaltySplit({recipient: DEST_CALLER, bps: 3000});
+
+        uint256 settledAmount = 4_250_000;
+        bytes32 clientNonce = keccak256("reconcile-nonce-001");
+
+        vm.prank(licensee);
+        bytes32 settlementId = gateway.settleRoyaltyViaCCTP(
+            WORK_ID, PROVENANCE_HASH, settledAmount, SOLANA_DOMAIN, MINT_RECIPIENT, DEST_CALLER, splits, clientNonce
+        );
+
+        (
+            ,
+            bytes32 outboundWorkId,
+            bytes32 outboundProvenanceHash,,
+            uint256 outboundAmount,,,,,
+            bytes32 outboundSplitsHash,
+        ) = gateway.settlements(settlementId);
+
+        assertEq(outboundAmount, settledAmount);
+        assertEq(outboundSplitsHash, keccak256(abi.encode(splits)));
+
+        bytes32 inboundNonce = keccak256("circle-cctp-v2-reconcile-nonce");
+        bytes32 sourceTxHash = keccak256("origin-burn-tx-reconcile");
+        bytes memory cctpMessage = _buildCctpV2Message(
+            SOLANA_DOMAIN,
+            inboundNonce,
+            creator,
+            outboundAmount,
+            TRUSTED_REMOTE_GATEWAY,
+            outboundWorkId,
+            outboundProvenanceHash,
+            outboundSplitsHash
+        );
+
+        vm.prank(relayer);
+        bytes32 receiptId = gateway.completeRoyaltySettlement(
+            cctpMessage,
+            _signAttestation(cctpMessage),
+            outboundWorkId,
+            outboundProvenanceHash,
+            SOLANA_DOMAIN,
+            inboundNonce,
+            sourceTxHash
+        );
+
+        (
+            bytes32 storedReceiptId,
+            bytes32 storedWorkId,
+            bytes32 storedProvenanceHash,
+            uint256 storedAmount,
+            bytes32 storedSplitsHash,
+            bytes32 storedSourceTxHash,
+            uint32 storedSourceDomain,
+            bytes32 storedSourceNonce,
+            address storedRelayer,
+            uint64 settledAt
+        ) = gateway.inboundReceipts(receiptId);
+
+        assertEq(storedReceiptId, receiptId);
+        assertEq(storedWorkId, outboundWorkId);
+        assertEq(storedProvenanceHash, outboundProvenanceHash);
+        assertEq(storedAmount, outboundAmount);
+        assertEq(storedSplitsHash, outboundSplitsHash);
+        assertEq(storedSourceTxHash, sourceTxHash);
+        assertEq(storedSourceDomain, SOLANA_DOMAIN);
+        assertEq(storedSourceNonce, inboundNonce);
+        assertEq(storedRelayer, relayer);
+        assertGt(settledAt, 0);
     }
 }

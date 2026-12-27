@@ -164,4 +164,28 @@ contract PaymentChannelTest is ZkTestHelper {
             PaymentChannel(verifyingContract).openChannel{value: 1 ether}(worker, expectedPubkeyHash);
         require(onChainChannelId == expectedChannelId, "openChannel channelId diverged from Rust SDK vector");
     }
+
+    function testUpdateChallengePeriodRejectsExcessiveLockup() public {
+        uint256 minPeriod = channelContract.MIN_CHALLENGE_PERIOD();
+        uint256 maxPeriod = channelContract.MAX_CHALLENGE_PERIOD();
+
+        vm.prank(governance);
+        vm.expectRevert(PaymentChannel.InvalidChallengePeriod.selector);
+        channelContract.updateChallengePeriod(maxPeriod + 1);
+
+        vm.prank(governance);
+        vm.expectRevert(PaymentChannel.InvalidChallengePeriod.selector);
+        channelContract.updateChallengePeriod(minPeriod - 1);
+
+        vm.expectRevert(PaymentChannel.InvalidChallengePeriod.selector);
+        new PaymentChannel(verifier, settlementVKey, governance, maxPeriod + 1);
+
+        vm.prank(governance);
+        channelContract.updateChallengePeriod(maxPeriod);
+        require(channelContract.challengePeriod() == maxPeriod, "max challenge period must be accepted");
+
+        vm.prank(governance);
+        channelContract.updateChallengePeriod(minPeriod);
+        require(channelContract.challengePeriod() == minPeriod, "min challenge period must be accepted");
+    }
 }
