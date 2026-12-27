@@ -235,6 +235,14 @@ license = "MIT OR Apache-2.0"
 layer = "verification"
 description = "Primitivas compartilhadas de verificação off-chain (ML-DSA-65, contextos FIPS 204 e tipos canônicos)"
 
+[reserved_crates.arkhe-catedral-v152]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "arkhe-monorepo/packages/arkhe-catedral-v152"
+min_rev = "87b6931d64d5a273c069992a8192d6f2accfeeb2"
+license = "MIT OR Apache-2.0"
+layer = "orchestration"
+description = "Fonte canônica única do Catedral OS v152 (invariantes espectrais I157–I160, entropia construtiva I167 com API fail-closed CatedralV152Error/try_*, undulator I194–I198, bridge Z1T, IPFS I201 e verificação Lean I200)"
+
 [reserved_crates.arkhe-observability]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "probes/arkhe-observability"
@@ -904,6 +912,7 @@ allowed_path_prefixes = [
     "docs/adr/",
     "docs/ARCHITECTURE.md",
     "architecture-registry.toml",
+    "scripts/check_adr_epistemic.py",
     "scripts/check_architecture.py",
     "scripts/check_architecture_registry.py",
     "scripts/tests/test_architecture_registry.py",
