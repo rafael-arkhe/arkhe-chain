@@ -21,10 +21,45 @@ Hermético: stdlib apenas. Selftest default.
 from __future__ import annotations
 
 import math
-import random
 from dataclasses import dataclass
 
 from . import governance_validators
+
+_U64_MASK = (1 << 64) - 1
+_XORSHIFT64STAR_MULT = 2_685_821_657_736_338_717
+_DEFAULT_SEED = 0xCACA_1234_5678
+_INV_2_53 = 9_007_199_254_740_992.0
+
+
+class Xorshift64Star:
+    """PRNG determinístico xorshift64* em paridade bit-a-bit com `arkhe-likelihood-kernel`."""
+
+    __slots__ = ("state",)
+
+    DEFAULT_SEED = _DEFAULT_SEED
+
+    def __init__(self, seed: int) -> None:
+        masked = seed & _U64_MASK
+        self.state = masked if masked != 0 else _DEFAULT_SEED
+
+    def next_u64(self) -> int:
+        x = self.state
+        x ^= (x >> 12) & _U64_MASK
+        x ^= (x << 25) & _U64_MASK
+        x ^= (x >> 27) & _U64_MASK
+        self.state = x
+        return (x * _XORSHIFT64STAR_MULT) & _U64_MASK
+
+    def unit(self) -> float:
+        return (self.next_u64() >> 11) / _INV_2_53
+
+    def gauss(self) -> float:
+        u1 = self.unit()
+        u2 = self.unit()
+        if u1 < 1e-15:
+            u1 = 1e-15
+        return math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
+
 
 ER_LOG10S2_MEAN0 = 3.80
 ER_LOG10S2_SIGMA0 = 0.05
@@ -96,42 +131,77 @@ def chi2_pvalue_1dof(ts: float) -> float:
 
 
 def norm_ppf(p: float) -> float:
-    """Quantil da normal padrão (Abramowitz & Stegun 26.2.23), clamps HEP."""
+    """Quantil da normal padrão (aproximação racional de Acklam), com clamp HEP [-8, +8]."""
+    if math.isnan(p):
+        return math.nan
     if p <= 0.0:
-        return 8.0
-    if p >= 1.0:
         return -8.0
-    a = (2.50662823884, -18.61500062529, 41.39119773534, -25.44106049637)
-    b = (-8.47351093090, 23.08336743743, -21.06224101826, 3.13082909833)
-    c = (0.3374754822726147, 0.9761690190917186, 0.1607979714918209, 0.0276438810333863)
-    d = (0.0032915721918257, 0.0002198789931803, 0.0000199943176875, 0.0000002752296141)
-    q = p - 0.5
-    if abs(q) < 0.42:
-        r = q * q
-        return (
-            q
-            * (((a[3] * r + a[2]) * r + a[1]) * r + a[0])
-            / ((((b[3] * r + b[2]) * r + b[1]) * r + b[0]) * r + 1.0)
-        )
-    rv = (1.0 - p) if p > 0.5 else p
-    if rv < 1e-300:
-        return 8.0 if p > 0.5 else -8.0
-    rv = math.sqrt(-2.0 * math.log(rv))
-    z = (((c[3] * rv + c[2]) * rv + c[1]) * rv + c[0]) / (
-        (((d[3] * rv + d[2]) * rv + d[1]) * rv + d[0]) * rv + 1.0
+    if p >= 1.0:
+        return 8.0
+
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
     )
-    return z if p > 0.5 else -z
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+
+    if p < p_low:
+        q = math.sqrt(-2.0 * math.log(p))
+        z = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    elif p <= p_high:
+        q = p - 0.5
+        r = q * q
+        z = (
+            (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5])
+            * q
+            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+        )
+    else:
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        z = -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+
+    return max(-8.0, min(8.0, z))
 
 
 def look_elsewhere_toy(events: list[Event], phi_c: float, ts_obs: float, seed: int) -> float:
-    rng = random.Random(seed)
+    rng = Xorshift64Star(seed)
     n_extreme = 0
     for _ in range(LEE_TOYS):
         toy = []
         for ev in events:
             sigma = ER_LOG10S2_SIGMA0 + 0.02 * (1.0 - phi_c)
-            mean = ER_LOG10S2_MEAN0 + ER_S1_GAIN * ev.S1c - 0.1 * (1.0 - phi_c)
-            toy.append(Event(ev.S1c, mean + sigma * rng.gauss(0.0, 1.0)))
+            mean = ER_LOG10S2_MEAN0 + ER_S1_GAIN * max(0.0, ev.S1c) - 0.1 * (1.0 - phi_c)
+            toy.append(Event(ev.S1c, mean + sigma * rng.gauss()))
         _, ll_max = profile(toy, phi_c)
         ts_t = max(0.0, -2.0 * (loglik(toy, 0.0, phi_c) - ll_max))
         if ts_t >= ts_obs:
