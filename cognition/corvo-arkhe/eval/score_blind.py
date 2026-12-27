@@ -23,6 +23,54 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+def classify_blind_accuracy(right: int, n: int) -> dict[str, object]:
+    """Classifica a acurácia do teste cego em relação ao IC 95% em torno de 0,5.
+
+    Contrato inicial (stub pré-correção): mantém o critério unilateral
+    `acc <= hi` até o commit de implementação bilateral (`lo <= acc <= hi`).
+    """
+    if n <= 0:
+        raise ValueError(f"n deve ser positivo, recebido {n}")
+    if right < 0 or right > n:
+        raise ValueError(f"right deve estar entre 0 e {n}, recebido {right}")
+
+    acc = right / n
+    # IC 95% binomial normal-aproximado em torno de 0.5
+    half = 1.96 * math.sqrt(0.25 / n)
+    lo, hi = 0.5 - half, 0.5 + half
+
+    if acc <= hi:
+        verdict = "indistinguivel_do_chute"
+        lines = [
+            "VEREDITO: indistinguivel do chute. A especificacao sobrevive",
+            "a este teste. Isto nao prova que ela e boa -- prova que voce",
+            f"nao conseguiu separar as duas pilhas com {n} itens.",
+        ]
+    elif acc <= 0.75:
+        verdict = "acima_do_chute"
+        lines = [
+            "VEREDITO: acima do chute, mas nao muito. A especificacao pega",
+            "a maior parte do estilo e escapa em algo. Os itens que voce",
+            "marcou certo como G sao onde olhar.",
+        ]
+    else:
+        verdict = "separacao_clara"
+        lines = [
+            "VEREDITO: voce separa as pilhas com facilidade. A especificacao",
+            "NAO reproduz sua voz. Veja a tabela de desvios em report.md e",
+            "os itens listados abaixo.",
+        ]
+
+    return {
+        "verdict": verdict,
+        "acc": acc,
+        "lo": lo,
+        "hi": hi,
+        "indistinguishable": verdict == "indistinguivel_do_chute",
+        "lines": lines,
+    }
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit('uso: python -I eval/score_blind.py "RGGR..."')
@@ -47,10 +95,10 @@ def main():
         else:
             false_r.append(i + 1)  # gerada, julgada real
 
-    acc = right / n
-    # IC 95% binomial normal-aproximado em torno de 0.5
-    half = 1.96 * math.sqrt(0.25 / n)
-    lo, hi = 0.5 - half, 0.5 + half
+    result = classify_blind_accuracy(right, n)
+    acc = float(result["acc"])
+    lo = float(result["lo"])
+    hi = float(result["hi"])
 
     print(f"acerto: {right}/{n} = {100 * acc:.1f}%")
     print(
@@ -58,18 +106,8 @@ def main():
         f"{100 * lo:.1f}% a {100 * hi:.1f}%"
     )
     print()
-    if acc <= hi:
-        print("VEREDITO: indistinguivel do chute. A especificacao sobrevive")
-        print("a este teste. Isto nao prova que ela e boa -- prova que voce")
-        print("nao conseguiu separar as duas pilhas com 60 itens.")
-    elif acc <= 0.75:
-        print("VEREDITO: acima do chute, mas nao muito. A especificacao pega")
-        print("a maior parte do estilo e escapa em algo. Os itens que voce")
-        print("marcou certo como G sao onde olhar.")
-    else:
-        print("VEREDITO: voce separa as pilhas com facilidade. A especificacao")
-        print("NAO reproduz sua voz. Veja a tabela de desvios em report.md e")
-        print("os itens listados abaixo.")
+    for line in result["lines"]:
+        print(line)
     print()
     print(f"falso G (suas, julgadas geradas): {len(false_g)} -> {false_g}")
     print(f"falso R (geradas, passaram por suas): {len(false_r)} -> {false_r}")
@@ -80,7 +118,7 @@ def main():
             print(f"  {i:2d}. (ver blind-test.md)")
     print()
     print("Pra registrar o resultado no honesty-note, item 18, anote:")
-    print(f"  n={n}, acerto={100 * acc:.1f}%, faixa de chute ate {100 * hi:.1f}%")
+    print(f"  n={n}, acerto={100 * acc:.1f}%, faixa de chute {100 * lo:.1f}% a {100 * hi:.1f}%")
 
     with open(os.path.join(HERE, "blind-result.json"), "w", encoding="utf-8") as fh:
         json.dump(
@@ -89,6 +127,7 @@ def main():
                 "acertos": right,
                 "acuracia": round(acc, 4),
                 "ic95_chute": [round(lo, 4), round(hi, 4)],
+                "veredito": result["verdict"],
                 "falso_g": false_g,
                 "falso_r": false_r,
                 "respostas": ans,
