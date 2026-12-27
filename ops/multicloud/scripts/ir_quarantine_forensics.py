@@ -304,9 +304,14 @@ def _resolve_effective_severity_level(
     alertname: str,
     severity: str,
     category: str,
+    tripwire: str = "",
 ) -> str:
     """Resolve o nível SEV efetivo com piso imutável SEV-1 para alertas TRACE L5 obrigatórios."""
-    if alertname in MANDATORY_L5_ALERTNAMES or category in MANDATORY_L5_CATEGORIES:
+    if (
+        alertname in MANDATORY_L5_ALERTNAMES
+        or category in MANDATORY_L5_CATEGORIES
+        or tripwire in MANDATORY_L5_TRIPWIRES
+    ):
         return "SEV-1"
     return SEVERITY_TO_SEV_LEVEL.get(severity.strip().lower(), "SEV-1")
 
@@ -752,6 +757,27 @@ def _read_forensic_json_object(
         return None
 
 
+def _check_closed_keys(
+    obj: dict[str, Any],
+    allowed_keys: frozenset[str],
+    path: str,
+    findings: list[VerificationFinding],
+) -> None:
+    """Rejeita em modo fail-closed qualquer chave desconhecida fora do schema fechado F0.1."""
+    unknown_keys = sorted(key for key in obj if key not in allowed_keys)
+    if unknown_keys:
+        findings.append(
+            VerificationFinding(
+                code=FORENSIC_UNKNOWN_FIELD_CODE,
+                path=path,
+                message=(
+                    f"Chave(s) desconhecida(s) rejeitada(s) pelo schema fechado F0.1 em '{path}': "
+                    f"{', '.join(repr(key) for key in unknown_keys)}."
+                ),
+            )
+        )
+
+
 def _verify_v1_h5_integrity_check(
     check: Any,
     *,
@@ -777,6 +803,8 @@ def _verify_v1_h5_integrity_check(
             )
         )
         return
+
+    _check_closed_keys(check, V1_H5_INTEGRITY_CHECK_ALLOWED_KEYS, path, findings)
 
     required_flag = check.get("required")
     targets = check.get("targets")
@@ -821,6 +849,7 @@ def _requires_l5_alert_meta(alert_meta: dict[str, Any] | None) -> bool:
     return (
         alert_meta.get("category") in MANDATORY_L5_CATEGORIES
         or alert_meta.get("alertname") in MANDATORY_L5_ALERTNAMES
+        or alert_meta.get("tripwire") in MANDATORY_L5_TRIPWIRES
     )
 
 
@@ -914,6 +943,20 @@ def _verify_target_containment_entry(
                 message=f"{context_prefix}target_scope inválido em quarantine-plan.json: {target_scope!r}.",
             )
         )
+
+    if "tripwire" in entry:
+        entry_tripwire = entry.get("tripwire")
+        if not isinstance(entry_tripwire, str) or entry_tripwire not in VALID_TRIPWIRE_IDS:
+            findings.append(
+                VerificationFinding(
+                    code=INVALID_TRIPWIRE_CODE,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Campo 'tripwire' inválido em quarantine-plan.json: "
+                        f"{entry_tripwire!r} (permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
+                    ),
+                )
+            )
 
     requires_l5 = _requires_l5_alert_meta(alert_meta) or _requires_l5_alert_meta(entry)
 
@@ -1024,6 +1067,14 @@ def _verify_target_containment_entry(
                             "fail-closed com tenant_id e trace_level TRACE L2/L3."
                         ),
                     )
+                )
+            elif "v1_h5_integrity_check" in tenant_containment:
+                _verify_v1_h5_integrity_check(
+                    tenant_containment.get("v1_h5_integrity_check"),
+                    require_mandatory=False,
+                    path=rel,
+                    context_label=f"{context_prefix}tenant_containment",
+                    findings=findings,
                 )
         containment_actions = entry.get("containment_actions")
         action_names = {
@@ -1253,6 +1304,14 @@ def _verify_target_containment_entry(
             context_label=f"{context_prefix}quarantine-plan.json (TRACE L5)",
             findings=findings,
         )
+    elif "v1_h5_integrity_check" in entry and entry.get("v1_h5_integrity_check") is not None:
+        _verify_v1_h5_integrity_check(
+            entry.get("v1_h5_integrity_check"),
+            require_mandatory=False,
+            path=rel,
+            context_label=f"{context_prefix}quarantine-plan.json",
+            findings=findings,
+        )
 
 
 def _verify_quarantine_plan(
@@ -1331,6 +1390,12 @@ def _verify_quarantine_plan(
                     )
                 )
                 continue
+            _check_closed_keys(
+                item,
+                QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS,
+                f"{rel}:additional_targets[{idx}]",
+                findings,
+            )
             item_key = _plan_entry_target_key(item)
             covered_additional_keys.add(item_key)
             _verify_target_containment_entry(
@@ -1404,6 +1469,22 @@ def _validate_alert_meta_dict(
             )
         )
         return None
+
+    _check_closed_keys(alert_obj, ALERT_META_ALLOWED_KEYS, f"{rel}:{field_label}", findings)
+
+    if "tripwire" in alert_obj:
+        tripwire_val = alert_obj.get("tripwire")
+        if not isinstance(tripwire_val, str) or tripwire_val not in VALID_TRIPWIRE_IDS:
+            findings.append(
+                VerificationFinding(
+                    code=INVALID_TRIPWIRE_CODE,
+                    path=rel,
+                    message=(
+                        f"Campo '{field_label}.tripwire' inválido em incident-metadata.json: "
+                        f"{tripwire_val!r} (permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
+                    ),
+                )
+            )
 
     alertname = alert_obj.get("alertname")
     severity = alert_obj.get("severity")
@@ -1645,10 +1726,12 @@ def _expected_playbook_ceiling_for_alerts(
         meta_alertname = str(item.get("alertname", "")).strip()
         meta_severity = str(item.get("severity", "")).strip().lower()
         meta_category = str(item.get("category", "")).strip()
+        meta_tripwire = str(item.get("tripwire", "")).strip()
         expected_sev = _resolve_effective_severity_level(
             alertname=meta_alertname,
             severity=meta_severity,
             category=meta_category,
+            tripwire=meta_tripwire,
         )
         recorded_sev = str(item.get("severity_level", "")).strip().upper()
         if _requires_l5_alert_meta(item):
@@ -1660,8 +1743,8 @@ def _expected_playbook_ceiling_for_alerts(
                         path="incident-metadata.json",
                         message=(
                             f"Alerta obrigatório TRACE L5 ({item.get('alertname')!r}, "
-                            f"category={item.get('category')!r}) viola piso SEV-1 "
-                            f"(severity_level={item.get('severity_level')!r})."
+                            f"category={item.get('category')!r}, tripwire={item.get('tripwire')!r}) "
+                            f"viola piso SEV-1 (severity_level={item.get('severity_level')!r})."
                         ),
                     )
                 )
@@ -1918,6 +2001,8 @@ def verify_forensic_bundle(
     if sums_doc is None:
         return VerificationResult(False, str(bundle_dir), 0, tuple(findings))
 
+    _check_closed_keys(sums_doc, SHA256SUMS_ALLOWED_KEYS, SHA256SUMS_FILENAME, findings)
+
     if sums_doc.get("algorithm") != "sha256":
         findings.append(
             VerificationFinding(
@@ -2013,6 +2098,13 @@ def verify_forensic_bundle(
             )
             continue
 
+        _check_closed_keys(
+            entry,
+            SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS,
+            f"{SHA256SUMS_FILENAME}:bundle_files[{rel_path}]",
+            findings,
+        )
+
         expected_sha = entry.get("sha256")
         expected_size = entry.get("size_bytes")
         if not isinstance(expected_sha, str) or not _SHA256_HEX_RE.match(expected_sha):
@@ -2062,6 +2154,13 @@ def verify_forensic_bundle(
     metadata_path = _resolve_bundle_member_path(bundle_dir, "incident-metadata.json")
     if metadata_path is not None and metadata_path.is_file():
         metadata_doc = _read_forensic_json_object(metadata_path, "incident-metadata.json", findings)
+        if metadata_doc is not None:
+            _check_closed_keys(
+                metadata_doc,
+                INCIDENT_METADATA_ALLOWED_KEYS,
+                "incident-metadata.json",
+                findings,
+            )
         if (
             metadata_doc is not None
             and metadata_doc.get("preserve_evidence_before_termination") is not True
@@ -2092,6 +2191,12 @@ def verify_forensic_bundle(
     if plan_path is not None and plan_path.is_file():
         plan_doc = _read_forensic_json_object(plan_path, "quarantine-plan.json", findings)
         if plan_doc is not None:
+            _check_closed_keys(
+                plan_doc,
+                QUARANTINE_PLAN_ALLOWED_KEYS,
+                "quarantine-plan.json",
+                findings,
+            )
             _verify_quarantine_plan(
                 plan_doc,
                 findings,
@@ -2105,6 +2210,12 @@ def verify_forensic_bundle(
     if timeline_path is not None and timeline_path.is_file():
         timeline_doc = _read_forensic_json_object(timeline_path, "timeline.json", findings)
         if timeline_doc is not None:
+            _check_closed_keys(
+                timeline_doc,
+                TIMELINE_ALLOWED_KEYS,
+                "timeline.json",
+                findings,
+            )
             _verify_timeline(
                 timeline_doc,
                 findings,
@@ -2208,11 +2319,29 @@ def _parse_single_alert(
             "Payload de alerta deve conter 'alertname', 'severity' e 'category' não vazios."
         )
 
+    tripwire = ""
+    if "tripwire" in labels and labels.get("tripwire") is not None:
+        raw_tripwire = labels.get("tripwire")
+        if not isinstance(raw_tripwire, str):
+            raise ValueError(
+                f"{INVALID_TRIPWIRE_CODE}: Label 'tripwire' deve ser string em "
+                f"{sorted(VALID_TRIPWIRE_IDS)} (obtido: {raw_tripwire!r})."
+            )
+        if raw_tripwire != "":
+            cleaned_tripwire = raw_tripwire.strip()
+            if cleaned_tripwire not in VALID_TRIPWIRE_IDS:
+                raise ValueError(
+                    f"{INVALID_TRIPWIRE_CODE}: Label 'tripwire' inválido: {raw_tripwire!r} "
+                    f"(permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
+                )
+            tripwire = cleaned_tripwire
+
     starts_at_dt = parse_utc_timestamp(str(starts_at_raw or ""))
     sev_level = _resolve_effective_severity_level(
         alertname=alertname,
         severity=severity,
         category=category,
+        tripwire=tripwire,
     )
 
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
@@ -2274,6 +2403,7 @@ def _parse_single_alert(
         target_scope=target_scope,
         instance=instance,
         decision=decision,
+        tripwire=tripwire,
         tenant_id=tenant_id,
     )
 
@@ -2447,7 +2577,11 @@ def _execute_kubernetes_containment(
 
 def _requires_l5_containment(alert: AlertContext) -> bool:
     """Indica se o alerta exige contenção obrigatória TRACE L5 e integridade V1/H5."""
-    return alert.category in MANDATORY_L5_CATEGORIES or alert.alertname in MANDATORY_L5_ALERTNAMES
+    return (
+        alert.category in MANDATORY_L5_CATEGORIES
+        or alert.alertname in MANDATORY_L5_ALERTNAMES
+        or alert.tripwire in MANDATORY_L5_TRIPWIRES
+    )
 
 
 def _runtime_trace_level(alert: AlertContext) -> str:
@@ -2970,6 +3104,8 @@ def _build_target_containment_plan(
         "runtime_halt": runtime_halt,
         "tenant_containment": tenant_containment,
     }
+    if alert.tripwire:
+        entry["tripwire"] = alert.tripwire
     if _requires_l5_containment(alert) or (not is_tenant_scope and mode == "runtime"):
         entry["trace_level"] = _runtime_trace_level(alert)
         entry["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1
