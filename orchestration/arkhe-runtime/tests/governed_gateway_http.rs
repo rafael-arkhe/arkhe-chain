@@ -612,3 +612,208 @@ async fn http_invalid_signature_blocks_at_gateway() {
 
     verify_http_response_offline(&resp3);
 }
+
+#[cfg(feature = "sqlite-dispatch")]
+#[tokio::test]
+async fn http_gateway_enforces_trust_registry_v2_revocation_epoch_and_snapshot_ttl() {
+    use arkhe_runtime::{
+        governed_gateway::{
+            build_mounted_router, build_mounted_router_with_options, GovernedMountConfig,
+            GovernedSigningKeysConfig, GovernedTrustStoreConfig, TrustAnchorEntry,
+        },
+        policy::TrustStoreLoadOptions,
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let operator_signer = SigningKey::from_bytes(&[55; 32]);
+    let prod_opts = TrustStoreLoadOptions::production(now)
+        .with_min_revocation_epoch(2)
+        .with_snapshot_ttl_seconds(300);
+
+    let write_mount = |dir: &Path, trust_cfg: &GovernedTrustStoreConfig| -> GovernedMountConfig {
+        let trust_path = dir.join("trust_store.json");
+        let keys_path = dir.join("signing_keys.json");
+        std::fs::write(&trust_path, serde_json::to_vec_pretty(trust_cfg).unwrap()).unwrap();
+        let keys_cfg = GovernedSigningKeysConfig {
+            receipt_key_id: RECEIPT_KEY_ID.into(),
+            receipt_signing_key_hex: hex::encode(receipt_signer().to_bytes()),
+            checkpoint_key_id: CHECKPOINT_KEY_ID.into(),
+            checkpoint_signing_key_hex: hex::encode(checkpoint_signer().to_bytes()),
+        };
+        std::fs::write(&keys_path, serde_json::to_vec_pretty(&keys_cfg).unwrap()).unwrap();
+        GovernedMountConfig {
+            activation_db_path: dir.join("activation.sqlite"),
+            dispatch_db_path: dir.join("dispatch.sqlite"),
+            trust_store_path: trust_path,
+            signing_keys_path: keys_path,
+            capabilities_path: None,
+            token: TOKEN.into(),
+            actor: ACTOR.into(),
+            operator_token: TOKEN.into(),
+            operator_id: "operator:oncall-1".into(),
+        }
+    };
+
+    let base_anchors = || GovernedTrustStoreConfig {
+        policy_trust: vec![TrustAnchorEntry {
+            key_id: POLICY_KEY_ID.into(),
+            public_key_hex: hex::encode(policy_signer().verifying_key().to_bytes()),
+        }],
+        reviewer_trust: vec![TrustAnchorEntry {
+            key_id: REVIEWER_KEY_ID.into(),
+            public_key_hex: hex::encode(reviewer_signer().verifying_key().to_bytes()),
+        }],
+        operator_trust: vec![TrustAnchorEntry {
+            key_id: "dev-operator-key".into(),
+            public_key_hex: hex::encode(operator_signer.verifying_key().to_bytes()),
+        }],
+        ..Default::default()
+    };
+
+    let build_live_bundle = |nonce: u8| {
+        let doc = ActivePolicyDocument {
+            schema: ACTIVE_POLICY_SCHEMA.into(),
+            allowed_intents: vec![WorkIntentType::DraftDocument],
+            review_required_intents: vec![],
+        };
+        let candidate_bytes = doc.to_bytes().unwrap();
+        let proposal = Proposal {
+            schema: PROPOSAL_SCHEMA.into(),
+            proposal_id: format!("{nonce:02x}").repeat(16),
+            agent_id: AGENT_ID.into(),
+            previous_candidate_digest: None,
+            target_kind: TargetKind::Policy,
+            candidate_digest: candidate_digest(&candidate_bytes),
+            context_digest: format!("blake3:{}", "ab".repeat(32)),
+            scope: "engineering".into(),
+        };
+        let bundle = sign_policy_bundle(
+            PolicyPayload {
+                policy_id: POLICY_ID.into(),
+                statements: serde_json::to_value(&proposal).unwrap(),
+            },
+            1,
+            1,
+            "arkhe-founder",
+            POLICY_KEY_ID,
+            now - 60,
+            now + 3600,
+            &policy_signer(),
+        );
+        (bundle, candidate_bytes)
+    };
+
+    // 0. Modo produção sem snapshot_ttl_seconds > 0 falha fechado na montagem.
+    let dir_no_ttl = TestTempDir::new("v2-no-ttl");
+    let cfg_no_ttl = write_mount(dir_no_ttl.path(), &base_anchors());
+    assert!(
+        build_mounted_router_with_options(
+            &cfg_no_ttl,
+            None,
+            TrustStoreLoadOptions::production(now)
+        )
+        .is_err(),
+        "modo produção deve rejeitar GovernedTrustStoreConfig sem snapshot_ttl_seconds > 0"
+    );
+
+    // (a) Snapshot com revocation_epoch = 1 (< min_revocation_epoch = 2) é rejeitado fail-closed.
+    let dir_stale = TestTempDir::new("v2-stale-epoch");
+    let stale_cfg = GovernedTrustStoreConfig {
+        revocation_epoch: Some(1),
+        min_revocation_epoch: Some(2),
+        snapshot_ttl_seconds: Some(300),
+        snapshot_fetched_at: Some(now - 10),
+        ..base_anchors()
+    };
+    let mount_stale = write_mount(dir_stale.path(), &stale_cfg);
+    assert!(
+        build_mounted_router_with_options(&mount_stale, None, prod_opts).is_err(),
+        "gateway em modo produção deve rejeitar revocation_epoch = 1 < min_revocation_epoch = 2"
+    );
+    let (_state_stale, app_stale) = build_mounted_router(&mount_stale, None)
+        .expect("compat mount carrega TrustStore com metadados propagados");
+    let (bundle_a, cand_a) = build_live_bundle(0x11);
+    let (status_a, body_a) = post_json(
+        &app_stale,
+        "/v1/policies/activate",
+        Some(TOKEN),
+        &ActivatePolicyRequest {
+            bundle: bundle_a,
+            candidate_bytes_hex: hex::encode(&cand_a),
+        },
+    )
+    .await;
+    assert_eq!(
+        status_a,
+        StatusCode::FORBIDDEN,
+        "ativação com revocation_epoch = 1 deve ser rejeitada fail-closed: body={body_a}"
+    );
+    assert_eq!(body_a["code"], "POLICY_ACTIVATION_REJECTED");
+
+    // (b) Snapshot expirado além do TTL (300s) é rejeitado fail-closed.
+    let dir_expired = TestTempDir::new("v2-expired-ttl");
+    let expired_cfg = GovernedTrustStoreConfig {
+        revocation_epoch: Some(2),
+        min_revocation_epoch: Some(2),
+        snapshot_ttl_seconds: Some(300),
+        snapshot_fetched_at: Some(now - 301),
+        ..base_anchors()
+    };
+    let mount_expired = write_mount(dir_expired.path(), &expired_cfg);
+    assert!(
+        build_mounted_router_with_options(&mount_expired, None, prod_opts).is_err(),
+        "gateway em modo produção deve rejeitar snapshot expirado além do TTL"
+    );
+    let (_state_expired, app_expired) = build_mounted_router(&mount_expired, None)
+        .expect("compat mount carrega TrustStore expirado para validação na ativação");
+    let (bundle_b, cand_b) = build_live_bundle(0x12);
+    let (status_b, body_b) = post_json(
+        &app_expired,
+        "/v1/policies/activate",
+        Some(TOKEN),
+        &ActivatePolicyRequest {
+            bundle: bundle_b,
+            candidate_bytes_hex: hex::encode(&cand_b),
+        },
+    )
+    .await;
+    assert_eq!(
+        status_b,
+        StatusCode::FORBIDDEN,
+        "ativação com snapshot expirado além do TTL deve ser rejeitada: body={body_b}"
+    );
+    assert_eq!(body_b["code"], "POLICY_ACTIVATION_REJECTED");
+
+    // (c) Snapshot fresco na época >= 2 é aceito em modo produção e ativa a política via HTTP.
+    let dir_fresh = TestTempDir::new("v2-fresh");
+    let fresh_cfg = GovernedTrustStoreConfig {
+        revocation_epoch: Some(2),
+        min_revocation_epoch: Some(2),
+        snapshot_ttl_seconds: Some(300),
+        snapshot_fetched_at: Some(now - 10),
+        ..base_anchors()
+    };
+    let mount_fresh = write_mount(dir_fresh.path(), &fresh_cfg);
+    let (_state_fresh, app_fresh) =
+        build_mounted_router_with_options(&mount_fresh, None, prod_opts)
+            .expect("gateway em modo produção deve aceitar snapshot fresco na época >= 2");
+    let (bundle_c, cand_c) = build_live_bundle(0x13);
+    let (status_c, body_c) = post_json(
+        &app_fresh,
+        "/v1/policies/activate",
+        Some(TOKEN),
+        &ActivatePolicyRequest {
+            bundle: bundle_c,
+            candidate_bytes_hex: hex::encode(&cand_c),
+        },
+    )
+    .await;
+    assert_eq!(
+        status_c,
+        StatusCode::OK,
+        "ativação com snapshot fresco na época >= 2 deve ser aceita: body={body_c}"
+    );
+}
