@@ -520,3 +520,254 @@ fn capabilities_file_rejects_unknown_fields_and_duplicate_json_keys_fail_closed(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn poisoned_engine_mutex_triggers_safe_torque_off_and_returns_de_energized_fail_closed() {
+    use arkhe_gate::WatchdogStage;
+    use arkhe_kernel::safety_lease::{
+        derive_evm_proof_hash, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyLeaseError,
+        SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
+    };
+    use arkhe_safety_daemon::{
+        hardware::{HardwareEStopDriver, HardwareStopCommand},
+        ipc::{SafetyPlaneEngine, FAIL_CLOSED_INTERNAL_LOCK_POISONED},
+        watchdog::{MockMonotonicClock, WatchdogLevel},
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Driver de hardware determinístico com injeção controlada de panic único durante
+    /// `is_hardware_estop_asserted()` (invocado sob `self.inner.lock()` em `tick_watchdog()`),
+    /// permitindo envenenar o mutex interno de forma realista sem backdoors em produção.
+    #[derive(Debug, Default)]
+    struct PoisonInjectingHardwareDriver {
+        panic_on_next_poll: AtomicBool,
+        sto_latched: AtomicBool,
+        quick_stop_latched: AtomicBool,
+        hardware_estop_asserted: AtomicBool,
+        sto_count: AtomicU64,
+        sto_reason_mutex_poisoned: AtomicBool,
+    }
+
+    impl PoisonInjectingHardwareDriver {
+        fn arm_panic_on_next_poll(&self) {
+            self.panic_on_next_poll.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl HardwareEStopDriver for PoisonInjectingHardwareDriver {
+        fn command_stop(&self, mode: HardwareStopCommand, reason: &str) -> Result<(), String> {
+            match mode {
+                HardwareStopCommand::QuickStop => {
+                    self.quick_stop_latched.store(true, Ordering::Release);
+                }
+                HardwareStopCommand::SafeTorqueOff => {
+                    self.sto_latched.store(true, Ordering::Release);
+                    self.sto_count.fetch_add(1, Ordering::SeqCst);
+                    if reason == "mutex_poisoned" {
+                        self.sto_reason_mutex_poisoned
+                            .store(true, Ordering::Release);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn is_sto_latched(&self) -> bool {
+            self.sto_latched.load(Ordering::Acquire)
+        }
+
+        fn is_quick_stop_latched(&self) -> bool {
+            self.quick_stop_latched.load(Ordering::Acquire)
+        }
+
+        fn is_hardware_estop_asserted(&self) -> bool {
+            if self.panic_on_next_poll.swap(false, Ordering::SeqCst) {
+                panic!("simulated_panic_while_holding_safety_plane_mutex");
+            }
+            self.hardware_estop_asserted.load(Ordering::Acquire)
+        }
+
+        fn clear_latches(&self) -> Result<(), String> {
+            self.quick_stop_latched.store(false, Ordering::Release);
+            self.sto_latched.store(false, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-poison-mutex-{}-{seq}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário de teste");
+
+    let uid = current_uid();
+    let receipt_key = SigningKey::from_bytes(&[0x71u8; 32]);
+    let lease_key = SigningKey::from_bytes(&[0x72u8; 32]);
+    let lease_path = dir.join("safety-epoch-lease.json");
+    let bus = SharedMemoryLeaseBus::new(&lease_path);
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("relógio do sistema posterior à época Unix")
+        .as_secs();
+    let proof = derive_evm_proof_hash(100, now_unix, "juno_hash_poison_test");
+    let mut lease = SafetyEpochLease {
+        version: SAFETY_EPOCH_LEASE_VERSION,
+        epoch_id: 1,
+        juno_block_height: 100,
+        juno_block_time_secs: now_unix,
+        juno_block_hash: "juno_hash_poison_test".into(),
+        evm_proof_hash: hex::encode(proof),
+        global_estop: false,
+        safety_veto_active: false,
+        local_estop_revoked: false,
+        revocation_reason: None,
+        issued_at_unix_secs: now_unix,
+        ttl_secs: 600,
+        max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+        threshold: 1,
+        signatures: Vec::new(),
+    };
+    lease.sign_with("dist-v1", &lease_key);
+    bus.write_lease(&lease)
+        .expect("gravar SafetyEpochLease nominal inicial no barramento");
+
+    let verifier = Arc::new(
+        SafetyEpochLeaseVerifier::with_single_key("dist-v1", lease_key.verifying_key())
+            .with_bus(bus),
+    );
+    assert!(
+        verifier.verify_from_bus().is_ok(),
+        "lease inicial deve estar válido antes do envenenamento do mutex"
+    );
+
+    let (journal, _audit_writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        receipt_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("iniciar journal de auditoria");
+
+    let driver = Arc::new(PoisonInjectingHardwareDriver::default());
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000));
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            receipt_key,
+            journal,
+        )
+        .expect("construir SafetyPlaneEngine")
+        .with_hardware_driver(driver.clone())
+        .with_lease_verifier(verifier.clone())
+        .with_lease_revocation_signer("dist-v1", lease_key),
+    );
+
+    // Controle positivo antes do envenenamento: estado nominal e STO desarmado.
+    assert_eq!(engine.safety_state(), EStopState::Nominal);
+    assert!(!driver.is_sto_latched());
+
+    // Envenena o mutex interno via panic controlado em thread auxiliar enquanto `inner` está bloqueado.
+    driver.arm_panic_on_next_poll();
+    let poisoned_engine = Arc::clone(&engine);
+    let join_res = std::thread::spawn(move || {
+        let _ = poisoned_engine.tick_watchdog();
+    })
+    .join();
+    assert!(
+        join_res.is_err(),
+        "thread auxiliar deve entrar em panic controlado para envenenar o mutex interno"
+    );
+
+    // 1. `tick_watchdog()` não entra em panic, aciona SafeTorqueOff, invalida o lease e retorna DeEnergized.
+    let (tick_state, tick_level) = engine.tick_watchdog();
+    assert_eq!(tick_state, EStopState::DeEnergized);
+    assert_eq!(tick_level, WatchdogLevel::CertifiedDeEnergized);
+    assert!(
+        driver.is_sto_latched(),
+        "envenenamento do mutex deve acionar HardwareStopCommand::SafeTorqueOff"
+    );
+    assert!(
+        driver.sto_reason_mutex_poisoned.load(Ordering::Acquire),
+        "SafeTorqueOff deve ser comandado com motivo 'mutex_poisoned'"
+    );
+    assert!(
+        driver.sto_count.load(Ordering::SeqCst) >= 1,
+        "contador de comandos STO deve registrar pelo menos uma invocação"
+    );
+    assert!(
+        matches!(
+            verifier.verify_from_bus(),
+            Err(SafetyLeaseError::LocalEStopRevoked(ref msg)) if msg == "mutex_poisoned"
+        ),
+        "SafetyEpochLease local deve ser invalidado imediatamente com motivo 'mutex_poisoned', obtido: {:?}",
+        verifier.verify_from_bus()
+    );
+
+    // 2. `handle_ipc_unavailable()` não entra em panic e retorna EStopState::DeEnergized.
+    assert_eq!(engine.handle_ipc_unavailable(), EStopState::DeEnergized);
+
+    // 3. `handle_command(PreDispatch)` não entra em panic e retorna resposta IPC fail-closed.
+    let resp = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::PreDispatch {
+            intent_digest: "intent-poisoned-mutex".into(),
+            action: "move_arm".into(),
+            principal: "agent-1".into(),
+            policy_digest: None,
+            semantic_payload: None,
+        },
+    );
+    assert!(
+        !resp.ok,
+        "PreDispatch sob mutex envenenado deve retornar ok=false"
+    );
+    assert!(
+        !resp.allowed,
+        "PreDispatch sob mutex envenenado deve retornar allowed=false"
+    );
+    assert_eq!(resp.code, FAIL_CLOSED_INTERNAL_LOCK_POISONED);
+    assert_eq!(resp.safety_state, EStopState::DeEnergized);
+    assert_eq!(resp.watchdog_level, WatchdogLevel::CertifiedDeEnergized);
+    assert_eq!(
+        resp.watchdog_stage.as_deref(),
+        Some(WatchdogStage::DeEnergized.as_str())
+    );
+    assert!(
+        resp.sto_latched,
+        "resposta fail-closed deve refletir sto_latched=true"
+    );
+    assert!(
+        resp.clamps_active,
+        "resposta fail-closed deve manter clamps_active=true"
+    );
+    assert!(!resp.audit_healthy);
+
+    // 4. Leitores de estado e health_report não entram em panic e retornam estado fail-closed.
+    assert_eq!(engine.safety_state(), EStopState::DeEnergized);
+    assert_eq!(engine.watchdog_level(), WatchdogLevel::CertifiedDeEnergized);
+    assert_eq!(engine.watchdog_stage(), WatchdogStage::DeEnergized);
+    assert!(engine.audit_log().is_empty());
+    assert!(engine.last_active_stop_telemetry().is_none());
+    let health = engine.health_report();
+    assert!(
+        !health.ready,
+        "health_report sob mutex envenenado deve reportar ready=false"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

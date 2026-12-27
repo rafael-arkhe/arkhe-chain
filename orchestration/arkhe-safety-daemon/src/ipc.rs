@@ -111,6 +111,9 @@ pub const MAX_SAFETY_IPC_LINE_BYTES: usize = 64 * 1024;
 /// Tempo máximo permitido para um peer Unix IPC concluir o envio de uma linha delimitada por `\n`.
 pub const SAFETY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Código de rejeição fail-closed emitido quando o mutex interno de [`SafetyPlaneEngine`] é envenenado.
+pub const FAIL_CLOSED_INTERNAL_LOCK_POISONED: &str = "FAIL_CLOSED_INTERNAL_LOCK_POISONED";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum SafetyIpcCommand {
