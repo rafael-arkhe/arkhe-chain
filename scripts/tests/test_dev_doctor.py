@@ -6,10 +6,12 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -397,6 +399,68 @@ def test_scripts_tests_discoverable_with_stdlib_unittest() -> None:
     if hygiene_isolated.returncode != 0:
         detail = (hygiene_isolated.stderr or hygiene_isolated.stdout).strip()
         failed.append(f"test_check_repo_hygiene.py (execução isolada): {detail}")
+
+    ext_llm_isolated = subprocess.run(
+        [sys.executable, "-m", "unittest", "scripts/tests/test_ext_llm_asm_contracts.py"],
+        cwd=REPO_ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ext_llm_isolated.returncode != 0:
+        detail = (ext_llm_isolated.stderr or ext_llm_isolated.stdout).strip()
+        failed.append(f"test_ext_llm_asm_contracts.py (execução isolada stdlib): {detail}")
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    dev_group = pyproject.get("dependency-groups", {}).get("dev", [])
+    if "jsonschema>=4.23,<5" not in dev_group:
+        failed.append("pyproject.toml: [dependency-groups].dev deve declarar 'jsonschema>=4.23,<5'")
+
+    uv_lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    root_pkg = next(
+        (pkg for pkg in uv_lock.get("package", []) if pkg.get("name") == "arkhe-ecosystem"),
+        None,
+    )
+    locked_dev_names = {
+        dep.get("name")
+        for dep in (root_pkg or {}).get("dev-dependencies", {}).get("dev", [])
+        if isinstance(dep, dict)
+    }
+    if "jsonschema" not in locked_dev_names:
+        failed.append(
+            "uv.lock: pacote 'arkhe-ecosystem' deve travar 'jsonschema' em dev-dependencies.dev"
+        )
+
+    uv_bin = shutil.which("uv")
+    venv_python = REPO_ROOT / ".venv" / "bin" / "python"
+    if uv_bin and venv_python.is_file():
+        uv_ext_llm = subprocess.run(
+            [
+                uv_bin,
+                "run",
+                "--frozen",
+                "--no-sync",
+                "python",
+                "-m",
+                "unittest",
+                "scripts/tests/test_ext_llm_asm_contracts.py",
+                "-v",
+            ],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        uv_output = f"{uv_ext_llm.stdout}\n{uv_ext_llm.stderr}"
+        if uv_ext_llm.returncode != 0:
+            failed.append(f"test_ext_llm_asm_contracts.py (uv): {uv_output.strip()}")
+        elif "skipped" in uv_output.lower() or "test_schemas_valid_draft_2020_12" not in uv_output:
+            failed.append(
+                "test_ext_llm_asm_contracts.py (uv): execução sob uv não deve pular "
+                f"testes Draft 2020-12:\n{uv_output.strip()}"
+            )
 
     assert not failed, (
         "Módulos em scripts/tests falharam na descoberta/execução isolada via unittest stdlib:\n"
