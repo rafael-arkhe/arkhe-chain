@@ -58,10 +58,13 @@ REQUIRED_SLO_SERVICES = (
     "arkhe-intra",
     "arkhe-custody",
     "arkhe_serving_gateway",
+    "aaca-evidence-api",
 )
 REQUIRED_SLO_PROFILES = ("smoke", "load", "stress")
 STRICT_AUTH_SLO_PROFILES = ("load", "stress")
-SLO_HEALTH_ROUTE_RE = re.compile(r"(?:^|[/_-])(?:healthz?|readyz?)(?:[/_-]|$)", re.IGNORECASE)
+SLO_HEALTH_ROUTE_RE = re.compile(
+    r"(?:^|[/_-])(?:healthz?|readyz?|metrics)(?:[/_-]|$)", re.IGNORECASE
+)
 REQUIRED_EXTERNAL_CONNECTORS = ("juno", "agievm", "salesforce-crm-bridge", "mcp")
 REQUIRED_CONNECTOR_SLA_FIELDS = (
     "p95_ms",
@@ -1626,10 +1629,26 @@ def check_slo_budgets_parity(
         routes = svc.get("routes")
         if not isinstance(routes, list) or not routes:
             errors.append(f"slo_budgets[services.{svc_name}]: routes must be a non-empty list")
-        elif not any(not _is_health_slo_route(route) for route in routes):
-            errors.append(
-                f"slo_budgets[services.{svc_name}]: routes must include at least one non-health functional route"
-            )
+        else:
+            if not any(not _is_health_slo_route(route) for route in routes):
+                errors.append(
+                    f"slo_budgets[services.{svc_name}]: routes must include at least one non-health functional route"
+                )
+            for idx, route in enumerate(routes):
+                if not isinstance(route, dict):
+                    continue
+                if route.get("requires_signed_body") is True:
+                    body_env = route.get("body_env")
+                    if not isinstance(body_env, str) or not body_env.strip():
+                        errors.append(
+                            f"slo_budgets[services.{svc_name}.routes[{idx}]]: "
+                            "requires_signed_body=true requires non-empty body_env"
+                        )
+                    if "body" in route:
+                        errors.append(
+                            f"slo_budgets[services.{svc_name}.routes[{idx}]]: "
+                            "requires_signed_body=true forbids static body"
+                        )
 
     profiles = budgets.get("profiles")
     if not isinstance(profiles, dict):
