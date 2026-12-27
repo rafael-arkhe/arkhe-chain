@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from arkhe_runtime.action_gate_client import (
     _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR,
     _EXECUTE_REQUEST_V2_SELECTOR,
@@ -3021,3 +3022,42 @@ def test_execute_action_with_bitllm_enforces_compositional_trajectory_guard_and_
     assert r_unknown.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
     assert len(gateway_calls) == gateway_before_unknown
     assert len(bitllm_exec_calls) == bitllm_exec_before_unknown
+
+
+def test_build_prompt_and_json_rpc_reject_nan_infinity_fail_closed() -> None:
+    """Consumidor F0.1: `ActionGateClient.build_prompt()` e `_json_rpc()` rejeitam `NaN`/`Infinity` fail-closed."""
+    from arkhe_runtime.action_gate_client import _json_rpc
+
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            ActionGateClient.build_prompt(
+                action="read_status",
+                goal="health_check",
+                anchor="anchor:f01",
+                telemetry={"cpu_usage": bad_float, "network_latency": 1.0},
+                step_index=0,
+            )
+        with pytest.raises(ValueError):
+            ActionGateClient.build_prompt(
+                action="read_status",
+                goal="health_check",
+                anchor="anchor:f01",
+                telemetry={"cpu_usage": 0.25, "network_latency": bad_float},
+                step_index=0,
+            )
+        with pytest.raises(ValueError):
+            _json_rpc("http://127.0.0.1:1", "eth_call", [{"value": bad_float}])
+
+    # Controle positivo + disciplina UTF-8 -> NFC -> JCS em build_prompt().
+    # "e\u0301" (NFD) deve ser normalizado para "\u00e9" (NFC) e 0.0 serializado como 0 em JCS.
+    canonical = ActionGateClient.build_prompt(
+        action="read_status",
+        goal="cafe\u0301",
+        anchor="anchor:f01",
+        telemetry={"cpu_usage": 0.0, "network_latency": 1.5},
+        step_index=2,
+    )
+    assert canonical == (
+        b'{"action":"read_status","anchor":"anchor:f01","cpu_usage":0,'
+        b'"goal":"caf\xc3\xa9","network_latency":1.5,"step_index":2}'
+    )

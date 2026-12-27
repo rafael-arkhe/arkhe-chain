@@ -220,6 +220,13 @@ class RustAuthorityClient:
         self.timeout_secs = float(timeout_secs)
 
     def send(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Envia requisição JSON-line ao `governance-sidecar` e decodifica a resposta sob disciplina F0.1.
+
+        Contrato fail-closed (`F0-I03` / `UTF-8 -> NFC -> JCS`):
+        - Rejeita respostas IPC com chaves JSON duplicadas, colisões após normalização NFC,
+          constantes numéricas não finitas (`NaN`, `Infinity`, `-Infinity`) ou UTF-8 inválido,
+          convertendo a violação em `AuthorityVerificationError`.
+        """
         encoded = (
             json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
                 "utf-8"

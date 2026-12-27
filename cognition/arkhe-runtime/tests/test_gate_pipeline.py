@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
+import tempfile
+import threading
 import time
 import unittest
 
 import blake3
 import numpy as np
+import pytest
 from arkhe_runtime.eval_receipt import (
     ConstitutionalEnvelopeSummary,
     EvaluationReceipt,
@@ -867,6 +872,68 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         req_nan = captured[1]["request"]
         self.assertIsNone(req_nan["phi_c"])
         self.assertIsNone(req_nan["declared_effect"])
+
+
+def _serve_single_unix_ipc_response(socket_path: str, raw_response: bytes) -> threading.Thread:
+    """Inicia servidor Unix-socket de uma requisição retornando `raw_response` verbatim."""
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(socket_path)
+    server.listen(1)
+    server.settimeout(5.0)
+
+    def _run() -> None:
+        try:
+            conn, _ = server.accept()
+            with conn:
+                conn.settimeout(5.0)
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                conn.sendall(raw_response)
+        finally:
+            server.close()
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_rust_authority_client_rejects_duplicate_keys_and_nan_ipc_response() -> None:
+    """Consumidor F0.1: `RustAuthorityClient.send()` rejeita chaves duplicadas e `NaN`/`Infinity` via socket Unix."""
+    malicious_payloads = (
+        b'{"status":"error","status":"promotion_evaluated","metrics":{"drift":NaN},"lease":{"ok":true}}\n',
+        b'{"status":"error","status":"promotion_evaluated"}\n',
+        b'{"status":"promotion_evaluated","metrics":{"drift":NaN}}\n',
+        b'{"status":"promotion_evaluated","metrics":{"drift":Infinity}}\n',
+        b'{"status":"promotion_evaluated","metrics":{"drift":-Infinity}}\n',
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ipc-f01-") as tmp_dir:
+        for idx, raw_payload in enumerate(malicious_payloads):
+            sock_path = os.path.join(tmp_dir, f"bad-{idx}.sock")
+            thread = _serve_single_unix_ipc_response(sock_path, raw_payload)
+            try:
+                client = RustAuthorityClient(sock_path, "0" * 64, timeout_secs=5.0)
+                with pytest.raises(AuthorityVerificationError):
+                    client.send({"type": "ping"})
+            finally:
+                thread.join(timeout=5.0)
+
+        # Controle positivo: JSON estrito válido continua aceito normalmente.
+        ok_sock = os.path.join(tmp_dir, "ok.sock")
+        ok_thread = _serve_single_unix_ipc_response(
+            ok_sock,
+            b'{"status":"ok","metrics":{"drift":0.01}}\n',
+        )
+        try:
+            ok_client = RustAuthorityClient(ok_sock, "0" * 64, timeout_secs=5.0)
+            resp = ok_client.send({"type": "ping"})
+            assert resp == {"status": "ok", "metrics": {"drift": 0.01}}
+        finally:
+            ok_thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":
