@@ -186,7 +186,7 @@ def canonicalize_nfc_jcs(value: Any) -> str:
             raise ValueError(
                 "FAIL_CLOSED: string com UTF-8 inválido proibida em JSON canônico AACA/F0.1"
             ) from exc
-        return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False)
+        return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False, allow_nan=False)
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(canonicalize_nfc_jcs(item) for item in value) + "]"
     if isinstance(value, Mapping):
@@ -206,7 +206,7 @@ def canonicalize_nfc_jcs(value: Any) -> str:
             normalized[nk] = v
         sorted_keys = sorted(normalized, key=lambda key: key.encode("utf-16-be"))
         members = [
-            f"{json.dumps(k, ensure_ascii=False)}:{canonicalize_nfc_jcs(normalized[k])}"
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{canonicalize_nfc_jcs(normalized[k])}"
             for k in sorted_keys
         ]
         return "{" + ",".join(members) + "}"
@@ -1965,7 +1965,7 @@ def main(argv: list[str] | None = None) -> int:
                 quadratic_dir=quadratic_dir,
                 federated_manifest_path=federated_manifest_path,
             )
-            print(json.dumps(harness_report, indent=2, sort_keys=True))
+            print(json.dumps(harness_report, indent=2, sort_keys=True, allow_nan=False))
             if harness_errors:
                 for err in harness_errors:
                     print(f"FAIL: {err}", file=sys.stderr)
@@ -1977,7 +1977,7 @@ def main(argv: list[str] | None = None) -> int:
             args.check_breaking,
             allow_breaking=args.allow_breaking,
         )
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
         if rc != 0:
             print(
                 f"FAIL: quebra retroativa detectada em {CANONICAL_PROTO_RELPATH} contra {args.check_breaking} "

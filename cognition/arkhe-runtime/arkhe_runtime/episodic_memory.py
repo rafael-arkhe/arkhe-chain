@@ -239,21 +239,37 @@ def validate_state_recursion_guard(
         ) from exc
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    """Rejeita constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`) em modo fail-closed."""
+    raise json.JSONDecodeError(f"constante JSON não finita proibida: {token!r}", token, 0)
+
+
 def _loads_json_bounded(
     raw: str | bytes,
     *,
     max_depth: int | None = None,
     context: str = "json",
 ) -> Any:
-    """Decodifica JSON com guarda fail-closed contra `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
+    """Decodifica JSON com guarda fail-closed contra constantes não finitas, `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
     except RecursionError as exc:
         raise SelfReferenceContinuityError(
             f"FAIL_CLOSED:SELF_REFERENCE_STATE_DEPTH_EXCEEDED:{context}:json_recursion_error"
         ) from exc
     validate_state_recursion_guard(parsed, max_depth=max_depth, context=context)
     return parsed
+
+
+ALLOWED_SELF_REFERENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "recursion_depth",
+        "lineage_hashes",
+        "phi_c",
+        "declared_effect",
+        "constitutional_receipt_digest",
+    }
+)
 
 
 def serialize_self_reference_envelope(
@@ -291,6 +307,7 @@ def serialize_self_reference_envelope(
         "lineage_hashes": list(envelope.lineage_hashes),
         "phi_c": float(envelope.phi_c),
         "declared_effect": str(envelope.declared_effect),
+        "constitutional_receipt_digest": envelope.constitutional_receipt_digest,
     }
 
 
@@ -338,9 +355,15 @@ def deserialize_self_reference_envelope(
     unknown_keys = sorted(set(safe_raw.keys()) - ALLOWED_SELF_REFERENCE_KEYS)
     if unknown_keys:
         raise SelfReferenceContinuityError(
-            f"FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS:{unknown_keys}"
+            f"FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS:unknown_keys={unknown_keys}"
         )
-    required_keys = ("recursion_depth", "lineage_hashes", "phi_c", "declared_effect")
+    required_keys = (
+        "recursion_depth",
+        "lineage_hashes",
+        "phi_c",
+        "declared_effect",
+        "constitutional_receipt_digest",
+    )
     missing = [key for key in required_keys if key not in safe_raw]
     if missing:
         raise SelfReferenceContinuityError(
@@ -359,6 +382,7 @@ def deserialize_self_reference_envelope(
         lineage_hashes=tuple(raw_lineage),
         phi_c=safe_raw["phi_c"],
         declared_effect=safe_raw["declared_effect"],
+        constitutional_receipt_digest=safe_raw["constitutional_receipt_digest"],
     )
     try:
         envelope.validate(max_depth=effective_max_depth)
@@ -1617,6 +1641,7 @@ def _default_json_rpc(
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
     req = urllib.request.Request(
         rpc_url,
@@ -2427,7 +2452,9 @@ class EpisodicMemoryWormGraphAdapter:
     def _atomic_write_json(self, filename: str, payload: Any) -> None:
         target = self._safe_storage_path(filename)
         tmp_path = self._safe_storage_path(f"{filename}.tmp")
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         with tmp_path.open("wb") as handle:
             handle.write(encoded)
             handle.flush()
@@ -2777,7 +2804,13 @@ class EpisodicMemoryWormGraphAdapter:
                 with wal_path.open("ab") as wal_handle:
                     wal_handle.write(
                         (
-                            json.dumps(wal_frame, sort_keys=True, separators=(",", ":")) + "\n"
+                            json.dumps(
+                                wal_frame,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                                allow_nan=False,
+                            )
+                            + "\n"
                         ).encode("utf-8")
                     )
                     wal_handle.flush()
@@ -2799,7 +2832,7 @@ class EpisodicMemoryWormGraphAdapter:
                     if not (k == "self_reference" and v is None)
                 }
                 anchor_bytes = json.dumps(
-                    anchor_dict, sort_keys=True, separators=(",", ":")
+                    anchor_dict, sort_keys=True, separators=(",", ":"), allow_nan=False
                 ).encode("utf-8")
                 with tmp_anchor_path.open("wb") as tmp_handle:
                     tmp_handle.write(anchor_bytes)
@@ -3143,6 +3176,7 @@ class EpisodicMemoryWormGraphAdapter:
                 lineage_hashes=(*prev_env.lineage_hashes, anchor.anchor_hash),
                 phi_c=prev_env.phi_c,
                 declared_effect=prev_env.declared_effect,
+                constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
             )
             serialized_self_ref = serialize_self_reference_envelope(
                 advanced_env,
@@ -3289,9 +3323,9 @@ class EpisodicMemoryWormGraphAdapter:
 
         aesgcm = self._get_aesgcm_cls()(bytes(dek))
         nonce = secrets.token_bytes(12)
-        plaintext = json.dumps(dict(safe_payload), sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
+        plaintext = json.dumps(
+            dict(safe_payload), sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         aad = f"{key_hash}|{subject_id_hash}".encode()
         ciphertext = aesgcm.encrypt(nonce, plaintext, aad)
         pii_commitment = "0x" + hashlib.sha256(nonce + ciphertext).hexdigest()
@@ -3342,7 +3376,19 @@ class EpisodicMemoryWormGraphAdapter:
             raise PersistenceContinuityError(
                 f"FAIL_CLOSED:PII_DECRYPT_INTEGRITY_ERROR:{exc}"
             ) from exc
-        return dict(json.loads(plaintext.decode("utf-8")))
+        try:
+            decoded = _loads_json_bounded(
+                plaintext.decode("utf-8"),
+                max_depth=self._max_state_depth,
+                context="pii_payload",
+            )
+        except SelfReferenceContinuityError:
+            raise
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PersistenceContinuityError(f"FAIL_CLOSED:PII_PAYLOAD_INVALID_JSON:{exc}") from exc
+        if not isinstance(decoded, dict):
+            raise PersistenceContinuityError("FAIL_CLOSED:PII_PAYLOAD_INVALID_SCHEMA")
+        return dict(decoded)
 
     def apply_lgpd_tombstone(
         self,
@@ -3764,5 +3810,3 @@ class CrossInstanceContinuityProtocol(Protocol):
     ) -> WorkingMemorySnapshot:
         """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico."""
         ...
-
-

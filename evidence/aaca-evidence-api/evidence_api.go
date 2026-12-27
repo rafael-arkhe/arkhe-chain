@@ -41,6 +41,13 @@ const (
 	HeaderTenantID       = "X-Arkhe-Tenant-ID"
 	HeaderIdempotencyKey = "Idempotency-Key"
 	HeaderTraceparent    = "traceparent"
+	HeaderIfNoneMatch    = "If-None-Match"
+	HeaderETag           = "ETag"
+	HeaderCacheControl   = "Cache-Control"
+	HeaderVary           = "Vary"
+
+	CacheControlEvidencePrivate = "private, max-age=60, must-revalidate"
+	CacheControlNoStore         = "no-store"
 
 	MaxPayloadBytes = 1048576 // 1 MiB
 	MaxJSONDepth    = 32
@@ -609,6 +616,7 @@ func (m *PrometheusMetrics) Handler() http.Handler {
 		fmt.Fprintf(&b, "aaca_evidence_readyz_status %d\n", readyVal)
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.Header().Set(HeaderCacheControl, CacheControlNoStore)
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, b.String())
 	})
@@ -1089,6 +1097,7 @@ func (s *apiServer) checkReadiness(ctx context.Context) (bool, map[string]string
 }
 
 func (s *apiServer) handleReadyz(w http.ResponseWriter, r *http.Request, tc traceContext) {
+	w.Header().Set(HeaderCacheControl, CacheControlNoStore)
 	ready, checks := s.checkReadiness(r.Context())
 	if !ready {
 		s.metrics.RecordRejection("not_ready")
@@ -1260,7 +1269,42 @@ func (s *apiServer) handleGetEvidence(w http.ResponseWriter, r *http.Request, id
 		}
 		return
 	}
+	etag := strongETagFromSHA256(rec.PayloadSHA256)
+	w.Header().Set(HeaderETag, etag)
+	w.Header().Set(HeaderCacheControl, CacheControlEvidencePrivate)
+	w.Header().Set(HeaderVary, HeaderTenantID)
+	if ifNoneMatchMatches(r.Header, etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	s.writeJSON(w, http.StatusOK, rec)
+}
+
+func strongETagFromSHA256(digestHex string) string {
+	return `"` + digestHex + `"`
+}
+
+// ifNoneMatchMatches avalia o cabeçalho If-None-Match conforme a comparação
+// fraca definida na RFC 9110 §13.1.2 (incluindo listas separadas por vírgula,
+// prefixo fraco W/ e curinga *).
+func ifNoneMatchMatches(headers http.Header, strongETag string) bool {
+	target := strings.TrimSpace(strongETag)
+	if target == "" {
+		return false
+	}
+	for _, raw := range headers.Values(HeaderIfNoneMatch) {
+		for _, candidate := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "*" {
+				return true
+			}
+			normalized := strings.TrimSpace(strings.TrimPrefix(trimmed, "W/"))
+			if normalized == target {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func computeRequestDigest(env SignedEvidenceEnvelope, canonicalHashHex string) string {
