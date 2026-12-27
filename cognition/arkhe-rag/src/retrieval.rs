@@ -1200,7 +1200,8 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     {
         let mut seen = std::collections::HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
+            let normalized: String = key.nfc().collect();
+            if !seen.insert(normalized) {
                 *self.duplicate_key = Some(key);
                 return Err(serde::de::Error::custom("chave JSON duplicada"));
             }
@@ -1212,8 +1213,11 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
     }
 }
 
-/// Desserializa um slice JSON de forma estrita, rejeitando chaves duplicadas
-/// em qualquer nível de aninhamento antes da desserialização tipada.
+/// Desserializa um slice JSON de forma estrita em conformidade F0.1
+/// (`UTF-8 -> NFC -> RFC 8785`), normalizando chaves de objetos em Unicode NFC
+/// e rejeitando chaves duplicadas literais ou por colisão NFC (ex.: `"caf\u{00e9}"`
+/// vs `"cafe\u{0301}"`) em qualquer nível de aninhamento antes da desserialização
+/// tipada.
 pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T, String> {
     let mut duplicate_key: Option<String> = None;
     let mut deserializer = serde_json::Deserializer::from_slice(slice);
@@ -1234,8 +1238,10 @@ pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> R
     serde_json::from_slice(slice).map_err(|e| e.to_string())
 }
 
-/// Desserializa uma string JSON de forma estrita, rejeitando chaves duplicadas
-/// em qualquer nível de aninhamento antes da desserialização tipada.
+/// Desserializa uma string JSON de forma estrita em conformidade F0.1
+/// (`UTF-8 -> NFC -> RFC 8785`), normalizando chaves de objetos em Unicode NFC
+/// e rejeitando chaves duplicadas literais ou por colisão NFC em qualquer nível
+/// de aninhamento antes da desserialização tipada.
 pub fn from_strict_json_str<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
     from_strict_json_slice(raw.as_bytes())
 }

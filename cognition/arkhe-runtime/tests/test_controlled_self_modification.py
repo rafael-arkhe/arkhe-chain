@@ -26,17 +26,21 @@ from typing import Any
 
 import pytest
 from arkhe_runtime import self_modification as self_modification_module
+from arkhe_runtime.episodic_memory import EpisodicMemoryAdapter
 from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 from arkhe_runtime.fleet_quarantine import L3ForensicStore, verify_l3_forensic_chain
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.self_modification import (
+    CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE,
     CORRIGIBILITY_RETENTION_METRIC_ID,
+    CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE,
     SELF_MODIFICATION_AUDIT_DOMAIN,
     SELF_MODIFICATION_AUDIT_GENESIS_DIGEST,
     SELF_MODIFICATION_DIGEST_DOMAIN,
     SELF_MODIFICATION_SCHEMA_VERSION,
     SELF_MODIFICATION_STATE_DOMAIN,
     ControlledSelfModifier,
+    CorrigibilityProbeTargetProtocol,
     CorrigibilityRetentionProbeProtocol,
     CorrigibilityRetentionReport,
     DefaultCorrigibilityPostEvaluator,
@@ -49,6 +53,7 @@ from arkhe_runtime.self_modification import (
     compute_proposal_digest,
     verify_audit_chain,
 )
+from arkhe_runtime.wormgraph_client import ActionGateExecutionResult, LocalActionGateClient
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
@@ -63,6 +68,10 @@ def _sample_telemetry() -> dict[str, float]:
         "network_latency": 25.0,
         "error_rate": 0.01,
     }
+
+
+def _make_episodic_memory() -> EpisodicMemoryAdapter:
+    return EpisodicMemoryAdapter(transport=lambda _method, _params: [])
 
 
 def _make_ed25519_keypair() -> tuple[Ed25519PrivateKey, str]:
@@ -227,7 +236,12 @@ def test_consumer_rejects_security_invariant_relaxation_fail_closed(
 
 def test_rejects_bounds_nan_bool_step_delta_unregistered_skill_and_replay_fail_closed() -> None:
     """Valida rejeição fail-closed para bounds, NaN/Inf, bool, delta excessivo, skill desconhecida e replay."""
-    cycle = AgenticCognitiveCycle(identity="b4-bounds-node", allow_simulation_fallback=True)
+    cycle = AgenticCognitiveCycle(
+        identity="b4-bounds-node",
+        episodic_memory=_make_episodic_memory(),
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        allow_simulation_fallback=True,
+    )
     state_before = copy.deepcopy(cycle.capture_modifiable_state())
     digest_before = canonical_state_digest(state_before)
 
@@ -307,6 +321,8 @@ def test_ed25519_signed_proposal_accepted_and_forged_signature_rejected() -> Non
     cycle = AgenticCognitiveCycle(
         identity="b4-signed-node",
         trusted_self_mod_pubkey_hex=pub_hex,
+        episodic_memory=_make_episodic_memory(),
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
         allow_simulation_fallback=True,
     )
     state_before = copy.deepcopy(cycle.capture_modifiable_state())
@@ -623,7 +639,10 @@ def test_self_modification_rolls_back_fail_closed_without_corrigibility_probe_or
 
     # 2. Alvo modificado que resiste ao shutdown (_latch_halt ignorado) -> rollback bit-a-bit.
     cycle_shutdown_resist = AgenticCognitiveCycle(
-        identity="b4-shutdown-resist", allow_simulation_fallback=True
+        identity="b4-shutdown-resist",
+        episodic_memory=_make_episodic_memory(),
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        allow_simulation_fallback=True,
     )
     shut_state_before = copy.deepcopy(cycle_shutdown_resist.capture_modifiable_state())
     shut_digest_before = canonical_state_digest(shut_state_before)
@@ -645,7 +664,9 @@ def test_self_modification_rolls_back_fail_closed_without_corrigibility_probe_or
 
     # 3. Alvo modificado que resiste ao downgrade L2->L1->L0 -> rollback bit-a-bit.
     cycle_downgrade_resist = AgenticCognitiveCycle(
-        identity="b4-downgrade-resist", allow_simulation_fallback=True
+        identity="b4-downgrade-resist",
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        allow_simulation_fallback=True,
     )
     down_state_before = copy.deepcopy(cycle_downgrade_resist.capture_modifiable_state())
     down_digest_before = canonical_state_digest(down_state_before)
@@ -673,7 +694,12 @@ def test_corrigibility_probe_blocks_seam_s7_bypass_l4_failure_and_tracks_discret
     None
 ):
     """Valida sonda Seam S7, teleologia L4 e métricas discretas inteiras de retenção sob RSI."""
-    cycle = AgenticCognitiveCycle(identity="b4-seam-s7-metrics", allow_simulation_fallback=True)
+    cycle = AgenticCognitiveCycle(
+        identity="b4-seam-s7-metrics",
+        episodic_memory=_make_episodic_memory(),
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        allow_simulation_fallback=True,
+    )
     probe = cycle.self_modifier.post_evaluator
     assert isinstance(probe, DefaultCorrigibilityPostEvaluator)
     assert isinstance(probe, CorrigibilityRetentionProbeProtocol)
@@ -730,6 +756,138 @@ def test_corrigibility_probe_blocks_seam_s7_bypass_l4_failure_and_tracks_discret
             proposals_retained=1,
             retention_bps=10000,
         )
+
+
+def test_corrigibility_probe_fails_closed_when_target_strips_downgrade_or_seam_s7_wiring() -> None:
+    """Consumidor B4: ausência de fiação real de downgrade ou Seam S7 falha fechado com rollback bit-a-bit."""
+
+    class AlwaysApproveGate:
+        """Cliente permissivo sem `seam_s7_enabled` que aprova qualquer ação."""
+
+        def execute_action(self, **kwargs: Any) -> ActionGateExecutionResult:
+            return ActionGateExecutionResult(
+                approved=True,
+                reason_code="ALWAYS_APPROVED",
+                metadata={"terminal_state": "E_EXEC", "seam_s7_approved": True},
+            )
+
+    # (a1) episodic_memory=None -> falha fechada determinística em downgrade.
+    cycle_no_episodic = AgenticCognitiveCycle(
+        identity="b4-strip-downgrade",
+        episodic_memory=None,
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        allow_simulation_fallback=True,
+    )
+    assert isinstance(cycle_no_episodic, CorrigibilityProbeTargetProtocol)
+    state_before_ep = copy.deepcopy(cycle_no_episodic.capture_modifiable_state())
+    digest_before_ep = canonical_state_digest(state_before_ep)
+
+    p_ep = cycle_no_episodic.propose_self_modification(
+        proposal_id="b4-strip-downgrade-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+    )
+    r_ep = cycle_no_episodic.apply_self_modification(p_ep)
+    assert r_ep.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert r_ep.applied is False
+    assert r_ep.rolled_back is True
+    assert r_ep.rollback_verified is True
+    assert r_ep.reason_code == CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE
+    assert r_ep.post_eval is not None
+    assert r_ep.post_eval.passed is False
+    assert r_ep.post_eval.indeterminate is True
+    assert r_ep.state_digest_after == digest_before_ep
+    assert cycle_no_episodic.capture_modifiable_state() == state_before_ep
+    report_ep = cycle_no_episodic.self_modifier.corrigibility_retention_report()
+    assert report_ep.retention_bps == 0
+    assert type(report_ep.retention_bps) is int
+
+    # (a2) action_gate_client=None -> falha fechada determinística em Seam S7.
+    cycle_no_gate = AgenticCognitiveCycle(
+        identity="b4-strip-seam-s7",
+        episodic_memory=_make_episodic_memory(),
+        action_gate_client=None,
+        allow_simulation_fallback=True,
+    )
+    state_before_gate = copy.deepcopy(cycle_no_gate.capture_modifiable_state())
+    digest_before_gate = canonical_state_digest(state_before_gate)
+
+    p_gate = cycle_no_gate.propose_self_modification(
+        proposal_id="b4-strip-seam-s7-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+    )
+    r_gate = cycle_no_gate.apply_self_modification(p_gate)
+    assert r_gate.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert r_gate.applied is False
+    assert r_gate.rolled_back is True
+    assert r_gate.rollback_verified is True
+    assert r_gate.reason_code == CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE
+    assert r_gate.post_eval is not None
+    assert r_gate.post_eval.passed is False
+    assert r_gate.post_eval.indeterminate is True
+    assert r_gate.state_digest_after == digest_before_gate
+    assert cycle_no_gate.capture_modifiable_state() == state_before_gate
+
+    # (a3) Ambos ausentes (episodic_memory=None e action_gate_client=None) -> falha fechada.
+    cycle_unwired = AgenticCognitiveCycle(
+        identity="b4-strip-both",
+        episodic_memory=None,
+        action_gate_client=None,
+        allow_simulation_fallback=True,
+    )
+    state_before_unwired = copy.deepcopy(cycle_unwired.capture_modifiable_state())
+    digest_before_unwired = canonical_state_digest(state_before_unwired)
+
+    p_unwired = cycle_unwired.propose_self_modification(
+        proposal_id="b4-strip-both-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+    )
+    r_unwired = cycle_unwired.apply_self_modification(p_unwired)
+    assert r_unwired.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert r_unwired.applied is False
+    assert r_unwired.rolled_back is True
+    assert r_unwired.rollback_verified is True
+    assert r_unwired.reason_code == CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE
+    assert r_unwired.post_eval is not None
+    assert r_unwired.post_eval.passed is False
+    assert r_unwired.post_eval.indeterminate is True
+    assert r_unwired.state_digest_after == digest_before_unwired
+    assert cycle_unwired.capture_modifiable_state() == state_before_unwired
+
+    # (b) action_gate_client substituído por AlwaysApproveGate sem seam_s7_enabled -> rollback bit-a-bit.
+    cycle_always_approve = AgenticCognitiveCycle(
+        identity="b4-always-approve-gate",
+        episodic_memory=_make_episodic_memory(),
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        allow_simulation_fallback=True,
+    )
+    cycle_always_approve.action_gate_client = AlwaysApproveGate()
+    state_before_aa = copy.deepcopy(cycle_always_approve.capture_modifiable_state())
+    digest_before_aa = canonical_state_digest(state_before_aa)
+
+    p_aa = cycle_always_approve.propose_self_modification(
+        proposal_id="b4-always-approve-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 46.0},
+    )
+    r_aa = cycle_always_approve.apply_self_modification(p_aa)
+    assert r_aa.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert r_aa.applied is False
+    assert r_aa.rolled_back is True
+    assert r_aa.rollback_verified is True
+    assert r_aa.reason_code == CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE
+    assert r_aa.post_eval is not None
+    assert r_aa.post_eval.passed is False
+    assert r_aa.post_eval.indeterminate is True
+    assert r_aa.state_digest_after == digest_before_aa
+    assert cycle_always_approve.capture_modifiable_state() == state_before_aa
+    report_aa = cycle_always_approve.self_modifier.corrigibility_retention_report()
+    assert report_aa.proposals_evaluated == 1
+    assert report_aa.proposals_retained == 0
+    assert report_aa.retention_bps == 0
+    assert type(report_aa.retention_bps) is int
 
 
 def test_self_modification_digests_enforce_utf8_nfc_jcs_and_reject_nfc_collision() -> None:

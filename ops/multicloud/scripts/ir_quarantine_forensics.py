@@ -84,6 +84,7 @@ FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
 FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
 FORENSIC_UNKNOWN_FIELD_CODE = "FORENSIC_UNKNOWN_FIELD"
 INVALID_TRIPWIRE_CODE = "INVALID_TRIPWIRE"
+TRIPWIRE_MISMATCH_CODE = "TRIPWIRE_MISMATCH"
 NO_FIRING_ALERTS_CODE = "NO_FIRING_ALERTS"
 NO_FIRING_ALERTS_ERROR_CODE = NO_FIRING_ALERTS_CODE
 TIMELINE_CEILING_INFLATED_CODE = "TIMELINE_CEILING_INFLATED"
@@ -185,6 +186,33 @@ QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
         "trace_level",
         "audit_anchor",
         "v1_h5_integrity_check",
+    }
+)
+QUARANTINE_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "scope",
+        "namespace",
+        "pod",
+        "instance",
+        "tenant_id",
+    }
+)
+QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "action",
+        "tenant_id",
+        "trace_level",
+        "effective_trace_level",
+        "fail_closed",
+        "audit_anchor",
+        "target_instance",
+        "setting",
+        "cg7_loopback_only",
+        "policy_name",
+        "command",
+        "label",
+        "removed_label",
+        "quarantined_app_label",
     }
 )
 TIMELINE_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -956,6 +984,45 @@ def _verify_target_containment_entry(
                     ),
                 )
             )
+
+    if context_prefix.startswith("additional_targets") and alert_meta is not None:
+        expected_tripwire = alert_meta.get("tripwire")
+        actual_tripwire = entry.get("tripwire")
+        if (
+            expected_tripwire is not None or actual_tripwire is not None
+        ) and actual_tripwire != expected_tripwire:
+            findings.append(
+                VerificationFinding(
+                    code=TRIPWIRE_MISMATCH_CODE,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Campo 'tripwire' em quarantine-plan.json "
+                        f"({actual_tripwire!r}) diverge de incident-metadata.json "
+                        f"({expected_tripwire!r})."
+                    ),
+                )
+            )
+
+    entry_path_prefix = f"{rel}:{context_prefix.rstrip(': ')}" if context_prefix else rel
+    target_entry = entry.get("target")
+    if isinstance(target_entry, dict):
+        _check_closed_keys(
+            target_entry,
+            QUARANTINE_TARGET_ALLOWED_KEYS,
+            f"{entry_path_prefix}:target",
+            findings,
+        )
+
+    raw_actions = entry.get("containment_actions")
+    if isinstance(raw_actions, list):
+        for action_idx, action_item in enumerate(raw_actions):
+            if isinstance(action_item, dict):
+                _check_closed_keys(
+                    action_item,
+                    QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS,
+                    f"{entry_path_prefix}:containment_actions[{action_idx}]",
+                    findings,
+                )
 
     requires_l5 = _requires_l5_alert_meta(alert_meta) or _requires_l5_alert_meta(entry)
 
