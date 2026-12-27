@@ -10,7 +10,7 @@ use crate::protocol::{
 use crate::wal::sync_parent_dir;
 use async_trait::async_trait;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
 
@@ -23,6 +23,64 @@ pub const MAX_ANCHOR_LEDGER_LINE_BYTES: usize = 64 * 1024;
 
 /// Limite máximo de bytes totais lidos do ledger de ancoragem em arquivo (fail-closed).
 pub const MAX_ANCHOR_LEDGER_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Lê uma única linha delimitada por `\n` do ledger de ancoragem respeitando
+/// `MAX_ANCHOR_LEDGER_LINE_BYTES` por linha e `MAX_ANCHOR_LEDGER_TOTAL_BYTES` acumulados.
+/// Retorna `Ok(None)` em EOF limpo e falha fechado (`Err`) ao exceder qualquer teto.
+fn read_bounded_ledger_line<R: BufRead>(
+    reader: &mut R,
+    total_bytes: &mut usize,
+    ledger_path: &Path,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let line_limit = (MAX_ANCHOR_LEDGER_LINE_BYTES as u64).saturating_add(1);
+    let bytes_read = reader
+        .by_ref()
+        .take(line_limit)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| {
+            format!(
+                "falha ao ler ledger de ancoragem {}: {e}",
+                ledger_path.display()
+            )
+        })?;
+
+    if bytes_read == 0 {
+        return Ok(None);
+    }
+
+    *total_bytes = total_bytes.saturating_add(bytes_read);
+    if *total_bytes > MAX_ANCHOR_LEDGER_TOTAL_BYTES {
+        return Err(format!(
+            "ledger de ancoragem {} excedeu o limite máximo total de {MAX_ANCHOR_LEDGER_TOTAL_BYTES} bytes (fail-closed)",
+            ledger_path.display()
+        ));
+    }
+
+    let ended_with_newline = buf.last() == Some(&b'\n');
+    if buf.len() > MAX_ANCHOR_LEDGER_LINE_BYTES
+        && !(buf.len() == MAX_ANCHOR_LEDGER_LINE_BYTES.saturating_add(1) && ended_with_newline)
+    {
+        return Err(format!(
+            "linha do ledger de ancoragem {} excedeu o limite máximo de {MAX_ANCHOR_LEDGER_LINE_BYTES} bytes (fail-closed)",
+            ledger_path.display()
+        ));
+    }
+
+    if ended_with_newline {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+
+    String::from_utf8(buf).map(Some).map_err(|e| {
+        format!(
+            "linha UTF-8 inválida no ledger de ancoragem {} (fail-closed): {e}",
+            ledger_path.display()
+        )
+    })
+}
 
 /// Verifica fail-closed uma `AnchorProof` contra `AnchorCommitment` e a chave pública `ML-DSA-65`
 /// fixada da autoridade de ancoragem.
@@ -194,15 +252,15 @@ impl FileLedgerAnchorCore {
                 self.ledger_path.display()
             ))
         })?;
-        let raw_lines: Vec<String> = BufReader::new(file)
-            .lines()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                EvidentialError::AnchorReconciliationFailed(format!(
-                    "falha ao ler ledger de ancoragem {}: {e}",
-                    self.ledger_path.display()
-                ))
-            })?;
+        let mut reader = BufReader::new(file);
+        let mut raw_lines = Vec::new();
+        let mut total_bytes = 0usize;
+        while let Some(line) =
+            read_bounded_ledger_line(&mut reader, &mut total_bytes, &self.ledger_path)
+                .map_err(EvidentialError::AnchorReconciliationFailed)?
+        {
+            raw_lines.push(line);
+        }
 
         let non_empty: Vec<&str> = raw_lines
             .iter()
@@ -346,14 +404,13 @@ impl FileLedgerAnchorCore {
                 self.ledger_path.display()
             ))
         })?;
+        let mut reader = BufReader::new(file);
+        let mut total_bytes = 0usize;
         let mut last_proof: Option<AnchorProof> = None;
-        for line_res in BufReader::new(file).lines() {
-            let line = line_res.map_err(|e| {
-                EvidentialError::AnchorFailed(format!(
-                    "falha ao ler ledger de ancoragem {}: {e}",
-                    self.ledger_path.display()
-                ))
-            })?;
+        while let Some(line) =
+            read_bounded_ledger_line(&mut reader, &mut total_bytes, &self.ledger_path)
+                .map_err(EvidentialError::AnchorFailed)?
+        {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
