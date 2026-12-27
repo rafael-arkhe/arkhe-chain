@@ -1853,3 +1853,59 @@ test('avaliacoes rootQueryState includes roleplayChain to prevent silent chain e
   );
 });
 
+test('roleplay-n1 digests impõem paridade NFC/NFD e falham fechado com métrica NaN', () => {
+  const keys = generateKeyPairSync('ed25519');
+  const titleNfc = 'Triagem N1 com proteção LGPD e avaliação de café'.normalize('NFC');
+  const titleNfd = 'Triagem N1 com proteção LGPD e avaliação de café'.normalize('NFD');
+  assert.notEqual(titleNfc, titleNfd);
+
+  const { manifest: manifestNfc } = buildSignedScenarioManifest(keys, { title: titleNfc });
+  const { manifest: manifestNfd } = buildSignedScenarioManifest(keys, { title: titleNfd });
+
+  assert.equal(
+    computeScenarioManifestDigest(manifestNfc),
+    computeScenarioManifestDigest(manifestNfd),
+    'computeScenarioManifestDigest deve produzir o mesmo digest para títulos equivalentes NFC e NFD',
+  );
+
+  const issuerKeys = generateKeyPairSync('ed25519');
+  const labelNfc = 'Solicita validação de titularidade e respeita proteção LGPD'.normalize('NFC');
+  const labelNfd = 'Solicita validação de titularidade e respeita proteção LGPD'.normalize('NFD');
+  assert.notEqual(labelNfc, labelNfd);
+
+  const baseReceipt = buildSignedReceipt(manifestNfc, issuerKeys).receipt;
+  const receiptNfc = {
+    ...baseReceipt,
+    criteriaResults: [
+      { ...baseReceipt.criteriaResults[0], label: labelNfc },
+      baseReceipt.criteriaResults[1],
+    ],
+  };
+  const receiptNfd = {
+    ...baseReceipt,
+    criteriaResults: [
+      { ...baseReceipt.criteriaResults[0], label: labelNfd },
+      baseReceipt.criteriaResults[1],
+    ],
+  };
+
+  assert.equal(
+    computeCapabilityReceiptDigest(receiptNfc),
+    computeCapabilityReceiptDigest(receiptNfd),
+    'computeCapabilityReceiptDigest deve produzir o mesmo digest para rótulos equivalentes NFC e NFD',
+  );
+
+  // Falha fechada com métrica NaN nos consumidores e no digest de métricas
+  assert.throws(
+    () => computeScenarioManifestDigest({ ...manifestNfc, minPassScoreBps: NaN }),
+    Error,
+  );
+  assert.throws(
+    () => computeCapabilityReceiptDigest({ ...baseReceipt, scoreBps: NaN }),
+    Error,
+  );
+  assert.throws(
+    () => hash({ scenarioId: manifestNfc.scenarioId, scoreBps: NaN }),
+    RangeError,
+  );
+});
