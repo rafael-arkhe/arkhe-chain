@@ -277,8 +277,7 @@ impl ValidatorSet {
 
     /// Limiar estrito de quórum BFT: menor inteiro estritamente maior que `2/3 * total_nodes`.
     pub fn quorum(&self) -> usize {
-        let total = self.validators.len();
-        total.saturating_mul(2) / 3 + 1
+        bft_quorum_threshold(self.validators.len())
     }
 
     pub fn validator_set_hash(&self) -> [u8; 32] {
@@ -656,7 +655,7 @@ mod tests {
             assert!(q <= n, "quórum não pode exceder N={n}");
             let f = (n - 1) / 3;
             assert!(
-                2 * q - n >= f + 1,
+                2 * q - n > f,
                 "interseção bizantina violada para N={n}: q={q}, f={f}"
             );
         }

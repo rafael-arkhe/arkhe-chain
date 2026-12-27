@@ -14,6 +14,7 @@ use crate::p2p::{
     HyperspaceResponse, P2pError, P2pTimeouts, PeerConnectionPool, PeerPoolKey, SignedP2pFrame,
 };
 use arkhe_afir::AfirVerifier;
+use arkhe_consensus_core::bft_quorum_threshold;
 use arkhe_core::Digest32;
 use arkhe_crypto::{
     CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
@@ -1893,7 +1894,8 @@ impl MysticetiConsensusEngine {
         }
 
         let total_peers = peers.len();
-        let required_acks = total_peers.div_ceil(2);
+        let total_nodes = total_peers.saturating_add(1);
+        let required_acks = bft_quorum_threshold(total_nodes).saturating_sub(1);
         let msg = HyperspaceMessage::DagBlockBroadcast {
             block: block.clone(),
             anchor: anchor.clone(),

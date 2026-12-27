@@ -1,5 +1,5 @@
 use arkhe_consensus_core::{
-    ConsensusCoreError, EquivocationEvidence, ValidatorRegistry, ValidatorSet,
+    bft_quorum_threshold, ConsensusCoreError, EquivocationEvidence, ValidatorRegistry, ValidatorSet,
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{
@@ -317,14 +317,9 @@ impl MysticetiDagState {
         Self::with_validators(validators, trust_roots)
     }
 
-    /// Returns the BFT quorum threshold `2f + 1` where `f = (n - 1) / 3`.
+    /// Retorna o limiar estrito de quórum BFT (`floor(2N / 3) + 1` para `N >= 1`, `0` para `N == 0`).
     pub fn quorum_threshold(&self) -> usize {
-        let n = self.ordered_validators.len();
-        if n == 0 {
-            return 0;
-        }
-        let f = (n - 1) / 3;
-        2 * f + 1
+        bft_quorum_threshold(self.ordered_validators.len())
     }
 
     /// Deterministically selects the leader for 1-indexed `wave`, excluding jailed validators.
@@ -805,7 +800,7 @@ mod tests {
                 "quorum_threshold divergente do contrato BFT para N={n}"
             );
             assert!(
-                2 * q >= n + f + 1,
+                2 * q > n + f,
                 "interseção BFT violada para N={n}: q={q}, f={f}"
             );
         }
