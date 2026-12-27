@@ -573,6 +573,108 @@ class DbArchEngineProtocol(Protocol):
         """Reinicia o estado hermético do motor para execução determinística por `seed`."""
         ...
 
+    def put_authoritative(self, key: str, value: Mapping[str, Any]) -> None:
+        """Persiste registro na store autoritativa e atualiza o filtro probabilístico."""
+        ...
+
+    def inject_bloom_false_positive(self, key: str) -> tuple[int, ...]:
+        """Satura os bits de `key` no filtro Bloom sem inserção autoritativa (`DB-T14`)."""
+        ...
+
+    def build_wal_hash_chain(
+        self,
+        *,
+        seed: int,
+        count: int,
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Constrói cadeia WAL encadeada por SHA-256/JCS para sondas `DB-T01`, `DB-T02` e `DB-T17`."""
+        ...
+
+    def verify_wal_hash_chain(
+        self,
+        *,
+        records: Sequence[Mapping[str, Any]],
+        expected_tip_seq: int | None = None,
+    ) -> Mapping[str, Any]:
+        """Verifica integridade da cadeia WAL, continuidade de sequência e cauda (`DB-T01`, `DB-T02`, `DB-T17`)."""
+        ...
+
+    def verify_wal_frame_checksum(
+        self,
+        *,
+        frame_payload: Mapping[str, Any],
+        observed_bytes: bytes,
+    ) -> Mapping[str, Any]:
+        """Valida CRC/digest JCS de frame WAL para rejeição fail-closed de torn write (`DB-T04`)."""
+        ...
+
+    def evaluate_mvcc_visibility(
+        self,
+        *,
+        committed_state: Mapping[str, Any],
+        uncommitted_writes: Mapping[str, Any],
+        read_key: str,
+    ) -> Mapping[str, Any]:
+        """Avalia visibilidade de snapshot MVCC bloqueando dirty reads (`DB-T05`)."""
+        ...
+
+    def detect_ssi_write_skew(
+        self,
+        *,
+        tx1_read_set: Sequence[str],
+        tx1_write_set: Sequence[str],
+        tx2_read_set: Sequence[str],
+        tx2_write_set: Sequence[str],
+    ) -> Mapping[str, Any]:
+        """Detecta ciclo rw-antidependência SSI e aborta write skew (`DB-T06`)."""
+        ...
+
+    def evaluate_predicate_range_visibility(
+        self,
+        *,
+        snapshot_seq: int,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> Mapping[str, Any]:
+        """Filtra linhas por `MonotonicSeq` do snapshot bloqueando phantom reads (`DB-T07`)."""
+        ...
+
+    def detect_deadlock_cycle(
+        self,
+        *,
+        wait_for_graph: Mapping[str, str],
+        start_tx: str,
+    ) -> Mapping[str, Any]:
+        """Detecta ciclo determinístico no grafo wait-for com aborto fail-closed (`DB-T08`)."""
+        ...
+
+    def evaluate_tenant_rls_isolation(
+        self,
+        *,
+        caller_tenant_id: str,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> Mapping[str, Any]:
+        """Enforça isolamento multi-tenant/RLS bloqueando leitura entre tenants (`DB-T11`)."""
+        ...
+
+    def verify_signed_capability(
+        self,
+        *,
+        secret_key: bytes,
+        nonce: str,
+        mac_hex: str,
+    ) -> Mapping[str, Any]:
+        """Verifica assinatura HMAC-SHA256 de capability e rejeita forjamento/replay de nonce (`DB-T12`)."""
+        ...
+
+    def verify_secondary_index_entry(
+        self,
+        *,
+        key: str,
+        indexed_value: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Compara entrada de índice secundário contra store autoritativa detectando poisoning (`DB-T13`)."""
+        ...
+
     def evaluate_wal_truncation(
         self,
         *,
@@ -592,6 +694,24 @@ class DbArchEngineProtocol(Protocol):
         """Consulta filtro probabilístico com detecção de corrupção e fallback autoritativo (`DB-T14b`)."""
         ...
 
+    def evaluate_backpressure_quota(
+        self,
+        *,
+        payload_bytes: int,
+        max_payload_bytes: int,
+    ) -> Mapping[str, Any]:
+        """Enforça cota de payload e backpressure rejeitando excesso fail-closed (`DB-T18`)."""
+        ...
+
+    def evaluate_readonly_write_gate(
+        self,
+        *,
+        readonly_mode: bool,
+        operation: str,
+    ) -> Mapping[str, Any]:
+        """Bloqueia operações de escrita quando o motor está em modo somente leitura (`DB-T19`)."""
+        ...
+
     def validate_clock_skew(
         self,
         *,
@@ -600,6 +720,24 @@ class DbArchEngineProtocol(Protocol):
         max_skew_ms: int,
     ) -> Mapping[str, Any]:
         """Valida guarda HLC de `clock skew` ±60s (`DB-T21`)."""
+        ...
+
+    def verify_checkpoint_manifest(
+        self,
+        *,
+        manifest: Mapping[str, Any],
+        expected_digest: str,
+    ) -> Mapping[str, Any]:
+        """Verifica integridade JCS/SHA-256 do manifesto de checkpoint (`DB-T23`)."""
+        ...
+
+    def verify_pitr_backup_restore(
+        self,
+        *,
+        backup_payload: Mapping[str, Any],
+        expected_digest: str,
+    ) -> Mapping[str, Any]:
+        """Verifica integridade criptográfica de backup PITR antes da restauração (`DB-T24`)."""
         ...
 
     def execute_failover_f3(
@@ -733,7 +871,13 @@ class DbArchEngineProtocol(Protocol):
 
 @runtime_checkable
 class DbArchAdversarialEngineFactoryProtocol(Protocol):
-    """Contrato canônico de fábrica para acoplar o harness adversarial ao motor real DB-ASI."""
+    """Contrato canônico de fábrica para acoplar o harness adversarial ao motor real DB-ASI.
+
+    O protocolo `DbArchEngineProtocol` reexportado por este módulo define os pontos
+    tipados de verificação WAL, MVCC/SSI, JCS/Schema, RLS/Capability, compactação,
+    fencing, checkpoint/PITR, failover e rollback consumidos pelos 31 probes
+    acoplados ao motor real.
+    """
 
     def __call__(self) -> DbArchEngineProtocol:
         """Instancia e retorna um motor compatível com `DbArchEngineProtocol`."""
