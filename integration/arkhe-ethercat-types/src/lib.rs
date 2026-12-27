@@ -6,6 +6,7 @@ pub mod actuators;
 pub mod barrier;
 pub mod cia402;
 pub mod ipc;
+pub mod kinematics;
 pub mod ring;
 pub mod sdo;
 pub mod telemetry;
@@ -26,6 +27,11 @@ pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_
 pub use ipc::{
     decode_ethercat_ipc_json, AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse,
     PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
+};
+pub use kinematics::{
+    CollisionEnvelope, CollisionGeometry, HumanoidModelValidator, InertiaTensor, InertialSpec,
+    JointKinematicSpec, KinematicJointType, KinematicModel33Dof, LinkSpec, ModelValidationError,
+    CANONICAL_LINK_COUNT, CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
 };
 pub use ring::{
     reconcile_domain_ring_cycle, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,
