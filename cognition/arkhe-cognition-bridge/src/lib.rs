@@ -33,7 +33,7 @@ pub use protocol::{
 
 use protocol::{
     decode_strict_worker_response, RestoreWorkerRequest, RestoreWorkerResponse,
-    SnapshotWorkerRequest, SnapshotWorkerResponse, WorkerRequest, WorkerResponse,
+    SnapshotWorkerRequest, SnapshotWorkerResponse, WorkerRequest,
 };
 
 use std::collections::BTreeMap;
@@ -251,54 +251,6 @@ impl TelemetryInput {
             "NOMINAL_ACTIVE"
         }
     }
-}
-
-pub(crate) fn decode_strict_f01_json_slice_impl<T: serde::de::DeserializeOwned>(
-    bytes: &[u8],
-) -> Result<T, BridgeError> {
-    let text = acal::scan_strict_f01_json_slice(bytes).map_err(BridgeError::InvalidResponse)?;
-    serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))
-}
-
-pub(crate) fn decode_strict_worker_response_impl(
-    bytes: &[u8],
-) -> Result<WorkerResponse, BridgeError> {
-    let text = acal::scan_strict_f01_json_slice(bytes).map_err(BridgeError::InvalidResponse)?;
-    let raw: Value =
-        serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
-    if let Some(Value::Object(acal_obj)) = raw.get("acal_telemetry") {
-        validate_acal_telemetry_ipc_keys(acal_obj)?;
-    }
-    serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))
-}
-
-pub(crate) fn compute_layer_states_digest_impl(
-    layer_states: &BTreeMap<String, Value>,
-) -> Result<Digest32, BridgeError> {
-    let canonical = serde_json::to_vec(layer_states)
-        .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
-    Ok(Digest32::blake3(
-        b"AKG:COGNITIVE:LAYER-STATE:v1\0",
-        &canonical,
-    ))
-}
-
-pub(crate) fn issue_checkpoint_handle_token_impl(
-    checkpoint_id: &str,
-    layer_states: &BTreeMap<String, Value>,
-) -> Result<CheckpointHandleToken, BridgeError> {
-    let live_state_digest = compute_layer_states_digest(layer_states)?;
-    let handle_payload = format!("{checkpoint_id}|{}", live_state_digest.to_hex());
-    let handle_digest = Digest32::blake3(
-        b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0",
-        handle_payload.as_bytes(),
-    );
-    Ok(CheckpointHandleToken {
-        checkpoint_id: checkpoint_id.to_string(),
-        handle_token: format!("chk:{}", handle_digest.to_hex()),
-        live_state_digest,
-        layer_names: layer_states.keys().cloned().collect(),
-    })
 }
 
 #[derive(Debug, Default)]

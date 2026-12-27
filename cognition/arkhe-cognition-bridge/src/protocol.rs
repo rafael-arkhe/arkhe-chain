@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::acal::{AcalLesionMode, AcalSchemaError, AcalTelemetryIpc};
+use crate::acal::{
+    scan_strict_f01_json_slice, validate_acal_telemetry_ipc_keys, AcalLesionMode, AcalSchemaError,
+    AcalTelemetryIpc,
+};
 use crate::TelemetryInput;
 
 #[derive(Debug, Serialize)]
@@ -103,11 +106,18 @@ pub(crate) struct RestoreWorkerResponse {
 pub fn decode_strict_f01_json_slice<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
 ) -> Result<T, BridgeError> {
-    crate::decode_strict_f01_json_slice_impl(bytes)
+    let text = scan_strict_f01_json_slice(bytes).map_err(BridgeError::InvalidResponse)?;
+    serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))
 }
 
 pub(crate) fn decode_strict_worker_response(bytes: &[u8]) -> Result<WorkerResponse, BridgeError> {
-    crate::decode_strict_worker_response_impl(bytes)
+    let text = scan_strict_f01_json_slice(bytes).map_err(BridgeError::InvalidResponse)?;
+    let raw: Value =
+        serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+    if let Some(Value::Object(acal_obj)) = raw.get("acal_telemetry") {
+        validate_acal_telemetry_ipc_keys(acal_obj)?;
+    }
+    serde_json::from_str(text).map_err(|err| BridgeError::InvalidResponse(err.to_string()))
 }
 
 /// Read-only opaque checkpoint handle token issued by Rust authority for Python IPC.
@@ -143,7 +153,12 @@ pub struct RestoreOutcome {
 pub fn compute_layer_states_digest(
     layer_states: &BTreeMap<String, Value>,
 ) -> Result<Digest32, BridgeError> {
-    crate::compute_layer_states_digest_impl(layer_states)
+    let canonical = serde_json::to_vec(layer_states)
+        .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+    Ok(Digest32::blake3(
+        b"AKG:COGNITIVE:LAYER-STATE:v1\0",
+        &canonical,
+    ))
 }
 
 /// Issues a read-only opaque `CheckpointHandleToken` bound to `checkpoint_id` and `live_state_digest`.
@@ -151,7 +166,18 @@ pub fn issue_checkpoint_handle_token(
     checkpoint_id: &str,
     layer_states: &BTreeMap<String, Value>,
 ) -> Result<CheckpointHandleToken, BridgeError> {
-    crate::issue_checkpoint_handle_token_impl(checkpoint_id, layer_states)
+    let live_state_digest = compute_layer_states_digest(layer_states)?;
+    let handle_payload = format!("{checkpoint_id}|{}", live_state_digest.to_hex());
+    let handle_digest = Digest32::blake3(
+        b"AKG:COGNITIVE:CHECKPOINT:HANDLE:v1\0",
+        handle_payload.as_bytes(),
+    );
+    Ok(CheckpointHandleToken {
+        checkpoint_id: checkpoint_id.to_string(),
+        handle_token: format!("chk:{}", handle_digest.to_hex()),
+        live_state_digest,
+        layer_names: layer_states.keys().cloned().collect(),
+    })
 }
 
 /// Proposal returned by the cognitive bridge. Proposals are never authorizations.
