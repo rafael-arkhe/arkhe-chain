@@ -1281,6 +1281,37 @@ mod tests {
         assert!(PhotonicPolicyRules::from_value(unknown_field).is_err());
     }
 
+    #[test]
+    fn photonic_policy_rules_btreeset_preserves_canonical_sorted_json() {
+        let unsorted = json!({
+            "schema": PHOTONIC_POLICY_SCHEMA,
+            "policy_epoch": 5,
+            "allowed_tenants": ["tenant-zeta", "tenant-alpha", "tenant-alpha"],
+            "allowed_data_classes": ["tensor-egress", "confidential"],
+            "power_bound_mw": 300,
+            "thermal_bound_c": 70,
+            "allowed_ietf_profiles": ["IETF-205"],
+            "max_freshness_secs": 10,
+            "revoked_device_ids": ["dev-z", "dev-a", "dev-z"]
+        });
+        let parsed = PhotonicPolicyRules::from_value(unsorted).expect("regras válidas");
+        assert!(parsed.allowed_tenants.contains("tenant-alpha"));
+        assert!(parsed.allowed_tenants.contains("tenant-zeta"));
+        assert!(parsed.allowed_data_classes.contains("confidential"));
+        assert!(parsed.revoked_device_ids.contains("dev-a"));
+
+        let serialized = serde_json::to_value(&parsed).expect("serializar PhotonicPolicyRules");
+        assert_eq!(
+            serialized["allowed_tenants"],
+            json!(["tenant-alpha", "tenant-zeta"])
+        );
+        assert_eq!(
+            serialized["allowed_data_classes"],
+            json!(["confidential", "tensor-egress"])
+        );
+        assert_eq!(serialized["revoked_device_ids"], json!(["dev-a", "dev-z"]));
+    }
+
     fn sample_act() -> OpticalCandidateAct {
         OpticalCandidateAct {
             act_id: "act-1tbps-001".into(),
