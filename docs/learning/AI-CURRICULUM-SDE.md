@@ -17,6 +17,36 @@ Autorizar ferramentas exige controles próprios sobre identidade, recurso e aç�
 Os gates abaixo são exercícios propostos. Limiares numéricos são escolhas
 didáticas, versionadas antes da execução; não são padrões de segurança industrial.
 
+## Protocolo operacional: repetição espaçada, recordação ativa e rubrica de checkpoint
+
+Para evitar retenção ilusória e excesso de confiança (calibrado por ECE e pela taxa de
+`falsos_aprovados`), cada módulo segue um protocolo operacional fixo composto por quatro
+mecanismos complementares:
+
+1. **Cadência de repetição espaçada (`D+1`, `D+3`, `D+7`, `D+21`):**
+   - **D+1 (24 h):** recordação sem consulta da estrutura central, invariantes e comandos do módulo.
+   - **D+3 (72 h):** reprodução de um caso negativo ou mutante que viola o gate proposto.
+   - **D+7 (7 dias):** aplicação cruzada em um cenário do assistente de documentos (sem olhar o gabarito).
+   - **D+21 (21 dias):** revisão de consolidação com contraexemplo inédito e checagem de calibração de confiança.
+   - **Regra de regressão:** qualquer `falso_aprovado` ou falha no gate reinicia o item para `D+1`.
+
+2. **Protocolo de recordação ativa por `erro_nomeado`:**
+   - Todo erro encontrado em revisão, mutação ou execução é catalogado sob um rótulo explícito de `erro_nomeado` (por exemplo: `limite trocado: <= virou <`, `linha removida: faltou um passo`, `retorno fixo: devolve sempre 0`, `negacao removida: caiu o not`).
+   - Itens que geraram `falsos_aprovados` entram com prioridade máxima na fila de recordação ativa: antes de consultar a solução, o aprendiz deve nomear o `erro_nomeado`, escrever uma entrada mínima que exponha a falha e declarar sua confiança pré-veredito.
+   - **Limitação conhecida do motor atual:** este protocolo é documental; o motor executável `work/arkhe-learn-slice/attest_progress.py` (`run_session`) ainda sorteia itens uniformemente com `rng.choice(pool)` sem escalonador FSRS/SM-2 nem fila automática de `falsos_aprovados`.
+
+3. **Schema obrigatório de checkpoint por módulo (4 cláusulas):**
+   Ao concluir cada um dos 13 módulos (`### Módulo 01` a `### Módulo 13`), o checkpoint deve preencher explicitamente as quatro cláusulas abaixo:
+   - **Cadência de repetição espaçada (D+1, D+3, D+7, D+21):** tarefa concreta de recuperação em cada um dos quatro marcos temporais.
+   - **Recordação ativa por `erro_nomeado`:** classes de erro nomeado e critérios de triagem de `falsos_aprovados` sem consulta ao material.
+   - **Checkpoint Feynman:** explicação em linguagem simples sem jargão opaco acompanhada de pelo menos um contraexemplo concreto que falsifique um modelo mental ingênuo.
+   - **Tensões e paradoxos arquiteturais:** par de forças concorrentes, modo de falha quando um polo domina e invariante que delimita o equilíbrio aceitável.
+
+4. **Rubrica de tensões e paradoxos arquiteturais:**
+   - **Polo A vs. Polo B:** explicitar duas propriedades desejáveis que entram em conflito no módulo (por exemplo, conveniência vs. isolamento, expressividade vs. verificabilidade, latência vs. precisão).
+   - **Modo de falha dominante:** descrever o que quebra silenciosamente quando se otimiza apenas um dos polos.
+   - **Fronteira verificável:** indicar o contrato, gate ou evidência objetiva que impede a degradação silenciosa.
+
 ## Os 13 módulos
 
 | Módulo e conteúdos | Entregável | Restrição e gate proposto | Relação com a demo |
