@@ -267,6 +267,35 @@ test('documentCounts queries use covering index documents_state_author_id', () =
   }
 });
 
+test('account_recovery_requests pending query uses partial index account_recovery_requests_pending', () => {
+  const connection = db();
+  const indexes = connection
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='account_recovery_requests' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name")
+    .all()
+    .map(row => row.name);
+  assert.ok(
+    indexes.includes('account_recovery_requests_pending'),
+    `expected account_recovery_requests_pending index, got: ${indexes.join(', ')}`,
+  );
+
+  const plan = connection
+    .prepare(
+      "EXPLAIN QUERY PLAN SELECT id, target_id AS targetId, revision, public_key AS publicKey, status FROM account_recovery_requests WHERE status='pending'",
+    )
+    .all()
+    .map(row => row.detail)
+    .join('\n');
+  assert.ok(
+    plan.includes('SEARCH account_recovery_requests USING INDEX account_recovery_requests_pending'),
+    `expected pending recovery query to use partial index account_recovery_requests_pending, got:\n${plan}`,
+  );
+  assert.equal(
+    /\bSCAN account_recovery_requests\b/.test(plan),
+    false,
+    `expected no full table SCAN on account_recovery_requests, got:\n${plan}`,
+  );
+});
+
 test('retention and recovery queries use B-tree indexes without SCAN or USE TEMP B-TREE', () => {
   const connection = db();
   const cases = [

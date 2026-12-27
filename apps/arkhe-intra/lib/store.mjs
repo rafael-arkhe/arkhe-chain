@@ -91,7 +91,7 @@ export function db() {
     CREATE TABLE IF NOT EXISTS account_recovery_grants(id TEXT PRIMARY KEY, target_id TEXT NOT NULL, revision INTEGER NOT NULL, token_hash TEXT NOT NULL UNIQUE, challenge TEXT NOT NULL, expires INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS account_recovery_grants_expires ON account_recovery_grants(expires);
     CREATE TABLE IF NOT EXISTS account_recovery_requests(id TEXT PRIMARY KEY, grant_id TEXT NOT NULL UNIQUE, target_id TEXT NOT NULL, revision INTEGER NOT NULL, public_key TEXT NOT NULL, salt TEXT NOT NULL, password_hash TEXT NOT NULL, proof TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending');
-    CREATE INDEX IF NOT EXISTS account_recovery_requests_pending ON account_recovery_requests(status) WHERE status = 'pending';
+    CREATE INDEX IF NOT EXISTS account_recovery_requests_pending ON account_recovery_requests(status) WHERE status='pending';
     CREATE TABLE IF NOT EXISTS api_keys(
       id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, seat TEXT NOT NULL, display_name TEXT NOT NULL,
       key_prefix TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
