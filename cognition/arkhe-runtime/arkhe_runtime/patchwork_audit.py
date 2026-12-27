@@ -1618,6 +1618,7 @@ def build_manifest_from_junit_xml(
     command: str | None = None,
     multi_seed: bool = True,
     cross_domain: bool = False,
+    merge_across_xmls: bool = False,
     aaca_bundles_by_item: Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]
     | None = None,
     derivation_timestamp: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP,
@@ -1625,15 +1626,20 @@ def build_manifest_from_junit_xml(
 ) -> PatchworkEvidenceManifest:
     """Constrói fail-closed um `PatchworkEvidenceManifest` F0.1 a partir de relatórios JUnit XML.
 
-    Quando múltiplos relatórios JUnit XML são fornecidos (`len(xml_paths) > 1`), valida cada
+    Por padrão (`merge_across_xmls=False`), preserva o isolamento por arquivo XML. Quando
+    `merge_across_xmls=True` (opt-in via API ou `--merge-junit-xmls` na CLI), valida cada
     arquivo individualmente em modo fail-closed (rejeitando `<!DOCTYPE`/`<!ENTITY`, `tests=0`,
     `<failure>`, `<error>` ou `<skipped>` em qualquer relatório), agrega determinísticamente os
     testcases aprovados cross-XML via `_collect_passing_testcases_across_junit_xmls()` para
-    cobrir itens multi-arquivo/multi-suíte (como `A1`, `A3`, `A4`, `A5`, `B1`, `B3`, `C1`,
-    `C3`, `C4`, `D3`, `D5`, `E2`, `F2`, `F4`, `G3`, `G4` e `H4`) e emite um
-    `ExecutionEvidenceReceipt` consolidado com `passed_tests` ordenados e `suite_command`
-    determinístico (baseado nos nomes ordenados dos arquivos XML quando `command is None`).
+    cobrir itens multi-arquivo/multi-suíte (como `H4`) e emite um `ExecutionEvidenceReceipt`
+    consolidado com `passed_tests` ordenados e `suite_command` determinístico (baseado nos
+    nomes ordenados dos arquivos XML quando `command is None`).
     """
+    if not isinstance(merge_across_xmls, bool):
+        raise PatchworkAuditError(
+            "merge_across_xmls deve ser booleano em build_manifest_from_junit_xml",
+            reason="invalid_execution_receipt_payload",
+        )
     if isinstance(junit_xml_paths, (str, Path)):
         xml_paths: tuple[Path, ...] = (Path(junit_xml_paths),)
     elif isinstance(junit_xml_paths, Sequence) and not isinstance(junit_xml_paths, bytes):
@@ -1671,40 +1677,7 @@ def build_manifest_from_junit_xml(
         requested_items = tuple(dict.fromkeys(validated_items))
 
     receipts: list[ExecutionEvidenceReceipt] = []
-    if len(xml_paths) == 1:
-        xml_path = xml_paths[0]
-        eff_command = command if command is not None else f"pytest --junitxml={xml_path.name}"
-        if requested_items is None:
-            passing_cases = _parse_junit_xml_passing_testcases(xml_path, suite_name=suite_name)
-            covered_items = tuple(
-                item_id
-                for item_id in PATCHWORK_V2_ITEM_IDS
-                if item_id in required_map
-                and all(
-                    any(_junit_testcase_matches_test_id(tc, tid) for tc in passing_cases)
-                    for tid in required_map[item_id]
-                )
-            )
-            if not covered_items:
-                raise PatchworkAuditError(
-                    f"relatório JUnit XML '{xml_path}' não cobre integralmente nenhum item de RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
-                    reason="missing_required_junit_test_id",
-                )
-            effective_items = covered_items
-        else:
-            effective_items = requested_items
-        receipts.append(
-            build_execution_receipt_from_junit_xml(
-                xml_path,
-                item_ids=effective_items,
-                git_commit=resolved_commit,
-                suite_name=suite_name,
-                command=eff_command,
-                multi_seed=multi_seed,
-                cross_domain=cross_domain,
-            )
-        )
-    else:
+    if merge_across_xmls:
         if command is not None and (not isinstance(command, str) or not command.strip()):
             raise PatchworkAuditError(
                 "command deve ser string não vazia em build_manifest_from_junit_xml",
@@ -1764,6 +1737,85 @@ def build_manifest_from_junit_xml(
                 cross_domain=cross_domain,
             )
         )
+    elif len(xml_paths) == 1:
+        xml_path = xml_paths[0]
+        eff_command = command if command is not None else f"pytest --junitxml={xml_path.name}"
+        if requested_items is None:
+            passing_cases = _parse_junit_xml_passing_testcases(xml_path, suite_name=suite_name)
+            covered_items = tuple(
+                item_id
+                for item_id in PATCHWORK_V2_ITEM_IDS
+                if item_id in required_map
+                and all(
+                    any(_junit_testcase_matches_test_id(tc, tid) for tc in passing_cases)
+                    for tid in required_map[item_id]
+                )
+            )
+            if not covered_items:
+                raise PatchworkAuditError(
+                    f"relatório JUnit XML '{xml_path}' não cobre integralmente nenhum item de RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                    reason="missing_required_junit_test_id",
+                )
+            effective_items = covered_items
+        else:
+            effective_items = requested_items
+        receipts.append(
+            build_execution_receipt_from_junit_xml(
+                xml_path,
+                item_ids=effective_items,
+                git_commit=resolved_commit,
+                suite_name=suite_name,
+                command=eff_command,
+                multi_seed=multi_seed,
+                cross_domain=cross_domain,
+            )
+        )
+    else:
+        candidate_items = (
+            requested_items
+            if requested_items is not None
+            else tuple(item_id for item_id in PATCHWORK_V2_ITEM_IDS if item_id in required_map)
+        )
+        covered_union: set[str] = set()
+        for xml_path in xml_paths:
+            passing_cases = _parse_junit_xml_passing_testcases(xml_path, suite_name=suite_name)
+            covered_here = tuple(
+                item_id
+                for item_id in candidate_items
+                if all(
+                    any(_junit_testcase_matches_test_id(tc, tid) for tc in passing_cases)
+                    for tid in required_map[item_id]
+                )
+            )
+            if covered_here:
+                eff_command = (
+                    command if command is not None else f"pytest --junitxml={xml_path.name}"
+                )
+                receipts.append(
+                    build_execution_receipt_from_junit_xml(
+                        xml_path,
+                        item_ids=covered_here,
+                        git_commit=resolved_commit,
+                        suite_name=suite_name,
+                        command=eff_command,
+                        multi_seed=multi_seed,
+                        cross_domain=cross_domain,
+                    )
+                )
+                covered_union.update(covered_here)
+        if requested_items is not None:
+            for item_id in requested_items:
+                if item_id not in covered_union:
+                    raise PatchworkAuditError(
+                        f"nenhum relatório JUnit XML fornecido cobriu todos os testes obrigatórios de {item_id}",
+                        reason="missing_required_junit_test_id",
+                        item_id=item_id,
+                    )
+        if not receipts:
+            raise PatchworkAuditError(
+                "nenhum relatório JUnit XML fornecido cobriu integralmente um item de RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                reason="missing_required_junit_test_id",
+            )
 
     return PatchworkEvidenceManifest(
         receipts=tuple(receipts),
@@ -4103,6 +4155,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Comando da suíte de testes registrado nos recibos emitidos por --emit-manifest.",
     )
+    parser.add_argument(
+        "--merge-junit-xmls",
+        action="store_true",
+        help="Agrega fail-closed múltiplos relatórios --junit-xml em um único recibo consolidado no modo --emit-manifest.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         if args.emit_manifest:
@@ -4135,6 +4192,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 git_commit=args.git_commit,
                 suite_name=args.suite_name,
                 command=args.command,
+                merge_across_xmls=args.merge_junit_xmls,
                 aaca_bundles_by_item=aaca_bundles,
                 repo_root=args.repo_root,
             )
@@ -4160,9 +4218,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.output is not None
             or args.item_ids is not None
             or args.command is not None
+            or args.merge_junit_xmls
         ):
             raise PatchworkAuditError(
-                "--junit-xml, --git-commit, --output, --item-ids e --command exigem --emit-manifest",
+                "--junit-xml, --git-commit, --output, --item-ids, --command e --merge-junit-xmls exigem --emit-manifest",
                 reason="conflicting_cli_arguments",
             )
         if args.receipts_manifest is not None and args.execution_receipts is not None:
