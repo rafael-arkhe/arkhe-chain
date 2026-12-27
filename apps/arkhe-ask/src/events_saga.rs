@@ -1,8 +1,9 @@
 //! Adaptadores de compensação Saga, DLQ e barramento `KafkaBus` para `arkhe-ask`.
 
 use crate::events::{
-    record_saga_compensation_pending, record_saga_compensation_retry, EventPublisher,
-    PgProofJournal, SagaCompensationCandidate, SagaCompensationCycleOutcome, SagaCompensationStore,
+    record_saga_compensation_pending, record_saga_compensation_retry, BatchPublishResult,
+    EventPublisher, OutboxBatchOutcome, OutboxRelayStore, PgProofJournal,
+    SagaCompensationCandidate, SagaCompensationCycleOutcome, SagaCompensationStore,
     SagaCompensator, SagaReconcilerConfig, VerifiedEvent,
 };
 use async_trait::async_trait;
@@ -470,6 +471,75 @@ impl DlqPublisher for KafkaBus {
         .map_err(|e| format!("Kafka DLQ publish failed: {e}"))?;
         Ok(())
     }
+}
+
+/// Concorrência máxima padrão para RPCs `produce` por partição em `publish_batch`.
+pub const DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY: usize = 8;
+
+/// Seleciona deterministicamente o ID de partição para `routing_key` sobre uma lista
+/// ordenada de `partition_ids` usando BLAKE3 (mesmo roteamento de [`KafkaBus::partition_for_key`]).
+pub fn select_partition_id(partition_ids: &[i32], routing_key: &str) -> Option<i32> {
+    if partition_ids.is_empty() {
+        return None;
+    }
+    let digest = blake3::hash(routing_key.as_bytes());
+    let mut idx_bytes = [0u8; 8];
+    idx_bytes.copy_from_slice(&digest.as_bytes()[..8]);
+    let target_idx = (u64::from_le_bytes(idx_bytes) as usize) % partition_ids.len();
+    partition_ids.get(target_idx).copied()
+}
+
+/// Contrato testável para envio em lote de registros a uma partição Kafka.
+#[async_trait]
+pub trait PartitionProduceClient: Send + Sync {
+    async fn produce_batch(
+        &self,
+        records: Vec<Record>,
+        compression: Compression,
+    ) -> Result<Vec<i64>, String>;
+}
+
+#[async_trait]
+impl PartitionProduceClient for PartitionClient {
+    async fn produce_batch(
+        &self,
+        records: Vec<Record>,
+        compression: Compression,
+    ) -> Result<Vec<i64>, String> {
+        self.produce(records, compression)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Agrupa eventos por partição preservando a ordem FIFO intra-partição e despacha um único
+/// `produce_batch` por partição com concorrência limitada (`max_concurrency`).
+pub async fn publish_events_batched_by_partition<P, F>(
+    _events: &[VerifiedEvent],
+    _partitions: &BTreeMap<i32, Arc<P>>,
+    _partition_for_event: F,
+    _rpc_timeout: Duration,
+    _max_concurrency: usize,
+) -> Result<BatchPublishResult, String>
+where
+    P: PartitionProduceClient + 'static,
+    F: Fn(&VerifiedEvent) -> i32,
+{
+    Err("publish_events_batched_by_partition ainda não implementado".into())
+}
+
+/// Executa o ciclo de outbox relay em lote sob lease limitado:
+/// 1) `claim_next_pending_batch` em 1 transação curta;
+/// 2) `publisher.publish_batch` completamente fora de qualquer transação SQL;
+/// 3) `mark_published_batch` para IDs confirmados e `release_claim_batch` apenas para falhos.
+pub async fn relay_batch_with_lease<S: OutboxRelayStore + ?Sized>(
+    _store: &S,
+    _publisher: &dyn EventPublisher,
+    _claim_token: &str,
+    _lease_duration: Duration,
+    _limit: usize,
+) -> Result<OutboxBatchOutcome, String> {
+    Err("relay_batch_with_lease ainda não implementado".into())
 }
 
 #[async_trait]
