@@ -2,6 +2,9 @@ use std::path::PathBuf;
 
 use crate::Sp1ProverError;
 
+/// Tamanho máximo aceito para o binário ELF `riscv32im-succinct-zkvm-elf` do guest SP1 (64 MiB).
+pub const MAX_GUEST_ELF_BYTES: usize = 64 * 1024 * 1024;
+
 /// Modo de execução do provador SP1 BN254 Groth16.
 ///
 /// O modo simulado (`mock`) é intencionalmente ausente para impedir que builds

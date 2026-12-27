@@ -8,6 +8,28 @@ use clap::{Parser, Subcommand};
 use cli_verify::{run_verify, run_verify_zkagent, VerifyArgs, VerifyZkAgentArgs};
 use std::path::PathBuf;
 
+/// Tamanho máximo aceito para o arquivo JSON de configuração de boot de pricing
+/// (`ARKHE_PRICING_BOOT_CONFIG`, 1 MiB).
+#[allow(dead_code)]
+const MAX_PRICING_BOOT_CONFIG_BYTES: usize = 1024 * 1024;
+
+fn load_pricing_boot_config(
+    path: &std::path::Path,
+) -> anyhow::Result<arkhe_platform::PricingBootConfig> {
+    let raw = std::fs::read(path).map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: falha ao ler ARKHE_PRICING_BOOT_CONFIG '{}': {err}",
+            path.display()
+        )
+    })?;
+    serde_json::from_slice(&raw).map_err(|err| {
+        anyhow::anyhow!(
+            "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG JSON inválido '{}': {err}",
+            path.display()
+        )
+    })
+}
+
 #[derive(Parser)]
 #[command(name = "arkhe-provenance-mcp")]
 struct Cli {
@@ -607,20 +629,7 @@ async fn main() -> anyhow::Result<()> {
             );
             let pricing_boot_config = match std::env::var("ARKHE_PRICING_BOOT_CONFIG") {
                 Ok(path) if !path.trim().is_empty() => {
-                    let raw = std::fs::read(std::path::Path::new(path.trim())).map_err(|err| {
-                        anyhow::anyhow!(
-                            "FAIL_CLOSED: falha ao ler ARKHE_PRICING_BOOT_CONFIG '{}': {err}",
-                            path.trim()
-                        )
-                    })?;
-                    let parsed: arkhe_platform::PricingBootConfig = serde_json::from_slice(&raw)
-                        .map_err(|err| {
-                            anyhow::anyhow!(
-                                "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG JSON inválido '{}': {err}",
-                                path.trim()
-                            )
-                        })?;
-                    Some(parsed)
+                    Some(load_pricing_boot_config(std::path::Path::new(path.trim()))?)
                 }
                 _ => None,
             };
@@ -806,5 +815,30 @@ mod tests {
             }
             _ => panic!("esperado subcomando Command::VerifyZkAgent"),
         }
+    }
+
+    #[test]
+    fn pricing_boot_config_rejects_oversized_file() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("relógio do sistema")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-pricing-boot-oversized-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let mut payload = b"{".to_vec();
+        payload.resize(MAX_PRICING_BOOT_CONFIG_BYTES + 1, b' ');
+        std::fs::write(&path, &payload).expect("gravar pricing boot config acima do limite");
+
+        let err = load_pricing_boot_config(&path).expect_err(
+            "ARKHE_PRICING_BOOT_CONFIG acima de MAX_PRICING_BOOT_CONFIG_BYTES deve falhar",
+        );
+        let _ = std::fs::remove_file(&path);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("excede o limite"),
+            "erro deve indicar rejeição fail-closed por excesso de tamanho, obteve: {msg}"
+        );
     }
 }

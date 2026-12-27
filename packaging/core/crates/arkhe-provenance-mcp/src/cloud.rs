@@ -27,6 +27,9 @@ use tracing::Instrument;
 
 use crate::AppState;
 
+/// Tamanho máximo aceito para o arquivo de semente de assinatura Ed25519 do operador (4 KiB).
+pub const MAX_SIGNING_SEED_BYTES: usize = 4 * 1024;
+
 /// Redacted wrapper for the operator Ed25519 signing seed used exclusively
 /// on the server to mint short-lived [`arkhe_platform::CallerToken`] credentials.
 #[derive(Clone)]

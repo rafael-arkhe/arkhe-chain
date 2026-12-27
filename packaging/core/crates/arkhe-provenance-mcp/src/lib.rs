@@ -20,7 +20,7 @@ pub use billing_api::{HttpStripeClient, StripeApiClient, StripeSummaryCache};
 pub use cloud::{
     apply_revocation_notification_payload, hydrate_revocations_from_db, spawn_revocation_listener,
     spawn_revocation_pruner, CloudState, MetricsRegistry, OperatorSigningSeed, PgRevocationBackend,
-    DEFAULT_REVOCATION_PRUNE_INTERVAL, TOKEN_REVOCATION_CHANNEL,
+    DEFAULT_REVOCATION_PRUNE_INTERVAL, MAX_SIGNING_SEED_BYTES, TOKEN_REVOCATION_CHANNEL,
 };
 pub use consumer::MeterEventConsumer;
 pub use meter_worker::{
@@ -67,6 +67,9 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const TENANT_ROSTERS_SCHEMA: &str = "arkhe-tenant-rosters/v1";
+
+/// Tamanho máximo aceito para o arquivo JSON de catálogo multi-tenant (`TenantRosters`, 4 MiB).
+pub const MAX_TENANT_ROSTERS_BYTES: usize = 4 * 1024 * 1024;
 
 /// Limite máximo de bytes por linha de cabeçalho MCP stdio (incluindo `\r\n`).
 pub const MAX_MCP_HEADER_LINE_BYTES: usize = 8_192;
