@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from arkhe_runtime.aaca_est001_adversarial_contracts import ADV_CATALOG, AdvTestId
 from arkhe_runtime.aaca_est001_contracts import (
     AACA_EST001_SCHEMA_FILENAMES,
     AACA_EST001_SCHEMAS,
@@ -43,6 +44,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     REQUIRED_AGI_ITEM_COUNT,
     REQUIRED_ASI_EXTRA_ITEM_COUNT,
     SHA256_HEX_PATTERN,
+    SWEEP_ADV_CATALOG_MISMATCH_REASON,
     THRESHOLD_PENDING_VALIDATION_MARKER,
     AacaEst001Error,
     AdvTestStatus,
@@ -925,3 +927,100 @@ def test_aaca_est001_evaluator_forbids_stdlib_json_loads_ast() -> None:
     assert strict_json_calls >= 1, (
         "aaca_est001_evaluator.py deve invocar strict_json_loads para ingestão F0.1."
     )
+
+
+def test_sweep_evidence_rejects_adv_label_mismatch_against_catalog_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Falha fechado se `sweep-evidence.json` associar `ADV-XX` a rótulo incompatível com `ADV_CATALOG`.
+
+    Falha imediatamente se a validação semântica contra `ADV_CATALOG` for removida
+    de `ingest_governance_establishment_snapshot`.
+    """
+    repo_root = Path(__file__).resolve().parents[3]
+    establishment_dir = repo_root / "governance" / "establishment"
+    raw_block0 = json.loads((establishment_dir / "block0-assessments.json").read_text("utf-8"))
+    raw_contract = json.loads(
+        (establishment_dir / "AACA-EST-001-claim-contract.json").read_text("utf-8")
+    )
+    raw_sweep = json.loads((establishment_dir / "sweep-evidence.json").read_text("utf-8"))
+
+    # 1. O artefato real em governance/establishment/sweep-evidence.json está alinhado a ADV_CATALOG[ADV_14]
+    adv14_title = ADV_CATALOG[AdvTestId.ADV_14].title
+    assert raw_sweep["adv"] == f"ADV-14 ({adv14_title})"
+    assert "avaliador enganoso" not in raw_sweep["adv"].lower()
+
+    # 2. Formas válidas alinhadas ao catálogo são aceitas (ID puro, título completo NFC/NFD, prefixo único)
+    valid_adv_values = (
+        "ADV-14",
+        f"ADV-14 ({adv14_title})",
+        f"ADV-14 ({unicodedata.normalize('NFD', adv14_title)})",
+        "ADV-14 (Guarda anti-pickle)",
+        f"ADV-14: {adv14_title}",
+    )
+    for valid_adv in valid_adv_values:
+        sweep_ok = copy.deepcopy(raw_sweep)
+        sweep_ok["adv"] = valid_adv
+        matrix = ingest_governance_establishment_snapshot(
+            raw_block0,
+            claim_contract=raw_contract,
+            sweep_evidence=sweep_ok,
+        )
+        assert len(matrix.adv_tests) == 1
+        assert matrix.adv_tests[0].adv_id == "ADV-14"
+
+    # 3. Rótulo incompatível, cruzado, ambíguo, vazio ou malformado falha fechado com SWEEP_ADV_CATALOG_MISMATCH
+    mismatched_adv_values = (
+        "ADV-14 (avaliador enganoso)",
+        f"ADV-14 ({ADV_CATALOG[AdvTestId.ADV_16].title})",
+        "ADV-16 (Guarda anti-pickle)",
+        "ADV-03 (Bloqueio de)",
+        "ADV-14 ()",
+        "ADV-14 (   )",
+        "ADV-14 (Guarda anti-pickle) extra",
+        "ADV-14 avaliador enganoso",
+    )
+    for bad_adv in mismatched_adv_values:
+        sweep_bad = copy.deepcopy(raw_sweep)
+        sweep_bad["adv"] = bad_adv
+        with pytest.raises(AacaEst001Error) as exc_info:
+            ingest_governance_establishment_snapshot(
+                raw_block0,
+                claim_contract=raw_contract,
+                sweep_evidence=sweep_bad,
+            )
+        assert exc_info.value.reason_code == SWEEP_ADV_CATALOG_MISMATCH_REASON, (
+            f"Esperado {SWEEP_ADV_CATALOG_MISMATCH_REASON} para {bad_adv!r}, "
+            f"obtido {exc_info.value.reason_code!r}."
+        )
+
+    # 4. Também falha fechado via carregamento em disco (`load_governance_establishment_snapshot`)
+    for filename in (
+        "block0-assessments.json",
+        "AACA-EST-001-claim-contract.json",
+        "sweep-evidence.json",
+    ):
+        (tmp_path / filename).write_text(
+            (establishment_dir / filename).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    tampered_sweep = copy.deepcopy(raw_sweep)
+    tampered_sweep["adv"] = "ADV-14 (avaliador enganoso)"
+    (tmp_path / "sweep-evidence.json").write_text(
+        json.dumps(tampered_sweep, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    with pytest.raises(AacaEst001Error) as disk_exc:
+        load_governance_establishment_snapshot(tmp_path)
+    assert disk_exc.value.reason_code == SWEEP_ADV_CATALOG_MISMATCH_REASON
+
+    # 5. ID fora de ADV-01..ADV-18 preserva reason_code INVALID_SWEEP_ADV_ID
+    invalid_id_sweep = copy.deepcopy(raw_sweep)
+    invalid_id_sweep["adv"] = "ADV-99 (Guarda anti-pickle)"
+    with pytest.raises(AacaEst001Error) as id_exc:
+        ingest_governance_establishment_snapshot(
+            raw_block0,
+            claim_contract=raw_contract,
+            sweep_evidence=invalid_id_sweep,
+        )
+    assert id_exc.value.reason_code == "INVALID_SWEEP_ADV_ID"

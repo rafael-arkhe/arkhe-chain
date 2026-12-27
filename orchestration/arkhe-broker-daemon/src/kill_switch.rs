@@ -29,8 +29,8 @@ use tokio::{
     sync::Notify,
 };
 
-/// Tamanho máximo em bytes de uma linha IPC no socket Unix do kill switch (64 KiB).
-pub const MAX_KILL_SWITCH_IPC_LINE_BYTES: usize = 64 * 1024;
+/// Teto máximo de bytes aceitos em uma única linha JSON do IPC Unix do kill switch (`INT-10`).
+pub const MAX_KILL_SWITCH_IPC_LINE_BYTES: usize = 16_384;
 
 /// Timeout padrão para leitura de linhas IPC no socket Unix do kill switch.
 pub const DEFAULT_KILL_SWITCH_IPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,26 +43,38 @@ async fn read_bounded_ipc_line<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let limited = reader.take(max_bytes as u64 + 1);
-    let mut buf_reader = BufReader::new(limited);
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
     let mut buf = Vec::new();
-    let read_bytes = tokio::time::timeout(timeout, buf_reader.read_until(b'\n', &mut buf))
+    let read_bytes = tokio::time::timeout(timeout, limited.read_until(b'\n', &mut buf))
         .await
         .map_err(|_| format!("ipc_read_timeout: exceeded {}ms", timeout.as_millis()))?
-        .map_err(|e| format!("ipc_read_error: {e}"))?;
+        .map_err(|e| format!("ipc_read_error: failed to read kill-switch IPC line: {e}"))?;
     if read_bytes == 0 {
         return Ok(None);
     }
-    if buf.len() > max_bytes {
-        return Err(format!("ipc_line_too_large: exceeded {max_bytes} bytes"));
+    let line_bytes = match buf.strip_suffix(b"\n") {
+        Some(stripped) => stripped,
+        None => {
+            if buf.len() > max_bytes {
+                return Err(format!(
+                    "ipc_line_too_large: kill-switch IPC line exceeded maximum size of {max_bytes} bytes"
+                ));
+            }
+            buf.as_slice()
+        }
+    };
+    if line_bytes.len() > max_bytes {
+        return Err(format!(
+            "ipc_line_too_large: kill-switch IPC line exceeded maximum size of {max_bytes} bytes"
+        ));
     }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|e| format!("ipc_invalid_utf8: {e}"))
+    let line = String::from_utf8(line_bytes.to_vec())
+        .map_err(|e| format!("ipc_invalid_utf8: invalid UTF-8 in kill-switch IPC line: {e}"))?;
+    Ok(Some(line))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum KillSwitchCommand {
     Engage { reason: String },
     Disengage { reason: String },
@@ -71,6 +83,7 @@ pub enum KillSwitchCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KillSwitchResponse {
     pub ok: bool,
     pub engaged: bool,
@@ -405,6 +418,23 @@ async fn run_unix_socket_loop(
     while peer_tasks.join_next().await.is_some() {}
 }
 
+fn parse_kill_switch_command(raw: &str) -> Result<KillSwitchCommand, String> {
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let Some(map) = value.as_object() else {
+        return Err("expected JSON object for kill-switch command".to_owned());
+    };
+    if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
+        if matches!(cmd, "status" | "health") {
+            if let Some(extra_key) = map.keys().find(|k| k.as_str() != "command") {
+                return Err(format!(
+                    "unknown field `{extra_key}`, expected only `command` for `{cmd}`"
+                ));
+            }
+        }
+    }
+    serde_json::from_value::<KillSwitchCommand>(value).map_err(|e| e.to_string())
+}
+
 async fn handle_peer(
     mut stream: UnixStream,
     allowed_operator_uids: &[u32],
@@ -487,7 +517,7 @@ async fn handle_peer(
             return Err(err);
         }
     };
-    let parsed = serde_json::from_str::<KillSwitchCommand>(line.trim());
+    let parsed = parse_kill_switch_command(line.trim());
     if matches!(parsed, Ok(KillSwitchCommand::Health)) {
         let report = health_registry.readiness().await;
         let health_resp = arkhe_health::ipc::HealthIpcResponse::from_report(report);
@@ -623,7 +653,7 @@ pub async fn send_unix_command(
         DEFAULT_KILL_SWITCH_IPC_TIMEOUT,
     )
     .await?
-    .ok_or_else(|| "empty response from kill-switch socket".to_string())?;
+    .ok_or_else(|| "empty response from kill-switch socket".to_owned())?;
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid response: {e}"))
 }
 
@@ -647,7 +677,7 @@ pub async fn send_health_probe(
         DEFAULT_KILL_SWITCH_IPC_TIMEOUT,
     )
     .await?
-    .ok_or_else(|| "empty health response from kill-switch socket".to_string())?;
+    .ok_or_else(|| "empty health response from kill-switch socket".to_owned())?;
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid health response: {e}"))
 }
 
