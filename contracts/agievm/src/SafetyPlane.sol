@@ -204,8 +204,12 @@ contract SafetyPlane is ISafetyPlaneV3 {
         admin = msg.sender;
         policyRegistry = policyRegistry_;
         guardianAlpha = msg.sender;
+        windowDuration = INITIAL_WINDOW_DURATION;
+        defaultWindowGasBudget = INITIAL_DEFAULT_WINDOW_GAS_BUDGET;
         defaultMaxGas = INITIAL_DEFAULT_MAX_GAS;
         emit GuardianAiUpdated(GuardianRole.ALPHA, address(0), msg.sender);
+        emit WindowConfigUpdated(INITIAL_WINDOW_DURATION, 0);
+        emit DefaultWindowGasBudgetUpdated(INITIAL_DEFAULT_WINDOW_GAS_BUDGET);
         emit DefaultMaxGasUpdated(INITIAL_DEFAULT_MAX_GAS);
     }
 

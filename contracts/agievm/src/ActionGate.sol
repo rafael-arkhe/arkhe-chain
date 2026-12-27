@@ -1183,11 +1183,10 @@ contract ActionGate {
             }
             (bool chatOk, IChatModel.Answer memory answer, uint256 gasUsed) =
                 _invokeChatModel(modelAddr, req.prompt, maxGas);
+            ISafetyPlaneV2(address(safetyPlane)).recordGasConsumption(req.modelId, gasUsed);
             if (!chatOk) {
-                lastNonce[signerKey] = previousNonce;
                 return _shortCircuitGFail(ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED, req.proposalHash);
             }
-            ISafetyPlaneV2(address(safetyPlane)).recordGasConsumption(req.modelId, gasUsed);
             digests.chatSeed = answer.seed;
             digests.chatGasUsed = gasUsed;
             digests.replyHash = keccak256(answer.reply);
