@@ -314,7 +314,8 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
     if not isinstance(cluster, dict):
         errors.append("postgres-ha.yaml missing Cluster document")
     else:
-        affinity = cluster.get("spec", {}).get("affinity", {})
+        cluster_spec = cluster.get("spec") or {}
+        affinity = cluster_spec.get("affinity") or {}
         if affinity.get("enablePodAntiAffinity") is not True:
             errors.append(
                 "postgres-ha.yaml Cluster.spec.affinity.enablePodAntiAffinity must be true"
@@ -327,6 +328,29 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
             errors.append(
                 "postgres-ha.yaml Cluster.spec.affinity.podAntiAffinityType must be required"
             )
+
+        backup = cluster_spec.get("backup") or {}
+        barman = backup.get("barmanObjectStore") if isinstance(backup, dict) else None
+        if isinstance(barman, dict):
+            dest = barman.get("destinationPath")
+            if isinstance(dest, str) and dest.startswith("s3://"):
+                allowed_s3_encryptions = {"AES256", "aws:kms"}
+                wal = barman.get("wal")
+                wal_encryption = wal.get("encryption") if isinstance(wal, dict) else None
+                if wal_encryption not in allowed_s3_encryptions:
+                    errors.append(
+                        "postgres-ha.yaml Cluster.spec.backup.barmanObjectStore.wal.encryption "
+                        f"must be one of {sorted(allowed_s3_encryptions)} for S3 destination "
+                        f"{dest!r} (got: {wal_encryption!r})"
+                    )
+                data = barman.get("data")
+                data_encryption = data.get("encryption") if isinstance(data, dict) else None
+                if data_encryption not in allowed_s3_encryptions:
+                    errors.append(
+                        "postgres-ha.yaml Cluster.spec.backup.barmanObjectStore.data.encryption "
+                        f"must be one of {sorted(allowed_s3_encryptions)} for S3 destination "
+                        f"{dest!r} (got: {data_encryption!r})"
+                    )
 
     pooler = by_kind.get("Pooler")
     if not isinstance(pooler, dict):

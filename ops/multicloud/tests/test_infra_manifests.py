@@ -2692,6 +2692,11 @@ class InfraManifestTests(unittest.TestCase):
             "postgresql.cnpg.io/",
             "Cluster",
             "imageName",
+            "barmanObjectStore",
+            "destinationPath",
+            "s3://",
+            "AES256",
+            "aws:kms",
             "Pooler",
             "runAsNonRoot",
             "readOnlyRootFilesystem",
@@ -2713,6 +2718,22 @@ class InfraManifestTests(unittest.TestCase):
             k8s_rego,
             r"deny\s+contains\s+\w+\s+if\s*\{[^}]*seccomp",
             "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para seccompProfile",
+        )
+        self.assertRegex(
+            k8s_rego,
+            re.compile(
+                r"deny\s+contains\s+\w+\s+if\s*\{.*?\n\tnot\s+cnpg_s3_wal_encrypted\(barman\).*?wal\.encryption.*?\n\}",
+                re.DOTALL,
+            ),
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para barmanObjectStore.wal.encryption em S3",
+        )
+        self.assertRegex(
+            k8s_rego,
+            re.compile(
+                r"deny\s+contains\s+\w+\s+if\s*\{.*?\n\tnot\s+cnpg_s3_data_encrypted\(barman\).*?data\.encryption.*?\n\}",
+                re.DOTALL,
+            ),
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para barmanObjectStore.data.encryption em S3",
         )
 
         # 1b. Contrato emptyDir.sizeLimit no template workload.yaml e schema de arkhe-service
@@ -3361,6 +3382,104 @@ class InfraManifestTests(unittest.TestCase):
                     f"conftest deve reportar violação {expected_msg!r} nos CRDs CNPG inseguros:\n{cnpg_bad_output}",
                 )
 
+            # Caso negativo CNPG S3: remoção de barmanObjectStore.wal.encryption deve falhar
+            bad_cnpg_s3_wal = tmp_path / "bad-cnpg-s3-wal.yaml"
+            bad_cnpg_s3_wal.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: postgresql.cnpg.io/v1",
+                        "kind: Cluster",
+                        "metadata:",
+                        "  name: arkhe-pg-s3-unencrypted-wal",
+                        "spec:",
+                        "  instances: 3",
+                        "  imageName: ghcr.io/cloudnative-pg/postgresql:16.4@sha256:" + "a" * 64,
+                        "  backup:",
+                        "    barmanObjectStore:",
+                        "      destinationPath: s3://arkhe-verify-pg-backups/prod",
+                        "      wal:",
+                        "        compression: gzip",
+                        "        maxParallel: 4",
+                        "      data:",
+                        "        compression: gzip",
+                        "        encryption: AES256",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            cnpg_s3_bad = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(bad_cnpg_s3_wal),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                cnpg_s3_bad.returncode,
+                0,
+                "conftest test (kubernetes) deve rejeitar Cluster CNPG S3 sem barmanObjectStore.wal.encryption",
+            )
+            cnpg_s3_bad_output = cnpg_s3_bad.stdout + cnpg_s3_bad.stderr
+            self.assertIn(
+                "wal.encryption",
+                cnpg_s3_bad_output,
+                f"conftest deve reportar violação de wal.encryption em Cluster CNPG S3:\n{cnpg_s3_bad_output}",
+            )
+
+            # Caso positivo CNPG Azure Blob: destino https://*.blob.core.windows.net/... preservado
+            valid_cnpg_azure = tmp_path / "valid-cnpg-azure.yaml"
+            valid_cnpg_azure.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: postgresql.cnpg.io/v1",
+                        "kind: Cluster",
+                        "metadata:",
+                        "  name: arkhe-pg-azure-ok",
+                        "spec:",
+                        "  instances: 3",
+                        "  imageName: ghcr.io/cloudnative-pg/postgresql:16.4@sha256:" + "a" * 64,
+                        "  backup:",
+                        "    barmanObjectStore:",
+                        "      destinationPath: https://arkhewalpitr.blob.core.windows.net/wal-pitr/azure",
+                        "      wal:",
+                        "        compression: gzip",
+                        "      data:",
+                        "        compression: gzip",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            cnpg_azure_ok = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(valid_cnpg_azure),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                cnpg_azure_ok.returncode,
+                0,
+                f"conftest test (kubernetes) não deve rejeitar overlay Azure Blob:\n{cnpg_azure_ok.stdout}\n{cnpg_azure_ok.stderr}",
+            )
+
     def test_argocd_appproject_whitelists_all_arkhe_service_kinds(self):
         self.assertTrue(
             CNPG_APP_PROJECT.is_file(),
@@ -3596,6 +3715,16 @@ class InfraManifestTests(unittest.TestCase):
         self.assertTrue(
             barman.get("s3Credentials", {}).get("inheritFromIAMRole") is True,
             "postgres-ha.yaml deve configurar s3Credentials.inheritFromIAMRole: true",
+        )
+        self.assertEqual(
+            barman.get("wal", {}).get("encryption"),
+            "AES256",
+            "postgres-ha.yaml deve criptografar WAL com barmanObjectStore.wal.encryption=AES256",
+        )
+        self.assertEqual(
+            barman.get("data", {}).get("encryption"),
+            "AES256",
+            "postgres-ha.yaml deve criptografar backups com barmanObjectStore.data.encryption=AES256",
         )
 
         sched = by_kind["ScheduledBackup"]
@@ -3853,6 +3982,63 @@ class InfraManifestTests(unittest.TestCase):
                 self.assertTrue(
                     any("seccompProfile" in e for e in errs),
                     f"Esperado erro ao omitir seccompProfile do Pooler, obtido: {errs}",
+                )
+
+            with self.subTest("cluster_s3_missing_wal_encryption_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if d.get("kind") == "Cluster":
+                        d["spec"]["backup"]["barmanObjectStore"]["wal"].pop("encryption", None)
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-wal-enc.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("wal.encryption" in e for e in errs),
+                    f"Esperado erro ao omitir barmanObjectStore.wal.encryption em destino S3, obtido: {errs}",
+                )
+
+            with self.subTest("cluster_s3_missing_data_encryption_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if d.get("kind") == "Cluster":
+                        d["spec"]["backup"]["barmanObjectStore"]["data"].pop("encryption", None)
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-data-enc.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("data.encryption" in e for e in errs),
+                    f"Esperado erro ao omitir barmanObjectStore.data.encryption em destino S3, obtido: {errs}",
+                )
+
+            with self.subTest("cluster_azure_blob_without_s3_encryption_passes"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if d.get("kind") == "Cluster":
+                        barman_cfg = d["spec"]["backup"]["barmanObjectStore"]
+                        barman_cfg["destinationPath"] = (
+                            "https://arkhewalpitr.blob.core.windows.net/wal-pitr/azure"
+                        )
+                        barman_cfg["wal"].pop("encryption", None)
+                        barman_cfg["data"].pop("encryption", None)
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-azure.yaml", mutated_pg_docs)
+                )
+                self.assertEqual(
+                    errs,
+                    [],
+                    f"Overlay Azure Blob sem encryption S3 deve ser preservado, obtido: {errs}",
                 )
 
         # 5. validate_cloud_manifests.py executa sem falhas
