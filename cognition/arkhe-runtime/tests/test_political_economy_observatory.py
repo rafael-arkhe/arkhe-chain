@@ -592,3 +592,149 @@ def test_unified_regime_instrument_roundtrip_pol_g2() -> None:
     with pytest.raises(PoliticalEconomyReportError) as report_err:
         validate_political_economy_report(_make_report(regime_instrument=measurement_only))
     assert report_err.value.reason == "invalid_regime_instrument"
+
+
+def test_pol_g2_regime_classification_parity_with_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Garante paridade exata e delegação direta entre o observatório e release_governance_contract.py."""
+    from arkhe_runtime import political_economy_observatory as peo
+
+    contract = peo._load_release_governance_contract()
+
+    # 1. Nenhuma cópia local dos limiares POL-G2 deve permanecer em political_economy_observatory.py.
+    for legacy_const in (
+        "_POL_G2_INDETERMINATE_UNCERTAINTY_BPS",
+        "_POL_G2_CONCENTRATION_SHOCK_THRESHOLD",
+        "_POL_G2_ADOPTION_ACTIVE_THRESHOLD",
+        "_POL_G2_DISPLACEMENT_DELTA_THRESHOLD",
+    ):
+        assert not hasattr(peo, legacy_const), (
+            f"Constante duplicada {legacy_const} não deve existir em political_economy_observatory.py"
+        )
+
+    # 2. Paridade exata em todos os 5 regimes e nas fronteiras de limiares do contrato canônico.
+    boundary_cases: tuple[tuple[dict[str, float], int, str], ...] = (
+        (
+            {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
+            contract.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
+            "INDETERMINATE",
+        ),
+        (
+            {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.90},
+            contract.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
+            "INDETERMINATE",
+        ),
+        (
+            {
+                "adoption": 0.42,
+                "employment": 0.03,
+                "wages": 0.02,
+                "concentration": contract.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
+            },
+            contract.POL_G2_INDETERMINATE_UNCERTAINTY_BPS - 1,
+            "CONCENTRATION_SHOCK",
+        ),
+        (
+            {
+                "adoption": contract.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                "employment": contract.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                "wages": 0.02,
+                "concentration": 0.649999,
+            },
+            350,
+            "DISPLACEMENT_TRANSITION",
+        ),
+        (
+            {
+                "adoption": contract.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                "employment": 0.02,
+                "wages": contract.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                "concentration": 0.30,
+            },
+            350,
+            "DISPLACEMENT_TRANSITION",
+        ),
+        (
+            {
+                "adoption": contract.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                "employment": 0.0,
+                "wages": 0.0,
+                "concentration": 0.30,
+            },
+            350,
+            "DIFFUSION_AUGMENTATION",
+        ),
+        (
+            {
+                "adoption": contract.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                "employment": -0.049999,
+                "wages": 0.02,
+                "concentration": 0.30,
+            },
+            350,
+            "BASELINE_STABLE",
+        ),
+        (
+            {
+                "adoption": 0.249999,
+                "employment": 0.05,
+                "wages": 0.05,
+                "concentration": 0.30,
+            },
+            350,
+            "BASELINE_STABLE",
+        ),
+    )
+
+    for idx, (dims, uncertainty_bps, expected_regime) in enumerate(boundary_cases):
+        contract_regime = contract.classify_pol_g2_regime(dims, uncertainty_bps)
+        assert contract_regime == expected_regime
+
+        direct_regime = peo._classify_economic_regime_pol_g2(
+            adoption=dims["adoption"],
+            employment=dims["employment"],
+            wages=dims["wages"],
+            concentration=dims["concentration"],
+            uncertainty_bps=uncertainty_bps,
+        )
+        assert direct_regime.value == contract_regime
+
+        instrument = peo.MeasurementInstrument(
+            instrument_id="ibge-pnad-ai-panel-v1",
+            source_uri="https://dados.gov.br/conjuntos-dados/pnad-continua-automacao-2026",
+            methodology="Painel longitudinal trimestral ponderado por setor CNAE e ocupação CBO.",
+            cadence_days=90,
+            unit="ratio_and_yoy_delta",
+            uncertainty_bps=uncertainty_bps,
+            collection_window_utc="2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
+        )
+        obs = peo.identify_economic_regime_pol_g2(
+            observation_id=f"obs-pol-g2-parity-{idx:02d}",
+            dimensions=dims,
+            instrument=instrument,
+            observed_at_utc="2026-12-20T12:00:00Z",
+        )
+        assert obs.regime_kind.value == contract_regime
+
+    # 3. Delegação ativa: alterar a função canônica deve refletir imediatamente no observatório.
+    calls: list[tuple[dict[str, float], int]] = []
+
+    def _spy_classify(dimensions: dict[str, float], uncertainty_bps: int) -> str:
+        calls.append((dict(dimensions), uncertainty_bps))
+        return "CONCENTRATION_SHOCK"
+
+    monkeypatch.setattr(contract, "classify_pol_g2_regime", _spy_classify)
+    delegated = peo._classify_economic_regime_pol_g2(
+        adoption=0.10,
+        employment=0.01,
+        wages=0.01,
+        concentration=0.10,
+        uncertainty_bps=100,
+    )
+    assert delegated == peo.EconomicRegimeKind.CONCENTRATION_SHOCK
+    assert len(calls) == 1
+    assert calls[0] == (
+        {"adoption": 0.10, "employment": 0.01, "wages": 0.01, "concentration": 0.10},
+        100,
+    )

@@ -108,6 +108,7 @@ from release_governance_contract import (  # noqa: E402
     POL_G1_SEGMENT_ALLOWED_KEYS,
     POL_G1_THRESHOLD_KEYS,
     POL_G2_ALLOWED_REGIMES,
+    POL_G2_REGIME_CLASSIFICATION_MISMATCH,
     POL_G2_REQUIRED_DIMENSIONS,
     POL_G3_ALLOWED_REASON_CODES,
     POL_G3_ALLOWED_VERDICTS,
@@ -134,6 +135,7 @@ from release_governance_contract import (  # noqa: E402
     ReleaseGateBundleContract,
     TrustedBaseManifest,
     TrustedKeyRef,
+    classify_pol_g2_regime,
 )
 from verify_federation_contract import (  # noqa: E402
     loads_strict_json,
@@ -3664,6 +3666,28 @@ def _validate_political_economy_regime_bundle(
                 EVIDENCE_POL_G2_INSTRUMENT_INVALID,
                 "measurement_instrument.collection_window_utc",
                 "collection_window_utc must be a valid UTC ISO-8601 interval '<start>/<end>' with end > start",
+            )
+
+    if (
+        isinstance(regime_kind, str)
+        and regime_kind in POL_G2_OBS_ALLOWED_REGIME_KINDS
+        and dims_valid
+        and "uncertainty_bps" in parsed_instr
+    ):
+        expected_regime_kind = classify_pol_g2_regime(
+            parsed_dims,
+            parsed_instr["uncertainty_bps"],
+        )
+        if regime_kind != expected_regime_kind:
+            _add_error(
+                errors,
+                POL_G2_REGIME_CLASSIFICATION_MISMATCH,
+                "regime_kind",
+                (
+                    f"regime_kind {regime_kind!r} diverge da classificação determinística POL-G2 "
+                    f"esperada {expected_regime_kind!r} para dimensions={parsed_dims!r} "
+                    f"e uncertainty_bps={parsed_instr['uncertainty_bps']}"
+                ),
             )
 
     source_digests = bundle.get("source_artifact_digests", [])
