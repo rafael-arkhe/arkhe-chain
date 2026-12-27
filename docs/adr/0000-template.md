@@ -27,6 +27,17 @@ Declare de forma clara, normativa e verificável a decisão adotada, especifican
 - **Negativas / Riscos:** custos assumidos, dívida técnica controlada ou restrições futuras.
 - **Impacto cross-repo:** indicar se exige sincronização com `rafael-arkhe/quadratic-agi` ou outros repositórios da federação.
 
+## Contexto Geopolítico, Histórico e de Sistemas de Poder
+
+Avalie de forma objetiva e auditável a exposição desta decisão a riscos geopolíticos, restrições institucionais e assimetrias de poder (use `Não aplicável — <justificativa objetiva>` quando uma dimensão não incidir diretamente):
+
+| Dimensão | Exposição e Atores / Jurisdições | Mecanismo de Falha ou Captura | Mitigação Arquitetural / Limite Assumido |
+| --- | --- | --- | --- |
+| **Jurisdição e Conflito de Leis** | Jurisdições, órgãos reguladores e normas potencialmente conflitantes (ex.: LGPD, GDPR, regimes financeiros/PKI). | Ordens judiciais extraterritoriais, revogação unilateral ou exigência legal incompatível com invariantes técnicos. | Segregação de domínio, *fail-closed*, portabilidade de provas ou limite explicitamente documentado. |
+| **Adversários Estatais e Captura Institucional** | Atores estatais, operadores dominantes, validadores ou consórcios capazes de coerção ou captura de governança. | Coerção de mantenedores/relayers, captura de quórum, censura de transações ou comprometimento de raízes de confiança. | Descentralização de verificação, ausência de autoridade unilateral, rotação/revogação auditável. |
+| **Sanções, Controles de Exportação e Cadeia de Suprimentos** | Regimes de sanções, controles criptográficos/hardware (ex.: TEE/HSM, npm/crates) e pontos de estrangulamento de fornecedores. | Bloqueio de acesso a hardware/SDK proprietário, embargo de criptografia ou comprometimento upstream. | Padrões abertos (ex.: FIPS 204), fixação por digest/lockfile, independência de fabricante (*vendor-neutral*). |
+| **Dinâmica Macro-Histórica e Assimetria de Poder** | Dependência de trajetória (*path dependence*), assimetrias centro-periferia e distribuição de poder econômico/institucional. | Aprisionamento (*lock-in*) em infraestruturas hegemônicas, exclusão de participantes periféricos ou erosão de legitimidade. | Interoperabilidade verificável, baixo custo de verificação independente e separação clara de poderes. |
+
 ## Validação e Testes Consumidores
 
 Liste os testes automatizados, guardrails de CI ou comandos determinísticos que falham caso esta decisão seja violada (por exemplo, `python3 scripts/check_architecture.py` ou testes unitários específicos).

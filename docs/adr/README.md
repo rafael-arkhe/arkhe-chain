@@ -48,7 +48,7 @@ Este diretório centraliza todos os **31 Architecture Decision Records (ADRs)** 
 ## Como Criar um Novo ADR
 
 1. Copie [`docs/adr/0000-template.md`](0000-template.md) para `docs/adr/ADR-<NÚMERO>-<slug-em-kebab-case>.md`, escolhendo o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-032`).
-2. Redija o documento em **`pt-BR` canônico** (`ADR-021`), incluindo cabeçalho `Status:` válido (`Proposto`, `Aceito`, `Depreciado` ou `Substituído`) e todas as seções obrigatórias (`Contexto`, `Decisão`, `Alternativas Rejeitadas`, `Consequências` e `Validação e Testes Consumidores`).
+2. Redija o documento em **`pt-BR` canônico** (`ADR-021`), incluindo cabeçalho `Status:` válido (`Proposto`, `Aceito`, `Depreciado` ou `Substituído`) e todas as seções obrigatórias (`Contexto`, `Decisão`, `Alternativas Rejeitadas`, `Consequências`, `Contexto Geopolítico, Histórico e de Sistemas de Poder` e `Validação e Testes Consumidores`).
 3. Adicione a entrada correspondente na tabela **Índice Mestre** deste arquivo (`docs/adr/README.md`) com data no formato `AAAA-MM-DD`.
 4. Valide localmente antes de abrir o PR:
 
