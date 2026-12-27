@@ -8137,9 +8137,16 @@ class OperationalGovernanceController:
         - `self._autonomy_stage` é a única fonte autoritativa do estágio atual de autonomia;
           `OperationalActionRequest` não aceita `current_autonomy_stage` (delete-first) para
           eliminar spoofing na borda do `ActionGate`.
+        - Sempre que `self._autonomy_stage.level > AutonomyStage.ASI_0.level` (`ASI-1`, `ASI-2`
+          ou `ASI-3`), `prepare_action()` aciona obrigatoriamente o pipeline completo de
+          `AgiToAsiTransitionGate` + `AuthorityToken.verify()` (assinatura Ed25519, época do
+          `GlobalKillSwitch`, TTL e revogação), mesmo quando o request omite campos explícitos
+          de autonomia ou tenta informar estágio inferior a `self._autonomy_stage`, resolvendo
+          `effective_target_autonomy` no mínimo para `self._autonomy_stage`.
         - Operações em `ASI-2` / `ASI-3` (`C2 >= 2`), ou solicitações com
           `request.human_escalation_budget` explícito, exigem `HumanEscalationBudget` válido
-          e não exaurido em modo fail-closed (`HOLD`).
+          e não exaurido em modo fail-closed (`HOLD`); em `ASI-3` (`C2 >= 3`), exigem ainda
+          `asi3_supervised_rsi_evidence` verificada.
         """
         if not isinstance(request, OperationalActionRequest):
             raise ActionGateRejectedError(
