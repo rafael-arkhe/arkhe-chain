@@ -312,3 +312,199 @@ async fn links_ood_fault_to_verified_autonomous_recovery() {
         .expect("consulta de hash não indexado")
         .is_none());
 }
+
+fn assert_rejects_unknown_field<T>(label: &str, value: &T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let clean = serde_json::to_value(value).expect("serializar fixture F0.1");
+    let roundtrip: T =
+        serde_json::from_value(clean.clone()).expect("desserializar fixture F0.1 válida");
+    assert_eq!(
+        &roundtrip, value,
+        "round-trip JSON deve preservar {label} intacto"
+    );
+
+    let mut polluted = clean;
+    polluted
+        .as_object_mut()
+        .expect("fixture F0.1 deve serializar como objeto JSON")
+        .insert(
+            "__unexpected_f01_field".to_string(),
+            serde_json::Value::Bool(true),
+        );
+
+    let err = serde_json::from_value::<T>(polluted)
+        .expect_err(&format!("{label} deve rejeitar campo desconhecido (F0.1)"));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unknown field") || msg.contains("__unexpected_f01_field"),
+        "erro inesperado ao rejeitar campo desconhecido em {label}: {msg}"
+    );
+}
+
+#[test]
+fn f01_episodic_receipts_reject_unknown_fields() {
+    use arkhe_wormgraph::episodic::{
+        AnchoredReceiptRecord, EpisodePageCursor, EpisodeWindowPage, EpisodeWindowStats,
+        EpisodicEvalRecord, EpisodicReceiptQuery, EvalResultReceipt, PreregManifestReceipt,
+        SignedPreregManifest, VerifiedOodRecoveryRecord,
+    };
+    use ed25519_dalek::SigningKey;
+
+    let d1 = digest_for(b"f01:d1\0", 1);
+    let d2 = digest_for(b"f01:d2\0", 2);
+    let d3 = digest_for(b"f01:d3\0", 3);
+    let d4 = digest_for(b"f01:d4\0", 4);
+
+    assert_rejects_unknown_field(
+        "PreregManifestReceipt",
+        &PreregManifestReceipt {
+            subject: d1,
+            payload_digest: d2,
+            policy_digest: Some(d3),
+            causal_parents: vec![d4],
+        },
+    );
+
+    assert_rejects_unknown_field(
+        "EvalResultReceipt",
+        &EvalResultReceipt {
+            prereg_manifest_hash: d1,
+            subject: d2,
+            payload_digest: d3,
+            policy_digest: Some(d4),
+            additional_causal_parents: vec![],
+        },
+    );
+
+    assert_rejects_unknown_field(
+        "EpisodicReceiptQuery",
+        &EpisodicReceiptQuery {
+            goal: Some("OOD_RECOVERY".into()),
+            anchor_state: Some("VERIFIED".into()),
+            causal_parent: Some(d1),
+            require_onchain_finality: true,
+            limit: 16,
+        },
+    );
+
+    let metadata = EpisodicReceiptMetadata {
+        goal: Some("OOD_RECOVERY".into()),
+        anchor_state: Some("VERIFIED".into()),
+        action: Some("CONTAIN".into()),
+        outcome: Some("OK".into()),
+        prereg_manifest_hash: Some(d1),
+    };
+    assert_rejects_unknown_field("EpisodicReceiptMetadata", &metadata);
+
+    assert_rejects_unknown_field(
+        "OnChainAnchorRef",
+        &OnChainAnchorRef {
+            mmr_leaf_count: 1,
+            mmr_root: d1,
+            action_gate_receipt_hash: Some(d2),
+            evm_tx_hash: format!("0x{:064x}", 1),
+            evm_block_number: Some(42),
+            inclusion_proof: None,
+        },
+    );
+
+    let anchored_record = AnchoredReceiptRecord {
+        record_hash: d1.to_hex(),
+        kind: OOD_VERIFIED_STATE_ENVELOPE_KIND.into(),
+        goal: Some("OOD_RECOVERY".into()),
+        anchor_state: Some("VERIFIED".into()),
+        action: Some("CONTAIN".into()),
+        outcome: Some("OK".into()),
+        prereg_manifest_hash: Some(d2.to_hex()),
+        causal_parents: vec![d3.to_hex()],
+        mmr_leaf_count: Some(1),
+        mmr_root: Some(d4.to_hex()),
+        action_gate_receipt_hash: Some(d2.to_hex()),
+        evm_tx_hash: Some(format!("0x{:064x}", 2)),
+        evm_block_number: Some(99),
+        finalized_onchain: true,
+    };
+    assert_rejects_unknown_field("AnchoredReceiptRecord", &anchored_record);
+
+    let edge = OodRecoveryEdge::new(d1, d2, d3).expect("aresta OOD válida");
+    assert_rejects_unknown_field("OodRecoveryEdge", &edge);
+
+    assert_rejects_unknown_field(
+        "OodRecoveryQuery",
+        &OodRecoveryQuery {
+            ood_fault_hash: Some(d1),
+            recovery_decision_hash: Some(d2),
+            verified_state_hash: Some(d3),
+            require_onchain_finality: true,
+            limit: 8,
+        },
+    );
+
+    assert_rejects_unknown_field(
+        "VerifiedOodRecoveryRecord",
+        &VerifiedOodRecoveryRecord {
+            edge,
+            edge_digest: edge.edge_digest(),
+            ood_fault_kind: OOD_FAULT_ENVELOPE_KIND.into(),
+            recovery_decision_kind: OOD_RECOVERY_DECISION_ENVELOPE_KIND.into(),
+            verified_state_kind: OOD_VERIFIED_STATE_ENVELOPE_KIND.into(),
+            mmr_leaf_count: Some(3),
+            mmr_root: Some(d4.to_hex()),
+            action_gate_receipt_hash: Some(d2.to_hex()),
+            evm_tx_hash: Some(format!("0x{:064x}", 3)),
+            evm_block_number: Some(100),
+            finalized_onchain: true,
+        },
+    );
+
+    let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+    assert_rejects_unknown_field(
+        "SignedPreregManifest",
+        &SignedPreregManifest::sign(d1, d2, Some(d3), 1_700_000_000, &signing_key),
+    );
+
+    assert_rejects_unknown_field(
+        "EpisodicEvalRecord",
+        &EpisodicEvalRecord {
+            prereg_manifest_hash: d1,
+            eval_timestamp: 1_700_000_100,
+            subject: d2,
+            payload_digest: d3,
+            policy_digest: Some(d4),
+            extra_causal_parents: vec![],
+            metadata,
+        },
+    );
+
+    assert_rejects_unknown_field(
+        "BoundedEpisodeWindowConfig",
+        &BoundedEpisodeWindowConfig::default(),
+    );
+
+    let cursor = EpisodePageCursor { before_sequence: 7 };
+    assert_rejects_unknown_field("EpisodePageCursor", &cursor);
+
+    let stats = EpisodeWindowStats {
+        len: 1,
+        max_entries: 16,
+        estimated_memory_bytes: 512,
+        max_memory_bytes: 64 * 1024,
+        evicted_entries: 0,
+        max_page_size: 8,
+        ood_recovery_edges: 1,
+    };
+    assert_rejects_unknown_field("EpisodeWindowStats", &stats);
+
+    assert_rejects_unknown_field(
+        "EpisodeWindowPage",
+        &EpisodeWindowPage {
+            items: vec![anchored_record],
+            next_cursor: Some(cursor),
+            page_size: 1,
+            scanned_entries: 1,
+            stats,
+        },
+    );
+}
