@@ -6,7 +6,7 @@ import json
 import math
 import unittest
 from collections import deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -89,7 +89,7 @@ def _parse_tz_aware_utc(ts: Any) -> datetime | None:
         return None
     if dt.tzinfo is None or dt.utcoffset() is None:
         return None
-    return dt.astimezone(timezone.utc)
+    return dt.astimezone(UTC)
 
 
 def _is_finite_non_negative(val: Any) -> bool:
