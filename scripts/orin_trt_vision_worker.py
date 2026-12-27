@@ -146,14 +146,17 @@ def read_shm_slot_bytes(
     offset = slot_index * slot_stride
     meta = unpack_shm_header(mm, offset)
     expected_len = meta["width"] * meta["height"]
-    view = memoryview(mm)
     left_off = offset + SHM_HEADER_BYTES
     right_off = left_off + expected_len
-    return (
-        meta,
-        view[left_off : left_off + expected_len],
-        view[right_off : right_off + expected_len],
-    )
+    view = memoryview(mm)
+    try:
+        if right_off + expected_len > len(view):
+            raise ValueError("Buffer shm truncado para o quadro estéreo declarado")
+        left_view = view[left_off : left_off + expected_len]
+        right_view = view[right_off : right_off + expected_len]
+    finally:
+        view.release()
+    return meta, left_view, right_view
 
 
 def _load_trt_and_cuda(engine_path: Path) -> tuple[Any, Any, Any]:

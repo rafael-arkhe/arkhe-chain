@@ -1,364 +1,74 @@
-//! Contrato de gravação offline MCAP v0 compatível com Foxglove Studio para telemetria
-//! de 33 DOF (`BusTelemetrySnapshot`), estado proprioceptivo fundido
-//! (`FusedProprioceptiveState`) e estado do plano de segurança (`SafetyPlane33Dof`).
-//!
-//! Este módulo define a interface [`TelemetryRecorder`] e os schemas JSON Schema
-//! canônicos consumidos pelo Foxglove Studio, mantendo a ponte ROS 2/DDS adiada
-//! até existir nó consumidor real.
+//! Gravador, exportador e leitor round-trip determinístico de telemetria robótica em MCAP v0
+//! com schemas Foxglove (`foxglove.JointStates`, `foxglove.Imu` e `/arkhe/safety_state`),
+//! executando fora do caminho crítico RT de 1 kHz via snapshots lock-free (`TelemetrySeqlock`).
 
 use crate::actuators::DOF_COUNT;
-use crate::telemetry::BusTelemetrySnapshot;
-use arkhe_perception::proprioceptive::FusedProprioceptiveState;
-use arkhe_safety_core::{
-    canonical_joint_actuator_id, HardwareEStopState, SafetyLimits, SafetyPlane33Dof,
-};
+use crate::telemetry::{BusTelemetrySnapshot, TelemetrySeqlock};
+use arkhe_safety_core::{HardwareEStopState, SafetyPlane33Dof};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
 use thiserror::Error;
 
-/// Bytes mágicos oficiais da especificação MCAP v0 (`\x89MCAP0\r\n`).
-pub use crate::telemetry::MCAP_MAGIC;
-/// Perfil MCAP padrão para mensagens JSON com schemas JSON Schema no Foxglove Studio.
-pub const MCAP_PROFILE: &str = "";
-/// Identificador da biblioteca gravadora gravado no registro `Header` MCAP v0.
-pub const MCAP_LIBRARY: &str = concat!("arkhe-ethercat-bus/", env!("CARGO_PKG_VERSION"));
+/// Bytes mágicos canônicos do contêiner MCAP v0 (`\x89MCAP0\r\n`), presentes no início e no fim.
+pub const MCAP_MAGIC: [u8; 8] = [0x89, b'M', b'C', b'A', b'P', 0x30, b'\r', b'\n'];
 
-const OPCODE_HEADER: u8 = 0x01;
-const OPCODE_FOOTER: u8 = 0x02;
-const OPCODE_SCHEMA: u8 = 0x03;
-const OPCODE_CHANNEL: u8 = 0x04;
-const OPCODE_MESSAGE: u8 = 0x05;
-const OPCODE_STATISTICS: u8 = 0x0B;
-const OPCODE_SUMMARY_OFFSET: u8 = 0x0E;
-const OPCODE_DATA_END: u8 = 0x0F;
+/// Perfil MCAP gravado no cabeçalho do contêiner.
+pub const MCAP_PROFILE: &str = "ros2";
 
-/// Codificação de schema JSON Schema reconhecida nativamente pelo Foxglove Studio.
-pub const FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA: &str = "jsonschema";
-/// Codificação de payload JSON reconhecida nativamente pelo Foxglove Studio.
-pub const FOXGLOVE_MESSAGE_ENCODING_JSON: &str = "json";
+/// Identificador da biblioteca gravadora no cabeçalho MCAP.
+pub const MCAP_LIBRARY: &str = "arkhe-ethercat-bus/0.1.0";
 
-/// Tópico canônico do snapshot de telemetria EtherCAT de 33 juntas.
-pub const TOPIC_BUS_TELEMETRY: &str = "/arkhe/ethercat/bus_telemetry";
-/// Tópico canônico do estado proprioceptivo fundido (`FusedProprioceptiveState`).
-pub const TOPIC_PROPRIOCEPTIVE_STATE: &str = "/arkhe/perception/proprioceptive";
-/// Tópico canônico do estado do plano de segurança de 33 DOF (`SafetyPlane33Dof`).
-pub const TOPIC_SAFETY_PLANE_33DOF: &str = "/arkhe/safety/plane_33dof";
+/// Tópico canônico de estado das 33 juntas (`foxglove.JointStates`).
+pub const TOPIC_JOINT_STATES: &str = "/joint_states";
 
-/// Nome canônico do schema Foxglove para [`BusTelemetrySnapshot`].
-pub const SCHEMA_NAME_BUS_TELEMETRY: &str = "arkhe.ethercat.BusTelemetrySnapshot";
-/// Nome canônico do schema Foxglove para [`ProprioceptiveTelemetryRecord`].
-pub const SCHEMA_NAME_PROPRIOCEPTIVE: &str = "arkhe.perception.FusedProprioceptiveState";
-/// Nome canônico do schema Foxglove para [`SafetyPlane33DofSnapshot`].
-pub const SCHEMA_NAME_SAFETY_PLANE: &str = "arkhe.safety.SafetyPlane33DofState";
+/// Tópico canônico de telemetria inercial/proprioceptiva (`foxglove.Imu`).
+pub const TOPIC_IMU: &str = "/imu";
 
-/// Identificador de schema MCAP para telemetria de barramento (33 DOF).
-pub const SCHEMA_ID_BUS_TELEMETRY: u16 = 1;
-/// Identificador de schema MCAP para estado proprioceptivo fundido.
-pub const SCHEMA_ID_PROPRIOCEPTIVE: u16 = 2;
-/// Identificador de schema MCAP para estado do plano de segurança de 33 DOF.
-pub const SCHEMA_ID_SAFETY_PLANE: u16 = 3;
+/// Tópico canônico do estado do `SafetyPlane33Dof` (`/arkhe/safety_state`).
+pub const TOPIC_SAFETY_STATE: &str = "/arkhe/safety_state";
 
-/// Identificador de canal MCAP para telemetria de barramento (33 DOF).
-pub const CHANNEL_ID_BUS_TELEMETRY: u16 = 1;
-/// Identificador de canal MCAP para estado proprioceptivo fundido.
-pub const CHANNEL_ID_PROPRIOCEPTIVE: u16 = 2;
-/// Identificador de canal MCAP para estado do plano de segurança de 33 DOF.
-pub const CHANNEL_ID_SAFETY_PLANE: u16 = 3;
+/// Nome do schema Foxglove para estados articulares.
+pub const SCHEMA_FOXGLOVE_JOINT_STATES: &str = "foxglove.JointStates";
 
-/// Schema JSON Schema (Draft 7) compatível com Foxglove Studio para [`BusTelemetrySnapshot`].
-pub const BUS_TELEMETRY_SCHEMA_JSON: &str = r#"{
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "arkhe.ethercat.BusTelemetrySnapshot",
-  "type": "object",
-  "required": [
-    "cycle_seq",
-    "transport_mode",
-    "upper_dof_count",
-    "lower_dof_count",
-    "energized",
-    "barrier_permitted",
-    "transport_kind",
-    "hardware_connected",
-    "watchdog_stage",
-    "ring",
-    "upper_ring",
-    "lower_ring",
-    "last_cycle_duration_ns",
-    "max_jitter_ns",
-    "joints",
-    "fault_events_recorded",
-    "pending_reconciliations"
-  ],
-  "properties": {
-    "cycle_seq": { "type": "integer", "minimum": 0 },
-    "transport_mode": { "type": "string" },
-    "upper_dof_count": { "type": "integer", "const": 18 },
-    "lower_dof_count": { "type": "integer", "const": 15 },
-    "energized": { "type": "boolean" },
-    "barrier_permitted": { "type": "boolean" },
-    "transport_kind": { "type": "string" },
-    "hardware_connected": { "type": "boolean" },
-    "watchdog_stage": { "type": "string" },
-    "ring": { "type": "object" },
-    "upper_ring": { "type": "object" },
-    "lower_ring": { "type": "object" },
-    "last_cycle_duration_ns": { "type": "integer", "minimum": 0 },
-    "max_jitter_ns": { "type": "integer", "minimum": 0 },
-    "joints": {
-      "type": "array",
-      "minItems": 33,
-      "maxItems": 33,
-      "items": {
-        "type": "object",
-        "required": [
-          "joint",
-          "state",
-          "position_rad",
-          "velocity_rad_s",
-          "torque_nm",
-          "temperature_c",
-          "error_code"
-        ],
-        "properties": {
-          "joint": { "type": "string" },
-          "state": { "type": "string" },
-          "position_rad": { "type": "number" },
-          "velocity_rad_s": { "type": "number" },
-          "torque_nm": { "type": "number" },
-          "temperature_c": { "type": "number" },
-          "error_code": { "type": "integer", "minimum": 0 }
-        }
-      }
-    },
-    "fault_events_recorded": { "type": "integer", "minimum": 0 },
-    "pending_reconciliations": { "type": "integer", "minimum": 0 }
-  }
-}"#;
+/// Nome do schema Foxglove para telemetria IMU.
+pub const SCHEMA_FOXGLOVE_IMU: &str = "foxglove.Imu";
 
-/// Schema JSON Schema (Draft 7) compatível com Foxglove Studio para [`ProprioceptiveTelemetryRecord`].
-pub const PROPRIOCEPTIVE_SCHEMA_JSON: &str = r#"{
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "arkhe.perception.FusedProprioceptiveState",
-  "type": "object",
-  "required": [
-    "sequence",
-    "imu_timestamp_ns",
-    "capture_to_timestamp_ns",
-    "fused_at_ns",
-    "cycle_latency_ns",
-    "roll_rad",
-    "pitch_rad",
-    "yaw_rad",
-    "vx_mps",
-    "vy_mps",
-    "vz_mps",
-    "accel_norm_mps2",
-    "covariance_trace",
-    "vision_timestamp_ns",
-    "vision_obstacle_count",
-    "nearest_obstacle_distance_m",
-    "flags",
-    "joint_feedback_timestamp_ns",
-    "joint_valid_mask",
-    "joint_positions_rad",
-    "joint_velocities_rad_s",
-    "vision_available",
-    "vision_stale",
-    "skew_rejected",
-    "imu_invalid",
-    "joints_available",
-    "joints_stale",
-    "joints_invalid"
-  ],
-  "properties": {
-    "sequence": { "type": "integer", "minimum": 0 },
-    "imu_timestamp_ns": { "type": "integer", "minimum": 0 },
-    "capture_to_timestamp_ns": { "type": "integer", "minimum": 0 },
-    "fused_at_ns": { "type": "integer", "minimum": 0 },
-    "cycle_latency_ns": { "type": "integer", "minimum": 0 },
-    "roll_rad": { "type": "number" },
-    "pitch_rad": { "type": "number" },
-    "yaw_rad": { "type": "number" },
-    "vx_mps": { "type": "number" },
-    "vy_mps": { "type": "number" },
-    "vz_mps": { "type": "number" },
-    "accel_norm_mps2": { "type": "number" },
-    "covariance_trace": { "type": "number" },
-    "vision_timestamp_ns": { "type": "integer", "minimum": 0 },
-    "vision_obstacle_count": { "type": "integer", "minimum": 0 },
-    "nearest_obstacle_distance_m": { "type": ["number", "null"] },
-    "flags": { "type": "integer", "minimum": 0 },
-    "joint_feedback_timestamp_ns": { "type": "integer", "minimum": 0 },
-    "joint_valid_mask": { "type": "integer", "minimum": 0 },
-    "joint_positions_rad": {
-      "type": "array",
-      "minItems": 33,
-      "maxItems": 33,
-      "items": { "type": "number" }
-    },
-    "joint_velocities_rad_s": {
-      "type": "array",
-      "minItems": 33,
-      "maxItems": 33,
-      "items": { "type": "number" }
-    },
-    "vision_available": { "type": "boolean" },
-    "vision_stale": { "type": "boolean" },
-    "skew_rejected": { "type": "boolean" },
-    "imu_invalid": { "type": "boolean" },
-    "joints_available": { "type": "boolean" },
-    "joints_stale": { "type": "boolean" },
-    "joints_invalid": { "type": "boolean" }
-  }
-}"#;
+/// Nome do schema Arkhe para o estado do plano de segurança de 33 DOF.
+pub const SCHEMA_ARKHE_SAFETY_STATE: &str = "arkhe.SafetyPlaneState";
 
-/// Schema JSON Schema (Draft 7) compatível com Foxglove Studio para [`SafetyPlane33DofSnapshot`].
-pub const SAFETY_PLANE_SCHEMA_JSON: &str = r#"{
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "arkhe.safety.SafetyPlane33DofState",
-  "type": "object",
-  "required": [
-    "watchdog_stage",
-    "watchdog_stage_code",
-    "estop_tripped",
-    "de_energized_latched",
-    "audit_ring_full_latched",
-    "authority_violations",
-    "clamp_activations",
-    "joint_limits"
-  ],
-  "properties": {
-    "watchdog_stage": { "type": "string" },
-    "watchdog_stage_code": { "type": "integer", "minimum": 0, "maximum": 3 },
-    "estop_tripped": { "type": "boolean" },
-    "de_energized_latched": { "type": "boolean" },
-    "audit_ring_full_latched": { "type": "boolean" },
-    "authority_violations": { "type": "integer", "minimum": 0 },
-    "clamp_activations": { "type": "integer", "minimum": 0 },
-    "joint_limits": {
-      "type": "array",
-      "minItems": 33,
-      "maxItems": 33,
-      "items": {
-        "type": "object",
-        "required": [
-          "joint_index",
-          "actuator_id",
-          "max_torque_nm",
-          "max_velocity_radps",
-          "min_position_rad",
-          "max_position_rad"
-        ],
-        "properties": {
-          "joint_index": { "type": "integer", "minimum": 0, "maximum": 32 },
-          "actuator_id": { "type": "string" },
-          "max_torque_nm": { "type": "number" },
-          "max_velocity_radps": { "type": "number" },
-          "min_position_rad": { "type": "number" },
-          "max_position_rad": { "type": "number" }
-        }
-      }
-    }
-  }
-}"#;
+/// Codificação de schema utilizada nos registros `Schema` MCAP v0.
+pub const MCAP_SCHEMA_ENCODING_JSONSCHEMA: &str = "jsonschema";
 
-/// Especificação imutável de um canal e schema Foxglove JSON registrados no arquivo MCAP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FoxgloveSchemaSpec {
-    pub schema_id: u16,
-    pub channel_id: u16,
-    pub topic: &'static str,
-    pub schema_name: &'static str,
-    pub schema_encoding: &'static str,
-    pub message_encoding: &'static str,
-    pub schema_json: &'static str,
-}
+/// Codificação de mensagem utilizada nos registros `Channel` MCAP v0.
+pub const MCAP_MESSAGE_ENCODING_JSON: &str = "json";
 
-/// Retorna os três schemas canônicos Foxglove JSON registrados pelo exportador MCAP.
-pub const fn canonical_foxglove_schemas() -> [FoxgloveSchemaSpec; 3] {
-    [
-        FoxgloveSchemaSpec {
-            schema_id: SCHEMA_ID_BUS_TELEMETRY,
-            channel_id: CHANNEL_ID_BUS_TELEMETRY,
-            topic: TOPIC_BUS_TELEMETRY,
-            schema_name: SCHEMA_NAME_BUS_TELEMETRY,
-            schema_encoding: FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA,
-            message_encoding: FOXGLOVE_MESSAGE_ENCODING_JSON,
-            schema_json: BUS_TELEMETRY_SCHEMA_JSON,
-        },
-        FoxgloveSchemaSpec {
-            schema_id: SCHEMA_ID_PROPRIOCEPTIVE,
-            channel_id: CHANNEL_ID_PROPRIOCEPTIVE,
-            topic: TOPIC_PROPRIOCEPTIVE_STATE,
-            schema_name: SCHEMA_NAME_PROPRIOCEPTIVE,
-            schema_encoding: FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA,
-            message_encoding: FOXGLOVE_MESSAGE_ENCODING_JSON,
-            schema_json: PROPRIOCEPTIVE_SCHEMA_JSON,
-        },
-        FoxgloveSchemaSpec {
-            schema_id: SCHEMA_ID_SAFETY_PLANE,
-            channel_id: CHANNEL_ID_SAFETY_PLANE,
-            topic: TOPIC_SAFETY_PLANE_33DOF,
-            schema_name: SCHEMA_NAME_SAFETY_PLANE,
-            schema_encoding: FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA,
-            message_encoding: FOXGLOVE_MESSAGE_ENCODING_JSON,
-            schema_json: SAFETY_PLANE_SCHEMA_JSON,
-        },
-    ]
-}
+const OP_HEADER: u8 = 0x01;
+const OP_FOOTER: u8 = 0x02;
+const OP_SCHEMA: u8 = 0x03;
+const OP_CHANNEL: u8 = 0x04;
+const OP_MESSAGE: u8 = 0x05;
+const OP_STATISTICS: u8 = 0x0B;
+const OP_DATA_END: u8 = 0x0F;
 
-/// Erros fail-closed de gravação e validação do exportador offline MCAP v0.
-#[derive(Debug, Error)]
-pub enum McapExportError {
-    /// Falha de entrada/saída ao gravar ou ler o fluxo MCAP.
-    #[error("erro de E/S no fluxo MCAP: {0}")]
-    Io(#[from] std::io::Error),
-    /// Falha de serialização ou desserialização JSON de payload de telemetria.
-    #[error("erro de serialização JSON na telemetria MCAP: {0}")]
-    Serialization(#[from] serde_json::Error),
-    /// Valor de ponto flutuante não finito (`NaN` ou `±∞`) detectado em campo cinemático.
-    #[error("telemetria contém valor não finito no campo '{field}'")]
-    NonFiniteTelemetry { field: &'static str },
-    /// Quantidade de juntas divergente do contrato canônico de 33 DOF.
-    #[error("contagem de juntas inválida: esperado {expected}, recebido {actual}")]
-    InvalidJointCount { expected: usize, actual: usize },
-    /// Tentativa de gravar novos registros após o encerramento do fluxo MCAP.
-    #[error("gravador MCAP já foi finalizado; não é permitido gravar novos registros")]
-    AlreadyFinished,
-    /// Estrutura binária MCAP v0 inválida ou corrompida durante leitura de verificação.
-    #[error("formato MCAP v0 inválido: {0}")]
-    InvalidMcapFormat(String),
-    /// Divergência de CRC-32 na seção de dados ou no rodapé de resumo MCAP.
-    #[error("divergência de CRC-32 na seção '{section}': esperado 0x{expected:08x}, calculado 0x{actual:08x}")]
-    CrcMismatch {
-        section: &'static str,
-        expected: u32,
-        actual: u32,
-    },
-}
+const SCHEMA_ID_JOINT_STATES: u16 = 1;
+const SCHEMA_ID_IMU: u16 = 2;
+const SCHEMA_ID_SAFETY_STATE: u16 = 3;
 
-mod serde_dof33_f32 {
-    use super::DOF_COUNT;
-    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+const CHANNEL_ID_JOINT_STATES: u16 = 1;
+const CHANNEL_ID_IMU: u16 = 2;
+const CHANNEL_ID_SAFETY_STATE: u16 = 3;
 
-    pub fn serialize<S: Serializer>(arr: &[f32; DOF_COUNT], s: S) -> Result<S::Ok, S::Error> {
-        arr.as_slice().serialize(s)
-    }
+const JOINT_STATES_JSON_SCHEMA: &[u8] = br#"{"title":"foxglove.JointStates","type":"object","required":["timestamp","cycle_seq","names","positions","velocities","efforts"],"properties":{"timestamp":{"type":"object"},"cycle_seq":{"type":"integer"},"names":{"type":"array","items":{"type":"string"}},"positions":{"type":"array","items":{"type":"number"}},"velocities":{"type":"array","items":{"type":"number"}},"efforts":{"type":"array","items":{"type":"number"}},"temperatures_c":{"type":"array","items":{"type":"number"}},"error_codes":{"type":"array","items":{"type":"integer"}}}}"#;
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; DOF_COUNT], D::Error> {
-        let vec = Vec::<f32>::deserialize(d)?;
-        vec.try_into()
-            .map_err(|v: Vec<f32>| de::Error::invalid_length(v.len(), &"exatamente 33 elementos"))
-    }
-}
+const IMU_JSON_SCHEMA: &[u8] = br#"{"title":"foxglove.Imu","type":"object","required":["timestamp","frame_id","sequence","orientation","linear_velocity_mps","accel_norm_mps2"],"properties":{"timestamp":{"type":"object"},"frame_id":{"type":"string"},"sequence":{"type":"integer"},"orientation":{"type":"object"},"linear_velocity_mps":{"type":"object"},"accel_norm_mps2":{"type":"number"},"roll_rad":{"type":"number"},"pitch_rad":{"type":"number"},"yaw_rad":{"type":"number"},"covariance_trace":{"type":"number"},"flags":{"type":"integer"}}}"#;
 
-/// Representação JSON estrita de [`FusedProprioceptiveState`] para gravação MCAP/Foxglove.
-///
-/// Quando não há obstáculo visível (`nearest_obstacle_distance_m == f64::INFINITY`),
-/// o campo é serializado como `null` (`None`) para manter compatibilidade estrita com
-/// JSON Schema e reconstruído de volta para `f64::INFINITY` em [`Self::to_fused_state`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ProprioceptiveTelemetryRecord {
+const SAFETY_STATE_JSON_SCHEMA: &[u8] = br#"{"title":"arkhe.SafetyPlaneState","type":"object","required":["timestamp","cycle_seq","watchdog_stage","estop_active","wkc_errors"],"properties":{"timestamp":{"type":"object"},"cycle_seq":{"type":"integer"},"watchdog_stage":{"type":"string"},"estop_active":{"type":"boolean"},"de_energized_latched":{"type":"boolean"},"audit_ring_full_latched":{"type":"boolean"},"authority_violations":{"type":"integer"},"clamp_activations":{"type":"integer"},"wkc_errors":{"type":"integer"},"reconciled_wkc":{"type":"integer"},"expected_wkc":{"type":"integer"},"energized":{"type":"boolean"},"barrier_permitted":{"type":"boolean"}}}"#;
+
+/// Espelho serializável e sem alocação de `FusedProprioceptiveState` (`arkhe-perception`)
+/// para exportação determinística de telemetria IMU fora do laço RT de 1 kHz.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ProprioceptiveImuSnapshot {
     pub sequence: u64,
     pub imu_timestamp_ns: u64,
     pub capture_to_timestamp_ns: u64,
@@ -374,309 +84,344 @@ pub struct ProprioceptiveTelemetryRecord {
     pub covariance_trace: f64,
     pub vision_timestamp_ns: u64,
     pub vision_obstacle_count: u32,
-    pub nearest_obstacle_distance_m: Option<f64>,
+    pub nearest_obstacle_distance_m: f64,
     pub flags: u64,
-    pub joint_feedback_timestamp_ns: u64,
-    pub joint_valid_mask: u64,
-    #[serde(with = "serde_dof33_f32")]
-    pub joint_positions_rad: [f32; DOF_COUNT],
-    #[serde(with = "serde_dof33_f32")]
-    pub joint_velocities_rad_s: [f32; DOF_COUNT],
-    pub vision_available: bool,
-    pub vision_stale: bool,
-    pub skew_rejected: bool,
-    pub imu_invalid: bool,
-    pub joints_available: bool,
-    pub joints_stale: bool,
-    pub joints_invalid: bool,
 }
 
-impl ProprioceptiveTelemetryRecord {
-    /// Constrói um registro JSON válido a partir de [`FusedProprioceptiveState`],
-    /// rejeitando fail-closed qualquer campo cinemático não finito.
-    pub fn try_from_fused(state: &FusedProprioceptiveState) -> Result<Self, McapExportError> {
-        let kinematic_fields = [
-            ("roll_rad", state.roll_rad),
-            ("pitch_rad", state.pitch_rad),
-            ("yaw_rad", state.yaw_rad),
-            ("vx_mps", state.vx_mps),
-            ("vy_mps", state.vy_mps),
-            ("vz_mps", state.vz_mps),
-            ("accel_norm_mps2", state.accel_norm_mps2),
-            ("covariance_trace", state.covariance_trace),
-        ];
-        for (field, value) in kinematic_fields {
-            if !value.is_finite() {
-                return Err(McapExportError::NonFiniteTelemetry { field });
-            }
-        }
-        if state.joint_positions_rad.iter().any(|v| !v.is_finite()) {
-            return Err(McapExportError::NonFiniteTelemetry {
-                field: "joint_positions_rad",
-            });
-        }
-        if state.joint_velocities_rad_s.iter().any(|v| !v.is_finite()) {
-            return Err(McapExportError::NonFiniteTelemetry {
-                field: "joint_velocities_rad_s",
-            });
-        }
-        let nearest_obstacle_distance_m = if state.nearest_obstacle_distance_m.is_finite() {
-            Some(state.nearest_obstacle_distance_m)
-        } else if state.nearest_obstacle_distance_m.is_infinite()
-            && state.nearest_obstacle_distance_m.is_sign_positive()
-        {
-            None
-        } else {
-            return Err(McapExportError::NonFiniteTelemetry {
-                field: "nearest_obstacle_distance_m",
-            });
-        };
-
-        Ok(Self {
-            sequence: state.sequence,
-            imu_timestamp_ns: state.imu_timestamp_ns,
-            capture_to_timestamp_ns: state.capture_to_timestamp_ns,
-            fused_at_ns: state.fused_at_ns,
-            cycle_latency_ns: state.cycle_latency_ns,
-            roll_rad: state.roll_rad,
-            pitch_rad: state.pitch_rad,
-            yaw_rad: state.yaw_rad,
-            vx_mps: state.vx_mps,
-            vy_mps: state.vy_mps,
-            vz_mps: state.vz_mps,
-            accel_norm_mps2: state.accel_norm_mps2,
-            covariance_trace: state.covariance_trace,
-            vision_timestamp_ns: state.vision_timestamp_ns,
-            vision_obstacle_count: state.vision_obstacle_count,
-            nearest_obstacle_distance_m,
-            flags: state.flags,
-            joint_feedback_timestamp_ns: state.joint_feedback_timestamp_ns,
-            joint_valid_mask: state.joint_valid_mask,
-            joint_positions_rad: state.joint_positions_rad,
-            joint_velocities_rad_s: state.joint_velocities_rad_s,
-            vision_available: state.vision_available(),
-            vision_stale: state.vision_stale(),
-            skew_rejected: state.skew_rejected(),
-            imu_invalid: state.imu_invalid(),
-            joints_available: state.joints_available(),
-            joints_stale: state.joints_stale(),
-            joints_invalid: state.joints_invalid(),
-        })
-    }
-
-    /// Reconstrói o [`FusedProprioceptiveState`] canônico a partir do registro exportado.
-    pub fn to_fused_state(&self) -> FusedProprioceptiveState {
-        FusedProprioceptiveState {
-            sequence: self.sequence,
-            imu_timestamp_ns: self.imu_timestamp_ns,
-            capture_to_timestamp_ns: self.capture_to_timestamp_ns,
-            fused_at_ns: self.fused_at_ns,
-            cycle_latency_ns: self.cycle_latency_ns,
-            roll_rad: self.roll_rad,
-            pitch_rad: self.pitch_rad,
-            yaw_rad: self.yaw_rad,
-            vx_mps: self.vx_mps,
-            vy_mps: self.vy_mps,
-            vz_mps: self.vz_mps,
-            accel_norm_mps2: self.accel_norm_mps2,
-            covariance_trace: self.covariance_trace,
-            vision_timestamp_ns: self.vision_timestamp_ns,
-            vision_obstacle_count: self.vision_obstacle_count,
-            nearest_obstacle_distance_m: self.nearest_obstacle_distance_m.unwrap_or(f64::INFINITY),
-            flags: self.flags,
-            joint_feedback_timestamp_ns: self.joint_feedback_timestamp_ns,
-            joint_valid_mask: self.joint_valid_mask,
-            joint_positions_rad: self.joint_positions_rad,
-            joint_velocities_rad_s: self.joint_velocities_rad_s,
-        }
+impl ProprioceptiveImuSnapshot {
+    /// Valida se todos os campos contínuos essenciais da IMU são finitos.
+    pub fn is_finite(&self) -> bool {
+        self.roll_rad.is_finite()
+            && self.pitch_rad.is_finite()
+            && self.yaw_rad.is_finite()
+            && self.vx_mps.is_finite()
+            && self.vy_mps.is_finite()
+            && self.vz_mps.is_finite()
+            && self.accel_norm_mps2.is_finite()
+            && self.covariance_trace.is_finite()
     }
 }
 
-/// Snapshot serializável dos limites físicos imutáveis de uma junta no [`SafetyPlane33Dof`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SafetyJointLimitSnapshot {
-    pub joint_index: u8,
-    pub actuator_id: String,
-    pub max_torque_nm: f64,
-    pub max_velocity_radps: f64,
-    pub min_position_rad: f64,
-    pub max_position_rad: f64,
-}
-
-impl SafetyJointLimitSnapshot {
-    fn from_limits(joint_index: usize, limits: &SafetyLimits) -> Self {
-        let idx_u8 = joint_index as u8;
-        let actuator_id = canonical_joint_actuator_id(idx_u8)
-            .unwrap_or("unknown_joint")
-            .to_string();
-        Self {
-            joint_index: idx_u8,
-            actuator_id,
-            max_torque_nm: limits.max_torque_nm(),
-            max_velocity_radps: limits.max_velocity_radps(),
-            min_position_rad: limits.min_position_rad(),
-            max_position_rad: limits.max_position_rad(),
-        }
-    }
-}
-
-/// Snapshot serializável do estado completo de [`SafetyPlane33Dof`] para auditoria em Foxglove.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SafetyPlane33DofSnapshot {
+/// Snapshot serializável do estado do [`SafetyPlane33Dof`] e erros de WKC do barramento.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyPlaneTelemetryState {
     pub watchdog_stage: String,
-    pub watchdog_stage_code: u8,
-    pub estop_tripped: bool,
+    pub estop_active: bool,
     pub de_energized_latched: bool,
     pub audit_ring_full_latched: bool,
     pub authority_violations: u64,
     pub clamp_activations: u64,
-    pub joint_limits: Vec<SafetyJointLimitSnapshot>,
+    pub wkc_errors: u64,
 }
 
-impl SafetyPlane33DofSnapshot {
-    /// Captura o estado instantâneo do [`SafetyPlane33Dof`] com todos os 33 limites articulares.
-    pub fn from_plane(plane: &SafetyPlane33Dof) -> Self {
+impl SafetyPlaneTelemetryState {
+    /// Captura o estado observável atual de um [`SafetyPlane33Dof`] somado ao contador de erros WKC.
+    pub fn from_safety_plane(plane: &SafetyPlane33Dof, wkc_errors: u64) -> Self {
         let core = plane.core();
-        let joint_limits = plane
-            .joint_limits()
-            .iter()
-            .enumerate()
-            .map(|(idx, lim)| SafetyJointLimitSnapshot::from_limits(idx, lim))
-            .collect();
         Self {
             watchdog_stage: core.stage().as_str().to_string(),
-            watchdog_stage_code: core.stage().as_u8(),
-            estop_tripped: core.estop_state() == HardwareEStopState::Tripped,
+            estop_active: core.estop_state() == HardwareEStopState::Tripped,
             de_energized_latched: core.is_de_energized_latched(),
             audit_ring_full_latched: core.audit_ring_full_latched(),
             authority_violations: core.authority_violations(),
             clamp_activations: core.clamp_activations(),
-            joint_limits,
+            wkc_errors,
         }
     }
 }
 
-impl From<&SafetyPlane33Dof> for SafetyPlane33DofSnapshot {
-    fn from(plane: &SafetyPlane33Dof) -> Self {
-        Self::from_plane(plane)
-    }
+/// Pacote completo de telemetria capturado fora do hot-path RT de 1 kHz para gravação MCAP
+/// ou publicação read-only na ponte ROS 2.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetrySampleBundle {
+    pub log_time_ns: u64,
+    pub publish_time_ns: u64,
+    pub bus: BusTelemetrySnapshot,
+    pub imu: Option<ProprioceptiveImuSnapshot>,
+    pub safety: SafetyPlaneTelemetryState,
 }
 
-/// Resumo final produzido ao encerrar uma gravação de telemetria.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordingStats {
-    pub total_messages: u64,
-    pub bus_telemetry_messages: u64,
-    pub proprioceptive_messages: u64,
-    pub safety_plane_messages: u64,
-    pub bytes_written: u64,
-}
-
-/// Contrato abstrato para gravadores offline de telemetria do barramento EtherCAT de 33 DOF.
-///
-/// Permite acoplar o gravador MCAP v0 compatível com Foxglove Studio (e, no futuro,
-/// transportes de telemetria adicionais) sem acoplar o laço RT ao formato de arquivo.
-pub trait TelemetryRecorder {
-    /// Registra um [`BusTelemetrySnapshot`] completo de 33 juntas com carimbo temporal em nanossegundos.
-    fn record_bus_telemetry(
-        &mut self,
-        log_time_ns: u64,
-        snapshot: &BusTelemetrySnapshot,
-    ) -> Result<(), McapExportError>;
-
-    /// Registra um [`FusedProprioceptiveState`] com carimbo temporal em nanossegundos.
-    fn record_proprioceptive(
-        &mut self,
-        log_time_ns: u64,
-        state: &FusedProprioceptiveState,
-    ) -> Result<(), McapExportError>;
-
-    /// Registra o estado atual do [`SafetyPlane33Dof`] com carimbo temporal em nanossegundos.
-    fn record_safety_plane(
-        &mut self,
-        log_time_ns: u64,
+impl TelemetrySampleBundle {
+    /// Materializa um [`TelemetrySampleBundle`] a partir de um [`TelemetrySeqlock`] lock-free
+    /// fora da thread RT de 1 kHz, combinando o snapshot do barramento, IMU e `SafetyPlane33Dof`.
+    pub fn from_seqlock(
+        seqlock: &TelemetrySeqlock,
+        imu: Option<ProprioceptiveImuSnapshot>,
         safety_plane: &SafetyPlane33Dof,
-    ) -> Result<(), McapExportError>;
-
-    /// Finaliza o fluxo gravado (seção de resumo, índices e CRC) e retorna as estatísticas finais.
-    fn finish(&mut self) -> Result<RecordingStats, McapExportError>;
+        wkc_errors: u64,
+        log_time_ns: u64,
+    ) -> Self {
+        let bus = seqlock.read().into_snapshot();
+        let safety = SafetyPlaneTelemetryState::from_safety_plane(safety_plane, wkc_errors);
+        Self {
+            log_time_ns,
+            publish_time_ns: log_time_ns,
+            bus,
+            imu,
+            safety,
+        }
+    }
 }
 
-/// Valida fail-closed a contagem de 33 juntas e finitude dos campos de [`BusTelemetrySnapshot`].
-pub fn validate_bus_telemetry_snapshot(
-    snapshot: &BusTelemetrySnapshot,
-) -> Result<(), McapExportError> {
-    if snapshot.joints.len() != DOF_COUNT {
+/// Carimbo temporal compatível com schemas Foxglove (`sec` + `nsec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoxgloveTimestamp {
+    pub sec: u32,
+    pub nsec: u32,
+}
+
+impl FoxgloveTimestamp {
+    /// Converte um timestamp monotônico em nanossegundos para `(sec, nsec)`.
+    pub fn from_nanos(timestamp_ns: u64) -> Self {
+        Self {
+            sec: (timestamp_ns / 1_000_000_000) as u32,
+            nsec: (timestamp_ns % 1_000_000_000) as u32,
+        }
+    }
+}
+
+/// Quatérnio unitário compatível com `foxglove.Quaternion`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FoxgloveQuaternion {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub w: f64,
+}
+
+impl FoxgloveQuaternion {
+    /// Quatérnio identidade `(0, 0, 0, 1)`.
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
+
+    /// Converte ângulos de Euler intrínsecos ZYX (`roll`, `pitch`, `yaw`) para quatérnio unitário.
+    pub fn from_euler_zyx(roll_rad: f64, pitch_rad: f64, yaw_rad: f64) -> Self {
+        let (sr, cr) = (roll_rad * 0.5).sin_cos();
+        let (sp, cp) = (pitch_rad * 0.5).sin_cos();
+        let (sy, cy) = (yaw_rad * 0.5).sin_cos();
+        Self {
+            x: sr * cp * cy - cr * sp * sy,
+            y: cr * sp * cy + sr * cp * sy,
+            z: cr * cp * sy - sr * sp * cy,
+            w: cr * cp * cy + sr * sp * sy,
+        }
+    }
+}
+
+/// Vetor tridimensional compatível com `foxglove.Vector3`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FoxgloveVector3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Mensagem serializada no canal `foxglove.JointStates` (`/joint_states`) para os 33 DOF.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoxgloveJointStatesMessage {
+    pub timestamp: FoxgloveTimestamp,
+    pub cycle_seq: u64,
+    pub names: Vec<String>,
+    pub positions: Vec<f64>,
+    pub velocities: Vec<f64>,
+    pub efforts: Vec<f64>,
+    pub temperatures_c: Vec<f64>,
+    pub error_codes: Vec<u16>,
+}
+
+/// Mensagem serializada no canal `foxglove.Imu` (`/imu`) a partir do estado proprioceptivo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoxgloveImuMessage {
+    pub timestamp: FoxgloveTimestamp,
+    pub frame_id: String,
+    pub sequence: u64,
+    pub orientation: FoxgloveQuaternion,
+    pub linear_velocity_mps: FoxgloveVector3,
+    pub accel_norm_mps2: f64,
+    pub roll_rad: f64,
+    pub pitch_rad: f64,
+    pub yaw_rad: f64,
+    pub covariance_trace: f64,
+    pub flags: u64,
+}
+
+/// Mensagem serializada no canal `/arkhe/safety_state` (`arkhe.SafetyPlaneState`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyPlaneStateMessage {
+    pub timestamp: FoxgloveTimestamp,
+    pub cycle_seq: u64,
+    pub watchdog_stage: String,
+    pub estop_active: bool,
+    pub de_energized_latched: bool,
+    pub audit_ring_full_latched: bool,
+    pub authority_violations: u64,
+    pub clamp_activations: u64,
+    pub wkc_errors: u64,
+    pub reconciled_wkc: u16,
+    pub expected_wkc: u16,
+    pub energized: bool,
+    pub barrier_permitted: bool,
+}
+
+/// Resumo determinístico retornado ao finalizar uma gravação MCAP v0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McapFinalizeSummary {
+    pub bytes_written: u64,
+    pub message_count: u64,
+    pub schema_count: u16,
+    pub channel_count: u32,
+    pub data_section_crc: u32,
+    pub summary_crc: u32,
+}
+
+/// Erros fail-closed de gravação ou leitura round-trip do contêiner MCAP v0.
+#[derive(Debug, Error)]
+pub enum McapExportError {
+    #[error("esperadas exatamente {expected} juntas no snapshot, recebidas {actual}")]
+    InvalidJointCount { expected: usize, actual: usize },
+    #[error("telemetria contém valor não finito (NaN/Inf) em {field}")]
+    NonFiniteTelemetry { field: &'static str },
+    #[error("falha de serialização JSON de payload MCAP: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("falha de E/S ao gravar contêiner MCAP: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("contêiner MCAP inválido: {0}")]
+    InvalidContainer(String),
+    #[error("divergência de CRC-32 na seção {section}: esperado {expected:#010x}, obtido {actual:#010x}")]
+    CrcMismatch {
+        section: &'static str,
+        expected: u32,
+        actual: u32,
+    },
+}
+
+/// Valida que o snapshot de barramento possui exatamente `DOF_COUNT` (33) juntas com valores finitos.
+pub fn validate_bus_snapshot_for_export(bus: &BusTelemetrySnapshot) -> Result<(), McapExportError> {
+    if bus.joints.len() != DOF_COUNT {
         return Err(McapExportError::InvalidJointCount {
             expected: DOF_COUNT,
-            actual: snapshot.joints.len(),
+            actual: bus.joints.len(),
         });
     }
-    for joint in &snapshot.joints {
-        if !joint.position_rad.is_finite() {
+    for joint in &bus.joints {
+        if !joint.position_rad.is_finite()
+            || !joint.velocity_rad_s.is_finite()
+            || !joint.torque_nm.is_finite()
+            || !joint.temperature_c.is_finite()
+        {
             return Err(McapExportError::NonFiniteTelemetry {
-                field: "joints[].position_rad",
-            });
-        }
-        if !joint.velocity_rad_s.is_finite() {
-            return Err(McapExportError::NonFiniteTelemetry {
-                field: "joints[].velocity_rad_s",
-            });
-        }
-        if !joint.torque_nm.is_finite() {
-            return Err(McapExportError::NonFiniteTelemetry {
-                field: "joints[].torque_nm",
-            });
-        }
-        if !joint.temperature_c.is_finite() {
-            return Err(McapExportError::NonFiniteTelemetry {
-                field: "joints[].temperature_c",
+                field: joint.joint.name(),
             });
         }
     }
     Ok(())
 }
 
-/// Valida fail-closed a finitude e a contagem de 33 limites articulares em [`SafetyPlane33DofSnapshot`].
-fn validate_safety_plane_snapshot(
-    snapshot: &SafetyPlane33DofSnapshot,
-) -> Result<(), McapExportError> {
-    if snapshot.joint_limits.len() != DOF_COUNT {
-        return Err(McapExportError::InvalidJointCount {
-            expected: DOF_COUNT,
-            actual: snapshot.joint_limits.len(),
-        });
+/// Constrói a mensagem canônica `foxglove.JointStates` a partir de um [`TelemetrySampleBundle`].
+pub fn build_joint_states_message(
+    sample: &TelemetrySampleBundle,
+) -> Result<FoxgloveJointStatesMessage, McapExportError> {
+    validate_bus_snapshot_for_export(&sample.bus)?;
+    let mut names = Vec::with_capacity(DOF_COUNT);
+    let mut positions = Vec::with_capacity(DOF_COUNT);
+    let mut velocities = Vec::with_capacity(DOF_COUNT);
+    let mut efforts = Vec::with_capacity(DOF_COUNT);
+    let mut temperatures_c = Vec::with_capacity(DOF_COUNT);
+    let mut error_codes = Vec::with_capacity(DOF_COUNT);
+
+    for joint in &sample.bus.joints {
+        names.push(joint.joint.name().to_string());
+        positions.push(f64::from(joint.position_rad));
+        velocities.push(f64::from(joint.velocity_rad_s));
+        efforts.push(f64::from(joint.torque_nm));
+        temperatures_c.push(f64::from(joint.temperature_c));
+        error_codes.push(joint.error_code);
     }
-    for limit in &snapshot.joint_limits {
-        let fields = [
-            ("joint_limits[].max_torque_nm", limit.max_torque_nm),
-            (
-                "joint_limits[].max_velocity_radps",
-                limit.max_velocity_radps,
-            ),
-            ("joint_limits[].min_position_rad", limit.min_position_rad),
-            ("joint_limits[].max_position_rad", limit.max_position_rad),
-        ];
-        for (field, value) in fields {
-            if !value.is_finite() {
-                return Err(McapExportError::NonFiniteTelemetry { field });
-            }
-        }
-    }
-    Ok(())
+
+    Ok(FoxgloveJointStatesMessage {
+        timestamp: FoxgloveTimestamp::from_nanos(sample.publish_time_ns),
+        cycle_seq: sample.bus.cycle_seq,
+        names,
+        positions,
+        velocities,
+        efforts,
+        temperatures_c,
+        error_codes,
+    })
 }
 
-/// Calculador incremental de CRC-32 IEEE 802.3 (polinômio refletido `0xEDB88320`),
-/// exigido pela especificação MCAP v0 para `DataEnd` e `Footer`.
-#[derive(Debug, Clone)]
-struct Crc32 {
+/// Constrói a mensagem canônica `foxglove.Imu` a partir de um [`ProprioceptiveImuSnapshot`].
+pub fn build_imu_message(
+    imu: &ProprioceptiveImuSnapshot,
+    publish_time_ns: u64,
+) -> Result<FoxgloveImuMessage, McapExportError> {
+    if !imu.is_finite() {
+        return Err(McapExportError::NonFiniteTelemetry { field: "imu" });
+    }
+    let ts_ns = if imu.imu_timestamp_ns != 0 {
+        imu.imu_timestamp_ns
+    } else {
+        publish_time_ns
+    };
+    Ok(FoxgloveImuMessage {
+        timestamp: FoxgloveTimestamp::from_nanos(ts_ns),
+        frame_id: "imu_link".to_string(),
+        sequence: imu.sequence,
+        orientation: FoxgloveQuaternion::from_euler_zyx(imu.roll_rad, imu.pitch_rad, imu.yaw_rad),
+        linear_velocity_mps: FoxgloveVector3 {
+            x: imu.vx_mps,
+            y: imu.vy_mps,
+            z: imu.vz_mps,
+        },
+        accel_norm_mps2: imu.accel_norm_mps2,
+        roll_rad: imu.roll_rad,
+        pitch_rad: imu.pitch_rad,
+        yaw_rad: imu.yaw_rad,
+        covariance_trace: imu.covariance_trace,
+        flags: imu.flags,
+    })
+}
+
+/// Constrói a mensagem canônica `/arkhe/safety_state` a partir de um [`TelemetrySampleBundle`].
+pub fn build_safety_state_message(sample: &TelemetrySampleBundle) -> SafetyPlaneStateMessage {
+    SafetyPlaneStateMessage {
+        timestamp: FoxgloveTimestamp::from_nanos(sample.publish_time_ns),
+        cycle_seq: sample.bus.cycle_seq,
+        watchdog_stage: sample.safety.watchdog_stage.clone(),
+        estop_active: sample.safety.estop_active,
+        de_energized_latched: sample.safety.de_energized_latched,
+        audit_ring_full_latched: sample.safety.audit_ring_full_latched,
+        authority_violations: sample.safety.authority_violations,
+        clamp_activations: sample.safety.clamp_activations,
+        wkc_errors: sample.safety.wkc_errors,
+        reconciled_wkc: sample.bus.ring.reconciled_wkc,
+        expected_wkc: sample.bus.ring.expected_wkc,
+        energized: sample.bus.energized,
+        barrier_permitted: sample.bus.barrier_permitted,
+    }
+}
+
+/// Contrato de gravação determinística de telemetria fora do caminho crítico RT de 1 kHz.
+pub trait TelemetryRecorder {
+    /// Registra um snapshot completo (33 juntas, IMU opcional e estado do `SafetyPlane33Dof`).
+    fn record_snapshot(&mut self, sample: &TelemetrySampleBundle) -> Result<(), McapExportError>;
+
+    /// Finaliza o contêiner escrevendo índices/resumo, checksums CRC-32 e rodapé canônico.
+    fn finalize(self) -> Result<McapFinalizeSummary, McapExportError>;
+}
+
+/// Acumulador determinístico CRC-32 IEEE 802.3 (polinômio refletido `0xEDB8_8320`) conforme spec MCAP v0.
+#[derive(Debug, Clone, Copy)]
+struct Crc32Hasher {
     state: u32,
 }
 
-impl Crc32 {
-    const POLY: u32 = 0xEDB8_8320;
-
-    fn new() -> Self {
+impl Crc32Hasher {
+    const fn new() -> Self {
         Self { state: 0xFFFF_FFFF }
     }
 
@@ -685,1139 +430,852 @@ impl Crc32 {
             self.state ^= u32::from(byte);
             for _ in 0..8 {
                 let mask = (self.state & 1).wrapping_neg();
-                self.state = (self.state >> 1) ^ (Self::POLY & mask);
+                self.state = (self.state >> 1) ^ (0xEDB8_8320 & mask);
             }
         }
     }
 
-    fn finalize(&self) -> u32 {
+    const fn finalize(self) -> u32 {
         !self.state
     }
 }
 
-fn encode_string(buf: &mut Vec<u8>, value: &str) {
-    let bytes = value.as_bytes();
+/// Calcula o CRC-32 IEEE 802.3 de um slice de bytes.
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut hasher = Crc32Hasher::new();
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
+fn push_string(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
     buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     buf.extend_from_slice(bytes);
 }
 
-fn encode_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+fn push_bytes(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
     buf.extend_from_slice(data);
 }
 
-fn encode_string_map(buf: &mut Vec<u8>, entries: &[(&str, &str)]) {
-    let mut inner = Vec::new();
-    for &(key, value) in entries {
-        encode_string(&mut inner, key);
-        encode_string(&mut inner, value);
+fn push_string_map(buf: &mut Vec<u8>, map: &BTreeMap<String, String>) {
+    let mut entries = Vec::new();
+    for (k, v) in map {
+        push_string(&mut entries, k);
+        push_string(&mut entries, v);
     }
-    buf.extend_from_slice(&(inner.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&inner);
+    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&entries);
 }
 
-fn encode_record(opcode: u8, payload: &[u8]) -> Vec<u8> {
-    let mut record = Vec::with_capacity(9 + payload.len());
-    record.push(opcode);
-    record.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    record.extend_from_slice(payload);
-    record
+fn encode_record(opcode: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + body.len());
+    out.push(opcode);
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    out.extend_from_slice(body);
+    out
 }
 
-fn encode_header_record(profile: &str, library: &str) -> Vec<u8> {
-    let mut payload = Vec::new();
-    encode_string(&mut payload, profile);
-    encode_string(&mut payload, library);
-    encode_record(OPCODE_HEADER, &payload)
-}
-
-fn encode_schema_record(spec: &FoxgloveSchemaSpec) -> Vec<u8> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&spec.schema_id.to_le_bytes());
-    encode_string(&mut payload, spec.schema_name);
-    encode_string(&mut payload, spec.schema_encoding);
-    encode_bytes(&mut payload, spec.schema_json.as_bytes());
-    encode_record(OPCODE_SCHEMA, &payload)
-}
-
-fn channel_metadata_for(spec: &FoxgloveSchemaSpec) -> [(&'static str, &'static str); 2] {
-    let component = match spec.channel_id {
-        CHANNEL_ID_BUS_TELEMETRY => "ethercat-bus",
-        CHANNEL_ID_PROPRIOCEPTIVE => "perception",
-        CHANNEL_ID_SAFETY_PLANE => "safety-plane",
-        _ => "unknown",
-    };
-    [("arkhe.component", component), ("arkhe.dof_count", "33")]
-}
-
-fn encode_channel_record(spec: &FoxgloveSchemaSpec) -> Vec<u8> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&spec.channel_id.to_le_bytes());
-    payload.extend_from_slice(&spec.schema_id.to_le_bytes());
-    encode_string(&mut payload, spec.topic);
-    encode_string(&mut payload, spec.message_encoding);
-    let metadata = channel_metadata_for(spec);
-    encode_string_map(&mut payload, &metadata);
-    encode_record(OPCODE_CHANNEL, &payload)
-}
-
-fn encode_message_record(
-    channel_id: u16,
-    sequence: u32,
-    log_time_ns: u64,
-    publish_time_ns: u64,
-    data: &[u8],
-) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(22 + data.len());
-    payload.extend_from_slice(&channel_id.to_le_bytes());
-    payload.extend_from_slice(&sequence.to_le_bytes());
-    payload.extend_from_slice(&log_time_ns.to_le_bytes());
-    payload.extend_from_slice(&publish_time_ns.to_le_bytes());
-    payload.extend_from_slice(data);
-    encode_record(OPCODE_MESSAGE, &payload)
-}
-
-fn encode_data_end_record(data_section_crc: u32) -> Vec<u8> {
-    encode_record(OPCODE_DATA_END, &data_section_crc.to_le_bytes())
-}
-
-fn encode_statistics_record(
+/// Gravador determinístico de contêiner MCAP v0 com schemas Foxglove e CRC-32 de dados e resumo.
+pub struct McapTelemetryRecorder<W: Write> {
+    writer: W,
+    bytes_written: u64,
+    data_crc: Crc32Hasher,
     message_count: u64,
-    schema_count: u16,
-    channel_count: u32,
     message_start_time: u64,
     message_end_time: u64,
-    channel_counts: &[(u16, u64)],
-) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(48 + channel_counts.len() * 10);
-    payload.extend_from_slice(&message_count.to_le_bytes());
-    payload.extend_from_slice(&schema_count.to_le_bytes());
-    payload.extend_from_slice(&channel_count.to_le_bytes());
-    payload.extend_from_slice(&0u32.to_le_bytes()); // attachment_count
-    payload.extend_from_slice(&0u32.to_le_bytes()); // metadata_count
-    payload.extend_from_slice(&0u32.to_le_bytes()); // chunk_count
-    payload.extend_from_slice(&message_start_time.to_le_bytes());
-    payload.extend_from_slice(&message_end_time.to_le_bytes());
-    let map_bytes_len = (channel_counts.len() * 10) as u32;
-    payload.extend_from_slice(&map_bytes_len.to_le_bytes());
-    for &(channel_id, count) in channel_counts {
-        payload.extend_from_slice(&channel_id.to_le_bytes());
-        payload.extend_from_slice(&count.to_le_bytes());
-    }
-    encode_record(OPCODE_STATISTICS, &payload)
+    channel_message_counts: BTreeMap<u16, u64>,
+    channel_sequences: BTreeMap<u16, u32>,
 }
 
-fn encode_summary_offset_record(group_opcode: u8, group_start: u64, group_length: u64) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(17);
-    payload.push(group_opcode);
-    payload.extend_from_slice(&group_start.to_le_bytes());
-    payload.extend_from_slice(&group_length.to_le_bytes());
-    encode_record(OPCODE_SUMMARY_OFFSET, &payload)
-}
-
-/// Gravador offline de arquivos MCAP v0 compatível com Foxglove Studio.
-///
-/// Emite cabeçalho mágico `\x89MCAP0\r\n`, `Header`, os três registros `Schema`
-/// (`jsonschema`) e `Channel` (`json`), os registros `Message` serializados,
-/// `DataEnd` com CRC-32 da seção de dados, seção `Summary` (`Schema`, `Channel`,
-/// `Statistics`), `SummaryOffset`, `Footer` com `summary_crc` e magic final.
-pub struct McapTelemetryWriter<W: Write> {
-    writer: W,
-    data_crc: Crc32,
-    bytes_written: u64,
-    bus_messages: u64,
-    proprioceptive_messages: u64,
-    safety_plane_messages: u64,
-    message_start_time: Option<u64>,
-    message_end_time: Option<u64>,
-    finished: bool,
-}
-
-impl<W: Write> McapTelemetryWriter<W> {
-    /// Inicializa o fluxo MCAP v0 escrevendo o magic inicial, `Header`, schemas e canais Foxglove.
-    pub fn new(writer: W) -> Result<Self, McapExportError> {
-        let mut this = Self {
+impl<W: Write> McapTelemetryRecorder<W> {
+    /// Inicializa um gravador MCAP v0 escrevendo magic bytes, cabeçalho, schemas Foxglove e canais.
+    pub fn new(mut writer: W) -> Result<Self, McapExportError> {
+        writer.write_all(&MCAP_MAGIC)?;
+        let mut recorder = Self {
             writer,
-            data_crc: Crc32::new(),
-            bytes_written: 0,
-            bus_messages: 0,
-            proprioceptive_messages: 0,
-            safety_plane_messages: 0,
-            message_start_time: None,
-            message_end_time: None,
-            finished: false,
+            bytes_written: MCAP_MAGIC.len() as u64,
+            data_crc: Crc32Hasher::new(),
+            message_count: 0,
+            message_start_time: 0,
+            message_end_time: 0,
+            channel_message_counts: BTreeMap::new(),
+            channel_sequences: BTreeMap::new(),
         };
 
-        this.write_raw(&MCAP_MAGIC)?;
-        let header = encode_header_record(MCAP_PROFILE, MCAP_LIBRARY);
-        this.write_data_record(&header)?;
+        // 1. Header record (0x01)
+        let mut header_body = Vec::new();
+        push_string(&mut header_body, MCAP_PROFILE);
+        push_string(&mut header_body, MCAP_LIBRARY);
+        recorder.write_data_record(OP_HEADER, &header_body)?;
 
-        for spec in canonical_foxglove_schemas() {
-            let schema_record = encode_schema_record(&spec);
-            this.write_data_record(&schema_record)?;
-        }
-        for spec in canonical_foxglove_schemas() {
-            let channel_record = encode_channel_record(&spec);
-            this.write_data_record(&channel_record)?;
-        }
+        // 2. Schema records (0x03)
+        recorder.write_schema(
+            SCHEMA_ID_JOINT_STATES,
+            SCHEMA_FOXGLOVE_JOINT_STATES,
+            JOINT_STATES_JSON_SCHEMA,
+        )?;
+        recorder.write_schema(SCHEMA_ID_IMU, SCHEMA_FOXGLOVE_IMU, IMU_JSON_SCHEMA)?;
+        recorder.write_schema(
+            SCHEMA_ID_SAFETY_STATE,
+            SCHEMA_ARKHE_SAFETY_STATE,
+            SAFETY_STATE_JSON_SCHEMA,
+        )?;
 
-        Ok(this)
+        // 3. Channel records (0x04)
+        recorder.write_channel(
+            CHANNEL_ID_JOINT_STATES,
+            SCHEMA_ID_JOINT_STATES,
+            TOPIC_JOINT_STATES,
+            "foxglove.schema",
+            SCHEMA_FOXGLOVE_JOINT_STATES,
+        )?;
+        recorder.write_channel(
+            CHANNEL_ID_IMU,
+            SCHEMA_ID_IMU,
+            TOPIC_IMU,
+            "foxglove.schema",
+            SCHEMA_FOXGLOVE_IMU,
+        )?;
+        recorder.write_channel(
+            CHANNEL_ID_SAFETY_STATE,
+            SCHEMA_ID_SAFETY_STATE,
+            TOPIC_SAFETY_STATE,
+            "arkhe.plane",
+            "SafetyPlane33Dof",
+        )?;
+
+        Ok(recorder)
     }
 
-    /// Indica se o gravador já emitiu `DataEnd`, `Summary`, `Footer` e magic final.
-    pub fn is_finished(&self) -> bool {
-        self.finished
+    fn write_data_record(&mut self, opcode: u8, body: &[u8]) -> Result<(), McapExportError> {
+        let encoded = encode_record(opcode, body);
+        self.data_crc.update(&encoded);
+        self.writer.write_all(&encoded)?;
+        self.bytes_written += encoded.len() as u64;
+        Ok(())
     }
 
-    /// Consome o gravador e devolve o destino subjacente (`Vec<u8>`, `File`, etc.).
+    fn write_schema(&mut self, id: u16, name: &str, data: &[u8]) -> Result<(), McapExportError> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&id.to_le_bytes());
+        push_string(&mut body, name);
+        push_string(&mut body, MCAP_SCHEMA_ENCODING_JSONSCHEMA);
+        push_bytes(&mut body, data);
+        self.write_data_record(OP_SCHEMA, &body)
+    }
+
+    fn write_channel(
+        &mut self,
+        id: u16,
+        schema_id: u16,
+        topic: &str,
+        meta_key: &str,
+        meta_val: &str,
+    ) -> Result<(), McapExportError> {
+        let mut metadata = BTreeMap::new();
+        metadata.insert(meta_key.to_string(), meta_val.to_string());
+        let mut body = Vec::new();
+        body.extend_from_slice(&id.to_le_bytes());
+        body.extend_from_slice(&schema_id.to_le_bytes());
+        push_string(&mut body, topic);
+        push_string(&mut body, MCAP_MESSAGE_ENCODING_JSON);
+        push_string_map(&mut body, &metadata);
+        self.write_data_record(OP_CHANNEL, &body)
+    }
+
+    fn write_message(
+        &mut self,
+        channel_id: u16,
+        log_time_ns: u64,
+        publish_time_ns: u64,
+        payload: &[u8],
+    ) -> Result<(), McapExportError> {
+        let seq = self.channel_sequences.entry(channel_id).or_insert(0);
+        *seq = seq.wrapping_add(1);
+        let sequence = *seq;
+
+        let mut body = Vec::with_capacity(22 + payload.len());
+        body.extend_from_slice(&channel_id.to_le_bytes());
+        body.extend_from_slice(&sequence.to_le_bytes());
+        body.extend_from_slice(&log_time_ns.to_le_bytes());
+        body.extend_from_slice(&publish_time_ns.to_le_bytes());
+        body.extend_from_slice(payload);
+
+        self.write_data_record(OP_MESSAGE, &body)?;
+
+        if self.message_count == 0 {
+            self.message_start_time = log_time_ns;
+            self.message_end_time = log_time_ns;
+        } else {
+            self.message_start_time = self.message_start_time.min(log_time_ns);
+            self.message_end_time = self.message_end_time.max(log_time_ns);
+        }
+        self.message_count = self.message_count.saturating_add(1);
+        *self.channel_message_counts.entry(channel_id).or_insert(0) += 1;
+        Ok(())
+    }
+
+    /// Consome o gravador e devolve o writer interno após `finalize` não ser necessário (uso avançado).
     pub fn into_inner(self) -> W {
         self.writer
     }
-
-    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), McapExportError> {
-        self.writer.write_all(bytes)?;
-        self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
-        Ok(())
-    }
-
-    fn write_data_record(&mut self, record_bytes: &[u8]) -> Result<(), McapExportError> {
-        self.data_crc.update(record_bytes);
-        self.write_raw(record_bytes)
-    }
-
-    fn write_summary_record(
-        &mut self,
-        summary_crc: &mut Crc32,
-        record_bytes: &[u8],
-    ) -> Result<(), McapExportError> {
-        summary_crc.update(record_bytes);
-        self.write_raw(record_bytes)
-    }
-
-    fn observe_timestamp(&mut self, log_time_ns: u64) {
-        self.message_start_time = Some(match self.message_start_time {
-            Some(prev) => prev.min(log_time_ns),
-            None => log_time_ns,
-        });
-        self.message_end_time = Some(match self.message_end_time {
-            Some(prev) => prev.max(log_time_ns),
-            None => log_time_ns,
-        });
-    }
 }
 
-impl<W: Write> TelemetryRecorder for McapTelemetryWriter<W> {
-    fn record_bus_telemetry(
-        &mut self,
-        log_time_ns: u64,
-        snapshot: &BusTelemetrySnapshot,
-    ) -> Result<(), McapExportError> {
-        if self.finished {
-            return Err(McapExportError::AlreadyFinished);
-        }
-        validate_bus_telemetry_snapshot(snapshot)?;
-        let payload = serde_json::to_vec(snapshot)?;
-        let sequence = (self.bus_messages.saturating_add(1)).min(u64::from(u32::MAX)) as u32;
-        let record = encode_message_record(
-            CHANNEL_ID_BUS_TELEMETRY,
-            sequence,
-            log_time_ns,
-            log_time_ns,
-            &payload,
-        );
-        self.write_data_record(&record)?;
-        self.bus_messages = self.bus_messages.saturating_add(1);
-        self.observe_timestamp(log_time_ns);
-        Ok(())
-    }
-
-    fn record_proprioceptive(
-        &mut self,
-        log_time_ns: u64,
-        state: &FusedProprioceptiveState,
-    ) -> Result<(), McapExportError> {
-        if self.finished {
-            return Err(McapExportError::AlreadyFinished);
-        }
-        let record_dto = ProprioceptiveTelemetryRecord::try_from_fused(state)?;
-        let payload = serde_json::to_vec(&record_dto)?;
-        let sequence =
-            (self.proprioceptive_messages.saturating_add(1)).min(u64::from(u32::MAX)) as u32;
-        let publish_time_ns = if state.fused_at_ns > 0 {
-            state.fused_at_ns
-        } else {
-            log_time_ns
+impl<W: Write> TelemetryRecorder for McapTelemetryRecorder<W> {
+    fn record_snapshot(&mut self, sample: &TelemetrySampleBundle) -> Result<(), McapExportError> {
+        let joint_msg = build_joint_states_message(sample)?;
+        let imu_msg = match sample.imu.as_ref() {
+            Some(imu) => Some(build_imu_message(imu, sample.publish_time_ns)?),
+            None => None,
         };
-        let record = encode_message_record(
-            CHANNEL_ID_PROPRIOCEPTIVE,
-            sequence,
-            log_time_ns,
-            publish_time_ns,
-            &payload,
-        );
-        self.write_data_record(&record)?;
-        self.proprioceptive_messages = self.proprioceptive_messages.saturating_add(1);
-        self.observe_timestamp(log_time_ns);
+        let safety_msg = build_safety_state_message(sample);
+
+        let joint_json = serde_json::to_vec(&joint_msg)?;
+        self.write_message(
+            CHANNEL_ID_JOINT_STATES,
+            sample.log_time_ns,
+            sample.publish_time_ns,
+            &joint_json,
+        )?;
+
+        if let Some(imu) = imu_msg {
+            let imu_json = serde_json::to_vec(&imu)?;
+            self.write_message(
+                CHANNEL_ID_IMU,
+                sample.log_time_ns,
+                sample.publish_time_ns,
+                &imu_json,
+            )?;
+        }
+
+        let safety_json = serde_json::to_vec(&safety_msg)?;
+        self.write_message(
+            CHANNEL_ID_SAFETY_STATE,
+            sample.log_time_ns,
+            sample.publish_time_ns,
+            &safety_json,
+        )?;
+
         Ok(())
     }
 
-    fn record_safety_plane(
-        &mut self,
-        log_time_ns: u64,
-        safety_plane: &SafetyPlane33Dof,
-    ) -> Result<(), McapExportError> {
-        if self.finished {
-            return Err(McapExportError::AlreadyFinished);
-        }
-        let snapshot = SafetyPlane33DofSnapshot::from_plane(safety_plane);
-        validate_safety_plane_snapshot(&snapshot)?;
-        let payload = serde_json::to_vec(&snapshot)?;
-        let sequence =
-            (self.safety_plane_messages.saturating_add(1)).min(u64::from(u32::MAX)) as u32;
-        let record = encode_message_record(
-            CHANNEL_ID_SAFETY_PLANE,
-            sequence,
-            log_time_ns,
-            log_time_ns,
-            &payload,
-        );
-        self.write_data_record(&record)?;
-        self.safety_plane_messages = self.safety_plane_messages.saturating_add(1);
-        self.observe_timestamp(log_time_ns);
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<RecordingStats, McapExportError> {
-        if self.finished {
-            return Err(McapExportError::AlreadyFinished);
-        }
-
-        let data_end = encode_data_end_record(self.data_crc.finalize());
-        self.write_raw(&data_end)?;
+    fn finalize(mut self) -> Result<McapFinalizeSummary, McapExportError> {
+        let data_section_crc = self.data_crc.finalize();
+        let data_end_record = encode_record(OP_DATA_END, &data_section_crc.to_le_bytes());
+        self.writer.write_all(&data_end_record)?;
+        self.bytes_written += data_end_record.len() as u64;
 
         let summary_start = self.bytes_written;
-        let mut summary_crc = Crc32::new();
-        let schemas = canonical_foxglove_schemas();
+        let summary_offset_start = 0u64;
 
-        let schema_group_start = self.bytes_written;
-        for spec in &schemas {
-            let rec = encode_schema_record(spec);
-            self.write_summary_record(&mut summary_crc, &rec)?;
+        // Statistics record (0x0B) na seção Summary
+        let mut stats_body = Vec::new();
+        stats_body.extend_from_slice(&self.message_count.to_le_bytes());
+        stats_body.extend_from_slice(&3u16.to_le_bytes()); // schema_count
+        stats_body.extend_from_slice(&3u32.to_le_bytes()); // channel_count
+        stats_body.extend_from_slice(&0u32.to_le_bytes()); // attachment_count
+        stats_body.extend_from_slice(&0u32.to_le_bytes()); // metadata_count
+        stats_body.extend_from_slice(&0u32.to_le_bytes()); // chunk_count
+        stats_body.extend_from_slice(&self.message_start_time.to_le_bytes());
+        stats_body.extend_from_slice(&self.message_end_time.to_le_bytes());
+
+        let mut counts_bytes = Vec::with_capacity(self.channel_message_counts.len() * 10);
+        for (&ch_id, &count) in &self.channel_message_counts {
+            counts_bytes.extend_from_slice(&ch_id.to_le_bytes());
+            counts_bytes.extend_from_slice(&count.to_le_bytes());
         }
-        let schema_group_length = self.bytes_written - schema_group_start;
+        stats_body.extend_from_slice(&(counts_bytes.len() as u32).to_le_bytes());
+        stats_body.extend_from_slice(&counts_bytes);
 
-        let channel_group_start = self.bytes_written;
-        for spec in &schemas {
-            let rec = encode_channel_record(spec);
-            self.write_summary_record(&mut summary_crc, &rec)?;
-        }
-        let channel_group_length = self.bytes_written - channel_group_start;
+        let stats_record = encode_record(OP_STATISTICS, &stats_body);
 
-        let total_messages = self
-            .bus_messages
-            .saturating_add(self.proprioceptive_messages)
-            .saturating_add(self.safety_plane_messages);
-        let channel_counts = [
-            (CHANNEL_ID_BUS_TELEMETRY, self.bus_messages),
-            (CHANNEL_ID_PROPRIOCEPTIVE, self.proprioceptive_messages),
-            (CHANNEL_ID_SAFETY_PLANE, self.safety_plane_messages),
-        ];
-
-        let stats_group_start = self.bytes_written;
-        let stats_record = encode_statistics_record(
-            total_messages,
-            schemas.len() as u16,
-            schemas.len() as u32,
-            self.message_start_time.unwrap_or(0),
-            self.message_end_time.unwrap_or(0),
-            &channel_counts,
-        );
-        self.write_summary_record(&mut summary_crc, &stats_record)?;
-        let stats_group_length = self.bytes_written - stats_group_start;
-
-        let summary_offset_start = self.bytes_written;
-        for (opcode, start, len) in [
-            (OPCODE_SCHEMA, schema_group_start, schema_group_length),
-            (OPCODE_CHANNEL, channel_group_start, channel_group_length),
-            (OPCODE_STATISTICS, stats_group_start, stats_group_length),
-        ] {
-            let offset_rec = encode_summary_offset_record(opcode, start, len);
-            self.write_summary_record(&mut summary_crc, &offset_rec)?;
-        }
-
-        // O `summary_crc` cobre do início da seção `Summary` até imediatamente antes do campo
-        // `summary_crc` no registro `Footer` (opcode + length + summary_start + summary_offset_start).
+        // Conforme especificação MCAP v0, summary_crc cobre de summary_start até o campo
+        // summary_offset_start do Footer (inclusive opcode + length + summary_start + summary_offset_start).
         let mut footer_prefix = Vec::with_capacity(25);
-        footer_prefix.push(OPCODE_FOOTER);
+        footer_prefix.push(OP_FOOTER);
         footer_prefix.extend_from_slice(&20u64.to_le_bytes());
         footer_prefix.extend_from_slice(&summary_start.to_le_bytes());
         footer_prefix.extend_from_slice(&summary_offset_start.to_le_bytes());
-        self.write_summary_record(&mut summary_crc, &footer_prefix)?;
 
-        let final_summary_crc = summary_crc.finalize();
-        self.write_raw(&final_summary_crc.to_le_bytes())?;
-        self.write_raw(&MCAP_MAGIC)?;
+        let mut summary_hasher = Crc32Hasher::new();
+        summary_hasher.update(&stats_record);
+        summary_hasher.update(&footer_prefix);
+        let summary_crc = summary_hasher.finalize();
+
+        self.writer.write_all(&stats_record)?;
+        self.writer.write_all(&footer_prefix)?;
+        self.writer.write_all(&summary_crc.to_le_bytes())?;
+        self.writer.write_all(&MCAP_MAGIC)?;
         self.writer.flush()?;
-        self.finished = true;
 
-        Ok(RecordingStats {
-            total_messages,
-            bus_telemetry_messages: self.bus_messages,
-            proprioceptive_messages: self.proprioceptive_messages,
-            safety_plane_messages: self.safety_plane_messages,
+        self.bytes_written +=
+            (stats_record.len() + footer_prefix.len() + 4 + MCAP_MAGIC.len()) as u64;
+
+        Ok(McapFinalizeSummary {
             bytes_written: self.bytes_written,
+            message_count: self.message_count,
+            schema_count: 3,
+            channel_count: 3,
+            data_section_crc,
+            summary_crc,
         })
     }
 }
 
-/// Cabeçalho decodificado de um arquivo MCAP v0.
+/// Metadados de schema recuperados na leitura round-trip de um contêiner MCAP v0.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McapHeaderInfo {
-    pub profile: String,
-    pub library: String,
-}
-
-/// Registro `Schema` decodificado de um arquivo MCAP v0.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McapSchemaRecord {
+pub struct DecodedMcapSchema {
     pub id: u16,
     pub name: String,
     pub encoding: String,
     pub data: Vec<u8>,
 }
 
-/// Registro `Channel` decodificado de um arquivo MCAP v0.
+/// Metadados de canal recuperados na leitura round-trip de um contêiner MCAP v0.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McapChannelRecord {
+pub struct DecodedMcapChannel {
     pub id: u16,
     pub schema_id: u16,
     pub topic: String,
     pub message_encoding: String,
-    pub metadata: Vec<(String, String)>,
+    pub metadata: BTreeMap<String, String>,
 }
 
-/// Registro `Statistics` decodificado da seção `Summary` MCAP v0.
+/// Registro de mensagem bruto recuperado na leitura round-trip de um contêiner MCAP v0.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McapStatisticsRecord {
-    pub message_count: u64,
-    pub schema_count: u16,
-    pub channel_count: u32,
-    pub message_start_time: u64,
-    pub message_end_time: u64,
-    pub channel_message_counts: Vec<(u16, u64)>,
-}
-
-/// Mensagem decodificada de um canal MCAP v0 com seus carimbos temporais e sequência.
-#[derive(Debug, Clone)]
-pub struct DecodedMcapMessage<T> {
+pub struct DecodedMcapMessage {
     pub channel_id: u16,
     pub sequence: u32,
     pub log_time_ns: u64,
     pub publish_time_ns: u64,
-    pub payload: T,
+    pub data: Vec<u8>,
 }
 
-/// Conteúdo completo verificado e decodificado de uma gravação MCAP v0.
+/// Representação completa e verificada de um contêiner MCAP v0 lido em round-trip.
 #[derive(Debug, Clone)]
-pub struct McapRecording {
-    pub header: McapHeaderInfo,
-    pub schemas: Vec<McapSchemaRecord>,
-    pub channels: Vec<McapChannelRecord>,
-    pub statistics: McapStatisticsRecord,
-    pub bus_telemetry: Vec<DecodedMcapMessage<BusTelemetrySnapshot>>,
-    pub proprioceptive: Vec<DecodedMcapMessage<ProprioceptiveTelemetryRecord>>,
-    pub safety_plane: Vec<DecodedMcapMessage<SafetyPlane33DofSnapshot>>,
+pub struct DecodedMcapRecording {
+    pub profile: String,
+    pub library: String,
+    pub schemas: BTreeMap<u16, DecodedMcapSchema>,
+    pub channels: BTreeMap<u16, DecodedMcapChannel>,
+    pub messages: Vec<DecodedMcapMessage>,
+    pub data_section_crc: u32,
+    pub summary_crc: u32,
+    pub statistics_message_count: u64,
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Result<&'a [u8], McapExportError> {
-        let end = self.pos.checked_add(len).ok_or_else(|| {
-            McapExportError::InvalidMcapFormat("estouro de deslocamento ao ler MCAP".to_string())
-        })?;
-        if end > self.bytes.len() {
-            return Err(McapExportError::InvalidMcapFormat(format!(
-                "fim inesperado de arquivo MCAP na posição {}",
-                self.pos
-            )));
+impl DecodedMcapRecording {
+    /// Decodifica todas as mensagens do tópico `/joint_states` (`foxglove.JointStates`).
+    pub fn joint_states_messages(
+        &self,
+    ) -> Result<Vec<FoxgloveJointStatesMessage>, McapExportError> {
+        let mut out = Vec::new();
+        for msg in &self.messages {
+            if let Some(ch) = self.channels.get(&msg.channel_id) {
+                if ch.topic == TOPIC_JOINT_STATES {
+                    out.push(serde_json::from_slice(&msg.data)?);
+                }
+            }
         }
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
+        Ok(out)
     }
 
-    fn read_u8(&mut self) -> Result<u8, McapExportError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16, McapExportError> {
-        let raw: [u8; 2] = self.take(2)?.try_into().expect("slice de 2 bytes");
-        Ok(u16::from_le_bytes(raw))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, McapExportError> {
-        let raw: [u8; 4] = self.take(4)?.try_into().expect("slice de 4 bytes");
-        Ok(u32::from_le_bytes(raw))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, McapExportError> {
-        let raw: [u8; 8] = self.take(8)?.try_into().expect("slice de 8 bytes");
-        Ok(u64::from_le_bytes(raw))
-    }
-
-    fn read_string(&mut self) -> Result<String, McapExportError> {
-        let len = self.read_u32()? as usize;
-        let slice = self.take(len)?;
-        String::from_utf8(slice.to_vec()).map_err(|err| {
-            McapExportError::InvalidMcapFormat(format!("string UTF-8 inválida no MCAP: {err}"))
-        })
-    }
-
-    fn read_bytes(&mut self) -> Result<Vec<u8>, McapExportError> {
-        let len = self.read_u32()? as usize;
-        Ok(self.take(len)?.to_vec())
-    }
-
-    fn read_string_map(&mut self) -> Result<Vec<(String, String)>, McapExportError> {
-        let map_len = self.read_u32()? as usize;
-        let map_slice = self.take(map_len)?;
-        let mut sub = Cursor::new(map_slice);
-        let mut entries = Vec::new();
-        while sub.pos < sub.bytes.len() {
-            let key = sub.read_string()?;
-            let value = sub.read_string()?;
-            entries.push((key, value));
+    /// Decodifica todas as mensagens do tópico `/imu` (`foxglove.Imu`).
+    pub fn imu_messages(&self) -> Result<Vec<FoxgloveImuMessage>, McapExportError> {
+        let mut out = Vec::new();
+        for msg in &self.messages {
+            if let Some(ch) = self.channels.get(&msg.channel_id) {
+                if ch.topic == TOPIC_IMU {
+                    out.push(serde_json::from_slice(&msg.data)?);
+                }
+            }
         }
-        Ok(entries)
+        Ok(out)
     }
 
-    fn remaining(&self) -> &'a [u8] {
-        &self.bytes[self.pos..]
+    /// Decodifica todas as mensagens do tópico `/arkhe/safety_state` (`arkhe.SafetyPlaneState`).
+    pub fn safety_state_messages(&self) -> Result<Vec<SafetyPlaneStateMessage>, McapExportError> {
+        let mut out = Vec::new();
+        for msg in &self.messages {
+            if let Some(ch) = self.channels.get(&msg.channel_id) {
+                if ch.topic == TOPIC_SAFETY_STATE {
+                    out.push(serde_json::from_slice(&msg.data)?);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
-/// Lê e valida integralmente um buffer MCAP v0 (magic inicial/final, `DataEnd` CRC-32,
-/// `Footer` `summary_crc`, schemas Foxglove, canais, estatísticas e mensagens decodificadas).
-pub fn read_mcap_recording(bytes: &[u8]) -> Result<McapRecording, McapExportError> {
+fn read_u16_le(slice: &[u8], cursor: &mut usize) -> Result<u16, McapExportError> {
+    if *cursor + 2 > slice.len() {
+        return Err(McapExportError::InvalidContainer(
+            "fim inesperado ao ler u16".into(),
+        ));
+    }
+    let val = u16::from_le_bytes(slice[*cursor..*cursor + 2].try_into().unwrap());
+    *cursor += 2;
+    Ok(val)
+}
+
+fn read_u32_le(slice: &[u8], cursor: &mut usize) -> Result<u32, McapExportError> {
+    if *cursor + 4 > slice.len() {
+        return Err(McapExportError::InvalidContainer(
+            "fim inesperado ao ler u32".into(),
+        ));
+    }
+    let val = u32::from_le_bytes(slice[*cursor..*cursor + 4].try_into().unwrap());
+    *cursor += 4;
+    Ok(val)
+}
+
+fn read_u64_le(slice: &[u8], cursor: &mut usize) -> Result<u64, McapExportError> {
+    if *cursor + 8 > slice.len() {
+        return Err(McapExportError::InvalidContainer(
+            "fim inesperado ao ler u64".into(),
+        ));
+    }
+    let val = u64::from_le_bytes(slice[*cursor..*cursor + 8].try_into().unwrap());
+    *cursor += 8;
+    Ok(val)
+}
+
+fn read_bytes<'a>(slice: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], McapExportError> {
+    let len = read_u32_le(slice, cursor)? as usize;
+    if *cursor + len > slice.len() {
+        return Err(McapExportError::InvalidContainer(
+            "comprimento de vetor excede o limite do registro".into(),
+        ));
+    }
+    let out = &slice[*cursor..*cursor + len];
+    *cursor += len;
+    Ok(out)
+}
+
+fn read_string(slice: &[u8], cursor: &mut usize) -> Result<String, McapExportError> {
+    let bytes = read_bytes(slice, cursor)?;
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| McapExportError::InvalidContainer("string UTF-8 inválida".into()))
+}
+
+/// Decodifica e verifica integralmente um contêiner MCAP v0 (magic bytes, CRC de dados e CRC de rodapé).
+pub fn decode_mcap_v0(bytes: &[u8]) -> Result<DecodedMcapRecording, McapExportError> {
     if bytes.len() < MCAP_MAGIC.len() * 2 {
-        return Err(McapExportError::InvalidMcapFormat(
-            "arquivo MCAP menor que os bytes mágicos de abertura e fechamento".to_string(),
+        return Err(McapExportError::InvalidContainer(
+            "contêiner menor que os bytes mágicos de início e fim".into(),
         ));
     }
-    if bytes[..8] != MCAP_MAGIC {
-        return Err(McapExportError::InvalidMcapFormat(
-            "magic inicial MCAP v0 inválido".to_string(),
+    if bytes[..MCAP_MAGIC.len()] != MCAP_MAGIC {
+        return Err(McapExportError::InvalidContainer(
+            "bytes mágicos iniciais MCAP v0 inválidos".into(),
         ));
     }
-    if bytes[bytes.len() - 8..] != MCAP_MAGIC {
-        return Err(McapExportError::InvalidMcapFormat(
-            "magic final MCAP v0 inválido".to_string(),
+    if bytes[bytes.len() - MCAP_MAGIC.len()..] != MCAP_MAGIC {
+        return Err(McapExportError::InvalidContainer(
+            "bytes mágicos finais MCAP v0 inválidos".into(),
         ));
     }
 
-    let mut cursor = Cursor::new(&bytes[..bytes.len() - 8]);
-    cursor.pos = 8;
+    let end_limit = bytes.len() - MCAP_MAGIC.len();
+    let mut cursor = MCAP_MAGIC.len();
+    let mut profile = None;
+    let mut library = None;
+    let mut schemas = BTreeMap::new();
+    let mut channels = BTreeMap::new();
+    let mut messages = Vec::new();
+    let mut data_section_crc = None;
+    let mut summary_crc = None;
+    let mut statistics_message_count = 0u64;
+    let mut in_data_section = true;
+    let mut data_end_offset = MCAP_MAGIC.len();
 
-    let mut header: Option<McapHeaderInfo> = None;
-    let mut schemas = Vec::new();
-    let mut channels = Vec::new();
-    let mut bus_telemetry = Vec::new();
-    let mut proprioceptive = Vec::new();
-    let mut safety_plane = Vec::new();
-    let mut data_crc = Crc32::new();
-    let mut data_ended = false;
-
-    while cursor.pos < cursor.bytes.len() {
-        let record_start = cursor.pos;
-        let opcode = cursor.read_u8()?;
-        let length = cursor.read_u64()? as usize;
-        let payload = cursor.take(length)?;
-        let record_end = cursor.pos;
-
-        if opcode == OPCODE_DATA_END {
-            if payload.len() != 4 {
-                return Err(McapExportError::InvalidMcapFormat(
-                    "registro DataEnd deve ter exatamente 4 bytes".to_string(),
-                ));
-            }
-            let expected_crc = u32::from_le_bytes(payload.try_into().expect("4 bytes"));
-            let actual_crc = data_crc.finalize();
-            if expected_crc != actual_crc {
-                return Err(McapExportError::CrcMismatch {
-                    section: "data",
-                    expected: expected_crc,
-                    actual: actual_crc,
-                });
-            }
-            data_ended = true;
-            break;
+    while cursor < end_limit {
+        let record_start = cursor;
+        if cursor + 9 > end_limit {
+            return Err(McapExportError::InvalidContainer(
+                "cabeçalho de registro truncado".into(),
+            ));
         }
+        let opcode = bytes[cursor];
+        cursor += 1;
+        let body_len = read_u64_le(bytes, &mut cursor)? as usize;
+        if cursor + body_len > end_limit {
+            return Err(McapExportError::InvalidContainer(
+                "corpo de registro truncado".into(),
+            ));
+        }
+        let body = &bytes[cursor..cursor + body_len];
+        cursor += body_len;
 
-        data_crc.update(&cursor.bytes[record_start..record_end]);
-
-        let mut rec = Cursor::new(payload);
         match opcode {
-            OPCODE_HEADER => {
-                let profile = rec.read_string()?;
-                let library = rec.read_string()?;
-                header = Some(McapHeaderInfo { profile, library });
+            OP_HEADER => {
+                let mut c = 0;
+                profile = Some(read_string(body, &mut c)?);
+                library = Some(read_string(body, &mut c)?);
             }
-            OPCODE_SCHEMA => {
-                let id = rec.read_u16()?;
-                let name = rec.read_string()?;
-                let encoding = rec.read_string()?;
-                let data = rec.read_bytes()?;
-                schemas.push(McapSchemaRecord {
+            OP_SCHEMA => {
+                let mut c = 0;
+                let id = read_u16_le(body, &mut c)?;
+                let name = read_string(body, &mut c)?;
+                let encoding = read_string(body, &mut c)?;
+                let data = read_bytes(body, &mut c)?.to_vec();
+                schemas.insert(
                     id,
-                    name,
-                    encoding,
+                    DecodedMcapSchema {
+                        id,
+                        name,
+                        encoding,
+                        data,
+                    },
+                );
+            }
+            OP_CHANNEL => {
+                let mut c = 0;
+                let id = read_u16_le(body, &mut c)?;
+                let schema_id = read_u16_le(body, &mut c)?;
+                let topic = read_string(body, &mut c)?;
+                let message_encoding = read_string(body, &mut c)?;
+                let map_bytes = read_bytes(body, &mut c)?;
+                let mut mc = 0;
+                let mut metadata = BTreeMap::new();
+                while mc < map_bytes.len() {
+                    let k = read_string(map_bytes, &mut mc)?;
+                    let v = read_string(map_bytes, &mut mc)?;
+                    metadata.insert(k, v);
+                }
+                channels.insert(
+                    id,
+                    DecodedMcapChannel {
+                        id,
+                        schema_id,
+                        topic,
+                        message_encoding,
+                        metadata,
+                    },
+                );
+            }
+            OP_MESSAGE => {
+                let mut c = 0;
+                let channel_id = read_u16_le(body, &mut c)?;
+                let sequence = read_u32_le(body, &mut c)?;
+                let log_time_ns = read_u64_le(body, &mut c)?;
+                let publish_time_ns = read_u64_le(body, &mut c)?;
+                let data = body[c..].to_vec();
+                messages.push(DecodedMcapMessage {
+                    channel_id,
+                    sequence,
+                    log_time_ns,
+                    publish_time_ns,
                     data,
                 });
             }
-            OPCODE_CHANNEL => {
-                let id = rec.read_u16()?;
-                let schema_id = rec.read_u16()?;
-                let topic = rec.read_string()?;
-                let message_encoding = rec.read_string()?;
-                let metadata = rec.read_string_map()?;
-                channels.push(McapChannelRecord {
-                    id,
-                    schema_id,
-                    topic,
-                    message_encoding,
-                    metadata,
-                });
-            }
-            OPCODE_MESSAGE => {
-                let channel_id = rec.read_u16()?;
-                let sequence = rec.read_u32()?;
-                let log_time_ns = rec.read_u64()?;
-                let publish_time_ns = rec.read_u64()?;
-                let body = rec.remaining();
-                match channel_id {
-                    CHANNEL_ID_BUS_TELEMETRY => {
-                        let parsed: BusTelemetrySnapshot = serde_json::from_slice(body)?;
-                        bus_telemetry.push(DecodedMcapMessage {
-                            channel_id,
-                            sequence,
-                            log_time_ns,
-                            publish_time_ns,
-                            payload: parsed,
-                        });
-                    }
-                    CHANNEL_ID_PROPRIOCEPTIVE => {
-                        let parsed: ProprioceptiveTelemetryRecord = serde_json::from_slice(body)?;
-                        proprioceptive.push(DecodedMcapMessage {
-                            channel_id,
-                            sequence,
-                            log_time_ns,
-                            publish_time_ns,
-                            payload: parsed,
-                        });
-                    }
-                    CHANNEL_ID_SAFETY_PLANE => {
-                        let parsed: SafetyPlane33DofSnapshot = serde_json::from_slice(body)?;
-                        safety_plane.push(DecodedMcapMessage {
-                            channel_id,
-                            sequence,
-                            log_time_ns,
-                            publish_time_ns,
-                            payload: parsed,
-                        });
-                    }
-                    other => {
-                        return Err(McapExportError::InvalidMcapFormat(format!(
-                            "canal MCAP desconhecido: {other}"
-                        )));
-                    }
-                }
-            }
-            other => {
-                return Err(McapExportError::InvalidMcapFormat(format!(
-                    "opcode MCAP inesperado na seção de dados: 0x{other:02x}"
-                )));
-            }
-        }
-    }
-
-    if !data_ended {
-        return Err(McapExportError::InvalidMcapFormat(
-            "registro DataEnd ausente no arquivo MCAP".to_string(),
-        ));
-    }
-
-    let summary_start_actual = cursor.pos as u64;
-    let mut statistics: Option<McapStatisticsRecord> = None;
-    let mut footer_seen = false;
-
-    while cursor.pos < cursor.bytes.len() {
-        let record_start = cursor.pos;
-        let opcode = cursor.read_u8()?;
-        let length = cursor.read_u64()? as usize;
-        let payload = cursor.take(length)?;
-
-        let mut rec = Cursor::new(payload);
-        match opcode {
-            OPCODE_SCHEMA | OPCODE_CHANNEL | OPCODE_SUMMARY_OFFSET => {}
-            OPCODE_STATISTICS => {
-                let message_count = rec.read_u64()?;
-                let schema_count = rec.read_u16()?;
-                let channel_count = rec.read_u32()?;
-                let _attachment_count = rec.read_u32()?;
-                let _metadata_count = rec.read_u32()?;
-                let _chunk_count = rec.read_u32()?;
-                let message_start_time = rec.read_u64()?;
-                let message_end_time = rec.read_u64()?;
-                let map_len = rec.read_u32()? as usize;
-                let map_slice = rec.take(map_len)?;
-                let mut map_cursor = Cursor::new(map_slice);
-                let mut channel_message_counts = Vec::new();
-                while map_cursor.pos < map_cursor.bytes.len() {
-                    let ch_id = map_cursor.read_u16()?;
-                    let count = map_cursor.read_u64()?;
-                    channel_message_counts.push((ch_id, count));
-                }
-                statistics = Some(McapStatisticsRecord {
-                    message_count,
-                    schema_count,
-                    channel_count,
-                    message_start_time,
-                    message_end_time,
-                    channel_message_counts,
-                });
-            }
-            OPCODE_FOOTER => {
-                if payload.len() != 20 {
-                    return Err(McapExportError::InvalidMcapFormat(
-                        "registro Footer deve ter exatamente 20 bytes".to_string(),
-                    ));
-                }
-                let summary_start = rec.read_u64()?;
-                let summary_offset_start = rec.read_u64()?;
-                let expected_crc = rec.read_u32()?;
-                if summary_start != summary_start_actual {
-                    return Err(McapExportError::InvalidMcapFormat(format!(
-                        "summary_start divergente: esperado {summary_start_actual}, encontrado {summary_start}"
-                    )));
-                }
-                if summary_offset_start < summary_start
-                    || summary_offset_start > record_start as u64
-                {
-                    return Err(McapExportError::InvalidMcapFormat(
-                        "summary_offset_start fora dos limites da seção de resumo".to_string(),
-                    ));
-                }
-                let crc_end = cursor.pos - 4;
-                let mut summary_crc = Crc32::new();
-                summary_crc.update(&bytes[summary_start as usize..crc_end]);
-                let actual_crc = summary_crc.finalize();
-                if expected_crc != actual_crc {
+            OP_DATA_END => {
+                let mut c = 0;
+                let expected_crc = read_u32_le(body, &mut c)?;
+                let actual_crc = crc32_ieee(&bytes[MCAP_MAGIC.len()..record_start]);
+                if expected_crc != 0 && expected_crc != actual_crc {
                     return Err(McapExportError::CrcMismatch {
-                        section: "summary",
+                        section: "data",
                         expected: expected_crc,
                         actual: actual_crc,
                     });
                 }
-                footer_seen = true;
+                data_section_crc = Some(expected_crc);
+                in_data_section = false;
+                data_end_offset = cursor;
+            }
+            OP_STATISTICS => {
+                let mut c = 0;
+                statistics_message_count = read_u64_le(body, &mut c)?;
+            }
+            OP_FOOTER => {
+                let mut c = 0;
+                let summary_start = read_u64_le(body, &mut c)? as usize;
+                let _summary_offset_start = read_u64_le(body, &mut c)?;
+                let expected_crc = read_u32_le(body, &mut c)?;
+                if summary_start != 0 {
+                    if summary_start < data_end_offset || summary_start > record_start {
+                        return Err(McapExportError::InvalidContainer(
+                            "summary_start fora dos limites esperados".into(),
+                        ));
+                    }
+                    // CRC cobre de summary_start até o fim do campo summary_offset_start do Footer.
+                    let crc_end = cursor - 4;
+                    let actual_crc = crc32_ieee(&bytes[summary_start..crc_end]);
+                    if expected_crc != 0 && expected_crc != actual_crc {
+                        return Err(McapExportError::CrcMismatch {
+                            section: "summary_footer",
+                            expected: expected_crc,
+                            actual: actual_crc,
+                        });
+                    }
+                }
+                summary_crc = Some(expected_crc);
                 break;
             }
-            other => {
-                return Err(McapExportError::InvalidMcapFormat(format!(
-                    "opcode MCAP inesperado na seção de resumo: 0x{other:02x}"
-                )));
-            }
+            _ => {}
         }
     }
 
-    if !footer_seen {
-        return Err(McapExportError::InvalidMcapFormat(
-            "registro Footer ausente no arquivo MCAP".to_string(),
-        ));
-    }
-    if cursor.pos != cursor.bytes.len() {
-        return Err(McapExportError::InvalidMcapFormat(
-            "bytes extras encontrados entre Footer e magic final MCAP".to_string(),
+    if in_data_section {
+        return Err(McapExportError::InvalidContainer(
+            "registro DataEnd ausente no contêiner MCAP".into(),
         ));
     }
 
-    Ok(McapRecording {
-        header: header.ok_or_else(|| {
-            McapExportError::InvalidMcapFormat("registro Header ausente no MCAP".to_string())
-        })?,
+    let profile = profile
+        .ok_or_else(|| McapExportError::InvalidContainer("registro Header ausente".into()))?;
+    let library =
+        library.ok_or_else(|| McapExportError::InvalidContainer("campo library ausente".into()))?;
+    let data_section_crc = data_section_crc
+        .ok_or_else(|| McapExportError::InvalidContainer("CRC de seção de dados ausente".into()))?;
+    let summary_crc = summary_crc
+        .ok_or_else(|| McapExportError::InvalidContainer("registro Footer ausente".into()))?;
+
+    Ok(DecodedMcapRecording {
+        profile,
+        library,
         schemas,
         channels,
-        statistics: statistics.ok_or_else(|| {
-            McapExportError::InvalidMcapFormat(
-                "registro Statistics ausente na seção Summary MCAP".to_string(),
-            )
-        })?,
-        bus_telemetry,
-        proprioceptive,
-        safety_plane,
+        messages,
+        data_section_crc,
+        summary_crc,
+        statistics_message_count,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actuators::{
-        ActuatorGroup, ActuatorMap, JointFeedback, JointId, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
-    };
+    use crate::actuators::{ActuatorMap, JointFeedback, JointId};
     use crate::cia402::Cia402State;
-    use crate::ring::{
-        GroupRingCycleReport, RingCycleReport, RingHealth, TransportMode, EXPECTED_LOWER_WKC,
-        EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
-    };
+    use crate::ring::{reconcile_ring_cycle, TransportMode, EXPECTED_RING_WKC};
     use crate::safety_mcu::safety_limits_from_actuator_map;
-    use arkhe_perception::proprioceptive::{FLAG_VISION_AVAILABLE, FLAG_VISION_STALE};
-    use arkhe_safety_core::{ClampedJointCommand, JointActuationCommand, SafetyCommand};
+    use crate::telemetry::{encode_transport_kind, RtTelemetryState};
+    use arkhe_safety_core::{ClampedJointCommand, JointActuationCommand, WatchdogStage};
 
-    fn sample_ring_report(cycle_seq: u64, expected_wkc: u16) -> RingCycleReport {
-        RingCycleReport {
+    fn make_rt_state(cycle_seq: u64, energized: bool, stage: WatchdogStage) -> RtTelemetryState {
+        let (kind_bytes, kind_len) = encode_transport_kind("ethercrab-dual-group");
+        let ring = reconcile_ring_cycle(
             cycle_seq,
-            primary_wkc: expected_wkc,
-            secondary_wkc: expected_wkc,
-            reconciled_wkc: expected_wkc,
-            expected_wkc,
-            health: RingHealth::Healthy,
-            bidirectional_active: true,
-            dc_offset_ns: 120,
-            upper: GroupRingCycleReport {
-                group: ActuatorGroup::UpperBody,
-                primary_wkc: EXPECTED_UPPER_WKC,
-                secondary_wkc: EXPECTED_UPPER_WKC,
-                reconciled_wkc: EXPECTED_UPPER_WKC,
-                expected_wkc: EXPECTED_UPPER_WKC,
-                health: RingHealth::Healthy,
-                bidirectional_active: true,
-                dc_offset_ns: 80,
-                timed_out_ports: 0,
-            },
-            lower: GroupRingCycleReport {
-                group: ActuatorGroup::LowerBody,
-                primary_wkc: EXPECTED_LOWER_WKC,
-                secondary_wkc: EXPECTED_LOWER_WKC,
-                reconciled_wkc: EXPECTED_LOWER_WKC,
-                expected_wkc: EXPECTED_LOWER_WKC,
-                health: RingHealth::Healthy,
-                bidirectional_active: true,
-                dc_offset_ns: 40,
-                timed_out_ports: 0,
-            },
-        }
-    }
-
-    fn sample_bus_telemetry_33dof(cycle_seq: u64) -> BusTelemetrySnapshot {
-        let joints: Vec<JointFeedback> = JointId::ALL
-            .iter()
-            .enumerate()
-            .map(|(idx, &joint)| JointFeedback {
-                joint,
+            EXPECTED_RING_WKC,
+            EXPECTED_RING_WKC,
+            DOF_COUNT,
+            DOF_COUNT,
+            1_250,
+        );
+        let joints = core::array::from_fn(|i| {
+            let id = JointId::ALL[i];
+            JointFeedback {
+                joint: id,
                 state: Cia402State::OperationEnabled,
-                position_rad: (idx as f32) * 0.05 - 0.8,
-                velocity_rad_s: (idx as f32) * 0.02,
-                torque_nm: (idx as f32) * 0.75,
-                temperature_c: 31.5 + (idx as f32) * 0.25,
-                error_code: if idx == 24 { 0x2310 } else { 0 },
-            })
-            .collect();
-
-        BusTelemetrySnapshot {
+                position_rad: (i as f32) * 0.025 - 0.3,
+                velocity_rad_s: (i as f32) * 0.01,
+                torque_nm: (i as f32) * 0.5,
+                temperature_c: 32.0 + (i as f32) * 0.25,
+                error_code: if i == 17 { 0x2310 } else { 0 },
+            }
+        });
+        RtTelemetryState {
             cycle_seq,
             transport_mode: TransportMode::EtherCrabHardware,
-            upper_dof_count: UPPER_DOF_COUNT,
-            lower_dof_count: LOWER_DOF_COUNT,
-            energized: true,
-            barrier_permitted: true,
-            transport_kind: "ethercrab-dual-group".to_string(),
+            upper_dof_count: 18,
+            lower_dof_count: 15,
+            energized,
+            barrier_permitted: energized,
+            transport_kind_bytes: kind_bytes,
+            transport_kind_len: kind_len,
             hardware_connected: true,
-            watchdog_stage: "NOMINAL".to_string(),
-            ring: sample_ring_report(cycle_seq, EXPECTED_RING_WKC),
-            upper_ring: sample_ring_report(cycle_seq, EXPECTED_UPPER_WKC),
-            lower_ring: sample_ring_report(cycle_seq, EXPECTED_LOWER_WKC),
-            last_cycle_duration_ns: 340_000,
-            max_jitter_ns: 14_250,
+            watchdog_stage: stage,
+            ring,
+            upper_ring: ring,
+            lower_ring: ring,
+            last_cycle_duration_ns: 42_000,
+            max_jitter_ns: 9_500,
             joints,
-            fault_events_recorded: 1,
+            fault_events_recorded: 0,
             pending_reconciliations: 0,
         }
     }
 
     #[test]
-    fn canonical_foxglove_schemas_are_valid_json_schema_documents() {
-        let schemas = canonical_foxglove_schemas();
-        assert_eq!(schemas.len(), 3);
-        for spec in schemas {
-            let parsed: serde_json::Value = serde_json::from_str(spec.schema_json)
-                .expect("schema Foxglove JSON deve ser JSON válido");
-            assert_eq!(parsed["title"].as_str(), Some(spec.schema_name));
-            assert_eq!(spec.schema_encoding, FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA);
-            assert_eq!(spec.message_encoding, FOXGLOVE_MESSAGE_ENCODING_JSON);
-            assert!(spec.topic.starts_with("/arkhe/"));
-        }
-    }
-
-    #[test]
-    fn crc32_matches_ieee_standard_check_value() {
-        let mut crc = Crc32::new();
-        crc.update(b"123456789");
-        assert_eq!(crc.finalize(), 0xCBF4_3926);
+    fn crc32_ieee_matches_standard_check_vector() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
     }
 
     #[test]
     fn mcap_roundtrip_preserves_33dof_joint_states_and_safety_plane_state() {
-        let bus_snapshot = sample_bus_telemetry_33dof(42);
-        let proprio_with_vision = FusedProprioceptiveState {
-            sequence: 101,
-            imu_timestamp_ns: 1_700_000_000_000_000_000,
-            capture_to_timestamp_ns: 12_500,
-            fused_at_ns: 1_700_000_000_000_120_000,
-            cycle_latency_ns: 85_000,
-            roll_rad: 0.042,
-            pitch_rad: -0.018,
-            yaw_rad: 1.234,
-            vx_mps: 0.35,
-            vy_mps: -0.08,
-            vz_mps: 0.01,
-            accel_norm_mps2: 9.812,
-            covariance_trace: 0.0042,
-            vision_timestamp_ns: 1_700_000_000_000_050_000,
-            vision_obstacle_count: 2,
-            nearest_obstacle_distance_m: 1.45,
-            flags: FLAG_VISION_AVAILABLE,
-            ..FusedProprioceptiveState::default()
-        };
-        let proprio_no_obstacle = FusedProprioceptiveState {
-            sequence: 102,
-            fused_at_ns: 1_700_000_000_001_120_000,
-            vision_obstacle_count: 0,
-            nearest_obstacle_distance_m: f64::INFINITY,
-            flags: FLAG_VISION_STALE,
-            ..proprio_with_vision
-        };
-
-        let limits = safety_limits_from_actuator_map(&ActuatorMap::humanoid_33dof());
+        let map = ActuatorMap::humanoid_33dof();
+        let limits = safety_limits_from_actuator_map(&map);
         let mut safety_plane = SafetyPlane33Dof::new(limits);
 
-        // Exercita clamp em uma junta e uma violação de autoridade no SafetyPlane33Dof.
-        let mut commands = [JointActuationCommand::default(); DOF_COUNT];
-        commands[6] = JointActuationCommand {
-            joint_index: 6,
-            torque_nm: 9_999.0,
-            velocity_radps: 0.5,
-            position_rad: 0.25,
+        // Aciona clamp determinístico em uma junta para verificar preservação dos contadores.
+        let mut req = [JointActuationCommand::default(); DOF_COUNT];
+        req[0] = JointActuationCommand {
+            joint_index: 0,
+            torque_nm: 999.0,
+            velocity_radps: 0.2,
+            position_rad: 0.1,
         };
-        let mut clamped_out = [ClampedJointCommand::default(); DOF_COUNT];
+        let mut clamped = [ClampedJointCommand::default(); DOF_COUNT];
         let clamped_count = safety_plane
-            .clamp_all_joints(&commands, 2, &mut clamped_out)
-            .expect("clamp nominal deve suceder");
+            .clamp_all_joints(&req, 2, &mut clamped)
+            .expect("clamp nominal deve aprovar");
         assert_eq!(clamped_count, 1);
-        let _ = safety_plane
-            .core_mut()
-            .evaluate_command(SafetyCommand::DisableSafetyPlane, 2);
 
-        let mut writer =
-            McapTelemetryWriter::new(Vec::new()).expect("criação do writer MCAP v0 deve suceder");
-        writer
-            .record_bus_telemetry(1_700_000_000_000_000_000, &bus_snapshot)
-            .expect("gravação de BusTelemetrySnapshot de 33 DOF deve suceder");
-        writer
-            .record_proprioceptive(1_700_000_000_000_100_000, &proprio_with_vision)
-            .expect("gravação de FusedProprioceptiveState com visão deve suceder");
-        writer
-            .record_safety_plane(1_700_000_000_000_200_000, &safety_plane)
-            .expect("gravação de SafetyPlane33Dof nominal deve suceder");
+        let seqlock = TelemetrySeqlock::new(make_rt_state(101, true, WatchdogStage::Nominal));
+        let imu_nominal = ProprioceptiveImuSnapshot {
+            sequence: 101,
+            imu_timestamp_ns: 1_000_000_000,
+            capture_to_timestamp_ns: 8_500,
+            fused_at_ns: 1_000_020_000,
+            cycle_latency_ns: 18_000,
+            roll_rad: 0.05,
+            pitch_rad: -0.03,
+            yaw_rad: 0.12,
+            vx_mps: 0.15,
+            vy_mps: -0.02,
+            vz_mps: 0.01,
+            accel_norm_mps2: 9.81,
+            covariance_trace: 0.0042,
+            vision_timestamp_ns: 999_000_000,
+            vision_obstacle_count: 1,
+            nearest_obstacle_distance_m: 1.8,
+            flags: 1,
+        };
 
-        // Aciona E-stop físico e grava segundo snapshot para confirmar preservação do latch fail-closed.
+        let bundle_nominal = TelemetrySampleBundle::from_seqlock(
+            &seqlock,
+            Some(imu_nominal),
+            &safety_plane,
+            2,
+            1_000_050_000,
+        );
+
+        // Segundo snapshot após E-stop físico acionado no SafetyPlane33Dof.
         safety_plane.core_mut().trip_hardware_estop();
-        writer
-            .record_proprioceptive(1_700_000_000_001_100_000, &proprio_no_obstacle)
-            .expect("gravação de FusedProprioceptiveState sem obstáculo deve suceder");
-        writer
-            .record_safety_plane(1_700_000_000_001_200_000, &safety_plane)
-            .expect("gravação de SafetyPlane33Dof em E-stop deve suceder");
+        seqlock.publish(make_rt_state(102, false, WatchdogStage::DeEnergized));
+        let bundle_estop = TelemetrySampleBundle::from_seqlock(
+            &seqlock,
+            Some(ProprioceptiveImuSnapshot {
+                sequence: 102,
+                imu_timestamp_ns: 1_001_000_000,
+                ..imu_nominal
+            }),
+            &safety_plane,
+            5,
+            1_001_050_000,
+        );
 
-        let stats = writer.finish().expect("finalização MCAP v0 deve suceder");
-        assert_eq!(stats.total_messages, 5);
-        assert_eq!(stats.bus_telemetry_messages, 1);
-        assert_eq!(stats.proprioceptive_messages, 2);
-        assert_eq!(stats.safety_plane_messages, 2);
+        let mut buf_a = Vec::new();
+        let mut rec_a = McapTelemetryRecorder::new(&mut buf_a).expect("criação do gravador MCAP");
+        rec_a
+            .record_snapshot(&bundle_nominal)
+            .expect("gravação do snapshot nominal");
+        rec_a
+            .record_snapshot(&bundle_estop)
+            .expect("gravação do snapshot em E-stop");
+        let summary_a = rec_a.finalize().expect("finalização MCAP");
 
-        let mcap_bytes = writer.into_inner();
-        assert_eq!(mcap_bytes.len() as u64, stats.bytes_written);
+        // Determinismo byte-a-byte em segunda gravação idêntica.
+        let mut buf_b = Vec::new();
+        let mut rec_b = McapTelemetryRecorder::new(&mut buf_b).expect("criação do gravador MCAP");
+        rec_b
+            .record_snapshot(&bundle_nominal)
+            .expect("gravação do snapshot nominal");
+        rec_b
+            .record_snapshot(&bundle_estop)
+            .expect("gravação do snapshot em E-stop");
+        let summary_b = rec_b.finalize().expect("finalização MCAP");
 
-        // Persiste também em arquivo temporário para validar escrita em disco offline.
-        let tmp_file = tempfile::NamedTempFile::new().expect("tempfile deve abrir");
-        std::fs::write(tmp_file.path(), &mcap_bytes).expect("escrita em disco deve suceder");
-        let persisted = std::fs::read(tmp_file.path()).expect("leitura de disco deve suceder");
+        assert_eq!(buf_a, buf_b);
+        assert_eq!(summary_a, summary_b);
+        assert_eq!(summary_a.message_count, 6);
+        assert_eq!(summary_a.schema_count, 3);
+        assert_eq!(summary_a.channel_count, 3);
+        assert_eq!(&buf_a[..8], &MCAP_MAGIC);
+        assert_eq!(&buf_a[buf_a.len() - 8..], &MCAP_MAGIC);
 
-        let decoded = read_mcap_recording(&persisted)
-            .expect("leitura e validação CRC-32 do MCAP v0 deve suceder");
-
-        assert_eq!(decoded.header.profile, MCAP_PROFILE);
-        assert_eq!(decoded.header.library, MCAP_LIBRARY);
+        let decoded = decode_mcap_v0(&buf_a).expect("leitura round-trip MCAP v0 deve ter sucesso");
+        assert_eq!(decoded.profile, MCAP_PROFILE);
+        assert_eq!(decoded.library, MCAP_LIBRARY);
+        assert_eq!(decoded.data_section_crc, summary_a.data_section_crc);
+        assert_eq!(decoded.summary_crc, summary_a.summary_crc);
+        assert_eq!(decoded.statistics_message_count, 6);
         assert_eq!(decoded.schemas.len(), 3);
         assert_eq!(decoded.channels.len(), 3);
-        assert_eq!(decoded.statistics.message_count, 5);
-        assert_eq!(decoded.statistics.schema_count, 3);
-        assert_eq!(decoded.statistics.channel_count, 3);
-        assert_eq!(
-            decoded.statistics.message_start_time,
-            1_700_000_000_000_000_000
-        );
-        assert_eq!(
-            decoded.statistics.message_end_time,
-            1_700_000_000_001_200_000
-        );
 
-        // Verifica preservação integral das 33 juntas e metadados do barramento.
-        assert_eq!(decoded.bus_telemetry.len(), 1);
-        let recovered_bus = &decoded.bus_telemetry[0].payload;
-        assert_eq!(recovered_bus.cycle_seq, bus_snapshot.cycle_seq);
-        assert_eq!(recovered_bus.upper_dof_count, UPPER_DOF_COUNT);
-        assert_eq!(recovered_bus.lower_dof_count, LOWER_DOF_COUNT);
-        assert_eq!(recovered_bus.ring.reconciled_wkc, EXPECTED_RING_WKC);
-        assert_eq!(recovered_bus.upper_ring.reconciled_wkc, EXPECTED_UPPER_WKC);
-        assert_eq!(recovered_bus.lower_ring.reconciled_wkc, EXPECTED_LOWER_WKC);
-        assert_eq!(recovered_bus.max_jitter_ns, bus_snapshot.max_jitter_ns);
-        assert_eq!(recovered_bus.watchdog_stage, "NOMINAL");
-        assert_eq!(recovered_bus.joints.len(), DOF_COUNT);
-        for (expected, actual) in bus_snapshot.joints.iter().zip(recovered_bus.joints.iter()) {
-            assert_eq!(actual, expected);
-        }
+        let joint_msgs = decoded
+            .joint_states_messages()
+            .expect("decodificação de foxglove.JointStates");
+        assert_eq!(joint_msgs.len(), 2);
+        assert_eq!(joint_msgs[0].names.len(), DOF_COUNT);
+        assert_eq!(joint_msgs[0].positions.len(), DOF_COUNT);
+        assert_eq!(joint_msgs[0].velocities.len(), DOF_COUNT);
+        assert_eq!(joint_msgs[0].efforts.len(), DOF_COUNT);
+        assert_eq!(joint_msgs[0].names[0], "torso_yaw");
+        assert_eq!(joint_msgs[0].names[18], "pelvis_yaw");
+        assert_eq!(joint_msgs[0].names[32], "right_ankle_roll");
+        assert_eq!(joint_msgs[0].error_codes[17], 0x2310);
 
-        // Verifica preservação de FusedProprioceptiveState (com obstáculo finito e +Inf -> null -> +Inf).
-        assert_eq!(decoded.proprioceptive.len(), 2);
-        assert_eq!(
-            decoded.proprioceptive[0].payload.to_fused_state(),
-            proprio_with_vision
-        );
-        assert!(decoded.proprioceptive[0].payload.vision_available);
-        assert_eq!(
-            decoded.proprioceptive[1]
-                .payload
-                .nearest_obstacle_distance_m,
-            None
-        );
-        assert_eq!(
-            decoded.proprioceptive[1].payload.to_fused_state(),
-            proprio_no_obstacle
-        );
-        assert!(decoded.proprioceptive[1].payload.vision_stale);
+        let imu_msgs = decoded
+            .imu_messages()
+            .expect("decodificação de foxglove.Imu");
+        assert_eq!(imu_msgs.len(), 2);
+        assert_eq!(imu_msgs[0].sequence, 101);
+        assert!((imu_msgs[0].accel_norm_mps2 - 9.81).abs() < 1e-12);
+        let q = imu_msgs[0].orientation;
+        let q_norm = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+        assert!((q_norm - 1.0).abs() < 1e-12);
 
-        // Verifica preservação do SafetyPlane33Dof antes e depois do E-stop físico.
-        assert_eq!(decoded.safety_plane.len(), 2);
-        let sp_nominal = &decoded.safety_plane[0].payload;
-        assert_eq!(sp_nominal.watchdog_stage, "NOMINAL");
-        assert!(!sp_nominal.estop_tripped);
-        assert!(!sp_nominal.de_energized_latched);
-        assert_eq!(sp_nominal.clamp_activations, 1);
-        assert_eq!(sp_nominal.authority_violations, 1);
-        assert_eq!(sp_nominal.joint_limits.len(), DOF_COUNT);
-        for (idx, lim) in sp_nominal.joint_limits.iter().enumerate() {
-            assert_eq!(lim.joint_index, idx as u8);
-            assert_eq!(
-                lim.actuator_id,
-                canonical_joint_actuator_id(idx as u8).unwrap()
-            );
-            assert_eq!(lim.max_torque_nm, limits[idx].max_torque_nm());
-            assert_eq!(lim.max_velocity_radps, limits[idx].max_velocity_radps());
-            assert_eq!(lim.min_position_rad, limits[idx].min_position_rad());
-            assert_eq!(lim.max_position_rad, limits[idx].max_position_rad());
-        }
+        let safety_msgs = decoded
+            .safety_state_messages()
+            .expect("decodificação de /arkhe/safety_state");
+        assert_eq!(safety_msgs.len(), 2);
+        assert_eq!(safety_msgs[0].watchdog_stage, "NOMINAL");
+        assert!(!safety_msgs[0].estop_active);
+        assert_eq!(safety_msgs[0].wkc_errors, 2);
+        assert_eq!(safety_msgs[0].clamp_activations, 1);
 
-        let sp_estop = &decoded.safety_plane[1].payload;
-        assert_eq!(sp_estop.watchdog_stage, "DE_ENERGIZED");
-        assert!(sp_estop.estop_tripped);
-        assert!(sp_estop.de_energized_latched);
-        assert_eq!(sp_estop.clamp_activations, 1);
-        assert_eq!(sp_estop.authority_violations, 1);
+        assert_eq!(safety_msgs[1].watchdog_stage, "DE_ENERGIZED");
+        assert!(safety_msgs[1].estop_active);
+        assert!(safety_msgs[1].de_energized_latched);
+        assert_eq!(safety_msgs[1].wkc_errors, 5);
     }
 
     #[test]
-    fn mcap_reader_rejects_corrupted_data_and_summary_crc() {
-        let mut writer = McapTelemetryWriter::new(Vec::new()).unwrap();
-        writer
-            .record_bus_telemetry(1_000, &sample_bus_telemetry_33dof(1))
-            .unwrap();
-        writer.finish().unwrap();
-        let valid_bytes = writer.into_inner();
+    fn mcap_decoder_rejects_corrupted_crc_and_non_finite_telemetry() {
+        let map = ActuatorMap::humanoid_33dof();
+        let safety_plane = SafetyPlane33Dof::new(safety_limits_from_actuator_map(&map));
+        let seqlock = TelemetrySeqlock::new(make_rt_state(1, true, WatchdogStage::Nominal));
+        let mut bundle = TelemetrySampleBundle::from_seqlock(&seqlock, None, &safety_plane, 0, 100);
 
-        // Corrompe um byte no início da seção de dados (Header).
-        let mut bad_data = valid_bytes.clone();
-        bad_data[20] ^= 0xFF;
+        // Rejeita NaN em telemetria articular fail-closed.
+        bundle.bus.joints[4].position_rad = f32::NAN;
+        let mut scratch = Vec::new();
+        let mut rec = McapTelemetryRecorder::new(&mut scratch).expect("gravador");
         assert!(matches!(
-            read_mcap_recording(&bad_data),
+            rec.record_snapshot(&bundle),
+            Err(McapExportError::NonFiniteTelemetry { .. })
+        ));
+
+        // Corrupção de 1 byte na seção de dados deve falhar na verificação de CRC-32.
+        let valid_bundle =
+            TelemetrySampleBundle::from_seqlock(&seqlock, None, &safety_plane, 0, 200);
+        let mut bytes = Vec::new();
+        let mut rec_ok = McapTelemetryRecorder::new(&mut bytes).expect("gravador");
+        rec_ok.record_snapshot(&valid_bundle).expect("gravação");
+        rec_ok.finalize().expect("finalização");
+
+        let mut corrupted = bytes.clone();
+        corrupted[MCAP_MAGIC.len() + 12] ^= 0xFF;
+        assert!(matches!(
+            decode_mcap_v0(&corrupted),
             Err(McapExportError::CrcMismatch {
                 section: "data",
                 ..
-            }) | Err(McapExportError::InvalidMcapFormat(_))
-        ));
-
-        // Corrompe o byte do summary_crc no Footer (imediatamente antes do magic final de 8 bytes).
-        let mut bad_summary = valid_bytes;
-        let crc_idx = bad_summary.len() - 9;
-        bad_summary[crc_idx] ^= 0x01;
-        assert!(matches!(
-            read_mcap_recording(&bad_summary),
-            Err(McapExportError::CrcMismatch {
-                section: "summary",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn mcap_writer_fails_closed_on_invalid_joint_count_non_finite_and_after_finish() {
-        let mut writer = McapTelemetryWriter::new(Vec::new()).unwrap();
-
-        let mut short_snapshot = sample_bus_telemetry_33dof(1);
-        short_snapshot.joints.pop();
-        assert!(matches!(
-            writer.record_bus_telemetry(1_000, &short_snapshot),
-            Err(McapExportError::InvalidJointCount {
-                expected: 33,
-                actual: 32
-            })
-        ));
-
-        let mut nan_snapshot = sample_bus_telemetry_33dof(2);
-        nan_snapshot.joints[0].torque_nm = f32::NAN;
-        assert!(matches!(
-            writer.record_bus_telemetry(2_000, &nan_snapshot),
-            Err(McapExportError::NonFiniteTelemetry {
-                field: "joints[].torque_nm"
-            })
-        ));
-
-        let bad_proprio = FusedProprioceptiveState {
-            roll_rad: f64::NAN,
-            ..FusedProprioceptiveState::default()
-        };
-        assert!(matches!(
-            writer.record_proprioceptive(3_000, &bad_proprio),
-            Err(McapExportError::NonFiniteTelemetry { field: "roll_rad" })
-        ));
-
-        let stats = writer.finish().unwrap();
-        assert_eq!(stats.total_messages, 0);
-        assert!(writer.is_finished());
-
-        assert!(matches!(
-            writer.record_bus_telemetry(4_000, &sample_bus_telemetry_33dof(3)),
-            Err(McapExportError::AlreadyFinished)
-        ));
-        assert!(matches!(
-            writer.finish(),
-            Err(McapExportError::AlreadyFinished)
+            }) | Err(McapExportError::InvalidContainer(_))
         ));
     }
 }

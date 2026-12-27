@@ -8,13 +8,22 @@ pub use arkhe_ethercat_types::{actuators, barrier, cia402, ipc, sdo, telemetry};
 pub mod daemon;
 pub mod master;
 pub mod mcap_export;
+pub mod mcap_foxglove;
 pub mod mcap_ros2;
 pub mod ring;
+pub mod ros2_bridge;
 pub mod safety_mcu;
+pub mod sim_harness;
+pub mod sim_to_real;
 
 pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
     SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
+};
+pub use arkhe_ethercat_types::sim_to_real::{
+    ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
+    SceneDescriptor, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend,
+    SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
 };
 #[cfg(feature = "sim-test-only")]
 pub use barrier::SimulatedFsoePlcBridge;
@@ -35,11 +44,22 @@ pub use ipc::{
 };
 pub use master::{EtherCatMaster, MasterError};
 pub use mcap_export::{
+    build_imu_message, build_joint_states_message, build_safety_state_message, crc32_ieee,
+    decode_mcap_v0, DecodedMcapChannel, DecodedMcapMessage, DecodedMcapRecording,
+    DecodedMcapSchema, FoxgloveImuMessage, FoxgloveJointStatesMessage, FoxgloveQuaternion,
+    FoxgloveTimestamp, FoxgloveVector3, McapExportError, McapFinalizeSummary,
+    McapTelemetryRecorder, ProprioceptiveImuSnapshot, SafetyPlaneStateMessage,
+    SafetyPlaneTelemetryState, TelemetryRecorder, TelemetrySampleBundle, SCHEMA_ARKHE_SAFETY_STATE,
+    SCHEMA_FOXGLOVE_IMU, SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU, TOPIC_JOINT_STATES,
+    TOPIC_SAFETY_STATE,
+};
+pub use mcap_foxglove::{
     canonical_foxglove_schemas, read_mcap_recording, validate_bus_telemetry_snapshot,
-    DecodedMcapMessage, FoxgloveSchemaSpec, McapChannelRecord, McapExportError, McapHeaderInfo,
-    McapRecording, McapSchemaRecord, McapStatisticsRecord, McapTelemetryWriter,
-    ProprioceptiveTelemetryRecord, RecordingStats, SafetyJointLimitSnapshot,
-    SafetyPlane33DofSnapshot, TelemetryRecorder, BUS_TELEMETRY_SCHEMA_JSON,
+    DecodedMcapMessage as FoxgloveDecodedMcapMessage, FoxgloveSchemaSpec, McapChannelRecord,
+    McapExportError as FoxgloveMcapExportError, McapHeaderInfo, McapRecording, McapSchemaRecord,
+    McapStatisticsRecord, McapTelemetryWriter, ProprioceptiveTelemetryRecord, RecordingStats,
+    SafetyJointLimitSnapshot, SafetyPlane33DofSnapshot,
+    TelemetryRecorder as OfflineTelemetryRecorder, BUS_TELEMETRY_SCHEMA_JSON,
     CHANNEL_ID_BUS_TELEMETRY, CHANNEL_ID_PROPRIOCEPTIVE, CHANNEL_ID_SAFETY_PLANE,
     FOXGLOVE_MESSAGE_ENCODING_JSON, FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA, MCAP_LIBRARY,
     MCAP_PROFILE, PROPRIOCEPTIVE_SCHEMA_JSON, SAFETY_PLANE_SCHEMA_JSON, SCHEMA_ID_BUS_TELEMETRY,
@@ -63,12 +83,29 @@ pub use ring::{
     DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
     LOWER_RING_WKC, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
+pub use ros2_bridge::{
+    compute_ros2_command_intent_digest, AuthorizedCommand, BridgeRejectReason,
+    FailClosedRos2Bridge, IncomingRos2Command, Ros2BridgeBoundary, Ros2PublishedFrame,
+    Ros2TelemetryPayload, Ros2TfTransform, Ros2Topic, MAX_ROS2_COMMAND_AGE_NS,
+    ROS2_COMMAND_INTENT_DOMAIN, TOPIC_TF,
+};
 pub use safety_mcu::{
     safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,
     SafetyMcuEtherCatBridge,
 };
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
+};
+#[cfg(feature = "mujoco-bridge")]
+pub use sim_harness::MujocoMjcfBackend;
+pub use sim_harness::{
+    Deterministic33DofBackend, DomainRandomizationConfig, GroundContactState, IntegratorKind,
+    JointPhysicsState33Dof, PhysicsBackend33Dof, SimBackendError, SimStepTelemetry,
+    SimToRealHarness, SimToRealVerdict, CONTROL_BUDGET_P99_NS, DEFAULT_MJCF_MODEL_PATH,
+    DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_SIM_DT_S,
+};
+pub use sim_to_real::{
+    MujocoCpuBaselineBackend, SimRunSummary, SimToRealHarness as ContainmentSimToRealHarness,
 };
 pub use telemetry::{
     BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter, McapChannelSchema,

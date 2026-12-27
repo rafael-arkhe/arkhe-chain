@@ -2517,6 +2517,354 @@ async fn custody_anchor_batch_uses_single_unnest_insert_preserves_frontier_and_f
     );
 }
 
+struct CountingBatchPrepareSqlExecutor {
+    tenant_tx_calls: usize,
+    outbox_query_calls: usize,
+    anchor_query_calls: usize,
+    executed_sql: Vec<&'static str>,
+    requested_event_ids_by_tenant: std::collections::BTreeMap<String, Vec<String>>,
+    outbox_store: std::collections::HashMap<(String, String), (String, serde_json::Value)>,
+    anchor_store: std::collections::HashMap<
+        (String, String),
+        (serde_json::Value, serde_json::Value, Option<String>),
+    >,
+}
+
+impl CountingBatchPrepareSqlExecutor {
+    fn new() -> Self {
+        Self {
+            tenant_tx_calls: 0,
+            outbox_query_calls: 0,
+            anchor_query_calls: 0,
+            executed_sql: Vec::new(),
+            requested_event_ids_by_tenant: std::collections::BTreeMap::new(),
+            outbox_store: std::collections::HashMap::new(),
+            anchor_store: std::collections::HashMap::new(),
+        }
+    }
+
+    fn total_queries(&self) -> usize {
+        self.outbox_query_calls + self.anchor_query_calls
+    }
+
+    fn admit_event(&mut self, event: &VerifiedEvent) {
+        let payload = serde_json::to_value(event).unwrap();
+        self.outbox_store.insert(
+            (event.proof.tenant_id.clone(), event.event_id.clone()),
+            (event.proof.tenant_id.clone(), payload),
+        );
+    }
+
+    fn insert_anchor(
+        &mut self,
+        tenant_id: &str,
+        event_id: &str,
+        payload: serde_json::Value,
+        envelope: serde_json::Value,
+        policy_digest: Option<String>,
+    ) {
+        self.anchor_store.insert(
+            (tenant_id.to_owned(), event_id.to_owned()),
+            (payload, envelope, policy_digest),
+        );
+    }
+}
+
+#[async_trait]
+impl arkhe_ask::events::BatchPrepareSqlExecutor for CountingBatchPrepareSqlExecutor {
+    async fn fetch_tenant_prepare_batch(
+        &mut self,
+        tenant_id: &str,
+        outbox_sql: &'static str,
+        anchors_sql: Option<&'static str>,
+        event_ids: &[String],
+    ) -> Result<
+        (
+            Vec<arkhe_ask::events::OutboxBatchLookupRow>,
+            Vec<arkhe_ask::events::ProofAnchorBatchLookupRow>,
+        ),
+        String,
+    > {
+        self.tenant_tx_calls += 1;
+        self.outbox_query_calls += 1;
+        self.executed_sql.push(outbox_sql);
+        self.requested_event_ids_by_tenant
+            .insert(tenant_id.to_owned(), event_ids.to_vec());
+
+        let outbox_rows = event_ids
+            .iter()
+            .filter_map(|id| {
+                self.outbox_store
+                    .get(&(tenant_id.to_owned(), id.clone()))
+                    .map(|(row_tenant, payload)| (id.clone(), row_tenant.clone(), payload.clone()))
+            })
+            .collect();
+
+        let anchor_rows = if let Some(sql) = anchors_sql {
+            self.anchor_query_calls += 1;
+            self.executed_sql.push(sql);
+            event_ids
+                .iter()
+                .filter_map(|id| {
+                    self.anchor_store
+                        .get(&(tenant_id.to_owned(), id.clone()))
+                        .map(|(payload, envelope, policy)| {
+                            (
+                                id.clone(),
+                                payload.clone(),
+                                envelope.clone(),
+                                policy.clone(),
+                            )
+                        })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok((outbox_rows, anchor_rows))
+    }
+}
+
+#[tokio::test]
+async fn prepare_batch_uses_batched_any_lookup_per_tenant() {
+    use arkhe_ask::events::{
+        BatchCandidate, ConsumeRecordError, PoisonPillReason, SELECT_OUTBOX_BATCH_SQL,
+        SELECT_PROOF_ANCHORS_BATCH_SQL,
+    };
+
+    assert!(
+        SELECT_OUTBOX_BATCH_SQL.contains("WHERE event_id = ANY($1"),
+        "consulta de outbox deve usar filtro vetorizado ANY($1)"
+    );
+    assert!(
+        SELECT_PROOF_ANCHORS_BATCH_SQL.contains("WHERE event_id = ANY($1"),
+        "consulta de âncoras deve usar filtro vetorizado ANY($1)"
+    );
+
+    let make_event = |tenant: &str, idx: u64| {
+        VerifiedEvent::new(CitationProof {
+            tenant_id: tenant.into(),
+            evidence_ids: vec![format!("ev-{tenant}-{idx}")],
+            record_digest: Digest32::blake3(
+                b"prepare-batch-any-lookup",
+                format!("{tenant}:{idx}").as_bytes(),
+            ),
+        })
+    };
+
+    // 1) Lote vazio: 0 transações e 0 queries SQL.
+    let mut empty_exec = CountingBatchPrepareSqlExecutor::new();
+    let empty_res =
+        PgProofJournal::prepare_batch_candidates_with_executor(&mut empty_exec, Vec::new(), None)
+            .await
+            .expect("lote vazio deve retornar sem erro");
+    assert!(empty_res.is_empty());
+    assert_eq!(empty_exec.tenant_tx_calls, 0);
+    assert_eq!(empty_exec.total_queries(), 0);
+
+    // 2) Modo simples: 7 registros (6 distintos + 1 duplicado) intercalados em 2 tenants únicos.
+    // Deve abrir exatamente 1 transação por tenant (2 total) e executar 1 query ANY($1) por tenant (<= 2).
+    let t1_e0 = make_event("tenant-alpha", 0);
+    let t2_e0 = make_event("tenant-beta", 0);
+    let t1_e1 = make_event("tenant-alpha", 1);
+    let t2_e1 = make_event("tenant-beta", 1);
+    let t1_e2 = make_event("tenant-alpha", 2);
+    let t2_e2 = make_event("tenant-beta", 2);
+    let interleaved_plain = vec![
+        t1_e0.clone(),
+        t2_e0.clone(),
+        t1_e1.clone(),
+        t1_e0.clone(), // duplicado no mesmo lote deve ser deduplicado no array ANY($1)
+        t2_e1.clone(),
+        t1_e2.clone(),
+        t2_e2.clone(),
+    ];
+
+    let mut plain_exec = CountingBatchPrepareSqlExecutor::new();
+    for ev in [&t1_e0, &t2_e0, &t1_e1, &t2_e1, &t1_e2, &t2_e2] {
+        plain_exec.admit_event(ev);
+    }
+    let plain_results = PgProofJournal::prepare_batch_candidates_with_executor(
+        &mut plain_exec,
+        interleaved_plain.clone(),
+        None,
+    )
+    .await
+    .expect("pré-carregamento em modo simples deve concluir");
+
+    assert_eq!(
+        plain_exec.tenant_tx_calls, 2,
+        "deve abrir exatamente 1 transação begin_tenant por tenant único"
+    );
+    assert_eq!(plain_exec.outbox_query_calls, 2);
+    assert_eq!(plain_exec.anchor_query_calls, 0);
+    assert!(
+        plain_exec.total_queries() <= 2 * 2,
+        "modo simples deve executar no máximo 1 query por tenant (<= 2), obtido {}",
+        plain_exec.total_queries()
+    );
+    assert_eq!(
+        plain_exec.executed_sql,
+        vec![SELECT_OUTBOX_BATCH_SQL, SELECT_OUTBOX_BATCH_SQL]
+    );
+    assert_eq!(
+        plain_exec.requested_event_ids_by_tenant["tenant-alpha"].len(),
+        3,
+        "event_ids duplicados do mesmo tenant devem ser deduplicados antes da query ANY($1)"
+    );
+    assert_eq!(
+        plain_exec.requested_event_ids_by_tenant["tenant-beta"].len(),
+        3
+    );
+    assert_eq!(plain_results.len(), interleaved_plain.len());
+    for (expected_ev, candidate_res) in interleaved_plain.iter().zip(plain_results) {
+        match candidate_res.expect("evento admitido deve resolver como New") {
+            BatchCandidate::New { event, .. } => {
+                assert_eq!(
+                    event.event_id, expected_ev.event_id,
+                    "ordem original dos registros Kafka deve ser preservada"
+                );
+                assert_eq!(event.proof.tenant_id, expected_ev.proof.tenant_id);
+            }
+            other => panic!("esperado BatchCandidate::New, obtido {other:?}"),
+        }
+    }
+
+    // 3) Modo custódia: 6 eventos em 2 tenants cobrindo New, AlreadyAnchored,
+    // UnadmittedEvent e AnchorCollision (payload divergente e policy_digest divergente).
+    let policy_digest = Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"prepare-batch-custody-test");
+    let policy_hex = policy_digest.to_hex();
+
+    let ev_new_t1 = make_event("tenant-alpha", 10);
+    let ev_already_t2 = make_event("tenant-beta", 10);
+    let ev_unadmitted_t1 = make_event("tenant-alpha", 11);
+    let ev_payload_collision_t2 = make_event("tenant-beta", 11);
+    let ev_policy_collision_t1 = make_event("tenant-alpha", 12);
+    let ev_new_t2 = make_event("tenant-beta", 12);
+
+    let custody_batch = vec![
+        ev_new_t1.clone(),
+        ev_already_t2.clone(),
+        ev_unadmitted_t1.clone(),
+        ev_payload_collision_t2.clone(),
+        ev_policy_collision_t1.clone(),
+        ev_new_t2.clone(),
+    ];
+
+    let mut custody_exec = CountingBatchPrepareSqlExecutor::new();
+    for ev in [
+        &ev_new_t1,
+        &ev_already_t2,
+        &ev_payload_collision_t2,
+        &ev_policy_collision_t1,
+        &ev_new_t2,
+    ] {
+        custody_exec.admit_event(ev);
+    }
+    // Âncora já existente válida para ev_already_t2
+    let already_env = ev_already_t2
+        .envelope_with_policy(Some(policy_digest))
+        .unwrap();
+    custody_exec.insert_anchor(
+        &ev_already_t2.proof.tenant_id,
+        &ev_already_t2.event_id,
+        serde_json::to_value(&ev_already_t2).unwrap(),
+        serde_json::to_value(&already_env).unwrap(),
+        Some(policy_hex.clone()),
+    );
+    // Colisão de payload para ev_payload_collision_t2
+    custody_exec.insert_anchor(
+        &ev_payload_collision_t2.proof.tenant_id,
+        &ev_payload_collision_t2.event_id,
+        serde_json::json!({"tampered": true}),
+        serde_json::to_value(
+            ev_payload_collision_t2
+                .envelope_with_policy(Some(policy_digest))
+                .unwrap(),
+        )
+        .unwrap(),
+        Some(policy_hex.clone()),
+    );
+    // Colisão de policy_digest para ev_policy_collision_t1
+    custody_exec.insert_anchor(
+        &ev_policy_collision_t1.proof.tenant_id,
+        &ev_policy_collision_t1.event_id,
+        serde_json::to_value(&ev_policy_collision_t1).unwrap(),
+        serde_json::to_value(
+            ev_policy_collision_t1
+                .envelope_with_policy(Some(policy_digest))
+                .unwrap(),
+        )
+        .unwrap(),
+        Some("ff".repeat(32)),
+    );
+
+    let custody_results = PgProofJournal::prepare_batch_candidates_with_executor(
+        &mut custody_exec,
+        custody_batch,
+        Some(policy_digest),
+    )
+    .await
+    .expect("pré-carregamento em modo custódia deve concluir");
+
+    assert_eq!(
+        custody_exec.tenant_tx_calls, 2,
+        "modo custódia deve abrir exatamente 1 transação begin_tenant por tenant único"
+    );
+    assert_eq!(custody_exec.outbox_query_calls, 2);
+    assert_eq!(custody_exec.anchor_query_calls, 2);
+    assert_eq!(
+        custody_exec.total_queries(),
+        4,
+        "modo custódia deve executar exatamente 2 queries por tenant (<= 2/tenant); regressão N+1 saltaria para >= 4*N"
+    );
+    assert_eq!(
+        custody_exec.executed_sql,
+        vec![
+            SELECT_OUTBOX_BATCH_SQL,
+            SELECT_PROOF_ANCHORS_BATCH_SQL,
+            SELECT_OUTBOX_BATCH_SQL,
+            SELECT_PROOF_ANCHORS_BATCH_SQL,
+        ]
+    );
+
+    assert_eq!(custody_results.len(), 6);
+    assert!(matches!(
+        &custody_results[0],
+        Ok(BatchCandidate::New { event, .. }) if event.event_id == ev_new_t1.event_id
+    ));
+    assert!(matches!(
+        &custody_results[1],
+        Ok(BatchCandidate::AlreadyAnchored { envelope }) if envelope == &already_env
+    ));
+    assert!(matches!(
+        &custody_results[2],
+        Err(ConsumeRecordError::Permanent {
+            reason: PoisonPillReason::UnadmittedEvent,
+            ..
+        })
+    ));
+    assert!(matches!(
+        &custody_results[3],
+        Err(ConsumeRecordError::Permanent {
+            reason: PoisonPillReason::AnchorCollision,
+            ..
+        })
+    ));
+    assert!(matches!(
+        &custody_results[4],
+        Err(ConsumeRecordError::Permanent {
+            reason: PoisonPillReason::AnchorCollision,
+            ..
+        })
+    ));
+    assert!(matches!(
+        &custody_results[5],
+        Ok(BatchCandidate::New { event, .. }) if event.event_id == ev_new_t2.event_id
+    ));
+}
+
 #[test]
 fn custody_anchor_batch_sql_contract_and_column_vectorization() {
     use arkhe_ask::events::{
