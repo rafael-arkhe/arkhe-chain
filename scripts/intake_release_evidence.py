@@ -789,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
         prereg_ref = (
             loads_strict_json_object(
                 args.prereg_manifest_ref.read_text(encoding="utf-8"),
-                context=str(args.prereg_manifest_ref),
+                context="prereg_manifest_ref",
             )
             if args.prereg_manifest_ref
             else None
@@ -797,7 +797,7 @@ def main(argv: list[str] | None = None) -> int:
         tcb_manifest = (
             loads_strict_json_object(
                 args.trusted_base_manifest.read_text(encoding="utf-8"),
-                context=str(args.trusted_base_manifest),
+                context="trusted_base_manifest",
             )
             if args.trusted_base_manifest
             else None
@@ -820,11 +820,11 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "build-m4":
         prereg_ref = loads_strict_json_object(
             args.prereg_manifest_ref.read_text(encoding="utf-8"),
-            context=str(args.prereg_manifest_ref),
+            context="prereg_manifest_ref",
         )
         tcb_manifest = loads_strict_json_object(
             args.trusted_base_manifest.read_text(encoding="utf-8"),
-            context=str(args.trusted_base_manifest),
+            context="trusted_base_manifest",
         )
         bundle = build_m4_bundle(
             invoice_id=args.invoice_id,

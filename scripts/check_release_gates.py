@@ -1784,7 +1784,7 @@ def check_manifest_file_drift(root: Path, computed_manifest: dict[str, Any]) -> 
     try:
         committed = loads_strict_json_object(
             manifest_path.read_text(encoding="utf-8"),
-            context=str(manifest_path),
+            context=MANIFEST_REL,
         )
     except Exception as exc:
         return [f"Failed to parse {MANIFEST_REL}: {exc}"]

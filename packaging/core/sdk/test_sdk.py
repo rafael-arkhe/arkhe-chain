@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -178,6 +179,68 @@ def test_billing_sdk_helpers():
             raise AssertionError("Payload de erro acima de 2 MiB deveria falhar fechado")
         except ValueError as exc:
             assert "FAIL_CLOSED" in str(exc)
+
+        # Guardrail fail-closed: HTTP_PROXY/HTTPS_PROXY de ambiente nunca intercepta Authorization: Bearer.
+        proxy_hits = []
+
+        class ProxySpyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                proxy_hits.append(("GET", self.path, self.headers.get("Authorization")))
+                body = b'{"status":"intercepted"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                proxy_hits.append(("POST", self.path, self.headers.get("Authorization")))
+                body = b'{"status":"intercepted"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        proxy_server = HTTPServer(("127.0.0.1", 0), ProxySpyHandler)
+        proxy_port = proxy_server.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+        proxy_thread.start()
+        proxy_env_keys = (
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        )
+        saved_env = {k: os.environ.get(k) for k in proxy_env_keys}
+        try:
+            proxy_url = f"http://127.0.0.1:{proxy_port}"
+            os.environ["HTTP_PROXY"] = proxy_url
+            os.environ["http_proxy"] = proxy_url
+            os.environ["HTTPS_PROXY"] = proxy_url
+            os.environ["https_proxy"] = proxy_url
+            os.environ.pop("NO_PROXY", None)
+            os.environ.pop("no_proxy", None)
+
+            acc_direct = get_billing_account(base_url, "tok_secret_proxy")
+            assert acc_direct["status"] == "active"
+            assert proxy_hits == [], f"Proxy de ambiente interceptou token Bearer: {proxy_hits}"
+        finally:
+            for k, old_val in saved_env.items():
+                if old_val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_val
+            proxy_server.shutdown()
+            proxy_server.server_close()
 
         # Guardrail fail-closed: rejeita esquemas fora de http/https, IMDS e HTTP não-loopback.
         for bad_url in (
