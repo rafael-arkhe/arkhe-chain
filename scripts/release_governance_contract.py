@@ -15,7 +15,9 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Mapping
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -195,6 +197,10 @@ EVIDENCE_POL_G1_THRESHOLD_EXCEEDED = "EVIDENCE_POL_G1_THRESHOLD_EXCEEDED"
 EVIDENCE_POL_G1_THRESHOLD_INVALID = "EVIDENCE_POL_G1_THRESHOLD_INVALID"
 EVIDENCE_POL_G1_PLACEHOLDER_FORBIDDEN = "EVIDENCE_POL_G1_PLACEHOLDER_FORBIDDEN"
 EVIDENCE_POL_G1_WINDOW_INVALID = "EVIDENCE_POL_G1_WINDOW_INVALID"
+POL_G1_HHI_MISMATCH = "POL_G1_HHI_MISMATCH"
+POL_G1_SHARES_SUM_INVALID = "POL_G1_SHARES_SUM_INVALID"
+POL_G1_REGION_NOT_ALLOWED = "POL_G1_REGION_NOT_ALLOWED"
+POL_G1_SECTOR_NOT_ALLOWED = "POL_G1_SECTOR_NOT_ALLOWED"
 
 SCHEMA_AACA = "arkhe-evidence-aaca-algorithmic-competence/v1"
 AACA_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json"
@@ -330,9 +336,57 @@ POL_G2_INDETERMINATE_UNCERTAINTY_BPS = 2500
 POL_G2_CONCENTRATION_SHOCK_THRESHOLD = 0.65
 POL_G2_ADOPTION_ACTIVE_THRESHOLD = 0.25
 POL_G2_DISPLACEMENT_DELTA_THRESHOLD = -0.05
+POL_G2_DIFFUSION_MIN_DELTA = 0.0
 EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES"
 EVIDENCE_POL_G2_REGIME_INVALID = "EVIDENCE_POL_G2_REGIME_INVALID"
 POL_G2_REGIME_CLASSIFICATION_MISMATCH = "POL_G2_REGIME_CLASSIFICATION_MISMATCH"
+
+
+def classify_pol_g2_regime(dimensions: Mapping[str, float], uncertainty_bps: int) -> str:
+    """Classifica deterministicamente o regime econômico POL-G2 a partir das 4 dimensões e incerteza."""
+    if (
+        isinstance(uncertainty_bps, bool)
+        or not isinstance(uncertainty_bps, int)
+        or uncertainty_bps < 0
+        or uncertainty_bps > POL_G1_BPS_MAX
+    ):
+        raise ValueError(
+            f"uncertainty_bps deve ser inteiro em [0, {POL_G1_BPS_MAX}] (recebido {uncertainty_bps!r})"
+        )
+    if not isinstance(dimensions, Mapping):
+        raise ValueError("dimensions deve ser um mapeamento com as 4 dimensões POL-G2")
+
+    parsed: dict[str, float] = {}
+    for dim_name in POL_G2_REQUIRED_DIMENSIONS:
+        if dim_name not in dimensions:
+            raise ValueError(f"Dimensão POL-G2 obrigatória ausente: {dim_name!r}")
+        raw_val = dimensions[dim_name]
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            raise ValueError(
+                f"Dimensão POL-G2 {dim_name!r} deve ser numérica finita (recebido {raw_val!r})"
+            )
+        val = float(raw_val)
+        if not math.isfinite(val):
+            raise ValueError(f"Dimensão POL-G2 {dim_name!r} deve ser finita (recebido {raw_val!r})")
+        parsed[dim_name] = val
+
+    if uncertainty_bps >= POL_G2_INDETERMINATE_UNCERTAINTY_BPS:
+        return "INDETERMINATE"
+    if parsed["concentration"] >= POL_G2_CONCENTRATION_SHOCK_THRESHOLD:
+        return "CONCENTRATION_SHOCK"
+    if parsed["adoption"] >= POL_G2_ADOPTION_ACTIVE_THRESHOLD and (
+        parsed["employment"] <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
+        or parsed["wages"] <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
+    ):
+        return "DISPLACEMENT_TRANSITION"
+    if (
+        parsed["adoption"] >= POL_G2_ADOPTION_ACTIVE_THRESHOLD
+        and parsed["employment"] >= POL_G2_DIFFUSION_MIN_DELTA
+        and parsed["wages"] >= POL_G2_DIFFUSION_MIN_DELTA
+    ):
+        return "DIFFUSION_AUGMENTATION"
+    return "BASELINE_STABLE"
+
 
 SCHEMA_POL_G3 = "arkhe-evidence-political-economy-pol-g3/v1"
 POL_G3_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/political-economy-pol-g3.v1.schema.json"
@@ -398,6 +452,11 @@ EVIDENCE_POL_G3_COHORT_INSUFFICIENT = "EVIDENCE_POL_G3_COHORT_INSUFFICIENT"
 EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING = "EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING"
 EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID = "EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID"
 EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH = "EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH"
+POL_G3_DELTA_MISMATCH = "POL_G3_DELTA_MISMATCH"
+POL_G3_CI_BOUNDS_INVALID = "POL_G3_CI_BOUNDS_INVALID"
+POL_G3_VERDICT_MISMATCH = "POL_G3_VERDICT_MISMATCH"
+POL_G3_AUDIT_DIGEST_MISMATCH = "POL_G3_AUDIT_DIGEST_MISMATCH"
+POL_G3_DUPLICATE_HOLDER_ID = "POL_G3_DUPLICATE_HOLDER_ID"
 
 ALL_LEDGER_GATES: tuple[str, ...] = (
     "M1",
@@ -668,66 +727,6 @@ def load_pol_g2_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     return data
 
 
-def classify_pol_g2_regime(
-    dimensions: Mapping[str, float | int],
-    uncertainty_bps: int,
-) -> str:
-    """Classifica deterministicamente o regime econômico observado POL-G2.
-
-    Fonte única de verdade compartilhada entre o observatório cognitivo
-    (`cognition/arkhe-runtime/arkhe_runtime/political_economy_observatory.py`)
-    e o verificador offline (`scripts/verify_release_evidence.py`).
-    """
-    if (
-        isinstance(uncertainty_bps, bool)
-        or not isinstance(uncertainty_bps, int)
-        or uncertainty_bps < 0
-        or uncertainty_bps > 10_000
-    ):
-        raise ValueError(
-            "uncertainty_bps deve ser um inteiro no intervalo [0, 10000] "
-            f"(recebido {uncertainty_bps!r})."
-        )
-    if not isinstance(dimensions, Mapping):
-        raise ValueError(
-            f"dimensions deve ser um mapeamento com as 4 dimensões POL-G2 {POL_G2_REQUIRED_DIMENSIONS}."
-        )
-
-    parsed: dict[str, float] = {}
-    for dim_name in POL_G2_REQUIRED_DIMENSIONS:
-        if dim_name not in dimensions:
-            raise ValueError(f"Dimensão obrigatória POL-G2 ausente: {dim_name!r}.")
-        raw_val = dimensions[dim_name]
-        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
-            raise ValueError(
-                f"Dimensão POL-G2 {dim_name!r} deve ser numérica finita "
-                f"(recebido {type(raw_val).__name__})."
-            )
-        val = float(raw_val)
-        if not math.isfinite(val):
-            raise ValueError(
-                f"Dimensão POL-G2 {dim_name!r} deve ser finita (recebido {raw_val!r})."
-            )
-        parsed[dim_name] = val
-
-    if uncertainty_bps >= POL_G2_INDETERMINATE_UNCERTAINTY_BPS:
-        return "INDETERMINATE"
-    if parsed["concentration"] >= POL_G2_CONCENTRATION_SHOCK_THRESHOLD:
-        return "CONCENTRATION_SHOCK"
-    if parsed["adoption"] >= POL_G2_ADOPTION_ACTIVE_THRESHOLD and (
-        parsed["employment"] <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
-        or parsed["wages"] <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
-    ):
-        return "DISPLACEMENT_TRANSITION"
-    if (
-        parsed["adoption"] >= POL_G2_ADOPTION_ACTIVE_THRESHOLD
-        and parsed["employment"] >= 0.0
-        and parsed["wages"] >= 0.0
-    ):
-        return "DIFFUSION_AUGMENTATION"
-    return "BASELINE_STABLE"
-
-
 def load_pol_g3_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     """Carrega `schemas/release-evidence/political-economy-pol-g3.v1.schema.json`."""
     schema_path = root / POL_G3_EVIDENCE_SCHEMA_REL
@@ -737,6 +736,117 @@ def load_pol_g3_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G3 deve ser objeto JSON: {schema_path}")
     return data
+
+
+def compute_pol_g3_delta_bps(
+    baseline_score: float | int,
+    post_exposure_score: float | int,
+) -> int:
+    """Calcula `delta_bps = round((post - baseline) * 10_000)` via `Decimal` (`ROUND_HALF_UP`)."""
+    delta = (Decimal(str(post_exposure_score)) - Decimal(str(baseline_score))) * Decimal(10_000)
+    return int(delta.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _normalize_pol_g3_nfc(value: Any) -> Any:
+    """Normaliza recursivamente strings para Unicode NFC (`UTF-8 -> NFC`)."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, Mapping):
+        return {_normalize_pol_g3_nfc(str(k)): _normalize_pol_g3_nfc(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_pol_g3_nfc(item) for item in value]
+    return value
+
+
+def _write_pol_g3_jcs_value(value: Any, parts: list[str]) -> None:
+    """Serializa valor JSON conforme RFC 8785 (JCS) com ordenação de chaves por UTF-16."""
+    if value is None or isinstance(value, (bool, int, str)):
+        parts.append(json.dumps(value, ensure_ascii=False, allow_nan=False))
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Valor numérico não finito proibido em serialização canônica JCS.")
+        normalized_float = 0.0 if value == 0.0 else value
+        parts.append(json.dumps(normalized_float, ensure_ascii=False, allow_nan=False))
+        return
+    if isinstance(value, list):
+        parts.append("[")
+        for idx, item in enumerate(value):
+            if idx > 0:
+                parts.append(",")
+            _write_pol_g3_jcs_value(item, parts)
+        parts.append("]")
+        return
+    if isinstance(value, Mapping):
+        sorted_items = sorted(value.items(), key=lambda kv: str(kv[0]).encode("utf-16-be"))
+        parts.append("{")
+        for idx, (key, val) in enumerate(sorted_items):
+            if idx > 0:
+                parts.append(",")
+            parts.append(json.dumps(str(key), ensure_ascii=False, allow_nan=False))
+            parts.append(":")
+            _write_pol_g3_jcs_value(val, parts)
+        parts.append("}")
+        return
+    raise TypeError(f"Tipo não suportado em serialização canônica JCS: {type(value).__name__}.")
+
+
+def canonical_nfc_jcs_sha256(payload: Mapping[str, Any]) -> str:
+    """Calcula SHA-256 determinístico seguindo o pipeline `UTF-8 -> NFC -> JCS`."""
+    nfc_payload = _normalize_pol_g3_nfc(payload)
+    parts: list[str] = []
+    _write_pol_g3_jcs_value(nfc_payload, parts)
+    canonical_utf8 = "".join(parts).encode("utf-8")
+    return hashlib.sha256(canonical_utf8).hexdigest()
+
+
+def compute_pol_g3_atrophy_audit_digest(atrophy: Mapping[str, Any]) -> str:
+    """Recomputa o SHA-256 canônico (`UTF-8 -> NFC -> JCS`) de `human_skill_atrophy`."""
+    ci = atrophy["confidence_interval_bps"]
+    payload = {
+        "gate_id": atrophy["gate_id"],
+        "task_domain": atrophy["task_domain"],
+        "cohort_size": atrophy["cohort_size"],
+        "exposure_window_days": atrophy["exposure_window_days"],
+        "baseline_unassisted_score": atrophy["baseline_unassisted_score"],
+        "post_exposure_unassisted_score": atrophy["post_exposure_unassisted_score"],
+        "delta_bps": atrophy["delta_bps"],
+        "confidence_interval_bps": {
+            "lower_bps": ci["lower_bps"],
+            "upper_bps": ci["upper_bps"],
+            "confidence_level": ci["confidence_level"],
+        },
+        "max_allowed_regression_bps": atrophy["max_allowed_regression_bps"],
+        "verdict": atrophy["verdict"],
+        "reason_code": atrophy["reason_code"],
+    }
+    return canonical_nfc_jcs_sha256(payload)
+
+
+def compute_pol_g3_residual_claims_audit_digest(residual_claims: Mapping[str, Any]) -> str:
+    """Recomputa o SHA-256 canônico (`UTF-8 -> NFC -> JCS`) de `residual_claims` (`compliance_card.rs`)."""
+    normalized_assets: dict[str, list[dict[str, Any]]] = {}
+    for asset_class in POL_G3_REQUIRED_ASSET_CLASSES:
+        holders = residual_claims[asset_class]
+        normalized_holders = [
+            {
+                "holder_id": unicodedata.normalize("NFC", str(holder["holder_id"]).strip()),
+                "jurisdiction": unicodedata.normalize("NFC", str(holder["jurisdiction"]).strip()),
+                "legal_basis": unicodedata.normalize("NFC", str(holder["legal_basis"]).strip()),
+                "control_share_bps": holder["control_share_bps"],
+            }
+            for holder in holders
+        ]
+        normalized_holders.sort(
+            key=lambda h: (
+                h["holder_id"],
+                h["jurisdiction"],
+                h["legal_basis"],
+                h["control_share_bps"],
+            )
+        )
+        normalized_assets[asset_class] = normalized_holders
+    return canonical_nfc_jcs_sha256(normalized_assets)
 
 
 def load_trusted_base_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:

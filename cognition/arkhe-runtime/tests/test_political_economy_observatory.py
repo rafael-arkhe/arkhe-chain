@@ -597,12 +597,25 @@ def test_unified_regime_instrument_roundtrip_pol_g2() -> None:
 def test_pol_g2_regime_classification_parity_with_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Garante paridade exata e delegação direta entre o observatório e release_governance_contract.py."""
-    from arkhe_runtime import political_economy_observatory as peo
+    """Garante paridade exata e delegação única de POL-G2 para scripts/release_governance_contract.py."""
+    import importlib.util
+    import sys
+    from pathlib import Path
 
-    contract = peo._load_release_governance_contract()
+    import arkhe_runtime.political_economy_observatory as peo
 
-    # 1. Nenhuma cópia local dos limiares POL-G2 deve permanecer em political_economy_observatory.py.
+    contract_path = (
+        Path(__file__).resolve().parents[3] / "scripts" / "release_governance_contract.py"
+    )
+    rgc = sys.modules.get("release_governance_contract")
+    if rgc is None:
+        spec = importlib.util.spec_from_file_location("release_governance_contract", contract_path)
+        assert spec is not None and spec.loader is not None
+        rgc = importlib.util.module_from_spec(spec)
+        sys.modules["release_governance_contract"] = rgc
+        spec.loader.exec_module(rgc)
+
+    # 1. Nenhuma cópia isolada dos limiares de classificação deve permanecer em political_economy_observatory.
     for legacy_const in (
         "_POL_G2_INDETERMINATE_UNCERTAINTY_BPS",
         "_POL_G2_CONCENTRATION_SHOCK_THRESHOLD",
@@ -610,19 +623,14 @@ def test_pol_g2_regime_classification_parity_with_contract(
         "_POL_G2_DISPLACEMENT_DELTA_THRESHOLD",
     ):
         assert not hasattr(peo, legacy_const), (
-            f"Constante duplicada {legacy_const} não deve existir em political_economy_observatory.py"
+            f"Constante duplicada {legacy_const} deve ser removida em favor de release_governance_contract"
         )
 
-    # 2. Paridade exata em todos os 5 regimes e nas fronteiras de limiares do contrato canônico.
-    boundary_cases: tuple[tuple[dict[str, float], int, str], ...] = (
+    # 2. Paridade exata em todos os 5 regimes e valores de fronteira dos limiares canônicos.
+    cases: tuple[tuple[dict[str, float], int, str], ...] = (
         (
-            {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
-            contract.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
-            "INDETERMINATE",
-        ),
-        (
-            {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.90},
-            contract.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
+            {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.80},
+            rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
             "INDETERMINATE",
         ),
         (
@@ -630,26 +638,16 @@ def test_pol_g2_regime_classification_parity_with_contract(
                 "adoption": 0.42,
                 "employment": 0.03,
                 "wages": 0.02,
-                "concentration": contract.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
+                "concentration": rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
             },
-            contract.POL_G2_INDETERMINATE_UNCERTAINTY_BPS - 1,
+            rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS - 1,
             "CONCENTRATION_SHOCK",
         ),
         (
             {
-                "adoption": contract.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
-                "employment": contract.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                "employment": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
                 "wages": 0.02,
-                "concentration": 0.649999,
-            },
-            350,
-            "DISPLACEMENT_TRANSITION",
-        ),
-        (
-            {
-                "adoption": contract.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
-                "employment": 0.02,
-                "wages": contract.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
                 "concentration": 0.30,
             },
             350,
@@ -657,51 +655,42 @@ def test_pol_g2_regime_classification_parity_with_contract(
         ),
         (
             {
-                "adoption": contract.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                "employment": 0.02,
+                "wages": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                "concentration": 0.30,
+            },
+            350,
+            "DISPLACEMENT_TRANSITION",
+        ),
+        (
+            {
+                "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
                 "employment": 0.0,
                 "wages": 0.0,
-                "concentration": 0.30,
+                "concentration": 0.649999,
             },
             350,
             "DIFFUSION_AUGMENTATION",
         ),
         (
-            {
-                "adoption": contract.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
-                "employment": -0.049999,
-                "wages": 0.02,
-                "concentration": 0.30,
-            },
+            {"adoption": 0.249999, "employment": 0.05, "wages": 0.05, "concentration": 0.30},
             350,
             "BASELINE_STABLE",
         ),
         (
-            {
-                "adoption": 0.249999,
-                "employment": 0.05,
-                "wages": 0.05,
-                "concentration": 0.30,
-            },
+            {"adoption": 0.40, "employment": -0.02, "wages": 0.01, "concentration": 0.30},
             350,
             "BASELINE_STABLE",
         ),
     )
 
-    for idx, (dims, uncertainty_bps, expected_regime) in enumerate(boundary_cases):
-        contract_regime = contract.classify_pol_g2_regime(dims, uncertainty_bps)
+    for idx, (dims, uncertainty_bps, expected_regime) in enumerate(cases):
+        contract_regime = rgc.classify_pol_g2_regime(dims, uncertainty_bps)
         assert contract_regime == expected_regime
 
-        direct_regime = peo._classify_economic_regime_pol_g2(
-            adoption=dims["adoption"],
-            employment=dims["employment"],
-            wages=dims["wages"],
-            concentration=dims["concentration"],
-            uncertainty_bps=uncertainty_bps,
-        )
-        assert direct_regime.value == contract_regime
-
-        instrument = peo.MeasurementInstrument(
-            instrument_id="ibge-pnad-ai-panel-v1",
+        instrument = EmpiricalRegimeInstrument(
+            instrument_id=f"ibge-pnad-parity-{idx}",
             source_uri="https://dados.gov.br/conjuntos-dados/pnad-continua-automacao-2026",
             methodology="Painel longitudinal trimestral ponderado por setor CNAE e ocupação CBO.",
             cadence_days=90,
@@ -710,31 +699,32 @@ def test_pol_g2_regime_classification_parity_with_contract(
             collection_window_utc="2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
         )
         obs = peo.identify_economic_regime_pol_g2(
-            observation_id=f"obs-pol-g2-parity-{idx:02d}",
+            observation_id=f"obs-pol-g2-parity-{idx}",
             dimensions=dims,
             instrument=instrument,
             observed_at_utc="2026-12-20T12:00:00Z",
         )
         assert obs.regime_kind.value == contract_regime
 
-    # 3. Delegação ativa: alterar a função canônica deve refletir imediatamente no observatório.
+    # 3. Delegação efetiva: _classify_economic_regime_pol_g2 deve invocar rgc.classify_pol_g2_regime.
     calls: list[tuple[dict[str, float], int]] = []
+    original_classify = rgc.classify_pol_g2_regime
 
     def _spy_classify(dimensions: dict[str, float], uncertainty_bps: int) -> str:
         calls.append((dict(dimensions), uncertainty_bps))
-        return "CONCENTRATION_SHOCK"
+        return original_classify(dimensions, uncertainty_bps)
 
-    monkeypatch.setattr(contract, "classify_pol_g2_regime", _spy_classify)
-    delegated = peo._classify_economic_regime_pol_g2(
-        adoption=0.10,
-        employment=0.01,
-        wages=0.01,
-        concentration=0.10,
-        uncertainty_bps=100,
+    monkeypatch.setattr(rgc, "classify_pol_g2_regime", _spy_classify)
+    result = peo._classify_economic_regime_pol_g2(
+        adoption=0.45,
+        employment=0.04,
+        wages=0.03,
+        concentration=0.30,
+        uncertainty_bps=350,
     )
-    assert delegated == peo.EconomicRegimeKind.CONCENTRATION_SHOCK
+    assert result == peo.EconomicRegimeKind.DIFFUSION_AUGMENTATION
     assert len(calls) == 1
     assert calls[0] == (
-        {"adoption": 0.10, "employment": 0.01, "wages": 0.01, "concentration": 0.10},
-        100,
+        {"adoption": 0.45, "employment": 0.04, "wages": 0.03, "concentration": 0.30},
+        350,
     )

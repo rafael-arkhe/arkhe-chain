@@ -21,12 +21,12 @@ import sys
 from pathlib import Path
 
 try:
-    from arkhe_melodic_pipeline import is_strict_int, loads_strict_json
+    from f01_json import is_strict_int, loads_strict_json
 except ImportError:
     _melodic_lab_dir = str(Path(__file__).resolve().parent)
     if _melodic_lab_dir not in sys.path:
         sys.path.insert(0, _melodic_lab_dir)
-    from arkhe_melodic_pipeline import is_strict_int, loads_strict_json
+    from f01_json import is_strict_int, loads_strict_json
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 MMR_VERSION = "aegis-mmr-inclusion-v1"
@@ -168,9 +168,7 @@ def audit_calibration(raw, issues):
 
 def audit(report_path):
     try:
-        raw_bytes = Path(report_path).read_bytes()
-        raw_text = raw_bytes.decode("utf-8")
-        raw = loads_strict_json(raw_text)
+        raw = loads_strict_json(Path(report_path).read_bytes())
         if not isinstance(raw, dict):
             raise ValueError(f"Raiz JSON deve ser objeto, recebido: {type(raw).__name__}")
     except Exception as e:

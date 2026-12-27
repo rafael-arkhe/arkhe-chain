@@ -24,6 +24,7 @@ Invariantes preservados:
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import math
 import sys
@@ -33,7 +34,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from types import ModuleType
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -184,27 +184,19 @@ _POL_G2_DIMENSION_BOUNDS: Mapping[str, tuple[float, float]] = {
 }
 
 
-def _load_release_governance_contract() -> ModuleType:
-    """Carrega o contrato canônico `scripts/release_governance_contract.py` (fonte única POL-G2)."""
+def _load_release_governance_contract() -> Any:
+    """Carrega o contrato canônico `scripts/release_governance_contract.py` sem duplicar regras."""
     existing = sys.modules.get("release_governance_contract")
-    if existing is not None and hasattr(existing, "classify_pol_g2_regime"):
+    if existing is not None:
         return existing
     contract_path = (
         Path(__file__).resolve().parents[3] / "scripts" / "release_governance_contract.py"
     )
     if not contract_path.is_file():
-        raise PoliticalEconomyRegimeError(
-            f"Contrato canônico POL-G2 ausente: {contract_path}",
-            reason="missing_release_governance_contract",
-            invariant="F0-I08",
-        )
+        return importlib.import_module("release_governance_contract")
     spec = importlib.util.spec_from_file_location("release_governance_contract", contract_path)
     if spec is None or spec.loader is None:
-        raise PoliticalEconomyRegimeError(
-            f"Falha ao carregar contrato canônico POL-G2: {contract_path}",
-            reason="invalid_release_governance_contract",
-            invariant="F0-I08",
-        )
+        raise ImportError(f"Não foi possível carregar o contrato POL-G2 em {contract_path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules["release_governance_contract"] = module
     spec.loader.exec_module(module)
@@ -666,9 +658,9 @@ def _classify_economic_regime_pol_g2(
     concentration: float,
     uncertainty_bps: int,
 ) -> EconomicRegimeKind:
-    """Delega a classificação determinística de regime POL-G2 ao contrato canônico."""
+    """Classifica deterministicamente o regime econômico delegando ao contrato canônico POL-G2."""
     contract = _load_release_governance_contract()
-    regime_label = contract.classify_pol_g2_regime(
+    regime_name = contract.classify_pol_g2_regime(
         {
             "adoption": adoption,
             "employment": employment,
@@ -677,7 +669,7 @@ def _classify_economic_regime_pol_g2(
         },
         uncertainty_bps,
     )
-    return EconomicRegimeKind(regime_label)
+    return EconomicRegimeKind(regime_name)
 
 
 def identify_economic_regime_pol_g2(

@@ -36,6 +36,10 @@ DEFAULT_GATE_ADDRESS = "0x0000000000000000000000000000000000000002"
 DEFAULT_TARGET_SCOPE = "lifelong_projector.encoder"
 DEFAULT_CHAIN_ID = 421614  # Arbitrum Sepolia
 MAX_IPC_RESPONSE_BYTES = 65536
+MAX_IPC_FRAME_BYTES = 262_144  # 256 KiB
+_IPC_ALLOWED_RESPONSE_KEYS = frozenset(
+    {"status", "signature_hex", "signer_pubkey_hex", "proposal_digest_hex"}
+)
 
 # Constantes de rodada do Keccak-f[1600] (Ethereum Keccak-256, padding 0x01).
 _KECCAK_RC: tuple[int, ...] = (
@@ -487,9 +491,20 @@ class SidecarEd25519Attester:
         socket_path: str | os.PathLike[str] | None = None,
         expected_pubkey_hex: str | None = None,
         timeout_secs: float = 5.0,
+        max_response_bytes: int = MAX_IPC_RESPONSE_BYTES,
     ):
         if private_key is None and socket_path is None:
             raise ValueError("informe private_key ou socket_path para SidecarEd25519Attester")
+        if (
+            isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or max_response_bytes <= 0
+            or max_response_bytes > MAX_IPC_FRAME_BYTES
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: max_response_bytes deve ser inteiro positivo até "
+                f"{MAX_IPC_FRAME_BYTES}, recebido {max_response_bytes!r}"
+            )
 
         if socket_path is not None:
             if expected_pubkey_hex is None:
@@ -521,6 +536,7 @@ class SidecarEd25519Attester:
         self._socket_path = os.fspath(socket_path) if socket_path is not None else None
         self._expected_pubkey_bytes = expected_pubkey_bytes
         self._timeout_secs = max(0.05, float(timeout_secs))
+        self._max_response_bytes = max_response_bytes
 
     @property
     def pubkey_hex(self) -> str:
@@ -684,22 +700,22 @@ class SidecarEd25519Attester:
             sock.connect(self._socket_path)
             sock.sendall(frame)
             while True:
-                remaining = MAX_IPC_RESPONSE_BYTES - len(chunks) + 1
+                remaining = self._max_response_bytes - len(chunks) + 1
                 chunk = sock.recv(min(65536, remaining))
                 if not chunk:
                     break
                 nl = chunk.find(b"\n")
                 if nl != -1:
-                    if len(chunks) + nl > MAX_IPC_RESPONSE_BYTES:
+                    if len(chunks) + nl > self._max_response_bytes:
                         raise RuntimeError(
-                            f"FAIL_CLOSED: resposta IPC do sidecar excedeu o limite máximo de {MAX_IPC_RESPONSE_BYTES} bytes"
+                            f"FAIL_CLOSED: resposta IPC do sidecar excedeu o limite máximo de {self._max_response_bytes} bytes"
                         )
                     chunks.extend(chunk[:nl])
                     found_newline = True
                     break
-                if len(chunks) + len(chunk) > MAX_IPC_RESPONSE_BYTES:
+                if len(chunks) + len(chunk) > self._max_response_bytes:
                     raise RuntimeError(
-                        f"FAIL_CLOSED: resposta IPC do sidecar excedeu o limite máximo de {MAX_IPC_RESPONSE_BYTES} bytes"
+                        f"FAIL_CLOSED: resposta IPC do sidecar excedeu o limite máximo de {self._max_response_bytes} bytes"
                     )
                 chunks.extend(chunk)
         if not found_newline or not chunks:
@@ -718,6 +734,11 @@ class SidecarEd25519Attester:
         status = resp.get("status")
         if not isinstance(status, str) or status not in ("attested", "signed"):
             raise RuntimeError(f"sidecar recusou assinatura da proposta: {resp!r}")
+        extra_keys = set(resp.keys()) - _IPC_ALLOWED_RESPONSE_KEYS
+        if extra_keys:
+            raise RuntimeError(
+                f"FAIL_CLOSED: chaves inesperadas na resposta IPC: {sorted(extra_keys)!r}"
+            )
         if "proposal_digest_hex" in resp:
             echoed_digest = resp["proposal_digest_hex"]
             if not isinstance(echoed_digest, str) or echoed_digest.lower().removeprefix(
