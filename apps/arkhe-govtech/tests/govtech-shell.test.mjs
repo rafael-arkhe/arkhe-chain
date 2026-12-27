@@ -58,6 +58,7 @@ import {
   writeGovCaseDraft,
 } from '../lib/govtech-tabs.ts';
 import { ApiError, formatUiError, isApiNotFoundError } from '../../arkhe-intra/lib/client.ts';
+import { resolveSessionBootstrapState } from '../../arkhe-intra/lib/session-bootstrap-state.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -2542,4 +2543,83 @@ test('test_is_api_not_found_error_distinguishes_404_from_operational_and_network
   assert.equal(isApiNotFoundError(null), false);
   assert.equal(isApiNotFoundError(undefined), false);
   assert.equal(isApiNotFoundError('404'), false);
+});
+
+test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_error with retry', () => {
+  // 1. Contrato puro compartilhado de resolveSessionBootstrapState
+  assert.equal(resolveSessionBootstrapState({ isPending: true, isError: false, data: undefined }), 'loading');
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: false, isError: true, error: new ApiError(401, 'Não autenticado'), data: undefined }),
+    'unauthenticated',
+  );
+  for (const operationalError of [
+    new ApiError(500, 'Erro interno do servidor.'),
+    new ApiError(502, 'Bad Gateway'),
+    new ApiError(503, 'Serviço indisponível'),
+    new ApiError(429, 'Muitas requisições'),
+    new TypeError('Failed to fetch'),
+  ]) {
+    assert.equal(
+      resolveSessionBootstrapState({ isPending: false, isError: true, error: operationalError, data: undefined }),
+      'session_error',
+    );
+  }
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: false, isError: false, error: null, data: { id: 'u1', name: 'Carlos', role: 'owner' } }),
+    'ready',
+  );
+
+  // 2. Consumidor components/govtech-shell.tsx (falha imediatamente se o controle for removido)
+  const shellSrc = readFileSync(resolve(root, 'components/govtech-shell.tsx'), 'utf8');
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bresolveSessionBootstrapState\b[^}]*\}\s*from\s*['"]@intra\/lib\/session-bootstrap-state\.mjs['"]/,
+    'govtech-shell.tsx deve importar resolveSessionBootstrapState de @intra/lib/session-bootstrap-state.mjs',
+  );
+  assert.match(
+    shellSrc,
+    /const\s+sessionState\s*=\s*resolveSessionBootstrapState\(userQuery\)/,
+    'govtech-shell.tsx deve derivar sessionState via resolveSessionBootstrapState(userQuery)',
+  );
+  assert.equal(
+    /if\s*\(\s*userQuery\.isError\s*\)/.test(shellSrc),
+    false,
+    'govtech-shell.tsx não deve redirecionar incondicionalmente com if (userQuery.isError)',
+  );
+  assert.equal(
+    /if\s*\(\s*!userQuery\.data\s*\)/.test(shellSrc),
+    false,
+    'govtech-shell.tsx não deve manter ramo implícito if (!userQuery.data) sem distinção de erro',
+  );
+
+  // Redirecionamento via window.location.replace exclusivamente em sessionState === 'unauthenticated'
+  const effectMatch = shellSrc.match(/useEffect\(\(\)\s*=>\s*\{([\s\S]*?)\},\s*\[[^\]]*\]\);/);
+  assert.ok(effectMatch, 'govtech-shell.tsx deve manter useEffect de redirecionamento restrito a 401');
+  assert.match(
+    effectMatch[1],
+    /sessionState\s*(?:!==|===)\s*'unauthenticated'/,
+    'useEffect em govtech-shell.tsx deve condicionar window.location.replace exclusivamente a sessionState === "unauthenticated"',
+  );
+  assert.match(
+    effectMatch[1],
+    /window\.location\.replace\(/,
+    'useEffect em govtech-shell.tsx deve chamar window.location.replace apenas para sessionState === "unauthenticated"',
+  );
+
+  const sessionErrorMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'session_error'[\s\S]*?\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(sessionErrorMatch, 'govtech-shell.tsx deve renderizar painel explícito para sessionState === "session_error"');
+  const sessionErrorBranch = sessionErrorMatch[1];
+  assert.match(sessionErrorBranch, /role="alert"/, 'Painel session_error em govtech-shell.tsx deve declarar role="alert"');
+  assert.match(
+    sessionErrorBranch,
+    /formatUiError\(\s*userQuery\.error/,
+    'Painel session_error em govtech-shell.tsx deve formatar userQuery.error com formatUiError',
+  );
+  assert.match(
+    sessionErrorBranch,
+    /<button[^>]*type="button"[^>]*disabled=\{userQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+userQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'Painel session_error em govtech-shell.tsx deve expor botão "Tentar novamente" conectado a userQuery.refetch()',
+  );
 });

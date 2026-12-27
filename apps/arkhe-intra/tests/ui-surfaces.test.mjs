@@ -37,6 +37,7 @@ import {
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
 import { resolveHomeViewState } from '../lib/home-view-state.mjs';
+import { resolveSessionBootstrapState } from '../lib/session-bootstrap-state.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -5243,6 +5244,85 @@ test('Registro: CopyButton fail-closed para chave pública Ed25519 (Etapa 2) e p
     successBlock,
     /\{activeError\s*\?\s*<Notice error>\{activeError\}<\/Notice>\s*:\s*null\}/,
     'Etapa 3 (.registration-success) deve exibir <Notice error> fail-closed quando a cópia do protocolo falhar',
+  );
+});
+
+test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_error with retry', () => {
+  // 1. Contrato puro O(1) de resolveSessionBootstrapState
+  assert.equal(resolveSessionBootstrapState({ isPending: true, isError: false, data: undefined }), 'loading');
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: false, isError: true, error: new ApiError(401, 'Sessão expirada.'), data: undefined }),
+    'unauthenticated',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: false, isError: true, error: new ApiError(401, 'Expirada'), data: { id: 'u1' } }),
+    'unauthenticated',
+  );
+  for (const operationalError of [
+    new ApiError(500, 'Erro interno do servidor.'),
+    new ApiError(502, 'Bad Gateway'),
+    new ApiError(503, 'Serviço indisponível'),
+    new ApiError(504, 'Gateway Timeout'),
+    new ApiError(429, 'Muitas requisições'),
+    new ApiError(403, 'Sem permissão'),
+    new TypeError('Failed to fetch'),
+    new Error('Network timeout'),
+    { status: '401', message: 'string status' },
+    null,
+  ]) {
+    assert.equal(
+      resolveSessionBootstrapState({ isPending: false, isError: true, error: operationalError, data: undefined }),
+      'session_error',
+      'Falhas 5xx/429/403/rede não devem ser classificadas como unauthenticated',
+    );
+  }
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: false, isError: false, error: null, data: { id: 'u1', name: 'Ana', role: 'owner' } }),
+    'ready',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: false, isError: false, error: null, data: undefined }),
+    'session_error',
+    'Ausência de data fora de loading deve falhar de modo fail-closed como session_error',
+  );
+
+  // 2. Consumidor components/shell.tsx (falha imediatamente se o controle for removido)
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bresolveSessionBootstrapState\b[^}]*\}\s*from\s*['"]@\/lib\/session-bootstrap-state\.mjs['"]/,
+    'components/shell.tsx deve importar resolveSessionBootstrapState de @/lib/session-bootstrap-state.mjs',
+  );
+  assert.match(
+    shellSrc,
+    /const\s+sessionState\s*=\s*resolveSessionBootstrapState\(user\)/,
+    'components/shell.tsx deve derivar sessionState via resolveSessionBootstrapState(user)',
+  );
+  assert.equal(
+    /if\s*\(\s*!user\.data\s*\)/.test(shellSrc),
+    false,
+    'components/shell.tsx não deve manter ramo implícito if (!user.data) sem distinção de erro',
+  );
+  assert.match(
+    shellSrc,
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\)/,
+    'components/shell.tsx deve exibir CTA de login exclusivamente quando sessionState === "unauthenticated"',
+  );
+  const sessionErrorMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'session_error'[\s\S]*?\)\s*return\s*\(([\s\S]*?)\);/,
+  );
+  assert.ok(sessionErrorMatch, 'components/shell.tsx deve renderizar painel explícito para sessionState === "session_error"');
+  const sessionErrorBranch = sessionErrorMatch[1];
+  assert.match(sessionErrorBranch, /role="alert"/, 'Painel session_error em shell.tsx deve declarar role="alert"');
+  assert.match(
+    sessionErrorBranch,
+    /formatUiError\(\s*user\.error/,
+    'Painel session_error em shell.tsx deve formatar user.error com formatUiError',
+  );
+  assert.match(
+    sessionErrorBranch,
+    /<button[^>]*type="button"[^>]*disabled=\{user\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'Painel session_error em shell.tsx deve expor botão "Tentar novamente" conectado a user.refetch()',
   );
 });
 
