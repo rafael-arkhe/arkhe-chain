@@ -673,7 +673,9 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
     # Excesso de profundidade (> MAX_SELF_REFERENCE_DEPTH) falha fechado.
     too_deep_env = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
-        lineage_hashes=tuple(f"sha256:hop-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
+        lineage_hashes=tuple(
+            f"inst-hop-{i}:0x{i + 1:064x}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)
+        ),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=snap_b.self_reference.constitutional_receipt_digest,
@@ -686,7 +688,11 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
     # Ciclo ou ponto fixo degenerado no envelope falha fechado.
     cyclic_env = SelfReferenceEnvelope(
         recursion_depth=3,
-        lineage_hashes=("sha256:a", "sha256:b", "sha256:a"),
+        lineage_hashes=(
+            f"inst-a:0x{'a' * 64}",
+            f"inst-b:0x{'b' * 64}",
+            f"inst-a:0x{'a' * 64}",
+        ),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=snap_b.self_reference.constitutional_receipt_digest,
@@ -706,7 +712,7 @@ def test_working_memory_asm_cross_instance_handoff_validates_self_reference_enve
     ):
         bad_env = SelfReferenceEnvelope(
             recursion_depth=1,
-            lineage_hashes=("sha256:root",),
+            lineage_hashes=(f"inst-root:0x{'1' * 64}",),
             phi_c=bad_phi_c,
             declared_effect=bad_effect,
             constitutional_receipt_digest=snap_b.self_reference.constitutional_receipt_digest,
@@ -882,7 +888,9 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
     )
     bad_env = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH + 1,
-        lineage_hashes=tuple(f"sha256:h-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)),
+        lineage_hashes=tuple(
+            f"inst-h-{i}:0x{i + 1:064x}" for i in range(MAX_SELF_REFERENCE_DEPTH + 1)
+        ),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=valid_receipt.receipt_digest,
@@ -914,7 +922,7 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
     )
     assert token_1_to_2.self_reference is not None
     assert token_1_to_2.self_reference["recursion_depth"] == 1
-    assert anchor_1.anchor_hash in token_1_to_2.self_reference["lineage_hashes"]
+    assert f"session-1:{anchor_1.anchor_hash}" in token_1_to_2.self_reference["lineage_hashes"]
 
     # Adulteração do envelope no token invalida o MAC em modo fail-closed.
     wg_s2 = EpisodicMemoryWormGraphAdapter(
@@ -960,9 +968,14 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
         )
 
     # Emissão de token no limite máximo (recursion_depth == MAX_SELF_REFERENCE_DEPTH) bloqueia próximo salto.
+    assert wg_s2._last_self_reference is not None
+    base_lineage = wg_s2._last_self_reference.lineage_hashes
+    extra_hops = tuple(
+        f"inst-lim-{i}:0x{i + 1:064x}" for i in range(MAX_SELF_REFERENCE_DEPTH - len(base_lineage))
+    )
     at_limit_env = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH,
-        lineage_hashes=tuple(f"sha256:lim-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH)),
+        lineage_hashes=(*base_lineage, *extra_hops),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=valid_receipt.receipt_digest,
@@ -1026,7 +1039,7 @@ def test_softspace2_recovery_rejects_corrupted_envelope_and_deep_nesting_above_m
     )
     root_env = SelfReferenceEnvelope(
         recursion_depth=1,
-        lineage_hashes=("sha256:root-rec",),
+        lineage_hashes=(f"session-rec:0x{'1' * 64}",),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=root_receipt.receipt_digest,
@@ -1204,7 +1217,7 @@ def test_deserialize_self_reference_rejects_unknown_keys() -> None:
 
     valid_payload = {
         "recursion_depth": 1,
-        "lineage_hashes": ["sha256:root-closed-schema"],
+        "lineage_hashes": [f"inst-closed-schema:0x{'1' * 64}"],
         "phi_c": 0.85,
         "declared_effect": "simulate",
         "constitutional_receipt_digest": receipt.receipt_digest,
@@ -1915,7 +1928,7 @@ def test_resume_session_with_replay_token_handles_empty_root_lineage_without_ind
     )
     wg_s2._last_self_reference = SelfReferenceEnvelope(
         recursion_depth=1,
-        lineage_hashes=("sha256:prior-unrelated-anchor",),
+        lineage_hashes=(f"session-prior:0x{'a' * 64}",),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -1948,7 +1961,7 @@ def test_resume_session_with_replay_token_handles_empty_root_lineage_without_ind
     )
     wg_s3._last_self_reference = SelfReferenceEnvelope(
         recursion_depth=1,
-        lineage_hashes=(anchor_1.anchor_hash,),
+        lineage_hashes=(f"session-root-1:{anchor_1.anchor_hash}",),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -2225,7 +2238,9 @@ def test_commit_forbids_silent_self_reference_wipe_and_fresh_restart_blocks_cros
     )
     deep_env = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH,
-        lineage_hashes=tuple(f"sha256:hop-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH)),
+        lineage_hashes=tuple(
+            f"inst-hop-{i}:0x{i + 1:064x}" for i in range(MAX_SELF_REFERENCE_DEPTH)
+        ),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -2259,7 +2274,7 @@ def test_commit_forbids_silent_self_reference_wipe_and_fresh_restart_blocks_cros
     )
     env_with_origin = SelfReferenceEnvelope(
         recursion_depth=1,
-        lineage_hashes=("session-origin",),
+        lineage_hashes=(f"session-origin:0x{'1' * 64}",),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -2289,7 +2304,11 @@ def test_commit_forbids_silent_self_reference_wipe_and_fresh_restart_blocks_cros
     )
     caller_with_beta_cycle = SelfReferenceEnvelope(
         recursion_depth=3,
-        lineage_hashes=("session-origin", anchor_origin.anchor_hash, "session-beta"),
+        lineage_hashes=(
+            f"session-origin:0x{'1' * 64}",
+            f"session-origin:{anchor_origin.anchor_hash}",
+            f"session-beta:0x{'2' * 64}",
+        ),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=receipt.receipt_digest,
@@ -2629,4 +2648,3 @@ def test_commit_and_export_reject_explicit_self_reference_depth_regression_and_l
         with pytest.raises(SelfReferenceContinuityError):
             asm.export_snapshot(instance_id="inst-8", self_reference=bad_env)
         assert asm._last_self_reference == deep_env
-

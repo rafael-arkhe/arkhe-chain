@@ -2734,6 +2734,18 @@ class AutonomousStateManager:
                 max_state_depth=eff_state_depth,
             )
 
+        if self._last_self_reference is not None:
+            resolved_ref_depth = default_max_ref_depth if eff_ref_depth is None else eff_ref_depth
+            try:
+                validated_env.validate_transition(
+                    self._last_self_reference,
+                    max_depth=resolved_ref_depth,
+                )
+            except _ref_err as exc:
+                raise SelfReferenceContinuityError(
+                    f"FAIL_CLOSED:SELF_REFERENCE_TRANSITION_VIOLATION:{exc}"
+                ) from exc
+
         serialized_env = serialize_self_reference_envelope(
             validated_env,
             max_depth=eff_ref_depth,
@@ -2929,10 +2941,7 @@ class AutonomousStateManager:
                         "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_PREFIX_MISMATCH"
                     )
 
-            lineage_instances = frozenset(
-                entry.split(":", 1)[0] for entry in validated_env.lineage_hashes if ":" in entry
-            )
-            if clean_target in lineage_instances:
+            if clean_target in validated_env.lineage_instances:
                 raise SelfReferenceContinuityError(
                     "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:"
                     f"instance_already_in_lineage:{clean_target}"
