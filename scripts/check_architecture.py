@@ -184,7 +184,7 @@ ADR_SCOPED_ID_RE = re.compile(r"^`?([A-Z][A-Z0-9]*)-(\d+)`?$")
 ADR_MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)$")
 ADR_STATUS_LINE_RE = re.compile(r"^\s*(?:\*\*)?Status(?:\*\*)?\s*:\s*(.+?)\s*$", re.IGNORECASE)
 ADR_REVERSIBILITY_LINE_RE = re.compile(
-    r"^\s*(?:\*\*)?(?:Reversibilidade|Reversibility)(?:\*\*)?\s*:\s*(.+?)\s*$",
+    r"^\s*(?:\*\*)?(?:Reversibilidade|Reversibility)(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+?)\s*$",
     re.IGNORECASE,
 )
 ADR_SCOPE_DIRS = {
@@ -228,6 +228,7 @@ REQUIRED_ADR_SECTION_MATCHERS = (
             "pre-mortem",
             "premortem",
             "pré-mortem",
+            "vieses",
         ),
     ),
     (
@@ -235,7 +236,7 @@ REQUIRED_ADR_SECTION_MATCHERS = (
         ("validação", "validacao", "testes consumidores", "validation"),
     ),
 )
-# Historical and MANIFEST.sha256-sealed ADRs predating the reversibility/pre-mortem template (ADR-001..ADR-031).
+# Historical and MANIFEST.sha256-sealed ADRs predating ADR-032 reversibility/pre-mortem enforcement (ADR-001..ADR-031, ADR-021).
 # These are still validated for catalog indexing, existence, and ID uniqueness,
 # but are exempt from retroactive section/header rewrites so sealed hashes remain intact.
 LEGACY_EXEMPT_ADRS = frozenset(
@@ -285,14 +286,12 @@ def _normalize_adr_status_token(raw_value):
 
 
 def _normalize_adr_reversibility_token(raw_value):
-    """Extract the reversibility classification ('1-way' or '2-way') from a Reversibilidade: header."""
+    """Extract and normalize the leading 1-way/2-way token from a Reversibilidade: header."""
     cleaned = raw_value.strip().strip("*_`").strip()
-    if not cleaned:
-        return ""
-    if "|" in cleaned:
+    if not cleaned or "|" in cleaned:
         return cleaned.lower()
-    token = re.split(r"[\s(\.,;:/—–]+", cleaned, maxsplit=1)[0]
-    return token.strip("*_`").lower()
+    token = re.split(r"[\s(\.,;:/—–]+", cleaned, maxsplit=1)[0].strip("*_`")
+    return token.lower()
 
 
 def parse_adr_catalog(readme_text):
@@ -378,11 +377,9 @@ def _validate_new_adr_document(rel_path, text):
             if status_match:
                 status_token = _normalize_adr_status_token(status_match.group(1))
         if reversibility_token is None:
-            reversibility_match = ADR_REVERSIBILITY_LINE_RE.match(raw_line)
-            if reversibility_match:
-                reversibility_token = _normalize_adr_reversibility_token(
-                    reversibility_match.group(1)
-                )
+            rev_match = ADR_REVERSIBILITY_LINE_RE.match(raw_line)
+            if rev_match:
+                reversibility_token = _normalize_adr_reversibility_token(rev_match.group(1))
         heading_match = MARKDOWN_HEADING_RE.match(raw_line)
         if heading_match and len(heading_match.group(1)) == 2:
             headings.append(heading_match.group(2).strip().lower())
@@ -396,7 +393,10 @@ def _validate_new_adr_document(rel_path, text):
         )
 
     if reversibility_token is None:
-        errors.append(f"adr_catalog: {rel_path} missing mandatory 'Reversibilidade:' header")
+        errors.append(
+            f"adr_catalog: {rel_path} missing mandatory 'Reversibilidade:' header "
+            f"(expected one of {sorted(VALID_ADR_REVERSIBILITIES)})"
+        )
     elif reversibility_token not in VALID_ADR_REVERSIBILITIES:
         errors.append(
             f"adr_catalog: {rel_path} has invalid Reversibilidade value {reversibility_token!r} "

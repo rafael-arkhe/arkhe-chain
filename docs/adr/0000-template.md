@@ -7,9 +7,9 @@ Reversibilidade: 1-way | 2-way
 
 > **Valores válidos de `Status:`:** `Proposto` | `Aceito` | `Depreciado` | `Substituído` (se substituído, indicar o ID sucessor, por exemplo `Substituído por ADR-031`).
 >
-> **Valores válidos de `Reversibilidade:` (escolha exatamente um):**
-> - `1-way` (irreversível ou alto custo de reversão): reverter exige migração destrutiva, quebra de contrato público/on-chain, reemissão de artefatos selados (`ADR-021`) ou esforço superior a 1 sprint.
-> - `2-way` (reversível com baixo custo): pode ser revertida de forma segura por *feature flag*, rollback de configuração ou PR isolado, sem perda de dados nem quebra de compatibilidade retroativa.
+> **Valores válidos de `Reversibilidade:`:**
+> - `1-way` (*porta de mão única*): decisão irreversível ou com custo elevado de reversão (por exemplo, alterações de formato criptográfico, migrações destrutivas de schema, quebra de ABI/contrato on-chain ou protocolo público). Exige análise rigorosa antes da aprovação.
+> - `2-way` (*porta de mão dupla*): decisão reversível com baixo custo operacional (por exemplo, ajuste de configuração, *feature flag*, refatoração interna sem quebra de contrato externo).
 >
 > **Numeração e registro:** todos os novos ADRs são criados diretamente em `docs/adr/` usando o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-032`). Consulte [`docs/adr/README.md`](README.md) e registre toda nova entrada na tabela mestra antes de abrir o pull request.
 
@@ -34,11 +34,14 @@ Declare de forma clara, normativa e verificável a decisão adotada, especifican
 
 ## Análise Estrutural, Pre-mortem e Vieses
 
-- **Premissas de primeiros princípios:** liste as restrições físicas, criptográficas, regulatórias ou de sistema verificáveis nas quais a decisão se apoia, separando fatos medidos de hipóteses.
-- **Steelman da melhor alternativa rejeitada (anti-viés de confirmação):** apresente a versão mais forte e favorável da principal alternativa descartada e explique em qual cenário ela superaria a opção escolhida.
-- **Pre-mortem (3 causas prováveis de falha + probabilidade numérica):** assuma que esta decisão falhou em produção após 6 meses e liste 3 causas prováveis de falha com probabilidade numérica estimada (ex.: `25% — ...`, `15% — ...`, `10% — ...`) e a mitigação correspondente.
-- **Efeitos de segunda ordem e incentivos (teoria dos jogos):** descreva impactos indiretos sobre outros times, agentes, operadores ou atacantes racionais, incluindo riscos de exploração de incentivos, acoplamento oculto ou deslocamento de gargalos.
-- **Gatilho objetivo de revisão:** defina a métrica, evento ou limite verificável (ex.: SLO violado, aumento de custo, mudança regulatória ou prazo) que obriga a reabertura ou reversão desta decisão.
+- **Premissas de primeiros princípios:** liste as restrições fundamentais (físicas, criptográficas, de consenso, latência ou conformidade) sobre as quais esta decisão se apoia, separando fatos verificados de hipóteses.
+- **Steelman da melhor alternativa rejeitada (anti-viés de confirmação):** apresente o argumento mais forte possível a favor da principal alternativa descartada e explique em qual cenário ela venceria a opção escolhida.
+- **Pre-mortem (inversão — assuma que esta decisão falhou em 12 meses):**
+  1. **Causa provável 1** (probabilidade estimada: `XX%`): mecanismo de falha e mitigação preventiva.
+  2. **Causa provável 2** (probabilidade estimada: `XX%`): mecanismo de falha e mitigação preventiva.
+  3. **Causa provável 3** (probabilidade estimada: `XX%`): mecanismo de falha e mitigação preventiva.
+- **Efeitos de segunda ordem e incentivos (teoria dos jogos):** descreva como operadores, agentes, desenvolvedores ou adversários podem adaptar seu comportamento em resposta a esta decisão (efeitos colaterais não intencionais ou vetores de exploração de incentivos).
+- **Gatilho objetivo de revisão:** métrica mensurável, limite de SLO, evento de segurança ou marco temporal que obriga a reavaliar ou substituir este ADR.
 
 ## Validação e Testes Consumidores
 
