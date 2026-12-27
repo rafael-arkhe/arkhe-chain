@@ -82,7 +82,7 @@ pub use motion_control::{
 pub use safety_client::{
     from_protocol_estop_state, to_protocol_estop_state, PreDispatchActuatorCommand,
     PreDispatchClampResult, SafetyClientError, SafetyPlaneClient, SafetyPlaneStatus,
-    SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
+    SignedSafetyReceipt, UnixSocketSafetyPlaneClient, MAX_SAFETY_IPC_RESPONSE_BYTES,
 };
 pub use safety_lease::{
     derive_evm_proof_hash, encode_canonical_signing_bytes_v2, LeaseSignature, SafetyEpochLease,

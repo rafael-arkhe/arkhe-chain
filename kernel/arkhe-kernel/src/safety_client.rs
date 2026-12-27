@@ -22,6 +22,41 @@ use thiserror::Error;
 /// Canonical domain separator for BLAKE3 digests of [`CanonicalSafetyReceipt`].
 pub const SAFETY_RECEIPT_DOMAIN: &[u8] = CANONICAL_SAFETY_RECEIPT_DOMAIN;
 
+/// Limite máximo de bytes por resposta IPC delimitada por `\n` em [`UnixSocketCapabilityChecker`].
+pub const MAX_SAFETY_IPC_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Lê uma linha JSON IPC de forma assíncrona com limite estrito de `max_bytes` bytes (fail-closed).
+///
+/// Consome no máximo `max_bytes + 1` bytes do leitor e exige `bytes_read > 0`,
+/// `bytes_read <= max_bytes` e terminador `'\n'`.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) async fn read_bounded_ipc_line_async<R>(
+    _reader: R,
+    _max_bytes: usize,
+) -> Result<String, SafetyClientError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    unimplemented!("read_bounded_ipc_line_async: contrato pendente de implementação")
+}
+
+/// Lê uma linha JSON IPC de forma síncrona com limite estrito de `max_bytes` bytes (fail-closed).
+///
+/// Consome no máximo `max_bytes + 1` bytes do leitor e exige `bytes_read > 0`,
+/// `bytes_read <= max_bytes` e terminador `'\n'`.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn read_bounded_ipc_line_sync<R>(
+    _reader: R,
+    _max_bytes: usize,
+) -> Result<String, SafetyClientError>
+where
+    R: std::io::Read,
+{
+    unimplemented!("read_bounded_ipc_line_sync: contrato pendente de implementação")
+}
+
 /// Backwards-compatible alias for the canonical Ed25519 + BLAKE3 hash-chained receipt.
 pub type SignedSafetyReceipt = CanonicalSafetyReceipt;
 
@@ -682,5 +717,151 @@ impl SafetyPlaneClient for NominalTestSafetyPlaneClient {
         let receipt = self.sign_receipt("post_execution", outcome);
         self.verify_signed_receipt(&receipt)?;
         Ok(receipt)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bounded_ipc_tests {
+    use super::*;
+    use crate::{DenyReason, GateDecision};
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    static TEST_SOCKET_NONCE: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_test_socket_path(label: &str) -> std::path::PathBuf {
+        let nonce = TEST_SOCKET_NONCE.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "arkhe-safety-bounded-ipc-{label}-{}-{nonce}.sock",
+            std::process::id()
+        ))
+    }
+
+    /// Teste consumidor/integração fail-closed: rejeita resposta IPC acima de
+    /// `MAX_SAFETY_IPC_RESPONSE_BYTES` sem `\n` nos três leitores de `UnixSocketCapabilityChecker`
+    /// (`check_capability`, `fetch_status` e `pre_dispatch_blocking`) sem consumir além de
+    /// `MAX_SAFETY_IPC_RESPONSE_BYTES + 1` bytes.
+    #[tokio::test]
+    async fn unix_capability_checker_rejects_oversized_ipc_response_without_newline_fail_closed() {
+        let socket_path = unique_test_socket_path("oversized");
+        let _ = std::fs::remove_file(&socket_path);
+        let listener =
+            UnixListener::bind(&socket_path).expect("bind socket Unix local para teste IPC");
+
+        let server = tokio::spawn(async move {
+            let oversized = vec![b'x'; MAX_SAFETY_IPC_RESPONSE_BYTES + 4096];
+            for _ in 0..3 {
+                let (stream, _) = listener
+                    .accept()
+                    .await
+                    .expect("aceitar conexão do cliente IPC");
+                let payload = oversized.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut req_reader = BufReader::new(read_half);
+                    let mut req_line = String::new();
+                    let _ = req_reader.read_line(&mut req_line).await;
+                    let _ = write_half.write_all(&payload).await;
+                    let _ = write_half.flush().await;
+                    // Mantém a conexão aberta até o cliente encerrar (fail-closed imediato)
+                    // para distinguir rejeição limitada de timeout sob leitura ilimitada.
+                    let mut eof_probe = [0u8; 1];
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        req_reader.read(&mut eof_probe),
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let timeout = Duration::from_millis(500);
+        let checker = UnixSocketCapabilityChecker::new(socket_path.clone(), timeout);
+
+        // 1. Caminho assíncrono `check_capability` (`lib.rs`): deve negar fail-closed
+        // imediatamente ao atingir `MAX_SAFETY_IPC_RESPONSE_BYTES + 1`, antes do timeout.
+        let started = Instant::now();
+        let decision = checker
+            .check_capability("agent-1", "Publish", "scope-1", 1_700_000_000)
+            .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            decision,
+            GateDecision::Deny {
+                reason: DenyReason::NoCapability,
+            }
+        );
+        assert!(
+            elapsed < timeout,
+            "check_capability atingiu timeout ({elapsed:?} >= {timeout:?}) em vez de rejeitar fail-closed por limite de bytes"
+        );
+
+        // 2. Caminho assíncrono `fetch_status` (`safety_client.rs`): deve retornar
+        // `Err(SafetyClientError::InvalidResponse(_))`, e não `Timeout`.
+        let async_err = checker
+            .fetch_status()
+            .await
+            .expect_err("fetch_status deve rejeitar payload IPC acima do limite sem '\\n'");
+        assert!(
+            matches!(async_err, SafetyClientError::InvalidResponse(_)),
+            "fetch_status esperava InvalidResponse fail-closed, obteve {async_err:?}"
+        );
+
+        // 3. Caminho síncrono `pre_dispatch_blocking` (`safety_client.rs`): deve retornar
+        // `Err(SafetyClientError::InvalidResponse(_))`, e não `Timeout`.
+        let blocking_checker = checker.clone();
+        let sync_err = tokio::task::spawn_blocking(move || {
+            blocking_checker.pre_dispatch_blocking(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "Publish",
+                "agent-1",
+            )
+        })
+        .await
+        .expect("execução blocking não deve entrar em panic")
+        .expect_err("pre_dispatch_blocking deve rejeitar payload IPC acima do limite sem '\\n'");
+        assert!(
+            matches!(sync_err, SafetyClientError::InvalidResponse(_)),
+            "pre_dispatch_blocking esperava InvalidResponse fail-closed, obteve {sync_err:?}"
+        );
+
+        // 4. Verificação direta do teto exato de consumo (`MAX_SAFETY_IPC_RESPONSE_BYTES + 1` bytes)
+        // nos helpers assíncrono e síncrono.
+        let oversized = vec![b'x'; MAX_SAFETY_IPC_RESPONSE_BYTES + 4096];
+
+        let mut async_cursor = Cursor::new(oversized.clone());
+        let helper_async_err =
+            read_bounded_ipc_line_async(&mut async_cursor, MAX_SAFETY_IPC_RESPONSE_BYTES)
+                .await
+                .expect_err("helper assíncrono deve rejeitar stream sem '\\n' acima do limite");
+        assert!(
+            matches!(helper_async_err, SafetyClientError::InvalidResponse(_)),
+            "helper assíncrono esperava InvalidResponse, obteve {helper_async_err:?}"
+        );
+        assert_eq!(
+            async_cursor.position(),
+            (MAX_SAFETY_IPC_RESPONSE_BYTES + 1) as u64,
+            "helper assíncrono não deve consumir além de MAX_SAFETY_IPC_RESPONSE_BYTES + 1 bytes"
+        );
+
+        let mut sync_cursor = Cursor::new(oversized);
+        let helper_sync_err =
+            read_bounded_ipc_line_sync(&mut sync_cursor, MAX_SAFETY_IPC_RESPONSE_BYTES)
+                .expect_err("helper síncrono deve rejeitar stream sem '\\n' acima do limite");
+        assert!(
+            matches!(helper_sync_err, SafetyClientError::InvalidResponse(_)),
+            "helper síncrono esperava InvalidResponse, obteve {helper_sync_err:?}"
+        );
+        assert_eq!(
+            sync_cursor.position(),
+            (MAX_SAFETY_IPC_RESPONSE_BYTES + 1) as u64,
+            "helper síncrono não deve consumir além de MAX_SAFETY_IPC_RESPONSE_BYTES + 1 bytes"
+        );
+
+        let _ = server.await;
+        let _ = std::fs::remove_file(&socket_path);
     }
 }
