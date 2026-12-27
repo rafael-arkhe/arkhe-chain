@@ -516,7 +516,7 @@ def test_artifact_security_validator_rejects_non_finite_and_nfc_colliding_json_f
     """Rejeita NaN/Infinity e chaves duplicadas pós-NFC em vocab.json, .mtok, .keras e _is_valid_json_bytes."""
     # validate_vocab_json: colisão NFC e NaN
     with pytest.raises(TokenizerValidationError) as exc_vocab_nfc:
-        validate_vocab_json('{"caf\\u00e9": 0, "cafe\\u0301": 1}'.encode("utf-8"))
+        validate_vocab_json(b'{"caf\\u00e9": 0, "cafe\\u0301": 1}')
     assert exc_vocab_nfc.value.reason == "duplicate_json_key"
 
     with pytest.raises(TokenizerValidationError) as exc_vocab_nan:
@@ -533,9 +533,7 @@ def test_artifact_security_validator_rejects_non_finite_and_nfc_colliding_json_f
     assert exc_mtok_inf.value.reason == "non_finite_json_constant"
 
     with pytest.raises(TokenizerValidationError) as exc_mtok_nfc:
-        validate_mtok(
-            '{"version": 1, "tokens": ["a"], "caf\\u00e9": 1, "cafe\\u0301": 2}'.encode("utf-8")
-        )
+        validate_mtok(b'{"version": 1, "tokens": ["a"], "caf\\u00e9": 1, "cafe\\u0301": 2}')
     assert exc_mtok_nfc.value.reason == "duplicate_json_key"
 
     # validate_keras: NaN/Infinity e colisão NFC em config.json
@@ -555,7 +553,7 @@ def test_artifact_security_validator_rejects_non_finite_and_nfc_colliding_json_f
     with zipfile.ZipFile(keras_nfc_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(
             "config.json",
-            '{"class_name": "Sequential", "caf\\u00e9": 1, "cafe\\u0301": 2}'.encode("utf-8"),
+            b'{"class_name": "Sequential", "caf\\u00e9": 1, "cafe\\u0301": 2}',
         )
         zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
         zf.writestr("model.weights.h5", b"\x89HDF\r\n\x1a\n" + b"\x00" * 56)
@@ -567,6 +565,5 @@ def test_artifact_security_validator_rejects_non_finite_and_nfc_colliding_json_f
     assert _is_valid_json_bytes(b'{"a": NaN, "b": 2}') is False
     assert _is_valid_json_bytes(b'{"a": Infinity}') is False
     assert _is_valid_json_bytes(b'{"a": 1, "a": 2}') is False
-    assert _is_valid_json_bytes('{"caf\\u00e9": 0, "cafe\\u0301": 1}'.encode("utf-8")) is False
+    assert _is_valid_json_bytes(b'{"caf\\u00e9": 0, "cafe\\u0301": 1}') is False
     assert _is_valid_json_bytes(b'{"ok": 1}') is True
-

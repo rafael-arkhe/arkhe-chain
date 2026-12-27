@@ -572,7 +572,9 @@ def test_portable_validator_rejects_duplicate_nfc_keys_and_non_finite_json_fail_
         )
         zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
         zf.writestr("model.weights.h5", HDF5_MAGIC_BYTES + bytes([0]) + b"\x00" * 47)
-    keras_verdict = validate_portable_artifact(keras_buf.getvalue(), artifact_name="bypass.keras")
+    keras_verdict = validate_portable_artifact(
+        keras_buf.getvalue(), artifact_name="bypass.keras", raise_on_failure=False
+    )
     assert keras_verdict.passed is False
     assert keras_verdict.reason == "keras_invalid_config_json"
 
@@ -586,36 +588,44 @@ def test_portable_validator_rejects_duplicate_nfc_keys_and_non_finite_json_fail_
         zf.writestr("metadata.json", b'{"keras_version": "3.0.0"}')
         zf.writestr("model.weights.h5", HDF5_MAGIC_BYTES + bytes([0]) + b"\x00" * 47)
     keras_dup_verdict = validate_portable_artifact(
-        keras_dup_buf.getvalue(), artifact_name="dup_lambda.keras"
+        keras_dup_buf.getvalue(), artifact_name="dup_lambda.keras", raise_on_failure=False
     )
     assert keras_dup_verdict.passed is False
     assert keras_dup_verdict.reason == "keras_invalid_config_json"
 
     # (b) vocab.json com colisão Unicode NFC ("caf\u00e9" vs "cafe\u0301") e NaN
-    vocab_nfc_bytes = '{"caf\\u00e9": 0, "cafe\\u0301": 1}'.encode("utf-8")
-    vocab_nfc_verdict = validate_portable_artifact(vocab_nfc_bytes, artifact_name="vocab.json")
+    vocab_nfc_bytes = b'{"caf\\u00e9": 0, "cafe\\u0301": 1}'
+    vocab_nfc_verdict = validate_portable_artifact(
+        vocab_nfc_bytes, artifact_name="vocab.json", raise_on_failure=False
+    )
     assert vocab_nfc_verdict.passed is False
     assert vocab_nfc_verdict.reason == "vocab_json_duplicate_token"
 
     vocab_nan_bytes = b'{"ok": 0, "bad": NaN}'
-    vocab_nan_verdict = validate_portable_artifact(vocab_nan_bytes, artifact_name="vocab.json")
+    vocab_nan_verdict = validate_portable_artifact(
+        vocab_nan_bytes, artifact_name="vocab.json", raise_on_failure=False
+    )
     assert vocab_nan_verdict.passed is False
 
     # (c) .mtok JSON com NaN, Infinity e colisão NFC
     mtok_nan_bytes = b'{"version": 1, "tokens": ["a"], "scale": NaN}'
-    mtok_nan_verdict = validate_portable_artifact(mtok_nan_bytes, artifact_name="tok_nan.mtok")
+    mtok_nan_verdict = validate_portable_artifact(
+        mtok_nan_bytes, artifact_name="tok_nan.mtok", raise_on_failure=False
+    )
     assert mtok_nan_verdict.passed is False
     assert mtok_nan_verdict.reason == "mtok_invalid_json"
 
     mtok_inf_bytes = b'{"version": 1, "tokens": ["a"], "scale": Infinity}'
-    mtok_inf_verdict = validate_portable_artifact(mtok_inf_bytes, artifact_name="tok_inf.mtok")
+    mtok_inf_verdict = validate_portable_artifact(
+        mtok_inf_bytes, artifact_name="tok_inf.mtok", raise_on_failure=False
+    )
     assert mtok_inf_verdict.passed is False
     assert mtok_inf_verdict.reason == "mtok_invalid_json"
 
-    mtok_nfc_bytes = (
-        '{"version": 1, "tokens": ["a"], "caf\\u00e9": 1, "cafe\\u0301": 2}'.encode("utf-8")
+    mtok_nfc_bytes = b'{"version": 1, "tokens": ["a"], "caf\\u00e9": 1, "cafe\\u0301": 2}'
+    mtok_nfc_verdict = validate_portable_artifact(
+        mtok_nfc_bytes, artifact_name="tok_nfc.mtok", raise_on_failure=False
     )
-    mtok_nfc_verdict = validate_portable_artifact(mtok_nfc_bytes, artifact_name="tok_nfc.mtok")
     assert mtok_nfc_verdict.passed is False
     assert mtok_nfc_verdict.reason == "mtok_invalid_json"
 
@@ -646,4 +656,3 @@ def test_portable_validator_rejects_duplicate_nfc_keys_and_non_finite_json_fail_
                 assert not (isinstance(kw_val, ast.Constant) and kw_val.value is None), (
                     f"{module_path.name}:{call.lineno} passa {required_kw}=None em json.loads"
                 )
-

@@ -652,9 +652,13 @@ def _is_valid_json_bytes(data: bytes) -> bool:
     if not stripped or stripped[0] not in (ord("{"), ord("[")):
         return False
     try:
-        json.loads(stripped.decode("utf-8"))
+        json.loads(
+            stripped.decode("utf-8"),
+            parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
         return True
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError):
         return False
 
 

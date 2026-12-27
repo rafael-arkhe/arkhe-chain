@@ -733,7 +733,7 @@ def _validate_vocab_json(
         )
 
     try:
-        parsed = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+        parsed = _strict_json_loads(text)
     except ValueError as exc:
         if str(exc).startswith("duplicate_json_key:"):
             return _fail(
@@ -1049,7 +1049,7 @@ def _validate_mtok(
                 artifact_name=artifact_name,
             )
         try:
-            parsed = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+            parsed = _strict_json_loads(text)
         except ValueError:
             return _fail(
                 fmt,
@@ -1350,8 +1350,10 @@ def _validate_keras(
                         artifact_name=artifact_name,
                     )
                 try:
-                    config_obj = json.loads(zf.read("config.json").decode("utf-8", errors="strict"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                    config_obj = _strict_json_loads(
+                        zf.read("config.json").decode("utf-8", errors="strict")
+                    )
+                except (UnicodeDecodeError, ValueError):
                     return _fail(
                         fmt,
                         reason="keras_invalid_config_json",
