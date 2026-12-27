@@ -2095,15 +2095,30 @@ test('test_govtech_paginated_case_deeplink_and_inspect_receipt_contract', () => 
     /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\)\s*return;\s*\n\s*setMissingCaseNotice/,
     'GovtechApp não deve disparar missingCaseNotice imediatamente quando !c sem verificar selectedCaseQuery.isError',
   );
+  assert.doesNotMatch(
+    appSrc,
+    /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\|\|\s*!selectedCaseQuery\.isError\s*\)\s*return;/,
+    'GovtechApp não deve tratar selectedCaseQuery.isError genérico (5xx/401/403/rede) como 404 Not Found',
+  );
   assert.match(
     appSrc,
-    /selectedCaseQuery\.isError[\s\S]*?setMissingCaseNotice\([\s\S]*?router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/,
-    'GovtechApp deve anunciar missingCaseNotice e redirecionar somente quando selectedCaseQuery.isError for verdadeiro',
+    /!selectedCaseQuery\.isError\s*\|\|\s*!isApiNotFoundError\(selectedCaseQuery\.error\)[\s\S]*?setMissingCaseNotice\([\s\S]*?router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/,
+    'GovtechApp deve anunciar missingCaseNotice e redirecionar somente quando selectedCaseQuery.isError && isApiNotFoundError(selectedCaseQuery.error)',
   );
   assert.match(
     appSrc,
     /selectedCaseQuery\.isPending[\s\S]*?role="status"[\s\S]*?Carregando processo…/,
     'GovtechApp deve exibir estado explícito role="status" ("Carregando processo…") enquanto selectedCaseQuery.isPending',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\.isError\s*&&\s*!isApiNotFoundError\(selectedCaseQuery\.error\)\s*&&\s*<div[^>]*role="alert"[^>]*>[\s\S]*?formatUiError\(selectedCaseQuery\.error,\s*'Não foi possível carregar o processo\.'\)[\s\S]*?disabled=\{selectedCaseQuery\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+selectedCaseQuery\.refetch\(\)\}[\s\S]*?Tentar novamente[\s\S]*?onClick=\{closeCase\}[\s\S]*?Todos os processos/,
+    'GovtechApp deve renderizar painel role="alert" com formatUiError, botão "Tentar novamente" (refetch) e "Todos os processos" (closeCase) para erros não-404 sem apagar a URL',
+  );
+  assert.match(
+    appSrc,
+    /!\(selected\s*&&\s*\(selectedCaseQuery\.isPending\s*\|\|\s*\(selectedCaseQuery\.isError\s*&&\s*!isApiNotFoundError\(selectedCaseQuery\.error\)\)\)\)/,
+    'GovtechApp não deve renderizar a lista de processos simultaneamente ao painel de erro operacional não-404',
   );
 
   // 2. GovtechApp expõe inspectReceipt(caseId: string) com cache, fallback GET govtech/cases/:id, trava busy/resolvingCaseId e setError/setExecutionInspectError
