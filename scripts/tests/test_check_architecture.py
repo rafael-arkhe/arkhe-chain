@@ -666,6 +666,58 @@ class ConnectorBlueprintsGuardTests(unittest.TestCase):
             )
 
 
+PR_TEMPLATE_DECISION_SECTION = "## Checagem Decisória (Reversibilidade & Anti-Viés)"
+PR_TEMPLATE_REQUIRED_DECISION_ITEMS = (
+    "Classificação de porta (`2-way` vs `1-way`)",
+    "*Steelman* da alternativa descartada (anti-viés de confirmação)",
+    "Pre-mortem e efeito de 2ª ordem",
+    "rollback",
+)
+
+
+def _find_missing_pr_template_decision_checks(content: str) -> list[str]:
+    """Valida a presença da seção de checagem decisória e dos 3 itens de reversibilidade e anti-viés."""
+    if PR_TEMPLATE_DECISION_SECTION not in content:
+        return [f"missing section '{PR_TEMPLATE_DECISION_SECTION}'"]
+    _, after_heading = content.split(PR_TEMPLATE_DECISION_SECTION, 1)
+    section_body = after_heading.split("\n## ", 1)[0]
+    missing = [item for item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS if item not in section_body]
+    return [f"missing decision check item '{item}'" for item in missing]
+
+
+class PrTemplateDecisionChecksTests(unittest.TestCase):
+    def test_pr_template_includes_reversibility_and_antibias_checks(self):
+        """Garante que .github/PULL_REQUEST_TEMPLATE.md mantém a seção de reversibilidade e anti-viés (fail-closed)."""
+        template_path = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        self.assertTrue(
+            template_path.is_file(),
+            msg=f"template obrigatório ausente: {template_path}",
+        )
+        content = template_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            _find_missing_pr_template_decision_checks(content),
+            [],
+            msg=".github/PULL_REQUEST_TEMPLATE.md deve manter o bloco de reversibilidade e anti-viés",
+        )
+
+        # Controle negativo fail-closed: remover a seção ou qualquer item obrigatório deve falhar imediatamente.
+        without_section = content.replace(PR_TEMPLATE_DECISION_SECTION, "## Outra Seção")
+        self.assertTrue(
+            any(
+                PR_TEMPLATE_DECISION_SECTION in err
+                for err in _find_missing_pr_template_decision_checks(without_section)
+            ),
+            msg="remoção da seção de checagem decisória deve falhar fechado",
+        )
+        for required_item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS:
+            mutated = content.replace(required_item, "item-removido")
+            errors = _find_missing_pr_template_decision_checks(mutated)
+            self.assertTrue(
+                any(required_item in err for err in errors),
+                msg=f"remoção do item '{required_item}' deve falhar fechado, obtido: {errors}",
+            )
+
+
 def test_adr_catalog_check():
     AdrCatalogCheckTests("test_adr_catalog_check").test_adr_catalog_check()
 
@@ -710,6 +762,12 @@ def test_every_openapi_gateway_has_slo_budget_entry():
     SloBudgetsParityTests(
         "test_every_openapi_gateway_has_slo_budget_entry"
     ).test_every_openapi_gateway_has_slo_budget_entry()
+
+
+def test_pr_template_includes_reversibility_and_antibias_checks():
+    PrTemplateDecisionChecksTests(
+        "test_pr_template_includes_reversibility_and_antibias_checks"
+    ).test_pr_template_includes_reversibility_and_antibias_checks()
 
 
 if __name__ == "__main__":
