@@ -46,7 +46,7 @@ repos:
         language: system
         pass_filenames: false
       - id: check-adr-epistemic
-        name: Verificador ratchet de completude epistêmica de ADRs
+        name: Verificador de completude epistêmica de ADRs
         entry: python3 scripts/check_adr_epistemic.py
         language: system
         pass_filenames: false
