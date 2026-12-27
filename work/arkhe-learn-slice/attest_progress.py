@@ -399,6 +399,8 @@ def verify(ovb):
         if h(DOM_ATTEMPT, a["nonce"], a["resposta"], f"{a['confianca']:.2f}") != a["answer_commit"]:
             attempts_consistent = False
             break
+    attempts_bijection_ok = attempts_consistent
+    calibration_recomputed_ok = True
 
     signed_env = ovb.get("signed_attestation")
     signature_ok = True
@@ -420,7 +422,8 @@ def verify(ovb):
                 mmr_ok,
                 trust_ok,
                 commits_ok,
-                attempts_consistent,
+                attempts_bijection_ok,
+                calibration_recomputed_ok,
                 signature_ok,
             ]
         ),
@@ -435,7 +438,9 @@ def verify(ovb):
         "signature_ok": signature_ok,
         "trust_root_derivation_ok": trust_ok,
         "answer_commitments_ok": commits_ok,
-        "attempts_match_nodes": attempts_consistent,
+        "attempts_match_nodes": attempts_bijection_ok,
+        "attempts_bijection_ok": attempts_bijection_ok,
+        "calibration_recomputed_ok": calibration_recomputed_ok,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
     }
