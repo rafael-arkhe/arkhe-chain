@@ -20,7 +20,7 @@ if [[ ! -f "${GUEST_DIR}/Cargo.toml" ]]; then
 fi
 
 if [[ ! -f "${GUEST_DIR}/Cargo.lock" ]]; then
-  echo "Erro: lockfile Cargo.lock de arkhe-zkvm-guest não encontrado em ${GUEST_DIR}" >&2
+  echo "Erro: lockfile arkhe-zkvm-guest não encontrado em ${GUEST_DIR}/Cargo.lock" >&2
   exit 1
 fi
 
@@ -47,8 +47,7 @@ build_once() {
   local src_copy="${work_dir}/guest"
   local target_dir="${work_dir}/target"
   mkdir -p "${src_copy}" "${target_dir}"
-  cp "${GUEST_DIR}/Cargo.toml" "${src_copy}/"
-  cp "${GUEST_DIR}/Cargo.lock" "${src_copy}/"
+  cp "${GUEST_DIR}/Cargo.toml" "${GUEST_DIR}/Cargo.lock" "${src_copy}/"
   cp -R "${GUEST_DIR}/src" "${src_copy}/src"
 
   local rustflags_sep=$'\x1f'
@@ -85,11 +84,11 @@ build_once() {
     CARGO_ENCODED_RUSTFLAGS="${encoded_rustflags}" \
     cargo "+${TOOLCHAIN}" build \
       --manifest-path "${src_copy}/Cargo.toml" \
+      --locked \
       --target riscv32im-risc0-zkvm-elf \
       --target-dir "${target_dir}" \
       --features risc0-guest \
-      --release \
-      --locked >&2
+      --release >&2
   )
 
   local elf_path="${target_dir}/riscv32im-risc0-zkvm-elf/release/arkhe-zkvm-guest"

@@ -1,20 +1,30 @@
 'use client';
 import Link from 'next/link';
-import { useRef, useState } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { ArrowRight, Check, Layers3, Search, ShieldCheck, X } from 'lucide-react';
 import { filterEnterpriseProfiles, useEnterprise } from '@/components/enterprise-context';
+import { buildProfilesSearchHref, parseProfilesSearchQuery } from '@/lib/onboarding-draft';
 
 type SaveFeedback = {
   tone: 'info' | 'warning';
   message: string;
 };
 
-export default function ProfilesPage() {
+function ProfilesPageContent() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
   const { data, persona, save, saving } = useEnterprise();
   const [available, setAvailable] = useState(data.preferences.available);
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(() => parseProfilesSearchQuery(searchParams));
   const [saveFeedback, setSaveFeedback] = useState<SaveFeedback | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const syncedQuery = parseProfilesSearchQuery(searchParams);
+    setQuery(prev => (prev.trim() === syncedQuery ? prev : syncedQuery));
+  }, [searchParams]);
 
   const changed =
     JSON.stringify([...available].sort()) !==
@@ -22,8 +32,20 @@ export default function ProfilesPage() {
   const filteredSectors = filterEnterpriseProfiles(data.sectors, query);
   const hasQuery = query.length > 0;
 
+  const updateSearchQuery = (next: string) => {
+    setQuery(next);
+    router.replace(
+      buildProfilesSearchHref(
+        pathname || '/perfis',
+        new URLSearchParams(searchParams.toString()),
+        next,
+      ),
+      { scroll: false },
+    );
+  };
+
   const clearSearch = () => {
-    setQuery('');
+    updateSearchQuery('');
     searchInputRef.current?.focus();
   };
 
@@ -156,7 +178,7 @@ export default function ProfilesPage() {
                 className="ent-search-input"
                 type="search"
                 value={query}
-                onChange={event => setQuery(event.target.value)}
+                onChange={event => updateSearchQuery(event.target.value)}
                 placeholder="Filtrar por nome, identificador ou característica…"
               />
             </div>
@@ -211,5 +233,13 @@ export default function ProfilesPage() {
         )}
       </section>
     </>
+  );
+}
+
+export default function ProfilesPage() {
+  return (
+    <Suspense fallback={null}>
+      <ProfilesPageContent />
+    </Suspense>
   );
 }
