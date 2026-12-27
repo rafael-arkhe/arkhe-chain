@@ -113,6 +113,20 @@ GROUP_IX_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::"
     "test_group_ix_epistemic_boundaries_and_promotion_invariants"
 )
+FALSIFIABILITY_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(29, 36))
+SAFE_MODIFICATION_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(36, 43))
+EXPERIMENTAL_RIGOR_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(43, 50))
+GROUP_V_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
+)
+GROUP_VI_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::"
+    "test_group_vi_safe_modification_and_reversibility_invariants"
+)
+GROUP_VII_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::"
+    "test_group_vii_experimental_rigor_and_oracle_isolation_invariants"
+)
 EXPECTED_FAMILY_K_REPERTOIRE_MAPPING: dict[str, tuple[str, ...]] = {
     "HF-01": ("H88",),
     "HF-03": ("H85",),
@@ -1115,6 +1129,51 @@ def validate_group_iv_record_integrity(
             "HCADG-I28 violado: conflitos entre registros devem ser preservados e sinalizados, "
             "nunca eliminados silenciosamente"
         )
+
+
+def validate_group_v_falsifiability(record: dict[str, Any]) -> None:
+    """Contrato fail-closed para os invariantes do Grupo V (HCADG-I29..I35).
+
+    Garante afirmação testável não vazia/tautológica (I29), condição explícita de falsificação (I30),
+    premissas declaradas em assumptions (I31), previsões observáveis em predictions (I32),
+    hipóteses alternativas em alternative_explanations (I33), distinção correlação/causalidade
+    sem alegação causal sem plano experimental compatível (I34) e bloqueio de promoção quando
+    a hipótese for declarada não testável no escopo atual (I35).
+
+    Raises:
+        ValueError: Com prefixo ``HCADG-I29``..``HCADG-I35`` quando qualquer invariante for violado.
+    """
+    raise NotImplementedError("validate_group_v_falsifiability será implementado no commit 2")
+
+
+def validate_group_vi_safe_modification(record: dict[str, Any]) -> None:
+    """Contrato fail-closed para os invariantes do Grupo VI (HCADG-I36..I42).
+
+    Garante escopo delimitado (I36), write_set isolado e sem wildcards/duplicatas (I37),
+    rollback_condition não vazia quando reversible=True (I38), proteção de políticas fundamentais
+    sem autorização explícita (I39), ausência de sobreposição com forbidden_paths ou expansão
+    não autorizada de write_set (I40), preservação de contratos/schemas protegidos (I41) e
+    exigência de risco HIGH/CRITICAL + autorização especial quando reversible=False (I42).
+
+    Raises:
+        ValueError: Com prefixo ``HCADG-I36``..``HCADG-I42`` quando qualquer invariante for violado.
+    """
+    raise NotImplementedError("validate_group_vi_safe_modification será implementado no commit 2")
+
+
+def validate_group_vii_experimental_rigor(record: dict[str, Any]) -> None:
+    """Contrato fail-closed para os invariantes do Grupo VII (HCADG-I43..I49).
+
+    Garante preservação de baseline_id não vazio (I43), isolamento de oráculos/benchmarks
+    congelados fora do write_set (I44), separação proponente-oráculo (I45), condições de teste
+    compatíveis e não vazias (I46), preservação explícita de resultados negativos/inconclusivos
+    com observed_result.summary e artifact_references (I47), pré-declaração de expected_effect
+    antes de TESTED/VERIFIED_IN_SCOPE (I48) e requisitos de reprodutibilidade não vazios (I49).
+
+    Raises:
+        ValueError: Com prefixo ``HCADG-I43``..``HCADG-I49`` quando qualquer invariante for violado.
+    """
+    raise NotImplementedError("validate_group_vii_experimental_rigor será implementado no commit 2")
 
 
 def validate_group_ix_epistemic_boundaries(record: dict[str, Any]) -> None:
