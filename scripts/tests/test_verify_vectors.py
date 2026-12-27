@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -16,6 +18,10 @@ VERIFICATION_DIR = REPO_ROOT / "verification"
 VERIFY_SCRIPT = VERIFICATION_DIR / "scripts" / "verify-vectors.py"
 GOLDEN_VECTORS_PATH = VERIFICATION_DIR / "tests" / "golden_vectors.json"
 C2PA_MINIMAL_PATH = VERIFICATION_DIR / "vectors" / "c2pa" / "valid-minimal.json"
+SPECS_MMR_DIR = REPO_ROOT / "specs" / "mmr"
+SPECS_MMR_MANIFEST_PATH = SPECS_MMR_DIR / "MANIFEST.sha256"
+SPECS_MMR_VERIFY_SCRIPT = SPECS_MMR_DIR / "tests" / "verify_mmr_vectors.py"
+SPECS_MMR_GOLDEN_VECTORS_PATH = SPECS_MMR_DIR / "tests" / "golden_vectors.json"
 
 
 def _run_verify_vectors(script_path: Path) -> subprocess.CompletedProcess[str]:
@@ -179,6 +185,157 @@ class VerifyVectorsContractTests(unittest.TestCase):
                     f"valid-minimal.json com {label} deveria falhar fechado",
                 )
                 self.assertIn("FAIL_CLOSED", proc.stderr)
+
+    def test_specs_mmr_manifest_and_verifier_pass_under_python_O(self) -> None:
+        """Valida manifesto selado specs/mmr e o verificador fail-closed sob `python3 -O`."""
+        # (a) Todos os digests em specs/mmr/MANIFEST.sha256 devem conferir com os arquivos em disco.
+        manifest_lines = [
+            line.strip()
+            for line in SPECS_MMR_MANIFEST_PATH.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertGreaterEqual(len(manifest_lines), 8)
+        recorded_paths: set[str] = set()
+        for line in manifest_lines:
+            expected_digest, rel_path = line.split(maxsplit=1)
+            recorded_paths.add(rel_path)
+            target = SPECS_MMR_DIR / rel_path
+            self.assertTrue(
+                target.is_file(),
+                f"Entrada do MANIFEST.sha256 inexistente em disco: {rel_path}",
+            )
+            actual_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            self.assertEqual(
+                actual_digest,
+                expected_digest,
+                f"Digest SHA-256 divergente para specs/mmr/{rel_path}",
+            )
+        self.assertNotIn("scripts/generate_vectors.py", recorded_paths)
+        self.assertIn("tests/verify_mmr_vectors.py", recorded_paths)
+
+        # (b) `python3 -O specs/mmr/tests/verify_mmr_vectors.py` retorna 0 no fixture canônico.
+        canonical_proc = subprocess.run(
+            [sys.executable, "-O", str(SPECS_MMR_VERIFY_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            canonical_proc.returncode,
+            0,
+            f"verify_mmr_vectors.py sob -O deveria passar no fixture canônico.\n"
+            f"stdout:\n{canonical_proc.stdout}\nstderr:\n{canonical_proc.stderr}",
+        )
+        self.assertIn("PASS:", canonical_proc.stdout)
+
+        # (c) Contrato programático `verify_mmr_vectors(golden_path: Path)` exportado pelo módulo.
+        spec = importlib.util.spec_from_file_location(
+            "specs_mmr_verify_mmr_vectors", SPECS_MMR_VERIFY_SCRIPT
+        )
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertTrue(
+            hasattr(module, "verify_mmr_vectors"),
+            "verify_mmr_vectors.py deve expor a função verify_mmr_vectors(golden_path: Path)",
+        )
+        verified_sizes = module.verify_mmr_vectors(SPECS_MMR_GOLDEN_VECTORS_PATH)
+        self.assertEqual(verified_sizes, [4, 1, 3, 5, 7])
+
+        # (d) `python3 -O ... --vectors <tmp>` retorna != 0 em chave duplicada, NaN/Infinity ou prova truncada.
+        raw_mmr = SPECS_MMR_GOLDEN_VECTORS_PATH.read_text(encoding="utf-8").strip()
+        self.assertTrue(raw_mmr.endswith("}"))
+
+        for label, suffix in (
+            ("duplicate_key", ', "version": "dup-1", "version": "dup-2"}'),
+            ("nfc_collision", ', "caf\\u00e9": 1, "cafe\\u0301": 2}'),
+            ("nan_constant", ', "bad_metric": NaN}'),
+            ("infinity_constant", ', "bad_metric": Infinity}'),
+        ):
+            with self.subTest(case=f"specs_mmr_{label}"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    bad_json = Path(tmp) / "golden_vectors.json"
+                    bad_json.write_text(raw_mmr[:-1] + suffix + "\n", encoding="utf-8")
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            "-O",
+                            str(SPECS_MMR_VERIFY_SCRIPT),
+                            "--vectors",
+                            str(bad_json),
+                        ],
+                        cwd=str(REPO_ROOT),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                self.assertNotEqual(
+                    proc.returncode,
+                    0,
+                    f"Fixture specs/mmr com {label} deveria falhar fechado sob python3 -O",
+                )
+                self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        base_mmr = json.loads(raw_mmr)
+
+        with self.subTest(case="specs_mmr_truncated_proof_length_mismatch"):
+            tampered = copy.deepcopy(base_mmr)
+            mmr_vec = next(v for v in tampered["vectors"] if v["id"] == "MMR-001")
+            mmr_vec["expected_output"]["proofs"][0]["inclusion_proof_hashes"].pop()
+            with tempfile.TemporaryDirectory() as tmp:
+                bad_json = Path(tmp) / "golden_vectors.json"
+                bad_json.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-O",
+                        str(SPECS_MMR_VERIFY_SCRIPT),
+                        "--vectors",
+                        str(bad_json),
+                    ],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                "Prova truncada (divergência de tamanho) deveria falhar fechado sob python3 -O",
+            )
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        with self.subTest(case="specs_mmr_truncated_proof_synchronized_step"):
+            tampered = copy.deepcopy(base_mmr)
+            mmr_vec = next(v for v in tampered["vectors"] if v["id"] == "MMR-3LEAF-001")
+            proof0 = mmr_vec["expected_output"]["proofs"][0]
+            proof0["inclusion_proof_hashes"].pop()
+            proof0["inclusion_proof_directions"].pop()
+            proof0["inclusion_proof_kinds"].pop()
+            with tempfile.TemporaryDirectory() as tmp:
+                bad_json = Path(tmp) / "golden_vectors.json"
+                bad_json.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-O",
+                        str(SPECS_MMR_VERIFY_SCRIPT),
+                        "--vectors",
+                        str(bad_json),
+                    ],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            self.assertNotEqual(
+                proc.returncode,
+                0,
+                "Prova truncada sincronizadamente deveria falhar fechado sob python3 -O",
+            )
+            self.assertIn("FAIL_CLOSED", proc.stderr)
 
 
 if __name__ == "__main__":
