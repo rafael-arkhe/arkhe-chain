@@ -16,6 +16,9 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// Limite máximo de bytes aceito para respostas JSON do provedor Azure OpenAI.
+pub const MAX_AZURE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct AzureOpenAiProvider {
     client: Client,
@@ -184,7 +187,8 @@ impl AzureOpenAiProvider {
         if !status.is_success() {
             return Err(format!("upstream status {status}"));
         }
-        resp.json().await.map_err(|e| format!("parse: {e}"))
+        let raw = crate::custody_client::read_bounded_body(resp, MAX_AZURE_RESPONSE_BYTES).await?;
+        serde_json::from_slice(&raw).map_err(|e| format!("parse: {e}"))
     }
 }
 
@@ -365,5 +369,83 @@ mod tests {
             Some(expected_tracestate),
             "AzureOpenAiProvider::post_json deve propagar tracestate W3C"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn azure_openai_provider_rejects_oversized_response_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let valid_json = r#"{"choices":[{"message":{"content":"{\"answer\":\"ok\",\"claims\":[{\"text\":\"fato\",\"evidence_id\":\"c1\"}]}"}}]}"#;
+        let oversized_body = format!("{}{valid_json}", " ".repeat(MAX_AZURE_RESPONSE_BYTES + 1));
+
+        for (label, use_content_length) in [("content-length", true), ("chunked-stream", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock Azure OpenAI oversized");
+            let addr = listener.local_addr().unwrap();
+            let payload = oversized_body.clone().into_bytes();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+
+                if use_content_length {
+                    let resp_head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    if stream.write_all(resp_head.as_bytes()).await.is_ok() {
+                        let _ = stream.write_all(&payload).await;
+                    }
+                } else {
+                    let resp_head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(resp_head.as_bytes()).await.is_ok() {
+                        for chunk in payload.chunks(64 * 1024) {
+                            let header = format!("{:x}\r\n", chunk.len());
+                            if stream.write_all(header.as_bytes()).await.is_err()
+                                || stream.write_all(chunk).await.is_err()
+                                || stream.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                    }
+                }
+            });
+
+            let provider = AzureOpenAiProvider::new(
+                &format!("http://{addr}"),
+                "gpt-4o",
+                "2024-10-21",
+                "test-api-key",
+            )
+            .expect("construir AzureOpenAiProvider");
+
+            let chunk = StoredChunk {
+                id: "c1".into(),
+                tenant_id: "tenant-1".into(),
+                text: "fato verificável".into(),
+            };
+            let err = provider
+                .answer("qual é o fato?", &[chunk])
+                .await
+                .expect_err(
+                    "AzureOpenAiProvider::post_json deve rejeitar resposta acima de MAX_AZURE_RESPONSE_BYTES",
+                );
+            assert!(
+                err.contains("exceeds maximum allowed size"),
+                "AzureOpenAiProvider ({label}) deve falhar por excesso de tamanho, obtido: {err}"
+            );
+
+            server.await.unwrap();
+        }
     }
 }
