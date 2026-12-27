@@ -193,7 +193,7 @@ pub fn build_authority_intent(
         execution_id: parameters.to_hex(),
         formal_invariant_proof: None,
     };
-    let intent = WorkIntent {
+    let mut intent = WorkIntent {
         requested_by: a.identity.subject.clone(),
         intent_type: WorkIntentType::ReleaseSoftware,
         target,
@@ -212,6 +212,7 @@ pub fn build_authority_intent(
         request_identity: RequestIdentity::new(&parameters.0),
         claimed_created_at: now,
     };
+    arkhe_kernel::attach_constitutional_signals(&mut intent, a.phi_c, &a.declared_effect);
     (intent, worker, target, parameters)
 }
 
@@ -225,6 +226,9 @@ pub async fn admit(
     a.verify(policy, key, now)?;
     let attestation = a.telemetry_attestation.as_ref().ok_or_else(|| {
         "missing host-signed telemetry attestation for external authority admission".to_string()
+    })?;
+    let domain_evidence = a.domain_evidence.as_ref().ok_or_else(|| {
+        "missing signed domain evidence bundle for external authority admission".to_string()
     })?;
     let verifying_key = VerifyingKey::from_bytes(&policy.root_key)
         .map_err(|_| "invalid Ed25519 root key for host telemetry verification".to_string())?;
@@ -255,11 +259,24 @@ pub async fn admit(
         },
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
+    .with_constitutional_enforcer(arkhe_kernel::strict_constitutional_enforcer())
+    .with_safety_plane_client(std::sync::Arc::new(
+        arkhe_kernel::UnixSocketSafetyPlaneClient::from_env(),
+    ))
     .with_telemetry_verifying_key(verifying_key)
-    .authorize_admitted_with_host_telemetry(&intent, &worker, &binding, &reader, attestation)
+    .with_domain_evidence_verifying_key(verifying_key)
+    .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
+        &intent,
+        &worker,
+        &binding,
+        &reader,
+        attestation,
+        domain_evidence,
+    )
     .await
     {
-        AuthorizationDecision::Allow { authorization_ref } => Ok(authorization_ref),
-        AuthorizationDecision::Reject { reason } => Err(reason),
+        Ok(receipt) => Ok(receipt.authorization_ref),
+        Err(AuthorizationDecision::Allow { authorization_ref }) => Ok(authorization_ref),
+        Err(AuthorizationDecision::Reject { reason }) => Err(reason),
     }
 }
