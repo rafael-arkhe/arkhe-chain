@@ -283,9 +283,7 @@ class TestStaticAudit(unittest.TestCase):
 
             non_reqwest_file = tmp_root / "integration/demo/src/other.rs"
             non_reqwest_file.write_text(
-                "pub fn ok_other_client() {\n"
-                "    let _ = Client::builder().build();\n"
-                "}\n",
+                "pub fn ok_other_client() {\n    let _ = Client::builder().build();\n}\n",
                 encoding="utf-8",
             )
 

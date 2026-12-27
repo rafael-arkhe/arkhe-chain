@@ -680,7 +680,9 @@ mod tests {
             .get(format!("http://{addr}/"))
             .send()
             .await
-            .expect("build_hardened_http_client(allow_loopback=true) deve permitir loopback direto");
+            .expect(
+                "build_hardened_http_client(allow_loopback=true) deve permitir loopback direto",
+            );
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(
             resp.text().await.unwrap(),
