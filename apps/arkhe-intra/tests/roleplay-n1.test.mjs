@@ -1798,3 +1798,153 @@ test('test_verify_receipt_chain_incremental_watermark_and_external_tamper_fail_c
   }
 });
 
+test('resolveRoleplayChainState and avaliacoes page surface roleplayChain error with retry instead of awaiting verification', async () => {
+  const {
+    ROLEPLAY_CHAIN_ERROR_FALLBACK,
+    ROLEPLAY_QUEUE_CHAIN_ERROR_REASON,
+    resolveRoleplayChainState,
+    resolveQueueEligibilityReason,
+  } = await import('../lib/roleplay-n1.mjs');
+  const clientMod = await import('../lib/client.ts');
+  assert.equal(resolveRoleplayChainState, clientMod.resolveRoleplayChainState);
+  assert.equal(resolveQueueEligibilityReason, clientMod.resolveQueueEligibilityReason);
+
+  const validChain = {
+    verificationMode: 'full',
+    valid: true,
+    status: 200,
+    code: 'ok',
+    reason: 'Cadeia íntegra.',
+    length: 2,
+    headReceiptDigest: 'a'.repeat(64),
+    headChainHash: 'b'.repeat(64),
+    brokenAtIndex: null,
+    brokenReceiptId: null,
+  };
+  const invalidChain = {
+    ...validChain,
+    valid: false,
+    status: 409,
+    code: 'chain_link_mismatch',
+    reason: 'Quebra de encadeamento no índice 1.',
+    brokenAtIndex: 1,
+    brokenReceiptId: 'rcpt-2',
+  };
+
+  // 1. Máquina de estados fechada: loading | error | verified (valid/invalid) | unverified
+  assert.deepEqual(
+    resolveRoleplayChainState({ isPending: true, isError: false, error: null, data: undefined, manualVerification: null }),
+    { status: 'loading', activeChain: null, errorMessage: null },
+  );
+
+  const errorWithCause = resolveRoleplayChainState({
+    isPending: false,
+    isError: true,
+    error: new Error('Serviço temporariamente indisponível (HTTP 503).'),
+    data: validChain,
+    manualVerification: validChain,
+  });
+  assert.deepEqual(errorWithCause, {
+    status: 'error',
+    activeChain: null,
+    errorMessage: 'Serviço temporariamente indisponível (HTTP 503).',
+  });
+
+  const errorFallback = resolveRoleplayChainState({
+    isPending: false,
+    isError: true,
+    error: null,
+    data: null,
+    manualVerification: null,
+  });
+  assert.deepEqual(errorFallback, {
+    status: 'error',
+    activeChain: null,
+    errorMessage: ROLEPLAY_CHAIN_ERROR_FALLBACK,
+  });
+
+  assert.deepEqual(
+    resolveRoleplayChainState({ isPending: false, isError: false, error: null, data: validChain, manualVerification: null }),
+    { status: 'verified', activeChain: validChain, errorMessage: null },
+  );
+
+  assert.deepEqual(
+    resolveRoleplayChainState({ isPending: false, isError: false, error: null, data: validChain, manualVerification: invalidChain }),
+    { status: 'verified', activeChain: invalidChain, errorMessage: null },
+  );
+
+  assert.deepEqual(
+    resolveRoleplayChainState({ isPending: false, isError: false, error: null, data: null, manualVerification: null }),
+    { status: 'unverified', activeChain: null, errorMessage: null },
+  );
+
+  // 2. Motivo de elegibilidade fail-closed: 'error' nunca cai em "Aguardando verificação..."
+  const eligibleReceipt = { safetyVetoTriggered: false, verdict: 'ELIGIBLE_N1', queueEligible: true };
+  assert.equal(resolveQueueEligibilityReason(eligibleReceipt, 'error'), ROLEPLAY_QUEUE_CHAIN_ERROR_REASON);
+  assert.notEqual(
+    resolveQueueEligibilityReason(eligibleReceipt, 'error'),
+    'Aguardando verificação criptográfica completa da cadeia.',
+  );
+  assert.equal(resolveQueueEligibilityReason(eligibleReceipt, errorWithCause), ROLEPLAY_QUEUE_CHAIN_ERROR_REASON);
+  assert.equal(
+    resolveQueueEligibilityReason(eligibleReceipt, null),
+    'Aguardando verificação criptográfica completa da cadeia.',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason(eligibleReceipt, false),
+    'Cadeia de recibos corrompida (bloqueio fail-closed).',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason(eligibleReceipt, { status: 'verified', activeChain: invalidChain, errorMessage: null }),
+    'Cadeia de recibos corrompida (bloqueio fail-closed).',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason(eligibleReceipt, true),
+    'Recibo assinado, cadeia íntegra e pontuação aprovada sem veto.',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason(eligibleReceipt, { status: 'verified', activeChain: validChain, errorMessage: null }),
+    'Recibo assinado, cadeia íntegra e pontuação aprovada sem veto.',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason({ safetyVetoTriggered: true, verdict: 'BLOCKED', queueEligible: false }, true),
+    'Veto de segurança acionado durante a avaliação.',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason({ safetyVetoTriggered: false, verdict: 'INDETERMINATE', queueEligible: false }, true),
+    'Veredito indeterminado por padrão adversarial ou baixa substância.',
+  );
+  assert.equal(
+    resolveQueueEligibilityReason({ safetyVetoTriggered: false, verdict: 'NEEDS_TRAINING', queueEligible: false }, true),
+    'Pontuação abaixo do limiar mínimo exigido para a fila N1.',
+  );
+
+  // 3. Consumidor app/avaliacoes/page.tsx: sem fallback implícito, erro com alerta + retry inline e isolamento de seções 1–4
+  const src = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
+  assert.equal(
+    /const\s+activeChain\s*=\s*chainVerification\s*\|\|\s*roleplayChain\.data\s*\|\|\s*null/.test(src),
+    false,
+    'app/avaliacoes/page.tsx deve remover o fallback implícito activeChain que descartava roleplayChain.isError',
+  );
+  assert.match(
+    src,
+    /aggregateQueryPanelStates\(\[\s*overview\s*,\s*runs\s*,\s*roleplay\s*\]\)/,
+    'roleplayChain não deve bloquear as seções 1–4 em rootQueryState',
+  );
+  assert.match(
+    src,
+    /resolveRoleplayChainState\(\{\s*isPending:\s*roleplayChain\.isPending\s*,\s*isError:\s*roleplayChain\.isError\s*,\s*error:\s*roleplayChain\.error\s*,\s*data:\s*roleplayChain\.data\s*,\s*manualVerification:\s*chainVerification\s*\}\)/,
+    'app/avaliacoes/page.tsx deve derivar o estado de roleplayChain via resolveRoleplayChainState',
+  );
+  assert.match(
+    src,
+    /roleplayChainState\.status\s*===\s*'error'[\s\S]{0,400}role="alert"[\s\S]{0,400}formatUiError\(roleplayChain\.error,\s*'Não foi possível verificar a integridade da cadeia pré-fila N1\.'\)[\s\S]{0,200}void\s+roleplayChain\.refetch\(\)[\s\S]{0,120}roleplayChain\.isFetching/,
+    'Seção 5 deve renderizar alerta de erro de roleplayChain com formatUiError e botão de retry desabilitado em isFetching',
+  );
+  assert.match(
+    src,
+    /resolveQueueEligibilityReason\(\s*receipt\s*,\s*roleplayChainState\s*\)/,
+    'Lista de recibos pré-fila N1 deve propagar roleplayChainState para resolveQueueEligibilityReason',
+  );
+});
+

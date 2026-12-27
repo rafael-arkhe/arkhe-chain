@@ -1,4 +1,5 @@
 import type { ArkheRecoveryShortcut } from '@arkhe/ui';
+import type { CapabilityEvaluationReceipt, RoleplayChainVerificationResult } from './types';
 
 export class ApiError extends Error {
   status: number;
@@ -479,6 +480,96 @@ export function validateRecoveryPasswordPair(
     return { ok: false, error: 'A confirmação da senha deve ser igual à nova senha informada.' };
   }
   return { ok: true };
+}
+
+export const ROLEPLAY_CHAIN_ERROR_FALLBACK =
+  'Não foi possível verificar a integridade da cadeia pré-fila N1.';
+
+export const ROLEPLAY_QUEUE_CHAIN_ERROR_REASON =
+  'Falha ao verificar a integridade da cadeia append-only; tente novamente antes de liberar para a fila N1.';
+
+export type RoleplayChainStateStatus = 'loading' | 'error' | 'verified' | 'unverified';
+
+export type RoleplayChainStateInput = {
+  readonly isPending?: boolean;
+  readonly isError?: boolean;
+  readonly error?: unknown;
+  readonly data?: RoleplayChainVerificationResult | null;
+  readonly manualVerification?: RoleplayChainVerificationResult | null;
+};
+
+export type RoleplayChainState = {
+  readonly status: RoleplayChainStateStatus;
+  readonly activeChain: RoleplayChainVerificationResult | null;
+  readonly errorMessage: string | null;
+};
+
+export type RoleplayQueueChainStatus = boolean | null | 'error' | RoleplayChainState;
+
+export function resolveRoleplayChainState(
+  input: RoleplayChainStateInput = {},
+): RoleplayChainState {
+  const { isPending, isError, error, data, manualVerification } = input ?? {};
+  if (isError === true || Boolean(error)) {
+    return {
+      status: 'error',
+      activeChain: null,
+      errorMessage: formatUiError(error, ROLEPLAY_CHAIN_ERROR_FALLBACK),
+    };
+  }
+  const activeChain = manualVerification ?? data ?? null;
+  if (activeChain) {
+    return {
+      status: 'verified',
+      activeChain,
+      errorMessage: null,
+    };
+  }
+  if (isPending === true) {
+    return {
+      status: 'loading',
+      activeChain: null,
+      errorMessage: null,
+    };
+  }
+  return {
+    status: 'unverified',
+    activeChain: null,
+    errorMessage: null,
+  };
+}
+
+export function resolveQueueEligibilityReason(
+  receipt: Pick<CapabilityEvaluationReceipt, 'safetyVetoTriggered' | 'verdict' | 'queueEligible'>,
+  chainStatus: RoleplayQueueChainStatus,
+): string {
+  const normalizedStatus: boolean | null | 'error' =
+    chainStatus !== null && typeof chainStatus === 'object'
+      ? chainStatus.status === 'error'
+        ? 'error'
+        : chainStatus.status === 'verified' && chainStatus.activeChain
+          ? chainStatus.activeChain.valid
+          : null
+      : chainStatus;
+  if (normalizedStatus === 'error') {
+    return ROLEPLAY_QUEUE_CHAIN_ERROR_REASON;
+  }
+  if (normalizedStatus === null) {
+    return 'Aguardando verificação criptográfica completa da cadeia.';
+  }
+  if (!normalizedStatus) {
+    return 'Cadeia de recibos corrompida (bloqueio fail-closed).';
+  }
+  if (receipt.safetyVetoTriggered || receipt.verdict === 'BLOCKED') {
+    return 'Veto de segurança acionado durante a avaliação.';
+  }
+  if (receipt.verdict === 'INDETERMINATE') {
+    return 'Veredito indeterminado por padrão adversarial ou baixa substância.';
+  }
+  if (!receipt.queueEligible) {
+    return 'Pontuação abaixo do limiar mínimo exigido para a fila N1.';
+  }
+  return 'Recibo assinado, cadeia íntegra e pontuação aprovada sem veto.';
 }
 
 export type RoleplayVerificationFeedbackKind = 'receipt' | 'chain';
