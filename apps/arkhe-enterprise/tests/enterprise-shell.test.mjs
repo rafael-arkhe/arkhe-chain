@@ -1870,4 +1870,62 @@ test('enterprise context renders session_error with retry instead of login CTA o
     false,
     'painel session_error não deve renderizar CTA de login em falha 5xx/rede',
   );
+
+  // 3. Conformidade WCAG 2.2 SC 4.1.2 / 1.3.1 e W3C ARIA in HTML (#el-main):
+  // <main> não pode sobrescrever role=; todos os estados de bootstrap devem possuir <main> e ícones decorativos aria-hidden="true".
+  assert.doesNotMatch(
+    ctxSrc,
+    /<main\b[^>]*\brole\s*=/i,
+    'enterprise-context.tsx não deve sobrescrever role= diretamente em <main> (W3C ARIA in HTML #el-main)',
+  );
+
+  const loadingBranchMatch = ctxSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'loading'\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(loadingBranchMatch, 'enterprise-context.tsx deve tratar explicitamente sessionState === "loading"');
+  assert.match(
+    loadingBranchMatch[1],
+    /<main\s+className="loading">\s*<div\s+role="status"\s+aria-live="polite"\s+aria-atomic="true">/,
+    'ramo loading de enterprise-context.tsx deve manter <main className="loading"> com filho interno role="status" aria-live="polite" aria-atomic="true"',
+  );
+  assert.match(
+    errorBranch,
+    /<main\s+className="loading">\s*<div\s+role="alert"\s+aria-live="assertive"\s+aria-atomic="true">/,
+    'ramo session_error de enterprise-context.tsx deve manter <main className="loading"> com filho interno role="alert" aria-live="assertive" aria-atomic="true"',
+  );
+
+  const unauthBranchMatch = ctxSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\|\|\s*!userQuery\.data\s*\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(unauthBranchMatch, 'enterprise-context.tsx deve tratar explicitamente sessionState === "unauthenticated"');
+  assert.match(
+    unauthBranchMatch[1],
+    /<ShieldCheck\s+size=\{40\}\s+aria-hidden="true"\s*\/>/,
+    'ramo unauthenticated de enterprise-context.tsx deve marcar <ShieldCheck size={40} /> decorativo com aria-hidden="true"',
+  );
+
+  const entPendingMatch = ctxSrc.match(
+    /if\s*\(\s*enterpriseQuery\.isPending\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(entPendingMatch, 'enterprise-context.tsx deve tratar explicitamente enterpriseQuery.isPending');
+  assert.match(
+    entPendingMatch[1],
+    /<main>\s*<div\s+className="enterprise-loading"\s+role="status"/,
+    'ramo enterpriseQuery.isPending deve envolver .enterprise-loading em landmark <main>',
+  );
+  assert.match(
+    entPendingMatch[1],
+    /<span\s+className="spinner"\s+aria-hidden="true"\s*\/>/,
+    'ramo enterpriseQuery.isPending deve marcar .spinner decorativo com aria-hidden="true"',
+  );
+
+  const entErrorMatch = ctxSrc.match(
+    /if\s*\(\s*enterpriseQuery\.isError\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(entErrorMatch, 'enterprise-context.tsx deve tratar explicitamente enterpriseQuery.isError');
+  assert.match(
+    entErrorMatch[1],
+    /<main>\s*<div\s+className="enterprise-error"\s+role="alert"/,
+    'ramo enterpriseQuery.isError deve envolver .enterprise-error em landmark <main>',
+  );
 });

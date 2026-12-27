@@ -94,6 +94,7 @@ pub fn derive_tdx_report_data(payload: &[u8]) -> [u8; 64] {
 
 /// Colateral Intel DCAP serializável para verificação offline (inclusive em WASM) sem chamadas de rede.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmbeddedDcapCollateral {
     pub pck_crl_issuer_chain: String,
     pub root_ca_crl: Vec<u8>,
@@ -144,6 +145,7 @@ impl From<dcap_qvl::QuoteCollateralV3> for EmbeddedDcapCollateral {
 
 /// Resultado auditável da verificação offline de cotação Intel TDX com colateral DCAP embutido.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OfflineTdxVerification {
     pub quote_version: u16,
     pub mr_td: Digest48,
@@ -204,6 +206,7 @@ pub const INTEL_TDX_VENDOR: &str = "Intel-TDX";
 /// Only Intel TDX v4 (TD10) and v5 (TD15) quotes verified through `arkhe-tee`
 /// (`dcap-qvl`) are accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TeeQuote {
     /// Hardware TEE vendor identifier. Must equal [`INTEL_TDX_VENDOR`].
     pub vendor: String,
@@ -219,6 +222,7 @@ pub struct TeeQuote {
 
 /// A single allowlisted Intel TDX enclave measurement profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AllowedTdxMeasurement {
     /// Expected 48-byte `MRTD` (initial TD measurement).
     pub mr_td: Digest48,
@@ -265,6 +269,7 @@ impl AllowedTdxMeasurement {
 ///
 /// Fails closed when empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TdxMeasurementAllowlist {
     pub entries: Vec<AllowedTdxMeasurement>,
 }
@@ -317,6 +322,7 @@ impl TdxMeasurementAllowlist {
 
 /// Policy governing acceptable Intel DCAP TCB statuses and advisories.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcbPolicy {
     /// Permitted `dcap-qvl` TCB status strings (e.g. `["UpToDate"]`).
     pub allowed_statuses: Vec<String>,
@@ -431,6 +437,7 @@ pub fn verify_tdx_quote_offline(
 /// Policy governing collateral provenance and staleness.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CollateralPolicy {
     /// When true, reject any verification whose collateral did not come from a
     /// live PCCS fetch (`degraded == true` or `CollateralValidity != Fresh`).
@@ -529,6 +536,7 @@ impl Default for TeeVerifierConfig {
 /// Audited metadata produced by a verified Intel TDX quote.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedTeeAttestation {
     pub vendor: String,
     pub quote_version: u16,
@@ -1431,5 +1439,92 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn tee_quote_and_collateral_reject_unknown_fields_fail_closed() {
+        fn assert_rejects_unknown<T>(value: &T)
+        where
+            T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        {
+            let mut json = serde_json::to_value(value).expect("serialize valid struct");
+            let roundtrip: T =
+                serde_json::from_value(json.clone()).expect("deserialize valid struct");
+            assert_eq!(&roundtrip, value);
+            json.as_object_mut()
+                .expect("json object")
+                .insert("unknown_extra_field".to_string(), serde_json::json!(true));
+            assert!(
+                serde_json::from_value::<T>(json).is_err(),
+                "struct {} deve rejeitar campo desconhecido",
+                std::any::type_name::<T>()
+            );
+        }
+
+        let collateral = EmbeddedDcapCollateral {
+            pck_crl_issuer_chain: "issuer".into(),
+            root_ca_crl: vec![1],
+            pck_crl: vec![2],
+            tcb_info_issuer_chain: "tcb".into(),
+            tcb_info: "{}".into(),
+            tcb_info_signature: vec![3],
+            qe_identity_issuer_chain: "qe".into(),
+            qe_identity: "{}".into(),
+            qe_identity_signature: vec![4],
+            pck_certificate_chain: None,
+        };
+        assert_rejects_unknown(&collateral);
+
+        let offline_ver = OfflineTdxVerification {
+            quote_version: 4,
+            mr_td: Digest48::from([0x11; 48]),
+            rtmrs: [Digest48::from([0x22; 48]); 4],
+            tcb_status: "UpToDate".into(),
+            advisory_ids: vec![],
+            quote_digest: Digest32::ZERO,
+        };
+        assert_rejects_unknown(&offline_ver);
+
+        let quote = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: Digest32::ZERO,
+            report_data: Digest32::ZERO,
+            raw_quote: vec![1, 2, 3],
+        };
+        assert_rejects_unknown(&quote);
+
+        let allowed = AllowedTdxMeasurement::exact(
+            Digest48::from([0xaa; 48]),
+            [Digest48::from([0xbb; 48]); 4],
+        );
+        assert_rejects_unknown(&allowed);
+
+        let allowlist = TdxMeasurementAllowlist::new(vec![allowed]);
+        assert_rejects_unknown(&allowlist);
+
+        let tcb_policy = TcbPolicy::strict();
+        assert_rejects_unknown(&tcb_policy);
+
+        let collateral_policy = CollateralPolicy::strict();
+        assert_rejects_unknown(&collateral_policy);
+
+        let verified = VerifiedTeeAttestation {
+            vendor: INTEL_TDX_VENDOR.into(),
+            quote_version: 4,
+            report_kind: TdReportKind::Td10,
+            mr_td: Digest48::from([0x11; 48]),
+            rtmrs: [Digest48::from([0x22; 48]); 4],
+            report_data: ReportData64::from([0x33; 64]),
+            tcb_status: "UpToDate".into(),
+            advisory_ids: vec![],
+            collateral_source: CollateralSource::Pccs {
+                url: "https://pccs.example".into(),
+            },
+            collateral_validity: CollateralValidity::Fresh,
+            degraded: false,
+            verified_at_unix_us: 1_700_000_000_000_000,
+            quote_digest: Digest32::ZERO,
+        };
+        assert_rejects_unknown(&verified);
     }
 }

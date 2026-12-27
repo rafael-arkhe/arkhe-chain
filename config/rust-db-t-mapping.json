@@ -2,7 +2,7 @@
   "schema_version": "1.3",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 9 protocolos DB-T02, DB-T03, DB-T12, DB-T14b, DB-T15, DB-T21, DB-T26, DB-T27 e DB-T30 possuem testes Rust dedicados e semanticamente alinhados; os demais 23 cenários (incluindo DB-T08, DB-T13, DB-T23 e DB-T29) permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste e guarda semântica fail-closed (invariant_ids e threat_id) contra docs/specs/AACA-ASI-DB-ARCH-CANONICAL.md. Os 13 protocolos DB-T02, DB-T03, DB-T04, DB-T12, DB-T14b, DB-T15, DB-T20, DB-T21, DB-T23, DB-T26, DB-T27, DB-T29 e DB-T30 possuem testes Rust dedicados e semanticamente alinhados; os demais 19 cenários (incluindo DB-T08 e DB-T13) permanecem em NOT_RUN para fases subsequentes.",
   "total_protocols": 32,
   "protocols": [
     {
@@ -28,7 +28,8 @@
         "test_target": "exec_dispatch_outbox_reconciliation",
         "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
         "test_functions": [
-          "outbox_wal_tail_suppression_is_detected_fail_closed"
+          "outbox_wal_tail_suppression_is_detected_fail_closed",
+          "outbox_reopen_detects_wal_tail_suppression_via_persisted_anchor"
         ],
         "requires_ignored": false,
         "external_dependencies": []
@@ -59,10 +60,25 @@
     },
     {
       "protocol_id": "DB-T04",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I01",
+        "DB-ASI-I03"
+      ],
+      "threat_id": "TM-DB-01",
+      "description": "Carregamento atômico de snapshot legado e rejeição fail-closed de WAL corrompido/frame parcial no replay do actor do outbox de despacho.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "exec_dispatch_wal_actor_loads_legacy_json_snapshot_upgrades_atomically_and_rejects_corrupt_wal"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T05",
@@ -164,7 +180,8 @@
         "test_target": "exec_dispatch_outbox_reconciliation",
         "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
         "test_functions": [
-          "probabilistic_filter_corruption_triggers_err_db_asi_filter_corruption_and_authoritative_fallback"
+          "probabilistic_filter_corruption_triggers_err_db_asi_filter_corruption_and_authoritative_fallback",
+          "outbox_lookup_uses_checksummed_bloom_filter_with_authoritative_fallback"
         ],
         "requires_ignored": false,
         "external_dependencies": []
@@ -222,10 +239,25 @@
     },
     {
       "protocol_id": "DB-T20",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I07",
+        "DB-ASI-I09"
+      ],
+      "threat_id": "TM-DB-09",
+      "description": "Deduplicação determinística por chave de idempotência no outbox de despacho sob replay sem disparo HTTP duplicado.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "exec_dispatch_happy_path_commits_and_replays_idempotently_without_duplicate_http"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T21",
@@ -258,10 +290,26 @@
     },
     {
       "protocol_id": "DB-T23",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust dedicado para verificação de digest SHA-256 de manifesto de checkpoint rejeitando artefato corrompido)."
+      "status": "MAPPED",
+      "phase": "phase-2-rust-reuse",
+      "invariant_ids": [
+        "DB-ASI-I13",
+        "DB-ASI-I15"
+      ],
+      "threat_id": "TM-DB-18",
+      "description": "Verificação criptográfica de binding exato e rejeição fail-closed de raiz/digest adulterado em SignedCheckpoint (evidence/arkhe-wormgraph/src/anchor.rs).",
+      "cargo_test": {
+        "package": "arkhe-wormgraph",
+        "test_kind": "lib",
+        "test_target": null,
+        "source_file": "evidence/arkhe-wormgraph/src/anchor.rs",
+        "test_functions": [
+          "anchor::tests::signed_checkpoint_accepts_exact_binding",
+          "anchor::tests::signed_checkpoint_rejects_tampered_root"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T24",
@@ -330,10 +378,25 @@
     },
     {
       "protocol_id": "DB-T29",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust dedicado para tratamento fail-closed de veredito INDETERMINATE na fronteira de autorização/outbox)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "invariant_ids": [
+        "DB-ASI-I13",
+        "DB-ASI-I07"
+      ],
+      "threat_id": "TM-DB-17",
+      "description": "Tratamento fail-closed de resposta ambígua (HTTP 500 / estado indeterminado) marcando reconciliação obrigatória no outbox e bloqueando retry duplicado.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "exec_dispatch_marks_reconciliation_required_on_ambiguous_http_500_and_blocks_duplicate_retry"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T30",

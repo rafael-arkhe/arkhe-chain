@@ -19,7 +19,7 @@ risc0-guest = []
 blake3 = "1.5"
 ciborium = "0.2"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["alloc"] }
-arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292", default-features = false, features = ["verify-only", "ml-dsa-65"] }
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "a3d07ff6ae52491b84ab25d5c1de451a992ff0d6", default-features = false, features = ["verify-only", "ml-dsa-65"] }
 serde = { version = "1.0", features = ["derive"] }
 sha3 = "0.10.8"
 thiserror = "2.0"
@@ -29,7 +29,7 @@ getrandom = { version = "0.2", features = ["custom"] }
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292", default-features = false, features = ["std", "ml-dsa-65", "sign", "legacy-fips204-context-audit"] }
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "a3d07ff6ae52491b84ab25d5c1de451a992ff0d6", default-features = false, features = ["std", "ml-dsa-65", "sign", "legacy-fips204-context-audit"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 rand = "0.8"
 

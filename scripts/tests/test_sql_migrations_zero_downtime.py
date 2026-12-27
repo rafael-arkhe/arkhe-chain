@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -762,6 +763,90 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
         self.assertEqual(repo_payload["status"], "ok")
         self.assertEqual(repo_payload["violations"], [])
         self.assertGreaterEqual(len(repo_payload["checked_files"]), 11)
+
+    def test_broker_ap2_risk_ledger_partial_indexes_and_rls_lock_contract(self) -> None:
+        storage_dir = ROOT / "storage" / "sql" / "migrations"
+        window_rel = "storage/sql/migrations/20261227000037_broker_ap2_risk_ledger_window_idx.sql"
+        reserved_rel = (
+            "storage/sql/migrations/20261227000038_broker_ap2_risk_ledger_reserved_op_idx.sql"
+        )
+        window_path = ROOT / window_rel
+        reserved_path = ROOT / reserved_rel
+
+        self.assertTrue(window_path.is_file(), f"migração ausente: {window_rel}")
+        self.assertTrue(reserved_path.is_file(), f"migração ausente: {reserved_rel}")
+        self.assertNotIn(window_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+        self.assertNotIn(reserved_rel, linter.HISTORICAL_MIGRATIONS_ALLOWLIST)
+
+        window_sql = window_path.read_text(encoding="utf-8")
+        reserved_sql = reserved_path.read_text(encoding="utf-8")
+
+        for rel_path, sql in ((window_rel, window_sql), (reserved_rel, reserved_sql)):
+            lines = sql.splitlines()
+            self.assertTrue(lines, f"{rel_path} está vazio")
+            self.assertEqual(
+                lines[0].strip().lower(),
+                "-- no-transaction",
+                f"{rel_path} usa CONCURRENTLY e deve iniciar com '-- no-transaction'",
+            )
+            self.assertIn(
+                "-- zero-downtime-allow: MISSING_LOCK_TIMEOUT",
+                sql,
+                f"{rel_path} deve justificar MISSING_LOCK_TIMEOUT para migração -- no-transaction",
+            )
+            self.assertIn(
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS",
+                sql,
+                f"{rel_path} deve criar índice com CREATE INDEX CONCURRENTLY IF NOT EXISTS",
+            )
+            self.assertEqual(
+                linter.lint_sql_content(rel_path, sql),
+                [],
+                f"{rel_path} não pode violar o linter zero-downtime",
+            )
+
+        self.assertRegex(
+            window_sql,
+            re.compile(
+                r"CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+"
+                r"idx_broker_ap2_risk_ledger_window_exposure\s+"
+                r"ON\s+broker_ap2_risk_ledger\s*"
+                r"\(\s*tenant_id\s*,\s*channel_id\s*,\s*currency\s*,\s*window_start_unix\s*,\s*window_seconds\s*\)\s+"
+                r"INCLUDE\s*\(\s*status\s*,\s*amount_minor\s*\)\s+"
+                r"WHERE\s+status\s+IN\s*\(\s*'RESERVED'\s*,\s*'SETTLED'\s*\)",
+                re.IGNORECASE | re.DOTALL,
+            ),
+            f"{window_rel} deve definir o índice covering parcial da janela de exposição",
+        )
+        self.assertRegex(
+            reserved_sql,
+            re.compile(
+                r"CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+"
+                r"idx_broker_ap2_risk_ledger_reserved_op\s+"
+                r"ON\s+broker_ap2_risk_ledger\s*"
+                r"\(\s*tenant_id\s*,\s*operation_id\s*\)\s+"
+                r"WHERE\s+status\s*=\s*'RESERVED'",
+                re.IGNORECASE | re.DOTALL,
+            ),
+            f"{reserved_rel} deve definir o índice parcial de reconciliação por operation_id",
+        )
+
+        lock_path = ROOT / "config" / "migrations.lock.json"
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        storage_suite = lock_data["suites"]["storage-sql"]
+        self.assertIn(
+            "broker_ap2_risk_ledger",
+            storage_suite["rls_tables"],
+            "config/migrations.lock.json deve registrar 'broker_ap2_risk_ledger' em suites.storage-sql.rls_tables",
+        )
+        for path in (window_path, reserved_path):
+            expected_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(
+                storage_suite["migrations"].get(path.name),
+                expected_sha,
+                f"SHA-256 de {path.name} ausente ou divergente em config/migrations.lock.json",
+            )
+            self.assertEqual(path.parent, storage_dir)
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:

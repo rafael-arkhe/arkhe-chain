@@ -34,6 +34,47 @@ export const GOVTECH_CASE_STATUSES = [
 export type GovTechCaseStatus = (typeof GOVTECH_CASE_STATUSES)[number];
 export type GovTechStatusFilter = typeof DEFAULT_GOVTECH_FILTER_ALL | GovTechCaseStatus;
 
+export const GOV_QUEUE_STAGES = [
+  'review',
+  'revalidation_required',
+  'authorized',
+  'rejected',
+] as const;
+
+export type GovQueueStage = (typeof GOV_QUEUE_STAGES)[number];
+
+export function groupGovCasesByStage<TCase extends { status: string }>(
+  cases: readonly TCase[],
+): Record<GovQueueStage, TCase[]> {
+  const grouped: Record<GovQueueStage, TCase[]> = {
+    review: [],
+    revalidation_required: [],
+    authorized: [],
+    rejected: [],
+  };
+
+  for (const item of cases) {
+    switch (item.status) {
+      case 'review':
+        grouped.review.push(item);
+        break;
+      case 'revalidation_required':
+        grouped.revalidation_required.push(item);
+        break;
+      case 'authorized':
+        grouped.authorized.push(item);
+        break;
+      case 'rejected':
+        grouped.rejected.push(item);
+        break;
+      default:
+        break;
+    }
+  }
+
+  return grouped;
+}
+
 export type GovTechQueryState = {
   tab: GovTechTab;
   caseId: string | null;

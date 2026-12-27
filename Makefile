@@ -1,5 +1,6 @@
-.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance agi-preflight up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit release-smoke
+.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance agi-preflight up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit release-smoke stage2-cuda-regression
 BASE_REF ?= origin/main
+PYTEST ?= pytest
 RUNTIME_ARGS ?= --engine docker
 SCAFFOLD_ARGS ?=
 PR_QUEUE_ARGS ?=
@@ -142,3 +143,8 @@ wasm-check:
 	pnpm verify:wasm
 	pnpm build:adapters
 	pnpm test:adapters
+
+# Contrato de gate fail-closed (CPU-only, <30s) para as suítes de regressão Stage 2 GPU/CUDA/DeepInfer
+stage2-cuda-regression:
+	python3 -m unittest scripts/tests/test_gpu_rental_kit.py -v
+	PYTHONPATH=cognition/arkhe-main/DeepInfer-main $(PYTEST) cognition/arkhe-main/DeepInfer-main/tests/test_cuda_utils_*.py -v
