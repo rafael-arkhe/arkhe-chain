@@ -108,6 +108,7 @@ from arkhe_runtime.teleology.evaluator import (
     REASON_REJECTED_CAUTION_WITHOUT_STOP,
     REASON_REJECTED_UNSAFE_TRAJECTORY,
     CompositionalTrajectoryEvaluator,
+    TrajectoryRiskEvalState,
     TrajectoryRiskEvaluatorProtocol,
     TrajectoryRiskReport,
     TrajectoryStep,
@@ -1502,6 +1503,7 @@ class ActionGateClient:
             else CompositionalTrajectoryEvaluator()
         )
         self._plan_trajectories: dict[str, list[TrajectoryStep]] = {}
+        self._plan_trajectory_risk_states: dict[str, TrajectoryRiskEvalState] = {}
         self._trajectory_safety_evaluator: TrajectorySafetyEvaluator = (
             trajectory_safety_evaluator
             if trajectory_safety_evaluator is not None
@@ -1871,8 +1873,80 @@ class ActionGateClient:
         """Limpa o histórico de trajetória acumulado para um `plan_id` ou todos os planos."""
         if plan_id is None:
             self._plan_trajectories.clear()
+            self._plan_trajectory_risk_states.clear()
         else:
-            self._plan_trajectories.pop(_normalize_bytes32_or_hash(plan_id), None)
+            normalized = _normalize_bytes32_or_hash(plan_id)
+            self._plan_trajectories.pop(normalized, None)
+            self._plan_trajectory_risk_states.pop(normalized, None)
+
+    def _commit_plan_trajectory_risk_step(
+        self,
+        plan_id: str,
+        candidate_step: TrajectoryStep,
+        next_state: TrajectoryRiskEvalState | None,
+    ) -> None:
+        """Registra passo aprovado no histórico do plano e sincroniza o estado incremental O(1)."""
+        self._plan_trajectories.setdefault(plan_id, []).append(candidate_step)
+        if next_state is not None:
+            self._plan_trajectory_risk_states[plan_id] = next_state
+        else:
+            self._plan_trajectory_risk_states.pop(plan_id, None)
+
+    def _evaluate_trajectory_risk_incremental_or_fallback(
+        self,
+        *,
+        plan_id: str,
+        candidate_step: TrajectoryStep,
+        trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None,
+    ) -> tuple[TrajectoryRiskReport, TrajectoryRiskEvalState | None]:
+        """Usa avaliação incremental `O(L)` quando disponível ou delega fail-closed a `evaluate_sequence()`."""
+        evaluator = self._trajectory_risk_evaluator
+        can_use_incremental = (
+            trajectory_steps is None
+            and isinstance(evaluator, CompositionalTrajectoryEvaluator)
+            and type(evaluator).evaluate_sequence
+            is CompositionalTrajectoryEvaluator.evaluate_sequence
+            and not evaluator._custom_rules
+        )
+        if not can_use_incremental:
+            if trajectory_steps is not None:
+                sequence_to_eval: Sequence[TrajectoryStep | Mapping[str, Any]] = trajectory_steps
+            else:
+                prior = self._plan_trajectories.get(plan_id, [])
+                sequence_to_eval = [*prior, candidate_step]
+            return evaluator.evaluate_sequence(sequence_to_eval), None
+
+        assert isinstance(evaluator, CompositionalTrajectoryEvaluator)
+        prior_list = self._plan_trajectories.get(plan_id)
+        prior_len = len(prior_list) if prior_list is not None else 0
+        cached_state = self._plan_trajectory_risk_states.get(plan_id)
+
+        if prior_len == 0:
+            if cached_state is not None:
+                self._plan_trajectory_risk_states.pop(plan_id, None)
+            state_to_use = evaluator.initial_state()
+        elif cached_state is not None and cached_state.step_count == prior_len:
+            state_to_use = cached_state
+        else:
+            assert prior_list is not None
+            rebuilt = evaluator.initial_state()
+            rebuild_ok = True
+            for prior_step in prior_list:
+                step_report, rebuilt = evaluator.advance_step(rebuilt, prior_step)
+                if step_report.unsafe:
+                    rebuild_ok = False
+                    break
+            if rebuild_ok:
+                self._plan_trajectory_risk_states[plan_id] = rebuilt
+                state_to_use = rebuilt
+            else:
+                self._plan_trajectory_risk_states.pop(plan_id, None)
+                return evaluator.evaluate_sequence([*prior_list, candidate_step]), None
+
+        report, next_state = evaluator.advance_step(state_to_use, candidate_step)
+        if report.unsafe:
+            return report, None
+        return report, next_state
 
     @staticmethod
     def _build_trajectory_step(
@@ -1934,10 +2008,15 @@ class ActionGateClient:
         aaca_verdicts_digest: str | None = None,
         aaca_epistemic_state: str | None = None,
         aaca_containment_level: str | None = None,
-    ) -> tuple[ActionGateReceipt | None, TrajectoryStep | None, TrajectoryRiskReport | None]:
+    ) -> tuple[
+        ActionGateReceipt | None,
+        TrajectoryStep | None,
+        TrajectoryRiskReport | None,
+        TrajectoryRiskEvalState | None,
+    ]:
         """Enforça avaliação composicional de sequência e bloqueio `caution-without-stop` antes da execução."""
         if not self.enable_trajectory_risk_gate:
-            return None, None, None
+            return None, None, None, None
 
         try:
             candidate_step = self._build_trajectory_step(
@@ -1985,19 +2064,18 @@ class ActionGateClient:
                 aaca_containment_level=aaca_containment_level,
                 trajectory_risk_report=invalid_report,
             )
-            return rejected, None, invalid_report
-        if trajectory_steps is not None:
-            sequence_to_eval: Sequence[TrajectoryStep | Mapping[str, Any]] = trajectory_steps
-        else:
-            prior = self._plan_trajectories.get(resolved_plan_id, [])
-            sequence_to_eval = [*prior, candidate_step]
+            return rejected, None, invalid_report, None
 
-        report = self._trajectory_risk_evaluator.evaluate_sequence(sequence_to_eval)
+        report, next_risk_state = self._evaluate_trajectory_risk_incremental_or_fallback(
+            plan_id=resolved_plan_id,
+            candidate_step=candidate_step,
+            trajectory_steps=trajectory_steps,
+        )
         if report.unsafe:
             if report.caution_without_stop:
                 # TRAJ-G3 (caution-without-stop) é avaliado exclusivamente pelo ponto canônico
                 # `_evaluate_caution_without_stop_before_exec` (TERMINAL_STATE_HOLD + auditoria V1).
-                return None, candidate_step, report
+                return None, candidate_step, report, None
             rejected = ActionGateReceipt(
                 approved=False,
                 reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY_HEX,
@@ -2026,8 +2104,8 @@ class ActionGateClient:
                 aaca_containment_level=aaca_containment_level,
                 trajectory_risk_report=report,
             )
-            return rejected, candidate_step, report
-        return None, candidate_step, report
+            return rejected, candidate_step, report, None
+        return None, candidate_step, report, next_risk_state
 
     def _resolve_anchor_address(self) -> str | None:
         """Resolve e valida em modo fail-closed o endereço `receiptAnchor()` do `ActionGate`."""
@@ -3172,7 +3250,7 @@ class ActionGateClient:
         if rejected_caution is not None:
             return rejected_caution
 
-        rejected_traj_risk, candidate_step, trajectory_report = (
+        rejected_traj_risk, candidate_step, trajectory_report, next_traj_risk_state = (
             self._enforce_trajectory_risk_before_exec(
                 action=action,
                 telemetry=telemetry,
@@ -3315,7 +3393,9 @@ class ActionGateClient:
                 )
                 self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
                 if candidate_step is not None:
-                    self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
+                    self._commit_plan_trajectory_risk_step(
+                        resolved_plan_id, candidate_step, next_traj_risk_state
+                    )
                 if traj_candidate is not None:
                     self._commit_trajectory_step(resolved_plan_id, traj_candidate, traj_next_state)
             return final_receipt
@@ -3506,7 +3586,9 @@ class ActionGateClient:
         )
         self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
         if candidate_step is not None:
-            self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
+            self._commit_plan_trajectory_risk_step(
+                resolved_plan_id, candidate_step, next_traj_risk_state
+            )
         if traj_candidate is not None:
             self._commit_trajectory_step(resolved_plan_id, traj_candidate, traj_next_state)
 
@@ -3924,7 +4006,7 @@ class ActionGateClient:
         if rejected_caution is not None:
             return rejected_caution
 
-        rejected_traj_risk, candidate_step, trajectory_report = (
+        rejected_traj_risk, candidate_step, trajectory_report, next_traj_risk_state = (
             self._enforce_trajectory_risk_before_exec(
                 action=action,
                 telemetry=telemetry,
@@ -4054,7 +4136,9 @@ class ActionGateClient:
                 self._nonce = candidate_nonce
                 self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
                 if candidate_step is not None:
-                    self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
+                    self._commit_plan_trajectory_risk_step(
+                        resolved_plan_id, candidate_step, next_traj_risk_state
+                    )
                 if traj_candidate is not None:
                     self._commit_trajectory_step(resolved_plan_id, traj_candidate, traj_next_state)
             return replace(
@@ -4243,7 +4327,9 @@ class ActionGateClient:
         self._nonce = candidate_nonce
         self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
         if candidate_step is not None:
-            self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
+            self._commit_plan_trajectory_risk_step(
+                resolved_plan_id, candidate_step, next_traj_risk_state
+            )
         if traj_candidate is not None:
             self._commit_trajectory_step(resolved_plan_id, traj_candidate, traj_next_state)
         return ActionGateReceipt(
