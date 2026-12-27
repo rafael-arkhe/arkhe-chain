@@ -42,6 +42,7 @@ from openapi_breaking_diff import (  # noqa: E402
     _resolve_ref,
     diff_openapi_compatibility,
 )
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 __all__ = [
     "ALL_BREAKING_CODES",
@@ -73,6 +74,7 @@ __all__ = [
 
 OPENAPI_BREAKING_SCHEMA_VERSION = "arkhe-openapi-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
+SUBPROCESS_TIMEOUT_SECS = 30
 
 DEFAULT_OPENAPI_SPECS: tuple[str, ...] = (
     "apps/arkhe-ask/openapi.json",
@@ -95,8 +97,9 @@ def _resolve_git_repo_root(start_dir: Path) -> Path | None:
             capture_output=True,
             text=True,
             check=False,
+            timeout=SUBPROCESS_TIMEOUT_SECS,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if proc.returncode != 0:
         return None
@@ -111,8 +114,9 @@ def _git_rev_parse_commit(repo_root: Path, base_ref: str) -> str | None:
             capture_output=True,
             text=True,
             check=False,
+            timeout=SUBPROCESS_TIMEOUT_SECS,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if proc.returncode != 0:
         return None
@@ -121,9 +125,7 @@ def _git_rev_parse_commit(repo_root: Path, base_ref: str) -> str | None:
 
 
 def _parse_openapi_json(raw_text: str, source_label: str) -> dict[str, Any]:
-    parsed = json.loads(raw_text)
-    if not isinstance(parsed, dict):
-        raise ValueError(f"documento OpenAPI inválido em {source_label}: esperado objeto JSON")
+    parsed = loads_strict_json_object(raw_text, context=f"documento OpenAPI em {source_label}")
     if not isinstance(parsed.get("openapi"), str) or not isinstance(parsed.get("paths"), dict):
         raise ValueError(
             f"documento OpenAPI inválido em {source_label}: chaves `openapi` e `paths` são obrigatórias"
@@ -205,21 +207,47 @@ def check_openapi_breaking_against_ref(
             )
             continue
 
-        show_proc = subprocess.run(
-            ["git", "-C", str(resolved_root), "show", f"{base_ref}:{spec_rel}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if show_proc.returncode != 0:
-            # Se o arquivo ainda não existia na árvore de `base_ref` (spec recém-introduzido),
-            # valida o JSON OpenAPI atual e trata a adição como mudança retrocompatível.
-            exists_in_base = subprocess.run(
-                ["git", "-C", str(resolved_root), "cat-file", "-e", f"{base_ref}:{spec_rel}"],
+        try:
+            show_proc = subprocess.run(
+                ["git", "-C", str(resolved_root), "show", f"{base_ref}:{spec_rel}"],
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=SUBPROCESS_TIMEOUT_SECS,
             )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            hard_failure = True
+            all_diffs.append(
+                OpenApiBreakingDiff(
+                    code=CODE_INVALID_BASE_REF,
+                    spec=spec_rel,
+                    symbol=f"{base_ref}:{spec_rel}",
+                    detail=f"timeout ou falha ao ler {base_ref}:{spec_rel}: {exc}",
+                )
+            )
+            continue
+        if show_proc.returncode != 0:
+            # Se o arquivo ainda não existia na árvore de `base_ref` (spec recém-introduzido),
+            # valida o JSON OpenAPI atual e trata a adição como mudança retrocompatível.
+            try:
+                exists_in_base = subprocess.run(
+                    ["git", "-C", str(resolved_root), "cat-file", "-e", f"{base_ref}:{spec_rel}"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=SUBPROCESS_TIMEOUT_SECS,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                hard_failure = True
+                all_diffs.append(
+                    OpenApiBreakingDiff(
+                        code=CODE_INVALID_BASE_REF,
+                        spec=spec_rel,
+                        symbol=f"{base_ref}:{spec_rel}",
+                        detail=f"timeout ou falha ao verificar {base_ref}:{spec_rel}: {exc}",
+                    )
+                )
+                continue
             if exists_in_base.returncode != 0:
                 try:
                     _parse_openapi_json(head_file.read_text(encoding="utf-8"), spec_rel)
@@ -373,7 +401,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         allow_breaking=args.allow_breaking,
         repo_root=args.repo_root,
     )
-    print(json.dumps(report, indent=2, sort_keys=True))
+    print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
 
     if rc != 0:
         print(
