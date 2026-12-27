@@ -9,7 +9,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -792,27 +792,63 @@ impl MeterIndex {
         }
         let mut reader = io::BufReader::new(file);
         let mut parsed = Vec::new();
-        let mut line = String::new();
-        let mut bytes_read: u64 = 0;
+        let mut buf = Vec::new();
+        let mut valid_offset = start_offset;
+        let mut effective_identity = identity;
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line)?;
+            buf.clear();
+            let n = (&mut reader)
+                .take((MAX_METER_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut buf)?;
             if n == 0 {
                 break;
             }
-            bytes_read += n as u64;
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if n > MAX_METER_LINE_BYTES {
+                anyhow::bail!(
+                    "linha de events.jsonl excede o limite de {MAX_METER_LINE_BYTES} bytes (MAX_METER_LINE_BYTES)"
+                );
+            }
+            let has_newline = buf.ends_with(b"\n");
+            let mut end = buf.len();
+            while end > 0 && matches!(buf[end - 1], b'\r' | b'\n') {
+                end -= 1;
+            }
+            let trimmed = &buf[..end];
             if trimmed.is_empty() {
+                valid_offset += n as u64;
                 continue;
             }
-            let ev: MeterEvent = serde_json::from_str(trimmed)?;
-            parsed.push((ev.idempotency_key, (ev.seat, ev.receipt_id)));
+            let parse_result: anyhow::Result<MeterEvent> = std::str::from_utf8(trimmed)
+                .map_err(anyhow::Error::from)
+                .and_then(|s| serde_json::from_str::<MeterEvent>(s).map_err(anyhow::Error::from));
+            match parse_result {
+                Ok(ev) => {
+                    parsed.push((ev.idempotency_key, (ev.seat, ev.receipt_id)));
+                    valid_offset += n as u64;
+                }
+                Err(err) if !has_newline => {
+                    drop(reader);
+                    let write_file = OpenOptions::new().write(true).open(path)?;
+                    write_file.set_len(valid_offset)?;
+                    write_file.sync_data()?;
+                    effective_identity = FileIdentity::from_metadata(&write_file.metadata()?);
+                    tracing::warn!(
+                        path = %path.display(),
+                        truncated_to_offset = valid_offset,
+                        discarded_bytes = n,
+                        error = %err,
+                        "tail truncado detectado em events.jsonl; arquivo truncado para o último offset íntegro"
+                    );
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
         }
         for (k, v) in parsed {
             self.keys.entry(k).or_insert(v);
         }
-        self.offset = start_offset + bytes_read;
-        self.identity = Some(identity);
+        self.offset = valid_offset;
+        self.identity = Some(effective_identity);
         Ok(())
     }
 }
@@ -861,6 +897,7 @@ pub fn record(dir: &Path, event: &MeterEvent) -> anyhow::Result<MeterOutcome> {
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     writeln!(file, "{serialized}")?;
     file.flush()?;
+    file.sync_data()?;
     let post_meta = file.metadata()?;
     index.offset = post_meta.len();
     index.identity = Some(FileIdentity::from_metadata(&post_meta));
