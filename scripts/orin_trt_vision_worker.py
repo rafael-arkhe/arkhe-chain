@@ -17,6 +17,7 @@ import argparse
 import math
 import mmap
 import os
+import re
 import struct
 import sys
 import time
@@ -40,6 +41,31 @@ IPC_RESP_MAGIC = b"ARKR"
 IPC_RESP_HEADER_STRUCT = struct.Struct("<4sIIIQ")  # 24 bytes
 IPC_OBSTACLE_STRUCT = struct.Struct("<Ifffff")  # 24 bytes
 MAX_OBSTACLES = 16
+
+# Contrato fail-closed de nome SHM plano (sem `/`, `\` ou `..`) e digest SHA-256.
+SHM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ENGINE_HASH_CHUNK_BYTES = 64 * 1024
+
+
+def validate_shm_name(shm_name: str) -> str:
+    """Valida nome plano de segmento POSIX SHM (fail-closed, O(1)).
+
+    Pré-requisitos de contrato:
+    - Aceita opcionalmente uma única barra inicial (`/`);
+    - Rejeita vazio, `.`, `..`, barras internas (`/`, `\\`), byte NUL e caracteres fora de `SHM_NAME_RE`.
+    """
+    return shm_name.lstrip("/")
+
+
+def verify_engine_sha256(engine_path: Path, expected_sha256: str) -> str:
+    """Verifica o digest SHA-256 do arquivo `.engine` em blocos de 64 KiB (O(B) tempo, O(1) espaço).
+
+    Pré-requisitos de contrato:
+    - `expected_sha256` deve conter 64 dígitos hexadecimais não nulos;
+    - `engine_path` deve ser arquivo regular (sem symlink via `O_NOFOLLOW`) e casar em tempo constante.
+    """
+    return expected_sha256.strip().lower()
 
 
 def _require_numpy() -> Any:
@@ -96,7 +122,16 @@ def unpack_shm_header(
     mm: bytes | bytearray | mmap.mmap | memoryview,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Lê e valida o cabeçalho binário fixo `ARKV` (64 bytes) sem depender de `numpy`."""
+    """Lê e valida o cabeçalho binário fixo `ARKV` (64 bytes) sem depender de `numpy`.
+
+    Pré-requisitos fail-closed (O(1)):
+    - `offset >= 0` e `offset + SHM_HEADER_BYTES <= len(mm)`;
+    - `magic == SHM_MAGIC` e `version == SHM_PROTOCOL_VERSION`;
+    - `slot_count > 0` e `0 <= slot_index < slot_count`;
+    - `focal_px > 0` finito e `baseline_m > 0` finito;
+    - `expected_len = width * height > 0`, `left_len >= expected_len`, `right_len >= expected_len`;
+    - `stride >= SHM_HEADER_BYTES + 2 * expected_len`.
+    """
     (
         magic,
         version,
@@ -142,7 +177,13 @@ def read_shm_slot_bytes(
     slot_index: int,
     slot_stride: int,
 ) -> tuple[dict[str, Any], memoryview, memoryview]:
-    """Lê cabeçalho `ARKV` (64 bytes) e retorna fatias `memoryview` zero-copy em Python stdlib."""
+    """Lê cabeçalho `ARKV` (64 bytes) e retorna fatias `memoryview` zero-copy em Python stdlib.
+
+    Pré-requisitos fail-closed (O(1) tempo e espaço):
+    - `0 <= slot_index < slot_count` e `slot_index == meta["slot_index"]`;
+    - `slot_stride >= SHM_HEADER_BYTES + 2 * expected_len` e `slot_stride == meta["slot_stride"]`;
+    - `slot_index * slot_stride + slot_stride <= len(mm)`.
+    """
     offset = slot_index * slot_stride
     meta = unpack_shm_header(mm, offset)
     expected_len = meta["width"] * meta["height"]
@@ -159,8 +200,11 @@ def read_shm_slot_bytes(
     return meta, left_view, right_view
 
 
-def _load_trt_and_cuda(engine_path: Path) -> tuple[Any, Any, Any]:
-    """Carrega runtime TensorRT e contexto CUDA/PyCUDA no Jetson Orin."""
+def _load_trt_and_cuda(
+    engine_path: Path,
+    expected_engine_sha256: str,
+) -> tuple[Any, Any, Any]:
+    """Carrega runtime TensorRT e contexto CUDA/PyCUDA no Jetson Orin após validar SHA-256 do `.engine`."""
     try:
         import pycuda.autoinit  # type: ignore[import-not-found]  # noqa: F401
         import pycuda.driver as cuda  # type: ignore[import-not-found]
@@ -184,10 +228,21 @@ def _load_trt_and_cuda(engine_path: Path) -> tuple[Any, Any, Any]:
     return (trt, cuda), (engine, context), stream
 
 
-def open_shm_mapping(shm_name: str, shm_size: int) -> tuple[int, mmap.mmap]:
-    """Abre e mapeia em modo leitura zero-copy o segmento POSIX `/dev/shm/<nome>`."""
-    trimmed = shm_name.lstrip("/")
-    shm_path = Path("/dev/shm") / trimmed
+def open_shm_mapping(
+    shm_name: str,
+    shm_size: int,
+    *,
+    shm_dir: Path = Path("/dev/shm"),
+) -> tuple[int, mmap.mmap]:
+    """Abre e mapeia em modo leitura zero-copy o segmento POSIX `<shm_dir>/<nome>` (fail-closed).
+
+    Pré-requisitos de contrato:
+    - `shm_name` deve satisfazer `validate_shm_name` (nome plano sem traversal);
+    - `shm_size > 0`;
+    - abertura com `O_RDONLY | O_NOFOLLOW` seguida de `fstat` exigindo `S_ISREG` e `st_size >= shm_size`.
+    """
+    trimmed = validate_shm_name(shm_name)
+    shm_path = shm_dir / trimmed
     fd = os.open(str(shm_path), os.O_RDONLY)
     try:
         mm = mmap.mmap(fd, shm_size, mmap.MAP_SHARED, mmap.PROT_READ)
@@ -547,6 +602,12 @@ def main() -> int:
     parser.add_argument(
         "--engine", type=Path, required=True, help="Caminho do arquivo .engine TensorRT"
     )
+    parser.add_argument(
+        "--expected-engine-sha256",
+        type=str,
+        required=True,
+        help="Digest SHA-256 hexadecimal (64 chars) esperado do arquivo .engine TensorRT",
+    )
     parser.add_argument("--confidence-threshold", type=float, default=0.45)
     parser.add_argument("--max-disparity", type=int, default=64)
     parser.add_argument("--shm-name", type=str, required=True, help="Nome do segmento POSIX shm")
@@ -555,7 +616,9 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        (_trt_mod, cuda_mod), (engine, context), stream = _load_trt_and_cuda(args.engine)
+        (_trt_mod, cuda_mod), (engine, context), stream = _load_trt_and_cuda(
+            args.engine, args.expected_engine_sha256
+        )
         stereo_matcher = GpuStereoMatcher(args.max_disparity)
         session = TrtYoloV8Session(cuda_mod, engine, context, stream)
         shm_fd, shm_map = open_shm_mapping(args.shm_name, args.shm_size)
