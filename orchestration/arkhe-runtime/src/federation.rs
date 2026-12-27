@@ -2750,127 +2750,6 @@ impl FederationCoordinator {
         let authority_token_digest =
             sign_authority_token(&mut proto_authority_token, &self.config.runtime_signing_key);
 
-        // Layer 4 -> Seam S7: Publicação off-chain fail-closed do AuthorityToken com OperationalEnvelope
-        // imediatamente após o commit formal L9.
-        let seam_s7_model_id = keccak256_bytes(proposal.model_id.as_bytes());
-        let seam_s7_signer_key = self.config.runtime_signing_key.verifying_key().to_bytes();
-        let seam_s7_expires_at =
-            (now_unix.max(0) as u64).saturating_add(self.seam_s7_envelope_config.token_ttl_secs);
-        let seam_s7_envelope = OnChainOperationalEnvelope {
-            model_id: seam_s7_model_id,
-            chain_id: self.seam_s7_envelope_config.chain_id,
-            max_latency_ms: self.seam_s7_envelope_config.max_latency_ms,
-            hardware_profile_hash: self.seam_s7_envelope_config.hardware_profile_hash,
-        };
-        let seam_s7_grant = OnChainAuthorityGrant {
-            proposal_hash: proposal_digest,
-            model_id: seam_s7_model_id,
-            message_hash: intent_digest,
-            signer_key: seam_s7_signer_key,
-            token_digest: commit_cert_digest,
-            expires_at: seam_s7_expires_at,
-            prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
-        };
-        if let Some(ref publisher) = self.seam_s7_publisher {
-            if let Err(grant_err) = seam_s7_grant.validate() {
-                let err = FederationError::SeamS7PublicationFailed {
-                    reason: grant_err.to_string(),
-                };
-                self.record_block(
-                    store,
-                    &correlation_id,
-                    intent_digest,
-                    policy.policy_digest,
-                    "seam_s7_publish",
-                    err.error_code(),
-                    &err.to_string(),
-                )
-                .await;
-                return Err(err);
-            }
-            match publisher
-                .register_authority_token_with_envelope(&seam_s7_grant, &seam_s7_envelope)
-                .await
-            {
-                Ok(tx_hash) => {
-                    let published = PublishedSeamS7Authority {
-                        token_id: token_id.clone(),
-                        proposal_hash: proposal_digest,
-                        model_id: seam_s7_model_id,
-                        message_hash: intent_digest,
-                        signer_key: seam_s7_signer_key,
-                        commit_certificate_digest: commit_cert_digest,
-                        expires_at: seam_s7_expires_at,
-                        prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
-                        envelope: seam_s7_envelope.clone(),
-                        tx_hash: tx_hash.clone(),
-                    };
-                    if let Err(wal_err) = self.seam_s7_authority_store.record_published(published) {
-                        let err = FederationError::SeamS7PublicationFailed {
-                            reason: format!(
-                                "falha ao persistir AuthorityToken no WAL Seam S7: {wal_err}"
-                            ),
-                        };
-                        self.record_block(
-                            store,
-                            &correlation_id,
-                            intent_digest,
-                            policy.policy_digest,
-                            "seam_s7_publish",
-                            err.error_code(),
-                            &err.to_string(),
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                    let _ = self
-                        .emit_correlated_audit(
-                            &correlation_id,
-                            "seam_s7_publish",
-                            intent_digest,
-                            "",
-                            &format!(
-                                "published;token_id={token_id};tx_hash={tx_hash};chain_id={};max_latency_ms={}",
-                                seam_s7_envelope.chain_id, seam_s7_envelope.max_latency_ms
-                            ),
-                        )
-                        .await;
-                }
-                Err(pub_err) => {
-                    let err = FederationError::SeamS7PublicationFailed {
-                        reason: pub_err.to_string(),
-                    };
-                    self.record_block(
-                        store,
-                        &correlation_id,
-                        intent_digest,
-                        policy.policy_digest,
-                        "seam_s7_publish",
-                        err.error_code(),
-                        &err.to_string(),
-                    )
-                    .await;
-                    return Err(err);
-                }
-            }
-        } else if self.require_seam_s7_publisher {
-            let err = FederationError::SeamS7PublicationFailed {
-                reason: "strict Seam S7 mode enabled but no SeamS7AuthorityPublisher configured"
-                    .into(),
-            };
-            self.record_block(
-                store,
-                &correlation_id,
-                intent_digest,
-                policy.policy_digest,
-                "seam_s7_publish",
-                err.error_code(),
-                &err.to_string(),
-            )
-            .await;
-            return Err(err);
-        }
-
         let core_authority_token = CoreAuthorityToken {
             token_id,
             intent_digest: Digest32(intent_digest),
@@ -3077,6 +2956,130 @@ impl FederationCoordinator {
             })
             .await
             .map_err(FederationError::EvidenceCommitFailed)?;
+
+        // Layer 4.5 -> Seam S7: Publicação off-chain fail-closed do AuthorityToken com
+        // OperationalEnvelope somente após aprovação integral de ContainmentGate/InvArkhe17,
+        // EmergentEffectAggregator e EvidenceStore, imediatamente antes do despacho da Layer 5.
+        let seam_s7_model_id = keccak256_bytes(proposal.model_id.as_bytes());
+        let seam_s7_signer_key = self.config.runtime_signing_key.verifying_key().to_bytes();
+        let seam_s7_expires_at =
+            (now_unix.max(0) as u64).saturating_add(self.seam_s7_envelope_config.token_ttl_secs);
+        let seam_s7_envelope = OnChainOperationalEnvelope {
+            model_id: seam_s7_model_id,
+            chain_id: self.seam_s7_envelope_config.chain_id,
+            max_latency_ms: self.seam_s7_envelope_config.max_latency_ms,
+            hardware_profile_hash: self.seam_s7_envelope_config.hardware_profile_hash,
+        };
+        let seam_s7_grant = OnChainAuthorityGrant {
+            proposal_hash: proposal_digest,
+            model_id: seam_s7_model_id,
+            message_hash: intent_digest,
+            signer_key: seam_s7_signer_key,
+            token_digest: commit_cert_digest,
+            expires_at: seam_s7_expires_at,
+            prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
+        };
+        if let Some(ref publisher) = self.seam_s7_publisher {
+            if let Err(grant_err) = seam_s7_grant.validate() {
+                let err = FederationError::SeamS7PublicationFailed {
+                    reason: grant_err.to_string(),
+                };
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    intent_digest,
+                    policy.policy_digest,
+                    "seam_s7_publish",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+            match publisher
+                .register_authority_token_with_envelope(&seam_s7_grant, &seam_s7_envelope)
+                .await
+            {
+                Ok(tx_hash) => {
+                    let published = PublishedSeamS7Authority {
+                        token_id: core_authority_token.token_id.clone(),
+                        proposal_hash: proposal_digest,
+                        model_id: seam_s7_model_id,
+                        message_hash: intent_digest,
+                        signer_key: seam_s7_signer_key,
+                        commit_certificate_digest: commit_cert_digest,
+                        expires_at: seam_s7_expires_at,
+                        prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
+                        envelope: seam_s7_envelope.clone(),
+                        tx_hash: tx_hash.clone(),
+                    };
+                    if let Err(wal_err) = self.seam_s7_authority_store.record_published(published) {
+                        let err = FederationError::SeamS7PublicationFailed {
+                            reason: format!(
+                                "falha ao persistir AuthorityToken no WAL Seam S7: {wal_err}"
+                            ),
+                        };
+                        self.record_block(
+                            store,
+                            &correlation_id,
+                            intent_digest,
+                            policy.policy_digest,
+                            "seam_s7_publish",
+                            err.error_code(),
+                            &err.to_string(),
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                    let _ = self
+                        .emit_correlated_audit(
+                            &correlation_id,
+                            "seam_s7_publish",
+                            intent_digest,
+                            "",
+                            &format!(
+                                "published;token_id={};tx_hash={tx_hash};chain_id={};max_latency_ms={}",
+                                core_authority_token.token_id,
+                                seam_s7_envelope.chain_id,
+                                seam_s7_envelope.max_latency_ms
+                            ),
+                        )
+                        .await;
+                }
+                Err(pub_err) => {
+                    let err = FederationError::SeamS7PublicationFailed {
+                        reason: pub_err.to_string(),
+                    };
+                    self.record_block(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "seam_s7_publish",
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        } else if self.require_seam_s7_publisher {
+            let err = FederationError::SeamS7PublicationFailed {
+                reason: "strict Seam S7 mode enabled but no SeamS7AuthorityPublisher configured"
+                    .into(),
+            };
+            self.record_block(
+                store,
+                &correlation_id,
+                intent_digest,
+                policy.policy_digest,
+                "seam_s7_publish",
+                err.error_code(),
+                &err.to_string(),
+            )
+            .await;
+            return Err(err);
+        }
 
         // Layer 5: Execution dispatch.
         let exec_output = executor
