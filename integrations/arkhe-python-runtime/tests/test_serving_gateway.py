@@ -5135,8 +5135,123 @@ def test_upstream_vllm_ollama_vision_and_observability_enforce_f01_strict_json_a
     asyncio.run(_run())
 
 
+def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None:
+    """Teste consumidor fail-closed: rejeita chaves JSON duplicadas exatas e colisões NFC no gateway."""
+    from arkhe_serving_gateway.contracts import (
+        AsyncInferenceJobRequest,
+        ChatMessage,
+        QueueUnavailableError,
+        ServingBackend,
+        ServingStreamRequest,
+    )
+    from arkhe_serving_gateway.gateway import RedisJobQueue, _loads_strict_json
+
+    # 1. _loads_strict_json rejeita chaves duplicadas exatas, aninhadas, colisões NFC e bytes com duplicata.
+    assert _loads_strict_json(b'{"ok": 1.5}') == {"ok": 1.5}
+    for bad_payload in (
+        '{"a": 1, "a": 2}',
+        '{"outer": {"k": 1, "k": 2}}',
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        b'{"a": 1, "a": 2}',
+        b'{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+    ):
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            _loads_strict_json(bad_payload)
+
+    image_sha256 = "b" * 64
+
+    class _FakeLineResponse:
+        def __init__(self, lines: list[str]) -> None:
+            self._lines = lines
+
+        async def aiter_lines(self) -> AsyncIterator[str]:
+            for line in self._lines:
+                yield line
+
+    class _FakeDuplicateRedis:
+        def __init__(self, *, idem_value: str | bytes, job_value: str | bytes) -> None:
+            self._idem_value = idem_value
+            self._job_value = job_value
+
+        async def set(self, _key: str, _value: str, **_kwargs: Any) -> bool:
+            return False
+
+        async def get(self, key: str) -> str | bytes:
+            if ":idem:" in key:
+                return self._idem_value
+            return self._job_value
+
+    async def _run() -> None:
+        # 2. _iter_vllm_tokens rejeita chunk SSE com chave duplicada ou colisão NFC.
+        for bad_sse in (
+            'data: {"choices": [{"delta": {"content": "ok", "content": "evil"}}]}',
+            'data: {"caf\\u00e9": 1, "cafe\\u0301": 2, "choices": []}',
+        ):
+            resp = _FakeLineResponse([bad_sse])
+            with pytest.raises(UpstreamServingError) as vllm_exc:
+                async for _ in UpstreamInferenceProxy._iter_vllm_tokens(resp):  # type: ignore[arg-type]
+                    pass
+            assert vllm_exc.value.error_code == "vllm_malformed_chunk"
+            assert isinstance(vllm_exc.value.__cause__, ValueError)
+
+        # 3. _iter_ollama_tokens rejeita chunk NDJSON com chave duplicada.
+        ollama_resp = _FakeLineResponse(
+            ['{"message": {"content": "ok"}, "done": false, "done": true}']
+        )
+        with pytest.raises(UpstreamServingError) as ollama_exc:
+            async for _ in UpstreamInferenceProxy._iter_ollama_tokens(ollama_resp):  # type: ignore[arg-type]
+                pass
+        assert ollama_exc.value.error_code == "ollama_malformed_chunk"
+        assert isinstance(ollama_exc.value.__cause__, ValueError)
+
+        # 4. _parse_grounded_regions rejeita payload de visão com chave duplicada.
+        dup_vision_json = (
+            '{"extracted_text": "doc", "extracted_text": "forged", '
+            '"regions": [{"region_id": "r1", "label": "text", "text": "doc", '
+            '"bbox": [0.0, 0.0, 1.0, 1.0], "confidence": 0.9}]}'
+        )
+        with pytest.raises(UpstreamServingError) as vision_exc:
+            UpstreamInferenceProxy._parse_grounded_regions(
+                dup_vision_json,
+                image_sha256=image_sha256,
+            )
+        assert vision_exc.value.error_code == "vision_malformed_response"
+
+        # 5. RedisJobQueue.enqueue e RedisJobQueue.get rejeitam registros Redis com chave duplicada.
+        fake_redis = _FakeDuplicateRedis(
+            idem_value=(
+                '{"tenant_id": "tenant-a", "tenant_id": "tenant-b", '
+                '"job_id": "job-1", "payload_sha256": "' + "a" * 64 + '"}'
+            ),
+            job_value=(
+                '{"job_id": "job-1", "queue_name": "default", "status": "queued", '
+                '"status": "completed", "backend": "vllm", "model": "qwen2.5", '
+                '"tenant_id": "tenant-a"}'
+            ),
+        )
+        queue = RedisJobQueue("redis://localhost:6379/0", redis_client=fake_redis)
+        job_req = AsyncInferenceJobRequest(
+            request=ServingStreamRequest(
+                tenant_id="tenant-a",
+                model="qwen2.5",
+                backend=ServingBackend.VLLM,
+                messages=[ChatMessage(role="user", content="teste")],
+            ),
+            idempotency_key="idem-dup-01",
+        )
+        with pytest.raises(QueueUnavailableError) as enqueue_exc:
+            await queue.enqueue(job_req)
+        assert enqueue_exc.value.error_code == "redis_enqueue_failed"
+        assert isinstance(enqueue_exc.value.__cause__, ValueError)
+
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            await queue.get("job-1")
+
+    asyncio.run(_run())
+
+
 def test_serving_gateway_ast_forbids_permissive_json_calls() -> None:
-    """Guarda AST estática: proíbe `json.loads` sem `parse_constant`/`object_pairs_hook` e `json.dumps` sem `allow_nan=False`."""
+    """Guarda AST estática: proíbe `json.loads` sem `parse_constant` e `object_pairs_hook`, e `json.dumps` sem `allow_nan=False`."""
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "arkhe_serving_gateway"
     py_files = sorted(pkg_dir.rglob("*.py"))
     assert py_files, f"Nenhum arquivo Python encontrado em {pkg_dir}"
@@ -5224,101 +5339,3 @@ def test_serving_gateway_ast_forbids_permissive_json_calls() -> None:
         "Chamadas JSON permissivas proibidas (F0.1) em arkhe_serving_gateway:\n"
         + "\n".join(violations)
     )
-
-
-def test_serving_gateway_rejects_duplicate_and_nfc_colliding_json_keys() -> None:
-    """Teste consumidor fail-closed: rejeita chaves duplicadas e colisões Unicode NFC em JSON do gateway."""
-    from arkhe_serving_gateway.contracts import QueueUnavailableError
-    from arkhe_serving_gateway.gateway import _loads_strict_json
-
-    async def _run() -> None:
-        # 1. _loads_strict_json rejeita duplicatas (topo e aninhadas) e colisões Unicode NFC (str e bytes).
-        duplicate_payloads: tuple[str | bytes, ...] = (
-            '{"tenant_id": "tenant-a", "tenant_id": "tenant-b"}',
-            '{"outer": {"status": "queued", "status": "completed"}}',
-            '{"caf\u00e9": 1, "cafe\u0301": 2}',
-            '{"nested": {"caf\u00e9": "a", "cafe\u0301": "b"}}'.encode(),
-        )
-        for bad_payload in duplicate_payloads:
-            with pytest.raises(ValueError, match="FAIL_CLOSED"):
-                _loads_strict_json(bad_payload)
-
-        valid = _loads_strict_json('{"caf\u00e9": 1, "ok": true}')
-        assert valid == {"caf\u00e9": 1, "ok": True}
-
-        # 2. RedisJobQueue.enqueue (metadados de idempotência) e RedisJobQueue.get rejeitam duplicatas/NFC.
-        class _StubRedisClient:
-            def __init__(self, store: dict[str, str]) -> None:
-                self._store = store
-
-            async def set(
-                self,
-                key: str,
-                value: str,
-                *,
-                nx: bool = False,
-                ex: int | None = None,
-            ) -> bool:
-                if nx and key in self._store:
-                    return False
-                self._store[key] = value
-                return True
-
-            async def get(self, key: str) -> str | None:
-                return self._store.get(key)
-
-            async def rpush(self, key: str, value: str) -> int:
-                return 1
-
-            async def delete(self, key: str) -> int:
-                self._store.pop(key, None)
-                return 1
-
-        req = AsyncInferenceJobRequest(
-            idempotency_key="idem-dup-check",
-            request=ServingStreamRequest(
-                tenant_id="tenant-dup",
-                model="arkhe-10m",
-                backend=ServingBackend.VLLM,
-                prompt="teste estrito",
-            ),
-        )
-        idem_key = "arkhe:serving:job:idem:tenant-dup:idem-dup-check"
-        for bad_idem in (
-            '{"tenant_id": "tenant-dup", "tenant_id": "tenant-evil", "job_id": "job-1", "payload_sha256": "abc"}',
-            '{"tenant_id": "tenant-dup", "caf\u00e9": 1, "cafe\u0301": 2, "job_id": "job-1", "payload_sha256": "abc"}',
-        ):
-            queue = RedisJobQueue(
-                "redis://localhost:6379/0",
-                redis_client=_StubRedisClient({idem_key: bad_idem}),
-            )
-            with pytest.raises(QueueUnavailableError) as enqueue_exc:
-                await queue.enqueue(req)
-            assert enqueue_exc.value.error_code == "redis_enqueue_failed"
-
-        job_key = "arkhe:serving:job:job-dup-1"
-        for bad_record in (
-            '{"job_id": "job-dup-1", "status": "queued", "status": "completed"}',
-            '{"job_id": "job-dup-1", "caf\u00e9": 1, "cafe\u0301": 2}',
-        ):
-            queue = RedisJobQueue(
-                "redis://localhost:6379/0",
-                redis_client=_StubRedisClient({job_key: bad_record}),
-            )
-            with pytest.raises(ValueError, match="FAIL_CLOSED"):
-                await queue.get("job-dup-1")
-
-        # 3. _parse_grounded_regions rejeita payload visual com chave duplicada ou colisão NFC.
-        image_sha256 = "a" * 64
-        for bad_vision in (
-            '{"extracted_text": "ok", "extracted_text": "evil", "regions": []}',
-            '{"extracted_text": "ok", "caf\u00e9": 1, "cafe\u0301": 2, "regions": []}',
-        ):
-            with pytest.raises(UpstreamServingError) as vision_exc:
-                UpstreamInferenceProxy._parse_grounded_regions(
-                    bad_vision,
-                    image_sha256=image_sha256,
-                )
-            assert vision_exc.value.error_code == "vision_malformed_response"
-
-    asyncio.run(_run())
