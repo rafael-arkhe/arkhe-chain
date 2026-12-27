@@ -1,6 +1,8 @@
 """Failure-oriented delivery/reconciliation tests, using an in-memory REST double."""
 
+import ast
 import io
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -10,11 +12,17 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import deliver_write
+import promote
+import sandbox_tools
+import validation_report
 from deliver_write import deliver
 from sandbox_tools import Sandbox
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
 
 
 class Org:
@@ -124,6 +132,276 @@ class DeliveryTests(unittest.TestCase):
     def test_reconciliation_is_read_only(self):
         self.assertEqual(deliver(self.org, self.payload, True), "not_issued")
         self.assertEqual((self.org.posts, self.org.patches), (0, 0))
+
+    def test_salesforce_scripts_enforce_f01_strict_json(self):
+        test_salesforce_scripts_enforce_f01_strict_json()
+
+
+def _find_permissive_json_calls(script_path: Path, allowed_functions: set[str]) -> list[str]:
+    """Retorna chamadas `json.loads`/`json.dumps`/`json.load`/`json.dump` fora das funções permitidas."""
+    tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+    violations: list[str] = []
+
+    def _visit(node: ast.AST, current_fn: str | None) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.iter_child_nodes(node):
+                _visit(child, node.name)
+            return
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if (
+                isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "json"
+                and node.func.attr in {"loads", "dumps", "load", "dump"}
+                and current_fn not in allowed_functions
+            ):
+                violations.append(
+                    f"{script_path.name}:{node.lineno} json.{node.func.attr} in {current_fn or '<module>'}"
+                )
+        for child in ast.iter_child_nodes(node):
+            _visit(child, current_fn)
+
+    _visit(tree, None)
+    return violations
+
+
+def test_salesforce_scripts_enforce_f01_strict_json():
+    """Garante que os 4 scripts Salesforce aplicam JSON estrito F0.1 em entrega, transporte e evidência."""
+    tc = unittest.TestCase()
+
+    # 1. Contrato direto de strict_json_loads / strict_json_dumps
+    for bad_raw in (
+        '{"a": 1, "a": 2}',
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        '{"v": NaN}',
+        '{"v": Infinity}',
+        '{"v": -Infinity}',
+        b"\xff",
+    ):
+        with tc.assertRaises(ValueError):
+            sandbox_tools.strict_json_loads(bad_raw)
+
+    for bad_obj in (
+        {"v": float("nan")},
+        {"v": float("inf")},
+        {"v": float("-inf")},
+        {"caf\u00e9": 1, "cafe\u0301": 2},
+    ):
+        with tc.assertRaises(ValueError):
+            sandbox_tools.strict_json_dumps(bad_obj)
+
+    tc.assertEqual(sandbox_tools.strict_json_loads(b'{"ok": true}'), {"ok": True})
+    tc.assertEqual(sandbox_tools.strict_json_dumps({"ok": True}), '{"ok": true}')
+
+    # 2. Transporte (sandbox_tools.Sandbox)
+    bad_display = SimpleNamespace(
+        returncode=0,
+        stdout='{"result": {"instanceUrl": "https://fixture.invalid", "accessToken": "tok", "accessToken": "tok2"}}',
+    )
+    with (
+        patch.object(sandbox_tools.shutil, "which", return_value="/usr/bin/sf"),
+        patch.object(sandbox_tools.subprocess, "run", return_value=bad_display),
+        patch.object(
+            sandbox_tools.Sandbox,
+            "query",
+            return_value=[{"Id": "00D000000000001AAA", "IsSandbox": True}],
+        ),
+    ):
+        with tc.assertRaises(ValueError):
+            sandbox_tools.Sandbox("qa-sandbox")
+
+    sandbox = sandbox_tools.Sandbox.__new__(sandbox_tools.Sandbox)
+    sandbox.url = "https://fixture.invalid"
+    sandbox.token = "private-token"
+
+    with patch.object(sandbox_tools.urllib.request, "urlopen") as mock_urlopen:
+        with tc.assertRaises(ValueError):
+            sandbox.request("POST", "sobjects/Lead", {"score": float("nan")})
+        mock_urlopen.assert_not_called()
+
+    class _BadJsonResponse:
+        status = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self):
+            return b'{"done": true, "done": false}'
+
+    with patch.object(sandbox_tools.urllib.request, "urlopen", return_value=_BadJsonResponse()):
+        with tc.assertRaises(ValueError):
+            sandbox.request("GET", "query?q=SELECT+Id+FROM+Lead")
+
+    err_headers = Message()
+    bad_http_error = urllib.error.HTTPError(
+        "https://fixture.invalid",
+        400,
+        "denied",
+        err_headers,
+        io.BytesIO(b'{"error": NaN}'),
+    )
+    with patch.object(sandbox_tools.urllib.request, "urlopen", side_effect=bad_http_error):
+        with tc.assertRaises(ValueError):
+            sandbox.request("PATCH", "sobjects/Lead/fixture", {"LeadSource": "Web"})
+
+    # 3. Entrega (deliver_write.py)
+    bad_rust_proc = SimpleNamespace(
+        returncode=0,
+        stdout='{"Event_Id__c": "evt-1", "Event_Id__c": "evt-2"}',
+    )
+    with patch.object(deliver_write.subprocess, "run", return_value=bad_rust_proc):
+        with tc.assertRaises(ValueError):
+            deliver_write.rust(
+                Path("/bin/true"),
+                Path("intent.json"),
+                Path("policy.json"),
+                "00D000000000001AAA",
+            )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-sf-strict-") as tmp:
+        tmp_path = Path(tmp)
+        fake_bin = tmp_path / "bridge"
+        fake_bin.write_text("", encoding="utf-8")
+        policy_file = tmp_path / "policy.json"
+        policy_file.write_text('{"ok": true}', encoding="utf-8")
+        bad_intent = tmp_path / "intent.json"
+        bad_intent.write_text('{"event": "a", "event": "b"}', encoding="utf-8")
+        journal_file = tmp_path / "journal.sqlite"
+
+        fake_sandbox = SimpleNamespace(org_id="00D000000000001AAA")
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "deliver_write.py",
+                    "--org",
+                    "qa-sandbox",
+                    "--intent",
+                    str(bad_intent),
+                    "--policy",
+                    str(policy_file),
+                    "--bridge-bin",
+                    str(fake_bin),
+                    "--journal",
+                    str(journal_file),
+                ],
+            ),
+            patch.object(deliver_write, "Sandbox", return_value=fake_sandbox),
+            patch.object(deliver_write, "rust", return_value=None),
+        ):
+            with tc.assertRaises(ValueError):
+                deliver_write.main()
+        tc.assertFalse(journal_file.exists())
+
+    # 4. Promoção e emissão de evidência (promote.py)
+    with tempfile.TemporaryDirectory(prefix="arkhe-sf-promote-") as tmp:
+        tmp_path = Path(tmp)
+        (tmp_path / "force-app").mkdir()
+        (tmp_path / "scripts").mkdir()
+        fake_promote_file = tmp_path / "scripts" / "promote.py"
+        fake_target = SimpleNamespace(sf="/usr/bin/sf", org_id="00D000000000001AAA")
+
+        bad_sf_out = SimpleNamespace(returncode=0, stdout='{"result": {"id": "1", "id": "2"}}')
+        with (
+            patch.object(promote, "__file__", str(fake_promote_file)),
+            patch.object(
+                sys,
+                "argv",
+                ["promote.py", "--org", "qa-sandbox", "--environment", "integration-qa"],
+            ),
+            patch.object(promote, "Sandbox", return_value=fake_target),
+            patch.object(promote.subprocess, "run", return_value=bad_sf_out),
+        ):
+            with tc.assertRaises(SystemExit) as ctx:
+                promote.main()
+            tc.assertIn("No JSON for backup", str(ctx.exception))
+        tc.assertFalse((tmp_path / "evidence" / "backup.json").exists())
+
+        ok_sf_out = SimpleNamespace(returncode=0, stdout='{"result": {"id": "0Af000000000001"}}')
+        with (
+            patch.object(promote, "__file__", str(fake_promote_file)),
+            patch.object(
+                sys,
+                "argv",
+                ["promote.py", "--org", "qa-sandbox", "--environment", "integration-qa"],
+            ),
+            patch.object(promote, "Sandbox", return_value=fake_target),
+            patch.object(promote.subprocess, "run", return_value=ok_sf_out),
+            patch.object(promote, "assess", return_value={"passed": True, "score": float("nan")}),
+        ):
+            with tc.assertRaises(ValueError):
+                promote.main()
+        tc.assertFalse((tmp_path / "evidence" / "coverage-assessment.json").exists())
+
+    # 5. Validação de sandbox e emissão de evidência (validate-sandbox.py)
+    validate_script = SCRIPTS_DIR / "validate-sandbox.py"
+    with tempfile.TemporaryDirectory(prefix="arkhe-sf-validate-") as tmp:
+        tmp_path = Path(tmp)
+        evidence_path = tmp_path / "evidence" / "validation.json"
+        fake_sandbox = SimpleNamespace(sf="/usr/bin/sf", org_id="00D000000000001AAA")
+
+        bad_deploy_out = SimpleNamespace(
+            returncode=0, stdout='{"result": {"done": true, "score": NaN}}'
+        )
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    str(validate_script),
+                    "--org",
+                    "qa-sandbox",
+                    "--evidence",
+                    str(evidence_path),
+                ],
+            ),
+            patch.object(sandbox_tools, "Sandbox", return_value=fake_sandbox),
+            patch("subprocess.run", return_value=bad_deploy_out),
+        ):
+            with tc.assertRaises(SystemExit) as ctx:
+                runpy.run_path(str(validate_script), run_name="__main__")
+            tc.assertIn("CLI did not return deployment JSON", str(ctx.exception))
+        tc.assertFalse(evidence_path.exists())
+
+        ok_deploy_out = SimpleNamespace(returncode=0, stdout='{"result": {"done": true}}')
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    str(validate_script),
+                    "--org",
+                    "qa-sandbox",
+                    "--evidence",
+                    str(evidence_path),
+                ],
+            ),
+            patch.object(sandbox_tools, "Sandbox", return_value=fake_sandbox),
+            patch("subprocess.run", return_value=ok_deploy_out),
+            patch.object(
+                validation_report,
+                "assess",
+                return_value={"passed": True, "coverage": float("nan")},
+            ),
+        ):
+            with tc.assertRaises(ValueError):
+                runpy.run_path(str(validate_script), run_name="__main__")
+        tc.assertFalse(evidence_path.exists())
+
+    # 6. Guarda estrutural AST: zero json.loads/json.dumps permissivos nos 4 scripts
+    violations: list[str] = []
+    violations.extend(
+        _find_permissive_json_calls(
+            SCRIPTS_DIR / "sandbox_tools.py", {"strict_json_loads", "strict_json_dumps"}
+        )
+    )
+    for script_name in ("deliver_write.py", "promote.py", "validate-sandbox.py"):
+        violations.extend(_find_permissive_json_calls(SCRIPTS_DIR / script_name, set()))
+    tc.assertEqual(violations, [], f"Permissive json calls found: {violations}")
 
 
 class _FakeResponse:
