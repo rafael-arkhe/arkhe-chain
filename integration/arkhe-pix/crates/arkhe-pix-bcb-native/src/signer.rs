@@ -303,7 +303,14 @@ pub mod aws_kms {
             let endpoint_url = config
                 .endpoint_url
                 .unwrap_or_else(|| format!("https://kms.{}.amazonaws.com", config.region));
-            if !endpoint_url.starts_with("https://") {
+            let validated_uri = arkhe_core::egress::validate_ureq_endpoint(&endpoint_url, true)
+                .map_err(|err| {
+                    SignerError::BackendError(format!("AWS KMS endpoint_url rejected: {err}"))
+                })?;
+            if !validated_uri
+                .scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+            {
                 return Err(SignerError::BackendError(
                     "AWS KMS endpoint_url must use https://".into(),
                 ));
@@ -337,11 +344,13 @@ pub mod aws_kms {
                 .tls_config(tls)
                 .timeout_global(Some(config.timeout))
                 .max_redirects(0)
+                .max_redirects_will_error(true)
                 .http_status_as_error(false)
+                .proxy(None)
                 .build();
 
             Ok(Self {
-                agent: Agent::new_with_config(agent_config),
+                agent: arkhe_core::egress::build_hardened_ureq_agent(agent_config, true),
                 region: config.region,
                 access_key_id: config.access_key_id,
                 secret_access_key: config.secret_access_key,
@@ -656,6 +665,12 @@ pub mod remote {
             let transport = match config.endpoint {
                 RemoteSignerEndpoint::Url(url) => {
                     let is_https = super::validate_remote_signer_url(&url)?;
+                    let _ =
+                        arkhe_core::egress::validate_ureq_endpoint(&url, true).map_err(|err| {
+                            SignerError::BackendError(format!(
+                                "remote signer URL rejected by egress policy: {err}"
+                            ))
+                        })?;
                     if is_https {
                         let ca_pem = config.server_ca_certs_pem.ok_or_else(|| {
                             SignerError::BackendError(
@@ -693,21 +708,31 @@ pub mod remote {
                             .tls_config(tls)
                             .timeout_global(Some(config.timeout))
                             .max_redirects(0)
+                            .max_redirects_will_error(true)
                             .http_status_as_error(false)
+                            .proxy(None)
                             .build();
 
                         RemoteTransport::Http {
-                            agent: Agent::new_with_config(agent_config),
+                            agent: arkhe_core::egress::build_hardened_ureq_agent(
+                                agent_config,
+                                true,
+                            ),
                             url,
                         }
                     } else {
                         let agent_config = Agent::config_builder()
                             .timeout_global(Some(config.timeout))
                             .max_redirects(0)
+                            .max_redirects_will_error(true)
                             .http_status_as_error(false)
+                            .proxy(None)
                             .build();
                         RemoteTransport::Http {
-                            agent: Agent::new_with_config(agent_config),
+                            agent: arkhe_core::egress::build_hardened_ureq_agent(
+                                agent_config,
+                                true,
+                            ),
                             url,
                         }
                     }

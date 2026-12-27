@@ -831,6 +831,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "ureq 3.6.0",
 ]
 
 [[package]]
@@ -1975,6 +1976,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "unicode-normalization",
+ "ureq 3.6.0",
  "url",
  "xgrammar",
 ]

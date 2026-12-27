@@ -22,6 +22,8 @@ pub const DEFAULT_SIDECAR_TIMEOUT_MS: u64 = 250;
 pub const DEFAULT_SIDECAR_CONNECT_TIMEOUT_MS: u64 = 2_000;
 /// Teto máximo de bytes aceitos na resposta JSON do sidecar cognitivo (256 KiB).
 pub const MAX_ADVISORY_RESPONSE_BYTES: usize = 256 * 1024;
+/// Alias legado para o teto máximo (256 KiB) do corpo JSON retornado pelo sidecar cognitivo.
+pub const MAX_SIDECAR_RESPONSE_BYTES: usize = MAX_ADVISORY_RESPONSE_BYTES;
 pub const ADVISORY_HMAC_HEADER: &str = "x-arkhe-signature";
 pub const ADVISORY_TIMESTAMP_HEADER: &str = "x-arkhe-timestamp";
 
@@ -259,10 +261,7 @@ pub struct CognitiveAdvisoryClient {
 
 fn build_sidecar_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
     let connect_timeout = timeout.min(Duration::from_millis(DEFAULT_SIDECAR_CONNECT_TIMEOUT_MS));
-    reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
+    arkhe_core::egress::hardened_http_client_builder(timeout, connect_timeout, true)
         .no_proxy()
         .dns_resolver(std::sync::Arc::new(
             arkhe_core::egress::SafeEgressResolver::new(true),
@@ -409,11 +408,23 @@ impl CognitiveAdvisoryClient {
             );
         }
 
-        let payload: SidecarAdvisoryPayload =
-            match read_bounded_advisory_json(response, MAX_ADVISORY_RESPONSE_BYTES).await {
-                Ok(parsed) => parsed,
-                Err(reason) => return deterministic_fallback(telemetry, reason),
-            };
+        let body = match arkhe_runtime_client::http_egress::read_http_body_bounded(
+            response,
+            MAX_ADVISORY_RESPONSE_BYTES,
+            "cognitive_advisory",
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) if err.contains("exceeds maximum size limit") => {
+                return deterministic_fallback(telemetry, "sidecar_response_too_large");
+            }
+            Err(_) => return deterministic_fallback(telemetry, "sidecar_schema_rejected"),
+        };
+        let payload: SidecarAdvisoryPayload = match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => return deterministic_fallback(telemetry, "sidecar_schema_rejected"),
+        };
 
         if payload.schema_version != ADVISORY_SCHEMA_VERSION {
             return deterministic_fallback(telemetry, "sidecar_schema_mismatch");
@@ -610,29 +621,6 @@ fn validate_sidecar_base_url(raw: &str) -> Result<url::Url, &'static str> {
     Ok(parsed)
 }
 
-async fn read_bounded_advisory_json(
-    mut response: reqwest::Response,
-    max_bytes: usize,
-) -> Result<SidecarAdvisoryPayload, &'static str> {
-    if let Some(len) = response.content_length() {
-        if len > max_bytes as u64 {
-            return Err("sidecar_response_too_large");
-        }
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "sidecar_schema_rejected")?
-    {
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            return Err("sidecar_response_too_large");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).map_err(|_| "sidecar_schema_rejected")
-}
-
 /// Deterministic Rust fallback policy used whenever the Python advisory sidecar
 /// is disabled, offline, slow, or returns an invalid/vetoed proposal.
 pub fn deterministic_fallback(
@@ -812,30 +800,39 @@ mod tests {
 
     #[tokio::test]
     async fn test_sidecar_rejects_userinfo_ssrf_and_oversized_response() {
-        for malicious_url in [
+        // 1. URLs com userinfo malicioso, query/fragment ou destinos SSRF não-loopback devem ser
+        //    rejeitadas antes de qualquer chamada de rede.
+        for forbidden_url in [
             "http://127.0.0.1@169.254.169.254/latest/meta-data/",
             "http://127.0.0.1:80@169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:80@169.254.169.254",
             "http://[::1]@169.254.169.254/latest/meta-data/",
+            "http://localhost:80@10.0.0.1",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1@evil.example",
+            "http://169.254.169.254",
+            "http://metadata.google.internal",
+            "http://127.0.0.1:8080\r\nX-Injected: 1",
             "http://127.0.0.1:8080/?injected=1",
             "http://127.0.0.1:8080/#frag",
         ] {
             let client = CognitiveAdvisoryClient::try_new(CognitiveAdvisoryConfig {
-                base_url: Some(malicious_url.to_string()),
-                timeout: Duration::from_millis(500),
+                base_url: Some(forbidden_url.to_string()),
+                timeout: Duration::from_secs(1),
                 hmac_secret: None,
             })
             .expect("construir CognitiveAdvisoryClient");
-
             let decision = client.advise(&nominal_telemetry(), None).await;
             assert_eq!(
                 decision.source,
                 AdvisorySource::DeterministicFallback {
                     reason: "non_loopback_sidecar_rejected".to_string(),
                 },
-                "URL maliciosa {malicious_url} deve ser rejeitada antes de qualquer conexão"
+                "sidecar deve rejeitar URL SSRF/userinfo {forbidden_url}"
             );
         }
 
+        // 2. Resposta válida porém acima do teto (256 KiB) deve falhar fechado sem alocar corpo ilimitado.
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind oversized sidecar");
@@ -873,12 +870,13 @@ mod tests {
             hmac_secret: None,
         })
         .expect("construir CognitiveAdvisoryClient");
-
         let decision = client.advise(&nominal_telemetry(), None).await;
-        assert!(
-            matches!(decision.source, AdvisorySource::DeterministicFallback { .. }),
-            "resposta acima de MAX_ADVISORY_RESPONSE_BYTES ({MAX_ADVISORY_RESPONSE_BYTES} B) deve disparar DeterministicFallback, obteve {:?}",
-            decision.source
+        assert_eq!(
+            decision.source,
+            AdvisorySource::DeterministicFallback {
+                reason: "sidecar_response_too_large".to_string()
+            },
+            "resposta acima de MAX_ADVISORY_RESPONSE_BYTES ({MAX_ADVISORY_RESPONSE_BYTES} B) deve acionar fallback determinístico"
         );
 
         oversized_server.abort();
