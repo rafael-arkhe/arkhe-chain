@@ -7,8 +7,10 @@ pub use arkhe_ethercat_types::{actuators, barrier, cia402, ipc, sdo, telemetry};
 
 pub mod daemon;
 pub mod master;
+pub mod mcap_ros2;
 pub mod ring;
 pub mod safety_mcu;
+pub mod sim_harness;
 
 pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
@@ -32,6 +34,10 @@ pub use ipc::{
     PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use master::{EtherCatMaster, MasterError};
+pub use mcap_ros2::{
+    read_telemetry_frame_from_seqlock, BoundedReadOnlyRos2Bridge, InMemoryRos2ReadOnlySink,
+    McapEpisodeReader, McapEpisodeWriter,
+};
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use ring::InMemoryRedundantRing;
 pub use ring::{
@@ -51,8 +57,20 @@ pub use safety_mcu::{
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
+#[cfg(feature = "mujoco-bridge")]
+pub use sim_harness::MujocoMjcfBackend;
+pub use sim_harness::{
+    Deterministic33DofBackend, DomainRandomizationConfig, GroundContactState, IntegratorKind,
+    JointPhysicsState33Dof, PhysicsBackend33Dof, SimBackendError, SimStepTelemetry,
+    SimToRealHarness, SimToRealVerdict, CONTROL_BUDGET_P99_NS, DEFAULT_MJCF_MODEL_PATH,
+    DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_SIM_DT_S,
+};
 pub use telemetry::{
-    BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState, TelemetrySeqlock,
-    EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
+    BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter, McapChannelSchema,
+    McapReplayError, McapReplaySummary, NonBlockingBusMailbox, ReadOnlyRos2Bridge,
+    RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError, Ros2BridgeMetrics,
+    Ros2PublishedMessage, Ros2ReadOnlySink, RtTelemetryState, TelemetrySeqlock,
+    DEFAULT_FOXGLOVE_SCHEMA_NAME, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EVIDENCE_RING_CAPACITY,
+    MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
     NOMINAL_CYCLE_PERIOD_US,
 };

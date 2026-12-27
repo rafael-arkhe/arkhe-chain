@@ -7,6 +7,7 @@ use arkhe_safety_core::WatchdogStage;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use thiserror::Error;
 
 /// Capacidade fixa do buffer circular de evidências de falha de anel (zero alocação no laço RT).
 pub const EVIDENCE_RING_CAPACITY: usize = 64;
@@ -18,7 +19,7 @@ pub const MAX_JITTER_BUDGET_NS: u64 = 100_000;
 pub const MAX_TRANSPORT_KIND_BYTES: usize = 64;
 
 /// Snapshot serializável da telemetria de 33 DOF publicado para o runtime cognitivo.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BusTelemetrySnapshot {
     pub cycle_seq: u64,
     pub transport_mode: TransportMode,
@@ -269,4 +270,268 @@ impl NonBlockingBusMailbox {
     pub fn try_read_telemetry(&self) -> Option<[JointFeedback; DOF_COUNT]> {
         self.latest_telemetry.try_lock().ok().map(|g| *g)
     }
+}
+
+/// Assinatura mágica canônica do container MCAP v0 (`\x89MCAP0\r\n`).
+pub const MCAP_MAGIC: [u8; 8] = [0x89, b'M', b'C', b'A', b'P', 0x30, 0x0d, 0x0a];
+/// Perfil canônico MCAP gravado no cabeçalho para episódios robóticos determinísticos.
+pub const MCAP_PROFILE_ROBOTICS: &str = "arkhe-robotics-mcap-v1";
+/// Tópico canônico MCAP/Foxglove e ROS 2 somente-leitura para quadros de telemetria robótica.
+pub const DEFAULT_FOXGLOVE_TELEMETRY_TOPIC: &str = "/arkhe/robotics/telemetry_frame";
+/// Nome canônico do schema Foxglove/MCAP para [`RoboticsTelemetryFrame`].
+pub const DEFAULT_FOXGLOVE_SCHEMA_NAME: &str = "arkhe.robotics.TelemetryFrame.v1";
+
+/// Quadro canônico de telemetria robótica determinística gravado em MCAP/Foxglove
+/// e exposto em modo estritamente somente-leitura pela ponte ROS 2.
+///
+/// Todos os timestamps são expressos em nanossegundos monotônicos, garantindo
+/// reprodutibilidade offline independente de relógio de parede.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoboticsTelemetryFrame {
+    /// Identificador determinístico do episódio gravado.
+    pub episode_id: String,
+    /// Sequência monotônica de ciclo do mestre EtherCAT (1 kHz).
+    pub cycle_seq: u64,
+    /// Timestamp monotônico de registro do quadro em nanossegundos (`log_time`).
+    pub log_time_ns: u64,
+    /// Timestamp monotônico de publicação na origem em nanossegundos (`publish_time`).
+    pub publish_time_ns: u64,
+    /// Snapshot completo de telemetria de 33 DOF, anéis redundantes e estágio do watchdog.
+    pub snapshot: BusTelemetrySnapshot,
+}
+
+impl RoboticsTelemetryFrame {
+    /// Constrói um quadro determinístico a partir de [`BusTelemetrySnapshot`].
+    pub fn from_snapshot(
+        episode_id: impl Into<String>,
+        log_time_ns: u64,
+        publish_time_ns: u64,
+        snapshot: BusTelemetrySnapshot,
+    ) -> Self {
+        Self {
+            episode_id: episode_id.into(),
+            cycle_seq: snapshot.cycle_seq,
+            log_time_ns,
+            publish_time_ns,
+            snapshot,
+        }
+    }
+
+    /// Materializa um quadro determinístico a partir de [`RtTelemetryState`] fora da thread RT.
+    pub fn from_rt_state(
+        episode_id: impl Into<String>,
+        log_time_ns: u64,
+        publish_time_ns: u64,
+        state: RtTelemetryState,
+    ) -> Self {
+        Self::from_snapshot(
+            episode_id,
+            log_time_ns,
+            publish_time_ns,
+            state.into_snapshot(),
+        )
+    }
+}
+
+/// Definição canônica de schema e canal MCAP/Foxglove para gravação e replay determinístico.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McapChannelSchema {
+    /// Identificador numérico do schema MCAP (`>= 1`).
+    pub schema_id: u16,
+    /// Identificador numérico do canal MCAP (`>= 1`).
+    pub channel_id: u16,
+    /// Nome do tópico MCAP/Foxglove (deve iniciar com `/`).
+    pub topic: String,
+    /// Nome qualificado do schema (ex.: `arkhe.robotics.TelemetryFrame.v1`).
+    pub schema_name: String,
+    /// Codificação da definição de schema (ex.: `jsonschema`).
+    pub schema_encoding: String,
+    /// Codificação das mensagens do canal (ex.: `json`).
+    pub message_encoding: String,
+    /// Definição serializada do schema (JSON Schema compatível com Foxglove Studio).
+    pub schema_data: String,
+}
+
+impl McapChannelSchema {
+    /// Retorna o esquema canônico MCAP/Foxglove para [`RoboticsTelemetryFrame`].
+    pub fn canonical_robotics_telemetry() -> Self {
+        Self {
+            schema_id: 1,
+            channel_id: 1,
+            topic: DEFAULT_FOXGLOVE_TELEMETRY_TOPIC.to_string(),
+            schema_name: DEFAULT_FOXGLOVE_SCHEMA_NAME.to_string(),
+            schema_encoding: "jsonschema".to_string(),
+            message_encoding: "json".to_string(),
+            schema_data: concat!(
+                r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","#,
+                r#""title":"RoboticsTelemetryFrame","type":"object","#,
+                r#""required":["episode_id","cycle_seq","log_time_ns","publish_time_ns","snapshot"],"#,
+                r#""additionalProperties":false,"#,
+                r#""properties":{"#,
+                r#""episode_id":{"type":"string"},"#,
+                r#""cycle_seq":{"type":"integer","minimum":0},"#,
+                r#""log_time_ns":{"type":"integer","minimum":0},"#,
+                r#""publish_time_ns":{"type":"integer","minimum":0},"#,
+                r#""snapshot":{"type":"object"}"#,
+                r#"}}"#
+            )
+            .to_string(),
+        }
+    }
+}
+
+/// Resumo determinístico verificável offline de um episódio MCAP gravado ou reproduzido.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McapReplaySummary {
+    pub episode_id: String,
+    pub topic: String,
+    pub frame_count: u64,
+    pub first_timestamp_ns: u64,
+    pub last_timestamp_ns: u64,
+    pub first_cycle_seq: u64,
+    pub last_cycle_seq: u64,
+    /// Digest BLAKE3 determinístico sobre a sequência canônica de quadros gravados/reproduzidos.
+    pub frames_digest_blake3: [u8; 32],
+    /// Digest BLAKE3 determinístico sobre o fluxo completo de bytes do container MCAP.
+    pub container_digest_blake3: [u8; 32],
+}
+
+/// Erros fail-closed de gravação e replay determinístico MCAP/Foxglove.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum McapReplayError {
+    #[error("assinatura mágica MCAP0 ausente ou inválida")]
+    InvalidMagic,
+    #[error("registro MCAP truncado ou fora dos limites do buffer")]
+    TruncatedRecord,
+    #[error("timestamp não monotônico no episódio MCAP: anterior={previous_ns} ns, atual={current_ns} ns")]
+    NonMonotonicTimestamp { previous_ns: u64, current_ns: u64 },
+    #[error("sequência de ciclo não monotônica no episódio MCAP: anterior={previous_seq}, atual={current_seq}")]
+    NonMonotonicCycleSeq { previous_seq: u64, current_seq: u64 },
+    #[error("canal MCAP desconhecido ou não registrado: channel_id={channel_id}")]
+    UnknownChannel { channel_id: u16 },
+    #[error("inconsistência de integridade CRC32 na seção de dados MCAP: esperado=0x{expected:08x}, calculado=0x{actual:08x}")]
+    ChecksumMismatch { expected: u32, actual: u32 },
+    #[error("contagem de mensagens divergente nas estatísticas MCAP: esperado={expected}, reproduzido={actual}")]
+    MessageCountMismatch { expected: u64, actual: u64 },
+    #[error("falha de serialização/desserialização de quadro MCAP: {0}")]
+    Serialization(String),
+    #[error("falha de E/S ao manipular container MCAP: {0}")]
+    Io(String),
+    #[error(
+        "episódio MCAP vazio: ao menos um quadro é obrigatório para finalização determinística"
+    )]
+    EmptyEpisode,
+    #[error("schema/canal MCAP inválido: {0}")]
+    InvalidSchema(String),
+}
+
+/// Contrato de gravador determinístico de episódios robóticos em formato MCAP/Foxglove.
+pub trait DeterministicMcapWriter {
+    /// Retorna o esquema de canal/tópico associado ao gravador.
+    fn channel_schema(&self) -> &McapChannelSchema;
+
+    /// Grava um quadro de telemetria validando monotonicidade de timestamps e `cycle_seq`.
+    fn record_frame(&mut self, frame: &RoboticsTelemetryFrame) -> Result<(), McapReplayError>;
+
+    /// Finaliza o container MCAP v0 e retorna os bytes válidos junto ao resumo determinístico.
+    fn finish(self) -> Result<(Vec<u8>, McapReplaySummary), McapReplayError>;
+}
+
+/// Contrato de leitor/reprodutor offline determinístico de episódios em formato MCAP/Foxglove.
+pub trait DeterministicMcapReader {
+    /// Valida integridade estrutural, CRC32 e monotonicidade, reproduzindo todos os quadros e o resumo.
+    fn replay_frames(
+        &self,
+    ) -> Result<(Vec<RoboticsTelemetryFrame>, McapReplaySummary), McapReplayError>;
+}
+
+/// Direção estrutural da ponte ROS 2 DDS.
+///
+/// Por construção existe apenas a variante `ReadOnlyObservability`, impedindo qualquer
+/// configuração bidirecional ou canal de escrita de volta aos atuadores e ao laço de 1 kHz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Ros2BridgeDirection {
+    /// Fluxo estritamente unidirecional de observabilidade (EtherCAT/seqlock -> ROS 2 DDS).
+    ReadOnlyObservability,
+}
+
+/// Erros fail-closed da ponte ROS 2 estritamente somente-leitura.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum Ros2BridgeError {
+    #[error("caminho de escrita/comando bloqueado fail-closed na ponte ROS 2 somente-leitura (tópico={topic}): {reason}")]
+    WritePathForbidden { topic: String, reason: String },
+    #[error("tópico ROS 2 inválido: {topic}")]
+    InvalidTopic { topic: String },
+    #[error("capacidade da fila bounded da ponte ROS 2 deve ser maior que zero")]
+    InvalidQueueCapacity,
+    #[error("ponte ROS 2 encerrada")]
+    BridgeClosed,
+}
+
+/// Métricas operacionais da ponte ROS 2 somente-leitura isolada do laço de 1 kHz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ros2BridgeMetrics {
+    /// Quantidade total de quadros aceitos na fila bounded sem bloqueio.
+    pub enqueued_frames: u64,
+    /// Quantidade total de quadros drenados e publicados pelo worker isolado.
+    pub published_frames: u64,
+    /// Quantidade total de quadros descartados sob saturação ou contenção para preservar 1 kHz.
+    pub dropped_frames: u64,
+    /// Quantidade total de tentativas de comando/escrita rejeitadas fail-closed.
+    pub rejected_write_attempts: u64,
+    /// Capacidade máxima fixa da fila bounded de observabilidade.
+    pub queue_capacity: usize,
+}
+
+/// Mensagem publicada pela ponte ROS 2 somente-leitura para consumidores de observabilidade.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ros2PublishedMessage {
+    pub topic: String,
+    pub dds_domain_id: u32,
+    pub frame: RoboticsTelemetryFrame,
+}
+
+/// Coletor de saída estritamente somente-leitura invocado pelo worker isolado da ponte ROS 2.
+pub trait Ros2ReadOnlySink: Send + Sync {
+    /// Publica uma mensagem de telemetria já fora da thread RT de 1 kHz.
+    fn publish_readonly(&self, message: Ros2PublishedMessage);
+}
+
+/// Contrato da ponte opcional ROS 2 DDS estritamente somente-leitura.
+///
+/// Invariantes estruturais:
+/// 1. `direction()` retorna sempre [`Ros2BridgeDirection::ReadOnlyObservability`].
+/// 2. `try_enqueue_telemetry()` nunca bloqueia o produtor de 1 kHz: sob saturação descarta
+///    o quadro e contabiliza `dropped_frames`.
+/// 3. Qualquer tentativa de comando/escrita (`reject_actuator_write`) falha de forma
+///    fail-closed com [`Ros2BridgeError::WritePathForbidden`], sem jamais atingir o caminho
+///    crítico EtherCAT/MCU.
+pub trait ReadOnlyRos2Bridge: Send + Sync {
+    /// Direção imutável da ponte (sempre somente-leitura).
+    fn direction(&self) -> Ros2BridgeDirection {
+        Ros2BridgeDirection::ReadOnlyObservability
+    }
+
+    /// Tópico ROS 2 de observabilidade configurado.
+    fn topic(&self) -> &str;
+
+    /// Identificador do domínio DDS ROS 2 configurado.
+    fn dds_domain_id(&self) -> u32;
+
+    /// Enfileira um quadro de telemetria de forma estritamente não-bloqueante.
+    ///
+    /// Retorna `true` se o quadro foi aceito na fila bounded ou `false` se foi descartado
+    /// por saturação/contenção (incrementando `dropped_frames`).
+    fn try_enqueue_telemetry(&self, frame: RoboticsTelemetryFrame) -> bool;
+
+    /// Retorna snapshot atômico das métricas da ponte (`dropped_frames`, etc.).
+    fn metrics(&self) -> Ros2BridgeMetrics;
+
+    /// Rejeita fail-closed qualquer tentativa de publicar comando/escrita de volta aos atuadores.
+    fn reject_actuator_write(&self, topic: &str, payload: &[u8]) -> Result<(), Ros2BridgeError>;
 }

@@ -43,6 +43,9 @@ from .contracts import (
     DEFAULT_MAX_JSON_BYTES,
     DEFAULT_MAX_JSON_DEPTH,
     OPERATION_ROLES,
+    PRINCIPAL_ALREADY_REGISTERED,
+    PRINCIPAL_ALREADY_REVOKED,
+    PRINCIPAL_REVOKED_REUSE_FORBIDDEN,
     VALID_ROLES,
     AdjudicationError,
     FaultInjectedError,
@@ -245,6 +248,7 @@ class AuthorityTrustStore:
                     public_key_hex=rec["public_key_hex"],
                     roles=rec["roles"],
                     active=rec.get("active", True),
+                    revoked_at_anchor_seq=rec.get("revoked_at_anchor_seq"),
                 )
 
     def register_principal(
@@ -253,8 +257,14 @@ class AuthorityTrustStore:
         public_key_hex: str,
         roles: Iterable[str],
         active: bool = True,
+        revoked_at_anchor_seq: int | None = None,
     ) -> None:
         validate_identifier(principal_id, "principal_id")
+        if principal_id in self._records:
+            existing = self._records[principal_id]
+            if not existing["active"] or existing.get("revoked_at_anchor_seq") is not None:
+                raise IntegrityError(f"{PRINCIPAL_REVOKED_REUSE_FORBIDDEN} ({principal_id})")
+            raise IntegrityError(f"{PRINCIPAL_ALREADY_REGISTERED} ({principal_id})")
         if not isinstance(public_key_hex, str) or not HEX64_RE.match(public_key_hex):
             raise IntegrityError(f"INVALID_ED25519_PUBKEY_HEX ({principal_id})")
         role_set = sorted(set(roles))
@@ -262,6 +272,10 @@ class AuthorityTrustStore:
             raise IntegrityError(f"INVALID_PRINCIPAL_ROLES ({principal_id}: {role_set})")
         if not isinstance(active, bool):
             raise IntegrityError("ACTIVE_FLAG_MUST_BE_BOOL")
+        if revoked_at_anchor_seq is not None and not is_nonneg_int(revoked_at_anchor_seq):
+            raise IntegrityError("INVALID_REVOKED_AT_ANCHOR_SEQ")
+        if active and revoked_at_anchor_seq is not None:
+            raise IntegrityError("ACTIVE_PRINCIPAL_CANNOT_HAVE_REVOKED_AT_ANCHOR_SEQ")
         # Validate point decoding upfront
         try:
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
@@ -272,12 +286,28 @@ class AuthorityTrustStore:
             "public_key_hex": public_key_hex,
             "roles": role_set,
             "active": active,
+            "revoked_at_anchor_seq": revoked_at_anchor_seq,
         }
 
-    def revoke_principal(self, principal_id: str) -> None:
+    def revoke_principal(
+        self,
+        principal_id: str,
+        revoked_at_anchor_seq: int | None = None,
+    ) -> None:
         if principal_id not in self._records:
             raise IntegrityError(f"UNKNOWN_PRINCIPAL ({principal_id})")
-        self._records[principal_id]["active"] = False
+        if revoked_at_anchor_seq is not None and not is_nonneg_int(revoked_at_anchor_seq):
+            raise IntegrityError("INVALID_REVOKED_AT_ANCHOR_SEQ")
+        existing = self._records[principal_id]
+        if not existing["active"] or existing.get("revoked_at_anchor_seq") is not None:
+            raise IntegrityError(f"{PRINCIPAL_ALREADY_REVOKED} ({principal_id})")
+        self._records[principal_id] = {
+            "principal_id": existing["principal_id"],
+            "public_key_hex": existing["public_key_hex"],
+            "roles": list(existing["roles"]),
+            "active": False,
+            "revoked_at_anchor_seq": revoked_at_anchor_seq,
+        }
 
     def to_dict(self) -> dict:
         return {
@@ -286,8 +316,41 @@ class AuthorityTrustStore:
             "principals": {k: dict(v) for k, v in sorted(self._records.items())},
         }
 
+    def to_dict_at_epoch(self, anchor_seq: int) -> dict:
+        """Reconstrói o snapshot determinístico do trust store na época histórica informada."""
+        if not is_nonneg_int(anchor_seq):
+            raise IntegrityError(f"INVALID_ANCHOR_SEQ ({anchor_seq!r})")
+        principals_at_epoch: dict[str, dict] = {}
+        for k, rec in sorted(self._records.items()):
+            revoked_seq = rec.get("revoked_at_anchor_seq")
+            if not rec["active"] and revoked_seq is not None and anchor_seq < revoked_seq:
+                principals_at_epoch[k] = {
+                    "principal_id": rec["principal_id"],
+                    "public_key_hex": rec["public_key_hex"],
+                    "roles": list(rec["roles"]),
+                    "active": True,
+                    "revoked_at_anchor_seq": None,
+                }
+            else:
+                principals_at_epoch[k] = {
+                    "principal_id": rec["principal_id"],
+                    "public_key_hex": rec["public_key_hex"],
+                    "roles": list(rec["roles"]),
+                    "active": rec["active"],
+                    "revoked_at_anchor_seq": revoked_seq,
+                }
+        return {
+            "schema": "aaca-trust-store-v0.6.16",
+            "authority_scope": AUTHORITY_SCOPE,
+            "principals": principals_at_epoch,
+        }
+
     def trust_store_digest(self) -> str:
         return sha256_json(self.to_dict())
+
+    def trust_store_digest_at_epoch(self, anchor_seq: int) -> str:
+        """Retorna o digest do trust store na época histórica informada."""
+        return sha256_json(self.to_dict_at_epoch(anchor_seq))
 
     def verify_action_signature(
         self,
@@ -298,6 +361,35 @@ class AuthorityTrustStore:
         signed_payload: dict,
         signature_hex: str,
     ) -> None:
+        self.verify_action_signature_at_epoch(
+            operation=operation,
+            principal_id=principal_id,
+            claimed_role=claimed_role,
+            domain_tag=domain_tag,
+            signed_payload=signed_payload,
+            signature_hex=signature_hex,
+            anchor_seq=None,
+        )
+
+    def verify_action_signature_at_epoch(
+        self,
+        operation: str,
+        principal_id: str,
+        claimed_role: str,
+        domain_tag: str,
+        signed_payload: dict,
+        signature_hex: str,
+        anchor_seq: int | None = None,
+    ) -> None:
+        """Verifica assinatura Ed25519 considerando a época de revogação do principal.
+
+        - Quando `anchor_seq is None` (escrita corrente): qualquer principal revogado falha fechado.
+        - Quando `anchor_seq` é fornecido (replay histórico): assinaturas com
+          `anchor_seq < revoked_at_anchor_seq` permanecem válidas; assinaturas com
+          `anchor_seq >= revoked_at_anchor_seq` (ou revogação sem época) falham fechado.
+        """
+        if anchor_seq is not None and not is_nonneg_int(anchor_seq):
+            raise AdjudicationError(f"INVALID_ANCHOR_SEQ ({anchor_seq!r})")
         allowed_roles = OPERATION_ROLES.get(operation)
         if not allowed_roles:
             raise AdjudicationError(f"UNKNOWN_OPERATION ({operation})")
@@ -305,7 +397,9 @@ class AuthorityTrustStore:
             raise AdjudicationError(f"UNKNOWN_PRINCIPAL ({principal_id!r})")
         rec = self._records[principal_id]
         if not rec["active"]:
-            raise AdjudicationError(f"REVOKED_PRINCIPAL ({principal_id})")
+            revoked_seq = rec.get("revoked_at_anchor_seq")
+            if anchor_seq is None or revoked_seq is None or anchor_seq >= revoked_seq:
+                raise AdjudicationError(f"REVOKED_PRINCIPAL ({principal_id})")
         if claimed_role not in allowed_roles or claimed_role not in rec["roles"]:
             raise AdjudicationError(
                 f"UNAUTHORIZED_ROLE ({principal_id} with role={claimed_role!r} cannot {operation})"
