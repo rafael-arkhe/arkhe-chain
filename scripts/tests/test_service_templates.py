@@ -945,6 +945,132 @@ class ServiceTemplatesTests(unittest.TestCase):
             "Job `go-evidence-api` deve estar conectado ao agregador `ci-evidence-gate`",
         )
 
+    def test_external_git_consumer_cargo_metadata_has_no_template_package_name_error(
+        self,
+    ) -> None:
+        """Regressão: `cargo metadata` em consumidor git externo não pode falhar em templates/rust-crate."""
+        cargo_bin = shutil.which("cargo")
+        self.assertIsNotNone(cargo_bin, "Binário `cargo` é obrigatório para este teste consumidor")
+        assert cargo_bin is not None
+
+        git_bin = shutil.which("git")
+        self.assertIsNotNone(git_bin, "Binário `git` é obrigatório para este teste consumidor")
+        assert git_bin is not None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            upstream_repo = tmp_root / "arkhe-chain-mirror"
+            upstream_repo.mkdir()
+
+            # Espelha a estrutura relevante de arkhe-chain: workspace raiz com templates/rust-crate
+            # em `exclude` e um crate mínimo consumível via dependência git.
+            shutil.copytree(RUST_TEMPLATE_DIR, upstream_repo / "templates" / "rust-crate")
+            probe_crate = upstream_repo / "crates" / "probe-dep"
+            (probe_crate / "src").mkdir(parents=True)
+            (probe_crate / "src" / "lib.rs").write_text(
+                "pub fn ping() -> &'static str { \"ok\" }\n",
+                encoding="utf-8",
+            )
+            (probe_crate / "Cargo.toml").write_text(
+                textwrap.dedent(
+                    """\
+                    [package]
+                    name = "probe-dep"
+                    version = "0.1.0"
+                    edition = "2021"
+                    """
+                ),
+                encoding="utf-8",
+            )
+            (upstream_repo / "Cargo.toml").write_text(
+                textwrap.dedent(
+                    """\
+                    [workspace]
+                    resolver = "2"
+                    members = ["crates/probe-dep"]
+                    exclude = ["templates/rust-crate"]
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            for git_cmd in (
+                [git_bin, "init", "-q"],
+                [git_bin, "add", "-A"],
+                [
+                    git_bin,
+                    "-c",
+                    "user.name=Arkhe CI",
+                    "-c",
+                    "user.email=ci@arkhe.local",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "snapshot",
+                ],
+            ):
+                res = subprocess.run(
+                    git_cmd,
+                    cwd=upstream_repo,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"Falha ao preparar repo git: {res.stderr}")
+
+            consumer_dir = tmp_root / "external-consumer"
+            (consumer_dir / "src").mkdir(parents=True)
+            (consumer_dir / "src" / "lib.rs").write_text(
+                "pub fn check() -> &'static str { probe_dep::ping() }\n",
+                encoding="utf-8",
+            )
+            (consumer_dir / "Cargo.toml").write_text(
+                textwrap.dedent(
+                    f"""\
+                    [package]
+                    name = "external-git-consumer"
+                    version = "0.1.0"
+                    edition = "2021"
+
+                    [dependencies]
+                    probe-dep = {{ git = "{upstream_repo.as_uri()}" }}
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            meta = subprocess.run(
+                [cargo_bin, "metadata", "--format-version", "1"],
+                cwd=consumer_dir,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                meta.returncode,
+                0,
+                f"`cargo metadata` em consumidor git externo falhou:\n{meta.stderr}",
+            )
+            self.assertNotIn(
+                "invalid character `{` in package name",
+                meta.stderr,
+                f"Cargo 1.96+ reportou erro de manifesto template ao varrer repo git:\n{meta.stderr}",
+            )
+            self.assertNotIn(
+                "{{project-name}}",
+                meta.stderr,
+                f"Placeholder `{{{{project-name}}}}` vazou na varredura git do Cargo:\n{meta.stderr}",
+            )
+
+        self.assertFalse(
+            (RUST_TEMPLATE_DIR / "Cargo.toml").exists(),
+            "templates/rust-crate/Cargo.toml deve ser renomeado para Cargo.toml.liquid",
+        )
+        self.assertTrue(
+            (RUST_TEMPLATE_DIR / "Cargo.toml.liquid").is_file(),
+            "templates/rust-crate/Cargo.toml.liquid deve existir para compatibilidade com cargo-generate",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
