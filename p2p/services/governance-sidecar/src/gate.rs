@@ -20,6 +20,7 @@ pub enum VerificationOutcome {
 /// Metacognitive profile submitted by a client runtime,
 /// matching `agi_core.metacognition.interrupt.MetacognitiveProfile`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetacognitiveProfile {
     pub metacognitive_accuracy: VerificationOutcome,
     pub error_recovery: VerificationOutcome,
@@ -27,6 +28,7 @@ pub struct MetacognitiveProfile {
 
 /// Interrupt signal produced by `InterruptAuthority`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterruptSignal {
     pub requires_interrupt: bool,
     pub reason: String,
@@ -54,6 +56,7 @@ impl GateAction {
 
 /// Teleological verdict aggregated from discrete MTF constraint outcomes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TeleologicalVerdict {
     pub veto: bool,
     pub reason: String,

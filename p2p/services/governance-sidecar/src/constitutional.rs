@@ -49,6 +49,7 @@ impl ConstitutionalReplayStore for GovernanceReplayJournal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuardrailPolicyDelta {
     pub previous_required_invariants: BTreeSet<String>,
     pub proposed_required_invariants: BTreeSet<String>,
@@ -58,6 +59,7 @@ pub struct GuardrailPolicyDelta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConstitutionalEnvelope {
     pub max_weight_delta_bps: u32,
     pub observed_weight_delta_bps: u32,
@@ -67,6 +69,7 @@ pub struct ConstitutionalEnvelope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConstitutionalValidationEvidence {
     pub update_hash: [u8; 32],
     pub report_hash: [u8; 32],
@@ -77,6 +80,7 @@ pub struct ConstitutionalValidationEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConstitutionalUpdatePackage {
     pub changes_weights: bool,
     pub changes_constitution: bool,

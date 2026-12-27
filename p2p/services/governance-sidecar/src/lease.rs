@@ -155,6 +155,7 @@ struct HumanQuorumVotePayload<'a> {
 
 /// Ed25519 signature submitted by a human operator approving a `SelfImprovementProposal`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HumanQuorumSignature {
     pub operator_id: String,
     pub signature_hex: String,
@@ -216,6 +217,7 @@ struct HumanQuorumCertPayload<'a> {
 /// Sidecar-verified human quorum certificate binding human Ed25519 attestations
 /// to a specific `SelfImprovementProposal`, chain, epoch, scope, and evidence hash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HumanQuorumCertificate {
     pub chain_id: String,
     pub epoch: u64,
