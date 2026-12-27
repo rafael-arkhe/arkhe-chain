@@ -911,7 +911,7 @@
       "ring": "ring-6",
       "repo": "arkhe-chain",
       "surface": "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
-      "zero_trust_boundary": "Evidence Plane & WormGraph",
+      "zero_trust_boundary": "Data Plane HTTP/API",
       "path": "ops/merge_gate/readonly_actiongate.py",
       "symbol": "evaluate_merge_gate",
       "symbol_kind": "function"

@@ -37,7 +37,13 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-import check_stride_threat_models  # noqa: E402
+from check_stride_threat_models import (  # noqa: E402, F401
+    SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON,
+    SECURITY_BOUNDARIES_MANIFEST_MISSING,
+    SECURITY_BOUNDARIES_MANIFEST_REL_PATH,
+    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+    load_security_boundaries_manifest,
+)
 from strict_io import (  # noqa: E402
     StrictParseError,
     strict_json_load_object,
@@ -180,21 +186,9 @@ REQUIRED_MITRE_ATLAS_TACTIC_ALERTS: dict[str, tuple[str, ...]] = {
 }
 
 ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
-SECURITY_BOUNDARIES_MANIFEST_REL_PATH = (
-    check_stride_threat_models.SECURITY_BOUNDARIES_MANIFEST_REL_PATH
-)
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
 PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
 ZERO_TRUST_MATRIX_MTLS_DRIFT = "ZERO_TRUST_MATRIX_MTLS_DRIFT"
-SECURITY_BOUNDARIES_MANIFEST_MISSING = (
-    check_stride_threat_models.SECURITY_BOUNDARIES_MANIFEST_MISSING
-)
-SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON = (
-    check_stride_threat_models.SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON
-)
-SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID = (
-    check_stride_threat_models.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID
-)
 SECURITY_BOUNDARIES_MATRIX_LINK_MISSING = "SECURITY_BOUNDARIES_MATRIX_LINK_MISSING"
 
 CHART_CLOUD_VALUES_REL_PATHS: tuple[str, ...] = (
@@ -2029,13 +2023,11 @@ def audit_pr_security_template(root: Path, *, base: Path | None = None) -> list[
 def audit_security_boundaries_manifest(root: Path, *, base: Path | None = None) -> list[Finding]:
     """Audita em modo fail-closed o manifesto declarativo delegando para `load_security_boundaries_manifest`."""
     base_dir = root if base is None else base
-    manifest_path = root / SECURITY_BOUNDARIES_MANIFEST_REL_PATH
-    rel_manifest = _rel(manifest_path, base_dir)
-    _, _, manifest_findings = check_stride_threat_models.load_security_boundaries_manifest(root)
+    _, _, manifest_findings = load_security_boundaries_manifest(root)
     findings: list[Finding] = [
         Finding(
             f.code,
-            rel_manifest if f.path == SECURITY_BOUNDARIES_MANIFEST_REL_PATH else f.path,
+            _rel(root / f.path, base_dir),
             f.message,
         )
         for f in manifest_findings

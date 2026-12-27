@@ -237,6 +237,11 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
     from arkhe_runtime.metacognition.gate import SelfReferenceEnvelope
     from arkhe_runtime.operational_governance import issue_constitutional_receipt
 
+    receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+        target_scope="test:action_gate_trajectory_risk",
+    )
     decision = gate.enforce(
         profile=profile,
         trajectory={
@@ -256,10 +261,9 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
             lineage_hashes=("sha256:test-action-gate-risk",),
             phi_c=0.85,
             declared_effect="simulate",
-            constitutional_receipt_digest=issue_constitutional_receipt(
-                phi_c=0.85,
-                declared_effect="simulate",
-            ).receipt_digest,
+            constitutional_receipt_digest=receipt.receipt_digest,
+            constitution_sha256=receipt.constitution_sha256,
+            target_scope=receipt.target_scope,
         ),
     )
     assert decision.allowed is False

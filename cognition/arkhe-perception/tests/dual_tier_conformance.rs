@@ -1935,3 +1935,426 @@ fn stereo_dataset_manifest_rejeita_campos_desconhecidos_e_chaves_duplicadas_fail
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[test]
+fn consumidor_fusao_sensorial_deterministica_imu_encoder_depth_preserva_psd() {
+    use arkhe_perception::{
+        is_symmetric_psd, CaptureTiming, DepthCloudSample, DeterministicSensorFusionEkf, ImuSample,
+        JointEncoderSample, SensorFreshnessPolicy, SensorFusionFilter,
+    };
+
+    let policy = SensorFreshnessPolicy::default();
+    let mut ekf_a = DeterministicSensorFusionEkf::try_new(policy).expect("política padrão válida");
+    let mut ekf_b = DeterministicSensorFusionEkf::try_new(policy).expect("política padrão válida");
+
+    let initial = ekf_a.state();
+    assert!(is_symmetric_psd(&initial.covariance, 1e-12));
+
+    let imu_frames = [
+        ImuSample {
+            sequence: 1,
+            accel_mps2: [0.4, 0.0, 9.80665],
+            gyro_radps: [0.0, 0.0, 0.05],
+            timing: CaptureTiming {
+                captured_at_ns: 1_000_000_000,
+                stamped_at_ns: 1_000_001_000,
+                capture_to_timestamp_ns: 1_000,
+            },
+        },
+        ImuSample {
+            sequence: 2,
+            accel_mps2: [0.4, 0.0, 9.80665],
+            gyro_radps: [0.0, 0.0, 0.05],
+            timing: CaptureTiming {
+                captured_at_ns: 1_010_000_000,
+                stamped_at_ns: 1_010_001_000,
+                capture_to_timestamp_ns: 1_000,
+            },
+        },
+    ];
+
+    let encoder_frame = JointEncoderSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 1_012_000_000,
+            stamped_at_ns: 1_012_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        joint_positions_rad: vec![0.1, -0.2, 0.35, -0.15],
+        joint_velocities_radps: vec![0.5, 0.4, -0.3, 0.2],
+        odometry_velocity_mps: [1.2, 0.05, 0.0],
+        measurement_variance: 1e-3,
+    };
+
+    let depth_frame = DepthCloudSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 1_015_000_000,
+            stamped_at_ns: 1_015_002_000,
+            capture_to_timestamp_ns: 2_000,
+        },
+        points: vec![[1.5, 0.2, 0.4], [2.1, -0.5, 0.3], [3.0, 0.0, 0.8]],
+        pose_observation_m: [0.85, 0.02, 0.0],
+        yaw_observation_rad: Some(0.12),
+        position_variance_m2: 2e-3,
+        min_valid_points: 3,
+    };
+
+    let mut state_a = ekf_a
+        .ingest_imu(&imu_frames[0], 1_000_500_000)
+        .expect("primeiro IMU válido");
+    let mut state_b = ekf_b
+        .ingest_imu(&imu_frames[0], 1_000_500_000)
+        .expect("primeiro IMU válido");
+    assert_eq!(state_a, state_b);
+    assert!(is_symmetric_psd(&state_a.covariance, 1e-12));
+
+    state_a = ekf_a
+        .ingest_imu(&imu_frames[1], 1_010_500_000)
+        .expect("segundo IMU válido");
+    state_b = ekf_b
+        .ingest_imu(&imu_frames[1], 1_010_500_000)
+        .expect("segundo IMU válido");
+    assert_eq!(state_a, state_b);
+    let trace_before_encoder = state_a.covariance_trace;
+
+    state_a = ekf_a
+        .ingest_joint_encoder(&encoder_frame, 1_013_000_000)
+        .expect("encoder articular válido");
+    state_b = ekf_b
+        .ingest_joint_encoder(&encoder_frame, 1_013_000_000)
+        .expect("encoder articular válido");
+    assert_eq!(state_a, state_b);
+    assert!(
+        state_a.covariance_trace < trace_before_encoder,
+        "atualização de encoder articular deve reduzir incerteza da velocidade"
+    );
+    assert!(
+        state_a.velocity_mps[0] > 0.9,
+        "velocidade fundida deve convergir para a odometria articular (obtido {})",
+        state_a.velocity_mps[0]
+    );
+    let trace_before_depth = state_a.covariance_trace;
+
+    state_a = ekf_a
+        .ingest_depth_cloud(&depth_frame, 1_020_000_000)
+        .expect("nuvem Depth/LiDAR válida");
+    state_b = ekf_b
+        .ingest_depth_cloud(&depth_frame, 1_020_000_000)
+        .expect("nuvem Depth/LiDAR válida");
+
+    // Determinismo bit-a-bit entre duas instâncias independentes.
+    assert_eq!(state_a, state_b);
+    assert_eq!(state_a.state_digest, state_b.state_digest);
+    assert_eq!(state_a.imu_updates, 2);
+    assert_eq!(state_a.encoder_updates, 1);
+    assert_eq!(state_a.depth_updates, 1);
+    assert_eq!(state_a.rejected_frames, 0);
+    assert!(
+        state_a.covariance_trace < trace_before_depth,
+        "atualização de nuvem Depth/LiDAR deve reduzir incerteza de pose"
+    );
+    assert!(
+        (state_a.position_m[0] - 0.85).abs() < 0.05,
+        "posição X fundida deve convergir para observação Depth/LiDAR (obtido {})",
+        state_a.position_m[0]
+    );
+    assert!(
+        is_symmetric_psd(&state_a.covariance, 1e-12),
+        "covariância 9x9 deve permanecer estritamente simétrica positiva semidefinida"
+    );
+}
+
+#[test]
+fn consumidor_fusao_rejeita_fail_closed_regressivo_atrasado_corrompido_e_dimensao_invalida() {
+    use arkhe_perception::{
+        CaptureTiming, DepthCloudSample, DeterministicSensorFusionEkf, ImuSample,
+        JointEncoderSample, SensorFreshnessPolicy, SensorFusionError, SensorFusionFilter,
+        SensorModality,
+    };
+
+    // Política inválida deve falhar fechado na construção.
+    let bad_policy = SensorFreshnessPolicy {
+        imu_max_age_ns: 0,
+        ..SensorFreshnessPolicy::default()
+    };
+    assert!(matches!(
+        DeterministicSensorFusionEkf::try_new(bad_policy),
+        Err(SensorFusionError::InvalidPolicy(_))
+    ));
+
+    let mut ekf = DeterministicSensorFusionEkf::default();
+    let baseline_imu = ImuSample {
+        sequence: 1,
+        accel_mps2: [0.0, 0.0, 9.80665],
+        gyro_radps: [0.0, 0.0, 0.0],
+        timing: CaptureTiming {
+            captured_at_ns: 2_000_000_000,
+            stamped_at_ns: 2_000_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+    };
+    let clean_state = ekf
+        .ingest_imu(&baseline_imu, 2_000_500_000)
+        .expect("IMU inicial válida");
+
+    // 1. Timestamp regressivo / duplicado na IMU.
+    let regressive_imu = ImuSample {
+        sequence: 2,
+        timing: CaptureTiming {
+            captured_at_ns: 1_999_000_000,
+            stamped_at_ns: 1_999_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        ..baseline_imu
+    };
+    assert!(matches!(
+        ekf.ingest_imu(&regressive_imu, 2_001_000_000),
+        Err(SensorFusionError::RegressiveTimestamp {
+            modality: SensorModality::Imu,
+            ..
+        })
+    ));
+
+    // 2. Quadro IMU atrasado além da janela de frescor (5 ms).
+    let stale_imu = ImuSample {
+        sequence: 3,
+        timing: CaptureTiming {
+            captured_at_ns: 2_001_000_000,
+            stamped_at_ns: 2_001_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        ..baseline_imu
+    };
+    assert!(matches!(
+        ekf.ingest_imu(&stale_imu, 2_020_000_000),
+        Err(SensorFusionError::StaleFrame {
+            modality: SensorModality::Imu,
+            ..
+        })
+    ));
+
+    // 3. IMU corrompida com NaN / +Inf.
+    let nan_imu = ImuSample {
+        sequence: 4,
+        accel_mps2: [f64::NAN, 0.0, 9.80665],
+        timing: CaptureTiming {
+            captured_at_ns: 2_002_000_000,
+            stamped_at_ns: 2_002_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        ..baseline_imu
+    };
+    assert!(matches!(
+        ekf.ingest_imu(&nan_imu, 2_002_500_000),
+        Err(SensorFusionError::NonFiniteValue {
+            modality: SensorModality::Imu,
+            ..
+        })
+    ));
+
+    // 4. Encoder com dimensões divergentes (posições vs. velocidades).
+    let mismatched_encoder = JointEncoderSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 2_003_000_000,
+            stamped_at_ns: 2_003_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        joint_positions_rad: vec![0.1, 0.2],
+        joint_velocities_radps: vec![0.1],
+        odometry_velocity_mps: [0.5, 0.0, 0.0],
+        measurement_variance: 1e-3,
+    };
+    assert!(matches!(
+        ekf.ingest_joint_encoder(&mismatched_encoder, 2_003_500_000),
+        Err(SensorFusionError::InvalidDimensions {
+            modality: SensorModality::JointEncoder,
+            ..
+        })
+    ));
+
+    // 5. DepthCloud com ponto NaN e abaixo do mínimo de pontos.
+    let nan_depth = DepthCloudSample {
+        sequence: 1,
+        timing: CaptureTiming {
+            captured_at_ns: 2_004_000_000,
+            stamped_at_ns: 2_004_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        points: vec![[1.0, f64::INFINITY, 0.5]],
+        pose_observation_m: [1.0, 0.0, 0.0],
+        yaw_observation_rad: None,
+        position_variance_m2: 1e-2,
+        min_valid_points: 1,
+    };
+    assert!(matches!(
+        ekf.ingest_depth_cloud(&nan_depth, 2_004_500_000),
+        Err(SensorFusionError::NonFiniteValue {
+            modality: SensorModality::DepthCloud,
+            ..
+        })
+    ));
+
+    let sparse_depth = DepthCloudSample {
+        sequence: 2,
+        timing: CaptureTiming {
+            captured_at_ns: 2_005_000_000,
+            stamped_at_ns: 2_005_001_000,
+            capture_to_timestamp_ns: 1_000,
+        },
+        points: vec![[1.0, 0.2, 0.5]],
+        pose_observation_m: [1.0, 0.0, 0.0],
+        yaw_observation_rad: None,
+        position_variance_m2: 1e-2,
+        min_valid_points: 4,
+    };
+    assert!(matches!(
+        ekf.ingest_depth_cloud(&sparse_depth, 2_005_500_000),
+        Err(SensorFusionError::InvalidDimensions {
+            modality: SensorModality::DepthCloud,
+            ..
+        })
+    ));
+
+    // Invariante transacional fail-closed: o vetor de estado e a covariância NUNCA foram
+    // contaminados pelas 6 rejeições, e apenas rejected_frames avançou.
+    let after_rejections = ekf.state();
+    assert_eq!(after_rejections.position_m, clean_state.position_m);
+    assert_eq!(after_rejections.velocity_mps, clean_state.velocity_mps);
+    assert_eq!(
+        after_rejections.orientation_rad,
+        clean_state.orientation_rad
+    );
+    assert_eq!(after_rejections.covariance, clean_state.covariance);
+    assert_eq!(after_rejections.imu_updates, 1);
+    assert_eq!(after_rejections.encoder_updates, 0);
+    assert_eq!(after_rejections.depth_updates, 0);
+    assert_eq!(after_rejections.rejected_frames, 6);
+}
+
+#[test]
+fn consumidor_pc5_separa_validacao_cpu_de_hardware_orin_e_bloqueia_forjamento() {
+    use arkhe_perception::{
+        parse_json_str_strict, DefaultPc5ContractVerifier, Pc5AcceleratorContract,
+        Pc5ContractVerifier, Pc5ExecutionEnvironment, Pc5PrecisionProfile, Pc5RuntimeObservation,
+        Pc5TensorRtManifest, Pc5VerificationStatus, PC5_CONTRACT_VERSION,
+    };
+
+    let valid_sha = "a".repeat(64);
+    let contract = Pc5AcceleratorContract {
+        contract_version: PC5_CONTRACT_VERSION.into(),
+        manifest: Pc5TensorRtManifest {
+            engine_name: "yolov8n_640x480_fp16.engine".into(),
+            engine_sha256: valid_sha.clone(),
+            artifact_pin: None,
+            precision: Pc5PrecisionProfile::Fp16,
+            input_width: 640,
+            input_height: 480,
+            max_batch_size: 1,
+            expected_tensorrt_major: 10,
+            expected_cuda_major: 12,
+        },
+        latency_budget_p95_ms: 35.0,
+        latency_budget_p99_ms: 48.0,
+        min_fps: 30.0,
+        require_hardware_acceleration_for_pass: true,
+    };
+    let verifier = DefaultPc5ContractVerifier::new();
+
+    // 1. Validação em CPU: nunca forja HardwarePass; retorna ContractValidCpuOnly com hardware_verified=false.
+    let cpu_obs = Pc5RuntimeObservation {
+        environment: Pc5ExecutionEnvironment::CpuContractValidation,
+        hardware_accelerated: false,
+        device_name: None,
+        cuda_major: None,
+        tensorrt_major: None,
+        observed_engine_sha256: Some(valid_sha.clone()),
+        observed_precision: Some(Pc5PrecisionProfile::Fp16),
+        observed_p50_ms: None,
+        observed_p95_ms: None,
+        observed_p99_ms: None,
+        observed_frames: 0,
+    };
+    let cpu_res = verifier.verify_contract(&contract, &cpu_obs);
+    assert_eq!(cpu_res.status, Pc5VerificationStatus::ContractValidCpuOnly);
+    assert!(cpu_res.contract_valid);
+    assert!(
+        !cpu_res.hardware_verified,
+        "validação em CPU nunca pode marcar hardware_verified=true"
+    );
+    assert_eq!(cpu_res.epistemic_label, "NAO_VERIFICADO_EM_HARDWARE_CPU");
+    assert!(cpu_res.violations.is_empty());
+
+    // 2. Tentativa de forjar hardware_accelerated=true em CPU falha fechado (Failed).
+    let forged_cpu_obs = Pc5RuntimeObservation {
+        hardware_accelerated: true,
+        ..cpu_obs.clone()
+    };
+    let forged_res = verifier.verify_contract(&contract, &forged_cpu_obs);
+    assert_eq!(forged_res.status, Pc5VerificationStatus::Failed);
+    assert!(!forged_res.hardware_verified);
+    assert!(forged_res
+        .violations
+        .iter()
+        .any(|v| v.contains("CpuContractValidation")));
+
+    // 3. Execução real em Jetson Orin GPU dentro do orçamento e com SHA-256 correspondente -> HardwarePass.
+    let orin_obs = Pc5RuntimeObservation {
+        environment: Pc5ExecutionEnvironment::JetsonOrinGpu,
+        hardware_accelerated: true,
+        device_name: Some("NVIDIA Jetson AGX Orin 64GB".into()),
+        cuda_major: Some(12),
+        tensorrt_major: Some(10),
+        observed_engine_sha256: Some(valid_sha),
+        observed_precision: Some(Pc5PrecisionProfile::Fp16),
+        observed_p50_ms: Some(14.2),
+        observed_p95_ms: Some(22.8),
+        observed_p99_ms: Some(27.5),
+        observed_frames: 120,
+    };
+    let orin_res = verifier.verify_contract(&contract, &orin_obs);
+    assert_eq!(orin_res.status, Pc5VerificationStatus::HardwarePass);
+    assert!(orin_res.contract_valid);
+    assert!(orin_res.hardware_verified);
+    assert_eq!(orin_res.epistemic_label, "CONFIRMADO_HARDWARE_ORIN");
+    assert!(orin_res.violations.is_empty());
+    assert_eq!(orin_res.contract_digest, cpu_res.contract_digest);
+
+    // 4. Latência acima do orçamento PC-5 (p95 > 35 ms) em Orin -> Failed fail-closed.
+    let over_budget_obs = Pc5RuntimeObservation {
+        observed_p95_ms: Some(41.0),
+        ..orin_obs
+    };
+    let over_budget_res = verifier.verify_contract(&contract, &over_budget_obs);
+    assert_eq!(over_budget_res.status, Pc5VerificationStatus::Failed);
+    assert!(!over_budget_res.hardware_verified);
+    assert!(over_budget_res
+        .violations
+        .iter()
+        .any(|v| v.contains("excede orçamento PC-5")));
+
+    // 5. Compatibilidade com F0.1: contratos JSON rejeitam campos desconhecidos e chaves duplicadas.
+    let unknown_field_json = r#"{
+        "contract_version": "pc5-orin-trt/v1",
+        "manifest": {
+            "engine_name": "yolov8n.engine",
+            "engine_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "precision": "Fp16",
+            "input_width": 640,
+            "input_height": 480,
+            "max_batch_size": 1,
+            "expected_tensorrt_major": 10,
+            "expected_cuda_major": 12
+        },
+        "latency_budget_p95_ms": 35.0,
+        "latency_budget_p99_ms": 48.0,
+        "min_fps": 30.0,
+        "require_hardware_acceleration_for_pass": true,
+        "forged_bypass": true
+    }"#;
+    assert!(
+        parse_json_str_strict::<Pc5AcceleratorContract>(unknown_field_json).is_err(),
+        "Pc5AcceleratorContract deve rejeitar campo desconhecido (deny_unknown_fields)"
+    );
+}

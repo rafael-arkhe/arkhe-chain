@@ -1247,9 +1247,11 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
     manifest = strict_json_loads(raw_manifest, source=stride.SECURITY_BOUNDARIES_MANIFEST_REL_PATH)
     assert isinstance(manifest, dict)
     assert manifest.get("schema_version") == "1.0"
+    assert set(manifest.keys()) == set(stride.ALLOWED_MANIFEST_ROOT_KEYS)
 
     enums = manifest.get("enums")
     assert isinstance(enums, dict)
+    assert set(enums.keys()) == set(stride.ALLOWED_MANIFEST_ENUM_KEYS)
     assert enums.get("ring") == [f"ring-{i}" for i in range(7)]
     assert enums.get("repo") == ["arkhe-chain", "quadratic-agi"]
     assert enums.get("surface") == list(stride.REQUIRED_THREAT_MODELS)
@@ -1261,6 +1263,32 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         "rego_rule",
         "manifest_file",
     ]
+
+    boundaries_list = manifest.get("boundaries")
+    assert isinstance(boundaries_list, list) and boundaries_list
+    boundary_ids = {entry["id"] for entry in boundaries_list if isinstance(entry, dict)}
+    for expected_id in (
+        "SB-075",
+        "SB-076",
+        "SB-077",
+        "SB-078",
+        "SB-079",
+        "SB-080",
+        "SB-081",
+        "SB-082",
+        "SB-083",
+        "SB-084",
+        "SB-085",
+        "SB-086",
+        "SB-087",
+        "SB-088",
+    ):
+        assert expected_id in boundary_ids, (
+            f"Manifesto deve conter a fronteira Ring 0–6 obrigatória `{expected_id}`."
+        )
+    for entry in boundaries_list:
+        assert isinstance(entry, dict)
+        assert set(entry.keys()) == set(stride.ALLOWED_MANIFEST_BOUNDARY_KEYS)
 
     expected_new_local_by_doc: dict[str, tuple[str, ...]] = {
         "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
@@ -1409,8 +1437,8 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         (
             "unknown_boundary_entry_key",
             raw_manifest.replace(
-                '"id": "SB-075",',
-                '"id": "SB-075",\n      "unexpected_meta": "forbidden",',
+                '"id": "SB-001",',
+                '"id": "SB-001",\n      "extra_boundary_field": "forged",',
                 1,
             ),
             stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
