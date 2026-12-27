@@ -16,7 +16,9 @@ export function db() {
   instance.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS documents_author_id ON documents(json_extract(value, '$.authorId'));
-    CREATE INDEX IF NOT EXISTS documents_state ON documents(json_extract(value, '$.state'));
+    DROP INDEX IF EXISTS documents_state;
+    CREATE INDEX IF NOT EXISTS documents_state_author_id
+      ON documents(json_extract(value, '$.state'), json_extract(value, '$.authorId'));
     CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT NOT NULL, previous TEXT NOT NULL, hash TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS events_at ON events(json_extract(value, '$.at'));
     CREATE INDEX IF NOT EXISTS events_actor ON events(json_extract(value, '$.actor'));
