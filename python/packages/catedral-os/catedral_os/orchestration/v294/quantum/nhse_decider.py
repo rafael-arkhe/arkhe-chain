@@ -19,6 +19,7 @@ Ações (4):
 from __future__ import annotations
 
 import logging
+import math
 import random
 from collections import deque
 
@@ -39,10 +40,28 @@ from catedral_os.orchestration.v294.quantum.nhse_engine import NHSEngine
 logger = logging.getLogger(__name__)
 
 
-class NHSE_DQN(nn.Module):
+_BaseModule = nn.Module if TORCH_AVAILABLE else object
+
+
+def _init_module_weights(module: nn.Module, generator: torch.Generator) -> None:
+    """Inicializa camadas lineares de forma determinística via torch.Generator local."""
+    for submodule in module.modules():
+        if isinstance(submodule, nn.Linear):
+            nn.init.kaiming_uniform_(submodule.weight, a=math.sqrt(5), generator=generator)
+            if submodule.bias is not None:
+                fan_in, _ = nn.init._calculate_fan_in_and_fan_out(submodule.weight)
+                bound = 1.0 / math.sqrt(fan_in) if fan_in > 0 else 0.0
+                nn.init.uniform_(submodule.bias, -bound, bound, generator=generator)
+
+
+class NHSE_DQN(_BaseModule):  # type: ignore[misc,valid-type]
     """Rede Q com gate de atenção sobre o estado NHSE."""
 
     def __init__(self, state_dim: int = 6, hidden_dim: int = 64, output_dim: int = 4):
+        if not TORCH_AVAILABLE:
+            raise RuntimeError(
+                "torch é obrigatório para instanciar NHSE_DQN; instale o extra opcional de PyTorch."
+            )
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
@@ -73,12 +92,34 @@ class NHSEDecider:
         epsilon: float = 0.1,
         update_target_every: int = 100,
         seed: int | None = None,
+        device: str | None = None,
     ):
-        self.nhse = nhse_engine or NHSEngine()
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if not TORCH_AVAILABLE:
+            raise RuntimeError(
+                "torch é obrigatório para instanciar NHSEDecider; instale o extra opcional de PyTorch."
+            )
+        if action_dim < 1:
+            raise ValueError("action_dim deve ser >= 1")
+        if state_dim < 1:
+            raise ValueError("state_dim deve ser >= 1")
 
-        self.q_net = NHSE_DQN(state_dim, 64, action_dim).to(self.device)
-        self.target_net = NHSE_DQN(state_dim, 64, action_dim).to(self.device)
+        self.nhse = nhse_engine or NHSEngine()
+        self.state_dim = int(state_dim)
+        self.action_dim = int(action_dim)
+        if device is None:
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            self.device = torch.device(device)
+
+        self.q_net = NHSE_DQN(self.state_dim, 64, self.action_dim)
+        if seed is not None:
+            self.torch_generator: torch.Generator | None = torch.Generator()
+            self.torch_generator.manual_seed(int(seed))
+            _init_module_weights(self.q_net, self.torch_generator)
+        else:
+            self.torch_generator = None
+        self.q_net = self.q_net.to(self.device)
+        self.target_net = NHSE_DQN(self.state_dim, 64, self.action_dim).to(self.device)
         self.target_net.load_state_dict(self.q_net.state_dict())
         self.target_net.eval()
 
@@ -94,14 +135,17 @@ class NHSEDecider:
 
     # ------------------------------------------------------------------ #
     def act(self, state: np.ndarray, epsilon: float | None = None) -> int:
-        """Seleção epsilon-greedy da ação (0..3)."""
+        """Seleção epsilon-greedy da ação (0..action_dim - 1)."""
         eps = self.epsilon if epsilon is None else epsilon
         if self.rng.random() < eps:
-            return self.rng.randrange(0, 4)
-        state_t = (
-            torch.FloatTensor(np.asarray(state, dtype=np.float32)).unsqueeze(0).to(self.device)
-        )
-        with torch.no_grad():
+            return self.rng.randrange(0, self.action_dim)
+        state_t = torch.as_tensor(
+            np.asarray(state, dtype=np.float32),
+            dtype=torch.float32,
+            device=self.device,
+        ).unsqueeze(0)
+        self.q_net.eval()
+        with torch.inference_mode():
             q_values = self.q_net(state_t)
         return int(q_values.argmax(dim=1).item())
 
@@ -125,18 +169,40 @@ class NHSEDecider:
         batch = self.rng.sample(self.buffer, self.batch_size)
         states, actions, rewards, next_states, dones = zip(*batch)
 
-        states = torch.FloatTensor(np.array(states)).to(self.device)
-        actions = torch.LongTensor(np.array(actions)).to(self.device)
-        rewards = torch.FloatTensor(np.array(rewards)).to(self.device)
-        next_states = torch.FloatTensor(np.array(next_states)).to(self.device)
-        dones = torch.FloatTensor(np.array(dones, dtype=np.float32)).to(self.device)
+        states_t = torch.as_tensor(
+            np.asarray(states, dtype=np.float32),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        actions_t = torch.as_tensor(
+            np.asarray(actions, dtype=np.int64),
+            dtype=torch.long,
+            device=self.device,
+        )
+        rewards_t = torch.as_tensor(
+            np.asarray(rewards, dtype=np.float32),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        next_states_t = torch.as_tensor(
+            np.asarray(next_states, dtype=np.float32),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        dones_t = torch.as_tensor(
+            np.asarray(dones, dtype=np.float32),
+            dtype=torch.float32,
+            device=self.device,
+        )
 
+        self.q_net.train()
+        self.target_net.eval()
         with torch.no_grad():
-            next_actions = self.q_net(next_states).argmax(dim=1)
-            next_q = self.target_net(next_states).gather(1, next_actions.unsqueeze(1)).squeeze(1)
-        target = rewards + self.gamma * next_q * (1.0 - dones)
+            next_actions = self.q_net(next_states_t).argmax(dim=1)
+            next_q = self.target_net(next_states_t).gather(1, next_actions.unsqueeze(1)).squeeze(1)
+        target = rewards_t + self.gamma * next_q * (1.0 - dones_t)
 
-        current_q = self.q_net(states).gather(1, actions.unsqueeze(1)).squeeze(1)
+        current_q = self.q_net(states_t).gather(1, actions_t.unsqueeze(1)).squeeze(1)
         loss = self.loss_fn(current_q, target.detach())
 
         self.optimizer.zero_grad()

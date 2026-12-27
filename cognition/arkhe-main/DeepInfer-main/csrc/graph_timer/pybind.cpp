@@ -16,21 +16,12 @@ void pymodule_init(pybind11::module &m) {
         .def("__hash__", &EventHandle::hash, "Hash over the event referred to.");
 
     py::class_<EventRecordNodeHandle>(m, "EventRecordNodeHandle")
-        .def("get_event", &EventRecordNodeHandle::get_event, "Event this record node records.")
+        .def("get_event", &EventRecordNodeHandle::get_event, py::keep_alive<0, 1>(), "Event this record node records.")
         .def("set_event", &EventRecordNodeHandle::set_event, "Swap the event this record node records into.", py::arg("event"));
 
     py::class_<GraphHandle>(m, "GraphHandle")
         .def(py::init<py::object>(), py::arg("graph"), "Wrap a captured platform graph; raw handles are extracted per platform.")
-        .def(
-            "get_event_record_nodes",
-            [](const py::object &self) {
-                const auto &graph = self.cast<const GraphHandle &>();
-                auto nodes = graph.get_event_record_nodes();
-                for (auto &node : nodes) {
-                    node.retain_graph_owner(self);
-                }
-                return nodes;
-            },
+        .def("get_event_record_nodes", &GraphHandle::get_event_record_nodes, py::keep_alive<0, 1>(),
             "Event-record nodes of the captured graph.")
         .def(
             "__eq__", [](const GraphHandle &self, const GraphHandle &other) { return self == other; }, py::is_operator(),

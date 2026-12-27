@@ -6,6 +6,7 @@ license = "Apache-2.0 OR MIT"
 description = "Cliente único EVM para o hub de governança (contracts/agievm/src/) e relayer assíncrono Solana MMR (post_mmr_root)"
 
 [dependencies]
+arkhe-core = { path = "../../../kernel/arkhe-core", features = ["egress"] }
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }

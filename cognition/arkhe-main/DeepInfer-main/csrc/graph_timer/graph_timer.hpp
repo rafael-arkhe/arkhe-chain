@@ -12,10 +12,14 @@ namespace py = pybind11;
 
 namespace deepinfer::graph_timer {
 
+/**
+ * Validate that a raw integer handle is non-zero before casting to a typed CUDA/platform handle.
+ * Fails closed via TORCH_CHECK on null (0) handles.
+ */
 template <typename T>
-inline T checked_handle(int64_t raw_handle, const char *name) {
-    TORCH_CHECK(raw_handle != 0, "FAIL_CLOSED: ", (name != nullptr ? name : "unknown"), " handle must be non-null");
-    return reinterpret_cast<T>(raw_handle);
+inline T checked_handle(int64_t raw, const char *name) {
+    TORCH_CHECK(raw != 0, "FAIL_CLOSED: ", (name != nullptr ? name : "unknown"), " handle must be non-null (got 0)");
+    return reinterpret_cast<T>(raw);
 }
 
 class EventRecordNodeHandle;
@@ -23,26 +27,6 @@ class EventRecordNodeHandle;
 class GraphHandle {
 public:
     explicit GraphHandle(py::object graph);
-
-    GraphHandle(const GraphHandle &) = default;
-    GraphHandle &operator=(const GraphHandle &) = default;
-#ifndef WITH_NPU
-    GraphHandle(GraphHandle &&other) noexcept
-        : graph_(std::move(other.graph_)),
-          raw_graph_(std::exchange(other.raw_graph_, 0)),
-          raw_graph_exec_(std::exchange(other.raw_graph_exec_, 0)) {}
-    GraphHandle &operator=(GraphHandle &&other) noexcept {
-        if (this != &other) {
-            graph_ = std::move(other.graph_);
-            raw_graph_ = std::exchange(other.raw_graph_, 0);
-            raw_graph_exec_ = std::exchange(other.raw_graph_exec_, 0);
-        }
-        return *this;
-    }
-#else
-    GraphHandle(GraphHandle &&) noexcept = default;
-    GraphHandle &operator=(GraphHandle &&) noexcept = default;
-#endif
 
     std::vector<EventRecordNodeHandle> get_event_record_nodes() const;
 
@@ -67,6 +51,7 @@ public:
 #ifndef WITH_NPU
     EventHandle(EventHandle &&other) noexcept
         : raw_event_(std::exchange(other.raw_event_, 0)), owner_(std::move(other.owner_)) {}
+
     EventHandle &operator=(EventHandle &&other) noexcept {
         if (this != &other) {
             raw_event_ = std::exchange(other.raw_event_, 0);
@@ -75,17 +60,20 @@ public:
         return *this;
     }
 
-    /** Create a fresh CUDA event owned via RAII shared_ptr deleter (cudaEventDestroy). */
+    /** Allocate a fresh event with RAII ownership (destroyed via cudaEventDestroy when last copy drops). */
     static EventHandle owned();
 
-    /** Wrap an already created non-null event handle without taking ownership (no deleter). */
+    /** Wrap an already created non-null event without taking ownership (no deleter). */
     static EventHandle borrowed(int64_t raw_event);
 
-    bool is_owned() const noexcept { return owner_ != nullptr; }
+    int64_t raw_event() const noexcept { return raw_event_; }
+
+    bool is_owned() const noexcept { return static_cast<bool>(owner_); }
 #else
     EventHandle(EventHandle &&) noexcept = default;
     EventHandle &operator=(EventHandle &&) noexcept = default;
 #endif
+    ~EventHandle() = default;
 
     /**
      * Record onto a stream (e.g. cudaEventRecordWithFlags).
@@ -124,14 +112,15 @@ public:
     EventRecordNodeHandle &operator=(const EventRecordNodeHandle &) = default;
 #ifndef WITH_NPU
     EventRecordNodeHandle(EventRecordNodeHandle &&other) noexcept
-        : raw_node_(std::exchange(other.raw_node_, 0)),
-          raw_graph_exec_(std::exchange(other.raw_graph_exec_, 0)),
-          graph_owner_(std::move(other.graph_owner_)) {}
+        : graph_owner_(std::move(other.graph_owner_)),
+          raw_node_(std::exchange(other.raw_node_, 0)),
+          raw_graph_exec_(std::exchange(other.raw_graph_exec_, 0)) {}
+
     EventRecordNodeHandle &operator=(EventRecordNodeHandle &&other) noexcept {
         if (this != &other) {
+            graph_owner_ = std::move(other.graph_owner_);
             raw_node_ = std::exchange(other.raw_node_, 0);
             raw_graph_exec_ = std::exchange(other.raw_graph_exec_, 0);
-            graph_owner_ = std::move(other.graph_owner_);
         }
         return *this;
     }
@@ -139,25 +128,24 @@ public:
     EventRecordNodeHandle(EventRecordNodeHandle &&) noexcept = default;
     EventRecordNodeHandle &operator=(EventRecordNodeHandle &&) noexcept = default;
 #endif
+    ~EventRecordNodeHandle() = default;
 
     EventHandle get_event() const;
 
     void set_event(const EventHandle &event);
-
-    void retain_graph_owner(py::object graph_owner) { graph_owner_ = std::move(graph_owner); }
 
     const py::object &graph_owner() const noexcept { return graph_owner_; }
 
 private:
     friend class GraphHandle;
 
+    py::object graph_owner_;
 #ifndef WITH_NPU
-    EventRecordNodeHandle(int64_t raw_node, int64_t raw_graph_exec, py::object graph_owner = py::object());
+    EventRecordNodeHandle(int64_t raw_node, int64_t raw_graph_exec, py::object graph_owner);
 
     int64_t raw_node_{0};
     int64_t raw_graph_exec_{0};
 #endif
-    py::object graph_owner_;
 };
 
 void pymodule_init(pybind11::module &m);
