@@ -15,9 +15,17 @@
 
 use std::collections::{HashMap, HashSet};
 
+#[path = "citation_clauses.rs"]
+mod citation_clauses;
 #[path = "citation_nli.rs"]
 mod citation_nli;
 
+use citation_clauses::{
+    build_evidence_cache, has_clause_antonym_or_role_inversion_from_analyzed,
+    has_negation_mismatch_from_analyzed, has_scoped_negation_or_role_inversion_from_analyzed,
+    AnalyzedText,
+};
+pub use citation_clauses::{has_negation_mismatch, has_scoped_negation_or_role_inversion};
 pub use citation_nli::{build_default_nli_onnx_bytes, sha256_hex, NliEntailmentVerifier};
 use citation_nli::{has_antonym_inversion_from_analyzed, has_antonym_inversion_sets};
 
@@ -429,125 +437,110 @@ fn build_clause(tokens: Vec<ClauseToken>) -> Option<Clause> {
     })
 }
 
-/// Representação interna pré-analisada de texto (claim ou chunk de evidência)
-/// computada em passagem única sobre os tokens para reuso entre
-/// `OverlapVerifier`, `NliEntailmentVerifier` e `cross_encoder_features`.
-#[derive(Debug, Clone)]
-pub(super) struct AnalyzedText {
-    pub(super) entities: Vec<Entity>,
-    pub(super) keywords: HashSet<String>,
-    pub(super) folded_keywords: HashSet<String>,
-    clauses: Vec<Clause>,
-    pub(super) lowercased: String,
-}
+fn analyze_text_impl(text: &str) -> AnalyzedText {
+    let raw_tokens = tokenize(text);
+    let mut entities = Vec::new();
+    let mut keywords = HashSet::new();
+    let mut folded_keywords = HashSet::new();
+    let mut items = Vec::with_capacity(raw_tokens.len());
 
-impl AnalyzedText {
-    pub(super) fn new(text: &str) -> Self {
-        let raw_tokens = tokenize(text);
-        let mut entities = Vec::new();
-        let mut keywords = HashSet::new();
-        let mut folded_keywords = HashSet::new();
-        let mut items = Vec::with_capacity(raw_tokens.len());
-
-        let mut idx = 0usize;
-        while idx < raw_tokens.len() {
-            match &raw_tokens[idx] {
-                Token::Punct(ch) => {
-                    if matches!(
-                        ch,
-                        ',' | ';' | '.' | ':' | '!' | '?' | '—' | '–' | '(' | ')'
-                    ) {
-                        items.push(ClauseItem::Break);
-                    }
-                }
-                Token::Numeral(n) => {
-                    entities.push(Entity {
-                        kind: EntityKind::Numeral,
-                        text: n.clone(),
-                    });
-                    items.push(ClauseItem::Tok(ClauseToken {
-                        raw: n.clone(),
-                        folded: n.to_lowercase(),
-                        is_negation: false,
-                        is_stopword: false,
-                        is_entity: true,
-                    }));
-                }
-                Token::Word(w) => {
-                    if let Some(entity) = classify_word_entity(w) {
-                        entities.push(entity);
-                    }
-                    let lower = w.to_lowercase();
-                    let folded = fold_latin_diacritics_lower(&lower);
-                    if !STOPWORDS_LOWER.contains(&lower.as_str()) {
-                        keywords.insert(lower);
-                    }
-                    if !STOPWORDS_LOWER.contains(&folded.as_str()) {
-                        folded_keywords.insert(folded.clone());
-                    }
-
-                    let is_contraction_neg = idx + 2 < raw_tokens.len()
-                        && raw_tokens[idx + 1] == Token::Punct('\'')
-                        && matches!(&raw_tokens[idx + 2], Token::Word(suffix) if suffix.eq_ignore_ascii_case("t"))
-                        && folded.ends_with('n');
-                    if is_contraction_neg {
-                        if let Token::Word(suffix) = &raw_tokens[idx + 2] {
-                            if let Some(entity) = classify_word_entity(suffix) {
-                                entities.push(entity);
-                            }
-                            let suffix_lower = suffix.to_lowercase();
-                            let suffix_folded = fold_latin_diacritics_lower(&suffix_lower);
-                            if !STOPWORDS_LOWER.contains(&suffix_lower.as_str()) {
-                                keywords.insert(suffix_lower);
-                            }
-                            if !STOPWORDS_LOWER.contains(&suffix_folded.as_str()) {
-                                folded_keywords.insert(suffix_folded);
-                            }
-                        }
-                        items.push(ClauseItem::Tok(ClauseToken {
-                            raw: format!("{w}'t"),
-                            folded: format!("{folded}'t"),
-                            is_negation: true,
-                            is_stopword: false,
-                            is_entity: false,
-                        }));
-                        idx += 2;
-                    } else if CLAUSE_BREAK_CONJUNCTIONS.contains(&folded.as_str()) {
-                        items.push(ClauseItem::Break);
-                    } else if folded == "and" || folded == "e" {
-                        items.push(ClauseItem::Coord);
-                    } else {
-                        let is_negation = NEGATION_TOKENS.contains(&folded.as_str());
-                        let is_stopword =
-                            !is_negation && STOPWORDS_LOWER.contains(&folded.as_str());
-                        let is_entity = !is_negation && is_entity_word(w);
-                        items.push(ClauseItem::Tok(ClauseToken {
-                            raw: w.clone(),
-                            folded,
-                            is_negation,
-                            is_stopword,
-                            is_entity,
-                        }));
-                    }
+    let mut idx = 0usize;
+    while idx < raw_tokens.len() {
+        match &raw_tokens[idx] {
+            Token::Punct(ch) => {
+                if matches!(
+                    ch,
+                    ',' | ';' | '.' | ':' | '!' | '?' | '—' | '–' | '(' | ')'
+                ) {
+                    items.push(ClauseItem::Break);
                 }
             }
-            idx += 1;
-        }
+            Token::Numeral(n) => {
+                entities.push(Entity {
+                    kind: EntityKind::Numeral,
+                    text: n.clone(),
+                });
+                items.push(ClauseItem::Tok(ClauseToken {
+                    raw: n.clone(),
+                    folded: n.to_lowercase(),
+                    is_negation: false,
+                    is_stopword: false,
+                    is_entity: true,
+                }));
+            }
+            Token::Word(w) => {
+                if let Some(entity) = classify_word_entity(w) {
+                    entities.push(entity);
+                }
+                let lower = w.to_lowercase();
+                let folded = fold_latin_diacritics_lower(&lower);
+                if !STOPWORDS_LOWER.contains(&lower.as_str()) {
+                    keywords.insert(lower);
+                }
+                if !STOPWORDS_LOWER.contains(&folded.as_str()) {
+                    folded_keywords.insert(folded.clone());
+                }
 
-        let clauses = build_clauses_from_items(items);
-        let lowercased = text.to_lowercase();
-
-        Self {
-            entities,
-            keywords,
-            folded_keywords,
-            clauses,
-            lowercased,
+                let is_contraction_neg = idx + 2 < raw_tokens.len()
+                    && raw_tokens[idx + 1] == Token::Punct('\'')
+                    && matches!(&raw_tokens[idx + 2], Token::Word(suffix) if suffix.eq_ignore_ascii_case("t"))
+                    && folded.ends_with('n');
+                if is_contraction_neg {
+                    if let Token::Word(suffix) = &raw_tokens[idx + 2] {
+                        if let Some(entity) = classify_word_entity(suffix) {
+                            entities.push(entity);
+                        }
+                        let suffix_lower = suffix.to_lowercase();
+                        let suffix_folded = fold_latin_diacritics_lower(&suffix_lower);
+                        if !STOPWORDS_LOWER.contains(&suffix_lower.as_str()) {
+                            keywords.insert(suffix_lower);
+                        }
+                        if !STOPWORDS_LOWER.contains(&suffix_folded.as_str()) {
+                            folded_keywords.insert(suffix_folded);
+                        }
+                    }
+                    items.push(ClauseItem::Tok(ClauseToken {
+                        raw: format!("{w}'t"),
+                        folded: format!("{folded}'t"),
+                        is_negation: true,
+                        is_stopword: false,
+                        is_entity: false,
+                    }));
+                    idx += 2;
+                } else if CLAUSE_BREAK_CONJUNCTIONS.contains(&folded.as_str()) {
+                    items.push(ClauseItem::Break);
+                } else if folded == "and" || folded == "e" {
+                    items.push(ClauseItem::Coord);
+                } else {
+                    let is_negation = NEGATION_TOKENS.contains(&folded.as_str());
+                    let is_stopword = !is_negation && STOPWORDS_LOWER.contains(&folded.as_str());
+                    let is_entity = !is_negation && is_entity_word(w);
+                    items.push(ClauseItem::Tok(ClauseToken {
+                        raw: w.clone(),
+                        folded,
+                        is_negation,
+                        is_stopword,
+                        is_entity,
+                    }));
+                }
+            }
         }
+        idx += 1;
+    }
+
+    let clauses = build_clauses_from_items(items);
+    let lowercased = text.to_lowercase();
+
+    AnalyzedText {
+        entities,
+        keywords,
+        folded_keywords,
+        clauses,
+        lowercased,
     }
 }
 
-pub(super) fn build_evidence_cache<'a, 'b>(
+fn build_evidence_cache_impl<'a, 'b>(
     evidence: &'b [Evidence<'a>],
 ) -> HashMap<&'a str, (&'b Evidence<'a>, Option<AnalyzedText>)> {
     let mut cache: HashMap<&'a str, (&'b Evidence<'a>, Option<AnalyzedText>)> =
@@ -835,13 +828,6 @@ fn has_negation_mismatch_clauses(claim_clauses: &[Clause], evidence_clauses: &[C
     false
 }
 
-pub(super) fn has_negation_mismatch_from_analyzed(
-    claim: &AnalyzedText,
-    evidence: &AnalyzedText,
-) -> bool {
-    has_negation_mismatch_clauses(&claim.clauses, &evidence.clauses)
-}
-
 fn has_clause_antonym_or_role_inversion(
     claim_clauses: &[Clause],
     source_clauses: &[Clause],
@@ -856,46 +842,6 @@ fn has_clause_antonym_or_role_inversion(
         }
     }
     false
-}
-
-pub(super) fn has_clause_antonym_or_role_inversion_from_analyzed(
-    claim: &AnalyzedText,
-    source: &AnalyzedText,
-) -> bool {
-    has_clause_antonym_or_role_inversion(&claim.clauses, &source.clauses)
-}
-
-pub(super) fn has_scoped_negation_or_role_inversion_from_analyzed(
-    claim: &AnalyzedText,
-    source: &AnalyzedText,
-) -> bool {
-    has_negation_mismatch_from_analyzed(claim, source)
-        || has_clause_antonym_or_role_inversion_from_analyzed(claim, source)
-}
-/// Compara polaridade de negação na janela local de tokens/entidades de cada
-/// cláusula de `claim` frente à cláusula correspondente em `evidence`.
-pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
-    let claim_clauses = extract_clauses(claim);
-    let evidence_clauses = extract_clauses(evidence);
-    has_negation_mismatch_clauses(&claim_clauses, &evidence_clauses)
-}
-
-/// Verifica se `claim` apresenta inversão de escopo de negação por cláusula/entidade
-/// ou inversão de papéis sujeito-predicado em relação a `source`.
-///
-/// Contrato:
-/// - Retorna `true` quando a polaridade de negação diverge na janela local de
-///   tokens/entidades de cláusulas correspondentes entre `claim` e `source`
-///   (inclusive quando a contagem global de negações coincide), quando há
-///   inversão de antônimos na cláusula correspondente ou quando entidades/termos
-///   trocados invertem a ordem sujeito-predicado.
-/// - Retorna `false` quando `claim` preserva a polaridade local e a ordem de
-///   papéis suportadas por `source` (incluindo reordenação benigna de cláusulas
-///   ou subconjunto fiel de cláusulas).
-pub fn has_scoped_negation_or_role_inversion(claim: &str, source: &str) -> bool {
-    let claim_analyzed = AnalyzedText::new(claim);
-    let source_analyzed = AnalyzedText::new(source);
-    has_scoped_negation_or_role_inversion_from_analyzed(&claim_analyzed, &source_analyzed)
 }
 
 fn keyword_set(text: &str) -> HashSet<String> {
@@ -918,7 +864,7 @@ fn keyword_overlap_sets(sa: &HashSet<String>, sb: &HashSet<String>) -> f64 {
     inter as f64 / union as f64
 }
 
-pub(super) fn keyword_overlap_from_analyzed(a: &AnalyzedText, b: &AnalyzedText) -> f64 {
+fn keyword_overlap_from_analyzed(a: &AnalyzedText, b: &AnalyzedText) -> f64 {
     keyword_overlap_sets(&a.keywords, &b.keywords)
 }
 
@@ -931,7 +877,7 @@ pub fn keyword_overlap(a: &str, b: &str) -> f64 {
 // ---- Verifier (fast negation-aware lexical pre-filter) ----
 
 impl OverlapVerifier {
-    pub(super) fn verify_claim_with_cache(
+    fn verify_claim_with_cache(
         &self,
         claim: &Claim<'_>,
         claim_analyzed: &AnalyzedText,
