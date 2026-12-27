@@ -3805,3 +3805,42 @@ def test_no_adhoc_json_loads_in_eval_and_soak_modules() -> None:
         assert adhoc_calls == [], (
             f"{filename} ainda contém json.loads ad-hoc nas linhas {adhoc_calls}"
         )
+
+
+def test_patchwork_loaders_reject_duplicate_keys_and_nfc_collisions_f01(tmp_path: Path) -> None:
+    """Consumidor F0.1 fail-closed: os 3 loaders de patchwork_audit rejeitam chaves duplicadas, colisões NFC e não-finitos."""
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        load_aaca_bundles_file,
+        load_execution_receipts_file,
+        load_patchwork_evidence_manifest_file,
+    )
+
+    loaders = (
+        ("receipts", load_execution_receipts_file),
+        ("manifest", load_patchwork_evidence_manifest_file),
+        ("aaca_bundles", load_aaca_bundles_file),
+    )
+
+    for label, loader in loaders:
+        # 1. Chave duplicada exata (nível raiz e aninhado) -> fail-closed
+        dup_path = tmp_path / f"{label}_dup_key.json"
+        dup_path.write_text('{"receipts": [], "receipts": []}', encoding="utf-8")
+        with pytest.raises(PatchworkAuditError) as exc_dup:
+            loader(dup_path)
+        assert exc_dup.value.reason == "duplicate_json_key"
+
+        # 2. Colisão de chaves após normalização Unicode NFC -> fail-closed
+        nfc_path = tmp_path / f"{label}_nfc_collision.json"
+        nfc_path.write_text('{"caf\\u00e9": 1, "cafe\\u0301": 2}', encoding="utf-8")
+        with pytest.raises(PatchworkAuditError) as exc_nfc:
+            loader(nfc_path)
+        assert exc_nfc.value.reason == "nfc_colliding_json_key"
+
+        # 3. Constantes JSON não-finitas (NaN, Infinity, -Infinity) -> fail-closed
+        for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+            nf_path = tmp_path / f"{label}_non_finite_{idx}.json"
+            nf_path.write_text(f'{{"score": {token}}}', encoding="utf-8")
+            with pytest.raises(PatchworkAuditError) as exc_nf:
+                loader(nf_path)
+            assert exc_nf.value.reason == "invalid_patchwork_manifest_payload"

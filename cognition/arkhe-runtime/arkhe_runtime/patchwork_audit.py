@@ -22,6 +22,7 @@ import json
 import re
 import subprocess
 import sys
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -475,6 +476,7 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
         parsed = json.loads(
             path.read_text(encoding="utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(
@@ -611,6 +613,32 @@ def _reject_non_finite_json_constant(token: str) -> NoReturn:
         f"constante JSON não finita rejeitada em modo fail-closed: {token!r}",
         reason="invalid_patchwork_manifest_payload",
     )
+
+
+def _reject_duplicate_or_nfc_colliding_keys(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    """Rejeita fail-closed chaves JSON duplicadas ou colisões após normalização Unicode NFC (F0.1)."""
+    result: dict[str, Any] = {}
+    seen_raw_keys: set[str] = set()
+    seen_nfc_keys: set[str] = set()
+    for key, value in pairs:
+        if key in seen_raw_keys:
+            raise PatchworkAuditError(
+                f"chave JSON duplicada rejeitada em modo fail-closed: {key!r}",
+                reason="duplicate_json_key",
+            )
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc_keys:
+            raise PatchworkAuditError(
+                "colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed: "
+                f"{nfc_key!r}",
+                reason="nfc_colliding_json_key",
+            )
+        seen_raw_keys.add(key)
+        seen_nfc_keys.add(nfc_key)
+        result[key] = value
+    return result
 
 
 def _reject_unknown_fields(
@@ -1261,6 +1289,7 @@ def load_patchwork_evidence_manifest_file(path: Path) -> PatchworkEvidenceManife
         parsed = json.loads(
             path.read_text(encoding="utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(
@@ -1757,6 +1786,7 @@ def load_aaca_bundles_file(
         parsed = json.loads(
             path.read_text(encoding="utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(
