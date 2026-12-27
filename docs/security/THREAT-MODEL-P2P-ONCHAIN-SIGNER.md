@@ -138,6 +138,7 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
       "mitigation_ref": [
         "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py::ExternalLevel4Attestation",
         "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/crypto_and_locks_v0616.py::AuthorityTrustStore",
+        "evidence/arkhe-wormgraph/src/roster.rs::GovernanceRoster",
         "p2p/services/omninode/src/admission.rs::ReputationStakeAdmissionPolicy",
         "p2p/services/omninode/src/admission.rs::AdmissionSnapshotFile",
         "p2p/services/omninode/src/main.rs::OMNINODE_TRUSTED_AFIR_KEYS_HEX",
@@ -147,6 +148,7 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
       "verification_test": [
         "cognition/arkhe-runtime/tests/test_agi_eval_protocol.py::test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_all_36_items",
         "cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial.py::test_h174_trust_store_digest_drift_and_post_revocation_audit_fail_closed",
+        "evidence/arkhe-wormgraph/src/roster.rs::node_signed_outside_roster_is_rejected",
         "p2p/services/omninode/tests/lifecycle_guard.rs::omninode_admission_prevalidates_snapshot_and_rejects_future_timestamp",
         "p2p/services/omninode/tests/wal_recovery.rs::omninode_binary_admits_snapshot_peer_and_rejects_untrusted_peer",
         "p2p/services/omninode/src/server.rs::parse_trusted_afir_keys_hex_rejects_malformed_entries_fail_closed",
@@ -251,14 +253,18 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
         "orchestration/arkhe-runtime/src/federation.rs::cascade_revoke_seam_s7_authorities",
         "orchestration/arkhe-runtime/src/federation.rs::SeamS7RevocationSlaExceeded",
         "orchestration/arkhe-runtime/src/federation_wal.rs::WalSeamS7AuthorityStore",
-        "orchestration/arkhe-runtime/src/emergent_aggregator.rs::resume_chain_state"
+        "orchestration/arkhe-runtime/src/emergent_aggregator.rs::resume_chain_state",
+        "orchestration/arkhe-runtime/src/fleet_quarantine.rs::QuarantineController",
+        "orchestration/arkhe-runtime/src/exec_dispatch.rs::load_outbox_file"
       ],
       "verification_test": [
         "orchestration/arkhe-runtime/src/federation_wal.rs::wal_seam_s7_authority_store_persists_publish_and_revoke_across_reopen",
         "orchestration/arkhe-runtime/src/federation_wal.rs::wal_seam_s7_authority_store_fails_closed_on_corrupted_line",
         "orchestration/arkhe-runtime/src/federation_wal.rs::wal_seam_s7_authority_store_prune_expired_preserves_unexpired_tokens",
         "orchestration/arkhe-runtime/src/emergent_aggregator.rs::federation_coordinator_resume_chain_state_rejects_forged_audit_record_and_unknown_fields_fail_closed",
-        "orchestration/arkhe-runtime/tests/federation_e2e.rs::cascade_revoke_seam_s7_enforces_parallel_sla_budget_and_fails_closed_on_timeout"
+        "orchestration/arkhe-runtime/tests/federation_e2e.rs::cascade_revoke_seam_s7_enforces_parallel_sla_budget_and_fails_closed_on_timeout",
+        "orchestration/arkhe-runtime/tests/l10_fleet_quarantine.rs::l10_quarantine_controller_consumes_seam_s7_and_blocks_shadow_regressions",
+        "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs::test_outbox_crash_mid_recovery_keeps_readyz_blocked_and_converges"
       ],
       "residual_risk": "WalSeamS7AuthorityStore (WAL NDJSON com flush + sync_data), cascade_revoke_seam_s7_authorities (SLA paralelo 500ms fail-closed com SeamS7RevocationSlaExceeded) e PersistedWorkloadIdentityBinding (serialização estrita deny_unknown_fields) garantem reidratação e revogação fail-closed contra corrupção parcial, timeout ou perda após reinício local, mas exigem volume persistente íntegro e replicação fora do nó contra perda total de disco.",
       "owner_role": "Engenharia de Runtime / Federação"
@@ -270,12 +276,14 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
       "mitigation_ref": [
         "p2p/crates/l2-provenance/arkhe-afir/src/afir_retrieval.rs",
         "p2p/services/hyperspace-node/src/keystore.rs::FileTransportKeyProvider",
-        "p2p/services/hyperspace-node/src/keystore.rs::FileValidatorKeyProvider"
+        "p2p/services/hyperspace-node/src/keystore.rs::FileValidatorKeyProvider",
+        "kernel/arkhe-chain/src/anchor.rs::PsbtSigner"
       ],
       "verification_test": [
         "p2p/crates/l2-provenance/arkhe-afir/tests/afir_retrieval.rs",
         "p2p/services/hyperspace-node/src/keystore.rs::test_file_transport_key_provider_creates_0600_and_reloads_identical_identity",
-        "p2p/services/hyperspace-node/src/keystore.rs::test_file_validator_key_provider_creates_0600_and_reloads_identical_identity"
+        "p2p/services/hyperspace-node/src/keystore.rs::test_file_validator_key_provider_creates_0600_and_reloads_identical_identity",
+        "kernel/arkhe-chain/src/anchor.rs::psbt_hsm_policy_enforces_fee_caps_utxo_locking_and_rbf_bump"
       ],
       "residual_risk": "Blindagem por salt protege os hashes do recibo contra correlação trivial e a permissão estrita 0600 isola as chaves do hyperspace-node do SQLite, mas custódia não exportável em HSM/KMS e higiene de cliente permanecem requisitos de produção.",
       "owner_role": "Segurança de Criptografia"
@@ -287,12 +295,14 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
       "mitigation_ref": [
         "kernel/arkhe-chain/src/halt.rs",
         "kernel/arkhe-chain/src/contingency.rs",
+        "p2p/services/hyperspace-node/src/handshake.rs::IpConnectionLimiter",
         "contracts/cosmwasm/xclock-heartbeat-supervisor/src/contract.rs"
       ],
       "verification_test": [
         "kernel/arkhe-chain/tests/limits.rs",
         "kernel/arkhe-chain/tests/halt.rs",
         "kernel/arkhe-chain/tests/contingency.rs",
+        "p2p/services/hyperspace-node/src/handshake.rs::test_ip_connection_limiter_enforces_per_ip_and_releases_on_drop",
         "contracts/cosmwasm/xclock-heartbeat-supervisor/tests/ttl_jail_envelope.rs",
         "contracts/cosmwasm/xclock-heartbeat-supervisor/tests/vm_gas_and_unjail.rs"
       ],
