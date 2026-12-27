@@ -57,6 +57,10 @@ pub enum DistributorError {
     LeaseBus(#[from] SafetyLeaseError),
     #[error("invalid distributor configuration: {0}")]
     Config(String),
+    #[error("URL de endpoint HTTP inválida: {0}")]
+    InvalidEndpointUrl(String),
+    #[error("resposta HTTP excede o limite máximo de {max_bytes} bytes")]
+    ResponseTooLarge { max_bytes: usize },
 }
 
 /// Observer interface for Juno `xclock-heartbeat-supervisor` CosmWasm contract.
@@ -417,6 +421,9 @@ pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout padrão total de requisição HTTP para clientes RPC/LCD do `arkhe-lease-distributor`.
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Tamanho máximo aceito para respostas HTTP/JSON dos clientes do `arkhe-lease-distributor` (2 MiB).
+pub const MAX_LEASE_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 fn build_hardened_http_client(
     connect_timeout: Duration,
