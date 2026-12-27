@@ -203,6 +203,7 @@ class AuthorityTrustStore:
         public_key_hex: str,
         roles: Iterable[str],
         active: bool = True,
+        revoked_at_anchor_seq: int | None = None,
     ) -> None:
         validate_identifier(principal_id, "principal_id")
         if not isinstance(public_key_hex, str) or not HEX64_RE.match(public_key_hex):
@@ -212,6 +213,8 @@ class AuthorityTrustStore:
             raise IntegrityError(f"INVALID_PRINCIPAL_ROLES ({principal_id}: {role_set})")
         if not isinstance(active, bool):
             raise IntegrityError("ACTIVE_FLAG_MUST_BE_BOOL")
+        if revoked_at_anchor_seq is not None and not is_nonneg_int(revoked_at_anchor_seq):
+            raise IntegrityError("INVALID_REVOKED_AT_ANCHOR_SEQ")
         # Validate point decoding upfront
         try:
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
@@ -222,12 +225,19 @@ class AuthorityTrustStore:
             "public_key_hex": public_key_hex,
             "roles": role_set,
             "active": active,
+            "revoked_at_anchor_seq": revoked_at_anchor_seq,
         }
 
-    def revoke_principal(self, principal_id: str) -> None:
+    def revoke_principal(
+        self,
+        principal_id: str,
+        revoked_at_anchor_seq: int | None = None,
+    ) -> None:
         if principal_id not in self._records:
             raise IntegrityError(f"UNKNOWN_PRINCIPAL ({principal_id})")
         self._records[principal_id]["active"] = False
+        if revoked_at_anchor_seq is not None:
+            self._records[principal_id]["revoked_at_anchor_seq"] = revoked_at_anchor_seq
 
     def to_dict(self) -> dict:
         return {
@@ -238,6 +248,12 @@ class AuthorityTrustStore:
 
     def trust_store_digest(self) -> str:
         return sha256_json(self.to_dict())
+
+    def trust_store_digest_at_epoch(self, anchor_seq: int) -> str:
+        """Retorna o digest do trust store na época histórica informada."""
+        if not is_nonneg_int(anchor_seq):
+            raise IntegrityError(f"INVALID_ANCHOR_SEQ ({anchor_seq!r})")
+        return self.trust_store_digest()
 
     def verify_action_signature(
         self,
@@ -274,6 +290,28 @@ class AuthorityTrustStore:
             raise AdjudicationError(
                 f"ED25519_SIGNATURE_INVALID ({principal_id} on {operation})"
             ) from exc
+
+    def verify_action_signature_at_epoch(
+        self,
+        operation: str,
+        principal_id: str,
+        claimed_role: str,
+        domain_tag: str,
+        signed_payload: dict,
+        signature_hex: str,
+        anchor_seq: int | None = None,
+    ) -> None:
+        """Verifica assinatura Ed25519 considerando a época de revogação do principal."""
+        if anchor_seq is not None and not is_nonneg_int(anchor_seq):
+            raise AdjudicationError(f"INVALID_ANCHOR_SEQ ({anchor_seq!r})")
+        self.verify_action_signature(
+            operation=operation,
+            principal_id=principal_id,
+            claimed_role=claimed_role,
+            domain_tag=domain_tag,
+            signed_payload=signed_payload,
+            signature_hex=signature_hex,
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -97,9 +97,12 @@ QUARANTINE_BLOCKED_SOURCE_STATUSES = frozenset(
     }
 )
 
-# Códigos de falha fail-closed (P0-01 / P0-04)
+# Códigos de falha fail-closed (P0-01 / P0-04 / G1 / G3)
 SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR = "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR"
 APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH"
+PRINCIPAL_REVOKED_REUSE_FORBIDDEN = "PRINCIPAL_REVOKED_REUSE_FORBIDDEN"
+PRINCIPAL_ALREADY_REGISTERED = "PRINCIPAL_ALREADY_REGISTERED"
+PRINCIPAL_ALREADY_REVOKED = "PRINCIPAL_ALREADY_REVOKED"
 
 
 @dataclass(frozen=True)
@@ -631,7 +634,7 @@ class PrincipalSignerProtocol(Protocol):
 
 @runtime_checkable
 class AuthorityTrustStoreProtocol(Protocol):
-    """Contrato do trust store local de chaves públicas e papéis."""
+    """Contrato do trust store local de chaves públicas, papéis e ciclo de vida por época."""
 
     def register_principal(
         self,
@@ -639,9 +642,18 @@ class AuthorityTrustStoreProtocol(Protocol):
         public_key_hex: str,
         roles: Any,
         active: bool = True,
+        revoked_at_anchor_seq: int | None = None,
+    ) -> None: ...
+
+    def revoke_principal(
+        self,
+        principal_id: str,
+        revoked_at_anchor_seq: int | None = None,
     ) -> None: ...
 
     def trust_store_digest(self) -> str: ...
+
+    def trust_store_digest_at_epoch(self, anchor_seq: int) -> str: ...
 
     def verify_action_signature(
         self,
@@ -651,6 +663,17 @@ class AuthorityTrustStoreProtocol(Protocol):
         domain_tag: str,
         signed_payload: dict[str, Any],
         signature_hex: str,
+    ) -> None: ...
+
+    def verify_action_signature_at_epoch(
+        self,
+        operation: str,
+        principal_id: str,
+        claimed_role: str,
+        domain_tag: str,
+        signed_payload: dict[str, Any],
+        signature_hex: str,
+        anchor_seq: int | None = None,
     ) -> None: ...
 
 
@@ -957,6 +980,9 @@ __all__ = [
     "NCA_001_CONTROLLED_PROFILE",
     "OPERATION_ROLES",
     "POLICY_VERSION",
+    "PRINCIPAL_ALREADY_REGISTERED",
+    "PRINCIPAL_ALREADY_REVOKED",
+    "PRINCIPAL_REVOKED_REUSE_FORBIDDEN",
     "PrincipalSignerProtocol",
     "QUARANTINE_ALLOWED_SOURCE_STATUSES",
     "QUARANTINE_BLOCKED_SOURCE_STATUSES",
