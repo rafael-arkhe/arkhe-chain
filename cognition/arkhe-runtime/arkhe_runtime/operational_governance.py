@@ -34,6 +34,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
@@ -2139,6 +2140,109 @@ def _reject_unknown_camada0_keys(
         )
 
 
+def _validate_camada0_int(value: Any, *, field_name: str, minimum: int = 0) -> None:
+    """Valida inteiro JSON sem aceitar `bool` e respeitando o limite mínimo (paridade `u64`)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(
+            f"CONSTITUTION-v1.json declara {field_name} inválido (F0.1): "
+            f"esperado inteiro >= {minimum} sem bool, obtido {value!r}"
+        )
+
+
+def _validate_camada0_optional_fields(
+    parsed: Mapping[str, Any],
+    statements: Mapping[str, Any],
+) -> None:
+    """Valida tipos dos campos opcionais em paridade estrita com `RawCamada0ConstitutionFile`."""
+    ceilings = statements.get("ceilings")
+    if ceilings is not None:
+        if not isinstance(ceilings, Mapping):
+            raise ValueError(
+                "CONSTITUTION-v1.json declara statements.ceilings inválido: esperado objeto JSON"
+            )
+        _reject_unknown_camada0_keys(
+            ceilings,
+            CAMADA0_ALLOWED_CEILINGS_KEYS,
+            section="statements.ceilings",
+        )
+        currency = ceilings.get("currency")
+        if not isinstance(currency, str) or not currency.strip():
+            raise ValueError(
+                "CONSTITUTION-v1.json declara statements.ceilings.currency inválido (F0.1): "
+                f"esperado str não-vazio, obtido {currency!r}"
+            )
+        _validate_camada0_int(
+            ceilings.get("per_action_minor"),
+            field_name="statements.ceilings.per_action_minor",
+            minimum=0,
+        )
+        _validate_camada0_int(
+            ceilings.get("daily_minor"),
+            field_name="statements.ceilings.daily_minor",
+            minimum=0,
+        )
+
+    jurisdictions = statements.get("jurisdictions")
+    if jurisdictions is not None:
+        if not isinstance(jurisdictions, list) or not all(
+            isinstance(item, str) for item in jurisdictions
+        ):
+            raise ValueError(
+                "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
+                f"esperado list[str], obtido {jurisdictions!r}"
+            )
+
+    max_mandate_seconds = statements.get("max_mandate_seconds")
+    if max_mandate_seconds is not None:
+        _validate_camada0_int(
+            max_mandate_seconds,
+            field_name="statements.max_mandate_seconds",
+            minimum=0,
+        )
+
+    min_version = parsed.get("min_version")
+    if min_version is not None:
+        _validate_camada0_int(min_version, field_name="min_version", minimum=1)
+
+    for str_field in ("issuer", "key_id"):
+        str_val = parsed.get(str_field)
+        if str_val is not None and not isinstance(str_val, str):
+            raise ValueError(
+                f"CONSTITUTION-v1.json declara {str_field} inválido (F0.1): "
+                f"esperado str, obtido {str_val!r}"
+            )
+
+    for ts_field in ("issued_at", "expires_at"):
+        ts_val = parsed.get(ts_field)
+        if ts_val is not None:
+            _validate_camada0_int(ts_val, field_name=ts_field, minimum=0)
+
+    signature = parsed.get("signature")
+    if signature is not None:
+        if not isinstance(signature, list) or not all(
+            not isinstance(byte, bool) and isinstance(byte, int) and 0 <= byte <= 255
+            for byte in signature
+        ):
+            raise ValueError(
+                "CONSTITUTION-v1.json declara signature inválido (F0.1): "
+                "esperado list[int] com bytes em 0..255"
+            )
+
+
+@lru_cache(maxsize=16)
+def _load_camada0_anchor_cached(
+    resolved_path: str,
+    mtime_ns: int,
+    size: int,
+) -> Camada0ConstitutionAnchor:
+    del mtime_ns, size
+    try:
+        raw_json = Path(resolved_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"falha ao ler âncora constitucional '{resolved_path}': {exc}") from exc
+    return Camada0ConstitutionAnchor.from_json(raw_json)
+
+
 @dataclass(frozen=True)
 class Camada0ConstitutionAnchor:
     """Âncora tipada carregada de `governance/camada0/CONSTITUTION-v1.json`."""
@@ -2178,17 +2282,7 @@ class Camada0ConstitutionAnchor:
             CAMADA0_ALLOWED_STATEMENTS_KEYS,
             section="statements",
         )
-        ceilings = statements.get("ceilings")
-        if ceilings is not None:
-            if not isinstance(ceilings, Mapping):
-                raise ValueError(
-                    "CONSTITUTION-v1.json declara statements.ceilings inválido: esperado objeto JSON"
-                )
-            _reject_unknown_camada0_keys(
-                ceilings,
-                CAMADA0_ALLOWED_CEILINGS_KEYS,
-                section="statements.ceilings",
-            )
+        _validate_camada0_optional_fields(parsed, statements)
         schema = statements.get("schema")
         if schema != CAMADA0_CONSTITUTION_SCHEMA:
             raise ValueError(
@@ -2231,10 +2325,15 @@ class Camada0ConstitutionAnchor:
         """Carrega e valida a âncora constitucional canônica de `governance/camada0/CONSTITUTION-v1.json`."""
         target_path = _default_camada0_constitution_path() if path is None else Path(path)
         try:
-            raw_json = target_path.read_text(encoding="utf-8")
+            resolved = target_path.resolve()
+            stat_result = resolved.stat()
         except OSError as exc:
             raise ValueError(f"falha ao ler âncora constitucional '{target_path}': {exc}") from exc
-        return cls.from_json(raw_json)
+        return _load_camada0_anchor_cached(
+            str(resolved),
+            stat_result.st_mtime_ns,
+            stat_result.st_size,
+        )
 
     def find_reserved_or_predatory_violation(
         self,
