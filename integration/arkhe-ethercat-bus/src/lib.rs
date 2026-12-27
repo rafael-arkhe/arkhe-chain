@@ -9,6 +9,8 @@ pub mod daemon;
 pub mod master;
 pub mod mcap_ros2;
 pub mod ring;
+#[cfg(feature = "ros2-signed-commands")]
+pub mod ros2_bridge;
 pub mod safety_mcu;
 pub mod sim_harness;
 pub mod sim_to_real;
@@ -41,8 +43,12 @@ pub use ipc::{
 };
 pub use master::{EtherCatMaster, MasterError};
 pub use mcap_ros2::{
+    build_imu_message, build_joint_states_message, build_safety_state_message,
     canonical_foxglove_schemas, crc32_ieee, read_telemetry_frame_from_seqlock,
-    BoundedReadOnlyRos2Bridge, InMemoryRos2ReadOnlySink, McapEpisodeReader, McapEpisodeWriter,
+    validate_bus_snapshot_for_export, BoundedReadOnlyRos2Bridge, FoxgloveImuMessage,
+    FoxgloveJointStatesMessage, FoxgloveQuaternion, FoxgloveTimestamp, FoxgloveVector3,
+    InMemoryRos2ReadOnlySink, McapEpisodeReader, McapEpisodeWriter, ProprioceptiveImuSnapshot,
+    SafetyPlaneStateMessage, SafetyPlaneTelemetryState, TelemetrySampleBundle,
 };
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use ring::InMemoryRedundantRing;
@@ -55,6 +61,13 @@ pub use ring::{
     RingDomain, RingFaultEvent, RingHealth, StationAliasTable, TransportMode,
     DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
     LOWER_RING_WKC, UPPER_RING_WKC, WKC_PER_SLAVE,
+};
+#[cfg(feature = "ros2-signed-commands")]
+pub use ros2_bridge::{
+    compute_ros2_command_intent_digest, AuthorizedCommand, BridgeRejectReason,
+    FailClosedRos2Bridge, IncomingRos2Command, Ros2BridgeBoundary, Ros2PublishedFrame,
+    Ros2TelemetryPayload, Ros2TfTransform, Ros2Topic, MAX_ROS2_COMMAND_AGE_NS,
+    ROS2_COMMAND_INTENT_DOMAIN, TOPIC_TF,
 };
 pub use safety_mcu::{
     safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,
