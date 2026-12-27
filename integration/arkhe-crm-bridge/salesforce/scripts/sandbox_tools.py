@@ -1,13 +1,137 @@
 """Sandbox-only authenticated tooling. Tokens remain in memory, never evidence."""
 
 import json
+import math
 import shutil
 import subprocess
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
+from typing import Any, NoReturn
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (incluindo colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def _validate_strict_json_value(value: Any) -> None:
+    """Valida recursivamente valores para serialização JSON estrita (AACA/F0.1)."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: string JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"FAIL_CLOSED: float não-finito proibido pela disciplina AACA/F0.1: {value!r}"
+            )
+        return
+    if isinstance(value, dict):
+        seen_nfc: set[str] = set()
+        for key, item in value.items():
+            if isinstance(key, str):
+                try:
+                    key.encode("utf-8", errors="strict")
+                except UnicodeEncodeError as exc:
+                    raise ValueError(
+                        "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+                    ) from exc
+                nfc_key = unicodedata.normalize("NFC", key)
+                if nfc_key in seen_nfc:
+                    raise ValueError(
+                        f"FAIL_CLOSED: colisão NFC em chave JSON proibida pela disciplina AACA/F0.1: {key!r}"
+                    )
+                seen_nfc.add(nfc_key)
+            _validate_strict_json_value(item)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_strict_json_value(item)
+
+
+def strict_json_loads(raw: str | bytes | bytearray) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1, stdlib-only).
+
+    Rejeita UTF-8 inválido, constantes não-finitas (`NaN`, `Infinity`, `-Infinity`)
+    e chaves duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+    elif isinstance(raw, str):
+        try:
+            raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+        text = raw
+    else:
+        raise ValueError(
+            "FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str/bytes, "
+            f"obtido {type(raw).__name__}"
+        )
+
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
+
+
+def strict_json_dumps(
+    value: Any,
+    *,
+    indent: int | None = None,
+    sort_keys: bool = False,
+    separators: tuple[str, str] | None = None,
+    ensure_ascii: bool = True,
+) -> str:
+    """Serializa JSON em modo estrito fail-closed (AACA/F0.1, `allow_nan=False`)."""
+    _validate_strict_json_value(value)
+    return json.dumps(
+        value,
+        indent=indent,
+        sort_keys=sort_keys,
+        separators=separators,
+        ensure_ascii=ensure_ascii,
+        allow_nan=False,
+    )
 
 
 class Sandbox:
