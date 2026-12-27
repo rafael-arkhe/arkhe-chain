@@ -152,6 +152,7 @@ pub struct Camada0ConstitutionAnchor {
     pub version: u64,
     pub effects: Vec<String>,
     pub reserved: Vec<String>,
+    pub jurisdictions: Vec<String>,
     pub sha256: String,
 }
 
@@ -463,6 +464,7 @@ impl Camada0ConstitutionAnchor {
             version: parsed.version,
             effects: parsed.payload.statements.effects,
             reserved: parsed.payload.statements.reserved,
+            jurisdictions: parsed.payload.statements.jurisdictions.unwrap_or_default(),
             sha256: sha256_hex(raw_json.as_bytes()),
         })
     }

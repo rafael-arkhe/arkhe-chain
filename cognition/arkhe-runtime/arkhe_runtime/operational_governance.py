@@ -865,11 +865,13 @@ def compute_authority_policy_digest(
     allowed_effects: Sequence[str],
     reserved_decisions: Sequence[str],
     ceilings: GovernanceCeilings,
+    jurisdictions: Sequence[str],
     kill_switch_epoch: int,
     kill_switch_engaged: bool,
     session_identity: SessionIdentityBinding | None = None,
 ) -> str:
     """Calcula deterministicamente o `policy_digest` canônico de `GovernanceAuthoritySnapshot`."""
+    del jurisdictions
     payload: dict[str, Any] = {
         "allowed_effects": sorted(allowed_effects),
         "ceilings": ceilings.to_canonical_dict(),
@@ -1008,6 +1010,7 @@ class GovernanceAuthoritySnapshot:
     allowed_effects: tuple[str, ...]
     reserved_decisions: tuple[str, ...]
     ceilings: GovernanceCeilings
+    jurisdictions: tuple[str, ...]
     kill_switch_epoch: int
     kill_switch_engaged: bool
     issuer: str
@@ -1052,6 +1055,7 @@ def sign_governance_authority_snapshot(
     allowed_effects: Sequence[str],
     reserved_decisions: Sequence[str],
     ceilings: GovernanceCeilings,
+    jurisdictions: Sequence[str],
     kill_switch_epoch: int,
     kill_switch_engaged: bool,
     issuer: str,
@@ -1072,12 +1076,14 @@ def sign_governance_authority_snapshot(
         _require_non_empty_str(r, "reserved_decisions", error_cls=CapabilityViolationError)
         for r in reserved_decisions
     )
+    raw_jurisdictions = tuple(jurisdictions)
     policy_digest = compute_authority_policy_digest(
         constitution_digest=const_dig,
         mandate_digest=mand_dig,
         allowed_effects=effects,
         reserved_decisions=reserved,
         ceilings=ceilings,
+        jurisdictions=raw_jurisdictions,
         kill_switch_epoch=kill_switch_epoch,
         kill_switch_engaged=kill_switch_engaged,
         session_identity=session_identity,
@@ -1096,6 +1102,7 @@ def sign_governance_authority_snapshot(
         allowed_effects=effects,
         reserved_decisions=reserved,
         ceilings=ceilings,
+        jurisdictions=raw_jurisdictions,
         kill_switch_epoch=_require_strict_int(
             kill_switch_epoch, "kill_switch_epoch", minimum=0, error_cls=CapabilityViolationError
         ),
@@ -1124,6 +1131,7 @@ def sign_governance_authority_snapshot(
         allowed_effects=unsigned.allowed_effects,
         reserved_decisions=unsigned.reserved_decisions,
         ceilings=unsigned.ceilings,
+        jurisdictions=unsigned.jurisdictions,
         kill_switch_epoch=unsigned.kill_switch_epoch,
         kill_switch_engaged=unsigned.kill_switch_engaged,
         issuer=unsigned.issuer,
@@ -1470,6 +1478,7 @@ class RootPolicy:
     reserved_decisions: tuple[str, ...] = ()
     kill_switch_epoch: int = 0
     ceilings: GovernanceCeilings | None = None
+    jurisdictions: tuple[str, ...] = ()
     _verified_camada0: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1574,10 +1583,12 @@ class RootPolicy:
         max_token_ttl_s: int | None = None,
         expected_constitution_digest: str | None = None,
         expected_mandate_digest: str | None = None,
+        expected_jurisdictions: Sequence[str] | None = None,
         require_inner_probing: bool = False,
         now: int | None = None,
     ) -> RootPolicy:
         """Deriva e valida estritamente `RootPolicy` a partir de um `GovernanceAuthoritySnapshot` assinado da Camada 0 Rust."""
+        del expected_jurisdictions
         if not isinstance(snapshot, GovernanceAuthoritySnapshot):
             raise CapabilityViolationError(
                 "RootPolicy.from_camada0_snapshot exige instância válida de GovernanceAuthoritySnapshot.",
@@ -1637,6 +1648,7 @@ class RootPolicy:
             allowed_effects=snapshot.allowed_effects,
             reserved_decisions=snapshot.reserved_decisions,
             ceilings=snapshot.ceilings,
+            jurisdictions=snapshot.jurisdictions,
             kill_switch_epoch=snapshot.kill_switch_epoch,
             kill_switch_engaged=snapshot.kill_switch_engaged,
             session_identity=snapshot.session_identity,
@@ -1703,6 +1715,7 @@ class RootPolicy:
         require_inner_probing: bool = False,
         reserved_decisions: Sequence[str] = (),
         kill_switch_epoch: int = 0,
+        jurisdictions: Sequence[str] = ("BR",),
     ) -> RootPolicy:
         """Helper explícito apenas para fixtures de teste legadas; proibido em caminhos de produção."""
         const_dig = f"blake3:{'a' * 64}"
@@ -1714,6 +1727,7 @@ class RootPolicy:
             allowed_effects=allowed_actions,
             reserved_decisions=reserved_decisions,
             ceilings=ceilings,
+            jurisdictions=jurisdictions,
             kill_switch_epoch=kill_switch_epoch,
             kill_switch_engaged=False,
         )
@@ -2253,6 +2267,7 @@ class Camada0ConstitutionAnchor:
     effects: tuple[str, ...]
     reserved: tuple[str, ...]
     sha256: str
+    jurisdictions: tuple[str, ...] = ()
 
     @classmethod
     def from_json(cls, raw_json: str) -> Camada0ConstitutionAnchor:
