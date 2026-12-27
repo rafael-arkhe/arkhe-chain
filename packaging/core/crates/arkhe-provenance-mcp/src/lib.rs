@@ -30,9 +30,9 @@ pub use meter_worker::{
 pub use supervisor::{ShutdownReport, WorkerSupervisor};
 pub use zkagent::{
     fail_closed_parse_verdict, parse_zkagent_bundle_bytes, parse_zkagent_input,
-    verify_zkagent_bundle, verify_zkagent_wire_package, ZkAgentBundle, ZkAgentInput,
-    ZkAgentPackage, ZkAgentVerifyRequest, ZkAgentWireVerifyRequest, ZKAGENT_BUNDLE_SCHEMA,
-    ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
+    validate_canonical_wire_flags, verify_zkagent_bundle, verify_zkagent_wire_package,
+    ZkAgentBundle, ZkAgentInput, ZkAgentPackage, ZkAgentVerifyRequest, ZkAgentWireVerifyRequest,
+    ZKAGENT_BUNDLE_SCHEMA, ZKAGENT_ENVELOPE_MAX_BYTES, ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
 };
 
 use arkhe_core::evidence::EvidenceCommitter;
@@ -67,6 +67,12 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const TENANT_ROSTERS_SCHEMA: &str = "arkhe-tenant-rosters/v1";
+
+/// Limite máximo de bytes por linha de cabeçalho MCP stdio (incluindo `\r\n`).
+pub const MAX_MCP_HEADER_LINE_BYTES: usize = 8_192;
+
+/// Limite máximo de linhas de cabeçalho MCP stdio por frame.
+pub const MAX_MCP_HEADER_LINES: usize = 64;
 
 /// Per-tenant trust rosters (P-05).
 ///
@@ -6784,5 +6790,65 @@ mod tests {
         let (st, raw) = raw_http_request(addr, "POST", "/v1/auth/revoke", &[], &body).await;
         assert_eq!(st, 401, "{raw}");
         assert!(raw.contains("AUTH_REQUIRED"), "{raw}");
+    }
+
+    #[test]
+    fn read_frame_rejects_oversized_header_line_and_excessive_headers_fail_closed() {
+        use std::io::Cursor;
+
+        // 1. Frame válido dentro dos limites continua sendo aceito.
+        let valid_body = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let valid_frame = format!(
+            "Content-Length: {}\r\n\r\n{}",
+            valid_body.len(),
+            std::str::from_utf8(valid_body).unwrap()
+        );
+        let mut cursor = Cursor::new(valid_frame.into_bytes());
+        let parsed = read_frame(&mut cursor)
+            .expect("frame MCP válido deve ser aceito")
+            .expect("frame MCP presente");
+        assert_eq!(parsed["method"], "ping");
+
+        // 2. Linha de cabeçalho acima de MAX_MCP_HEADER_LINE_BYTES (sem quebra de linha) deve falhar fechado.
+        let oversized_line = format!(
+            "X-Oversized: {}\r\n\r\n",
+            "a".repeat(MAX_MCP_HEADER_LINE_BYTES)
+        );
+        let mut oversized_cursor = Cursor::new(oversized_line.into_bytes());
+        let err = read_frame(&mut oversized_cursor).expect_err(
+            "linha de cabeçalho acima de MAX_MCP_HEADER_LINE_BYTES deve falhar fechado",
+        );
+        assert!(
+            err.to_string().contains("FAIL_CLOSED"),
+            "erro inesperado para linha de cabeçalho longa: {err}"
+        );
+
+        // 3. Linha longa sem terminador `\n` acima do limite também deve falhar fechado.
+        let unterminated = vec![b'A'; MAX_MCP_HEADER_LINE_BYTES + 128];
+        let mut unterminated_cursor = Cursor::new(unterminated);
+        let err = read_frame(&mut unterminated_cursor)
+            .expect_err("linha longa sem terminador deve falhar fechado");
+        assert!(
+            err.to_string().contains("FAIL_CLOSED"),
+            "erro inesperado para linha sem terminador: {err}"
+        );
+
+        // 4. Quantidade de linhas de cabeçalho acima de MAX_MCP_HEADER_LINES deve falhar fechado.
+        let mut excessive_headers = String::new();
+        for i in 0..=MAX_MCP_HEADER_LINES {
+            excessive_headers.push_str(&format!("X-Header-{i}: ok\r\n"));
+        }
+        excessive_headers.push_str(&format!(
+            "Content-Length: {}\r\n\r\n{}",
+            valid_body.len(),
+            std::str::from_utf8(valid_body).unwrap()
+        ));
+        let mut excessive_cursor = Cursor::new(excessive_headers.into_bytes());
+        let err = read_frame(&mut excessive_cursor)
+            .expect_err("mais de MAX_MCP_HEADER_LINES cabeçalhos devem falhar fechado");
+        assert!(
+            err.to_string().contains("FAIL_CLOSED"),
+            "erro inesperado para excesso de cabeçalhos: {err}"
+        );
     }
 }
