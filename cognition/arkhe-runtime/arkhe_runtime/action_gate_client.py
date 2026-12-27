@@ -54,6 +54,7 @@ from arkhe_runtime.episodic_memory import (
     keccak256,
     keccak256_hex,
 )
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 from arkhe_runtime.fleet_quarantine import (
     HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
     HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
@@ -1340,6 +1341,7 @@ def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float 
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
     req = urllib.request.Request(
         rpc_url,
@@ -2203,7 +2205,7 @@ class ActionGateClient:
             "network_latency": float(telemetry.get("network_latency", 0.0)),
             "step_index": int(step_index),
         }
-        return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return jcs_canonical_bytes(payload)
 
     def _enforce_aaca_seam_s5_before_exec(
         self,
