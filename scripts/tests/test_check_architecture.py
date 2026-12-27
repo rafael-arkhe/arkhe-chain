@@ -96,6 +96,30 @@ def _write_minimal_catalog(root: Path, rows: list[str]) -> None:
     (root / ADR_CATALOG_REL_PATH).write_text("\n".join(table), encoding="utf-8")
 
 
+ADR_TEMPLATE_REQUIRED_EPISTEMIC_SECTIONS = (
+    "## Alternativas Rejeitadas",
+    "## Premissas & Incertezas",
+    "## Tensões / Paradoxos Aceitos",
+    "## Critério de Falsificação / Gatilho de Revisão",
+)
+
+
+def _find_missing_adr_template_epistemic_sections(content: str) -> list[str]:
+    """Retorna erros caso alguma seção epistêmica obrigatória esteja ausente ou vazia no template."""
+    errors: list[str] = []
+    for heading in ADR_TEMPLATE_REQUIRED_EPISTEMIC_SECTIONS:
+        marker = f"\n{heading}\n"
+        padded = f"\n{content}\n"
+        if marker not in padded:
+            errors.append(f"missing epistemic section '{heading}'")
+            continue
+        _, after_heading = padded.split(marker, 1)
+        section_body = after_heading.split("\n## ", 1)[0].strip()
+        if not section_body:
+            errors.append(f"empty epistemic section '{heading}'")
+    return errors
+
+
 class AdrCatalogCheckTests(unittest.TestCase):
     def test_adr_catalog_check(self):
         """Real repository catalog must index all ADRs with valid scoped IDs and zero errors."""
@@ -306,6 +330,39 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     for err in no_premortem_errors
                 ),
                 msg=f"expected missing pre-mortem section error, got: {no_premortem_errors}",
+            )
+
+    def test_adr_template_has_epistemic_sections(self):
+        """Garante que docs/adr/0000-template.md mantém as quatro seções epistêmicas obrigatórias (fail-closed)."""
+        template_path = ROOT / ADR_TEMPLATE_REL_PATH
+        self.assertTrue(
+            template_path.is_file(),
+            msg=f"template de ADR obrigatório ausente: {template_path}",
+        )
+        content = template_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            _find_missing_adr_template_epistemic_sections(content),
+            [],
+            msg="docs/adr/0000-template.md deve manter todas as seções epistêmicas obrigatórias",
+        )
+
+        # Controle negativo fail-closed: remover ou esvaziar qualquer seção epistêmica deve falhar imediatamente.
+        for heading in ADR_TEMPLATE_REQUIRED_EPISTEMIC_SECTIONS:
+            without_heading = content.replace(heading, "## Seção Removida")
+            missing_errors = _find_missing_adr_template_epistemic_sections(without_heading)
+            self.assertTrue(
+                any(f"missing epistemic section '{heading}'" in err for err in missing_errors),
+                msg=f"remoção de '{heading}' deve falhar fechado, obtido: {missing_errors}",
+            )
+
+            before, after = content.split(f"{heading}\n", 1)
+            next_idx = after.find("\n## ")
+            tail = after[next_idx:] if next_idx != -1 else "\n"
+            emptied = f"{before}{heading}\n{tail}"
+            empty_errors = _find_missing_adr_template_epistemic_sections(emptied)
+            self.assertTrue(
+                any(f"empty epistemic section '{heading}'" in err for err in empty_errors),
+                msg=f"esvaziamento de '{heading}' deve falhar fechado, obtido: {empty_errors}",
             )
 
 
@@ -821,6 +878,58 @@ class ConnectorBlueprintsGuardTests(unittest.TestCase):
             )
 
 
+PR_TEMPLATE_DECISION_SECTION = "## Checagem Decisória (Reversibilidade & Anti-Viés)"
+PR_TEMPLATE_REQUIRED_DECISION_ITEMS = (
+    "Classificação de porta (`2-way` vs `1-way`)",
+    "*Steelman* da alternativa descartada (anti-viés de confirmação)",
+    "Pre-mortem e efeito de 2ª ordem",
+    "rollback",
+)
+
+
+def _find_missing_pr_template_decision_checks(content: str) -> list[str]:
+    """Valida a presença da seção de checagem decisória e dos 3 itens de reversibilidade e anti-viés."""
+    if PR_TEMPLATE_DECISION_SECTION not in content:
+        return [f"missing section '{PR_TEMPLATE_DECISION_SECTION}'"]
+    _, after_heading = content.split(PR_TEMPLATE_DECISION_SECTION, 1)
+    section_body = after_heading.split("\n## ", 1)[0]
+    missing = [item for item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS if item not in section_body]
+    return [f"missing decision check item '{item}'" for item in missing]
+
+
+class PrTemplateDecisionChecksTests(unittest.TestCase):
+    def test_pr_template_includes_reversibility_and_antibias_checks(self):
+        """Garante que .github/PULL_REQUEST_TEMPLATE.md mantém a seção de reversibilidade e anti-viés (fail-closed)."""
+        template_path = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        self.assertTrue(
+            template_path.is_file(),
+            msg=f"template obrigatório ausente: {template_path}",
+        )
+        content = template_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            _find_missing_pr_template_decision_checks(content),
+            [],
+            msg=".github/PULL_REQUEST_TEMPLATE.md deve manter o bloco de reversibilidade e anti-viés",
+        )
+
+        # Controle negativo fail-closed: remover a seção ou qualquer item obrigatório deve falhar imediatamente.
+        without_section = content.replace(PR_TEMPLATE_DECISION_SECTION, "## Outra Seção")
+        self.assertTrue(
+            any(
+                PR_TEMPLATE_DECISION_SECTION in err
+                for err in _find_missing_pr_template_decision_checks(without_section)
+            ),
+            msg="remoção da seção de checagem decisória deve falhar fechado",
+        )
+        for required_item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS:
+            mutated = content.replace(required_item, "item-removido")
+            errors = _find_missing_pr_template_decision_checks(mutated)
+            self.assertTrue(
+                any(required_item in err for err in errors),
+                msg=f"remoção do item '{required_item}' deve falhar fechado, obtido: {errors}",
+            )
+
+
 def test_adr_catalog_check():
     AdrCatalogCheckTests("test_adr_catalog_check").test_adr_catalog_check()
 
@@ -841,6 +950,12 @@ def test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem():
     AdrCatalogCheckTests(
         "test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem"
     ).test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem()
+
+
+def test_adr_template_has_epistemic_sections():
+    AdrCatalogCheckTests(
+        "test_adr_template_has_epistemic_sections"
+    ).test_adr_template_has_epistemic_sections()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():
@@ -877,6 +992,12 @@ def test_every_openapi_gateway_has_slo_budget_entry():
     SloBudgetsParityTests(
         "test_every_openapi_gateway_has_slo_budget_entry"
     ).test_every_openapi_gateway_has_slo_budget_entry()
+
+
+def test_pr_template_includes_reversibility_and_antibias_checks():
+    PrTemplateDecisionChecksTests(
+        "test_pr_template_includes_reversibility_and_antibias_checks"
+    ).test_pr_template_includes_reversibility_and_antibias_checks()
 
 
 if __name__ == "__main__":

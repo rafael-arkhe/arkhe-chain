@@ -26,6 +26,24 @@ Declare de forma clara, normativa e verificável a decisão adotada, especifican
 - **Alternativa A:** motivo técnico, operacional ou de segurança pelo qual foi descartada.
 - **Alternativa B:** motivo pelo qual não atende aos invariantes do sistema.
 
+## Premissas & Incertezas
+
+- **Premissas verificadas:** fatos, benchmarks ou contratos já comprovados sobre os quais esta decisão se apoia.
+- **Incertezas declaradas:** hipóteses não verificadas, lacunas de evidência empírica ou dependências externas cuja variação pode alterar a decisão.
+
+## Tensões / Paradoxos Aceitos
+
+- **Trade-off principal:** declare explicitamente qual propriedade é priorizada sobre qual outra (por exemplo, segurança *fail-closed* vs. latência ou conveniência operacional) e por que essa tensão é aceita conscientemente.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** condição empírica, falha de invariante ou evidência que invalida a hipótese central desta decisão.
+- **Gatilho de revisão:** métrica mensurável, limite de SLO, evento de segurança ou marco temporal (`AAAA-MM-DD`) que obriga a reavaliar ou substituir este ADR.
+
+## Responsável pela Revisão
+
+- **Papel / Equipe responsável:** indique o papel ou grupo responsável pela reavaliação periódica (por exemplo, `Arquitetura Core & Segurança`) e a cadência mínima de revisão (por exemplo, `semestral` ou `por marco de release`).
+
 ## Consequências
 
 - **Positivas:** ganhos concretos em segurança, manutenibilidade, desempenho ou auditabilidade.
