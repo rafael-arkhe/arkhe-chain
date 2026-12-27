@@ -4,8 +4,6 @@ import subprocess
 import unittest
 from pathlib import Path
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[3]
 CHART = ROOT / "ops/multicloud/charts/arkhe-service"
 DATA_PLANE_APPSET = ROOT / "ops/multicloud/gitops/applicationsets/data-plane.yaml"
@@ -155,6 +153,11 @@ class AdmissionPolicyTests(unittest.TestCase):
             )
 
     def test_applicationset_layers_cloud_base_values_before_staging_overlay(self):
+        try:
+            import yaml  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("optional dependency 'PyYAML' not installed in local environment")
+
         def _deep_merge(base: dict, overlay: dict) -> dict:
             merged = dict(base)
             for key, value in overlay.items():
