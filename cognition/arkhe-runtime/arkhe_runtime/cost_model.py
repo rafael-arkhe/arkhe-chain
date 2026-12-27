@@ -1266,6 +1266,27 @@ def run_d02_thermodynamic_experiment(
     return manifest
 
 
+class ReservationStatus(str, Enum):
+    """Estado contábil de uma reserva de orçamento energético no `CostModel`."""
+
+    RESERVED = "RESERVED"
+    COMMITTED = "COMMITTED"
+    RELEASED = "RELEASED"
+
+
+@dataclass(frozen=True)
+class EnergyReservation:
+    """Registro contábil imutável de reserva de orçamento energético (TWh)."""
+
+    reservation_id: str
+    plan_name: str
+    operations: int
+    energy_cost_twh: float
+    expected_mfu: float
+    status: ReservationStatus = ReservationStatus.RESERVED
+    committed_energy_twh: float = 0.0
+
+
 @dataclass
 class Plan:
     name: str
@@ -1276,9 +1297,8 @@ class Plan:
 
 class CostModel:
     """
-    Cost Model that calculates energy (TWh) and MFU constraints
-    for the scheduler. The scheduler rejects plans that violate
-    the energy budget or fall below the MFU floor.
+    Modelo de custo energético (TWh) e piso de MFU com ledger contábil conservativo
+    de reservas pré-execução, confirmação, estorno e ranqueamento por eficiência marginal.
     """
 
     def __init__(self, energy_budget_twh: float, min_mfu: float):
@@ -1287,6 +1307,36 @@ class CostModel:
 
         # Current accumulated energy usage
         self.current_energy_usage_twh = 0.0
+
+    @property
+    def reserved_energy_twh(self) -> float:
+        """Total de energia (TWh) atualmente reservada e ainda não confirmada."""
+        raise NotImplementedError("Contrato de ledger ainda não implementado.")
+
+    @property
+    def committed_energy_twh(self) -> float:
+        """Total de energia (TWh) efetivamente confirmada no ledger."""
+        raise NotImplementedError("Contrato de ledger ainda não implementado.")
+
+    @property
+    def available_energy_twh(self) -> float:
+        """Saldo disponível (TWh) que preserva `available + reserved + committed == energy_budget_twh`."""
+        raise NotImplementedError("Contrato de ledger ainda não implementado.")
+
+    @property
+    def reservations(self) -> tuple[EnergyReservation, ...]:
+        """Snapshot imutável de todas as reservas registradas no ledger."""
+        raise NotImplementedError("Contrato de ledger ainda não implementado.")
+
+    @property
+    def active_reservations(self) -> tuple[EnergyReservation, ...]:
+        """Snapshot imutável das reservas em estado `RESERVED`."""
+        raise NotImplementedError("Contrato de ledger ainda não implementado.")
+
+    @property
+    def ledger_entries(self) -> tuple[EnergyReservation, ...]:
+        """Trilha de auditoria append-only das transições de estado do ledger."""
+        raise NotImplementedError("Contrato de ledger ainda não implementado.")
 
     def evaluate_plan(self, plan: Plan) -> bool:
         """
@@ -1301,7 +1351,24 @@ class CostModel:
 
         return True
 
-    def commit_plan(self, plan: Plan) -> None:
+    def reserve_plan(self, plan: Plan) -> EnergyReservation:
+        """Reserva orçamento energético pré-execução de forma conservativa (fail-closed)."""
+        raise NotImplementedError("Contrato de reserva ainda não implementado.")
+
+    def commit_reservation(
+        self,
+        reservation: EnergyReservation | str,
+        *,
+        actual_energy_cost: float | None = None,
+    ) -> EnergyReservation:
+        """Confirma uma reserva ativa, transferindo o consumo para `committed_energy_twh`."""
+        raise NotImplementedError("Contrato de confirmação ainda não implementado.")
+
+    def release_reservation(self, reservation: EnergyReservation | str) -> EnergyReservation:
+        """Estorna uma reserva ativa, devolvendo o valor integral a `available_energy_twh`."""
+        raise NotImplementedError("Contrato de estorno ainda não implementado.")
+
+    def commit_plan(self, plan: Plan) -> EnergyReservation | None:
         """
         Commits the plan, adding its cost to the current usage.
         Raises ValueError if the plan exceeds the budget.
@@ -1310,6 +1377,20 @@ class CostModel:
             raise ValueError(f"Plan {plan.name} rejected by CostModel constraints.")
 
         self.current_energy_usage_twh += plan.energy_cost
+        return None
+
+    def marginal_efficiency(self, plan: Plan) -> float:
+        """Calcula eficiência marginal (`operations / energy_cost`) de forma fail-closed."""
+        raise NotImplementedError("Contrato de eficiência marginal ainda não implementado.")
+
+    def rank_plans_by_marginal_efficiency(
+        self,
+        plans: Sequence[Plan],
+        *,
+        only_feasible: bool = True,
+    ) -> list[Plan]:
+        """Ranqueia planos por eficiência marginal decrescente (`operations / energy_cost`)."""
+        raise NotImplementedError("Contrato de ranqueamento ainda não implementado.")
 
     def verify_d02_efficiency_evidence(
         self,
