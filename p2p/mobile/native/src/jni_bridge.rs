@@ -108,8 +108,15 @@ impl HardwareKeyProvider for KeyMintKeyProvider {
     }
 }
 
+/// Limite máximo de bytes aceito pela fronteira JNI para o payload JSON de folhas (1 MiB).
+pub const MAX_JNI_LEAVES_JSON_BYTES: usize = 1024 * 1024;
+
+/// Limite máximo de folhas aceito pela fronteira JNI antes de construir o `LocalMmr`.
+pub const MAX_JNI_LEAVES: usize = 16_384;
+
 /// Output produced when sealing a checkpoint via Android KeyMint/StrongBox.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyMintSealedResult {
     pub sealed_checkpoint: SealedCheckpoint,
     pub x509_attestation_chain_der: Vec<Vec<u8>>,
@@ -180,6 +187,23 @@ pub fn mobile_seal_checkpoint_with_keymint(
         strongbox_pqc_pubkey,
         tee_ed25519_pubkey,
     })
+}
+
+/// Valida limites e desserializa de forma estrita (AACA F0.1) o payload JSON de folhas da fronteira JNI.
+pub fn parse_jni_leaves_json(_raw: &str) -> Result<Vec<String>, String> {
+    Err("parse_jni_leaves_json ainda não implementado".into())
+}
+
+/// Helper puro da fronteira JNI para computar o bagged peak do MMR a partir de JSON de folhas.
+/// Falha de forma fechada retornando prefixo `ERR:` em qualquer erro de fronteira.
+pub fn jni_compute_bagged_peak_str(_raw: &str) -> String {
+    "ERR:jni_compute_bagged_peak_str ainda não implementado".into()
+}
+
+/// Helper puro da fronteira JNI para gerar a prova de inclusão MMR a partir de JSON de folhas e `leaf_index`.
+/// Falha de forma fechada retornando prefixo `ERR:` em qualquer erro de fronteira.
+pub fn jni_generate_proof_str(_raw: &str, _leaf_index: i64) -> String {
+    "ERR:jni_generate_proof_str ainda não implementado".into()
 }
 
 /// JNI entrypoint callable from Android Java/Kotlin (`io.arkhe.mobile.KeyMintBridge`):
