@@ -80,6 +80,7 @@ pub enum AuditVerifyError {
 
 /// Persisted BLAKE3 hash-chained and Ed25519-signed cross-instance correlated containment audit record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedAuditRecord {
     pub seq: u64,
     pub instance_id: String,

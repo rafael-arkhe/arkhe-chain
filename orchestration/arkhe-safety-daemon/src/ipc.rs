@@ -355,6 +355,7 @@ pub struct SafetyIpcResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafetyAuditEvent {
     #[serde(default)]
     pub instance_id: String,
