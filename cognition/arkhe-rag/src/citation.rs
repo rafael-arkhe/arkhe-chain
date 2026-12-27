@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 mod citation_nli;
 
 pub use citation_nli::{build_default_nli_onnx_bytes, sha256_hex, NliEntailmentVerifier};
-use citation_nli::{has_antonym_inversion, has_antonym_inversion_sets};
+use citation_nli::{has_antonym_inversion_from_analyzed, has_antonym_inversion_sets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -433,7 +433,6 @@ fn build_clause(tokens: Vec<ClauseToken>) -> Option<Clause> {
 /// computada em passagem única sobre os tokens para reuso entre
 /// `OverlapVerifier`, `NliEntailmentVerifier` e `cross_encoder_features`.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(super) struct AnalyzedText {
     pub(super) entities: Vec<Entity>,
     pub(super) keywords: HashSet<String>,
@@ -442,7 +441,6 @@ pub(super) struct AnalyzedText {
     pub(super) lowercased: String,
 }
 
-#[allow(dead_code)]
 impl AnalyzedText {
     pub(super) fn new(text: &str) -> Self {
         let raw_tokens = tokenize(text);
@@ -549,7 +547,6 @@ impl AnalyzedText {
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn build_evidence_cache<'a, 'b>(
     evidence: &'b [Evidence<'a>],
 ) -> HashMap<&'a str, (&'b Evidence<'a>, Option<AnalyzedText>)> {
@@ -838,7 +835,6 @@ fn has_negation_mismatch_clauses(claim_clauses: &[Clause], evidence_clauses: &[C
     false
 }
 
-#[allow(dead_code)]
 pub(super) fn has_negation_mismatch_from_analyzed(
     claim: &AnalyzedText,
     evidence: &AnalyzedText,
@@ -846,7 +842,6 @@ pub(super) fn has_negation_mismatch_from_analyzed(
     has_negation_mismatch_clauses(&claim.clauses, &evidence.clauses)
 }
 
-#[allow(dead_code)]
 pub(super) fn has_clause_antonym_or_role_inversion_from_analyzed(
     claim: &AnalyzedText,
     source: &AnalyzedText,
@@ -863,7 +858,6 @@ pub(super) fn has_clause_antonym_or_role_inversion_from_analyzed(
     false
 }
 
-#[allow(dead_code)]
 pub(super) fn has_scoped_negation_or_role_inversion_from_analyzed(
     claim: &AnalyzedText,
     source: &AnalyzedText,
@@ -893,21 +887,9 @@ pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
 ///   papéis suportadas por `source` (incluindo reordenação benigna de cláusulas
 ///   ou subconjunto fiel de cláusulas).
 pub fn has_scoped_negation_or_role_inversion(claim: &str, source: &str) -> bool {
-    if has_negation_mismatch(claim, source) {
-        return true;
-    }
-    let claim_clauses = extract_clauses(claim);
-    let source_clauses = extract_clauses(source);
-    for claim_clause in &claim_clauses {
-        if let Some(source_clause) = best_matching_clause(claim_clause, &source_clauses) {
-            if has_antonym_inversion_sets(&source_clause.content_words, &claim_clause.content_words)
-                || has_clause_role_inversion(claim_clause, source_clause)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let claim_analyzed = AnalyzedText::new(claim);
+    let source_analyzed = AnalyzedText::new(source);
+    has_scoped_negation_or_role_inversion_from_analyzed(&claim_analyzed, &source_analyzed)
 }
 
 fn keyword_set(text: &str) -> HashSet<String> {
@@ -921,7 +903,6 @@ fn keyword_set(text: &str) -> HashSet<String> {
         .collect()
 }
 
-#[allow(dead_code)]
 pub(super) fn keyword_overlap_from_analyzed(a: &AnalyzedText, b: &AnalyzedText) -> f64 {
     let inter = a.keywords.intersection(&b.keywords).count();
     let union = a.keywords.len() + b.keywords.len() - inter;
@@ -944,7 +925,6 @@ pub fn keyword_overlap(a: &str, b: &str) -> f64 {
 
 // ---- Verifier (fast negation-aware lexical pre-filter) ----
 
-#[allow(dead_code)]
 impl OverlapVerifier {
     pub(super) fn verify_claim_with_cache(
         &self,
@@ -967,7 +947,7 @@ impl OverlapVerifier {
 
         // 3. Explicit clause-scoped negation polarity, role inversion, and antonym check.
         if has_scoped_negation_or_role_inversion_from_analyzed(claim_analyzed, chunk_analyzed)
-            || citation_nli::has_antonym_inversion_from_analyzed(chunk_analyzed, claim_analyzed)
+            || has_antonym_inversion_from_analyzed(chunk_analyzed, claim_analyzed)
         {
             return Err(CitationError::SemanticContradiction {
                 claim: claim.text.to_string(),
@@ -998,44 +978,15 @@ impl CitationVerifier for OverlapVerifier {
                 score: 0.0,
             });
         }
+        let mut evidence_cache = build_evidence_cache(evidence);
         for claim in claims {
-            // 1. Resolve the cited chunk.
-            let chunk = evidence
-                .iter()
-                .find(|e| e.id == claim.evidence_id)
+            // 1. Resolve the cited chunk in O(1) via lazy evidence cache.
+            let (chunk, cached_analyzed) = evidence_cache
+                .get_mut(claim.evidence_id)
                 .ok_or_else(|| CitationError::UnknownEvidence(claim.evidence_id.to_string()))?;
-
-            // 2. Entity exactness — case-sensitive, no normalization.
-            for entity in extract_entities(claim.text) {
-                if !chunk.text.contains(&entity.text) {
-                    return Err(CitationError::EntityNotInEvidence {
-                        entity: entity.text,
-                        chunk: chunk.id.to_string(),
-                    });
-                }
-            }
-
-            // 3. Explicit clause-scoped negation polarity, role inversion, and antonym check.
-            if has_scoped_negation_or_role_inversion(claim.text, chunk.text)
-                || has_antonym_inversion(chunk.text, claim.text)
-            {
-                return Err(CitationError::SemanticContradiction {
-                    claim: claim.text.to_string(),
-                    chunk: chunk.id.to_string(),
-                    verdict: NliLabel::Contradiction,
-                    entailment_score: 0.0,
-                    contradiction_score: 1.0,
-                });
-            }
-
-            // 4. Keyword overlap for generic claims.
-            let score = keyword_overlap(claim.text, chunk.text);
-            if score < self.min_keyword_overlap {
-                return Err(CitationError::InsufficientSupport {
-                    claim: claim.text.to_string(),
-                    score,
-                });
-            }
+            let chunk = *chunk;
+            let claim_analyzed = AnalyzedText::new(claim.text);
+            self.verify_claim_with_cache(claim, &claim_analyzed, chunk, cached_analyzed)?;
         }
         Ok(())
     }
@@ -1316,17 +1267,27 @@ mod tests {
                 has_scoped_negation_or_role_inversion_from_analyzed(&h_analyzed, &p_analyzed),
                 has_scoped_negation_or_role_inversion(hypothesis, premise)
             );
+            let p_folded: HashSet<String> = tokenize(premise)
+                .into_iter()
+                .filter_map(|t| match t {
+                    Token::Word(w) => Some(fold_latin_diacritics(&w)),
+                    _ => None,
+                })
+                .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
+                .collect();
+            let h_folded: HashSet<String> = tokenize(hypothesis)
+                .into_iter()
+                .filter_map(|t| match t {
+                    Token::Word(w) => Some(fold_latin_diacritics(&w)),
+                    _ => None,
+                })
+                .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
+                .collect();
+            assert_eq!(p_analyzed.folded_keywords, p_folded);
+            assert_eq!(h_analyzed.folded_keywords, h_folded);
             assert_eq!(
-                citation_nli::has_antonym_inversion_from_analyzed(&p_analyzed, &h_analyzed),
-                has_antonym_inversion(premise, hypothesis)
-            );
-            assert_eq!(
-                citation_nli::cross_encoder_features_from_analyzed(
-                    premise,
-                    &p_analyzed,
-                    &h_analyzed
-                ),
-                citation_nli::cross_encoder_features(premise, hypothesis)
+                has_antonym_inversion_from_analyzed(&p_analyzed, &h_analyzed),
+                has_antonym_inversion_sets(&p_folded, &h_folded)
             );
         }
     }

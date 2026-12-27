@@ -10,11 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::{
-    extract_entities, fold_latin_diacritics, has_clause_antonym_or_role_inversion_from_analyzed,
-    has_negation_mismatch, has_negation_mismatch_from_analyzed,
-    has_scoped_negation_or_role_inversion, keyword_overlap, keyword_set, tokenize, AnalyzedText,
-    CitationError, CitationVerifier, Claim, Evidence, NliLabel, NliModelError, NliScore,
-    OverlapVerifier, Token, STOPWORDS_LOWER,
+    build_evidence_cache, has_clause_antonym_or_role_inversion_from_analyzed,
+    has_negation_mismatch_from_analyzed, AnalyzedText, CitationError, CitationVerifier, Claim,
+    Evidence, NliLabel, NliModelError, NliScore, OverlapVerifier,
 };
 
 // ---- Pinned local ONNX NLI cross-encoder ----
@@ -110,17 +108,6 @@ const ANTONYM_PAIRS: &[(&str, &str)] = &[
     ("sempre", "jamais"),
 ];
 
-fn folded_keyword_set(text: &str) -> HashSet<String> {
-    tokenize(text)
-        .into_iter()
-        .filter_map(|t| match t {
-            Token::Word(w) => Some(fold_latin_diacritics(&w)),
-            _ => None,
-        })
-        .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
-        .collect()
-}
-
 pub(super) fn has_antonym_inversion_sets(
     p_words: &HashSet<String>,
     h_words: &HashSet<String>,
@@ -141,7 +128,6 @@ pub(super) fn has_antonym_inversion_sets(
     false
 }
 
-#[allow(dead_code)]
 pub(super) fn has_antonym_inversion_from_analyzed(
     premise: &AnalyzedText,
     hypothesis: &AnalyzedText,
@@ -149,13 +135,6 @@ pub(super) fn has_antonym_inversion_from_analyzed(
     has_antonym_inversion_sets(&premise.folded_keywords, &hypothesis.folded_keywords)
 }
 
-pub(super) fn has_antonym_inversion(premise: &str, hypothesis: &str) -> bool {
-    let p_words = folded_keyword_set(premise);
-    let h_words = folded_keyword_set(hypothesis);
-    has_antonym_inversion_sets(&p_words, &h_words)
-}
-
-#[allow(dead_code)]
 pub(super) fn cross_encoder_features_from_analyzed(
     premise_text: &str,
     premise: &AnalyzedText,
@@ -205,62 +184,6 @@ pub(super) fn cross_encoder_features_from_analyzed(
     let scoped_or_role_inv = if neg_mismatch_bool
         || has_clause_antonym_or_role_inversion_from_analyzed(hypothesis, premise)
     {
-        1.0
-    } else {
-        0.0
-    };
-    [
-        overlap,
-        coverage,
-        neg_mismatch,
-        antonym_inv,
-        novel_ratio,
-        entity_mismatch,
-        exact_substr,
-        scoped_or_role_inv,
-    ]
-}
-
-pub(super) fn cross_encoder_features(premise: &str, hypothesis: &str) -> [f32; 8] {
-    let p_words = keyword_set(premise);
-    let h_words = keyword_set(hypothesis);
-    let overlap = keyword_overlap(hypothesis, premise) as f32;
-    let coverage = if h_words.is_empty() {
-        0.0
-    } else {
-        h_words.intersection(&p_words).count() as f32 / h_words.len() as f32
-    };
-    let novel_ratio = if h_words.is_empty() {
-        1.0
-    } else {
-        h_words.difference(&p_words).count() as f32 / h_words.len() as f32
-    };
-    let neg_mismatch = if has_negation_mismatch(hypothesis, premise) {
-        1.0
-    } else {
-        0.0
-    };
-    let antonym_inv = if has_antonym_inversion(premise, hypothesis) {
-        1.0
-    } else {
-        0.0
-    };
-    let entity_mismatch = if extract_entities(hypothesis)
-        .iter()
-        .any(|e| !premise.contains(&e.text))
-    {
-        1.0
-    } else {
-        0.0
-    };
-    let p_norm = premise.to_lowercase();
-    let h_norm = hypothesis.trim().to_lowercase();
-    let exact_substr = if !h_norm.is_empty() && p_norm.contains(&h_norm) {
-        1.0
-    } else {
-        0.0
-    };
-    let scoped_or_role_inv = if has_scoped_negation_or_role_inversion(hypothesis, premise) {
         1.0
     } else {
         0.0
@@ -822,7 +745,6 @@ impl NliEntailmentVerifier {
         &self.model_digest
     }
 
-    #[allow(dead_code)]
     pub(super) fn score_pair_analyzed(
         &self,
         premise_text: &str,
@@ -847,21 +769,9 @@ impl NliEntailmentVerifier {
     }
 
     pub fn score_pair(&self, premise: &str, hypothesis: &str) -> Result<NliScore, NliModelError> {
-        let features = cross_encoder_features(premise, hypothesis);
-        let [contradiction, neutral, entailment] = self.graph.run_cross_encoder(&features)?;
-        let label = if entailment >= contradiction && entailment >= neutral {
-            NliLabel::Entailment
-        } else if contradiction >= neutral {
-            NliLabel::Contradiction
-        } else {
-            NliLabel::Neutral
-        };
-        Ok(NliScore {
-            label,
-            contradiction,
-            neutral,
-            entailment,
-        })
+        let premise_analyzed = AnalyzedText::new(premise);
+        let hypothesis_analyzed = AnalyzedText::new(hypothesis);
+        self.score_pair_analyzed(premise, &premise_analyzed, &hypothesis_analyzed)
     }
 }
 
@@ -873,30 +783,43 @@ impl CitationVerifier for NliEntailmentVerifier {
                 score: 0.0,
             });
         }
+        let mut evidence_cache = build_evidence_cache(evidence);
+        let mut analyzed_claims = Vec::with_capacity(claims.len());
+
         // 1. Fast pre-filter: exact entity matching, negation polarity, and lexical overlap.
-        self.prefilter.verify(claims, evidence)?;
-
-        // 2. Local ONNX cross-encoder entailment verification.
-        let mut evidence_by_id: HashMap<&str, &Evidence<'_>> =
-            HashMap::with_capacity(evidence.len());
-        for chunk in evidence {
-            evidence_by_id.entry(chunk.id).or_insert(chunk);
-        }
         for claim in claims {
-            let chunk = evidence_by_id
-                .get(claim.evidence_id)
-                .copied()
+            let (chunk, cached_analyzed) = evidence_cache
+                .get_mut(claim.evidence_id)
                 .ok_or_else(|| CitationError::UnknownEvidence(claim.evidence_id.to_string()))?;
+            let chunk = *chunk;
+            let claim_analyzed = AnalyzedText::new(claim.text);
+            self.prefilter.verify_claim_with_cache(
+                claim,
+                &claim_analyzed,
+                chunk,
+                cached_analyzed,
+            )?;
+            analyzed_claims.push(claim_analyzed);
+        }
 
-            let score = self.score_pair(chunk.text, claim.text).map_err(|_| {
-                CitationError::SemanticContradiction {
+        // 2. Local ONNX cross-encoder entailment verification reusing cached AnalyzedText.
+        for (claim, claim_analyzed) in claims.iter().zip(&analyzed_claims) {
+            let (chunk, cached_analyzed) = evidence_cache
+                .get_mut(claim.evidence_id)
+                .ok_or_else(|| CitationError::UnknownEvidence(claim.evidence_id.to_string()))?;
+            let chunk = *chunk;
+            let chunk_analyzed =
+                cached_analyzed.get_or_insert_with(|| AnalyzedText::new(chunk.text));
+
+            let score = self
+                .score_pair_analyzed(chunk.text, chunk_analyzed, claim_analyzed)
+                .map_err(|_| CitationError::SemanticContradiction {
                     claim: claim.text.to_string(),
                     chunk: chunk.id.to_string(),
                     verdict: NliLabel::Neutral,
                     entailment_score: 0.0,
                     contradiction_score: 0.0,
-                }
-            })?;
+                })?;
 
             if score.label != NliLabel::Entailment || score.entailment < self.min_entailment_score {
                 return Err(CitationError::SemanticContradiction {
