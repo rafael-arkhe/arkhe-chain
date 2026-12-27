@@ -573,11 +573,7 @@ def verify_receipt_json_text(raw_json: str) -> dict[str, Any]:
     """Analisa JSON bruto (rejeitando chaves duplicadas, constantes não-finitas e surrogates isolados) e verifica o recibo V1/H5 em modo fail-closed."""
     try:
         _assert_no_lone_surrogates(raw_json)
-        parsed = json.loads(
-            raw_json,
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_finite_constant,
-        )
+        parsed = _loads_strict_json(raw_json)
         _assert_no_lone_surrogates(parsed)
     except (json.JSONDecodeError, ValueError) as exc:
         detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
@@ -839,7 +835,7 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
             self.assertIn("surrogate", str(ctx.exception).lower())
 
         # Controle positivo: caractere suplementar válido (par surrogate decodificado) é aceito.
-        decoded_pair = json.loads(r'{"emoji": "\ud83d\ude00"}')
+        decoded_pair = _loads_strict_json(r'{"emoji": "\ud83d\ude00"}')
         self.assertEqual(canonical_json_bytes(decoded_pair), '{"emoji":"😀"}'.encode())
 
         # 4. CLI main() deve emitir veredito JSON FAIL_CLOSED estruturado e retornar código 1.
@@ -855,7 +851,7 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
         ):
             rc = main(["-"])
         self.assertEqual(rc, 1)
-        cli_verdict = json.loads(stdout_buf.getvalue())
+        cli_verdict = _loads_strict_json(stdout_buf.getvalue())
         self.assertEqual(cli_verdict["schema"], EXTERNAL_VERDICT_SCHEMA)
         self.assertEqual(cli_verdict["status"], "FAIL_CLOSED")
         self.assertEqual(cli_verdict["checks_passed"], [])
