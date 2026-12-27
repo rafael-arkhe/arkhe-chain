@@ -686,6 +686,113 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
             with self.assertRaises(ValueError):
                 canonical_json_bytes({"x": non_finite})
 
+    def test_rejects_lone_utf16_surrogates_fail_closed(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        base_receipt = _build_valid_test_receipt("stripe")
+        valid_json = json.dumps(base_receipt, allow_nan=False)
+        provider_tx_id = base_receipt["settlement"]["provider_tx_id"]
+
+        # 1. verify_receipt_json_text deve rejeitar escapes \ud800 / \udfff na fronteira sintática.
+        for escape in (r"\ud800", r"\udfff"):
+            poisoned_json = valid_json.replace(
+                f'"provider_tx_id": "{provider_tx_id}"',
+                f'"provider_tx_id": "{provider_tx_id}{escape}"',
+                1,
+            )
+            self.assertNotEqual(poisoned_json, valid_json)
+            verdict = verify_receipt_json_text(poisoned_json)
+            self.assertEqual(verdict["schema"], EXTERNAL_VERDICT_SCHEMA)
+            self.assertEqual(verdict["status"], "FAIL_CLOSED", f"escape={escape}: {verdict}")
+            self.assertEqual(
+                verdict["checks_passed"],
+                [],
+                f"surrogate isolado {escape} deve falhar na fronteira sintática antes da verificação",
+            )
+            self.assertTrue(
+                any("surrogate" in err.lower() for err in verdict["errors"]),
+                f"escape={escape}: {verdict}",
+            )
+
+        # Surrogate isolado direto na string de entrada ou em chave JSON também deve falhar fechado.
+        direct_surrogate_verdict = verify_receipt_json_text(
+            valid_json.replace(provider_tx_id, f"{provider_tx_id}\ud800", 1)
+        )
+        self.assertEqual(direct_surrogate_verdict["status"], "FAIL_CLOSED")
+        self.assertEqual(direct_surrogate_verdict["checks_passed"], [])
+        self.assertTrue(
+            any("surrogate" in err.lower() for err in direct_surrogate_verdict["errors"]),
+            direct_surrogate_verdict,
+        )
+
+        key_surrogate_json = '{"bad\\ud800key": 1, ' + valid_json[1:]
+        key_verdict = verify_receipt_json_text(key_surrogate_json)
+        self.assertEqual(key_verdict["status"], "FAIL_CLOSED")
+        self.assertEqual(key_verdict["checks_passed"], [])
+        self.assertTrue(
+            any("surrogate" in err.lower() for err in key_verdict["errors"]),
+            key_verdict,
+        )
+
+        # 2. verify_receipt_dict deve retornar FAIL_CLOSED sem lançar UnicodeEncodeError.
+        dict_with_surrogate = _build_valid_test_receipt("stripe")
+        dict_with_surrogate["settlement"]["provider_tx_id"] = f"{provider_tx_id}\ud800"
+        dict_verdict = verify_receipt_dict(dict_with_surrogate)
+        self.assertEqual(dict_verdict["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(dict_verdict["status"], "FAIL_CLOSED")
+        self.assertEqual(dict_verdict["checks_passed"], [])
+        self.assertTrue(
+            any("surrogate" in err.lower() for err in dict_verdict["errors"]),
+            dict_verdict,
+        )
+
+        # Travessia iterativa não deve sofrer RecursionError em aninhamento profundo (>1000 níveis).
+        deep: Any = "ok\ud800"
+        for _ in range(1500):
+            deep = [deep]
+        deep_verdict = verify_receipt_dict({"nested": deep})
+        self.assertEqual(deep_verdict["status"], "FAIL_CLOSED")
+        self.assertEqual(deep_verdict["checks_passed"], [])
+        self.assertTrue(
+            any("surrogate" in err.lower() for err in deep_verdict["errors"]),
+            deep_verdict,
+        )
+
+        # 3. canonical_json_bytes deve falhar com ValueError explícito (não UnicodeEncodeError).
+        for bad_payload in ({"x": "\ud800"}, {"\udfff": "ok"}, ["a", ["\udc00"]]):
+            with self.assertRaises(ValueError) as ctx:
+                canonical_json_bytes(bad_payload)
+            self.assertNotIsInstance(ctx.exception, UnicodeEncodeError)
+            self.assertIn("surrogate", str(ctx.exception).lower())
+
+        # Controle positivo: caractere suplementar válido (par surrogate decodificado) é aceito.
+        decoded_pair = json.loads(r'{"emoji": "\ud83d\ude00"}')
+        self.assertEqual(canonical_json_bytes(decoded_pair), '{"emoji":"😀"}'.encode())
+
+        # 4. CLI main() deve emitir veredito JSON FAIL_CLOSED estruturado e retornar código 1.
+        cli_payload = valid_json.replace(
+            f'"provider_tx_id": "{provider_tx_id}"',
+            f'"provider_tx_id": "{provider_tx_id}\\ud800"',
+            1,
+        )
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(sys, "stdin", io.StringIO(cli_payload)),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            rc = main(["-"])
+        self.assertEqual(rc, 1)
+        cli_verdict = json.loads(stdout_buf.getvalue())
+        self.assertEqual(cli_verdict["schema"], EXTERNAL_VERDICT_SCHEMA)
+        self.assertEqual(cli_verdict["status"], "FAIL_CLOSED")
+        self.assertEqual(cli_verdict["checks_passed"], [])
+        self.assertTrue(
+            any("surrogate" in err.lower() for err in cli_verdict["errors"]),
+            cli_verdict,
+        )
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
