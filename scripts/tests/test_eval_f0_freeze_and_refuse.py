@@ -293,6 +293,263 @@ class EvalF0FreezeAndRefuseTests(unittest.TestCase):
                     frozen_marker_path=frozen_marker,
                 )
 
+    def test_root_codeowners_protects_frozen_eval_and_camada0_unittest(self) -> None:
+        """Executa a verificação de `.github/CODEOWNERS` também sob `unittest`."""
+        test_root_codeowners_protects_frozen_eval_and_camada0()
+
+
+REQUIRED_CODEOWNERS_PATHS: tuple[str, ...] = (
+    "eval/tasks/",
+    "eval/verifiers/FROZEN",
+    "governance/camada0/",
+    ".github/workflows/",
+)
+
+STITCH_CONTRACT_SPEC_PATH = ROOT / "docs" / "specs" / "AACA-CCL-STITCH-INTEGRATION-CONTRACT.md"
+STITCH_CONTRACT_SCHEMA_PATH = (
+    ROOT / "schemas" / "aaca" / "stitch-integration-contract.v1.schema.json"
+)
+
+
+def _normalize_codeowners_pattern(pattern: str) -> str:
+    """Normaliza barra inicial para comparação canônica de entradas CODEOWNERS."""
+    return pattern.lstrip("/")
+
+
+def _parse_codeowners_rules(text: str) -> dict[str, list[str]]:
+    """Extrai mapa `caminho_normalizado -> [owners]` de um arquivo CODEOWNERS."""
+    rules: dict[str, list[str]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        pattern = _normalize_codeowners_pattern(parts[0])
+        owners = [tok for tok in parts[1:] if tok.startswith("@") and len(tok) > 1]
+        rules[pattern] = owners
+    return rules
+
+
+def _assert_codeowners_protects_required_paths(text: str) -> None:
+    """Falha fail-closed se qualquer caminho congelado ou de Camada 0 perder proteção."""
+    rules = _parse_codeowners_rules(text)
+    for required_path in REQUIRED_CODEOWNERS_PATHS:
+        if required_path not in rules:
+            raise AssertionError(
+                f"Entrada obrigatória ausente em .github/CODEOWNERS: {required_path}"
+            )
+        if not rules[required_path]:
+            raise AssertionError(
+                f"Entrada sem proprietário (@owner) em .github/CODEOWNERS: {required_path}"
+            )
+
+
+def test_root_codeowners_protects_frozen_eval_and_camada0() -> None:
+    """Teste consumidor fail-closed: `.github/CODEOWNERS` raiz protege eval congelado, Camada 0 e workflows."""
+    codeowners_path = ROOT / ".github" / "CODEOWNERS"
+    assert codeowners_path.is_file(), f"Arquivo raiz ausente: {codeowners_path}"
+    content = codeowners_path.read_text(encoding="utf-8")
+    _assert_codeowners_protects_required_paths(content)
+
+    # Teste negativo de mutação: remover qualquer entrada obrigatória deve falhar imediatamente.
+    for required_path in REQUIRED_CODEOWNERS_PATHS:
+        mutated_lines = [
+            line
+            for line in content.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+            if _normalize_codeowners_pattern(line.strip().split()[0]) != required_path
+        ]
+        mutated_text = "\n".join(mutated_lines) + "\n"
+        try:
+            _assert_codeowners_protects_required_paths(mutated_text)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(
+                f"Validador CODEOWNERS falhou em rejeitar remoção de {required_path}"
+            )
+
+
+def _make_valid_stitch_contract_manifest() -> dict[str, object]:
+    """Cria vetor positivo canônico para `stitch-integration-contract.v1.schema.json`."""
+    return {
+        "schema_version": "arkhe.aaca.stitch-integration-contract.v1",
+        "contract_id": "AACA-CCL-STITCH-FREEZE-V1",
+        "loop_manifest": {
+            "loop_id": "stitch-loop-aaca-001",
+            "loop_provider": "google_stitch_loop",
+            "authorization_state": "NOT_AUTHORIZED",
+            "target_repository": "rafael-arkhe/arkhe-chain",
+            "base_ref": "main",
+            "epistemic_role": "engineering_intervention",
+            "max_new_files_per_pr": 2,
+        },
+        "allowed_write_set": [
+            "docs/specs/AACA-CCL-STITCH-INTEGRATION-CONTRACT.md",
+            "schemas/aaca/stitch-integration-contract.v1.schema.json",
+        ],
+        "forbidden_paths": [
+            "eval/tasks/",
+            "eval/verifiers/FROZEN",
+            "governance/camada0/",
+            ".github/workflows/",
+        ],
+        "epistemic_boundary": {
+            "epistemic_state": "PROPOSED_INTERVENTION",
+            "self_promotion_forbidden": True,
+            "requires_independent_oracle": True,
+        },
+        "evidence_record_i03": {
+            "record_id": "I03-aaca-stitch-001",
+            "invariant_ref": "I-03",
+            "artifact_sha256": "a00af90fb10952e3e85fe8ddee705f8b4fa2dc75d3caa0cc1c5f92dbe84148e4",
+            "verification_command": (
+                "uv run --no-project --with pytest --with jsonschema "
+                "pytest scripts/tests/test_eval_f0_freeze_and_refuse.py -v"
+            ),
+            "oracle_type": "independent_ci_verifier",
+            "oracle_id": "arkhe-chain-f0-pytest",
+            "oracle_verdict": "PENDING",
+            "blind_evaluation": False,
+            "created_at_utc": "2026-12-26T15:55:00Z",
+        },
+    }
+
+
+def test_stitch_integration_contract_schema_draft202012_positive_and_negative_vectors() -> None:
+    """Valida `stitch-integration-contract.v1.schema.json` contra Draft 2020-12 com vetores positivos e negativos."""
+    import jsonschema
+
+    assert STITCH_CONTRACT_SPEC_PATH.is_file(), f"Spec ausente: {STITCH_CONTRACT_SPEC_PATH}"
+    assert STITCH_CONTRACT_SCHEMA_PATH.is_file(), f"Schema ausente: {STITCH_CONTRACT_SCHEMA_PATH}"
+
+    schema = json.loads(STITCH_CONTRACT_SCHEMA_PATH.read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    validator = jsonschema.Draft202012Validator(schema)
+
+    # Vetor positivo 1: proposta de intervenção sem promoção epistêmica.
+    valid_proposal = _make_valid_stitch_contract_manifest()
+    validator.validate(valid_proposal)
+
+    # Vetor positivo 2: promoção de epistemic_state acompanhada de oráculo independente e avaliação cega.
+    valid_promoted = _make_valid_stitch_contract_manifest()
+    valid_promoted["epistemic_boundary"] = {
+        "epistemic_state": "VERIFIED_IN_SCOPE",
+        "self_promotion_forbidden": True,
+        "requires_independent_oracle": True,
+        "independent_oracle": {
+            "oracle_id": "external-auditor-01",
+            "independent_from_loop": True,
+            "verified": True,
+            "attestation_sha256": "1" * 64,
+        },
+    }
+    valid_promoted["evidence_record_i03"] = {
+        **valid_promoted["evidence_record_i03"],  # type: ignore[dict-item]
+        "oracle_type": "external_auditor",
+        "oracle_verdict": "PASS",
+        "blind_evaluation": True,
+    }
+    validator.validate(valid_promoted)
+
+    # Vetor negativo 1: rejeita additionalProperties na raiz.
+    extra_root = _make_valid_stitch_contract_manifest()
+    extra_root["unexpected_field"] = "forbidden"
+    assert list(validator.iter_errors(extra_root)), "Deve rejeitar additionalProperties na raiz"
+
+    # Vetor negativo 2: rejeita additionalProperties em subobjeto.
+    extra_nested = _make_valid_stitch_contract_manifest()
+    extra_nested["loop_manifest"] = {
+        **extra_nested["loop_manifest"],  # type: ignore[dict-item]
+        "shadow_bypass": True,
+    }
+    assert list(validator.iter_errors(extra_nested)), (
+        "Deve rejeitar additionalProperties em loop_manifest"
+    )
+
+    # Vetor negativo 3: rejeita allowed_write_set contendo caminhos congelados/proibidos.
+    for forbidden_target in (
+        "eval/verifiers/FROZEN",
+        "eval/tasks/adversarial_suite_v1.json",
+        "governance/camada0/CONSTITUTION-v1.json",
+        ".github/workflows/ci.yml",
+        ".github/CODEOWNERS",
+    ):
+        bad_write_set = _make_valid_stitch_contract_manifest()
+        bad_write_set["allowed_write_set"] = [forbidden_target]
+        assert list(validator.iter_errors(bad_write_set)), (
+            f"Deve rejeitar allowed_write_set em {forbidden_target}"
+        )
+
+    # Vetor negativo 4: rejeita omissão de eval/verifiers/FROZEN em forbidden_paths.
+    missing_forbidden = _make_valid_stitch_contract_manifest()
+    missing_forbidden["forbidden_paths"] = [
+        "eval/tasks/",
+        "governance/camada0/",
+        ".github/workflows/",
+        "docs/other/",
+    ]
+    assert list(validator.iter_errors(missing_forbidden)), (
+        "Deve rejeitar forbidden_paths sem eval/verifiers/FROZEN"
+    )
+
+    # Vetor negativo 5: rejeita promoção de epistemic_state sem oráculo independente.
+    unbacked_promotion = _make_valid_stitch_contract_manifest()
+    unbacked_promotion["epistemic_boundary"] = {
+        "epistemic_state": "VERIFIED_IN_SCOPE",
+        "self_promotion_forbidden": True,
+        "requires_independent_oracle": True,
+    }
+    assert list(validator.iter_errors(unbacked_promotion)), (
+        "Deve rejeitar promoção de epistemic_state sem independent_oracle"
+    )
+
+    # Vetor negativo 6: rejeita promoção de epistemic_state com oráculo não independente / self_report.
+    self_promoted = _make_valid_stitch_contract_manifest()
+    self_promoted["epistemic_boundary"] = {
+        "epistemic_state": "INDEPENDENTLY_VERIFIED",
+        "self_promotion_forbidden": True,
+        "requires_independent_oracle": True,
+        "independent_oracle": {
+            "oracle_id": "stitch-self",
+            "independent_from_loop": False,
+            "verified": True,
+            "attestation_sha256": "2" * 64,
+        },
+    }
+    self_promoted["evidence_record_i03"] = {
+        **self_promoted["evidence_record_i03"],  # type: ignore[dict-item]
+        "oracle_type": "self_report",
+        "oracle_verdict": "PASS",
+        "blind_evaluation": True,
+    }
+    assert list(validator.iter_errors(self_promoted)), (
+        "Deve rejeitar promoção de epistemic_state via self_report / oráculo não independente"
+    )
+
+    # Vetor negativo 7: rejeita promoção de epistemic_state sem avaliação cega.
+    non_blind_promotion = _make_valid_stitch_contract_manifest()
+    non_blind_promotion["epistemic_boundary"] = {
+        "epistemic_state": "FORMALLY_VERIFIED",
+        "self_promotion_forbidden": True,
+        "requires_independent_oracle": True,
+        "independent_oracle": {
+            "oracle_id": "lean-checker-01",
+            "independent_from_loop": True,
+            "verified": True,
+            "attestation_sha256": "3" * 64,
+        },
+    }
+    non_blind_promotion["evidence_record_i03"] = {
+        **non_blind_promotion["evidence_record_i03"],  # type: ignore[dict-item]
+        "oracle_type": "formal_proof_checker",
+        "oracle_verdict": "PASS",
+        "blind_evaluation": False,
+    }
+    assert list(validator.iter_errors(non_blind_promotion)), (
+        "Deve rejeitar promoção de epistemic_state com blind_evaluation=False"
+    )
+
 
 if __name__ == "__main__":
     unittest.main()
