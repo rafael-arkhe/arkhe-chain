@@ -866,3 +866,109 @@ mod batch_outbox_relay_tests {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn relay_batch_claims_acks_and_releases_leases_in_postgres() {
+    use arkhe_ask::events::EventPublisher;
+
+    let (journal, admin, schema) = saga_fixture().await;
+
+    let ev_pending = make_event("tenant-batch-pg", b"pg-pending-skip");
+    let ev_1 = make_event("tenant-batch-pg", b"pg-committed-1");
+    let ev_2 = make_event("tenant-batch-pg", b"pg-committed-2");
+    let ev_3 = make_event("tenant-batch-pg", b"pg-committed-3");
+
+    journal
+        .enqueue_with_receipt_saga(&ev_pending, "saga-pg-pending", SagaState::PendingCustody)
+        .await
+        .unwrap();
+    for (idx, ev) in [&ev_1, &ev_2, &ev_3].into_iter().enumerate() {
+        journal
+            .enqueue_with_receipt_saga(
+                ev,
+                &format!("saga-pg-committed-{idx}"),
+                SagaState::CustodyCommitted,
+            )
+            .await
+            .unwrap();
+    }
+
+    struct FailSecondPublisher {
+        fail_id: String,
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl EventPublisher for FailSecondPublisher {
+        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
+            if event.event_id == self.fail_id {
+                return Err("falha transitória simulada no segundo item".into());
+            }
+            self.seen.lock().unwrap().push(event.event_id.clone());
+            Ok(())
+        }
+    }
+
+    // 1. Falha parcial no 2º item: 1º e 3º são publicados e confirmados; apenas o 2º tem o lease liberado imediatamente.
+    let partial_pub = FailSecondPublisher {
+        fail_id: ev_2.event_id.clone(),
+        seen: Mutex::new(Vec::new()),
+    };
+    let partial_outcome = journal
+        .relay_batch_with_lease(
+            &partial_pub,
+            "live-partial-token",
+            Duration::from_secs(60),
+            16,
+        )
+        .await
+        .expect("falha parcial deve retornar OutboxBatchOutcome estruturado");
+    assert_eq!(partial_outcome.claimed_count, 3);
+    assert_eq!(partial_outcome.acked_count, 2);
+    assert_eq!(
+        partial_outcome.published_event_ids,
+        vec![ev_1.event_id.clone(), ev_3.event_id.clone()]
+    );
+    assert_eq!(
+        partial_outcome.released_event_ids,
+        vec![ev_2.event_id.clone()]
+    );
+    assert_eq!(partial_outcome.publish_errors.len(), 1);
+    assert!(partial_outcome.publish_errors[0]
+        .error
+        .contains("falha transitória"));
+    assert_eq!(
+        *partial_pub.seen.lock().unwrap(),
+        vec![ev_1.event_id.clone(), ev_3.event_id.clone()]
+    );
+    assert_eq!(journal.pending_outbox_count().await.unwrap(), 1);
+
+    // 2. Próximo tick consegue reivindicar imediatamente o evento falho sem aguardar expiração de 60s.
+    struct OkPublisher {
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl EventPublisher for OkPublisher {
+        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
+            self.seen.lock().unwrap().push(event.event_id.clone());
+            Ok(())
+        }
+    }
+
+    let ok_pub = OkPublisher {
+        seen: Mutex::new(Vec::new()),
+    };
+    let retry_outcome = journal
+        .relay_batch_with_lease(&ok_pub, "live-retry-token", Duration::from_secs(60), 16)
+        .await
+        .expect("reivindicação imediata após release_claim_batch deve concluir");
+    assert_eq!(retry_outcome.claimed_count, 1);
+    assert_eq!(retry_outcome.acked_count, 1);
+    assert!(retry_outcome.publish_errors.is_empty());
+    assert_eq!(*ok_pub.seen.lock().unwrap(), vec![ev_2.event_id.clone()]);
+    assert_eq!(journal.pending_outbox_count().await.unwrap(), 0);
+
+    cleanup_saga_fixture(&journal, admin, schema).await;
+}
