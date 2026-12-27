@@ -81,6 +81,7 @@ from arkhe_runtime.ledger_v0616 import (
     SignedPlatformAttestation,
     TrustStoreMutationError,
     V0617ManifestFailureReason,
+    V0617ManifestVerificationResult,
     activate_reserved_ledger,
     apply_event_semantic,
     approval_op_journal_path,
@@ -1604,7 +1605,12 @@ def test_verify_v0617_manifest_rejects_unmanifested_extra_files(tmp_path: Path) 
 
     write_v0617_sha256_manifest(str(ev_dir))
     verified = verify_v0617_sha256_manifest(str(ev_dir))
+    assert isinstance(verified, V0617ManifestVerificationResult)
     assert set(verified.keys()) == {"report.json", "nested/evidence.jsonl"}
+    assert verified.unmanifested_files == ()
+    assert verified.warnings == ()
+    assert verified["report.json"] == sha256_file(str(art1))
+    assert verified.to_dict()["unmanifested_files"] == []
 
     # Arquivo extra regular na raiz falha fechado
     extra_root = ev_dir / "unmanifested_extra.json"

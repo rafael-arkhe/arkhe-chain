@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:usf:schema:usf.contract.lifecycle-transition.v1",
+  "title": "USF Lifecycle Transition Contract v1",
+  "description": "Contrato fechado de transição de estado de ciclo de vida e substituição compatível de componentes na Universal Systems Foundry (USF-I16).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_kind",
+    "contract_version",
+    "transition_id",
+    "transition_kind",
+    "subject_id",
+    "component_version",
+    "from_state",
+    "to_state",
+    "actor_principal",
+    "policy_decision_ref",
+    "evidence_refs",
+    "reason",
+    "timestamp"
+  ],
+  "properties": {
+    "contract_kind": {
+      "const": "usf.contract.lifecycle-transition.v1"
+    },
+    "contract_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "transition_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "transition_kind": {
+      "type": "string",
+      "enum": [
+        "STATE_PROMOTION",
+        "STATE_DEMOTION",
+        "QUARANTINE",
+        "REVOCATION",
+        "COMPONENT_SUBSTITUTION"
+      ]
+    },
+    "subject_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "component_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "from_state": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/LifecycleState"
+    },
+    "to_state": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/LifecycleState"
+    },
+    "actor_principal": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/PrincipalUri"
+    },
+    "policy_decision_ref": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+      },
+      "uniqueItems": true
+    },
+    "substitution_compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "replaced_component_id",
+        "replaced_contract_version",
+        "replacement_contract_version",
+        "port_contracts_compatible",
+        "compatible"
+      ],
+      "properties": {
+        "replaced_component_id": {
+          "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+        },
+        "replaced_contract_version": {
+          "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+        },
+        "replacement_contract_version": {
+          "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+        },
+        "port_contracts_compatible": {
+          "type": "boolean"
+        },
+        "compatible": {
+          "type": "boolean"
+        }
+      }
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "timestamp": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Iso8601Utc"
+    },
+    "signature": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SignatureEnvelope"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["to_state"],
+        "properties": {
+          "to_state": {
+            "enum": ["VERIFIED", "HOMOLOGATED"]
+          }
+        }
+      },
+      "then": {
+        "required": ["evidence_refs"],
+        "properties": {
+          "evidence_refs": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["transition_kind"],
+        "properties": {
+          "transition_kind": {
+            "const": "COMPONENT_SUBSTITUTION"
+          }
+        }
+      },
+      "then": {
+        "required": ["substitution_compatibility"],
+        "properties": {
+          "substitution_compatibility": {
+            "properties": {
+              "port_contracts_compatible": {
+                "const": true
+              },
+              "compatible": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

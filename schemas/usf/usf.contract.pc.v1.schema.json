@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:usf:schema:usf.contract.pc.v1",
+  "title": "USF Port Contract (PC) v1",
+  "description": "Contrato fechado de porta tipada para comunicação entre componentes da Universal Systems Foundry (USF-I06).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_kind",
+    "contract_version",
+    "port_id",
+    "direction",
+    "data_type",
+    "schema_version",
+    "transport",
+    "delivery_semantics",
+    "authentication_requirement",
+    "authorization_requirement",
+    "maximum_payload_bytes",
+    "timeout_policy_ms",
+    "failure_semantics"
+  ],
+  "properties": {
+    "contract_kind": {
+      "const": "usf.contract.pc.v1"
+    },
+    "contract_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "port_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "direction": {
+      "type": "string",
+      "enum": ["INPUT", "OUTPUT"]
+    },
+    "data_type": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "schema_uri": {
+      "type": "string",
+      "pattern": "^urn:usf:schema:[a-z0-9._-]+$"
+    },
+    "schema_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "transport": {
+      "type": "string",
+      "enum": ["IPC_SOCKET", "RPC_GRPC", "RPC_HTTP2", "STDIO_FRAMED", "EVENT_STREAM"]
+    },
+    "delivery_semantics": {
+      "type": "string",
+      "enum": ["AT_MOST_ONCE", "AT_LEAST_ONCE", "IDEMPOTENT_ORDERED"]
+    },
+    "authentication_requirement": {
+      "type": "string",
+      "enum": ["MTLS_PRINCIPAL", "SIGNED_ENVELOPE", "BROKER_TOKEN"]
+    },
+    "authorization_requirement": {
+      "type": "string",
+      "enum": ["POLICY_ENGINE_EXPLICIT", "POLICY_ENGINE_SCOPED_DELEGATION"]
+    },
+    "maximum_payload_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 67108864
+    },
+    "timeout_policy_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600000
+    },
+    "failure_semantics": {
+      "type": "string",
+      "enum": ["FAIL_CLOSED", "FAIL_CLOSED_RETRY_BOUNDED"]
+    }
+  }
+}

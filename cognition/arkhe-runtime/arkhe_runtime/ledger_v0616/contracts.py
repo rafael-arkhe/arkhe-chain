@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, ItemsView, Iterator, KeysView, ValuesView
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -1165,6 +1165,70 @@ class NCA001GateReport:
         }
 
 
+@dataclass(frozen=True)
+class V0617ManifestVerificationResult:
+    """Resultado contratual da verificação de `MANIFEST.sha256` (v0.6.17).
+
+    Expõe `verified_files` (caminhos relativos verificados -> digest SHA-256),
+    `unmanifested_files` (arquivos extras encontrados em disco fora do manifesto)
+    e `warnings` associados, preservando compatibilidade de leitura como mapeamento
+    sobre `verified_files` para consumidores existentes.
+    """
+
+    verified_files: dict[str, str]
+    unmanifested_files: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.verified_files, dict):
+            raise IntegrityError("V0617_MANIFEST_VERIFIED_FILES_MUST_BE_DICT")
+        for rel_path, digest in self.verified_files.items():
+            if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+                raise IntegrityError(f"V0617_MANIFEST_INVALID_VERIFIED_PATH ({rel_path!r})")
+            if not _is_hex64(digest):
+                raise IntegrityError(f"V0617_MANIFEST_INVALID_VERIFIED_HEX64 ({rel_path!r})")
+        if not isinstance(self.unmanifested_files, tuple) or any(
+            not isinstance(p, str) or not p or "\x00" in p for p in self.unmanifested_files
+        ):
+            raise IntegrityError("V0617_MANIFEST_UNMANIFESTED_FILES_MUST_BE_STR_TUPLE")
+        if not isinstance(self.warnings, tuple) or any(
+            not isinstance(w, str) or not w for w in self.warnings
+        ):
+            raise IntegrityError("V0617_MANIFEST_WARNINGS_MUST_BE_STR_TUPLE")
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.verified_files
+
+    def __getitem__(self, key: str) -> str:
+        return self.verified_files[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.verified_files)
+
+    def __len__(self) -> int:
+        return len(self.verified_files)
+
+    def get(self, key: str, default: str | None = None) -> str | None:
+        return self.verified_files.get(key, default)
+
+    def keys(self) -> KeysView[str]:
+        return self.verified_files.keys()
+
+    def values(self) -> ValuesView[str]:
+        return self.verified_files.values()
+
+    def items(self) -> ItemsView[str, str]:
+        return self.verified_files.items()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado da verificação em dicionário JSON-compatível."""
+        return {
+            "verified_files": dict(sorted(self.verified_files.items())),
+            "unmanifested_files": list(self.unmanifested_files),
+            "warnings": list(self.warnings),
+        }
+
+
 __all__ = [
     "ANCHOR_DEPLOYMENT_SCOPE",
     "ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY",
@@ -1243,6 +1307,7 @@ __all__ = [
     "TX_INTENT_KEYS",
     "TX_INTENT_SCHEMA",
     "V0617ManifestFailureReason",
+    "V0617ManifestVerificationResult",
     "VALID_ROLES",
     "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED",
     "classify_quarantined_superseded_variant_v0617",

@@ -44,6 +44,7 @@ from .contracts import (
     PrincipalSignerProtocol,
     SignedPlatformAttestation,
     V0617ManifestFailureReason,
+    V0617ManifestVerificationResult,
 )
 from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
@@ -130,7 +131,7 @@ def write_v0617_sha256_manifest(evidence_root: str) -> str:
     return mf_path
 
 
-def verify_v0617_sha256_manifest(evidence_root: str) -> dict[str, str]:
+def verify_v0617_sha256_manifest(evidence_root: str) -> V0617ManifestVerificationResult:
     """Verifica `MANIFEST.sha256` contra `evidence_root` em modo estritamente fail-closed (`M1–M24` / `G11`).
 
     Contrato de interface e razões canônicas de falha (`V0617ManifestFailureReason`):
@@ -142,9 +143,9 @@ def verify_v0617_sha256_manifest(evidence_root: str) -> dict[str, str]:
       - `MISSING_FILE`: arquivo listado no manifesto ausente em disco ou que não é arquivo regular.
       - `DIGEST_MISMATCH`: divergência entre o SHA-256 calculado em disco e o digest declarado no manifesto.
 
-    Retorna o mapeamento canônico `{caminho_relativo_normalizado: sha256_hex}` quando a bijeção
-    e todos os digests são válidos; caso contrário, levanta `IntegrityError` contendo o código
-    correspondente de `V0617ManifestFailureReason`.
+    Retorna `V0617ManifestVerificationResult` (compatível com leitura como mapeamento sobre
+    `verified_files`) quando a bijeção e todos os digests são válidos; caso contrário, levanta
+    `IntegrityError` contendo o código correspondente de `V0617ManifestFailureReason`.
     """
     if not isinstance(evidence_root, str) or not evidence_root or "\x00" in evidence_root:
         raise _manifest_error(V0617ManifestFailureReason.PATH_TRAVERSAL, repr(evidence_root))
@@ -168,7 +169,7 @@ def verify_v0617_sha256_manifest(evidence_root: str) -> dict[str, str]:
     )
     if not os.path.isfile(mf_path):
         raise _manifest_error(V0617ManifestFailureReason.MISSING_FILE, "MANIFEST.sha256")
-
+    seen_canonical_paths: set[str] = set()
     with open(mf_path, encoding="utf-8") as mf:
         lines = [line.rstrip("\r\n") for line in mf if line.strip()]
     if not lines:
@@ -199,8 +200,10 @@ def verify_v0617_sha256_manifest(evidence_root: str) -> dict[str, str]:
                 V0617ManifestFailureReason.PATH_TRAVERSAL,
                 "manifest_self_reference=MANIFEST.sha256",
             )
-        if norm_rel in verified:
+        canon_key = os.path.normcase(safe_target)
+        if norm_rel in verified or canon_key in seen_canonical_paths:
             raise _manifest_error(V0617ManifestFailureReason.DUPLICATE_ENTRY, repr(norm_rel))
+        seen_canonical_paths.add(canon_key)
         if not os.path.lexists(safe_target):
             raise _manifest_error(V0617ManifestFailureReason.MISSING_FILE, repr(norm_rel))
         if os.path.islink(safe_target):
@@ -241,7 +244,11 @@ def verify_v0617_sha256_manifest(evidence_root: str) -> dict[str, str]:
     if missing_files:
         raise _manifest_error(V0617ManifestFailureReason.MISSING_FILE, repr(missing_files))
 
-    return verified
+    return V0617ManifestVerificationResult(
+        verified_files=verified,
+        unmanifested_files=(),
+        warnings=(),
+    )
 
 
 def sign_platform_attestation(
@@ -1140,6 +1147,7 @@ __all__ = [
     "NCA001AntiRollbackGateResult",
     "NCA001LedgerAdapter",
     "V0617ManifestFailureReason",
+    "V0617ManifestVerificationResult",
     "emit_v0617_evidence_bundle_cli",
     "evaluate_platform_lock_matrix",
     "sign_platform_attestation",

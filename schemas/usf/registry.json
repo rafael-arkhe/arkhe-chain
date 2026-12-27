@@ -1,0 +1,79 @@
+{
+  "registry_version": "usf.schema-registry.v1.0-frozen",
+  "draft": "https://json-schema.org/draft/2020-12/schema",
+  "offline_resolution_mode": "referencing.Registry",
+  "network_fetch_allowed": false,
+  "contract_schema_count": 9,
+  "schemas": [
+    {
+      "id": "urn:usf:schema:usf.common.v1",
+      "file": "usf.common.v1.schema.json",
+      "title": "USF Common Definitions v1",
+      "role": "shared_defs",
+      "sha256": "sha256:0212c98f49c1ad1bc5ca88ca6782e9b584e04bd98642309f4d91e23d90ded825"
+    },
+    {
+      "id": "urn:usf:schema:usf.contract.ac.v1",
+      "file": "usf.contract.ac.v1.schema.json",
+      "title": "USF Artifact Contract (AC) v1",
+      "role": "normative_contract",
+      "sha256": "sha256:b311822c2d6e5d89d0d9fb7d3fa6b03b966112113340550d432a23dfc7bb6737"
+    },
+    {
+      "id": "urn:usf:schema:usf.contract.ec.v1",
+      "file": "usf.contract.ec.v1.schema.json",
+      "title": "USF Execution Contract (EC) v1",
+      "role": "normative_contract",
+      "sha256": "sha256:c9e10474bee428a0435cb1c4d995c7110ccc5cadad2d650e17b5eeb1a427d380"
+    },
+    {
+      "id": "urn:usf:schema:usf.contract.evc.v1",
+      "file": "usf.contract.evc.v1.schema.json",
+      "title": "USF Evidence Contract (EVC) v1",
+      "role": "normative_contract",
+      "sha256": "sha256:ca6eceeb6a39d4ab4100dd57e7727e5c1898d50476a62940148dcbcede34268b"
+    },
+    {
+      "id": "urn:usf:schema:usf.contract.lifecycle-transition.v1",
+      "file": "usf.contract.lifecycle-transition.v1.schema.json",
+      "title": "USF Lifecycle Transition Contract v1",
+      "role": "normative_contract",
+      "sha256": "sha256:21d7e72b91fd0f4ee41f5002e635ce146e142266896e9ca5afcc3eafa5bf442c"
+    },
+    {
+      "id": "urn:usf:schema:usf.contract.pc.v1",
+      "file": "usf.contract.pc.v1.schema.json",
+      "title": "USF Port Contract (PC) v1",
+      "role": "normative_contract",
+      "sha256": "sha256:c0813361767abe27fad4f2b529a7abb56cac15ebc71596eebdadfe1e1c68d915"
+    },
+    {
+      "id": "urn:usf:schema:usf.contract.policy-decision.v1",
+      "file": "usf.contract.policy-decision.v1.schema.json",
+      "title": "USF Policy Decision Contract v1",
+      "role": "normative_contract",
+      "sha256": "sha256:9854bb0ddab3854b41a84bfffc1ac17cfaef73e581df99e0b5bc41bee1993341"
+    },
+    {
+      "id": "urn:usf:schema:usf.contract.ucc.v1",
+      "file": "usf.contract.ucc.v1.schema.json",
+      "title": "USF Universal Component Contract (UCC) v1",
+      "role": "normative_contract",
+      "sha256": "sha256:c9052c483413234d5da8a18856f694e78912801645ac18bc3ac371d88fe116e3"
+    },
+    {
+      "id": "urn:usf:schema:usf.event.v1",
+      "file": "usf.event.v1.schema.json",
+      "title": "USF Event Contract v1",
+      "role": "normative_contract",
+      "sha256": "sha256:af11985d003e50b7e1e1a0a5bc7fc9d1b76bf6f5ac2fa11ad08849bb265f77d7"
+    },
+    {
+      "id": "urn:usf:schema:usf.lab.manifest.v1",
+      "file": "usf.lab.manifest.v1.schema.json",
+      "title": "USF Laboratory Manifest v1",
+      "role": "normative_contract",
+      "sha256": "sha256:8411fd5716ff64d959a392469755b2d5a415b54b498b7f3815a6006a1856486b"
+    }
+  ]
+}
