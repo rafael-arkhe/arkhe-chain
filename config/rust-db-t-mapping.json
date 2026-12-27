@@ -2,7 +2,7 @@
   "schema_version": "1.2",
   "manifest_id": "arkhe-rust-db-t-mapping",
   "source_spec": "aaca-asi-db-arch-v1.2-draft",
-  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste. Os 10 protocolos DB-T03, DB-T08, DB-T13, DB-T15, DB-T21, DB-T23, DB-T26, DB-T27, DB-T29 e DB-T30 estão mapeados; os demais 22 cenários permanecem em NOT_RUN para fases subsequentes.",
+  "description": "Manifesto canônico de mapeamento leve dos 32 protocolos DB-T01..DB-T31 + DB-T14b para testes Rust (unitários --lib e de integração --test) via cargo test, com unicidade estrita 1:1 por função de teste. Os 13 protocolos DB-T02, DB-T03, DB-T08, DB-T12, DB-T13, DB-T14b, DB-T15, DB-T21, DB-T23, DB-T26, DB-T27, DB-T29 e DB-T30 possuem testes Rust dedicados e exclusivos; os demais 19 cenários permanecem em NOT_RUN para fases subsequentes.",
   "total_protocols": 32,
   "protocols": [
     {
@@ -14,10 +14,20 @@
     },
     {
       "protocol_id": "DB-T02",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (teste nativo de truncamento/supressão da cauda WAL/LSM ainda não implementado em Rust)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "description": "Detecção fail-closed de truncamento silencioso ou supressão da cauda do WAL NDJSON do outbox com guarda de continuidade e digest encadeado (ERR_WAL_TAIL_SUPPRESSION).",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "outbox_wal_tail_suppression_is_detected_fail_closed"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T03",
@@ -107,10 +117,20 @@
     },
     {
       "protocol_id": "DB-T12",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (sem teste Rust mapeado para forjamento de token/replay de nonce)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "description": "Bloqueio fail-closed de replay de token/nonce (jti) em rotas mutáveis e somente leitura e rejeição de fencing_epoch ausente ou regressivo na fronteira HTTP.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "http_auth_fencing_replay",
+        "source_file": "orchestration/arkhe-runtime/tests/http_auth_fencing_replay.rs",
+        "test_functions": [
+          "rejects_stale_fencing_epoch_and_replayed_mutating_token"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T13",
@@ -140,10 +160,20 @@
     },
     {
       "protocol_id": "DB-T14b",
-      "status": "NOT_RUN",
-      "phase": "subsequent",
-      "cargo_test": null,
-      "reason": "Protocolo reservado para fases subsequentes (teste nativo de corrupção de filtro probabilístico Bloom com fallback autoritativo ainda não implementado em Rust)."
+      "status": "MAPPED",
+      "phase": "phase-3-native-rust",
+      "description": "Detector de corrupção em filtro probabilístico (ChecksummedBloomFilter) emitindo ERR_DB_ASI_FILTER_CORRUPTION com fallback autoritativo obrigatório contra falso negativo silencioso.",
+      "cargo_test": {
+        "package": "arkhe-runtime",
+        "test_kind": "integration",
+        "test_target": "exec_dispatch_outbox_reconciliation",
+        "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+        "test_functions": [
+          "probabilistic_filter_corruption_triggers_err_db_asi_filter_corruption_and_authoritative_fallback"
+        ],
+        "requires_ignored": false,
+        "external_dependencies": []
+      }
     },
     {
       "protocol_id": "DB-T15",

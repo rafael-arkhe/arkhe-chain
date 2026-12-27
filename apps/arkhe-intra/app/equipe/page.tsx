@@ -29,6 +29,7 @@ import {
   formatIssuedInvitesBulkCopy,
   formatUiError,
   parseBulkInviteInput,
+  resolveGovernanceAccessState,
   signLocally,
   type BulkInviteRow,
 } from '@/lib/client';
@@ -228,7 +229,8 @@ function EquipeContent() {
   const searchParams = useSearchParams();
   const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
-  const isOwner = canAccessRoute('/equipe', user.data?.role);
+  const accessState = resolveGovernanceAccessState(user);
+  const isOwner = accessState === 'ready' && canAccessRoute('/equipe', user.data?.role);
 
   const [initialQuery] = useState<TeamHubQueryState>(() => parseTeamHubQuery(searchParams));
   const [activeTab, setActiveTab] = useState<TeamHubTab>(initialQuery.tab);
@@ -689,8 +691,23 @@ function EquipeContent() {
     }
   }
 
-  if (user.isPending) return <LoadingCards />;
-  if (!isOwner) {
+  if (accessState === 'loading') return <LoadingCards />;
+  if (accessState === 'session_error') {
+    return (
+      <>
+        <PageTitle eyebrow="GOVERNANÇA / DIRETÓRIO" title="Equipe & acesso" />
+        <QueryPanelState
+          isPending={false}
+          isError
+          error={user.error}
+          errorMessage="Não foi possível validar sua sessão de governança."
+          onRetry={() => void user.refetch()}
+          retryDisabled={user.isFetching}
+        />
+      </>
+    );
+  }
+  if (accessState === 'forbidden') {
     return (
       <>
         <PageTitle eyebrow="GOVERNANÇA / DIRETÓRIO" title="Equipe & acesso" />

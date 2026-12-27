@@ -202,10 +202,7 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_governance::PolicyBinding;
-use arkhe_kernel::{
-    agi_gate::AgiGateBinding, AttestedAgiState, CONSTITUTION_EFFECT_SIGNAL_PREFIX,
-    PHI_C_SIGNAL_PREFIX,
-};
+use arkhe_kernel::{agi_gate::AgiGateBinding, AttestedAgiState};
 use tokio::sync::oneshot;
 
 fn build_service_with_expected_model(
@@ -289,16 +286,8 @@ fn build_request_with_model(
                 kind: ContextKind::AnalysisRecord,
                 hash: worker_hash,
             },
-            ContextEntry {
-                kind: ContextKind::Named(format!("{PHI_C_SIGNAL_PREFIX}0.75")),
-                hash: Digest32::blake3(b"TEST:CONST:PHIC", b"0.75"),
-            },
-            ContextEntry {
-                kind: ContextKind::Named(format!(
-                    "{CONSTITUTION_EFFECT_SIGNAL_PREFIX}prepare_release"
-                )),
-                hash: Digest32::blake3(b"TEST:CONST:EFFECT", b"prepare_release"),
-            },
+            arkhe_kernel::phi_c_signal_entry(0.85),
+            arkhe_kernel::constitution_effect_signal_entry("prepare_release"),
         ],
         context_refs: vec![],
         request_identity: RequestIdentity::new(req_id),

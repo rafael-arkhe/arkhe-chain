@@ -122,9 +122,38 @@ QUARANTINE_BLOCKED_SOURCE_STATUSES = frozenset(
     }
 )
 
-# Códigos de falha fail-closed (P0-01 / P0-04)
+# Códigos de falha fail-closed (P0-01 / P0-04 / G1 / G3 / NCA-001)
 SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR = "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR"
 APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH"
+WITNESS_REQUIRED_FOR_NCA001_CONTROLLED = "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED"
+PRINCIPAL_REVOKED_REUSE_FORBIDDEN = "PRINCIPAL_REVOKED_REUSE_FORBIDDEN"
+PRINCIPAL_ALREADY_REGISTERED = "PRINCIPAL_ALREADY_REGISTERED"
+PRINCIPAL_ALREADY_REVOKED = "PRINCIPAL_ALREADY_REVOKED"
+
+# ---------------------------------------------------------------------------
+# Contrato de bloqueio fail-closed para filesystems de rede (NFS/SMB/CIFS)
+# ---------------------------------------------------------------------------
+
+BLOCKED_NETWORK_FILESYSTEM_TYPES: frozenset[str] = frozenset(
+    {
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb",
+        "smb2",
+        "smb3",
+        "smbfs",
+    }
+)
+BLOCKED_NETWORK_FILESYSTEM_PREFIXES: tuple[str, ...] = ("nfs",)
+NFS_UNSUPPORTED_FAIL_CLOSED = "NFS_UNSUPPORTED_FAIL_CLOSED"
+NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED = "NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED"
+
+# Itens explicitamente marcados como BLOCKED para fase dedicada (fora desta correção tática Linux):
+# - F_FULLFSYNC em macOS APFS (`sync_parent_dir`)
+# - Validação da matriz J1–J12
+MACOS_APFS_FULLFSYNC_STATUS = "BLOCKED"
+MATRIX_J1_J12_VALIDATION_STATUS = "BLOCKED"
 
 # Limites anti-DoS fail-closed de desserialização JSON estrita (K1–K24) e teto de segmento
 DEFAULT_MAX_JSON_BYTES: int = 1_048_576
@@ -786,7 +815,7 @@ class PrincipalSignerProtocol(Protocol):
 
 @runtime_checkable
 class AuthorityTrustStoreProtocol(Protocol):
-    """Contrato do trust store local de chaves públicas e papéis."""
+    """Contrato do trust store local de chaves públicas, papéis e ciclo de vida por época."""
 
     def register_principal(
         self,
@@ -794,9 +823,18 @@ class AuthorityTrustStoreProtocol(Protocol):
         public_key_hex: str,
         roles: Any,
         active: bool = True,
+        revoked_at_anchor_seq: int | None = None,
+    ) -> None: ...
+
+    def revoke_principal(
+        self,
+        principal_id: str,
+        revoked_at_anchor_seq: int | None = None,
     ) -> None: ...
 
     def trust_store_digest(self) -> str: ...
+
+    def trust_store_digest_at_epoch(self, anchor_seq: int) -> str: ...
 
     def verify_action_signature(
         self,
@@ -806,6 +844,17 @@ class AuthorityTrustStoreProtocol(Protocol):
         domain_tag: str,
         signed_payload: dict[str, Any],
         signature_hex: str,
+    ) -> None: ...
+
+    def verify_action_signature_at_epoch(
+        self,
+        operation: str,
+        principal_id: str,
+        claimed_role: str,
+        domain_tag: str,
+        signed_payload: dict[str, Any],
+        signature_hex: str,
+        anchor_seq: int | None = None,
     ) -> None: ...
 
 
@@ -921,7 +970,15 @@ class PlatformLockMatrixEvaluatorProtocol(Protocol):
 
 @runtime_checkable
 class NCA001AdapterProtocol(Protocol):
-    """Contrato mínimo do adaptador NCA-001 sobre LedgerV0616 real (sem mocks)."""
+    """Contrato mínimo do adaptador NCA-001 sobre LedgerV0616 real (sem mocks).
+
+    Invariante fail-closed (``WITNESS_REQUIRED_FOR_NCA001_CONTROLLED``):
+      - ``run_controlled_cycle()`` e aprovações de gates controlados/promoção em
+        ``emit_signed_gate_report()`` devem falhar fechado com
+        ``IntegrityError(WITNESS_REQUIRED_FOR_NCA001_CONTROLLED)`` sempre que
+        ``monotonic_witness is None`` ou o perfil de implantação não corresponder a
+        ``NCA_001_CONTROLLED_PROFILE``.
+    """
 
     def run_controlled_cycle(self, cycle_id: str) -> dict[str, Any]: ...
 
@@ -1113,6 +1170,8 @@ __all__ = [
     "AnchorAuthorityServiceProtocol",
     "AntiRollbackPolicy",
     "AuthorityTrustStoreProtocol",
+    "BLOCKED_NETWORK_FILESYSTEM_PREFIXES",
+    "BLOCKED_NETWORK_FILESYSTEM_TYPES",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
     "EVENT_ALLOWED_KEYS_BY_KIND",
     "EVENT_COMMON_KEYS",
@@ -1127,7 +1186,9 @@ __all__ = [
     "H173_H184_CHECK_IDS",
     "IntegrityError",
     "LedgerV0616Protocol",
+    "MACOS_APFS_FULLFSYNC_STATUS",
     "MANIFEST_SCHEMA",
+    "MATRIX_J1_J12_VALIDATION_STATUS",
     "MonotonicEpochWitnessProtocol",
     "NCA001AdapterProtocol",
     "NCA001GateReport",
@@ -1139,12 +1200,17 @@ __all__ = [
     "NCA001_GATE_VERDICTS",
     "NCA001_REPORT_SIGN_DOMAIN",
     "NCA_001_CONTROLLED_PROFILE",
+    "NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED",
+    "NFS_UNSUPPORTED_FAIL_CLOSED",
     "OPERATION_ROLES",
     "PLATFORM_ATTESTATION_KEYS",
     "PLATFORM_ATTESTATION_OS_NAMES",
     "PLATFORM_ATTESTATION_SCHEMA",
     "PLATFORM_ATTESTATION_SIGN_DOMAIN",
     "POLICY_VERSION",
+    "PRINCIPAL_ALREADY_REGISTERED",
+    "PRINCIPAL_ALREADY_REVOKED",
+    "PRINCIPAL_REVOKED_REUSE_FORBIDDEN",
     "PlatformLockMatrixEvaluatorProtocol",
     "PrincipalSignerProtocol",
     "QUARANTINE_ALLOWED_SOURCE_STATUSES",
@@ -1165,6 +1231,7 @@ __all__ = [
     "TX_INTENT_KEYS",
     "TX_INTENT_SCHEMA",
     "VALID_ROLES",
+    "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED",
     "classify_quarantined_superseded_variant_v0617",
     "validate_approval_op_v0617",
     "validate_recovery_op_v0617",
