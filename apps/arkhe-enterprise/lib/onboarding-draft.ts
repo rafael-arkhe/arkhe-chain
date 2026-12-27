@@ -245,6 +245,36 @@ function normalizeProfileSearchText(value: string): string {
     .trim();
 }
 
+export const MAX_PROFILES_SEARCH_QUERY_LENGTH = 120;
+
+function normalizeProfilesSearchParam(value: string | null | undefined): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, MAX_PROFILES_SEARCH_QUERY_LENGTH).trim();
+}
+
+export function parseProfilesSearchQuery(
+  searchParams: Pick<URLSearchParams, 'get'>,
+): string {
+  return normalizeProfilesSearchParam(searchParams.get('q'));
+}
+
+export function buildProfilesSearchHref(
+  pathname: string,
+  currentSearchParams: URLSearchParams,
+  nextQuery: string,
+): string {
+  const basePath = typeof pathname === 'string' && pathname.trim() ? pathname.trim() : '/perfis';
+  const params = new URLSearchParams(currentSearchParams.toString());
+  const normalized = normalizeProfilesSearchParam(nextQuery);
+  if (normalized) {
+    params.set('q', normalized);
+  } else {
+    params.delete('q');
+  }
+  const serialized = params.toString();
+  return serialized ? `${basePath}?${serialized}` : basePath;
+}
+
 export function filterEnterpriseProfiles<T extends SearchableEnterpriseProfile>(
   profiles: readonly T[],
   query: string,
