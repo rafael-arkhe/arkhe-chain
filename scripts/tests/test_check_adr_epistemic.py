@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 import tempfile
 import unittest
@@ -12,7 +13,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from check_adr_epistemic import (  # noqa: E402
     ADR_TEMPLATE_REL_PATH,
+    DEFAULT_MAX_INCOMPLETE,
     DEFAULT_MAX_STUBS,
+    LEGACY_EPISTEMIC_EXEMPT_ADRS,
     STUB_BYTE_THRESHOLD,
     check_adr_epistemic,
     evaluate_adr_epistemic,
@@ -185,26 +188,59 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
             msg=f"esperado erro no template sem Tensões / Paradoxos Aceitos, obtido: {errors}",
         )
 
+    def test_only_sha256_sealed_adrs_are_exempt(self) -> None:
+        """Garante que apenas os 9 ADRs selados em MANIFEST.sha256 (ADR-022..030) sejam isentos."""
+        expected_sealed = frozenset(
+            {
+                "docs/adr/ADR-022-append-only-via-revoke-and-trigger.md",
+                "docs/adr/ADR-023-runtime-role-nosuperuser-nobypassrls.md",
+                "docs/adr/ADR-024-partitioning-deferred.md",
+                "docs/adr/ADR-025-mmr-checkpoint.md",
+                "docs/adr/ADR-026-cqrs-materialized-views.md",
+                "docs/adr/ADR-027-mcp-as-primary-surface.md",
+                "docs/adr/ADR-028-cosign-as-container-bridge.md",
+                "docs/adr/ADR-029-wormgraph-as-substrate.md",
+                "docs/adr/ADR-030-golden-vectors-independence.md",
+            }
+        )
+        self.assertEqual(LEGACY_EPISTEMIC_EXEMPT_ADRS, expected_sealed)
+        self.assertEqual(DEFAULT_MAX_STUBS, len(expected_sealed))
+        self.assertEqual(DEFAULT_MAX_INCOMPLETE, len(expected_sealed))
+
+        manifest_lines = (ROOT / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines()
+        manifest_hashes: dict[str, str] = {}
+        for line in manifest_lines:
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2:
+                manifest_hashes[parts[1].lstrip("*")] = parts[0]
+
+        for rel_path in sorted(expected_sealed):
+            self.assertIn(
+                rel_path,
+                manifest_hashes,
+                msg=f"{rel_path} deve estar registrado em MANIFEST.sha256",
+            )
+            actual_sha256 = hashlib.sha256((ROOT / rel_path).read_bytes()).hexdigest()
+            self.assertEqual(
+                actual_sha256,
+                manifest_hashes[rel_path],
+                msg=f"Selo SHA-256 violado para ADR imutável {rel_path}",
+            )
+
     def test_real_repository_passes_epistemic_ratchet(self) -> None:
-        """O repositório real deve passar no ratchet com ADR-011..017 completos e <=9 stubs selados."""
+        """O repositório real deve passar no ratchet com 22/31 ADRs completos e <=9 stubs selados."""
         report = check_adr_epistemic(ROOT)
         self.assertEqual(report.errors, (), msg=f"erros no repositório real: {report.errors}")
         self.assertLessEqual(report.stub_count, DEFAULT_MAX_STUBS)
+        self.assertLessEqual(report.total_adrs - report.complete_adrs, DEFAULT_MAX_INCOMPLETE)
+        self.assertGreaterEqual(report.complete_adrs, 22)
         by_path = {item.rel_path: item for item in report.results}
-        for migrated in (
-            "docs/adr/ADR-011-receipt-not-settlement.md",
-            "docs/adr/ADR-012-pix-txid-as-evidence.md",
-            "docs/adr/ADR-013-pinned-signer-poc.md",
-            "docs/adr/ADR-014-afir-as-default.md",
-            "docs/adr/ADR-015-omninode-for-weights.md",
-            "docs/adr/ADR-016-mobile-mmr-strongbox.md",
-            "docs/adr/ADR-017-bft-limits.md",
-        ):
-            self.assertIn(migrated, by_path)
-            self.assertTrue(
-                by_path[migrated].is_complete,
-                msg=f"{migrated} deveria estar 100% completo: {by_path[migrated]}",
-            )
+        for rel_path, item in by_path.items():
+            if rel_path not in LEGACY_EPISTEMIC_EXEMPT_ADRS:
+                self.assertTrue(
+                    item.is_complete,
+                    msg=f"{rel_path} deveria estar 100% completo: {item}",
+                )
 
 
 if __name__ == "__main__":
