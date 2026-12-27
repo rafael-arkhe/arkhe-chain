@@ -101,6 +101,7 @@ fn build_bft_quorum_input() -> BftQuorumInput {
             approve,
             round,
             signature: Vec::new(),
+            consensus_core_signature: Vec::new(),
         };
         let digest = compute_vote_signing_digest(&vote).unwrap();
         let sig = signing_keys[voter_id].sign(&digest);
@@ -241,7 +242,7 @@ fn risc0_guest_matches_arkhe_zk_verifier_selector_and_claim_digest() {
     const EXPECTED_SELECTOR: [u8; 4] = [0xe7, 0x1e, 0x66, 0x20];
     const GOLDEN_JOURNAL: &[u8] = b"arkhe-p2p-golden-risc0-journal-v1";
     const EXPECTED_CLAIM_DIGEST_HEX: &str =
-        "3e5b8c4048e80153157b563bcb153a120413242d2720287e44e40406f9197fe6";
+        "c0158d78ec233b2eb3e2bee3fc3492436299a76340043dc9f7dc98089c94a419";
 
     assert_eq!(
         RISC0_GROTH16_SELECTOR, EXPECTED_SELECTOR,

@@ -179,6 +179,7 @@ fn test_guest_verifies_real_openclaw_bft_quorum_certificate_and_rejects_attacks(
             approve,
             round,
             signature: Vec::new(),
+            consensus_core_signature: Vec::new(),
         };
         let digest = compute_vote_signing_digest(&vote).unwrap();
         let sig = signing_keys[voter_id].sign(&digest);

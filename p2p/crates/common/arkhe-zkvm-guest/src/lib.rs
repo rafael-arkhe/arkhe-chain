@@ -473,6 +473,7 @@ struct ValidatorSetHashPayload<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuestBftVote {
     pub chain_id: String,
     pub epoch: u64,
@@ -482,6 +483,10 @@ pub struct GuestBftVote {
     pub approve: bool,
     pub round: u64,
     pub signature: Vec<u8>,
+    /// Assinatura Ed25519 canônica sobre `CoreCertifiedVote` (`arkhe-consensus-core`),
+    /// alinhada ao schema CBOR de `arkhe_openclaw::BftVote`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consensus_core_signature: Vec<u8>,
 }
 
 #[derive(Serialize)]

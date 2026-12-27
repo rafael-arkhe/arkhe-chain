@@ -1269,19 +1269,26 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "integration/arkhe-ethercat-types/src/ipc.rs::decode_json_line",
             "cognition/arkhe-runtime/arkhe_runtime/inner_probing.py::DeterministicInnerProbeEvaluator",
             "ops/multicloud/scripts/strict_io.py::strict_json_loads",
+            "cognition/arkhe-runtime/arkhe_runtime/jinja_ssti_guard.py::validate_jinja_template",
+            "evidence/arkhe-evidential-daemon/src/server.rs::read_bounded_ipc_line",
+            "integration/arkhe-ethercat-bus/src/daemon.rs::read_bounded_ipc_line",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "governance/arkhe-governance/src/authority_snapshot.rs::GovernanceAuthoritySnapshot",
             "kernel/arkhe-core/src/workload_identity.rs::SessionIdentityBinding",
             "orchestration/arkhe-runtime/src/emergent_aggregator.rs::resume_chain_state",
+            "kernel/arkhe-core/src/egress.rs::validate_rpc_or_http_endpoint",
+            "orchestration/arkhe-lease-distributor/src/lib.rs::MAX_LEASE_HTTP_RESPONSE_BYTES",
         ),
     }
     expected_new_external_by_doc: dict[str, tuple[str, ...]] = {
         "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
             "quadratic-agi/packages/agi-core/src/agi_core/graph_contract.py::from_dict",
+            "quadratic-agi/packages/agi-core/src/agi_core/mcp_browser_sidecar.py::BrowserSandboxSidecarEngine",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::JsonRpcClient",
+            "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/trust_root.rs::TrustRootManifest",
         ),
     }
 
