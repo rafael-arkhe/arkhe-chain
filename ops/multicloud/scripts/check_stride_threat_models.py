@@ -80,6 +80,34 @@ VALID_ZERO_TRUST_BOUNDARIES: tuple[str, ...] = (
     "P2P/Consensus & Signers",
     "On-Chain EVM/CosmWasm & Relayers",
 )
+ALLOWED_MANIFEST_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "enums",
+        "boundaries",
+    }
+)
+ALLOWED_MANIFEST_ENUM_KEYS: frozenset[str] = frozenset(
+    {
+        "ring",
+        "repo",
+        "surface",
+        "zero_trust_boundary",
+        "symbol_kind",
+    }
+)
+ALLOWED_BOUNDARY_ENTRY_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "ring",
+        "repo",
+        "surface",
+        "zero_trust_boundary",
+        "path",
+        "symbol",
+        "symbol_kind",
+    }
+)
 _SYMBOL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BOUNDARY_ID_RE = re.compile(r"^SB-[0-9]{3,}$")
 _FORBIDDEN_PLACEHOLDERS: frozenset[str] = frozenset(
