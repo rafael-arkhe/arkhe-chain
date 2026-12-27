@@ -1274,6 +1274,14 @@ contract ModelRegistry is IModelVersionPromotionTarget {
 
         ExpressivityClass existingClass = _modelExpressivityClass[modelId];
         bytes32 existingDigest = _modelArchExpressivityDigests[modelId];
+        if (existingClass == ExpressivityClass.UNSPECIFIED && existingDigest != bytes32(0)) {
+            if (existingDigest != archExpressivityDigest) {
+                revert ModelExpressivityAlreadyBound(modelId);
+            }
+            _modelExpressivityClass[modelId] = expressivityClass;
+            emit ModelExpressivityBound(modelId, expressivityClass, archExpressivityDigest);
+            return;
+        }
         if (existingClass != ExpressivityClass.UNSPECIFIED || existingDigest != bytes32(0)) {
             if (allowIdempotent && existingClass == expressivityClass && existingDigest == archExpressivityDigest) {
                 return;
