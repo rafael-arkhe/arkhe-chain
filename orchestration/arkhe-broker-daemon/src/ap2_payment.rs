@@ -445,7 +445,6 @@ struct BoundPaymentChannel {
     status_url: String,
     credential_secret: String,
     allowed_currencies: Vec<String>,
-    max_amount_minor: u64,
     risk_budget: ChannelRiskBudget,
     client: reqwest::Client,
 }
@@ -595,7 +594,6 @@ impl Ap2PaymentExecutor {
                     status_url,
                     credential_secret,
                     allowed_currencies: ch.allowed_currencies.clone(),
-                    max_amount_minor: ch.max_amount_minor,
                     risk_budget: ChannelRiskBudget::new(ch.channel_id.clone(), risk_limits),
                     client,
                 },
@@ -844,12 +842,6 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
                 execution.currency, execution.network
             ));
         }
-        if execution.amount_minor == 0 || execution.amount_minor > channel.max_amount_minor {
-            return Err(format!(
-                "FAIL_CLOSED: payment amount {} outside channel ceiling {}",
-                execution.amount_minor, channel.max_amount_minor
-            ));
-        }
         if execution.payee.trim().is_empty() || execution.instrument_digest == Digest32::ZERO {
             return Err(
                 "FAIL_CLOSED: invalid verified payment execution payee or instrument".into(),
@@ -870,6 +862,16 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             }
         }
 
+        // Substitui a checagem isolada de teto por transação pelo avaliador composto
+        // de orçamento de risco (teto por tx, janela deslizante, velocidade e drawdown)
+        // com reserva pré-envio antes de qualquer POST ao trilho de liquidação.
+        let reservation = channel.risk_budget.check_and_reserve(
+            job.operation_id,
+            &execution.currency,
+            execution.amount_minor,
+            now_unix,
+        )?;
+
         let op_hex = job.operation_id.to_hex();
         let rail_req = SettlementRailRequest {
             operation_id: op_hex.clone(),
@@ -889,22 +891,30 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             .header("Idempotency-Key", &op_hex)
             .header("X-Arkhe-Fence", job.fence.to_string())
             .json(&rail_req);
-        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+        let resp = match arkhe_telemetry::apply_w3c_trace_headers(
             req,
             |_, _| false,
             |req, name, value| req.header(name, value),
         )
         .send()
         .await
-        .map_err(|e| format!("settlement rail transport error: {e}"))?;
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                channel.risk_budget.release(&reservation);
+                return Err(format!("settlement rail transport error: {e}"));
+            }
+        };
         let status = resp.status();
         if status.is_redirection() {
+            channel.risk_budget.release(&reservation);
             return Err(format!(
                 "FAIL_CLOSED: settlement rail redirect HTTP {} rejected",
                 status.as_u16()
             ));
         }
         if !status.is_success() {
+            channel.risk_budget.release(&reservation);
             return Err(format!("settlement rail rejected payment: HTTP {status}"));
         }
         let resp_bytes = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "settlement rail")
@@ -915,6 +925,8 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
         if parsed.rail_receipt_id.trim().is_empty() {
             return Err("settlement rail returned empty rail_receipt_id".into());
         }
+
+        channel.risk_budget.commit(&reservation)?;
 
         self.sign_payment_receipt(
             channel,
