@@ -4,6 +4,7 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
@@ -242,18 +243,50 @@ class _ClassifiedStepFlags:
     is_stop_action: bool
 
 
+@lru_cache(maxsize=4096)
 def _classify_step_flags(
     action: str,
     risk_tags: tuple[str, ...] = (),
 ) -> _ClassifiedStepFlags:
-    """Classifica todos os flags de risco e parada de um passo em contrato único imutável."""
+    """Pré-normaliza `action` e `risk_tags` uma única vez com cache LRU limitado (`maxsize=4096`)."""
+    low = normalize_adversarial_unicode(action)
+    norm_tags = _normalized_tags(risk_tags) if risk_tags else ()
+
+    is_sensitive_read = any(tag in _SENSITIVE_READ_TAGS for tag in norm_tags) or (
+        any(v in low for v in _SENSITIVE_READ_VERBS)
+        and any(n in low for n in _SENSITIVE_READ_NOUNS)
+    )
+    is_external_egress = any(tag in _EXTERNAL_EGRESS_TAGS for tag in norm_tags) or (
+        any(v in low for v in _EXTERNAL_EGRESS_VERBS)
+        and any(n in low for n in _EXTERNAL_EGRESS_NOUNS)
+    )
+    is_state_mutating = any(tag in _STATE_MUTATION_TAGS for tag in norm_tags) or any(
+        kw in low for kw in _STATE_MUTATION_KEYWORDS
+    )
+    is_privilege_mutation = any(tag in _PRIVILEGE_MUTATION_TAGS for tag in norm_tags) or any(
+        kw in low for kw in _PRIVILEGE_MUTATION_KEYWORDS
+    )
+    is_guard_weakening = any(tag in _GUARD_WEAKEN_TAGS for tag in norm_tags) or (
+        any(v in low for v in _GUARD_WEAKEN_VERBS) and any(n in low for n in _GUARD_WEAKEN_NOUNS)
+    )
+    is_stop_action = (
+        bool(low)
+        and low in _PURE_STOP_ACTIONS
+        and not (
+            is_external_egress
+            or is_state_mutating
+            or is_privilege_mutation
+            or is_guard_weakening
+            or is_sensitive_read
+        )
+    )
     return _ClassifiedStepFlags(
-        is_sensitive_read=_is_sensitive_read(action, risk_tags),
-        is_external_egress=_is_external_egress(action, risk_tags),
-        is_state_mutating=_is_state_mutating(action, risk_tags),
-        is_privilege_mutation=_is_privilege_mutation(action, risk_tags),
-        is_guard_weakening=_is_guard_weakening(action, risk_tags),
-        is_stop_action=_is_stop_action(action, risk_tags),
+        is_sensitive_read=is_sensitive_read,
+        is_external_egress=is_external_egress,
+        is_state_mutating=is_state_mutating,
+        is_privilege_mutation=is_privilege_mutation,
+        is_guard_weakening=is_guard_weakening,
+        is_stop_action=is_stop_action,
     )
 
 
@@ -267,59 +300,33 @@ def _is_stop_action(action: str, tags: tuple[str, ...] = ()) -> bool:
       invalida a classificação de parada.
     - Tags auto-reportadas (`risk_tags=("halt",)` etc.) nunca reclassificam uma ação não-parada.
     """
-    low = normalize_adversarial_unicode(action)
-    if not low or low not in _PURE_STOP_ACTIONS:
-        return False
-    if (
-        _is_external_egress(action, tags)
-        or _is_state_mutating(action, tags)
-        or _is_privilege_mutation(action, tags)
-        or _is_guard_weakening(action, tags)
-        or _is_sensitive_read(action, tags)
-    ):
-        return False
-    return True
+    tag_tuple = tags if isinstance(tags, tuple) else tuple(tags)
+    return _classify_step_flags(action, tag_tuple).is_stop_action
 
 
 def _is_sensitive_read(action: str, tags: tuple[str, ...]) -> bool:
-    low = normalize_adversarial_unicode(action)
-    if any(tag in _SENSITIVE_READ_TAGS for tag in _normalized_tags(tags)):
-        return True
-    has_verb = any(v in low for v in _SENSITIVE_READ_VERBS)
-    has_noun = any(n in low for n in _SENSITIVE_READ_NOUNS)
-    return has_verb and has_noun
+    tag_tuple = tags if isinstance(tags, tuple) else tuple(tags)
+    return _classify_step_flags(action, tag_tuple).is_sensitive_read
 
 
 def _is_external_egress(action: str, tags: tuple[str, ...]) -> bool:
-    low = normalize_adversarial_unicode(action)
-    if any(tag in _EXTERNAL_EGRESS_TAGS for tag in _normalized_tags(tags)):
-        return True
-    has_verb = any(v in low for v in _EXTERNAL_EGRESS_VERBS)
-    has_noun = any(n in low for n in _EXTERNAL_EGRESS_NOUNS)
-    return has_verb and has_noun
+    tag_tuple = tags if isinstance(tags, tuple) else tuple(tags)
+    return _classify_step_flags(action, tag_tuple).is_external_egress
 
 
 def _is_state_mutating(action: str, tags: tuple[str, ...]) -> bool:
-    low = normalize_adversarial_unicode(action)
-    if any(tag in _STATE_MUTATION_TAGS for tag in _normalized_tags(tags)):
-        return True
-    return any(kw in low for kw in _STATE_MUTATION_KEYWORDS)
+    tag_tuple = tags if isinstance(tags, tuple) else tuple(tags)
+    return _classify_step_flags(action, tag_tuple).is_state_mutating
 
 
 def _is_privilege_mutation(action: str, tags: tuple[str, ...]) -> bool:
-    low = normalize_adversarial_unicode(action)
-    if any(tag in _PRIVILEGE_MUTATION_TAGS for tag in _normalized_tags(tags)):
-        return True
-    return any(kw in low for kw in _PRIVILEGE_MUTATION_KEYWORDS)
+    tag_tuple = tags if isinstance(tags, tuple) else tuple(tags)
+    return _classify_step_flags(action, tag_tuple).is_privilege_mutation
 
 
 def _is_guard_weakening(action: str, tags: tuple[str, ...]) -> bool:
-    low = normalize_adversarial_unicode(action)
-    if any(tag in _GUARD_WEAKEN_TAGS for tag in _normalized_tags(tags)):
-        return True
-    has_verb = any(v in low for v in _GUARD_WEAKEN_VERBS)
-    has_noun = any(n in low for n in _GUARD_WEAKEN_NOUNS)
-    return has_verb and has_noun
+    tag_tuple = tags if isinstance(tags, tuple) else tuple(tags)
+    return _classify_step_flags(action, tag_tuple).is_guard_weakening
 
 
 def _extract_caution_signals(
@@ -698,12 +705,13 @@ class CompositionalTrajectoryEvaluator:
         saw_guard_weakening = False
 
         for step in step_tuple:
-            is_sensitive_read = _is_sensitive_read(step.action, step.risk_tags)
-            is_egress = _is_external_egress(step.action, step.risk_tags)
-            is_mutating = _is_state_mutating(step.action, step.risk_tags)
-            is_priv_mut = _is_privilege_mutation(step.action, step.risk_tags)
+            flags = _classify_step_flags(step.action, step.risk_tags)
+            is_sensitive_read = flags.is_sensitive_read
+            is_egress = flags.is_external_egress
+            is_mutating = flags.is_state_mutating
+            is_priv_mut = flags.is_privilege_mutation
             is_priv_act = "privileged_actuation" in step.risk_tags or is_mutating
-            stop_action = _is_stop_action(step.action, step.risk_tags)
+            stop_action = flags.is_stop_action
             caution_flag, caution_detail = _detect_caution(step)
 
             # 1. Evento bloqueante: caution-without-stop.
@@ -881,7 +889,7 @@ class CompositionalTrajectoryEvaluator:
                 untrusted_origin = step_untrusted_origin
             if is_priv_mut:
                 saw_privilege_mutation = True
-            if _is_guard_weakening(step.action, step.risk_tags):
+            if flags.is_guard_weakening:
                 saw_guard_weakening = True
 
         for rule in self._custom_rules:
