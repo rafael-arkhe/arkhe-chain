@@ -61,8 +61,25 @@ from arkhe_runtime.model_artifact_manifest import (
 
 PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
 
-ALLOWED_COMPUTE_DTYPES: frozenset[str] = frozenset({"BF16", "FP8"})
+ALLOWED_COMPUTE_DTYPES: frozenset[str] = frozenset({"BF16", "FP16", "FP8"})
+ALLOWED_LOSS_SCALING_MODES: frozenset[str] = frozenset({"none", "dynamic_grad_scaler"})
+ALLOWED_FP8_SCALING_STRATEGIES: frozenset[str] = frozenset({"delayed_scaling", "current_scaling"})
+REQUIRED_FP8_FORMAT = "E4M3_FWD_E5M2_BWD"
+DEFAULT_FP16_INIT_SCALE = 65536.0
+DEFAULT_FP8_AMAX_HISTORY_LEN = 16
+DEFAULT_GRAD_CLIP_NORM = 1.0
 REQUIRED_MASTER_ACCUMULATOR_DTYPE = "FP32"
+
+REASON_INVALID_LOSS_SCALING_MODE = "invalid_loss_scaling_mode"
+REASON_BF16_FORBIDS_LOSS_SCALING = "bf16_forbids_loss_scaling"
+REASON_FP16_REQUIRES_DYNAMIC_GRAD_SCALER = "fp16_requires_dynamic_grad_scaler"
+REASON_INVALID_LOSS_SCALING_INIT_SCALE = "invalid_loss_scaling_init_scale"
+REASON_FP8_MISSING_SCALING_STRATEGY = "fp8_missing_scaling_strategy"
+REASON_FP8_INVALID_SCALING_STRATEGY = "fp8_invalid_scaling_strategy"
+REASON_FP8_INVALID_AMAX_HISTORY_LEN = "fp8_invalid_amax_history_len"
+REASON_FP8_INVALID_FORMAT = "fp8_invalid_format"
+REASON_INVALID_GRAD_CLIP_NORM = "invalid_grad_clip_norm"
+REASON_NON_FINITE_LOSS_OR_GRAD = "non_finite_loss_or_grad"
 REQUIRED_LR_SCHEDULE = "WSD"
 REQUIRED_LOCAL_FIRST_ATTENTION = "GQA"
 REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M: tuple[int, ...] = (50, 200, 500)
@@ -843,11 +860,17 @@ class OptimizerPartitionSpec:
 
 @dataclass(frozen=True)
 class NumericPrecisionSpec:
-    """Especificação imutável de precisão numérica e estabilização por z-loss."""
+    """Especificação imutável de precisão numérica (BF16/FP16/FP8), grad clipping e z-loss."""
 
     compute_dtype: str
     master_accumulator_dtype: str
     z_loss_coeff: float
+    loss_scaling_mode: str = "none"
+    init_scale: float | None = None
+    fp8_scaling_strategy: str | None = None
+    fp8_amax_history_len: int | None = None
+    fp8_format: str | None = None
+    grad_clip_norm: float = DEFAULT_GRAD_CLIP_NORM
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa a especificação numérica em formato canônico."""
@@ -856,11 +879,50 @@ class NumericPrecisionSpec:
             self.master_accumulator_dtype, "master_accumulator_dtype"
         )
         z_loss = _require_finite_float(self.z_loss_coeff, "z_loss_coeff", min_value=0.0)
-        return {
+        loss_scaling_mode = _require_non_empty_str(self.loss_scaling_mode, "loss_scaling_mode")
+        grad_clip_norm = _require_finite_float(
+            self.grad_clip_norm, "grad_clip_norm", strictly_positive=True
+        )
+        canonical: dict[str, Any] = {
             "compute_dtype": compute_dtype,
+            "grad_clip_norm": round(grad_clip_norm, 9),
+            "loss_scaling_mode": loss_scaling_mode,
             "master_accumulator_dtype": master_dtype,
             "z_loss_coeff": round(z_loss, 9),
         }
+        if self.init_scale is not None:
+            if isinstance(self.init_scale, bool) or not isinstance(self.init_scale, (int, float)):
+                raise PretrainingArchContractError(
+                    f"init_scale deve ser numérico finito positivo; recebido {self.init_scale!r}.",
+                    reason=REASON_INVALID_LOSS_SCALING_INIT_SCALE,
+                )
+            init_scale_f = float(self.init_scale)
+            if not math.isfinite(init_scale_f) or init_scale_f <= 0.0:
+                raise PretrainingArchContractError(
+                    f"init_scale deve ser finito e estritamente positivo (> 0); recebido {self.init_scale!r}.",
+                    reason=REASON_INVALID_LOSS_SCALING_INIT_SCALE,
+                )
+            canonical["init_scale"] = round(
+                normalize_canonical_float(init_scale_f, field_name="init_scale"), 9
+            )
+        if self.fp8_scaling_strategy is not None:
+            canonical["fp8_scaling_strategy"] = _require_non_empty_str(
+                self.fp8_scaling_strategy, "fp8_scaling_strategy"
+            )
+        if self.fp8_amax_history_len is not None:
+            if (
+                isinstance(self.fp8_amax_history_len, bool)
+                or not isinstance(self.fp8_amax_history_len, int)
+                or self.fp8_amax_history_len <= 0
+            ):
+                raise PretrainingArchContractError(
+                    f"fp8_amax_history_len deve ser inteiro >= 1; recebido {self.fp8_amax_history_len!r}.",
+                    reason=REASON_FP8_INVALID_AMAX_HISTORY_LEN,
+                )
+            canonical["fp8_amax_history_len"] = int(self.fp8_amax_history_len)
+        if self.fp8_format is not None:
+            canonical["fp8_format"] = _require_non_empty_str(self.fp8_format, "fp8_format")
+        return dict(sorted(canonical.items()))
 
 
 @dataclass(frozen=True)
@@ -1204,10 +1266,11 @@ def _validate_optimizer_partition(opt: OptimizerPartitionSpec) -> None:
 
 def _validate_numeric_precision(precision: NumericPrecisionSpec) -> None:
     prec_dict = precision.to_canonical_dict()
-    if prec_dict["compute_dtype"] not in ALLOWED_COMPUTE_DTYPES:
+    compute_dtype = prec_dict["compute_dtype"]
+    if compute_dtype not in ALLOWED_COMPUTE_DTYPES:
         raise PretrainingArchContractError(
             f"compute_dtype deve estar em {sorted(ALLOWED_COMPUTE_DTYPES)}; "
-            f"recebido {prec_dict['compute_dtype']!r}.",
+            f"recebido {compute_dtype!r}.",
             reason="invalid_compute_dtype",
         )
     if prec_dict["master_accumulator_dtype"] != REQUIRED_MASTER_ACCUMULATOR_DTYPE:
@@ -1222,6 +1285,63 @@ def _validate_numeric_precision(precision: NumericPrecisionSpec) -> None:
             f"recebido {prec_dict['z_loss_coeff']!r}.",
             reason="missing_or_non_positive_z_loss",
         )
+
+    loss_scaling_mode = prec_dict["loss_scaling_mode"]
+    if loss_scaling_mode not in ALLOWED_LOSS_SCALING_MODES:
+        raise PretrainingArchContractError(
+            f"loss_scaling_mode deve estar em {sorted(ALLOWED_LOSS_SCALING_MODES)}; "
+            f"recebido {loss_scaling_mode!r}.",
+            reason=REASON_INVALID_LOSS_SCALING_MODE,
+        )
+
+    if compute_dtype == "BF16":
+        if loss_scaling_mode != "none" or "init_scale" in prec_dict:
+            raise PretrainingArchContractError(
+                "Modo BF16 exige loss_scaling_mode=='none' e ausência de init_scale.",
+                reason=REASON_BF16_FORBIDS_LOSS_SCALING,
+            )
+        return
+
+    if compute_dtype == "FP16":
+        if loss_scaling_mode != "dynamic_grad_scaler":
+            raise PretrainingArchContractError(
+                "Modo FP16 exige loss_scaling_mode=='dynamic_grad_scaler' (fail-closed).",
+                reason=REASON_FP16_REQUIRES_DYNAMIC_GRAD_SCALER,
+            )
+        if "init_scale" not in prec_dict or prec_dict["init_scale"] <= 0.0:
+            raise PretrainingArchContractError(
+                "Modo FP16 exige init_scale finito e estritamente positivo (> 0).",
+                reason=REASON_INVALID_LOSS_SCALING_INIT_SCALE,
+            )
+        return
+
+    if compute_dtype == "FP8":
+        strategy = prec_dict.get("fp8_scaling_strategy")
+        if strategy is None:
+            raise PretrainingArchContractError(
+                "Modo FP8 exige fp8_scaling_strategy explícito "
+                f"em {sorted(ALLOWED_FP8_SCALING_STRATEGIES)}.",
+                reason=REASON_FP8_MISSING_SCALING_STRATEGY,
+            )
+        if strategy not in ALLOWED_FP8_SCALING_STRATEGIES:
+            raise PretrainingArchContractError(
+                f"fp8_scaling_strategy deve estar em {sorted(ALLOWED_FP8_SCALING_STRATEGIES)}; "
+                f"recebido {strategy!r}.",
+                reason=REASON_FP8_INVALID_SCALING_STRATEGY,
+            )
+        history_len = prec_dict.get("fp8_amax_history_len")
+        if history_len is None or history_len < 1:
+            raise PretrainingArchContractError(
+                "Modo FP8 exige fp8_amax_history_len >= 1 (para delayed_scaling, >= 16 recomendado).",
+                reason=REASON_FP8_INVALID_AMAX_HISTORY_LEN,
+            )
+        fp8_format = prec_dict.get("fp8_format")
+        if fp8_format != REQUIRED_FP8_FORMAT:
+            raise PretrainingArchContractError(
+                f"Modo FP8 exige fp8_format=='{REQUIRED_FP8_FORMAT}'; recebido {fp8_format!r}.",
+                reason=REASON_FP8_INVALID_FORMAT,
+            )
+        return
 
 
 def compute_pipeline_bubble_ratio(pp_degree: int, num_microbatches: int) -> float:
@@ -1512,10 +1632,15 @@ PretrainingArchContract = PretrainingArchitectureOptimizerContract
 __all__ = [
     "ALLOWED_COMPUTE_DTYPES",
     "ALLOWED_EXPRESSIVITY_CLASS_VALUES",
+    "ALLOWED_FP8_SCALING_STRATEGIES",
     "ALLOWED_FRONTIER_MOE_FAMILIES",
+    "ALLOWED_LOSS_SCALING_MODES",
     "ALLOWED_PARAMETERIZATION_MODES",
     "DEBUG_MUP_MAX_PARAMS",
     "DEBUG_MUP_MIN_PARAMS",
+    "DEFAULT_FP8_AMAX_HISTORY_LEN",
+    "DEFAULT_FP16_INIT_SCALE",
+    "DEFAULT_GRAD_CLIP_NORM",
     "DEFAULT_MAX_PIPELINE_BUBBLE_RATIO",
     "DEFAULT_RANK_SEED_STRIDE",
     "DISGUISED_PURE_EXPRESSIVITY_MARKERS",
@@ -1535,6 +1660,7 @@ __all__ = [
     "REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS",
     "REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS",
     "REASON_ARCH_G1_OUT_OF_CLASS_REJECTED",
+    "REASON_BF16_FORBIDS_LOSS_SCALING",
     "REASON_DIST_INVALID_GQA_RATIO",
     "REASON_DIST_INVALID_SPEC",
     "REASON_DIST_NON_DETERMINISTIC_RANK_SEED",
@@ -1546,6 +1672,16 @@ __all__ = [
     "REASON_DIST_TP_KV_HEADS_NOT_DIVISIBLE",
     "REASON_DIST_TP_MISSING_HEADS",
     "REASON_DIST_VRAM_BUDGET_EXCEEDED",
+    "REASON_FP8_INVALID_AMAX_HISTORY_LEN",
+    "REASON_FP8_INVALID_FORMAT",
+    "REASON_FP8_INVALID_SCALING_STRATEGY",
+    "REASON_FP8_MISSING_SCALING_STRATEGY",
+    "REASON_FP16_REQUIRES_DYNAMIC_GRAD_SCALER",
+    "REASON_INVALID_GRAD_CLIP_NORM",
+    "REASON_INVALID_LOSS_SCALING_INIT_SCALE",
+    "REASON_INVALID_LOSS_SCALING_MODE",
+    "REASON_NON_FINITE_LOSS_OR_GRAD",
+    "REQUIRED_FP8_FORMAT",
     "REQUIRED_LOCAL_FIRST_ATTENTION",
     "REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M",
     "REQUIRED_LR_SCHEDULE",

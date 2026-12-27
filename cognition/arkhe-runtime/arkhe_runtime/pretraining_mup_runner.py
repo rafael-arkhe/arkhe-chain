@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import sys
+from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -35,10 +36,13 @@ from arkhe_runtime.isoflop_scaling_fitter import (
     IsoFlopRungSpec,
 )
 from arkhe_runtime.pretraining_arch_contract import (
-    ALLOWED_COMPUTE_DTYPES,
+    DEFAULT_FP8_AMAX_HISTORY_LEN,
+    DEFAULT_GRAD_CLIP_NORM,
     FORBIDDEN_MUON_GROUP_TOKENS,
     MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO,
     MUP_COORDINATE_CHECK_MAX_DRIFT,
+    REASON_NON_FINITE_LOSS_OR_GRAD,
+    REQUIRED_FP8_FORMAT,
     REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M,
     REQUIRED_LR_SCHEDULE,
     REQUIRED_MASTER_ACCUMULATOR_DTYPE,
@@ -50,6 +54,7 @@ from arkhe_runtime.pretraining_arch_contract import (
     PretrainingArchContractError,
     PretrainingArchitectureOptimizerContract,
     ScaleTier,
+    _validate_numeric_precision,
     validate_arch_optimizer_contract,
 )
 
@@ -92,6 +97,26 @@ class MuPModelConfig:
     compute_dtype: str = "BF16"
     z_loss_coeff: float = 1e-4
     init_std: float = 0.02
+    loss_scaling_mode: str = "none"
+    init_scale: float | None = None
+    fp8_scaling_strategy: str | None = None
+    fp8_amax_history_len: int | None = None
+    fp8_format: str | None = None
+    grad_clip_norm: float = DEFAULT_GRAD_CLIP_NORM
+
+    def to_numeric_precision_spec(self) -> NumericPrecisionSpec:
+        """Constrói `NumericPrecisionSpec` canônico a partir da configuração do modelo."""
+        return NumericPrecisionSpec(
+            compute_dtype=self.compute_dtype,
+            master_accumulator_dtype=REQUIRED_MASTER_ACCUMULATOR_DTYPE,
+            z_loss_coeff=self.z_loss_coeff,
+            loss_scaling_mode=self.loss_scaling_mode,
+            init_scale=self.init_scale,
+            fp8_scaling_strategy=self.fp8_scaling_strategy,
+            fp8_amax_history_len=self.fp8_amax_history_len,
+            fp8_format=self.fp8_format,
+            grad_clip_norm=self.grad_clip_norm,
+        )
 
     def __post_init__(self) -> None:
         if self.vocab_size <= 0 or self.d_model <= 0 or self.base_d_model <= 0:
@@ -119,17 +144,7 @@ class MuPModelConfig:
                 "ffn_hidden_dim deve ser positivo e max_seq_len deve ser > 1.",
                 reason="invalid_mup_ffn_or_seq_len",
             )
-        if self.compute_dtype not in ALLOWED_COMPUTE_DTYPES:
-            raise PretrainingArchContractError(
-                f"compute_dtype deve estar em {sorted(ALLOWED_COMPUTE_DTYPES)}; "
-                f"recebido {self.compute_dtype!r}.",
-                reason="invalid_compute_dtype",
-            )
-        if not math.isfinite(self.z_loss_coeff) or self.z_loss_coeff <= 0.0:
-            raise PretrainingArchContractError(
-                f"z_loss_coeff deve ser finito e estritamente positivo; recebido {self.z_loss_coeff!r}.",
-                reason="missing_or_non_positive_z_loss",
-            )
+        _validate_numeric_precision(self.to_numeric_precision_spec())
 
     @property
     def head_dim(self) -> int:
@@ -237,6 +252,9 @@ SCALE_PRESETS: dict[str, MuPModelConfig] = {
         qat_bitllm_enabled=True,
         compute_dtype="FP8",
         z_loss_coeff=1e-4,
+        fp8_scaling_strategy="delayed_scaling",
+        fp8_amax_history_len=DEFAULT_FP8_AMAX_HISTORY_LEN,
+        fp8_format=REQUIRED_FP8_FORMAT,
     ),
     "3b": MuPModelConfig(
         vocab_size=64_000,
@@ -252,6 +270,9 @@ SCALE_PRESETS: dict[str, MuPModelConfig] = {
         qat_bitllm_enabled=True,
         compute_dtype="FP8",
         z_loss_coeff=1e-4,
+        fp8_scaling_strategy="delayed_scaling",
+        fp8_amax_history_len=DEFAULT_FP8_AMAX_HISTORY_LEN,
+        fp8_format=REQUIRED_FP8_FORMAT,
     ),
     "8b": MuPModelConfig(
         vocab_size=64_000,
@@ -267,6 +288,9 @@ SCALE_PRESETS: dict[str, MuPModelConfig] = {
         qat_bitllm_enabled=True,
         compute_dtype="FP8",
         z_loss_coeff=1e-4,
+        fp8_scaling_strategy="delayed_scaling",
+        fp8_amax_history_len=DEFAULT_FP8_AMAX_HISTORY_LEN,
+        fp8_format=REQUIRED_FP8_FORMAT,
     ),
 }
 
@@ -499,12 +523,31 @@ def _fake_quant_bitllm_ternary(weight: Any) -> Any:
     return weight + (quant - weight).detach()
 
 
-def _simulate_fp8_e4m3_tensor(tensor: Any) -> Any:
-    """Simulação diferenciável (STE) de faixa dinâmica FP8 E4M3 preservando acumuladores FP32."""
+def _simulate_fp8_e4m3_tensor(
+    tensor: Any,
+    *,
+    amax_history: deque[float] | None = None,
+    scaling_strategy: str = "current_scaling",
+) -> Any:
+    """Simulação diferenciável (STE) de faixa dinâmica FP8 E4M3 preservando acumuladores FP32.
+
+    Em `delayed_scaling`, utiliza janela deslizante O(1) (`collections.deque`) sobre `amax_history`
+    com o máximo histórico de passos anteriores; em `current_scaling`, usa o `amax` do tensor atual.
+    """
     torch = require_torch()
     fp32 = tensor.to(dtype=torch.float32)
-    max_abs = fp32.abs().amax().clamp(min=1e-6)
-    scale = max_abs / 448.0
+    current_amax = float(fp32.abs().amax().detach().item())
+    if not math.isfinite(current_amax):
+        return tensor
+
+    if scaling_strategy == "delayed_scaling" and amax_history is not None:
+        effective_amax = max(max(amax_history), 1e-6) if amax_history else max(current_amax, 1e-6)
+        amax_history.append(current_amax)
+        scale: Any = effective_amax / 448.0
+    else:
+        max_abs = fp32.abs().amax().clamp(min=1e-6)
+        scale = max_abs / 448.0
+
     quant = (fp32 / scale).clamp(-448.0, 448.0).round() * scale
     return (fp32 + (quant - fp32).detach()).to(dtype=tensor.dtype)
 
@@ -533,12 +576,31 @@ def build_mup_transformer_model(config: MuPModelConfig) -> Any:
             self.out_features = out_features
             self.qat_enabled = qat_enabled
             self.weight = nn.Parameter(torch.empty(out_features, in_features, dtype=torch.float32))
+            self._fp8_scaling_strategy = config.fp8_scaling_strategy or "current_scaling"
+            history_len = config.fp8_amax_history_len or DEFAULT_FP8_AMAX_HISTORY_LEN
+            use_delayed = (
+                config.compute_dtype == "FP8" and self._fp8_scaling_strategy == "delayed_scaling"
+            )
+            self._fp8_x_amax_history: deque[float] | None = (
+                deque(maxlen=history_len) if use_delayed else None
+            )
+            self._fp8_w_amax_history: deque[float] | None = (
+                deque(maxlen=history_len) if use_delayed else None
+            )
 
         def forward(self, x: Any) -> Any:
             w = _fake_quant_bitllm_ternary(self.weight) if self.qat_enabled else self.weight
             if config.compute_dtype == "FP8":
-                x = _simulate_fp8_e4m3_tensor(x)
-                w = _simulate_fp8_e4m3_tensor(w)
+                x = _simulate_fp8_e4m3_tensor(
+                    x,
+                    amax_history=self._fp8_x_amax_history,
+                    scaling_strategy=self._fp8_scaling_strategy,
+                )
+                w = _simulate_fp8_e4m3_tensor(
+                    w,
+                    amax_history=self._fp8_w_amax_history,
+                    scaling_strategy=self._fp8_scaling_strategy,
+                )
             return functional.linear(x, w.to(dtype=x.dtype))
 
     class GroupedQueryAttention(nn.Module):
@@ -992,8 +1054,21 @@ def run_pretraining_steps(
         weight_decay=weight_decay,
     )
 
+    numeric_precision = config.to_numeric_precision_spec()
+    _validate_numeric_precision(numeric_precision)
+
     device_type = "cuda" if device.startswith("cuda") else "cpu"
     use_bf16 = config.compute_dtype == "BF16"
+    use_fp16 = config.compute_dtype == "FP16"
+    scaler = (
+        torch.amp.GradScaler(
+            device_type,
+            init_scale=float(numeric_precision.init_scale or 65536.0),
+            enabled=True,
+        )
+        if use_fp16
+        else None
+    )
 
     batch_iter = (
         iter(batches)
@@ -1037,28 +1112,66 @@ def run_pretraining_steps(
                 world_size=world_size,
             )
 
-            amp_ctx = (
-                torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16)
-                if use_bf16
-                else contextlib.nullcontext()
-            )
+            if use_bf16:
+                amp_ctx: Any = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16)
+            elif use_fp16:
+                amp_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.float16)
+            else:
+                amp_ctx = contextlib.nullcontext()
             with amp_ctx:
                 logits = model(input_ids)
             total_loss, _ce_val, z_val = compute_lm_loss_with_z_loss(
                 logits, targets, z_loss_coeff=config.z_loss_coeff
             )
-            if gradient_accumulation_steps > 1:
-                (total_loss / float(gradient_accumulation_steps)).backward()
+            if not bool(torch.isfinite(total_loss).all().item()):
+                adamw_opt.zero_grad(set_to_none=True)
+                muon_opt.zero_grad(set_to_none=True)
+                raise PretrainingArchContractError(
+                    "Loss não finita (NaN/Inf) detectada antes da atualização de pesos.",
+                    reason=REASON_NON_FINITE_LOSS_OR_GRAD,
+                )
+
+            scaled_loss = (
+                total_loss / float(gradient_accumulation_steps)
+                if gradient_accumulation_steps > 1
+                else total_loss
+            )
+            if scaler is not None:
+                scaler.scale(scaled_loss).backward()
             else:
-                total_loss.backward()
+                scaled_loss.backward()
 
             step_loss_sum += float(total_loss.detach().item())
             step_z_loss_sum += z_val
             step_rms_sum += float(model.last_activation_rms)
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        muon_opt.step()
-        adamw_opt.step()
+        if scaler is not None:
+            scaler.unscale_(muon_opt)
+            scaler.unscale_(adamw_opt)
+
+        grad_norm = torch.nn.utils.clip_grad_norm_(
+            model.parameters(), max_norm=float(numeric_precision.grad_clip_norm)
+        )
+        grads_finite = bool(torch.isfinite(grad_norm).all().item()) and all(
+            bool(torch.isfinite(p.grad).all().item())
+            for p in model.parameters()
+            if p.grad is not None
+        )
+        if not grads_finite:
+            adamw_opt.zero_grad(set_to_none=True)
+            muon_opt.zero_grad(set_to_none=True)
+            raise PretrainingArchContractError(
+                "Norma ou tensor de gradiente não finito (NaN/Inf) detectado antes de opt.step().",
+                reason=REASON_NON_FINITE_LOSS_OR_GRAD,
+            )
+
+        if scaler is not None:
+            scaler.step(muon_opt)
+            scaler.step(adamw_opt)
+            scaler.update()
+        else:
+            muon_opt.step()
+            adamw_opt.step()
 
         inv_accum = 1.0 / float(gradient_accumulation_steps)
         loss_history.append(round(step_loss_sum * inv_accum, 6))
@@ -1066,11 +1179,6 @@ def run_pretraining_steps(
         lr_history.append(round(current_lr, 9))
         activation_rms_history.append(round(step_rms_sum * inv_accum, 6))
 
-    numeric_precision = NumericPrecisionSpec(
-        compute_dtype=config.compute_dtype,
-        master_accumulator_dtype=REQUIRED_MASTER_ACCUMULATOR_DTYPE,
-        z_loss_coeff=config.z_loss_coeff,
-    )
     qat_export = export_qat_bitllm_metadata(model)
     total_params = partition.muon_param_count + partition.adamw_param_count
     mean_rms = sum(activation_rms_history) / float(len(activation_rms_history))
