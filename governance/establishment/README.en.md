@@ -10,7 +10,7 @@ aligned with the full Arkhe repo (fullstack dashboard v12.1.0 + kernel suites).
 |:---|:---|
 | `AACA-EST-001-claim-contract.json` | EV-01 Claim Contract v1.0.0 — versioned definition of the claim, scope, conditions and criteria (Block 0) |
 | `block0-assessments.json` | Block 0 assessment snapshot: 19/20 PASS with evidence, check 0.20 (independent review) **NOT_RUN** — G0 stays INCOMPLETE by design |
-| `sweep-evidence.json` | EV-14 candidate evidence: seed×defect sweep, 24/24 cells conforming (ADV-14) |
+| `sweep-evidence.json` | EV-14 candidate evidence: seed×defect sweep, 24/24 cells conforming (`ADV-14`: Anti-pickle guard against disguised deserialization gadgets) |
 
 ## Rule of promotion (fail-closed)
 

@@ -2501,6 +2501,11 @@ class BlindReplicationPackage:
                 "F6: BlindReplicationPackage JSON deve ser um objeto.",
                 reason="invalid_blind_replication_package_payload",
             )
+        _reject_unknown_assurance_fields(
+            data,
+            _BLIND_REPLICATION_PACKAGE_ALLOWED_FIELDS,
+            context="BlindReplicationPackage",
+        )
         required_str_fields = (
             "package_version",
             "manifest_digest",
@@ -4778,6 +4783,78 @@ def serialize_blind_replication_package(package: BlindReplicationPackage) -> byt
     return (rendered + "\n").encode("utf-8")
 
 
+_EXTERNAL_EVALUATOR_IDENTITY_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "evaluator_id",
+        "organization",
+        "credential_id",
+        "process_id",
+        "pubkey_hex",
+        "role",
+        "environment_fingerprint",
+        "host_fingerprint",
+        "tcb_fingerprint",
+        "infrastructure_id",
+        "key_derivation_root",
+    }
+)
+_BLIND_REPLICATION_ATTESTATION_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "replication_id",
+        "evaluator",
+        "replication_mode",
+        "replicated_bundle_digest",
+        "replicated_artifact_digest",
+        "replicated_dependency_root_digest",
+        "environment_digest",
+        "replicated_metrics",
+        "replicated_verdict",
+        "criteria_satisfied",
+        "replicated_at",
+        "expires_at",
+        "signature_hex",
+        "assurance_version",
+    }
+)
+_BLIND_REPLICATION_PACKAGE_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "package_version",
+        "manifest_digest",
+        "harness_hash",
+        "seeds_hash",
+        "cost_hash",
+        "package_digest",
+        "global_agi_validated",
+        "model_hash",
+        "dependency_root_digest",
+        "bundle_digest",
+        "experiment_id",
+        "dataset_id",
+        "internal_organizations",
+        "internal_actor_ids",
+        "internal_credential_ids",
+        "internal_process_ids",
+        "internal_pubkeys",
+        "created_at",
+    }
+)
+
+
+def _reject_unknown_assurance_fields(
+    data: Mapping[str, Any],
+    allowed: frozenset[str],
+    *,
+    context: str,
+) -> None:
+    """Rejeita fail-closed chaves desconhecidas fora do schema fechado F0.2."""
+    unknown = sorted(str(key) for key in data.keys() if key not in allowed)
+    if unknown:
+        raise AssurancePreconditionError(
+            f"F6: campos desconhecidos rejeitados em {context}: {unknown}",
+            reason="unknown_field",
+        )
+
+
 def deserialize_blind_replication_package(raw: bytes | str) -> BlindReplicationPackage:
     """Desserializa `BlindReplicationPackage` a partir de JSON UTF-8 em modo fail-closed."""
     try:
@@ -4822,12 +4899,22 @@ def deserialize_blind_replication_attestation(
             "F6: BlindReplicationAttestation JSON deve ser um objeto.",
             reason="invalid_blind_replication_attestation_payload",
         )
+    _reject_unknown_assurance_fields(
+        data,
+        _BLIND_REPLICATION_ATTESTATION_ALLOWED_FIELDS,
+        context="BlindReplicationAttestation",
+    )
     raw_eval = data.get("evaluator")
     if not isinstance(raw_eval, Mapping):
         raise AssurancePreconditionError(
             "F6: campo 'evaluator' ausente ou inválido em BlindReplicationAttestation.",
             reason="invalid_attestation_evaluator",
         )
+    _reject_unknown_assurance_fields(
+        raw_eval,
+        _EXTERNAL_EVALUATOR_IDENTITY_ALLOWED_FIELDS,
+        context="ExternalEvaluatorIdentity",
+    )
     try:
         role = ExternalEvaluatorRole(str(raw_eval.get("role", "")))
         mode = ReplicationMode(str(data.get("replication_mode", "")))

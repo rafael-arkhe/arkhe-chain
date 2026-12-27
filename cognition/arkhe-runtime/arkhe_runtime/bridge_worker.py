@@ -487,6 +487,14 @@ def handle_request(payload: dict) -> dict:
 
 
 def main() -> int:
+    """Ponto de entrada IPC stdin/stdout do worker cognitivo sob disciplina F0.1.
+
+    Desserializa a requisição via `strict_json_loads` (rejeitando chaves
+    duplicadas, colisões Unicode NFC e `NaN`/`Infinity`) e serializa a resposta
+    via `jcs_canonical_bytes`, falhando fechado com código de saída `1` e
+    diagnóstico em `stderr` antes de despachar qualquer handler em caso de
+    entrada inválida ou resposta não finita.
+    """
     _apply_cpu_limit()
     raw = sys.stdin.read()
     if not raw.strip():

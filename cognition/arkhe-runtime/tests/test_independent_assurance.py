@@ -10364,3 +10364,148 @@ def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01
         with pytest.raises(AssurancePreconditionError) as exc_ser:
             serialize_blind_replication_package(bad_pkg)
         assert exc_ser.value.reason == "non_finite_json_constant"
+
+
+def test_blind_replication_closed_schema_package_attestation_and_registry_f02(
+    tmp_path,
+) -> None:
+    """Consumidor F0.2 fail-closed: rejeita chaves desconhecidas em BlindReplicationPackage, BlindReplicationAttestation (raiz/evaluator) e key_registry."""
+    import importlib.util
+    import json
+    from dataclasses import fields
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        _BLIND_REPLICATION_ATTESTATION_ALLOWED_FIELDS,
+        _BLIND_REPLICATION_PACKAGE_ALLOWED_FIELDS,
+        _EXTERNAL_EVALUATOR_IDENTITY_ALLOWED_FIELDS,
+        BlindReplicationAttestation,
+        BlindReplicationPackage,
+        ExternalEvaluatorIdentity,
+        build_blind_replication_package,
+        deserialize_blind_replication_attestation,
+        deserialize_blind_replication_package,
+        serialize_blind_replication_attestation,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f02_closed", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # Alinhamento 1:1 das constantes *_ALLOWED_FIELDS com os dataclasses
+    assert _BLIND_REPLICATION_PACKAGE_ALLOWED_FIELDS == frozenset(
+        f.name for f in fields(BlindReplicationPackage)
+    )
+    assert _BLIND_REPLICATION_ATTESTATION_ALLOWED_FIELDS == frozenset(
+        f.name for f in fields(BlindReplicationAttestation)
+    )
+    assert _EXTERNAL_EVALUATOR_IDENTITY_ALLOWED_FIELDS == frozenset(
+        f.name for f in fields(ExternalEvaluatorIdentity)
+    )
+    assert cli_mod._KEY_REGISTRY_ALLOWED_FIELDS == frozenset({"trusted_pubkeys", "revoked_pubkeys"})
+
+    # 1. BlindReplicationPackage.from_dict e deserialize_blind_replication_package rejeitam chave extra
+    fx = _make_full_f1_to_f5_fixture()
+    valid_pkg = build_blind_replication_package(
+        manifest=fx["manifest"],
+        battery_verdict=fx["f2_verdict"],
+        roster=fx["roster"],
+        internal_key_registry=fx["internal_registry"],
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    pkg_dict = valid_pkg.to_canonical_dict()
+    assert BlindReplicationPackage.from_dict(pkg_dict) == valid_pkg
+
+    pkg_with_extra = {**pkg_dict, "unknown_pkg_field": "tamper"}
+    with pytest.raises(AssurancePreconditionError) as exc_pkg:
+        BlindReplicationPackage.from_dict(pkg_with_extra)
+    assert exc_pkg.value.reason == "unknown_field"
+    assert "unknown_pkg_field" in str(exc_pkg.value)
+
+    with pytest.raises(AssurancePreconditionError) as exc_pkg_json:
+        deserialize_blind_replication_package(json.dumps(pkg_with_extra))
+    assert exc_pkg_json.value.reason == "unknown_field"
+    assert "unknown_pkg_field" in str(exc_pkg_json.value)
+
+    # 2. deserialize_blind_replication_attestation rejeita chave extra na raiz e em evaluator
+    ext_priv, ext_pub = generate_evaluator_keypair()
+    ext_evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="external-f02-auditor-01",
+        organization="Instituto Externo F02",
+        credential_id="ext-cred-f02-01",
+        process_id="ext-proc-f02-01",
+        pubkey_hex=ext_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    att = sign_blind_replication_attestation(
+        replication_id="rep-f02-closed-schema-001",
+        evaluator=ext_evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=fx["bundle"].bundle_digest,
+        replicated_artifact_digest=valid_pkg.manifest_digest,
+        replicated_dependency_root_digest=valid_pkg.dependency_root_digest,
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.84, "ece": 0.03},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=ext_priv,
+    )
+    att_dict = serialize_blind_replication_attestation(att)
+    assert deserialize_blind_replication_attestation(att_dict) == att
+
+    att_with_root_extra = {**att_dict, "unknown_att_field": 123}
+    with pytest.raises(AssurancePreconditionError) as exc_att_root:
+        deserialize_blind_replication_attestation(att_with_root_extra)
+    assert exc_att_root.value.reason == "unknown_field"
+    assert "unknown_att_field" in str(exc_att_root.value)
+
+    att_with_eval_extra = {
+        **att_dict,
+        "evaluator": {**att_dict["evaluator"], "unknown_eval_field": "tamper"},
+    }
+    with pytest.raises(AssurancePreconditionError) as exc_att_eval:
+        deserialize_blind_replication_attestation(att_with_eval_extra)
+    assert exc_att_eval.value.reason == "unknown_field"
+    assert "unknown_eval_field" in str(exc_att_eval.value)
+
+    # 3. blind_replication_cli._load_key_registry rejeita chave extra fail-closed
+    bad_registry_path = Path(tmp_path) / "key_registry_unknown.json"
+    bad_registry_path.write_text(
+        json.dumps(
+            {
+                "trusted_pubkeys": [ext_pub],
+                "revoked_pubkeys": [],
+                "unknown_reg_field": "tamper",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(AssurancePreconditionError) as exc_reg:
+        cli_mod._load_key_registry(
+            registry_path=bad_registry_path,
+            inline_pubkeys=(),
+            label="external_key_registry",
+        )
+    assert exc_reg.value.reason == "unknown_field"
+    assert "unknown_reg_field" in str(exc_reg.value)
+
+    # Controle positivo: key_registry fechado é aceito
+    good_registry_path = Path(tmp_path) / "key_registry_valid.json"
+    good_registry_path.write_text(
+        json.dumps({"trusted_pubkeys": [ext_pub], "revoked_pubkeys": []}),
+        encoding="utf-8",
+    )
+    loaded_reg = cli_mod._load_key_registry(
+        registry_path=good_registry_path,
+        inline_pubkeys=(),
+        label="external_key_registry",
+    )
+    assert loaded_reg is not None
+    assert ext_pub in loaded_reg.trusted_pubkeys

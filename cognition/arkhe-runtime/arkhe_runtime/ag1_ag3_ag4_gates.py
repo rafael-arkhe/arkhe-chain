@@ -388,7 +388,6 @@ def _compute_decision_proof_hash(
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
-        default=str,
     ).encode("utf-8")
     return hashlib.sha256(_AACA_PROOF_DOMAIN.encode("utf-8") + encoded).hexdigest()
 
