@@ -28,7 +28,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NoReturn
+from typing import Any
 
 from arkhe_runtime.aaca_algorithm_card import (
     CANONICAL_FAMILY_BY_ALGORITHM,
@@ -466,22 +466,24 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
     """Carrega e valida lista JSON de `ExecutionEvidenceReceipt` em modo fail-closed (F0.1).
 
     Contrato F0.1 fail-closed (alinhado a `load_patchwork_evidence_manifest_file()`):
-    - Constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) devem ser rejeitadas
-      no parser JSON via `parse_constant=_reject_non_finite_json_constant`, levantando
-      `PatchworkAuditError(reason="invalid_patchwork_manifest_payload")`.
+    - Delega ao parser canônico `strict_json_loads` (`_load_strict_patchwork_json`),
+      rejeitando constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) com
+      `PatchworkAuditError(reason="invalid_patchwork_manifest_payload")`, bem como
+      chaves duplicadas e colisões Unicode NFC/NFD.
     - Erros de leitura/UTF-8/sintaxe JSON ou estrutura raiz inválida levantam
       `PatchworkAuditError(reason="invalid_execution_receipt_payload")`.
     """
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de recibos de execução '{path}': {exc}",
             reason="invalid_execution_receipt_payload",
         ) from exc
+    parsed = _load_strict_patchwork_json(
+        raw,
+        error_reason="invalid_execution_receipt_payload",
+    )
     if isinstance(parsed, Mapping) and "receipts" in parsed:
         raw_items = parsed["receipts"]
     else:
@@ -620,14 +622,6 @@ def _load_strict_patchwork_json(raw: str, *, error_reason: str) -> Any:
             f"payload JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
             reason=error_reason,
         ) from exc
-
-
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
-    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
-    raise PatchworkAuditError(
-        f"constante JSON não finita rejeitada em modo fail-closed: {token!r}",
-        reason="invalid_patchwork_manifest_payload",
-    )
 
 
 def _reject_unknown_fields(
@@ -1275,15 +1269,16 @@ def _parse_aaca_bundles_mapping(
 def load_patchwork_evidence_manifest_file(path: Path) -> PatchworkEvidenceManifest:
     """Carrega e valida `PatchworkEvidenceManifest` JSON em modo fail-closed (F0.1)."""
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de manifesto de evidências '{path}': {exc}",
             reason="invalid_patchwork_manifest_payload",
         ) from exc
+    parsed = _load_strict_patchwork_json(
+        raw,
+        error_reason="invalid_patchwork_manifest_payload",
+    )
     if not isinstance(parsed, Mapping):
         raise PatchworkAuditError(
             "arquivo de manifesto de evidências deve conter objeto JSON",
@@ -1715,15 +1710,16 @@ def load_aaca_bundles_file(
 ) -> Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]:
     """Carrega e valida arquivo JSON de bundles AACA por item em modo fail-closed."""
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de bundles AACA '{path}': {exc}",
             reason="invalid_aaca_bundles_mapping",
         ) from exc
+    parsed = _load_strict_patchwork_json(
+        raw,
+        error_reason="invalid_aaca_bundles_mapping",
+    )
     if not isinstance(parsed, Mapping):
         raise PatchworkAuditError(
             "arquivo de bundles AACA deve conter objeto JSON",

@@ -4739,12 +4739,19 @@ def serialize_blind_replication_package(package: BlindReplicationPackage) -> byt
             "F6: esperado BlindReplicationPackage válido para serialização.",
             reason="invalid_blind_replication_package_type",
         )
-    rendered = json.dumps(
-        package.to_canonical_dict(),
-        sort_keys=True,
-        indent=2,
-        ensure_ascii=False,
-    )
+    try:
+        rendered = json.dumps(
+            package.to_canonical_dict(),
+            sort_keys=True,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise AssurancePreconditionError(
+            f"F6: falha ao serializar BlindReplicationPackage sob disciplina F0.1: {exc}",
+            reason="invalid_blind_replication_package_json",
+        ) from exc
     return (rendered + "\n").encode("utf-8")
 
 
@@ -4752,12 +4759,15 @@ def deserialize_blind_replication_package(raw: bytes | str) -> BlindReplicationP
     """Desserializa `BlindReplicationPackage` a partir de JSON UTF-8 em modo fail-closed."""
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        parsed = json.loads(text)
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
+    except UnicodeDecodeError as exc:
         raise AssurancePreconditionError(
             f"F6: JSON inválido para BlindReplicationPackage: {exc}",
             reason="invalid_blind_replication_package_json",
         ) from exc
+    parsed = _load_strict_assurance_json(
+        text,
+        error_reason="invalid_blind_replication_package_json",
+    )
     if not isinstance(parsed, Mapping):
         raise AssurancePreconditionError(
             "F6: BlindReplicationPackage JSON deve ser um objeto.",

@@ -9410,9 +9410,7 @@ def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01
     )
     valid_pkg_text = serialize_blind_replication_package(valid_pkg).decode("utf-8").lstrip()
     assert valid_pkg_text.startswith("{")
-    dup_pkg_text = (
-        f'{{"package_version": "{valid_pkg.package_version}", ' + valid_pkg_text[1:]
-    )
+    dup_pkg_text = f'{{"package_version": "{valid_pkg.package_version}", ' + valid_pkg_text[1:]
     with pytest.raises(AssurancePreconditionError) as exc_pkg_dup:
         deserialize_blind_replication_package(dup_pkg_text)
     assert exc_pkg_dup.value.reason == "invalid_blind_replication_package_json"
@@ -9450,4 +9448,3 @@ def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01
     with pytest.raises(AssurancePreconditionError) as exc_ser_inf:
         serialize_blind_replication_package(inf_pkg)
     assert exc_ser_inf.value.reason == "invalid_blind_replication_package_json"
-

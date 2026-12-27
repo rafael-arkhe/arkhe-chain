@@ -3688,8 +3688,7 @@ def test_patchwork_loaders_reject_duplicate_keys_and_nfc_collisions_f01(
     assert valid_manifest_json.startswith("{")
     dup_manifest_path = tmp_path / "dup_manifest.json"
     dup_manifest_path.write_text(
-        '{"schema_version": "arkhe.patchwork.evidence-manifest.v1", '
-        + valid_manifest_json[1:],
+        '{"schema_version": "arkhe.patchwork.evidence-manifest.v1", ' + valid_manifest_json[1:],
         encoding="utf-8",
     )
     with pytest.raises(PatchworkAuditError) as exc_man_dup:
@@ -3749,4 +3748,3 @@ def test_patchwork_loaders_reject_duplicate_keys_and_nfc_collisions_f01(
             load_aaca_bundles_file(nf_aaca_path)
         assert exc_aaca_nf.value.reason == "invalid_patchwork_manifest_payload"
         assert "constante JSON não finita" in str(exc_aaca_nf.value)
-
