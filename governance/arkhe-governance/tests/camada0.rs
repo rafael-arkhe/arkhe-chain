@@ -363,72 +363,72 @@ fn the_constitution_digest_the_mandates_cite_is_the_committed_one() {
     }
 }
 
-const TRUST_REGISTRY_JSON: &str = include_str!("../../trust-registry/public-keys.json");
+const COMMITTED_TRUST_REGISTRY: &str = include_str!("../../trust-registry/public-keys.json");
 
-fn trust_registry_fixture(
-    org_ids: [&str; 2],
-    jurisdictions: [&str; 2],
+#[allow(clippy::too_many_arguments)]
+fn build_trust_registry_fixture(
+    org_a: &str,
+    org_b: &str,
+    jurisdiction_a: &str,
+    jurisdiction_b: &str,
     min_distinct_orgs: u32,
     min_distinct_jurisdictions: u32,
     revocation_epoch: u64,
+    snapshot_issued_at: i64,
     snapshot_ttl_seconds: u64,
 ) -> (
     arkhe_governance::policy_bundle::GovernanceTrustRegistry,
-    Vec<arkhe_governance::policy_bundle::GovernanceApproval>,
+    Vec<arkhe_governance::policy_bundle::QuorumApproval>,
 ) {
     use arkhe_governance::policy_bundle::{
-        CustodyModel, GovernanceApproval, GovernanceTrustRegistry, TrustedGovernanceKey,
-        TRUST_REGISTRY_SCHEMA_VERSION,
+        CustodyModel, GovernanceTrustRegistry, QuorumApproval, TrustedGovernanceKey,
     };
     use ed25519_dalek::{Signer, SigningKey};
 
-    let signers = [
-        SigningKey::from_bytes(&[41u8; 32]),
-        SigningKey::from_bytes(&[42u8; 32]),
-    ];
-    let now_ms = NOW * 1_000;
+    let signer_a = SigningKey::from_bytes(&[11u8; 32]);
+    let signer_b = SigningKey::from_bytes(&[22u8; 32]);
     let registry = GovernanceTrustRegistry {
-        version: TRUST_REGISTRY_SCHEMA_VERSION,
-        registry_id: "camada0-independent-registry".into(),
+        version: 2,
+        registry_id: "camada0-test-registry".into(),
         threshold: 2,
         min_distinct_orgs,
         min_distinct_jurisdictions,
         revocation_epoch,
+        snapshot_issued_at,
         snapshot_ttl_seconds,
-        keys: signers
-            .iter()
-            .enumerate()
-            .map(|(i, signer)| TrustedGovernanceKey {
-                key_id: format!("gov-key-{i}"),
-                public_key: signer.verifying_key().to_bytes(),
+        keys: vec![
+            TrustedGovernanceKey {
+                key_id: "key-a".into(),
+                public_key: signer_a.verifying_key().to_bytes(),
                 active: true,
                 policy_ids: vec!["arkhe-constitution".into()],
-                valid_from_ms: now_ms - 60_000,
-                valid_until_ms: now_ms + 3_600_000,
-                org_id: org_ids[i].into(),
-                custody_model: if i == 0 {
-                    CustodyModel::HsmQuorum
-                } else {
-                    CustodyModel::IndependentCustodian
-                },
-                jurisdiction: jurisdictions[i].into(),
-            })
-            .collect(),
+                valid_from_ms: (NOW - 3_600) * 1_000,
+                valid_until_ms: (NOW + 86_400) * 1_000,
+                org_id: org_a.into(),
+                custody_model: CustodyModel::IndependentCustodian,
+                jurisdiction: jurisdiction_a.into(),
+            },
+            TrustedGovernanceKey {
+                key_id: "key-b".into(),
+                public_key: signer_b.verifying_key().to_bytes(),
+                active: true,
+                policy_ids: vec!["arkhe-constitution".into()],
+                valid_from_ms: (NOW - 3_600) * 1_000,
+                valid_until_ms: (NOW + 86_400) * 1_000,
+                org_id: org_b.into(),
+                custody_model: CustodyModel::HsmQuorum,
+                jurisdiction: jurisdiction_b.into(),
+            },
+        ],
     };
     let registry_digest = registry.digest();
-    let approvals = signers
-        .iter()
-        .enumerate()
-        .map(|(i, signer)| {
-            let key_id = format!("gov-key-{i}");
-            let msg = format!(
-                "AKG:TRUST-REGISTRY:TEST:{}:{key_id}",
-                registry_digest.to_hex()
-            );
-            let sig = signer.sign(msg.as_bytes());
-            GovernanceApproval {
-                key_id,
-                signature_hex: hex::encode(sig.to_bytes()),
+    let approvals = [("key-a", &signer_a), ("key-b", &signer_b)]
+        .into_iter()
+        .map(|(key_id, signer)| {
+            let msg = format!("approval:{}:{}", registry_digest.to_hex(), key_id);
+            QuorumApproval {
+                key_id: key_id.into(),
+                signature_hex: hex::encode(signer.sign(msg.as_bytes()).to_bytes()),
             }
         })
         .collect();
@@ -439,26 +439,14 @@ fn trust_registry_fixture(
 fn quorum_from_same_org_fails_institutional_separation() {
     use arkhe_governance::policy_bundle::TrustRegistryError;
 
-    // 2-de-2 assinaturas válidas de chaves distintas, mas ambas da mesma organização
-    // (`org_id = "founder-corp"`), não podem satisfazer `min_distinct_orgs = 2`.
-    let (registry, approvals) = trust_registry_fixture(
-        ["founder-corp", "founder-corp"],
-        ["BR", "CH"],
-        2,
-        1,
-        5,
-        3600,
-    );
+    // 2-de-2 chaves distintas em jurisdições diferentes, mas sob o mesmo org_id:
+    // redundância de custódia não pode passar como separação institucional.
+    let (registry, approvals) =
+        build_trust_registry_fixture("org-alpha", "org-alpha", "BR", "CH", 2, 2, 5, NOW, 3_600);
     let digest = registry.digest();
-    let result = registry.verify_quorum(
-        &approvals,
-        "arkhe-constitution",
-        digest,
-        5,
-        NOW - 60,
-        NOW,
-        |key_id| format!("AKG:TRUST-REGISTRY:TEST:{}:{key_id}", digest.to_hex()).into_bytes(),
-    );
+    let result = registry.verify_quorum("arkhe-constitution", &approvals, digest, 5, NOW, |id| {
+        format!("approval:{}:{}", digest.to_hex(), id).into_bytes()
+    });
     assert_eq!(
         result,
         Err(TrustRegistryError::InsufficientInstitutionalSeparation {
@@ -472,20 +460,13 @@ fn quorum_from_same_org_fails_institutional_separation() {
 fn quorum_from_single_jurisdiction_fails_diversity_policy() {
     use arkhe_governance::policy_bundle::TrustRegistryError;
 
-    // 2 organizações distintas, mas ambas na mesma jurisdição ("BR"), falham quando
-    // a política exige `min_distinct_jurisdictions = 2`.
+    // 2 organizações distintas, mas na mesma jurisdição quando a política exige >= 2.
     let (registry, approvals) =
-        trust_registry_fixture(["org-alpha", "org-beta"], ["BR", "BR"], 2, 2, 5, 3600);
+        build_trust_registry_fixture("org-alpha", "org-beta", "BR", "BR", 2, 2, 5, NOW, 3_600);
     let digest = registry.digest();
-    let result = registry.verify_quorum(
-        &approvals,
-        "arkhe-constitution",
-        digest,
-        5,
-        NOW - 60,
-        NOW,
-        |key_id| format!("AKG:TRUST-REGISTRY:TEST:{}:{key_id}", digest.to_hex()).into_bytes(),
-    );
+    let result = registry.verify_quorum("arkhe-constitution", &approvals, digest, 5, NOW, |id| {
+        format!("approval:{}:{}", digest.to_hex(), id).into_bytes()
+    });
     assert_eq!(
         result,
         Err(TrustRegistryError::InsufficientJurisdictionalDiversity {
@@ -493,6 +474,24 @@ fn quorum_from_single_jurisdiction_fails_diversity_policy() {
             found: 1,
         })
     );
+
+    // Quando a política torna a diversidade jurisdicional opcional (min_distinct_jurisdictions = 1),
+    // o mesmo quórum multi-org passa.
+    let (optional_registry, optional_approvals) =
+        build_trust_registry_fixture("org-alpha", "org-beta", "BR", "BR", 2, 1, 5, NOW, 3_600);
+    let optional_digest = optional_registry.digest();
+    let verified = optional_registry
+        .verify_quorum(
+            "arkhe-constitution",
+            &optional_approvals,
+            optional_digest,
+            5,
+            NOW,
+            |id| format!("approval:{}:{}", optional_digest.to_hex(), id).into_bytes(),
+        )
+        .expect("política com min_distinct_jurisdictions=1 aceita mesma jurisdição");
+    assert_eq!(verified.distinct_orgs, 2);
+    assert_eq!(verified.distinct_jurisdictions, 1);
 }
 
 #[test]
@@ -500,83 +499,209 @@ fn expired_snapshot_or_stale_revocation_epoch_is_rejected() {
     use arkhe_governance::policy_bundle::TrustRegistryError;
 
     let (registry, approvals) =
-        trust_registry_fixture(["org-alpha", "org-beta"], ["BR", "CH"], 2, 2, 4, 600);
+        build_trust_registry_fixture("org-alpha", "org-beta", "BR", "CH", 2, 2, 4, NOW, 3_600);
     let digest = registry.digest();
-    let signing_bytes =
-        |key_id: &str| format!("AKG:TRUST-REGISTRY:TEST:{}:{key_id}", digest.to_hex()).into_bytes();
+    let msg = |id: &str| format!("approval:{}:{}", digest.to_hex(), id).into_bytes();
 
-    // 1) Época de revogação desatualizada (`revocation_epoch = 4 < pinned_min_epoch = 5`).
+    // Época de revogação abaixo do piso pinado é recusada.
     assert_eq!(
-        registry.verify_quorum(
-            &approvals,
-            "arkhe-constitution",
-            digest,
-            5,
-            NOW - 60,
-            NOW,
-            signing_bytes,
-        ),
+        registry.verify_quorum("arkhe-constitution", &approvals, digest, 5, NOW, msg),
         Err(TrustRegistryError::StaleRevocationEpoch {
             pinned_min_epoch: 5,
-            found: 4,
+            found_epoch: 4,
         })
     );
 
-    // 2) Snapshot expirado (`now = snapshot_issued_at + ttl + 1`).
-    let snapshot_issued_at = NOW - 601;
-    assert_eq!(
-        registry.verify_quorum(
-            &approvals,
-            "arkhe-constitution",
-            digest,
-            4,
-            snapshot_issued_at,
-            NOW,
-            signing_bytes,
-        ),
-        Err(TrustRegistryError::SnapshotExpired {
-            now: NOW,
-            expires_at: snapshot_issued_at + 600,
-        })
-    );
-
-    // 3) Limite exato (`now == snapshot_issued_at + ttl`) continua válido.
-    let exact_edge = NOW - 600;
+    // Fronteira exata do TTL (`now == snapshot_issued_at + snapshot_ttl_seconds`) ainda é válida.
     let verified = registry
         .verify_quorum(
-            &approvals,
             "arkhe-constitution",
+            &approvals,
             digest,
             4,
-            exact_edge,
-            NOW,
-            signing_bytes,
+            NOW + 3_600,
+            msg,
         )
-        .expect("exact TTL boundary and matching revocation_epoch must verify");
-    assert_eq!(verified.distinct_orgs, 2);
-    assert_eq!(verified.distinct_jurisdictions, 2);
+        .expect("fronteira inclusiva do TTL deve passar");
     assert_eq!(verified.revocation_epoch, 4);
-    assert_eq!(verified.snapshot_expires_at, NOW);
+
+    // Um segundo após o TTL (`now > snapshot_issued_at + snapshot_ttl_seconds`) é recusado.
+    assert_eq!(
+        registry.verify_quorum(
+            "arkhe-constitution",
+            &approvals,
+            digest,
+            4,
+            NOW + 3_601,
+            msg,
+        ),
+        Err(TrustRegistryError::SnapshotExpired {
+            snapshot_issued_at: NOW,
+            snapshot_ttl_seconds: 3_600,
+            now: NOW + 3_601,
+        })
+    );
 }
 
 #[test]
-fn unprovisioned_trust_registry_file_parses_v2_and_fails_closed() {
-    use arkhe_governance::policy_bundle::{
-        GovernanceTrustRegistry, TrustRegistryError, TRUST_REGISTRY_SCHEMA_VERSION,
-    };
+fn committed_unprovisioned_trust_registry_parses_v2_and_fails_closed() {
+    use arkhe_governance::policy_bundle::GovernanceTrustRegistry;
 
-    let registry: GovernanceTrustRegistry =
-        serde_json::from_str(TRUST_REGISTRY_JSON).expect("public-keys.json parses as v2 schema");
-    assert_eq!(registry.version, TRUST_REGISTRY_SCHEMA_VERSION);
+    let registry: GovernanceTrustRegistry = serde_json::from_str(COMMITTED_TRUST_REGISTRY)
+        .expect("public-keys.json deve aderir ao esquema v2");
+    assert_eq!(registry.version, 2);
     assert_eq!(
         registry.registry_id,
         "UNPROVISIONED-INDEPENDENT-GOVERNANCE-REGISTRY"
     );
     assert!(registry.keys.is_empty());
-    assert!(matches!(
-        registry.validate(),
-        Err(TrustRegistryError::InvalidRegistry(_))
-    ));
+    assert!(
+        registry.validate().is_err(),
+        "registro não provisionado deve falhar fechado"
+    );
+}
+
+#[test]
+fn a_mandate_cannot_exceed_constitution_jurisdictions() {
+    let (constitution, digest) = constitution();
+    let (mandate, bundle) = mandate(MANDATE_ENGINEERING);
+
+    // Jurisdição fora da Constituição ("US" quando a Constituição só autoriza ["BR"]).
+    let mut foreign = mandate.clone();
+    foreign.jurisdictions = vec!["BR".into(), "US".into()];
+    assert_eq!(
+        mandate_within_constitution(
+            &constitution,
+            &digest,
+            &foreign,
+            bundle.issued_at,
+            bundle.expires_at,
+        ),
+        Err(MandateError::JurisdictionNotPermitted("US".into()))
+    );
+
+    // Lista de jurisdições vazia em mandato é recusada fail-closed.
+    let mut empty = mandate.clone();
+    empty.jurisdictions.clear();
+    assert_eq!(
+        mandate_within_constitution(
+            &constitution,
+            &digest,
+            &empty,
+            bundle.issued_at,
+            bundle.expires_at,
+        ),
+        Err(MandateError::EmptyJurisdictions)
+    );
+
+    // Código inválido em mandato é recusado fail-closed.
+    let mut malformed = mandate;
+    malformed.jurisdictions = vec!["br".into()];
+    assert_eq!(
+        mandate_within_constitution(
+            &constitution,
+            &digest,
+            &malformed,
+            bundle.issued_at,
+            bundle.expires_at,
+        ),
+        Err(MandateError::InvalidJurisdiction("br".into()))
+    );
+}
+
+#[test]
+fn a_subdelegation_cannot_widen_parent_jurisdictions() {
+    let (mut constitution, digest) = constitution();
+    constitution.jurisdictions = vec!["BR".into(), "US".into(), "EU".into()];
+
+    let (mut parent, parent_bundle) = mandate(MANDATE_ENGINEERING);
+    parent.jurisdictions = vec!["BR".into(), "EU".into()];
+    let parent_digest = format!("blake3:{}", parent_bundle.payload_digest().to_hex());
+
+    // Subdelegação que estreita as jurisdições do pai ("BR" ⊂ ["BR", "EU"]) é aceita.
+    let mut narrowed_child = parent.clone();
+    narrowed_child.parent_mandate_digest = Some(parent_digest.clone());
+    narrowed_child.cell = "engineering/br".into();
+    narrowed_child.jurisdictions = vec!["BR".into()];
+    assert_eq!(
+        mandate_within_mandate(
+            &constitution,
+            &digest,
+            &parent,
+            &parent_digest,
+            &narrowed_child,
+            parent_bundle.issued_at,
+            parent_bundle.expires_at,
+        ),
+        Ok(())
+    );
+
+    // Subdelegação que solicita "US" (permitido na Constituição, mas ausente no pai) é recusada.
+    let mut widened_child = narrowed_child.clone();
+    widened_child.jurisdictions = vec!["BR".into(), "US".into()];
+    assert_eq!(
+        mandate_within_mandate(
+            &constitution,
+            &digest,
+            &parent,
+            &parent_digest,
+            &widened_child,
+            parent_bundle.issued_at,
+            parent_bundle.expires_at,
+        ),
+        Err(MandateError::JurisdictionNotPermitted("US".into())),
+        "subdelegation cannot reclaim a jurisdiction the parent mandate does not hold"
+    );
+
+    // Subdelegação com lista de jurisdições vazia é recusada.
+    let mut empty_child = narrowed_child;
+    empty_child.jurisdictions.clear();
+    assert_eq!(
+        mandate_within_mandate(
+            &constitution,
+            &digest,
+            &parent,
+            &parent_digest,
+            &empty_child,
+            parent_bundle.issued_at,
+            parent_bundle.expires_at,
+        ),
+        Err(MandateError::EmptyJurisdictions)
+    );
+}
+
+#[test]
+fn an_empty_or_invalid_constitution_jurisdiction_is_refused() {
+    let (base, _) = constitution();
+
+    // Lista vazia.
+    let mut empty = base.clone();
+    empty.jurisdictions.clear();
+    assert_eq!(empty.validate(), Err(MandateError::EmptyJurisdictions));
+
+    // Códigos inválidos (minúsculas, tamanho != 2, caracteres não-alfabéticos, vazio).
+    for invalid in ["br", "BRA", "B", "B1", "", "BR "] {
+        let mut c = base.clone();
+        c.jurisdictions = vec![invalid.into()];
+        assert_eq!(
+            c.validate(),
+            Err(MandateError::InvalidJurisdiction(invalid.into())),
+            "invalid jurisdiction code '{invalid}' must be refused"
+        );
+    }
+
+    // Duplicatas.
+    let mut duplicate = base.clone();
+    duplicate.jurisdictions = vec!["BR".into(), "US".into(), "BR".into()];
+    assert_eq!(
+        duplicate.validate(),
+        Err(MandateError::InvalidJurisdiction("BR".into()))
+    );
+
+    // Múltiplos códigos ISO-3166-1 alpha-2 em caixa alta (BR, US, EU) são aceitos.
+    let mut valid_multi = base;
+    valid_multi.jurisdictions = vec!["BR".into(), "US".into(), "EU".into()];
+    assert_eq!(valid_multi.validate(), Ok(()));
 }
 
 #[test]
@@ -709,6 +834,7 @@ fn policy_digest_changes_when_jurisdictions_change() {
     );
     let mut mandate_a = base_mandate.clone();
     mandate_a.constitution_digest = format!("blake3:{}", const_bundle_a.payload_digest().to_hex());
+    mandate_a.jurisdictions = vec!["BR".into()];
     let mandate_bundle_a = sign_policy_bundle(
         PolicyPayload {
             policy_id: "mandate-a".into(),
@@ -724,7 +850,7 @@ fn policy_digest_changes_when_jurisdictions_change() {
     );
 
     let mut const_b = base_constitution;
-    const_b.jurisdictions = vec!["US".into(), "BR".into(), "BR".into()];
+    const_b.jurisdictions = vec!["US".into(), "BR".into()];
     let const_bundle_b = sign_policy_bundle(
         PolicyPayload {
             policy_id: "arkhe-constitution-b".into(),
@@ -740,6 +866,7 @@ fn policy_digest_changes_when_jurisdictions_change() {
     );
     let mut mandate_b = base_mandate;
     mandate_b.constitution_digest = format!("blake3:{}", const_bundle_b.payload_digest().to_hex());
+    mandate_b.jurisdictions = vec!["US".into(), "BR".into()];
     let mandate_bundle_b = sign_policy_bundle(
         PolicyPayload {
             policy_id: "mandate-b".into(),

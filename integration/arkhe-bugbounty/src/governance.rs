@@ -6,12 +6,13 @@ use arkhe_core::{
     worker::CognitiveOperation,
     Digest32,
 };
-pub use arkhe_governance::policy_bundle::{
-    CustodyModel, GovernanceApproval, GovernanceTrustRegistry, TrustRegistryError,
-    TrustedGovernanceKey, VerifiedQuorum, TRUST_REGISTRY_SCHEMA_VERSION,
-};
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use serde::{Deserialize, Serialize};
+
+pub use arkhe_governance::policy_bundle::{
+    CustodyModel, GovernanceTrustRegistry, QuorumApproval as GovernanceApproval,
+    TrustRegistryError, TrustedGovernanceKey,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,24 +110,13 @@ impl VerifiedTriagePolicy {
         registry: &GovernanceTrustRegistry,
         independently_pinned_registry_digest: Digest32,
     ) -> Result<Self, String> {
-        let now_secs = now_ms() / 1_000;
-        Self::verify_with_freshness(
-            signed,
-            registry,
-            independently_pinned_registry_digest,
-            0,
-            now_secs,
-            now_secs,
-        )
+        Self::verify_with_min_epoch(signed, registry, independently_pinned_registry_digest, 0)
     }
-
-    pub fn verify_with_freshness(
+    pub fn verify_with_min_epoch(
         signed: SignedTriagePolicyProfile,
         registry: &GovernanceTrustRegistry,
         independently_pinned_registry_digest: Digest32,
         pinned_min_epoch: u64,
-        snapshot_issued_at: i64,
-        now_secs: i64,
     ) -> Result<Self, String> {
         signed.profile.validate()?;
         if independently_pinned_registry_digest == Digest32::ZERO
@@ -134,26 +124,21 @@ impl VerifiedTriagePolicy {
         {
             return Err("registry does not match independently pinned trust root".into());
         }
-        let quorum = registry
-            .verify_quorum(
-                &signed.approvals,
+        let now = now_ms();
+        let verified = registry
+            .verify_quorum_ms(
                 &signed.profile.policy_id,
+                &signed.approvals,
                 independently_pinned_registry_digest,
                 pinned_min_epoch,
-                snapshot_issued_at,
-                now_secs,
+                now,
                 |key_id| signed.signing_bytes(key_id),
             )
-            .map_err(|err| err.to_string())?;
-        let snapshot_expires_at_ms = quorum
-            .snapshot_expires_at
-            .saturating_mul(1_000)
-            .saturating_add(999);
+            .map_err(|e| e.to_string())?;
         let approval_valid_until_ms = signed
             .profile
             .valid_until_ms
-            .min(quorum.approval_valid_until_ms)
-            .min(snapshot_expires_at_ms);
+            .min(verified.approval_valid_until_ms);
         let result = Self {
             profile: signed.profile,
             approval_valid_until_ms,

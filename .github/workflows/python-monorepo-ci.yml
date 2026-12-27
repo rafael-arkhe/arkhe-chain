@@ -44,6 +44,7 @@ jobs:
             cognition/benchmarks/**
             models/pins/**
             integrations/arkhe-python-runtime/**
+            work/arkhe-learn-slice/**
             scripts/sync_agi_params.py
             .github/workflows/python-monorepo-ci.yml
 
@@ -77,6 +78,29 @@ jobs:
             --v1-suite cognition/benchmarks/v1/suite.jsonl \
             --v2-suite cognition/benchmarks/v2/suite.jsonl \
             --unpinned-pin models/pins/unpinned.toml
+
+  arkhe-learn-slice-verification:
+    name: Arkhe Learn Slice Determinism & Structural Attestation Gate
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run arkhe-learn-slice determinism verification
+        run: python -I work/arkhe-learn-slice/check_determinism.py 2
+
+      - name: Run arkhe-learn-slice structural attestation unit tests (arkhe_native-independent)
+        run: python -m unittest work/arkhe-learn-slice/test_attest.py -v
 
   uv-workspace-and-native:
     name: Unified uv Workspace, arkhe-native PyO3 & Integrated Tests
@@ -200,6 +224,12 @@ jobs:
         run: |
           uv run --frozen --no-sync arkhe-vectors --profile all --counts 1,3,4,5,7 --output /tmp/arkhe-vectors.json
           test -s /tmp/arkhe-vectors.json
+
+      - name: Verify arkhe-learn-slice determinism and fail-closed attestation
+        run: |
+          uv run --frozen --no-sync python -I work/arkhe-learn-slice/check_determinism.py 2
+          uv run --frozen --no-sync python -I work/arkhe-learn-slice/test_attest.py
+          uv run --frozen --no-sync pytest work/arkhe-learn-slice/test_attest.py -v
 
       - name: Ruff lint check on unified Python workspace
         run: |

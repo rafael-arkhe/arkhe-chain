@@ -718,6 +718,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-catedral-v152"
+version = "0.1.0"
+
+[[package]]
 name = "arkhe-chain"
 version = "0.1.0"
 dependencies = [
@@ -1442,6 +1446,7 @@ dependencies = [
 name = "arkhe-native"
 version = "0.1.0"
 dependencies = [
+ "arkhe-catedral-v152",
  "arkhe-core",
  "arkhe-metacognition",
  "arkhe-tee",
@@ -1697,7 +1702,6 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
- "arkhe-ethercat-types",
  "arkhe-metacognition",
  "arkhe-perception-posix",
  "llguidance",

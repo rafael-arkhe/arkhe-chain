@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Validador ratchet de completude epistêmica de ADRs.
+
+Bloqueia ADRs novos ou modificados que sejam stubs (<800B) ou omitam qualquer
+uma das 5 cláusulas epistêmicas obrigatórias:
+1. Alternativas Rejeitadas
+2. Premissas & Incertezas
+3. Tensões / Paradoxos Aceitos
+4. Critério de Falsificação / Gatilho de Revisão
+5. Responsável pela Revisão
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ADR_DIR_REL_PATH = "docs/adr"
+ADR_TEMPLATE_REL_PATH = "docs/adr/0000-template.md"
+STUB_BYTE_THRESHOLD = 800
+
+# Apenas os 9 ADRs históricos selados byte a byte em MANIFEST.sha256 (ADR-021)
+# permanecem como stubs imutáveis (<800B) em arkhe-chain após a migração de ADR-011..017.
+DEFAULT_MAX_STUBS = 9
+
+ADR_FILENAME_RE = re.compile(r"^ADR-[A-Za-z0-9_-]+\.md$")
+MARKDOWN_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+REQUIRED_EPISTEMIC_CLAUSES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Alternativas Rejeitadas",
+        ("alternativas rejeitadas", "alternativas", "rejected alternatives"),
+    ),
+    (
+        "Premissas & Incertezas",
+        ("premissas & incertezas", "premissas e incertezas", "incertezas", "assumptions"),
+    ),
+    (
+        "Tensões / Paradoxos Aceitos",
+        (
+            "tensões / paradoxos aceitos",
+            "tensoes / paradoxos aceitos",
+            "tensões",
+            "tensoes",
+            "paradoxos",
+            "trade-offs aceitos",
+        ),
+    ),
+    (
+        "Critério de Falsificação / Gatilho de Revisão",
+        (
+            "critério de falsificação",
+            "criterio de falsificacao",
+            "falsificação",
+            "falsificacao",
+            "gatilho de revisão",
+            "gatilho de revisao",
+            "gatilho objetivo de revisão",
+            "falsification",
+        ),
+    ),
+    (
+        "Responsável pela Revisão",
+        (
+            "responsável pela revisão",
+            "responsavel pela revisao",
+            "responsável",
+            "responsavel",
+            "review owner",
+        ),
+    ),
+)
+
+# ADRs históricos anteriores à política epistêmica que ainda aguardam migração
+# incremental (ou estão selados por MANIFEST.sha256 em ADR-022..030).
+# ADR-011..017 foram migrados no primeiro lote e NÃO são isentos.
+LEGACY_EPISTEMIC_EXEMPT_ADRS: frozenset[str] = frozenset(
+    {
+        "docs/adr/ADR-001-cognition-no-authority.md",
+        "docs/adr/ADR-002-no-direct-wormgraph-write.md",
+        "docs/adr/ADR-003-work-environment-boundary.md",
+        "docs/adr/ADR-004-invariant-resolver.md",
+        "docs/adr/ADR-005-ontology-snapshot.md",
+        "docs/adr/ADR-006-resolution-bindings.md",
+        "docs/adr/ADR-007-verified-path.md",
+        "docs/adr/ADR-008-presentation-and-state.md",
+        "docs/adr/ADR-009-onboarding-preview-before-commit.md",
+        "docs/adr/ADR-010-kya-brasil-consume-or-mirror.md",
+        "docs/adr/ADR-018-journal-persistence.md",
+        "docs/adr/ADR-019-cloud-evidence-adapters.md",
+        "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md",
+        "docs/adr/ADR-021-politica-documental-ptbr-e-artefatos-selados-sha256.md",
+        "docs/adr/ADR-022-append-only-via-revoke-and-trigger.md",
+        "docs/adr/ADR-023-runtime-role-nosuperuser-nobypassrls.md",
+        "docs/adr/ADR-024-partitioning-deferred.md",
+        "docs/adr/ADR-025-mmr-checkpoint.md",
+        "docs/adr/ADR-026-cqrs-materialized-views.md",
+        "docs/adr/ADR-027-mcp-as-primary-surface.md",
+        "docs/adr/ADR-028-cosign-as-container-bridge.md",
+        "docs/adr/ADR-029-wormgraph-as-substrate.md",
+        "docs/adr/ADR-030-golden-vectors-independence.md",
+        "docs/adr/ADR-031-chunks-hash-partitioning-hnsw-outbox-cleanup.md",
+    }
+)
+
+
+@dataclass(frozen=True)
+class AdrEpistemicResult:
+    """Resultado da avaliação epistêmica de um único arquivo ADR."""
+
+    rel_path: str
+    byte_size: int
+    is_stub: bool
+    missing_clauses: tuple[str, ...]
+    empty_clauses: tuple[str, ...]
+
+    @property
+    def is_complete(self) -> bool:
+        return not self.is_stub and not self.missing_clauses and not self.empty_clauses
+
+
+@dataclass(frozen=True)
+class AdrEpistemicReport:
+    """Relatório agregado da validação ratchet de ADRs."""
+
+    results: tuple[AdrEpistemicResult, ...]
+    errors: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def total_adrs(self) -> int:
+        return len(self.results)
+
+    @property
+    def complete_adrs(self) -> int:
+        return sum(1 for item in self.results if item.is_complete)
+
+    @property
+    def stub_count(self) -> int:
+        return sum(1 for item in self.results if item.is_stub)
+
+    @property
+    def completeness_ratio(self) -> float:
+        if not self.results:
+            return 1.0
+        return self.complete_adrs / self.total_adrs
+
+
+def _parse_markdown_sections(text: str) -> list[tuple[str, str]]:
+    """Extrai pares (cabeçalho_normalizado, corpo) para seções ## e ### fora de blocos de código."""
+    sections: list[tuple[str, list[str]]] = []
+    in_fence = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            if sections:
+                sections[-1][1].append(raw_line)
+            continue
+        if not in_fence:
+            heading_match = MARKDOWN_HEADING_RE.match(raw_line)
+            if heading_match:
+                heading_text = heading_match.group(2).strip().lower()
+                sections.append((heading_text, []))
+                continue
+        if sections:
+            sections[-1][1].append(raw_line)
+    return [(heading, "\n".join(body_lines)) for heading, body_lines in sections]
+
+
+def _has_substantive_content(body: str) -> bool:
+    """Verifica se o corpo de uma seção possui conteúdo substantivo não vazio."""
+    cleaned = HTML_COMMENT_RE.sub("", body)
+    substantive_chars = [
+        line.strip(" -*>\t`")
+        for line in cleaned.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    joined = " ".join(part for part in substantive_chars if part)
+    return len(joined) >= 10
+
+
+def evaluate_adr_epistemic(rel_path: str, text: str) -> AdrEpistemicResult:
+    """Avalia tamanho mínimo e presença/conteúdo das 5 cláusulas epistêmicas."""
+    byte_size = len(text.encode("utf-8"))
+    is_stub = byte_size < STUB_BYTE_THRESHOLD
+    sections = _parse_markdown_sections(text)
+
+    missing_clauses: list[str] = []
+    empty_clauses: list[str] = []
+
+    for label, keywords in REQUIRED_EPISTEMIC_CLAUSES:
+        matched_bodies = [
+            body for heading, body in sections if any(keyword in heading for keyword in keywords)
+        ]
+        if not matched_bodies:
+            missing_clauses.append(label)
+        elif not any(_has_substantive_content(body) for body in matched_bodies):
+            empty_clauses.append(label)
+
+    return AdrEpistemicResult(
+        rel_path=rel_path,
+        byte_size=byte_size,
+        is_stub=is_stub,
+        missing_clauses=tuple(missing_clauses),
+        empty_clauses=tuple(empty_clauses),
+    )
+
+
+def validate_adr_template(template_text: str, rel_path: str = ADR_TEMPLATE_REL_PATH) -> list[str]:
+    """Valida que o template de ADR declara todas as 5 cláusulas epistêmicas obrigatórias."""
+    errors: list[str] = []
+    sections = _parse_markdown_sections(template_text)
+    headings = [heading for heading, _ in sections]
+    for label, keywords in REQUIRED_EPISTEMIC_CLAUSES:
+        if not any(any(keyword in heading for keyword in keywords) for heading in headings):
+            errors.append(
+                f"adr_epistemic: template {rel_path} omite cláusula obrigatória '## {label}'"
+            )
+    return errors
+
+
+def _discover_adrs(root_resolved: Path, adr_dir: str) -> list[Path]:
+    target = (root_resolved / adr_dir).resolve()
+    if not target.is_dir():
+        return []
+    return sorted(p for p in target.iterdir() if p.is_file() and ADR_FILENAME_RE.match(p.name))
+
+
+def _git_changed_files(root_resolved: Path, base_ref: str) -> frozenset[str]:
+    """Retorna arquivos adicionados ou modificados em relação a base_ref."""
+    proc = subprocess.run(
+        ["git", "diff", "--name-only", "--diff-filter=AM", f"{base_ref}...HEAD"],
+        cwd=root_resolved,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return frozenset()
+    return frozenset(line.strip() for line in proc.stdout.splitlines() if line.strip())
+
+
+def check_adr_epistemic(
+    root: Path = ROOT,
+    *,
+    adr_dir: str = ADR_DIR_REL_PATH,
+    template_path: str | None = ADR_TEMPLATE_REL_PATH,
+    legacy_exempt: frozenset[str] = LEGACY_EPISTEMIC_EXEMPT_ADRS,
+    changed_files: frozenset[str] = frozenset(),
+    max_stubs: int | None = DEFAULT_MAX_STUBS,
+    max_incomplete: int | None = None,
+) -> AdrEpistemicReport:
+    """Executa a validação ratchet de completude epistêmica sobre um diretório de ADRs."""
+    root_resolved = Path(root).resolve()
+    errors: list[str] = []
+
+    if template_path is not None:
+        tpl_file = root_resolved / template_path
+        if not tpl_file.is_file():
+            errors.append(f"adr_epistemic: template obrigatório ausente: {template_path}")
+        else:
+            errors.extend(
+                validate_adr_template(tpl_file.read_text(encoding="utf-8"), rel_path=template_path)
+            )
+
+    adr_files = _discover_adrs(root_resolved, adr_dir)
+    if not adr_files:
+        errors.append(f"adr_epistemic: nenhum ADR encontrado em {adr_dir}")
+        return AdrEpistemicReport(results=(), errors=tuple(errors))
+
+    normalized_changed = frozenset(Path(p).as_posix() for p in changed_files)
+    results: list[AdrEpistemicResult] = []
+
+    for adr_file in adr_files:
+        rel_path = adr_file.relative_to(root_resolved).as_posix()
+        text = adr_file.read_text(encoding="utf-8")
+        res = evaluate_adr_epistemic(rel_path, text)
+        results.append(res)
+
+        strict_target = (rel_path not in legacy_exempt) or (rel_path in normalized_changed)
+        if strict_target:
+            if res.is_stub:
+                errors.append(
+                    f"adr_epistemic: {rel_path} é stub ({res.byte_size}B <{STUB_BYTE_THRESHOLD}B)"
+                )
+            for clause in res.missing_clauses:
+                errors.append(f"adr_epistemic: {rel_path} omite cláusula obrigatória '## {clause}'")
+            for clause in res.empty_clauses:
+                errors.append(
+                    f"adr_epistemic: {rel_path} possui cláusula obrigatória vazia '## {clause}'"
+                )
+
+    report = AdrEpistemicReport(results=tuple(results), errors=tuple(errors))
+
+    ratchet_errors: list[str] = list(errors)
+    if max_stubs is not None and report.stub_count > max_stubs:
+        ratchet_errors.append(
+            f"adr_epistemic: teto ratchet de stubs excedido ({report.stub_count} > {max_stubs})"
+        )
+
+    incomplete_count = report.total_adrs - report.complete_adrs
+    if max_incomplete is not None and incomplete_count > max_incomplete:
+        ratchet_errors.append(
+            f"adr_epistemic: teto ratchet de ADRs incompletos excedido "
+            f"({incomplete_count} > {max_incomplete})"
+        )
+
+    return AdrEpistemicReport(results=tuple(results), errors=tuple(ratchet_errors))
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Validador ratchet de completude epistêmica de ADRs."
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=ROOT,
+        help="Raiz do repositório a auditar (padrão: raiz de arkhe-chain).",
+    )
+    parser.add_argument(
+        "--adr-dir",
+        default=ADR_DIR_REL_PATH,
+        help="Diretório relativo de ADRs (padrão: docs/adr).",
+    )
+    parser.add_argument(
+        "--template-path",
+        default=ADR_TEMPLATE_REL_PATH,
+        help="Caminho relativo do template de ADR (padrão: docs/adr/0000-template.md).",
+    )
+    parser.add_argument(
+        "--skip-template",
+        action="store_true",
+        help="Não valida o template de ADR (útil ao auditar repositórios consumidores).",
+    )
+    parser.add_argument(
+        "--base-ref",
+        default=None,
+        help="Ref git base para exigir 100%% em ADRs novos/modificados (ex.: origin/main).",
+    )
+    parser.add_argument(
+        "--changed-file",
+        action="append",
+        default=[],
+        help="Caminho relativo explicitamente tratado como alterado/novo (pode repetir).",
+    )
+    parser.add_argument(
+        "--max-stubs",
+        type=int,
+        default=DEFAULT_MAX_STUBS,
+        help=f"Teto ratchet de stubs <{STUB_BYTE_THRESHOLD}B (padrão: {DEFAULT_MAX_STUBS}).",
+    )
+    parser.add_argument(
+        "--max-incomplete",
+        type=int,
+        default=None,
+        help="Teto ratchet opcional de ADRs incompletos.",
+    )
+    parser.add_argument(
+        "--no-legacy-exempt",
+        action="store_true",
+        help="Desativa isenção de legado e exige 100%% em todos os ADRs do diretório.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="output_json",
+        help="Imprime relatório estruturado em JSON.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Ponto de entrada CLI do validador epistêmico de ADRs."""
+    args = _build_arg_parser().parse_args(argv)
+    repo_root = args.repo_root.resolve()
+
+    changed: set[str] = set(args.changed_file)
+    base_ref = args.base_ref
+    if base_ref is None and os.environ.get("GITHUB_BASE_REF"):
+        base_ref = f"origin/{os.environ['GITHUB_BASE_REF']}"
+    if base_ref:
+        changed.update(_git_changed_files(repo_root, base_ref))
+
+    use_default_exempt = (
+        not args.no_legacy_exempt
+        and args.adr_dir == ADR_DIR_REL_PATH
+        and repo_root == ROOT.resolve()
+    )
+    legacy_exempt = LEGACY_EPISTEMIC_EXEMPT_ADRS if use_default_exempt else frozenset()
+
+    report = check_adr_epistemic(
+        repo_root,
+        adr_dir=args.adr_dir,
+        template_path=None if args.skip_template else args.template_path,
+        legacy_exempt=legacy_exempt,
+        changed_files=frozenset(changed),
+        max_stubs=args.max_stubs,
+        max_incomplete=args.max_incomplete,
+    )
+
+    if args.output_json:
+        payload = {
+            "adr_dir": args.adr_dir,
+            "total_adrs": report.total_adrs,
+            "complete_adrs": report.complete_adrs,
+            "stub_count": report.stub_count,
+            "adr_epistemic_completeness": round(report.completeness_ratio * 100.0, 2),
+            "errors": list(report.errors),
+            "adrs": [
+                {
+                    "path": item.rel_path,
+                    "byte_size": item.byte_size,
+                    "is_stub": item.is_stub,
+                    "is_complete": item.is_complete,
+                    "missing_clauses": list(item.missing_clauses),
+                    "empty_clauses": list(item.empty_clauses),
+                }
+                for item in report.results
+            ],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        pct = report.completeness_ratio * 100.0
+        status = "PASS" if not report.errors else "FAIL"
+        print(
+            f"{status} adr-epistemic-completeness: {report.complete_adrs}/{report.total_adrs} "
+            f"({pct:.1f}%), stubs(<{STUB_BYTE_THRESHOLD}B)={report.stub_count}"
+            f"/{args.max_stubs if args.max_stubs is not None else 'unbounded'}"
+        )
+        for err in report.errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+
+    return 0 if not report.errors else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
