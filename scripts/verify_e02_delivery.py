@@ -37,7 +37,7 @@ report = {
 for name, cwd, command in commands:
     print(f"Running {name}", flush=True)
     with (OUT / f"{name}.log").open("w", encoding="utf-8") as log:
-        log.write(f"cwd: {cwd}\nargv: {json.dumps(command)}\n\n")
+        log.write(f"cwd: {cwd}\nargv: {json.dumps(command, allow_nan=False)}\n\n")
         log.flush()
         result = subprocess.run(command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
         log.write(f"\nexit_code: {result.returncode}\n")
@@ -50,7 +50,9 @@ for name, cwd, command in commands:
             "log": f"{name}.log",
         }
     )
-    (OUT / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (OUT / "results.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
     print(f"{name}: exit {result.returncode}", flush=True)
     if result.returncode:
         break
@@ -81,5 +83,7 @@ report["status"] = (
     and all(c["exit_code"] == 0 for c in report["commands"])
     else "FAIL"
 )
-(OUT / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+(OUT / "results.json").write_text(
+    json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+)
 raise SystemExit(0 if report["status"] == "PASS" else 1)
