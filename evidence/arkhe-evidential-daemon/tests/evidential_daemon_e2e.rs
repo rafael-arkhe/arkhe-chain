@@ -1656,3 +1656,250 @@ async fn daemon_offloads_wal_lock_and_fifo_anchor_with_write_backpressure() {
     assert_eq!(fifo_resp.code, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK);
     assert_eq!(fifo_resp.wal_len, 0);
 }
+
+fn inject_unknown_field(mut value: serde_json::Value) -> serde_json::Value {
+    value
+        .as_object_mut()
+        .expect("payload JSON deve ser um objeto")
+        .insert(
+            "unexpected_unknown_field".to_string(),
+            serde_json::json!(true),
+        );
+    value
+}
+
+#[test]
+fn f01_evidential_ipc_and_receipt_reject_unknown_fields() {
+    use arkhe_evidential_daemon::protocol::{
+        AnchorReconciliationReport, EvidentialIpcResponse, EvidentialReceipt, WalEntry, WalTip,
+    };
+
+    let env = sample_envelope(b"f01-schema-subject", b"f01-schema-payload", vec![]);
+    let digest = env.record_hash;
+    let mmr_root = Digest32::blake3(b"arkhe:f01:mmr-root:v1\0", b"root-1");
+    let proof_digest = Digest32::blake3(b"arkhe:f01:proof-digest:v1\0", b"proof-1");
+
+    let creds = EvidentialPeerCredentials {
+        uid: 1000,
+        gid: 1000,
+        pid: Some(4242),
+    };
+    let cmd_status = EvidentialIpcCommand::Status;
+    let cmd_get = EvidentialIpcCommand::GetEvidence {
+        record_hash_hex: digest.to_hex(),
+    };
+    let cmd_append = EvidentialIpcCommand::AppendEvidence {
+        envelope: env.clone(),
+    };
+    let commitment = AnchorCommitment {
+        record_hash: digest,
+        prospective_mmr_root: mmr_root,
+        prospective_leaf_count: 1,
+        wal_sequence: 1,
+    };
+    let anchor_proof = AnchorProof {
+        anchor_id: "f01-anchor-v1".into(),
+        record_hash_hex: digest.to_hex(),
+        mmr_root_hex: mmr_root.to_hex(),
+        leaf_count: 1,
+        proof_digest_hex: proof_digest.to_hex(),
+        authority_public_key_hex: "aa".repeat(32),
+        fips204_context_hex: hex::encode(arkhe_evidential_daemon::protocol::FIPS204_ANCHOR_CONTEXT),
+        authority_signature_hex: "bb".repeat(32),
+    };
+    let receipt = EvidentialReceipt {
+        record_hash_hex: digest.to_hex(),
+        mmr_root_hex: mmr_root.to_hex(),
+        mmr_leaf_count: 1,
+        wal_sequence: 1,
+        anchor_id: "f01-anchor-v1".into(),
+        anchor_proof_digest_hex: proof_digest.to_hex(),
+        signer_public_key_hex: "cc".repeat(32),
+        fips204_context_hex: hex::encode(
+            arkhe_evidential_daemon::protocol::FIPS204_RECEIPT_CONTEXT,
+        ),
+        signature_hex: "dd".repeat(32),
+    };
+    let response = EvidentialIpcResponse {
+        ok: true,
+        code: CODE_OK.into(),
+        peer_uid: Some(1000),
+        peer_pid: Some(4242),
+        mmr_root_hex: mmr_root.to_hex(),
+        mmr_len: 1,
+        wal_len: 1,
+        envelope: Some(env.clone()),
+        receipt: Some(receipt.clone()),
+        error: None,
+    };
+    let wal_entry = WalEntry {
+        wal_sequence: 1,
+        envelope: env,
+        anchor_proof: anchor_proof.clone(),
+        receipt: receipt.clone(),
+    };
+    let wal_tip = WalTip {
+        wal_sequence: 1,
+        record_hash: Some(digest),
+        mmr_root: Some(mmr_root),
+    };
+    let report = AnchorReconciliationReport {
+        retained_anchors: 1,
+        reconciled_orphans: 0,
+    };
+
+    macro_rules! assert_schema_closed {
+        ($ty:ty, $val:expr, $label:expr) => {{
+            let valid_json = serde_json::to_value(&$val).expect("serializar payload válido");
+            let roundtrip: $ty = serde_json::from_value(valid_json.clone())
+                .expect(concat!("desserialização válida deve passar para ", $label));
+            assert_eq!(roundtrip, $val);
+
+            let polluted_json = inject_unknown_field(valid_json);
+            let err = serde_json::from_value::<$ty>(polluted_json).expect_err(concat!(
+                "F0.1: ",
+                $label,
+                " deve rejeitar campo desconhecido (deny_unknown_fields)"
+            ));
+            assert!(
+                err.to_string().contains("unknown field"),
+                "erro de {} deve indicar campo desconhecido, obtido: {err}",
+                $label
+            );
+        }};
+    }
+
+    assert_schema_closed!(
+        EvidentialPeerCredentials,
+        creds,
+        "EvidentialPeerCredentials"
+    );
+    let status_json = serde_json::to_value(&cmd_status).expect("serializar Status");
+    assert_eq!(
+        serde_json::from_value::<EvidentialIpcCommand>(status_json).expect("desserializar Status"),
+        cmd_status
+    );
+    assert_schema_closed!(
+        EvidentialIpcCommand,
+        cmd_get,
+        "EvidentialIpcCommand::GetEvidence"
+    );
+    assert_schema_closed!(
+        EvidentialIpcCommand,
+        cmd_append,
+        "EvidentialIpcCommand::AppendEvidence"
+    );
+    assert_schema_closed!(AnchorCommitment, commitment, "AnchorCommitment");
+    assert_schema_closed!(AnchorProof, anchor_proof, "AnchorProof");
+    assert_schema_closed!(EvidentialReceipt, receipt, "EvidentialReceipt");
+    assert_schema_closed!(EvidentialIpcResponse, response, "EvidentialIpcResponse");
+    assert_schema_closed!(WalEntry, wal_entry, "WalEntry");
+    assert_schema_closed!(WalTip, wal_tip, "WalTip");
+    assert_schema_closed!(
+        AnchorReconciliationReport,
+        report,
+        "AnchorReconciliationReport"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_rejects_oversized_anchor_ledger_fail_closed() {
+    use arkhe_evidential_daemon::anchor::{
+        MAX_ANCHOR_LEDGER_LINE_BYTES, MAX_ANCHOR_LEDGER_TOTAL_BYTES,
+    };
+    use arkhe_evidential_daemon::protocol::WalTip;
+
+    let tmp = TempDir::new().unwrap();
+    let anchor_seed = [0x95u8; 32];
+    let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
+
+    let tip = WalTip {
+        wal_sequence: 1,
+        record_hash: None,
+        mmr_root: None,
+    };
+
+    // 1. Linha individual acima de MAX_ANCHOR_LEDGER_LINE_BYTES deve falhar fechado
+    //    mesmo sendo a última/única linha do ledger (não pode ser descartada como truncamento).
+    let oversized_line_ledger = tmp.path().join("oversized-line-anchor.ndjson");
+    {
+        let mut f = std::fs::File::create(&oversized_line_ledger).unwrap();
+        let padding = "x".repeat(MAX_ANCHOR_LEDGER_LINE_BYTES + 128);
+        writeln!(f, "{{\"anchor_id\":\"{padding}\"}}").unwrap();
+        f.sync_all().unwrap();
+    }
+    let signer_1 = MlDsa65DaemonSigner::from_seed_hex_with_pinned_pk(
+        &hex::encode(anchor_seed),
+        &anchor_pk_hex,
+    )
+    .unwrap();
+    let anchor_1 =
+        FileLedgerEvidenceAnchor::new("oversized-line-anchor", &oversized_line_ledger, signer_1);
+    let line_err = anchor_1
+        .reconcile_with_wal_tip(&tip)
+        .await
+        .expect_err("reconciliação deve rejeitar linha acima de MAX_ANCHOR_LEDGER_LINE_BYTES");
+    assert!(
+        matches!(line_err, EvidentialError::AnchorReconciliationFailed(_)),
+        "erro esperado AnchorReconciliationFailed para linha acima do teto, obtido: {line_err:?}"
+    );
+
+    // 2. Múltiplas linhas válidas cujo total excede MAX_ANCHOR_LEDGER_TOTAL_BYTES devem falhar fechado.
+    let oversized_total_ledger = tmp.path().join("oversized-total-anchor.ndjson");
+    let signer_2 = MlDsa65DaemonSigner::from_seed_hex_with_pinned_pk(
+        &hex::encode(anchor_seed),
+        &anchor_pk_hex,
+    )
+    .unwrap();
+    let anchor_2 =
+        FileLedgerEvidenceAnchor::new("oversized-total-anchor", &oversized_total_ledger, signer_2);
+    let sample_env = sample_envelope(b"oversized-total", b"payload", vec![]);
+    let sample_commitment = AnchorCommitment {
+        record_hash: sample_env.record_hash,
+        prospective_mmr_root: Digest32::blake3(b"arkhe:test:oversized-root\0", b"leaf-1"),
+        prospective_leaf_count: 1,
+        wal_sequence: 1,
+    };
+    let valid_proof = anchor_2
+        .anchor_commitment(&sample_commitment)
+        .await
+        .expect("ancorar prova válida de referência");
+    let valid_line = format!("{}\n", serde_json::to_string(&valid_proof).unwrap());
+    assert!(
+        valid_line.len() <= MAX_ANCHOR_LEDGER_LINE_BYTES,
+        "linha de prova válida deve caber dentro de MAX_ANCHOR_LEDGER_LINE_BYTES"
+    );
+    {
+        let mut f = std::fs::File::create(&oversized_total_ledger).unwrap();
+        let mut written = 0usize;
+        while written <= MAX_ANCHOR_LEDGER_TOTAL_BYTES {
+            f.write_all(valid_line.as_bytes()).unwrap();
+            written = written.saturating_add(valid_line.len());
+        }
+        f.sync_all().unwrap();
+    }
+    let total_err = anchor_2
+        .reconcile_with_wal_tip(&tip)
+        .await
+        .expect_err("reconciliação deve rejeitar ledger acima de MAX_ANCHOR_LEDGER_TOTAL_BYTES");
+    assert!(
+        matches!(total_err, EvidentialError::AnchorReconciliationFailed(_)),
+        "erro esperado AnchorReconciliationFailed para total acima do teto, obtido: {total_err:?}"
+    );
+
+    // 3. Sanidade: ledger válido dentro dos limites continua reconciliando com sucesso.
+    let valid_ledger = tmp.path().join("valid-bounded-anchor.ndjson");
+    std::fs::write(&valid_ledger, valid_line.as_bytes()).unwrap();
+    let signer_3 = MlDsa65DaemonSigner::from_seed_hex_with_pinned_pk(
+        &hex::encode(anchor_seed),
+        &anchor_pk_hex,
+    )
+    .unwrap();
+    let anchor_3 = FileLedgerEvidenceAnchor::new("valid-bounded-anchor", &valid_ledger, signer_3);
+    let report = anchor_3
+        .reconcile_with_wal_tip(&tip)
+        .await
+        .expect("ledger válido dentro dos limites deve reconciliar sem erro");
+    assert_eq!(report.retained_anchors, 1);
+    assert_eq!(report.reconciled_orphans, 0);
+}

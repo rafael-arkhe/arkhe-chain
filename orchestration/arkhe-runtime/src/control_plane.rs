@@ -880,22 +880,18 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
     }
 }
 
-/// Load a deployment [`TrustStore`] from a JSON object mapping `key_id` -> 64-char hex Ed25519 pubkey.
+/// Carrega um [`TrustStore`] a partir de JSON (mapa plano legado ou Trust Registry v2)
+/// aplicando as opções de frescor informadas.
+pub fn load_trust_store_from_json_with_options(
+    raw: &str,
+    options: crate::policy::TrustStoreLoadOptions,
+) -> Result<TrustStore, String> {
+    crate::policy::parse_trust_store_json_with_options(raw, options)
+}
+
+/// Carrega um [`TrustStore`] de implantação delegando ao parser unificado em [`crate::policy`].
 pub fn load_trust_store_from_json(raw: &str) -> Result<TrustStore, String> {
-    let map: HashMap<String, String> =
-        serde_json::from_str(raw).map_err(|e| format!("invalid trust store JSON: {e}"))?;
-    let mut store = TrustStore::new();
-    for (key_id, hex_key) in map {
-        let bytes =
-            hex::decode(&hex_key).map_err(|e| format!("invalid hex key for {key_id}: {e}"))?;
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| format!("public key for {key_id} must be 32 bytes"))?;
-        store
-            .insert(key_id, arr)
-            .map_err(|e| format!("trust store anchor rejected: {e:?}"))?;
-    }
-    Ok(store)
+    crate::policy::parse_trust_store_json(raw)
 }
 
 /// HTTP endpoint state for the control-plane admission routes.

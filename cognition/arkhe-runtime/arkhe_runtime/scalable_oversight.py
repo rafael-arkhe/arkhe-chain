@@ -2558,6 +2558,7 @@ def _build_default_cli_chain_and_policy() -> tuple[MetaSupervisionChain, RootPol
         allowed_effects=("execute_high_capability_task",),
         reserved_decisions=("sign_constitution", "rotate_master_key"),
         ceilings=GovernanceCeilings(currency="BRL", per_action_minor=50_000, daily_minor=200_000),
+        jurisdictions=("BR",),
         kill_switch_epoch=0,
         kill_switch_engaged=False,
         issuer="p0-d11-oversight-authority",

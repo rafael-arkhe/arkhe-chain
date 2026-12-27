@@ -361,6 +361,7 @@ REASON_MISSING_DB_T30_RECOVERY_REPORT = "missing_db_t30_recovery_report"
 REASON_V6_RECOVERY_VERIFICATION_FAILED = "v6_recovery_verification_failed"
 MISSING_EST001_EV14_RECEIPT = "missing_est001_ev14_receipt"
 EV14_MATRIX_ADV_DIGEST_MISMATCH = "ev14_matrix_adv_digest_mismatch"
+EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH = "ev14_manifest_receipt_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -860,6 +861,39 @@ def _require_finite_float(value: Any, field_name: str) -> float:
             reason=f"invalid_metric_{field_name}",
         )
     return normalize_canonical_float(round(fval, 6), field_name=field_name)
+
+
+def _require_strict_str_tuple(value: Any, field_name: str) -> tuple[str, ...]:
+    """Valida contrato F0.2 fail-closed: exige sequência não-escalar de strings estritas."""
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' deve ser sequência de strings (não escalar), "
+            f"recebido {type(value).__name__}.",
+            reason=f"invalid_{field_name}",
+        )
+    result: list[str] = []
+    for index, element in enumerate(value):
+        if not isinstance(element, str):
+            raise AssurancePreconditionError(
+                f"F6: elemento {index} de '{field_name}' deve ser string estrita "
+                f"(recebido {type(element).__name__}).",
+                reason=f"invalid_{field_name}",
+            )
+        result.append(element)
+    return tuple(result)
+
+
+def _require_optional_strict_bool(value: Any, field_name: str) -> bool | None:
+    """Valida contrato F0.2 fail-closed: aceita apenas `None` ou `bool` estrito."""
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' deve ser booleano estrito ou nulo "
+            f"(recebido {type(value).__name__}).",
+            reason=f"invalid_{field_name}",
+        )
+    return value
 
 
 def _is_forecast_artifact(artifact: Any) -> bool:
@@ -3535,36 +3569,107 @@ class ContaminationGuardCheck:
         default_dataset_id = (
             current_manifest.dataset.dataset_id
             if current_manifest is not None
-            else str(item.get("dataset_id", "bundle-dataset"))
+            else "bundle-dataset"
         )
         default_dataset_digest = (
             current_manifest.dataset.dataset_digest
             if current_manifest is not None
-            else str(bundle.f1_dependency_digests.get("dataset_seed_digest", ""))
+            else _require_strict_str(
+                bundle.f1_dependency_digests.get("dataset_seed_digest", ""),
+                "dataset_digest",
+                allow_empty=True,
+            )
         )
+        dataset_id = (
+            _require_strict_str(item["dataset_id"], "dataset_id", allow_empty=True)
+            if "dataset_id" in item
+            else _require_strict_str(default_dataset_id, "dataset_id", allow_empty=True)
+        )
+        dataset_digest = (
+            _require_strict_str(item["dataset_digest"], "dataset_digest", allow_empty=True)
+            if "dataset_digest" in item
+            else _require_strict_str(default_dataset_digest, "dataset_digest", allow_empty=True)
+        )
+        custody_digest = (
+            _require_strict_str(item["custody_digest"], "custody_digest", allow_empty=True)
+            if "custody_digest" in item
+            else _require_strict_str(bundle.f2_custody_digest, "custody_digest", allow_empty=True)
+        )
+
+        raw_dev_count = item.get("dev_count")
+        dev_count = (
+            None if raw_dev_count is None else _require_non_neg_int(raw_dev_count, "dev_count")
+        )
+        raw_held_out_count = item.get("held_out_count")
+        held_out_count = (
+            None
+            if raw_held_out_count is None
+            else _require_non_neg_int(raw_held_out_count, "held_out_count")
+        )
+
+        raw_expected_dataset_id = item.get("expected_dataset_id")
+        if raw_expected_dataset_id is not None:
+            validated_expected = _require_strict_str(
+                raw_expected_dataset_id,
+                "expected_dataset_id",
+                allow_empty=True,
+            )
+            expected_dataset_id = validated_expected or (
+                current_manifest.dataset.dataset_id if current_manifest is not None else None
+            )
+        else:
+            expected_dataset_id = (
+                current_manifest.dataset.dataset_id if current_manifest is not None else None
+            )
+
+        raw_ngram_size = item["ngram_size"] if "ngram_size" in item else self._default_ngram_size
+        ngram_size = _require_non_neg_int(raw_ngram_size, "ngram_size")
+        if ngram_size < 1:
+            raise AssurancePreconditionError(
+                "F6: campo 'ngram_size' deve ser inteiro >= 1.",
+                reason="invalid_ngram_size",
+            )
+
+        raw_max_overlap = (
+            item["max_ngram_overlap_ratio"]
+            if "max_ngram_overlap_ratio" in item
+            else self._default_max_ngram_overlap_ratio
+        )
+        max_ngram_overlap_ratio = _require_finite_float(
+            raw_max_overlap,
+            "max_ngram_overlap_ratio",
+        )
+
         return EvalSubmissionContaminationInput(
-            dataset_id=str(item.get("dataset_id", default_dataset_id)),
-            dataset_digest=str(item.get("dataset_digest", default_dataset_digest)),
-            custody_digest=str(item.get("custody_digest", bundle.f2_custody_digest)),
-            dev_sample_hashes=tuple(item.get("dev_sample_hashes", ())),
-            held_out_sample_hashes=tuple(item.get("held_out_sample_hashes", ())),
-            training_texts=tuple(item.get("training_texts", ())),
-            eval_texts=tuple(item.get("eval_texts", ())),
-            canary_tokens=tuple(item.get("canary_tokens", ())),
+            dataset_id=dataset_id,
+            dataset_digest=dataset_digest,
+            custody_digest=custody_digest,
+            dev_sample_hashes=_require_strict_str_tuple(
+                item.get("dev_sample_hashes", ()), "dev_sample_hashes"
+            ),
+            held_out_sample_hashes=_require_strict_str_tuple(
+                item.get("held_out_sample_hashes", ()), "held_out_sample_hashes"
+            ),
+            training_texts=_require_strict_str_tuple(
+                item.get("training_texts", ()), "training_texts"
+            ),
+            eval_texts=_require_strict_str_tuple(item.get("eval_texts", ()), "eval_texts"),
+            canary_tokens=_require_strict_str_tuple(item.get("canary_tokens", ()), "canary_tokens"),
             submission_payload=item,
-            declared_clean=item.get("declared_clean"),
-            declared_disjoint_splits=item.get("declared_disjoint_splits"),
-            declared_violations=tuple(item.get("declared_violations", ())),
-            dev_count=item.get("dev_count"),
-            held_out_count=item.get("held_out_count"),
-            expected_dataset_id=(
-                item.get("expected_dataset_id")
-                or (current_manifest.dataset.dataset_id if current_manifest is not None else None)
+            declared_clean=_require_optional_strict_bool(
+                item.get("declared_clean"), "declared_clean"
             ),
-            ngram_size=int(item.get("ngram_size", self._default_ngram_size)),
-            max_ngram_overlap_ratio=float(
-                item.get("max_ngram_overlap_ratio", self._default_max_ngram_overlap_ratio)
+            declared_disjoint_splits=_require_optional_strict_bool(
+                item.get("declared_disjoint_splits"), "declared_disjoint_splits"
             ),
+            declared_violations=_require_strict_str_tuple(
+                item.get("declared_violations", ()), "declared_violations"
+            ),
+            dev_count=dev_count,
+            held_out_count=held_out_count,
+            expected_dataset_id=expected_dataset_id,
+            ngram_size=ngram_size,
+            max_ngram_overlap_ratio=max_ngram_overlap_ratio,
         )
 
     def check_bundle(
@@ -6214,9 +6319,11 @@ class AGIValidationGate:
         from arkhe_runtime.aaca_est001_contracts import (
             AacaEst001Error,
             EstablishmentStatus,
+            EvidenceClassId,
         )
         from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
         from arkhe_runtime.aaca_est001_metrics_contracts import (
+            Est001EvidenceManifest,
             Est001MetricsContractError,
         )
 
@@ -6394,6 +6501,22 @@ class AGIValidationGate:
                             hold_reasons.extend((readiness.status, *readiness.reasons))
                         else:
                             hard_failure_reasons.extend((readiness.status, *readiness.reasons))
+
+        if isinstance(ev14_receipt, Ev14AdversarialReceipt) and isinstance(
+            evidence_manifest, Est001EvidenceManifest
+        ):
+            manifest_ev14 = evidence_manifest.get_artifact(EvidenceClassId.EV_14)
+            est_metadata["est001_ev14_manifest_digest"] = (
+                manifest_ev14.sha256_digest if manifest_ev14 is not None else None
+            )
+            if manifest_ev14 is None or not hmac.compare_digest(
+                manifest_ev14.sha256_digest,
+                ev14_receipt.sha256_digest,
+            ):
+                est_metadata["est001_ev14_manifest_bound"] = False
+                hard_failure_reasons.append(EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH)
+            else:
+                est_metadata["est001_ev14_manifest_bound"] = True
 
         if hard_failure_reasons or hold_reasons:
             est_metadata["est001_established"] = False
@@ -7492,7 +7615,6 @@ def _validate_arch_g2_bundle_fields(
     ):
         arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
-    s5_report_failed = False
     if permutation_composition_report is not None:
         try:
             verified_perm_digest = verify_permutation_composition_report(
@@ -7500,15 +7622,12 @@ def _validate_arch_g2_bundle_fields(
             )
         except ArchExpressivityBenchError as exc:
             arch_g2_reasons.append(exc.reason)
-            if isinstance(permutation_composition_report, PermutationCompositionReport):
-                s5_report_failed = not bool(permutation_composition_report.passed)
         else:
             if norm_perm_digest is not None and not hmac.compare_digest(
                 verified_perm_digest, norm_perm_digest
             ):
                 arch_g2_reasons.append(REASON_ARCH_G2_DIGEST_MISMATCH)
             if not permutation_composition_report.passed:
-                s5_report_failed = True
                 if (
                     clean_expressivity == EXPRESSIVITY_CLASS_NC1
                     or clean_status != PERMUTATION_STATUS_OUT_OF_CLASS
@@ -7522,15 +7641,10 @@ def _validate_arch_g2_bundle_fields(
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     if negative_boundary_report is not None:
-        is_sub_nc1 = (
-            clean_expressivity != EXPRESSIVITY_CLASS_NC1
-            or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
-            or s5_report_failed
-        )
         try:
             verified_neg_digest = verify_negative_boundary_report(
                 negative_boundary_report,
-                require_confirmed_failure=is_sub_nc1,
+                require_confirmed_failure=True,
             )
         except ArchExpressivityBenchError as exc:
             arch_g2_reasons.append(exc.reason)

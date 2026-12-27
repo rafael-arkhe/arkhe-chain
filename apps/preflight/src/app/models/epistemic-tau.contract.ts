@@ -28,6 +28,21 @@ export const CANONICAL_TAU_LABELS = Object.freeze([
 export type CanonicalTauLabel = (typeof CANONICAL_TAU_LABELS)[number];
 
 /**
+ * Aviso canônico de escopo epistêmico C2PA (`origem ≠ veracidade`) em `pt-BR`.
+ * Consumido tanto pela aba C2PA quanto pelos exportadores JSON, CSV e impressão.
+ */
+export const C2PA_EPISTEMIC_SCOPE_NOTICE =
+  'Escopo epistêmico C2PA: um manifesto C2PA comprova origem criptográfica e integridade pós-assinatura, não veracidade factual do conteúdo (origem ≠ veracidade). A ausência de manifesto indica apenas falta de evidência C2PA embutida, não adulteração comprovada.' as const;
+
+export interface EpistemicExportMetadata {
+  readonly epistemicState: EpistemicTauState;
+  readonly canonicalTauLabel: CanonicalTauLabel;
+  readonly shortBadgePtBr: string;
+  readonly descriptionPtBr: string;
+  readonly c2paScopeNotice: string;
+}
+
+/**
  * Ponte semiótica fail-closed entre `EpistemicTauState` e a taxonomia canônica `τ`,
  * espelhando `rafael-arkhe/arkhe/arkhe-ui/src/cockpit/epistemic-tau.ts`.
  */

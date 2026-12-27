@@ -31,6 +31,10 @@
 {{- if and (ne $headServiceType "ClusterIP") (not $allowUnsafeExternalExposure) -}}
   {{- fail (printf "headGroupSpec.serviceType=%s requires explicit headGroupSpec.allowUnsafeExternalExposure=true" $headServiceType) -}}
 {{- end -}}
+{{- $headTmpSizeLimit := required "headGroupSpec.tmpSizeLimit is required" .Values.headGroupSpec.tmpSizeLimit -}}
+{{- if not (regexMatch "^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)?$" $headTmpSizeLimit) -}}
+  {{- fail (printf "headGroupSpec.tmpSizeLimit must be a positive Kubernetes quantity (got %q)" $headTmpSizeLimit) -}}
+{{- end -}}
 {{- if .Values.serviceAccount.create }}
 apiVersion: v1
 kind: ServiceAccount
@@ -123,11 +127,16 @@ spec:
                 mountPath: /tmp/ray
         volumes:
           - name: ray-tmp
-            emptyDir: {}
+            emptyDir:
+              sizeLimit: {{ $headTmpSizeLimit | quote }}
   workerGroupSpecs:
     {{- $seenGroups := dict }}
     {{- range $idx, $group := .Values.workerGroupSpecs }}
     {{- $groupName := required (printf "workerGroupSpecs[%d].groupName is required" $idx) $group.groupName -}}
+    {{- $workerTmpSizeLimit := required (printf "workerGroupSpecs[%d].tmpSizeLimit is required" $idx) $group.tmpSizeLimit -}}
+    {{- if not (regexMatch "^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)?$" $workerTmpSizeLimit) }}
+      {{- fail (printf "workerGroupSpecs[%d].tmpSizeLimit must be a positive Kubernetes quantity (got %q)" $idx $workerTmpSizeLimit) }}
+    {{- end }}
     {{- if hasKey $seenGroups $groupName }}
       {{- fail (printf "duplicate workerGroupSpecs groupName: %s" $groupName) }}
     {{- end }}
@@ -232,5 +241,6 @@ spec:
                   mountPath: /tmp/ray
           volumes:
             - name: ray-tmp
-              emptyDir: {}
+              emptyDir:
+                sizeLimit: {{ $workerTmpSizeLimit | quote }}
     {{- end }}

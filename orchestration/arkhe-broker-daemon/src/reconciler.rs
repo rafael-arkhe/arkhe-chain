@@ -8,7 +8,7 @@
 //! - Escalates unresolved entries to `manual_reconciliation_requests`.
 
 use crate::{
-    queue::{BrokerDispatchStore, UncertainJob},
+    queue::{BrokerDispatchStore, PersistentRiskLedger, UncertainJob},
     temporal_guard::{
         DefaultTemporalReconciliationGuard, TemporalGuardDecision, TemporalReconciliationGuard,
     },
@@ -98,6 +98,7 @@ pub struct ReconcilerWorker<S: BrokerDispatchStore, P: ProviderIdempotencyClient
     store: Arc<S>,
     provider: Arc<P>,
     temporal_guard: Arc<dyn TemporalReconciliationGuard>,
+    risk_ledger: Option<Arc<dyn PersistentRiskLedger>>,
     state_kind: StateKind,
     state_path: PathBuf,
     max_attempts: u32,
@@ -120,6 +121,7 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
             store,
             provider,
             temporal_guard: Arc::new(DefaultTemporalReconciliationGuard),
+            risk_ledger: None,
             state_kind,
             state_path,
             max_attempts: max_attempts.max(1),
@@ -135,6 +137,13 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
         temporal_guard: Arc<dyn TemporalReconciliationGuard>,
     ) -> Self {
         self.temporal_guard = temporal_guard;
+        self
+    }
+
+    /// Associa o [`PersistentRiskLedger`] durável para liberar reservas `RESERVED`
+    /// quando o provedor confirmar `ProviderQueryOutcome::ConfirmedNotExecuted`.
+    pub fn with_risk_ledger(mut self, risk_ledger: Arc<dyn PersistentRiskLedger>) -> Self {
+        self.risk_ledger = Some(risk_ledger);
         self
     }
 
@@ -220,6 +229,7 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
             let store = Arc::clone(&self.store);
             let provider = Arc::clone(&self.provider);
             let temporal_guard = Arc::clone(&self.temporal_guard);
+            let risk_ledger = self.risk_ledger.clone();
             let attempt_counts = Arc::clone(&self.attempt_counts);
             let max_attempts = self.max_attempts;
             let sem = Arc::clone(&semaphore);
@@ -234,6 +244,7 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
                         store,
                         provider,
                         temporal_guard,
+                        risk_ledger,
                         attempt_counts,
                         max_attempts,
                         job,
@@ -345,10 +356,12 @@ impl<S: BrokerDispatchStore + 'static, P: ProviderIdempotencyClient + 'static>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_job_task<S: BrokerDispatchStore, P: ProviderIdempotencyClient>(
     store: Arc<S>,
     provider: Arc<P>,
     temporal_guard: Arc<dyn TemporalReconciliationGuard>,
+    risk_ledger: Option<Arc<dyn PersistentRiskLedger>>,
     attempt_counts: Arc<Mutex<HashMap<(String, Digest32), u32>>>,
     max_attempts: u32,
     job: UncertainJob,
@@ -404,6 +417,30 @@ async fn reconcile_job_task<S: BrokerDispatchStore, P: ProviderIdempotencyClient
         Ok(ProviderQueryOutcome::ConfirmedNotExecuted) => {
             let reason = "provider idempotency confirmed not executed";
             if store.reconcile_failed(&job, reason).await? {
+                if let Some(ledger) = &risk_ledger {
+                    let channel_id = job
+                        .payload
+                        .get("channel_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let currency = job
+                        .payload
+                        .get("payment_execution")
+                        .and_then(|v| v.get("currency"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| job.payload.get("currency").and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    ledger
+                        .release_exposure(
+                            &job.tenant_id,
+                            channel_id,
+                            currency,
+                            job.operation_id,
+                            reason,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
                 let next_fence = (job.fence as u64).saturating_add(1);
                 let cp = FencedCheckpoint::new(
                     job.operation_id.to_hex(),

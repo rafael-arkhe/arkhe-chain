@@ -606,6 +606,116 @@ class ReceiptReceiverTests(unittest.TestCase):
         # Ensure zero events were persisted across all rejected requests
         self.assertEqual(self.app.store.count(), 0)
 
+    def test_oauth_token_rejects_duplicate_form_keys_and_invalid_content_type(self) -> None:
+        self.assertEqual(
+            receiver.ALLOWED_TOKEN_CONTENT_TYPES,
+            frozenset({"application/json", "application/x-www-form-urlencoded"}),
+        )
+
+        basic_auth = base64.b64encode(b"sf-outbox-prod:sf-vault-client-secret-01").decode("ascii")
+        valid_form = b"grant_type=client_credentials&scope=receipts%3Awrite"
+        valid_json = b'{"grant_type":"client_credentials","scope":"receipts:write"}'
+
+        # 1. Content-Type ausente na rede (socket cru) -> 415.
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            raw_req = (
+                "POST /oauth/token HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Authorization: Basic {basic_auth}\r\n"
+                f"Content-Length: {len(valid_form)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii") + valid_form
+            sock.sendall(raw_req)
+            raw_resp = b""
+            while chunk := sock.recv(4096):
+                raw_resp += chunk
+        status_line = raw_resp.split(b"\r\n", 1)[0].decode("ascii")
+        self.assertIn(" 415 ", status_line)
+        self.assertIn(b"unsupported_media_type", raw_resp)
+
+        # 2. Content-Type vazio, não suportado ou com tentativa de bypass por substring -> 415.
+        for label, bad_ct, body in [
+            ("empty_content_type", "", valid_form),
+            ("text_plain", "text/plain", valid_form),
+            ("multipart_form_data", "multipart/form-data; boundary=abc", valid_form),
+            ("substring_bypass_json", "text/plain; application/json", valid_json),
+            ("xml_payload", "application/xml", valid_form),
+        ]:
+            headers = {
+                "Authorization": f"Basic {basic_auth}",
+                "Content-Type": bad_ct,
+            }
+            st, resp_body = _http_request(
+                f"{self.base_url}/oauth/token",
+                method="POST",
+                data=body,
+                headers=headers,
+            )
+            self.assertEqual(
+                st,
+                415,
+                msg=f"POST /oauth/token deve rejeitar {label} ({bad_ct!r}) com 415",
+            )
+            self.assertEqual(json.loads(resp_body)["error"], "unsupported_media_type")
+
+        # 2. Chaves duplicadas, colisões NFC ou query malformada em form-urlencoded -> 400.
+        form_headers = {
+            "Authorization": f"Basic {basic_auth}",
+            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+        }
+        for label, bad_form in [
+            (
+                "duplicate_grant_type",
+                b"grant_type=client_credentials&grant_type=password&scope=receipts%3Awrite",
+            ),
+            (
+                "duplicate_scope",
+                b"grant_type=client_credentials&scope=receipts%3Awrite&scope=metrics%3Aread",
+            ),
+            (
+                "duplicate_client_id",
+                b"grant_type=client_credentials&client_id=sf-outbox-prod&client_id=other",
+            ),
+            (
+                "malformed_segment_without_equals",
+                b"grant_type=client_credentials&dangling_key",
+            ),
+        ]:
+            st, resp_body = _http_request(
+                f"{self.base_url}/oauth/token",
+                method="POST",
+                data=bad_form,
+                headers=form_headers,
+            )
+            self.assertEqual(
+                st,
+                400,
+                msg=f"POST /oauth/token deve rejeitar {label} com 400",
+            )
+            self.assertEqual(json.loads(resp_body)["error"], "invalid_request")
+
+        # 3. Media-types permitidos com parâmetro charset continuam aceitos (200).
+        st_form, body_form = _http_request(
+            f"{self.base_url}/oauth/token",
+            method="POST",
+            data=valid_form,
+            headers=form_headers,
+        )
+        self.assertEqual(st_form, 200)
+        self.assertIn("access_token", json.loads(body_form))
+
+        st_json, body_json = _http_request(
+            f"{self.base_url}/oauth/token",
+            method="POST",
+            data=valid_json,
+            headers={
+                "Authorization": f"Basic {basic_auth}",
+                "Content-Type": "APPLICATION/JSON; charset=UTF-8",
+            },
+        )
+        self.assertEqual(st_json, 200)
+        self.assertIn("access_token", json.loads(body_json))
+
 
 if __name__ == "__main__":
     unittest.main()

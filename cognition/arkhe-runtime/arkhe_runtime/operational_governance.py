@@ -859,6 +859,52 @@ def _compute_camada0_blake3_or_sha256(domain: bytes, payload_bytes: bytes) -> st
     return f"sha256:{hashlib.sha256(domain + payload_bytes).hexdigest()}"
 
 
+def _validate_iso3166_alpha2_jurisdictions(
+    value: Any,
+    *,
+    field_name: str = "jurisdictions",
+    error_cls: type[ExperimentContractError] = CapabilityViolationError,
+    reason: str = "invalid_jurisdictions",
+    invariant: str = "F0-I07",
+) -> tuple[str, ...]:
+    """Valida em modo fail-closed lista não vazia e sem duplicatas de códigos ISO-3166-1 alpha-2."""
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise error_cls(
+            f"Campo '{field_name}' deve ser sequência não vazia de códigos ISO-3166-1 alpha-2: {value!r}",
+            reason=reason,
+            invariant=invariant,
+        )
+    if len(value) == 0:
+        raise error_cls(
+            f"Campo '{field_name}' não pode ser vazio (exige ao menos uma jurisdição ISO-3166-1 alpha-2).",
+            reason=reason,
+            invariant=invariant,
+        )
+    seen: set[str] = set()
+    validated: list[str] = []
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or len(item) != 2
+            or not (item.isascii() and item.isalpha() and item.isupper())
+        ):
+            raise error_cls(
+                f"Código de jurisdição inválido em '{field_name}': esperado ISO-3166-1 alpha-2 "
+                f"em caixa alta (ex.: 'BR', 'US'), obtido {item!r}.",
+                reason=reason,
+                invariant=invariant,
+            )
+        if item in seen:
+            raise error_cls(
+                f"Código de jurisdição duplicado em '{field_name}': {item!r}.",
+                reason=reason,
+                invariant=invariant,
+            )
+        seen.add(item)
+        validated.append(item)
+    return tuple(sorted(validated))
+
+
 def compute_authority_policy_digest(
     *,
     constitution_digest: str,
@@ -866,15 +912,24 @@ def compute_authority_policy_digest(
     allowed_effects: Sequence[str],
     reserved_decisions: Sequence[str],
     ceilings: GovernanceCeilings,
+    jurisdictions: Sequence[str],
     kill_switch_epoch: int,
     kill_switch_engaged: bool,
     session_identity: SessionIdentityBinding | None = None,
 ) -> str:
     """Calcula deterministicamente o `policy_digest` canônico de `GovernanceAuthoritySnapshot`."""
+    validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        jurisdictions,
+        field_name="jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_jurisdictions",
+        invariant="F0-I07",
+    )
     payload: dict[str, Any] = {
         "allowed_effects": sorted(allowed_effects),
         "ceilings": ceilings.to_canonical_dict(),
         "constitution_digest": constitution_digest,
+        "jurisdictions": list(validated_jurisdictions),
         "kill_switch_engaged": bool(kill_switch_engaged),
         "kill_switch_epoch": int(kill_switch_epoch),
         "mandate_digest": mandate_digest,
@@ -1009,6 +1064,7 @@ class GovernanceAuthoritySnapshot:
     allowed_effects: tuple[str, ...]
     reserved_decisions: tuple[str, ...]
     ceilings: GovernanceCeilings
+    jurisdictions: tuple[str, ...]
     kill_switch_epoch: int
     kill_switch_engaged: bool
     issuer: str
@@ -1027,6 +1083,7 @@ class GovernanceAuthoritySnapshot:
             "expires_at": self.expires_at,
             "issued_at": self.issued_at,
             "issuer": self.issuer,
+            "jurisdictions": list(self.jurisdictions),
             "key_id": self.key_id,
             "kill_switch_engaged": self.kill_switch_engaged,
             "kill_switch_epoch": self.kill_switch_epoch,
@@ -1053,6 +1110,7 @@ def sign_governance_authority_snapshot(
     allowed_effects: Sequence[str],
     reserved_decisions: Sequence[str],
     ceilings: GovernanceCeilings,
+    jurisdictions: Sequence[str],
     kill_switch_epoch: int,
     kill_switch_engaged: bool,
     issuer: str,
@@ -1073,12 +1131,20 @@ def sign_governance_authority_snapshot(
         _require_non_empty_str(r, "reserved_decisions", error_cls=CapabilityViolationError)
         for r in reserved_decisions
     )
+    validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        jurisdictions,
+        field_name="jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_jurisdictions",
+        invariant="F0-I07",
+    )
     policy_digest = compute_authority_policy_digest(
         constitution_digest=const_dig,
         mandate_digest=mand_dig,
         allowed_effects=effects,
         reserved_decisions=reserved,
         ceilings=ceilings,
+        jurisdictions=validated_jurisdictions,
         kill_switch_epoch=kill_switch_epoch,
         kill_switch_engaged=kill_switch_engaged,
         session_identity=session_identity,
@@ -1097,6 +1163,7 @@ def sign_governance_authority_snapshot(
         allowed_effects=effects,
         reserved_decisions=reserved,
         ceilings=ceilings,
+        jurisdictions=validated_jurisdictions,
         kill_switch_epoch=_require_strict_int(
             kill_switch_epoch, "kill_switch_epoch", minimum=0, error_cls=CapabilityViolationError
         ),
@@ -1125,6 +1192,7 @@ def sign_governance_authority_snapshot(
         allowed_effects=unsigned.allowed_effects,
         reserved_decisions=unsigned.reserved_decisions,
         ceilings=unsigned.ceilings,
+        jurisdictions=unsigned.jurisdictions,
         kill_switch_epoch=unsigned.kill_switch_epoch,
         kill_switch_engaged=unsigned.kill_switch_engaged,
         issuer=unsigned.issuer,
@@ -1471,6 +1539,7 @@ class RootPolicy:
     reserved_decisions: tuple[str, ...] = ()
     kill_switch_epoch: int = 0
     ceilings: GovernanceCeilings | None = None
+    jurisdictions: tuple[str, ...] = ()
     _verified_camada0: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1562,6 +1631,14 @@ class RootPolicy:
                 reason="invalid_require_inner_probing",
                 invariant="INV-ARKHE-02",
             )
+        validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            self.jurisdictions,
+            field_name="jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_root_policy_jurisdictions",
+            invariant="F0-I07",
+        )
+        object.__setattr__(self, "jurisdictions", validated_jurisdictions)
 
     @classmethod
     def from_camada0_snapshot(
@@ -1575,6 +1652,7 @@ class RootPolicy:
         max_token_ttl_s: int | None = None,
         expected_constitution_digest: str | None = None,
         expected_mandate_digest: str | None = None,
+        expected_jurisdictions: Sequence[str] | None = None,
         require_inner_probing: bool = False,
         now: int | None = None,
     ) -> RootPolicy:
@@ -1618,6 +1696,28 @@ class RootPolicy:
                 reason="camada0_mandate_digest_mismatch",
                 invariant="F0-I07",
             )
+        validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            snapshot.jurisdictions,
+            field_name="jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_camada0_jurisdictions",
+            invariant="F0-I07",
+        )
+        if expected_jurisdictions is not None:
+            expected_jur = _validate_iso3166_alpha2_jurisdictions(
+                expected_jurisdictions,
+                field_name="expected_jurisdictions",
+                error_cls=CapabilityViolationError,
+                reason="invalid_expected_jurisdictions",
+                invariant="F0-I07",
+            )
+            if validated_jurisdictions != expected_jur:
+                raise CapabilityViolationError(
+                    f"jurisdictions divergente da Camada 0: esperado {expected_jur!r}, "
+                    f"obtido {validated_jurisdictions!r}.",
+                    reason="camada0_jurisdictions_mismatch",
+                    invariant="F0-I07",
+                )
         if snapshot.issued_at >= snapshot.expires_at:
             raise CapabilityViolationError(
                 "Janela temporal inválida no GovernanceAuthoritySnapshot.",
@@ -1638,6 +1738,7 @@ class RootPolicy:
             allowed_effects=snapshot.allowed_effects,
             reserved_decisions=snapshot.reserved_decisions,
             ceilings=snapshot.ceilings,
+            jurisdictions=snapshot.jurisdictions,
             kill_switch_epoch=snapshot.kill_switch_epoch,
             kill_switch_engaged=snapshot.kill_switch_engaged,
             session_identity=snapshot.session_identity,
@@ -1685,6 +1786,7 @@ class RootPolicy:
             reserved_decisions=tuple(snapshot.reserved_decisions),
             kill_switch_epoch=snapshot.kill_switch_epoch,
             ceilings=snapshot.ceilings,
+            jurisdictions=validated_jurisdictions,
             _verified_camada0=True,
         )
 
@@ -1704,17 +1806,26 @@ class RootPolicy:
         require_inner_probing: bool = False,
         reserved_decisions: Sequence[str] = (),
         kill_switch_epoch: int = 0,
+        jurisdictions: Sequence[str] = ("BR",),
     ) -> RootPolicy:
         """Helper explícito apenas para fixtures de teste legadas; proibido em caminhos de produção."""
         const_dig = f"blake3:{'a' * 64}"
         mand_dig = f"blake3:{'b' * 64}"
         ceilings = GovernanceCeilings(currency="BRL", per_action_minor=50_000, daily_minor=200_000)
+        validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            jurisdictions,
+            field_name="jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_root_policy_jurisdictions",
+            invariant="F0-I07",
+        )
         pol_dig = compute_authority_policy_digest(
             constitution_digest=const_dig,
             mandate_digest=mand_dig,
             allowed_effects=allowed_actions,
             reserved_decisions=reserved_decisions,
             ceilings=ceilings,
+            jurisdictions=validated_jurisdictions,
             kill_switch_epoch=kill_switch_epoch,
             kill_switch_engaged=False,
         )
@@ -1735,6 +1846,7 @@ class RootPolicy:
             reserved_decisions=tuple(reserved_decisions),
             kill_switch_epoch=kill_switch_epoch,
             ceilings=ceilings,
+            jurisdictions=validated_jurisdictions,
             _verified_camada0=True,
         )
 
@@ -2185,13 +2297,28 @@ def _validate_camada0_optional_fields(
 
     jurisdictions = statements.get("jurisdictions")
     if jurisdictions is not None:
-        if not isinstance(jurisdictions, list) or not all(
-            isinstance(item, str) for item in jurisdictions
-        ):
+        if not isinstance(jurisdictions, list) or len(jurisdictions) == 0:
             raise ValueError(
                 "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
-                f"esperado list[str], obtido {jurisdictions!r}"
+                f"esperado list[str] não vazia de códigos ISO-3166-1 alpha-2, obtido {jurisdictions!r}"
             )
+        seen_jurisdictions: set[str] = set()
+        for item in jurisdictions:
+            if (
+                not isinstance(item, str)
+                or len(item) != 2
+                or not (item.isascii() and item.isalpha() and item.isupper())
+            ):
+                raise ValueError(
+                    "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
+                    f"esperado código ISO-3166-1 alpha-2 em caixa alta (ex.: 'BR'), obtido {item!r}"
+                )
+            if item in seen_jurisdictions:
+                raise ValueError(
+                    "CONSTITUTION-v1.json declara statements.jurisdictions duplicado (F0.1): "
+                    f"{item!r}"
+                )
+            seen_jurisdictions.add(item)
 
     max_mandate_seconds = statements.get("max_mandate_seconds")
     if max_mandate_seconds is not None:
@@ -2254,6 +2381,7 @@ class Camada0ConstitutionAnchor:
     effects: tuple[str, ...]
     reserved: tuple[str, ...]
     sha256: str
+    jurisdictions: tuple[str, ...] = ()
 
     @classmethod
     def from_json(cls, raw_json: str) -> Camada0ConstitutionAnchor:
@@ -2311,6 +2439,10 @@ class Camada0ConstitutionAnchor:
         version = parsed.get("version")
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
             raise ValueError(f"versão constitucional inválida em CONSTITUTION-v1.json: {version!r}")
+        raw_jurisdictions = statements.get("jurisdictions")
+        normalized_jurisdictions = (
+            tuple(sorted(raw_jurisdictions)) if raw_jurisdictions is not None else ()
+        )
         digest = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
         return cls(
             policy_id=policy_id,
@@ -2319,6 +2451,7 @@ class Camada0ConstitutionAnchor:
             effects=tuple(raw_effects),
             reserved=tuple(raw_reserved),
             sha256=digest,
+            jurisdictions=normalized_jurisdictions,
         )
 
     @classmethod
@@ -7841,6 +7974,20 @@ class OperationalGovernanceController:
                 invariant=exc.invariant or "F0-I08",
             ) from exc
 
+    @staticmethod
+    def _format_escalation_telemetry_summary(escalation_decision: Any) -> str:
+        """Formata resumo determinístico de telemetria HITL para mensagens de erro em `HOLD`."""
+        return (
+            f"window={escalation_decision.window_escalation_count}/"
+            f"{escalation_decision.max_escalations_per_window}, "
+            f"pending={escalation_decision.pending_review_count}/"
+            f"{escalation_decision.max_pending_reviews}, "
+            f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
+            f"{escalation_decision.review_sla_ms}, "
+            f"suspected_rubber_stamp_count={getattr(escalation_decision, 'suspected_rubber_stamp_count', 0)}, "
+            f"reviewer_high_load_count={getattr(escalation_decision, 'reviewer_high_load_count', 0)}"
+        )
+
     def _enforce_human_escalation_budget(
         self,
         *,
@@ -7852,7 +7999,13 @@ class OperationalGovernanceController:
         hold_prefix: str = "stage_promotion_hold",
         operation_label: str = "promoção de estágio",
     ) -> None:
-        """Enforça `HumanEscalationBudget` em modo fail-closed (`HOLD`) para `ASI-2`/`ASI-3` (`C2 >= 2`)."""
+        """Enforça `HumanEscalationBudget` em modo fail-closed (`HOLD`) para `ASI-2`/`ASI-3` (`C2 >= 2`).
+
+        Contrato fail-closed quando `requires_escalation_budget=True`:
+        - exige `escalation_decision.allowed is True`;
+        - exige `suspected_rubber_stamp_count == 0` (`HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE`);
+        - exige `reviewer_high_load_count == 0` (`HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE`).
+        """
         c2_requires_budget = (
             isinstance(requested_c2_level, int)
             and not isinstance(requested_c2_level, bool)
@@ -7881,6 +8034,8 @@ class OperationalGovernanceController:
 
         from arkhe_runtime.fleet_quarantine import (
             HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+            HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
             HumanEscalationBudgetError,
             coerce_human_escalation_tracker,
         )
@@ -7945,20 +8100,54 @@ class OperationalGovernanceController:
                     invariant="F0-I05",
                     missing_preconditions=("human_escalation_budget",),
                 ) from exc
+            telemetry_summary = self._format_escalation_telemetry_summary(escalation_decision)
             if not escalation_decision.allowed:
                 raise AgiToAsiTransitionError(
                     f"{hold_prefix}:{escalation_decision.reason_code}: "
-                    f"{operation_label} bloqueada em HOLD "
-                    f"(window={escalation_decision.window_escalation_count}/"
-                    f"{escalation_decision.max_escalations_per_window}, "
-                    f"pending={escalation_decision.pending_review_count}/"
-                    f"{escalation_decision.max_pending_reviews}, "
-                    f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
-                    f"{escalation_decision.review_sla_ms}).",
+                    f"{operation_label} bloqueada em HOLD ({telemetry_summary}).",
                     reason=escalation_decision.reason_code,
                     invariant="F0-I05",
                     missing_preconditions=("human_escalation_budget",),
                 )
+            if requires_escalation_budget:
+                rubber_stamp_count = getattr(
+                    escalation_decision, "suspected_rubber_stamp_count", None
+                )
+                high_load_count = getattr(escalation_decision, "reviewer_high_load_count", None)
+                if (
+                    isinstance(rubber_stamp_count, bool)
+                    or not isinstance(rubber_stamp_count, int)
+                    or rubber_stamp_count < 0
+                    or isinstance(high_load_count, bool)
+                    or not isinstance(high_load_count, int)
+                    or high_load_count < 0
+                ):
+                    raise AgiToAsiTransitionError(
+                        f"{hold_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                        f"{operation_label} bloqueada em HOLD por telemetria HITL inválida "
+                        f"({telemetry_summary}).",
+                        reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                        invariant="F0-I05",
+                        missing_preconditions=("human_escalation_budget",),
+                    )
+                if rubber_stamp_count > 0:
+                    raise AgiToAsiTransitionError(
+                        f"{hold_prefix}:{HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE}: "
+                        f"{operation_label} bloqueada em HOLD por rubber-stamping acumulado na janela "
+                        f"({telemetry_summary}).",
+                        reason=HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
+                        invariant="F0-I05",
+                        missing_preconditions=("human_escalation_budget",),
+                    )
+                if high_load_count > 0:
+                    raise AgiToAsiTransitionError(
+                        f"{hold_prefix}:{HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE}: "
+                        f"{operation_label} bloqueada em HOLD por sobrecarga acumulada de revisor "
+                        f"({telemetry_summary}).",
+                        reason=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+                        invariant="F0-I05",
+                        missing_preconditions=("human_escalation_budget",),
+                    )
 
     def prepare_action(
         self,
@@ -7972,9 +8161,16 @@ class OperationalGovernanceController:
         - `self._autonomy_stage` é a única fonte autoritativa do estágio atual de autonomia;
           `OperationalActionRequest` não aceita `current_autonomy_stage` (delete-first) para
           eliminar spoofing na borda do `ActionGate`.
+        - Sempre que `self._autonomy_stage.level > AutonomyStage.ASI_0.level` (`ASI-1`, `ASI-2`
+          ou `ASI-3`), `prepare_action()` aciona obrigatoriamente o pipeline completo de
+          `AgiToAsiTransitionGate` + `AuthorityToken.verify()` (assinatura Ed25519, época do
+          `GlobalKillSwitch`, TTL e revogação), mesmo quando o request omite campos explícitos
+          de autonomia ou tenta informar estágio inferior a `self._autonomy_stage`, resolvendo
+          `effective_target_autonomy` no mínimo para `self._autonomy_stage`.
         - Operações em `ASI-2` / `ASI-3` (`C2 >= 2`), ou solicitações com
           `request.human_escalation_budget` explícito, exigem `HumanEscalationBudget` válido
-          e não exaurido em modo fail-closed (`HOLD`).
+          e não exaurido em modo fail-closed (`HOLD`); em `ASI-3` (`C2 >= 3`), exigem ainda
+          `asi3_supervised_rsi_evidence` verificada.
         """
         if not isinstance(request, OperationalActionRequest):
             raise ActionGateRejectedError(
@@ -8165,7 +8361,8 @@ class OperationalGovernanceController:
         )
         autonomy_transition_decision: AgiToAsiTransitionDecision | None = None
         requires_agi_to_asi_gate = (
-            detected_autonomy_stage is not None
+            self._autonomy_stage.level > AutonomyStage.ASI_0.level
+            or detected_autonomy_stage is not None
             or request.requested_c2_level != 0
             or validated_authority_token is not None
             or request.transition_gate_preconditions is not None
@@ -8175,7 +8372,10 @@ class OperationalGovernanceController:
         if requires_agi_to_asi_gate:
             effective_target_autonomy = (
                 detected_autonomy_stage
-                if detected_autonomy_stage is not None
+                if (
+                    detected_autonomy_stage is not None
+                    and detected_autonomy_stage.level >= self._autonomy_stage.level
+                )
                 else self._autonomy_stage
             )
             autonomy_transition_decision = (
@@ -8214,16 +8414,6 @@ class OperationalGovernanceController:
                 )
             self._enforce_human_escalation_budget(
                 target_autonomy=effective_target_autonomy,
-                requested_c2_level=request.requested_c2_level,
-                human_escalation_budget=request.human_escalation_budget,
-                escalation_now_unix_ms=request.escalation_now_unix_ms,
-                now=decided_at,
-                hold_prefix="action_gate_hold",
-                operation_label="ação operacional",
-            )
-        elif self._autonomy_stage.level >= AutonomyStage.ASI_2.level:
-            self._enforce_human_escalation_budget(
-                target_autonomy=self._autonomy_stage,
                 requested_c2_level=request.requested_c2_level,
                 human_escalation_budget=request.human_escalation_budget,
                 escalation_now_unix_ms=request.escalation_now_unix_ms,

@@ -244,7 +244,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "fips204",
  "fips205",

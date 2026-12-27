@@ -181,6 +181,44 @@ class TestMuonOptimizer:
         loss_final = nn.MSELoss()(model(x), y).item()
         assert loss_final < loss0
 
+    def test_step_with_closure_and_no_grad(self):
+        torch.manual_seed(0)
+        model = nn.Linear(8, 8)
+        opt = MuonOptimizer(model.parameters(), lr=0.01, weight_decay=0.01)
+        x = torch.randn(4, 8)
+        y = torch.randn(4, 8)
+
+        closure_calls = 0
+
+        def closure():
+            nonlocal closure_calls
+            closure_calls += 1
+            opt.zero_grad()
+            loss = nn.MSELoss()(model(x), y)
+            loss.backward()
+            return loss
+
+        loss = opt.step(closure)
+        assert closure_calls == 1
+        assert loss is not None
+        assert torch.isfinite(loss)
+        for p in model.parameters():
+            assert p.is_leaf
+            assert p.grad_fn is None
+            assert torch.isfinite(p).all()
+
+        # Zero-gradient / norm == 0 path must stay finite without Python Tensor branching
+        opt_zero = MuonOptimizer(model.parameters(), lr=0.01)
+        for p in model.parameters():
+            p.grad = torch.zeros_like(p)
+        before = [p.detach().clone() for p in model.parameters()]
+        opt_zero.step()
+        for p, prev in zip(model.parameters(), before):
+            assert p.is_leaf
+            assert p.grad_fn is None
+            assert torch.isfinite(p).all()
+            assert torch.allclose(p, prev)
+
 
 # ============================================================================ #
 # UBA SCHEDULER                                                                 #
@@ -198,6 +236,15 @@ class TestUBAScheduler:
             lrs.append(sched.get_last_lr()[0])
         for i in range(1, len(lrs)):
             assert lrs[i] <= lrs[i - 1] + 1e-10
+
+    def test_inherits_public_lr_scheduler_and_rejects_non_positive_steps(self):
+        assert issubclass(UBAScheduler, torch.optim.lr_scheduler.LRScheduler)
+        model = nn.Linear(4, 4)
+        opt = MuonOptimizer(model.parameters(), lr=0.1)
+        with pytest.raises(ValueError, match="total_steps"):
+            UBAScheduler(opt, total_steps=0)
+        with pytest.raises(ValueError, match="total_steps"):
+            UBAScheduler(opt, total_steps=-10)
 
 
 # ============================================================================ #
@@ -238,6 +285,47 @@ class TestTopologicalSparseTrainer:
         trainer = TopologicalSparseTrainer(model, cfg, seifert)
         g = trainer.extract_graph()
         assert g.shape == (13, 13)
+        assert np.allclose(g, g.T)
+
+    @pytest.mark.asyncio
+    async def test_surgical_bypass_resurrects_pruned_weights(self):
+        torch.manual_seed(42)
+        model = CognitiveModel()
+        # sparsity_level=0.0 -> quantile(1 - 0.0) = max -> prunes all active weights,
+        # disconnecting the 13x13 graph and forcing Surgical Bypass resurrection.
+        cfg = TrainingConfig(sparsity_level=0.0)
+        seifert = SeifertFormMonitor()
+        trainer = TopologicalSparseTrainer(model, cfg, seifert)
+
+        assert trainer.device() == next(model.parameters()).device
+
+        # Provide explicit gradient signal on pruned weights to test gradient resurrection score
+        x = torch.randn(4, 64)
+        y = torch.randn(4, 64)
+        nn.MSELoss()(model(x), y).backward()
+
+        await trainer.update_topology()
+
+        for name, param in model.named_parameters():
+            if name in trainer.masks:
+                mask = trainer.masks[name]
+                assert int(mask.sum().item()) > 0, f"Surgical bypass failed to resurrect {name}"
+                assert (param.detach()[mask].abs() > 0).all()
+                assert param.is_leaf
+                assert param.grad_fn is None
+
+        g = trainer.extract_graph()
+        assert np.allclose(g, g.T)
+
+        # Also verify shadow-weight resurrection fallback when param.grad is None
+        model_no_grad = CognitiveModel()
+        trainer_no_grad = TopologicalSparseTrainer(model_no_grad, cfg, seifert)
+        await trainer_no_grad.update_topology()
+        for name, param in model_no_grad.named_parameters():
+            if name in trainer_no_grad.masks:
+                mask = trainer_no_grad.masks[name]
+                assert int(mask.sum().item()) > 0
+                assert (param.detach()[mask].abs() > 0).all()
 
 
 # ============================================================================ #
@@ -250,12 +338,24 @@ class TestCognitiveMRNA:
         model = CognitiveModel()
         mrna = CognitiveMRNA(model)
         mrna.transcribe()
-        original = {n: p.data.clone() for n, p in model.named_parameters()}
+        original = {n: p.detach().clone() for n, p in model.named_parameters()}
+        original_ptrs = {n: p.data_ptr() for n, p in model.named_parameters()}
         mrna.mutate(scale=1.0)
-        committed = mrna.evaluate_and_commit(lambda: False)
+
+        grad_enabled_in_fitness = []
+
+        def reject_fitness() -> bool:
+            grad_enabled_in_fitness.append(torch.is_grad_enabled())
+            return False
+
+        committed = mrna.evaluate_and_commit(reject_fitness)
         assert not committed
+        assert grad_enabled_in_fitness == [False]
         for n, p in model.named_parameters():
-            assert torch.allclose(p.data, original[n])
+            assert p.data_ptr() == original_ptrs[n]
+            assert p.is_leaf
+            assert p.grad_fn is None
+            assert torch.allclose(p, original[n])
 
     def test_commit_on_fitness(self):
         model = CognitiveModel()
@@ -304,6 +404,47 @@ class TestEmbryonicAGI:
         assert agi.cycle == 5
         assert len(agi.metrics["loss"]) == 5
         assert len(agi.metrics["topo_ok"]) == 5
+
+    @pytest.mark.asyncio
+    async def test_biological_cycle_evaluates_mutated_model_fitness(self):
+        torch.manual_seed(7)
+        cfg = TrainingConfig(total_steps=100)
+        agi = EmbryonicAGI(config=cfg)
+        # Positive spinor coherence (+1.0) would blindly commit if fitness ignored the model
+        agi.spinor = PauliSpinor(1.0, 0.0)
+        agi._last_batch = (torch.randn(4, 64), torch.zeros(4, 64))
+
+        forward_calls = 0
+        orig_forward = agi.model.forward
+
+        def counted_forward(x):
+            nonlocal forward_calls
+            forward_calls += 1
+            return orig_forward(x)
+
+        agi.model.forward = counted_forward
+
+        # Force a catastrophic mutation that increases MSE loss
+        orig_mutate = agi.mrna.mutate
+
+        def huge_mutate(scale: float = 0.1):
+            orig_mutate(scale=50.0)
+
+        agi.mrna.mutate = huge_mutate
+
+        decisions: list[bool] = []
+        orig_eval = agi.mrna.evaluate_and_commit
+
+        def tracked_eval(fitness_fn):
+            res = orig_eval(fitness_fn)
+            decisions.append(res)
+            return res
+
+        agi.mrna.evaluate_and_commit = tracked_eval
+
+        await agi._biological_cycle()
+        assert forward_calls >= 2
+        assert decisions == [False]
 
     @pytest.mark.asyncio
     async def test_consciousness_accumulates(self):

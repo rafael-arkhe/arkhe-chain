@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,12 +28,16 @@ ADR_TEMPLATE_REL_PATH = "docs/adr/0000-template.md"
 STUB_BYTE_THRESHOLD = 800
 
 # Apenas os 9 ADRs históricos selados byte a byte em MANIFEST.sha256 (ADR-021)
-# permanecem como stubs imutáveis (<800B) e incompletos em arkhe-chain.
+# permanecem como stubs imutáveis (<800B) em docs/adr/; sua completude epistêmica
+# é validada via addenda em docs/selados/ (SEALED_ADR_COMPANION_DOCS), zerando
+# o teto de ADRs incompletos.
 DEFAULT_MAX_STUBS = 9
-DEFAULT_MAX_INCOMPLETE = 9
+DEFAULT_MAX_INCOMPLETE = 0
 
 ADR_FILENAME_RE = re.compile(r"^ADR-[A-Za-z0-9_-]+\.md$")
+ADR_ID_RE = re.compile(r"^(ADR-\d+)\b", re.IGNORECASE)
 MARKDOWN_HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
+ANY_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 REQUIRED_EPISTEMIC_CLAUSES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -98,6 +103,21 @@ LEGACY_EPISTEMIC_EXEMPT_ADRS: frozenset[str] = frozenset(
 )
 
 
+# Mapeamento canônico entre os 9 ADRs selados em MANIFEST.sha256 (ADR-022..030)
+# e seus documentos complementares em docs/selados/ contendo os addenda epistêmicos.
+SEALED_ADR_COMPANION_DOCS: dict[str, str] = {
+    "docs/adr/ADR-022-append-only-via-revoke-and-trigger.md": "docs/selados/storage-sql.md",
+    "docs/adr/ADR-023-runtime-role-nosuperuser-nobypassrls.md": "docs/selados/storage-sql.md",
+    "docs/adr/ADR-024-partitioning-deferred.md": "docs/selados/storage-sql.md",
+    "docs/adr/ADR-025-mmr-checkpoint.md": "docs/selados/storage-sql.md",
+    "docs/adr/ADR-026-cqrs-materialized-views.md": "docs/selados/storage-sql.md",
+    "docs/adr/ADR-027-mcp-as-primary-surface.md": "docs/selados/verification-docs.md",
+    "docs/adr/ADR-028-cosign-as-container-bridge.md": "docs/selados/verification-docs.md",
+    "docs/adr/ADR-029-wormgraph-as-substrate.md": "docs/selados/verification-docs.md",
+    "docs/adr/ADR-030-golden-vectors-independence.md": "docs/selados/verification-docs.md",
+}
+
+
 @dataclass(frozen=True)
 class AdrEpistemicResult:
     """Resultado da avaliação epistêmica de um único arquivo ADR."""
@@ -107,9 +127,12 @@ class AdrEpistemicResult:
     is_stub: bool
     missing_clauses: tuple[str, ...]
     empty_clauses: tuple[str, ...]
+    companion_path: str | None = None
 
     @property
     def is_complete(self) -> bool:
+        if self.companion_path is not None:
+            return not self.missing_clauses and not self.empty_clauses
         return not self.is_stub and not self.missing_clauses and not self.empty_clauses
 
 
@@ -139,8 +162,8 @@ class AdrEpistemicReport:
         return self.complete_adrs / self.total_adrs
 
 
-def _parse_markdown_sections(text: str) -> list[tuple[str, str]]:
-    """Extrai pares (cabeçalho_normalizado, corpo) para seções ## e ### fora de blocos de código."""
+def _parse_markdown_sections(text: str, *, max_level: int = 3) -> list[tuple[str, str]]:
+    """Extrai pares (cabeçalho_normalizado, corpo) para seções ##.. até max_level fora de código."""
     sections: list[tuple[str, list[str]]] = []
     in_fence = False
     for raw_line in text.splitlines():
@@ -151,8 +174,8 @@ def _parse_markdown_sections(text: str) -> list[tuple[str, str]]:
                 sections[-1][1].append(raw_line)
             continue
         if not in_fence:
-            heading_match = MARKDOWN_HEADING_RE.match(raw_line)
-            if heading_match:
+            heading_match = ANY_HEADING_RE.match(raw_line)
+            if heading_match and 2 <= len(heading_match.group(1)) <= max_level:
                 heading_text = heading_match.group(2).strip().lower()
                 sections.append((heading_text, []))
                 continue
@@ -171,6 +194,89 @@ def _has_substantive_content(body: str) -> bool:
     ]
     joined = " ".join(part for part in substantive_chars if part)
     return len(joined) >= 10
+
+
+def _adr_id_from_rel_path(rel_path: str) -> str:
+    stem = Path(rel_path).stem
+    match = ADR_ID_RE.match(stem)
+    return match.group(1).upper() if match else stem
+
+
+def extract_sealed_adr_addendum(companion_text: str, adr_id: str) -> str | None:
+    """Extrai a subseção de addendum epistêmico de um ADR selado no guia complementar."""
+    id_re = re.compile(rf"\b{re.escape(adr_id)}\b", re.IGNORECASE)
+    in_fence = False
+    captured: list[str] = []
+    target_level: int | None = None
+
+    for raw_line in companion_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            if target_level is not None:
+                captured.append(raw_line)
+            continue
+
+        if not in_fence:
+            heading_match = ANY_HEADING_RE.match(raw_line)
+            if heading_match:
+                level = len(heading_match.group(1))
+                heading_text = heading_match.group(2).strip()
+                if target_level is None:
+                    if 2 <= level <= 3 and id_re.search(heading_text):
+                        target_level = level
+                        captured.append(raw_line)
+                    continue
+                if level <= target_level:
+                    break
+
+        if target_level is not None:
+            captured.append(raw_line)
+
+    if not captured:
+        return None
+    return "\n".join(captured).strip()
+
+
+def evaluate_sealed_adr_companion(
+    rel_path: str,
+    text: str,
+    companion_rel: str,
+    addendum_text: str | None,
+) -> AdrEpistemicResult:
+    """Avalia as 5 cláusulas epistêmicas de um ADR selado a partir do addendum em docs/selados/."""
+    byte_size = len(text.encode("utf-8"))
+    is_stub = byte_size < STUB_BYTE_THRESHOLD
+    if addendum_text is None:
+        return AdrEpistemicResult(
+            rel_path=rel_path,
+            byte_size=byte_size,
+            is_stub=is_stub,
+            missing_clauses=tuple(label for label, _ in REQUIRED_EPISTEMIC_CLAUSES),
+            empty_clauses=(),
+            companion_path=companion_rel,
+        )
+
+    sections = _parse_markdown_sections(addendum_text, max_level=4)
+    missing_clauses: list[str] = []
+    empty_clauses: list[str] = []
+    for label, keywords in REQUIRED_EPISTEMIC_CLAUSES:
+        matched_bodies = [
+            body for heading, body in sections if any(keyword in heading for keyword in keywords)
+        ]
+        if not matched_bodies:
+            missing_clauses.append(label)
+        elif not any(_has_substantive_content(body) for body in matched_bodies):
+            empty_clauses.append(label)
+
+    return AdrEpistemicResult(
+        rel_path=rel_path,
+        byte_size=byte_size,
+        is_stub=is_stub,
+        missing_clauses=tuple(missing_clauses),
+        empty_clauses=tuple(empty_clauses),
+        companion_path=companion_rel,
+    )
 
 
 def evaluate_adr_epistemic(rel_path: str, text: str) -> AdrEpistemicResult:
@@ -240,6 +346,7 @@ def check_adr_epistemic(
     adr_dir: str = ADR_DIR_REL_PATH,
     template_path: str | None = ADR_TEMPLATE_REL_PATH,
     legacy_exempt: frozenset[str] = LEGACY_EPISTEMIC_EXEMPT_ADRS,
+    sealed_companion_docs: Mapping[str, str] | None = None,
     changed_files: frozenset[str] = frozenset(),
     max_stubs: int | None = DEFAULT_MAX_STUBS,
     max_incomplete: int | None = DEFAULT_MAX_INCOMPLETE,
@@ -248,6 +355,10 @@ def check_adr_epistemic(
     """Executa a validação ratchet de completude epistêmica sobre um diretório de ADRs."""
     root_resolved = Path(root).resolve()
     errors: list[str] = []
+    companion_map = (
+        SEALED_ADR_COMPANION_DOCS if sealed_companion_docs is None else sealed_companion_docs
+    )
+    companion_cache: dict[str, str | None] = {}
 
     if template_path is not None:
         tpl_file = root_resolved / template_path
@@ -270,6 +381,47 @@ def check_adr_epistemic(
     for adr_file in adr_files:
         rel_path = adr_file.relative_to(root_resolved).as_posix()
         text = adr_file.read_text(encoding="utf-8")
+
+        if (
+            rel_path in legacy_exempt
+            and rel_path not in normalized_changed
+            and rel_path in companion_map
+        ):
+            companion_rel = companion_map[rel_path]
+            if companion_rel not in companion_cache:
+                companion_file = root_resolved / companion_rel
+                companion_cache[companion_rel] = (
+                    companion_file.read_text(encoding="utf-8") if companion_file.is_file() else None
+                )
+            companion_text = companion_cache[companion_rel]
+            adr_id = _adr_id_from_rel_path(rel_path)
+            if companion_text is None:
+                addendum_text = None
+                errors.append(
+                    f"adr_epistemic: documento complementar ausente para {rel_path}: {companion_rel}"
+                )
+            else:
+                addendum_text = extract_sealed_adr_addendum(companion_text, adr_id)
+                if addendum_text is None:
+                    errors.append(
+                        f"adr_epistemic: {companion_rel} omite seção de addendum epistêmico "
+                        f"para {adr_id} ({rel_path})"
+                    )
+            res = evaluate_sealed_adr_companion(rel_path, text, companion_rel, addendum_text)
+            results.append(res)
+            if addendum_text is not None:
+                for clause in res.missing_clauses:
+                    errors.append(
+                        f"adr_epistemic: {companion_rel} ({adr_id}) omite cláusula obrigatória "
+                        f"'#### {clause}'"
+                    )
+                for clause in res.empty_clauses:
+                    errors.append(
+                        f"adr_epistemic: {companion_rel} ({adr_id}) possui cláusula obrigatória "
+                        f"vazia '#### {clause}'"
+                    )
+            continue
+
         res = evaluate_adr_epistemic(rel_path, text)
         results.append(res)
 
@@ -389,12 +541,14 @@ def main(argv: list[str] | None = None) -> int:
         and repo_root == ROOT.resolve()
     )
     legacy_exempt = LEGACY_EPISTEMIC_EXEMPT_ADRS if use_default_exempt else frozenset()
+    sealed_companion_docs = SEALED_ADR_COMPANION_DOCS if use_default_exempt else {}
 
     report = check_adr_epistemic(
         repo_root,
         adr_dir=args.adr_dir,
         template_path=None if args.skip_template else args.template_path,
         legacy_exempt=legacy_exempt,
+        sealed_companion_docs=sealed_companion_docs,
         changed_files=frozenset(changed),
         max_stubs=args.max_stubs,
         max_incomplete=args.max_incomplete,
@@ -417,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
                     "is_complete": item.is_complete,
                     "missing_clauses": list(item.missing_clauses),
                     "empty_clauses": list(item.empty_clauses),
+                    **({"companion_path": item.companion_path} if item.companion_path else {}),
                 }
                 for item in report.results
             ],

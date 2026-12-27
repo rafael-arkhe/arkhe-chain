@@ -127,6 +127,17 @@ def _make_valid_inputs() -> dict[str, object]:
 
 def test_metrics_snapshot_and_ev01_ev20_manifest_consumed_by_gate() -> None:
     """Teste consumidor obrigatório: snapshot + manifesto EV-01..EV-20 consumidos pelo avaliador AACA-EST-001."""
+    from arkhe_runtime import aaca_est001_contracts, aaca_est001_metrics_contracts
+
+    assert aaca_est001_contracts.EvidenceClassId is aaca_est001_metrics_contracts.EvidenceClassId
+    ev14_ref = EvidenceArtifactRef(
+        evidence_class=aaca_est001_contracts.EvidenceClassId.EV_14,
+        uri="s3://arkhe-aaca-est001/evidence/ev-14.json",
+        sha256_digest=_sha256("canonical-ev-14-ref"),
+        independent_verifier_id="verifier-ev-14",
+    )
+    assert ev14_ref.evidence_class is EvidenceClassId.EV_14
+
     aggregator = DeterministicEst001MetricsAggregator()
     assert isinstance(aggregator, Est001MetricsAggregatorProtocol)
 
@@ -134,6 +145,7 @@ def test_metrics_snapshot_and_ev01_ev20_manifest_consumed_by_gate() -> None:
     manifest = _make_full_ev01_ev20_manifest()
     assert len(ALL_EVIDENCE_CLASS_IDS) == 20
     assert EvidenceClassId.EV_05 in manifest.present_classes
+    assert manifest.get_artifact(aaca_est001_contracts.EvidenceClassId.EV_14) is not None
     assert manifest.is_complete_ev01_ev20 is True
     assert manifest.verify_jcs_sha256() is True
 

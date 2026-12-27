@@ -16,9 +16,11 @@ from check_adr_epistemic import (  # noqa: E402
     DEFAULT_MAX_INCOMPLETE,
     DEFAULT_MAX_STUBS,
     LEGACY_EPISTEMIC_EXEMPT_ADRS,
+    SEALED_ADR_COMPANION_DOCS,
     STUB_BYTE_THRESHOLD,
     check_adr_epistemic,
     evaluate_adr_epistemic,
+    extract_sealed_adr_addendum,
     validate_adr_template,
 )
 
@@ -144,7 +146,9 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
             exempt = frozenset({legacy_rel, stub_rel})
 
             # Baseline passa com max_stubs=1 quando nenhum arquivo legado foi alterado.
-            ok_report = check_adr_epistemic(root, legacy_exempt=exempt, max_stubs=1)
+            ok_report = check_adr_epistemic(
+                root, legacy_exempt=exempt, max_stubs=1, max_incomplete=2
+            )
             self.assertEqual(ok_report.errors, ())
             self.assertEqual(ok_report.stub_count, 1)
 
@@ -154,6 +158,7 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
                 legacy_exempt=exempt,
                 changed_files=frozenset({legacy_rel}),
                 max_stubs=1,
+                max_incomplete=2,
             )
             self.assertTrue(
                 any(legacy_rel in err for err in mod_report.errors),
@@ -167,6 +172,7 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
                 root,
                 legacy_exempt=exempt | {extra_stub},
                 max_stubs=1,
+                max_incomplete=3,
             )
             self.assertTrue(
                 any(
@@ -205,7 +211,7 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
         )
         self.assertEqual(LEGACY_EPISTEMIC_EXEMPT_ADRS, expected_sealed)
         self.assertEqual(DEFAULT_MAX_STUBS, len(expected_sealed))
-        self.assertEqual(DEFAULT_MAX_INCOMPLETE, len(expected_sealed))
+        self.assertEqual(DEFAULT_MAX_INCOMPLETE, 0)
 
         manifest_lines = (ROOT / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines()
         manifest_hashes: dict[str, str] = {}
@@ -228,19 +234,104 @@ class AdrEpistemicValidatorTests(unittest.TestCase):
             )
 
     def test_real_repository_passes_epistemic_ratchet(self) -> None:
-        """O repositório real deve passar no ratchet com 22/31 ADRs completos e <=9 stubs selados."""
+        """O repositório real deve passar no ratchet com 100% de completude e <=9 stubs selados."""
         report = check_adr_epistemic(ROOT)
         self.assertEqual(report.errors, (), msg=f"erros no repositório real: {report.errors}")
         self.assertLessEqual(report.stub_count, DEFAULT_MAX_STUBS)
         self.assertLessEqual(report.total_adrs - report.complete_adrs, DEFAULT_MAX_INCOMPLETE)
-        self.assertGreaterEqual(report.complete_adrs, 22)
+        self.assertEqual(report.complete_adrs, report.total_adrs)
+        for item in report.results:
+            self.assertTrue(
+                item.is_complete,
+                msg=f"{item.rel_path} deveria estar 100% completo: {item}",
+            )
+
+
+class TestAdrEpistemic(unittest.TestCase):
+    def test_sealed_adrs_have_validated_companion_epistemic_addenda(self) -> None:
+        """Teste consumidor: ADR-022..030 devem ter addenda epistêmicos completos em docs/selados/."""
+        self.assertEqual(
+            frozenset(SEALED_ADR_COMPANION_DOCS.keys()),
+            LEGACY_EPISTEMIC_EXEMPT_ADRS,
+        )
+        self.assertEqual(DEFAULT_MAX_INCOMPLETE, 0)
+
+        for rel_path, companion_rel in sorted(SEALED_ADR_COMPANION_DOCS.items()):
+            companion_file = ROOT / companion_rel
+            self.assertTrue(
+                companion_file.is_file(),
+                msg=f"documento complementar ausente para {rel_path}: {companion_rel}",
+            )
+            adr_id = Path(rel_path).stem.split("-", 2)[:2]
+            adr_code = "-".join(adr_id)
+            addendum = extract_sealed_adr_addendum(
+                companion_file.read_text(encoding="utf-8"),
+                adr_code,
+            )
+            self.assertIsNotNone(
+                addendum,
+                msg=f"{companion_rel} não contém seção de addendum epistêmico para {adr_code}",
+            )
+
+        report = check_adr_epistemic(ROOT)
+        self.assertEqual(report.errors, (), msg=f"erros na validação epistêmica: {report.errors}")
+        self.assertEqual(
+            report.complete_adrs,
+            report.total_adrs,
+            msg=(
+                f"esperado 100% de completude epistêmica ({report.total_adrs}/{report.total_adrs}), "
+                f"obtido {report.complete_adrs}/{report.total_adrs}"
+            ),
+        )
         by_path = {item.rel_path: item for item in report.results}
-        for rel_path, item in by_path.items():
-            if rel_path not in LEGACY_EPISTEMIC_EXEMPT_ADRS:
-                self.assertTrue(
-                    item.is_complete,
-                    msg=f"{rel_path} deveria estar 100% completo: {item}",
-                )
+        for rel_path, companion_rel in sorted(SEALED_ADR_COMPANION_DOCS.items()):
+            item = by_path[rel_path]
+            self.assertTrue(item.is_stub, msg=f"{rel_path} deve permanecer stub selado intacto")
+            self.assertEqual(item.companion_path, companion_rel)
+            self.assertEqual(item.missing_clauses, ())
+            self.assertEqual(item.empty_clauses, ())
+            self.assertTrue(item.is_complete, msg=f"addendum de {rel_path} deveria estar completo")
+
+    def test_missing_or_incomplete_companion_addendum_fails_closed(self) -> None:
+        """Addendum complementar ausente ou sem alguma das 5 cláusulas deve falhar fechado."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "adr").mkdir(parents=True, exist_ok=True)
+            (root / "docs" / "selados").mkdir(parents=True, exist_ok=True)
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                _complete_epistemic_adr("ADR-XXXX — Template"),
+                encoding="utf-8",
+            )
+            sealed_rel = "docs/adr/ADR-022-append-only-via-revoke-and-trigger.md"
+            companion_rel = "docs/selados/storage-sql.md"
+            (root / sealed_rel).write_text(
+                "# ADR-0001 — Sealed stub\n\nStatus: Accepted.\n",
+                encoding="utf-8",
+            )
+            (root / companion_rel).write_text(
+                "# Guia Complementar\n\n"
+                "## Addendum Epistêmico dos ADRs Selados\n\n"
+                "### ADR-022 — Append-only\n\n"
+                "#### Alternativas Rejeitadas\n\n"
+                "- Alternativa descartada com justificativa técnica verificável.\n",
+                encoding="utf-8",
+            )
+
+            report = check_adr_epistemic(
+                root,
+                legacy_exempt=frozenset({sealed_rel}),
+                sealed_companion_docs={sealed_rel: companion_rel},
+                max_stubs=1,
+                max_incomplete=0,
+            )
+            self.assertEqual(report.complete_adrs, 0)
+            self.assertTrue(
+                any(
+                    companion_rel in err and "Premissas & Incertezas" in err
+                    for err in report.errors
+                ),
+                msg=f"esperado erro fail-closed em cláusula ausente no addendum, obtido: {report.errors}",
+            )
 
 
 if __name__ == "__main__":

@@ -444,7 +444,7 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "hex",
  "serde",
@@ -720,7 +720,7 @@ dependencies = [
 [[package]]
 name = "arkhe-catedral-v152"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "serde",
  "serde_json",
@@ -740,6 +740,7 @@ dependencies = [
  "arkhe-l10n",
  "arkhe-p2p-guard",
  "arkhe-pqc-core",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "arkhe-verify-primitives",
  "async-trait",
@@ -758,6 +759,8 @@ dependencies = [
  "libp2p-tcp",
  "libp2p-yamux",
  "native-tls",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "p256",
  "reqwest 0.12.28",
  "serde",
@@ -769,6 +772,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -809,6 +815,7 @@ dependencies = [
  "arkhe-verify-core",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -999,6 +1006,7 @@ dependencies = [
 name = "arkhe-evm-governance-hub"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "axum 0.8.9",
  "hex",
  "reqwest 0.12.28",
@@ -1388,7 +1396,7 @@ dependencies = [
 [[package]]
 name = "arkhe-mmr"
 version = "0.3.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "blake3",
  "hex",
@@ -1531,6 +1539,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -1898,7 +1907,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "fips204",
  "fips205",
@@ -2199,7 +2208,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-lease-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2400,6 +2409,7 @@ dependencies = [
 name = "arkhe-superapp-pilot"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "arkhe-verify-core",
  "ed25519-dalek",
  "hex",
@@ -2552,7 +2562,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "ureq 2.12.1",
+ "ureq 3.6.0",
 ]
 
 [[package]]
@@ -2596,7 +2606,7 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7ea333cf8979b47b8e34f4d5206696229d507df3#7ea333cf8979b47b8e34f4d5206696229d507df3"
 dependencies = [
  "arkhe-pqc-core",
  "blake3",

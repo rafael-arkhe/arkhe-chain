@@ -238,3 +238,116 @@ async fn stays_within_latency_and_memory_cap_on_long_ood_horizon() {
         p95_us
     );
 }
+
+fn build_signed_alert_export(
+    cycles: usize,
+    key: &ed25519_dalek::SigningKey,
+) -> Vec<arkhe_wormgraph::detection::SignedObservation> {
+    use arkhe_wormgraph::detection::{Observation, SignedObservation};
+
+    let mut events = Vec::with_capacity(cycles * 5);
+    let mut seq = 1u64;
+    let mut ts = 1_000u64;
+
+    for cycle in 0..cycles {
+        let subject = format!("synthetic:subject-{cycle}");
+        let mut parents = Vec::with_capacity(4);
+        for kind in [
+            "login_failure",
+            "login_failure",
+            "login_failure",
+            "login_success",
+        ] {
+            let ev = SignedObservation::sign(
+                Observation {
+                    sequence: seq,
+                    subject: subject.clone(),
+                    timestamp: ts,
+                    kind: kind.into(),
+                    parents: vec![],
+                },
+                key,
+            );
+            parents.push(ev.hash());
+            events.push(ev);
+            seq += 1;
+            ts += 10;
+        }
+        let alert = SignedObservation::sign(
+            Observation {
+                sequence: seq,
+                subject,
+                timestamp: ts - 10,
+                kind: "alert.bruteforce_success.v1".into(),
+                parents,
+            },
+            key,
+        );
+        events.push(alert);
+        seq += 1;
+        ts += 10;
+    }
+    events
+}
+
+#[tokio::test]
+async fn detection_verify_export_linear_time_with_indexed_parents() {
+    use arkhe_wormgraph::detection::{
+        checkpoint, verify_export, DetectionTrail, SignedObservation,
+    };
+    use ed25519_dalek::SigningKey;
+
+    let key = SigningKey::from_bytes(&[11u8; 32]);
+    let public_key = key.verifying_key().to_bytes();
+
+    // 1. Verifica admissão contínua via DetectionTrail + verificação offline.
+    let small_events = build_signed_alert_export(20, &key);
+    let mut trail = DetectionTrail::new(public_key).expect("inicializar DetectionTrail");
+    for ev in &small_events {
+        trail
+            .admit(ev.clone())
+            .await
+            .expect("admitir observação assinada válida");
+    }
+    assert_eq!(trail.events().len(), small_events.len());
+
+    // 2. Mede escalabilidade de verify_export entre N=100 (20 ciclos) e N=800 (160 ciclos, 8x).
+    // Sob O(N²·P) com re-hash BLAKE3, 8x mais eventos exige ~64x mais tempo (>2s em debug);
+    // sob indexação HashSet<Digest32> O(N+ΣP), o fator de escala permanece linear (~8x).
+    let small_pin = checkpoint(&small_events);
+    let small_start = Instant::now();
+    verify_export(&small_events, public_key, small_pin)
+        .expect("verify_export deve aprovar lote pequeno");
+    let small_us = small_start.elapsed().as_micros().max(1);
+
+    let large_events = build_signed_alert_export(160, &key);
+    let large_pin = checkpoint(&large_events);
+    let large_start = Instant::now();
+    verify_export(&large_events, public_key, large_pin)
+        .expect("verify_export deve aprovar lote grande");
+    let large_us = large_start.elapsed().as_micros();
+
+    let scale_ratio = large_us as f64 / small_us as f64;
+    assert!(
+        scale_ratio < 20.0 && large_us < 1_500_000,
+        "verify_export degradou de forma superlinear (esperado O(N+ΣP) com HashSet<Digest32>): \
+         small={}us (N={}), large={}us (N={}), ratio={:.2}x",
+        small_us,
+        small_events.len(),
+        large_us,
+        large_events.len(),
+        scale_ratio
+    );
+
+    // 3. Fail-closed: pai causal ausente no índice deve ser rejeitado mesmo com assinatura válida.
+    let mut tampered = small_events.clone();
+    let alert_idx = 4;
+    tampered[alert_idx].observation.parents[0] = digest_for(b"missing:parent\0", 999);
+    tampered[alert_idx] = SignedObservation::sign(tampered[alert_idx].observation.clone(), &key);
+    let err = verify_export(&tampered, public_key, checkpoint(&tampered))
+        .expect_err("verify_export deve rejeitar pai causal ausente");
+    assert!(
+        err.contains("duplicate or missing causal parent"),
+        "mensagem de erro inesperada para pai ausente: {err}"
+    );
+}

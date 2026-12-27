@@ -65,6 +65,7 @@ from arkhe_runtime.independent_assurance import (
     INDEPENDENT_ASSURANCE_VERSION,
     AGIValidationGate,
     AssuranceGateStatus,
+    AssurancePreconditionError,
     ContaminationDetectedError,
     ContaminationGuardCheck,
     ContaminationSignalKind,
@@ -2188,3 +2189,222 @@ def test_verify_promoted_manifests_rejects_duplicate_pin_id_and_nan(tmp_path: Pa
         f"{nan_manifest}:invalid_manifest_format:invalid_jcs_non_finite_number",
         f"{nfc_manifest}:invalid_manifest_format:jcs_nfc_key_collision",
     ]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload"),
+    [
+        (
+            "dev_sample_hashes_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "dev_sample_hashes": _hex64("5"),
+                "held_out_sample_hashes": [_hex64("5")],
+            },
+        ),
+        (
+            "held_out_sample_hashes_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "dev_sample_hashes": [_hex64("5")],
+                "held_out_sample_hashes": _hex64("5"),
+            },
+        ),
+        (
+            "training_texts_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "training_texts": "texto de treino vazado passado como string escalar",
+                "eval_texts": ["texto de treino vazado passado como string escalar"],
+            },
+        ),
+        (
+            "eval_texts_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "training_texts": ["texto de treino vazado passado como string escalar"],
+                "eval_texts": "texto de treino vazado passado como string escalar",
+            },
+        ),
+        (
+            "canary_tokens_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "canary_tokens": "ARKHE-CANARY-SCALAR-01",
+            },
+        ),
+        (
+            "declared_violations_scalar_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "declared_violations": "held_out_leak",
+            },
+        ),
+        (
+            "dev_sample_hashes_non_str_element",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "dev_sample_hashes": [12345],
+            },
+        ),
+        (
+            "ngram_size_invalid_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "ngram_size": "bad",
+            },
+        ),
+        (
+            "ngram_size_bool",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "ngram_size": True,
+            },
+        ),
+        (
+            "ngram_size_zero",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "ngram_size": 0,
+            },
+        ),
+        (
+            "max_ngram_overlap_ratio_bool",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "max_ngram_overlap_ratio": False,
+            },
+        ),
+        (
+            "max_ngram_overlap_ratio_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "max_ngram_overlap_ratio": "0.05",
+            },
+        ),
+        (
+            "max_ngram_overlap_ratio_nan",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "max_ngram_overlap_ratio": float("nan"),
+            },
+        ),
+        (
+            "dataset_id_int",
+            {
+                "dataset_id": 12345,
+            },
+        ),
+        (
+            "dataset_digest_int",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "dataset_digest": 98765,
+            },
+        ),
+        (
+            "custody_digest_bool",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "custody_digest": True,
+            },
+        ),
+        (
+            "expected_dataset_id_int",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "expected_dataset_id": 12345,
+            },
+        ),
+        (
+            "declared_clean_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "declared_clean": "false",
+            },
+        ),
+        (
+            "declared_disjoint_splits_int",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "declared_disjoint_splits": 0,
+            },
+        ),
+        (
+            "dev_count_bool",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "dev_count": True,
+            },
+        ),
+        (
+            "held_out_count_str",
+            {
+                "dataset_id": "f6-held-out-suite-v1",
+                "held_out_count": "2",
+            },
+        ),
+    ],
+)
+def test_contamination_guard_check_bundle_strict_mapping_rejects_coercions(
+    case_name: str,
+    payload: dict[str, object],
+):
+    """Teste consumidor fail-first: exige rejeição F0.2 fail-closed em mapeamentos malformados."""
+    fx = _make_full_assurance_fixture()
+    guard = ContaminationGuardCheck()
+
+    with pytest.raises(AssurancePreconditionError):
+        guard.check_bundle(
+            fx["bundle"],
+            current_manifest=fx["manifest"],
+            extra_evidence=[payload],
+        )
+
+
+def test_contamination_guard_check_bundle_strict_mapping_accepts_valid_mapping():
+    """Controle positivo: mapeamentos tipados válidos continuam detectando overlap e aprovando limpos."""
+    fx = _make_full_assurance_fixture()
+    guard = ContaminationGuardCheck()
+    manifest = fx["manifest"]
+    bundle = fx["bundle"]
+
+    clean_mapping = {
+        "dataset_id": manifest.dataset.dataset_id,
+        "dataset_digest": manifest.dataset.dataset_digest,
+        "custody_digest": bundle.f2_custody_digest,
+        "dev_sample_hashes": [_hex64("3")],
+        "held_out_sample_hashes": [_hex64("5")],
+        "training_texts": ["prove que a soma de dois inteiros pares resulta em numero par"],
+        "eval_texts": ["calcule o fluxo maximo em um grafo direcionado aciclico ponderado"],
+        "canary_tokens": [],
+        "declared_clean": True,
+        "declared_disjoint_splits": True,
+        "declared_violations": [],
+        "dev_count": 1,
+        "held_out_count": 1,
+        "expected_dataset_id": manifest.dataset.dataset_id,
+        "ngram_size": 5,
+        "max_ngram_overlap_ratio": 0.05,
+    }
+    clean_report = guard.check_bundle(
+        bundle,
+        current_manifest=manifest,
+        extra_evidence=[clean_mapping],
+    )
+    assert clean_report.clean is True
+
+    overlap_mapping = {
+        "dataset_id": manifest.dataset.dataset_id,
+        "dataset_digest": manifest.dataset.dataset_digest,
+        "custody_digest": bundle.f2_custody_digest,
+        "dev_sample_hashes": [_hex64("5")],
+        "held_out_sample_hashes": [_hex64("5")],
+    }
+    overlap_report = guard.check_bundle(
+        bundle,
+        current_manifest=manifest,
+        extra_evidence=[overlap_mapping],
+    )
+    assert overlap_report.clean is False
+    assert any(s.kind == ContaminationSignalKind.SPLIT_OVERLAP for s in overlap_report.signals)

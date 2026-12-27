@@ -2,6 +2,7 @@ import {ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject
 import {MatIconModule} from '@angular/material/icon';
 import {ArkheScrollRegionDirective} from '@arkhe/preflight-a11y';
 import {C2PAAssertion, C2PAManifestDetail} from '../models/arkhe.types';
+import {C2PA_EPISTEMIC_SCOPE_NOTICE} from '../models/epistemic-tau.contract';
 import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
@@ -81,8 +82,7 @@ export function trustBadgeLabel(trust: string | null | undefined): string {
               <p
                 data-testid="c2pa-epistemic-scope-notice"
                 class="text-xs text-slate-200 mt-2.5 leading-relaxed rounded-xl bg-slate-950/70 border border-cyan-500/30 px-3 py-2">
-                <span class="font-semibold text-cyan-200">Escopo epistêmico C2PA:</span>
-                um manifesto C2PA comprova <strong class="text-white">origem criptográfica e integridade pós-assinatura, não veracidade factual</strong> do conteúdo. A ausência de manifesto indica apenas falta de evidência C2PA embutida, não adulteração comprovada.
+                {{ c2paEpistemicScopeNotice }}
               </p>
             </div>
           </div>
@@ -512,6 +512,7 @@ export class C2paTabComponent {
   readonly dismissBackendNotice = output<void>();
 
   readonly expandedAssertions = signal<Set<number>>(new Set());
+  readonly c2paEpistemicScopeNotice = C2PA_EPISTEMIC_SCOPE_NOTICE;
   readonly trustVisualTier = trustVisualTier;
   readonly trustBadgeLabel = trustBadgeLabel;
 

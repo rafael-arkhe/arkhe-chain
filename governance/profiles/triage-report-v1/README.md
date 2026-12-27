@@ -44,11 +44,18 @@ bytes exatos para sua ferramenta de assinatura externa:
 cargo run --locked -p arkhe-bugbounty --bin triage_policy -- signing-bytes governance/profiles/triage-report-v1/profile.json governance/trust-registry/public-keys.json ID-DO-SIGNATARIO
 ```
 
-A verificação dos arquivos será:
+A verificação dos arquivos será (passando o piso monotônico de revogação via
+`--min-revocation-epoch`, obtido por canal independente junto ao pin do registro):
 
 ```powershell
-cargo run --locked -p arkhe-bugbounty --bin triage_policy -- verify-files governance/profiles/triage-report-v1/profile.json governance/profiles/triage-report-v1/profile.sig governance/trust-registry/public-keys.json DIGEST-DO-REGISTRO-OBTIDO-INDEPENDENTEMENTE
+cargo run --locked -p arkhe-bugbounty --bin triage_policy -- verify-files --min-revocation-epoch EPOCA-MINIMA-PINADA governance/profiles/triage-report-v1/profile.json governance/profiles/triage-report-v1/profile.sig governance/trust-registry/public-keys.json DIGEST-DO-REGISTRO-OBTIDO-INDEPENDENTEMENTE
 ```
+
+Quando a verificação passa, a CLI emite no JSON os campos de quórum institucional
+verificados (`distinct_orgs`, `distinct_jurisdictions`,
+`independent_custody_signers` e `revocation_epoch`), além dos digests do perfil e
+da política de classificação. O mesmo parâmetro `--min-revocation-epoch <u64>` é
+aceito no subcomando `verify`.
 
 O pin não deve ser aprendido do mesmo pacote que se pretende verificar. A
 assinatura do administrador e a ancoragem do registro devem ser verificadas
@@ -56,9 +63,12 @@ pela administração independente antes de provisionar esse pin. O verificador
 local de perfil não confere uma assinatura administrativa ou checkpoint Rekor
 por conta própria. Seu resultado afirma somente verificação contra o pin fornecido.
 
-Em Rust, carregue o envelope `SignedTriagePolicyProfile`, o registro e o pin
-independente; `VerifiedTriagePolicy::verify` é o único construtor público. Use
-`policy.binding()` no executor, `policy.classification_policy()` no analisador
+Em Rust, carregue o envelope `SignedTriagePolicyProfile`, o registro, o pin
+independente e o piso monotônico `pinned_min_epoch`; `VerifiedTriagePolicy::verify`
+exige esses parâmetros explicitamente (com `verify_with_min_epoch` como alias
+equivalente) e expõe os campos do quórum verificado (`quorum()`, `distinct_orgs()`,
+`distinct_jurisdictions()`, `independent_custody_signers()` e `revocation_epoch()`).
+Use `policy.binding()` no executor, `policy.classification_policy()` no analisador
 e mova a política para `ContainmentGate::new(policy)`. Nenhum launcher ou política
 de desenvolvimento foi alterado para carregar automaticamente o candidato.
 
@@ -73,10 +83,17 @@ resolver. Como as aprovações também vinculam o digest do registro, sua mudan�
 exige recolher aprovações para o novo registro; atualizar apenas o pin não basta.
 
 A janela de revogação não é zero: a instância já verificada conserva a aprovação
-antiga até a substituição do resolver ou seu vencimento. Não há TTL de snapshot,
-recarga periódica automática ou comparação de `revocation_epoch` implementados.
-Antes da produção, o operador deve definir o limite de atraso aceitável, a
-recarga e o comportamento em falha. Essa decisão operacional permanece pendente;
+antiga até a substituição do resolver ou seu vencimento. Em cada verificação,
+`GovernanceTrustRegistry` v2 e `VerifiedTriagePolicy` impõem de forma fail-closed
+o frescor do snapshot (`snapshot_issued_at <= now <= snapshot_issued_at + snapshot_ttl_seconds`),
+o piso monotônico de revogação (`revocation_epoch >= pinned_min_epoch`, exposto na
+CLI via `--min-revocation-epoch <u64>`), a separação institucional
+(`min_distinct_orgs`), a diversidade jurisdicional (`min_distinct_jurisdictions`)
+e a independência de custódia (`min_independent_custody`), conforme documentado em
+`governance/trust-registry/README.md`. Ainda não há recarga periódica automática
+do resolver em execução: antes da produção, o operador deve definir a frequência
+operacional de emissão/recarga de snapshots, o limite de atraso aceitável e o
+comportamento de alerta em falha. Essa decisão operacional permanece pendente;
 este roteiro não promete uma latência máxima de revogação.
 
 `VerifiedTriagePolicy` reside em `arkhe-bugbounty` e depende da integridade do

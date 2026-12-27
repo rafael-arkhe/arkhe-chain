@@ -100,6 +100,7 @@ export type GovQueueGroupedResult<
 > = {
   agenciesById: Map<string, TAgency>;
   casesByStage: Map<GovQueueStage, TCase[]>;
+  filteredCount: number;
   matchedCount: number;
   queueTotalCount: number;
   normalizedAgency: string;
@@ -170,6 +171,7 @@ export function groupGovQueueCases<
   return {
     agenciesById,
     casesByStage,
+    filteredCount: matchedCount,
     matchedCount,
     queueTotalCount,
     normalizedAgency,
@@ -187,6 +189,8 @@ export type GovTechQueryState = {
   evQ: string;
   evAction: string;
   execQ: string;
+  queueQ: string;
+  queueAgency: string;
 };
 
 const VALID_TABS: ReadonlySet<string> = new Set(GOVTECH_TABS);
@@ -284,7 +288,17 @@ export function parseGovTechQueryState(searchParams?: GovTechSearchParamsInput):
   const rawExecQ = readSearchParam(searchParams, 'execQ');
   const execQ = typeof rawExecQ === 'string' && rawExecQ.trim().length > 0 ? rawExecQ : '';
 
-  return { tab, caseId, q, agency, status, evQ, evAction, execQ };
+  const rawQueueQ = readSearchParam(searchParams, 'queueQ');
+  const queueQ = typeof rawQueueQ === 'string' && rawQueueQ.trim().length > 0 ? rawQueueQ : '';
+
+  const rawQueueAgency = readSearchParam(searchParams, 'queueAgency');
+  const trimmedQueueAgency = typeof rawQueueAgency === 'string' ? rawQueueAgency.trim() : '';
+  const queueAgency =
+    trimmedQueueAgency.length > 0 && trimmedQueueAgency !== DEFAULT_GOVTECH_FILTER_ALL
+      ? trimmedQueueAgency
+      : DEFAULT_GOVTECH_FILTER_ALL;
+
+  return { tab, caseId, q, agency, status, evQ, evAction, execQ, queueQ, queueAgency };
 }
 
 function toMutableSearchParams(currentParams?: GovTechCurrentParamsInput): URLSearchParams {
@@ -403,6 +417,23 @@ export function buildGovTechQueryUrl(
       params.set('execQ', state.execQ);
     } else {
       params.delete('execQ');
+    }
+  }
+
+  if (state.queueQ !== undefined) {
+    if (typeof state.queueQ === 'string' && state.queueQ.trim().length > 0) {
+      params.set('queueQ', state.queueQ);
+    } else {
+      params.delete('queueQ');
+    }
+  }
+
+  if (state.queueAgency !== undefined) {
+    const trimmedQueueAgency = typeof state.queueAgency === 'string' ? state.queueAgency.trim() : '';
+    if (trimmedQueueAgency.length > 0 && trimmedQueueAgency !== DEFAULT_GOVTECH_FILTER_ALL) {
+      params.set('queueAgency', trimmedQueueAgency);
+    } else {
+      params.delete('queueAgency');
     }
   }
 
