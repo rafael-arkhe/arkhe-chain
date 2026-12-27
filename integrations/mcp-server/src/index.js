@@ -2,6 +2,7 @@ import http from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  ALLOWED_MCP_TOP_LEVEL_KEYS,
   CONTAINMENT_GATE_TIMEOUT,
   ContainmentMediationError,
   DEFAULT_CONTAINMENT_ENDPOINT,
@@ -118,11 +119,14 @@ export function createRuntimeContainmentClient({
       }
 
       let parsed = null;
+      let parseError = null;
       try {
         if (typeof response.text === "function") {
-          const rawText = await response.text();
-          parsed = parseStrictJsonF01(rawText);
-        } else {
+          const rawResponseText = await response.text();
+          if (rawResponseText.trim() !== "") {
+            parsed = parseStrictJsonF01(rawResponseText, "containment_gate_response");
+          }
+        } else if (typeof response.json === "function") {
           parsed = await response.json();
         }
       } catch (err) {
@@ -133,13 +137,7 @@ export function createRuntimeContainmentClient({
             504,
           );
         }
-        if (response.ok && err instanceof ContainmentMediationError) {
-          throw new ContainmentMediationError(
-            "CONTAINMENT_GATE_UNAVAILABLE",
-            `FAIL_CLOSED: resposta do ContainmentGate rejeitada pelo parser JSON estrito F0.1 (${err.message})`,
-            503,
-          );
-        }
+        parseError = err;
         parsed = null;
       }
 
@@ -151,6 +149,14 @@ export function createRuntimeContainmentClient({
           status === 403 ? "CONTAINMENT_GATE_DENIED" : "CONTAINMENT_GATE_UNAVAILABLE",
           `FAIL_CLOSED: ContainmentGate rejeitou a chamada (${reason})`,
           status,
+        );
+      }
+
+      if (parseError) {
+        throw new ContainmentMediationError(
+          "CONTAINMENT_GATE_UNAVAILABLE",
+          `FAIL_CLOSED: resposta JSON inválida (F0.1) do ContainmentGate (${parseError?.message ?? parseError})`,
+          503,
         );
       }
 
@@ -191,7 +197,7 @@ function readJsonBody(req) {
         return;
       }
       try {
-        resolveBody(parseStrictJsonF01(raw));
+        resolveBody(parseStrictJsonF01(raw, "POST /mcp"));
       } catch (err) {
         if (err instanceof ContainmentMediationError) {
           rejectBody(err);
@@ -305,6 +311,16 @@ export function createMcpServer(options = {}) {
       try {
         const payload = await readJsonBody(req);
         if (payload?.method === "tools/list") {
+          const unknownTopKeys = Object.keys(payload).filter(
+            (key) => !ALLOWED_MCP_TOP_LEVEL_KEYS.includes(key),
+          );
+          if (unknownTopKeys.length > 0) {
+            throw new ContainmentMediationError(
+              "INVALID_MCP_REQUEST",
+              `FAIL_CLOSED: chaves desconhecidas proibidas em payload: ${unknownTopKeys.join(", ")}`,
+              400,
+            );
+          }
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({

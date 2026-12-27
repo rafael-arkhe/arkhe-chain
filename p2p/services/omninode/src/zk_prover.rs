@@ -6,8 +6,8 @@ use std::sync::Arc;
 use arkhe_inference_router::{ProvenanceRoute, RoutedInferenceEnvelope, VerifiedProofArtifact};
 pub use arkhe_zkvm_prover::RISC0_GROTH16_SELECTOR;
 use arkhe_zkvm_prover::{
-    guest_image_id, hash_blake3, EmbeddedZkvmProver, GuestProvenanceRoute, InferenceClaimInput,
-    ProofOutput, ProverConfig, ProverError,
+    guest_image_id, hash_blake3, hash_keccak256, AfirReceiptClaimInput, EmbeddedZkvmProver,
+    GuestProvenanceRoute, InferenceClaimInput, ProofOutput, ProverConfig, ProverError,
 };
 use async_trait::async_trait;
 use tokio::task::JoinHandle;
@@ -98,11 +98,22 @@ pub fn inference_claim_from_envelope(
         ));
     }
 
-    let model_weights_cid_hash = hash_blake3(model_weights_cid.as_bytes());
+    if model_weights_cid.is_empty() {
+        return Err(ProverError::InvalidConfig(
+            "model_weights_cid não pode ser vazio para atestação de inferência".into(),
+        ));
+    }
+
+    let model_weights_cid_hash = hash_keccak256(model_weights_cid.as_bytes());
     let inference_root = *envelope.inference_root.as_bytes();
 
     match (&envelope.route, &envelope.proof) {
         (ProvenanceRoute::AfirDefault, VerifiedProofArtifact::Afir(receipt)) => {
+            if receipt.model_weights_cid != model_weights_cid {
+                return Err(ProverError::InvalidConfig(
+                    "model_weights_cid informado diverge do recibo AFiR v2 assinado".into(),
+                ));
+            }
             let evidence = receipt.signature.sig_bytes.clone();
             let proof_digest = hash_blake3(&evidence);
             Ok(InferenceClaimInput {
@@ -115,6 +126,16 @@ pub fn inference_claim_from_envelope(
                 measurement_digest: [0u8; 32],
                 prover_pubkey: receipt.signer_public_key.key_bytes.clone(),
                 signature_or_evidence: evidence,
+                afir_receipt: Some(AfirReceiptClaimInput {
+                    version: receipt.version,
+                    session_id: receipt.session_id.clone(),
+                    sequence_number: receipt.sequence_number,
+                    timestamp: receipt.timestamp,
+                    nonce: receipt.nonce,
+                    model_weights_cid: receipt.model_weights_cid.clone(),
+                    input_digest: *receipt.input_digest.as_bytes(),
+                    output_digest: *receipt.output_digest.as_bytes(),
+                }),
                 tdx_collateral: None,
                 zkml_input: None,
             })
@@ -272,25 +293,43 @@ mod tests {
     use super::*;
     use arkhe_afir::AfirSigner;
     use arkhe_crypto::MlDsa65KeyPair;
-    use arkhe_zkvm_prover::{encode_canonical_risc0_seal, sha256_bytes, PINNED_GUEST_IMAGE_ID};
+    use arkhe_zkvm_prover::{
+        encode_canonical_risc0_seal, sha256_bytes, GuestRequest, InferencePublicValues,
+        INFERENCE_CLAIM_WORKLOAD_ID, PINNED_GUEST_IMAGE_ID, ZKVM_JOURNAL_ABI_VERSION,
+    };
 
-    struct StubRisc0InferenceBackend {
+    /// Backend de teste respaldado pelo `EmbeddedZkvmProver::preflight` real: executa a
+    /// verificação determinística completa do guest (`arkhe-zkvm-guest`) sobre `input` e
+    /// compromete o journal ABI real (320 bytes), rejeitando qualquer assinatura ou hash inválido.
+    struct PreflightBackedRisc0Backend {
+        prover: EmbeddedZkvmProver,
         selector: [u8; 4],
     }
 
+    impl PreflightBackedRisc0Backend {
+        fn new(selector: [u8; 4]) -> Self {
+            Self {
+                prover: EmbeddedZkvmProver::new(ProverConfig::local()).expect("local prover"),
+                selector,
+            }
+        }
+    }
+
     #[async_trait]
-    impl InferenceProofBackend for StubRisc0InferenceBackend {
+    impl InferenceProofBackend for PreflightBackedRisc0Backend {
         fn image_id(&self) -> [u8; 32] {
             PINNED_GUEST_IMAGE_ID
         }
 
         async fn prove_inference_claim(
             &self,
-            _input: InferenceClaimInput,
+            input: InferenceClaimInput,
         ) -> Result<ProofOutput, ProverError> {
+            let public_values = self
+                .prover
+                .preflight(&GuestRequest::InferenceClaim(input))?;
             let raw_seal = vec![0x77u8; RISC0_RAW_GROTH16_PROOF_LEN];
             let proof_bytes = encode_canonical_risc0_seal(self.selector, &raw_seal);
-            let public_values = vec![0x22u8; 320];
             let journal_digest = sha256_bytes(&public_values);
             Ok(ProofOutput {
                 image_id: self.image_id(),
@@ -328,11 +367,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn omninode_afir_receipt_passes_zkvm_preflight_and_matches_evm_keccak_cid() {
+        let model_weights_cid = "bafk2-llama3";
+        let chain_id = 31_337u64;
+        let verifying_contract = [0x77u8; 20];
+        let envelope = sample_routed_inference_envelope();
+
+        let input = inference_claim_from_envelope(
+            chain_id,
+            verifying_contract,
+            &envelope,
+            model_weights_cid,
+        )
+        .expect("inference_claim_from_envelope deve construir entrada AFiR v2 válida");
+
+        let prover = EmbeddedZkvmProver::new(ProverConfig::local()).expect("prover");
+        let journal = prover
+            .preflight(&GuestRequest::InferenceClaim(input.clone()))
+            .expect("AfirReceipt real emitido por AfirSigner::issue_receipt deve passar no preflight do guest zkVM");
+
+        assert_eq!(journal.len(), InferencePublicValues::ABI_ENCODED_LEN);
+        let pv = InferencePublicValues::abi_decode(&journal)
+            .expect("journal ABI emitido pelo guest deve decodificar com paridade EVM");
+
+        let expected_keccak_cid = hash_keccak256(model_weights_cid.as_bytes());
+        let blake3_cid = hash_blake3(model_weights_cid.as_bytes());
+        assert_eq!(pv.header.workload_id, INFERENCE_CLAIM_WORKLOAD_ID);
+        assert_eq!(pv.header.abi_version, ZKVM_JOURNAL_ABI_VERSION);
+        assert_eq!(pv.chain_id, chain_id);
+        assert_eq!(pv.verifying_contract, verifying_contract);
+        assert_eq!(pv.inference_root, *envelope.inference_root.as_bytes());
+        assert_eq!(pv.model_weights_cid_hash, expected_keccak_cid);
+        assert_ne!(pv.model_weights_cid_hash, blake3_cid);
+        assert_eq!(pv.provenance_route, GuestProvenanceRoute::AfirDefault);
+
+        // Regressão fail-closed: substituir model_weights_cid_hash por BLAKE3 deve falhar no preflight.
+        let mut blake3_input = input.clone();
+        blake3_input.model_weights_cid_hash = blake3_cid;
+        let err = prover
+            .preflight(&GuestRequest::InferenceClaim(blake3_input))
+            .expect_err("hash BLAKE3 divergente de keccak256 deve ser rejeitado fail-closed");
+        assert!(matches!(err, ProverError::PreflightFailed(_)));
+
+        // Regressão fail-closed: adulterar a assinatura ML-DSA-65 deve falhar no preflight.
+        let mut tampered_sig = input;
+        tampered_sig.signature_or_evidence[0] ^= 0xff;
+        tampered_sig.proof_digest = hash_blake3(&tampered_sig.signature_or_evidence);
+        let err = prover
+            .preflight(&GuestRequest::InferenceClaim(tampered_sig))
+            .expect_err("assinatura ML-DSA-65 adulterada deve ser rejeitada fail-closed");
+        assert!(matches!(err, ProverError::PreflightFailed(_)));
+    }
+
     #[tokio::test]
     async fn inference_proof_dispatcher_emits_risc0_selector() {
-        let backend: Arc<dyn InferenceProofBackend> = Arc::new(StubRisc0InferenceBackend {
-            selector: RISC0_GROTH16_SELECTOR,
-        });
+        let backend: Arc<dyn InferenceProofBackend> =
+            Arc::new(PreflightBackedRisc0Backend::new(RISC0_GROTH16_SELECTOR));
         let dispatcher =
             InferenceProofDispatcher::new(backend, 31_337, [0x77u8; 20]).expect("dispatcher");
         assert_eq!(dispatcher.image_id(), PINNED_GUEST_IMAGE_ID);
@@ -352,6 +443,14 @@ mod tests {
         assert_eq!(&proof.proof_bytes[..4], &RISC0_GROTH16_SELECTOR);
         assert_eq!(proof.image_id, PINNED_GUEST_IMAGE_ID);
 
+        let pv = InferencePublicValues::abi_decode(&proof.public_values)
+            .expect("public_values do despachante deve ser um journal ABI válido");
+        assert_eq!(
+            pv.model_weights_cid_hash,
+            hash_keccak256(b"bafk2-llama3"),
+            "journal ABI emitido deve usar keccak256(bytes(model_weights_cid))"
+        );
+
         // Verifica alinhamento direto contra contracts/p2p/ArkheZkVerifier.sol.
         let verifier_sol = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -369,18 +468,16 @@ mod tests {
         let envelope = sample_routed_inference_envelope();
 
         // Endereço de contrato zerado deve ser rejeitado fail-closed.
-        let valid_backend: Arc<dyn InferenceProofBackend> = Arc::new(StubRisc0InferenceBackend {
-            selector: RISC0_GROTH16_SELECTOR,
-        });
+        let valid_backend: Arc<dyn InferenceProofBackend> =
+            Arc::new(PreflightBackedRisc0Backend::new(RISC0_GROTH16_SELECTOR));
         assert!(
             InferenceProofDispatcher::new(Arc::clone(&valid_backend), 31_337, [0u8; 20]).is_err()
         );
         assert!(InferenceProofDispatcher::new(valid_backend, 0, [0x77u8; 20]).is_err());
 
         // Seletor legado SP1 v5 (`0xa4594c59`) deve ser rejeitado fail-closed.
-        let legacy_backend: Arc<dyn InferenceProofBackend> = Arc::new(StubRisc0InferenceBackend {
-            selector: [0xa4, 0x59, 0x4c, 0x59],
-        });
+        let legacy_backend: Arc<dyn InferenceProofBackend> =
+            Arc::new(PreflightBackedRisc0Backend::new([0xa4, 0x59, 0x4c, 0x59]));
         let dispatcher = InferenceProofDispatcher::new(legacy_backend, 31_337, [0x77u8; 20])
             .expect("dispatcher");
         let err = dispatcher
