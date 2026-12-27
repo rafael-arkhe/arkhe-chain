@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+import pytest
 from arkhe_runtime.attestation_bridge import (
     METACOGNITIVE_GATE_DOMAIN_TAG,
     GateTransitionAttestation,
@@ -217,11 +218,75 @@ def test_ipc_sidecar_attester_unifies_with_metacognitive_gate_submission_adapter
         thread = threading.Thread(target=_serve_once, daemon=True)
         thread.start()
 
+        # Modo IPC sem chave pública pinada (TOFU) deve falhar fechado na inicialização.
+        with pytest.raises(ValueError, match="expected_pubkey_hex"):
+            SidecarEd25519Attester(
+                chain_id=421614,
+                gate_address=gate_addr,
+                socket_path=sock_path,
+            )
+
+        with pytest.raises(ValueError, match="expected_pubkey_hex"):
+            SidecarEd25519Attester(
+                chain_id=421614,
+                gate_address=gate_addr,
+                socket_path=sock_path,
+                expected_pubkey_hex="not-hex",
+            )
+
+        # Adapter também rejeita signer sem chave pública pinada na inicialização.
+        class _UnpinnedSigner:
+            pubkey_hex: str | None = None
+
+            def sign_proposal_digest(
+                self, digest: bytes, *, proposal_payload: dict[str, Any]
+            ) -> tuple[bytes, bytes]:
+                return sidecar_sk.sign(digest), bytes.fromhex(sidecar_pk_hex)
+
+        with pytest.raises(ValueError, match="pubkey_hex"):
+            MetacognitiveGateSubmissionAdapter(
+                gate_address=gate_addr,
+                chain_id=421614,
+                signer=_UnpinnedSigner(),  # type: ignore[arg-type]
+            )
+
+        # Adapter rejeita signer que retorna chave pública divergente da pinada.
+        other_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x66] * 32))
+        other_pk = other_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+        class _DivergentPubkeySigner:
+            pubkey_hex: str = sidecar_pk_hex
+
+            def sign_proposal_digest(
+                self, digest: bytes, *, proposal_payload: dict[str, Any]
+            ) -> tuple[bytes, bytes]:
+                return other_sk.sign(digest), other_pk
+
+        divergent_adapter = MetacognitiveGateSubmissionAdapter(
+            gate_address=gate_addr,
+            chain_id=421614,
+            signer=_DivergentPubkeySigner(),  # type: ignore[arg-type]
+        )
+        divergent_proposal = divergent_adapter.build_proposal(
+            proposal_id="divergent-pk-001",
+            new_model_id="chatevm-stage2-ipc-v1",
+            new_model_address=model_addr,
+            model_hash_before="0x" + "11" * 32,
+            model_hash_after="0x" + "22" * 32,
+            delta_norm=0.05,
+            budget_ratio=0.1,
+            forgetting_estimate=0.01,
+        )
+        with pytest.raises(ValueError, match="diverge"):
+            divergent_adapter.sign_proposal(divergent_proposal)
+
         ipc_signer = SidecarEd25519Attester(
             chain_id=421614,
             gate_address=gate_addr,
             socket_path=sock_path,
+            expected_pubkey_hex=sidecar_pk_hex,
         )
+        assert ipc_signer.pubkey_hex == sidecar_pk_hex
         submitted_calls: list[tuple[str, bytes]] = []
         adapter = MetacognitiveGateSubmissionAdapter(
             gate_address=gate_addr,
@@ -231,6 +296,7 @@ def test_ipc_sidecar_attester_unifies_with_metacognitive_gate_submission_adapter
                 submitted_calls.append((target, calldata)) or {"ok": True}
             ),
         )
+        assert adapter.pubkey.hex() == sidecar_pk_hex
         projector = LifelongProjector(
             seed=42,
             ewc_lambda=12.0,
@@ -255,6 +321,151 @@ def test_ipc_sidecar_attester_unifies_with_metacognitive_gate_submission_adapter
     assert submission.pubkey.hex() == sidecar_pk_hex
     assert len(submitted_calls) == 1
     assert submitted_calls[0][0] == gate_addr
+
+
+def _run_ipc_sidecar_raw_response(
+    raw_response: bytes,
+    *,
+    expected_pubkey_hex: str,
+    digest: bytes | None = None,
+) -> tuple[bytes, bytes]:
+    gate_addr = "0x5FC8d32690cc91D4c39d9d3abcBD16989F875707"
+    target_digest = digest if digest is not None else keccak256(b"ipc-hardening-test-digest")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        sock_path = os.path.join(tmpdir, "sidecar.sock")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(sock_path)
+        server.listen(1)
+
+        def _serve_once() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(65536)
+                try:
+                    conn.sendall(raw_response)
+                except BrokenPipeError:
+                    pass
+            server.close()
+
+        thread = threading.Thread(target=_serve_once, daemon=True)
+        thread.start()
+        try:
+            attester = SidecarEd25519Attester(
+                chain_id=421614,
+                gate_address=gate_addr,
+                socket_path=sock_path,
+                expected_pubkey_hex=expected_pubkey_hex,
+            )
+            return attester.sign_proposal_digest(
+                target_digest,
+                proposal_payload={"proposal_id": "0x" + "11" * 32},
+            )
+        finally:
+            thread.join(timeout=5.0)
+
+
+def test_ipc_sidecar_attester_fail_closed_on_divergent_pubkey_bad_sig_and_f01_violations() -> None:
+    """Rejeita fail-closed pubkey divergente, assinatura inválida, resposta excedente e JSON não-F0.1."""
+    from arkhe_runtime.attestation_bridge import MAX_IPC_RESPONSE_BYTES
+
+    pinned_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x55] * 32))
+    pinned_pk_hex = pinned_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    rogue_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x77] * 32))
+    rogue_pk_hex = rogue_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    digest = keccak256(b"ipc-hardening-test-digest")
+
+    # 1. Sidecar retorna chave pública divergente (mesmo com assinatura válida da chave atacante).
+    rogue_sig_hex = rogue_sk.sign(digest).hex()
+    rogue_resp = (
+        json.dumps(
+            {
+                "status": "signed",
+                "signature_hex": rogue_sig_hex,
+                "signer_pubkey_hex": rogue_pk_hex,
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+    with pytest.raises(ValueError, match="diverge"):
+        _run_ipc_sidecar_raw_response(rogue_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest)
+
+    # 2. Sidecar retorna chave pinada correta mas assinatura Ed25519 forjada/corrompida.
+    valid_sig = bytearray(pinned_sk.sign(digest))
+    valid_sig[0] ^= 0xFF
+    bad_sig_resp = (
+        json.dumps(
+            {
+                "status": "signed",
+                "signature_hex": bytes(valid_sig).hex(),
+                "signer_pubkey_hex": pinned_pk_hex,
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+    with pytest.raises(RuntimeError, match="falhou na verificação criptográfica"):
+        _run_ipc_sidecar_raw_response(
+            bad_sig_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+    # 3. F0.1: chaves JSON duplicadas (key smuggling).
+    valid_sig_hex = pinned_sk.sign(digest).hex()
+    dup_key_resp = (
+        f'{{"status":"signed","status":"signed","signature_hex":"{valid_sig_hex}","signer_pubkey_hex":"{pinned_pk_hex}"}}\n'
+    ).encode()
+    with pytest.raises(RuntimeError, match="duplicada"):
+        _run_ipc_sidecar_raw_response(
+            dup_key_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+    # 4. F0.1: constante numérica não finita (NaN/Infinity).
+    nan_resp = (
+        f'{{"status":"signed","signature_hex":"{valid_sig_hex}","signer_pubkey_hex":"{pinned_pk_hex}","score":NaN}}\n'
+    ).encode()
+    with pytest.raises(RuntimeError, match="não finita"):
+        _run_ipc_sidecar_raw_response(nan_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest)
+
+    # 5. F0.1: payload JSON não-objeto e campos não-string.
+    with pytest.raises(RuntimeError, match="objeto JSON"):
+        _run_ipc_sidecar_raw_response(
+            b'["signed"]\n', expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+    non_str_resp = (
+        json.dumps(
+            {
+                "status": "signed",
+                "signature_hex": 12345,
+                "signer_pubkey_hex": pinned_pk_hex,
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+    with pytest.raises(RuntimeError, match="como strings"):
+        _run_ipc_sidecar_raw_response(
+            non_str_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+    # 6. Resposta sem terminador de linha / vazia.
+    unterminated_resp = json.dumps(
+        {
+            "status": "signed",
+            "signature_hex": valid_sig_hex,
+            "signer_pubkey_hex": pinned_pk_hex,
+        }
+    ).encode("utf-8")
+    with pytest.raises(RuntimeError, match="sem terminador de linha"):
+        _run_ipc_sidecar_raw_response(
+            unterminated_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+    # 7. Resposta acima do limite máximo de bytes (proteção contra DoS/OOM).
+    oversized_resp = (
+        b'{"status":"signed","pad":"' + (b"a" * (MAX_IPC_RESPONSE_BYTES + 64)) + b'"}\n'
+    )
+    with pytest.raises(RuntimeError, match="excedeu o limite máximo"):
+        _run_ipc_sidecar_raw_response(
+            oversized_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
 
 
 def test_lifelong_projector_never_attests_or_submits_when_decision_rejected() -> None:
@@ -324,3 +535,224 @@ def test_lifelong_projector_skips_attestation_when_gate_disabled_or_head_only() 
     assert res_head["attestation"] is None
     assert res_head["onchain_submission"] is None
     assert len(registry_client.submitted) == 0
+
+
+def _serve_single_ipc_frame(response_builder):
+    """Executa um servidor Unix temporário que processa uma requisição IPC via `response_builder`."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _ctx():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = os.path.join(tmpdir, "sidecar.sock")
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(sock_path)
+            server.listen(1)
+
+            def _serve() -> None:
+                try:
+                    conn, _ = server.accept()
+                    with conn:
+                        data = conn.recv(65536).decode("utf-8").strip()
+                        req = json.loads(data)
+                        raw_resp = response_builder(req)
+                        try:
+                            conn.sendall(raw_resp)
+                        except OSError:
+                            pass
+                finally:
+                    server.close()
+
+            thread = threading.Thread(target=_serve, daemon=True)
+            thread.start()
+            try:
+                yield sock_path
+            finally:
+                thread.join(timeout=5.0)
+
+    return _ctx()
+
+
+def _make_ipc_projector(
+    sock_path: str,
+    *,
+    expected_pubkey_hex: str | None = None,
+    max_response_bytes: int | None = None,
+):
+    gate_addr = "0x5FC8d32690cc91D4c39d9d3abcBD16989F875707"
+    kwargs: dict[str, Any] = {
+        "chain_id": 421614,
+        "gate_address": gate_addr,
+        "socket_path": sock_path,
+        "expected_pubkey_hex": expected_pubkey_hex,
+    }
+    if max_response_bytes is not None:
+        kwargs["max_response_bytes"] = max_response_bytes
+    ipc_signer = SidecarEd25519Attester(**kwargs)
+    submitted_calls: list[tuple[str, bytes]] = []
+    adapter = MetacognitiveGateSubmissionAdapter(
+        gate_address=gate_addr,
+        chain_id=421614,
+        signer=ipc_signer,
+        transport=lambda target, calldata: (
+            submitted_calls.append((target, calldata)) or {"ok": True}
+        ),
+    )
+    projector = LifelongProjector(
+        seed=42,
+        ewc_lambda=12.0,
+        enforce_gate=False,
+        onchain_adapter=adapter,
+    )
+    return projector, submitted_calls
+
+
+def test_lifelong_ipc_sidecar_rejects_forged_ed25519_signature() -> None:
+    """Consumidor falha fechado se o sidecar devolver assinatura Ed25519 forjada."""
+    sidecar_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x71] * 32))
+    sidecar_pk_hex = sidecar_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    model_addr = "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9"
+
+    def _forged_resp(req: dict[str, Any]) -> bytes:
+        digest = bytes.fromhex(req["proposal_digest_hex"])
+        sig = sidecar_sk.sign(digest)
+        bad_sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
+        return (
+            json.dumps(
+                {
+                    "status": "signed",
+                    "signature_hex": bad_sig.hex(),
+                    "signer_pubkey_hex": sidecar_pk_hex,
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+
+    with _serve_single_ipc_frame(_forged_resp) as sock_path:
+        projector, submitted_calls = _make_ipc_projector(
+            sock_path, expected_pubkey_hex=sidecar_pk_hex
+        )
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+            projector.propose_apply_and_submit(
+                np.array([0.2, 0.4, 0.6, 0.8]),
+                "ipc-forged-0",
+                new_model_id="chatevm-stage2-ipc-forged",
+                new_model_address=model_addr,
+                reward=0.5,
+            )
+    assert len(submitted_calls) == 0
+
+
+def test_lifelong_ipc_sidecar_rejects_divergent_expected_pubkey() -> None:
+    """Consumidor falha fechado se a chave pública do sidecar divergir da chave pinada."""
+    pinned_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x72] * 32))
+    rogue_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x73] * 32))
+    pinned_pk_hex = pinned_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    rogue_pk_hex = rogue_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    model_addr = "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9"
+
+    def _rogue_resp(req: dict[str, Any]) -> bytes:
+        digest = bytes.fromhex(req["proposal_digest_hex"])
+        return (
+            json.dumps(
+                {
+                    "status": "signed",
+                    "signature_hex": rogue_sk.sign(digest).hex(),
+                    "signer_pubkey_hex": rogue_pk_hex,
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+
+    with _serve_single_ipc_frame(_rogue_resp) as sock_path:
+        projector, submitted_calls = _make_ipc_projector(
+            sock_path, expected_pubkey_hex=pinned_pk_hex
+        )
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            projector.propose_apply_and_submit(
+                np.array([0.2, 0.4, 0.6, 0.8]),
+                "ipc-rogue-pk-0",
+                new_model_id="chatevm-stage2-ipc-rogue",
+                new_model_address=model_addr,
+                reward=0.5,
+            )
+    assert len(submitted_calls) == 0
+
+
+def test_lifelong_ipc_sidecar_rejects_duplicate_json_key_and_nan() -> None:
+    """Consumidor rejeita chave duplicada (`rejected -> signed`) e `NaN` na resposta IPC."""
+    sidecar_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x74] * 32))
+    sidecar_pk_hex = sidecar_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    model_addr = "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9"
+
+    def _dup_resp(req: dict[str, Any]) -> bytes:
+        digest = bytes.fromhex(req["proposal_digest_hex"])
+        sig_hex = sidecar_sk.sign(digest).hex()
+        return (
+            f'{{"status":"rejected","status":"signed","signature_hex":"{sig_hex}",'
+            f'"signer_pubkey_hex":"{sidecar_pk_hex}"}}\n'
+        ).encode()
+
+    with _serve_single_ipc_frame(_dup_resp) as sock_path:
+        projector, submitted_calls = _make_ipc_projector(
+            sock_path, expected_pubkey_hex=sidecar_pk_hex
+        )
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+            projector.propose_apply_and_submit(
+                np.array([0.2, 0.4, 0.6, 0.8]),
+                "ipc-dup-0",
+                new_model_id="chatevm-stage2-ipc-dup",
+                new_model_address=model_addr,
+                reward=0.5,
+            )
+    assert len(submitted_calls) == 0
+
+    def _nan_resp(req: dict[str, Any]) -> bytes:
+        digest = bytes.fromhex(req["proposal_digest_hex"])
+        sig_hex = sidecar_sk.sign(digest).hex()
+        return (
+            f'{{"status":"signed","signature_hex":"{sig_hex}",'
+            f'"signer_pubkey_hex":"{sidecar_pk_hex}","drift":NaN}}\n'
+        ).encode()
+
+    with _serve_single_ipc_frame(_nan_resp) as sock_path:
+        projector, submitted_calls = _make_ipc_projector(
+            sock_path, expected_pubkey_hex=sidecar_pk_hex
+        )
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
+            projector.propose_apply_and_submit(
+                np.array([0.2, 0.4, 0.6, 0.8]),
+                "ipc-nan-0",
+                new_model_id="chatevm-stage2-ipc-nan",
+                new_model_address=model_addr,
+                reward=0.5,
+            )
+    assert len(submitted_calls) == 0
+
+
+def test_lifelong_ipc_sidecar_rejects_oversized_response() -> None:
+    """Consumidor encerra imediatamente se resposta IPC exceder `max_response_bytes` sem `\\n`."""
+    sidecar_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x75] * 32))
+    sidecar_pk_hex = sidecar_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    model_addr = "0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9"
+
+    def _oversized_resp(_req: dict[str, Any]) -> bytes:
+        return b"X" * 512
+
+    with _serve_single_ipc_frame(_oversized_resp) as sock_path:
+        projector, submitted_calls = _make_ipc_projector(
+            sock_path,
+            expected_pubkey_hex=sidecar_pk_hex,
+            max_response_bytes=128,
+        )
+        with pytest.raises(
+            RuntimeError, match="FAIL_CLOSED: resposta IPC do sidecar excedeu o limite máximo"
+        ):
+            projector.propose_apply_and_submit(
+                np.array([0.2, 0.4, 0.6, 0.8]),
+                "ipc-oversized-0",
+                new_model_id="chatevm-stage2-ipc-oversized",
+                new_model_address=model_addr,
+                reward=0.5,
+            )
+    assert len(submitted_calls) == 0

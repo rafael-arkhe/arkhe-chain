@@ -37,9 +37,15 @@ from .contracts import (
     APPROVAL_SIGN_DOMAIN,
     BRANCH_B_RESUMABLE_APPROVAL_PHASES,
     MANIFEST_SCHEMA,
+    QUARANTINED_SUPERSEDED_RECOVERY_FIELDS,
+    RECOVERY_OP_PHASE_ORDER,
     RECOVERY_OP_SCHEMA,
     RETENTION_ENUM,
     TX_INTENT_SCHEMA,
+    classify_quarantined_superseded_variant_v0617,
+    validate_approval_op_v0617,
+    validate_recovery_op_v0617,
+    validate_tx_intent_v0617,
 )
 from .crypto_and_locks_v0616 import (
     ANCHOR_DEPLOYMENT_SCOPE,
@@ -253,15 +259,7 @@ def validate_anchor_entry_v0616(entry: object, ledger_key: str = "<entry>") -> N
         entry["current_head_digest"], entry["current_event_count"], f"{ledger_key}.current"
     )
 
-    null_recovery_fields = (
-        "recovery_op_id",
-        "manifest_sha256",
-        "snapshot_recovered_sha256",
-        "snapshot_head_digest",
-        "snapshot_event_count",
-        "expected_original_path",
-        "expected_quarantine_path",
-    )
+    null_recovery_fields = QUARANTINED_SUPERSEDED_RECOVERY_FIELDS
 
     if st == "RESERVED":
         if entry["current_event_count"] != 0 or entry["current_file_sha256"] is not None:
@@ -281,10 +279,8 @@ def validate_anchor_entry_v0616(entry: object, ledger_key: str = "<entry>") -> N
         return
 
     if st == "QUARANTINED_SUPERSEDED":
-        # May derive from REGISTERED_CLEAN (null recovery fields) or recovered state
-        ap_dig = entry["approval_digest"]
-        if ap_dig is not None and not is_hex64(ap_dig):
-            raise IntegrityError("INVALID_APPROVAL_DIGEST_ON_QUARANTINED")
+        # P1-05: Closed variants only (REGISTERED_CLEAN_ORIGIN vs RECOVERED_ORIGIN)
+        classify_quarantined_superseded_variant_v0617(entry, ledger_key)
         return
 
     # States: CLEAN_VERIFIED, PENDING, APPROVED
@@ -650,6 +646,12 @@ class AnchorAuthorityService:
     ) -> dict:
         src_key = self._canon_key(corrupt_path)
         rec_key = self._canon_key(recovered_path)
+        # P1-04: Validate manifest closed schema and digest inside Anchor Authority
+        computed_mf_sha = validate_manifest_v0616(manifest, rec_key, self.allowed_root)
+        if not is_hex64(manifest_sha256) or computed_mf_sha != manifest_sha256:
+            raise IntegrityError("P1-04: MANIFEST_SHA256_MISMATCH_IN_AUTHORITY")
+        if self._canon_key(manifest["original_path"]) != src_key:
+            raise IntegrityError("P1-04: MANIFEST_ORIGINAL_PATH_MISMATCH")
         target_status = "PENDING" if manifest["tail_integrity_failed"] else "CLEAN_VERIFIED"
 
         def mutate(entries: dict[str, dict]) -> dict:
@@ -661,12 +663,32 @@ class AnchorAuthorityService:
 
             existing_rec = entries.get(rec_key)
             if existing_rec is not None:
-                # Idempotent re-entry check for phased recovery crash resumption
+                # P1-04: Idempotent re-entry requires FULL binding + QUARANTINED_SUPERSEDED source
                 if (
                     existing_rec.get("recovery_op_id") == manifest["recovery_op_id"]
                     and existing_rec.get("manifest_sha256") == manifest_sha256
                     and existing_rec.get("status") == target_status
                 ):
+                    if (
+                        src_ent["status"] != "QUARANTINED_SUPERSEDED"
+                        or existing_rec.get("ledger_id") != manifest["recovered_ledger_id"]
+                        or existing_rec.get("snapshot_recovered_sha256")
+                        != manifest["recovered_sha256"]
+                        or existing_rec.get("snapshot_head_digest")
+                        != manifest["last_valid_event_digest"]
+                        or existing_rec.get("snapshot_event_count")
+                        != manifest["valid_events_recovered"]
+                        or existing_rec.get("current_file_sha256") != manifest["recovered_sha256"]
+                        or existing_rec.get("current_head_digest")
+                        != manifest["last_valid_event_digest"]
+                        or existing_rec.get("current_event_count")
+                        != manifest["valid_events_recovered"]
+                        or existing_rec.get("expected_original_path") != manifest["original_path"]
+                        or existing_rec.get("expected_quarantine_path")
+                        != manifest["quarantine_path"]
+                        or existing_rec.get("approval_digest") is not None
+                    ):
+                        raise IntegrityError("P1-04: IDEMPOTENT_RECOVERY_BINDING_MISMATCH")
                     return copy.deepcopy(existing_rec)
                 if existing_rec["status"] != "RESERVED":
                     raise IntegrityError("RECOVERED_PATH_ALREADY_COMMITTED_TO_DIFFERENT_OP")
@@ -908,21 +930,38 @@ def quarantine_and_recover_segment(
         mk_p = pending_marker_path(rec_abs)
         ap_p = approval_record_path(rec_abs)
 
-        if os.path.exists(op_journal_p):
-            with open(op_journal_p, encoding="utf-8") as jf:
-                jdoc = strict_json_loads(jf.read())
+        for lbl, sp in (
+            ("recovery_op_journal", op_journal_p),
+            ("manifest_sidecar", mf_p),
+            ("pending_marker", mk_p),
+            ("approval_record", ap_p),
+        ):
+            assert_safe_path_no_symlinks(sp, allowed, lbl)
+
+        resuming = os.path.lexists(op_journal_p)
+        if resuming:
+            try:
+                with open(op_journal_p, encoding="utf-8") as jf:
+                    raw_jdoc = strict_json_loads(jf.read())
+            except (IntegrityError, UnicodeDecodeError, OSError) as exc:
+                raise IntegrityError(f"RECOVERY_OP_CORRUPT_FAIL_CLOSED ({exc})") from exc
+            jdoc = validate_recovery_op_v0617(raw_jdoc)
             if (
-                not isinstance(jdoc, dict)
-                or jdoc.get("schema") != RECOVERY_OP_SCHEMA
-                or jdoc.get("original_path") != src_abs
-                or jdoc.get("quarantine_path") != quar_abs
-                or jdoc.get("recovered_path") != rec_abs
-                or jdoc.get("original_sha256") != orig_sha
-                or jdoc.get("original_retention_policy") != original_retention_policy
+                jdoc["source_ledger_id"] != src_entry["ledger_id"]
+                or jdoc["original_path"] != src_abs
+                or jdoc["quarantine_path"] != quar_abs
+                or jdoc["recovered_path"] != rec_abs
+                or jdoc["original_sha256"] != orig_sha
+                or jdoc["original_retention_policy"] != original_retention_policy
+                or (
+                    recovered_ledger_id is not None
+                    and jdoc["recovered_ledger_id"] != recovered_ledger_id
+                )
             ):
                 raise IntegrityError("H-168: CONFLICTING_RECOVERY_OPERATION_IN_PROGRESS")
             op_id = jdoc["recovery_op_id"]
             rec_lid = jdoc["recovered_ledger_id"]
+            start_phase = jdoc["phase"]
         else:
             if src_entry["status"] == "QUARANTINED_SUPERSEDED":
                 raise IntegrityError("SOURCE_LEDGER_ALREADY_QUARANTINED_SUPERSEDED")
@@ -957,22 +996,12 @@ def quarantine_and_recover_segment(
                 "original_retention_policy": original_retention_policy,
                 "phase": "STARTED",
             }
+            validate_recovery_op_v0617(jdoc)
             write_atomic_replace(op_journal_p, canonical_bytes(jdoc))
-        _maybe_fault(fault_at, "AFTER_STARTED")
+            start_phase = "STARTED"
+            _maybe_fault(fault_at, "AFTER_STARTED")
 
-        # Phase 1: QUARANTINE_PUBLISHED
-        if os.path.exists(quar_abs):
-            if sha256_file(quar_abs) != orig_sha:
-                raise IntegrityError("H-168: CONFLICTING_PARTIAL_QUARANTINE_FILE")
-        else:
-            write_atomic_exclusive_link(quar_abs, orig_bytes)
-            if sha256_file(quar_abs) != orig_sha:
-                raise IntegrityError("QUARANTINE_HASH_MISMATCH")
-        jdoc["phase"] = "QUARANTINE_PUBLISHED"
-        write_atomic_replace(op_journal_p, canonical_bytes(jdoc))
-        _maybe_fault(fault_at, "AFTER_QUARANTINE_PUBLISHED")
-
-        # Semantic prefix extraction (rejecting blank lines & normalizing final '\n')
+        # Pure in-memory semantic prefix extraction (rejecting blank lines & normalizing final '\n')
         proj = ProjectionV0616()
         expected_prev = "GENESIS"
         valid_lines = []
@@ -1000,23 +1029,6 @@ def quarantine_and_recover_segment(
 
         rec_bytes = b"".join(valid_lines)
         rec_sha = sha256_bytes(rec_bytes)
-
-        # Phase 2: RECOVERED_PUBLISHED
-        if os.path.exists(rec_abs):
-            if sha256_file(rec_abs) != rec_sha:
-                raise IntegrityError("H-168: CONFLICTING_PARTIAL_RECOVERED_FILE")
-        else:
-            write_atomic_exclusive_link(rec_abs, rec_bytes)
-            if sha256_file(rec_abs) != rec_sha:
-                raise IntegrityError("RECOVERED_WRITE_VERIFY_MISMATCH")
-        jdoc["phase"] = "RECOVERED_PUBLISHED"
-        write_atomic_replace(op_journal_p, canonical_bytes(jdoc))
-        _maybe_fault(fault_at, "AFTER_RECOVERED_PUBLISHED")
-
-        # Re-verify original unchanged during recovery under lock
-        if sha256_file(src_abs) != orig_sha:
-            raise IntegrityError("ORIGINAL_MODIFIED_DURING_RECOVERY")
-
         tail_failed = stop_reason is not None
         manifest = {
             "schema": MANIFEST_SCHEMA,
@@ -1045,35 +1057,139 @@ def quarantine_and_recover_segment(
         }
         mf_digest = validate_manifest_v0616(manifest, rec_abs, allowed)
         mf_bytes = canonical_bytes(manifest)
+        mk_bytes = mf_digest.encode("utf-8")
+        target_status = "PENDING" if tail_failed else "CLEAN_VERIFIED"
 
-        # Phase 3: MANIFEST_PUBLISHED
-        if os.path.exists(mf_p):
-            if sha256_file(mf_p) != sha256_bytes(mf_bytes):
+        # P1-03: On resume, enforce joint (phase, quar_abs, rec_abs, mf_p, mk_p, anchor_entry) matrix
+        if resuming:
+            if os.path.lexists(ap_p):
+                raise IntegrityError(
+                    "P1-03: IMPOSSIBLE_PHASE_ARTIFACT_MATRIX (UNEXPECTED_APPROVAL_SIDECAR)"
+                )
+            quar_ex = os.path.lexists(quar_abs)
+            rec_ex = os.path.lexists(rec_abs)
+            mf_ex = os.path.lexists(mf_p)
+            mk_ex = os.path.lexists(mk_p)
+            rec_ent = anchor_service.get_entry(rec_abs)
+
+            if rec_ent is None or (
+                rec_ent["status"] == "RESERVED" and rec_ent["ledger_id"] == rec_lid
+            ):
+                rec_committed = False
+            elif (
+                rec_ent["status"] == target_status
+                and rec_ent["recovery_op_id"] == op_id
+                and rec_ent["manifest_sha256"] == mf_digest
+                and rec_ent["ledger_id"] == rec_lid
+                and rec_ent["snapshot_recovered_sha256"] == rec_sha
+                and rec_ent["snapshot_head_digest"] == expected_prev
+                and rec_ent["snapshot_event_count"] == len(valid_lines)
+                and rec_ent["current_file_sha256"] == rec_sha
+                and rec_ent["current_head_digest"] == expected_prev
+                and rec_ent["current_event_count"] == len(valid_lines)
+                and rec_ent["expected_original_path"] == src_abs
+                and rec_ent["expected_quarantine_path"] == quar_abs
+                and rec_ent["approval_digest"] is None
+            ):
+                rec_committed = True
+            else:
+                raise IntegrityError("P1-03: CONFLICTING_ANCHOR_STATE_ON_RECOVERY_RESUME")
+
+            if rec_committed and src_entry["status"] != "QUARANTINED_SUPERSEDED":
+                raise IntegrityError(
+                    "P1-03: IMPOSSIBLE_PHASE_ARTIFACT_MATRIX (ANCHOR_COMMITTED_WITHOUT_QUARANTINED_SOURCE)"
+                )
+            if not rec_committed and src_entry["status"] == "QUARANTINED_SUPERSEDED":
+                raise IntegrityError(
+                    "P1-03: IMPOSSIBLE_PHASE_ARTIFACT_MATRIX (SOURCE_QUARANTINED_BEFORE_ANCHOR_COMMIT)"
+                )
+
+            matrix_valid = False
+            if start_phase == "STARTED":
+                matrix_valid = (not rec_ex) and (not mf_ex) and (not mk_ex) and (not rec_committed)
+            elif start_phase == "QUARANTINE_PUBLISHED":
+                matrix_valid = quar_ex and (not mf_ex) and (not mk_ex) and (not rec_committed)
+            elif start_phase == "RECOVERED_PUBLISHED":
+                matrix_valid = quar_ex and rec_ex and (not mk_ex) and (not rec_committed)
+            elif start_phase == "MANIFEST_PUBLISHED":
+                if tail_failed:
+                    matrix_valid = quar_ex and rec_ex and mf_ex and (not rec_committed)
+                else:
+                    matrix_valid = quar_ex and rec_ex and mf_ex and (not mk_ex)
+            elif start_phase == "PENDING_PUBLISHED":
+                matrix_valid = tail_failed and quar_ex and rec_ex and mf_ex and mk_ex
+            elif start_phase == "ANCHOR_COMMITTED":
+                matrix_valid = (
+                    quar_ex and rec_ex and mf_ex and (mk_ex == tail_failed) and rec_committed
+                )
+
+            if not matrix_valid:
+                raise IntegrityError(
+                    f"P1-03: IMPOSSIBLE_PHASE_ARTIFACT_MATRIX "
+                    f"(phase={start_phase}, quar={quar_ex}, rec={rec_ex}, mf={mf_ex}, "
+                    f"mk={mk_ex}, anchor_committed={rec_committed}, tail_failed={tail_failed})"
+                )
+
+            # Verify cryptographic integrity of every artifact already present on disk
+            if quar_ex and sha256_file(quar_abs) != orig_sha:
+                raise IntegrityError("H-168: CONFLICTING_PARTIAL_QUARANTINE_FILE")
+            if rec_ex and sha256_file(rec_abs) != rec_sha:
+                raise IntegrityError("H-168: CONFLICTING_PARTIAL_RECOVERED_FILE")
+            if mf_ex and sha256_file(mf_p) != sha256_bytes(mf_bytes):
                 raise IntegrityError("H-168: CONFLICTING_PARTIAL_MANIFEST_FILE")
-        else:
-            write_atomic_exclusive_link(mf_p, mf_bytes)
-        jdoc["phase"] = "MANIFEST_PUBLISHED"
-        write_atomic_replace(op_journal_p, canonical_bytes(jdoc))
-        _maybe_fault(fault_at, "AFTER_MANIFEST_PUBLISHED")
-
-        # Phase 4: PENDING_PUBLISHED (only when tail_failed)
-        if tail_failed:
-            mk_bytes = mf_digest.encode("utf-8")
-            if os.path.exists(mk_p):
+            if mk_ex:
                 with open(mk_p, "rb") as mkf:
                     if mkf.read() != mk_bytes:
                         raise IntegrityError("H-168: CONFLICTING_PARTIAL_MARKER_FILE")
-            else:
+
+        phase_idx = RECOVERY_OP_PHASE_ORDER.index(start_phase)
+
+        # Phase 1: QUARANTINE_PUBLISHED
+        if phase_idx < 1:
+            if not os.path.exists(quar_abs):
+                write_atomic_exclusive_link(quar_abs, orig_bytes)
+                if sha256_file(quar_abs) != orig_sha:
+                    raise IntegrityError("QUARANTINE_HASH_MISMATCH")
+            jdoc["phase"] = "QUARANTINE_PUBLISHED"
+            write_atomic_replace(op_journal_p, canonical_bytes(jdoc))
+            _maybe_fault(fault_at, "AFTER_QUARANTINE_PUBLISHED")
+
+        # Phase 2: RECOVERED_PUBLISHED
+        if phase_idx < 2:
+            if not os.path.exists(rec_abs):
+                write_atomic_exclusive_link(rec_abs, rec_bytes)
+                if sha256_file(rec_abs) != rec_sha:
+                    raise IntegrityError("RECOVERED_WRITE_VERIFY_MISMATCH")
+            jdoc["phase"] = "RECOVERED_PUBLISHED"
+            write_atomic_replace(op_journal_p, canonical_bytes(jdoc))
+            _maybe_fault(fault_at, "AFTER_RECOVERED_PUBLISHED")
+
+        # Re-verify original unchanged during recovery under lock
+        if sha256_file(src_abs) != orig_sha:
+            raise IntegrityError("ORIGINAL_MODIFIED_DURING_RECOVERY")
+
+        # Phase 3: MANIFEST_PUBLISHED
+        if phase_idx < 3:
+            if not os.path.exists(mf_p):
+                write_atomic_exclusive_link(mf_p, mf_bytes)
+            jdoc["phase"] = "MANIFEST_PUBLISHED"
+            write_atomic_replace(op_journal_p, canonical_bytes(jdoc))
+            _maybe_fault(fault_at, "AFTER_MANIFEST_PUBLISHED")
+
+        # Phase 4: PENDING_PUBLISHED (only when tail_failed)
+        if tail_failed and phase_idx < 4:
+            if not os.path.exists(mk_p):
                 write_atomic_exclusive_link(mk_p, mk_bytes)
             jdoc["phase"] = "PENDING_PUBLISHED"
             write_atomic_replace(op_journal_p, canonical_bytes(jdoc))
             _maybe_fault(fault_at, "AFTER_PENDING_PUBLISHED")
 
         # Phase 5: ANCHOR_COMMITTED
-        anchor_service.commit_recovery_outcome(src_abs, rec_abs, manifest, mf_digest)
-        jdoc["phase"] = "ANCHOR_COMMITTED"
-        write_atomic_replace(op_journal_p, canonical_bytes(jdoc))
-        _maybe_fault(fault_at, "AFTER_ANCHOR_COMMITTED")
+        if phase_idx < 5:
+            anchor_service.commit_recovery_outcome(src_abs, rec_abs, manifest, mf_digest)
+            jdoc["phase"] = "ANCHOR_COMMITTED"
+            write_atomic_replace(op_journal_p, canonical_bytes(jdoc))
+            _maybe_fault(fault_at, "AFTER_ANCHOR_COMMITTED")
 
         # Finalize: remove recovery operation journal
         unlink_and_sync(op_journal_p)
@@ -1406,7 +1522,7 @@ class LedgerV0616:
                     if mkf.read().decode("utf-8", errors="strict").strip() != mf_digest:
                         raise IntegrityError("H-130: MARKER_MANIFEST_HASH_MISMATCH")
 
-            # P1-03 Branch A: Anchor is ALREADY `APPROVED` -> NEVER publish a new approval sidecar!
+            # P1-03 / P1-07 Branch A: Anchor is ALREADY `APPROVED` -> NEVER publish a new approval sidecar!
             if st == "APPROVED":
                 if not os.path.isfile(ap_p):
                     raise IntegrityError("P1-03: APPROVED_ANCHOR_MISSING_APPROVAL_SIDECAR")
@@ -1424,6 +1540,22 @@ class LedgerV0616:
                     != mf["recovered_sha256"]
                 ):
                     raise IntegrityError("RECOVERED_PREFIX_SHA256_MISMATCH")
+                # P1-07: Validate residual `.approval_op.json` BEFORE unlinking anything
+                if os.path.lexists(ap_op_p):
+                    assert_safe_path_no_symlinks(ap_op_p, self.allowed_root, "approval_op_journal")
+                    try:
+                        with open(ap_op_p, encoding="utf-8") as jf:
+                            raw_ap_op = strict_json_loads(jf.read())
+                    except (IntegrityError, UnicodeDecodeError, OSError) as exc:
+                        raise IntegrityError(
+                            f"P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED ({exc})"
+                        ) from exc
+                    ap_op_doc = validate_approval_op_v0617(raw_ap_op)
+                    if (
+                        ap_op_doc["approval_digest"] != ap_dig
+                        or ap_op_doc["manifest_sha256"] != mf_digest
+                    ):
+                        raise IntegrityError("P1-07: RESIDUAL_APPROVAL_OP_BINDING_MISMATCH")
                 if os.path.lexists(mk_p):
                     unlink_and_sync(mk_p)
                 _maybe_fault(fault_at, "AFTER_MARKER_REMOVED")
@@ -1448,31 +1580,36 @@ class LedgerV0616:
 
             # Check if `.recovery_approved.json` was already written before a crash
             if os.path.isfile(ap_p):
-                if not os.path.isfile(ap_op_p):
+                if not os.path.lexists(ap_op_p):
                     raise IntegrityError("H-157: PENDING_ORPHAN_APPROVAL_SIDECAR_WITHOUT_JOURNAL")
+                assert_safe_path_no_symlinks(ap_op_p, self.allowed_root, "approval_op_journal")
                 with open(ap_p, encoding="utf-8") as af:
                     approval = strict_json_loads(af.read())
                 ap_dig = validate_approval_v0616(approval, mf, mf_digest, self.trust_store)
-                with open(ap_op_p, encoding="utf-8") as jf:
-                    jdoc = strict_json_loads(jf.read())
+                try:
+                    with open(ap_op_p, encoding="utf-8") as jf:
+                        raw_jdoc = strict_json_loads(jf.read())
+                except (IntegrityError, UnicodeDecodeError, OSError) as exc:
+                    raise IntegrityError(f"P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED ({exc})") from exc
+                jdoc = validate_approval_op_v0617(raw_jdoc)
                 if (
-                    not isinstance(jdoc, dict)
-                    or jdoc.get("schema") != APPROVAL_OP_SCHEMA
-                    or jdoc.get("phase") not in BRANCH_B_RESUMABLE_APPROVAL_PHASES
-                    or jdoc.get("approval_digest") != ap_dig
-                    or jdoc.get("manifest_sha256") != mf_digest
+                    jdoc["phase"] not in BRANCH_B_RESUMABLE_APPROVAL_PHASES
+                    or jdoc["approval_digest"] != ap_dig
+                    or jdoc["manifest_sha256"] != mf_digest
                 ):
                     raise IntegrityError("H-168: APPROVAL_JOURNAL_DIGEST_CONFLICT")
             else:
-                if os.path.exists(ap_op_p):
-                    with open(ap_op_p, encoding="utf-8") as jf:
-                        jdoc = strict_json_loads(jf.read())
-                    if (
-                        not isinstance(jdoc, dict)
-                        or jdoc.get("schema") != APPROVAL_OP_SCHEMA
-                        or jdoc.get("phase") != "JOURNAL_RECORDED"
-                        or jdoc.get("manifest_sha256") != mf_digest
-                    ):
+                if os.path.lexists(ap_op_p):
+                    assert_safe_path_no_symlinks(ap_op_p, self.allowed_root, "approval_op_journal")
+                    try:
+                        with open(ap_op_p, encoding="utf-8") as jf:
+                            raw_jdoc = strict_json_loads(jf.read())
+                    except (IntegrityError, UnicodeDecodeError, OSError) as exc:
+                        raise IntegrityError(
+                            f"P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED ({exc})"
+                        ) from exc
+                    jdoc = validate_approval_op_v0617(raw_jdoc)
+                    if jdoc["phase"] != "JOURNAL_RECORDED" or jdoc["manifest_sha256"] != mf_digest:
                         raise IntegrityError("H-168: INVALID_PRE_PUBLISH_APPROVAL_JOURNAL")
                 body = {
                     "schema": APPROVAL_SCHEMA,
@@ -1573,12 +1710,17 @@ class LedgerV0616:
         """
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
             tx_p = tx_intent_journal_path(self.persist_path)
-            if not os.path.exists(tx_p):
+            if not os.path.lexists(tx_p):
                 return {"status": "NO_IN_FLIGHT_TX"}
-            with open(tx_p, encoding="utf-8") as tf:
-                intent = strict_json_loads(tf.read())
-            if not isinstance(intent, dict) or intent.get("schema") != TX_INTENT_SCHEMA:
-                raise IntegrityError("CORRUPT_TX_INTENT_JOURNAL")
+            assert_safe_path_no_symlinks(tx_p, self.allowed_root, "tx_intent_journal")
+            try:
+                with open(tx_p, encoding="utf-8") as tf:
+                    raw_intent = strict_json_loads(tf.read())
+            except (IntegrityError, UnicodeDecodeError, OSError) as exc:
+                raise IntegrityError(
+                    f"TX_INTENT_CORRUPT_FAIL_CLOSED (CORRUPT_TX_INTENT_JOURNAL): {exc}"
+                ) from exc
+            intent = validate_tx_intent_v0617(raw_intent)
 
             anchor_entry = self.anchor_service.get_entry(self.persist_path)
             if anchor_entry is None:
@@ -1595,12 +1737,14 @@ class LedgerV0616:
             disk_head = proj.head_digest()
             disk_cnt = len(proj.events)
 
-            # Case 1: Crash happened BEFORE any bytes were appended to disk
+            # Case 1 (P1-01): Crash happened BEFORE any bytes were appended to disk — full triple required
             if (
                 disk_sha == intent["prev_file_sha256"]
                 and disk_head == intent["prev_head_digest"]
                 and disk_cnt == intent["prev_event_count"]
                 and anchor_entry["current_head_digest"] == intent["prev_head_digest"]
+                and anchor_entry["current_event_count"] == intent["prev_event_count"]
+                and anchor_entry["current_file_sha256"] == intent["prev_file_sha256"]
             ):
                 unlink_and_sync(tx_p)
                 return {"status": "ROLLED_BACK_UNAPPENDED_INTENT", "head_digest": disk_head}

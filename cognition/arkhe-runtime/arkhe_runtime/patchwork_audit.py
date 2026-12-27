@@ -22,14 +22,13 @@ import json
 import re
 import subprocess
 import sys
-import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NoReturn
+from typing import Any
 
 from arkhe_runtime.aaca_algorithm_card import (
     CANONICAL_FAMILY_BY_ALGORITHM,
@@ -72,6 +71,7 @@ from arkhe_runtime.experiment_contract import (
     DependencyGraph,
     ExperimentContractError,
     sha256_jcs_canonical,
+    strict_json_loads,
 )
 from arkhe_runtime.independent_assurance import (
     BlindReplicationAttestation,
@@ -466,23 +466,24 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
     """Carrega e valida lista JSON de `ExecutionEvidenceReceipt` em modo fail-closed (F0.1).
 
     Contrato F0.1 fail-closed (alinhado a `load_patchwork_evidence_manifest_file()`):
-    - Constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) devem ser rejeitadas
-      no parser JSON via `parse_constant=_reject_non_finite_json_constant`, levantando
-      `PatchworkAuditError(reason="invalid_patchwork_manifest_payload")`.
+    - Delega ao parser canônico `strict_json_loads` (`_load_strict_patchwork_json`),
+      rejeitando constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) com
+      `PatchworkAuditError(reason="invalid_patchwork_manifest_payload")`, bem como
+      chaves duplicadas e colisões Unicode NFC/NFD.
     - Erros de leitura/UTF-8/sintaxe JSON ou estrutura raiz inválida levantam
       `PatchworkAuditError(reason="invalid_execution_receipt_payload")`.
     """
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de recibos de execução '{path}': {exc}",
             reason="invalid_execution_receipt_payload",
         ) from exc
+    parsed = _load_strict_patchwork_json(
+        raw,
+        error_reason="invalid_execution_receipt_payload",
+    )
     if isinstance(parsed, Mapping) and "receipts" in parsed:
         raw_items = parsed["receipts"]
     else:
@@ -607,38 +608,31 @@ _CONTAINMENT_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
 )
 
 
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
-    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
-    raise PatchworkAuditError(
-        f"constante JSON não finita rejeitada em modo fail-closed: {token!r}",
-        reason="invalid_patchwork_manifest_payload",
-    )
-
-
-def _reject_duplicate_or_nfc_colliding_keys(
-    pairs: list[tuple[str, Any]],
-) -> dict[str, Any]:
-    """Rejeita fail-closed chaves JSON duplicadas ou colisões após normalização Unicode NFC (F0.1)."""
-    result: dict[str, Any] = {}
-    seen_raw_keys: set[str] = set()
-    seen_nfc_keys: set[str] = set()
-    for key, value in pairs:
-        if key in seen_raw_keys:
+def _load_strict_patchwork_json(raw: str, *, error_reason: str) -> Any:
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    try:
+        return strict_json_loads(raw)
+    except ExperimentContractError as exc:
+        if exc.reason == "invalid_jcs_non_finite_number":
             raise PatchworkAuditError(
-                f"chave JSON duplicada rejeitada em modo fail-closed: {key!r}",
+                f"constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="invalid_patchwork_manifest_payload",
+            ) from exc
+        if exc.reason == "jcs_duplicate_key":
+            raise PatchworkAuditError(
+                f"chave JSON duplicada rejeitada em modo fail-closed ({exc.reason}): {exc}",
                 reason="duplicate_json_key",
-            )
-        nfc_key = unicodedata.normalize("NFC", key)
-        if nfc_key in seen_nfc_keys:
+            ) from exc
+        if exc.reason == "jcs_nfc_key_collision":
             raise PatchworkAuditError(
-                "colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed: "
-                f"{nfc_key!r}",
+                "colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed "
+                f"({exc.reason}): {exc}",
                 reason="nfc_colliding_json_key",
-            )
-        seen_raw_keys.add(key)
-        seen_nfc_keys.add(nfc_key)
-        result[key] = value
-    return result
+            ) from exc
+        raise PatchworkAuditError(
+            f"payload JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
+            reason=error_reason,
+        ) from exc
 
 
 def _reject_unknown_fields(
@@ -1286,16 +1280,16 @@ def _parse_aaca_bundles_mapping(
 def load_patchwork_evidence_manifest_file(path: Path) -> PatchworkEvidenceManifest:
     """Carrega e valida `PatchworkEvidenceManifest` JSON em modo fail-closed (F0.1)."""
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de manifesto de evidências '{path}': {exc}",
             reason="invalid_patchwork_manifest_payload",
         ) from exc
+    parsed = _load_strict_patchwork_json(
+        raw,
+        error_reason="invalid_patchwork_manifest_payload",
+    )
     if not isinstance(parsed, Mapping):
         raise PatchworkAuditError(
             "arquivo de manifesto de evidências deve conter objeto JSON",
@@ -1783,16 +1777,16 @@ def load_aaca_bundles_file(
 ) -> Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]:
     """Carrega e valida arquivo JSON de bundles AACA por item em modo fail-closed."""
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de bundles AACA '{path}': {exc}",
             reason="invalid_aaca_bundles_mapping",
         ) from exc
+    parsed = _load_strict_patchwork_json(
+        raw,
+        error_reason="invalid_aaca_bundles_mapping",
+    )
     if not isinstance(parsed, Mapping):
         raise PatchworkAuditError(
             "arquivo de bundles AACA deve conter objeto JSON",
