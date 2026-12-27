@@ -110,9 +110,14 @@ impl VerifiedTriagePolicy {
         signed: SignedTriagePolicyProfile,
         registry: &GovernanceTrustRegistry,
         independently_pinned_registry_digest: Digest32,
-        _pinned_min_epoch: u64,
+        pinned_min_epoch: u64,
     ) -> Result<Self, String> {
-        Self::verify_with_min_epoch(signed, registry, independently_pinned_registry_digest, 0)
+        Self::verify_with_min_epoch(
+            signed,
+            registry,
+            independently_pinned_registry_digest,
+            pinned_min_epoch,
+        )
     }
     pub fn verify_with_min_epoch(
         signed: SignedTriagePolicyProfile,
@@ -144,13 +149,7 @@ impl VerifiedTriagePolicy {
         let result = Self {
             profile: signed.profile,
             approval_valid_until_ms,
-            quorum: VerifiedQuorum {
-                approval_valid_until_ms,
-                distinct_orgs: 0,
-                distinct_jurisdictions: 0,
-                independent_custody_signers: 0,
-                revocation_epoch: 0,
-            },
+            quorum: verified,
         };
         if !result.current() {
             return Err("governance profile expired or not yet valid".into());
