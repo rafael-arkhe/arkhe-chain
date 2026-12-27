@@ -40,6 +40,8 @@ from .contracts import (
 )
 from .contracts import (
     AUTHORITY_SCOPE,
+    DEFAULT_MAX_JSON_BYTES,
+    DEFAULT_MAX_JSON_DEPTH,
     OPERATION_ROLES,
     VALID_ROLES,
     AdjudicationError,
@@ -89,8 +91,12 @@ def _reject_non_json_constant(token: str) -> Any:
     raise IntegrityError(f"NON_JSON_CONSTANT_REJECTED ({token!r})")
 
 
-def strict_json_loads(raw: str | bytes | bytearray) -> Any:
-    """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
+def strict_json_loads(
+    raw: str | bytes | bytearray,
+    max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+) -> Any:
+    """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas, NaN/Infinity e excesso de bytes/profundidade."""
     if isinstance(raw, (bytes, bytearray)):
         try:
             text = raw.decode("utf-8", errors="strict")
