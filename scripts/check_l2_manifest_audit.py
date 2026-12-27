@@ -77,6 +77,7 @@ TC0_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
         ExpressivityClass.TC0_SSM_LINEAR.value,
     }
 )
+SUB_NC1_TC0_CLASSES: frozenset[str] = TC0_EXPRESSIVITY_CLASSES
 ALLOWED_PERMUTATION_VERDICTS: frozenset[str] = frozenset(item.value for item in PermutationVerdict)
 ALLOWED_NEGATIVE_VERDICTS: frozenset[str] = frozenset(
     item.value for item in NegativeBenchmarkVerdict
@@ -322,14 +323,12 @@ def validate_schema_contract(root: Path = ROOT) -> list[L2ManifestAuditViolation
 
     expr_enum = (props.get("expressivity_class") or {}).get("enum")
     if not isinstance(expr_enum, list) or set(expr_enum) != ALLOWED_EXPRESSIVITY_CLASSES:
+        allowed_desc = ", ".join(sorted(ALLOWED_EXPRESSIVITY_CLASSES))
         violations.append(
             L2ManifestAuditViolation(
                 ERR_SCHEMA_INVALID,
                 source,
-                (
-                    "Schema L2 deve restringir `expressivity_class` a "
-                    f"{sorted(ALLOWED_EXPRESSIVITY_CLASSES)}."
-                ),
+                f"Schema L2 deve restringir `expressivity_class` a {allowed_desc}.",
             )
         )
 
@@ -601,8 +600,8 @@ def audit_l2_manifest_dict(doc: Any, *, source: str = "<memory>") -> L2ManifestA
                 )
             )
 
-        # Regra teórica ARCH-G1 + ARCH-G2: TC0 / TC0_SSM_LINEAR não podem alegar resolver composição de permutação S_n (n>=5)
-        if expressivity_class in TC0_EXPRESSIVITY_CLASSES and claims_solves is True:
+        # Regra teórica ARCH-G1 + ARCH-G2: classes sub-NC1 (TC0 / TC0_SSM_LINEAR) não podem alegar resolver composição de permutação S_n (n>=5)
+        if expressivity_class in SUB_NC1_TC0_CLASSES and claims_solves is True:
             violations.append(
                 L2ManifestAuditViolation(
                     ERR_TC0_PERMUTATION_CLAIM,
@@ -873,49 +872,50 @@ def run_builtin_permutation_self_check() -> list[L2ManifestAuditViolation]:
             )
         )
 
-    # Verifica rejeição fail-closed de alegação TC0 para composição S5
-    tc0_claim_report = audit_l2_manifest_dict(
-        {
-            "schema_version": L2_MANIFEST_SCHEMA_VERSION,
-            "model_id": "self-check-tc0-model",
-            "model_version": "1.0.0",
-            "model_registry_mode": PASSIVE_RUNTIME_MODE,
-            "expressivity_class": ExpressivityClass.TC0.value,
-            "uses_external_tools": False,
-            "uses_external_memory": False,
-            "permutation_composition": {
-                "group": "S5",
-                "degree": 5,
-                "sequence_length": 2,
-                "claims_solves": True,
-                "verdict": PermutationVerdict.IN_CLASS.value,
-                "claimed_accuracy": 1.0,
-                "min_pass_accuracy": 0.95,
-                "cases": [
-                    {"case_id": "s5-1", "permutations": [p1, p2], "predicted": expected_12},
+    # Verifica rejeição fail-closed de alegações sub-NC1 (TC0 e TC0_SSM_LINEAR) para composição S5
+    for sub_nc1_class in sorted(SUB_NC1_TC0_CLASSES):
+        tc0_claim_report = audit_l2_manifest_dict(
+            {
+                "schema_version": L2_MANIFEST_SCHEMA_VERSION,
+                "model_id": f"self-check-{sub_nc1_class.lower()}-model",
+                "model_version": "1.0.0",
+                "model_registry_mode": PASSIVE_RUNTIME_MODE,
+                "expressivity_class": sub_nc1_class,
+                "uses_external_tools": False,
+                "uses_external_memory": False,
+                "permutation_composition": {
+                    "group": "S5",
+                    "degree": 5,
+                    "sequence_length": 2,
+                    "claims_solves": True,
+                    "verdict": PermutationVerdict.IN_CLASS.value,
+                    "claimed_accuracy": 1.0,
+                    "min_pass_accuracy": 0.95,
+                    "cases": [
+                        {"case_id": "s5-1", "permutations": [p1, p2], "predicted": expected_12},
+                    ],
+                },
+                "negative_benchmarks": [
+                    {
+                        "benchmark_id": "parity-long-horizon",
+                        "task_family": "regular_languages",
+                        "expected_failure_mode": "degradação fora de TC0 em comprimento arbitrário",
+                        "measured_accuracy": 0.5,
+                        "max_claimed_accuracy": 0.55,
+                        "verdict": NegativeBenchmarkVerdict.OUT_OF_CLASS.value,
+                    }
                 ],
             },
-            "negative_benchmarks": [
-                {
-                    "benchmark_id": "parity-long-horizon",
-                    "task_family": "regular_languages",
-                    "expected_failure_mode": "degradação fora de TC0 em comprimento arbitrário",
-                    "measured_accuracy": 0.5,
-                    "max_claimed_accuracy": 0.55,
-                    "verdict": NegativeBenchmarkVerdict.OUT_OF_CLASS.value,
-                }
-            ],
-        },
-        source="<self-check-tc0>",
-    )
-    if not any(v.code == ERR_TC0_PERMUTATION_CLAIM for v in tc0_claim_report.violations):
-        violations.append(
-            L2ManifestAuditViolation(
-                ERR_TC0_PERMUTATION_CLAIM,
-                "scripts/check_l2_manifest_audit.py",
-                "Autoverificação falhou: alegação TC0 para composição S5 não foi rejeitada.",
-            )
+            source=f"<self-check-{sub_nc1_class.lower()}>",
         )
+        if not any(v.code == ERR_TC0_PERMUTATION_CLAIM for v in tc0_claim_report.violations):
+            violations.append(
+                L2ManifestAuditViolation(
+                    ERR_TC0_PERMUTATION_CLAIM,
+                    "scripts/check_l2_manifest_audit.py",
+                    f"Autoverificação falhou: alegação {sub_nc1_class} para composição S5 não foi rejeitada.",
+                )
+            )
 
     return violations
 
@@ -1037,6 +1037,7 @@ __all__ = [
     "PermutationVerdict",
     "ROOT",
     "SHA256_HEX_RE",
+    "SUB_NC1_TC0_CLASSES",
     "TC0_EXPRESSIVITY_CLASSES",
     "audit_l2_manifest_dict",
     "audit_l2_manifest_file",

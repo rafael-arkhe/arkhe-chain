@@ -597,7 +597,7 @@ impl RuntimeCredentialProvider {
             ));
         }
         let exchange_url = policy.validate_url(&raw_url)?;
-        let http = build_http_client(DEFAULT_CLIENT_TIMEOUT)?;
+        let http = build_http_client(DEFAULT_CLIENT_TIMEOUT, policy.allow_loopback_http)?;
         Ok(Self::TokenExchange {
             exchange_url,
             scope: scope.into(),
@@ -1455,7 +1455,7 @@ impl ArkheRuntimeClient {
         bearer_token: Option<String>,
         timeout: Duration,
     ) -> Result<Self, RuntimeClientError> {
-        let http = build_http_client(timeout)?;
+        let http = build_http_client(timeout, RuntimeEgressPolicy::default().allow_loopback_http)?;
         Self::with_client(base_url, bearer_token, http)
     }
 
@@ -1510,7 +1510,7 @@ impl ArkheRuntimeClient {
         timeout: Duration,
         policy: RuntimeEgressPolicy,
     ) -> Result<Self, RuntimeClientError> {
-        let http = build_http_client(timeout)?;
+        let http = build_http_client(timeout, policy.allow_loopback_http)?;
         Self::with_credentials_client_and_policy(base_url, credentials, default_actor, http, policy)
     }
 
@@ -1895,11 +1895,17 @@ pub fn apply_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::Request
     req
 }
 
-fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClientError> {
+fn build_http_client(
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, RuntimeClientError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(timeout.min(Duration::from_secs(5)))
         .timeout(timeout)
+        .dns_resolver(std::sync::Arc::new(
+            arkhe_core::egress::SafeEgressResolver::new(allow_loopback),
+        ))
         .build()
         .map_err(|source| RuntimeClientError::Transport {
             url: "client-builder".into(),

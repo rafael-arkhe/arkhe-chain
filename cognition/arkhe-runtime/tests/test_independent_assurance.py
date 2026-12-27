@@ -5922,6 +5922,136 @@ def test_pretraining_promotion_arch_g1_digest_and_out_of_class_fail_closed():
     )
 
 
+def test_arch_g1_digest_rejects_mutated_scratchpad_or_external_capabilities() -> None:
+    """Teste consumidor ARCH-G1: rejeita mutação de uses_explicit_state_scratchpad ou external_capabilities no PretrainingPromotionGate.evaluate()."""
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_DIGEST_MISMATCH,
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        ExpressivityClass,
+        PretrainingArchContractError,
+        compute_arch_g1_digest,
+        validate_expressivity_class_arch_g1,
+    )
+
+    with pytest.raises(PretrainingArchContractError) as exc_scratchpad_pure:
+        validate_expressivity_class_arch_g1(
+            expressivity_class=ExpressivityClass.TC0,
+            uses_explicit_state_scratchpad=True,
+        )
+    assert exc_scratchpad_pure.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    with pytest.raises(PretrainingArchContractError) as exc_caps_pure:
+        validate_expressivity_class_arch_g1(
+            expressivity_class=ExpressivityClass.NC1,
+            external_capabilities=("python_sandbox",),
+        )
+    assert exc_caps_pure.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    base_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "web_search"),
+    )
+    reordered_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=(" WEB_SEARCH ", "python_sandbox", "web_search"),
+    )
+    assert reordered_digest == base_digest
+
+    scratchpad_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=True,
+        external_capabilities=("python_sandbox", "web_search"),
+    )
+    assert scratchpad_digest != base_digest
+
+    mutated_caps_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "shell_exec"),
+    )
+    assert mutated_caps_digest != base_digest
+
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    weights_sha256 = _hex64("a")
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("2"),
+        isoflop_forecast_id="isoflop-fc-arch-g1-caps-001",
+        f2_independent_eval_digest=_hex64("3"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("d"),
+        shard_report_digest=_hex64("b"),
+        mup_evidence_digest=_hex64("c"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("4"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("5"),
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        uses_explicit_state_scratchpad=False,
+        external_capabilities=("python_sandbox", "web_search"),
+        arch_g1_digest=base_digest,
+        permutation_composition_status="IN_CLASS",
+        permutation_composition_digest=_hex64("7"),
+        negative_boundary_digest=_hex64("8"),
+        generalization_hypothesis_digest=_hex64("9"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
+        global_agi_validated=False,
+    )
+
+    ok_decision = gate.evaluate(
+        valid_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert ok_decision.eligible is True
+
+    # Mutação de uses_explicit_state_scratchpad mantendo arch_g1_digest original -> bloqueada
+    mutated_scratchpad_bundle = replace(
+        valid_bundle,
+        uses_explicit_state_scratchpad=True,
+    )
+    scratchpad_decision = gate.evaluate(
+        mutated_scratchpad_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert scratchpad_decision.eligible is False
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in scratchpad_decision.reasons
+
+    # Mutação de external_capabilities mantendo arch_g1_digest original -> bloqueada
+    mutated_caps_bundle = replace(
+        valid_bundle,
+        external_capabilities=("python_sandbox", "web_search", "shell_exec"),
+    )
+    caps_decision = gate.evaluate(
+        mutated_caps_bundle,
+        expected_weights_sha256=weights_sha256,
+        expected_arch_g1_digest=base_digest,
+        now=1_760_000_500,
+    )
+    assert caps_decision.eligible is False
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in caps_decision.reasons
+
+
 def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_missing_negative_boundary_arch_g2() -> (
     None
 ):
@@ -6513,6 +6643,215 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
     )
     assert promo_record.model_id == stage_manifest.model_id
     assert promo_record.global_agi_validated is False
+
+
+def test_arch_g2_accepts_tc0_ssm_linear_with_honest_out_of_class_and_blocks_in_class_claim() -> (
+    None
+):
+    """Teste consumidor ARCH-G2: TC0_SSM_LINEAR aceito com OUT_OF_CLASS + benchmark negativo e bloqueado ao alegar IN_CLASS."""
+    from collections.abc import Sequence
+
+    from arkhe_runtime.agi_eval_protocol import GeneralizationGateReport
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_REQUIRED_LENGTHS,
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        S5_IDENTITY,
+        NegativeBoundaryCase,
+        PermutationCompositionSuite,
+        build_negative_boundary_report,
+        compose_s5_sequence,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g2-tc0-ssm-linear",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g2-tc0-ssm-linear-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-arch-g2-ssm-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.38,
+        confidence_interval=(1.31, 1.45),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("8")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    suite = PermutationCompositionSuite(
+        seed=2026,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        instances_per_length=16,
+        threshold=0.95,
+    )
+
+    def _stub_ssm_fails_at_16(seq: Sequence[tuple[int, ...]]) -> tuple[int, ...]:
+        if len(seq) >= 16:
+            return S5_IDENTITY
+        return compose_s5_sequence(seq)
+
+    s5_fail_report = suite.evaluate(_stub_ssm_fails_at_16)
+    assert s5_fail_report.passed is False
+    assert s5_fail_report.declared_status == PERMUTATION_STATUS_OUT_OF_CLASS
+
+    s5_pass_report = suite.evaluate(compose_s5_sequence)
+    assert s5_pass_report.passed is True
+    assert s5_pass_report.declared_status == PERMUTATION_STATUS_IN_CLASS
+
+    neg_report = build_negative_boundary_report(
+        (
+            NegativeBoundaryCase(
+                problem_class="s5_permutation_composition_L16",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=s5_fail_report.accuracy_by_length[16],
+                max_expected_accuracy=0.25,
+                confirmed_failure=True,
+            ),
+        )
+    )
+
+    arch_g2_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g2-ssm-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="ssm_mamba",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    arch_g2_gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    arch_g2_gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    arch_g2_gpai_summary = validate_gpai_training_data_provenance(
+        arch_g2_gpai_prov, arch_g2_gpai_card
+    )
+    fx_manifest_with_hyp = replace(
+        fx["manifest"],
+        generalization_hypothesis=arch_g2_gen_hyp,
+        training_data_provenance=arch_g2_gpai_prov,
+        versioned_data_card=arch_g2_gpai_card,
+    )
+    arch_g2_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+    )
+
+    honest_ssm_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx_manifest_with_hyp.artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class=EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
+        permutation_composition_digest=s5_fail_report.report_digest,
+        negative_boundary_digest=neg_report.report_digest,
+        generalization_hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=arch_g2_gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=arch_g2_gpai_summary["data_card_digest"],
+        global_agi_validated=False,
+    )
+
+    # 1. Controle positivo: TC0_SSM_LINEAR com OUT_OF_CLASS + benchmark negativo -> elegível
+    dec_honest = gate.evaluate(
+        honest_ssm_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_honest.eligible is True, f"Esperado elegível, razões: {dec_honest.reasons}"
+    assert dec_honest.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    # 2. Controle negativo: TC0_SSM_LINEAR alegando IN_CLASS (mesmo com relatório S5 passando) -> bloqueado fail-closed
+    in_class_claim_bundle = replace(
+        honest_ssm_bundle,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=s5_pass_report.report_digest,
+    )
+    dec_in_class = gate.evaluate(
+        in_class_claim_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_pass_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_in_class.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_in_class.reasons
+
+    # 3. Controle negativo sem relatório S5 anexo: TC0_SSM_LINEAR declarando IN_CLASS -> bloqueado fail-closed
+    dec_in_class_no_report = gate.evaluate(
+        in_class_claim_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_in_class_no_report.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_in_class_no_report.reasons
 
 
 def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
