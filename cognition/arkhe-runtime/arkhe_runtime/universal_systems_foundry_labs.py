@@ -19,8 +19,10 @@ validadas por `Compatible(A, B)` sob `ExecutionBroker` + `PolicyEngine`:
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
+import stat
 import struct
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -854,19 +856,143 @@ class IsolatedFileSystemLab:
           `UsfFilesystemSecurityError(..., reason_code="JOURNAL_CORRUPTED")`.
         - Retorna `[]` quando `.usf_journal.jsonl` ainda não existe.
         """
-        raise NotImplementedError("Contrato _read_journal_entries aguardando implementação.")
+        if os.path.islink(self.root_dir):
+            raise UsfFilesystemSecurityError(
+                "Diretório raiz do LAB-12 não pode ser symlink.",
+                reason_code="SYMLINK_FORBIDDEN",
+            )
+        if os.path.islink(self._journal_path):
+            raise UsfFilesystemSecurityError(
+                f"Symlink estritamente rejeitado no journal do LAB-12: {self._journal_path}",
+                reason_code="SYMLINK_FORBIDDEN",
+            )
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(self._journal_path, flags)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise UsfFilesystemSecurityError(
+                    f"Symlink estritamente rejeitado no journal do LAB-12: {self._journal_path}",
+                    reason_code="SYMLINK_FORBIDDEN",
+                ) from exc
+            raise UsfFilesystemSecurityError(
+                f"Falha ao abrir journal do LAB-12: {exc}",
+                reason_code="JOURNAL_CORRUPTED",
+            ) from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise UsfFilesystemSecurityError(
+                    f"Journal do LAB-12 deve ser arquivo regular: {self._journal_path}",
+                    reason_code="SYMLINK_FORBIDDEN",
+                )
+        except BaseException:
+            os.close(fd)
+            raise
+
+        def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            obj: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise UsfFilesystemSecurityError(
+                        f"Chave JSON duplicada no journal do LAB-12: {key!r}",
+                        reason_code="JOURNAL_CORRUPTED",
+                    )
+                obj[key] = value
+            return obj
+
+        def _reject_non_finite_constant(token: str) -> Any:
+            raise UsfFilesystemSecurityError(
+                f"Constante JSON não-finita proibida no journal do LAB-12: {token!r}",
+                reason_code="JOURNAL_CORRUPTED",
+            )
+
+        entries: list[dict[str, Any]] = []
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            try:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(
+                            line,
+                            object_pairs_hook=_reject_duplicate_keys,
+                            parse_constant=_reject_non_finite_constant,
+                        )
+                    except UsfFilesystemSecurityError:
+                        raise
+                    except (json.JSONDecodeError, ValueError) as exc:
+                        raise UsfFilesystemSecurityError(
+                            f"JSON inválido no journal do LAB-12 (linha {line_no}): {exc}",
+                            reason_code="JOURNAL_CORRUPTED",
+                        ) from exc
+
+                    if not isinstance(parsed, dict):
+                        raise UsfFilesystemSecurityError(
+                            f"Entrada de journal deve ser objeto JSON (linha {line_no}).",
+                            reason_code="JOURNAL_CORRUPTED",
+                        )
+
+                    phase = parsed.get("phase")
+                    if phase == "PREPARE":
+                        expected_keys = self._PREPARE_JOURNAL_KEYS
+                    elif phase == "COMMIT":
+                        expected_keys = self._COMMIT_JOURNAL_KEYS
+                    else:
+                        raise UsfFilesystemSecurityError(
+                            f"Fase desconhecida no journal do LAB-12 (linha {line_no}): {phase!r}",
+                            reason_code="JOURNAL_CORRUPTED",
+                        )
+
+                    if frozenset(parsed.keys()) != expected_keys:
+                        raise UsfFilesystemSecurityError(
+                            f"Esquema de entrada inválido no journal do LAB-12 (linha {line_no}).",
+                            reason_code="JOURNAL_CORRUPTED",
+                        )
+
+                    seq = parsed["seq"]
+                    if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
+                        raise UsfFilesystemSecurityError(
+                            f"Sequência inválida no journal do LAB-12 (linha {line_no}): {seq!r}",
+                            reason_code="JOURNAL_CORRUPTED",
+                        )
+
+                    rel_path = parsed["rel_path"]
+                    sha256 = parsed["sha256"]
+                    if not isinstance(rel_path, str) or not rel_path:
+                        raise UsfFilesystemSecurityError(
+                            f"rel_path inválido no journal do LAB-12 (linha {line_no}).",
+                            reason_code="JOURNAL_CORRUPTED",
+                        )
+                    if not isinstance(sha256, str) or not sha256:
+                        raise UsfFilesystemSecurityError(
+                            f"sha256 inválido no journal do LAB-12 (linha {line_no}).",
+                            reason_code="JOURNAL_CORRUPTED",
+                        )
+                    if phase == "PREPARE" and not isinstance(parsed["payload_b64"], str):
+                        raise UsfFilesystemSecurityError(
+                            f"payload_b64 inválido no journal do LAB-12 (linha {line_no}).",
+                            reason_code="JOURNAL_CORRUPTED",
+                        )
+
+                    entries.append(parsed)
+            except UnicodeDecodeError as exc:
+                raise UsfFilesystemSecurityError(
+                    f"Codificação UTF-8 inválida no journal do LAB-12: {exc}",
+                    reason_code="JOURNAL_CORRUPTED",
+                ) from exc
+
+        return entries
 
     def _load_last_seq(self) -> int:
-        if not self._journal_path.exists():
-            return 0
         last = 0
-        with self._journal_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                entry = json.loads(line)
-                last = max(last, int(entry.get("seq", 0)))
+        for entry in self._read_journal_entries():
+            last = max(last, entry["seq"])
         return last
 
     def _validate_confined_relative_path(self, rel_path: str) -> Path:
@@ -1049,7 +1175,8 @@ class IsolatedFileSystemLab:
             path.unlink()
             cleaned_temps.append(rel)
 
-        if not self._journal_path.exists():
+        entries = self._read_journal_entries()
+        if not entries:
             return FsRecoveryReport(
                 committed_files=(),
                 restored_files=(),
@@ -1061,35 +1188,36 @@ class IsolatedFileSystemLab:
         committed_latest_by_path: dict[str, tuple[int, str, bytes]] = {}
         committed_seqs: set[int] = set()
 
-        with self._journal_path.open("r", encoding="utf-8") as fh:
-            for raw_line in fh:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                entry = json.loads(line)
-                phase = entry["phase"]
-                seq = int(entry["seq"])
-                if phase == "PREPARE":
-                    prepared[seq] = entry
-                elif phase == "COMMIT":
-                    prep = prepared.get(seq)
-                    if (
-                        prep is None
-                        or prep["sha256"] != entry["sha256"]
-                        or prep["rel_path"] != entry["rel_path"]
-                    ):
-                        raise UsfFilesystemSecurityError(
-                            f"Journal inconsistente no seq={seq}.",
-                            reason_code="JOURNAL_CORRUPTED",
-                        )
-                    payload = base64.b64decode(prep["payload_b64"].encode("ascii"))
-                    if sha256_bytes(payload) != entry["sha256"]:
-                        raise UsfFilesystemSecurityError(
-                            f"Digest corrompido no journal seq={seq}.",
-                            reason_code="JOURNAL_CORRUPTED",
-                        )
-                    committed_seqs.add(seq)
-                    committed_latest_by_path[entry["rel_path"]] = (seq, entry["sha256"], payload)
+        for entry in entries:
+            phase = entry["phase"]
+            seq = entry["seq"]
+            if phase == "PREPARE":
+                prepared[seq] = entry
+            elif phase == "COMMIT":
+                prep = prepared.get(seq)
+                if (
+                    prep is None
+                    or prep["sha256"] != entry["sha256"]
+                    or prep["rel_path"] != entry["rel_path"]
+                ):
+                    raise UsfFilesystemSecurityError(
+                        f"Journal inconsistente no seq={seq}.",
+                        reason_code="JOURNAL_CORRUPTED",
+                    )
+                try:
+                    payload = base64.b64decode(prep["payload_b64"].encode("ascii"), validate=True)
+                except (ValueError, UnicodeEncodeError) as exc:
+                    raise UsfFilesystemSecurityError(
+                        f"Payload base64 inválido no journal seq={seq}.",
+                        reason_code="JOURNAL_CORRUPTED",
+                    ) from exc
+                if sha256_bytes(payload) != entry["sha256"]:
+                    raise UsfFilesystemSecurityError(
+                        f"Digest corrompido no journal seq={seq}.",
+                        reason_code="JOURNAL_CORRUPTED",
+                    )
+                committed_seqs.add(seq)
+                committed_latest_by_path[entry["rel_path"]] = (seq, entry["sha256"], payload)
 
         uncommitted_ignored = len(set(prepared.keys()) - committed_seqs)
         restored_files: list[str] = []
