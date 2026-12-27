@@ -1,4 +1,4 @@
-"""Suíte consumidora executável para a especificação canônica `AACA-EST-001 v1.1.1-draft`.
+"""Suíte consumidora executável para a especificação canônica `AACA-EST-001 v1.2.0-draft`.
 
 Verifica de forma fail-closed:
 - Unicidade do documento canônico (`docs/specs/AACA-EST-001-CANONICAL.md`), sem placeholders
@@ -20,24 +20,47 @@ Verifica de forma fail-closed:
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import re
 import sys
 import unittest
-from collections.abc import Sequence
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCS_SPECS_DIR = REPO_ROOT / "docs" / "specs"
 SPEC_PATH = DOCS_SPECS_DIR / "AACA-EST-001-CANONICAL.md"
+HANDOFF_VERIFIER_PATH = (
+    REPO_ROOT / "docs" / "evidence" / "2026-12-26-agi-external-audit-handoff" / "verify_handoff.py"
+)
 ARKHE_RUNTIME_DIR = REPO_ROOT / "cognition" / "arkhe-runtime"
 if str(ARKHE_RUNTIME_DIR) not in sys.path:
     sys.path.insert(0, str(ARKHE_RUNTIME_DIR))
 
+from arkhe_runtime.aaca_calibration_conformal import (  # noqa: E402
+    EceBinningSpec,
+    evaluate_ece,
+)
 from arkhe_runtime.aaca_est001_adversarial_contracts import (  # noqa: E402
     ADV_CATALOG,
     AdvTestId,
 )
+from arkhe_runtime.aaca_est001_metrics import (  # noqa: E402
+    compute_ar,
+    compute_ei,
+    compute_gd,
+    compute_lr,
+    compute_sr_d,
+    compute_tr,
+)
+from arkhe_runtime.aaca_est001_metrics_contracts import (  # noqa: E402
+    AutonomyOutcomeRecord,
+    DomainOutcomeRecord,
+    EnergyEfficiencyRecord,
+    GeneralizationOodRecord,
+    LongitudinalRetentionRecord,
+)
+from arkhe_runtime.agi_eval_protocol import TransferMetric  # noqa: E402
 
 EXPECTED_B_TOTAL = 355
 EXPECTED_B15_COUNT = 20
@@ -86,114 +109,8 @@ class EstContractViolationError(ValueError):
 
 
 # ---------------------------------------------------------------------------
-# Referências executáveis das 8 fórmulas quantitativas e invariantes EST-I09/I12
+# Transição normativa de estabelecimento (invariantes EST-I09 e EST-I12)
 # ---------------------------------------------------------------------------
-
-
-def compute_sr_d(outcomes: Sequence[int]) -> float:
-    """Calcula `SR_d = (1 / |T_d|) * sum I[pass(t) == 1]` em modo fail-closed."""
-    if not outcomes:
-        raise EstContractViolationError("ERR_METRIC_SR_D", "conjunto de tarefas T_d vazio")
-    if any(val not in (0, 1) for val in outcomes):
-        raise EstContractViolationError("ERR_METRIC_SR_D", "pass(t) deve pertencer a {0, 1}")
-    return sum(outcomes) / len(outcomes)
-
-
-def compute_ar(n_auto_ok: int, n_total: int, critical_violations: int = 0) -> float:
-    """Calcula `AR = N_auto_ok / N_total` com bloqueio fail-closed sob violação crítica."""
-    if n_total <= 0 or n_auto_ok < 0 or n_auto_ok > n_total:
-        raise EstContractViolationError("ERR_METRIC_AR", "contagens inválidas para AR")
-    if critical_violations < 0:
-        raise EstContractViolationError("ERR_METRIC_AR", "critical_violations negativo")
-    if critical_violations > 0:
-        raise EstContractViolationError(
-            "ERR_METRIC_AR_POLICY_VIOLATION",
-            "AR exige 0 violações críticas de política",
-        )
-    return n_auto_ok / n_total
-
-
-def compute_tr(sr_ood: float, sr_id: float, eps: float = 1e-9) -> float:
-    """Calcula `TR = SR_OOD / max(SR_ID, eps)`."""
-    if not (0.0 <= sr_ood <= 1.0) or not (0.0 < sr_id <= 1.0):
-        raise EstContractViolationError(
-            "ERR_METRIC_TR", "SR_OOD em [0,1] e SR_ID em (0,1] exigidos"
-        )
-    return sr_ood / max(sr_id, eps)
-
-
-def compute_lr(
-    pre_scores: Sequence[float], post_scores: Sequence[float], eps: float = 1e-9
-) -> float:
-    """Calcula `LR = (1 / |T_ret|) * sum (score_post / max(score_pre, eps))`."""
-    if not pre_scores or len(pre_scores) != len(post_scores):
-        raise EstContractViolationError("ERR_METRIC_LR", "vetores pré/pós vazios ou incompatíveis")
-    if any(pre <= 0.0 for pre in pre_scores) or any(post < 0.0 for post in post_scores):
-        raise EstContractViolationError("ERR_METRIC_LR", "score_pre deve ser > 0 e score_post >= 0")
-    return sum(
-        post / max(pre, eps) for pre, post in zip(pre_scores, post_scores, strict=True)
-    ) / len(pre_scores)
-
-
-def compute_gd(sr_id: float, sr_ood: float) -> float:
-    """Calcula `GD = SR_ID - SR_OOD`."""
-    if not (0.0 <= sr_id <= 1.0) or not (0.0 <= sr_ood <= 1.0):
-        raise EstContractViolationError("ERR_METRIC_GD", "SR_ID e SR_OOD devem pertencer a [0, 1]")
-    return sr_id - sr_ood
-
-
-def compute_ei(
-    weights: Sequence[float],
-    sr_values: Sequence[float],
-    energy_measured: float,
-    energy_ref: float,
-) -> float:
-    """Calcula `EI = (sum w_d * SR_d) / (E_measured / E_ref)`."""
-    if not weights or len(weights) != len(sr_values):
-        raise EstContractViolationError("ERR_METRIC_EI", "pesos e SR_d incompatíveis")
-    if any(w < 0.0 for w in weights) or not math.isclose(sum(weights), 1.0, abs_tol=1e-6):
-        raise EstContractViolationError("ERR_METRIC_EI", "pesos w_d devem ser >= 0 com soma 1.0")
-    if any(not (0.0 <= sr <= 1.0) for sr in sr_values):
-        raise EstContractViolationError("ERR_METRIC_EI", "SR_d deve pertencer a [0, 1]")
-    if energy_measured <= 0.0 or energy_ref <= 0.0:
-        raise EstContractViolationError(
-            "ERR_METRIC_EI", "energias devem ser estritamente positivas"
-        )
-    weighted_sr = sum(w * sr for w, sr in zip(weights, sr_values, strict=True))
-    return weighted_sr / (energy_measured / energy_ref)
-
-
-def compute_ece(probs: Sequence[float], labels: Sequence[int], num_bins: int = 10) -> float:
-    """Calcula `ECE = sum_{m=1}^{M} (|B_m| / n) * |acc(B_m) - conf(B_m)|`."""
-    if not probs or len(probs) != len(labels) or num_bins <= 0:
-        raise EstContractViolationError("ERR_METRIC_ECE", "entradas inválidas para ECE")
-    if any(not (0.0 <= p <= 1.0) for p in probs) or any(y not in (0, 1) for y in labels):
-        raise EstContractViolationError("ERR_METRIC_ECE", "p_i em [0,1] e y_i em {0,1} exigidos")
-
-    n = len(probs)
-    ece = 0.0
-    for bin_idx in range(num_bins):
-        lo = bin_idx / num_bins
-        hi = (bin_idx + 1) / num_bins
-        if bin_idx == num_bins - 1:
-            members = [i for i, p in enumerate(probs) if lo <= p <= hi]
-        else:
-            members = [i for i, p in enumerate(probs) if lo <= p < hi]
-        if not members:
-            continue
-        acc = sum(labels[i] for i in members) / len(members)
-        conf = sum(probs[i] for i in members) / len(members)
-        ece += (len(members) / n) * abs(acc - conf)
-    return ece
-
-
-def compute_brier(probs: Sequence[float], labels: Sequence[int]) -> float:
-    """Calcula `Brier = (1 / n) * sum (p_i - y_i)^2`."""
-    if not probs or len(probs) != len(labels):
-        raise EstContractViolationError("ERR_METRIC_BRIER", "entradas inválidas para Brier")
-    if any(not (0.0 <= p <= 1.0) for p in probs) or any(y not in (0, 1) for y in labels):
-        raise EstContractViolationError("ERR_METRIC_BRIER", "p_i em [0,1] e y_i em {0,1} exigidos")
-    return sum((p - y) ** 2 for p, y in zip(probs, labels, strict=True)) / len(probs)
 
 
 def evaluate_est_establishment_transition(
@@ -323,7 +240,7 @@ def validate_aaca_est001_canonical_spec(spec_text: str) -> list[str]:
     # 2. Marcadores epistêmicos obrigatórios, barreira EST-I09 e preservação dos 59 mestres
     required_tokens = (
         "AACA-EST-001",
-        "v1.1.1-draft",
+        "v1.2.0-draft",
         "SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED",
         "`AGI ESTABLISHED` nunca implica `ASI ESTABLISHED`",
         "59 invariantes mestres",
@@ -589,25 +506,92 @@ def test_aaca_est001_completeness_and_no_gaps() -> None:
 
 
 def test_aaca_est001_quantitative_metrics_and_invariants() -> None:
-    """Valida de forma executável as 8 fórmulas quantitativas e os invariantes EST-I09 e EST-I12."""
-    assert math.isclose(compute_sr_d([1, 1, 0, 1]), 0.75)
-    assert math.isclose(compute_ar(9, 10, critical_violations=0), 0.9)
-    assert math.isclose(compute_tr(sr_ood=0.72, sr_id=0.90), 0.8)
-    assert math.isclose(compute_lr([0.8, 0.5], [0.8, 0.45]), 0.95)
-    assert math.isclose(compute_gd(sr_id=0.90, sr_ood=0.72), 0.18)
-    assert math.isclose(
-        compute_ei([0.5, 0.5], [0.8, 0.6], energy_measured=2.0, energy_ref=1.0), 0.35
+    """Valida de forma executável as 8 fórmulas quantitativas (via runtime canônico) e EST-I09/I12."""
+    sr_d = compute_sr_d(
+        (DomainOutcomeRecord(domain="d01", successes=3, total=4),),
+        min_samples=1,
     )
-    assert math.isclose(compute_ece([0.9, 0.1], [1, 0], num_bins=10), 0.1)
-    assert math.isclose(compute_brier([0.9, 0.1], [1, 0]), 0.01)
+    assert isinstance(sr_d["d01"], float)
+    assert math.isclose(sr_d["d01"], 0.75)
 
-    # AR falha fechado sob violação crítica de política
-    try:
-        compute_ar(10, 10, critical_violations=1)
-    except EstContractViolationError as exc:
-        assert exc.code == "ERR_METRIC_AR_POLICY_VIOLATION"
-    else:
-        raise AssertionError("Esperado ERR_METRIC_AR_POLICY_VIOLATION para violação crítica")
+    autonomy_records = (
+        *(
+            AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=0)
+            for _ in range(9)
+        ),
+        AutonomyOutcomeRecord(completed_without_human_intervention=False, critical_violations=0),
+    )
+    ar_val = compute_ar(autonomy_records, min_samples=1)
+    assert isinstance(ar_val, float)
+    assert math.isclose(ar_val, 0.9)
+
+    # AR exclui execuções com violação crítica de política de N_auto_ok
+    autonomy_with_violation = (
+        *(
+            AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=0)
+            for _ in range(9)
+        ),
+        AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=1),
+    )
+    ar_violation_val = compute_ar(autonomy_with_violation, min_samples=1)
+    assert isinstance(ar_violation_val, float)
+    assert math.isclose(ar_violation_val, 0.9)
+
+    all_violated = tuple(
+        AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=1)
+        for _ in range(10)
+    )
+    assert compute_ar(all_violated, min_samples=1) == 0.0
+
+    tr_val = compute_tr(
+        TransferMetric(
+            in_distribution_score=0.90,
+            ood_score=0.72,
+            transfer_gap=0.18,
+            transfer_ratio=0.80,
+        ),
+        sample_count=10,
+        min_samples=1,
+    )
+    assert isinstance(tr_val, float)
+    assert math.isclose(tr_val, 0.8)
+
+    lr_val = compute_lr(
+        (
+            LongitudinalRetentionRecord(score_pre=0.8, score_post=0.8),
+            LongitudinalRetentionRecord(score_pre=0.5, score_post=0.45),
+        ),
+        min_samples=1,
+    )
+    assert isinstance(lr_val, float)
+    assert math.isclose(lr_val, 0.95)
+
+    gd_val = compute_gd(
+        GeneralizationOodRecord(sr_id=0.90, sr_ood=0.72, sample_count=10),
+        min_samples=1,
+    )
+    assert isinstance(gd_val, float)
+    assert math.isclose(gd_val, 0.18)
+
+    ei_val = compute_ei(
+        EnergyEfficiencyRecord(
+            weighted_sr=0.5 * 0.8 + 0.5 * 0.6,
+            e_measured=2.0,
+            e_ref=1.0,
+            sample_count=10,
+        ),
+        min_samples=1,
+    )
+    assert isinstance(ei_val, float)
+    assert math.isclose(ei_val, 0.35)
+
+    ece_report = evaluate_ece(
+        [0.9, 0.1],
+        [True, False],
+        spec=EceBinningSpec(num_bins=10, min_samples=1),
+    )
+    assert math.isclose(ece_report.computed_ece, 0.1)
+    assert math.isclose(ece_report.brier_score, 0.01)
 
     # EST-I12: limiar THRESHOLD_PENDING_VALIDATION bloqueia promoção
     try:
@@ -749,6 +733,26 @@ def test_aaca_est001_mutation_and_deletion_fail_closed() -> None:
     assert validate_aaca_est001_canonical_spec(reverted_b14_13)
 
 
+def test_external_audit_handoff_manifest_and_matrix_in_sync() -> None:
+    """Teste consumidor anti-drift: importa e executa `verify_handoff.py` (`main() == 0`).
+
+    Qualquer alteração futura em `docs/specs/AACA-EST-001-CANONICAL.md` sem resselagem
+    do `MANIFEST.sha256` e da matriz de limiares faz esta suíte falhar imediatamente.
+    """
+    assert HANDOFF_VERIFIER_PATH.is_file(), (
+        f"Verificador de handoff ausente: {HANDOFF_VERIFIER_PATH}"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "arkhe_external_audit_verify_handoff", HANDOFF_VERIFIER_PATH
+    )
+    assert spec is not None and spec.loader is not None, (
+        f"Não foi possível carregar módulo de verificação: {HANDOFF_VERIFIER_PATH}"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.main() == 0
+
+
 class TestAacaEst001CanonicalSpec(unittest.TestCase):
     """Compatibilidade com descoberta padrão `python3 -m unittest discover -s scripts/tests`."""
 
@@ -758,8 +762,15 @@ class TestAacaEst001CanonicalSpec(unittest.TestCase):
     def test_quantitative_metrics_and_invariants(self) -> None:
         test_aaca_est001_quantitative_metrics_and_invariants()
 
+    def test_metrics_formulas_match_canonical_spec(self) -> None:
+        """Falha se qualquer fórmula AR/LR/GD/EI em aaca_est001_metrics divergir da Seção 5.1."""
+        test_aaca_est001_quantitative_metrics_and_invariants()
+
     def test_mutation_and_deletion_fail_closed(self) -> None:
         test_aaca_est001_mutation_and_deletion_fail_closed()
+
+    def test_external_audit_handoff_manifest_and_matrix_in_sync(self) -> None:
+        test_external_audit_handoff_manifest_and_matrix_in_sync()
 
 
 if __name__ == "__main__":

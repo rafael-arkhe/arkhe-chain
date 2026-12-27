@@ -371,6 +371,81 @@ def test_check_solana_anchor_marks_i5_fail_on_blocked_ssrf_url() -> None:
 
 
 @pytest.mark.parametrize(
+    "bad_payload",
+    [
+        '{"score": NaN}',
+        '{"score": Infinity}',
+        '{"score": -Infinity}',
+        '{"a": 1, "a": 2}',
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        b'{"score": NaN}',
+        b'{"a": 1, "a": 2}',
+        b"\xff\xfe",
+    ],
+)
+def test_strict_json_loads_rejects_non_finite_duplicates_and_invalid_utf8(
+    bad_payload: str | bytes,
+) -> None:
+    """strict_json_loads deve rejeitar NaN/Infinity, chaves duplicadas (brutas/NFC) e UTF-8 inválido."""
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        egress.strict_json_loads(bad_payload)
+
+
+def test_strict_json_loads_accepts_valid_str_and_bytes() -> None:
+    """strict_json_loads aceita JSON válido em str e bytes."""
+    assert egress.strict_json_loads('{"ok": true, "n": 42}') == {"ok": True, "n": 42}
+    assert egress.strict_json_loads(b'{"caf\xc3\xa9": 1}') == {"caf\u00e9": 1}
+
+
+@pytest.mark.parametrize(
+    "bad_body",
+    [
+        b'{"jsonrpc":"2.0","id":1,"result":{"slot":NaN}}',
+        b'{"jsonrpc":"2.0","id":1,"result":{"slot":Infinity}}',
+        b'{"jsonrpc":"2.0","id":1,"result":{"slot":-Infinity}}',
+        b'{"jsonrpc":"2.0","id":1,"result":{"slot":1,"slot":2}}',
+        b'{"jsonrpc":"2.0","id":1,"result":{"caf\\u00e9":1,"cafe\\u0301":2}}',
+    ],
+)
+def test_guarded_post_json_rejects_nan_infinity_and_duplicate_keys(
+    bad_body: bytes,
+) -> None:
+    """guarded_post_json deve falhar fechado quando a resposta HTTP traz NaN/Infinity ou chave duplicada."""
+    fake_session = SimpleNamespace(
+        request=lambda *_args, **_kwargs: _FakeResponse(status_code=200, chunks=[bad_body])
+    )
+    with pytest.raises(egress.EgressBlockedError, match="FAIL_CLOSED"):
+        egress.guarded_post_json(
+            "https://api.mainnet-beta.solana.com",
+            {"jsonrpc": "2.0", "id": 1, "method": "getSlot"},
+            session=fake_session,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_ledger_json",
+    [
+        b'{"schema_version":"1.1","score":NaN}',
+        b'{"schema_version":"1.1","score":Infinity}',
+        b'{"schema_version":"1.1","score":-Infinity}',
+        b'{"schema_version":"1.1","caf\\u00e9":1,"cafe\\u0301":2}',
+    ],
+)
+def test_parse_and_validate_rejects_f01_non_finite_and_nfc_collisions(
+    bad_ledger_json: bytes,
+) -> None:
+    """parse_and_validate deve rejeitar NaN/Infinity e colisões de chaves pós-NFC em modo fail-closed."""
+    result = arkhe_preflight.PreflightResult()
+    raw, ledger = arkhe_preflight.parse_and_validate(bad_ledger_json, result)
+    assert raw is None
+    assert ledger is None
+    parse_checks = [c for c in result.checks if c.id == "PARSE"]
+    assert len(parse_checks) == 1
+    assert parse_checks[0].result == arkhe_preflight.FAIL
+    assert "FAIL_CLOSED" in parse_checks[0].detail
+
+
+@pytest.mark.parametrize(
     "non_finite_token",
     ["NaN", "Infinity", "-Infinity"],
 )
@@ -389,6 +464,7 @@ def test_parse_and_validate_rejects_non_finite_json_constants_as_parse_failure(
     assert len(parse_checks) == 1
     assert parse_checks[0].result == arkhe_preflight.FAIL
     assert "FAIL_CLOSED" in parse_checks[0].detail
+    assert non_finite_token in parse_checks[0].detail
 
 
 def test_parse_and_validate_rejects_post_nfc_duplicate_keys_as_parse_failure() -> None:
@@ -410,13 +486,18 @@ def test_parse_and_validate_rejects_post_nfc_duplicate_keys_as_parse_failure() -
 
 
 @pytest.mark.parametrize(
-    "bad_float",
-    [float("nan"), float("inf"), float("-inf")],
+    "bad_obj",
+    [
+        {"value": float("nan")},
+        {"value": float("inf")},
+        {"value": float("-inf")},
+        {"nested": [1, {"value": float("nan")}]},
+    ],
 )
-def test_canonical_sha256_rejects_non_finite_floats(bad_float: float) -> None:
+def test_canonical_sha256_rejects_non_finite_floats(bad_obj: dict[str, object]) -> None:
     """canonical_sha256 deve rejeitar NaN/Infinity/-Infinity com ValueError (AACA/F0.1)."""
     with pytest.raises(ValueError):
-        arkhe_preflight.canonical_sha256({"value": bad_float})
+        arkhe_preflight.canonical_sha256(bad_obj)
 
 
 def test_canonical_sha256_produces_identical_digest_for_nfc_and_nfd() -> None:
@@ -435,6 +516,28 @@ def test_canonical_sha256_produces_identical_digest_for_nfc_and_nfd() -> None:
     assert arkhe_preflight.canonical_sha256(obj_nfc) == arkhe_preflight.canonical_sha256(obj_nfd)
 
 
+def test_canonical_sha256_nfc_nfd_parity_and_rejects_non_finite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """canonical_sha256 deve produzir digest idêntico para NFC/NFD e rejeitar NaN/Infinity e colisão NFC."""
+    nfc_obj = {"caf\u00e9": "a\u00e7\u00e3o", "nested": [{"\u00e9": "\u00f4"}]}
+    nfd_obj = {"cafe\u0301": "ac\u0327a\u0303o", "nested": [{"e\u0301": "o\u0302"}]}
+
+    # Testa no caminho padrão e também com fallback stdlib (`rfc8785=None`).
+    assert arkhe_preflight.canonical_sha256(nfc_obj) == arkhe_preflight.canonical_sha256(nfd_obj)
+
+    monkeypatch.setattr(arkhe_preflight, "rfc8785", None)
+    assert arkhe_preflight.canonical_sha256(nfc_obj) == arkhe_preflight.canonical_sha256(nfd_obj)
+    assert arkhe_preflight.canonical_bytes(nfc_obj) == arkhe_preflight.canonical_bytes(nfd_obj)
+
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            arkhe_preflight.canonical_sha256({"metric": bad_float})
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        arkhe_preflight.canonical_sha256({"caf\u00e9": 1, "cafe\u0301": 2})
+
+
 @pytest.mark.parametrize(
     "malicious_body",
     [
@@ -442,6 +545,11 @@ def test_canonical_sha256_produces_identical_digest_for_nfc_and_nfd() -> None:
         b'{"jsonrpc":"2.0","id":1,"result":{"slot":NaN}}',
         b'{"jsonrpc":"2.0","id":1,"result":{"slot":Infinity}}',
         b'{"jsonrpc":"2.0","id":1,"result":{"slot":-Infinity}}',
+        (
+            '{"jsonrpc":"2.0","id":1,'
+            f'"{unicodedata.normalize("NFC", "café")}":1,'
+            f'"{unicodedata.normalize("NFD", "café")}":2}}'
+        ).encode(),
     ],
 )
 def test_guarded_post_json_fails_closed_on_duplicate_keys_or_non_finite_constants(
@@ -452,9 +560,25 @@ def test_guarded_post_json_fails_closed_on_duplicate_keys_or_non_finite_constant
         request=lambda *_args, **_kwargs: _FakeResponse(status_code=200, chunks=[malicious_body])
     )
 
-    with pytest.raises((egress.EgressBlockedError, ValueError)):
+    with pytest.raises(egress.EgressBlockedError):
         egress.guarded_post_json(
             "https://api.mainnet-beta.solana.com",
             {"jsonrpc": "2.0", "id": 1, "method": "getTransaction", "params": []},
             session=session,
         )
+
+
+def test_load_preflight_version_rejects_duplicate_keys_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """load_preflight_version deve rejeitar version.json com chave duplicada e usar fallback seguro."""
+    fake_script = tmp_path / "arkhe_preflight.py"
+    fake_script.write_text("# stub\n", encoding="utf-8")
+    (tmp_path / "version.json").write_text(
+        '{"version":"99","version":"100"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(arkhe_preflight, "__file__", str(fake_script))
+
+    assert arkhe_preflight.load_preflight_version() == arkhe_preflight.DEFAULT_PREFLIGHT_VERSION

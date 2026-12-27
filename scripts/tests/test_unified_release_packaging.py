@@ -266,6 +266,7 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         )
 
     def test_precommit_hook_tracks_every_manifest_artifact_path(self) -> None:
+        """Falha se qualquer caminho do manifesto ou de INTERFACE_SPECS escapar do hook pre-commit."""
         hook_fields = _load_precommit_hook_fields(PRECOMMIT_HOOK_ID)
         self.assertIsNotNone(
             hook_fields,
@@ -278,7 +279,7 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             files_regex,
             msg=(
                 f"Hook `{PRECOMMIT_HOOK_ID}` deve definir `files:` cobrindo "
-                f"`{RELEASE_MANIFEST_REL}` e todos os artefatos referenciados no manifesto."
+                f"`{RELEASE_MANIFEST_REL}`, os scripts de contrato e todos os artefatos."
             ),
         )
         assert files_regex is not None
@@ -307,17 +308,21 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
         spec_paths: set[str] = set()
         for spec in unified.INTERFACE_SPECS:
-            for rel_path in spec.get("build_paths", []):
-                spec_paths.add(rel_path)
-            for _art_id, rel_path, _kind in spec.get("artifacts", []):
-                spec_paths.add(rel_path)
+            for rel_path in spec.get("build_paths", ()):
+                if isinstance(rel_path, str) and rel_path:
+                    spec_paths.add(rel_path)
+            for _art_id, rel_path, _kind in spec.get("artifacts", ()):
+                if isinstance(rel_path, str) and rel_path:
+                    spec_paths.add(rel_path)
 
         self.assertEqual(
             manifest_paths,
             spec_paths,
             msg=(
                 "Divergência de caminhos entre `config/release-manifest.json` e "
-                "`scripts/unified_release_packaging.py::INTERFACE_SPECS`."
+                "`scripts/unified_release_packaging.py::INTERFACE_SPECS`: "
+                f"somente_manifesto={sorted(manifest_paths - spec_paths)}, "
+                f"somente_specs={sorted(spec_paths - manifest_paths)}"
             ),
         )
 
@@ -340,6 +345,22 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
                 f"{uncovered}"
             ),
         )
+
+        # Controle negativo (fail-closed): remover um caminho rastreado do regex deve ser detectado.
+        sample_path = "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml"
+        self.assertIn(sample_path, watched_paths)
+        mutated_regex = files_regex.replace(
+            r"packaging/core/crates/arkhe-provenance-mcp/Cargo\.toml|", ""
+        )
+        self.assertNotEqual(
+            mutated_regex,
+            files_regex,
+            msg="Caminho de controle esperado ausente no regex `files:` do hook pre-commit.",
+        )
+        mutated_uncovered = sorted(
+            path for path in watched_paths if re.compile(mutated_regex).search(path) is None
+        )
+        self.assertIn(sample_path, mutated_uncovered)
 
 
 if __name__ == "__main__":

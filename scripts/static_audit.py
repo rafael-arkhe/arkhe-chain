@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import re
 from collections.abc import Sequence
 from pathlib import Path
-import re
 
 COGNITION_CRATES: tuple[str, ...] = (
     "arkhe-perception",
@@ -26,10 +26,13 @@ EXCLUDED_RUST_DIRS: frozenset[str] = frozenset(
     {".git", "target", "node_modules", "vendor", "tests", "benches", "examples"}
 )
 
-# Catálogo congelado de arquivos legados pré-existentes fora do escopo da migração inicial.
-# Novos clientes HTTP de produção NÃO podem entrar aqui; os 4 clientes migrados
+# Catálogo congelado de arquivos legados pré-existentes fora do escopo da migração.
+# Novos clientes HTTP de produção NÃO podem entrar aqui; os clientes migrados
 # (`arkhe-custody/src/service.rs`, `arkhe-anchor-gateway/src/witness.rs`,
-# `arkhe-ritual/src/anchor_gateway.rs`, `arkhe-p2p/src/transport.rs`) são estritamente proibidos.
+# `arkhe-ritual/src/anchor_gateway.rs`, `arkhe-p2p/src/transport.rs`,
+# `arkhe-runtime-client/src/http_egress.rs`, `arkhe-runtime-client/src/lib.rs`,
+# `arkhe-provenance-mcp/src/billing_stripe.rs`, `arkhe-license-issuer/src/main.rs`)
+# são estritamente proibidos.
 LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST: frozenset[str] = frozenset(
     {
         "apps/arkhe-ask/src/providers/local_serving.rs",
@@ -39,12 +42,8 @@ LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST: frozenset[str] = frozenset(
         "orchestration/arkhe-lease-distributor/src/lib.rs",
         "orchestration/arkhe-runtime/onchain-client/src/lib.rs",
         "orchestration/arkhe-runtime/src/cognitive_advisory.rs",
-        "orchestration/arkhe-runtime-client/src/http_egress.rs",
-        "orchestration/arkhe-runtime-client/src/lib.rs",
         "p2p/crates/l1-distribution/arkhe-omninode-client/src/fetcher.rs",
-        "packaging/core/crates/arkhe-provenance-mcp/src/billing_stripe.rs",
         "packaging/core/crates/arkhe-provenance-mcp/src/meter_worker.rs",
-        "verification/crates/arkhe-license-issuer/src/main.rs",
     }
 )
 

@@ -27,18 +27,25 @@ contract DeployArkheZkVerifier {
     bytes32 public constant PROGRAM_BFT_GOVERNANCE = keccak256("ARKHE_BFT_GOVERNANCE");
     bytes32 public constant PROGRAM_INFERENCE = keccak256("ARKHE_INFERENCE");
 
+    function deploy(address governance, bytes32 guestVKey) public returns (ArkheZkVerifier verifier) {
+        verifier = _deploy(governance, guestVKey);
+    }
+
     function run() external returns (ArkheZkVerifier verifier) {
         address governance = vm.envAddress("ARKHE_ZK_GOVERNANCE");
         bytes32 guestVKey = vm.envOr("ARKHE_ZKVM_PROGRAM_VKEY", DEFAULT_ARKHE_GUEST_VKEY);
-        ArkheZkVerifier.VerifyingKey memory risc0Vk = Risc0Groth16VerifyingKey.verifyingKey();
 
         vm.startBroadcast();
-        verifier = new ArkheZkVerifier(governance, risc0Vk);
-        if (governance == msg.sender) {
+        verifier = _deploy(governance, guestVKey);
+        vm.stopBroadcast();
+    }
+
+    function _deploy(address governance, bytes32 guestVKey) internal returns (ArkheZkVerifier verifier) {
+        verifier = new ArkheZkVerifier(governance, Risc0Groth16VerifyingKey.verifyingKey());
+        if (governance == msg.sender || governance == address(this)) {
             verifier.rotateProgramVKey(PROGRAM_SETTLEMENT, guestVKey);
             verifier.rotateProgramVKey(PROGRAM_BFT_GOVERNANCE, guestVKey);
             verifier.rotateProgramVKey(PROGRAM_INFERENCE, guestVKey);
         }
-        vm.stopBroadcast();
     }
 }
