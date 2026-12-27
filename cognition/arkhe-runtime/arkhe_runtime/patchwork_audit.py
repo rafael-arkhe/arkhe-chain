@@ -1575,8 +1575,6 @@ def build_manifest_from_junit_xml(
             "merge_across_xmls deve ser booleano em build_manifest_from_junit_xml",
             reason="invalid_execution_receipt_payload",
         )
-    if merge_across_xmls:
-        raise NotImplementedError("merge_across_xmls=True será implementado no Commit 2")
     if isinstance(junit_xml_paths, (str, Path)):
         xml_paths: tuple[Path, ...] = (Path(junit_xml_paths),)
     elif isinstance(junit_xml_paths, Sequence) and not isinstance(junit_xml_paths, bytes):
@@ -1614,7 +1612,76 @@ def build_manifest_from_junit_xml(
         requested_items = tuple(dict.fromkeys(validated_items))
 
     receipts: list[ExecutionEvidenceReceipt] = []
-    if len(xml_paths) == 1:
+    if merge_across_xmls:
+        if not isinstance(suite_name, str) or not suite_name.strip():
+            raise PatchworkAuditError(
+                "suite_name deve ser string não vazia em build_manifest_from_junit_xml",
+                reason="invalid_execution_receipt_payload",
+            )
+        eff_command = (
+            command
+            if command is not None
+            else f"pytest --junitxml={','.join(p.name for p in xml_paths)}"
+        )
+        if not isinstance(eff_command, str) or not eff_command.strip():
+            raise PatchworkAuditError(
+                "command deve ser string não vazia em build_manifest_from_junit_xml",
+                reason="invalid_execution_receipt_payload",
+            )
+        if not isinstance(multi_seed, bool) or not isinstance(cross_domain, bool):
+            raise PatchworkAuditError(
+                "multi_seed e cross_domain devem ser booleanos em build_manifest_from_junit_xml",
+                reason="invalid_execution_receipt_payload",
+            )
+
+        aggregated_cases: list[tuple[str, str, str]] = []
+        for xml_path in xml_paths:
+            passing_cases = _parse_junit_xml_passing_testcases(xml_path, suite_name=suite_name)
+            aggregated_cases.extend(passing_cases)
+
+        matched_test_ids: set[str] = set()
+        if requested_items is not None:
+            for item_id in requested_items:
+                for req_tid in required_map[item_id]:
+                    if not any(
+                        _junit_testcase_matches_test_id(tc, req_tid) for tc in aggregated_cases
+                    ):
+                        raise PatchworkAuditError(
+                            f"relatórios JUnit XML agregados da suíte '{suite_name}' "
+                            f"não contêm o teste obrigatório {req_tid!r} para o item {item_id}",
+                            reason="missing_required_junit_test_id",
+                            item_id=item_id,
+                        )
+                    matched_test_ids.add(req_tid)
+        else:
+            covered_items = tuple(
+                item_id
+                for item_id in PATCHWORK_V2_ITEM_IDS
+                if item_id in required_map
+                and all(
+                    any(_junit_testcase_matches_test_id(tc, tid) for tc in aggregated_cases)
+                    for tid in required_map[item_id]
+                )
+            )
+            if not covered_items:
+                raise PatchworkAuditError(
+                    "os relatórios JUnit XML agregados não cobriram integralmente nenhum item de RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                    reason="missing_required_junit_test_id",
+                )
+            for item_id in covered_items:
+                matched_test_ids.update(required_map[item_id])
+
+        receipts.append(
+            ExecutionEvidenceReceipt(
+                suite_command=eff_command,
+                git_commit=resolved_commit,
+                passed_tests=tuple(sorted(matched_test_ids)),
+                failed_tests=(),
+                multi_seed=multi_seed,
+                cross_domain=cross_domain,
+            )
+        )
+    elif len(xml_paths) == 1:
         xml_path = xml_paths[0]
         eff_command = command if command is not None else f"pytest --junitxml={xml_path.name}"
         if requested_items is None:
