@@ -516,11 +516,16 @@ impl ArkheNode {
             return Err(ChainError::EmergencyHalt);
         }
         let mut trial = inner.state.clone();
+        let mut sender_queued = 0usize;
         for queued in inner
             .mempool
             .iter()
             .filter(|queued| queued.sender == tx.sender)
         {
+            sender_queued += 1;
+            if sender_queued >= MAX_MEMPOOL_PER_SENDER {
+                return Err(ChainError::SenderMempoolQuotaExceeded);
+            }
             trial.apply_tx(queued)?;
         }
         trial.apply_tx(&tx)?;
