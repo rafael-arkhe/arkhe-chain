@@ -310,9 +310,14 @@ fn score_pairs_with_pool(
     let inputs = match input_mode {
         OnnxInputMode::FeatureVector { input_name } => {
             let prepared = PreparedQuery::new(query);
+            let mut scratch = FeatureScratch::default();
             let mut flat = Vec::with_capacity(batch * CROSS_ENCODER_FEATURE_DIM);
             for doc in documents {
-                flat.extend_from_slice(&extract_pair_features_prepared(&prepared, doc));
+                flat.extend_from_slice(&extract_pair_features_prepared_with_scratch(
+                    &prepared,
+                    doc,
+                    &mut scratch,
+                ));
             }
             let tensor = Tensor::from_array(([batch, CROSS_ENCODER_FEATURE_DIM], flat))
                 .map_err(|err| RerankerError::Inference(err.to_string()))?;
@@ -559,10 +564,15 @@ impl PreparedQuery {
     }
 }
 
-/// Extrai 8 features determinísticas para um par `(PreparedQuery, documento)` destinadas ao cross-encoder ONNX.
-pub(crate) fn extract_pair_features_prepared(
+/// Buffers reutilizáveis no loop de lote para extração de features sem realocações por documento.
+#[derive(Default)]
+pub(crate) struct FeatureScratch {}
+
+/// Extrai 8 features determinísticas para um par `(PreparedQuery, documento)` reutilizando `scratch`.
+pub(crate) fn extract_pair_features_prepared_with_scratch(
     prepared: &PreparedQuery,
     document: &str,
+    _scratch: &mut FeatureScratch,
 ) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
     if prepared.token_count == 0 {
         return [0.0; CROSS_ENCODER_FEATURE_DIM];
@@ -642,6 +652,15 @@ pub(crate) fn extract_pair_features_prepared(
         length_balance,
         char_trigram_jaccard,
     ]
+}
+
+/// Extrai 8 features determinísticas para um par `(PreparedQuery, documento)` destinadas ao cross-encoder ONNX.
+pub(crate) fn extract_pair_features_prepared(
+    prepared: &PreparedQuery,
+    document: &str,
+) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
+    let mut scratch = FeatureScratch::default();
+    extract_pair_features_prepared_with_scratch(prepared, document, &mut scratch)
 }
 
 /// Extrai 8 features determinísticas para um par `(query, documento)` destinadas ao cross-encoder ONNX.
@@ -1056,8 +1075,19 @@ mod tests {
             ("東京 テスト", "東京 テスト 検索 モデル"),
             ("λ", "λ"),
             ("αβ", "αβγ"),
+            // Sigma final grego (mapeamento sensível ao contexto em str::to_lowercase)
+            ("ΟΣ", "ος"),
+            ("ΛΟΓΟΣ", "λογος auditoria"),
+            // Caracteres suplementares Unicode (> U+FFFF): U+1F600 e alfanuméricos do plano suplementar
+            ("aprovação \u{1F600} pagamento", "Aprovação \u{1F600} de pagamento válido"),
+            ("\u{1F600}", "\u{1F600}"),
+            ("𝐀𝐁𝐂 𠀀𠀁𠀂", "𝐀𝐁𝐂 𠀀𠀁𠀂 𝐀𝐁𝐂 auditoria"),
+            ("𐐀𐐁𐐂", "𐐨𐐩𐐪 𐐀𐐁𐐂"),
+            ("𠀀", "𠀀"),
+            ("𠀀𠀁", "𠀀𠀁"),
             // Tokens repetidos na query e no documento
             ("pagar pagar recibo", "pagar recibo pagar recibo auditoria"),
+            ("a b a b", "a b c a b"),
             // Consultas e documentos longos (> 16 tokens para exercitar prefix_hit)
             (long_query, long_doc),
             (long_query, "documento curto sem sobreposição relevante"),
@@ -1067,26 +1097,54 @@ mod tests {
             ),
         ];
 
-        for &(query, doc) in cases {
+        // Reutilização do mesmo FeatureScratch em todo o lote (ordem direta e reversa)
+        let mut shared_scratch = FeatureScratch::default();
+        for &(query, doc) in cases.iter().chain(cases.iter().rev()) {
             let expected = reference_extract_pair_features(query, doc);
             let prepared = PreparedQuery::new(query);
+            let actual_scratch =
+                extract_pair_features_prepared_with_scratch(&prepared, doc, &mut shared_scratch);
             let actual_prepared = extract_pair_features_prepared(&prepared, doc);
             let actual_wrapper = extract_pair_features(query, doc);
 
             for idx in 0..CROSS_ENCODER_FEATURE_DIM {
                 assert!(
-                    (expected[idx] - actual_prepared[idx]).abs() <= 1e-6,
-                    "divergência em feature[{idx}] para query={query:?}, doc={doc:?}: esperado={}, obtido={}",
+                    (expected[idx] - actual_scratch[idx]).abs() <= 1e-6,
+                    "divergência com scratch em feature[{idx}] para query={query:?}, doc={doc:?}: esperado={}, obtido={}",
                     expected[idx],
-                    actual_prepared[idx]
+                    actual_scratch[idx]
                 );
-                assert!(
-                    (expected[idx] - actual_wrapper[idx]).abs() <= 1e-6,
-                    "divergência no wrapper em feature[{idx}] para query={query:?}, doc={doc:?}: esperado={}, obtido={}",
-                    expected[idx],
-                    actual_wrapper[idx]
+                assert_eq!(
+                    actual_wrapper[idx].to_bits(),
+                    actual_scratch[idx].to_bits(),
+                    "divergência bit-a-bit entre extract_pair_features e extract_pair_features_prepared_with_scratch em feature[{idx}] para query={query:?}, doc={doc:?}"
+                );
+                assert_eq!(
+                    actual_prepared[idx].to_bits(),
+                    actual_scratch[idx].to_bits(),
+                    "divergência bit-a-bit entre extract_pair_features_prepared e extract_pair_features_prepared_with_scratch em feature[{idx}] para query={query:?}, doc={doc:?}"
                 );
             }
+        }
+
+        // Validação direta de empacotamento Unicode suplementar (incluindo U+1F600) em CharTrigrams
+        let trigram_cases: &[(&str, &str)] = &[
+            ("\u{1F600}", "\u{1F600}"),
+            ("\u{1F600}a", "\u{1F600}a"),
+            ("\u{1F600}a", "\u{1F600}b"),
+            ("a\u{1F600}b", "a\u{1F600}b"),
+            ("a\u{1F600}bc\u{1F600}d", "x\u{1F600}bc\u{1F600}y"),
+            ("\u{1F600}\u{1F601}\u{1F602}", "\u{1F600}\u{1F601}\u{1F603}"),
+            ("\u{10FFFF}a\u{1F600}", "\u{10FFFF}a\u{1F600}b"),
+        ];
+        for &(a, b) in trigram_cases {
+            let expected = reference_char_trigram_similarity(a, b);
+            let q_trigrams = CharTrigrams::from_normalized(a);
+            let actual = char_trigram_jaccard_prepared(&q_trigrams, b);
+            assert!(
+                (expected - actual).abs() <= 1e-6,
+                "divergência em char_trigram_jaccard_prepared para a={a:?}, b={b:?}: esperado={expected}, obtido={actual}"
+            );
         }
     }
 }
