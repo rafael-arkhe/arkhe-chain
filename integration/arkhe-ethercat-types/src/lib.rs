@@ -29,9 +29,11 @@ pub use ipc::{
     PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use kinematic_parity::{
-    KinematicJointSpec, KinematicModelSpec, KinematicParityValidator, LinkInertialSpec,
-    ModelFormat, ParityViolation, CANONICAL_HUMANOID_33DOF_MJCF, CANONICAL_HUMANOID_33DOF_URDF,
-    CANONICAL_MJCF_REL_PATH, CANONICAL_URDF_REL_PATH,
+    validate_canonical_humanoid_33dof_models, validate_urdf_mjcf_parity,
+    DeterministicKinematicParityValidator, KinematicJointSpec, KinematicModelSpec,
+    KinematicParityValidator, LinkInertialSpec, ModelFormat, ParityViolation,
+    CANONICAL_HUMANOID_33DOF_MJCF, CANONICAL_HUMANOID_33DOF_URDF, CANONICAL_MJCF_REL_PATH,
+    CANONICAL_URDF_REL_PATH,
 };
 pub use ring::{
     reconcile_domain_ring_cycle, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,
@@ -49,3 +51,48 @@ pub use telemetry::{
     TelemetrySeqlock, EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
     NOMINAL_CYCLE_PERIOD_US,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_safety_core::CANONICAL_JOINT_ACTUATOR_IDS;
+    use std::path::Path;
+
+    #[test]
+    fn urdf_mjcf_parity_matches_humanoid_33dof_actuator_map() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("raiz do repositório deve ser resolvível");
+        let urdf_path = repo_root.join(CANONICAL_URDF_REL_PATH);
+        let mjcf_path = repo_root.join(CANONICAL_MJCF_REL_PATH);
+
+        let urdf_disk = std::fs::read_to_string(&urdf_path)
+            .unwrap_or_else(|e| panic!("falha ao ler {}: {e}", urdf_path.display()));
+        let mjcf_disk = std::fs::read_to_string(&mjcf_path)
+            .unwrap_or_else(|e| panic!("falha ao ler {}: {e}", mjcf_path.display()));
+
+        assert_eq!(urdf_disk, CANONICAL_HUMANOID_33DOF_URDF);
+        assert_eq!(mjcf_disk, CANONICAL_HUMANOID_33DOF_MJCF);
+
+        let actuator_map = ActuatorMap::humanoid_33dof();
+        let (urdf_spec, mjcf_spec) =
+            validate_urdf_mjcf_parity(&urdf_disk, &mjcf_disk, &actuator_map)
+                .expect("URDF e MJCF versionados devem satisfazer paridade estrita de 33 DOF");
+
+        assert_eq!(urdf_spec.joints.len(), CANONICAL_JOINT_ACTUATOR_IDS.len());
+        assert_eq!(mjcf_spec.joints.len(), CANONICAL_JOINT_ACTUATOR_IDS.len());
+        assert_eq!(urdf_spec.root_link, mjcf_spec.root_link);
+
+        for &joint_name in &CANONICAL_JOINT_ACTUATOR_IDS {
+            assert!(
+                urdf_spec.joints.iter().any(|j| j.name == joint_name),
+                "junta canônica '{joint_name}' ausente no URDF"
+            );
+            assert!(
+                mjcf_spec.joints.iter().any(|j| j.name == joint_name),
+                "junta canônica '{joint_name}' ausente no MJCF"
+            );
+        }
+    }
+}
