@@ -1527,6 +1527,10 @@ impl CausalTaskEmbedding {
     }
 
     /// Calcula a similaridade causal estrutural e mecanística entre duas tarefas em basis points (`0..=10_000`).
+    ///
+    /// Complexidade alvo no caminho canônico (ambos os `mechanisms` estritamente ordenados por `(from, to)`):
+    /// `O(|E_1| + |E_2|)` em tempo e `O(1)` em espaço auxiliar via merge *Two Pointers*, preservando
+    /// fallback determinístico caso um `CausalTaskEmbedding` tenha sido construído manualmente fora de ordem.
     #[must_use]
     pub fn causal_similarity_bps(&self, other: &Self) -> u16 {
         let self_edges: BTreeMap<(&str, &str), i32> = self
@@ -1612,8 +1616,10 @@ impl CausalTaskEmbedding {
     ///
     /// Invariantes estruturais exigidos em modo fail-closed:
     /// - `task_id` não vazio e `causal_variables` não vazio;
-    /// - `mechanisms` em ordem canônica crescente e sem pares `(from, to)` duplicados
-    ///   (retorna [`SimulationError::DuplicateMechanismEdge`]);
+    /// - `mechanisms` em ordem canônica crescente e sem pares `(from, to)` duplicados, validados em
+    ///   passagem única com complexidade `O(|E|)` em tempo e `O(1)` em espaço auxiliar
+    ///   (retorna [`SimulationError::MissingAlgorithmCardMetadata`] com `"mechanisms_canonical_order"`
+    ///   ou [`SimulationError::DuplicateMechanismEdge`]);
     /// - o grafo `(causal_variables, mechanisms)` deve ser um DAG acíclico válido segundo
     ///   `validate_dag()`, com todos os endpoints contidos em `causal_variables`
     ///   (retorna [`SimulationError::UnknownVariable`] ou [`SimulationError::CycleDetected`]);

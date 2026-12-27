@@ -720,3 +720,139 @@ fn meta_learning_ood_gates_enforce_expert_evidence_integrity_and_distribution_sh
         Err(MetaLearningGateError::DistributionShiftBlocked { .. })
     ));
 }
+
+#[test]
+fn meta_learning_ood_gate_similarity_equals_complement_of_min_causal_distance() {
+    use arkhe_learning::{
+        evaluate_meta_learning_ood_gates, CausalTaskEmbedding, EvidenceItem,
+        MetaLearningGateConfig, MetaLearningGateError, OodAdaptationRequest,
+        TrainingTaskDistribution,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph};
+
+    let train_far = CausalTaskEmbedding::from_causal_graph(
+        "train-far",
+        &CausalGraph {
+            nodes: vec!["X".into(), "Y".into()],
+            edges: vec![CausalEdge {
+                from: "X".into(),
+                to: "Y".into(),
+                weight_bps: 7_000,
+            }],
+        },
+        vec![5_000],
+    )
+    .expect("embedding distante válido");
+
+    let train_near = CausalTaskEmbedding::from_causal_graph(
+        "train-near",
+        &CausalGraph {
+            nodes: vec!["A".into(), "B".into(), "C".into()],
+            edges: vec![
+                CausalEdge {
+                    from: "A".into(),
+                    to: "B".into(),
+                    weight_bps: 10_000,
+                },
+                CausalEdge {
+                    from: "B".into(),
+                    to: "C".into(),
+                    weight_bps: 8_000,
+                },
+            ],
+        },
+        vec![5_000],
+    )
+    .expect("embedding próximo válido");
+
+    let target_emb = CausalTaskEmbedding::from_causal_graph(
+        "target-near",
+        &CausalGraph {
+            nodes: vec!["A".into(), "B".into(), "C".into()],
+            edges: vec![
+                CausalEdge {
+                    from: "A".into(),
+                    to: "B".into(),
+                    weight_bps: 10_000,
+                },
+                CausalEdge {
+                    from: "B".into(),
+                    to: "C".into(),
+                    weight_bps: 6_000, // diff=2_000 / 10_000 => sim=8_000; média = (10_000+8_000)/2 = 9_000
+                },
+            ],
+        },
+        vec![5_000],
+    )
+    .expect("embedding alvo válido");
+
+    let dist = TrainingTaskDistribution::new(
+        "dist-complement-v1",
+        vec![train_far.clone(), train_near.clone()],
+    )
+    .expect("distribuição de treino válida");
+
+    let expert_ev = EvidenceItem::record_expert_causal_judgment(
+        "ev-comp-1",
+        "expert:dr-causal",
+        "target-near",
+        "Estrutura causal A->B->C preservada com leve variação em B->C",
+        target_emb.causal_graph_digest,
+        vec![train_near.embedding_digest],
+    )
+    .expect("EvidenceItem íntegro");
+
+    let cfg = MetaLearningGateConfig::default();
+    let req = OodAdaptationRequest {
+        training_distribution: dist.clone(),
+        target_embedding: target_emb.clone(),
+        baseline_ood_score_bps: 7_000,
+        adapted_ood_score_bps: 7_800,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![expert_ev.clone()],
+    };
+
+    let (outcome, _wer) =
+        evaluate_meta_learning_ood_gates(&req, &cfg).expect("adaptação íntegra deve ser admitida");
+    assert_eq!(outcome.max_causal_similarity_bps, 9_000);
+    assert_eq!(outcome.distribution_distance.min_causal_distance_bps, 1_000);
+    assert_eq!(
+        outcome.max_causal_similarity_bps,
+        10_000u16.saturating_sub(outcome.distribution_distance.min_causal_distance_bps)
+    );
+
+    // Entrada corrompida (mecanismos fora de ordem canônica no alvo) deve ser rejeitada fail-closed.
+    let mut corrupted_target = target_emb.clone();
+    corrupted_target.mechanisms.reverse();
+    let corrupted_target_req = OodAdaptationRequest {
+        training_distribution: dist.clone(),
+        target_embedding: corrupted_target,
+        baseline_ood_score_bps: 7_000,
+        adapted_ood_score_bps: 7_800,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![expert_ev.clone()],
+    };
+    assert!(matches!(
+        evaluate_meta_learning_ood_gates(&corrupted_target_req, &cfg),
+        Err(MetaLearningGateError::InvalidCausalEmbedding(_))
+    ));
+
+    // Distribuição de treino corrompida também deve ser rejeitada fail-closed.
+    let mut corrupted_dist = dist;
+    corrupted_dist.causal_embeddings[1].mechanisms.reverse();
+    let corrupted_dist_req = OodAdaptationRequest {
+        training_distribution: corrupted_dist,
+        target_embedding: target_emb,
+        baseline_ood_score_bps: 7_000,
+        adapted_ood_score_bps: 7_800,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![expert_ev],
+    };
+    assert!(matches!(
+        evaluate_meta_learning_ood_gates(&corrupted_dist_req, &cfg),
+        Err(MetaLearningGateError::InvalidCausalEmbedding(_))
+    ));
+}

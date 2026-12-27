@@ -436,6 +436,10 @@ pub fn detect_negative_transfer(
 }
 
 /// Avalia em modo fail-closed os portões `META-G1..G3` sobre uma tentativa de adaptação OOD.
+///
+/// Invariante estrutural preservada em passagem única via [`DistributionDistance::compute`]:
+/// `max_causal_similarity_bps == 10_000 - distribution_distance.min_causal_distance_bps`,
+/// eliminando revalidação de integridade e varredura duplicada sobre `training_distribution`.
 pub fn evaluate_meta_learning_ood_gates(
     request: &OodAdaptationRequest,
     config: &MetaLearningGateConfig,
