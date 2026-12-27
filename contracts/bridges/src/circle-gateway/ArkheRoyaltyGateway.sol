@@ -164,7 +164,9 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         uint32 sourceDomain,
         bytes32 sourceNonce,
         bytes32 sourceTxHash,
-        address relayer
+        address relayer,
+        uint256 amount,
+        bytes32 splitsHash
     );
 
     event DestinationDomainUpdated(uint32 indexed domain, bool allowed);
@@ -322,7 +324,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         });
 
         emit RoyaltySettlementCompleted(
-            receiptId, workId, provenanceHash, sourceDomain, sourceNonce, sourceTxHash, msg.sender
+            receiptId, workId, provenanceHash, sourceDomain, sourceNonce, sourceTxHash, msg.sender, 0, bytes32(0)
         );
     }
 

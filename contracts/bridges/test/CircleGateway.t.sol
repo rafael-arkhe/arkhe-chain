@@ -171,7 +171,9 @@ contract CircleGatewayTest is Test {
             SOLANA_DOMAIN,
             HIGH_256BIT_NONCE,
             sourceTxHash,
-            relayer
+            relayer,
+            amount,
+            expectedSplitsHash
         );
 
         vm.prank(relayer);
@@ -430,7 +432,15 @@ contract CircleGatewayTest is Test {
         // Relayer completes settlement: must NOT revert on used nonce, must NOT double-mint, and MUST record inboundReceipts.
         vm.expectEmit(true, true, true, true, address(gateway));
         emit CircleArkheRoyaltyGateway.RoyaltySettlementCompleted(
-            expectedReceiptId, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, frontRunNonce, sourceTxHash, relayer
+            expectedReceiptId,
+            WORK_ID,
+            PROVENANCE_HASH,
+            SOLANA_DOMAIN,
+            frontRunNonce,
+            sourceTxHash,
+            relayer,
+            amount,
+            SPLITS_HASH
         );
 
         vm.prank(relayer);
@@ -598,5 +608,72 @@ contract CircleGatewayTest is Test {
         (,,,,,,, uint64 secondSettledAt) = gateway.inboundReceipts(secondReceiptId);
         assertEq(secondSettledAt, 0);
         assertEq(usdc.balanceOf(creator), amount);
+    }
+
+    function testRoyaltySettlementCompletedEventIncludesAmountAndSplitsHash() public {
+        uint256 amount = 4_250_000;
+        bytes32 customSplitsHash = keccak256("arkhe:splits:reconciliation:001");
+        bytes32 reconciliationNonce = keccak256("circle-cctp-v2-reconciliation-nonce");
+        bytes32 sourceTxHash = keccak256("solana-burn-reconciliation-tx");
+
+        bytes memory cctpMessage = _buildCctpV2Message(
+            SOLANA_DOMAIN,
+            reconciliationNonce,
+            creator,
+            amount,
+            TRUSTED_REMOTE_GATEWAY,
+            WORK_ID,
+            PROVENANCE_HASH,
+            customSplitsHash
+        );
+        bytes memory attestation = _signAttestation(cctpMessage);
+
+        bytes32 expectedReceiptId =
+            gateway.computeReceiptId(WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, reconciliationNonce, sourceTxHash);
+
+        vm.expectEmit(true, true, true, true, address(gateway));
+        emit CircleArkheRoyaltyGateway.RoyaltySettlementCompleted(
+            expectedReceiptId,
+            WORK_ID,
+            PROVENANCE_HASH,
+            SOLANA_DOMAIN,
+            reconciliationNonce,
+            sourceTxHash,
+            relayer,
+            amount,
+            customSplitsHash
+        );
+
+        vm.prank(relayer);
+        bytes32 receiptId = gateway.completeRoyaltySettlement(
+            cctpMessage, attestation, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, reconciliationNonce, sourceTxHash
+        );
+
+        assertEq(receiptId, expectedReceiptId);
+        assertEq(usdc.balanceOf(creator), amount);
+
+        // InboundReceipt storage layout remains unchanged (8 fields) for proxy compatibility.
+        (
+            bytes32 storedReceiptId,
+            bytes32 storedWorkId,
+            bytes32 storedProvenanceHash,
+            bytes32 storedSourceTxHash,
+            uint32 storedSourceDomain,
+            bytes32 storedSourceNonce,
+            address storedRelayer,
+            uint64 settledAt
+        ) = gateway.inboundReceipts(receiptId);
+        assertEq(storedReceiptId, expectedReceiptId);
+        assertEq(storedWorkId, WORK_ID);
+        assertEq(storedProvenanceHash, PROVENANCE_HASH);
+        assertEq(storedSourceTxHash, sourceTxHash);
+        assertEq(storedSourceDomain, SOLANA_DOMAIN);
+        assertEq(storedSourceNonce, reconciliationNonce);
+        assertEq(storedRelayer, relayer);
+        assertGt(settledAt, 0);
+
+        // Dead TREASURY_ROLE must not be exposed on the gateway surface.
+        (bool hasTreasuryRole,) = address(gateway).staticcall(abi.encodeWithSignature("TREASURY_ROLE()"));
+        assertFalse(hasTreasuryRole);
     }
 }
