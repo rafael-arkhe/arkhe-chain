@@ -38,7 +38,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from arkhe_runtime.aaca_db_arch_contracts import (
@@ -266,6 +266,7 @@ from arkhe_runtime.experiment_contract import (
     GeneralizationGateReport,
     MeasurementRecord,
     ShardVerificationReport,
+    strict_json_loads,
     validate_gpai_training_data_provenance,
     verify_measurement,
 )
@@ -4722,38 +4723,31 @@ def sign_blind_replication_attestation(
     return BlindReplicationAttestation(**{**draft.__dict__, "signature_hex": signature_hex})
 
 
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
-    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
-    raise AssurancePreconditionError(
-        f"F6: constante JSON não finita rejeitada em modo fail-closed: {token!r}",
-        reason="non_finite_json_constant",
-    )
-
-
-def _reject_duplicate_or_nfc_colliding_keys(
-    pairs: list[tuple[str, Any]],
-) -> dict[str, Any]:
-    """Rejeita fail-closed chaves JSON duplicadas ou colisões após normalização Unicode NFC (F0.1)."""
-    result: dict[str, Any] = {}
-    seen_raw_keys: set[str] = set()
-    seen_nfc_keys: set[str] = set()
-    for key, value in pairs:
-        if key in seen_raw_keys:
+def _load_strict_assurance_json(raw: str, *, error_reason: str) -> Any:
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    try:
+        return strict_json_loads(raw)
+    except ExperimentContractError as exc:
+        if exc.reason == "invalid_jcs_non_finite_number":
             raise AssurancePreconditionError(
-                f"F6: chave JSON duplicada rejeitada em modo fail-closed: {key!r}",
+                f"F6: constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="non_finite_json_constant",
+            ) from exc
+        if exc.reason == "jcs_duplicate_key":
+            raise AssurancePreconditionError(
+                f"F6: chave JSON duplicada rejeitada em modo fail-closed ({exc.reason}): {exc}",
                 reason="duplicate_json_key",
-            )
-        nfc_key = unicodedata.normalize("NFC", key)
-        if nfc_key in seen_nfc_keys:
+            ) from exc
+        if exc.reason == "jcs_nfc_key_collision":
             raise AssurancePreconditionError(
-                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed: "
-                f"{nfc_key!r}",
+                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed "
+                f"({exc.reason}): {exc}",
                 reason="nfc_colliding_json_key",
-            )
-        seen_raw_keys.add(key)
-        seen_nfc_keys.add(nfc_key)
-        result[key] = value
-    return result
+            ) from exc
+        raise AssurancePreconditionError(
+            f"F6: JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
+            reason=error_reason,
+        ) from exc
 
 
 def serialize_blind_replication_package(package: BlindReplicationPackage) -> bytes:
@@ -4776,6 +4770,11 @@ def serialize_blind_replication_package(package: BlindReplicationPackage) -> byt
             f"F6: valor numérico não finito rejeitado na serialização de BlindReplicationPackage: {exc}",
             reason="non_finite_json_constant",
         ) from exc
+    except TypeError as exc:
+        raise AssurancePreconditionError(
+            f"F6: falha ao serializar BlindReplicationPackage sob disciplina F0.1: {exc}",
+            reason="invalid_blind_replication_package_json",
+        ) from exc
     return (rendered + "\n").encode("utf-8")
 
 
@@ -4783,16 +4782,15 @@ def deserialize_blind_replication_package(raw: bytes | str) -> BlindReplicationP
     """Desserializa `BlindReplicationPackage` a partir de JSON UTF-8 em modo fail-closed."""
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        parsed = json.loads(
-            text,
-            parse_constant=_reject_non_finite_json_constant,
-            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
+    except UnicodeDecodeError as exc:
         raise AssurancePreconditionError(
             f"F6: JSON inválido para BlindReplicationPackage: {exc}",
             reason="invalid_blind_replication_package_json",
         ) from exc
+    parsed = _load_strict_assurance_json(
+        text,
+        error_reason="invalid_blind_replication_package_json",
+    )
     if not isinstance(parsed, Mapping):
         raise AssurancePreconditionError(
             "F6: BlindReplicationPackage JSON deve ser um objeto.",
