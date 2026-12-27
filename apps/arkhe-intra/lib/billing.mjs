@@ -326,6 +326,8 @@ export function billingStore(connection = db()) {
     if (!invCols.has('settled_at')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN settled_at INTEGER');
     if (!invCols.has('period_start')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_start INTEGER');
     if (!invCols.has('period_end')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_end INTEGER');
+    sql.exec(`CREATE INDEX IF NOT EXISTS idx_billing_invoices_tenant_order
+        ON billing_invoices (tenant_id, COALESCE(settled_at, created) DESC, id DESC);`);
 
     const usageCols = new Set(sql.prepare('PRAGMA table_info(billing_usage_events)').all().map(c => c.name));
     if (!usageCols.has('units')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN units INTEGER NOT NULL DEFAULT 0');
