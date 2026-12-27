@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validador de paridade URDF/MJCF (33 DOF) usando apenas a biblioteca padrão Python.
 
-Compara o modelo cinemático canônico versionado em `docs/humanoid/humanoid-33dof.urdf`
+Compara o modelo cinemático canônico versionado em `docs/humanoid/models/humanoid_33dof.urdf`
 contra o mapa canônico de atuadores exportado em JSON pelo crate Rust
 `arkhe-ethercat-types` (`ActuatorMap::humanoid_33dof()`) e contra as massas,
 inércias diagonais e topologia de `docs/humanoid/models/humanoid_33dof.mjcf`.
@@ -24,7 +24,7 @@ if _SCRIPTS_DIR not in sys.path:
 from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_URDF_PATH = REPO_ROOT / "docs/humanoid/humanoid-33dof.urdf"
+DEFAULT_URDF_PATH = REPO_ROOT / "docs/humanoid/models/humanoid_33dof.urdf"
 DEFAULT_MJCF_PATH = REPO_ROOT / "docs/humanoid/models/humanoid_33dof.mjcf"
 EXPECTED_DOF_COUNT = 33
 EXPECTED_UPPER_DOF_COUNT = 18
@@ -199,13 +199,30 @@ def verify_urdf_mjcf_inertial_parity(
         else:
             try:
                 mass = _parse_float_attr(inertial_el, "mass", f"MJCF body '{bname}' <inertial>")
-                diag = _parse_float_vec3(
-                    inertial_el.attrib.get("diaginertia"),
-                    f"MJCF body '{bname}' <inertial/@diaginertia>",
-                )
+                if "diaginertia" in inertial_el.attrib:
+                    diag = _parse_float_vec3(
+                        inertial_el.attrib.get("diaginertia"),
+                        f"MJCF body '{bname}' <inertial/@diaginertia>",
+                    )
+                elif "fullinertia" in inertial_el.attrib:
+                    raw_full = (inertial_el.attrib.get("fullinertia") or "").strip().split()
+                    if len(raw_full) != 6:
+                        raise ValueError(
+                            f"MJCF body '{bname}' <inertial/@fullinertia>: esperado vetor de 6 floats, obtido {raw_full!r}"
+                        )
+                    full_vals = tuple(float(tok) for tok in raw_full)
+                    if any(not math.isfinite(v) for v in full_vals):
+                        raise ValueError(
+                            f"MJCF body '{bname}' <inertial/@fullinertia>: valor não finito em {raw_full!r}"
+                        )
+                    diag = (full_vals[0], full_vals[1], full_vals[2])
+                else:
+                    raise ValueError(
+                        f"MJCF body '{bname}' <inertial>: atributo obrigatório 'diaginertia' ou 'fullinertia' ausente"
+                    )
                 if mass <= 0.0 or any(v <= 0.0 for v in diag):
                     errors.append(
-                        f"MJCF corpo '{bname}': massa e diaginertia devem ser > 0 "
+                        f"MJCF corpo '{bname}': massa e inércia diagonal devem ser > 0 "
                         f"(mass={mass}, diag={diag})"
                     )
                 mjcf_inertials[bname] = (mass, diag)

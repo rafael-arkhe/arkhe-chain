@@ -38,7 +38,7 @@ class TestUrdfParity(unittest.TestCase):
         """Verifica que todas as 33 juntas, limites, massas e inércias batem entre URDF, MJCF e `ActuatorMap`."""
         self.assertEqual(
             DEFAULT_URDF_PATH,
-            REPO_ROOT / "docs/humanoid/humanoid-33dof.urdf",
+            REPO_ROOT / "docs/humanoid/models/humanoid_33dof.urdf",
             "DEFAULT_URDF_PATH deve apontar para o URDF canônico único",
         )
         self.assertTrue(
@@ -80,7 +80,7 @@ class TestUrdfParity(unittest.TestCase):
 
     def test_fails_closed_when_joint_is_removed_from_urdf(self) -> None:
         urdf_text = DEFAULT_URDF_PATH.read_text(encoding="utf-8")
-        marker = '  <joint name="right_ankle_roll"'
+        marker = '  <joint name="right_ankle_roll" type="revolute"'
         start = urdf_text.index(marker)
         end = urdf_text.index("  </joint>", start) + len("  </joint>\n")
         mutated = urdf_text[:start] + urdf_text[end:]

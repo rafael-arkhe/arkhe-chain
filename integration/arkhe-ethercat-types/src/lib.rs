@@ -38,10 +38,11 @@ pub use kinematic_parity::{
     CANONICAL_URDF_REL_PATH,
 };
 pub use kinematics::{
-    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_urdf, CollisionEnvelope,
-    CollisionGeometry, HumanoidModelValidator, InertiaTensor, InertialSpec, JointKinematicSpec,
-    KinematicExportConfig, KinematicJointType, KinematicModel33Dof, LinkSpec, ModelValidationError,
-    CANONICAL_LINK_COUNT, CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
+    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_mjcf,
+    export_humanoid_33dof_urdf, CollisionEnvelope, CollisionGeometry, HumanoidModelValidator,
+    InertiaTensor, InertialSpec, JointKinematicSpec, KinematicExportConfig, KinematicJointType,
+    KinematicModel33Dof, LinkSpec, ModelValidationError, CANONICAL_LINK_COUNT,
+    CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
 };
 pub use ring::{
     reconcile_domain_ring_cycle, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,
@@ -55,9 +56,14 @@ pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
 pub use sim_to_real::{
-    ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
-    SceneDescriptor, SimClockMode, SimContractError, SimFaultReason, SimJointState,
-    SimPhysicsBackend, SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
+    ContainmentGateHook, ContainmentVetoVerdict, DeterministicSimClock, DomainPerturbationProfile,
+    DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
+    PhysicsBackend33Dof, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
+    SimClockMode, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
+    SimStepOutput, SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock, CONTROL_BUDGET_P99_NS,
+    DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, MAX_BUS_DELAY_CYCLES,
+    MAX_GROUND_FRICTION, MAX_MASS_SCALE, MIN_GROUND_FRICTION, MIN_MASS_SCALE, NOMINAL_GRAVITY_MPS2,
+    NOMINAL_PELVIS_HEIGHT_M, NOMINAL_SIM_DT_S, SIM_CONTROL_BUDGET_US,
 };
 pub use telemetry::{
     encode_transport_kind, BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter,

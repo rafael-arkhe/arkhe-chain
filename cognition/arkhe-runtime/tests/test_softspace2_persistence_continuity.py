@@ -1819,3 +1819,110 @@ def test_asm_snapshot_cross_process_restore_verifies_stateless_constitutional_re
     ):
         asm_target.restore_snapshot(tampered_phi_dict, target_instance_id="proc-tamper-phi")
     assert asm_target.get_slot("slot-cross-proc") is None
+
+
+def test_resume_session_with_replay_token_handles_empty_root_lineage_without_index_error(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: falha com IndexError se resume_session_with_replay_token indexar lineage_hashes[-1] vazio."""
+    from arkhe_runtime.episodic_memory import SelfReferenceContinuityError
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+    storage_dir = tmp_path / "softspace2_empty_root_lineage"
+    replay_secret = b"arkhe-softspace2-empty-root-32b!"
+    _, memory, _ = _seed_anchored_receipts(count=2)
+
+    wg_s1 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-root-1",
+        replay_secret=replay_secret,
+    )
+    anchor_1 = wg_s1.commit_atomic_snapshot(timestamp_unix=2_000)
+
+    receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+        target_scope="test:empty-root-lineage",
+    )
+    assert receipt.is_valid_pass is True
+    root_env = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=(),
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    token_empty_lineage = wg_s1.issue_continuity_replay_token(
+        target_session_id="session-root-2",
+        now_unix=2_050,
+        ttl_secs=120,
+        self_reference=root_env,
+    )
+    assert token_empty_lineage.self_reference is not None
+    assert token_empty_lineage.self_reference["recursion_depth"] == 0
+    assert token_empty_lineage.self_reference["lineage_hashes"] == []
+
+    # Destino já possui _last_self_reference preenchido com linhagem prévia distinta do anchor_hash.
+    wg_s2 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-root-2",
+        replay_secret=replay_secret,
+    )
+    wg_s2._last_self_reference = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=("sha256:prior-unrelated-anchor",),
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+
+    # Sem a guarda de tupla vazia, lineage_hashes[-1] lança IndexError: tuple index out of range.
+    resumed = wg_s2.resume_session_with_replay_token(
+        token_empty_lineage,
+        session_id="session-root-2",
+        now_unix=2_060,
+    )
+    assert resumed == anchor_1
+    assert wg_s2._last_self_reference == root_env
+
+    # Controle negativo: mesmo com lineage_hashes vazio, se anchor_hash já estiver em prior_lineage, bloqueia ciclo.
+    token_cycle = wg_s1.issue_continuity_replay_token(
+        target_session_id="session-root-3",
+        now_unix=2_070,
+        ttl_secs=120,
+        self_reference=root_env,
+    )
+    wg_s3 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-root-3",
+        replay_secret=replay_secret,
+    )
+    wg_s3._last_self_reference = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=(anchor_1.anchor_hash,),
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+        constitutional_receipt_digest=receipt.receipt_digest,
+        constitution_sha256=receipt.constitution_sha256,
+        target_scope=receipt.target_scope,
+    )
+    with pytest.raises(
+        SelfReferenceContinuityError,
+        match="FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE",
+    ):
+        wg_s3.resume_session_with_replay_token(
+            token_cycle,
+            session_id="session-root-3",
+            now_unix=2_080,
+        )

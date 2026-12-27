@@ -292,6 +292,31 @@ async fn main() {
         );
     }
 
+    #[cfg(feature = "risc0-prover")]
+    let engine = match hyperspace_node_service::zk_prover::SettlementProofDispatcher::try_from_env()
+    {
+        Ok(Some(dispatcher)) => {
+            tracing::info!(
+                service = "hyperspace-node",
+                image_id = %hex::encode(dispatcher.image_id()),
+                queue_capacity = dispatcher.queue_capacity(),
+                "Despachante RISC Zero 3.1.0 Groth16 de liquidação conectado ao MysticetiConsensusEngine"
+            );
+            engine.with_settlement_proof_dispatcher(Some(Arc::new(dispatcher)))
+        }
+        Ok(None) => engine,
+        Err(err) => {
+            tracing::error!(
+                service = "hyperspace-node",
+                error = %err,
+                "Falha fail-closed ao inicializar despachante RISC Zero Groth16 no hyperspace-node"
+            );
+            eprintln!("Erro de configuração RISC Zero no Hyperspace Node: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
     let health = HyperspaceHealthMonitor::new(&engine);
     let health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
         Ok((addr, handle)) => {

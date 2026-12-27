@@ -1037,7 +1037,12 @@ impl KinematicModel33Dof {
         out.push_str(
             "  <compiler angle=\"radian\" coordinate=\"local\" inertiafromgeom=\"false\"/>\n",
         );
+        out.push_str("  <option timestep=\"0.001\" gravity=\"0 0 -9.81\" integrator=\"RK4\"/>\n");
+        out.push_str("  <size nuser_actuator=\"1\"/>\n");
         out.push_str("  <worldbody>\n");
+        out.push_str(
+            "    <geom name=\"floor\" type=\"plane\" pos=\"0 0 0\" size=\"20 20 0.1\" friction=\"0.8 0.005 0.0001\"/>\n",
+        );
         if let Some(root_link) = link_map.get(self.root_link.as_str()) {
             write_mjcf_body(&mut out, root_link, None, &link_map, &children_by_parent, 2);
         }
@@ -1047,7 +1052,7 @@ impl KinematicModel33Dof {
             let max_torque = f64::from(joint.limits.max_torque_nm);
             let _ = writeln!(
                 out,
-                "    <motor name=\"{}_motor\" joint=\"{}\" ctrllimited=\"true\" ctrlrange=\"{:.6} {:.6}\" forcelimited=\"true\" forcerange=\"{:.6} {:.6}\" arkhe_velocity_limit=\"{:.6}\"/>",
+                "    <motor name=\"{}\" joint=\"{}\" ctrllimited=\"true\" ctrlrange=\"{:.6} {:.6}\" forcelimited=\"true\" forcerange=\"{:.6} {:.6}\" user=\"{:.6}\"/>",
                 joint.name,
                 joint.name,
                 -max_torque,
@@ -2065,11 +2070,10 @@ fn parse_mjcf_xml(mjcf_xml: &str) -> Result<KinematicModel33Dof, ModelValidation
                 value: force_range[1],
             });
         }
-        let vel = parse_f64(
-            motor.attr("arkhe_velocity_limit")?,
-            &joint_name,
-            "arkhe_velocity_limit",
-        )?;
+        let raw_vel = motor
+            .attr("user")
+            .or_else(|_| motor.attr("arkhe_velocity_limit"))?;
+        let vel = parse_f64(raw_vel, &joint_name, "user")?;
         if motor_limits
             .insert(joint_name.clone(), (force_range[1], vel))
             .is_some()
@@ -2262,11 +2266,11 @@ fn collect_mjcf_body(
 pub struct KinematicExportConfig {
     /// Nome do robô declarado no elemento raiz `<robot name="...">`.
     pub robot_name: String,
-    /// Mantido por compatibilidade de contrato: o modelo canônico sempre inclui `<inertial>`.
+    /// Inclui blocos `<inertial>` antropométricos em cada `<link>`.
     pub include_inertial: bool,
-    /// Amortecimento viscoso padrão (N·m·s/rad) para consumidores legados.
+    /// Amortecimento viscoso padrão (`<dynamics damping="..."/>`) por junta (N·m·s/rad).
     pub default_damping: f64,
-    /// Atrito estático padrão (N·m) para consumidores legados.
+    /// Atrito estático padrão (`<dynamics friction="..."/>`) por junta (N·m).
     pub default_friction: f64,
 }
 
@@ -2296,6 +2300,14 @@ fn escape_xml_attr(value: &str) -> String {
     out
 }
 
+fn sanitize_non_negative(value: f64) -> f64 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
 const fn group_label(group: ActuatorGroup) -> &'static str {
     match group {
         ActuatorGroup::UpperBody => "upper_body",
@@ -2303,39 +2315,148 @@ const fn group_label(group: ActuatorGroup) -> &'static str {
     }
 }
 
-/// Exporta de forma determinística o modelo URDF 1.0 canônico (33 juntas `revolute`,
-/// 34 links com `<inertial>` e `<collision>`) delegando integralmente a
-/// [`KinematicModel33Dof::canonical_humanoid_33dof`].
+/// Exporta de forma determinística o modelo URDF 1.0 completo (33 juntas `revolute`,
+/// 34 links com `<inertial>` e `<collision>`) diretamente a partir de
+/// [`KinematicModel33Dof::canonical`].
 pub fn export_humanoid_33dof_urdf(config: &KinematicExportConfig) -> String {
-    let mut model = KinematicModel33Dof::canonical_humanoid_33dof();
-    let trimmed = config.robot_name.trim();
-    if !trimmed.is_empty() && trimmed != CANONICAL_MODEL_NAME {
-        model.name = escape_xml_attr(trimmed);
+    let canonical = KinematicModel33Dof::canonical();
+    if *config == KinematicExportConfig::default() {
+        return canonical.to_urdf_xml();
     }
-    model.to_urdf_xml()
+
+    let robot_name = if config.robot_name.trim().is_empty() {
+        CANONICAL_MODEL_NAME.to_string()
+    } else {
+        escape_xml_attr(config.robot_name.trim())
+    };
+    let damping = sanitize_non_negative(config.default_damping);
+    let friction = sanitize_non_negative(config.default_friction);
+
+    let mut out = String::with_capacity(24 * 1024);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(
+        out,
+        "<robot name=\"{}\" arkhe_dof_count=\"{}\" arkhe_upper_dof=\"{}\" arkhe_lower_dof=\"{}\">",
+        robot_name, DOF_COUNT, UPPER_DOF_COUNT, LOWER_DOF_COUNT
+    );
+    for link in &canonical.links {
+        let _ = writeln!(out, "  <link name=\"{}\">", link.name);
+        if config.include_inertial {
+            out.push_str("    <inertial>\n");
+            let _ = writeln!(
+                out,
+                "      <origin xyz=\"{:.6} {:.6} {:.6}\" rpy=\"0 0 0\"/>",
+                link.inertial.origin_xyz[0],
+                link.inertial.origin_xyz[1],
+                link.inertial.origin_xyz[2]
+            );
+            let _ = writeln!(out, "      <mass value=\"{:.6}\"/>", link.inertial.mass_kg);
+            let _ = writeln!(
+                out,
+                "      <inertia ixx=\"{:.8}\" ixy=\"{:.8}\" ixz=\"{:.8}\" iyy=\"{:.8}\" iyz=\"{:.8}\" izz=\"{:.8}\"/>",
+                link.inertial.inertia.ixx,
+                link.inertial.inertia.ixy,
+                link.inertial.inertia.ixz,
+                link.inertial.inertia.iyy,
+                link.inertial.inertia.iyz,
+                link.inertial.inertia.izz
+            );
+            out.push_str("    </inertial>\n");
+        }
+        out.push_str("    <collision>\n");
+        let _ = writeln!(
+            out,
+            "      <origin xyz=\"{:.6} {:.6} {:.6}\" rpy=\"0 0 0\"/>",
+            link.collision.origin_xyz[0],
+            link.collision.origin_xyz[1],
+            link.collision.origin_xyz[2]
+        );
+        out.push_str("      <geometry>\n");
+        match link.collision.geometry {
+            CollisionGeometry::Box { size_xyz } => {
+                let _ = writeln!(
+                    out,
+                    "        <box size=\"{:.6} {:.6} {:.6}\"/>",
+                    size_xyz[0], size_xyz[1], size_xyz[2]
+                );
+            }
+            CollisionGeometry::Cylinder { radius_m, length_m } => {
+                let _ = writeln!(
+                    out,
+                    "        <cylinder radius=\"{:.6}\" length=\"{:.6}\"/>",
+                    radius_m, length_m
+                );
+            }
+            CollisionGeometry::Sphere { radius_m } => {
+                let _ = writeln!(out, "        <sphere radius=\"{:.6}\"/>", radius_m);
+            }
+        }
+        out.push_str("      </geometry>\n");
+        out.push_str("    </collision>\n");
+        out.push_str("  </link>\n");
+    }
+
+    for joint in &canonical.joints {
+        let _ = writeln!(
+            out,
+            "  <joint name=\"{}\" type=\"revolute\" arkhe_index=\"{}\" arkhe_group=\"{}\">",
+            joint.name,
+            joint.id.index(),
+            group_label(joint.group)
+        );
+        let _ = writeln!(out, "    <parent link=\"{}\"/>", joint.parent_link);
+        let _ = writeln!(out, "    <child link=\"{}\"/>", joint.child_link);
+        let _ = writeln!(
+            out,
+            "    <origin xyz=\"{:.6} {:.6} {:.6}\" rpy=\"0 0 0\"/>",
+            joint.origin_xyz[0], joint.origin_xyz[1], joint.origin_xyz[2]
+        );
+        let _ = writeln!(
+            out,
+            "    <axis xyz=\"{:.6} {:.6} {:.6}\"/>",
+            joint.axis[0], joint.axis[1], joint.axis[2]
+        );
+        let _ = writeln!(
+            out,
+            "    <limit lower=\"{:.6}\" upper=\"{:.6}\" effort=\"{:.6}\" velocity=\"{:.6}\"/>",
+            joint.limits.min_position_rad,
+            joint.limits.max_position_rad,
+            joint.limits.max_torque_nm,
+            joint.limits.max_velocity_rad_s
+        );
+        let _ = writeln!(
+            out,
+            "    <dynamics damping=\"{damping:.6}\" friction=\"{friction:.6}\"/>"
+        );
+        out.push_str("  </joint>\n");
+    }
+
+    out.push_str("</robot>\n");
+    out
 }
 
-/// Exporta o mapa canônico [`crate::ActuatorMap::humanoid_33dof`] acoplado à topologia
-/// de [`KinematicModel33Dof::canonical_humanoid_33dof`] em formato JSON determinístico
-/// para validação cruzada externa (ex.: `scripts/verify_urdf_parity.py`).
+/// Exporta de forma determinística o modelo MJCF XML completo a partir de
+/// [`KinematicModel33Dof::canonical`].
+pub fn export_humanoid_33dof_mjcf() -> String {
+    KinematicModel33Dof::canonical().to_mjcf_xml()
+}
+
+/// Exporta o mapa canônico [`crate::ActuatorMap::humanoid_33dof`] em formato JSON
+/// determinístico para validação cruzada externa (ex.: `scripts/verify_urdf_parity.py`).
 pub fn export_humanoid_33dof_actuator_map_json() -> String {
     let map = ActuatorMap::humanoid_33dof();
-    let model = KinematicModel33Dof::canonical_humanoid_33dof();
+    let canonical = KinematicModel33Dof::canonical();
     let mut out = String::with_capacity(8 * 1024);
     let _ = writeln!(out, "{{");
     let _ = writeln!(out, "  \"schema_version\": \"arkhe-actuator-map/v1\",");
-    let _ = writeln!(out, "  \"root_link\": \"{}\",", model.root_link);
+    let _ = writeln!(out, "  \"root_link\": \"{CANONICAL_ROOT_LINK}\",");
     let _ = writeln!(out, "  \"dof_count\": {DOF_COUNT},");
     let _ = writeln!(out, "  \"upper_dof_count\": {UPPER_DOF_COUNT},");
     let _ = writeln!(out, "  \"lower_dof_count\": {LOWER_DOF_COUNT},");
     let _ = writeln!(out, "  \"joints\": [");
-    for (idx, (spec, joint)) in map.specs().iter().zip(model.joints.iter()).enumerate() {
+    for (idx, joint) in canonical.joints.iter().enumerate() {
+        let spec = map.spec(joint.id);
         let comma = if idx + 1 < DOF_COUNT { "," } else { "" };
-        let axis_i8 = [
-            joint.axis[0].round() as i8,
-            joint.axis[1].round() as i8,
-            joint.axis[2].round() as i8,
-        ];
         let _ = writeln!(out, "    {{");
         let _ = writeln!(out, "      \"index\": {},", spec.id.index());
         let _ = writeln!(out, "      \"name\": \"{}\",", spec.id.name());
@@ -2346,7 +2467,9 @@ pub fn export_humanoid_33dof_actuator_map_json() -> String {
         let _ = writeln!(
             out,
             "      \"axis\": [{}, {}, {}],",
-            axis_i8[0], axis_i8[1], axis_i8[2]
+            joint.axis[0].round() as i8,
+            joint.axis[1].round() as i8,
+            joint.axis[2].round() as i8
         );
         let _ = writeln!(out, "      \"limits\": {{");
         let _ = writeln!(
@@ -2387,17 +2510,44 @@ mod export_tests {
     use super::*;
 
     #[test]
-    fn export_humanoid_33dof_urdf_delegates_to_canonical_model() {
-        let exported = export_humanoid_33dof_urdf(&KinematicExportConfig::default());
-        let canonical = KinematicModel33Dof::canonical_humanoid_33dof().to_urdf_xml();
-        assert_eq!(exported, canonical);
-        assert_eq!(exported.matches("<joint ").count(), DOF_COUNT);
-        assert_eq!(exported.matches("<link ").count(), CANONICAL_LINK_COUNT);
-        assert!(exported.contains("<collision>"));
+    fn urdf_export_is_deterministic_and_matches_canonical_model() {
+        let cfg = KinematicExportConfig::default();
+        let first = export_humanoid_33dof_urdf(&cfg);
+        let second = export_humanoid_33dof_urdf(&cfg);
+        assert_eq!(first, second);
+        assert_eq!(first, KinematicModel33Dof::canonical().to_urdf_xml());
+
+        let map = ActuatorMap::humanoid_33dof();
+        for spec in map.specs() {
+            let needle = format!("<joint name=\"{}\" type=\"revolute\"", spec.id.name());
+            assert!(
+                first.contains(&needle),
+                "junta canônica ausente no URDF: {}",
+                spec.id.name()
+            );
+        }
+        assert_eq!(first.matches("<joint ").count(), DOF_COUNT);
+        assert_eq!(first.matches("<link ").count(), DOF_COUNT + 1);
+        assert_eq!(first.matches("<collision>").count(), DOF_COUNT + 1);
     }
 
     #[test]
-    fn export_humanoid_33dof_actuator_map_json_matches_canonical_topology() {
+    fn urdf_export_escapes_robot_name_and_sanitizes_non_finite_dynamics() {
+        let cfg = KinematicExportConfig {
+            robot_name: "arkhe<\"humanoid&33'>".to_string(),
+            include_inertial: false,
+            default_damping: f64::NAN,
+            default_friction: -3.0,
+        };
+        let urdf = export_humanoid_33dof_urdf(&cfg);
+        assert!(urdf.contains("<robot name=\"arkhe&lt;&quot;humanoid&amp;33&apos;&gt;\""));
+        assert!(urdf.contains("<dynamics damping=\"0.000000\" friction=\"0.000000\"/>"));
+        assert!(!urdf.contains("<inertial>"));
+        assert!(urdf.contains("<collision>"));
+    }
+
+    #[test]
+    fn actuator_map_json_contains_all_33_canonical_joints() {
         let json = export_humanoid_33dof_actuator_map_json();
         assert!(json.contains("\"dof_count\": 33"));
         assert!(json.contains("\"upper_dof_count\": 18"));

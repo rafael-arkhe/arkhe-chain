@@ -1,0 +1,1390 @@
+"""Contratos e matriz verificável de homologação G0–G12 do LedgerV0616 (v0.6.17).
+
+Aplica disciplina epistêmica estrita em toda a cadeia de avaliação:
+  - ``IMPLEMENTED != STATIC_VERIFIED != TESTED_PASS != HOMOLOGATED``
+  - ``READY_FOR_INTEGRATION_TESTING != INTEGRATION_TESTS_PASSED != HOMOLOGATED_WITH_SCOPE != FROZEN``
+  - ``AGI = NOT_DEMONSTRATED`` (invariante imutável independente do veredito de engenharia).
+
+Reutiliza diretamente ``NCA001LedgerAdapter`` e ``evaluate_platform_lock_matrix()``
+já existentes no subpacote ``arkhe_runtime.ledger_v0616``, sem qualquer uso de
+``assert`` em código de produção (compatível com ``python -O``).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+from .contracts import (
+    ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+    BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
+    BLOCKED_NETWORK_FILESYSTEM_TYPES,
+    POLICY_VERSION,
+    AuthorityTrustStoreProtocol,
+    FsTypeDetector,
+    IntegrityError,
+    NCA001GateStatus,
+    SignedPlatformAttestation,
+)
+from .crypto_and_locks_v0616 import (
+    AuthorityTrustStore,
+    PrincipalSigner,
+    sha256_json,
+)
+from .nca001_adapter import (
+    NCA001AntiRollbackGateResult,
+    NCA001LedgerAdapter,
+    evaluate_platform_lock_matrix,
+)
+
+# ---------------------------------------------------------------------------
+# Constantes de política, escopo epistêmico e requisitos de fechamento
+# ---------------------------------------------------------------------------
+
+HOMOLOGATION_SCHEMA = "aaca-ledger-homologation-matrix-v0.6.17"
+AGI_STATUS_NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
+NETWORK_FS_SUPPORT_STATUS = "NOT_ESTABLISHED"
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+REQUIRED_G9_PLATFORMS: tuple[str, ...] = (
+    "linux_ext4",
+    "linux_xfs",
+    "macos_apfs",
+    "windows_ntfs",
+)
+
+BLOCKED_NETWORK_FS_PREFIXES: tuple[str, ...] = (
+    *BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
+    "smb",
+    "cifs",
+)
+
+BLOCKED_NETWORK_FS_TYPES: frozenset[str] = BLOCKED_NETWORK_FILESYSTEM_TYPES
+
+REQUIRED_CLOSING_EVIDENCE_FIELDS: tuple[str, ...] = (
+    "evidence_id",
+    "gate_id",
+    "artifact_sha256",
+    "artifact_path",
+    "commit_sha",
+    "verifier_id",
+    "command",
+    "summary",
+)
+
+
+# ---------------------------------------------------------------------------
+# Enums fechados (disciplina epistêmica estrita)
+# ---------------------------------------------------------------------------
+
+
+class ChecklistItemState(str, Enum):
+    """Estados fechados e mutuamente distintos para itens de checklist e gates.
+
+    Mantém separação estrita entre:
+    ``IMPLEMENTED != STATIC_VERIFIED != TESTED_PASS != HOMOLOGATED``.
+    """
+
+    NOT_STARTED = "NOT_STARTED"
+    DECLARED_ONLY = "DECLARED_ONLY"
+    IMPLEMENTED = "IMPLEMENTED"
+    STATIC_VERIFIED = "STATIC_VERIFIED"
+    TESTED_PASS = "TESTED_PASS"
+    TESTED_FAIL = "TESTED_FAIL"
+    PARTIAL = "PARTIAL"
+    BLOCKED = "BLOCKED"
+    NOT_ESTABLISHED = "NOT_ESTABLISHED"
+    HOMOLOGATED = "HOMOLOGATED"
+
+
+class GateId(str, Enum):
+    """Identificadores canônicos fechados dos 13 gates de homologação ``G0–G12``."""
+
+    G0 = "G0"
+    G1 = "G1"
+    G2 = "G2"
+    G3 = "G3"
+    G4 = "G4"
+    G5 = "G5"
+    G6 = "G6"
+    G7 = "G7"
+    G8 = "G8"
+    G9 = "G9"
+    G10 = "G10"
+    G11 = "G11"
+    G12 = "G12"
+
+
+class ChecklistId(str, Enum):
+    """Identificadores canônicos fechados dos 13 checklists ``A–M``."""
+
+    A = "A"
+    B = "B"
+    C = "C"
+    D = "D"
+    E = "E"
+    F = "F"
+    G = "G"
+    H = "H"
+    I = "I"  # noqa: E741
+    J = "J"
+    K = "K"
+    L = "L"
+    M = "M"
+
+
+class ReleaseReadinessStatus(str, Enum):
+    """Status fechados de prontidão da matriz de homologação.
+
+    Mantém separação estrita entre:
+    ``READY_FOR_INTEGRATION_TESTING != INTEGRATION_TESTS_PASSED != HOMOLOGATED_WITH_SCOPE != FROZEN``.
+    """
+
+    BLOCKED_INCOMPLETE_GATES = "BLOCKED_INCOMPLETE_GATES"
+    READY_FOR_INTEGRATION_TESTING = "READY_FOR_INTEGRATION_TESTING"
+    INTEGRATION_TESTS_PASSED = "INTEGRATION_TESTS_PASSED"
+    HOMOLOGATED_WITH_SCOPE = "HOMOLOGATED_WITH_SCOPE"
+    FROZEN = "FROZEN"
+
+
+ALL_GATE_IDS: tuple[GateId, ...] = (
+    GateId.G0,
+    GateId.G1,
+    GateId.G2,
+    GateId.G3,
+    GateId.G4,
+    GateId.G5,
+    GateId.G6,
+    GateId.G7,
+    GateId.G8,
+    GateId.G9,
+    GateId.G10,
+    GateId.G11,
+    GateId.G12,
+)
+
+PREREQUISITE_GATE_IDS: tuple[GateId, ...] = (
+    GateId.G0,
+    GateId.G1,
+    GateId.G2,
+    GateId.G3,
+    GateId.G4,
+    GateId.G5,
+    GateId.G6,
+    GateId.G7,
+    GateId.G8,
+    GateId.G9,
+    GateId.G10,
+    GateId.G11,
+)
+
+ALL_CHECKLIST_IDS: tuple[ChecklistId, ...] = (
+    ChecklistId.A,
+    ChecklistId.B,
+    ChecklistId.C,
+    ChecklistId.D,
+    ChecklistId.E,
+    ChecklistId.F,
+    ChecklistId.G,
+    ChecklistId.H,
+    ChecklistId.I,
+    ChecklistId.J,
+    ChecklistId.K,
+    ChecklistId.L,
+    ChecklistId.M,
+)
+
+MANIFEST_ITEM_IDS: tuple[str, ...] = tuple(f"M{idx}" for idx in range(1, 25))
+
+
+# ---------------------------------------------------------------------------
+# Descritores de catálogos fechados (G0–G12, Checklists A–M, Manifesto M1–M24)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GateDescriptor:
+    """Metadados normativos de um gate na matriz ``G0–G12``."""
+
+    gate_id: GateId
+    checklist_id: ChecklistId
+    title: str
+    description: str
+    manifest_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ChecklistDescriptor:
+    """Metadados normativos de um checklist ``A–M`` vinculado a um gate."""
+
+    checklist_id: ChecklistId
+    gate_id: GateId
+    title: str
+    description: str
+
+
+@dataclass(frozen=True)
+class ManifestItemDescriptor:
+    """Item verificável do manifesto ``M1–M24`` associado a um gate."""
+
+    item_id: str
+    gate_id: GateId
+    title: str
+    required_artifact: str
+
+
+GATE_CATALOG: dict[GateId, GateDescriptor] = {
+    GateId.G0: GateDescriptor(
+        gate_id=GateId.G0,
+        checklist_id=ChecklistId.A,
+        title="Baseline de Contratos e Disciplina Epistêmica",
+        description="Congelamento de contratos, schemas fechados e separação epistêmica estrita.",
+        manifest_ids=("M1", "M2"),
+    ),
+    GateId.G1: GateDescriptor(
+        gate_id=GateId.G1,
+        checklist_id=ChecklistId.B,
+        title="Integridade do Ledger, Ed25519 e JSON Estrito (F0.1)",
+        description="Cadeia de hashes, assinaturas Ed25519 por principal e parser JSON estrito.",
+        manifest_ids=("M3", "M4"),
+    ),
+    GateId.G2: GateDescriptor(
+        gate_id=GateId.G2,
+        checklist_id=ChecklistId.C,
+        title="Anti-Rollback com Testemunha Monotônica Externa",
+        description="Verificação anti-rollback via NCA001LedgerAdapter sob perfil controlado.",
+        manifest_ids=("M5", "M6"),
+    ),
+    GateId.G3: GateDescriptor(
+        gate_id=GateId.G3,
+        checklist_id=ChecklistId.D,
+        title="Matriz de Travas de Kernel POSIX/Windows e Bloqueio NFS/SMB",
+        description="Execução real de travas de kernel via evaluate_platform_lock_matrix() e rejeição NFS/SMB.",
+        manifest_ids=("M7", "M8"),
+    ),
+    GateId.G4: GateDescriptor(
+        gate_id=GateId.G4,
+        checklist_id=ChecklistId.E,
+        title="Protocolo Transacional, Crash-Recovery e Quarentena",
+        description="Invariante Recovery(f) em {CONSISTENT, FAIL_CLOSED} nas fronteiras de persistência.",
+        manifest_ids=("M9", "M10"),
+    ),
+    GateId.G5: GateDescriptor(
+        gate_id=GateId.G5,
+        checklist_id=ChecklistId.F,
+        title="Concorrência Multiprocesso e Ordenação de Travas",
+        description="Ausência de deadlock, corrida de escrita e TOCTOU sob multiprocesso real.",
+        manifest_ids=("M11", "M12"),
+    ),
+    GateId.G6: GateDescriptor(
+        gate_id=GateId.G6,
+        checklist_id=ChecklistId.G,
+        title="Governança do AuthorityTrustStore, Papéis e Revogação",
+        description="Separação de papéis, revogação irreversível e imutabilidade após selagem.",
+        manifest_ids=("M13", "M14"),
+    ),
+    GateId.G7: GateDescriptor(
+        gate_id=GateId.G7,
+        checklist_id=ChecklistId.H,
+        title="Integração Controlada NCA-001 sem Mocks",
+        description="Execução ponta a ponta do ciclo NCA-001 em disco real com recibos M4.",
+        manifest_ids=("M15", "M16"),
+    ),
+    GateId.G8: GateDescriptor(
+        gate_id=GateId.G8,
+        checklist_id=ChecklistId.I,
+        title="Pacote Auditável Assinado e MANIFEST.sha256",
+        description="Relatório assinado Ed25519/SHA-256 e verificação integral de MANIFEST.sha256.",
+        manifest_ids=("M17", "M18"),
+    ),
+    GateId.G9: GateDescriptor(
+        gate_id=GateId.G9,
+        checklist_id=ChecklistId.J,
+        title="Matriz de Durabilidade nas 4 Plataformas Obrigatórias",
+        description="Evidência TESTED_PASS em linux_ext4, linux_xfs, macos_apfs e windows_ntfs; NFS/SMB bloqueados.",
+        manifest_ids=("M19", "M20"),
+    ),
+    GateId.G10: GateDescriptor(
+        gate_id=GateId.G10,
+        checklist_id=ChecklistId.K,
+        title="Fronteira de Escopo de Implantação e Testemunha Ativa",
+        description="Aprovação exclusiva em NCA_001_CONTROLLED com testemunha monotônica ativa.",
+        manifest_ids=("M21",),
+    ),
+    GateId.G11: GateDescriptor(
+        gate_id=GateId.G11,
+        checklist_id=ChecklistId.L,
+        title="Cobertura Adversarial, Testes Negativos e Anti-DoS (K1–K24)",
+        description="Validação de limites anti-DoS, entradas malformadas e invariantes fail-closed.",
+        manifest_ids=("M22",),
+    ),
+    GateId.G12: GateDescriptor(
+        gate_id=GateId.G12,
+        checklist_id=ChecklistId.M,
+        title="Homologação Final com Revisão Independente",
+        description="Exige G0–G11 em TESTED_PASS e aprovador independente (proibida auto-aprovação).",
+        manifest_ids=("M23", "M24"),
+    ),
+}
+
+CHECKLIST_CATALOG: dict[ChecklistId, ChecklistDescriptor] = {
+    desc.checklist_id: ChecklistDescriptor(
+        checklist_id=desc.checklist_id,
+        gate_id=desc.gate_id,
+        title=f"Checklist {desc.checklist_id.value} — {desc.title}",
+        description=desc.description,
+    )
+    for desc in GATE_CATALOG.values()
+}
+
+MANIFEST_CATALOG: dict[str, ManifestItemDescriptor] = {
+    "M1": ManifestItemDescriptor(
+        "M1", GateId.G0, "Contratos congelados do LedgerV0616", "contracts.py"
+    ),
+    "M2": ManifestItemDescriptor(
+        "M2", GateId.G0, "Política epistêmica sem inflação de status", "homologation.py"
+    ),
+    "M3": ManifestItemDescriptor(
+        "M3", GateId.G1, "Verificação da cadeia de eventos Ed25519", "ledger_v0616.py"
+    ),
+    "M4": ManifestItemDescriptor(
+        "M4",
+        GateId.G1,
+        "Parser JSON estrito F0.1 (sem chaves duplicadas/NaN)",
+        "crypto_and_locks_v0616.py",
+    ),
+    "M5": ManifestItemDescriptor(
+        "M5", GateId.G2, "Protocolo de testemunha monotônica externa", "nca001_adapter.py"
+    ),
+    "M6": ManifestItemDescriptor(
+        "M6",
+        GateId.G2,
+        "Detecção fail-closed de rollback de âncora",
+        "anchor_rollback_evidence.json",
+    ),
+    "M7": ManifestItemDescriptor(
+        "M7",
+        GateId.G3,
+        "Sonda de trava de kernel POSIX/Windows assinada",
+        "platform_lock_attestation.json",
+    ),
+    "M8": ManifestItemDescriptor(
+        "M8", GateId.G3, "Teste negativo fail-closed para NFS/SMB", "nfs_smb_negative_probe.json"
+    ),
+    "M9": ManifestItemDescriptor(
+        "M9",
+        GateId.G4,
+        "Recuperação de crash em fronteiras de escrita",
+        "crash_recovery_matrix.json",
+    ),
+    "M10": ManifestItemDescriptor(
+        "M10",
+        GateId.G4,
+        "Quarentena e retomada idempotente de segmento",
+        "quarantine_recovery_evidence.json",
+    ),
+    "M11": ManifestItemDescriptor(
+        "M11",
+        GateId.G5,
+        "Ordenação determinística MultiKernelFileLock",
+        "multilock_deadlock_probe.json",
+    ),
+    "M12": ManifestItemDescriptor(
+        "M12", GateId.G5, "Contenção multiprocesso real sem corrupção", "mp_contention_report.json"
+    ),
+    "M13": ManifestItemDescriptor(
+        "M13",
+        GateId.G6,
+        "Selagem imutável do AuthorityTrustStore",
+        "trust_store_seal_evidence.json",
+    ),
+    "M14": ManifestItemDescriptor(
+        "M14",
+        GateId.G6,
+        "Revogação irreversível e separação de papéis",
+        "role_revocation_evidence.json",
+    ),
+    "M15": ManifestItemDescriptor(
+        "M15", GateId.G7, "Ciclo controlado NCA-001 em disco real", "nca001_cycle_report.json"
+    ),
+    "M16": ManifestItemDescriptor(
+        "M16", GateId.G7, "Auditoria somente-leitura e gravável pós-ciclo", "nca001_post_audit.json"
+    ),
+    "M17": ManifestItemDescriptor(
+        "M17",
+        GateId.G8,
+        "Relatório de gates assinado em Ed25519",
+        "nca001-gate-report-v0.6.17.json",
+    ),
+    "M18": ManifestItemDescriptor(
+        "M18", GateId.G8, "Manifesto determinístico SHA-256 verificado", "MANIFEST.sha256"
+    ),
+    "M19": ManifestItemDescriptor(
+        "M19",
+        GateId.G9,
+        "Evidência de durabilidade Linux ext4/xfs e macOS APFS",
+        "g9_posix_durability.json",
+    ),
+    "M20": ManifestItemDescriptor(
+        "M20",
+        GateId.G9,
+        "Evidência de durabilidade Windows NTFS e bloqueio NFS/SMB",
+        "g9_windows_durability.json",
+    ),
+    "M21": ManifestItemDescriptor(
+        "M21",
+        GateId.G10,
+        "Veredito de escopo controlado NCA_001_CONTROLLED",
+        "g10_scope_verdict.json",
+    ),
+    "M22": ManifestItemDescriptor(
+        "M22",
+        GateId.G11,
+        "Relatório da suíte adversarial e anti-DoS K1–K24",
+        "g11_adversarial_report.json",
+    ),
+    "M23": ManifestItemDescriptor(
+        "M23",
+        GateId.G12,
+        "Termo de aprovação independente (sem auto-aprovação)",
+        "g12_independent_approval.json",
+    ),
+    "M24": ManifestItemDescriptor(
+        "M24",
+        GateId.G12,
+        "Declaração de escopo e fronteira epistêmica AGI=NOT_DEMONSTRATED",
+        "g12_scope_statement.json",
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Estruturas de entrada e relatório imutáveis (zero `assert`, compatível -O)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EvidenceRecord:
+    """Registro de evidência submetido para avaliação de um gate ``G0–G12``."""
+
+    evidence_id: str
+    gate_id: GateId
+    claimed_state: ChecklistItemState
+    artifact_sha256: str | None = None
+    artifact_path: str | None = None
+    commit_sha: str | None = None
+    verifier_id: str | None = None
+    command: str | None = None
+    summary: str = ""
+    checklist_id: ChecklistId | None = None
+    manifest_ids: tuple[str, ...] = ()
+    platform_id: str | None = None
+    declared_only: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.evidence_id, str):
+            raise IntegrityError("EVIDENCE_ID_MUST_BE_STR")
+        if not isinstance(self.gate_id, GateId):
+            raise IntegrityError(f"INVALID_GATE_ID ({self.gate_id!r})")
+        if not isinstance(self.claimed_state, ChecklistItemState):
+            raise IntegrityError(f"INVALID_CHECKLIST_ITEM_STATE ({self.claimed_state!r})")
+        if self.checklist_id is not None and not isinstance(self.checklist_id, ChecklistId):
+            raise IntegrityError(f"INVALID_CHECKLIST_ID ({self.checklist_id!r})")
+        if not isinstance(self.declared_only, bool):
+            raise IntegrityError("DECLARED_ONLY_MUST_BE_BOOL")
+        if not isinstance(self.manifest_ids, tuple):
+            raise IntegrityError("MANIFEST_IDS_MUST_BE_TUPLE")
+        for mid in self.manifest_ids:
+            if mid not in MANIFEST_CATALOG:
+                raise IntegrityError(f"UNKNOWN_MANIFEST_ITEM_ID ({mid!r})")
+
+
+@dataclass(frozen=True)
+class PlatformDurabilityEvidence:
+    """Evidência por plataforma para o gate ``G9`` (4 plataformas obrigatórias; NFS/SMB bloqueados)."""
+
+    platform_id: str
+    state: ChecklistItemState
+    artifact_sha256: str | None = None
+    commit_sha: str | None = None
+    verifier_id: str | None = None
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.platform_id, str) or not self.platform_id.strip():
+            raise IntegrityError("PLATFORM_ID_REQUIRED")
+        if not isinstance(self.state, ChecklistItemState):
+            raise IntegrityError(f"INVALID_PLATFORM_STATE ({self.state!r})")
+
+
+@dataclass(frozen=True)
+class G12ApprovalRecord:
+    """Registro de aprovação independente exigido pelo gate ``G12`` (proibida auto-aprovação)."""
+
+    author_id: str
+    executor_id: str
+    approver_id: str
+    scope_statement: str
+    artifact_sha256: str
+    commit_sha: str
+    approved_for_freeze: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.approved_for_freeze, bool):
+            raise IntegrityError("APPROVED_FOR_FREEZE_MUST_BE_BOOL")
+
+
+@dataclass(frozen=True)
+class GateVerdict:
+    """Veredito determinístico de um gate individual na matriz ``G0–G12``."""
+
+    gate_id: GateId
+    checklist_id: ChecklistId
+    state: ChecklistItemState
+    evidence_ids: tuple[str, ...]
+    artifact_sha256s: tuple[str, ...]
+    blocking_reasons: tuple[str, ...] = ()
+    details: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.gate_id, GateId):
+            raise IntegrityError(f"INVALID_GATE_VERDICT_ID ({self.gate_id!r})")
+        if not isinstance(self.checklist_id, ChecklistId):
+            raise IntegrityError(f"INVALID_GATE_VERDICT_CHECKLIST ({self.checklist_id!r})")
+        if not isinstance(self.state, ChecklistItemState):
+            raise IntegrityError(f"INVALID_GATE_VERDICT_STATE ({self.state!r})")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o veredito do gate em dicionário canônico."""
+        return {
+            "gate_id": self.gate_id.value,
+            "checklist_id": self.checklist_id.value,
+            "state": self.state.value,
+            "evidence_ids": list(self.evidence_ids),
+            "artifact_sha256s": list(self.artifact_sha256s),
+            "blocking_reasons": list(self.blocking_reasons),
+            "details": self.details,
+        }
+
+
+@dataclass(frozen=True)
+class HomologationMatrixReport:
+    """Relatório agregado e imutável da matriz verificável de homologação ``G0–G12``."""
+
+    gates: dict[GateId, GateVerdict]
+    readiness_status: ReleaseReadinessStatus
+    g12_homologated: bool
+    frozen_allowed: bool
+    g9_platform_matrix: dict[str, ChecklistItemState]
+    network_fs_status: dict[str, str]
+    blocking_reasons: tuple[str, ...] = ()
+    anti_rollback_verdict: dict[str, Any] | None = None
+    platform_lock_matrix: dict[str, str] | None = None
+    agi_status: str = AGI_STATUS_NOT_DEMONSTRATED
+    schema: str = HOMOLOGATION_SCHEMA
+    policy_version: str = POLICY_VERSION
+    checklist_states: dict[ChecklistId, ChecklistItemState] = field(default_factory=dict)
+    manifest_coverage: dict[str, ChecklistItemState] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.schema != HOMOLOGATION_SCHEMA:
+            raise IntegrityError(f"INVALID_HOMOLOGATION_SCHEMA ({self.schema!r})")
+        if self.policy_version != POLICY_VERSION:
+            raise IntegrityError(f"INVALID_HOMOLOGATION_POLICY ({self.policy_version!r})")
+        if self.agi_status != AGI_STATUS_NOT_DEMONSTRATED:
+            raise IntegrityError(
+                f"AGI_EPISTEMIC_BOUNDARY_VIOLATION (agi_status={self.agi_status!r})"
+            )
+        if not isinstance(self.gates, dict) or set(self.gates.keys()) != set(ALL_GATE_IDS):
+            raise IntegrityError("HOMOLOGATION_GATES_INCOMPLETE_OR_EXTRA")
+        if not isinstance(self.readiness_status, ReleaseReadinessStatus):
+            raise IntegrityError(f"INVALID_READINESS_STATUS ({self.readiness_status!r})")
+        if not isinstance(self.g12_homologated, bool) or not isinstance(self.frozen_allowed, bool):
+            raise IntegrityError("HOMOLOGATION_FLAGS_MUST_BE_BOOL")
+
+        prereqs_pass = all(
+            self.gates[gid].state is ChecklistItemState.TESTED_PASS for gid in PREREQUISITE_GATE_IDS
+        )
+        if self.g12_homologated and (
+            not prereqs_pass or self.gates[GateId.G12].state is not ChecklistItemState.HOMOLOGATED
+        ):
+            raise IntegrityError("G12_HOMOLOGATED_REQUIRES_ALL_PREREQUISITES_TESTED_PASS")
+        if self.frozen_allowed and not self.g12_homologated:
+            raise IntegrityError("FROZEN_REQUIRES_G12_HOMOLOGATED")
+        if self.readiness_status is ReleaseReadinessStatus.FROZEN and not self.frozen_allowed:
+            raise IntegrityError("FROZEN_STATUS_FORBIDDEN_WHEN_FROZEN_BLOCKED")
+        if (
+            self.readiness_status is ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
+            and not self.g12_homologated
+        ):
+            raise IntegrityError("HOMOLOGATED_WITH_SCOPE_REQUIRES_G12_HOMOLOGATED")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o relatório completo da matriz ``G0–G12`` em dicionário canônico."""
+        return {
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "agi_status": self.agi_status,
+            "readiness_status": self.readiness_status.value,
+            "g12_homologated": self.g12_homologated,
+            "frozen_allowed": self.frozen_allowed,
+            "gates": {gid.value: self.gates[gid].to_dict() for gid in ALL_GATE_IDS},
+            "checklist_states": {
+                cid.value: self.checklist_states[cid].value
+                for cid in ALL_CHECKLIST_IDS
+                if cid in self.checklist_states
+            },
+            "manifest_coverage": {
+                mid: self.manifest_coverage[mid].value
+                for mid in MANIFEST_ITEM_IDS
+                if mid in self.manifest_coverage
+            },
+            "g9_platform_matrix": {k: v.value for k, v in sorted(self.g9_platform_matrix.items())},
+            "network_fs_status": dict(sorted(self.network_fs_status.items())),
+            "blocking_reasons": list(self.blocking_reasons),
+            "anti_rollback_verdict": self.anti_rollback_verdict,
+            "platform_lock_matrix": self.platform_lock_matrix,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Helpers internos fail-closed (O(1) por evidência, zero `assert`)
+# ---------------------------------------------------------------------------
+
+_CLOSING_STATES: frozenset[ChecklistItemState] = frozenset(
+    {
+        ChecklistItemState.TESTED_PASS,
+        ChecklistItemState.HOMOLOGATED,
+    }
+)
+
+_NON_FAILING_PRE_PASS_RANK: dict[ChecklistItemState, int] = {
+    ChecklistItemState.NOT_STARTED: 0,
+    ChecklistItemState.NOT_ESTABLISHED: 0,
+    ChecklistItemState.DECLARED_ONLY: 1,
+    ChecklistItemState.PARTIAL: 2,
+    ChecklistItemState.IMPLEMENTED: 3,
+    ChecklistItemState.STATIC_VERIFIED: 4,
+    ChecklistItemState.TESTED_PASS: 5,
+}
+
+
+def _is_nonempty_str(val: object) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _is_valid_hex64(val: object) -> bool:
+    return isinstance(val, str) and bool(_HEX64_RE.match(val))
+
+
+def _is_valid_commit_sha(val: object) -> bool:
+    return isinstance(val, str) and bool(_COMMIT_SHA_RE.match(val))
+
+
+def _is_blocked_network_fs(platform_id: str) -> bool:
+    norm = platform_id.strip().lower()
+    return norm in BLOCKED_NETWORK_FS_TYPES or any(
+        norm.startswith(prefix) for prefix in BLOCKED_NETWORK_FS_PREFIXES
+    )
+
+
+def _validate_evidence_record(record: EvidenceRecord) -> tuple[list[str], bool]:
+    """Valida um ``EvidenceRecord`` em O(1).
+
+    Retorna ``(motivos_de_bloqueio, pode_fechar_gate)``.
+    """
+    reasons: list[str] = []
+    expected_checklist = GATE_CATALOG[record.gate_id].checklist_id
+
+    if record.checklist_id is not None and record.checklist_id is not expected_checklist:
+        reasons.append(
+            f"CHECKLIST_MISMATCH:{record.checklist_id.value}!={expected_checklist.value}"
+        )
+
+    if record.platform_id is not None and _is_blocked_network_fs(record.platform_id):
+        norm_fs = record.platform_id.strip().lower()
+        if record.claimed_state in {
+            ChecklistItemState.TESTED_PASS,
+            ChecklistItemState.HOMOLOGATED,
+            ChecklistItemState.IMPLEMENTED,
+            ChecklistItemState.STATIC_VERIFIED,
+        }:
+            reasons.append(f"NETWORK_FILESYSTEM_NOT_ESTABLISHED:{norm_fs}")
+
+    has_valid_sha = _is_valid_hex64(record.artifact_sha256)
+    if record.declared_only and not has_valid_sha:
+        reasons.append("DECLARED_ONLY_EVIDENCE_WITHOUT_ARTIFACT_SHA256")
+    elif record.declared_only and record.claimed_state in _CLOSING_STATES:
+        reasons.append("DECLARED_ONLY_EVIDENCE_FORBIDDEN_FOR_CLOSING")
+
+    if record.claimed_state in _CLOSING_STATES:
+        if not has_valid_sha:
+            reasons.append("MISSING_REQUIRED_CLOSING_FIELD:artifact_sha256")
+        field_values: dict[str, object] = {
+            "evidence_id": record.evidence_id,
+            "gate_id": record.gate_id,
+            "artifact_path": record.artifact_path,
+            "verifier_id": record.verifier_id,
+            "command": record.command,
+            "summary": record.summary,
+        }
+        for fname in REQUIRED_CLOSING_EVIDENCE_FIELDS:
+            if fname == "artifact_sha256":
+                continue
+            if fname == "commit_sha":
+                if not _is_valid_commit_sha(record.commit_sha):
+                    reasons.append("MISSING_REQUIRED_CLOSING_FIELD:commit_sha")
+                continue
+            val = field_values[fname]
+            if fname == "gate_id":
+                if not isinstance(val, GateId):
+                    reasons.append("MISSING_REQUIRED_CLOSING_FIELD:gate_id")
+            elif not _is_nonempty_str(val):
+                reasons.append(f"MISSING_REQUIRED_CLOSING_FIELD:{fname}")
+
+        if (
+            record.gate_id is not GateId.G12
+            and record.claimed_state is ChecklistItemState.HOMOLOGATED
+        ):
+            reasons.append(f"PREMATURE_HOMOLOGATED_CLAIM_ON_PREREQUISITE:{record.gate_id.value}")
+
+    return reasons, (record.claimed_state in _CLOSING_STATES and not reasons)
+
+
+def _aggregate_gate_evidence(
+    gate_id: GateId,
+    records: Sequence[EvidenceRecord],
+) -> tuple[ChecklistItemState, tuple[str, ...], tuple[str, ...], list[str]]:
+    """Agrega evidências de um único gate em O(len(records))."""
+    evidence_ids: list[str] = []
+    artifact_shas: list[str] = []
+    reasons: list[str] = []
+
+    has_fail = False
+    has_block = False
+    best_state = ChecklistItemState.NOT_STARTED
+    best_rank = -1
+
+    for rec in records:
+        if _is_nonempty_str(rec.evidence_id):
+            evidence_ids.append(rec.evidence_id)
+        if _is_valid_hex64(rec.artifact_sha256) and rec.artifact_sha256 is not None:
+            artifact_shas.append(rec.artifact_sha256)
+
+        rec_reasons, can_close = _validate_evidence_record(rec)
+        if rec_reasons:
+            reasons.extend(rec_reasons)
+            has_block = True
+
+        if rec.claimed_state is ChecklistItemState.TESTED_FAIL:
+            has_fail = True
+            reasons.append(f"EVIDENCE_TESTED_FAIL:{rec.evidence_id or '<sem_id>'}")
+        elif rec.claimed_state is ChecklistItemState.BLOCKED:
+            has_block = True
+            reasons.append(f"EVIDENCE_BLOCKED:{rec.evidence_id or '<sem_id>'}")
+        elif rec.claimed_state in _CLOSING_STATES:
+            if can_close:
+                rank = _NON_FAILING_PRE_PASS_RANK[ChecklistItemState.TESTED_PASS]
+                if rank > best_rank:
+                    best_rank = rank
+                    best_state = ChecklistItemState.TESTED_PASS
+            else:
+                has_block = True
+        else:
+            rank = _NON_FAILING_PRE_PASS_RANK.get(rec.claimed_state, 0)
+            if rank > best_rank:
+                best_rank = rank
+                best_state = rec.claimed_state
+
+    if has_fail:
+        effective_state = ChecklistItemState.TESTED_FAIL
+    elif has_block:
+        effective_state = ChecklistItemState.BLOCKED
+    else:
+        effective_state = best_state
+
+    return (
+        effective_state,
+        tuple(evidence_ids),
+        tuple(dict.fromkeys(artifact_shas)),
+        list(dict.fromkeys(reasons)),
+    )
+
+
+def _evaluate_g9_platforms(
+    g9_platforms: Sequence[PlatformDurabilityEvidence],
+    g9_evidence: Sequence[EvidenceRecord],
+) -> tuple[
+    dict[str, ChecklistItemState],
+    dict[str, str],
+    list[str],
+    bool,
+    bool,
+    list[str],
+]:
+    """Avalia a matriz de 4 plataformas obrigatórias de ``G9`` e bloqueio NFS/SMB em O(P + E_G9)."""
+    platform_entries: dict[str, list[PlatformDurabilityEvidence]] = {}
+    network_fs_status: dict[str, str] = {
+        "nfs": NETWORK_FS_SUPPORT_STATUS,
+        "smb": NETWORK_FS_SUPPORT_STATUS,
+    }
+    blocking_reasons: list[str] = []
+    extra_shas: list[str] = []
+    has_fail = False
+    has_block = False
+
+    for entry in g9_platforms:
+        if not isinstance(entry, PlatformDurabilityEvidence):
+            raise IntegrityError(f"INVALID_PLATFORM_EVIDENCE_TYPE ({type(entry).__name__})")
+        norm_plat = entry.platform_id.strip().lower()
+        platform_entries.setdefault(norm_plat, []).append(entry)
+
+    # Incorpora evidências de G9 que indiquem platform_id sem re-varrer outras listas
+    for rec in g9_evidence:
+        if rec.platform_id is not None and rec.platform_id.strip():
+            norm_plat = rec.platform_id.strip().lower()
+            platform_entries.setdefault(norm_plat, []).append(
+                PlatformDurabilityEvidence(
+                    platform_id=norm_plat,
+                    state=rec.claimed_state,
+                    artifact_sha256=rec.artifact_sha256,
+                    commit_sha=rec.commit_sha,
+                    verifier_id=rec.verifier_id,
+                    notes=rec.summary,
+                )
+            )
+
+    # Verifica tentativa de promoção de filesystems de rede bloqueados (NFS/SMB/CIFS)
+    for norm_plat, entries in platform_entries.items():
+        if _is_blocked_network_fs(norm_plat):
+            network_fs_status[norm_plat] = NETWORK_FS_SUPPORT_STATUS
+            for entry in entries:
+                if entry.state in {
+                    ChecklistItemState.TESTED_PASS,
+                    ChecklistItemState.HOMOLOGATED,
+                    ChecklistItemState.IMPLEMENTED,
+                    ChecklistItemState.STATIC_VERIFIED,
+                }:
+                    blocking_reasons.append(f"G9_NETWORK_FS_NOT_ESTABLISHED:{norm_plat}")
+                    has_block = True
+
+    g9_matrix: dict[str, ChecklistItemState] = {}
+    for req_plat in REQUIRED_G9_PLATFORMS:
+        entries = platform_entries.get(req_plat, [])
+        if not entries:
+            g9_matrix[req_plat] = ChecklistItemState.NOT_STARTED
+            blocking_reasons.append(f"G9_PLATFORM_INCOMPLETE:{req_plat}")
+            continue
+
+        plat_fail = False
+        plat_block = False
+        plat_best = ChecklistItemState.NOT_STARTED
+        plat_rank = -1
+
+        for entry in entries:
+            if _is_valid_hex64(entry.artifact_sha256) and entry.artifact_sha256 is not None:
+                extra_shas.append(entry.artifact_sha256)
+            if entry.state is ChecklistItemState.TESTED_FAIL:
+                plat_fail = True
+                blocking_reasons.append(f"G9_PLATFORM_TESTED_FAIL:{req_plat}")
+            elif entry.state is ChecklistItemState.BLOCKED:
+                plat_block = True
+                blocking_reasons.append(f"G9_PLATFORM_BLOCKED:{req_plat}")
+            elif entry.state in _CLOSING_STATES:
+                missing_fields: list[str] = []
+                if not _is_valid_hex64(entry.artifact_sha256):
+                    missing_fields.append("artifact_sha256")
+                if not _is_valid_commit_sha(entry.commit_sha):
+                    missing_fields.append("commit_sha")
+                if not _is_nonempty_str(entry.verifier_id):
+                    missing_fields.append("verifier_id")
+                if missing_fields:
+                    plat_block = True
+                    for mf in missing_fields:
+                        blocking_reasons.append(f"G9_PLATFORM_MISSING_FIELD:{req_plat}:{mf}")
+                else:
+                    rank = _NON_FAILING_PRE_PASS_RANK[ChecklistItemState.TESTED_PASS]
+                    if rank > plat_rank:
+                        plat_rank = rank
+                        plat_best = ChecklistItemState.TESTED_PASS
+            else:
+                rank = _NON_FAILING_PRE_PASS_RANK.get(entry.state, 0)
+                if rank > plat_rank:
+                    plat_rank = rank
+                    plat_best = entry.state
+
+        if plat_fail:
+            g9_matrix[req_plat] = ChecklistItemState.TESTED_FAIL
+            has_fail = True
+        elif plat_block:
+            g9_matrix[req_plat] = ChecklistItemState.BLOCKED
+            has_block = True
+        else:
+            g9_matrix[req_plat] = plat_best
+            if plat_best is not ChecklistItemState.TESTED_PASS:
+                blocking_reasons.append(f"G9_PLATFORM_INCOMPLETE:{req_plat}")
+
+    return (
+        g9_matrix,
+        network_fs_status,
+        list(dict.fromkeys(blocking_reasons)),
+        has_fail,
+        has_block,
+        list(dict.fromkeys(extra_shas)),
+    )
+
+
+def _validate_g12_approval(approval: G12ApprovalRecord | None) -> list[str]:
+    """Valida fail-closed o registro de aprovação independente do gate ``G12``."""
+    if approval is None:
+        return ["G12_INDEPENDENT_APPROVAL_REQUIRED"]
+    if not isinstance(approval, G12ApprovalRecord):
+        raise IntegrityError(f"INVALID_G12_APPROVAL_TYPE ({type(approval).__name__})")
+
+    reasons: list[str] = []
+    if not _is_nonempty_str(approval.author_id):
+        reasons.append("G12_MISSING_OR_INVALID_APPROVAL_FIELD:author_id")
+    if not _is_nonempty_str(approval.executor_id):
+        reasons.append("G12_MISSING_OR_INVALID_APPROVAL_FIELD:executor_id")
+    if not _is_nonempty_str(approval.approver_id):
+        reasons.append("G12_MISSING_OR_INVALID_APPROVAL_FIELD:approver_id")
+    if not _is_nonempty_str(approval.scope_statement):
+        reasons.append("G12_MISSING_OR_INVALID_APPROVAL_FIELD:scope_statement")
+    if not _is_valid_hex64(approval.artifact_sha256):
+        reasons.append("G12_MISSING_OR_INVALID_APPROVAL_FIELD:artifact_sha256")
+    if not _is_valid_commit_sha(approval.commit_sha):
+        reasons.append("G12_MISSING_OR_INVALID_APPROVAL_FIELD:commit_sha")
+
+    if _is_nonempty_str(approval.approver_id):
+        approver_norm = approval.approver_id.strip().lower()
+        author_norm = (
+            approval.author_id.strip().lower() if isinstance(approval.author_id, str) else ""
+        )
+        executor_norm = (
+            approval.executor_id.strip().lower() if isinstance(approval.executor_id, str) else ""
+        )
+        if approver_norm == author_norm or approver_norm == executor_norm:
+            reasons.append("G12_SELF_APPROVAL_FORBIDDEN")
+
+    return reasons
+
+
+# ---------------------------------------------------------------------------
+# API pública de avaliação determinística O(G + E) e inspeção do baseline
+# ---------------------------------------------------------------------------
+
+
+def evaluate_homologation_matrix(
+    evidence: Sequence[EvidenceRecord],
+    *,
+    g9_platforms: Sequence[PlatformDurabilityEvidence] = (),
+    g12_approval: G12ApprovalRecord | None = None,
+    nca001_adapter: NCA001LedgerAdapter | None = None,
+    anti_rollback_verdict: NCA001AntiRollbackGateResult | None = None,
+    platform_lock_work_dir: str | None = None,
+    platform_lock_result: tuple[NCA001GateStatus, dict[str, str], str] | None = None,
+    windows_attestation: SignedPlatformAttestation | str | bytes | None = None,
+    posix_attestation: SignedPlatformAttestation | str | bytes | None = None,
+    trust_store: AuthorityTrustStoreProtocol | None = None,
+    expected_commit_sha: str | None = None,
+    fs_type_detector: FsTypeDetector | None = None,
+) -> HomologationMatrixReport:
+    """Avalia deterministicamente a matriz de homologação ``G0–G12`` em tempo ``O(G + E)``.
+
+    Rejeita evidência declarada sem ``artifact_sha256`` válido, bloqueia fechamento
+    sem qualquer campo obrigatório, impõe ``NFS/SMB = NOT_ESTABLISHED``, exige as 4
+    plataformas em ``G9``, bloqueia auto-aprovação em ``G12`` e preserva
+    ``agi_status == "NOT_DEMONSTRATED"``.
+    """
+    # 1. Indexação única O(E) por GateId (zero varreduras quadráticas)
+    evidence_by_gate: dict[GateId, list[EvidenceRecord]] = {gid: [] for gid in ALL_GATE_IDS}
+    for rec in evidence:
+        if not isinstance(rec, EvidenceRecord):
+            raise IntegrityError(f"INVALID_EVIDENCE_RECORD_TYPE ({type(rec).__name__})")
+        evidence_by_gate[rec.gate_id].append(rec)
+
+    # 2. Consumo direto dos vereditos reais de NCA001LedgerAdapter e evaluate_platform_lock_matrix()
+    resolved_ar: NCA001AntiRollbackGateResult | None = (
+        nca001_adapter.evaluate_anti_rollback_gate_verdict()
+        if nca001_adapter is not None
+        else anti_rollback_verdict
+    )
+    resolved_lock: tuple[NCA001GateStatus, dict[str, str], str] | None
+    if platform_lock_result is not None:
+        resolved_lock = platform_lock_result
+    elif platform_lock_work_dir is not None:
+        resolved_lock = evaluate_platform_lock_matrix(
+            platform_lock_work_dir,
+            windows_attestation=windows_attestation,
+            posix_attestation=posix_attestation,
+            trust_store=trust_store,
+            expected_commit_sha=expected_commit_sha,
+            fs_type_detector=fs_type_detector,
+        )
+    else:
+        resolved_lock = None
+
+    # 3. Avaliação dos pré-requisitos G0–G11 em O(G + E)
+    gate_verdicts: dict[GateId, GateVerdict] = {}
+    all_blocking_reasons: list[str] = []
+
+    g9_matrix, network_fs_status, g9_plat_reasons, g9_plat_fail, g9_plat_block, g9_plat_shas = (
+        _evaluate_g9_platforms(g9_platforms, evidence_by_gate[GateId.G9])
+    )
+
+    for gid in PREREQUISITE_GATE_IDS:
+        desc = GATE_CATALOG[gid]
+        base_state, ev_ids, art_shas, reasons = _aggregate_gate_evidence(gid, evidence_by_gate[gid])
+        effective_state = base_state
+        detail_parts: list[str] = []
+
+        # Integração real de G2/G10 com NCA001LedgerAdapter
+        if gid is GateId.G2 and resolved_ar is not None:
+            if not resolved_ar.approved or resolved_ar.g2_status != "PASS":
+                effective_state = ChecklistItemState.TESTED_FAIL
+                reasons.append("G2_ANTI_ROLLBACK_VERDICT_FAIL")
+                detail_parts.append(
+                    f"NCA001LedgerAdapter reprovou G2 (perfil={resolved_ar.deployment_profile}, "
+                    f"escopo={resolved_ar.deployment_scope})."
+                )
+            else:
+                detail_parts.append(
+                    f"NCA001LedgerAdapter aprovou G2 com testemunha ativa "
+                    f"(min_epoch={resolved_ar.witness_min_epoch})."
+                )
+
+        if gid is GateId.G10 and resolved_ar is not None:
+            if not resolved_ar.approved or resolved_ar.g10_status != "APPROVED":
+                if effective_state is not ChecklistItemState.TESTED_FAIL:
+                    effective_state = ChecklistItemState.BLOCKED
+                reasons.append("G10_DEPLOYMENT_SCOPE_NOT_APPROVED")
+                detail_parts.append(f"Escopo {resolved_ar.deployment_scope} não aprovado para G10.")
+            else:
+                detail_parts.append(
+                    f"Escopo controlado {resolved_ar.deployment_profile} aprovado para G10."
+                )
+
+        # Integração real de G3 com evaluate_platform_lock_matrix()
+        if gid is GateId.G3 and resolved_lock is not None:
+            lock_status, lock_matrix, lock_detail = resolved_lock
+            detail_parts.append(lock_detail)
+            if lock_matrix.get("nfs_negative") != "PASS":
+                effective_state = ChecklistItemState.TESTED_FAIL
+                reasons.append("G3_NFS_NEGATIVE_FAILED")
+            elif lock_status is NCA001GateStatus.FAIL:
+                effective_state = ChecklistItemState.TESTED_FAIL
+                reasons.append("G3_PLATFORM_LOCK_MATRIX_FAIL")
+            elif lock_status is NCA001GateStatus.PARTIAL:
+                if effective_state not in {
+                    ChecklistItemState.TESTED_FAIL,
+                    ChecklistItemState.BLOCKED,
+                }:
+                    effective_state = ChecklistItemState.PARTIAL
+                reasons.append("G3_PLATFORM_LOCK_MATRIX_PARTIAL")
+            elif lock_status is NCA001GateStatus.NOT_EXECUTED:
+                if effective_state not in {
+                    ChecklistItemState.TESTED_FAIL,
+                    ChecklistItemState.BLOCKED,
+                }:
+                    effective_state = ChecklistItemState.NOT_STARTED
+                reasons.append("G3_PLATFORM_LOCK_MATRIX_NOT_EXECUTED")
+
+        # Regra das 4 plataformas obrigatórias e bloqueio NFS/SMB em G9
+        if gid is GateId.G9:
+            reasons.extend(g9_plat_reasons)
+            all_4_passed = all(
+                g9_matrix[p] is ChecklistItemState.TESTED_PASS for p in REQUIRED_G9_PLATFORMS
+            )
+            any_passed = any(
+                g9_matrix[p] is ChecklistItemState.TESTED_PASS for p in REQUIRED_G9_PLATFORMS
+            )
+            merged_shas = tuple(dict.fromkeys((*art_shas, *g9_plat_shas)))
+            art_shas = merged_shas
+
+            if g9_plat_fail or effective_state is ChecklistItemState.TESTED_FAIL:
+                effective_state = ChecklistItemState.TESTED_FAIL
+            elif g9_plat_block or effective_state is ChecklistItemState.BLOCKED:
+                effective_state = ChecklistItemState.BLOCKED
+            elif all_4_passed:
+                effective_state = ChecklistItemState.TESTED_PASS
+                detail_parts.append(
+                    "Todas as 4 plataformas obrigatórias (linux_ext4, linux_xfs, macos_apfs, windows_ntfs) em TESTED_PASS."
+                )
+            elif any_passed:
+                effective_state = ChecklistItemState.PARTIAL
+                detail_parts.append(
+                    "Matriz G9 parcial: nem todas as 4 plataformas obrigatórias atingiram TESTED_PASS."
+                )
+            elif effective_state is ChecklistItemState.TESTED_PASS:
+                # Nunca permite G9=TESTED_PASS sem evidência explícita das 4 plataformas
+                effective_state = ChecklistItemState.BLOCKED
+                reasons.append("G9_REQUIRES_ALL_FOUR_PLATFORMS_TESTED_PASS")
+
+        dedup_reasons = tuple(dict.fromkeys(reasons))
+        all_blocking_reasons.extend(dedup_reasons)
+        gate_verdicts[gid] = GateVerdict(
+            gate_id=gid,
+            checklist_id=desc.checklist_id,
+            state=effective_state,
+            evidence_ids=ev_ids,
+            artifact_sha256s=art_shas,
+            blocking_reasons=dedup_reasons,
+            details=" ".join(detail_parts) if detail_parts else desc.description,
+        )
+
+    # 4. Avaliação fail-closed de G12 (exige G0–G11 em TESTED_PASS + aprovação independente)
+    g12_desc = GATE_CATALOG[GateId.G12]
+    g12_base_state, g12_ev_ids, g12_shas, g12_reasons = _aggregate_gate_evidence(
+        GateId.G12, evidence_by_gate[GateId.G12]
+    )
+    non_passing_prereqs = [
+        gid
+        for gid in PREREQUISITE_GATE_IDS
+        if gate_verdicts[gid].state is not ChecklistItemState.TESTED_PASS
+    ]
+    if non_passing_prereqs:
+        g12_reasons.append(
+            "G12_BLOCKED_PREREQUISITE_NOT_TESTED_PASS:"
+            + ",".join(gid.value for gid in non_passing_prereqs)
+        )
+
+    approval_reasons = _validate_g12_approval(g12_approval)
+    g12_reasons.extend(approval_reasons)
+
+    g12_has_evidence_fail = g12_base_state is ChecklistItemState.TESTED_FAIL
+    g12_has_evidence_block = g12_base_state is ChecklistItemState.BLOCKED
+    g12_can_homologate = (
+        not non_passing_prereqs
+        and not approval_reasons
+        and not g12_has_evidence_fail
+        and not g12_has_evidence_block
+    )
+
+    if g12_has_evidence_fail:
+        g12_state = ChecklistItemState.TESTED_FAIL
+    elif g12_can_homologate:
+        g12_state = ChecklistItemState.HOMOLOGATED
+    else:
+        g12_state = ChecklistItemState.BLOCKED
+
+    g12_merged_shas = list(g12_shas)
+    if g12_approval is not None and _is_valid_hex64(g12_approval.artifact_sha256):
+        g12_merged_shas.append(g12_approval.artifact_sha256)
+
+    g12_dedup_reasons = tuple(dict.fromkeys(g12_reasons))
+    all_blocking_reasons.extend(g12_dedup_reasons)
+    gate_verdicts[GateId.G12] = GateVerdict(
+        gate_id=GateId.G12,
+        checklist_id=g12_desc.checklist_id,
+        state=g12_state,
+        evidence_ids=g12_ev_ids,
+        artifact_sha256s=tuple(dict.fromkeys(g12_merged_shas)),
+        blocking_reasons=g12_dedup_reasons,
+        details=(
+            "Homologação com escopo aprovada por revisor independente (AGI=NOT_DEMONSTRATED)."
+            if g12_state is ChecklistItemState.HOMOLOGATED
+            else "Gate G12 bloqueado fail-closed até G0–G11 em TESTED_PASS e aprovação independente válida."
+        ),
+    )
+
+    # 5. Derivação estrita de prontidão e cobertura de checklists A–M / manifesto M1–M24
+    g12_homologated = g12_state is ChecklistItemState.HOMOLOGATED
+    frozen_allowed = (
+        g12_homologated and g12_approval is not None and g12_approval.approved_for_freeze
+    )
+
+    any_prereq_failed_or_blocked = any(
+        gate_verdicts[gid].state in {ChecklistItemState.TESTED_FAIL, ChecklistItemState.BLOCKED}
+        for gid in PREREQUISITE_GATE_IDS
+    )
+    g0_g1_ready = all(
+        gate_verdicts[gid].state
+        in {
+            ChecklistItemState.IMPLEMENTED,
+            ChecklistItemState.STATIC_VERIFIED,
+            ChecklistItemState.TESTED_PASS,
+        }
+        for gid in (GateId.G0, GateId.G1)
+    )
+
+    if frozen_allowed:
+        readiness = ReleaseReadinessStatus.FROZEN
+    elif g12_homologated:
+        readiness = ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
+    elif not non_passing_prereqs:
+        readiness = ReleaseReadinessStatus.INTEGRATION_TESTS_PASSED
+    elif not any_prereq_failed_or_blocked and g0_g1_ready:
+        readiness = ReleaseReadinessStatus.READY_FOR_INTEGRATION_TESTING
+    else:
+        readiness = ReleaseReadinessStatus.BLOCKED_INCOMPLETE_GATES
+
+    checklist_states: dict[ChecklistId, ChecklistItemState] = {
+        GATE_CATALOG[gid].checklist_id: gate_verdicts[gid].state for gid in ALL_GATE_IDS
+    }
+    manifest_coverage: dict[str, ChecklistItemState] = {
+        mid: gate_verdicts[desc.gate_id].state for mid, desc in MANIFEST_CATALOG.items()
+    }
+
+    return HomologationMatrixReport(
+        gates=gate_verdicts,
+        readiness_status=readiness,
+        g12_homologated=g12_homologated,
+        frozen_allowed=frozen_allowed,
+        g9_platform_matrix=g9_matrix,
+        network_fs_status=network_fs_status,
+        blocking_reasons=tuple(dict.fromkeys(all_blocking_reasons)),
+        anti_rollback_verdict=resolved_ar.to_dict() if resolved_ar is not None else None,
+        platform_lock_matrix=dict(sorted(resolved_lock[1].items()))
+        if resolved_lock is not None
+        else None,
+        agi_status=AGI_STATUS_NOT_DEMONSTRATED,
+        checklist_states=checklist_states,
+        manifest_coverage=manifest_coverage,
+    )
+
+
+def inspect_ledger_v0616_baseline(
+    work_dir: str,
+    *,
+    commit_sha: str,
+    verifier_id: str = "ledger-v0616-baseline-inspector",
+) -> HomologationMatrixReport:
+    """Inspeciona o baseline real de ``ledger_v0616`` em disco (sem mocks).
+
+    Executa ``evaluate_platform_lock_matrix()`` e consulta ``NCA001LedgerAdapter``
+    reais em modo local de baseline, mantendo ``G12`` e ``FROZEN`` bloqueados e
+    ``agi_status == "NOT_DEMONSTRATED"``.
+    """
+    if not _is_valid_commit_sha(commit_sha):
+        raise IntegrityError(f"INVALID_BASELINE_COMMIT_SHA ({commit_sha!r})")
+    if not _is_nonempty_str(verifier_id):
+        raise IntegrityError("INVALID_BASELINE_VERIFIER_ID")
+
+    abs_work_dir = os.path.abspath(work_dir)
+    os.makedirs(abs_work_dir, exist_ok=True)
+
+    signers = {
+        "anchor": PrincipalSigner.generate("baseline-anchor", "anchor_authority"),
+        "approver": PrincipalSigner.generate("baseline-approver", "recovery_approver"),
+        "observer": PrincipalSigner.generate("baseline-observer", "observer"),
+        "adjudicator": PrincipalSigner.generate("baseline-adjudicator", "adjudicator"),
+        "m4_gate": PrincipalSigner.generate("baseline-m4-gate", "m4_gate"),
+        "orchestrator": PrincipalSigner.generate("baseline-orchestrator", "orchestrator"),
+        "operator": PrincipalSigner.generate("baseline-operator", "operator"),
+    }
+    trust_store = AuthorityTrustStore()
+    for signer in signers.values():
+        trust_store.register_principal(
+            principal_id=signer.principal_id,
+            public_key_hex=signer.public_key_hex(),
+            roles=[signer.role],
+            active=True,
+        )
+
+    adapter = NCA001LedgerAdapter(
+        workspace_dir=os.path.join(abs_work_dir, "nca001_baseline"),
+        signers=signers,
+        trust_store=trust_store,
+        deployment_profile=ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+    )
+    lock_work_dir = os.path.join(abs_work_dir, "platform_lock_baseline")
+    lock_result = evaluate_platform_lock_matrix(lock_work_dir)
+
+    g0_digest = sha256_json(
+        {
+            "schema": HOMOLOGATION_SCHEMA,
+            "policy_version": POLICY_VERSION,
+            "commit_sha": commit_sha,
+        }
+    )
+    g3_digest = sha256_json(lock_result[1])
+
+    baseline_evidence: list[EvidenceRecord] = [
+        EvidenceRecord(
+            evidence_id="baseline-g0-contracts",
+            gate_id=GateId.G0,
+            claimed_state=ChecklistItemState.STATIC_VERIFIED,
+            artifact_sha256=g0_digest,
+            artifact_path="cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/contracts.py",
+            commit_sha=commit_sha,
+            verifier_id=verifier_id,
+            command="inspect_ledger_v0616_baseline",
+            summary="Contratos e disciplina epistêmica verificados estaticamente no baseline main.",
+            checklist_id=ChecklistId.A,
+            manifest_ids=("M1", "M2"),
+        ),
+        EvidenceRecord(
+            evidence_id="baseline-g1-ledger",
+            gate_id=GateId.G1,
+            claimed_state=ChecklistItemState.IMPLEMENTED,
+            artifact_sha256=g0_digest,
+            artifact_path="cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/ledger_v0616.py",
+            commit_sha=commit_sha,
+            verifier_id=verifier_id,
+            command="inspect_ledger_v0616_baseline",
+            summary="LedgerV0616 presente em main; requer execução completa da suíte para TESTED_PASS.",
+            checklist_id=ChecklistId.B,
+            manifest_ids=("M3", "M4"),
+        ),
+        EvidenceRecord(
+            evidence_id="baseline-g3-lock-probe",
+            gate_id=GateId.G3,
+            claimed_state=(
+                ChecklistItemState.TESTED_PASS
+                if lock_result[0] is NCA001GateStatus.PASS
+                else ChecklistItemState.PARTIAL
+            ),
+            artifact_sha256=g3_digest,
+            artifact_path=lock_work_dir,
+            commit_sha=commit_sha,
+            verifier_id=verifier_id,
+            command="evaluate_platform_lock_matrix",
+            summary=lock_result[2],
+            checklist_id=ChecklistId.D,
+            manifest_ids=("M7", "M8"),
+        ),
+    ]
+
+    return evaluate_homologation_matrix(
+        baseline_evidence,
+        nca001_adapter=adapter,
+        platform_lock_result=lock_result,
+    )
+
+
+__all__ = [
+    "AGI_STATUS_NOT_DEMONSTRATED",
+    "ALL_CHECKLIST_IDS",
+    "ALL_GATE_IDS",
+    "BLOCKED_NETWORK_FS_PREFIXES",
+    "BLOCKED_NETWORK_FS_TYPES",
+    "CHECKLIST_CATALOG",
+    "ChecklistDescriptor",
+    "ChecklistId",
+    "ChecklistItemState",
+    "EvidenceRecord",
+    "G12ApprovalRecord",
+    "GATE_CATALOG",
+    "GateDescriptor",
+    "GateId",
+    "GateVerdict",
+    "HOMOLOGATION_SCHEMA",
+    "HomologationMatrixReport",
+    "MANIFEST_CATALOG",
+    "MANIFEST_ITEM_IDS",
+    "ManifestItemDescriptor",
+    "NETWORK_FS_SUPPORT_STATUS",
+    "PREREQUISITE_GATE_IDS",
+    "PlatformDurabilityEvidence",
+    "REQUIRED_CLOSING_EVIDENCE_FIELDS",
+    "REQUIRED_G9_PLATFORMS",
+    "ReleaseReadinessStatus",
+    "evaluate_homologation_matrix",
+    "inspect_ledger_v0616_baseline",
+]

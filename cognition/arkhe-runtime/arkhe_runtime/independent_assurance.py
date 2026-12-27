@@ -810,6 +810,31 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
     return value.strip()
 
 
+def _require_strict_str(
+    value: Any,
+    field_name: str,
+    *,
+    allow_empty: bool = False,
+    strip: bool = False,
+    lower: bool = False,
+    reason: str | None = None,
+) -> str:
+    """Valida contrato F0.2 fail-closed: exige primitivo JSON `str` sem coerção `str(...)`."""
+    if not isinstance(value, str):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' deve ser string JSON estrita "
+            f"(recebido {type(value).__name__}).",
+            reason=reason or f"invalid_{field_name}",
+        )
+    normalized = value.strip() if strip else value
+    if not allow_empty and not normalized.strip():
+        raise AssurancePreconditionError(
+            f"F6: campo obrigatório '{field_name}' deve ser string não vazia.",
+            reason=reason or f"missing_{field_name}",
+        )
+    return normalized.lower() if lower else normalized
+
+
 def _require_non_neg_int(value: Any, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise AssurancePreconditionError(
@@ -4915,10 +4940,25 @@ def deserialize_blind_replication_attestation(
         _EXTERNAL_EVALUATOR_IDENTITY_ALLOWED_FIELDS,
         context="ExternalEvaluatorIdentity",
     )
+    role_raw = _require_strict_str(
+        raw_eval.get("role"),
+        "role",
+        reason="invalid_attestation_enum",
+    )
+    mode_raw = _require_strict_str(
+        data.get("replication_mode"),
+        "replication_mode",
+        reason="invalid_attestation_enum",
+    )
+    verdict_raw = _require_strict_str(
+        data.get("replicated_verdict"),
+        "replicated_verdict",
+        reason="invalid_attestation_enum",
+    )
     try:
-        role = ExternalEvaluatorRole(str(raw_eval.get("role", "")))
-        mode = ReplicationMode(str(data.get("replication_mode", "")))
-        verdict = AssuranceGateStatus(str(data.get("replicated_verdict", "")))
+        role = ExternalEvaluatorRole(role_raw)
+        mode = ReplicationMode(mode_raw)
+        verdict = AssuranceGateStatus(verdict_raw)
     except ValueError as exc:
         raise AssurancePreconditionError(
             f"F6: enum inválido em BlindReplicationAttestation: {exc}",
@@ -4926,11 +4966,11 @@ def deserialize_blind_replication_attestation(
         ) from exc
 
     evaluator = ExternalEvaluatorIdentity(
-        evaluator_id=str(raw_eval.get("evaluator_id", "")),
-        organization=str(raw_eval.get("organization", "")),
-        credential_id=str(raw_eval.get("credential_id", "")),
-        process_id=str(raw_eval.get("process_id", "")),
-        pubkey_hex=str(raw_eval.get("pubkey_hex", "")),
+        evaluator_id=_require_strict_str(raw_eval.get("evaluator_id"), "evaluator_id"),
+        organization=_require_strict_str(raw_eval.get("organization"), "organization"),
+        credential_id=_require_strict_str(raw_eval.get("credential_id"), "credential_id"),
+        process_id=_require_strict_str(raw_eval.get("process_id"), "process_id"),
+        pubkey_hex=_require_strict_str(raw_eval.get("pubkey_hex"), "pubkey_hex"),
         role=role,
         environment_fingerprint=raw_eval.get("environment_fingerprint"),
         host_fingerprint=raw_eval.get("host_fingerprint"),
@@ -4956,19 +4996,51 @@ def deserialize_blind_replication_attestation(
         replication_id=_require_non_empty_str(data.get("replication_id"), "replication_id"),
         evaluator=evaluator,
         replication_mode=mode,
-        replicated_bundle_digest=str(data.get("replicated_bundle_digest", "")).strip().lower(),
-        replicated_artifact_digest=str(data.get("replicated_artifact_digest", "")).strip().lower(),
-        replicated_dependency_root_digest=str(data.get("replicated_dependency_root_digest", ""))
-        .strip()
-        .lower(),
-        environment_digest=str(data.get("environment_digest", "")).strip().lower(),
+        replicated_bundle_digest=_require_strict_str(
+            data.get("replicated_bundle_digest", ""),
+            "replicated_bundle_digest",
+            allow_empty=True,
+            strip=True,
+            lower=True,
+        ),
+        replicated_artifact_digest=_require_strict_str(
+            data.get("replicated_artifact_digest", ""),
+            "replicated_artifact_digest",
+            allow_empty=True,
+            strip=True,
+            lower=True,
+        ),
+        replicated_dependency_root_digest=_require_strict_str(
+            data.get("replicated_dependency_root_digest", ""),
+            "replicated_dependency_root_digest",
+            allow_empty=True,
+            strip=True,
+            lower=True,
+        ),
+        environment_digest=_require_strict_str(
+            data.get("environment_digest", ""),
+            "environment_digest",
+            allow_empty=True,
+            strip=True,
+            lower=True,
+        ),
         replicated_metrics=_normalize_metrics_map(raw_metrics),
         replicated_verdict=verdict,
         criteria_satisfied=raw_criteria,
         replicated_at=rep_at,
         expires_at=exp_at,
-        signature_hex=str(data.get("signature_hex", "")).strip().lower(),
-        assurance_version=str(data.get("assurance_version", INDEPENDENT_ASSURANCE_VERSION)).strip(),
+        signature_hex=_require_strict_str(
+            data.get("signature_hex", ""),
+            "signature_hex",
+            allow_empty=True,
+            strip=True,
+            lower=True,
+        ),
+        assurance_version=_require_strict_str(
+            data.get("assurance_version", INDEPENDENT_ASSURANCE_VERSION),
+            "assurance_version",
+            strip=True,
+        ),
     )
 
 

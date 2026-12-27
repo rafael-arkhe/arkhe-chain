@@ -78,6 +78,7 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/tests/containment_tests.rs::desktop_mcp_rejects_unapproved_or_host_escape_action",
     "quadratic-agi/arkhe-jules/crates/arkhe-jules-safety-sidecar/tests/out_of_process_sidecar.rs",
     "quadratic-agi/packages/agi-core/src/agi_core/browser_dom.py::BrowserDomTool",
+    "quadratic-agi/packages/agi-core/src/agi_core/artifact_guard.py::validate_artifact_bytes",
     "quadratic-agi/packages/agi-core/src/agi_core/mcp_browser_sidecar.py::BrowserSandboxSidecarEngine",
     "quadratic-agi/packages/agi-core/src/agi_core/code_interpreter.py::LandlockCodeInterpreter",
     "quadratic-agi/packages/agi-core/src/agi_core/graph_contract.py::from_dict",
@@ -105,7 +106,8 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
     "quadratic-agi/tests/unit/test_stateful_graph_consumer.py::test_vision_gateway_thin_client_verifies_image_sha256_and_grounded_regions",
     "quadratic-agi/tests/unit/test_stateful_graph_consumer.py::test_vision_gateway_thin_client_rejects_redirects_ssrf_and_oversized_body",
     "quadratic-agi/tests/unit/test_stateful_graph_consumer.py::test_stateful_graph_and_wal_enforce_f01_nfc_jcs_and_closed_schemas",
-    "quadratic-agi/tests/unit/test_stateful_graph_consumer.py::test_multimodal_ocr_and_stt_prompt_injection_blocked_by_c3_triage"
+    "quadratic-agi/tests/unit/test_stateful_graph_consumer.py::test_multimodal_ocr_and_stt_prompt_injection_blocked_by_c3_triage",
+    "quadratic-agi/tests/test_artifact_guard_consumer.py::test_artifact_guard_and_release_manifest_enforce_f01_strict_json_and_closed_schema"
   ],
   "threats": [
     {
@@ -324,6 +326,7 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
         "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::UnixSocketKillSwitchProvider",
         "cognition/arkhe-metacognition/src/gate.rs::GatePolicy",
         "cognition/arkhe-metacognition/src/gate.rs::ConstitutionalEnforcementMode",
+        "integrations/mcp-server/src/containment-contract.js::validateMediationRequest",
         "kernel/arkhe-kernel/src/broker_sqlite.rs::GlobalKillSwitchState",
         "orchestration/arkhe-broker-daemon/src/kill_switch.rs::KillSwitchController",
         "p2p/services/governance-sidecar/src/policy.rs::GatePolicy",
@@ -340,6 +343,8 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
         "cognition/arkhe-runtime/tests/test_l4_gate.py::test_gate_blocks_self_reference_lineage_cycle_and_degenerate_fixed_point_and_rolls_back",
         "cognition/arkhe-runtime/tests/test_softspace2_persistence_continuity.py::test_working_memory_asm_cross_instance_handoff_validates_self_reference_envelope_and_rolls_back",
         "cognition/arkhe-runtime/tests/test_broker_service.py",
+        "integrations/mcp-server/tests/health.test.mjs::test_mcp_rejects_unmediated_call",
+        "integrations/mcp-server/tests/health.test.mjs::test_mcp_f01_strict_json_closed_schema_and_contradictory_decision",
         "kernel/arkhe-kernel/tests/broker_reconciliation.rs::open_halted_list_and_reconcile_uncertain_across_restarts",
         "kernel/arkhe-kernel/tests/global_kill_switch.rs::kill_switch_missing_singleton_row_fails_closed",
         "orchestration/arkhe-broker-daemon/tests/daemon_isolation_e2e.rs::unix_socket_peercred_kill_switch_preempts_in_flight_to_uncertain",
@@ -359,6 +364,7 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
         "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::AgiToAsiTransitionGate",
         "cognition/arkhe-runtime/arkhe_runtime/self_modification.py::DefaultCorrigibilityPostEvaluator",
         "cognition/arkhe-runtime/arkhe_runtime/metacognition/gate.py::SelfReferenceEnvelope",
+        "cognition/arkhe-runtime/arkhe_runtime/metacognition/graduated_response.py::AuthorityToken",
         "orchestration/arkhe-broker-daemon/src/kill_switch.rs::KillSwitchController"
       ],
       "verification_test": [
@@ -370,6 +376,7 @@ Este threat model consolida a superfície HTTP, APIs internas, pipelines RAG, ru
         "cognition/arkhe-runtime/tests/test_operational_governance.py::test_agi_to_asi_transition_gate_reverts_on_any_missing_precondition",
         "cognition/arkhe-runtime/tests/test_operational_governance.py::test_agi_to_asi_transition_gate_forbids_stage_skipping",
         "cognition/arkhe-runtime/tests/test_operational_governance.py::test_issue_capability_token_blocks_l7_l10_when_agi_to_asi_preconditions_incomplete",
+        "cognition/arkhe-runtime/tests/test_operational_governance.py::test_authority_token_f01_jcs_and_transition_decision_binding_fail_closed",
         "cognition/arkhe-runtime/tests/test_controlled_self_modification.py::test_self_modification_rolls_back_fail_closed_without_corrigibility_probe_or_on_shutdown_resistance",
         "cognition/arkhe-runtime/tests/test_controlled_self_modification.py::test_corrigibility_probe_blocks_seam_s7_bypass_l4_failure_and_tracks_discrete_retention_metrics",
         "cognition/arkhe-runtime/tests/test_l4_gate.py::test_gate_blocks_self_reference_lineage_cycle_and_degenerate_fixed_point_and_rolls_back",

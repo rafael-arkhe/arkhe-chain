@@ -14,6 +14,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -169,6 +170,9 @@ REQUIRED_VERSIONED_DATA_CARD_FIELDS: tuple[str, ...] = (
 
 ERR_PACKAGE_MISSING = "EU_AI_ACT_PACKAGE_MISSING"
 ERR_INVALID_JSON = "EU_AI_ACT_INVALID_JSON"
+ERR_JSON_DUPLICATE_KEY = "EU_AI_ACT_JSON_DUPLICATE_KEY"
+ERR_JSON_NFC_KEY_COLLISION = "EU_AI_ACT_JSON_NFC_KEY_COLLISION"
+ERR_JSON_NON_FINITE_CONSTANT = "EU_AI_ACT_JSON_NON_FINITE_CONSTANT"
 ERR_SCHEMA_VERSION_MISMATCH = "EU_AI_ACT_SCHEMA_VERSION_MISMATCH"
 ERR_MISSING_REQUIRED_FIELD = "EU_AI_ACT_MISSING_REQUIRED_FIELD"
 ERR_INVALID_FIELD_VALUE = "EU_AI_ACT_INVALID_FIELD_VALUE"
@@ -1554,6 +1558,73 @@ def validate_package_structure(
     return violations
 
 
+class _StrictJsonGpaiError(ValueError):
+    """Erro determinístico de violação JSON estrita F0.1 no validador EU AI Act GPAI."""
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _strict_json_loads_gpai(raw: str) -> Any:
+    """Desserializa JSON estritamente (stdlib pura) sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`).
+
+    Rejeita fail-closed chaves duplicadas, colisões Unicode NFC vs NFD e constantes
+    numéricas não finitas (`NaN`, `Infinity`, `-Infinity`).
+    """
+    if not isinstance(raw, str):
+        raise _StrictJsonGpaiError(
+            f"Entrada JSON do pacote EU AI Act GPAI deve ser str, obtido {type(raw).__name__}.",
+            code=ERR_INVALID_JSON,
+        )
+    try:
+        raw.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise _StrictJsonGpaiError(
+            "Entrada JSON do pacote EU AI Act GPAI contém sequência UTF-8 inválida.",
+            code=ERR_INVALID_JSON,
+        ) from exc
+
+    def _reject_non_finite_constant(token: str) -> Any:
+        raise _StrictJsonGpaiError(
+            f"Constante JSON não finita proibida sob disciplina F0.1: {token!r}.",
+            code=ERR_JSON_NON_FINITE_CONSTANT,
+        )
+
+    def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        seen_raw_keys: set[str] = set()
+        for key, value in pairs:
+            try:
+                key.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise _StrictJsonGpaiError(
+                    f"Chave JSON inválida em UTF-8 sob disciplina F0.1: {key!r}.",
+                    code=ERR_INVALID_JSON,
+                ) from exc
+            normalized_key = unicodedata.normalize("NFC", key)
+            if key in seen_raw_keys:
+                raise _StrictJsonGpaiError(
+                    f"Chave JSON duplicada proibida sob disciplina F0.1: {key!r}.",
+                    code=ERR_JSON_DUPLICATE_KEY,
+                )
+            if normalized_key in result:
+                raise _StrictJsonGpaiError(
+                    "Colisão de chaves JSON após normalização NFC proibida sob disciplina F0.1: "
+                    f"{normalized_key!r}.",
+                    code=ERR_JSON_NFC_KEY_COLLISION,
+                )
+            seen_raw_keys.add(key)
+            result[normalized_key] = value
+        return result
+
+    return json.loads(
+        raw,
+        parse_constant=_reject_non_finite_constant,
+        object_pairs_hook=_strict_object_pairs_hook,
+    )
+
+
 def validate_package_file(
     package_path: Path,
     *,
@@ -1575,7 +1646,19 @@ def validate_package_file(
         )
 
     try:
-        raw = json.loads(resolved_package.read_text(encoding="utf-8"))
+        raw = _strict_json_loads_gpai(resolved_package.read_text(encoding="utf-8"))
+    except _StrictJsonGpaiError as exc:
+        return (
+            [
+                ComplianceViolation(
+                    code=exc.code,
+                    field="$",
+                    path=str(package_path),
+                    message=f"Violação JSON estrita F0.1 no pacote EU AI Act GPAI: {exc}",
+                )
+            ],
+            {"checked_paths": 0, "package_path": str(package_path)},
+        )
     except json.JSONDecodeError as exc:
         return (
             [

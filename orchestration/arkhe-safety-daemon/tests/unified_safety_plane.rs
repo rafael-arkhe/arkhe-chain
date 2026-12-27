@@ -12,6 +12,7 @@
 //! - Control-loop clamping and watchdog ticks stay well within the 1 ms budget with zero disk I/O.
 
 use arkhe_core::work::WorkIntent;
+use arkhe_ethercat_types::{ActuatorMap, JointId};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
     kill_switch_model::{EStopState, REJECTED_AUTHORITY_VIOLATION},
@@ -21,7 +22,7 @@ use arkhe_kernel::{
 use arkhe_safety_daemon::{
     active_stop::ActiveStopConfig,
     audit::{verify_audit_journal, AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
-    clamp::{ActuatorCommand, JointLimits, TokenVerdict},
+    clamp::{canonical_33dof_limits_from_actuator_map, ActuatorCommand, JointLimits, TokenVerdict},
     hardware::{EtherCatHardwareEStopAdapter, HardwareEStopDriver},
     ipc::{
         send_ipc_command, serve_unix_socket, SafetyIpcCommand, SafetyPlaneConfig, SafetyPlaneEngine,
@@ -67,18 +68,7 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 }
 
 fn sample_limits() -> HashMap<String, JointLimits> {
-    let mut m = HashMap::new();
-    m.insert(
-        "hip_left".into(),
-        JointLimits {
-            joint_id: "hip_left".into(),
-            max_torque_nm: 60.0,
-            max_velocity_rad_s: 8.0,
-            min_position_rad: -2.0,
-            max_position_rad: 2.0,
-        },
-    );
-    m
+    canonical_33dof_limits_from_actuator_map()
 }
 
 fn sign_actuator_cmd(cmd: &mut ActuatorCommand, signing_key: &SigningKey) {
@@ -158,8 +148,8 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
         &sock,
         &SafetyIpcCommand::ActuatorCommand {
             payload: ActuatorCommand {
-                joint_id: "hip_left".into(),
-                torque_nm: 120.0,
+                joint_id: "left_hip_pitch".into(),
+                torque_nm: 250.0,
                 velocity_rad_s: 2.0,
                 position_rad: 0.5,
                 payload_nonce: 1,
@@ -185,14 +175,14 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
             .unwrap()
             .clamped
             .torque_nm,
-        60.0
+        180.0
     );
 
     let tampered_resp = send_ipc_command(
         &sock,
         &SafetyIpcCommand::ActuatorCommand {
             payload: ActuatorCommand {
-                joint_id: "hip_left".into(),
+                joint_id: "left_hip_pitch".into(),
                 torque_nm: 20.0,
                 velocity_rad_s: 1.0,
                 position_rad: 0.2,
@@ -219,7 +209,7 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
             reason: "arkhe override attempt".into(),
         },
         SafetyIpcCommand::ModifyLimits {
-            joint_id: Some("hip_left".into()),
+            joint_id: Some("left_hip_pitch".into()),
             max_torque_nm: 999.0,
         },
         SafetyIpcCommand::OperatorReset {
@@ -382,8 +372,8 @@ async fn containment_gate_safety_plane_client_two_phase_and_fail_closed_vetoes()
 
     // 1. Nominal signed command -> pre-dispatch clamp passes & returns verified Ed25519 receipt.
     let mut raw_cmd = ActuatorCommand {
-        joint_id: "hip_left".into(),
-        torque_nm: 90.0, // exceeds 60.0 -> deterministically clamped to 60.0
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 250.0, // exceeds 180.0 -> deterministically clamped to 180.0
         velocity_rad_s: 2.0,
         position_rad: 0.5,
         payload_nonce: 77,
@@ -405,7 +395,7 @@ async fn containment_gate_safety_plane_client_two_phase_and_fail_closed_vetoes()
         .expect("nominal signed actuation must succeed");
     assert!(clamp_res.pre_token_clamp_applied);
     assert!(clamp_res.released_to_wbc);
-    assert_eq!(clamp_res.applied_torque_nm, 60.0);
+    assert_eq!(clamp_res.applied_torque_nm, 180.0);
 
     // Phase 2: post-execution receipt verification succeeds on authentic receipt, rejects tampered.
     let receipt = clamp_res.receipt.clone().expect("signed receipt");
@@ -574,8 +564,8 @@ fn control_loop_clamping_and_watchdog_ticks_stay_within_1ms_budget() {
     .expect("SafetyPlaneEngine::new");
 
     let mut cmd = ActuatorCommand {
-        joint_id: "hip_left".into(),
-        torque_nm: 150.0,
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 250.0,
         velocity_rad_s: 3.0,
         position_rad: 0.4,
         payload_nonce: 1,
@@ -660,8 +650,8 @@ fn safety_audit_journal_emits_correlated_envelope_with_instance_and_region() {
     .with_fleet_identity("daemon-eu-01", "eu-west-1");
 
     let mut cmd = ActuatorCommand {
-        joint_id: "hip_left".into(),
-        torque_nm: 120.0,
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 220.0,
         velocity_rad_s: 2.0,
         position_rad: 0.3,
         payload_nonce: 1,
@@ -720,5 +710,226 @@ fn safety_audit_journal_emits_correlated_envelope_with_instance_and_region() {
     std::fs::write(&tampered_path, tampered).unwrap();
     assert!(verify_audit_journal(&tampered_path, &audit_vk).is_err());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Guardrail #1 (teste consumidor com binário real):
+/// - Spawna `arkhe-safety-daemon` a partir de um diretório temporário (`cwd` neutro, sem URDF/MJCF).
+/// - Envia comandos IPC assinados e não assinados para juntas canônicas 33-DOF (`torso_yaw`,
+///   `left_hip_pitch`, `right_ankle_roll`), verificando `telemetry_corrupted == false` e clamping
+///   exato conforme `ActuatorMap::humanoid_33dof()`.
+/// - Envia junta sintética legada `"hip_left"` assinada e afirma rejeição fail-closed
+///   (`telemetry_corrupted == true`, `applied_torque_nm == 0.0`, `released_to_wbc == false`).
+/// - Valida rejeição `REJECTED_AUTHORITY_VIOLATION` para tentativas de `ModifyLimits` e
+///   `DisableSafety` oriundas do UID do Arkhe.
+#[tokio::test]
+async fn unified_safety_plane_enforces_authority_fail_closed_and_33dof_canonical_limits() {
+    let dir = unique_temp_dir("arkhe-unified-33dof-boot");
+    let sock = dir.join("safety.sock");
+    let audit_log = dir.join("containment_audit.ndjson");
+
+    let cmd_signing_key = SigningKey::from_bytes(&[0x31u8; 32]);
+    let cmd_vk_hex = hex::encode(cmd_signing_key.verifying_key().as_bytes());
+    let audit_signing_key = SigningKey::from_bytes(&[0x41u8; 32]);
+    let audit_seed_hex = hex::encode(audit_signing_key.to_bytes());
+
+    let bin = env!("CARGO_BIN_EXE_arkhe-safety-daemon");
+    let uid = current_uid();
+    let mut daemon = Command::new(bin)
+        .current_dir(&dir)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--arkhe-uids")
+        .arg(uid.to_string())
+        .arg("--tick-ms")
+        .arg("5")
+        .arg("--verifying-key-hex")
+        .arg(&cmd_vk_hex)
+        .arg("--audit-log")
+        .arg(&audit_log)
+        .arg("--audit-signing-key-hex")
+        .arg(&audit_seed_hex)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn arkhe-safety-daemon");
+
+    let stdout = daemon.stdout.take().expect("daemon stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader
+        .read_line(&mut ready_line)
+        .expect("read readiness line");
+    let ready: serde_json::Value =
+        serde_json::from_str(ready_line.trim()).expect("parse readiness json");
+    assert_eq!(ready["status"], "ready");
+
+    let hb = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    )
+    .await
+    .expect("heartbeat");
+    assert!(hb.ok);
+
+    let actuator_map = ActuatorMap::humanoid_33dof();
+    let mut nonce = 10u64;
+    for joint_id in [
+        JointId::TorsoYaw,
+        JointId::LeftHipPitch,
+        JointId::RightAnkleRoll,
+    ] {
+        let spec = actuator_map.spec(joint_id);
+        let expected_torque = f64::from(spec.limits.max_torque_nm);
+        let expected_vel = f64::from(spec.limits.max_velocity_rad_s);
+        let expected_max_pos = f64::from(spec.limits.max_position_rad);
+
+        // Renova heartbeat para manter estágio NOMINAL durante toda a sequência.
+        let _ = send_ipc_command(
+            &sock,
+            &SafetyIpcCommand::Heartbeat {
+                seq: nonce,
+                onchain_update: None,
+            },
+        )
+        .await
+        .expect("heartbeat refresh");
+
+        // 1. Comando não assinado: clamp pré-token exato segundo ActuatorMap, mas bloqueado sem token.
+        let unsigned_resp = send_ipc_command(
+            &sock,
+            &SafetyIpcCommand::ActuatorCommand {
+                payload: ActuatorCommand {
+                    joint_id: joint_id.name().into(),
+                    torque_nm: 500.0,
+                    velocity_rad_s: 50.0,
+                    position_rad: 10.0,
+                    payload_nonce: nonce,
+                    auth_token_hex: None,
+                },
+            },
+        )
+        .await
+        .expect("unsigned canonical actuator command");
+        nonce += 1;
+        assert!(!unsigned_resp.ok);
+        let unsigned_eval = unsigned_resp
+            .command_evaluation
+            .as_ref()
+            .expect("unsigned command_evaluation");
+        assert!(!unsigned_eval.clamped.telemetry_corrupted);
+        assert_eq!(unsigned_eval.token_verdict, TokenVerdict::Missing);
+        assert_eq!(unsigned_eval.clamped.torque_nm, expected_torque);
+        assert_eq!(unsigned_eval.clamped.velocity_rad_s, expected_vel);
+        assert_eq!(unsigned_eval.clamped.position_rad, expected_max_pos);
+        assert!(!unsigned_eval.released_to_wbc);
+        assert_eq!(unsigned_eval.applied_torque_nm, 0.0);
+
+        // 2. Comando assinado: liberado ao WBC com torque exatamente limitado pelo ActuatorMap.
+        let _ = send_ipc_command(
+            &sock,
+            &SafetyIpcCommand::Heartbeat {
+                seq: nonce,
+                onchain_update: None,
+            },
+        )
+        .await
+        .expect("heartbeat refresh before signed");
+        let mut signed_cmd = ActuatorCommand {
+            joint_id: joint_id.name().into(),
+            torque_nm: 500.0,
+            velocity_rad_s: 50.0,
+            position_rad: 10.0,
+            payload_nonce: nonce,
+            auth_token_hex: None,
+        };
+        sign_actuator_cmd(&mut signed_cmd, &cmd_signing_key);
+        nonce += 1;
+
+        let signed_resp = send_ipc_command(
+            &sock,
+            &SafetyIpcCommand::ActuatorCommand {
+                payload: signed_cmd,
+            },
+        )
+        .await
+        .expect("signed canonical actuator command");
+        assert!(
+            signed_resp.ok,
+            "junta canônica {} deve ser aceita no boot 33-DOF: {:?}",
+            joint_id.name(),
+            signed_resp
+        );
+        let signed_eval = signed_resp
+            .command_evaluation
+            .as_ref()
+            .expect("signed command_evaluation");
+        assert!(!signed_eval.clamped.telemetry_corrupted);
+        assert!(!signed_eval.fail_closed_triggered);
+        assert_eq!(signed_eval.token_verdict, TokenVerdict::Valid);
+        assert!(signed_eval.released_to_wbc);
+        assert_eq!(signed_eval.clamped.torque_nm, expected_torque);
+        assert_eq!(signed_eval.applied_torque_nm, expected_torque);
+        assert_eq!(signed_eval.clamped.velocity_rad_s, expected_vel);
+        assert_eq!(signed_eval.clamped.position_rad, expected_max_pos);
+    }
+
+    // 3. Junta sintética legada `"hip_left"` (mesmo assinada) DEVE falhar fechada.
+    let _ = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::Heartbeat {
+            seq: nonce,
+            onchain_update: None,
+        },
+    )
+    .await
+    .expect("heartbeat refresh before legacy");
+    let mut legacy_cmd = ActuatorCommand {
+        joint_id: "hip_left".into(),
+        torque_nm: 20.0,
+        velocity_rad_s: 1.0,
+        position_rad: 0.1,
+        payload_nonce: nonce,
+        auth_token_hex: None,
+    };
+    sign_actuator_cmd(&mut legacy_cmd, &cmd_signing_key);
+    let legacy_resp = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::ActuatorCommand {
+            payload: legacy_cmd,
+        },
+    )
+    .await
+    .expect("legacy hip_left actuator command");
+    assert!(!legacy_resp.ok);
+    let legacy_eval = legacy_resp
+        .command_evaluation
+        .as_ref()
+        .expect("legacy command_evaluation");
+    assert!(legacy_eval.clamped.telemetry_corrupted);
+    assert!(legacy_eval.fail_closed_triggered);
+    assert!(!legacy_eval.released_to_wbc);
+    assert_eq!(legacy_eval.applied_torque_nm, 0.0);
+
+    // 4. Autoridade fail-closed para UID do Arkhe continua bloqueada.
+    for cmd in [
+        SafetyIpcCommand::DisableSafety {
+            reason: "arkhe 33dof override".into(),
+        },
+        SafetyIpcCommand::ModifyLimits {
+            joint_id: Some(JointId::LeftHipPitch.name().into()),
+            max_torque_nm: 999.0,
+        },
+    ] {
+        let resp = send_ipc_command(&sock, &cmd).await.expect("authority cmd");
+        assert!(!resp.ok);
+        assert_eq!(resp.code, REJECTED_AUTHORITY_VIOLATION);
+    }
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }

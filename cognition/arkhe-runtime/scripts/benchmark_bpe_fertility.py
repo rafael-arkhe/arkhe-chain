@@ -35,6 +35,7 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
     TokenizerFertilityBenchmarkReport,
     TokenizerFertilityEntry,
     measure_bpe_tokenizer_fertility,
+    strict_json_loads,
 )
 
 DEFAULT_CORPUS_PATH = (
@@ -89,10 +90,12 @@ def load_fertility_corpus(corpus_path: Path) -> tuple[list[str], list[str], str]
         if not stripped:
             continue
         try:
-            record = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"Linha {line_no} inválida no corpus congelado {corpus_path}: {exc}"
+            record = strict_json_loads(stripped)
+        except ExperimentContractError as exc:
+            raise ExperimentContractError(
+                f"Linha {line_no} inválida no corpus congelado {corpus_path}: {exc}",
+                reason=exc.reason,
+                invariant=exc.invariant,
             ) from exc
         if not isinstance(record, dict):
             raise ValueError(f"Linha {line_no} do corpus congelado deve ser objeto JSON.")
@@ -142,7 +145,14 @@ def load_f1_shard_texts(
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
-                record = json.loads(stripped)
+                try:
+                    record = strict_json_loads(stripped)
+                except ExperimentContractError as exc:
+                    raise ExperimentContractError(
+                        f"Shard JSONL {shard_path} linha {line_no} inválido sob disciplina F0.1: {exc}",
+                        reason=exc.reason,
+                        invariant=exc.invariant,
+                    ) from exc
                 if not isinstance(record, dict) or not isinstance(record.get("text"), str):
                     raise ValueError(
                         f"Shard JSONL {shard_path} linha {line_no} deve conter campo 'text'."
@@ -206,7 +216,7 @@ def train_byte_level_bpe_tokenizer(
     )
     tokenizer.train_from_iterator(texts, trainer=trainer)
 
-    parsed = json.loads(tokenizer.to_str())
+    parsed = strict_json_loads(tokenizer.to_str())
     frozen_bytes = (json.dumps(parsed, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode(
         "utf-8"
     )

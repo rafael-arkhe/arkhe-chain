@@ -42,6 +42,7 @@ export type GovTechQueryState = {
   status: GovTechStatusFilter;
   evQ: string;
   evAction: string;
+  execQ: string;
 };
 
 const VALID_TABS: ReadonlySet<string> = new Set(GOVTECH_TABS);
@@ -136,7 +137,10 @@ export function parseGovTechQueryState(searchParams?: GovTechSearchParamsInput):
     ? trimmedEvAction
     : DEFAULT_GOVTECH_FILTER_ALL;
 
-  return { tab, caseId, q, agency, status, evQ, evAction };
+  const rawExecQ = readSearchParam(searchParams, 'execQ');
+  const execQ = typeof rawExecQ === 'string' && rawExecQ.trim().length > 0 ? rawExecQ : '';
+
+  return { tab, caseId, q, agency, status, evQ, evAction, execQ };
 }
 
 function toMutableSearchParams(currentParams?: GovTechCurrentParamsInput): URLSearchParams {
@@ -247,6 +251,14 @@ export function buildGovTechQueryUrl(
       params.set('evAction', trimmedEvAction);
     } else {
       params.delete('evAction');
+    }
+  }
+
+  if (state.execQ !== undefined) {
+    if (state.execQ.trim().length > 0) {
+      params.set('execQ', state.execQ);
+    } else {
+      params.delete('execQ');
     }
   }
 
@@ -477,6 +489,66 @@ export function formatGovEvidenceCsv(events: readonly GovEvidenceEventLike[]): s
       .map(sanitizeGovCsvCell)
       .join(','),
   );
+  return [header, ...rows].join('\n');
+}
+
+export type GovExecutionReceiptLike = {
+  operationId: string;
+  caseId: string;
+  target: string;
+  total: number;
+  at: string;
+  externalEffect: boolean;
+};
+
+export type GovExecutionCaseTitleLike = {
+  id: string;
+  title: string;
+};
+
+export function filterGovExecutionReceipts<
+  TReceipt extends GovExecutionReceiptLike,
+  TCase extends GovExecutionCaseTitleLike = GovExecutionCaseTitleLike,
+>(
+  receipts: readonly TReceipt[],
+  query?: string | null,
+  casesById?: ReadonlyMap<string, TCase> | null,
+): TReceipt[] {
+  const normalizedQuery = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (!normalizedQuery) return receipts.slice();
+
+  return receipts.filter(item => {
+    const caseTitle = casesById?.get(item.caseId)?.title ?? '';
+    const haystack = [item.operationId, item.caseId, caseTitle, item.target, item.at]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(normalizedQuery);
+  });
+}
+
+export function formatGovExecutionCsv<
+  TCase extends GovExecutionCaseTitleLike = GovExecutionCaseTitleLike,
+>(
+  receipts: readonly GovExecutionReceiptLike[],
+  casesById?: ReadonlyMap<string, TCase> | null,
+): string {
+  const header = ['operationId', 'caseId', 'caseTitle', 'target', 'total', 'at', 'externalEffect'].join(',');
+  const rows = receipts.map(item => {
+    const caseTitle =
+      casesById?.get(item.caseId)?.title ||
+      (item.caseId ? `Processo ${item.caseId.slice(0, 8)}` : '');
+    return [
+      item.operationId,
+      item.caseId,
+      caseTitle,
+      item.target,
+      item.total,
+      item.at,
+      item.externalEffect,
+    ]
+      .map(sanitizeGovCsvCell)
+      .join(',');
+  });
   return [header, ...rows].join('\n');
 }
 

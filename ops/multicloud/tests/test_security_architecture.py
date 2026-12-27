@@ -1282,6 +1282,12 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         "SB-086",
         "SB-087",
         "SB-088",
+        "SB-089",
+        "SB-090",
+        "SB-091",
+        "SB-092",
+        "SB-093",
+        "SB-094",
     ):
         assert expected_id in boundary_ids, (
             f"Manifesto deve conter a fronteira Ring 0–6 obrigatória `{expected_id}`."
@@ -1306,6 +1312,8 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "cognition/arkhe-runtime/arkhe_runtime/jinja_ssti_guard.py::validate_jinja_template",
             "evidence/arkhe-evidential-daemon/src/server.rs::read_bounded_ipc_line",
             "integration/arkhe-ethercat-bus/src/daemon.rs::read_bounded_ipc_line",
+            "integrations/mcp-server/src/containment-contract.js::validateMediationRequest",
+            "cognition/arkhe-runtime/arkhe_runtime/metacognition/graduated_response.py::AuthorityToken",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "governance/arkhe-governance/src/authority_snapshot.rs::GovernanceAuthoritySnapshot",
@@ -1314,16 +1322,20 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "ops/merge_gate/readonly_actiongate.py::evaluate_merge_gate",
             "kernel/arkhe-core/src/egress.rs::validate_rpc_or_http_endpoint",
             "orchestration/arkhe-lease-distributor/src/lib.rs::MAX_LEASE_HTTP_RESPONSE_BYTES",
+            "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/crypto_and_locks_v0616.py::AuthorityTrustStore",
+            "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/nca001_adapter.py::verify_v0617_sha256_manifest",
         ),
     }
     expected_new_external_by_doc: dict[str, tuple[str, ...]] = {
         "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
             "quadratic-agi/packages/agi-core/src/agi_core/graph_contract.py::from_dict",
             "quadratic-agi/packages/agi-core/src/agi_core/mcp_browser_sidecar.py::BrowserSandboxSidecarEngine",
+            "quadratic-agi/packages/agi-core/src/agi_core/artifact_guard.py::validate_artifact_bytes",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::JsonRpcClient",
             "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/trust_root.rs::TrustRootManifest",
+            "quadratic-agi/packages/agi-core/src/agi_core/release_manifest.py::verify_local_release_manifest",
         ),
     }
 
@@ -1337,9 +1349,9 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
     declared_ids = {
         entry["id"] for entry in manifest.get("boundaries", []) if isinstance(entry, dict)
     }
-    expected_sb_ids = {f"SB-{num:03d}" for num in range(75, 89)}
+    expected_sb_ids = {f"SB-{num:03d}" for num in range(75, 95)}
     assert expected_sb_ids.issubset(declared_ids), (
-        f"Manifesto omitiu IDs obrigatórios SB-075..SB-088: {sorted(expected_sb_ids - declared_ids)}"
+        f"Manifesto omitiu IDs obrigatórios SB-075..SB-094: {sorted(expected_sb_ids - declared_ids)}"
     )
 
     local_anchors, external_anchors = stride.load_required_surface_anchors(ROOT)
@@ -1757,6 +1769,70 @@ def test_zero_trust_matrix_tracks_rust_h5_verifier_and_f4_m0_boundaries() -> Non
         assert _missing_tokens(mutated), (
             f"Remover `{token}` de ZERO-TRUST-PKI-PQC-MATRIX.md deveria falhar o contrato de fronteiras."
         )
+
+
+def test_stride_auditor_rejects_unknown_keys_f01() -> None:
+    """Teste consumidor fail-closed: rejeita chaves desconhecidas na raiz e em `threats[]` dos blocos `stride-threat-model` (schema fechado F0.1)."""
+    assert stride.STRIDE_UNKNOWN_FIELD == "STRIDE_UNKNOWN_FIELD"
+    assert stride.ALLOWED_STRIDE_ROOT_KEYS == frozenset(
+        {
+            "schema_version",
+            "surface",
+            "assets",
+            "trust_boundaries",
+            "external_refs",
+            "threats",
+        }
+    )
+    assert stride.ALLOWED_STRIDE_THREAT_KEYS == frozenset(stride.REQUIRED_THREAT_FIELDS)
+
+    # Caso 1: chave desconhecida na raiz do bloco JSON `stride-threat-model`
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _build_synthetic_repo(repo)
+        target_doc = repo / stride.REQUIRED_THREAT_MODELS[0]
+        text = target_doc.read_text(encoding="utf-8")
+        match = stride.STRIDE_FENCE_RE.search(text)
+        assert match is not None
+        payload = json.loads(match.group(1))
+        payload["unexpected_root_field"] = "smuggled"
+        target_doc.write_text(
+            text[: match.start(1)]
+            + json.dumps(payload, ensure_ascii=False, indent=2)
+            + text[match.end(1) :],
+            encoding="utf-8",
+        )
+
+        findings = stride.audit_stride_threat_models(repo)
+        codes = {f.code for f in findings}
+        assert stride.STRIDE_UNKNOWN_FIELD in codes, (
+            f"Esperado {stride.STRIDE_UNKNOWN_FIELD} para chave desconhecida na raiz, obtido: {findings}"
+        )
+        assert stride.main(["--root", str(repo)]) == 1
+
+    # Caso 2: chave desconhecida em um objeto de `threats[]`
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _build_synthetic_repo(repo)
+        target_doc = repo / stride.REQUIRED_THREAT_MODELS[1]
+        text = target_doc.read_text(encoding="utf-8")
+        match = stride.STRIDE_FENCE_RE.search(text)
+        assert match is not None
+        payload = json.loads(match.group(1))
+        payload["threats"][0]["unexpected_threat_field"] = True
+        target_doc.write_text(
+            text[: match.start(1)]
+            + json.dumps(payload, ensure_ascii=False, indent=2)
+            + text[match.end(1) :],
+            encoding="utf-8",
+        )
+
+        findings = stride.audit_stride_threat_models(repo)
+        codes = {f.code for f in findings}
+        assert stride.STRIDE_UNKNOWN_FIELD in codes, (
+            f"Esperado {stride.STRIDE_UNKNOWN_FIELD} para chave desconhecida em threats[], obtido: {findings}"
+        )
+        assert stride.main(["--root", str(repo)]) == 1
 
 
 if __name__ == "__main__":

@@ -1,17 +1,25 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Eye, EyeOff, KeyRound } from 'lucide-react';
 import { api, formatUiError } from '@/lib/client';
 import {
+  DEFAULT_CALLER_TOKEN_FILTERS,
   applyOptimisticTokenMint,
   applyOptimisticTokenRevoke,
   buildCallerTokenCurlSnippet,
+  filterCallerTokens,
+  hasActiveCallerTokenFilters,
+  parseCallerTokenFiltersFromSearchParams,
   resolveCallerTokensViewState,
+  serializeCallerTokenFiltersToSearchParams,
+  type CallerTokenFilterState,
+  type CallerTokenStatusFilter,
   type CallerTokensListResult,
 } from '@/lib/api-tokens.mjs';
-import { CopyButton, Notice, QueryPanelState } from '@/components/ui';
+import { CopyButton, Empty, Notice, QueryPanelState, SearchFilterField } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import type { CallerTokenRevokeConfirmTarget } from '@/lib/types';
 
@@ -71,6 +79,9 @@ function formatTableExpiry(expiresAtUnix: number, nowMs: number): string {
 
 export function ApiTokensPanel() {
   const queryClient = useQueryClient();
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
   const configQuery = useQuery({
     queryKey: ['api-tokens-config'],
     queryFn: () => api<ApiTokensConfig>('credentials/tokens/config'),
@@ -98,6 +109,12 @@ export function ApiTokensPanel() {
   const [issued, setIssued] = useState<MintedToken | null>(null);
   const [showToken, setShowToken] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [filters, setFilters] = useState<CallerTokenFilterState>(() =>
+    parseCallerTokenFiltersFromSearchParams(searchParams),
+  );
+  const latestFiltersRef = useRef<CallerTokenFilterState>(filters);
+  latestFiltersRef.current = filters;
+  const prevSearchParamsKeyRef = useRef<string>(searchParams.toString());
   const revokeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
@@ -107,6 +124,37 @@ export function ApiTokensPanel() {
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    const currentKey = searchParams.toString();
+    if (currentKey === prevSearchParamsKeyRef.current) return;
+    prevSearchParamsKeyRef.current = currentKey;
+    const parsed = parseCallerTokenFiltersFromSearchParams(searchParams);
+    setFilters(prev => {
+      if (prev.query.trim() === parsed.query && prev.status === parsed.status) {
+        return prev;
+      }
+      latestFiltersRef.current = parsed;
+      return parsed;
+    });
+  }, [searchParams]);
+
+  function updateFilters(
+    updater: CallerTokenFilterState | ((prev: CallerTokenFilterState) => CallerTokenFilterState),
+  ) {
+    const next = typeof updater === 'function' ? updater(latestFiltersRef.current) : updater;
+    latestFiltersRef.current = next;
+    setFilters(next);
+    const nextParams = serializeCallerTokenFiltersToSearchParams(searchParams, next);
+    const nextQuery = nextParams.toString();
+    if (nextQuery === searchParams.toString()) return;
+    const targetPath = pathname || '/credenciais';
+    router.replace(nextQuery ? `${targetPath}?${nextQuery}` : targetPath, { scroll: false });
+  }
+
+  function clearFilters() {
+    updateFilters({ ...DEFAULT_CALLER_TOKEN_FILTERS });
+  }
 
   function toggleScope(scope: string) {
     setSelectedScopes(prev =>
@@ -199,6 +247,11 @@ export function ApiTokensPanel() {
     data: tokensQuery.data,
   });
   const activeCount = listState.activeCount;
+  const filteredTokens = useMemo(
+    () => filterCallerTokens(listState.tokens, filters, nowMs),
+    [listState.tokens, filters, nowMs],
+  );
+  const filtersActive = hasActiveCallerTokenFilters(filters);
   const activeVerifyUrl = issued?.verifyEndpoint || verifyEndpoint;
   const curlSnippet = buildCallerTokenCurlSnippet({
     verifyUrl: activeVerifyUrl,
@@ -389,6 +442,15 @@ export function ApiTokensPanel() {
                   failedAnnouncement="Não foi possível copiar o comando cURL."
                   className="button secondary"
                   iconSize={15}
+                  onCopySuccess={() => setError('')}
+                  onCopyError={cause =>
+                    setError(
+                      formatUiError(
+                        cause,
+                        'Não foi possível copiar o comando cURL. Verifique a permissão do navegador.',
+                      ),
+                    )
+                  }
                 />
               </div>
               <pre className="mono">
@@ -421,72 +483,153 @@ export function ApiTokensPanel() {
               isEmpty={listState.kind === 'empty'}
               emptyMessage="Nenhum CallerToken emitido até o momento. Os metadados dos tokens emitidos aparecem aqui para revogação imediata via POST /v1/auth/revoke."
             >
-              <div className="nonce-table-wrap">
-                <table className="nonce-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">Token ID</th>
-                      <th scope="col">Identificador / Seat</th>
-                      <th scope="col">Escopo</th>
-                      <th scope="col">Status / Expiração</th>
-                      <th scope="col" className="nonce-action-col">Ação</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {listState.tokens.map(entry => {
-                      const revoked = entry.revoked_at !== null;
-                      return (
-                        <tr key={entry.token_id} className={revoked ? 'nonce-row revoked' : 'nonce-row'}>
-                          <td className="mono" title={entry.token_id}>
-                            {entry.token_id.slice(0, 11)}
-                          </td>
-                          <td className="mono nonce-seat">
-                            {entry.label}
-                            {entry.seat && entry.seat !== entry.label ? ` · ${entry.seat}` : ''}
-                          </td>
-                          <td>
-                            <div className="scope-badge-list">
-                              {entry.scopes.map(scope => (
-                                <span key={scope} className="scope-badge mono">
-                                  {scope}
-                                </span>
-                              ))}
-                            </div>
-                          </td>
-                          <td className="nonce-expiry">
-                            {revoked ? 'Revogado' : formatTableExpiry(entry.expires_at, nowMs)}
-                          </td>
-                          <td className="nonce-action-col">
-                            <button
-                              type="button"
-                              className="revoke-action"
-                              aria-haspopup="dialog"
-                              disabled={revoked || revokingTokenId === entry.token_id}
-                              onClick={event => {
-                                revokeTriggerRef.current = event.currentTarget;
-                                setRevokeConfirmError('');
-                                setPendingRevokeToken({
-                                  token_id: entry.token_id,
-                                  label: entry.label,
-                                  seat: entry.seat,
-                                  scopes: entry.scopes,
-                                  expires_at: entry.expires_at,
-                                });
-                              }}
-                            >
-                              {revoked
-                                ? 'Revogado'
-                                : revokingTokenId === entry.token_id
-                                  ? 'Revogando…'
-                                  : 'Revogar'}
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+              <div className="api-tokens-toolbar" role="search" aria-label="Filtrar CallerTokens">
+                <div className="api-tokens-toolbar-controls">
+                  <SearchFilterField
+                    id="api-tokens-search"
+                    name="apiTokensSearch"
+                    className="api-tokens-search"
+                    value={filters.query}
+                    onChange={query => updateFilters(prev => ({ ...prev, query }))}
+                    placeholder="Buscar por Token ID, identificador, seat ou escopo"
+                    ariaLabel="Buscar CallerTokens"
+                    clearLabel="Limpar busca"
+                    searchIconSize={16}
+                    clearIconSize={15}
+                  />
+                  <label className="api-tokens-filter-field">
+                    <span className="api-tokens-filter-label">Status</span>
+                    <select
+                      aria-label="Filtrar CallerTokens por status"
+                      value={filters.status}
+                      onChange={event =>
+                        updateFilters(prev => ({
+                          ...prev,
+                          status: event.target.value as CallerTokenStatusFilter,
+                        }))
+                      }
+                    >
+                      <option value="all">Todos</option>
+                      <option value="active">Ativo</option>
+                      <option value="revoked">Revogado</option>
+                      <option value="expired">Expirado</option>
+                    </select>
+                  </label>
+                  {filtersActive ? (
+                    <button
+                      type="button"
+                      className="button secondary api-tokens-clear-btn"
+                      onClick={clearFilters}
+                    >
+                      Limpar filtros
+                    </button>
+                  ) : null}
+                </div>
+                <span className="api-tokens-filter-count" aria-live="polite">
+                  Exibindo {filteredTokens.length} de {listState.tokens.length}{' '}
+                  {listState.tokens.length === 1 ? 'token' : 'tokens'}
+                </span>
               </div>
+
+              {filteredTokens.length === 0 ? (
+                <div className="api-tokens-filtered-empty">
+                  <Empty title="Nenhum CallerToken corresponde aos filtros">
+                    <p>
+                      Ajuste a busca ou o status selecionado para visualizar outros tokens emitidos.
+                    </p>
+                    <button type="button" className="button secondary" onClick={clearFilters}>
+                      Limpar filtros
+                    </button>
+                  </Empty>
+                </div>
+              ) : (
+                <div className="nonce-table-wrap">
+                  <table className="nonce-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Token ID</th>
+                        <th scope="col">Identificador / Seat</th>
+                        <th scope="col">Escopo</th>
+                        <th scope="col">Status / Expiração</th>
+                        <th scope="col" className="nonce-action-col">Ação</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredTokens.map(entry => {
+                        const revoked = entry.revoked_at !== null;
+                        return (
+                          <tr key={entry.token_id} className={revoked ? 'nonce-row revoked' : 'nonce-row'}>
+                            <td className="mono" title={entry.token_id}>
+                              <div className="nonce-id-cell">
+                                <span>{entry.token_id.slice(0, 11)}</span>
+                                <CopyButton
+                                  value={entry.token_id}
+                                  ariaLabel={`Copiar Token ID completo (${entry.token_id.slice(0, 11)})`}
+                                  title="Copiar Token ID completo"
+                                  copiedAnnouncement="Token ID completo copiado para a área de transferência."
+                                  failedAnnouncement="Não foi possível copiar o Token ID."
+                                  className="nonce-copy-btn"
+                                  iconSize={14}
+                                  onCopySuccess={() => setError('')}
+                                  onCopyError={cause =>
+                                    setError(
+                                      formatUiError(
+                                        cause,
+                                        'Não foi possível copiar o Token ID. Verifique a permissão do navegador.',
+                                      ),
+                                    )
+                                  }
+                                />
+                              </div>
+                            </td>
+                            <td className="mono nonce-seat">
+                              {entry.label}
+                              {entry.seat && entry.seat !== entry.label ? ` · ${entry.seat}` : ''}
+                            </td>
+                            <td>
+                              <div className="scope-badge-list">
+                                {entry.scopes.map(scope => (
+                                  <span key={scope} className="scope-badge mono">
+                                    {scope}
+                                  </span>
+                                ))}
+                              </div>
+                            </td>
+                            <td className="nonce-expiry">
+                              {revoked ? 'Revogado' : formatTableExpiry(entry.expires_at, nowMs)}
+                            </td>
+                            <td className="nonce-action-col">
+                              <button
+                                type="button"
+                                className="revoke-action"
+                                aria-haspopup="dialog"
+                                disabled={revoked || revokingTokenId === entry.token_id}
+                                onClick={event => {
+                                  revokeTriggerRef.current = event.currentTarget;
+                                  setRevokeConfirmError('');
+                                  setPendingRevokeToken({
+                                    token_id: entry.token_id,
+                                    label: entry.label,
+                                    seat: entry.seat,
+                                    scopes: entry.scopes,
+                                    expires_at: entry.expires_at,
+                                  });
+                                }}
+                              >
+                                {revoked
+                                  ? 'Revogado'
+                                  : revokingTokenId === entry.token_id
+                                    ? 'Revogando…'
+                                    : 'Revogar'}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </QueryPanelState>
           </section>
         </div>

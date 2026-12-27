@@ -704,6 +704,17 @@ impl SidecarServer {
         })
     }
 
+    /// Binds a Unix domain socket at `socket_path` attaching an optional bounded RISC Zero
+    /// `BftQuorumProofDispatcher` to `engine`.
+    #[cfg(feature = "risc0-prover")]
+    pub fn bind_with_bft_proof_dispatcher<P: AsRef<Path>>(
+        socket_path: P,
+        engine: GovernanceEngine,
+        dispatcher: Option<Arc<crate::zk_prover::BftQuorumProofDispatcher>>,
+    ) -> std::io::Result<Self> {
+        Self::bind(socket_path, engine.with_bft_proof_dispatcher(dispatcher))
+    }
+
     /// Configures the cadence of the background blocking `AuditLedger` verification task.
     pub fn with_verify_interval(mut self, interval: Duration) -> Self {
         self.verify_interval = interval.max(Duration::from_millis(1));
@@ -1230,6 +1241,169 @@ mod tests {
             "handle_connection deve rejeitar IpcRequest com chave JSON duplicada, obtido: {resp:?}"
         );
 
+        let _ = server_task.await;
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[cfg(feature = "risc0-prover")]
+    #[tokio::test]
+    async fn quorum_certificate_dispatches_bft_proof_when_configured() {
+        use crate::quorum::{current_unix_timestamp, GovernanceConfig};
+        use crate::zk_prover::{
+            BftQuorumProofBackend, BftQuorumProofDispatcher, PreflightBackedRisc0BftBackend,
+            RISC0_GROTH16_SELECTOR,
+        };
+        use arkhe_core::Digest32;
+        use arkhe_crypto::{GatewayTrustPolicy, GatewayTrustRoot, MlDsa65KeyPair};
+        use arkhe_openclaw::{ProposalScope, ValidatorSet};
+        use ed25519_dalek::{SigningKey, VerifyingKey};
+        use std::collections::HashMap;
+
+        const REAL_RSI_FIXTURE: &str =
+            include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+        const TRUSTED_RSI_PUBKEY_BYTES: [u8; 32] = [
+            0x4f, 0x35, 0x5b, 0xdc, 0xb7, 0xcc, 0x0a, 0xf7, 0x28, 0xef, 0x3c, 0xce, 0xb9, 0x61,
+            0x5d, 0x90, 0x68, 0x4b, 0xb5, 0xb2, 0xca, 0x5f, 0x85, 0x9a, 0xb0, 0xf0, 0xb7, 0x04,
+            0x07, 0x58, 0x71, 0xaa,
+        ];
+
+        let sidecar_key = SigningKey::from_bytes(&[0x71u8; 32]);
+        let mut validators: HashMap<String, VerifyingKey> = HashMap::new();
+        let mut val_keys = Vec::new();
+        for i in 0..4u8 {
+            let sk = SigningKey::from_bytes(&[10 + i; 32]);
+            let id = format!("val_{i}");
+            validators.insert(id.clone(), sk.verifying_key());
+            val_keys.push((id, sk));
+        }
+        let mut human_operators = HashMap::new();
+        let op_key = SigningKey::from_bytes(&[0x88u8; 32]);
+        human_operators.insert("human_op_0".to_string(), op_key.verifying_key());
+
+        let gw_pqc = MlDsa65KeyPair::generate();
+        let gw_ed = SigningKey::from_bytes(&[0x99u8; 32]);
+        let gateway_policy = GatewayTrustPolicy::single(GatewayTrustRoot {
+            gateway_id: "gw-bft-zk-test".to_string(),
+            pqc_pubkey: gw_pqc.public.clone(),
+            ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
+        });
+
+        let validator_set = ValidatorSet::new(
+            "arkhe-governance-sidecar",
+            1,
+            validators.iter().map(|(k, v)| (k.clone(), *v)),
+            1,
+        )
+        .expect("validator set");
+
+        let backend: Arc<dyn BftQuorumProofBackend> =
+            Arc::new(PreflightBackedRisc0BftBackend::new(RISC0_GROTH16_SELECTOR));
+        let dispatcher = Arc::new(
+            BftQuorumProofDispatcher::new_with_capacity(backend, 31_337, [0x11u8; 20], 4)
+                .expect("bft dispatcher"),
+        );
+
+        let engine = GovernanceEngine::new(GovernanceConfig {
+            sidecar_signing_key: sidecar_key,
+            validators,
+            byzantine_nodes: 1,
+            human_operators,
+            human_quorum_threshold: 1,
+            lease_ttl_secs: 120,
+            ledger_path: None,
+            replay_journal_path: None,
+            trusted_telemetry_pubkeys: vec![TRUSTED_RSI_PUBKEY_BYTES],
+            policy_manifest: None,
+            gateway_policy,
+            allowed_weights_dir: None,
+        })
+        .expect("governance engine");
+
+        let socket_path = unique_test_socket_path("bft-zk-dispatch");
+        let server = SidecarServer::bind_with_bft_proof_dispatcher(
+            &socket_path,
+            engine,
+            Some(Arc::clone(&dispatcher)),
+        )
+        .expect("bind SidecarServer com BftQuorumProofDispatcher");
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+        let bundle: RsiEvidenceBundle =
+            serde_json::from_str(REAL_RSI_FIXTURE).expect("parse RSI fixture");
+        let bundle_digest =
+            Digest32::from_hex(&bundle.final_accumulator_hash).expect("bundle digest");
+        let proposal = SelfImprovementProposal::new(
+            "governance-sidecar-zk-consumer".to_string(),
+            "Proposta padrão para disparo de prova BFT zkVM".to_string(),
+            "bafk2-zk-bft-consumer".to_string(),
+            bundle_digest,
+            current_unix_timestamp(),
+            ProposalScope::Standard,
+        );
+        let bft_votes: Vec<BftVote> = val_keys[0..3]
+            .iter()
+            .map(|(vid, sk)| {
+                BftVote::new_signed(
+                    &validator_set,
+                    vid.clone(),
+                    proposal.proposal_id,
+                    true,
+                    1,
+                    sk,
+                )
+                .expect("signed vote")
+            })
+            .collect();
+        let cert = RsiAdmissionCertificate::issue(
+            proposal.proposal_id,
+            proposal.eval_verdict_hash,
+            arkhe_core::hash_blake3(b"sidecar-delta-bundle"),
+            arkhe_core::hash_blake3(b"sidecar-nostr-event"),
+            proposal.scope,
+            arkhe_core::hash_blake3(b"sidecar-weight-manifest"),
+            current_unix_timestamp(),
+            "gw-bft-zk-test".to_string(),
+            &gw_pqc,
+            &gw_ed,
+        )
+        .expect("admission cert");
+
+        let client = SidecarIpcClient::new(&socket_path);
+        let resp = client
+            .send(&IpcRequest::SubmitProposal {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                runtime_id: "runtime-zk-bft".to_string(),
+                proposal,
+                admission_certificates: vec![cert],
+                round: 1,
+                evidence_bundle: Some(bundle),
+                bft_votes,
+            })
+            .await
+            .expect("enviar SubmitProposal via IPC");
+        assert!(
+            matches!(resp, IpcResponse::ProposalEvaluated { .. }),
+            "SubmitProposal com quórum BFT válido deve ser avaliado, obtido: {resp:?}"
+        );
+
+        // Falha imediatamente se o dispatcher voltar a ser descartado (`let _risc0_prover_dispatcher`).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while dispatcher.metrics_snapshot().proved < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "BftQuorumProofDispatcher não provou o QuorumCertificate a tempo: {:?}",
+                dispatcher.metrics_snapshot()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snap = dispatcher.metrics_snapshot();
+        assert_eq!(snap.enqueued, 1);
+        assert_eq!(snap.proved, 1);
+        assert_eq!(snap.dropped_backpressure, 0);
+
+        let _ = shutdown_tx.send(());
         let _ = server_task.await;
         let _ = std::fs::remove_file(&socket_path);
     }

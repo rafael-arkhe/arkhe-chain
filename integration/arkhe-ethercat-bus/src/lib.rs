@@ -9,8 +9,9 @@ pub mod daemon;
 pub mod master;
 pub mod mcap_ros2;
 pub mod ring;
+#[cfg(feature = "ros2-signed-commands")]
+pub mod ros2_bridge;
 pub mod safety_mcu;
-pub mod sim_harness;
 pub mod sim_to_real;
 
 pub use actuators::{
@@ -18,9 +19,14 @@ pub use actuators::{
     SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
 };
 pub use arkhe_ethercat_types::sim_to_real::{
-    ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
-    SceneDescriptor, SimClockMode, SimContractError, SimFaultReason, SimJointState,
-    SimPhysicsBackend, SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
+    ContainmentGateHook, ContainmentVetoVerdict, DeterministicSimClock, DomainPerturbationProfile,
+    DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
+    PhysicsBackend33Dof, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
+    SimClockMode, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
+    SimStepOutput, SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock, CONTROL_BUDGET_P99_NS,
+    DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, MAX_BUS_DELAY_CYCLES,
+    MAX_GROUND_FRICTION, MAX_MASS_SCALE, MIN_GROUND_FRICTION, MIN_MASS_SCALE, NOMINAL_GRAVITY_MPS2,
+    NOMINAL_PELVIS_HEIGHT_M, NOMINAL_SIM_DT_S, SIM_CONTROL_BUDGET_US,
 };
 #[cfg(feature = "sim-test-only")]
 pub use barrier::SimulatedFsoePlcBridge;
@@ -41,8 +47,12 @@ pub use ipc::{
 };
 pub use master::{EtherCatMaster, MasterError};
 pub use mcap_ros2::{
+    build_imu_message, build_joint_states_message, build_safety_state_message,
     canonical_foxglove_schemas, crc32_ieee, read_telemetry_frame_from_seqlock,
-    BoundedReadOnlyRos2Bridge, InMemoryRos2ReadOnlySink, McapEpisodeReader, McapEpisodeWriter,
+    validate_bus_snapshot_for_export, BoundedReadOnlyRos2Bridge, FoxgloveImuMessage,
+    FoxgloveJointStatesMessage, FoxgloveQuaternion, FoxgloveTimestamp, FoxgloveVector3,
+    InMemoryRos2ReadOnlySink, McapEpisodeReader, McapEpisodeWriter, ProprioceptiveImuSnapshot,
+    SafetyPlaneStateMessage, SafetyPlaneTelemetryState, TelemetrySampleBundle,
 };
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use ring::InMemoryRedundantRing;
@@ -56,6 +66,13 @@ pub use ring::{
     DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
     LOWER_RING_WKC, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
+#[cfg(feature = "ros2-signed-commands")]
+pub use ros2_bridge::{
+    compute_ros2_command_intent_digest, AuthorizedCommand, BridgeRejectReason,
+    FailClosedRos2Bridge, IncomingRos2Command, Ros2BridgeBoundary, Ros2PublishedFrame,
+    Ros2TelemetryPayload, Ros2TfTransform, Ros2Topic, MAX_ROS2_COMMAND_AGE_NS,
+    ROS2_COMMAND_INTENT_DOMAIN, TOPIC_TF,
+};
 pub use safety_mcu::{
     safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,
     SafetyMcuEtherCatBridge,
@@ -63,16 +80,9 @@ pub use safety_mcu::{
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
-#[cfg(feature = "mujoco-bridge")]
-pub use sim_harness::MujocoMjcfBackend;
-pub use sim_harness::{
-    Deterministic33DofBackend, DomainRandomizationConfig, GroundContactState, IntegratorKind,
-    JointPhysicsState33Dof, PhysicsBackend33Dof, SimBackendError, SimStepTelemetry,
-    SimToRealHarness, SimToRealVerdict, CONTROL_BUDGET_P99_NS, DEFAULT_MJCF_MODEL_PATH,
-    DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_SIM_DT_S,
-};
 pub use sim_to_real::{
-    MujocoCpuBaselineBackend, SimRunSummary, SimToRealHarness as ContainmentSimToRealHarness,
+    Deterministic33DofBackend, MujocoCpuBaselineBackend, MujocoMjcfBackend, SimRunSummary,
+    SimToRealHarness as ContainmentSimToRealHarness, SimToRealSuiteHarness as SimToRealHarness,
 };
 pub use telemetry::{
     BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter, McapChannelSchema,

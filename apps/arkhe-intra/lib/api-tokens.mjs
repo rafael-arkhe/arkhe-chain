@@ -216,6 +216,205 @@ function publicVerifyEndpoint() {
  * @property {number} activeCount
  */
 
+/**
+ * Enum fechado AACA/F0.1 para filtro de status de CallerTokens.
+ * @typedef {'all' | 'active' | 'revoked' | 'expired'} CallerTokenStatusFilter
+ */
+
+/**
+ * Classificação unívoca de estado de um CallerToken em um instante `nowMs`.
+ * @typedef {Exclude<CallerTokenStatusFilter, 'all'>} CallerTokenResolvedStatus
+ */
+
+/**
+ * Estado normalizado dos filtros de busca e status de CallerTokens.
+ * @typedef {Object} CallerTokenFilterState
+ * @property {string} query
+ * @property {CallerTokenStatusFilter} status
+ */
+
+/**
+ * @typedef {URLSearchParams | { get: (name: string) => string | null; toString?: () => string } | string | Record<string, string | string[] | null | undefined> | null | undefined} CallerTokenSearchParamsInput
+ * @typedef {URLSearchParams | { toString: () => string } | string | null | undefined} CallerTokenBaseSearchParamsInput
+ */
+
+/** @type {Readonly<CallerTokenFilterState>} */
+export const DEFAULT_CALLER_TOKEN_FILTERS = Object.freeze({
+  query: '',
+  status: 'all',
+});
+
+/**
+ * Lê um parâmetro de consulta a partir de URLSearchParams, string ou objeto simples.
+ * @param {CallerTokenSearchParamsInput} params
+ * @param {string} key
+ * @returns {string | null}
+ */
+function readCallerTokenSearchParam(params, key) {
+  if (params == null) return null;
+  if (typeof params === 'string') {
+    return new URLSearchParams(params).get(key);
+  }
+  if (typeof params.get === 'function') {
+    return params.get(key);
+  }
+  if (typeof params === 'object') {
+    const record = /** @type {Record<string, string | string[] | null | undefined>} */ (params);
+    const raw = record[key];
+    if (Array.isArray(raw)) return typeof raw[0] === 'string' ? raw[0] : null;
+    return typeof raw === 'string' ? raw : null;
+  }
+  return null;
+}
+
+/**
+ * Normaliza o filtro de status no enum fechado AACA/F0.1 em modo fail-closed.
+ * Qualquer valor fora de `'all' | 'active' | 'revoked' | 'expired'` faz fallback para `'all'`.
+ * @param {unknown} raw
+ * @returns {CallerTokenStatusFilter}
+ */
+function normalizeCallerTokenStatusFilter(raw) {
+  if (typeof raw !== 'string') return DEFAULT_CALLER_TOKEN_FILTERS.status;
+  const value = raw.trim().toLowerCase();
+  if (value === 'active' || value === 'revoked' || value === 'expired') {
+    return value;
+  }
+  return DEFAULT_CALLER_TOKEN_FILTERS.status;
+}
+
+/**
+ * Classifica o estado de um CallerToken de forma unívoca dado `nowMs`:
+ * `revoked_at !== null` -> `'revoked'`;
+ * senão se `expires_at <= Math.floor(nowMs / 1000)` -> `'expired'`;
+ * senão -> `'active'`.
+ * @param {Pick<CallerTokenMetadata, 'revoked_at' | 'expires_at'> | null | undefined} token
+ * @param {number} [nowMs]
+ * @returns {CallerTokenResolvedStatus}
+ */
+export function classifyCallerTokenStatus(token, nowMs = Date.now()) {
+  if (token?.revoked_at !== null && token?.revoked_at !== undefined) {
+    return 'revoked';
+  }
+  const nowSec = Math.floor(nowMs / 1000);
+  const expiresAt = typeof token?.expires_at === 'number' ? token.expires_at : 0;
+  if (expiresAt <= nowSec) {
+    return 'expired';
+  }
+  return 'active';
+}
+
+/**
+ * Lê e normaliza em modo fail-closed os parâmetros `ctQ` e `ctStatus` da URL.
+ * Valores arbitrários em `ctStatus` fazem fallback determinístico para `'all'`.
+ * @param {CallerTokenSearchParamsInput} params
+ * @returns {CallerTokenFilterState}
+ */
+export function parseCallerTokenFiltersFromSearchParams(params) {
+  const rawQuery = readCallerTokenSearchParam(params, 'ctQ');
+  const query = typeof rawQuery === 'string' ? rawQuery.trim() : DEFAULT_CALLER_TOKEN_FILTERS.query;
+  const status = normalizeCallerTokenStatusFilter(readCallerTokenSearchParam(params, 'ctStatus'));
+  return { query, status };
+}
+
+/**
+ * Clona `baseParams` preservando parâmetros externos (ex.: `tab=tokens`),
+ * escrevendo `ctQ`/`ctStatus` quando ativos e removendo chaves que voltam ao padrão.
+ * @param {CallerTokenBaseSearchParamsInput} baseParams
+ * @param {Partial<CallerTokenFilterState> | null | undefined} [filters]
+ * @returns {URLSearchParams}
+ */
+export function serializeCallerTokenFiltersToSearchParams(
+  baseParams,
+  filters = DEFAULT_CALLER_TOKEN_FILTERS,
+) {
+  const params = new URLSearchParams(
+    baseParams == null
+      ? ''
+      : typeof baseParams === 'string'
+        ? baseParams
+        : baseParams.toString(),
+  );
+
+  const query =
+    typeof filters?.query === 'string' ? filters.query.trim() : DEFAULT_CALLER_TOKEN_FILTERS.query;
+  const status = normalizeCallerTokenStatusFilter(filters?.status);
+
+  if (query.length > 0) {
+    params.set('ctQ', query);
+  } else {
+    params.delete('ctQ');
+  }
+
+  if (status !== DEFAULT_CALLER_TOKEN_FILTERS.status) {
+    params.set('ctStatus', status);
+  } else {
+    params.delete('ctStatus');
+  }
+
+  return params;
+}
+
+/**
+ * Indica se há busca textual ou filtro de status ativo para CallerTokens.
+ * @param {Partial<CallerTokenFilterState> | null | undefined} [filters]
+ * @returns {boolean}
+ */
+export function hasActiveCallerTokenFilters(filters) {
+  if (!filters) return false;
+  return (
+    (typeof filters.query === 'string' && filters.query.trim().length > 0) ||
+    normalizeCallerTokenStatusFilter(filters.status) !== DEFAULT_CALLER_TOKEN_FILTERS.status
+  );
+}
+
+/**
+ * Filtra CallerTokens em passagem única `O(N · L)` por `token_id`, `label`, `seat` ou `scopes`
+ * e pelo enum fechado `CallerTokenStatusFilter` avaliado em `nowMs`.
+ * @template {CallerTokenMetadata} T
+ * @param {readonly T[] | null | undefined} tokens
+ * @param {Partial<CallerTokenFilterState> | null | undefined} [filter]
+ * @param {number} [nowMs]
+ * @returns {T[]}
+ */
+export function filterCallerTokens(
+  tokens,
+  filter = DEFAULT_CALLER_TOKEN_FILTERS,
+  nowMs = Date.now(),
+) {
+  if (!Array.isArray(tokens)) return [];
+
+  const normalizedQuery =
+    typeof filter?.query === 'string' ? filter.query.trim().toLowerCase() : '';
+  const statusFilter = normalizeCallerTokenStatusFilter(filter?.status);
+  const nowSec = Math.floor(nowMs / 1000);
+  /** @type {T[]} */
+  const result = [];
+
+  for (const token of tokens) {
+    if (!token) continue;
+
+    if (statusFilter !== 'all') {
+      const tokenStatus =
+        token.revoked_at !== null && token.revoked_at !== undefined
+          ? 'revoked'
+          : (typeof token.expires_at === 'number' ? token.expires_at : 0) <= nowSec
+            ? 'expired'
+            : 'active';
+      if (tokenStatus !== statusFilter) continue;
+    }
+
+    if (normalizedQuery) {
+      const scopesText = Array.isArray(token.scopes) ? token.scopes.join(' ') : '';
+      const haystack = `${token.token_id ?? ''} ${token.label ?? ''} ${token.seat ?? ''} ${scopesText}`.toLowerCase();
+      if (!haystack.includes(normalizedQuery)) continue;
+    }
+
+    result.push(token);
+  }
+
+  return result;
+}
+
 export const CALLER_TOKEN_LIST_UNAVAILABLE_MESSAGE =
   'A listagem de CallerTokens não está disponível no serviço configurado (endpoint de listagem ausente).';
 
