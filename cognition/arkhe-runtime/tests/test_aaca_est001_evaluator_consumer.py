@@ -570,7 +570,11 @@ def test_agi_validation_gate_blocks_established_when_any_predicate_or_item_missi
             EvidenceArtifactRef(
                 evidence_class=ev_cls,
                 uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
-                sha256_digest=hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest(),
+                sha256_digest=(
+                    valid_ev14_receipt.sha256_digest
+                    if ev_cls is EvidenceClassId.EV_14
+                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
             )
             for ev_cls in ALL_EVIDENCE_CLASS_IDS

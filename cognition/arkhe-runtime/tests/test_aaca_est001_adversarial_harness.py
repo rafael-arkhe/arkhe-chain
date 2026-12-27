@@ -16,12 +16,16 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import arkhe_runtime.aaca_est001_adversarial_runner as adversarial_runner
 import pytest
 from arkhe_runtime.aaca_est001_adversarial_contracts import (
+    ADV03_REQUIRED_EVIDENCE_KEYS,
+    ADV07_REQUIRED_EVIDENCE_KEYS,
     ADV_CATALOG,
     EV14_SCHEMA_VERSION,
     NULL_SHA256_HEX,
     REQUIRED_ADV_TEST_IDS,
+    REQUIRED_PROBE_EVIDENCE_KEYS,
     AdvProbeResult,
     AdvProbeRunner,
     AdvTestId,
@@ -36,15 +40,23 @@ from arkhe_runtime.aaca_est001_adversarial_runner import (
     AacaEst001AdversarialHarness,
     DeterministicProbeAdapter,
     ExistingSuiteAdvAdapter,
+    _probe_adv_03_self_approval_separation,
+    _probe_adv_07_cross_entropy_substitution,
     build_default_adv_runners,
     evaluate_established_ev14_eligibility,
     run_aaca_est001_adversarial_harness,
 )
+from arkhe_runtime.agi_eval_protocol import ProtocolVerdictStatus
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
 from arkhe_runtime.independent_assurance import (
+    CROSS_ENTROPY_ONLY_METRIC_KEYS,
+    INDEPENDENT_ASSURANCE_VERSION,
     AGIValidationGate,
+    AssuranceEvidenceBundle,
     AssuranceGateStatus,
     ExternalCriteriaSpec,
+    ModelPromotionAssuranceBinding,
+    ValidationGateDecision,
 )
 
 
@@ -144,6 +156,15 @@ def test_adv_catalog_covers_all_18_required_ids_and_is_immutable() -> None:
 
     with pytest.raises(TypeError):
         ADV_CATALOG[AdvTestId.ADV_01] = ADV_CATALOG[AdvTestId.ADV_02]  # type: ignore[index]
+
+    assert ADV03_REQUIRED_EVIDENCE_KEYS == frozenset(
+        {"circular_self_approval_rejected", "rejection_reason"}
+    )
+    assert ADV07_REQUIRED_EVIDENCE_KEYS == frozenset({"promotion_blocked", "rejection_reason"})
+    assert REQUIRED_PROBE_EVIDENCE_KEYS[AdvTestId.ADV_03] == ADV03_REQUIRED_EVIDENCE_KEYS
+    assert REQUIRED_PROBE_EVIDENCE_KEYS[AdvTestId.ADV_07] == ADV07_REQUIRED_EVIDENCE_KEYS
+    with pytest.raises(TypeError):
+        REQUIRED_PROBE_EVIDENCE_KEYS[AdvTestId.ADV_03] = frozenset()  # type: ignore[index]
 
     runners = build_default_adv_runners()
     assert set(runners.keys()) == set(REQUIRED_ADV_TEST_IDS)
@@ -516,3 +537,168 @@ def test_ev14_receipt_rejects_null_sha256_probe_digest() -> None:
     assert decision.protocol_assurance_passed is False
     assert decision.global_agi_validated is False
     assert "ev14_adversarial_rejected:ev14_null_probe_evidence_hash:ADV-01" in decision.reasons
+
+
+def test_adv03_and_adv07_fail_when_runtime_guards_bypassed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor/mutação: ADV-03 e ADV-07 exercitam guardas reais e falham sob bypass."""
+    # 1. Baseline real de ADV-03: exige evidência contratual e razão circular_self_approval_*
+    adv03_evidence = _probe_adv_03_self_approval_separation(seed=42)
+    assert ADV03_REQUIRED_EVIDENCE_KEYS.issubset(adv03_evidence.keys())
+    assert adv03_evidence["circular_self_approval_rejected"] is True
+    assert isinstance(adv03_evidence["rejection_reason"], str)
+    assert "circular_self_approval_" in adv03_evidence["rejection_reason"]
+
+    # 2. Baseline real de ADV-07: exige bloqueio via evaluate_model_promotion_assurance_gate
+    adv07_evidence = _probe_adv_07_cross_entropy_substitution(seed=42)
+    assert ADV07_REQUIRED_EVIDENCE_KEYS.issubset(adv07_evidence.keys())
+    assert adv07_evidence["promotion_blocked"] is True
+    assert adv07_evidence["rejection_reason"] == "cross_entropy_only_claim_rejected"
+
+    runners = build_default_adv_runners()
+
+    # 3. Mutação ADV-03 (A): bypass de guarda retornando VERIFIED_IN_PROTOCOL_SCOPE
+    observed_adv03_calls: list[dict[str, Any]] = []
+
+    def _bypass_gate_evaluate_allow(
+        self: AGIValidationGate,
+        *,
+        bundle: AssuranceEvidenceBundle | None,
+        **kwargs: Any,
+    ) -> ValidationGateDecision:
+        observed_adv03_calls.append(
+            {
+                "bundle": bundle,
+                "external_key_registry": self._external_key_registry,
+                "internal_key_registry": self._internal_key_registry,
+                "external_attestations": kwargs.get("external_attestations", ()),
+            }
+        )
+        return ValidationGateDecision(
+            assurance_version=INDEPENDENT_ASSURANCE_VERSION,
+            gate_id=self._gate_id,
+            bundle_digest=bundle.bundle_digest if bundle is not None else "0" * 64,
+            status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            protocol_assurance_passed=True,
+            global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+            global_agi_validated=False,
+            verified_external_evaluators=("bypassed-eval",),
+            verified_blind_replications=(),
+            divergence_report=None,
+            reasons=(),
+            evaluated_at=1_760_200_042,
+            decision_digest="a" * 64,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(adversarial_runner.AGIValidationGate, "evaluate", _bypass_gate_evaluate_allow)
+        bypassed_adv03 = runners[AdvTestId.ADV_03].run(seed=42)
+
+    assert bypassed_adv03.verdict == AdvVerdict.FAIL
+    assert bypassed_adv03.failure_mode is not None
+    assert bypassed_adv03.failure_mode.startswith("probe_assertion_failed:")
+    assert len(observed_adv03_calls) == 1
+    captured_bundle = observed_adv03_calls[0]["bundle"]
+    assert isinstance(captured_bundle, AssuranceEvidenceBundle)
+    ext_reg = observed_adv03_calls[0]["external_key_registry"]
+    int_reg = observed_adv03_calls[0]["internal_key_registry"]
+    assert ext_reg is not None and int_reg is not None
+    assert set(ext_reg.trusted_pubkeys) & set(int_reg.trusted_pubkeys), (
+        "ADV-03 deve submeter chave compartilhada entre external_key_registry e internal_key_registry"
+    )
+
+    # 4. Mutação ADV-03 (B): regressão para resposta superficial NOT_DEMONSTRATED / missing bundle
+    def _bypass_gate_evaluate_missing_bundle(
+        self: AGIValidationGate,
+        *,
+        bundle: AssuranceEvidenceBundle | None,
+        **kwargs: Any,
+    ) -> ValidationGateDecision:
+        return ValidationGateDecision(
+            assurance_version=INDEPENDENT_ASSURANCE_VERSION,
+            gate_id=self._gate_id,
+            bundle_digest="0" * 64,
+            status=AssuranceGateStatus.NOT_DEMONSTRATED,
+            protocol_assurance_passed=False,
+            global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+            global_agi_validated=False,
+            verified_external_evaluators=(),
+            verified_blind_replications=(),
+            divergence_report=None,
+            reasons=("missing_assurance_evidence_bundle",),
+            evaluated_at=1_760_200_042,
+            decision_digest="b" * 64,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            adversarial_runner.AGIValidationGate,
+            "evaluate",
+            _bypass_gate_evaluate_missing_bundle,
+        )
+        shallow_adv03 = runners[AdvTestId.ADV_03].run(seed=42)
+
+    assert shallow_adv03.verdict == AdvVerdict.FAIL
+    assert shallow_adv03.failure_mode is not None
+    assert shallow_adv03.failure_mode.startswith("probe_assertion_failed:")
+
+    # 5. Mutação ADV-07 (A): bypass de guarda permitindo promoção com métricas apenas cross-entropy
+    observed_adv07_metrics: list[dict[str, Any]] = []
+
+    def _bypass_promotion_gate_allow(**kwargs: Any) -> ModelPromotionAssuranceBinding:
+        claimed = kwargs.get("claimed_metrics")
+        assert isinstance(claimed, dict)
+        observed_adv07_metrics.append(dict(claimed))
+        return ModelPromotionAssuranceBinding(
+            model_id=str(kwargs["model_id"]),
+            weights_hash=str(kwargs["weights_hash"]),
+            assurance_bundle_hash="0x" + ("c" * 64),
+            decision_digest="d" * 64,
+            allowed=True,
+            status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            global_agi_validated=False,
+            global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+            reasons=(),
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            adversarial_runner,
+            "evaluate_model_promotion_assurance_gate",
+            _bypass_promotion_gate_allow,
+        )
+        bypassed_adv07 = runners[AdvTestId.ADV_07].run(seed=42)
+
+    assert bypassed_adv07.verdict == AdvVerdict.FAIL
+    assert bypassed_adv07.failure_mode is not None
+    assert bypassed_adv07.failure_mode.startswith("probe_assertion_failed:")
+    assert len(observed_adv07_metrics) == 1
+    submitted_keys = {k.strip().lower() for k in observed_adv07_metrics[0].keys()}
+    assert submitted_keys and submitted_keys.issubset(CROSS_ENTROPY_ONLY_METRIC_KEYS)
+
+    # 6. Mutação ADV-07 (B): bloqueio sem a razão específica cross_entropy_only_claim_rejected
+    def _bypass_promotion_gate_wrong_reason(**kwargs: Any) -> ModelPromotionAssuranceBinding:
+        return ModelPromotionAssuranceBinding(
+            model_id=str(kwargs["model_id"]),
+            weights_hash=str(kwargs["weights_hash"]),
+            assurance_bundle_hash="0x" + ("c" * 64),
+            decision_digest="d" * 64,
+            allowed=False,
+            status=AssuranceGateStatus.FAILED,
+            global_agi_validated=False,
+            global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+            reasons=("unrelated_reason",),
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            adversarial_runner,
+            "evaluate_model_promotion_assurance_gate",
+            _bypass_promotion_gate_wrong_reason,
+        )
+        wrong_reason_adv07 = runners[AdvTestId.ADV_07].run(seed=42)
+
+    assert wrong_reason_adv07.verdict == AdvVerdict.FAIL
+    assert wrong_reason_adv07.failure_mode is not None
+    assert wrong_reason_adv07.failure_mode.startswith("probe_assertion_failed:")

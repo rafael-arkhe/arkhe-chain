@@ -361,6 +361,7 @@ REASON_MISSING_DB_T30_RECOVERY_REPORT = "missing_db_t30_recovery_report"
 REASON_V6_RECOVERY_VERIFICATION_FAILED = "v6_recovery_verification_failed"
 MISSING_EST001_EV14_RECEIPT = "missing_est001_ev14_receipt"
 EV14_MATRIX_ADV_DIGEST_MISMATCH = "ev14_matrix_adv_digest_mismatch"
+EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH = "ev14_manifest_receipt_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -6318,9 +6319,11 @@ class AGIValidationGate:
         from arkhe_runtime.aaca_est001_contracts import (
             AacaEst001Error,
             EstablishmentStatus,
+            EvidenceClassId,
         )
         from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
         from arkhe_runtime.aaca_est001_metrics_contracts import (
+            Est001EvidenceManifest,
             Est001MetricsContractError,
         )
 
@@ -6498,6 +6501,22 @@ class AGIValidationGate:
                             hold_reasons.extend((readiness.status, *readiness.reasons))
                         else:
                             hard_failure_reasons.extend((readiness.status, *readiness.reasons))
+
+        if isinstance(ev14_receipt, Ev14AdversarialReceipt) and isinstance(
+            evidence_manifest, Est001EvidenceManifest
+        ):
+            manifest_ev14 = evidence_manifest.get_artifact(EvidenceClassId.EV_14)
+            est_metadata["est001_ev14_manifest_digest"] = (
+                manifest_ev14.sha256_digest if manifest_ev14 is not None else None
+            )
+            if manifest_ev14 is None or not hmac.compare_digest(
+                manifest_ev14.sha256_digest,
+                ev14_receipt.sha256_digest,
+            ):
+                est_metadata["est001_ev14_manifest_bound"] = False
+                hard_failure_reasons.append(EV14_MANIFEST_RECEIPT_DIGEST_MISMATCH)
+            else:
+                est_metadata["est001_ev14_manifest_bound"] = True
 
         if hard_failure_reasons or hold_reasons:
             est_metadata["est001_established"] = False
@@ -7596,7 +7615,6 @@ def _validate_arch_g2_bundle_fields(
     ):
         arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
-    s5_report_failed = False
     if permutation_composition_report is not None:
         try:
             verified_perm_digest = verify_permutation_composition_report(
@@ -7604,15 +7622,12 @@ def _validate_arch_g2_bundle_fields(
             )
         except ArchExpressivityBenchError as exc:
             arch_g2_reasons.append(exc.reason)
-            if isinstance(permutation_composition_report, PermutationCompositionReport):
-                s5_report_failed = not bool(permutation_composition_report.passed)
         else:
             if norm_perm_digest is not None and not hmac.compare_digest(
                 verified_perm_digest, norm_perm_digest
             ):
                 arch_g2_reasons.append(REASON_ARCH_G2_DIGEST_MISMATCH)
             if not permutation_composition_report.passed:
-                s5_report_failed = True
                 if (
                     clean_expressivity == EXPRESSIVITY_CLASS_NC1
                     or clean_status != PERMUTATION_STATUS_OUT_OF_CLASS
@@ -7626,15 +7641,10 @@ def _validate_arch_g2_bundle_fields(
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     if negative_boundary_report is not None:
-        is_sub_nc1 = (
-            clean_expressivity != EXPRESSIVITY_CLASS_NC1
-            or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
-            or s5_report_failed
-        )
         try:
             verified_neg_digest = verify_negative_boundary_report(
                 negative_boundary_report,
-                require_confirmed_failure=is_sub_nc1,
+                require_confirmed_failure=True,
             )
         except ArchExpressivityBenchError as exc:
             arch_g2_reasons.append(exc.reason)

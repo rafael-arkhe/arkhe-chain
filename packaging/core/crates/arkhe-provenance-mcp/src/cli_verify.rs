@@ -1,7 +1,7 @@
 //! Subcomandos CLI de verificação offline (`verify` e `verify-zkagent`).
 
 use arkhe_core::WorkloadIdentity;
-use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
+use arkhe_flow::{read_json, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
     fail_closed_parse_verdict, judge, parse_zkagent_input, validate_canonical_wire_flags,
     verify_zkagent_bundle, verify_zkagent_wire_package, VerifyRequest, ZkAgentInput,
@@ -149,9 +149,26 @@ fn read_zkagent_file_bounded(path: &std::path::Path) -> anyhow::Result<Vec<u8>> 
     Ok(raw)
 }
 
+const HASH_FILE_CHUNK_BYTES: usize = 64 * 1024;
+
 fn hash_of_file(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
     match path {
-        Some(path) => Ok(Some(sha256_hex(&std::fs::read(path)?))),
+        Some(path) => {
+            let mut file = std::fs::File::open(path)?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; HASH_FILE_CHUNK_BYTES];
+            loop {
+                let read = file.read(&mut buf)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buf[..read]);
+            }
+            Ok(Some(hex::encode(hasher.finalize())))
+        }
         None => Ok(None),
     }
 }

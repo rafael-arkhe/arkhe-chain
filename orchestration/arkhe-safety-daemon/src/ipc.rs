@@ -111,6 +111,9 @@ pub const MAX_SAFETY_IPC_LINE_BYTES: usize = 64 * 1024;
 /// Tempo máximo permitido para um peer Unix IPC concluir o envio de uma linha delimitada por `\n`.
 pub const SAFETY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Código de rejeição fail-closed emitido quando o mutex interno de [`SafetyPlaneEngine`] é envenenado.
+pub const FAIL_CLOSED_INTERNAL_LOCK_POISONED: &str = "FAIL_CLOSED_INTERNAL_LOCK_POISONED";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum SafetyIpcCommand {
@@ -648,24 +651,63 @@ impl SafetyPlaneEngine {
         self.uid_policy.is_authorized(uid)
     }
 
+    /// Escala fail-closed em O(1) quando o mutex interno do motor de segurança é envenenado:
+    /// comanda `HardwareStopCommand::SafeTorqueOff` e invalida imediatamente o `SafetyEpochLease` local.
+    fn escalate_poisoned_lock(&self) {
+        let _ = self
+            .hardware_driver
+            .command_stop(HardwareStopCommand::SafeTorqueOff, "mutex_poisoned");
+        self.invalidate_local_lease("mutex_poisoned");
+    }
+
     pub fn safety_state(&self) -> EStopState {
-        self.inner.lock().unwrap().safety_state
+        match self.inner.lock() {
+            Ok(inner) => inner.safety_state,
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                EStopState::DeEnergized
+            }
+        }
     }
 
     pub fn watchdog_level(&self) -> WatchdogLevel {
-        self.inner.lock().unwrap().watchdog_level
+        match self.inner.lock() {
+            Ok(inner) => inner.watchdog_level,
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                WatchdogLevel::CertifiedDeEnergized
+            }
+        }
     }
 
     pub fn watchdog_stage(&self) -> WatchdogStage {
-        self.inner.lock().unwrap().watchdog_stage
+        match self.inner.lock() {
+            Ok(inner) => inner.watchdog_stage,
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                WatchdogStage::DeEnergized
+            }
+        }
     }
 
     pub fn audit_log(&self) -> Vec<SafetyAuditEvent> {
-        self.inner.lock().unwrap().audit_log.clone()
+        match self.inner.lock() {
+            Ok(inner) => inner.audit_log.clone(),
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                Vec::new()
+            }
+        }
     }
 
     pub fn last_active_stop_telemetry(&self) -> Option<ActiveStopTelemetry> {
-        self.inner.lock().unwrap().last_active_stop.clone()
+        match self.inner.lock() {
+            Ok(inner) => inner.last_active_stop.clone(),
+            Err(_) => {
+                self.escalate_poisoned_lock();
+                None
+            }
+        }
     }
 
     /// Non-blocking audit emission. Stamps fleet correlation metadata (`instance_id`, `region_id`,
@@ -856,6 +898,7 @@ impl SafetyPlaneEngine {
                 }
             }
             Err(_) => {
+                self.escalate_poisoned_lock();
                 components.insert(
                     "safety_plane".to_string(),
                     arkhe_health::ComponentStatus::Unavailable,
@@ -864,6 +907,12 @@ impl SafetyPlaneEngine {
                     "watchdog".to_string(),
                     arkhe_health::ComponentStatus::Unavailable,
                 );
+                if self.lease_verifier.is_some() {
+                    components.insert(
+                        "safety_lease".to_string(),
+                        arkhe_health::ComponentStatus::Unavailable,
+                    );
+                }
             }
         }
         let ready = components.values().all(|s| s.is_ready());
@@ -879,7 +928,10 @@ impl SafetyPlaneEngine {
     /// Periodic 10 ms monotonic watchdog supervision tick (zero synchronous disk or SQLite I/O).
     pub fn tick_watchdog(&self) -> (EStopState, WatchdogLevel) {
         let now_ns = self.clock.now_ns();
-        let mut inner = self.inner.lock().unwrap();
+        let Ok(mut inner) = self.inner.lock() else {
+            self.escalate_poisoned_lock();
+            return (EStopState::DeEnergized, WatchdogLevel::CertifiedDeEnergized);
+        };
 
         // Fail-closed if background audit writer encountered an I/O failure.
         if self.audit_journal.has_failed() && !inner.audit_overflow_escalated {
@@ -1104,7 +1156,10 @@ impl SafetyPlaneEngine {
     /// Fail-closed notification when IPC becomes unavailable.
     pub fn handle_ipc_unavailable(&self) -> EStopState {
         let now_ns = self.clock.now_ns();
-        let mut inner = self.inner.lock().unwrap();
+        let Ok(mut inner) = self.inner.lock() else {
+            self.escalate_poisoned_lock();
+            return EStopState::DeEnergized;
+        };
         if let EStopTransitionOutcome::Transitioned { next, .. } =
             decide_estop_transition(inner.safety_state, EStopEvent::IpcUnavailable)
         {
@@ -1183,7 +1238,34 @@ impl SafetyPlaneEngine {
         command: SafetyIpcCommand,
     ) -> SafetyIpcResponse {
         let now_ns = self.clock.now_ns();
-        let mut inner = self.inner.lock().unwrap();
+        let Ok(mut inner) = self.inner.lock() else {
+            self.escalate_poisoned_lock();
+            return SafetyIpcResponse {
+                ok: false,
+                allowed: false,
+                code: FAIL_CLOSED_INTERNAL_LOCK_POISONED.into(),
+                safety_state: EStopState::DeEnergized,
+                watchdog_level: WatchdogLevel::CertifiedDeEnergized,
+                watchdog_stage: Some(WatchdogStage::DeEnergized.as_str().to_string()),
+                hardware_estop_active: self.hardware_driver.is_hardware_estop_asserted(),
+                sto_latched: self.hardware_driver.is_sto_latched(),
+                quick_stop_latched: self.hardware_driver.is_quick_stop_latched(),
+                audit_healthy: false,
+                clamps_active: true,
+                onchain_heartbeat_fresh: false,
+                onchain_heartbeat_ttl_remaining_ms: None,
+                pinned_cpu: self.pinned_cpu,
+                peer_uid: Some(peer_uid),
+                audit_events: 0,
+                external_heartbeat_fresh: false,
+                external_heartbeat_ttl_remaining_secs: None,
+                command_evaluation: None,
+                active_stop_telemetry: None,
+                capability_decision: None,
+                receipt: None,
+                error: Some("internal_safety_mutex_poisoned".into()),
+            };
+        };
 
         if self.audit_journal.has_failed() && !inner.audit_overflow_escalated {
             self.escalate_audit_failure(&mut inner);

@@ -18,18 +18,57 @@ use arkhe_safety_core::{
 use arkhe_safety_mcu::ProceedToken;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
 use thiserror::Error;
 
 /// Idade máxima permitida para comandos entrantes de tópicos ROS 2 (10 ms em nanossegundos).
 pub const MAX_ROS2_COMMAND_AGE_NS: u64 = 10_000_000;
 
-/// TTL uniforme padrão (em milissegundos) para retenção anti-replay de nonces de `ProceedToken`.
+/// TTL máximo padrão (em milissegundos) permitido para retenção anti-replay de nonces de `ProceedToken`.
 pub const DEFAULT_ROS2_NONCE_TTL_MS: u64 = 1_000;
 
-/// Limite máximo de nonces ativos simultaneamente no cache anti-replay da ponte ROS 2.
+/// Capacidade máxima rígida de nonces anti-replay ativos em memória na ponte ROS 2.
 pub const MAX_ACTIVE_ROS2_NONCES: usize = 16_384;
 
+/// Configuração da ponte ROS 2 fail-closed com tetos rígidos de segurança e memória.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ros2BridgeConfig {
+    /// Janela máxima de frescor de comando em nanossegundos (limitada a [`MAX_ROS2_COMMAND_AGE_NS`]).
+    pub max_command_age_ns: u64,
+    /// Capacidade máxima de nonces ativos simultaneamente no cache anti-replay
+    /// (limitada a [`MAX_ACTIVE_ROS2_NONCES`]).
+    pub max_active_nonces: usize,
+}
+
+impl Default for Ros2BridgeConfig {
+    fn default() -> Self {
+        Self {
+            max_command_age_ns: MAX_ROS2_COMMAND_AGE_NS,
+            max_active_nonces: MAX_ACTIVE_ROS2_NONCES,
+        }
+    }
+}
+
+impl Ros2BridgeConfig {
+    /// Retorna a janela máxima de frescor limitada ao teto rígido [`MAX_ROS2_COMMAND_AGE_NS`].
+    pub const fn effective_max_command_age_ns(self) -> u64 {
+        if self.max_command_age_ns > MAX_ROS2_COMMAND_AGE_NS {
+            MAX_ROS2_COMMAND_AGE_NS
+        } else {
+            self.max_command_age_ns
+        }
+    }
+
+    /// Retorna a capacidade máxima de nonces limitada ao teto rígido [`MAX_ACTIVE_ROS2_NONCES`].
+    pub const fn effective_max_active_nonces(self) -> usize {
+        if self.max_active_nonces > MAX_ACTIVE_ROS2_NONCES {
+            MAX_ACTIVE_ROS2_NONCES
+        } else {
+            self.max_active_nonces
+        }
+    }
+}
 /// Tópico ROS 2 de transformações geométricas (`/tf`).
 pub const TOPIC_TF: &str = "/tf";
 
@@ -144,8 +183,8 @@ pub enum BridgeRejectReason {
     InvalidAuthorizationToken,
     #[error("nonce {nonce} do ProceedToken já foi consumido (proteção anti-replay)")]
     ReplayedAuthorizationNonce { nonce: u64 },
-    #[error("cache anti-replay de nonces ROS 2 saturado ({active}/{max_entries} entradas ativas)")]
-    NonceCacheSaturated { active: usize, max_entries: usize },
+    #[error("cache anti-replay de nonces ROS 2 saturado ({active}/{max} entradas ativas): rejeição fail-closed")]
+    NonceCacheSaturated { active: usize, max: usize },
     #[error("E-stop físico ativo no SafetyPlane33Dof (bloqueio irrevogável)")]
     HardwareEStopActive,
     #[error("SafetyPlane33Dof em estado DeEnergized: atuação bloqueada fail-closed")]
@@ -197,6 +236,84 @@ pub fn compute_ros2_command_intent_digest(
     *hasher.finalize().as_bytes()
 }
 
+/// Cache anti-replay limitado em memória e auto-podável por `expires_at_ms`.
+///
+/// Mantém o invariante `active.len() == expirations.len() <= max_entries`:
+/// - Consulta de replay em `O(1)` esperado via `HashSet<u64>`.
+/// - Poda ordenada (mesmo com TTLs heterogêneos) em `O(log K)` amortizado via min-heap
+///   `BinaryHeap<Reverse<(u64, u64)>>`.
+/// - Consumo de memória estritamente limitado a `O(K)` (`K <= MAX_ACTIVE_ROS2_NONCES`).
+struct BoundedNonceReplayCache {
+    active: HashSet<u64>,
+    expirations: BinaryHeap<Reverse<(u64, u64)>>,
+    max_entries: usize,
+}
+
+impl BoundedNonceReplayCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            active: HashSet::new(),
+            expirations: BinaryHeap::new(),
+            max_entries: max_entries.min(MAX_ACTIVE_ROS2_NONCES),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.active.len()
+    }
+
+    fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries.min(MAX_ACTIVE_ROS2_NONCES);
+    }
+
+    /// Poda todos os nonces expirados (`expires_at_ms <= now_ms`) do topo do min-heap.
+    fn prune_expired(&mut self, now_ms: u64) {
+        while let Some(&Reverse((expires_at_ms, nonce))) = self.expirations.peek() {
+            if expires_at_ms <= now_ms {
+                self.expirations.pop();
+                self.active.remove(&nonce);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Poda entradas expiradas e valida admissibilidade fail-closed (anti-replay e capacidade).
+    fn check_admissible(&mut self, nonce: u64, now_ms: u64) -> Result<(), BridgeRejectReason> {
+        self.prune_expired(now_ms);
+        if self.active.contains(&nonce) {
+            return Err(BridgeRejectReason::ReplayedAuthorizationNonce { nonce });
+        }
+        if self.active.len() >= self.max_entries {
+            return Err(BridgeRejectReason::NonceCacheSaturated {
+                active: self.active.len(),
+                max: self.max_entries,
+            });
+        }
+        Ok(())
+    }
+
+    /// Insere um nonce aprovado no conjunto ativo e no min-heap de expiração.
+    fn insert(&mut self, nonce: u64, expires_at_ms: u64) -> Result<(), BridgeRejectReason> {
+        if self.active.contains(&nonce) {
+            return Err(BridgeRejectReason::ReplayedAuthorizationNonce { nonce });
+        }
+        if self.active.len() >= self.max_entries {
+            return Err(BridgeRejectReason::NonceCacheSaturated {
+                active: self.active.len(),
+                max: self.max_entries,
+            });
+        }
+        self.active.insert(nonce);
+        self.expirations.push(Reverse((expires_at_ms, nonce)));
+        Ok(())
+    }
+}
+
 /// Implementação fail-closed da ponte ROS 2:
 /// - Publica telemetria read-only (`/joint_states`, `/imu`, `/tf`, `/arkhe/safety_state`).
 /// - Bloqueia qualquer comando externo que não apresente `ProceedToken` Ed25519 válido do
@@ -207,9 +324,7 @@ pub struct FailClosedRos2Bridge {
     safety_plane: SafetyPlane33Dof,
     max_command_age_ns: u64,
     nonce_ttl_ms: u64,
-    max_active_nonces: usize,
-    consumed_nonces: HashSet<u64>,
-    nonce_expiry_queue: VecDeque<(u64, u64)>,
+    nonce_cache: BoundedNonceReplayCache,
     published_frames_count: u64,
     accepted_commands_count: u64,
     rejected_commands_count: u64,
@@ -219,14 +334,26 @@ impl FailClosedRos2Bridge {
     /// Cria uma ponte ROS 2 fail-closed com a chave verificadora do `AuthorizedActionExecutor`
     /// e o [`SafetyPlane33Dof`] imutável de 33 DOF.
     pub fn new(governance_verifying_key: VerifyingKey, safety_plane: SafetyPlane33Dof) -> Self {
+        Self::with_config(
+            governance_verifying_key,
+            safety_plane,
+            Ros2BridgeConfig::default(),
+        )
+    }
+
+    /// Cria uma ponte ROS 2 fail-closed com [`Ros2BridgeConfig`] explícita, respeitando
+    /// os tetos rígidos [`MAX_ROS2_COMMAND_AGE_NS`] e [`MAX_ACTIVE_ROS2_NONCES`].
+    pub fn with_config(
+        governance_verifying_key: VerifyingKey,
+        safety_plane: SafetyPlane33Dof,
+        config: Ros2BridgeConfig,
+    ) -> Self {
         Self {
             governance_verifying_key,
             safety_plane,
-            max_command_age_ns: MAX_ROS2_COMMAND_AGE_NS,
+            max_command_age_ns: config.effective_max_command_age_ns(),
             nonce_ttl_ms: DEFAULT_ROS2_NONCE_TTL_MS,
-            max_active_nonces: MAX_ACTIVE_ROS2_NONCES,
-            consumed_nonces: HashSet::new(),
-            nonce_expiry_queue: VecDeque::new(),
+            nonce_cache: BoundedNonceReplayCache::new(config.effective_max_active_nonces()),
             published_frames_count: 0,
             accepted_commands_count: 0,
             rejected_commands_count: 0,
@@ -239,31 +366,36 @@ impl FailClosedRos2Bridge {
         self
     }
 
-    /// Fixa o TTL uniforme (em milissegundos) aplicado aos nonces de `ProceedToken` admitidos pela ponte.
+    /// Fixa o TTL máximo (em milissegundos) aceito para nonces de `ProceedToken` admitidos pela ponte.
     pub fn with_nonce_ttl_ms(mut self, nonce_ttl_ms: u64) -> Self {
         self.nonce_ttl_ms = nonce_ttl_ms;
         self
     }
 
-    /// Ajusta o teto de nonces ativos simultaneamente (limitado ao teto de [`MAX_ACTIVE_ROS2_NONCES`]).
+    /// Ajusta a capacidade máxima de nonces anti-replay ativos (limitada ao teto de [`MAX_ACTIVE_ROS2_NONCES`]).
     pub fn with_max_active_nonces(mut self, max_active_nonces: usize) -> Self {
-        self.max_active_nonces = max_active_nonces.min(MAX_ACTIVE_ROS2_NONCES);
+        self.nonce_cache.set_max_entries(max_active_nonces);
         self
     }
 
-    /// TTL uniforme (em milissegundos) configurado para retenção de nonces na ponte.
+    /// TTL máximo (em milissegundos) configurado para retenção de nonces na ponte.
     pub fn nonce_ttl_ms(&self) -> u64 {
         self.nonce_ttl_ms
     }
 
-    /// Limite máximo de nonces ativos simultaneamente no cache anti-replay.
-    pub fn max_active_nonces(&self) -> usize {
-        self.max_active_nonces
+    /// Quantidade atual de nonces anti-replay ativos mantidos em memória.
+    pub fn active_nonce_count(&self) -> usize {
+        self.nonce_cache.len()
     }
 
-    /// Quantidade atual de nonces ativos retidos no cache anti-replay.
+    /// Alias compatível para [`Self::active_nonce_count`].
     pub fn active_nonces_count(&self) -> usize {
-        self.consumed_nonces.len()
+        self.active_nonce_count()
+    }
+
+    /// Capacidade máxima efetiva de nonces anti-replay ativos na ponte.
+    pub fn max_active_nonces(&self) -> usize {
+        self.nonce_cache.max_entries()
     }
 
     /// Acesso somente leitura ao [`SafetyPlane33Dof`] embarcado.
@@ -297,19 +429,6 @@ impl FailClosedRos2Bridge {
     ) -> Result<AuthorizedCommand, BridgeRejectReason> {
         self.rejected_commands_count = self.rejected_commands_count.saturating_add(1);
         Err(reason)
-    }
-
-    /// Poda pela frente da fila FIFO todos os nonces expirados (`expires_at_ms <= now_ms`)
-    /// em tempo `O(1)` amortizado, assumindo TTL uniforme na ponte.
-    fn prune_expired_nonces(&mut self, now_ms: u64) {
-        while let Some(&(expires_at_ms, nonce)) = self.nonce_expiry_queue.front() {
-            if expires_at_ms <= now_ms {
-                self.nonce_expiry_queue.pop_front();
-                self.consumed_nonces.remove(&nonce);
-            } else {
-                break;
-            }
-        }
     }
 }
 
@@ -457,18 +576,8 @@ impl Ros2BridgeBoundary for FailClosedRos2Bridge {
             return self.reject(BridgeRejectReason::InvalidAuthorizationToken);
         }
 
-        self.prune_expired_nonces(now_ms);
-
-        if self.consumed_nonces.contains(&token.nonce) {
-            return self
-                .reject(BridgeRejectReason::ReplayedAuthorizationNonce { nonce: token.nonce });
-        }
-
-        if self.consumed_nonces.len() >= self.max_active_nonces {
-            return self.reject(BridgeRejectReason::NonceCacheSaturated {
-                active: self.consumed_nonces.len(),
-                max_entries: self.max_active_nonces,
-            });
+        if let Err(reason) = self.nonce_cache.check_admissible(token.nonce, now_ms) {
+            return self.reject(reason);
         }
 
         let mut mcu_req = [JointActuationCommand::default(); DOF_COUNT];
@@ -504,10 +613,9 @@ impl Ros2BridgeBoundary for FailClosedRos2Bridge {
             return self.reject(BridgeRejectReason::SafetyPlaneDeEnergized);
         }
 
-        let inserted = self.consumed_nonces.insert(token.nonce);
-        debug_assert!(inserted, "nonce verificado como ausente antes da inserção");
-        self.nonce_expiry_queue
-            .push_back((uniform_expires_at_ms, token.nonce));
+        if let Err(reason) = self.nonce_cache.insert(token.nonce, token.expires_at_ms) {
+            return self.reject(reason);
+        }
         self.accepted_commands_count = self.accepted_commands_count.saturating_add(1);
 
         Ok(AuthorizedCommand {

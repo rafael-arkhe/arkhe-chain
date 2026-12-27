@@ -567,14 +567,15 @@ impl HttpRekorSubmitter {
             .ok_or(ChainError::ExternalAnchorRekor("signing-key"))?;
         let payload = build_hashedrekord_submission(digest, signing_key)?;
         let entries_url = format!("{}/api/v1/log/entries", self.base_url);
-        let resp = self
-            .client
-            .post(&entries_url)
-            .header("Accept", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|_| ChainError::ExternalAnchorRekor("http-send"))?;
+        let resp = crate::ethereum::apply_w3c_trace_headers_to_reqwest(
+            self.client
+                .post(&entries_url)
+                .header("Accept", "application/json")
+                .json(&payload),
+        )
+        .send()
+        .await
+        .map_err(|_| ChainError::ExternalAnchorRekor("http-send"))?;
 
         let status = resp.status();
         let entry_bytes = if status.is_redirection() {
@@ -588,13 +589,14 @@ impl HttpRekorSubmitter {
                 .and_then(|v| v.to_str().ok())
                 .ok_or(ChainError::ExternalAnchorRekor("conflict-no-location"))?;
             let fetch_url = resolve_same_origin_conflict_location(&self.base_url, location)?;
-            let existing = self
-                .client
-                .get(&fetch_url)
-                .header("Accept", "application/json")
-                .send()
-                .await
-                .map_err(|_| ChainError::ExternalAnchorRekor("http-fetch"))?;
+            let existing = crate::ethereum::apply_w3c_trace_headers_to_reqwest(
+                self.client
+                    .get(&fetch_url)
+                    .header("Accept", "application/json"),
+            )
+            .send()
+            .await
+            .map_err(|_| ChainError::ExternalAnchorRekor("http-fetch"))?;
             if existing.status().is_redirection() {
                 return Err(ChainError::ExternalAnchorRekor(REKOR_ERR_REDIRECT_REJECTED));
             }
