@@ -103,6 +103,8 @@ ARKHE_MODELS_DIR=/workspace/models ARKHE_OUTPUT_DIR=/workspace/output \
   --output-dir /output/run-01
 ```
 
+> **Compatibilidade com `read_only: true` e caches em `/tmp`:** o serviço `arkhe-gpu` executa com sistema de arquivos raiz somente leitura (`read_only: true`) sem montar `$HOME` como gravável. Todos os caches efêmeros de compilação e profiling (`TRITON_CACHE_DIR`, `CUDA_CACHE_PATH`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME` e `TMPDIR`) são redirecionados para subdiretórios sob `/tmp`, respaldados por um `tmpfs` com limite explícito (`/tmp:rw,nosuid,nodev,size=2g`, preservando `exec` para compilação e execução de kernels `nvcc`/Triton em `--mode kernel-parity` e `--mode profile`).
+
 ## 4. Saídas geradas
 
 - `environment.json`: commit Git, SO, Python, CPUs, disco livre, GPUs (`nvidia-smi`), runtimes Python opcionais (`torch`, `jax`, `llama_cpp`, `transformers`, `vllm`, `triton`) e `toolchain` (`nvcc`, `ncu`, `nsys`, `triton`).
