@@ -237,7 +237,7 @@ class TestStaticAudit(unittest.TestCase):
             self.assertEqual(static_audit.audit_unhardened_http_clients(tmp_root, frozenset()), [])
 
     def test_static_audit_allowlist_forbids_migrated_production_crates(self) -> None:
-        """Os 4 clientes migrados e o construtor central nunca podem constar na allowlist legada."""
+        """Os clientes migrados e o construtor central nunca podem constar na allowlist legada."""
         if str(SCRIPTS_DIR) not in sys.path:
             sys.path.insert(0, str(SCRIPTS_DIR))
         static_audit = importlib.import_module("static_audit")
@@ -247,6 +247,10 @@ class TestStaticAudit(unittest.TestCase):
             "integration/arkhe-anchor-gateway/src/witness.rs",
             "integration/arkhe-ritual/src/anchor_gateway.rs",
             "integration/arkhe-p2p/src/transport.rs",
+            "orchestration/arkhe-runtime-client/src/http_egress.rs",
+            "orchestration/arkhe-runtime-client/src/lib.rs",
+            "packaging/core/crates/arkhe-provenance-mcp/src/billing_stripe.rs",
+            "verification/crates/arkhe-license-issuer/src/main.rs",
         )
         for rel in forbidden_in_allowlist:
             self.assertNotIn(rel, static_audit.LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST)

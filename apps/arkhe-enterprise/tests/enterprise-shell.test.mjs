@@ -12,6 +12,7 @@ import {
   describeEvidenceVerdict,
   executeRepresentationFlow,
   filterEnterpriseProfiles,
+  formatEvidenceJson,
   formatProfileStatusNote,
   mergeIntermediateFiles,
   mergeIntermediatePems,
@@ -1343,6 +1344,104 @@ test('EnterpriseProvider: logout fail-closed via useLogoutAction e retry travado
   );
 });
 
+test('test_enterprise_evidence_dialog_exposes_copy_actions_for_digest_and_json', () => {
+  // Serialização determinística com ordenação de chaves em objetos aninhados e arrays preservados.
+  const payloadA = {
+    verdict: 'PASS',
+    integrity: 'OK',
+    meta: { z: 2, a: 1 },
+    checks: [{ b: true, a: false }, 'local'],
+  };
+  const payloadB = {
+    checks: [{ a: false, b: true }, 'local'],
+    meta: { a: 1, z: 2 },
+    integrity: 'OK',
+    verdict: 'PASS',
+  };
+  const formattedA = formatEvidenceJson(payloadA);
+  const formattedB = formatEvidenceJson(payloadB);
+  assert.equal(formattedA, formattedB, 'formatEvidenceJson deve produzir saída determinística independente da ordem das chaves');
+  assert.equal(
+    formattedA,
+    JSON.stringify(
+      {
+        checks: [{ a: false, b: true }, 'local'],
+        integrity: 'OK',
+        meta: { a: 1, z: 2 },
+        verdict: 'PASS',
+      },
+      null,
+      2,
+    ),
+  );
+
+  // Referências compartilhadas não circulares devem serializar normalmente.
+  const shared = { b: 2, a: 1 };
+  assert.equal(
+    formatEvidenceJson({ second: shared, first: shared }),
+    JSON.stringify({ first: { a: 1, b: 2 }, second: { a: 1, b: 2 } }, null, 2),
+  );
+
+  // Fail-closed: dados indisponíveis ou não serializáveis retornam null (nunca texto vazio enganoso).
+  assert.equal(formatEvidenceJson(undefined), null);
+  assert.equal(formatEvidenceJson(null), null);
+  assert.equal(formatEvidenceJson(() => {}), null);
+  const circular = { verdict: 'PASS' };
+  circular.self = circular;
+  assert.equal(formatEvidenceJson(circular), null);
+
+  // Verifica reutilização canônica de @intra/components/copy-button e contratos no EvidenceDialog.
+  const dashboardSource = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.match(
+    dashboardSource,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@intra\/components\/copy-button['"]/,
+    'enterprise-dashboard.tsx deve importar CopyButton de @intra/components/copy-button',
+  );
+  assert.match(
+    dashboardSource,
+    /export\s*\{[\s\S]*\bformatEvidenceJson\b[\s\S]*\}/,
+    'enterprise-dashboard.tsx deve re-exportar formatEvidenceJson',
+  );
+
+  const dialogSection = dashboardSource.slice(
+    dashboardSource.indexOf('function EvidenceDialog'),
+    dashboardSource.indexOf('export function EnterpriseDashboard'),
+  );
+
+  const copyButtons = dialogSection.match(/<CopyButton\b[\s\S]*?\/>/g) ?? [];
+  assert.equal(
+    copyButtons.length,
+    2,
+    'EvidenceDialog deve expor exatamente 2 CopyButtons (digest do documento e JSON técnico)',
+  );
+
+  // Botão 1: Digest do documento ao lado do bloco DIGEST DO DOCUMENTO.
+  assert.match(
+    dialogSection,
+    /DIGEST DO DOCUMENTO[\s\S]*?<CopyButton[\s\S]*?label="Copiar digest"[\s\S]*?copiedLabel="Digest copiado"[\s\S]*?className="ent-button secondary"[\s\S]*?onCopyError=/,
+    'EvidenceDialog deve expor CopyButton para document.digest com rótulos pt-BR, className="ent-button secondary" e onCopyError',
+  );
+
+  // Botão 2: JSON técnico dentro de <details> vinculado a formatEvidenceJson(query.data).
+  assert.match(
+    dialogSection,
+    /formatEvidenceJson\(query\.data\)/,
+    'EvidenceDialog deve formatar o JSON técnico via formatEvidenceJson(query.data)',
+  );
+  assert.match(
+    dialogSection,
+    /<details>[\s\S]*?Resultado técnico JSON[\s\S]*?<CopyButton[\s\S]*?label="Copiar JSON"[\s\S]*?copiedLabel="JSON copiado"[\s\S]*?className="ent-button secondary"[\s\S]*?disabled=\{evidenceJson === null\}[\s\S]*?onCopyError=[\s\S]*?<\/details>/,
+    'EvidenceDialog deve expor CopyButton para JSON técnico dentro de <details> com rótulos pt-BR, guarda fail-closed e onCopyError',
+  );
+
+  // Erro de clipboard fail-closed anunciado em role="alert".
+  assert.match(
+    dialogSection,
+    /copyError[\s\S]*?role="alert"[\s\S]*?\{copyError\}/,
+    'EvidenceDialog deve exibir erro de cópia fail-closed em elemento role="alert"',
+  );
+});
+
 test('test_enterprise_evidence_dialog_exposes_digest_copy', async () => {
   const dashboardSrc = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
   const dialogSection = dashboardSrc.slice(
@@ -1362,17 +1461,17 @@ test('test_enterprise_evidence_dialog_exposes_digest_copy', async () => {
     'EvidenceDialog deve delegar cópia para CopyButton sem chamar navigator.clipboard diretamente',
   );
 
-  // 2. Expõe CopyButton apenas para document.digest com rótulos e anúncios em pt-BR.
+  // 2. Expõe CopyButton para digest do documento (derivado de document.digest) e JSON técnico com rótulos e anúncios em pt-BR.
   const copyButtonMatches = dialogSection.match(/<CopyButton\b/g) ?? [];
   assert.equal(
     copyButtonMatches.length,
-    1,
-    'EvidenceDialog deve renderizar exatamente um CopyButton dedicado ao document.digest (mantendo o JSON em Baixar pacote JSON e <pre>)',
+    2,
+    'EvidenceDialog deve renderizar exatamente dois CopyButtons (digest do documento e JSON técnico)',
   );
   assert.match(
     dialogSection,
-    /<CopyButton[\s\S]*?value=\{document\.digest\}[\s\S]*?\/>/,
-    'EvidenceDialog deve vincular CopyButton a value={document.digest}',
+    /const digestValue = typeof document\.digest === 'string' \? document\.digest\.trim\(\) : '';[\s\S]*?<CopyButton[\s\S]*?value=\{digestValue\}[\s\S]*?\/>/,
+    'EvidenceDialog deve vincular CopyButton do digest a digestValue derivado de document.digest',
   );
   assert.match(
     dialogSection,
@@ -1380,11 +1479,11 @@ test('test_enterprise_evidence_dialog_exposes_digest_copy', async () => {
     'CopyButton do digest em EvidenceDialog deve declarar rótulo, ariaLabel, anúncios em pt-BR e classe ent-button secondary',
   );
 
-  // 3. Mantém o JSON acessível via Baixar pacote JSON e seleção manual no <pre>.
+  // 3. Mantém o JSON acessível via Baixar pacote JSON e seleção manual no <pre> com serialização determinística.
   assert.match(
     dialogSection,
-    /<pre aria-label="Resultado da verificação">\{JSON\.stringify\(query\.data, null, 2\)\}<\/pre>/,
-    'EvidenceDialog deve preservar o bloco <pre> com o JSON da verificação',
+    /<pre aria-label="Resultado da verificação">\{evidenceJson\}<\/pre>/,
+    'EvidenceDialog deve preservar o bloco <pre> com o JSON determinístico da verificação',
   );
   assert.match(
     dialogSection,

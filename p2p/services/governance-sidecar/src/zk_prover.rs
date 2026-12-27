@@ -253,7 +253,8 @@ impl BftQuorumProofDispatcher {
     pub fn try_from_env() -> Result<Option<Self>, ProverError> {
         let raw_chain_id = std::env::var("ARKHE_GOVERNANCE_EVM_CHAIN_ID").ok();
         let raw_contract = std::env::var("ARKHE_GOVERNANCE_CONTRACT").ok();
-        let backend_configured = std::env::var("ARKHE_ZKVM_PROVER_BACKEND").is_ok();
+        let backend_configured = std::env::var_os("ARKHE_ZKVM_PROVER_BACKEND").is_some()
+            || std::env::var_os("BONSAI_API_URL").is_some();
 
         let Some((evm_chain_id, governance_contract)) = parse_governance_evm_target(
             raw_chain_id.as_deref(),
@@ -288,7 +289,7 @@ impl BftQuorumProofDispatcher {
     }
 
     /// Submete e aguarda a prova RISC Zero BN254 Groth16 do certificado de quórum BFT,
-    /// validando fail-closed o selo canônico de 260 bytes.
+    /// validando fail-closed o selo canônico de 260 bytes e o `image_id`.
     pub async fn prove_quorum_certificate(
         &self,
         validator_set: &ValidatorSet,
@@ -302,6 +303,14 @@ impl BftQuorumProofDispatcher {
         )?;
         let output = self.backend.prove_bft_quorum(input).await?;
         validate_canonical_risc0_seal(&output.proof_bytes)?;
+        let expected_image_id = self.backend.image_id();
+        if output.image_id != expected_image_id {
+            return Err(ProverError::ReceiptVerificationFailed(format!(
+                "image_id divergente: esperado 0x{}, obtido 0x{}",
+                hex::encode(expected_image_id),
+                hex::encode(output.image_id)
+            )));
+        }
         Ok(output)
     }
 
@@ -431,6 +440,18 @@ mod tests {
         assert_eq!(proof.proof_bytes.len(), RISC0_CANONICAL_SEAL_LEN);
         assert_eq!(&proof.proof_bytes[..4], &[0xe7, 0x1e, 0x66, 0x20]);
         assert_eq!(&proof.proof_bytes[..4], &RISC0_GROTH16_SELECTOR);
+        assert_eq!(proof.image_id, PINNED_GUEST_IMAGE_ID);
+
+        // Verifica alinhamento direto contra contracts/p2p/ArkheZkVerifier.sol.
+        let verifier_sol = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../contracts/p2p/ArkheZkVerifier.sol"
+        ))
+        .expect("contracts/p2p/ArkheZkVerifier.sol deve existir no repositório");
+        assert!(
+            verifier_sol.contains("0xe71e6620"),
+            "ArkheZkVerifier.sol deve fixar o seletor RISC Zero 3.1.0 0xe71e6620"
+        );
     }
 
     #[tokio::test]

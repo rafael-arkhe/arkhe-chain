@@ -35,11 +35,16 @@ import pytest
 from arkhe_runtime.ledger_v0616 import crypto_and_locks_v0616 as cl_mod
 from arkhe_runtime.ledger_v0616.contracts import (
     APPROVAL_OP_SCHEMA,
+    APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH,
     BRANCH_B_RESUMABLE_APPROVAL_PHASES,
+    QUARANTINE_ALLOWED_SOURCE_STATUSES,
+    QUARANTINE_BLOCKED_SOURCE_STATUSES,
+    SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR,
     AnchorAuthorityServiceProtocol,
     AuthorityTrustStoreProtocol,
     LedgerV0616Protocol,
     PrincipalSignerProtocol,
+    SourceRecoveryPreconditionResult,
 )
 from arkhe_runtime.ledger_v0616.crypto_and_locks_v0616 import (
     AdjudicationError,
@@ -1780,6 +1785,913 @@ def test_quarantine_and_recover_segment_has_no_redundant_if_true_ast() -> None:
             pytest.fail(
                 "Wrapper redundante `if True:` ainda presente em quarantine_and_recover_segment"
             )
+
+
+def test_h173_quarantine_rejects_replaced_or_truncated_source_below_anchor(
+    tmp_path: Path,
+) -> None:
+    """H-173 (P0-01): quarantine_and_recover_segment valida matriz completa contra current_* antes de quarentena/journal."""
+    assert {"REGISTERED_CLEAN", "CLEAN_VERIFIED", "APPROVED"} == QUARANTINE_ALLOWED_SOURCE_STATUSES
+    assert {"RESERVED", "PENDING", "QUARANTINED_SUPERSEDED"} == QUARANTINE_BLOCKED_SOURCE_STATUSES
+    assert hasattr(SourceRecoveryPreconditionResult, "__dataclass_fields__")
+
+    signers, ts = _build_signers_and_trust_store()
+    root = str(tmp_path)
+    anc = AnchorAuthorityService(
+        os.path.join(root, "anchor_registry.json"),
+        ts,
+        authority_signer=signers["anchor"],
+        allowed_root=root,
+    )
+    anc.initialize_empty_registry()
+
+    src_path = os.path.join(root, "h173_src.jsonl")
+    register_new_ledger(src_path, anc, ledger_id="led-h173-src")
+    led = LedgerV0616(src_path, anc)
+    led.transition("c1", "H-173-A", "CREATE", "INIT", signer=signers["orchestrator"])
+    led.register_evidence("ev-1", "H-173-A", "SUPPORT", "obs-1", signer=signers["observer"])
+
+    with open(src_path, "rb") as f:
+        anchored_bytes = f.read()
+    anchored_lines = anchored_bytes.splitlines(keepends=True)
+    assert len(anchored_lines) == 2
+
+    q_path = os.path.join(root, "h173_src.q.jsonl")
+    r_path = os.path.join(root, "h173_src.rec.jsonl")
+
+    # 1) Truncamento abaixo de current_event_count (com cauda corrompida) -> rejeitado antes de criar journal/quarentena
+    write_atomic_replace(src_path, anchored_lines[0] + b'{"corrupted_tail')
+    with pytest.raises(IntegrityError, match=SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR):
+        quarantine_and_recover_segment(src_path, q_path, r_path, anc)
+    assert not os.path.exists(recovery_op_journal_path(r_path))
+    assert not os.path.exists(q_path)
+    assert not os.path.exists(r_path)
+
+    # 2) Substituição total do arquivo de origem por outros 2 eventos válidos + cauda corrompida -> rejeitado
+    alt_path = os.path.join(root, "h173_alt.jsonl")
+    register_new_ledger(alt_path, anc, ledger_id="led-h173-alt")
+    alt_led = LedgerV0616(alt_path, anc)
+    alt_led.transition("alt-c1", "H-ALT", "CREATE", "INIT", signer=signers["orchestrator"])
+    alt_led.register_evidence("alt-ev-1", "H-ALT", "SUPPORT", "alt-obs", signer=signers["observer"])
+    with open(alt_path, "rb") as f:
+        alt_bytes = f.read()
+    write_atomic_replace(src_path, alt_bytes + b'{"corrupted_tail')
+    with pytest.raises(IntegrityError, match=SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR):
+        quarantine_and_recover_segment(src_path, q_path, r_path, anc)
+    assert not os.path.exists(recovery_op_journal_path(r_path))
+    assert not os.path.exists(q_path)
+    assert not os.path.exists(r_path)
+
+    # 3) Mutação não ancorada sem cauda corrompida (evento válido injetado externamente) -> rejeitado
+    src_entry = anc.get_entry(src_path)
+    assert src_entry is not None
+    extra_ev = sign_and_finalize_event(
+        {
+            "event_id": "injected-unanchored",
+            "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "investigation_id": "inv-injected-173",
+            "hypothesis_id": "H-173-A",
+            "policy_version": POLICY_VERSION,
+        },
+        src_entry["current_head_digest"],
+        signers["operator"],
+    )
+    write_atomic_replace(src_path, anchored_bytes + canonical_bytes(extra_ev) + b"\n")
+    with pytest.raises(IntegrityError, match=SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR):
+        quarantine_and_recover_segment(src_path, q_path, r_path, anc)
+    assert not os.path.exists(recovery_op_journal_path(r_path))
+    assert not os.path.exists(q_path)
+
+    # 4) Origem em estado RESERVED bloqueada explicitamente
+    res_path = os.path.join(root, "h173_reserved.jsonl")
+    reserve_new_ledger(res_path, anc, ledger_id="led-h173-res")
+    with pytest.raises(IntegrityError, match="SOURCE_LEDGER_STATUS_BLOCKED_FOR_QUARANTINE"):
+        quarantine_and_recover_segment(res_path, res_path + ".q", res_path + ".r", anc)
+
+    # 5) Caminho positivo com cauda corrompida preservando os 2 eventos ancorados -> PENDING
+    write_atomic_replace(src_path, anchored_bytes + b'{"corrupted_tail')
+    mf = quarantine_and_recover_segment(src_path, q_path, r_path, anc)
+    assert mf["valid_events_recovered"] == 2
+    assert mf["tail_integrity_failed"] is True
+    assert anc.get_entry(r_path)["status"] == "PENDING"
+    assert anc.get_entry(src_path)["status"] == "QUARANTINED_SUPERSEDED"
+
+    # 6) Origem em estado PENDING e QUARANTINED_SUPERSEDED bloqueadas explicitamente
+    with pytest.raises(IntegrityError, match="SOURCE_LEDGER_STATUS_BLOCKED_FOR_QUARANTINE"):
+        quarantine_and_recover_segment(r_path, r_path + ".q2", r_path + ".r2", anc)
+    with pytest.raises(IntegrityError, match="SOURCE_LEDGER_ALREADY_QUARANTINED_SUPERSEDED"):
+        quarantine_and_recover_segment(src_path, src_path + ".q2", src_path + ".r2", anc)
+
+
+def test_h174_approved_resume_rejects_post_approval_tail_mismatch(tmp_path: Path) -> None:
+    """H-174 (P0-04): ramo APPROVED de resume_from_recovery exige replay/head/contagem/SHA-256 contra current_* do anchor."""
+    from arkhe_runtime.ledger_v0616 import approval_op_journal_path
+
+    signers, ts = _build_signers_and_trust_store()
+    root = str(tmp_path)
+    anc = AnchorAuthorityService(
+        os.path.join(root, "anchor_registry.json"),
+        ts,
+        authority_signer=signers["anchor"],
+        allowed_root=root,
+    )
+    anc.initialize_empty_registry()
+
+    src_path = os.path.join(root, "h174_src.jsonl")
+    register_new_ledger(src_path, anc, ledger_id="led-h174-src")
+    LedgerV0616(src_path, anc).transition(
+        "c1", "H-174-A", "CREATE", "INIT", signer=signers["orchestrator"]
+    )
+    write_append_fsync(src_path, b'{"corrupted_tail')
+
+    q_path = os.path.join(root, "h174_src.q.jsonl")
+    rec_path = os.path.join(root, "h174_src.rec.jsonl")
+    quarantine_and_recover_segment(src_path, q_path, rec_path, anc)
+
+    # Induz crash após commit APPROVED no anchor, mantendo .pending_recovery e .approval_op.json em disco
+    with pytest.raises(FaultInjectedError, match="AFTER_ANCHOR_APPROVED"):
+        LedgerV0616(rec_path, anc).resume_from_recovery(
+            signers["approver"], True, fault_at="AFTER_ANCHOR_APPROVED"
+        )
+
+    mk_p = pending_marker_path(rec_path)
+    ap_op_p = approval_op_journal_path(rec_path)
+    assert os.path.isfile(mk_p)
+    assert os.path.isfile(ap_op_p)
+
+    anchor_entry = anc.get_entry(rec_path)
+    assert anchor_entry is not None
+    assert anchor_entry["status"] == "APPROVED"
+
+    with open(rec_path, "rb") as f:
+        approved_bytes = f.read()
+
+    # Injeta evento assinado válido após o snapshot aprovado sem avançar o anchor:
+    # o prefixo [:snap_n] continua idêntico a recovered_sha256, mas current_* diverge!
+    rogue_tail_ev = sign_and_finalize_event(
+        {
+            "event_id": "post-approval-unanchored",
+            "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "investigation_id": "inv-rogue-174-1",
+            "hypothesis_id": "H-174-A",
+            "policy_version": POLICY_VERSION,
+        },
+        anchor_entry["current_head_digest"],
+        signers["operator"],
+    )
+    write_append_fsync(rec_path, canonical_bytes(rogue_tail_ev) + b"\n")
+
+    with pytest.raises(IntegrityError, match=APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH):
+        LedgerV0616(rec_path, anc).resume_from_recovery(signers["approver"], True)
+
+    # Limpeza NÃO pode ocorrer quando a validação fail-closed falha
+    assert os.path.isfile(mk_p)
+    assert os.path.isfile(ap_op_p)
+
+    # Restaurando exatamente os bytes ancorados, a retomada idempotente conclui e limpa os sidecars
+    write_atomic_replace(rec_path, approved_bytes)
+    res = LedgerV0616(rec_path, anc).resume_from_recovery(signers["approver"], True)
+    assert res["status"] == "IDEMPOTENT_RESUME_COMPLETED"
+    assert not os.path.exists(mk_p)
+    assert not os.path.exists(ap_op_p)
+
+    # Após transação legítima pós-aprovação, nova divergência de cauda também falha fechado
+    rec_led = LedgerV0616(rec_path, anc)
+    rec_led.transition("c2", "H-174-B", "CREATE", "INIT", signer=signers["orchestrator"])
+    ent_after_tx = anc.get_entry(rec_path)
+    assert ent_after_tx is not None
+    assert ent_after_tx["current_event_count"] == 2
+    rogue_tail_ev2 = sign_and_finalize_event(
+        {
+            "event_id": "post-tx-unanchored",
+            "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "investigation_id": "inv-rogue-174-2",
+            "hypothesis_id": "H-174-B",
+            "policy_version": POLICY_VERSION,
+        },
+        ent_after_tx["current_head_digest"],
+        signers["operator"],
+    )
+    write_append_fsync(rec_path, canonical_bytes(rogue_tail_ev2) + b"\n")
+    with pytest.raises(IntegrityError, match=APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH):
+        rec_led.resume_from_recovery(signers["approver"], True)
+
+
+class _InMemoryMonotonicWitness:
+    """Testemunha monotônica em memória para validação anti-rollback (H-176 / P0-02)."""
+
+    def __init__(self, initial_epoch: int = 0) -> None:
+        self._min_epoch = initial_epoch
+        self.history: list[tuple[int, str]] = []
+
+    def read_min_epoch(self) -> int:
+        return self._min_epoch
+
+    def advance_epoch(self, new_epoch: int, registry_digest: str) -> None:
+        if new_epoch < self._min_epoch:
+            raise IntegrityError("WITNESS_NON_MONOTONIC_ADVANCE")
+        self._min_epoch = new_epoch
+        self.history.append((new_epoch, registry_digest))
+
+
+def test_h175_commit_head_advance_rejects_forged_unsigned_event(tmp_path: Path) -> None:
+    """P0-03 (H-175): commit_head_advance() rejeita eventos forjados, sem assinatura, digest inválido ou sha inválido."""
+    signers, ts = _build_signers_and_trust_store()
+    root = str(tmp_path)
+    anchor_path = os.path.join(root, "anchor_registry.json")
+    anc = AnchorAuthorityService(
+        anchor_path, ts, authority_signer=signers["anchor"], allowed_root=root
+    )
+    anc.initialize_empty_registry()
+
+    led_path = os.path.join(root, "h175.jsonl")
+    entry0 = register_new_ledger(led_path, anc, ledger_id="led-h175")
+    prev_head = entry0["current_head_digest"]
+    prev_count = entry0["current_event_count"]
+    prev_sha = entry0["current_file_sha256"]
+    valid_next_sha = "a" * 64
+
+    # 1. Evento forjado sem assinatura nem campos mínimos
+    forged_unsigned = {
+        "event_id": "forged-01",
+        "event_kind": "HYPOTHESIS_TRANSITION",
+        "policy_version": POLICY_VERSION,
+        "previous_event_digest": prev_head,
+        "event_digest": "b" * 64,
+    }
+    with pytest.raises(IntegrityError, match="BAD_EVENT_DIGEST"):
+        anc.commit_head_advance(
+            ledger_path=led_path,
+            expected_prev_head=prev_head,
+            expected_prev_count=prev_count,
+            expected_prev_file_sha=prev_sha,
+            new_event=forged_unsigned,
+            new_file_sha256=valid_next_sha,
+        )
+
+    # 2. Evento com event_digest recalculado, porém sem assinatura Ed25519 válida
+    unsigned_with_valid_digest = {
+        "event_id": "forged-02",
+        "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+        "investigation_id": "INV-FORGED",
+        "hypothesis_id": "H-FORGED",
+        "policy_version": POLICY_VERSION,
+        "previous_event_digest": prev_head,
+        "actor_principal_id": signers["operator"].principal_id,
+        "actor_role": signers["operator"].role,
+        "actor_signature_ed25519": "00" * 64,
+    }
+    unsigned_with_valid_digest["event_digest"] = sha256_json(unsigned_with_valid_digest)
+    with pytest.raises(AdjudicationError, match="ED25519_SIGNATURE_INVALID"):
+        anc.commit_head_advance(
+            ledger_path=led_path,
+            expected_prev_head=prev_head,
+            expected_prev_count=prev_count,
+            expected_prev_file_sha=prev_sha,
+            new_event=unsigned_with_valid_digest,
+            new_file_sha256=valid_next_sha,
+        )
+
+    # 3. Evento assinado com policy_version inválida
+    bad_policy_ev = sign_and_finalize_event(
+        {
+            "event_id": "bad-pol-01",
+            "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "investigation_id": "INV-1",
+            "hypothesis_id": "H-1",
+            "policy_version": "ocrh-policy-forged",
+        },
+        prev_head,
+        signers["operator"],
+    )
+    with pytest.raises(IntegrityError, match="POLICY_VERSION_MISMATCH"):
+        anc.commit_head_advance(
+            ledger_path=led_path,
+            expected_prev_head=prev_head,
+            expected_prev_count=prev_count,
+            expected_prev_file_sha=prev_sha,
+            new_event=bad_policy_ev,
+            new_file_sha256=valid_next_sha,
+        )
+
+    # 4a. Evento assinado com chaves obrigatórias ausentes (EVENT_ALLOWED_KEYS_BY_KIND)
+    malformed_signed = sign_and_finalize_event(
+        {
+            "event_id": "malformed-01",
+            "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "policy_version": POLICY_VERSION,
+        },
+        prev_head,
+        signers["operator"],
+    )
+    with pytest.raises(IntegrityError, match="MISSING_EVENT_KEYS"):
+        anc.commit_head_advance(
+            ledger_path=led_path,
+            expected_prev_head=prev_head,
+            expected_prev_count=prev_count,
+            expected_prev_file_sha=prev_sha,
+            new_event=malformed_signed,
+            new_file_sha256=valid_next_sha,
+        )
+
+    # 4b. Evento assinado com chave extra não autorizada (EVENT_ALLOWED_KEYS_BY_KIND)
+    extra_key_signed = sign_and_finalize_event(
+        {
+            "event_id": "extra-key-01",
+            "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "investigation_id": "INV-EXTRA-01",
+            "hypothesis_id": "H-EXTRA",
+            "policy_version": POLICY_VERSION,
+            "injected_extra_field": "forged",
+        },
+        prev_head,
+        signers["operator"],
+    )
+    with pytest.raises(IntegrityError, match="UNEXPECTED_EVENT_KEYS"):
+        anc.commit_head_advance(
+            ledger_path=led_path,
+            expected_prev_head=prev_head,
+            expected_prev_count=prev_count,
+            expected_prev_file_sha=prev_sha,
+            new_event=extra_key_signed,
+            new_file_sha256=valid_next_sha,
+        )
+
+    # 4c. Evento assinado com todas as chaves, porém identificador inválido
+    bad_ident_signed = sign_and_finalize_event(
+        {
+            "event_id": "bad-ident-01",
+            "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "investigation_id": "",
+            "hypothesis_id": "H-BAD",
+            "policy_version": POLICY_VERSION,
+        },
+        prev_head,
+        signers["operator"],
+    )
+    with pytest.raises(IntegrityError, match="INVALID_IDENTIFIER"):
+        anc.commit_head_advance(
+            ledger_path=led_path,
+            expected_prev_head=prev_head,
+            expected_prev_count=prev_count,
+            expected_prev_file_sha=prev_sha,
+            new_event=bad_ident_signed,
+            new_file_sha256=valid_next_sha,
+        )
+
+    # 5. new_file_sha256 inválido (não hex64)
+    valid_ev = sign_and_finalize_event(
+        {
+            "event_id": "inv-ok-01",
+            "event_kind": "MANDATORY_INVESTIGATION_OPENED",
+            "investigation_id": "INV-OK-01",
+            "hypothesis_id": "H-OK",
+            "policy_version": POLICY_VERSION,
+        },
+        prev_head,
+        signers["operator"],
+    )
+    with pytest.raises(IntegrityError, match="INVALID_NEW_FILE_SHA256"):
+        anc.commit_head_advance(
+            ledger_path=led_path,
+            expected_prev_head=prev_head,
+            expected_prev_count=prev_count,
+            expected_prev_file_sha=prev_sha,
+            new_event=valid_ev,
+            new_file_sha256="not-a-hex64",
+        )
+
+    # O estado da âncora deve permanecer intacto após todas as rejeições
+    unchanged = anc.get_entry(led_path)
+    assert unchanged is not None
+    assert unchanged["current_head_digest"] == prev_head
+    assert unchanged["current_event_count"] == 0
+    assert unchanged["current_file_sha256"] == prev_sha
+
+    # 6. Evento validamente assinado com new_file_sha256 hex64 avança o head
+    advanced = anc.commit_head_advance(
+        ledger_path=led_path,
+        expected_prev_head=prev_head,
+        expected_prev_count=prev_count,
+        expected_prev_file_sha=prev_sha,
+        new_event=valid_ev,
+        new_file_sha256=valid_next_sha,
+    )
+    assert advanced["current_head_digest"] == valid_ev["event_digest"]
+    assert advanced["current_event_count"] == 1
+    assert advanced["current_file_sha256"] == valid_next_sha
+
+
+def test_h176_anchor_rollback_rejected_by_monotonic_witness(tmp_path: Path) -> None:
+    """P0-02 (H-176): testemunha monotônica bloqueia rollback do registro de âncoras e exige testemunha em NCA_001_CONTROLLED."""
+    from arkhe_runtime.ledger_v0616 import (
+        ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+        NCA_001_CONTROLLED_PROFILE,
+        AntiRollbackPolicy,
+        MonotonicEpochWitnessProtocol,
+    )
+
+    signers, ts = _build_signers_and_trust_store()
+    root = str(tmp_path)
+
+    # Sem testemunha: perfil NCA_001_CONTROLLED e política EXTERNAL_WITNESS_REQUIRED falham fechado
+    with pytest.raises(
+        IntegrityError, match="ANCHOR_EXTERNAL_WITNESS_REQUIRED_FOR_NCA_001_CONTROLLED"
+    ):
+        AnchorAuthorityService(
+            os.path.join(root, "nca_no_witness.json"),
+            ts,
+            authority_signer=signers["anchor"],
+            allowed_root=root,
+            deployment_profile=NCA_001_CONTROLLED_PROFILE,
+        )
+
+    with pytest.raises(IntegrityError, match="ANCHOR_EXTERNAL_WITNESS_REQUIRED"):
+        AnchorAuthorityService(
+            os.path.join(root, "req_no_witness.json"),
+            ts,
+            authority_signer=signers["anchor"],
+            allowed_root=root,
+            anti_rollback_policy=AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED,
+        )
+
+    # Sem testemunha em modo local dev: deployment_scope restrito explicitamente
+    local_anchor_path = os.path.join(root, "local_dev_anchor.json")
+    local_anc = AnchorAuthorityService(
+        local_anchor_path,
+        ts,
+        authority_signer=signers["anchor"],
+        allowed_root=root,
+    )
+    assert local_anc.deployment_scope == ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY
+    assert local_anc.anti_rollback_policy == AntiRollbackPolicy.LOCAL_DEV_ONLY_RESTRICTED
+    local_doc = local_anc.initialize_empty_registry()
+    assert local_doc["deployment_scope"] == "LOCAL_DEV_ONLY_NO_EXTERNAL_WITNESS"
+
+    # Com testemunha monotônica em perfil NCA_001_CONTROLLED: rollback do arquivo assinado falha fechado
+    witness = _InMemoryMonotonicWitness()
+    assert isinstance(witness, MonotonicEpochWitnessProtocol)
+    anchor_path = os.path.join(root, "witnessed_anchor.json")
+    anc = AnchorAuthorityService(
+        anchor_path,
+        ts,
+        authority_signer=signers["anchor"],
+        allowed_root=root,
+        monotonic_witness=witness,
+        deployment_profile=NCA_001_CONTROLLED_PROFILE,
+    )
+    assert anc.anti_rollback_policy == AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED
+    anc.initialize_empty_registry()
+    assert witness.read_min_epoch() == 1
+
+    led_path = os.path.join(root, "h176.jsonl")
+    register_new_ledger(led_path, anc, ledger_id="led-h176")
+    ledger = LedgerV0616(led_path, anc)
+    ledger.transition("c1", "H-176", "CREATE", "INIT", signer=signers["orchestrator"])
+
+    # Salva snapshot assinado válido do registro na época N
+    doc_before = anc.load_verified_unlocked()
+    epoch_before = doc_before["registry_epoch"]
+    assert witness.read_min_epoch() == epoch_before
+    stale_anchor_bytes = Path(anchor_path).read_bytes()
+
+    # Avança o ledger e a âncora para época N+1
+    ledger.register_evidence("ev-176", "H-176", "SUPPORT", "obs-176", signer=signers["observer"])
+    doc_after = anc.load_verified_unlocked()
+    assert doc_after["registry_epoch"] == epoch_before + 1
+    assert witness.read_min_epoch() == epoch_before + 1
+
+    # Atacante restaura o arquivo de âncora assinado antigo (época N < witness_min_epoch N+1)
+    write_atomic_replace(anchor_path, stale_anchor_bytes)
+
+    with pytest.raises(IntegrityError, match="ANCHOR_ROLLBACK_DETECTED"):
+        anc.load_verified_unlocked()
+    with pytest.raises(IntegrityError, match="ANCHOR_ROLLBACK_DETECTED"):
+        anc.get_entry(led_path)
+    with pytest.raises(IntegrityError, match="ANCHOR_ROLLBACK_DETECTED"):
+        ledger.verify_ledger_integrity()
+
+
+def test_h184_mutate_under_lock_fails_closed_when_registry_missing(tmp_path: Path) -> None:
+    """P1-08 (H-184): _mutate_under_lock() falha fechado quando o arquivo de âncora está ausente (sem recriação silenciosa)."""
+    signers, ts = _build_signers_and_trust_store()
+    root = str(tmp_path)
+    anchor_path = os.path.join(root, "missing_anchor.json")
+    anc = AnchorAuthorityService(
+        anchor_path, ts, authority_signer=signers["anchor"], allowed_root=root
+    )
+
+    # 1. Sem initialize_empty_registry(): qualquer mutação falha fechado e NÃO cria o arquivo
+    led_path = os.path.join(root, "h184.jsonl")
+    with pytest.raises(IntegrityError, match="ANCHOR_UNAVAILABLE_FAIL_CLOSED"):
+        anc.reserve_ledger(led_path, ledger_id="led-h184")
+    assert not os.path.exists(anchor_path)
+
+    # 2. Após inicialização e uso, se o arquivo desaparecer, mutação subsequente falha fechado sem recriar
+    anc.initialize_empty_registry()
+    register_new_ledger(led_path, anc, ledger_id="led-h184")
+    ledger = LedgerV0616(led_path, anc)
+    ledger.transition("c1", "H-184", "CREATE", "INIT", signer=signers["orchestrator"])
+
+    os.unlink(anchor_path)
+    assert not os.path.exists(anchor_path)
+
+    with pytest.raises(IntegrityError, match="ANCHOR_UNAVAILABLE_FAIL_CLOSED"):
+        anc.reserve_ledger(os.path.join(root, "h184_other.jsonl"), ledger_id="led-h184-2")
+    assert not os.path.exists(anchor_path)
+
+    with pytest.raises(IntegrityError, match="ANCHOR_UNAVAILABLE_FAIL_CLOSED"):
+        ledger.register_evidence("ev-184", "H-184", "SUPPORT", "obs", signer=signers["observer"])
+    assert not os.path.exists(anchor_path)
+
+
+def test_h177_reconcile_tx_requires_full_triple_and_closed_intent_schema(tmp_path: Path) -> None:
+    """P1-01 & P1-02: reconcile_in_flight_tx exige triplo completo no Caso 1 e schema fechado no .tx_intent.json."""
+    from arkhe_runtime.ledger_v0616 import (
+        TX_INTENT_KEYS,
+        tx_intent_journal_path,
+        validate_tx_intent_v0617,
+    )
+
+    signers, ts = _build_signers_and_trust_store()
+    root = str(tmp_path)
+    anc_p = os.path.join(root, "anchor_registry.json")
+    anc = AnchorAuthorityService(anc_p, ts, authority_signer=signers["anchor"], allowed_root=root)
+    anc.initialize_empty_registry()
+
+    led_p = os.path.join(root, "tx_p101_p102.jsonl")
+    register_new_ledger(led_p, anc, ledger_id="led-h177")
+    led = LedgerV0616(led_p, anc)
+    led.transition("c1", "H-177", "CREATE", "INIT", signer=signers["orchestrator"])
+
+    # Crash AFTER_TX_INTENT (before append)
+    with pytest.raises(FaultInjectedError):
+        led.transition(
+            "c2",
+            "H-177-B",
+            "CREATE",
+            "INIT",
+            signer=signers["orchestrator"],
+            fault_at="AFTER_TX_INTENT",
+        )
+
+    tx_p = tx_intent_journal_path(led_p)
+    assert os.path.isfile(tx_p)
+    saved_intent_bytes = open(tx_p, "rb").read()
+    valid_intent = json.loads(saved_intent_bytes.decode("utf-8"))
+    assert set(valid_intent.keys()) == TX_INTENT_KEYS
+    validate_tx_intent_v0617(valid_intent)
+
+    # P1-02a: JSON corrompido -> IntegrityError("TX_INTENT_CORRUPT_FAIL_CLOSED"), nunca JSONDecodeError
+    write_atomic_replace(tx_p, b"{corrupt-json-intent")
+    with pytest.raises(IntegrityError, match="TX_INTENT_CORRUPT_FAIL_CLOSED"):
+        led.reconcile_in_flight_tx()
+    assert os.path.lexists(tx_p)
+
+    # P1-02b: Chave extra no schema fechado -> IntegrityError("TX_INTENT_CORRUPT_FAIL_CLOSED")
+    extra_key_intent = copy.deepcopy(valid_intent)
+    extra_key_intent["unexpected_extra"] = 1
+    write_atomic_replace(tx_p, canonical_bytes(extra_key_intent))
+    with pytest.raises(IntegrityError, match="TX_INTENT_CORRUPT_FAIL_CLOSED"):
+        led.reconcile_in_flight_tx()
+
+    # P1-02c: Tipo inválido (bool como int) e hex64 inválido -> IntegrityError("TX_INTENT_CORRUPT_FAIL_CLOSED")
+    bad_type_intent = copy.deepcopy(valid_intent)
+    bad_type_intent["prev_event_count"] = True
+    write_atomic_replace(tx_p, canonical_bytes(bad_type_intent))
+    with pytest.raises(IntegrityError, match="TX_INTENT_CORRUPT_FAIL_CLOSED"):
+        led.reconcile_in_flight_tx()
+
+    bad_hex_intent = copy.deepcopy(valid_intent)
+    bad_hex_intent["new_file_sha256"] = "not-a-hex64"
+    write_atomic_replace(tx_p, canonical_bytes(bad_hex_intent))
+    with pytest.raises(IntegrityError, match="TX_INTENT_CORRUPT_FAIL_CLOSED"):
+        led.reconcile_in_flight_tx()
+
+    # P1-02d: Symlink no .tx_intent.json -> SYMLINK_COMPONENT_REJECTED
+    decoy = os.path.join(root, "decoy_intent.json")
+    write_atomic_replace(decoy, saved_intent_bytes)
+    os.unlink(tx_p)
+    os.symlink(decoy, tx_p)
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        led.reconcile_in_flight_tx()
+    os.unlink(tx_p)
+    write_atomic_replace(tx_p, saved_intent_bytes)
+
+    # P1-01: Caso 1 deve exigir triplo completo (current_head_digest, current_event_count, current_file_sha256).
+    # Diverge apenas current_file_sha256 mantendo current_head_digest == prev_head_digest!
+    saved_anc_bytes = open(anc_p, "rb").read()
+    anc_doc = anc.load_verified_unlocked()
+    key = anc._canon_key(led_p)
+
+    bad_sha_entries = copy.deepcopy(anc_doc["entries"])
+    bad_sha_entries[key]["current_file_sha256"] = "aa" * 32
+    write_atomic_replace(
+        anc_p,
+        canonical_bytes(anc._sign_registry_doc(anc_doc["registry_epoch"] + 1, bad_sha_entries)),
+    )
+    with pytest.raises(IntegrityError, match="TX_DIVERGENT_STATE_REQUIRES_QUARANTINE_RECOVERY"):
+        led.reconcile_in_flight_tx()
+    assert os.path.isfile(tx_p)
+
+    # Diverge apenas current_event_count mantendo current_head_digest == prev_head_digest!
+    bad_cnt_entries = copy.deepcopy(anc_doc["entries"])
+    bad_cnt_entries[key]["current_event_count"] = valid_intent["prev_event_count"] + 1
+    write_atomic_replace(
+        anc_p,
+        canonical_bytes(anc._sign_registry_doc(anc_doc["registry_epoch"] + 1, bad_cnt_entries)),
+    )
+    with pytest.raises(IntegrityError, match="TX_DIVERGENT_STATE_REQUIRES_QUARANTINE_RECOVERY"):
+        led.reconcile_in_flight_tx()
+    assert os.path.isfile(tx_p)
+
+    # Controle positivo: restaura âncora coerente -> rollback limpo do intent não anexado
+    write_atomic_replace(anc_p, saved_anc_bytes)
+    res = led.reconcile_in_flight_tx()
+    assert res["status"] == "ROLLED_BACK_UNAPPENDED_INTENT"
+    assert not os.path.exists(tx_p)
+    assert led.verify_ledger_integrity()["event_count"] == 1
+
+
+def test_h178_recovery_resume_enforces_phase_artifact_matrix(tmp_path: Path) -> None:
+    """P1-03: quarantine_and_recover_segment valida .recovery_op.json em schema fechado e impõe matriz fase<->artefatos."""
+    from arkhe_runtime.ledger_v0616 import (
+        RECOVERY_OP_KEYS,
+        RECOVERY_OP_PHASES,
+        validate_recovery_op_v0617,
+    )
+
+    signers, ts = _build_signers_and_trust_store()
+    root = str(tmp_path)
+    anc_p = os.path.join(root, "anchor_registry.json")
+    anc = AnchorAuthorityService(anc_p, ts, authority_signer=signers["anchor"], allowed_root=root)
+    anc.initialize_empty_registry()
+
+    src_p = os.path.join(root, "p103_src.jsonl")
+    register_new_ledger(src_p, anc, ledger_id="led-p103-src")
+    LedgerV0616(src_p, anc).transition(
+        "c1", "H-178", "CREATE", "INIT", signer=signers["orchestrator"]
+    )
+    write_append_fsync(src_p, b'{"corrupt_tail')
+
+    q_p, r_p = src_p + ".q", src_p + ".rec"
+    with pytest.raises(FaultInjectedError):
+        quarantine_and_recover_segment(src_p, q_p, r_p, anc, fault_at="AFTER_RECOVERED_PUBLISHED")
+
+    op_p = recovery_op_journal_path(r_p)
+    saved_jdoc = json.loads(open(op_p, encoding="utf-8").read())
+    assert set(saved_jdoc.keys()) == RECOVERY_OP_KEYS
+    assert saved_jdoc["phase"] == "RECOVERED_PUBLISHED"
+    assert saved_jdoc["phase"] in RECOVERY_OP_PHASES
+    validate_recovery_op_v0617(saved_jdoc)
+
+    # 1. JSON corrompido em .recovery_op.json -> RECOVERY_OP_CORRUPT_FAIL_CLOSED
+    write_atomic_replace(op_p, b"{bad-json")
+    with pytest.raises(IntegrityError, match="RECOVERY_OP_CORRUPT_FAIL_CLOSED"):
+        quarantine_and_recover_segment(src_p, q_p, r_p, anc)
+
+    # 2. Chave extra / fase desconhecida -> RECOVERY_OP_CORRUPT_FAIL_CLOSED
+    bad_extra = {**saved_jdoc, "rogue": True}
+    write_atomic_replace(op_p, canonical_bytes(bad_extra))
+    with pytest.raises(IntegrityError, match="RECOVERY_OP_CORRUPT_FAIL_CLOSED"):
+        quarantine_and_recover_segment(src_p, q_p, r_p, anc)
+
+    bad_phase = {**saved_jdoc, "phase": "NON_EXISTENT_PHASE"}
+    write_atomic_replace(op_p, canonical_bytes(bad_phase))
+    with pytest.raises(IntegrityError, match="RECOVERY_OP_CORRUPT_FAIL_CLOSED"):
+        quarantine_and_recover_segment(src_p, q_p, r_p, anc)
+
+    # 3. Combinações impossíveis na matriz (phase, quar_abs, rec_abs, mf_p, mk_p, anchor_entry):
+    # 3a. phase=STARTED mas rec_abs já existe em disco
+    impossible_started = {**saved_jdoc, "phase": "STARTED"}
+    write_atomic_replace(op_p, canonical_bytes(impossible_started))
+    with pytest.raises(IntegrityError, match="IMPOSSIBLE_PHASE_ARTIFACT_MATRIX"):
+        quarantine_and_recover_segment(src_p, q_p, r_p, anc)
+
+    # 3b. phase=ANCHOR_COMMITTED mas âncora ainda não foi commitada (e mf_p/mk_p não existem)
+    impossible_committed = {**saved_jdoc, "phase": "ANCHOR_COMMITTED"}
+    write_atomic_replace(op_p, canonical_bytes(impossible_committed))
+    with pytest.raises(IntegrityError, match="IMPOSSIBLE_PHASE_ARTIFACT_MATRIX"):
+        quarantine_and_recover_segment(src_p, q_p, r_p, anc)
+
+    # 3c. phase=QUARANTINE_PUBLISHED mas quar_abs ausente
+    saved_q_bytes = open(q_p, "rb").read()
+    os.unlink(q_p)
+    write_atomic_replace(op_p, canonical_bytes({**saved_jdoc, "phase": "QUARANTINE_PUBLISHED"}))
+    with pytest.raises(IntegrityError, match="IMPOSSIBLE_PHASE_ARTIFACT_MATRIX"):
+        quarantine_and_recover_segment(src_p, q_p, r_p, anc)
+    write_atomic_replace(q_p, saved_q_bytes)
+
+    # 3d. phase=PENDING_PUBLISHED em recuperação limpa (tail_failed=False) -> impossível!
+    clean_src = os.path.join(root, "p103_clean_src.jsonl")
+    register_new_ledger(clean_src, anc, ledger_id="led-p103-clean")
+    LedgerV0616(clean_src, anc).transition(
+        "c1", "H-178-CLEAN", "CREATE", "INIT", signer=signers["orchestrator"]
+    )
+    cq, cr = clean_src + ".q", clean_src + ".rec"
+    with pytest.raises(FaultInjectedError):
+        quarantine_and_recover_segment(clean_src, cq, cr, anc, fault_at="AFTER_MANIFEST_PUBLISHED")
+    c_op = recovery_op_journal_path(cr)
+    c_jdoc = json.loads(open(c_op, encoding="utf-8").read())
+    write_atomic_replace(c_op, canonical_bytes({**c_jdoc, "phase": "PENDING_PUBLISHED"}))
+    with pytest.raises(IntegrityError, match="IMPOSSIBLE_PHASE_ARTIFACT_MATRIX"):
+        quarantine_and_recover_segment(clean_src, cq, cr, anc)
+
+    # 4. Controle positivo: restaurar jdoc legítimo em RECOVERED_PUBLISHED -> retoma por fase e conclui!
+    write_atomic_replace(op_p, canonical_bytes(saved_jdoc))
+    mf = quarantine_and_recover_segment(src_p, q_p, r_p, anc)
+    assert mf["valid_events_recovered"] == 1
+    assert mf["tail_integrity_failed"] is True
+    assert not os.path.exists(op_p)
+
+
+def test_h179_commit_recovery_outcome_enforces_full_binding_and_closed_superseded(
+    tmp_path: Path,
+) -> None:
+    """P1-04 & P1-05: commit_recovery_outcome valida manifest/digest e vinculação integral; QUARANTINED_SUPERSEDED impõe variantes fechadas."""
+    from arkhe_runtime.ledger_v0616 import (
+        QUARANTINED_SUPERSEDED_VARIANTS,
+        classify_quarantined_superseded_variant_v0617,
+    )
+
+    assert QUARANTINED_SUPERSEDED_VARIANTS == frozenset(
+        {"REGISTERED_CLEAN_ORIGIN", "RECOVERED_ORIGIN"}
+    )
+
+    signers, ts = _build_signers_and_trust_store()
+    root = str(tmp_path)
+    anc_p = os.path.join(root, "anchor_registry.json")
+    anc = AnchorAuthorityService(anc_p, ts, authority_signer=signers["anchor"], allowed_root=root)
+    anc.initialize_empty_registry()
+
+    src_p = os.path.join(root, "p104_src.jsonl")
+    register_new_ledger(src_p, anc, ledger_id="led-p104-src")
+    LedgerV0616(src_p, anc).transition(
+        "c1", "H-179", "CREATE", "INIT", signer=signers["orchestrator"]
+    )
+    write_append_fsync(src_p, b'{"corrupt')
+
+    q_p, r_p = src_p + ".q", src_p + ".rec"
+    mf = quarantine_and_recover_segment(src_p, q_p, r_p, anc, recovered_ledger_id="led-p104-rec")
+    mf_sha = sha256_json(mf)
+
+    # P1-04a: Chamada direta com manifest_sha256 errado falha fechado dentro da autoridade
+    with pytest.raises(IntegrityError, match="MANIFEST_SHA256_MISMATCH_IN_AUTHORITY"):
+        anc.commit_recovery_outcome(src_p, r_p, mf, "00" * 32)
+
+    # P1-04b: Chamada direta com manifest estruturalmente inválido falha via validate_manifest_v0616
+    bad_mf = copy.deepcopy(mf)
+    bad_mf["verified_by_recovery_procedure"] = False
+    with pytest.raises(IntegrityError, match="MANIFEST_VERIFICATION_FLAGS_MUST_BE_TRUE"):
+        anc.commit_recovery_outcome(src_p, r_p, bad_mf, sha256_json(bad_mf))
+
+    # P1-04c: Controle positivo — reentrada idempotente com vinculação integral retorna entrada existente
+    idemp = anc.commit_recovery_outcome(src_p, r_p, mf, mf_sha)
+    assert idemp["ledger_id"] == "led-p104-rec"
+    assert idemp["status"] == "PENDING"
+
+    # P1-04d: Reentrada idempotente com ledger_id divergente na âncora -> falha fechado!
+    saved_anc = open(anc_p, "rb").read()
+    doc = anc.load_verified_unlocked()
+    rec_key = anc._canon_key(r_p)
+    src_key = anc._canon_key(src_p)
+
+    tampered_lid = copy.deepcopy(doc["entries"])
+    tampered_lid[rec_key]["ledger_id"] = "led-other-id"
+    write_atomic_replace(
+        anc_p, canonical_bytes(anc._sign_registry_doc(doc["registry_epoch"] + 1, tampered_lid))
+    )
+    with pytest.raises(IntegrityError, match="IDEMPOTENT_RECOVERY_BINDING_MISMATCH"):
+        anc.commit_recovery_outcome(src_p, r_p, mf, mf_sha)
+
+    # P1-04e: Reentrada idempotente com origem NÃO QUARANTINED_SUPERSEDED -> falha fechado!
+    tampered_src = copy.deepcopy(doc["entries"])
+    tampered_src[src_key]["status"] = "REGISTERED_CLEAN"
+    write_atomic_replace(
+        anc_p, canonical_bytes(anc._sign_registry_doc(doc["registry_epoch"] + 1, tampered_src))
+    )
+    with pytest.raises(IntegrityError, match="IDEMPOTENT_RECOVERY_BINDING_MISMATCH"):
+        anc.commit_recovery_outcome(src_p, r_p, mf, mf_sha)
+
+    write_atomic_replace(anc_p, saved_anc)
+
+    # P1-05: Variantes fechadas de QUARANTINED_SUPERSEDED
+    clean_q_entry = anc.get_entry(src_p)
+    assert clean_q_entry is not None
+    assert clean_q_entry["status"] == "QUARANTINED_SUPERSEDED"
+    validate_anchor_entry_v0616(clean_q_entry, src_key)
+    assert (
+        classify_quarantined_superseded_variant_v0617(clean_q_entry, src_key)
+        == "REGISTERED_CLEAN_ORIGIN"
+    )
+
+    # Variante 2 válida (origem recuperada APPROVED -> QUARANTINED_SUPERSEDED)
+    LedgerV0616(r_p, anc).resume_from_recovery(signers["approver"], True)
+    write_append_fsync(r_p, b'{"corrupt_again')
+    quarantine_and_recover_segment(r_p, r_p + ".q2", r_p + ".rec2", anc)
+    rec_q_entry = anc.get_entry(r_p)
+    assert rec_q_entry is not None
+    assert rec_q_entry["status"] == "QUARANTINED_SUPERSEDED"
+    validate_anchor_entry_v0616(rec_q_entry, rec_key)
+    assert classify_quarantined_superseded_variant_v0617(rec_q_entry, rec_key) == "RECOVERED_ORIGIN"
+
+    # Híbrido inválido 1: origem REGISTERED_CLEAN com approval_digest não-nulo
+    hybrid_clean_with_ap = copy.deepcopy(clean_q_entry)
+    hybrid_clean_with_ap["approval_digest"] = "11" * 32
+    with pytest.raises(
+        IntegrityError, match="FORBIDDEN_APPROVAL_DIGEST_ON_CLEAN_ORIGIN_QUARANTINED"
+    ):
+        validate_anchor_entry_v0616(hybrid_clean_with_ap, src_key)
+
+    # Híbrido inválido 2: campos de recuperação parcialmente preenchidos
+    hybrid_partial = copy.deepcopy(clean_q_entry)
+    hybrid_partial["recovery_op_id"] = "recop-hybrid-01"
+    with pytest.raises(IntegrityError, match="HYBRID_QUARANTINED_SUPERSEDED_FIELDS"):
+        validate_anchor_entry_v0616(hybrid_partial, src_key)
+
+    # Híbrido inválido 3: origem recuperada com expected_original_path relativo
+    hybrid_bad_path = copy.deepcopy(rec_q_entry)
+    hybrid_bad_path["expected_original_path"] = "relative/path.jsonl"
+    with pytest.raises(IntegrityError, match="INVALID_EXPECTED_PATH_ON_QUARANTINED"):
+        validate_anchor_entry_v0616(hybrid_bad_path, rec_key)
+
+
+def test_h180_approved_resume_validates_residual_approval_op_before_unlink(tmp_path: Path) -> None:
+    """P1-07: resume_from_recovery (ramo A) valida .approval_op.json residual antes de chamar unlink_and_sync."""
+    from arkhe_runtime.ledger_v0616 import (
+        APPROVAL_OP_KEYS,
+        approval_op_journal_path,
+        validate_approval_op_v0617,
+    )
+
+    signers, ts = _build_signers_and_trust_store()
+    root = str(tmp_path)
+    anc_p = os.path.join(root, "anchor_registry.json")
+    anc = AnchorAuthorityService(anc_p, ts, authority_signer=signers["anchor"], allowed_root=root)
+    anc.initialize_empty_registry()
+
+    src_p = os.path.join(root, "p107_src.jsonl")
+    register_new_ledger(src_p, anc, ledger_id="led-p107-src")
+    LedgerV0616(src_p, anc).transition(
+        "c1", "H-180", "CREATE", "INIT", signer=signers["orchestrator"]
+    )
+    write_append_fsync(src_p, b'{"corrupt')
+
+    q_p, r_p = src_p + ".q", src_p + ".rec"
+    quarantine_and_recover_segment(src_p, q_p, r_p, anc)
+
+    rec_led = LedgerV0616(r_p, anc)
+    # Crash AFTER_ANCHOR_APPROVED: âncora está APPROVED e .approval_op.json residual permanece em disco
+    with pytest.raises(FaultInjectedError):
+        rec_led.resume_from_recovery(signers["approver"], True, fault_at="AFTER_ANCHOR_APPROVED")
+
+    ap_op_p = approval_op_journal_path(r_p)
+    assert os.path.isfile(ap_op_p)
+    saved_ap_op_bytes = open(ap_op_p, "rb").read()
+    valid_ap_op = json.loads(saved_ap_op_bytes.decode("utf-8"))
+    assert set(valid_ap_op.keys()) == APPROVAL_OP_KEYS
+    validate_approval_op_v0617(valid_ap_op)
+
+    # 1. JSON corrompido -> falha fechado e NÃO remove .approval_op.json
+    write_atomic_replace(ap_op_p, b"{corrupt-approval-op")
+    with pytest.raises(IntegrityError, match="APPROVAL_OP_CORRUPT_FAIL_CLOSED"):
+        rec_led.resume_from_recovery(signers["approver"], True)
+    assert os.path.lexists(ap_op_p)
+
+    # 2. Chave extra no schema fechado -> falha fechado e NÃO remove .approval_op.json
+    write_atomic_replace(ap_op_p, canonical_bytes({**valid_ap_op, "extra_field": 1}))
+    with pytest.raises(IntegrityError, match="APPROVAL_OP_CORRUPT_FAIL_CLOSED"):
+        rec_led.resume_from_recovery(signers["approver"], True)
+    assert os.path.lexists(ap_op_p)
+
+    # 3. approval_digest divergente -> falha fechado e NÃO remove .approval_op.json
+    write_atomic_replace(ap_op_p, canonical_bytes({**valid_ap_op, "approval_digest": "ff" * 32}))
+    with pytest.raises(IntegrityError, match="RESIDUAL_APPROVAL_OP_BINDING_MISMATCH"):
+        rec_led.resume_from_recovery(signers["approver"], True)
+    assert os.path.lexists(ap_op_p)
+
+    # 4. manifest_sha256 divergente -> falha fechado e NÃO remove .approval_op.json
+    write_atomic_replace(ap_op_p, canonical_bytes({**valid_ap_op, "manifest_sha256": "ee" * 32}))
+    with pytest.raises(IntegrityError, match="RESIDUAL_APPROVAL_OP_BINDING_MISMATCH"):
+        rec_led.resume_from_recovery(signers["approver"], True)
+    assert os.path.lexists(ap_op_p)
+
+    # 5. Symlink em .approval_op.json -> falha fechado e NÃO remove o symlink
+    decoy = os.path.join(root, "decoy_ap_op.json")
+    write_atomic_replace(decoy, saved_ap_op_bytes)
+    os.unlink(ap_op_p)
+    os.symlink(decoy, ap_op_p)
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        rec_led.resume_from_recovery(signers["approver"], True)
+    assert os.path.islink(ap_op_p)
+    os.unlink(ap_op_p)
+
+    # 6. Controle positivo: restaurar .approval_op.json válido -> ramo A conclui e remove o journal
+    write_atomic_replace(ap_op_p, saved_ap_op_bytes)
+    res = rec_led.resume_from_recovery(signers["approver"], True)
+    assert res["status"] == "IDEMPOTENT_RESUME_COMPLETED"
+    assert not os.path.exists(ap_op_p)
+    assert rec_led.verify_ledger_integrity()["verified"] is True
 
 
 def test_h181_verify_integrity_read_only_vs_writable_state_separation(tmp_path: Path) -> None:
