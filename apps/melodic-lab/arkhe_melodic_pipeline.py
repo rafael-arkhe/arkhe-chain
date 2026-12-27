@@ -561,39 +561,41 @@ def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | N
 
     url = f"{base_url}/track/isrc:{normalized_isrc}"
     try:
-        resp = LIMITER.retry(
-            lambda: requests.get(
-                url,
-                timeout=CONFIG["http_timeout"],
-                allow_redirects=False,
-                stream=True,
-            ),
-            "deezer",
-        )
-        try:
-            status_code = getattr(resp, "status_code", 200)
-            if 300 <= status_code < 400:
-                raise ValueError(
-                    f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
-                )
-            if status_code < 200 or status_code >= 400:
-                raise ValueError(f"Status HTTP inválido do Deezer: {status_code}")
-
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > MAX_DEEZER_RESPONSE_BYTES:
+        with requests.Session() as session:
+            session.trust_env = False
+            resp = LIMITER.retry(
+                lambda: session.get(
+                    url,
+                    timeout=CONFIG["http_timeout"],
+                    allow_redirects=False,
+                    stream=True,
+                ),
+                "deezer",
+            )
+            try:
+                status_code = getattr(resp, "status_code", 200)
+                if 300 <= status_code < 400:
                     raise ValueError(
-                        f"Resposta Deezer excedeu o limite de {MAX_DEEZER_RESPONSE_BYTES} bytes"
+                        f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
                     )
-                chunks.append(chunk)
-            data = _loads_strict_json(b"".join(chunks).decode("utf-8"))
-        finally:
-            if hasattr(resp, "close"):
-                resp.close()
+                if status_code < 200 or status_code >= 400:
+                    raise ValueError(f"Status HTTP inválido do Deezer: {status_code}")
+
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_DEEZER_RESPONSE_BYTES:
+                        raise ValueError(
+                            f"Resposta Deezer excedeu o limite de {MAX_DEEZER_RESPONSE_BYTES} bytes"
+                        )
+                    chunks.append(chunk)
+                data = _loads_strict_json(b"".join(chunks).decode("utf-8"))
+            finally:
+                if hasattr(resp, "close"):
+                    resp.close()
     except Exception as e:
         log.warning("Deezer falhou para %s: %s", normalized_isrc, e)
         return None
@@ -766,42 +768,44 @@ def acrcloud_identify(
         data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         base_url = _validate_acrcloud_host(CONFIG["acrcloud_host"])
-        resp = LIMITER.retry(
-            lambda: requests.post(
-                f"{base_url}/v1/identify",
-                headers=headers,
-                files=files,
-                data=data,
-                timeout=CONFIG["http_timeout"],
-                allow_redirects=False,
-                stream=True,
-            ),
-            "acrcloud",
-        )
-        try:
-            status_code = getattr(resp, "status_code", 200)
-            if 300 <= status_code < 400:
-                raise ValueError(
-                    f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
-                )
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > MAX_ACRCLOUD_RESPONSE_BYTES:
+        with requests.Session() as session:
+            session.trust_env = False
+            resp = LIMITER.retry(
+                lambda: session.post(
+                    f"{base_url}/v1/identify",
+                    headers=headers,
+                    files=files,
+                    data=data,
+                    timeout=CONFIG["http_timeout"],
+                    allow_redirects=False,
+                    stream=True,
+                ),
+                "acrcloud",
+            )
+            try:
+                status_code = getattr(resp, "status_code", 200)
+                if 300 <= status_code < 400:
                     raise ValueError(
-                        f"Resposta ACRCloud excedeu o limite de {MAX_ACRCLOUD_RESPONSE_BYTES} bytes"
+                        f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
                     )
-                chunks.append(chunk)
-            parsed = _loads_strict_json(b"".join(chunks).decode("utf-8"))
-            if not isinstance(parsed, dict):
-                raise ValueError("Resposta ACRCloud inválida: esperado objeto JSON (dict)")
-            return parsed
-        finally:
-            if hasattr(resp, "close"):
-                resp.close()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_ACRCLOUD_RESPONSE_BYTES:
+                        raise ValueError(
+                            f"Resposta ACRCloud excedeu o limite de {MAX_ACRCLOUD_RESPONSE_BYTES} bytes"
+                        )
+                    chunks.append(chunk)
+                parsed = _loads_strict_json(b"".join(chunks).decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("Resposta ACRCloud inválida: esperado objeto JSON (dict)")
+                return parsed
+            finally:
+                if hasattr(resp, "close"):
+                    resp.close()
 
     # Autenticação via OpenAPI Bearer Token (JWT) quando SDK não está disponível
     if CONFIG.get("acrcloud_token") and not CONFIG.get("acrcloud_access_key"):

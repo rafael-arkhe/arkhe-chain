@@ -1214,6 +1214,11 @@ const VALID_PERSONA_FOCUS_STATES: ReadonlySet<string> = new Set(
   PERSONA_FOCUS_STATE_ENTRIES.map(([state]) => state),
 );
 
+const VALID_DEEP_LINK_STATES: ReadonlySet<string> = new Set([
+  ...VALID_PERSONA_FOCUS_STATES,
+  'submitted',
+]);
+
 const MAX_EXECUTIVE_FOCUS_DEPARTMENTS = 6;
 
 function normalizeCoreUrl(coreUrl: string): string {
@@ -1232,7 +1237,7 @@ export function buildDocumentsDeepLink(
 
   const params = new URLSearchParams();
   const normalizedState = typeof filter.state === 'string' ? filter.state.trim() : '';
-  if (normalizedState && VALID_PERSONA_FOCUS_STATES.has(normalizedState)) {
+  if (normalizedState && VALID_DEEP_LINK_STATES.has(normalizedState)) {
     params.set('state', normalizedState);
   }
 
@@ -1243,6 +1248,98 @@ export function buildDocumentsDeepLink(
 
   const query = params.toString();
   return query ? `${basePath}?${query}` : basePath;
+}
+
+export type EnterpriseMetricKey = 'pending' | 'published' | 'documents';
+
+export type EnterpriseMetricCountsLike = {
+  readonly pending?: number | null;
+  readonly published?: number | null;
+  readonly documents?: number | null;
+};
+
+export type EnterpriseMetricCard = {
+  readonly key: EnterpriseMetricKey;
+  readonly label: string;
+  readonly value: number | null;
+  readonly displayValue: string;
+  readonly href: string;
+  readonly ariaLabel: string;
+};
+
+const ENTERPRISE_METRIC_SLOTS: ReadonlyArray<{
+  readonly key: EnterpriseMetricKey;
+  readonly fallbackLabel: string;
+  readonly filter?: DocumentsDeepLinkFilter;
+  readonly ariaAction: string;
+}> = [
+  {
+    key: 'pending',
+    fallbackLabel: 'Pendências de revisão',
+    filter: { state: 'submitted' },
+    ariaAction: 'Abrir documentos pendentes de revisão',
+  },
+  {
+    key: 'published',
+    fallbackLabel: 'Documentos publicados',
+    filter: { state: 'published' },
+    ariaAction: 'Abrir documentos publicados',
+  },
+  {
+    key: 'documents',
+    fallbackLabel: 'Total de documentos',
+    ariaAction: 'Abrir biblioteca completa de documentos',
+  },
+];
+
+function resolveSafeMetricCoreUrl(coreUrl?: string | null): string {
+  const resolved = resolveEnterpriseCoreUrl({ core: coreUrl });
+  return /^https?:\/\/.+/i.test(resolved) ? resolved : DEFAULT_ENTERPRISE_CORE_URL;
+}
+
+export function buildEnterpriseMetricCards(
+  widgets: readonly string[] | null | undefined,
+  counts: EnterpriseMetricCountsLike | null | undefined,
+  coreUrl?: string | null,
+): EnterpriseMetricCard[] {
+  if (!Array.isArray(widgets) || widgets.length === 0) {
+    return [];
+  }
+
+  const safeCoreUrl = resolveSafeMetricCoreUrl(coreUrl);
+  const count = Math.min(widgets.length, ENTERPRISE_METRIC_SLOTS.length);
+  const cards: EnterpriseMetricCard[] = [];
+
+  for (let index = 0; index < count; index += 1) {
+    const slot = ENTERPRISE_METRIC_SLOTS[index];
+    const rawLabel = widgets[index];
+    const label =
+      typeof rawLabel === 'string' && rawLabel.trim().length > 0
+        ? rawLabel.trim()
+        : slot.fallbackLabel;
+    const rawValue = counts?.[slot.key];
+    const value =
+      typeof rawValue === 'number' && Number.isFinite(rawValue) && rawValue >= 0
+        ? rawValue
+        : null;
+    const displayValue = value !== null ? String(value) : '—';
+    const href = buildDocumentsDeepLink(safeCoreUrl, slot.filter);
+    const ariaLabel =
+      value !== null
+        ? `${label}: ${displayValue}. ${slot.ariaAction}`
+        : `${label}: indisponível. ${slot.ariaAction}`;
+
+    cards.push({
+      key: slot.key,
+      label,
+      value,
+      displayValue,
+      href,
+      ariaLabel,
+    });
+  }
+
+  return cards;
 }
 
 export function buildFinanceFocusRows(
