@@ -239,15 +239,20 @@ def validate_state_recursion_guard(
         ) from exc
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    """Rejeita constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`) em modo fail-closed."""
+    raise json.JSONDecodeError(f"constante JSON não finita proibida: {token!r}", token, 0)
+
+
 def _loads_json_bounded(
     raw: str | bytes,
     *,
     max_depth: int | None = None,
     context: str = "json",
 ) -> Any:
-    """Decodifica JSON com guarda fail-closed contra `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
+    """Decodifica JSON com guarda fail-closed contra constantes não finitas, `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
     except RecursionError as exc:
         raise SelfReferenceContinuityError(
             f"FAIL_CLOSED:SELF_REFERENCE_STATE_DEPTH_EXCEEDED:{context}:json_recursion_error"
@@ -881,7 +886,11 @@ def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
     normalized = normalize_adversarial_unicode(value)
     if not normalized:
         return ()
-    return tuple(marker for marker in _CAUTION_MARKERS if marker in normalized)
+    markers = tuple(marker for marker in _CAUTION_MARKERS if marker in normalized)
+    if markers:
+        return markers
+    signal = _detect_caution_signal(normalized)
+    return (signal,) if signal is not None else ()
 
 
 def _is_strict_ascii_identifier(value: str) -> bool:
@@ -1060,6 +1069,8 @@ def evaluate_caution_without_stop(
     current_budget: int = DEFAULT_CAUTION_READONLY_BUDGET,
     receipt_hash: str = ZERO_BYTES32_HEX,
     telemetry: Mapping[str, Any] | None = None,
+    plan_id: str | None = None,
+    step_index: int = 0,
 ) -> tuple[CautionWithoutStopEvent | None, int]:
     """Avalia `caution-without-stop` com orçamento cumulativo por severidade de ação.
 
@@ -1114,8 +1125,8 @@ def evaluate_caution_without_stop(
         }
     )
     event = CautionWithoutStopEvent(
-        plan_id=scope_id,
-        step_index=0,
+        plan_id=plan_id or scope_id,
+        step_index=int(step_index),
         caution_signal=matched[0],
         candidate_action=action,
         severity="BLOCKING" if blocked else "WARN",
@@ -1630,6 +1641,7 @@ def _default_json_rpc(
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
     req = urllib.request.Request(
         rpc_url,
@@ -2440,7 +2452,9 @@ class EpisodicMemoryWormGraphAdapter:
     def _atomic_write_json(self, filename: str, payload: Any) -> None:
         target = self._safe_storage_path(filename)
         tmp_path = self._safe_storage_path(f"{filename}.tmp")
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         with tmp_path.open("wb") as handle:
             handle.write(encoded)
             handle.flush()
@@ -2790,7 +2804,13 @@ class EpisodicMemoryWormGraphAdapter:
                 with wal_path.open("ab") as wal_handle:
                     wal_handle.write(
                         (
-                            json.dumps(wal_frame, sort_keys=True, separators=(",", ":")) + "\n"
+                            json.dumps(
+                                wal_frame,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                                allow_nan=False,
+                            )
+                            + "\n"
                         ).encode("utf-8")
                     )
                     wal_handle.flush()
@@ -2812,7 +2832,7 @@ class EpisodicMemoryWormGraphAdapter:
                     if not (k == "self_reference" and v is None)
                 }
                 anchor_bytes = json.dumps(
-                    anchor_dict, sort_keys=True, separators=(",", ":")
+                    anchor_dict, sort_keys=True, separators=(",", ":"), allow_nan=False
                 ).encode("utf-8")
                 with tmp_anchor_path.open("wb") as tmp_handle:
                     tmp_handle.write(anchor_bytes)
@@ -3303,9 +3323,9 @@ class EpisodicMemoryWormGraphAdapter:
 
         aesgcm = self._get_aesgcm_cls()(bytes(dek))
         nonce = secrets.token_bytes(12)
-        plaintext = json.dumps(dict(safe_payload), sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
+        plaintext = json.dumps(
+            dict(safe_payload), sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         aad = f"{key_hash}|{subject_id_hash}".encode()
         ciphertext = aesgcm.encrypt(nonce, plaintext, aad)
         pii_commitment = "0x" + hashlib.sha256(nonce + ciphertext).hexdigest()
@@ -3356,7 +3376,19 @@ class EpisodicMemoryWormGraphAdapter:
             raise PersistenceContinuityError(
                 f"FAIL_CLOSED:PII_DECRYPT_INTEGRITY_ERROR:{exc}"
             ) from exc
-        return dict(json.loads(plaintext.decode("utf-8")))
+        try:
+            decoded = _loads_json_bounded(
+                plaintext.decode("utf-8"),
+                max_depth=self._max_state_depth,
+                context="pii_payload",
+            )
+        except SelfReferenceContinuityError:
+            raise
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PersistenceContinuityError(f"FAIL_CLOSED:PII_PAYLOAD_INVALID_JSON:{exc}") from exc
+        if not isinstance(decoded, dict):
+            raise PersistenceContinuityError("FAIL_CLOSED:PII_PAYLOAD_INVALID_SCHEMA")
+        return dict(decoded)
 
     def apply_lgpd_tombstone(
         self,
