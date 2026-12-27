@@ -6,13 +6,15 @@ use governance_sidecar::{
 };
 use rand::rngs::OsRng;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 const DEFAULT_METRICS_ADDR: &str = "127.0.0.1:9105";
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SidecarFileConfig {
     socket_path: Option<PathBuf>,
     metrics_addr: Option<SocketAddr>,
@@ -45,6 +47,47 @@ struct SidecarFileConfig {
 
 fn default_lease_ttl() -> u64 {
     60
+}
+
+/// Valida que todas as chaves de um mapa de identidades estejam na forma canônica
+/// Unicode NFC e não colidam após normalização NFC (política fail-closed AACA F0.1).
+///
+/// Complexidade: tempo linear `O(L_k)` no comprimento total das chaves e espaço `O(K)`
+/// para o conjunto de chaves normalizadas.
+fn validate_nfc_key_map(map: &HashMap<String, String>, field_name: &str) -> Result<(), String> {
+    let mut seen_nfc = HashSet::with_capacity(map.len());
+    for key in map.keys() {
+        let normalized: String = key.nfc().collect();
+        if !seen_nfc.insert(normalized) {
+            return Err(format!(
+                "FAIL_CLOSED: colisão Unicode NFC detectada em '{field_name}' para a chave '{key}'"
+            ));
+        }
+    }
+    for key in map.keys() {
+        if !is_nfc(key) {
+            return Err(format!(
+                "FAIL_CLOSED: chave fora da forma canônica Unicode NFC em '{field_name}': '{key}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Desserializa e valida a configuração JSON do `governance-sidecar` sob contrato
+/// estrito **AACA F0.1** (*fail-closed*):
+/// - rejeita campos desconhecidos (`#[serde(deny_unknown_fields)]`),
+/// - rejeita chaves JSON duplicadas na raiz e em objetos aninhados
+///   (`arkhe_core::from_strict_json_slice`),
+/// - rejeita colisões Unicode NFC e chaves fora da forma canônica NFC em
+///   `validators` e `human_operators`.
+#[allow(dead_code)]
+fn parse_sidecar_file_config(raw: &[u8]) -> Result<SidecarFileConfig, String> {
+    let cfg: SidecarFileConfig = arkhe_core::from_strict_json_slice(raw)
+        .map_err(|e| format!("FAIL_CLOSED: configuração JSON inválida: {e}"))?;
+    validate_nfc_key_map(&cfg.validators, "validators")?;
+    validate_nfc_key_map(&cfg.human_operators, "human_operators")?;
+    Ok(cfg)
 }
 
 fn parse_key_map(map: &HashMap<String, String>) -> Result<HashMap<String, VerifyingKey>, String> {
