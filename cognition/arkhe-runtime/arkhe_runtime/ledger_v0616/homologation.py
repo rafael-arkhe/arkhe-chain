@@ -2850,6 +2850,21 @@ def _adversarial_report_to_g11_evidence(
     )
 
 
+def _require_cli_commit_sha_match(
+    *,
+    artifact_kind: str,
+    artifact_commit_sha: str,
+    expected_commit_sha: str,
+    artifact_path: str,
+) -> None:
+    if artifact_commit_sha != expected_commit_sha:
+        raise IntegrityError(
+            f"{HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH} "
+            f"(artifact={artifact_kind}, expected={expected_commit_sha!r}, "
+            f"got={artifact_commit_sha!r}, path={artifact_path!r})"
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI reproduzível para consolidar artefatos locais na matriz ``G0–G12``.
 
@@ -2950,9 +2965,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 adversarial_path = full_path
             elif schema == BENCHMARK_K1_K24_SCHEMA and benchmark_report is None:
                 benchmark_report = BenchmarkK1K24Report.from_dict(doc)
+                _require_cli_commit_sha_match(
+                    artifact_kind="benchmark_k1_k24",
+                    artifact_commit_sha=benchmark_report.commit_sha,
+                    expected_commit_sha=args.commit_sha,
+                    artifact_path=full_path,
+                )
                 benchmark_path = full_path
             elif schema == PLATFORM_NATIVE_PROBE_SCHEMA:
                 probe = PlatformNativeProbeResult.from_dict(doc)
+                _require_cli_commit_sha_match(
+                    artifact_kind="platform_j1_j12",
+                    artifact_commit_sha=probe.commit_sha,
+                    expected_commit_sha=args.commit_sha,
+                    artifact_path=full_path,
+                )
                 if probe.probe_sha256 not in seen_probe_shas:
                     seen_probe_shas.add(probe.probe_sha256)
                     platform_probes.append(probe)
@@ -2973,11 +3000,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.benchmarks_k1_k24 is not None:
         bench_file = _resolve_artifact_file(args.benchmarks_k1_k24, BENCHMARK_K1_K24_SCHEMA)
         benchmark_report = BenchmarkK1K24Report.from_dict(_read_strict_json_object(bench_file))
+        _require_cli_commit_sha_match(
+            artifact_kind="benchmark_k1_k24",
+            artifact_commit_sha=benchmark_report.commit_sha,
+            expected_commit_sha=args.commit_sha,
+            artifact_path=bench_file,
+        )
         benchmark_path = bench_file
 
     for raw_probe in args.platform_j1_j12 or ():
         probe_file = _resolve_artifact_file(raw_probe, PLATFORM_NATIVE_PROBE_SCHEMA)
         probe = PlatformNativeProbeResult.from_dict(_read_strict_json_object(probe_file))
+        _require_cli_commit_sha_match(
+            artifact_kind="platform_j1_j12",
+            artifact_commit_sha=probe.commit_sha,
+            expected_commit_sha=args.commit_sha,
+            artifact_path=probe_file,
+        )
         if probe.probe_sha256 not in seen_probe_shas:
             seen_probe_shas.add(probe.probe_sha256)
             platform_probes.append(probe)

@@ -67,6 +67,7 @@ from arkhe_runtime.ledger_v0616.homologation import (
     CHECKLIST_CATALOG,
     G12_APPROVAL_SIGN_DOMAIN,
     GATE_CATALOG,
+    HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH,
     MANIFEST_CATALOG,
     MANIFEST_ITEM_IDS,
     NETWORK_FS_SUPPORT_STATUS,
@@ -1659,3 +1660,115 @@ def test_homologation_cli_main_consolidates_real_artifacts_and_writes_valid_mani
                 str(tmp_path / "homologation_out_fail"),
             ]
         )
+
+
+def test_homologation_cli_main_rejects_cross_commit_benchmark_and_probe_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: homologation.main() rejeita artefatos cross-commit antes de evaluate_homologation_matrix()."""
+    other_commit_sha = "1" * 40
+
+    bench_report = run_benchmarks_k1_k24(
+        str(tmp_path / "work_bench_other"),
+        commit_sha=other_commit_sha,
+        verifier_id="cli-cross-commit-bench",
+    )
+    bench_dir = tmp_path / "bench_artifacts"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    bench_file = bench_dir / "benchmarks_k1_k24_report.json"
+    write_atomic_replace(str(bench_file), canonical_bytes(bench_report.to_dict()))
+    write_v0617_sha256_manifest(str(bench_dir))
+
+    probe_overlay = collect_native_platform_j_evidence(
+        str(tmp_path / "work_probe_other"),
+        commit_sha=other_commit_sha,
+        verifier_id="cli-cross-commit-probe",
+        fs_type_detector=lambda _p: "overlay",
+    )
+    probe_dir = tmp_path / "probe_artifacts"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_file = probe_dir / "platform_j1_j12_probe.json"
+    write_atomic_replace(str(probe_file), canonical_bytes(probe_overlay.to_dict()))
+    write_v0617_sha256_manifest(str(probe_dir))
+
+    def _forbid_matrix_eval(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError(
+            "evaluate_homologation_matrix não deve ser chamado quando há mismatch de commit_sha na CLI"
+        )
+
+    monkeypatch.setattr(hom_mod, "evaluate_homologation_matrix", _forbid_matrix_eval)
+
+    # 1. BenchmarkK1K24Report cross-commit via --artifacts-dir falha fechado
+    out_bench_dir = tmp_path / "out_bench_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(bench_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_bench_dir),
+            ]
+        )
+    assert not (out_bench_dir / "homologation_matrix_report.json").exists()
+
+    # 2. BenchmarkK1K24Report cross-commit via --benchmarks-k1-k24 falha fechado
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--benchmarks-k1-k24",
+                str(bench_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_bench_flag"),
+            ]
+        )
+
+    # 3. PlatformNativeProbeResult cross-commit via --artifacts-dir falha fechado
+    out_probe_dir = tmp_path / "out_probe_dir"
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--artifacts-dir",
+                str(probe_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(out_probe_dir),
+            ]
+        )
+    assert not (out_probe_dir / "homologation_matrix_report.json").exists()
+
+    # 4. PlatformNativeProbeResult cross-commit via --platform-j1-j12 falha fechado
+    with pytest.raises(IntegrityError, match=HOMOLOGATION_CLI_COMMIT_SHA_MISMATCH):
+        hom_mod.main(
+            [
+                "--platform-j1-j12",
+                str(probe_file),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--output-dir",
+                str(tmp_path / "out_probe_flag"),
+            ]
+        )
+
+    # 5. Controle positivo: mesmo commit_sha em --commit-sha e nos artefatos passa (rc=0)
+    monkeypatch.undo()
+    out_ok = tmp_path / "out_matching_commit"
+    rc = hom_mod.main(
+        [
+            "--benchmarks-k1-k24",
+            str(bench_file),
+            "--platform-j1-j12",
+            str(probe_file),
+            "--commit-sha",
+            other_commit_sha,
+            "--output-dir",
+            str(out_ok),
+        ]
+    )
+    assert rc == 0
+    assert (out_ok / "homologation_matrix_report.json").is_file()
