@@ -13,10 +13,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from arkhe_runtime import episodic_memory
 from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
 from arkhe_runtime.episodic_memory import (
     RETRACTION_PAYLOAD_DOMAIN,
     ZERO_BYTES32_HEX,
+    AnchoredReceipt,
     ContinuityReplayToken,
     EpisodicMemoryAdapter,
     EpisodicMemoryWormGraphAdapter,
@@ -25,6 +27,7 @@ from arkhe_runtime.episodic_memory import (
     SnapshotAnchor,
     compute_mmr_root,
     keccak256_hex,
+    verify_receipt_chain,
 )
 
 
@@ -2191,3 +2194,80 @@ def test_episodic_memory_hash_matches_softspace2_manifest() -> None:
             "Resselar o manifesto escopado executando:\n"
             f"  {reseal_cmd}"
         )
+
+
+def test_verify_receipt_chain_incremental_mmr_parity_and_subquadratic_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1: garante paridade MMR bit-a-bit, rejeição fail-closed e custo subquadrático.
+
+    Para `N=128` recibos, a verificação incremental `O(N log N)` executa `~448` chamadas a
+    `episodic_memory.keccak256`, enquanto a recomputação quadrática `O(N²)` executa `8.128`
+    chamadas e falha imediatamente no limite `< 1200`.
+    """
+    chain_len = 128
+    model_id = keccak256_hex(b"arkhe-softspace2-mmr-model")
+    chat_seed = keccak256_hex(b"arkhe-softspace2-mmr-seed")
+
+    receipt_hashes = [keccak256_hex(f"softspace2-receipt-{i}".encode()) for i in range(chain_len)]
+    prefix_roots = [compute_mmr_root(receipt_hashes[: i + 1]) for i in range(chain_len)]
+
+    chain: list[AnchoredReceipt] = []
+    parent_hash = ZERO_BYTES32_HEX
+    for idx, (receipt_hash, mmr_root) in enumerate(zip(receipt_hashes, prefix_roots, strict=True)):
+        chain.append(
+            AnchoredReceipt(
+                receipt_hash=receipt_hash,
+                parent_hash=parent_hash,
+                model_id=model_id,
+                chat_seed=chat_seed,
+                sequence=idx + 1,
+                mmr_root=mmr_root,
+            )
+        )
+        parent_hash = receipt_hash
+
+    # Contabiliza chamadas reais a `episodic_memory.keccak256` sem alterar o hash computado.
+    real_keccak256 = episodic_memory.keccak256
+    keccak_calls = 0
+
+    def counted_keccak256(data: bytes) -> bytes:
+        nonlocal keccak_calls
+        keccak_calls += 1
+        return real_keccak256(data)
+
+    monkeypatch.setattr(episodic_memory, "keccak256", counted_keccak256)
+
+    ok, errors = verify_receipt_chain(chain)
+    assert ok is True
+    assert errors == []
+    assert 0 < keccak_calls < 1200, (
+        f"verify_receipt_chain(N={chain_len}) excedeu o teto subquadrático: "
+        f"{keccak_calls} chamadas a keccak256 (esperado < 1200)"
+    )
+
+    # Confirma paridade bit-a-bit em cada prefixo contra `compute_mmr_root()` (incluindo cadeia vazia).
+    assert verify_receipt_chain([]) == (True, [])
+    for prefix_len in range(1, chain_len + 1):
+        assert chain[prefix_len - 1].mmr_root == compute_mmr_root(receipt_hashes[:prefix_len])
+
+    # Rejeição fail-closed quando `mmr_root`, `parent_hash` ou `sequence` é adulterado no meio.
+    mid = chain_len // 2
+
+    tampered_mmr = list(chain)
+    tampered_mmr[mid] = replace(chain[mid], mmr_root=keccak256_hex(b"mmr-root-adulterado"))
+    ok_mmr, errors_mmr = verify_receipt_chain(tampered_mmr)
+    assert ok_mmr is False
+    assert any("mmrRoot divergente" in err for err in errors_mmr)
+
+    tampered_parent = list(chain)
+    tampered_parent[mid] = replace(chain[mid], parent_hash=keccak256_hex(b"parent-adulterado"))
+    ok_parent, errors_parent = verify_receipt_chain(tampered_parent)
+    assert ok_parent is False
+    assert any("parentHash divergente" in err for err in errors_parent)
+
+    tampered_seq = list(chain)
+    tampered_seq[mid] = replace(chain[mid], sequence=chain[mid].sequence + 10)
+    ok_seq, errors_seq = verify_receipt_chain(tampered_seq)
+    assert ok_seq is False
+    assert any("sequência não monotônica" in err for err in errors_seq)

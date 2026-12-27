@@ -1558,29 +1558,52 @@ def triage_context_metadata(
     )
 
 
-def compute_mmr_root(receipt_hashes_hex: Sequence[str]) -> str:
-    """Recomputa a raiz MMR determinística idêntica a `WormGraphReceiptAnchor._appendMmrLeaf`."""
-    peaks: dict[int, bytes] = {}
-    max_height = 0
-    for leaf_index, receipt_hex in enumerate(receipt_hashes_hex):
-        node = bytes.fromhex(_normalize_hex32(receipt_hex)[2:])
+class _IncrementalMmrAccumulator:
+    """Acumulador incremental de picos MMR compatível com `WormGraphReceiptAnchor._appendMmrLeaf`.
+
+    Mantém apenas os `O(log N)` picos ativos indexados por altura `h ∈ [0, floor(log2 N)]`:
+    - `append()` executa `O(1)` amortizado em fusões binárias por paridade de `leaf_count`;
+    - `root_hex()` executa `O(log N)` no bagging dos picos em ordem decrescente de altura.
+    """
+
+    __slots__ = ("peaks", "max_height", "leaf_count")
+
+    def __init__(self) -> None:
+        self.peaks: dict[int, bytes] = {}
+        self.max_height: int = 0
+        self.leaf_count: int = 0
+
+    def append(self, receipt_hash_hex: str) -> None:
+        node = bytes.fromhex(_normalize_hex32(receipt_hash_hex)[2:])
         height = 0
-        idx = leaf_index
+        idx = self.leaf_count
         while (idx & 1) == 1:
-            left_peak = peaks.pop(height)
+            left_peak = self.peaks.pop(height)
             node = keccak256(left_peak + node)
             idx >>= 1
             height += 1
-        peaks[height] = node
-        if height > max_height:
-            max_height = height
+        self.peaks[height] = node
+        if height > self.max_height:
+            self.max_height = height
+        self.leaf_count += 1
 
-    root = b""
-    for h in range(max_height, -1, -1):
-        peak = peaks.get(h)
-        if peak is not None:
-            root = peak if not root else keccak256(root + peak)
-    return "0x" + (root.hex() if root else ("00" * 32))
+    def root_hex(self) -> str:
+        if self.leaf_count == 0:
+            return ZERO_BYTES32_HEX
+        root = b""
+        for h in range(self.max_height, -1, -1):
+            peak = self.peaks.get(h)
+            if peak is not None:
+                root = peak if not root else keccak256(root + peak)
+        return "0x" + (root.hex() if root else ("00" * 32))
+
+
+def compute_mmr_root(receipt_hashes_hex: Sequence[str]) -> str:
+    """Recomputa a raiz MMR determinística idêntica a `WormGraphReceiptAnchor._appendMmrLeaf`."""
+    accumulator = _IncrementalMmrAccumulator()
+    for receipt_hex in receipt_hashes_hex:
+        accumulator.append(receipt_hex)
+    return accumulator.root_hex()
 
 
 def decode_receipt_anchored_log(log: Mapping[str, Any]) -> AnchoredReceipt:
@@ -1630,7 +1653,7 @@ def verify_receipt_chain(receipts: Sequence[AnchoredReceipt]) -> tuple[bool, lis
     if not receipts:
         return True, errors
 
-    leaves: list[str] = []
+    mmr = _IncrementalMmrAccumulator()
     expected_parent = ZERO_BYTES32_HEX
 
     for index, receipt in enumerate(receipts):
@@ -1644,8 +1667,8 @@ def verify_receipt_chain(receipts: Sequence[AnchoredReceipt]) -> tuple[bool, lis
                 f"parentHash divergente na sequência {receipt.sequence}: "
                 f"esperado {expected_parent}, obtido {receipt.parent_hash}"
             )
-        leaves.append(receipt.receipt_hash)
-        expected_mmr = compute_mmr_root(leaves)
+        mmr.append(receipt.receipt_hash)
+        expected_mmr = mmr.root_hex()
         if receipt.mmr_root != expected_mmr:
             errors.append(
                 f"mmrRoot divergente na sequência {receipt.sequence}: "
