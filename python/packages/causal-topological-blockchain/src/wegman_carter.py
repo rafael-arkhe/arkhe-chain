@@ -81,11 +81,17 @@ def universal_hash_gf128(k_hash: bytes, message: bytes) -> bytes:
     A inclusão obrigatória do bloco de comprimento garante que mensagens
     de tamanhos distintos nunca produzam o mesmo polinômio.
     """
-    r = int.from_bytes(k_hash[:16], "big")
-    blocks = [message[i : i + 16] for i in range(0, len(message), 16)]
-    coeffs = [int.from_bytes(b.ljust(16, b"\x00"), "big") for b in blocks]
-    h = GF2_128.eval_poly(coeffs, r)
-    return h.to_bytes(16, "big")
+    if len(k_hash) < MAC_TAG_BYTES:
+        raise ValueError("k_hash deve ter pelo menos 16 bytes")
+    r = int.from_bytes(k_hash[:MAC_TAG_BYTES], "big")
+    h = 0
+    for i in range(0, len(message), MAC_TAG_BYTES):
+        block = message[i : i + MAC_TAG_BYTES].ljust(MAC_TAG_BYTES, b"\x00")
+        block_int = int.from_bytes(block, "big")
+        h = GF2_128.mul(h ^ block_int, r)
+    length_block = int.from_bytes((len(message) * 8).to_bytes(MAC_TAG_BYTES, "big"), "big")
+    h = GF2_128.mul(h ^ length_block, r)
+    return h.to_bytes(MAC_TAG_BYTES, "big")
 
 
 class WegmanCarterMAC:
@@ -133,7 +139,7 @@ class WegmanCarterMAC:
             return None
         k_hash, k_otp = material
         h = universal_hash_gf128(k_hash, message)
-        mac = bytes(a ^ b for a, b in zip(h[:32], k_otp[:32]))
+        mac = bytes(a ^ b for a, b in zip(h, k_otp[:MAC_TAG_BYTES], strict=True))
         self._sign_counter[key] = idx + 1
         return mac, idx
 
@@ -144,10 +150,12 @@ class WegmanCarterMAC:
         Verifica a tag MAC de 16 bytes usando a chave compartilhada entre (signer, peer).
         Rejeita explicitamente qualquer tag cujo tamanho seja diferente de 16 bytes.
         """
+        if len(mac) != MAC_TAG_BYTES:
+            return False
         material = self.get_key_material(signer_id, peer_id, key_idx)
         if material is None:
             return False
         k_hash, k_otp = material
         h = universal_hash_gf128(k_hash, message)
-        expected = bytes(a ^ b for a, b in zip(h[:32], k_otp[:32]))
+        expected = bytes(a ^ b for a, b in zip(h, k_otp[:MAC_TAG_BYTES], strict=True))
         return hmac.compare_digest(expected, mac)
