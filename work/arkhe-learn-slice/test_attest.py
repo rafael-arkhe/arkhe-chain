@@ -17,11 +17,15 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 import types
 import unittest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = Path(HERE).resolve().parents[1]
+CURRICULUM_PATH = REPO_ROOT / "docs" / "learning" / "AI-CURRICULUM-SDE.md"
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
@@ -100,10 +104,127 @@ def _install_pure_python_test_doubles() -> bool:
 
 HAS_REAL_BLAKE3 = _install_pure_python_test_doubles()
 
-import attest_progress as A  # noqa: E402
-from arkhe_native import MmrV2, verify_mmr_v2_inclusion  # noqa: E402
+_ATTEST_IMPORT_ERROR: ImportError | None = None
+try:
+    import attest_progress as A  # noqa: E402
+    from arkhe_native import MmrV2, verify_mmr_v2_inclusion  # noqa: E402
+except ImportError as exc:  # pragma: no cover - exercitado apenas fora do ambiente nativo
+    A = None  # type: ignore[assignment]
+    MmrV2 = None  # type: ignore[assignment]
+    verify_mmr_v2_inclusion = None  # type: ignore[assignment]
+    _ATTEST_IMPORT_ERROR = exc
+
+REQUIRED_INTERVALS = ("D+1", "D+3", "D+7", "D+21")
+EXPECTED_MODULES = tuple(f"{i:02d}" for i in range(1, 14))
+MODULE_HEADING_RE = re.compile(r"^###\s+Módulo\s+(\d{2})\b.*$", re.MULTILINE)
+CLAUSE_PATTERNS = {
+    "cadencia_espacada": re.compile(
+        r"^-\s+\*\*Cadência de repetição espaçada\b[^*]*:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "recordacao_ativa_erro_nomeado": re.compile(
+        r"^-\s+\*\*Recordação ativa por `erro_nomeado`:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "checkpoint_feynman": re.compile(
+        r"^-\s+\*\*Checkpoint Feynman:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "tensoes_paradoxos": re.compile(
+        r"^-\s+\*\*Tensões e paradoxos arquiteturais:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+}
 
 _passed, _failed = [], []
+
+
+def validate_curriculum_rubric(text: str) -> list[str]:
+    """Valida a seção operacional e as 4 cláusulas obrigatórias nos 13 módulos."""
+    errors: list[str] = []
+
+    if "## Protocolo operacional:" not in text:
+        errors.append("seção operacional ausente em AI-CURRICULUM-SDE.md")
+
+    header = text.split("## Os 13 módulos", 1)[0]
+    for interval in REQUIRED_INTERVALS:
+        if interval not in header:
+            errors.append(f"intervalo {interval} ausente na seção operacional")
+    if "`erro_nomeado`" not in header:
+        errors.append("protocolo de recordação ativa por `erro_nomeado` ausente no cabeçalho")
+    if "Checkpoint Feynman" not in header:
+        errors.append("schema de Checkpoint Feynman ausente no cabeçalho")
+    if "Rubrica de tensões e paradoxos arquiteturais" not in header:
+        errors.append("rubrica de tensões e paradoxos arquiteturais ausente no cabeçalho")
+
+    matches = list(MODULE_HEADING_RE.finditer(text))
+    found_modules = [m.group(1) for m in matches]
+    missing_modules = [mod for mod in EXPECTED_MODULES if mod not in found_modules]
+    if missing_modules:
+        errors.append(f"módulos sem checkpoint: {', '.join(missing_modules)}")
+    if len(found_modules) != len(set(found_modules)):
+        errors.append("módulos duplicados na seção de checkpoints")
+
+    for idx, match in enumerate(matches):
+        mod_id = match.group(1)
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        body = text[start:end]
+
+        for clause_name, pattern in CLAUSE_PATTERNS.items():
+            clause_match = pattern.search(body)
+            if not clause_match or len(clause_match.group(1).strip()) < 20:
+                errors.append(f"Módulo {mod_id}: cláusula '{clause_name}' ausente ou vazia")
+                continue
+            clause_text = clause_match.group(1)
+            if clause_name == "cadencia_espacada":
+                for interval in REQUIRED_INTERVALS:
+                    if interval not in clause_text:
+                        errors.append(
+                            f"Módulo {mod_id}: intervalo {interval} ausente na cadência espaçada"
+                        )
+            elif clause_name == "checkpoint_feynman":
+                if "contraexemplo" not in clause_text.lower():
+                    errors.append(
+                        f"Módulo {mod_id}: Checkpoint Feynman deve exigir contraexemplo concreto"
+                    )
+
+    return errors
+
+
+def test_curriculum_rubric(curriculum_path: Path = CURRICULUM_PATH) -> None:
+    """Teste consumidor fail-closed para as 4 cláusulas dos 13 módulos do currículo."""
+    text = curriculum_path.read_text(encoding="utf-8")
+    errors = validate_curriculum_rubric(text)
+    assert not errors, "Rubrica do currículo inválida:\n- " + "\n- ".join(errors)
+
+    # Casos negativos (fail-closed): remover qualquer cláusula, marco ou módulo deve falhar.
+    without_feynman = re.sub(
+        r"^-\s+\*\*Checkpoint Feynman:\*\*.*$",
+        "",
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    assert validate_curriculum_rubric(without_feynman), (
+        "validador deve falhar ao remover Checkpoint Feynman"
+    )
+
+    mod01_match = re.search(r"^###\s+Módulo\s+01\b", text, flags=re.MULTILINE)
+    assert mod01_match is not None
+    mod01_idx = mod01_match.start()
+    without_d21 = text[:mod01_idx] + re.sub(
+        r"(-\s+\*\*Cadência de repetição espaçada\b[^*]*:\*\*[^\n]*)",
+        lambda m: m.group(1).replace("D+21", "D+XX"),
+        text[mod01_idx:],
+        count=1,
+    )
+    assert validate_curriculum_rubric(without_d21), (
+        "validador deve falhar ao remover intervalo D+21"
+    )
+
+    without_mod13 = text.split("\n### Módulo 13", 1)[0]
+    assert validate_curriculum_rubric(without_mod13), "validador deve falhar ao remover o Módulo 13"
 
 
 def check(name, cond, detail=""):
@@ -112,6 +233,8 @@ def check(name, cond, detail=""):
 
 
 def build():
+    if _ATTEST_IMPORT_ERROR is not None:
+        raise _ATTEST_IMPORT_ERROR
     bank, fp = A.build_bank(os.path.join(HERE, "exercises", "exercises.json"))
     nodes, attempts, leaves = A.run_session(bank, fp, 48)
     tree = MmrV2()
@@ -334,6 +457,13 @@ def main():
     print("     agent_identity tem de ser publicado num log de transparencia")
     print("     no fim da sessao, por quem nao e o aluno.")
 
+    print("\nrubrica do curriculo (AI-CURRICULUM-SDE.md)")
+    try:
+        test_curriculum_rubric()
+        check("rubrica dos 13 modulos e 4 clausulas valida", True)
+    except AssertionError as exc:
+        check("rubrica dos 13 modulos e 4 clausulas valida", False, str(exc))
+
     print()
     print(f"{len(_passed)} passaram, {len(_failed)} falharam")
     for f in _failed:
@@ -431,6 +561,17 @@ class TestAttestProgress(unittest.TestCase):
         if HAS_REAL_BLAKE3:
             self.assertTrue(report["attempts_bijection_ok"])
 
+    def test_curriculum_rubric_passes(self):
+        test_curriculum_rubric()
+
 
 if __name__ == "__main__":
+    if "--only-curriculum" in sys.argv[1:]:
+        try:
+            test_curriculum_rubric()
+        except AssertionError as exc:
+            print(f"FAIL  test_curriculum_rubric  — {exc}", file=sys.stderr)
+            sys.exit(1)
+        print("PASS  test_curriculum_rubric  — 13 módulos e 4 cláusulas verificados")
+        sys.exit(0)
     sys.exit(main())
