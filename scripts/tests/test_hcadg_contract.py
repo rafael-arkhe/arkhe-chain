@@ -96,6 +96,20 @@ GROUP_I_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::"
     "test_group_i_scientific_rigor_and_repertoire_family_k_sync"
 )
+GROUNDING_SCOPE_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(15, 22))
+RECORD_INTEGRITY_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(22, 29))
+EPISTEMIC_BOUNDARY_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(57, 64))
+GROUP_III_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::test_group_iii_grounding_and_scope_invariants"
+)
+GROUP_IV_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::"
+    "test_group_iv_record_integrity_and_aaca_f01_hash_invariants"
+)
+GROUP_IX_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::"
+    "test_group_ix_epistemic_boundaries_and_promotion_invariants"
+)
 EXPECTED_FAMILY_K_REPERTOIRE_MAPPING: dict[str, tuple[str, ...]] = {
     "HF-01": ("H88",),
     "HF-03": ("H85",),
@@ -643,6 +657,30 @@ def validate_anti_anthropomorphism(record: dict[str, Any]) -> None:
                 "HCADG-I14 violado: registros da Família K devem declarar premissas/confiança "
                 "(hypothesis.assumptions) e limitações de evidência (source_evidence.evidence_limitations)"
             )
+
+
+def validate_group_iii_grounding(record: dict[str, Any]) -> None:
+    """Contrato fail-closed para os invariantes do Grupo III (HCADG-I15..I21)."""
+    raise NotImplementedError("validate_group_iii_grounding será implementado no commit 2")
+
+
+def compute_hcadg_record_canonical_sha256(record: dict[str, Any]) -> str:
+    """Contrato AACA-F0.1 (HCADG-I26): SHA-256 canônico em UTF-8/NFC/JCS/allow_nan=False."""
+    raise NotImplementedError("compute_hcadg_record_canonical_sha256 será implementado no commit 2")
+
+
+def validate_group_iv_record_integrity(
+    record: dict[str, Any],
+    *,
+    previous_records: list[dict[str, Any]] | None = None,
+) -> None:
+    """Contrato fail-closed para os invariantes do Grupo IV (HCADG-I22..I28)."""
+    raise NotImplementedError("validate_group_iv_record_integrity será implementado no commit 2")
+
+
+def validate_group_ix_epistemic_boundaries(record: dict[str, Any]) -> None:
+    """Contrato fail-closed para os invariantes do Grupo IX (HCADG-I57..I63)."""
+    raise NotImplementedError("validate_group_ix_epistemic_boundaries será implementado no commit 2")
 
 
 def validate_record_semantic(record: dict[str, Any], schema: dict[str, Any]) -> None:
