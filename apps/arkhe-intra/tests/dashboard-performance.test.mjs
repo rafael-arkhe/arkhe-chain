@@ -266,3 +266,56 @@ test('documentCounts queries use covering index documents_state_author_id', () =
     );
   }
 });
+
+test('retention and recovery queries use B-tree indexes without SCAN or USE TEMP B-TREE', () => {
+  const connection = db();
+  const cases = [
+    {
+      label: 'auth_login_history retention purge',
+      indexName: 'auth_login_history_logged_in_at',
+      sql: 'DELETE FROM auth_login_history WHERE logged_in_at < ?',
+      params: ['2026-01-01T00:00:00.000Z'],
+    },
+    {
+      label: 'account_actions retention purge',
+      indexName: 'account_actions_expires',
+      sql: 'DELETE FROM account_actions WHERE expires <= ?',
+      params: [Date.now()],
+    },
+    {
+      label: 'account_recovery_grants retention purge',
+      indexName: 'account_recovery_grants_expires',
+      sql: 'DELETE FROM account_recovery_grants WHERE expires <= ?',
+      params: [Date.now()],
+    },
+    {
+      label: 'account_recovery_requests pending lookup',
+      indexName: 'account_recovery_requests_pending',
+      sql: "SELECT id, target_id AS targetId, revision, public_key AS publicKey, status FROM account_recovery_requests WHERE status = 'pending'",
+      params: [],
+    },
+  ];
+
+  for (const { label, indexName, sql, params } of cases) {
+    const plan = connection
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map(row => row.detail)
+      .join('\n');
+    assert.equal(
+      /\bSCAN\b/.test(plan),
+      false,
+      `expected ${label} to avoid table SCAN, got:\n${plan}`,
+    );
+    assert.equal(
+      plan.includes('USE TEMP B-TREE'),
+      false,
+      `expected ${label} to avoid USE TEMP B-TREE, got:\n${plan}`,
+    );
+    assert.ok(
+      plan.includes(indexName),
+      `expected ${label} to use index ${indexName}, got:\n${plan}`,
+    );
+  }
+});
+

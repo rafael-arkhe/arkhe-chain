@@ -900,7 +900,34 @@ test('test_roleplay_observability_metrics_and_sqlite_indexes', async () => {
   assert.ok(receiptIndexes.includes('roleplay_n1_receipts_manifest'));
   assert.ok(receiptIndexes.includes('roleplay_n1_receipts_chain_seq'));
   assert.ok(receiptIndexes.includes('roleplay_n1_receipts_verdict_eligible'));
-  assert.ok(receiptIndexes.includes('roleplay_n1_receipts_candidate_issued'));
+  assert.ok(receiptIndexes.includes('roleplay_n1_receipts_candidate_issued_seq'));
+  assert.equal(
+    receiptIndexes.includes('roleplay_n1_receipts_candidate_issued'),
+    false,
+    'índice legado roleplay_n1_receipts_candidate_issued deve ser removido',
+  );
+
+  const latestByCandidatePlan = db()
+    .prepare(
+      'EXPLAIN QUERY PLAN SELECT manifest_id, value FROM roleplay_n1_receipts WHERE candidate_id=? ORDER BY issued_at DESC, chain_seq DESC LIMIT 1',
+    )
+    .all('cand-n1-obs')
+    .map(row => row.detail)
+    .join('\n');
+  assert.equal(
+    /\bSCAN\b/.test(latestByCandidatePlan),
+    false,
+    `consulta mais recente por candidate_id não deve executar SCAN:\n${latestByCandidatePlan}`,
+  );
+  assert.equal(
+    latestByCandidatePlan.includes('USE TEMP B-TREE'),
+    false,
+    `consulta mais recente por candidate_id não deve usar USE TEMP B-TREE:\n${latestByCandidatePlan}`,
+  );
+  assert.ok(
+    latestByCandidatePlan.includes('roleplay_n1_receipts_candidate_issued_seq'),
+    `consulta mais recente por candidate_id deve usar roleplay_n1_receipts_candidate_issued_seq:\n${latestByCandidatePlan}`,
+  );
 
   const directMetrics = getRoleplayMetrics();
   assert.equal(directMetrics.total, body.metrics.total);
