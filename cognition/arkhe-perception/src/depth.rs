@@ -159,12 +159,19 @@ pub struct DepthCloudSummary {
     pub valid_pixels: u32,
     pub invalid_pixels: u32,
     pub point_count: u32,
+    /// Distância euclidiana finita (em metros) até o ponto mais próximo da nuvem.
+    ///
+    /// Invariante de contrato: retorna sempre um valor finito; quando `point_count == 0`,
+    /// o valor canônico é `0.0` (nunca `+∞` nem `NaN`).
     pub nearest_point_m: f32,
     pub centroid_m: [f32; 3],
 }
 
 impl PointCloud3D {
     /// Constrói um resumo compacto e determinístico para publicação lock-free.
+    ///
+    /// Garante a invariante de finitude de [`DepthCloudSummary::nearest_point_m`],
+    /// retornando `0.0` quando `self.points.is_empty()` (`point_count == 0`).
     pub fn summary(&self) -> DepthCloudSummary {
         let mut nearest_m = f64::INFINITY;
         let mut sx = 0.0f64;
