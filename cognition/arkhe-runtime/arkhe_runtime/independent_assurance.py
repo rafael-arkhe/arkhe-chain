@@ -38,7 +38,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from arkhe_runtime.aaca_db_arch_contracts import (
@@ -4713,6 +4713,40 @@ def sign_blind_replication_attestation(
         evaluator_private_key_hex,
     )
     return BlindReplicationAttestation(**{**draft.__dict__, "signature_hex": signature_hex})
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
+    raise AssurancePreconditionError(
+        f"F6: constante JSON não finita rejeitada em modo fail-closed: {token!r}",
+        reason="non_finite_json_constant",
+    )
+
+
+def _reject_duplicate_or_nfc_colliding_keys(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    """Rejeita fail-closed chaves JSON duplicadas ou colisões após normalização Unicode NFC (F0.1)."""
+    result: dict[str, Any] = {}
+    seen_raw_keys: set[str] = set()
+    seen_nfc_keys: set[str] = set()
+    for key, value in pairs:
+        if key in seen_raw_keys:
+            raise AssurancePreconditionError(
+                f"F6: chave JSON duplicada rejeitada em modo fail-closed: {key!r}",
+                reason="duplicate_json_key",
+            )
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc_keys:
+            raise AssurancePreconditionError(
+                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed: "
+                f"{nfc_key!r}",
+                reason="nfc_colliding_json_key",
+            )
+        seen_raw_keys.add(key)
+        seen_nfc_keys.add(nfc_key)
+        result[key] = value
+    return result
 
 
 def serialize_blind_replication_package(package: BlindReplicationPackage) -> bytes:
