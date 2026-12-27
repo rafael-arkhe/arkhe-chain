@@ -59,7 +59,8 @@ pub use pc5::{
 pub use proprioceptive::SyntheticImuFrameSource;
 pub use proprioceptive::{
     fuse_proprioceptive_33dof_and_vision, fuse_proprioceptive_and_vision, EkfState,
-    FusedProprioceptiveState, ImuCaptureAdapter, ImuFrameSource, ImuSample, JointEncoderVector33,
+    FusedProprioceptiveState, ImuCaptureAdapter, ImuFrameSource, ImuSample,
+    JointEncoderSample as ProprioceptiveJointEncoderSample, JointEncoderVector33,
     ProprioceptiveEkf, RecordedImuFrameSource, SensorFusionError as ProprioceptiveFusionError,
     DEFAULT_ENCODER_MAX_STALE_NS, DEFAULT_JOINT_STALE_THRESHOLD_NS, FLAG_ENCODERS_AVAILABLE,
     FLAG_ENCODERS_INVALID, FLAG_ENCODERS_STALE, FLAG_IMU_INVALID, FLAG_JOINTS_AVAILABLE,
@@ -605,8 +606,8 @@ pub struct ProprioceptiveEkfState {
     pub yaw_rad: f64,
     pub imu_covariance_trace: f64,
     pub encoder_covariance_trace: f64,
-    pub joint_positions_rad: [f32; arkhe_ethercat_types::DOF_COUNT],
-    pub joint_velocities_rad_s: [f32; arkhe_ethercat_types::DOF_COUNT],
+    pub joint_positions_rad: [f32; JOINT_DOF_COUNT],
+    pub joint_velocities_rad_s: [f32; JOINT_DOF_COUNT],
     pub vision_online: bool,
     pub latest_vision_hint: Option<VisionHint>,
 }
