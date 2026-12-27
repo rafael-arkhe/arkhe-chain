@@ -9,7 +9,7 @@ import {
 } from '@/lib/client';
 import { downloadPrivateKey, signPossession } from '@/lib/credential-keys';
 import { useLocalSigningKey } from '@/lib/use-local-signing-key';
-import { Notice, PasswordField, PublicMain } from '@/components/ui';
+import { CopyButton, Notice, PasswordField, PublicMain } from '@/components/ui';
 
 export default function Recovery() {
   const [token, setToken] = useState('');
@@ -83,10 +83,28 @@ export default function Recovery() {
           </button>
         ) : null}
         {signingKey.publicKey ? (
-          <label>
-            Chave pública
-            <textarea readOnly rows={3} value={signingKey.publicKey} />
-          </label>
+          <>
+            <label>
+              Chave pública
+              <textarea readOnly rows={3} value={signingKey.publicKey} />
+            </label>
+            <CopyButton
+              value={signingKey.publicKey}
+              label="Copiar chave pública"
+              copiedLabel="Chave pública copiada"
+              copiedAnnouncement="Chave pública copiada para a área de transferência."
+              failedAnnouncement="Não foi possível copiar a chave pública. Confira a permissão do navegador."
+              disabled={isBusy}
+              onCopyError={cause =>
+                setError(
+                  formatUiError(
+                    cause,
+                    'Não foi possível copiar a chave pública. Confira a permissão do navegador.',
+                  ),
+                )
+              }
+            />
+          </>
         ) : null}
         <form
           onSubmit={async event => {
