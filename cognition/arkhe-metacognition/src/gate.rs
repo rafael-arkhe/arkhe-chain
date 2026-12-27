@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use unicode_normalization::UnicodeNormalization;
 
 pub const AUTHORIZED_FOR_INTEGRATION: &str = "AUTHORIZED_FOR_INTEGRATION";
@@ -443,6 +443,8 @@ fn validate_camada0_jurisdictions(raw: Option<Vec<String>>) -> Result<Vec<String
     Ok(jurisdictions)
 }
 
+static EMBEDDED_ANCHOR: OnceLock<Result<Camada0ConstitutionAnchor, String>> = OnceLock::new();
+
 impl Camada0ConstitutionAnchor {
     /// Retorna referência `'static` em cache (`OnceLock`) para a âncora constitucional
     /// canônica embutida de `governance/camada0/CONSTITUTION-v1.json`.
@@ -452,12 +454,15 @@ impl Camada0ConstitutionAnchor {
     /// - chamadas subsequentes operam em tempo `O(1)` amortizado sem realocações;
     /// - falha em modo *fail-closed* retornando `Err(&'static str)` se o documento embutido violar F0.1.
     pub fn embedded_cached() -> Result<&'static Self, &'static str> {
-        Err("âncora constitucional Camada 0 em cache ainda não inicializada")
+        EMBEDDED_ANCHOR
+            .get_or_init(|| Self::from_json(CAMADA0_CONSTITUTION_V1_JSON))
+            .as_ref()
+            .map_err(String::as_str)
     }
 
     /// Carrega e valida a âncora constitucional canônica embutida de `governance/camada0/CONSTITUTION-v1.json`.
     pub fn embedded() -> Result<Self, String> {
-        Self::from_json(CAMADA0_CONSTITUTION_V1_JSON)
+        Self::embedded_cached().cloned().map_err(str::to_string)
     }
 
     /// Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico.
@@ -488,19 +493,52 @@ impl Camada0ConstitutionAnchor {
                 CAMADA0_CONSTITUTION_SCHEMA, parsed.payload.statements.schema
             ));
         }
+        if parsed.version < 1 {
+            return Err(format!(
+                "versão constitucional inválida em CONSTITUTION-v1.json (F0.1): esperado version >= 1, obtido {}",
+                parsed.version
+            ));
+        }
+        if parsed.min_version == Some(0) {
+            return Err(
+                "CONSTITUTION-v1.json declara min_version inválido (F0.1): esperado inteiro >= 1, obtido 0"
+                    .into(),
+            );
+        }
+        if let Some(ceilings) = &parsed.payload.statements.ceilings {
+            if ceilings.currency.trim().is_empty() {
+                return Err(
+                    "CONSTITUTION-v1.json declara statements.ceilings.currency vazio ou em branco (F0.1)"
+                        .into(),
+                );
+            }
+        }
         if parsed.payload.statements.effects.is_empty() {
             return Err("CONSTITUTION-v1.json não declara efeitos permitidos".into());
         }
+        let mut reserved_normalized =
+            HashSet::with_capacity(parsed.payload.statements.reserved.len());
+        for reserved in &parsed.payload.statements.reserved {
+            let normalized = reserved.trim().to_ascii_lowercase();
+            if normalized.is_empty() {
+                return Err(
+                    "CONSTITUTION-v1.json declara entrada vazia ou em branco em statements.reserved (F0.1)"
+                        .into(),
+                );
+            }
+            reserved_normalized.insert(normalized);
+        }
         for effect in &parsed.payload.statements.effects {
-            if parsed
-                .payload
-                .statements
-                .reserved
-                .iter()
-                .any(|r| r == effect)
-            {
+            let normalized = effect.trim().to_ascii_lowercase();
+            if normalized.is_empty() {
+                return Err(
+                    "CONSTITUTION-v1.json declara efeito vazio ou em branco em statements.effects (F0.1)"
+                        .into(),
+                );
+            }
+            if reserved_normalized.contains(&normalized) {
                 return Err(format!(
-                    "CONSTITUTION-v1.json inconsistente: efeito '{effect}' também está em reserved"
+                    "CONSTITUTION-v1.json inconsistente (F0.1): efeito '{effect}' colide com entrada em reserved após normalização"
                 ));
             }
         }
@@ -3767,5 +3805,147 @@ mod tests {
         let decision_valid = gate.evaluate_proposal(&valid);
         assert!(decision_valid.approved);
         assert_eq!(decision_valid.status, AUTHORIZED_FOR_INTEGRATION);
+    }
+
+    #[test]
+    fn camada0_from_json_rejects_zero_version_blank_entries_and_case_insensitive_overlap() {
+        // 1. Cache OnceLock deve retornar a mesma referência 'static em chamadas subsequentes.
+        let cached_a = Camada0ConstitutionAnchor::embedded_cached()
+            .expect("embedded_cached deve validar CONSTITUTION-v1.json canônica");
+        let cached_b = Camada0ConstitutionAnchor::embedded_cached()
+            .expect("segunda chamada a embedded_cached deve reutilizar o cache");
+        assert!(
+            std::ptr::eq(cached_a, cached_b),
+            "embedded_cached deve emprestar a mesma instância 'static sem re-parse"
+        );
+        let cloned = Camada0ConstitutionAnchor::embedded()
+            .expect("embedded() deve clonar a âncora em cache");
+        assert_eq!(&cloned, cached_a);
+
+        // 2. version == 0 deve ser rejeitado (paridade F0.1 com Python).
+        let zero_version = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 0
+        }"#;
+        let err_version = Camada0ConstitutionAnchor::from_json(zero_version)
+            .expect_err("version == 0 deve falhar fechado sob F0.1");
+        assert!(
+            err_version.contains("version >= 1"),
+            "erro esperado para version == 0, obtido: {err_version}"
+        );
+
+        // 3. min_version == 0 deve ser rejeitado (paridade F0.1 com Python).
+        let zero_min_version = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1,
+            "min_version": 0
+        }"#;
+        let err_min_version = Camada0ConstitutionAnchor::from_json(zero_min_version)
+            .expect_err("min_version == 0 deve falhar fechado sob F0.1");
+        assert!(
+            err_min_version.contains("min_version"),
+            "erro esperado para min_version == 0, obtido: {err_min_version}"
+        );
+
+        // 4. Entrada em branco em statements.effects deve ser rejeitada.
+        let blank_effect = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests", "   "],
+                    "reserved": ["sign_constitution"],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_blank_effect = Camada0ConstitutionAnchor::from_json(blank_effect)
+            .expect_err("efeito em branco deve falhar fechado sob F0.1");
+        assert!(
+            err_blank_effect.contains("statements.effects"),
+            "erro esperado para efeito em branco, obtido: {err_blank_effect}"
+        );
+
+        // 5. Entrada em branco em statements.reserved deve ser rejeitada.
+        let blank_reserved = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution", "\t  "],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_blank_reserved = Camada0ConstitutionAnchor::from_json(blank_reserved)
+            .expect_err("entrada reserved em branco deve falhar fechado sob F0.1");
+        assert!(
+            err_blank_reserved.contains("statements.reserved"),
+            "erro esperado para reserved em branco, obtido: {err_blank_reserved}"
+        );
+
+        // 6. statements.ceilings.currency em branco deve ser rejeitado.
+        let blank_currency = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "ceilings": {
+                        "currency": "   ",
+                        "per_action_minor": 100,
+                        "daily_minor": 1000
+                    },
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_blank_currency = Camada0ConstitutionAnchor::from_json(blank_currency)
+            .expect_err("ceilings.currency em branco deve falhar fechado sob F0.1");
+        assert!(
+            err_blank_currency.contains("ceilings.currency"),
+            "erro esperado para ceilings.currency em branco, obtido: {err_blank_currency}"
+        );
+
+        // 7. Sobreposição case-insensitive / com espaços entre effects e reserved deve falhar fechado.
+        let case_overlap = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests", "  Sign_Constitution "],
+                    "reserved": ["sign_constitution"],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_overlap = Camada0ConstitutionAnchor::from_json(case_overlap)
+            .expect_err("sobreposição case-insensitive effects/reserved deve falhar fechado");
+        assert!(
+            err_overlap.contains("colide") && err_overlap.contains("reserved"),
+            "erro esperado para colisão normalizada effects/reserved, obtido: {err_overlap}"
+        );
     }
 }

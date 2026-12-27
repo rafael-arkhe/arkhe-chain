@@ -997,11 +997,7 @@ impl GovernanceEngine {
     ) -> Result<(GateDecisionLease, PromotionMetrics), GovernanceError> {
         let now = current_unix_timestamp();
         let phi_c_verdict = evaluate_phi_c_boundary(req.phi_c);
-        let constitution_anchor = Camada0ConstitutionAnchor::embedded();
-        let constitution_sha256 = constitution_anchor
-            .as_ref()
-            .ok()
-            .map(|anchor| anchor.sha256.clone());
+        let constitution_sha256 = resolve_camada0_constitution_sha256()?;
 
         let before = match resolve_weight_payload(
             &req.weights_before,
@@ -1030,7 +1026,7 @@ impl GovernanceEngine {
                     Some(err),
                     metrics,
                     phi_c_verdict,
-                    constitution_sha256.as_deref(),
+                    constitution_sha256,
                     now,
                 );
             }
@@ -1063,7 +1059,7 @@ impl GovernanceEngine {
                     Some(err),
                     metrics,
                     phi_c_verdict,
-                    constitution_sha256.as_deref(),
+                    constitution_sha256,
                     now,
                 );
             }
@@ -1102,7 +1098,7 @@ impl GovernanceEngine {
                     Some(err),
                     metrics,
                     phi_c_verdict,
-                    constitution_sha256.as_deref(),
+                    constitution_sha256,
                     now,
                 );
             }
@@ -1164,7 +1160,7 @@ impl GovernanceEngine {
                 Some(err_code),
                 metrics,
                 phi_c_verdict,
-                constitution_sha256.as_deref(),
+                constitution_sha256,
                 now,
             );
         }
@@ -1204,7 +1200,7 @@ impl GovernanceEngine {
                         gate_decision.error,
                         rejected,
                         phi_c_verdict,
-                        constitution_sha256.as_deref(),
+                        constitution_sha256,
                         now,
                     );
                 }
@@ -1233,7 +1229,7 @@ impl GovernanceEngine {
                         Some("missing_evidence_bundle".to_string()),
                         rejected,
                         phi_c_verdict,
-                        constitution_sha256.as_deref(),
+                        constitution_sha256,
                         now,
                     );
                 };
@@ -1264,7 +1260,7 @@ impl GovernanceEngine {
                             Some(err),
                             rejected,
                             phi_c_verdict,
-                            constitution_sha256.as_deref(),
+                            constitution_sha256,
                             now,
                         );
                     }
@@ -1301,7 +1297,7 @@ impl GovernanceEngine {
                     Some(err),
                     rejected,
                     phi_c_verdict,
-                    constitution_sha256.as_deref(),
+                    constitution_sha256,
                     now,
                 );
             }
@@ -1323,7 +1319,7 @@ impl GovernanceEngine {
             None,
             metrics,
             phi_c_verdict,
-            constitution_sha256.as_deref(),
+            constitution_sha256,
             now,
         )
     }
@@ -1341,7 +1337,7 @@ impl GovernanceEngine {
         error: Option<String>,
         metrics: PromotionMetrics,
         phi_c_verdict: PhiCBoundaryVerdict,
-        constitution_sha256: Option<&str>,
+        constitution_sha256: &str,
         now: u64,
     ) -> Result<(GateDecisionLease, PromotionMetrics), GovernanceError> {
         let policy_digest = self
@@ -1465,9 +1461,7 @@ impl GovernanceEngine {
         }
 
         let phi_c_verdict = evaluate_phi_c_boundary(proposal.phi_c);
-        let constitution_sha256 = Camada0ConstitutionAnchor::embedded()
-            .ok()
-            .map(|anchor| anchor.sha256);
+        let constitution_sha256 = resolve_camada0_constitution_sha256()?;
 
         let decision = gate.evaluate_proposal(proposal);
         let active_model_hash = gate.active_model_hash().map(ToString::to_string);
@@ -2190,9 +2184,180 @@ impl GovernanceEngine {
     }
 }
 
+fn resolve_camada0_constitution_sha256_from<'a>(
+    anchor: Result<&'a Camada0ConstitutionAnchor, &str>,
+) -> Result<&'a str, GovernanceError> {
+    anchor.map(|a| a.sha256.as_str()).map_err(|err| {
+        GovernanceError::InvalidPolicy(format!(
+            "FAIL_CLOSED: falha ao carregar âncora constitucional Camada 0: {err}"
+        ))
+    })
+}
+
+fn resolve_camada0_constitution_sha256() -> Result<&'static str, GovernanceError> {
+    resolve_camada0_constitution_sha256_from(Camada0ConstitutionAnchor::embedded_cached())
+}
+
 pub fn current_unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::promotion::{TensorData, WeightPayload as PromotionWeightPayload};
+    use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
+    use arkhe_metacognition::compute_weights_hash;
+
+    fn test_signing_key(seed: u64) -> SigningKey {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&seed.to_le_bytes());
+        SigningKey::from_bytes(&bytes)
+    }
+
+    fn build_minimal_engine() -> GovernanceEngine {
+        let mut validators = HashMap::new();
+        for i in 0..4u64 {
+            validators.insert(format!("val_{i}"), test_signing_key(10 + i).verifying_key());
+        }
+        let mut human_operators = HashMap::new();
+        for i in 0..2u64 {
+            human_operators.insert(format!("op_{i}"), test_signing_key(100 + i).verifying_key());
+        }
+        let gw_pqc = MlDsa65KeyPair::generate();
+        let gw_ed = test_signing_key(500);
+        let gateway_policy = GatewayTrustPolicy::single(GatewayTrustRoot {
+            gateway_id: "gw-quorum-unit".to_string(),
+            pqc_pubkey: gw_pqc.public,
+            ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
+        });
+        GovernanceEngine::new(GovernanceConfig {
+            sidecar_signing_key: test_signing_key(999),
+            validators,
+            byzantine_nodes: 1,
+            human_operators,
+            human_quorum_threshold: 2,
+            lease_ttl_secs: 60,
+            ledger_path: None,
+            replay_journal_path: None,
+            trusted_telemetry_pubkeys: vec![[0x42u8; 32]],
+            gateway_policy,
+            policy_manifest: None,
+            allowed_weights_dir: None,
+        })
+        .expect("GovernanceEngine de teste deve inicializar")
+    }
+
+    #[test]
+    fn evaluate_weight_proposal_and_promotion_anchor_constitution_sha256_fail_closed() {
+        // 1. Erro ao carregar âncora Camada 0 deve falhar fechado com GovernanceError::InvalidPolicy
+        //    (nunca engolir via .ok() nem produzir constitution_sha256: null).
+        let err = resolve_camada0_constitution_sha256_from(Err("CONSTITUTION-v1.json corrompido"))
+            .expect_err(
+                "falha na âncora Camada 0 deve retornar Err(GovernanceError::InvalidPolicy)",
+            );
+        match err {
+            GovernanceError::InvalidPolicy(msg) => {
+                assert!(
+                    msg.contains("FAIL_CLOSED") && msg.contains("CONSTITUTION-v1.json corrompido"),
+                    "mensagem fail-closed esperada, obtida: {msg}"
+                );
+            }
+            other => panic!("esperado GovernanceError::InvalidPolicy, obtido: {other:?}"),
+        }
+
+        // 2. Âncora embutida deve resolver via cache OnceLock com o mesmo ponteiro 'static.
+        let expected_sha = resolve_camada0_constitution_sha256()
+            .expect("âncora constitucional canônica deve resolver em cache");
+        let expected_sha_again =
+            resolve_camada0_constitution_sha256().expect("segunda resolução deve reutilizar cache");
+        assert!(std::ptr::eq(expected_sha, expected_sha_again));
+        assert!(!expected_sha.is_empty());
+
+        // 3. Tanto evaluate_weight_proposal quanto evaluate_promotion devem gravar
+        //    constitution_sha256 não-nulo e idêntico à âncora em cache no AuditLedger.
+        let mut engine = build_minimal_engine();
+        let before = WeightPayload::vector(vec![1.0, 0.0, 0.0, 0.0]);
+        let after = WeightPayload::vector(vec![1.1, 0.0, 0.0, 0.0]);
+        let hash_before = compute_weights_hash(&before).expect("hash de pesos válido");
+
+        let wg_proposal = WeightGateProposal {
+            proposal_id: "quorum-unit-wg-1".to_string(),
+            delta_norm: 0.1,
+            budget_ratio: 0.05,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(before),
+            weights_after: Some(after),
+            model_hash_before: Some(hash_before.clone()),
+            target_scope: Some("lifelong_projector.encoder".to_string()),
+            alignment_metrics: None,
+            goal_drift_e6: None,
+            preference_consistency: None,
+            phi_c: Some(0.85),
+            declared_effect: Some("run_tests".to_string()),
+        };
+        let wg_res = engine
+            .evaluate_weight_proposal("rt-quorum-unit", DEFAULT_WEIGHT_GATE_ID, &wg_proposal)
+            .expect("evaluate_weight_proposal deve ancorar constitution_sha256");
+        assert!(wg_res.decision.approved);
+
+        let mut before_tensors = BTreeMap::new();
+        before_tensors.insert(
+            "__array__".to_string(),
+            TensorData {
+                shape: vec![4],
+                data: vec![1.0, 0.0, 0.0, 0.0],
+            },
+        );
+        let mut after_tensors = BTreeMap::new();
+        after_tensors.insert(
+            "__array__".to_string(),
+            TensorData {
+                shape: vec![4],
+                data: vec![1.1, 0.0, 0.0, 0.0],
+            },
+        );
+        let promo_req = PromotionRequest {
+            runtime_id: "rt-quorum-unit".to_string(),
+            proposal_id: "quorum-unit-promo-1".to_string(),
+            target_scope: "lifelong_projector.encoder".to_string(),
+            model_hash_before: hash_before,
+            weights_before: PromotionWeightPayload::Inline {
+                tensors: before_tensors,
+            },
+            weights_after: PromotionWeightPayload::Inline {
+                tensors: after_tensors,
+            },
+            declared_delta_norm: Some(0.1),
+            evidence_bundle: None,
+            constitutional_update: None,
+            reference_probes: None,
+            profile: None,
+            constraint_outcomes: None,
+            phi_c: Some(0.85),
+            declared_effect: Some("run_tests".to_string()),
+        };
+        let (lease, _metrics) = engine
+            .evaluate_promotion(promo_req)
+            .expect("evaluate_promotion deve executar e ancorar constitution_sha256");
+        assert!(!lease.decision.allowed);
+
+        let entries = engine
+            .ledger()
+            .list_entries(None, None)
+            .expect("ledger de auditoria deve listar entradas");
+        assert_eq!(entries.len(), 2);
+        for entry in &entries {
+            assert_eq!(
+                entry.payload["constitution_sha256"].as_str(),
+                Some(expected_sha),
+                "AuditLedger nunca deve gravar constitution_sha256=null: {:?}",
+                entry.payload
+            );
+        }
+    }
 }
