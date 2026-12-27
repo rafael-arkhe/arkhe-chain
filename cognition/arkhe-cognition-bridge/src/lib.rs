@@ -53,7 +53,6 @@ pub const MAX_COGNITION_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_WORKER_STDERR_BYTES: usize = 64 * 1024;
 
 /// Lê uma única linha delimitada por `\n` até `max_bytes` bytes em modo fail-closed.
-#[allow(dead_code)]
 fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
@@ -92,7 +91,6 @@ fn read_bounded_line<R: BufRead>(
 }
 
 /// Lê um fluxo de bytes limitado a `max_bytes`, sinalizando se houve truncamento (`exceeded`).
-#[allow(dead_code)]
 fn read_bounded_stream<R: Read>(
     reader: R,
     max_bytes: usize,
@@ -567,22 +565,11 @@ impl PythonCognitionBridge {
                 })?;
 
             let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).map_err(|err| {
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) {
-                    BridgeError::Timeout(self.config.wall_timeout)
-                } else {
-                    BridgeError::SidecarTransport(err.to_string())
-                }
-            })?;
-            if n == 0 || line.trim().is_empty() {
-                return Err(BridgeError::InvalidResponse(
-                    "sidecar returned empty response".into(),
-                ));
-            }
+            let line = read_bounded_line(
+                &mut reader,
+                MAX_COGNITION_IPC_RESPONSE_BYTES,
+                self.config.wall_timeout,
+            )?;
             if let Ok(val) = serde_json::from_str::<Value>(&line) {
                 if let Some(err_msg) = val.get("error").and_then(Value::as_str) {
                     return Err(BridgeError::WorkerFailed(err_msg.to_string()));
@@ -659,31 +646,72 @@ impl PythonCognitionBridge {
             }
         }
 
+        let stdout_handle = child.stdout.take().map(|stdout| {
+            std::thread::spawn(move || {
+                read_bounded_stream(stdout, MAX_COGNITION_IPC_RESPONSE_BYTES)
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || read_bounded_stream(stderr, MAX_WORKER_STDERR_BYTES))
+        });
+
         let status = match child.wait_timeout(self.config.wall_timeout) {
             Ok(Some(status)) => status,
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(BridgeError::Timeout(self.config.wall_timeout));
             }
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(BridgeError::WorkerFailed(err.to_string()));
             }
         };
 
-        let mut stdout_buf = Vec::new();
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = stdout.read_to_end(&mut stdout_buf);
-        }
-        let mut stderr_buf = Vec::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_end(&mut stderr_buf);
+        let (stdout_buf, stdout_exceeded) = match stdout_handle {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| BridgeError::WorkerFailed("stdout reader thread panicked".into()))?
+                .map_err(|err| {
+                    BridgeError::WorkerFailed(format!("failed to read worker stdout: {err}"))
+                })?,
+            None => (Vec::new(), false),
+        };
+        let (stderr_buf, stderr_exceeded) = match stderr_handle {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| BridgeError::WorkerFailed("stderr reader thread panicked".into()))?
+                .unwrap_or_else(|_| (Vec::new(), false)),
+            None => (Vec::new(), false),
+        };
+
+        if stdout_exceeded {
+            return Err(BridgeError::InvalidResponse(format!(
+                "python cognition worker stdout exceeded maximum allowed size ({MAX_COGNITION_IPC_RESPONSE_BYTES} bytes)"
+            )));
         }
 
         if !status.success() {
-            let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+            let mut stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+            if stderr_exceeded {
+                if !stderr_text.is_empty() {
+                    stderr_text.push(' ');
+                }
+                stderr_text.push_str(&format!("[truncated at {MAX_WORKER_STDERR_BYTES} bytes]"));
+            }
             return Err(BridgeError::WorkerFailed(format!(
                 "status={status} stderr={stderr_text}"
             )));
@@ -1393,21 +1421,22 @@ mod tests {
         std::fs::create_dir_all(&temp_runtime).expect("create temp worker runtime dir");
         let _dir_cleanup = TempCleanup(temp_runtime.clone());
 
-        let stdout_worker_src = format!(
-            "import sys\n\
-             prefix = {valid_json_prefix:?}.encode('utf-8')\n\
-             chunk = b' ' * 8192\n\
-             remaining = {oversized_len} - len(prefix)\n\
-             try:\n\
-                 sys.stdout.buffer.write(prefix)\n\
-                 while remaining > 0:\n\
-                     n = min(remaining, len(chunk))\n\
-                     sys.stdout.buffer.write(chunk[:n])\n\
-                     remaining -= n\n\
-                 sys.stdout.buffer.flush()\n\
-             except BrokenPipeError:\n\
-                 pass\n"
-        );
+        let stdout_worker_src = [
+            "import sys".to_string(),
+            format!("prefix = {valid_json_prefix:?}.encode('utf-8')"),
+            "chunk = b' ' * 8192".to_string(),
+            format!("remaining = {oversized_len} - len(prefix)"),
+            "try:".to_string(),
+            "    sys.stdout.buffer.write(prefix)".to_string(),
+            "    while remaining > 0:".to_string(),
+            "        n = min(remaining, len(chunk))".to_string(),
+            "        sys.stdout.buffer.write(chunk[:n])".to_string(),
+            "        remaining -= n".to_string(),
+            "    sys.stdout.buffer.flush()".to_string(),
+            "except BrokenPipeError:".to_string(),
+            "    pass".to_string(),
+        ]
+        .join("\n");
         std::fs::write(
             temp_runtime.join("oversized_stdout_worker.py"),
             stdout_worker_src,
@@ -1440,20 +1469,21 @@ mod tests {
         assert_eq!(record.input_digest, intent.digest());
 
         let stderr_oversized_len = MAX_WORKER_STDERR_BYTES + 4096;
-        let stderr_worker_src = format!(
-            "import sys\n\
-             chunk = b'E' * 4096\n\
-             remaining = {stderr_oversized_len}\n\
-             try:\n\
-                 while remaining > 0:\n\
-                     n = min(remaining, len(chunk))\n\
-                     sys.stderr.buffer.write(chunk[:n])\n\
-                     remaining -= n\n\
-                 sys.stderr.buffer.flush()\n\
-             except BrokenPipeError:\n\
-                 pass\n\
-             sys.exit(1)\n"
-        );
+        let stderr_worker_src = [
+            "import sys".to_string(),
+            "chunk = b'E' * 4096".to_string(),
+            format!("remaining = {stderr_oversized_len}"),
+            "try:".to_string(),
+            "    while remaining > 0:".to_string(),
+            "        n = min(remaining, len(chunk))".to_string(),
+            "        sys.stderr.buffer.write(chunk[:n])".to_string(),
+            "        remaining -= n".to_string(),
+            "    sys.stderr.buffer.flush()".to_string(),
+            "except BrokenPipeError:".to_string(),
+            "    pass".to_string(),
+            "sys.exit(1)".to_string(),
+        ]
+        .join("\n");
         std::fs::write(
             temp_runtime.join("oversized_stderr_worker.py"),
             stderr_worker_src,
