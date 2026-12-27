@@ -356,14 +356,15 @@
         "DB-ASI-I11"
       ],
       "threat_id": "TM-DB-16",
-      "description": "Perfil DurabilityProfile::ReplicatedControlPlane rejeita WAL_fsync_local isolado em tier F3 no outbox de despacho e nos WALs de federação (PR #2331).",
+      "description": "Perfil DurabilityProfile::ReplicatedControlPlane rejeita WAL_fsync_local isolado em tier F3 no outbox de despacho, nos WALs de federação e no consumidor FederationCoordinator (DB-ASI-I03 / ERR_LOCAL_WAL_PROHIBITED_IN_F3).",
       "cargo_test": {
         "package": "arkhe-runtime",
         "test_kind": "integration",
         "test_target": "exec_dispatch_outbox_reconciliation",
         "source_file": "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
         "test_functions": [
-          "durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in_outbox_and_federation"
+          "durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in_outbox_and_federation",
+          "federation_coordinator_rejects_local_wal_in_replicated_control_plane_profile"
         ],
         "requires_ignored": false,
         "external_dependencies": []

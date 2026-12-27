@@ -361,27 +361,36 @@ impl FederationCoordinator {
         trusted_workloads: Vec<WorkloadIdentityBinding>,
     ) -> Result<Self, FederationError> {
         config.validate()?;
+        let durability_profile = config
+            .resolved_durability_profile()
+            .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?;
         let quarantine_ledger: Arc<dyn QuarantineLedgerStore> =
             if let Some(ref audit_path) = config.correlated_audit_path {
                 Arc::new(
-                    WalQuarantineLedgerStore::open(derive_quarantine_ledger_path(audit_path))
-                        .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
+                    WalQuarantineLedgerStore::open_with_profile(
+                        derive_quarantine_ledger_path(audit_path),
+                        durability_profile,
+                    )
+                    .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
                 )
             } else {
                 Arc::new(
-                    WalQuarantineLedgerStore::open_ephemeral()
+                    WalQuarantineLedgerStore::open_ephemeral_with_profile(durability_profile)
                         .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
                 )
             };
         let seam_s7_authority_store: Arc<dyn SeamS7AuthorityStore> =
             if let Some(ref audit_path) = config.correlated_audit_path {
                 Arc::new(
-                    WalSeamS7AuthorityStore::open(derive_seam_s7_authority_wal_path(audit_path))
-                        .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
+                    WalSeamS7AuthorityStore::open_with_profile(
+                        derive_seam_s7_authority_wal_path(audit_path),
+                        durability_profile,
+                    )
+                    .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
                 )
             } else {
                 Arc::new(
-                    WalSeamS7AuthorityStore::open_ephemeral()
+                    WalSeamS7AuthorityStore::open_ephemeral_with_profile(durability_profile)
                         .map_err(|e| FederationError::AuditSinkFailed(e.to_string()))?,
                 )
             };
