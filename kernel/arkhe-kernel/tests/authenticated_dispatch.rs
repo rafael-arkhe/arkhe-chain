@@ -2,8 +2,7 @@
 
 #[path = "support/agi_test_gate.rs"]
 mod agi_test_gate;
-#[path = "support/safety_test_client.rs"]
-mod safety_test_client;
+use agi_test_gate::NominalTestSafetyClient;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::*,
@@ -22,7 +21,6 @@ use arkhe_verify_core::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
-use safety_test_client::NominalTestSafetyClient;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
