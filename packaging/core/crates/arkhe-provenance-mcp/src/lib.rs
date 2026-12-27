@@ -1132,15 +1132,36 @@ pub async fn serve_stdio_async(
 }
 
 fn read_frame(reader: &mut impl std::io::BufRead) -> anyhow::Result<Option<Value>> {
+    use std::io::{BufRead, Read};
+
     let mut content_length = None;
+    let mut header_lines = 0usize;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Ok(None);
+        let bytes_read = reader
+            .by_ref()
+            .take((MAX_MCP_HEADER_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)?;
+        if bytes_read == 0 {
+            if header_lines == 0 {
+                return Ok(None);
+            }
+            anyhow::bail!("FAIL_CLOSED: EOF inesperado ao ler cabeçalhos do frame MCP");
+        }
+        if bytes_read > MAX_MCP_HEADER_LINE_BYTES {
+            anyhow::bail!(
+                "FAIL_CLOSED: linha de cabeçalho MCP excede o limite de {MAX_MCP_HEADER_LINE_BYTES} bytes"
+            );
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
+        }
+        header_lines += 1;
+        if header_lines > MAX_MCP_HEADER_LINES {
+            anyhow::bail!(
+                "FAIL_CLOSED: frame MCP excede o limite máximo de {MAX_MCP_HEADER_LINES} linhas de cabeçalho"
+            );
         }
         if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
             content_length = Some(rest.trim().parse::<usize>()?);
