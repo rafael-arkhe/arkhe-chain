@@ -5526,4 +5526,30 @@ test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_e
   );
 });
 
+test('Certificate normaliza query.error via formatUiError sem renderizar alerta vazio em Error("   ")', () => {
+  const fallback = 'Não foi possível emitir o laudo.';
+  assert.equal(formatUiError(new Error('   '), fallback), fallback);
+  assert.equal(formatUiError(new Error(''), fallback), fallback);
+  assert.equal(formatUiError(new Error('  Falha ao verificar documento  '), fallback), 'Falha ao verificar documento');
+  assert.equal(formatUiError(null, fallback), fallback);
+
+  const certSrc = readFileSync(join(root, 'components/certificate.tsx'), 'utf8');
+
+  assert.match(
+    certSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'components/certificate.tsx deve importar formatUiError de @/lib/client',
+  );
+  assert.equal(
+    certSrc.includes('query.error?.message'),
+    false,
+    'components/certificate.tsx não deve renderizar query.error?.message cru',
+  );
+  assert.match(
+    certSrc,
+    /formatUiError\(\s*query\.error\s*,\s*'Não foi possível emitir o laudo\.'\s*\)/,
+    'components/certificate.tsx deve normalizar query.error via formatUiError(query.error, fallback)',
+  );
+});
+
 

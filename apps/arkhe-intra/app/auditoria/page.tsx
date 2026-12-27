@@ -29,7 +29,7 @@ import {
   type AuditDatePreset,
   type AuditOrder,
 } from '@/lib/audit-client';
-import { api, resolveGovernanceAccessState, signLocally } from '@/lib/client';
+import { api, formatUiError, resolveGovernanceAccessState, signLocally } from '@/lib/client';
 import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import {
   canAccessRoute,
@@ -285,9 +285,10 @@ function AuditTrail() {
           } catch (error) {
             pendingSignRef.current.delete(job.id);
             setExportError(
-              error instanceof Error
-                ? `Pacote gerado, mas a assinatura Ed25519 falhou: ${error.message}`
-                : 'Pacote gerado, mas não foi possível assinar o manifesto.',
+              `Pacote gerado, mas a assinatura Ed25519 falhou: ${formatUiError(
+                error,
+                'não foi possível assinar o manifesto.',
+              )}`,
             );
           } finally {
             signingIdsRef.current.delete(job.id);
@@ -435,7 +436,7 @@ function AuditTrail() {
         queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
       ]);
     } catch (error) {
-      setExportError(error instanceof Error ? error.message : 'Não foi possível criar a exportação.');
+      setExportError(formatUiError(error, 'Não foi possível criar a exportação.'));
     } finally {
       setExportBusy(false);
     }
@@ -454,7 +455,7 @@ function AuditTrail() {
         queryClient.invalidateQueries({ queryKey: ['audit'] }),
       ]);
     } catch (error) {
-      setExportError(error instanceof Error ? error.message : 'Não foi possível reexecutar a exportação.');
+      setExportError(formatUiError(error, 'Não foi possível reexecutar a exportação.'));
     } finally {
       setRetryingJobId(null);
     }
@@ -486,9 +487,10 @@ function AuditTrail() {
       await queryClient.invalidateQueries({ queryKey: ['audit-exports'] });
     } catch (error) {
       setExportError(
-        error instanceof Error
-          ? `Não foi possível assinar o manifesto: ${error.message}`
-          : 'Não foi possível assinar o manifesto.',
+        `Não foi possível assinar o manifesto: ${formatUiError(
+          error,
+          'verifique a chave Ed25519 selecionada.',
+        )}`,
       );
     } finally {
       setSigningJobId(null);
