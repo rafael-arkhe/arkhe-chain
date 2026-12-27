@@ -233,6 +233,8 @@ def apply_event_semantic(
     ev: dict,
     expected_prev: str,
     trust_store: AuthorityTrustStore,
+    *,
+    anchor_seq: int | None = None,
 ) -> str:
     """Single source of truth for cryptographic + Ed25519 + domain semantic replay."""
     if not isinstance(ev, dict):
@@ -266,14 +268,25 @@ def apply_event_semantic(
 
     # Verify per-principal Ed25519 signature & role authorization!
     sig_hex = d.pop("actor_signature_ed25519", None)
-    trust_store.verify_action_signature(
-        operation=EVENT_KIND_TO_OP[ek],
-        principal_id=ev.get("actor_principal_id"),
-        claimed_role=ev.get("actor_role"),
-        domain_tag=EVENT_SIGN_DOMAIN,
-        signed_payload=d,
-        signature_hex=sig_hex,
-    )
+    if anchor_seq is None:
+        trust_store.verify_action_signature(
+            operation=EVENT_KIND_TO_OP[ek],
+            principal_id=ev.get("actor_principal_id"),
+            claimed_role=ev.get("actor_role"),
+            domain_tag=EVENT_SIGN_DOMAIN,
+            signed_payload=d,
+            signature_hex=sig_hex,
+        )
+    else:
+        trust_store.verify_action_signature_at_epoch(
+            operation=EVENT_KIND_TO_OP[ek],
+            principal_id=ev.get("actor_principal_id"),
+            claimed_role=ev.get("actor_role"),
+            domain_tag=EVENT_SIGN_DOMAIN,
+            signed_payload=d,
+            signature_hex=sig_hex,
+            anchor_seq=anchor_seq,
+        )
 
     if ek == "EVIDENCE_REGISTERED":
         ev_id = validate_identifier(ev.get("evidence_id"), "evidence_id")
@@ -542,5 +555,7 @@ def replay_v0616(path: str, trust_store: AuthorityTrustStore) -> tuple[Projectio
             ev = strict_json_loads(s)
         except IntegrityError as exc:
             raise IntegrityError(f"INVALID_JSON_ON_REPLAY line={lineno} ({exc})") from exc
-        expected_prev = apply_event_semantic(proj, ev, expected_prev, trust_store)
+        expected_prev = apply_event_semantic(
+            proj, ev, expected_prev, trust_store, anchor_seq=lineno
+        )
     return proj, raw_bytes
