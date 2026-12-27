@@ -12,6 +12,9 @@ import {
   buildInviteRegistrationLink,
   buildLoginRedirectHref,
   buildRecoveryLink,
+  CLIPBOARD_UNAVAILABLE_ERROR,
+  CLIPBOARD_WRITE_ERROR,
+  copyTextToClipboard,
   extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
   formatUiError,
@@ -4816,6 +4819,75 @@ test('DocumentDetail exibe aviso de erro com retry inline quando query native-dr
     docDetailSrc,
     /\{native\.isError\s*\|\|\s*\(native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\)\s*\?\s*\(\s*<section\s+className="panel">[\s\S]*?<h2>Registro da versão no kernel<\/h2>[\s\S]*?<QueryPanelState[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?errorMessage="Não foi possível consultar o registro nativo desta versão no kernel\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?<\/QueryPanelState>[\s\S]*?<\/section>\s*\)\s*:\s*null\}/,
     'DocumentDetail deve exibir estado de erro com retry inline via QueryPanelState quando native.isError for verdadeiro e preservar fallback null quando native.data?.configured for falso',
+  );
+});
+
+test('Registro: CopyButton fail-closed para chave pública Ed25519 (Etapa 2) e protocolo (Etapa 3)', async () => {
+  // 1. Contrato fechado de cópia (CopyButtonProps em components/copy-button.tsx e copyTextToClipboard em lib/client.ts)
+  const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
+  assert.match(
+    copyButtonSrc,
+    /export\s+interface\s+CopyButtonProps\s*\{[\s\S]*?copiedAnnouncement\?:\s*string;[\s\S]*?failedAnnouncement\?:\s*string;[\s\S]*?onCopyError\?:\s*\(error:\s*unknown\)\s*=>\s*void;/,
+    'components/copy-button.tsx deve expor CopyButtonProps com copiedAnnouncement, failedAnnouncement e onCopyError',
+  );
+
+  const unavailableResult = await copyTextToClipboard('ed25519-pub', null);
+  assert.deepEqual(
+    unavailableResult,
+    { ok: false, error: CLIPBOARD_UNAVAILABLE_ERROR },
+    'copyTextToClipboard deve falhar de modo fail-closed quando navigator.clipboard estiver indisponível',
+  );
+  const writeFailedResult = await copyTextToClipboard('reg-proto-01', {
+    writeText: async () => {
+      throw new Error('NotAllowedError');
+    },
+  });
+  assert.deepEqual(
+    writeFailedResult,
+    { ok: false, error: CLIPBOARD_WRITE_ERROR },
+    'copyTextToClipboard deve falhar de modo fail-closed quando clipboard.writeText rejeitar',
+  );
+
+  let copiedValue = '';
+  const okResult = await copyTextToClipboard('reg-proto-01', {
+    writeText: async (text) => {
+      copiedValue = text;
+    },
+  });
+  assert.deepEqual(okResult, { ok: true }, 'copyTextToClipboard deve retornar { ok: true } quando clipboard.writeText concluir');
+  assert.equal(copiedValue, 'reg-proto-01');
+
+  // 2. Consumidor app/registro/page.tsx importa CopyButton de @/components/ui
+  const registroSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registroSrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/registro/page.tsx deve importar CopyButton de @/components/ui',
+  );
+
+  // 3. Etapa 2 (.key-ready): CopyButton fail-closed para signingKey.publicKey
+  const keyReadyMatch = registroSrc.match(/<div className="key-ready">([\s\S]*?)<\/fieldset>/);
+  assert.ok(keyReadyMatch, 'app/registro/page.tsx deve conter o bloco .key-ready da Etapa 2');
+  const keyReadyBlock = keyReadyMatch[1];
+  assert.match(
+    keyReadyBlock,
+    /<CopyButton[\s\S]*?value=\{signingKey\.publicKey\}[\s\S]*?label="Copiar chave pública"[\s\S]*?copiedLabel="Chave pública copiada"[\s\S]*?copiedAnnouncement="Chave pública copiada para a área de transferência\."[\s\S]*?failedAnnouncement="Não foi possível copiar a chave pública\. Confira a permissão do navegador\."[\s\S]*?disabled=\{busy \|\| signingKey\.busy\}[\s\S]*?onCopyError=\{[\s\S]*?setError\(\s*formatUiError\(/,
+    'Etapa 2 (.key-ready) deve renderizar CopyButton fail-closed para signingKey.publicKey com label, copiedLabel, copiedAnnouncement, failedAnnouncement, disabled={busy || signingKey.busy} e onCopyError atualizando setError(formatUiError(...))',
+  );
+
+  // 4. Etapa 3 (.identity-receipt e .registration-success): CopyButton fail-closed para receipt.id + <Notice error>
+  const successMatch = registroSrc.match(/<div className="registration-success">([\s\S]*?)<\/div>\s*:\s*<>/);
+  assert.ok(successMatch, 'app/registro/page.tsx deve conter o bloco .registration-success da Etapa 3');
+  const successBlock = successMatch[1];
+  assert.match(
+    successBlock,
+    /<div className="identity-receipt">[\s\S]*?<dd className="mono">\{receipt\.id\}<\/dd>[\s\S]*?<CopyButton[\s\S]*?value=\{receipt\.id\}[\s\S]*?label="Copiar protocolo"[\s\S]*?copiedLabel="Protocolo copiado"[\s\S]*?copiedAnnouncement="Protocolo da solicitação copiado para a área de transferência\."[\s\S]*?failedAnnouncement="Não foi possível copiar o protocolo\. Confira a permissão do navegador\."[\s\S]*?onCopyError=\{[\s\S]*?setError\(\s*formatUiError\(/,
+    'Etapa 3 (.identity-receipt) deve renderizar CopyButton fail-closed para receipt.id ao lado de <dd className="mono">{receipt.id}</dd> com label, copiedLabel, copiedAnnouncement, failedAnnouncement e onCopyError atualizando setError(formatUiError(...))',
+  );
+  assert.match(
+    successBlock,
+    /\{activeError\s*\?\s*<Notice error>\{activeError\}<\/Notice>\s*:\s*null\}/,
+    'Etapa 3 (.registration-success) deve exibir <Notice error> fail-closed quando a cópia do protocolo falhar',
   );
 });
 
