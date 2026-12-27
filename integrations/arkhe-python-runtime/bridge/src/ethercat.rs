@@ -19,7 +19,6 @@ use std::time::Duration;
 
 /// Lê uma linha IPC delimitada por `\n` aplicando limite rígido de bytes durante a leitura
 /// (`Read::take(max_bytes + 1)`), evitando alocação ilimitada antes da validação do quadro.
-#[allow(dead_code)]
 fn read_bounded_ethercat_ipc_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
@@ -57,8 +56,12 @@ impl EtherCatBridgeSession {
                 socket_path.display()
             )
         })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .map_err(|err| format!("falha ao configurar timeout de leitura IPC: {err}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .map_err(|err| format!("falha ao configurar timeout de escrita IPC: {err}"))?;
         let reader_stream = stream
             .try_clone()
             .map_err(|err| format!("falha ao duplicar descritor IPC: {err}"))?;
@@ -82,17 +85,7 @@ impl EtherCatBridgeSession {
             .flush()
             .map_err(|err| format!("erro ao descarregar requisição IPC: {err}"))?;
 
-        let mut line = String::new();
-        let n = self
-            .reader
-            .read_line(&mut line)
-            .map_err(|err| format!("erro ao ler resposta IPC: {err}"))?;
-        if n == 0 {
-            return Err("daemon EtherCAT encerrou a conexão IPC".into());
-        }
-        if n > MAX_IPC_FRAME_BYTES {
-            return Err("resposta IPC excede limite máximo".into());
-        }
+        let line = read_bounded_ethercat_ipc_line(&mut self.reader, MAX_IPC_FRAME_BYTES)?;
         decode_ethercat_ipc_json::<IpcResponse>(line.trim())
             .map_err(|err| format!("resposta IPC malformada: {err}"))
     }
