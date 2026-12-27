@@ -1,6 +1,6 @@
 """Transporte HTTP/JSON-RPC fail-closed para clientes do `arkhe-runtime`.
 
-Centraliza a política de egress HTTP com quatro controles obrigatórios:
+Centraliza a política de egress HTTP com cinco controles obrigatórios:
 1. Validação estrita de URL contra SSRF (apenas `http`/`https`, sem credenciais
    embutidas, bloqueio de link-local/IMDS como `169.254.169.254` e bloqueio de
    HTTP em texto claro fora de loopback).
@@ -9,6 +9,9 @@ Centraliza a política de egress HTTP com quatro controles obrigatórios:
 3. Timeout finito e positivo obrigatório em toda requisição.
 4. Leitura limitada em bytes (`read(max_bytes + 1)`) para impedir exaustão de
    memória por respostas descontroladas.
+5. Disciplina JSON F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785) via
+   `strict_json_loads` e `jcs_canonical_bytes`, rejeitando chaves duplicadas,
+   colisões NFC e constantes não finitas (`NaN`/`Infinity`) com `HttpEgressError`.
 """
 
 from __future__ import annotations
@@ -21,11 +24,7 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any, Protocol, runtime_checkable
 
-from arkhe_runtime.experiment_contract import (
-    ExperimentContractError,
-    jcs_canonical_bytes,
-    strict_json_loads,
-)
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes, strict_json_loads
 
 DEFAULT_HTTP_TIMEOUT_SECS: float = 15.0
 DEFAULT_MAX_RESPONSE_BYTES: int = 2_097_152
@@ -232,7 +231,12 @@ def fetch_bounded_json(
     max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     allow_loopback_http: bool = True,
 ) -> Any:
-    """Executa requisição HTTP fail-closed e decodifica o corpo JSON sob disciplina F0.1."""
+    """Executa requisição HTTP fail-closed e decodifica o corpo JSON sob disciplina F0.1.
+
+    Aplica `strict_json_loads` após leitura limitada em bytes, rejeitando chaves
+    duplicadas, colisões Unicode NFC, UTF-8 inválido e constantes não finitas
+    (`NaN`/`Infinity`) com `HttpEgressError`.
+    """
     _, raw = fetch_bounded_bytes(
         request,
         timeout_secs=timeout_secs,
@@ -241,7 +245,7 @@ def fetch_bounded_json(
     )
     try:
         return strict_json_loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ExperimentContractError) as exc:
+    except ValueError as exc:
         raise HttpEgressError(
             f"FAIL_CLOSED: resposta JSON inválida sob disciplina F0.1: {exc}"
         ) from exc
@@ -256,14 +260,20 @@ def post_bounded_json_object(
     max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     allow_loopback_http: bool = True,
 ) -> dict[str, Any]:
-    """Executa `POST` JSON fail-closed e retorna um objeto JSON (`dict`) limitado em bytes."""
+    """Executa `POST` JSON fail-closed sob disciplina F0.1 e retorna um objeto JSON (`dict`).
+
+    Serializa payloads `Mapping` via `jcs_canonical_bytes` (`UTF-8 -> NFC -> JCS`,
+    rejeitando `NaN`/`Infinity` e tipos inválidos com `HttpEgressError`) e decodifica
+    a resposta via `strict_json_loads` (rejeitando chaves duplicadas, colisões NFC
+    e constantes não finitas com `HttpEgressError`).
+    """
     validated_url = validate_egress_url(url, allow_loopback_http=allow_loopback_http)
     if isinstance(payload, bytes):
         data = payload
     elif isinstance(payload, Mapping):
         try:
             data = jcs_canonical_bytes(payload)
-        except ExperimentContractError as exc:
+        except (ValueError, TypeError) as exc:
             raise HttpEgressError(
                 f"FAIL_CLOSED: payload JSON inválido sob disciplina F0.1: {exc}"
             ) from exc
@@ -317,7 +327,7 @@ def post_bounded_json_object(
 
     try:
         parsed = strict_json_loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ExperimentContractError) as exc:
+    except ValueError as exc:
         raise HttpEgressError(
             f"FAIL_CLOSED: resposta JSON inválida de {validated_url}: {exc}"
         ) from exc

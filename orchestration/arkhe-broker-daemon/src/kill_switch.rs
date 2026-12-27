@@ -24,13 +24,16 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Notify,
 };
 
+/// Teto máximo de bytes aceitos em uma única linha JSON do IPC Unix do kill switch (`INT-10`).
+pub const MAX_KILL_SWITCH_IPC_LINE_BYTES: usize = 16_384;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum KillSwitchCommand {
     Engage { reason: String },
     Disengage { reason: String },
@@ -39,6 +42,7 @@ pub enum KillSwitchCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KillSwitchResponse {
     pub ok: bool,
     pub engaged: bool,
@@ -373,6 +377,57 @@ async fn run_unix_socket_loop(
     while peer_tasks.join_next().await.is_some() {}
 }
 
+async fn read_bounded_ipc_line<R>(reader: R, max_bytes: usize) -> Result<Option<String>, String>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
+    let mut buf = Vec::new();
+    let read_bytes = limited
+        .read_until(b'\n', &mut buf)
+        .await
+        .map_err(|e| format!("failed to read kill-switch IPC line: {e}"))?;
+    if read_bytes == 0 {
+        return Ok(None);
+    }
+    let line_bytes = match buf.strip_suffix(b"\n") {
+        Some(stripped) => stripped,
+        None => {
+            if buf.len() > max_bytes {
+                return Err(format!(
+                    "kill-switch IPC line exceeded maximum size of {max_bytes} bytes"
+                ));
+            }
+            buf.as_slice()
+        }
+    };
+    if line_bytes.len() > max_bytes {
+        return Err(format!(
+            "kill-switch IPC line exceeded maximum size of {max_bytes} bytes"
+        ));
+    }
+    let line = String::from_utf8(line_bytes.to_vec())
+        .map_err(|e| format!("invalid UTF-8 in kill-switch IPC line: {e}"))?;
+    Ok(Some(line))
+}
+
+fn parse_kill_switch_command(raw: &str) -> Result<KillSwitchCommand, String> {
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let Some(map) = value.as_object() else {
+        return Err("expected JSON object for kill-switch command".to_owned());
+    };
+    if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
+        if matches!(cmd, "status" | "health") {
+            if let Some(extra_key) = map.keys().find(|k| k.as_str() != "command") {
+                return Err(format!(
+                    "unknown field `{extra_key}`, expected only `command` for `{cmd}`"
+                ));
+            }
+        }
+    }
+    serde_json::from_value::<KillSwitchCommand>(value).map_err(|e| e.to_string())
+}
+
 async fn handle_peer(
     mut stream: UnixStream,
     allowed_operator_uids: &[u32],
@@ -388,13 +443,8 @@ async fn handle_peer(
     let pid = cred.pid();
 
     let (reader_half, mut writer_half) = stream.split();
-    let mut reader = BufReader::new(reader_half);
-    let mut line = String::new();
-    let read_bytes = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
-    if read_bytes == 0 {
+    let line_result = read_bounded_ipc_line(reader_half, MAX_KILL_SWITCH_IPC_LINE_BYTES).await;
+    if matches!(line_result, Ok(None)) {
         return Ok(());
     }
 
@@ -426,7 +476,37 @@ async fn handle_peer(
     }
 
     let operator = AuthenticatedOperator::from_os_peer(uid, pid);
-    let parsed = serde_json::from_str::<KillSwitchCommand>(line.trim());
+    let line = match line_result {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            let elapsed = start.elapsed();
+            let status = arkhe_telemetry::rpc_status(false);
+            arkhe_telemetry::record_rpc_duration("kill_switch_decode", status, elapsed);
+            arkhe_observability::record_rpc_request(
+                "arkhe-broker-daemon",
+                "kill_switch_decode",
+                status,
+                elapsed,
+            );
+            let resp = KillSwitchResponse {
+                ok: false,
+                engaged: controller.is_engaged(),
+                operator: Some(operator.as_str().to_owned()),
+                epoch: None,
+                preempted_operations: Vec::new(),
+                error: Some(err),
+            };
+            let mut out = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+            out.push(b'\n');
+            writer_half
+                .write_all(&out)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    };
+    let parsed = parse_kill_switch_command(line.trim());
     if matches!(parsed, Ok(KillSwitchCommand::Health)) {
         let report = health_registry.readiness().await;
         let health_resp = arkhe_health::ipc::HealthIpcResponse::from_report(report);
@@ -556,12 +636,9 @@ pub async fn send_unix_command(
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
+    let line = read_bounded_ipc_line(stream, MAX_KILL_SWITCH_IPC_LINE_BYTES)
+        .await?
+        .ok_or_else(|| "empty response from kill-switch socket".to_owned())?;
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid response: {e}"))
 }
 
@@ -579,12 +656,9 @@ pub async fn send_health_probe(
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
+    let line = read_bounded_ipc_line(stream, MAX_KILL_SWITCH_IPC_LINE_BYTES)
+        .await?
+        .ok_or_else(|| "empty health response from kill-switch socket".to_owned())?;
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid health response: {e}"))
 }
 

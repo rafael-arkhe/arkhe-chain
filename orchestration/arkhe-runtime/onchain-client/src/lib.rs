@@ -182,88 +182,19 @@ struct JsonRpcResponse {
     error: Option<JsonRpcErrorObj>,
 }
 
-fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let segs = v6.segments();
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            let is_v4_embedded = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && (segs[5] == 0xffff || segs[5] == 0);
-            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
-        }
-        Err(_) => false,
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
-        Err(_) => false,
-    }
-}
-
 fn validate_rpc_url(raw: &str) -> Result<String, OnchainClientError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(OnchainClientError::InvalidEndpointUrl(
-            "URL RPC vazia".into(),
-        ));
-    }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| OnchainClientError::InvalidEndpointUrl(format!("URL RPC inválida: {e}")))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(OnchainClientError::InvalidEndpointUrl(
-            "URL RPC não pode conter credenciais (userinfo)".into(),
-        ));
-    }
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        return Err(OnchainClientError::InvalidEndpointUrl(
-            "URL RPC deve usar https:// ou http:// em loopback".into(),
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| OnchainClientError::InvalidEndpointUrl("URL RPC sem host".into()))?;
-    if is_forbidden_link_local_or_metadata_ip(host) {
-        return Err(OnchainClientError::InvalidEndpointUrl(
-            "URL RPC aponta para endereço link-local ou metadata bloqueado".into(),
-        ));
-    }
-    if scheme == "http" && !is_loopback_host(host) {
-        return Err(OnchainClientError::InvalidEndpointUrl(
-            "URL RPC externa deve usar https://".into(),
-        ));
-    }
-    Ok(trimmed.to_string())
+    arkhe_core::egress::validate_rpc_or_http_endpoint(raw, true)
+        .map(|_| raw.trim().to_string())
+        .map_err(|e| OnchainClientError::InvalidEndpointUrl(e.to_string()))
 }
 
 fn build_rpc_http_client() -> Result<reqwest::Client, OnchainClientError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DEFAULT_RPC_CONNECT_TIMEOUT)
-        .timeout(DEFAULT_RPC_TIMEOUT)
-        .build()
-        .map_err(|e| OnchainClientError::Transport(e.to_string()))
+    arkhe_core::egress::build_hardened_http_client(
+        DEFAULT_RPC_TIMEOUT,
+        DEFAULT_RPC_CONNECT_TIMEOUT,
+        true,
+    )
+    .map_err(|e| OnchainClientError::Transport(e.to_string()))
 }
 
 async fn read_rpc_body_bounded(
@@ -1107,5 +1038,78 @@ mod tests {
         );
         assert_eq!(&ix.data[8..40], &root);
         assert_eq!(&ix.data[40..48], &12u64.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn onchain_rpc_client_rejects_private_metadata_and_dns_rebinding() {
+        let addresses = AgievmContractAddresses {
+            action_gate: EvmAddress([0x01; 20]),
+            safety_plane: EvmAddress([0x02; 20]),
+            aegis_policy_registry: EvmAddress([0x03; 20]),
+            wavs_sgx_tee_verifier: EvmAddress([0x04; 20]),
+            proof_scheme_router: EvmAddress([0x05; 20]),
+        };
+
+        for bad_url in [
+            "",
+            "http://rpc.example.com",
+            "https://user:pass@rpc.example.com",
+            "https://10.0.0.1",
+            "https://100.64.0.1",
+            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
+            "https://169.254.169.254",
+            "https://[fe80::1]:8545",
+            "https://metadata.google.internal",
+        ] {
+            assert!(
+                matches!(
+                    AgievmOnchainClient::new(bad_url, addresses),
+                    Err(OnchainClientError::InvalidEndpointUrl(_))
+                ),
+                "AgievmOnchainClient::new deve rejeitar URL SSRF/insegura: {bad_url}"
+            );
+            assert!(
+                matches!(
+                    SolanaMmrAnchorClient::new(ARKHE_VERIFY_PROGRAM_ID, Some(bad_url.to_string())),
+                    Err(OnchainClientError::InvalidEndpointUrl(_))
+                ),
+                "SolanaMmrAnchorClient::new deve rejeitar URL SSRF/insegura: {bad_url}"
+            );
+        }
+
+        // Loopback local (Anvil) e HTTPS público permanecem válidos.
+        assert!(AgievmOnchainClient::new("http://127.0.0.1:8545", addresses).is_ok());
+        assert!(AgievmOnchainClient::new("https://rpc.example.com", addresses).is_ok());
+
+        // SafeEgressResolver configurado no cliente HTTP falha fechado em DNS rebinding / metadata.
+        let client = build_rpc_http_client().expect("cliente HTTP RPC endurecido");
+        let started = std::time::Instant::now();
+        assert!(
+            client
+                .get("http://metadata.google.internal/")
+                .send()
+                .await
+                .is_err(),
+            "build_rpc_http_client deve bloquear metadata.google.internal via SafeEgressResolver"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "SafeEgressResolver deve rejeitar metadata imediatamente sem I/O"
+        );
+        let resolver = arkhe_core::egress::SafeEgressResolver::new(true);
+        for private_addr in [
+            "10.0.0.1:443",
+            "100.64.0.1:443",
+            "[fc00::1]:443",
+            "[fd00:ec2::254]:80",
+        ] {
+            assert!(
+                resolver
+                    .validate_addrs(vec![private_addr.parse().unwrap()])
+                    .is_err(),
+                "SafeEgressResolver deve rejeitar {private_addr}"
+            );
+        }
     }
 }
