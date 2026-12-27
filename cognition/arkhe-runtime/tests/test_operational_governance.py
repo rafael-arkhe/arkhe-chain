@@ -7292,6 +7292,20 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
             human_escalation_budget=escalation_tracker,
             kill_switch_socket_path=sock_path,
         )
+        tok_asi1_epoch3 = hold_controller.issue_authority_token(
+            token_id="auth-asi1-int10-hold-epoch3",
+            subject_did="did:arkhe:agent-int10",
+            capability_scope="asi.promote",
+            epoch_id=3,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=asi1_preconditions,
+            escalation_now_unix_ms=NOW * 1000,
+        )
         hold_controller.authorize_stage_promotion(
             target_stage="L7",
             promotion_gate=promotion_gate,
@@ -7301,7 +7315,7 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
             autonomy_stage=AutonomyStage.ASI_1,
             requested_c2_level=1,
             transition_gate_preconditions=asi1_preconditions,
-            non_shadow_authority_token=tok_asi1,
+            non_shadow_authority_token=tok_asi1_epoch3,
         )
         assert hold_controller.autonomy_stage is AutonomyStage.ASI_1
         hold_envelope = OperationalEnvelope(
