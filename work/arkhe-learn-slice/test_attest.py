@@ -27,18 +27,30 @@ from pathlib import Path
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = Path(HERE).resolve().parents[1]
 CURRICULUM_PATH = REPO_ROOT / "docs" / "learning" / "AI-CURRICULUM-SDE.md"
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
+for _extra_path in (
+    HERE,
+    str(REPO_ROOT / "python" / "arkhe-attestation" / "src"),
+    str(REPO_ROOT / "python" / "arkhe-native" / "python"),
+):
+    if os.path.isdir(_extra_path) and _extra_path not in sys.path:
+        sys.path.insert(0, _extra_path)
 
 
-def _install_pure_python_test_doubles() -> bool:
+def _install_pure_python_test_doubles() -> tuple[bool, bool]:
     """Injeta dubles deterministas apenas nos testes quando `arkhe_native` esta ausente."""
+    has_real_native = False
     has_real_blake3 = False
+    has_real_attestation = False
     try:
         import arkhe_native  # noqa: F401
 
+        has_real_native = True
         has_real_blake3 = True
-    except ModuleNotFoundError:
+    except (ModuleNotFoundError, ImportError):
+        for _mod_name in [
+            m for m in sys.modules if m == "arkhe_native" or m.startswith("arkhe_native.")
+        ]:
+            sys.modules.pop(_mod_name, None)
         try:
             import blake3
 
@@ -73,9 +85,19 @@ def _install_pure_python_test_doubles() -> bool:
         native_mod.verify_mmr_v2_inclusion = _stub_verify_mmr_v2_inclusion
         sys.modules["arkhe_native"] = native_mod
 
-    try:
-        import arkhe_attestation  # noqa: F401
-    except ModuleNotFoundError:
+    if has_real_native:
+        try:
+            import arkhe_attestation  # noqa: F401
+
+            has_real_attestation = True
+        except (ModuleNotFoundError, ImportError):
+            pass
+
+    if not has_real_attestation:
+        for _mod_name in [
+            m for m in sys.modules if m == "arkhe_attestation" or m.startswith("arkhe_attestation.")
+        ]:
+            sys.modules.pop(_mod_name, None)
         att_mod = types.ModuleType("arkhe_attestation")
         att_mod.BUNDLE_VERSION = 1
 
@@ -185,17 +207,19 @@ def _install_pure_python_test_doubles() -> bool:
         att_mod.generate_ed25519_keypair = _stub_generate_ed25519_keypair
         sys.modules["arkhe_attestation"] = att_mod
 
-    return has_real_blake3
+    return has_real_blake3, has_real_attestation
 
 
-HAS_REAL_BLAKE3 = _install_pure_python_test_doubles()
+HAS_REAL_BLAKE3, HAS_REAL_ATTESTATION = _install_pure_python_test_doubles()
 
 _ATTEST_IMPORT_ERROR: ImportError | None = None
 try:
     import attest_progress as A  # noqa: E402
+    import scheduler as S  # noqa: E402
     from arkhe_native import MmrV2, verify_mmr_v2_inclusion  # noqa: E402
 except ImportError as exc:  # pragma: no cover - exercitado apenas fora do ambiente nativo
     A = None  # type: ignore[assignment]
+    S = None  # type: ignore[assignment]
     MmrV2 = None  # type: ignore[assignment]
     verify_mmr_v2_inclusion = None  # type: ignore[assignment]
     _ATTEST_IMPORT_ERROR = exc
@@ -221,6 +245,8 @@ CLAUSE_PATTERNS = {
         re.MULTILINE,
     ),
 }
+
+from specs import SPECS  # noqa: E402
 
 _passed, _failed = [], []
 
@@ -347,6 +373,181 @@ def build():
     return ovb, leaves, pub_key.hex()
 
 
+class TestSpacedActiveRecall(unittest.TestCase):
+    """Testes consumidores de repetição espaçada e recordação ativa por falso_aprovado."""
+
+    def _make_bank(self):
+        by_spec = {s["id"]: s for s in SPECS}
+        return [
+            {
+                "item_id": "item-mastered",
+                "spec": "clamp",
+                "source": by_spec["clamp"]["source"],
+                "correto": True,
+                "tipo": "baseline",
+                "erro_nomeado": None,
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-falso-aprovado",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n < lo:\n"
+                    "        return 0\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "spec_fraca",
+                "erro_nomeado": "constante 0 no lugar de lo",
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-unseen",
+                "spec": "binary_search",
+                "source": by_spec["binary_search"]["source"],
+                "correto": True,
+                "tipo": "baseline",
+                "erro_nomeado": None,
+                "budget": 2000,
+            },
+        ]
+
+    def test_falso_aprovado_requeued_before_mastered_items(self):
+        bank = self._make_bank()
+        sched = S.SpacedRepetitionScheduler(bank)
+
+        # Item dominado passa pelo Feynman Gate duas vezes e ganha estabilidade/intervalo alto.
+        valid_witness = S.FeynmanGateResult(passed=True, reason="testemunha_invariante_valida")
+        s1 = sched.record_outcome(
+            "item-mastered", step=0, acertou=True, reject_reason=None, feynman_result=valid_witness
+        )
+        s2 = sched.record_outcome(
+            "item-mastered", step=1, acertou=True, reject_reason=None, feynman_result=valid_witness
+        )
+        self.assertGreater(s2.stability, s1.stability)
+        self.assertGreater(s2.due_step, 3)
+
+        # Item com falso_aprovado tem estabilidade penalizada e entra na janela imediata de recordacao ativa.
+        initial_stability = sched.cards["item-falso-aprovado"].stability
+        penalized = sched.record_outcome(
+            "item-falso-aprovado",
+            step=2,
+            acertou=False,
+            reject_reason="falso_aprovado",
+            feynman_result=None,
+        )
+        self.assertLess(penalized.stability, initial_stability)
+        self.assertEqual(penalized.falso_aprovado_count, 1)
+        self.assertEqual(penalized.last_error_kind, "falso_aprovado")
+        self.assertLessEqual(penalized.due_step - 2, S.ACTIVE_RECALL_WINDOW)
+        self.assertFalse(penalized.consolidated)
+
+        # Na janela de recordacao ativa, o item com falso_aprovado deve ser re-selecionado antes de itens dominados.
+        picked = sched.select_next(step=penalized.due_step)
+        self.assertEqual(picked["item_id"], "item-falso-aprovado")
+
+    def test_deterministic_selection_without_random_choice(self):
+        bank = self._make_bank()
+        s_a = S.SpacedRepetitionScheduler(bank)
+        s_b = S.SpacedRepetitionScheduler(bank)
+        seq_a = [s_a.select_next(step=k)["item_id"] for k in range(3)]
+        seq_b = [s_b.select_next(step=k)["item_id"] for k in range(3)]
+        self.assertEqual(seq_a, seq_b)
+
+
+class TestFeynmanGate(unittest.TestCase):
+    """Testes consumidores do Feynman Gate executável contra specs.py e exercícios de paradoxo."""
+
+    def _buggy_clamp_item(self):
+        return {
+            "item_id": "item-clamp-bug",
+            "spec": "clamp",
+            "source": (
+                "def clamp(n, lo, hi):\n"
+                "    if n < lo:\n"
+                "        return 0\n"
+                "    if n > hi:\n"
+                "        return hi\n"
+                "    return n"
+            ),
+            "correto": False,
+            "tipo": "paradoxo_tensao",
+            "erro_nomeado": "piso fixo 0 viola intervalo deslocado",
+            "budget": 2000,
+        }
+
+    def test_attempt_without_counterexample_cannot_promote_stability(self):
+        item = self._buggy_clamp_item()
+        sched = S.SpacedRepetitionScheduler([item])
+        initial_stability = sched.cards[item["item_id"]].stability
+
+        gate_missing = S.verify_feynman_counterexample(item, None)
+        self.assertFalse(gate_missing.passed)
+
+        state = sched.record_outcome(
+            item["item_id"],
+            step=0,
+            acertou=True,
+            reject_reason=None,
+            feynman_result=gate_missing,
+        )
+        self.assertLessEqual(state.stability, initial_stability)
+        self.assertFalse(state.feynman_passed)
+        self.assertFalse(state.consolidated)
+
+        # Mesmo com contraexemplo falso (nao refuta o candidato), nao pode promover nem consolidar.
+        fake_ce = {
+            "invariant_violated": "tenta usar entrada onde candidato concorda com a spec",
+            "args": [-3, 0, 10],
+            "expected": 0,
+        }
+        gate_fake = S.verify_feynman_counterexample(item, fake_ce)
+        self.assertFalse(gate_fake.passed)
+        state2 = sched.record_outcome(
+            item["item_id"],
+            step=1,
+            acertou=True,
+            reject_reason=None,
+            feynman_result=gate_fake,
+        )
+        self.assertLessEqual(state2.stability, initial_stability)
+        self.assertFalse(state2.consolidated)
+
+    def test_valid_executable_counterexample_promotes_and_consolidates(self):
+        item = self._buggy_clamp_item()
+        sched = S.SpacedRepetitionScheduler([item])
+        valid_ce = {
+            "invariant_violated": "quando lo != 0 e n < lo, retornar 0 viola n in [lo, hi]",
+            "args": [1, 2, 5],
+            "expected": 2,
+        }
+        gate_ok = S.verify_feynman_counterexample(item, valid_ce)
+        self.assertTrue(gate_ok.passed)
+        self.assertEqual(gate_ok.expected, 2)
+        self.assertEqual(gate_ok.observed, 0)
+
+        prev_stability = sched.cards[item["item_id"]].stability
+        for step in range(3):
+            st = sched.record_outcome(
+                item["item_id"],
+                step=step,
+                acertou=True,
+                reject_reason=None,
+                feynman_result=gate_ok,
+            )
+            self.assertGreater(st.stability, prev_stability)
+            prev_stability = st.stability
+        self.assertTrue(sched.is_consolidated(item["item_id"]))
+
+    def test_paradox_tension_exercises_exist_in_bank(self):
+        bank, _ = A.build_bank(os.path.join(HERE, "exercises", "exercises.json"))
+        paradoxes = [i for i in bank if i["tipo"] == "paradoxo_tensao"]
+        self.assertGreaterEqual(len(paradoxes), 2)
+
+
 def main():
     ovb, leaves, trusted_pub = build()
     root_hex = ovb["mmr_root"]
@@ -371,7 +572,7 @@ def main():
 
     print("\nviolacao 1: inflar a confianca depois de ver o veredito")
     t = copy.deepcopy(ovb)
-    nd = t["wormgraph_nodes"][5]
+    nd = next(x for x in t["wormgraph_nodes"] if json.loads(x["content"])["confianca"] < 1.0)
     c = json.loads(nd["content"])
     c["confianca"] = 1.0
     nd["content"] = A.canon(c)
@@ -562,10 +763,14 @@ def main():
     except AssertionError as exc:
         check("rubrica dos 13 modulos e 4 clausulas valida", False, str(exc))
 
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAttestProgress)
+    print("\nrepeticao espacada, recordacao ativa, Feynman Gate e verify fail-closed (unittest)")
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     unit_result = unittest.TextTestRunner(verbosity=2).run(suite)
-    if not unit_result.wasSuccessful():
-        _failed.append("TestAttestProgress")
+    check(
+        "TestSpacedActiveRecall + TestFeynmanGate + TestAttestProgress passam",
+        unit_result.wasSuccessful(),
+        f"{unit_result.testsRun} testes, {len(unit_result.failures)} falhas, {len(unit_result.errors)} erros",
+    )
 
     print()
     print(f"{len(_passed)} passaram, {len(_failed)} falharam")
@@ -724,13 +929,26 @@ class TestAttestProgress(unittest.TestCase):
         ovb_path = os.path.join(HERE, "progress", "ovb.json")
         with open(ovb_path, encoding="utf-8") as fh:
             ovb = json.load(fh)
-        self.assertIsNone(ovb.get("signed_attestation"))
+        if ovb.get("signed_attestation") is not None:
+            # Modo padrao (fail-closed) rejeita bundle assinado sem trusted_keys.
+            report_no_keys = A.verify(ovb)
+            self.assertFalse(report_no_keys["ok"])
+            self.assertFalse(report_no_keys["signature_ok"])
+            if HAS_REAL_ATTESTATION:
+                pub_hex = ovb["signed_attestation"]["public_key"]
+                report_signed = A.verify(ovb, trusted_keys=[pub_hex])
+                self.assertTrue(report_signed["signature_ok"])
+                self.assertTrue(report_signed["calibration_ok"])
+                self.assertTrue(report_signed["calibration_recomputed_ok"])
+                self.assertTrue(report_signed["attempts_bijection_ok"])
+        unsigned = copy.deepcopy(ovb)
+        unsigned["signed_attestation"] = None
         # Modo padrao (fail-closed) rejeita bundle sem signed_attestation.
-        report_default = A.verify(ovb)
+        report_default = A.verify(unsigned)
         self.assertFalse(report_default["ok"])
         self.assertFalse(report_default["signature_ok"])
         # Opt-out explicito (require_signature=False) preserva auditoria estrutural offline.
-        report_offline = A.verify(ovb, require_signature=False)
+        report_offline = A.verify(unsigned, require_signature=False)
         self.assertTrue(report_offline["signature_ok"])
         if HAS_REAL_BLAKE3:
             self.assertTrue(report_offline["calibration_ok"])
