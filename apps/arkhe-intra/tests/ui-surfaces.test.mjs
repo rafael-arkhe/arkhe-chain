@@ -4801,4 +4801,22 @@ test('DocumentDetail: seção Registro da versão no kernel usa QueryPanelState 
   );
 });
 
+test('DocumentDetail exibe aviso de erro com retry inline quando query native-draft falha', () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+
+  // 1. A query native-draft continua condicionada ao carregamento de doc.data com retry: false
+  assert.match(
+    docDetailSrc,
+    /const\s+native\s*=\s*useQuery\(\{[\s\S]*?queryKey:\s*\['native-draft',\s*id\][\s\S]*?enabled:\s*Boolean\(doc\.data\)[\s\S]*?retry:\s*false/,
+    'DocumentDetail deve manter query native-draft condicionada a Boolean(doc.data) com retry: false',
+  );
+
+  // 2. O ramo de erro usa QueryPanelState com mensagem em pt-BR e retry inline, preservando fallback null quando { configured: false }
+  assert.match(
+    docDetailSrc,
+    /\{native\.isError\s*\|\|\s*\(native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\)\s*\?\s*\(\s*<section\s+className="panel">[\s\S]*?<h2>Registro da versão no kernel<\/h2>[\s\S]*?<QueryPanelState[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?errorMessage="Não foi possível consultar o registro nativo desta versão no kernel\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?<\/QueryPanelState>[\s\S]*?<\/section>\s*\)\s*:\s*null\}/,
+    'DocumentDetail deve exibir estado de erro com retry inline via QueryPanelState quando native.isError for verdadeiro e preservar fallback null quando native.data?.configured for falso',
+  );
+});
+
 
