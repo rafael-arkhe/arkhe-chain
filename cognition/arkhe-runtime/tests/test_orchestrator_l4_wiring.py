@@ -4357,7 +4357,11 @@ def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_an
     slot_a_id = "slot-cycle-a"
     assert asm_a.get_slot(slot_a_id) is not None
 
-    snap_a = asm_a.export_snapshot(instance_id="cycle-instance-a")
+    snap_a = asm_a.export_snapshot(
+        instance_id="cycle-instance-a",
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+    )
     assert snap_a.self_reference.recursion_depth == 0
 
     # Continuidade válida para segunda instância de ciclo cognitivo.
@@ -4386,7 +4390,11 @@ def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_an
     )
     assert len(dec_b["asm_proposals"]) >= 1
     slot_b_id = "slot-cycle-b"
-    snap_b = asm_b.export_snapshot(instance_id="cycle-instance-b")
+    snap_b = asm_b.export_snapshot(
+        instance_id="cycle-instance-b",
+        phi_c=0.85,
+        declared_effect="prepare_evidence_bundle",
+    )
     assert snap_b.self_reference.recursion_depth == 1
 
     # Ciclo cross-instância (B -> A) e excesso de profundidade (> MAX_STATE_DEPTH) falham fechado com rollback.
@@ -4399,7 +4407,12 @@ def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_an
     for _ in range(MAX_STATE_DEPTH + 1):
         deep_meta = {"next": deep_meta}
     with pytest.raises(SelfReferenceContinuityError, match="SELF_REFERENCE_STATE_DEPTH_EXCEEDED"):
-        asm_b.export_snapshot(instance_id="cycle-instance-b", metadata=deep_meta)
+        asm_b.export_snapshot(
+            instance_id="cycle-instance-b",
+            phi_c=0.85,
+            declared_effect="prepare_evidence_bundle",
+            metadata=deep_meta,
+        )
 
 
 def test_orchestrator_and_social_emit_zero_based_contiguous_action_gate_steps():
