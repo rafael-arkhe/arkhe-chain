@@ -429,7 +429,11 @@ def _write_jcs_value(value: Any, parts: list[str]) -> None:
 
 
 def _canonical_nfc_jcs_sha256(payload: Mapping[str, Any]) -> str:
-    """Calcula SHA-256 determinístico seguindo o pipeline `UTF-8 -> NFC -> JCS`."""
+    """Calcula SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS`) via `experiment_contract.jcs_canonical_bytes`.
+
+    Rejeita fail-closed (`HumanParityRunnerError`, `invariant=POL_G3_GATE_ID`) colisões NFC de chaves,
+    chaves não-string e números não finitos.
+    """
     nfc_payload = _normalize_nfc(payload)
     parts: list[str] = []
     _write_jcs_value(nfc_payload, parts)
