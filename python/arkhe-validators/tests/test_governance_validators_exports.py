@@ -39,6 +39,7 @@ def test_arkhe_validators_exports_governance_modules() -> None:
         "Result",
         "Xorshift64Star",
         "analyze",
+        "chi2_pvalue_1dof",
         "look_elsewhere_toy",
         "norm_ppf",
         "pdf_er",
@@ -86,12 +87,12 @@ def test_likelihood_norm_ppf_accuracy_clamps_and_symmetry() -> None:
     prev = -math.inf
     for p in grid:
         got = likelihood_analysis.norm_ppf(p)
-        expected = nd.inv_cdf(p)
+        expected = max(-8.0, min(8.0, nd.inv_cdf(p)))
         assert abs(got - expected) < 1e-8, f"norm_ppf({p})={got} != {expected}"
         assert got > prev, f"norm_ppf não monotônico em p={p}"
         prev = got
 
-    for p in (1e-6, 0.01, 0.05, 0.08, 0.25):
+    for p in (1e-6, 0.001, 0.01, 0.05, 0.08, 0.25, 0.42):
         assert math.isclose(
             likelihood_analysis.norm_ppf(1.0 - p),
             -likelihood_analysis.norm_ppf(p),
@@ -103,12 +104,11 @@ def test_likelihood_norm_ppf_accuracy_clamps_and_symmetry() -> None:
 def test_likelihood_pdf_er_clamps_negative_s1() -> None:
     phi_c = 0.85
     log_s2 = 3.785
-    assert likelihood_analysis.pdf_er(-10.0, log_s2, phi_c) == likelihood_analysis.pdf_er(
-        0.0, log_s2, phi_c
-    )
-    assert likelihood_analysis.pdf_er(-0.001, log_s2, phi_c) == likelihood_analysis.pdf_er(
-        0.0, log_s2, phi_c
-    )
+    clamped = likelihood_analysis.pdf_er(-10.0, log_s2, phi_c)
+    at_zero = likelihood_analysis.pdf_er(0.0, log_s2, phi_c)
+    assert clamped == at_zero
+    assert likelihood_analysis.pdf_er(-0.001, log_s2, phi_c) == at_zero
+    assert clamped != likelihood_analysis.pdf_er(10.0, log_s2, phi_c)
 
 
 def test_likelihood_xorshift64star_golden_vectors_and_distribution() -> None:
@@ -134,38 +134,46 @@ def test_likelihood_xorshift64star_golden_vectors_and_distribution() -> None:
     rng_u = likelihood_analysis.Xorshift64Star(0xCACA)
     units = [rng_u.unit() for _ in range(2048)]
     assert all(0.0 <= u < 1.0 for u in units)
+    assert min(units) < 0.05
     assert max(units) > 0.95
-    assert 0.45 < (sum(units) / len(units)) < 0.55
+    assert 0.45 < statistics.fmean(units) < 0.55
 
     # Garante que gauss() produz distribuição simétrica em torno de 0 (positivos e negativos).
     rng_g = likelihood_analysis.Xorshift64Star(0xCACA)
     gaussians = [rng_g.gauss() for _ in range(2048)]
-    assert any(g < -1.0 for g in gaussians)
-    assert any(g > 1.0 for g in gaussians)
-    assert abs(sum(gaussians) / len(gaussians)) < 0.1
+    assert min(gaussians) < -2.0
+    assert max(gaussians) > 2.0
+    assert abs(statistics.fmean(gaussians)) < 0.1
+    assert 0.85 < statistics.pstdev(gaussians) < 1.15
 
 
 def test_likelihood_analyze_with_deterministic_xorshift(monkeypatch) -> None:
     monkeypatch.setattr(
         governance_validators,
         "validate_likelihood_report",
-        lambda mu, pl, pg, chi2, n: n > 0 and pl <= pg <= 1_000_000 and mu <= 1_000_000,
+        lambda mu_ppm, p_loc_ppm, p_glob_ppm, _chi2_th, n: (
+            n > 0 and p_loc_ppm <= p_glob_ppm <= 1_000_000 and mu_ppm <= 1_000_000
+        ),
     )
     monkeypatch.setattr(
         governance_validators,
         "likelihood_is_signal",
-        lambda sig_g, mu: sig_g > 2_500 and mu > 100_000,
+        lambda sig_th, mu_ppm: sig_th > 2_500 and mu_ppm > 100_000,
     )
 
     r_bg = likelihood_analysis.analyze(likelihood_analysis._fill(False), 0.85, toy_seed=0xCACA)
     assert not r_bg.is_signal
     assert r_bg.chi2 == 0.0
+    assert r_bg.significance_local == 0.0
     assert r_bg.significance_global == 0.0
 
     r_sig = likelihood_analysis.analyze(likelihood_analysis._fill(True), 0.85, toy_seed=0xCACA)
     assert r_sig.is_signal
-    assert r_sig.p_global >= r_sig.p_value_local
+    assert 0.0 < r_sig.mu_hat <= 1.0
+    assert r_sig.p_value_local <= r_sig.p_global <= 1.0
     assert r_sig.significance_global <= r_sig.significance_local + 1e-12
+    assert r_sig.significance_local <= 8.0
+    assert r_sig.significance_global > 2.5
     assert r_sig == likelihood_analysis.analyze(
         likelihood_analysis._fill(True), 0.85, toy_seed=0xCACA
     )
@@ -261,7 +269,7 @@ def test_likelihood_norm_ppf_parity_and_signal_gate(monkeypatch) -> None:
         < 1e-12
     )
 
-    # Paridade xorshift64* (53 bits) em look_elsewhere_toy com o kernel Rust (arkhe-likelihood-kernel)
+    # Paridade xorshift64* (53 bits superiores via >> 11) em look_elsewhere_toy com o kernel Rust (arkhe-likelihood-kernel)
     ev_slice = likelihood_analysis._fill(False)[:8]
     p_caca = likelihood_analysis.look_elsewhere_toy(ev_slice, 0.85, 0.1, 0xCACA)
     p_zero = likelihood_analysis.look_elsewhere_toy(ev_slice, 0.85, 0.1, 0)

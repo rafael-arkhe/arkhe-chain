@@ -1,6 +1,7 @@
 """============================================================================
 likelihood_analysis.py — BLOCO 501 v61 — Catedral OS
-Espelho Python (lado host) do likelihood_kernel.c (AURIX/TriCore):
+Implementação Python canônica (`arkhe-validators`) com paridade 1:1 com o
+núcleo Rust `arkhe-likelihood-kernel`:
   perfil de verossimilhança -> chi2 (Wilks, SPEC) -> p-value local ->
   correção look-elsewhere (Gross-Vitells) via toy MC determinístico.
 
