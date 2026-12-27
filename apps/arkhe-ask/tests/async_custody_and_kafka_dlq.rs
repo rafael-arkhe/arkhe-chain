@@ -1484,3 +1484,113 @@ mod batch_kafka_publish_tests {
         assert!(matches!(cycle_err, OutboxCycleError::Transient(_)));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL (DATABASE_URL) and Kafka (KAFKA_BROKERS)"]
+async fn relay_batch_holds_zero_open_postgres_transactions_and_releases_on_partial_failure() {
+    let database_url = env_database_url();
+    let brokers = env_kafka_brokers();
+    let app_name = format!("arkhe_batch_relay_{}", Uuid::new_v4().simple());
+
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("admin connect");
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let schema = format!("ask_batch_relay_{}", Uuid::new_v4().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA {schema} TO PUBLIC"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let search_path = format!("{schema},public");
+    let worker_opts = PgConnectOptions::from_str(&database_url)
+        .unwrap()
+        .application_name(&app_name)
+        .options([("search_path", search_path.as_str())]);
+    let worker_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(worker_opts)
+        .await
+        .unwrap();
+
+    let journal = PgProofJournal::connect(worker_pool.clone()).await.unwrap();
+    for idx in 0..4 {
+        let proof = arkhe_ask::pipeline::CitationProof {
+            tenant_id: "tenant-alpha".into(),
+            evidence_ids: vec![format!("batch-doc-{idx}")],
+            record_digest: Digest32::blake3(
+                b"AKG:TEST:BATCH_RELAY\0",
+                format!("batch-item-{idx}").as_bytes(),
+            ),
+        };
+        journal.record(&proof).await.unwrap();
+    }
+
+    let topic = format!("arkhe.ask.batchrelay.{}", Uuid::new_v4().simple());
+    let client = ClientBuilder::new(brokers.clone()).build().await.unwrap();
+    client
+        .controller_client()
+        .unwrap()
+        .create_topic(topic.clone(), 2, 1, 5_000)
+        .await
+        .unwrap();
+    let bus = KafkaBus::connect(brokers.clone(), topic.clone())
+        .await
+        .unwrap();
+
+    struct SpyBatchKafkaPublisher<'a> {
+        inner: &'a KafkaBus,
+        observer: PgPool,
+        app_name: String,
+        observed_tx_count: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EventPublisher for SpyBatchKafkaPublisher<'_> {
+        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let open = count_open_transactions(&self.observer, &self.app_name).await;
+            self.observed_tx_count
+                .fetch_add(open.max(0) as usize, Ordering::SeqCst);
+            self.inner.publish(event).await
+        }
+    }
+
+    let observed_tx = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let spy = SpyBatchKafkaPublisher {
+        inner: &bus,
+        observer: admin.clone(),
+        app_name: app_name.clone(),
+        observed_tx_count: Arc::clone(&observed_tx),
+        calls: Arc::clone(&calls),
+    };
+
+    let outcome = journal
+        .relay_batch_with_lease(&spy, "live-batch-token", Duration::from_secs(30), 64)
+        .await
+        .expect("relay_batch_with_lease deve publicar todo o lote");
+    assert_eq!(outcome.claimed_count, 4);
+    assert_eq!(outcome.acked_count, 4);
+    assert!(outcome.publish_errors.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        observed_tx.load(Ordering::SeqCst),
+        0,
+        "relay_batch_with_lease DEVE manter zero transações PostgreSQL abertas durante publish no Kafka"
+    );
+    assert_eq!(journal.pending_outbox_count().await.unwrap(), 0);
+
+    drop_schema(&worker_pool, &admin, &schema).await;
+}
