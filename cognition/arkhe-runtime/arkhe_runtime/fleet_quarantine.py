@@ -1083,6 +1083,7 @@ class HumanEscalationWindowTracker:
         self._lock = threading.Lock()
         self._records: dict[str, HumanEscalationRecord] = {}
         self._window_counts: dict[int, int] = {}
+        self._reviewer_window_counts: dict[tuple[int, str], int] = {}
         self._last_seen_unix_ms: int | None = None
 
     def _build_decision(
@@ -1224,12 +1225,23 @@ class HumanEscalationWindowTracker:
                     reason_code=HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
                 )
             self._last_seen_unix_ms = now_unix_ms
+            window_id = self.budget.window_id_for(now_unix_ms)
+            deliberation_ms = now_unix_ms - existing.submitted_at_unix_ms
+            reviewer_key = (window_id, cleaned_reviewer)
+            reviewer_count = self._reviewer_window_counts.get(reviewer_key, 0) + 1
+            self._reviewer_window_counts[reviewer_key] = reviewer_count
             resolved = HumanEscalationRecord(
                 escalation_id=existing.escalation_id,
                 scope=existing.scope,
                 submitted_at_unix_ms=existing.submitted_at_unix_ms,
                 resolved_at_unix_ms=now_unix_ms,
                 reviewer_id=cleaned_reviewer,
+                deliberation_ms=deliberation_ms,
+                reviewer_window_resolution_count=reviewer_count,
+                suspected_rubber_stamp=deliberation_ms < self.budget.min_deliberation_ms,
+                reviewer_high_load=(
+                    reviewer_count > self.budget.effective_max_reviewer_resolutions_per_window
+                ),
             )
             self._records[cleaned_id] = resolved
             return resolved
@@ -1365,6 +1377,10 @@ class HumanEscalationWindowTracker:
     def pending_escalations(self) -> tuple[HumanEscalationRecord, ...]:
         with self._lock:
             return tuple(rec for rec in self._records.values() if not rec.is_resolved)
+
+    def resolved_escalations(self) -> tuple[HumanEscalationRecord, ...]:
+        with self._lock:
+            return tuple(rec for rec in self._records.values() if rec.is_resolved)
 
 
 def coerce_human_escalation_tracker(
