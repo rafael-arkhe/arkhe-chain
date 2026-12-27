@@ -167,6 +167,75 @@ impl reqwest::dns::Resolve for SafeEgressResolver {
     }
 }
 
+/// Valida uma URL de endpoint RPC ou HTTP(S) com política fail-closed anti-SSRF.
+///
+/// Rejeita sempre:
+/// - URLs vazias ou contendo caracteres de controle ASCII (`\r`, `\n`, `\0`, etc.);
+/// - credenciais embutidas (`user:pass@`);
+/// - esquemas diferentes de `https` e `http`;
+/// - hosts ausentes ou hostnames de metadata de nuvem ([`is_metadata_hostname`]);
+/// - endereços IP privados RFC1918, CGNAT, reservados, não roteáveis, link-local,
+///   IPv6 ULA, `fd00:ec2::254` e equivalentes IPv4 mapeados em IPv6 ([`validate_outbound_ip`]).
+///
+/// Quando `allow_loopback_http == true`, permite `http://` (e `https://`) exclusivamente
+/// para hosts de loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, `[::ffff:127.0.0.0/104]`).
+/// Quando `allow_loopback_http == false`, exige `https://` e rejeita também qualquer destino loopback.
+#[cfg(feature = "egress")]
+pub fn validate_rpc_or_http_endpoint(
+    raw: &str,
+    allow_loopback_http: bool,
+) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("URL de endpoint vazia ou contendo caracteres de controle".into());
+    }
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| format!("URL de endpoint inválida: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL de endpoint não pode conter credenciais embutidas (userinfo)".into());
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(format!("esquema de endpoint não permitido: {scheme}"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL de endpoint sem host".to_string())?;
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return Err("URL de endpoint sem host válido".into());
+    }
+    if is_metadata_hostname(&host_lower) {
+        return Err(format!("host de metadata bloqueado por SSRF: {host_lower}"));
+    }
+
+    let ip_candidate = host_lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host_lower);
+
+    let is_loopback_target = if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        validate_outbound_ip(ip, allow_loopback_http)?;
+        is_loopback_ip(ip)
+    } else {
+        let is_localhost = host_lower == "localhost" || host_lower.ends_with(".localhost");
+        if !allow_loopback_http && is_localhost {
+            return Err(format!(
+                "host loopback bloqueado em modo estrito por SSRF: {host_lower}"
+            ));
+        }
+        is_localhost
+    };
+
+    if scheme == "http" && (!allow_loopback_http || !is_loopback_target) {
+        return Err(format!(
+            "endpoint não-loopback exige https://: {host_lower}"
+        ));
+    }
+
+    Ok(parsed)
+}
+
 /// Constrói o `reqwest::Client` endurecido canônico do workspace `arkhe-chain`.
 ///
 /// Aplica sempre:
@@ -180,12 +249,27 @@ pub fn build_hardened_http_client(
     connect_timeout: std::time::Duration,
     allow_loopback: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    build_hardened_http_client_with_root_ca(timeout, connect_timeout, allow_loopback, None)
+}
+
+/// Variante de [`build_hardened_http_client`] que permite registrar um certificado raiz
+/// TLS adicional (PEM/DER), preservando integralmente todos os controles anti-SSRF.
+#[cfg(feature = "egress")]
+pub fn build_hardened_http_client_with_root_ca(
+    timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+    allow_loopback: bool,
+    root_ca: Option<reqwest::Certificate>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout.min(timeout))
         .timeout(timeout)
-        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(allow_loopback)))
-        .build()
+        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(allow_loopback)));
+    if let Some(cert) = root_ca {
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build()
 }
 
 #[cfg(test)]
@@ -307,5 +391,79 @@ mod tests {
             .await
             .expect("build_hardened_http_client(allow_loopback=true) deve permitir loopback");
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    #[cfg(feature = "egress")]
+    #[test]
+    fn validate_rpc_or_http_endpoint_enforces_https_and_blocks_ssrf_targets() {
+        for ok_https in [
+            "https://rpc.example.com",
+            "https://rpc.example.com:8545/v1",
+            "https://93.184.216.34/rpc",
+        ] {
+            assert!(
+                validate_rpc_or_http_endpoint(ok_https, false).is_ok(),
+                "HTTPS público deve ser aceito em modo estrito: {ok_https}"
+            );
+            assert!(
+                validate_rpc_or_http_endpoint(ok_https, true).is_ok(),
+                "HTTPS público deve ser aceito com loopback habilitado: {ok_https}"
+            );
+        }
+
+        for loopback_url in [
+            "http://127.0.0.1:8545",
+            "http://localhost:8545/rpc",
+            "http://sub.localhost:8545/rpc",
+            "http://[::1]:8545",
+            "https://127.0.0.1:8545",
+            "https://localhost:8545",
+        ] {
+            assert!(
+                validate_rpc_or_http_endpoint(loopback_url, true).is_ok(),
+                "loopback deve ser aceito quando allow_loopback_http=true: {loopback_url}"
+            );
+            assert!(
+                validate_rpc_or_http_endpoint(loopback_url, false).is_err(),
+                "loopback deve ser bloqueado quando allow_loopback_http=false: {loopback_url}"
+            );
+        }
+
+        for always_blocked in [
+            "",
+            "   ",
+            "ftp://rpc.example.com",
+            "ftp://127.0.0.1:8545",
+            "http://rpc.example.com",
+            "https://user:pass@rpc.example.com",
+            "http://user:pass@127.0.0.1:8545",
+            "http://10.0.0.1:8545",
+            "https://10.0.0.1:8545",
+            "https://172.16.0.1:8545",
+            "https://192.168.1.1:8545",
+            "https://100.64.0.1:8545",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "http://[fe80::1]:8545",
+            "https://[fe80::1]:8545",
+            "https://[fc00::1]:8545",
+            "https://[fd00:ec2::254]:8545",
+            "http://[::ffff:169.254.169.254]:8545",
+            "https://[::ffff:10.0.0.1]:8545",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.aws.internal/",
+            "https://0.0.0.0:8545",
+            "https://[::]:8545",
+            "http://127.0.0.1:8545/path\r\nX-Injected: 1",
+        ] {
+            assert!(
+                validate_rpc_or_http_endpoint(always_blocked, false).is_err(),
+                "URL insegura deve falhar em modo estrito: {always_blocked}"
+            );
+            assert!(
+                validate_rpc_or_http_endpoint(always_blocked, true).is_err(),
+                "URL insegura deve falhar mesmo com allow_loopback_http=true: {always_blocked}"
+            );
+        }
     }
 }
