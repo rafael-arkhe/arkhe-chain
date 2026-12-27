@@ -33,6 +33,8 @@ pub const DEFAULT_BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_BRIDGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Tamanho máximo aceito para respostas HTTP/JSON-RPC da ponte de heartbeat (1 MiB).
 pub const MAX_BRIDGE_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Tamanho máximo aceito para uma linha de resposta IPC Unix do `arkhe-safety-daemon` (64 KiB).
+pub const MAX_HEARTBEAT_IPC_LINE_BYTES: usize = 64 * 1024;
 
 /// Erros fail-closed da ponte de heartbeat.
 #[derive(Debug, Error)]
@@ -1245,5 +1247,106 @@ mod tests {
                 "{label}: tracestate deve preservar o contexto W3C pai"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_daemon_command_rejects_oversized_ipc_response_without_newline_fail_closed() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-hb-ipc-limit-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("safety.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (release_open_tx, release_open_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            // Caso 1: resposta excedente (MAX_HEARTBEAT_IPC_LINE_BYTES + 4096) sem '\n' e fechamento.
+            let (mut stream1, _) = listener.accept().await.unwrap();
+            let mut req1 = String::new();
+            {
+                let mut reader = BufReader::new(&mut stream1);
+                let _ = reader.read_line(&mut req1).await;
+            }
+            let oversized = vec![b'a'; MAX_HEARTBEAT_IPC_LINE_BYTES + 4096];
+            let _ = stream1.write_all(&oversized).await;
+            let _ = stream1.shutdown().await;
+            drop(stream1);
+
+            // Caso 2: resposta excedente sem '\n' mantendo socket aberto (prova leitura limitada via take).
+            let (mut stream2, _) = listener.accept().await.unwrap();
+            let mut req2 = String::new();
+            {
+                let mut reader = BufReader::new(&mut stream2);
+                let _ = reader.read_line(&mut req2).await;
+            }
+            let _ = stream2.write_all(&oversized).await;
+            let _ = release_open_rx.await;
+            drop(stream2);
+
+            // Caso 3: resposta curta sem delimitador '\n' deve falhar fechado como DaemonIpc.
+            let (mut stream3, _) = listener.accept().await.unwrap();
+            let mut req3 = String::new();
+            {
+                let mut reader = BufReader::new(&mut stream3);
+                let _ = reader.read_line(&mut req3).await;
+            }
+            let _ = stream3.write_all(br#"{"ok":true}"#).await;
+            let _ = stream3.shutdown().await;
+            drop(stream3);
+        });
+
+        let err1 = send_daemon_command(
+            &sock_path,
+            Duration::from_secs(2),
+            &CanonicalSafetyCommand::Health,
+        )
+        .await
+        .expect_err("resposta IPC excedente sem '\\n' deve falhar fechado");
+        assert!(
+            matches!(err1, BridgeError::DaemonIpc(ref msg) if !msg.contains("timeout")),
+            "esperado BridgeError::DaemonIpc (sem timeout) para resposta excedente, obtido: {err1:?}"
+        );
+
+        let started = std::time::Instant::now();
+        let err2 = send_daemon_command(
+            &sock_path,
+            Duration::from_secs(2),
+            &CanonicalSafetyCommand::Health,
+        )
+        .await
+        .expect_err("resposta IPC excedente em socket aberto deve falhar fechado sem aguardar EOF");
+        let _ = release_open_tx.send(());
+        assert!(
+            matches!(err2, BridgeError::DaemonIpc(ref msg) if !msg.contains("timeout")),
+            "esperado BridgeError::DaemonIpc imediato (sem timeout) com take(MAX+1), obtido: {err2:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "leitura IPC limitada não deve bloquear aguardando EOF/timeout; levou {:?}",
+            started.elapsed()
+        );
+
+        let err3 = send_daemon_command(
+            &sock_path,
+            Duration::from_secs(2),
+            &CanonicalSafetyCommand::Health,
+        )
+        .await
+        .expect_err("resposta IPC sem delimitador '\\n' deve falhar fechado");
+        assert!(
+            matches!(err3, BridgeError::DaemonIpc(ref msg) if !msg.contains("timeout")),
+            "esperado BridgeError::DaemonIpc para resposta sem '\\n', obtido: {err3:?}"
+        );
+
+        server_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
