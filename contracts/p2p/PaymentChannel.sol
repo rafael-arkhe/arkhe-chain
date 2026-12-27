@@ -39,11 +39,17 @@ contract PaymentChannel {
         uint64 nonce;
     }
 
+    struct CooperativeCloseProposal {
+        bool senderAgreed;
+        uint256 senderAmount;
+        bool recipientAgreed;
+        uint256 recipientAmount;
+    }
+
     /// @dev Versão canônica da ABI do cabeçalho de journal emitido por `arkhe-zkvm-guest`.
     uint64 public constant ZKVM_JOURNAL_ABI_VERSION = 1;
     /// @dev `BLAKE3("ARKHE:ZKVM:WORKLOAD:SETTLEMENT:v1")` comprometido no prefixo do journal.
-    bytes32 public constant SETTLEMENT_WORKLOAD_ID =
-        0x0408daefc79c8e6b440565e8ce00b4100d0ffa9580a97d85aeeadedb97dee31b;
+    bytes32 public constant SETTLEMENT_WORKLOAD_ID = 0x0408daefc79c8e6b440565e8ce00b4100d0ffa9580a97d85aeeadedb97dee31b;
 
     /// @dev Minimum dispute window exceeding worst-case off-chain zkVM proving latency + L1 inclusion.
     uint256 public constant MIN_CHALLENGE_PERIOD = 1 hours;
@@ -59,11 +65,13 @@ contract PaymentChannel {
     uint256 public channelCreationNonce;
 
     mapping(bytes32 => Channel) public channels;
+    mapping(bytes32 => address) public closeInitiators;
+    mapping(bytes32 => uint256) public closeBonds;
+    mapping(bytes32 => CooperativeCloseProposal) public cooperativeCloseProposals;
     mapping(address => uint256) public pendingWithdrawals;
 
     error ZeroAddress();
     error InvalidVKey();
-    error InvalidChallengePeriod();
     error ChallengePeriodOutOfBounds();
     error InsufficientCloseBond();
     error UnauthorizedGovernance();
@@ -116,7 +124,9 @@ contract PaymentChannel {
     constructor(IZkVerifier _verifier, bytes32 _settlementProgramVKey, address _governance, uint256 _challengePeriod) {
         if (address(_verifier) == address(0) || _governance == address(0)) revert ZeroAddress();
         if (_settlementProgramVKey == bytes32(0)) revert InvalidVKey();
-        if (_challengePeriod < MIN_CHALLENGE_PERIOD) revert InvalidChallengePeriod();
+        if (_challengePeriod < MIN_CHALLENGE_PERIOD || _challengePeriod > MAX_CHALLENGE_PERIOD) {
+            revert ChallengePeriodOutOfBounds();
+        }
 
         verifier = _verifier;
         settlementProgramVKey = _settlementProgramVKey;
@@ -183,6 +193,13 @@ contract PaymentChannel {
         chan.nonce = pv.nonce;
 
         emit ChannelSettled(channelId, pv.cumulativeAmount, pv.nonce);
+
+        if (chan.challengeDeadline != 0 && closeInitiators[channelId] == chan.sender && closeBonds[channelId] > 0) {
+            uint256 slashedBond = closeBonds[channelId];
+            closeBonds[channelId] = 0;
+            pendingWithdrawals[chan.recipient] += slashedBond;
+            emit CloseBondSlashed(channelId, chan.sender, chan.recipient, slashedBond);
+        }
     }
 
     /**
@@ -197,9 +214,12 @@ contract PaymentChannel {
             revert UnauthorizedParticipant();
         }
         if (chan.challengeDeadline != 0) revert CloseAlreadyInitiated();
+        if (msg.value < CLOSE_BOND) revert InsufficientCloseBond();
 
         chan.closeInitiatedAt = block.timestamp;
         chan.challengeDeadline = block.timestamp + challengePeriod;
+        closeInitiators[channelId] = msg.sender;
+        closeBonds[channelId] = msg.value;
 
         emit ChannelCloseInitiated(channelId, msg.sender, chan.challengeDeadline);
     }
@@ -226,13 +246,60 @@ contract PaymentChannel {
             pendingWithdrawals[chan.sender] += refund;
         }
 
+        uint256 bondRefund = closeBonds[channelId];
+        if (bondRefund > 0) {
+            closeBonds[channelId] = 0;
+            pendingWithdrawals[closeInitiators[channelId]] += bondRefund;
+        }
+
         emit ChannelClosed(channelId, payout, refund);
     }
 
     /**
      * @notice Instant cooperative channel closure when both sender and worker agree on `finalAmount`.
      */
-    function cooperativeClose(bytes32, uint256) external {}
+    function cooperativeClose(bytes32 channelId, uint256 finalAmount) external {
+        Channel storage chan = channels[channelId];
+        if (chan.sender == address(0)) revert ChannelNotFound();
+        if (chan.closed) revert ChannelAlreadyClosed();
+        if (msg.sender != chan.sender && msg.sender != chan.recipient) {
+            revert UnauthorizedParticipant();
+        }
+        if (finalAmount > chan.deposit) revert AmountExceedsDeposit();
+        if (finalAmount < chan.settledAmount) revert AmountCannotDecrease();
+
+        CooperativeCloseProposal storage proposal = cooperativeCloseProposals[channelId];
+        if (msg.sender == chan.sender) {
+            proposal.senderAgreed = true;
+            proposal.senderAmount = finalAmount;
+        } else {
+            proposal.recipientAgreed = true;
+            proposal.recipientAmount = finalAmount;
+        }
+
+        emit CooperativeCloseProposed(channelId, msg.sender, finalAmount);
+
+        if (proposal.senderAgreed && proposal.recipientAgreed && proposal.senderAmount == proposal.recipientAmount) {
+            chan.closed = true;
+            chan.settledAmount = finalAmount;
+            uint256 refund = chan.deposit - finalAmount;
+
+            if (finalAmount > 0) {
+                pendingWithdrawals[chan.recipient] += finalAmount;
+            }
+            if (refund > 0) {
+                pendingWithdrawals[chan.sender] += refund;
+            }
+
+            uint256 bondRefund = closeBonds[channelId];
+            if (bondRefund > 0) {
+                closeBonds[channelId] = 0;
+                pendingWithdrawals[closeInitiators[channelId]] += bondRefund;
+            }
+
+            emit ChannelClosed(channelId, finalAmount, refund);
+        }
+    }
 
     /**
      * @notice Pulls accumulated settled payouts or channel refunds safely via CEI pattern.
@@ -256,7 +323,9 @@ contract PaymentChannel {
     }
 
     function updateChallengePeriod(uint256 newPeriod) external onlyGovernance {
-        if (newPeriod < MIN_CHALLENGE_PERIOD) revert InvalidChallengePeriod();
+        if (newPeriod < MIN_CHALLENGE_PERIOD || newPeriod > MAX_CHALLENGE_PERIOD) {
+            revert ChallengePeriodOutOfBounds();
+        }
         uint256 previous = challengePeriod;
         challengePeriod = newPeriod;
         emit ChallengePeriodUpdated(previous, newPeriod);

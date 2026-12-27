@@ -101,12 +101,13 @@ contract PaymentChannelTest is ZkTestHelper {
     }
 
     function testTwoPhaseCloseBlocksUnilateralDrainAndPaysViaPullWithdrawals() public {
+        uint256 bond = channelContract.CLOSE_BOND();
         vm.prank(sender);
         bytes32 channelId = channelContract.openChannel{value: 2 ether}(worker, senderPubkeyHash);
 
         // Sender tries to initiate unilateral close before worker settles
         vm.prank(sender);
-        channelContract.initiateClose(channelId);
+        channelContract.initiateClose{value: bond}(channelId);
 
         // Immediate finalizeClose is blocked during challenge period
         vm.prank(sender);
@@ -123,13 +124,13 @@ contract PaymentChannelTest is ZkTestHelper {
         vm.warp(block.timestamp + CHALLENGE_PERIOD);
         channelContract.finalizeClose(channelId);
 
-        require(channelContract.pendingWithdrawals(worker) == 1.4 ether, "worker pending payout");
+        require(channelContract.pendingWithdrawals(worker) == 1.4 ether + bond, "worker pending payout");
         require(channelContract.pendingWithdrawals(sender) == 0.6 ether, "sender pending refund");
 
         uint256 workerBalBefore = worker.balance;
         vm.prank(worker);
         channelContract.withdraw();
-        require(worker.balance == workerBalBefore + 1.4 ether, "worker received payout");
+        require(worker.balance == workerBalBefore + 1.4 ether + bond, "worker received payout");
         require(channelContract.pendingWithdrawals(worker) == 0, "worker balance cleared");
 
         uint256 senderBalBefore = sender.balance;
@@ -166,17 +167,19 @@ contract PaymentChannelTest is ZkTestHelper {
     }
 
     function testUpdateChallengePeriodRejectsExcessiveLockup() public {
+        uint256 maxPeriod = channelContract.MAX_CHALLENGE_PERIOD();
+        uint256 minPeriod = channelContract.MIN_CHALLENGE_PERIOD();
+
         vm.startPrank(governance);
         vm.expectRevert(PaymentChannel.ChallengePeriodOutOfBounds.selector);
         channelContract.updateChallengePeriod(365 days);
 
         vm.expectRevert(PaymentChannel.ChallengePeriodOutOfBounds.selector);
-        channelContract.updateChallengePeriod(channelContract.MAX_CHALLENGE_PERIOD() + 1);
+        channelContract.updateChallengePeriod(maxPeriod + 1);
 
         vm.expectRevert(PaymentChannel.ChallengePeriodOutOfBounds.selector);
-        channelContract.updateChallengePeriod(channelContract.MIN_CHALLENGE_PERIOD() - 1);
+        channelContract.updateChallengePeriod(minPeriod - 1);
 
-        uint256 maxPeriod = channelContract.MAX_CHALLENGE_PERIOD();
         channelContract.updateChallengePeriod(maxPeriod);
         require(channelContract.challengePeriod() == maxPeriod, "challengePeriod should accept MAX_CHALLENGE_PERIOD");
         vm.stopPrank();
