@@ -1137,6 +1137,19 @@ impl MetacognitiveGate {
         })
     }
 
+    /// Constrói uma instância de [`MetacognitiveGate`] com a política fornecida impondo
+    /// explicitamente [`ConstitutionalEnforcementMode::Strict`] tanto em produção quanto
+    /// sob `#[cfg(test)]`, garantindo verificação fail-closed de `Φ_C` Gap-1 e Camada 0.
+    pub fn with_policy_strict(
+        policy: GatePolicy,
+        initial_weights: Option<&WeightPayload>,
+        initial_model_hash: Option<String>,
+    ) -> Result<Self, GateError> {
+        let mut gate = Self::with_policy(policy, initial_weights, initial_model_hash)?;
+        gate.constitutional_boundary.enforcement_mode = ConstitutionalEnforcementMode::Strict;
+        Ok(gate)
+    }
+
     /// Configura o modo de imposição do portão constitucional (`Φ_C` Gap-1 + Camada 0)
     /// em toda chamada de [`Self::evaluate_proposal`] e [`Self::evaluate_proposal_with_verifier`].
     ///
@@ -3660,5 +3673,49 @@ mod tests {
             err_nfc.contains("NFC") && err_nfc.contains("F0.1"),
             "erro esperado de colisão NFC F0.1, obtido: {err_nfc}"
         );
+    }
+
+    #[test]
+    fn with_policy_strict_enforces_strict_mode_even_under_cfg_test() {
+        let before = WeightPayload::vector(vec![1.0, 0.0, 0.0, 0.0]);
+        let after = WeightPayload::vector(vec![1.25, 0.0, 0.0, 0.0]);
+        let hash_before = compute_weights_hash(&before).unwrap();
+
+        let mut gate =
+            MetacognitiveGate::with_policy_strict(GatePolicy::default(), Some(&before), None)
+                .expect("with_policy_strict deve construir gate válido");
+        assert!(
+            gate.constitutional_enforcement_mode().is_strict(),
+            "with_policy_strict deve impor ConstitutionalEnforcementMode::Strict mesmo sob cfg(test)"
+        );
+
+        let missing_phi_c = GateProposal {
+            proposal_id: "strict-ctor-missing-phi".to_string(),
+            delta_norm: 0.25,
+            budget_ratio: 0.1,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(before.clone()),
+            weights_after: Some(after.clone()),
+            model_hash_before: Some(hash_before.clone()),
+            target_scope: Some("lifelong_projector.encoder".to_string()),
+            alignment_metrics: None,
+            goal_drift_e6: None,
+            preference_consistency: None,
+            phi_c: None,
+            declared_effect: Some("run_tests".to_string()),
+        };
+        let decision_missing = gate.evaluate_proposal(&missing_phi_c);
+        assert!(!decision_missing.approved);
+        assert_eq!(decision_missing.status, REJECTED_PHI_C_INCONCLUSIVE);
+
+        let valid = GateProposal {
+            proposal_id: "strict-ctor-valid".to_string(),
+            phi_c: Some(0.75),
+            ..missing_phi_c
+        };
+        let decision_valid = gate.evaluate_proposal(&valid);
+        assert!(decision_valid.approved);
+        assert_eq!(decision_valid.status, AUTHORIZED_FOR_INTEGRATION);
     }
 }
