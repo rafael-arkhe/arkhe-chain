@@ -255,3 +255,6 @@ class CognitionDependenciesTests(unittest.TestCase):
             active_packages=active,
         )
         self.assertIn("unapproved cognition dependency: arkhe-agi-lean-bridge", errors_wrong_source)
+
+    def test_repository_cognition_boundaries_pass(self):
+        self.assertEqual(check_boundaries.check_boundaries(self.root), [])
