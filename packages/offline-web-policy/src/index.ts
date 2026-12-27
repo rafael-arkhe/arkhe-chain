@@ -49,6 +49,7 @@ export {
   exportCspTelemetry7d,
   extractCspViolations,
   normalizeCspAppScope,
+  normalizeForCspPiiScan,
   redactCspSample,
   sanitizeCspUri,
   validateCspTelemetry7dArtifact,
