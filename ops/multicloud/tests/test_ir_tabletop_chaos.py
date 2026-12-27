@@ -2215,6 +2215,10 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Tripwires TW4/TW5 impõem piso SEV-1 (300s) e contenção TRACE L5 mesmo em alerta warning."""
         test_tripwire_tw4_tw5_enforces_l5_and_sev1_floor_even_on_warning_alert()
 
+    def test_verify_forensic_bundle_rejects_unknown_keys_f01(self) -> None:
+        """Schema fechado F0.1 rejeita chaves desconhecidas nos 4 JSONs forenses e v1_h5_integrity_check."""
+        test_verify_forensic_bundle_rejects_unknown_keys_f01()
+
 
 def test_multi_alert_emits_quarantine_actions_for_all_firing_targets() -> None:
     """Falha se alertas firing secundários deixarem de gerar ações de contenção em quarantine-plan.json."""

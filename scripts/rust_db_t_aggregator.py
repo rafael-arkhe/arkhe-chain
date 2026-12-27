@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Agregador leve e fail-closed de testes Rust mapeados para protocolos DB-T01..DB-T31 + DB-T14b.
 
-Valida o manifesto declarativo (`config/rust-db-t-mapping.json`) contra os arquivos de
-teste Rust reais no repositório e agrega os resultados de execução via `cargo test`,
-calculando `mapped_coverage` e `failure_injection_coverage` sem inflar cenários
-`NOT_RUN` ou `IGNORED`.
+Valida o manifesto declarativo (`config/rust-db-t-mapping.json`, schema v1.2) contra os
+arquivos de teste Rust reais no repositório e agrega os resultados de execução via
+`cargo test`, calculando `mapped_coverage` e `failure_injection_coverage` sem inflar
+cenários `NOT_RUN`, `IGNORED` ou reutilizar a mesma função de teste Rust entre múltiplos
+protocolos `DB-T`.
+
+Contrato de unicidade (schema v1.2): cada tupla `(package, source_file, test_function)`
+mapeada em protocolos `MAPPED` deve ser única (1:1 sem sobreposição); reutilizações
+falham fechado com `ERR_DUPLICATE_RUST_TEST_MAPPING`.
 
 Usa apenas a biblioteca padrão do Python 3.10+.
 """
@@ -23,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA_VERSION = "1.1"
+SCHEMA_VERSION = "1.2"
 DEFAULT_MANIFEST_REL = "config/rust-db-t-mapping.json"
 EXPECTED_TOTAL_PROTOCOLS = 32
 EXPECTED_PROTOCOL_IDS: tuple[str, ...] = (
@@ -43,6 +48,7 @@ ERR_PATH_TRAVERSAL = "DB_T_PATH_TRAVERSAL"
 ERR_MAPPED_FILE_MISSING = "DB_T_MAPPED_TEST_FILE_MISSING"
 ERR_MAPPED_TEST_MISSING = "DB_T_MAPPED_TEST_FUNCTION_MISSING"
 ERR_IGNORED_MISMATCH = "DB_T_MAPPED_TEST_IGNORE_MISMATCH"
+ERR_DUPLICATE_RUST_TEST_MAPPING = "DB_T_DUPLICATE_RUST_TEST_MAPPING"
 
 _TEST_ATTR_RE = re.compile(
     r"^#\[\s*(?:(?:tokio|async_std|core::prelude::v1)::)?test(?:\s*\([^]]*\))?\s*\]$",
@@ -300,7 +306,13 @@ def validate_manifest(
     repo_root: Path,
     manifest_path: Path | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, list[MappingViolation]]:
-    """Valida estaticamente o manifesto DB-T -> cargo test em modo fail-closed."""
+    """Valida estaticamente o manifesto DB-T -> cargo test (schema v1.2) em modo fail-closed.
+
+    Além de integridade estrutural, existência real das funções `#[test]`/`#[tokio::test]`
+    e paridade de `#[ignore]`, enforça unicidade fail-closed da tupla
+    `(package, source_file, test_function)` entre protocolos `MAPPED` via
+    `ERR_DUPLICATE_RUST_TEST_MAPPING`.
+    """
     resolved_root = repo_root.resolve()
     resolved_manifest = (
         manifest_path.resolve()
@@ -358,6 +370,7 @@ def validate_manifest(
         return doc, digest, violations
 
     seen_ids: set[str] = set()
+    seen_test_mappings: dict[tuple[str, str, str], str] = {}
     extracted_cache: dict[Path, dict[str, bool]] = {}
 
     for idx, entry in enumerate(protocols):
@@ -579,9 +592,35 @@ def validate_manifest(
             )
         discovered_tests = extracted_cache[resolved_source]
 
+        normalized_source = resolved_source.relative_to(resolved_root).as_posix()
         any_ignored = False
         for fn_name in test_functions:
             leaf_fn_name = fn_name.rsplit("::", 1)[-1]
+            mapping_key = (package.strip(), normalized_source, leaf_fn_name)
+            first_protocol = seen_test_mappings.get(mapping_key)
+            if first_protocol is not None:
+                if first_protocol == protocol_id:
+                    dup_msg = (
+                        f"FAIL_CLOSED: função de teste Rust '{fn_name}' em '{source_file}' "
+                        f"(pacote '{package}') duplicada dentro do protocolo '{protocol_id}'."
+                    )
+                else:
+                    dup_msg = (
+                        f"FAIL_CLOSED: função de teste Rust '{fn_name}' em '{source_file}' "
+                        f"(pacote '{package}') já está mapeada em '{first_protocol}'; "
+                        "reutilização entre protocolos DB-T distintos é proibida."
+                    )
+                violations.append(
+                    MappingViolation(
+                        protocol_id=protocol_id,
+                        code=ERR_DUPLICATE_RUST_TEST_MAPPING,
+                        message=dup_msg,
+                        file=manifest_rel,
+                    )
+                )
+            else:
+                seen_test_mappings[mapping_key] = protocol_id
+
             if leaf_fn_name not in discovered_tests:
                 violations.append(
                     MappingViolation(

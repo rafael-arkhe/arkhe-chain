@@ -209,12 +209,13 @@ SHA256SUMS_ALLOWED_KEYS: frozenset[str] = frozenset(
         "manifest_digest_sha256",
     }
 )
-SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+SHA256SUMS_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "sha256",
         "size_bytes",
     }
 )
+SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS: frozenset[str] = SHA256SUMS_ENTRY_ALLOWED_KEYS
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -763,17 +764,13 @@ def _check_closed_keys(
     path: str,
     findings: list[VerificationFinding],
 ) -> None:
-    """Rejeita em modo fail-closed qualquer chave desconhecida fora do schema fechado F0.1."""
-    unknown_keys = sorted(key for key in obj if key not in allowed_keys)
-    if unknown_keys:
+    """Rejeita em modo fail-closed qualquer chave fora do schema fechado F0.1."""
+    for key in sorted(k for k in obj if k not in allowed_keys):
         findings.append(
             VerificationFinding(
                 code=FORENSIC_UNKNOWN_FIELD_CODE,
                 path=path,
-                message=(
-                    f"Chave(s) desconhecida(s) rejeitada(s) pelo schema fechado F0.1 em '{path}': "
-                    f"{', '.join(repr(key) for key in unknown_keys)}."
-                ),
+                message=f"Campo desconhecido fora do schema fechado F0.1 em '{path}': {key!r}.",
             )
         )
 
@@ -2216,12 +2213,7 @@ def verify_forensic_bundle(
     if timeline_path is not None and timeline_path.is_file():
         timeline_doc = _read_forensic_json_object(timeline_path, "timeline.json", findings)
         if timeline_doc is not None:
-            _check_closed_keys(
-                timeline_doc,
-                TIMELINE_ALLOWED_KEYS,
-                "timeline.json",
-                findings,
-            )
+            _check_closed_keys(timeline_doc, TIMELINE_ALLOWED_KEYS, "timeline.json", findings)
             _verify_timeline(
                 timeline_doc,
                 findings,
@@ -2309,6 +2301,26 @@ def _alert_priority_key(alert: AlertContext) -> tuple[int, int, str, tuple[str, 
     return (l5_rank, sev_rank, alert.starts_at, _alert_target_key(alert), alert.alertname)
 
 
+def _validate_tripwire(value: Any) -> str:
+    """Valida fail-closed o label ``tripwire`` (``TW1``–``TW5`` quando presente)."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{INVALID_TRIPWIRE_CODE}: Campo 'tripwire' inválido (esperado um de "
+            f"{sorted(VALID_TRIPWIRE_IDS)}; obtido: {value!r})."
+        )
+    if value == "":
+        return ""
+    cleaned = value.strip().upper()
+    if cleaned not in VALID_TRIPWIRE_IDS:
+        raise ValueError(
+            f"{INVALID_TRIPWIRE_CODE}: Campo 'tripwire' fora do conjunto permitido "
+            f"{sorted(VALID_TRIPWIRE_IDS)}: {value!r}."
+        )
+    return cleaned
+
+
 def _parse_single_alert(
     labels: dict[str, Any],
     annotations: dict[str, Any],
@@ -2325,24 +2337,7 @@ def _parse_single_alert(
             "Payload de alerta deve conter 'alertname', 'severity' e 'category' não vazios."
         )
 
-    raw_tripwire = labels.get("tripwire")
-    if raw_tripwire is None:
-        tripwire = ""
-    elif not isinstance(raw_tripwire, str):
-        raise ValueError(
-            f"{INVALID_TRIPWIRE_CODE}: Label 'tripwire' deve ser string em "
-            f"{sorted(VALID_TRIPWIRE_IDS)} (obtido: {raw_tripwire!r})."
-        )
-    elif raw_tripwire == "":
-        tripwire = ""
-    else:
-        tripwire = raw_tripwire.strip().upper()
-        if tripwire not in VALID_TRIPWIRE_IDS:
-            raise ValueError(
-                f"{INVALID_TRIPWIRE_CODE}: Label 'tripwire' inválido: {raw_tripwire!r} "
-                f"(permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
-            )
-
+    tripwire = _validate_tripwire(labels.get("tripwire"))
     starts_at_dt = parse_utc_timestamp(str(starts_at_raw or ""))
     sev_level = _resolve_effective_severity_level(
         alertname=alertname,
