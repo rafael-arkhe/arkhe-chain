@@ -28,6 +28,10 @@ interface IPolicyRegistryProvider {
 /// @dev Delega verificação criptográfica a ISignatureVerifier e impõe a ordem estrita M1:
 ///      ISafetyPlane.evaluateAction -> Verificador (ECDSA / EIP-1271 inline / P-256 Stylus ou RIP-7212)
 ///      -> nonce monotônico -> ModelRegistry.resolve(modelId) -> IChatModel.chat(bytes).
+///      Invariante anti-griefing em `!chatOk` (OOG/revert de `IChatModel.chat`): todo gás efetivamente
+///      medido por `_invokeChatModel` é contabilizado em `ISafetyPlaneV2.recordGasConsumption(modelId, gasUsed)`
+///      antes do curto-circuito `REJECTED_GAS_LIMIT_EXCEEDED`, e `lastNonce[signerKey]` permanece consumido
+///      (sem rollback), impedindo replay ilimitado da mesma assinatura.
 contract ActionGate {
     error ZeroAddress();
     error Unauthorized();
@@ -1179,11 +1183,10 @@ contract ActionGate {
             }
             (bool chatOk, IChatModel.Answer memory answer, uint256 gasUsed) =
                 _invokeChatModel(modelAddr, req.prompt, maxGas);
+            ISafetyPlaneV2(address(safetyPlane)).recordGasConsumption(req.modelId, gasUsed);
             if (!chatOk) {
-                lastNonce[signerKey] = previousNonce;
                 return _shortCircuitGFail(ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED, req.proposalHash);
             }
-            ISafetyPlaneV2(address(safetyPlane)).recordGasConsumption(req.modelId, gasUsed);
             digests.chatSeed = answer.seed;
             digests.chatGasUsed = gasUsed;
             digests.replyHash = keccak256(answer.reply);
