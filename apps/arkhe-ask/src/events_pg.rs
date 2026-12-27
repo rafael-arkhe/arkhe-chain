@@ -92,6 +92,80 @@ pub trait OutboxRelayBatchSqlExecutor: Send + Sync {
     ) -> Result<u64, String>;
 }
 
+struct PgOutboxRelayBatchExecutor<'a>(&'a PgProofJournal);
+
+#[async_trait]
+impl OutboxRelayBatchSqlExecutor for PgOutboxRelayBatchExecutor<'_> {
+    async fn claim_next_pending_batch(
+        &self,
+        sql: &'static str,
+        claim_token: &str,
+        lease_ms: i64,
+        max_batch_size: i64,
+    ) -> Result<Vec<ClaimedOutboxEvent>, String> {
+        if max_batch_size <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.0.pool.begin_relay().await?;
+        let rows: Vec<(String, serde_json::Value, serde_json::Value)> = sqlx::query_as(sql)
+            .bind(claim_token)
+            .bind(lease_ms)
+            .bind(max_batch_size)
+            .fetch_all(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|(event_id, payload, trace_context)| ClaimedOutboxEvent {
+                event_id,
+                payload,
+                trace_context,
+            })
+            .collect())
+    }
+
+    async fn mark_published_batch(
+        &self,
+        sql: &'static str,
+        claim_token: &str,
+        event_ids: &[String],
+    ) -> Result<u64, String> {
+        if event_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.0.pool.begin_relay().await?;
+        let res = sqlx::query(sql)
+            .bind(event_ids)
+            .bind(claim_token)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
+    }
+
+    async fn release_claim_batch(
+        &self,
+        sql: &'static str,
+        claim_token: &str,
+        event_ids: &[String],
+    ) -> Result<u64, String> {
+        if event_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.0.pool.begin_relay().await?;
+        let res = sqlx::query(sql)
+            .bind(event_ids)
+            .bind(claim_token)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
+    }
+}
+
 /// Concorrência limitada padrão para preparação de candidatos de lote (`prepare_batch_candidate`).
 pub const DEFAULT_BATCH_PREPARE_CONCURRENCY: usize = 4;
 
@@ -1121,31 +1195,42 @@ impl PgProofJournal {
     /// `compensation_required` ou `compensated` nunca devem ser reivindicadas.
     pub async fn claim_next_pending_batch(
         &self,
-        _claim_token: &str,
-        _lease_duration: Duration,
-        _max_batch_size: usize,
+        claim_token: &str,
+        lease_duration: Duration,
+        max_batch_size: usize,
     ) -> Result<Vec<ClaimedOutboxEvent>, String> {
-        Err("FAIL_CLOSED: claim_next_pending_batch ainda não implementado".into())
+        if max_batch_size == 0 {
+            return Ok(Vec::new());
+        }
+        let lease_ms = lease_duration.as_millis().clamp(1, i64::MAX as u128) as i64;
+        let limit = i64::try_from(max_batch_size).unwrap_or(i64::MAX);
+        PgOutboxRelayBatchExecutor(self)
+            .claim_next_pending_batch(CLAIM_NEXT_PENDING_BATCH_SQL, claim_token, lease_ms, limit)
+            .await
     }
 
     /// Marca um lote de eventos previamente reivindicados como publicados em uma única
     /// transação PostgreSQL, verificando `claim_token` e `published_at IS NULL`.
     pub async fn mark_published_batch(
         &self,
-        _claim_token: &str,
-        _event_ids: &[String],
+        claim_token: &str,
+        event_ids: &[String],
     ) -> Result<u64, String> {
-        Err("FAIL_CLOSED: mark_published_batch ainda não implementado".into())
+        PgOutboxRelayBatchExecutor(self)
+            .mark_published_batch(MARK_PUBLISHED_BATCH_SQL, claim_token, event_ids)
+            .await
     }
 
     /// Libera o lease de um lote de eventos reivindicados em uma única transação PostgreSQL
     /// para permitir retentativa imediata após falha parcial ou total de publicação.
     pub async fn release_claim_batch(
         &self,
-        _claim_token: &str,
-        _event_ids: &[String],
+        claim_token: &str,
+        event_ids: &[String],
     ) -> Result<u64, String> {
-        Err("FAIL_CLOSED: release_claim_batch ainda não implementado".into())
+        PgOutboxRelayBatchExecutor(self)
+            .release_claim_batch(RELEASE_CLAIM_BATCH_SQL, claim_token, event_ids)
+            .await
     }
 
     /// Executa o relay em lote de até `max_batch_size` eventos usando o lease padrão.
@@ -1165,23 +1250,152 @@ impl PgProofJournal {
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay_batch")]
     pub async fn relay_batch_with_lease(
         &self,
-        _publisher: &dyn EventPublisher,
-        _lease_duration: Duration,
-        _max_batch_size: usize,
+        publisher: &dyn EventPublisher,
+        lease_duration: Duration,
+        max_batch_size: usize,
     ) -> Result<usize, String> {
-        Err("FAIL_CLOSED: relay_batch_with_lease ainda não implementado".into())
+        Self::relay_batch_with_lease_with_executor(
+            &PgOutboxRelayBatchExecutor(self),
+            publisher,
+            lease_duration,
+            max_batch_size,
+        )
+        .await
     }
 
     /// Executa a máquina de estados de relay em lote sobre um executor SQL injetável,
     /// garantindo publicação fora de transações PostgreSQL, ack em lote do prefixo publicado
     /// e liberação em lote dos leases restantes em caso de falha parcial ou total.
     pub async fn relay_batch_with_lease_with_executor(
-        _executor: &dyn OutboxRelayBatchSqlExecutor,
-        _publisher: &dyn EventPublisher,
-        _lease_duration: Duration,
-        _max_batch_size: usize,
+        executor: &dyn OutboxRelayBatchSqlExecutor,
+        publisher: &dyn EventPublisher,
+        lease_duration: Duration,
+        max_batch_size: usize,
     ) -> Result<usize, String> {
-        Err("FAIL_CLOSED: relay_batch_with_lease_with_executor ainda não implementado".into())
+        if max_batch_size == 0 {
+            return Ok(0);
+        }
+        let claim_token = uuid::Uuid::new_v4().to_string();
+        let lease_ms = lease_duration.as_millis().clamp(1, i64::MAX as u128) as i64;
+        let limit = i64::try_from(max_batch_size).unwrap_or(i64::MAX);
+
+        // Passo 1: transação curta única para reivindicar até `max_batch_size` linhas elegíveis.
+        let claimed = executor
+            .claim_next_pending_batch(CLAIM_NEXT_PENDING_BATCH_SQL, &claim_token, lease_ms, limit)
+            .await?;
+        if claimed.is_empty() {
+            return Ok(0);
+        }
+
+        // Passo 2: publicar sequencialmente no broker completamente fora de transações PostgreSQL.
+        let mut published_ids: Vec<String> = Vec::with_capacity(claimed.len());
+        let mut failed_or_remaining_ids: Vec<String> = Vec::new();
+        let mut first_error: Option<String> = None;
+
+        let mut iter = claimed.into_iter();
+        while let Some(ClaimedOutboxEvent {
+            event_id,
+            payload,
+            trace_context,
+        }) = iter.next()
+        {
+            let parsed_event = serde_json::from_value::<VerifiedEvent>(payload)
+                .map_err(|e| e.to_string())
+                .and_then(|event| {
+                    serde_json::from_value::<HashMap<String, String>>(trace_context)
+                        .map_err(|e| e.to_string())
+                        .map(|context| (event, context))
+                });
+
+            let (event, context) = match parsed_event {
+                Ok(pair) => pair,
+                Err(err) => {
+                    failed_or_remaining_ids.push(event_id);
+                    failed_or_remaining_ids.extend(iter.map(|row| row.event_id));
+                    first_error = Some(err);
+                    break;
+                }
+            };
+
+            let span = tracing::info_span!(
+                "arkhe.ask.proof.publish",
+                otel.kind = "producer",
+                messaging.system = "kafka"
+            );
+            crate::telemetry::restore_parent(&span, &context);
+            let publish_res = tokio::time::timeout(
+                Duration::from_secs(10),
+                publisher.publish(&event).instrument(span),
+            )
+            .await
+            .map_err(|_| "Kafka publish timed out".to_string())
+            .and_then(|res| res);
+
+            match publish_res {
+                Ok(()) => published_ids.push(event_id),
+                Err(err) => {
+                    failed_or_remaining_ids.push(event_id);
+                    failed_or_remaining_ids.extend(iter.map(|row| row.event_id));
+                    first_error = Some(err);
+                    break;
+                }
+            }
+        }
+
+        // Passo 3: confirmar em lote os eventos publicados e liberar leases dos não publicados.
+        if let Some(err) = first_error {
+            if !published_ids.is_empty() {
+                match executor
+                    .mark_published_batch(MARK_PUBLISHED_BATCH_SQL, &claim_token, &published_ids)
+                    .await
+                {
+                    Ok(updated) if updated < published_ids.len() as u64 => {
+                        tracing::warn!(
+                            expected = published_ids.len(),
+                            updated,
+                            "lease de lote parcial do outbox foi reivindicado ou publicado antes do commit de ack"
+                        );
+                    }
+                    Err(ack_err) => {
+                        tracing::warn!(
+                            published_count = published_ids.len(),
+                            error = %ack_err,
+                            "falha ao confirmar prefixo publicado após erro parcial no lote do outbox"
+                        );
+                    }
+                    Ok(_) => {}
+                }
+            }
+            if !failed_or_remaining_ids.is_empty() {
+                if let Err(release_err) = executor
+                    .release_claim_batch(
+                        RELEASE_CLAIM_BATCH_SQL,
+                        &claim_token,
+                        &failed_or_remaining_ids,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        remaining_count = failed_or_remaining_ids.len(),
+                        error = %release_err,
+                        "falha ao liberar leases do lote do outbox após erro de publicação"
+                    );
+                }
+            }
+            return Err(err);
+        }
+
+        let updated = executor
+            .mark_published_batch(MARK_PUBLISHED_BATCH_SQL, &claim_token, &published_ids)
+            .await?;
+        if updated < published_ids.len() as u64 {
+            tracing::warn!(
+                expected = published_ids.len(),
+                updated,
+                "lease de lote do outbox foi parcialmente reivindicado ou já publicado antes do commit de ack"
+            );
+        }
+        Ok(published_ids.len())
     }
 
     /// Reivindica uma linha não publicada de `ask_verified_outbox` sob lease limitado.
@@ -1195,39 +1409,11 @@ impl PgProofJournal {
         claim_token: &str,
         lease_duration: Duration,
     ) -> Result<Option<ClaimedOutboxEvent>, String> {
-        let lease_ms = lease_duration.as_millis().clamp(1, i64::MAX as u128) as i64;
-        let mut tx = self.pool.begin_relay().await?;
-        let row: Option<(String, serde_json::Value, serde_json::Value)> = sqlx::query_as(
-            "WITH candidate AS ( \
-                 SELECT event_id \
-                 FROM ask_verified_outbox \
-                 WHERE published_at IS NULL \
-                   AND saga_state = 'custody_committed' \
-                   AND (claimed_until IS NULL OR claimed_until <= now()) \
-                 ORDER BY created_at, event_id \
-                 FOR UPDATE SKIP LOCKED \
-                 LIMIT 1 \
-             ) \
-             UPDATE ask_verified_outbox o \
-             SET claimed_until = now() + ($2::bigint * interval '1 millisecond'), \
-                 claim_token = $1 \
-             FROM candidate c \
-             WHERE o.event_id = c.event_id \
-             RETURNING o.event_id, o.payload, o.trace_context",
-        )
-        .bind(claim_token)
-        .bind(lease_ms)
-        .fetch_optional(tx.conn())
-        .await
-        .map_err(|e| e.to_string())?;
-        tx.commit().await?;
-        Ok(
-            row.map(|(event_id, payload, trace_context)| ClaimedOutboxEvent {
-                event_id,
-                payload,
-                trace_context,
-            }),
-        )
+        Ok(self
+            .claim_next_pending_batch(claim_token, lease_duration, 1)
+            .await?
+            .into_iter()
+            .next())
     }
 
     /// Lease-based outbox relay with a caller-specified lease duration.
@@ -1237,79 +1423,10 @@ impl PgProofJournal {
         publisher: &dyn EventPublisher,
         lease_duration: Duration,
     ) -> Result<bool, String> {
-        let claim_token = uuid::Uuid::new_v4().to_string();
-
-        // Step 1: Short transaction to claim a single unleased/expired row.
-        let claimed = self
-            .claim_next_pending(&claim_token, lease_duration)
-            .await?;
-
-        let Some(ClaimedOutboxEvent {
-            event_id: id,
-            payload: value,
-            trace_context: context,
-        }) = claimed
-        else {
-            return Ok(false);
-        };
-
-        let event: VerifiedEvent = serde_json::from_value(value).map_err(|e| e.to_string())?;
-        let context: HashMap<String, String> =
-            serde_json::from_value(context).map_err(|e| e.to_string())?;
-
-        // Step 2: Publish to Kafka completely outside any PostgreSQL transaction.
-        let span = tracing::info_span!(
-            "arkhe.ask.proof.publish",
-            otel.kind = "producer",
-            messaging.system = "kafka"
-        );
-        crate::telemetry::restore_parent(&span, &context);
-        let publish_res = tokio::time::timeout(
-            Duration::from_secs(10),
-            publisher.publish(&event).instrument(span),
-        )
-        .await
-        .map_err(|_| "Kafka publish timed out".to_string())
-        .and_then(|res| res);
-
-        if let Err(err) = publish_res {
-            // Best-effort release so transient publish failures can retry immediately
-            // while hard worker crashes still fall back to lease expiry.
-            if let Ok(mut tx) = self.pool.begin_relay().await {
-                let _ = sqlx::query(
-                    "UPDATE ask_verified_outbox \
-                     SET claimed_until = NULL, claim_token = NULL \
-                     WHERE event_id = $1 AND claim_token = $2 AND published_at IS NULL",
-                )
-                .bind(&id)
-                .bind(&claim_token)
-                .execute(tx.conn())
-                .await;
-                let _ = tx.commit().await;
-            }
-            return Err(err);
-        }
-
-        // Step 3: Short transaction to mark published_at only if our claim_token still owns the lease.
-        let mut tx = self.pool.begin_relay().await?;
-        let updated = sqlx::query(
-            "UPDATE ask_verified_outbox \
-             SET published_at = now(), claimed_until = NULL, claim_token = NULL \
-             WHERE event_id = $1 AND claim_token = $2 AND published_at IS NULL",
-        )
-        .bind(&id)
-        .bind(&claim_token)
-        .execute(tx.conn())
-        .await
-        .map_err(|e| e.to_string())?;
-        tx.commit().await?;
-        if updated.rows_affected() == 0 {
-            tracing::warn!(
-                event_id = %id,
-                "outbox lease was reclaimed or already published before ack commit"
-            );
-        }
-        Ok(true)
+        Ok(self
+            .relay_batch_with_lease(publisher, lease_duration, 1)
+            .await?
+            > 0)
     }
 
     async fn quarantine_and_advance_cursor(

@@ -466,7 +466,7 @@ async fn relay_batch_claims_acks_and_releases_leases_on_partial_failure() {
     assert_eq!(relayed, 4);
     assert_eq!(executor_ok.claim_calls.load(Ordering::SeqCst), 1);
     assert_eq!(*pub_ok.published.lock().unwrap(), expected_ids);
-    let acks = executor_ok.ack_batches.lock().unwrap();
+    let acks = executor_ok.ack_batches.lock().unwrap().clone();
     assert_eq!(
         acks.len(),
         1,
@@ -503,10 +503,10 @@ async fn relay_batch_claims_acks_and_releases_leases_on_partial_failure() {
     assert!(err.contains(&partial_ids[2]));
     assert_eq!(executor_partial.claim_calls.load(Ordering::SeqCst), 1);
     assert_eq!(*pub_partial.published.lock().unwrap(), partial_ids[..2]);
-    let partial_acks = executor_partial.ack_batches.lock().unwrap();
+    let partial_acks = executor_partial.ack_batches.lock().unwrap().clone();
     assert_eq!(partial_acks.len(), 1);
     assert_eq!(partial_acks[0].1, partial_ids[..2]);
-    let partial_releases = executor_partial.release_batches.lock().unwrap();
+    let partial_releases = executor_partial.release_batches.lock().unwrap().clone();
     assert_eq!(partial_releases.len(), 1);
     assert_eq!(partial_releases[0].1, partial_ids[2..]);
     assert_eq!(
@@ -540,7 +540,7 @@ async fn relay_batch_claims_acks_and_releases_leases_on_partial_failure() {
     .expect_err("falha total no 1º item deve retornar erro");
     assert!(err_total.contains(&total_ids[0]));
     assert!(executor_total.ack_batches.lock().unwrap().is_empty());
-    let total_releases = executor_total.release_batches.lock().unwrap();
+    let total_releases = executor_total.release_batches.lock().unwrap().clone();
     assert_eq!(total_releases.len(), 1);
     assert_eq!(total_releases[0].1, total_ids);
 
