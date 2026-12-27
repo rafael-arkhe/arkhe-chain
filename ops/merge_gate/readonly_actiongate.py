@@ -37,6 +37,17 @@ REQUIRED_GATES = tuple(f"AG-{i:02d}" for i in range(1, 11))
 VALID_AUTH_TYPES = ("MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED")
 # Blocker 4: strict positive closed allowlist for branch deletion
 ELIGIBLE_DELETE_CATEGORIES = frozenset({"MERGED_AND_RETAINED", "STALE_NO_UNIQUE_COMMITS"})
+CANONICALIZATION_PROFILE = "AACA-F0.1-B27-NFC-JCS-SHA256"
+
+
+def validate_merge_readiness_manifest(manifest: dict[str, Any]) -> list[str]:
+    """Valida manifesto contra schemas/merge-protocol/merge-readiness-manifest.schema.json (fail-closed)."""
+    raise NotImplementedError("contrato declarado; implementacao no commit seguinte")
+
+
+def validate_invariant_impact_matrix(invariant_matrix: dict[str, Any]) -> list[str]:
+    """Valida matriz de invariantes contra schemas/merge-protocol/invariant-impact-matrix.schema.json (fail-closed)."""
+    raise NotImplementedError("contrato declarado; implementacao no commit seguinte")
 
 
 @lru_cache(maxsize=1)
