@@ -695,6 +695,10 @@ pub enum OutboxWalFaultPoint {
     /// Falha determinística após `fsync` do arquivo temporário de compactação e
     /// imediatamente antes do `rename` atômico sobre o WAL principal.
     CompactionBeforeRename,
+    /// Falha determinística após o `rename` atômico do WAL compactado e `fsync` do
+    /// diretório pai, imediatamente antes de promover a nova âncora principal no
+    /// sidecar `.anchor.json` (limpando `compaction_epoch_candidate`).
+    CompactionBeforeAnchorCommit,
     /// Falha determinística imediatamente após o `rename` atômico do WAL compactado,
     /// antes de confirmar o término da compactação ao chamador.
     CompactionAfterRename,
@@ -1355,6 +1359,7 @@ impl OutboxWalActor {
             tail_idempotency_key: entry.idempotency_key.clone(),
             tail_fence: entry.fence,
             tail_chain_digest: next_digest.to_hex(),
+            compaction_epoch_candidate: None,
         };
         let anchor_path = OutboxWalTailAnchor::sidecar_path(&self.path);
         let persist_result = invoke_wal_fault_hook(
@@ -1486,6 +1491,7 @@ impl OutboxWalActor {
                 tail_idempotency_key: last_key,
                 tail_fence: last_fence,
                 tail_chain_digest: compacted_digest.to_hex(),
+                compaction_epoch_candidate: None,
             };
             let anchor_path = OutboxWalTailAnchor::sidecar_path(&self.path);
             persist_outbox_wal_tail_anchor_atomic(&anchor_path, &compacted_anchor)?;
@@ -2606,6 +2612,13 @@ pub struct OutboxWalTailAnchor {
     pub tail_fence: u64,
     /// Digest BLAKE3 encadeado da sequência de registros até `expected_wal_record_count`.
     pub tail_chain_digest: String,
+    /// Âncora candidata pré-registrada para a próxima época de compactação atômica.
+    ///
+    /// Gravada no sidecar `.anchor.json` antes do `rename` do WAL compactado e limpa
+    /// imediatamente após o commit da nova âncora principal, permitindo recuperação
+    /// idempotente fail-closed caso ocorra crash entre o `rename` e o commit da âncora.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_epoch_candidate: Option<Box<OutboxWalTailAnchor>>,
 }
 
 impl OutboxWalTailAnchor {
@@ -2670,6 +2683,7 @@ pub fn compute_outbox_wal_tail_anchor(
         tail_idempotency_key: last_key,
         tail_fence: last_fence,
         tail_chain_digest: running_digest.to_hex(),
+        compaction_epoch_candidate: None,
     })
 }
 
