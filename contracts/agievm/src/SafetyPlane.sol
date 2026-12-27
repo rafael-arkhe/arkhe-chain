@@ -170,7 +170,7 @@ contract SafetyPlane is ISafetyPlaneV3 {
     uint256 public defaultWindowBudget;
     mapping(bytes32 => uint256) public modelWindowBudget;
     mapping(bytes32 => mapping(uint256 => uint256)) public windowActionCount;
-    uint256 public defaultMaxGas;
+    uint256 public defaultMaxGas = 500_000;
     mapping(bytes32 => uint256) public modelMaxGas;
 
     // Supervisão de liveness fail-closed (Juno x/clock v2 heartbeat TTL — ADR-020).
