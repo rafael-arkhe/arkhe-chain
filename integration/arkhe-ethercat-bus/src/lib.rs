@@ -9,10 +9,16 @@ pub mod daemon;
 pub mod master;
 pub mod ring;
 pub mod safety_mcu;
+pub mod sim_to_real;
 
 pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
     SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
+};
+pub use arkhe_ethercat_types::sim_to_real::{
+    ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
+    SceneDescriptor, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend,
+    SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
 };
 #[cfg(feature = "sim-test-only")]
 pub use barrier::SimulatedFsoePlcBridge;
@@ -51,6 +57,7 @@ pub use safety_mcu::{
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
+pub use sim_to_real::{MujocoCpuBaselineBackend, SimRunSummary, SimToRealHarness};
 pub use telemetry::{
     BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState, TelemetrySeqlock,
     EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
