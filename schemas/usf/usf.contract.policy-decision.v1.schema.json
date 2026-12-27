@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:usf:schema:usf.contract.policy-decision.v1",
+  "title": "USF Policy Decision Contract v1",
+  "description": "Contrato fechado de decisão de autorização emitida exclusivamente pelo Policy Engine com semântica fail-closed (USF-I02/USF-I14/USF-I15).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_kind",
+    "contract_version",
+    "decision_id",
+    "policy_id",
+    "policy_version",
+    "policy_digest",
+    "policy_engine_principal",
+    "subject_principal",
+    "action",
+    "resource_ref",
+    "effect",
+    "fail_closed_enforced",
+    "reason_codes",
+    "evaluated_at",
+    "expires_at"
+  ],
+  "properties": {
+    "contract_kind": {
+      "const": "usf.contract.policy-decision.v1"
+    },
+    "contract_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "decision_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "policy_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "policy_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "policy_digest": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+    },
+    "policy_engine_principal": {
+      "type": "string",
+      "pattern": "^usf://[a-z0-9-]+/POLICY_ENGINE/[A-Za-z0-9._:-]+$"
+    },
+    "subject_principal": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/PrincipalUri"
+    },
+    "action": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "resource_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "effect": {
+      "type": "string",
+      "enum": ["ALLOW", "DENY", "INDETERMINATE_FAIL_CLOSED"]
+    },
+    "fail_closed_enforced": {
+      "const": true
+    },
+    "reason_codes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
+      },
+      "uniqueItems": true
+    },
+    "obligations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "uniqueItems": true
+    },
+    "evaluated_at": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Iso8601Utc"
+    },
+    "expires_at": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Iso8601Utc"
+    },
+    "signature": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SignatureEnvelope"
+    }
+  }
+}
