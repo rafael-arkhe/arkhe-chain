@@ -21,9 +21,12 @@ pub use arkhe_ethercat_types::telemetry::{
     DeterministicMcapReader, DeterministicMcapWriter, MAX_MCAP_FILE_BYTES,
 };
 use arkhe_safety_core::{HardwareEStopState, SafetyPlane33Dof};
+use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
-use std::fs;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -39,6 +42,155 @@ const MCAP_OP_STATISTICS: u8 = 0x0B;
 const MCAP_OP_DATA_END: u8 = 0x0F;
 
 const MCAP_LIBRARY_ID: &str = "arkhe-ethercat-bus/0.1.0";
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct DuplicateKeyGuard<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element_seed(DuplicateKeyGuard(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if seen.contains(&key) {
+                *self.0 = Some(key);
+                return Err(de::Error::custom("chave JSON duplicada"));
+            }
+            seen.insert(key);
+            map.next_value_seed(DuplicateKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// Decodifica um payload JSON em modo estrito (AACA F0.1), rejeitando fail-closed
+/// chaves JSON duplicadas em qualquer nível de aninhamento e bytes residuais.
+fn decode_strict_json_f01<T: DeserializeOwned>(payload: &[u8]) -> Result<T, McapReplayError> {
+    let mut duplicate_key = None;
+    let mut deserializer = serde_json::Deserializer::from_slice(payload);
+    let scan = DuplicateKeyGuard(&mut duplicate_key).deserialize(&mut deserializer);
+    if let Some(key) = duplicate_key {
+        return Err(McapReplayError::DuplicateJsonKey(key));
+    }
+    scan.map_err(|e| McapReplayError::Serialization(e.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|e| McapReplayError::Serialization(e.to_string()))?;
+    serde_json::from_slice(payload).map_err(|e| McapReplayError::Serialization(e.to_string()))
+}
+
+/// Grava bytes em disco de forma atômica no mesmo diretório do destino
+/// (`<path>.tmp.<pid>.<seq>` -> `sync_all` -> `rename` -> `fsync` do diretório pai),
+/// garantindo remoção do arquivo temporário em caso de erro.
+fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), McapReplayError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| McapReplayError::Io("caminho MCAP sem nome de arquivo".into()))?;
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".tmp.{pid}.{seq}"));
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(McapReplayError::Io(err.to_string()));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(McapReplayError::Io(err.to_string()));
+    }
+
+    #[cfg(unix)]
+    {
+        let dir = fs::File::open(parent).map_err(|e| McapReplayError::Io(e.to_string()))?;
+        dir.sync_all()
+            .map_err(|e| McapReplayError::Io(e.to_string()))?;
+    }
+
+    Ok(())
+}
 
 /// Constrói em tempo de compilação a tabela de consulta CRC-32 IEEE-802.3 (`[u32; 256]`).
 const fn build_crc32_ieee_table() -> [u32; 256] {
@@ -290,10 +442,12 @@ impl McapEpisodeWriter {
         self.record_frame(&frame)
     }
 
-    /// Finaliza o episódio e grava os bytes MCAP v0 diretamente no caminho de arquivo informado.
+    /// Finaliza o episódio e grava os bytes MCAP v0 de forma atômica no caminho informado
+    /// (`<path>.tmp.<pid>.<seq>` -> `sync_all` -> `rename` -> `fsync` do diretório pai),
+    /// removendo o arquivo temporário em caso de falha.
     pub fn finish_to_path(self, path: &Path) -> Result<McapReplaySummary, McapReplayError> {
         let (bytes, summary) = self.finish()?;
-        fs::write(path, &bytes).map_err(|e| McapReplayError::Io(e.to_string()))?;
+        write_bytes_atomically(path, &bytes)?;
         Ok(summary)
     }
 }
@@ -466,9 +620,35 @@ impl McapEpisodeReader {
     }
 
     /// Carrega um container MCAP v0 diretamente do sistema de arquivos com limite explícito
-    /// de bytes (`max_bytes`), exigindo arquivo regular e rejeitando arquivos acima do teto.
-    pub fn from_path_with_limit(path: &Path, _max_bytes: u64) -> Result<Self, McapReplayError> {
-        let bytes = fs::read(path).map_err(|e| McapReplayError::Io(e.to_string()))?;
+    /// de bytes (`max_bytes`), validando fail-closed que o descritor aponta para um arquivo
+    /// regular (`metadata().is_file()`), que o tamanho inicial não excede `max_bytes` e
+    /// limitando a leitura com `Read::take(max_bytes + 1)` contra crescimento TOCTOU/OOM.
+    pub fn from_path_with_limit(path: &Path, max_bytes: u64) -> Result<Self, McapReplayError> {
+        let file = fs::File::open(path).map_err(|e| McapReplayError::Io(e.to_string()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| McapReplayError::Io(e.to_string()))?;
+        if !metadata.is_file() {
+            return Err(McapReplayError::NonRegularFile);
+        }
+        let reported_len = metadata.len();
+        if reported_len > max_bytes {
+            return Err(McapReplayError::FileTooLarge {
+                actual: reported_len,
+                max: max_bytes,
+            });
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(reported_len).unwrap_or(0));
+        let mut limited = file.take(max_bytes.saturating_add(1));
+        limited
+            .read_to_end(&mut bytes)
+            .map_err(|e| McapReplayError::Io(e.to_string()))?;
+        if (bytes.len() as u64) > max_bytes {
+            return Err(McapReplayError::FileTooLarge {
+                actual: bytes.len() as u64,
+                max: max_bytes,
+            });
+        }
         Ok(Self { bytes })
     }
 }
@@ -587,8 +767,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
                         }
                     }
 
-                    let frame: RoboticsTelemetryFrame = serde_json::from_slice(payload)
-                        .map_err(|e| McapReplayError::Serialization(e.to_string()))?;
+                    let frame: RoboticsTelemetryFrame = decode_strict_json_f01(payload)?;
                     frame.snapshot.validate_finite()?;
 
                     if let Some(prev_seq) = last_cycle_seq {
@@ -633,8 +812,13 @@ impl DeterministicMcapReader for McapEpisodeReader {
                 MCAP_OP_DATA_END => {
                     let mut c = 0;
                     let expected_crc = read_u32_le(body, &mut c)?;
+                    if expected_crc == 0 {
+                        return Err(McapReplayError::MissingChecksum {
+                            section: "data_end",
+                        });
+                    }
                     let actual_crc = crc32_ieee(&self.bytes[..record_start]);
-                    if expected_crc != 0 && expected_crc != actual_crc {
+                    if expected_crc != actual_crc {
                         return Err(McapReplayError::ChecksumMismatch {
                             expected: expected_crc,
                             actual: actual_crc,
@@ -652,18 +836,21 @@ impl DeterministicMcapReader for McapEpisodeReader {
                     let summary_start = read_u64_le(body, &mut c)? as usize;
                     let _summary_offset_start = read_u64_le(body, &mut c)?;
                     let expected_summary_crc = read_u32_le(body, &mut c)?;
-                    if expected_summary_crc != 0 {
-                        let crc_end = record_start + 1 + 8 + 16;
-                        if summary_start > crc_end || crc_end > self.bytes.len() {
-                            return Err(McapReplayError::TruncatedRecord);
-                        }
-                        let actual_summary_crc = crc32_ieee(&self.bytes[summary_start..crc_end]);
-                        if expected_summary_crc != actual_summary_crc {
-                            return Err(McapReplayError::ChecksumMismatch {
-                                expected: expected_summary_crc,
-                                actual: actual_summary_crc,
-                            });
-                        }
+                    if expected_summary_crc == 0 {
+                        return Err(McapReplayError::MissingChecksum {
+                            section: "summary_end",
+                        });
+                    }
+                    let crc_end = record_start + 1 + 8 + 16;
+                    if summary_start > crc_end || crc_end > self.bytes.len() {
+                        return Err(McapReplayError::TruncatedRecord);
+                    }
+                    let actual_summary_crc = crc32_ieee(&self.bytes[summary_start..crc_end]);
+                    if expected_summary_crc != actual_summary_crc {
+                        return Err(McapReplayError::ChecksumMismatch {
+                            expected: expected_summary_crc,
+                            actual: actual_summary_crc,
+                        });
                     }
                     seen_footer = true;
                 }
