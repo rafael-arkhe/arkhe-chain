@@ -982,6 +982,7 @@ mod tests {
 
         assert_rejects_unknown_field(&metadata, "AgentExecutionMetadata");
         assert_rejects_unknown_field(&io_commitments, "AgentIoCommitments");
+        assert_rejects_unknown_field(&afir_mmr.afir_receipt, "AfirV2Receipt");
         assert_rejects_unknown_field(&afir_mmr, "AfirMmrBinding");
         assert_rejects_unknown_field(&snark, "SnarkProofEnvelope");
         assert_rejects_unknown_field(&package, "ZkAgentPackage");
