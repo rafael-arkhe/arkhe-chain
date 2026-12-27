@@ -160,7 +160,7 @@ def _require_cascade_sla_digest(
             raise AuthorityTokenError(
                 f"{AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE}: "
                 f"cascade_revocation_sla_digest obrigatório ausente em token '{token_id}' "
-                "para estágio >= ASI-2."
+                "para estágio >= ASI-2 ou C2 >= 2."
             )
         return None
     if not isinstance(value, str) or not _is_hex_len(value, 64) or value == "0" * 64:
@@ -758,6 +758,7 @@ class AuthorityToken:
             not shadow_only or autonomy_stage is not None or requested_c2_level != 0
         )
         resolved_stage: Any | None = None
+        requires_high_autonomy_budget = False
         if needs_transition_gate:
             from arkhe_runtime.operational_governance import (
                 AgiToAsiTransitionError,
@@ -780,11 +781,10 @@ class AuthorityToken:
                 and not isinstance(requested_c2_level, bool)
                 and requested_c2_level >= 2
             )
-            if (
-                not shadow_only
-                and (resolved_stage.level >= AutonomyStage.ASI_2.level or c2_requires_budget)
-                and human_escalation_budget is None
-            ):
+            requires_high_autonomy_budget = not shadow_only and (
+                resolved_stage.level >= AutonomyStage.ASI_2.level or c2_requires_budget
+            )
+            if requires_high_autonomy_budget and human_escalation_budget is None:
                 from arkhe_runtime.fleet_quarantine import HUMAN_ESCALATION_INVALID_BUDGET_CODE
 
                 raise AuthorityTokenError(
@@ -808,6 +808,13 @@ class AuthorityToken:
                     f"authority_token_hold:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
                     "rastreador de HumanEscalationBudget indisponível."
                 )
+            if requires_high_autonomy_budget:
+                try:
+                    escalation_tracker.budget.validate_for_high_autonomy()
+                except HumanEscalationBudgetError as exc:
+                    raise AuthorityTokenError(
+                        f"authority_token_hold:{exc.reason_code}: {exc}"
+                    ) from exc
             if escalation_now_unix_ms is None:
                 if (
                     isinstance(issued_at_unix_secs, bool)
@@ -900,7 +907,7 @@ class AuthorityToken:
                 cascade_revocation_sla_digest = _require_cascade_sla_digest(
                     transition_decision.cascade_revocation_sla_digest,
                     token_id=token_id,
-                    required=bound_stage_level >= 2,
+                    required=bound_stage_level >= 2 or bound_requested_c2_level >= 2,
                 )
             else:
                 cascade_revocation_sla_digest = _require_cascade_sla_digest(
@@ -1132,7 +1139,7 @@ class AuthorityToken:
             _require_cascade_sla_digest(
                 self.cascade_revocation_sla_digest,
                 token_id=self.token_id,
-                required=token_stage_level >= 2,
+                required=token_stage_level >= 2 or token_c2_level >= 2,
             )
             _require_asi3_supervised_rsi_digest(
                 self.asi3_supervised_rsi_evidence_digest,
@@ -1211,6 +1218,12 @@ class AuthorityToken:
                 raise AuthorityTokenError(
                     f"{AUTHORITY_TOKEN_C2_MISMATCH_CODE}: token '{self.token_id}' possui "
                     f"requested_c2_level={token_c2_level}, exigido >= {required_min_c2_level}."
+                )
+            if required_min_c2_level >= 2:
+                _require_cascade_sla_digest(
+                    self.cascade_revocation_sla_digest,
+                    token_id=self.token_id,
+                    required=True,
                 )
             if required_min_c2_level >= 3:
                 _require_asi3_supervised_rsi_digest(
