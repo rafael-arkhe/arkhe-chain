@@ -17,6 +17,7 @@ Provides:
 
 import ctypes
 import ctypes.util
+import errno
 import hashlib
 import json
 import os
@@ -40,8 +41,12 @@ from .contracts import (
 )
 from .contracts import (
     AUTHORITY_SCOPE,
+    BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
+    BLOCKED_NETWORK_FILESYSTEM_TYPES,
     DEFAULT_MAX_JSON_BYTES,
     DEFAULT_MAX_JSON_DEPTH,
+    NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED,
+    NFS_UNSUPPORTED_FAIL_CLOSED,
     OPERATION_ROLES,
     PRINCIPAL_ALREADY_REGISTERED,
     PRINCIPAL_ALREADY_REVOKED,
@@ -55,6 +60,7 @@ from .contracts import (
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _O_BIN = getattr(os, "O_BINARY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def is_nonneg_int(v) -> bool:
@@ -496,6 +502,7 @@ def write_all_fd(fd: int, data: bytes) -> None:
 
 
 def sync_parent_dir(path: str) -> None:
+    """Sincroniza o diretório pai em POSIX (F_FULLFSYNC em macOS APFS: BLOCKED para fase dedicada)."""
     if os.name != "posix":
         return
     parent = os.path.dirname(os.path.abspath(path))
@@ -573,8 +580,20 @@ def write_append_fsync(
     inject_partial_write: bool = False,
     inject_fsync_error: bool = False,
 ) -> None:
-    created = not os.path.exists(path)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BIN, 0o600)
+    """Anexa bytes com fsync rejeitando symlinks no alvo e ancestrais (assert + O_NOFOLLOW)."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise IntegrityError("INVALID_PATH_STRING (write_append_fsync)")
+    norm_path = assert_safe_path_no_symlinks(os.path.abspath(path), label="write_append_fsync")
+    created = not os.path.lexists(norm_path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BIN | _O_NOFOLLOW
+    try:
+        fd = os.open(norm_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise IntegrityError(
+                f"SYMLINK_COMPONENT_REJECTED (write_append_fsync: {norm_path})"
+            ) from exc
+        raise
     try:
         if inject_partial_write:
             half = max(1, len(data) // 2)
@@ -588,7 +607,7 @@ def write_append_fsync(
     finally:
         os.close(fd)
     if created:
-        sync_parent_dir(path)
+        sync_parent_dir(norm_path)
 
 
 def unlink_and_sync(path: str) -> None:
@@ -630,6 +649,15 @@ else:
 
 
 _NFS_SUPER_MAGIC = 0x6969
+_SMB_SUPER_MAGIC = 0x517B
+_SMB2_SUPER_MAGIC = 0xFE534D42
+_CIFS_SUPER_MAGIC = 0xFF534D42
+_BLOCKED_STATFS_MAGIC_TO_FS: dict[int, str] = {
+    _NFS_SUPER_MAGIC: "nfs",
+    _SMB_SUPER_MAGIC: "smb",
+    _SMB2_SUPER_MAGIC: "smb2",
+    _CIFS_SUPER_MAGIC: "cifs",
+}
 
 
 def _detect_filesystem_type(path: str) -> str | None:
@@ -651,9 +679,9 @@ def _detect_filesystem_type(path: str) -> str | None:
             libc = ctypes.CDLL(libc_name, use_errno=True)
             buf = ctypes.create_string_buffer(256)
             if libc.statfs(os.fsencode(probe), buf) == 0:
-                f_type = ctypes.c_long.from_buffer(buf).value
-                if f_type == _NFS_SUPER_MAGIC:
-                    return "nfs"
+                f_type = ctypes.c_long.from_buffer(buf).value & 0xFFFFFFFF
+                if f_type in _BLOCKED_STATFS_MAGIC_TO_FS:
+                    return _BLOCKED_STATFS_MAGIC_TO_FS[f_type]
         except OSError:
             pass
 
@@ -685,11 +713,23 @@ def assert_not_nfs_filesystem(
     path: str,
     fs_type_detector: Callable[[str], str | None] | None = None,
 ) -> None:
-    """Falha fechado quando o lockfile reside em filesystem NFS."""
+    """Falha fechado quando o lockfile reside em filesystem de rede bloqueado (NFS/SMB/CIFS)."""
     detector = fs_type_detector if fs_type_detector is not None else _detect_filesystem_type
     fs_type = detector(path)
-    if isinstance(fs_type, str) and fs_type.lower().startswith("nfs"):
-        raise IntegrityError(f"NFS_UNSUPPORTED_FAIL_CLOSED ({path}: fs_type={fs_type})")
+    if not isinstance(fs_type, str):
+        return
+    fs_norm = fs_type.strip().lower()
+    if fs_norm in BLOCKED_NETWORK_FILESYSTEM_TYPES or any(
+        fs_norm.startswith(prefix) for prefix in BLOCKED_NETWORK_FILESYSTEM_PREFIXES
+    ):
+        if fs_norm.startswith("nfs"):
+            raise IntegrityError(
+                f"{NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED}: "
+                f"{NFS_UNSUPPORTED_FAIL_CLOSED} ({path}: fs_type={fs_type})"
+            )
+        raise IntegrityError(
+            f"{NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED} ({path}: fs_type={fs_type})"
+        )
 
 
 class KernelFileLock:

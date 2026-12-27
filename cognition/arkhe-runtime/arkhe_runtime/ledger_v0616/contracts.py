@@ -129,6 +129,31 @@ PRINCIPAL_REVOKED_REUSE_FORBIDDEN = "PRINCIPAL_REVOKED_REUSE_FORBIDDEN"
 PRINCIPAL_ALREADY_REGISTERED = "PRINCIPAL_ALREADY_REGISTERED"
 PRINCIPAL_ALREADY_REVOKED = "PRINCIPAL_ALREADY_REVOKED"
 
+# ---------------------------------------------------------------------------
+# Contrato de bloqueio fail-closed para filesystems de rede (NFS/SMB/CIFS)
+# ---------------------------------------------------------------------------
+
+BLOCKED_NETWORK_FILESYSTEM_TYPES: frozenset[str] = frozenset(
+    {
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb",
+        "smb2",
+        "smb3",
+        "smbfs",
+    }
+)
+BLOCKED_NETWORK_FILESYSTEM_PREFIXES: tuple[str, ...] = ("nfs",)
+NFS_UNSUPPORTED_FAIL_CLOSED = "NFS_UNSUPPORTED_FAIL_CLOSED"
+NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED = "NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED"
+
+# Itens explicitamente marcados como BLOCKED para fase dedicada (fora desta correção tática Linux):
+# - F_FULLFSYNC em macOS APFS (`sync_parent_dir`)
+# - Validação da matriz J1–J12
+MACOS_APFS_FULLFSYNC_STATUS = "BLOCKED"
+MATRIX_J1_J12_VALIDATION_STATUS = "BLOCKED"
+
 
 @dataclass(frozen=True)
 class SourceRecoveryPreconditionResult:
@@ -1128,6 +1153,8 @@ __all__ = [
     "AnchorAuthorityServiceProtocol",
     "AntiRollbackPolicy",
     "AuthorityTrustStoreProtocol",
+    "BLOCKED_NETWORK_FILESYSTEM_PREFIXES",
+    "BLOCKED_NETWORK_FILESYSTEM_TYPES",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
     "EVENT_ALLOWED_KEYS_BY_KIND",
     "EVENT_COMMON_KEYS",
@@ -1142,7 +1169,9 @@ __all__ = [
     "H173_H184_CHECK_IDS",
     "IntegrityError",
     "LedgerV0616Protocol",
+    "MACOS_APFS_FULLFSYNC_STATUS",
     "MANIFEST_SCHEMA",
+    "MATRIX_J1_J12_VALIDATION_STATUS",
     "MonotonicEpochWitnessProtocol",
     "NCA001AdapterProtocol",
     "NCA001GateReport",
@@ -1154,6 +1183,8 @@ __all__ = [
     "NCA001_GATE_VERDICTS",
     "NCA001_REPORT_SIGN_DOMAIN",
     "NCA_001_CONTROLLED_PROFILE",
+    "NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED",
+    "NFS_UNSUPPORTED_FAIL_CLOSED",
     "OPERATION_ROLES",
     "PLATFORM_ATTESTATION_KEYS",
     "PLATFORM_ATTESTATION_OS_NAMES",
