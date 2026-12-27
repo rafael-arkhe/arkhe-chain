@@ -30,14 +30,32 @@ from check_architecture import (  # noqa: E402
 from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
 
 
-def _valid_madr_body(title: str, status: str = "Aceito") -> str:
+def _valid_madr_body(
+    title: str,
+    status: str = "Aceito",
+    *,
+    strategic_scope: str | None = None,
+    include_geopolitical_context: bool = False,
+) -> str:
+    scope_line = f"strategic_scope: {strategic_scope}\n" if strategic_scope else ""
+    geopolitical_section = (
+        "## Contexto Geopolítico, Histórico e de Sistemas de Poder\n\n"
+        "1. Exposição geopolítica e conflito de leis (BR/EU/US, sanções e controles de exportação).\n"
+        "2. Filosofia política e sistemas de poder (veto, separação de poderes, reversibilidade, captura).\n"
+        "3. Precedentes históricos (história militar de uso dual, história econômica e mundial).\n"
+        "4. Dinâmica sociológica e antropológica (incentivos, deriva principal-agente, confiança institucional).\n\n"
+        if include_geopolitical_context
+        else ""
+    )
     return (
         f"# {title}\n\n"
         f"Status: {status}\n"
         "Data: 2026-12-20\n"
-        "Escopo: GLOBAL\n\n"
+        "Escopo: GLOBAL\n"
+        f"{scope_line}\n"
         "## Contexto\n\n"
         "Contexto resumido da decisão.\n\n"
+        f"{geopolitical_section}"
         "## Decisão\n\n"
         "Decisão normativa adotada.\n\n"
         "## Alternativas Rejeitadas\n\n"
@@ -53,7 +71,8 @@ def _write_minimal_catalog(root: Path, rows: list[str]) -> None:
     adr_dir = root / "docs/adr"
     adr_dir.mkdir(parents=True, exist_ok=True)
     (root / ADR_TEMPLATE_REL_PATH).write_text(
-        _valid_madr_body("ADR-XXXX — Template"), encoding="utf-8"
+        _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+        encoding="utf-8",
     )
     table = [
         "# Catálogo Mestre de ADRs",
@@ -152,6 +171,139 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 ),
                 msg=f"expected missing validation section error, got: {bad_errors}",
             )
+
+    def test_strategic_adr_requires_geopolitical_and_power_context_section(self):
+        """ADR-032+, ADRs com strategic_scope: institutional e o template devem exigir a seção geopolítica e de sistemas de poder."""
+        # 1. Template real do repositório deve conter a seção obrigatória e os 4 eixos (8 tópicos) + fronteira POL-G1..G3.
+        template_text = (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+        self.assertIn("## Contexto Geopolítico, Histórico e de Sistemas de Poder", template_text)
+        for required_term in (
+            "Exposição geopolítica",
+            "Filosofia política",
+            "sistemas de poder",
+            "história militar",
+            "história econômica",
+            "história mundial",
+            "sociológica",
+            "antropológica",
+            "POL-G1..G3",
+        ):
+            self.assertIn(
+                required_term.lower(),
+                template_text.lower(),
+                msg=f"template {ADR_TEMPLATE_REL_PATH} deve cobrir {required_term!r}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adr31 = "docs/adr/ADR-031-legado-recente.md"
+            (root / adr31).parent.mkdir(parents=True, exist_ok=True)
+            (root / adr31).write_text(_valid_madr_body("ADR-031 — Recente"), encoding="utf-8")
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-031` | Recente | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-031-legado-recente.md](ADR-031-legado-recente.md) |"
+                ],
+            )
+            # ADR-031 sem strategic_scope: institutional continua válido.
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
+
+            # 2. Template sem a seção obrigatória deve falhar fechado.
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                _valid_madr_body("ADR-XXXX — Template sem seção"), encoding="utf-8"
+            )
+            template_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    ADR_TEMPLATE_REL_PATH in err
+                    and "Contexto Geopolítico, Histórico e de Sistemas de Poder" in err
+                    for err in template_errors
+                ),
+                msg=f"expected missing template geopolitical section error, got: {template_errors}",
+            )
+            # Restaurar template válido.
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+                encoding="utf-8",
+            )
+
+            # 3. Novo ADR-032 sem a seção obrigatória deve falhar fechado.
+            adr32 = "docs/adr/ADR-032-governanca-custodia.md"
+            (root / adr32).write_text(
+                _valid_madr_body("ADR-032 — Governança e Custódia"), encoding="utf-8"
+            )
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-031` | Recente | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-031-legado-recente.md](ADR-031-legado-recente.md) |",
+                    "| `ADR-032` | Governança e Custódia | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-governanca-custodia.md](ADR-032-governanca-custodia.md) |",
+                ],
+            )
+            adr32_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    adr32 in err
+                    and "missing mandatory strategic section '## Contexto Geopolítico, Histórico e de Sistemas de Poder'"
+                    in err
+                    for err in adr32_errors
+                ),
+                msg=f"expected missing strategic section error for ADR-032, got: {adr32_errors}",
+            )
+
+            # ADR-032 com a seção obrigatória deve passar.
+            (root / adr32).write_text(
+                _valid_madr_body(
+                    "ADR-032 — Governança e Custódia", include_geopolitical_context=True
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
+
+            # 4. ADR anterior a 032 marcado com strategic_scope: institutional sem a seção deve falhar fechado.
+            adr20 = "docs/adr/ADR-020-escopo-institucional.md"
+            (root / adr20).write_text(
+                _valid_madr_body(
+                    "ADR-020 — Escopo Institucional",
+                    strategic_scope="institutional",
+                    include_geopolitical_context=False,
+                ),
+                encoding="utf-8",
+            )
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-020` | Escopo Institucional | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-020-escopo-institucional.md](ADR-020-escopo-institucional.md) |",
+                    "| `ADR-031` | Recente | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-031-legado-recente.md](ADR-031-legado-recente.md) |",
+                    "| `ADR-032` | Governança e Custódia | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-governanca-custodia.md](ADR-032-governanca-custodia.md) |",
+                ],
+            )
+            inst_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    adr20 in err
+                    and "missing mandatory strategic section '## Contexto Geopolítico, Histórico e de Sistemas de Poder'"
+                    in err
+                    for err in inst_errors
+                ),
+                msg=f"expected missing strategic section error for strategic_scope: institutional ADR, got: {inst_errors}",
+            )
+
+            # Com a seção obrigatória presente, passa.
+            (root / adr20).write_text(
+                _valid_madr_body(
+                    "ADR-020 — Escopo Institucional",
+                    strategic_scope="institutional",
+                    include_geopolitical_context=True,
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
 
 
 class WorkspaceArchitectureRegistrationTests(unittest.TestCase):
@@ -674,6 +826,12 @@ def test_adr_catalog_rejects_unindexed_or_duplicate_id():
     AdrCatalogCheckTests(
         "test_adr_catalog_rejects_unindexed_or_duplicate_id"
     ).test_adr_catalog_rejects_unindexed_or_duplicate_id()
+
+
+def test_strategic_adr_requires_geopolitical_and_power_context_section():
+    AdrCatalogCheckTests(
+        "test_strategic_adr_requires_geopolitical_and_power_context_section"
+    ).test_strategic_adr_requires_geopolitical_and_power_context_section()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():
