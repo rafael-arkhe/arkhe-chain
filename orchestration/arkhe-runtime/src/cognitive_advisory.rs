@@ -757,4 +757,82 @@ mod tests {
 
         stall_server.abort();
     }
+
+    #[tokio::test]
+    async fn test_sidecar_rejects_userinfo_ssrf_and_oversized_response() {
+        // 1. URLs com userinfo malicioso ou destinos SSRF não-loopback devem ser rejeitadas
+        //    antes de qualquer chamada de rede.
+        for forbidden_url in [
+            "http://127.0.0.1:80@169.254.169.254",
+            "http://localhost:80@10.0.0.1",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1@evil.example",
+            "http://169.254.169.254",
+            "http://metadata.google.internal",
+            "http://127.0.0.1:8080\r\nX-Injected: 1",
+        ] {
+            let client = CognitiveAdvisoryClient::try_new(CognitiveAdvisoryConfig {
+                base_url: Some(forbidden_url.to_string()),
+                timeout: Duration::from_secs(1),
+                hmac_secret: None,
+            })
+            .expect("construir CognitiveAdvisoryClient");
+            let decision = client.advise(&nominal_telemetry(), None).await;
+            assert_eq!(
+                decision.source,
+                AdvisorySource::DeterministicFallback {
+                    reason: "non_loopback_sidecar_rejected".to_string()
+                },
+                "sidecar deve rejeitar URL SSRF/userinfo {forbidden_url}"
+            );
+        }
+
+        // 2. Resposta válida porém acima do teto (256 KiB) deve falhar fechado sem alocar corpo ilimitado.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind oversized sidecar");
+        let addr = listener.local_addr().expect("local_addr");
+        let oversized_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let padding = "x".repeat(300 * 1024);
+                let body = serde_json::json!({
+                    "schema_version": ADVISORY_SCHEMA_VERSION,
+                    "mode": "read-only",
+                    "anchor": "NOMINAL_ACTIVE",
+                    "goal": "VIABILITY",
+                    "action": "MAINTAIN_STEADY_STATE",
+                    "saturation": 0.2,
+                    "horizon": 1,
+                    "ethics": {"verdict": "ALLOW", "penalty": 0.0, "reasons": [padding]},
+                    "ranked_actions": []
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = CognitiveAdvisoryClient::try_new(CognitiveAdvisoryConfig {
+            base_url: Some(format!("http://{addr}")),
+            timeout: Duration::from_secs(2),
+            hmac_secret: None,
+        })
+        .expect("construir CognitiveAdvisoryClient");
+        let decision = client.advise(&nominal_telemetry(), None).await;
+        assert_eq!(
+            decision.source,
+            AdvisorySource::DeterministicFallback {
+                reason: "sidecar_response_too_large".to_string()
+            },
+            "resposta acima do limite máximo deve acionar fallback determinístico"
+        );
+
+        oversized_server.abort();
+    }
 }

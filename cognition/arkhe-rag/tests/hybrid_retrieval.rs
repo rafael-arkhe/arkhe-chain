@@ -1332,3 +1332,107 @@ fn tenant_chaff_guard_delta_staging_rolls_back_atomically_across_batches() {
     assert_eq!(recovered.admitted_chunks, 1);
     assert_eq!(recovered.unique_content_hashes, 2);
 }
+
+#[test]
+fn test_cross_encoder_rejects_crlf_userinfo_and_non_loopback_private_ip() {
+    use arkhe_rag::retrieval::CrossEncoderHttpReranker;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+    use std::time::Duration;
+
+    // 1. Rejeita CRLF/controles, userinfo, HTTP não-loopback, IPs privados/RFC1918 e metadata.
+    for forbidden_endpoint in [
+        "http://127.0.0.1:8080/rerank\r\nX-Injected: 1",
+        "http://127.0.0.1:8080/rerank\nHost: evil.example",
+        "http://127.0.0.1:80@169.254.169.254/rerank",
+        "http://user:pass@127.0.0.1:8080/rerank",
+        "https://user:pass@reranker.example.com/rerank",
+        "http://10.0.0.1:8080/rerank",
+        "http://172.16.0.1:8080/rerank",
+        "http://192.168.1.1:8080/rerank",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://169.254.169.254/rerank",
+        "https://10.0.0.1/rerank",
+        "https://192.168.1.1/rerank",
+        "https://[fe80::1]/rerank",
+        "https://[::ffff:169.254.169.254]/rerank",
+        "https://metadata.google.internal/rerank",
+        "http://reranker.example.com/rerank",
+    ] {
+        assert!(
+            CrossEncoderHttpReranker::new(forbidden_endpoint, Duration::from_secs(2)).is_err(),
+            "CrossEncoderHttpReranker deve rejeitar endpoint inseguro: {forbidden_endpoint}"
+        );
+    }
+
+    // 2. Redirecionamento 302 não pode ser seguido pelo cliente HTTP gerenciado.
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_hits_srv = Arc::clone(&target_hits);
+    let target_server = thread::spawn(move || {
+        target_listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            if let Ok((mut stream, _)) = target_listener.accept() {
+                target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"results":[{"id":"pay","score":0.9},{"id":"logs","score":0.1}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    let redirect_server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = redirect_listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/rerank\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let index = Bm25Index::new(corpus(), 1.2, 0.75).unwrap();
+    let hits = vec![
+        Hit {
+            id: "logs".into(),
+            score: 0.02,
+        },
+        Hit {
+            id: "pay".into(),
+            score: 0.01,
+        },
+    ];
+    let reranker = CrossEncoderHttpReranker::new(
+        format!("http://{redirect_addr}/rerank"),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(
+        reranker.rerank("pagamento", hits, &index).is_err(),
+        "redirect 302 deve falhar fechado no CrossEncoderHttpReranker"
+    );
+    redirect_server.join().unwrap();
+    target_server.join().unwrap();
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "CrossEncoderHttpReranker não pode seguir redirecionamento 302"
+    );
+}
