@@ -911,12 +911,33 @@ class InfraManifestTests(unittest.TestCase):
             expected_archive_timeout,
             "Cluster CNPG deve alinhar archive_timeout=60s com pitr-wal-profile.yaml",
         )
+        for param_key, expected_val in (
+            ("ssl", "on"),
+            ("log_connections", "on"),
+            ("log_disconnections", "on"),
+            ("wal_level", "replica"),
+        ):
+            self.assertEqual(
+                pg_params.get(param_key),
+                expected_val,
+                f"Cluster CNPG em cluster-and-pooler.yaml deve definir postgresql.parameters.{param_key}={expected_val!r}",
+            )
         backup = cluster_spec.get("backup", {})
         self.assertTrue(backup.get("retentionPolicy"))
         barman = backup.get("barmanObjectStore", {})
         self.assertTrue(str(barman.get("destinationPath", "")).startswith("s3://"))
         self.assertIn("s3Credentials", barman)
         self.assertEqual(barman.get("wal", {}).get("compression"), "gzip")
+        self.assertEqual(
+            barman.get("wal", {}).get("encryption"),
+            "AES256",
+            "Cluster CNPG em cluster-and-pooler.yaml deve criptografar WAL com barmanObjectStore.wal.encryption=AES256",
+        )
+        self.assertEqual(
+            barman.get("data", {}).get("encryption"),
+            "AES256",
+            "Cluster CNPG em cluster-and-pooler.yaml deve criptografar backups com barmanObjectStore.data.encryption=AES256",
+        )
 
         # 3. ScheduledBackup vinculado ao Cluster via barmanObjectStore
         sched = by_kind["ScheduledBackup"]
@@ -950,7 +971,11 @@ class InfraManifestTests(unittest.TestCase):
             {"extra_float_digits", "options"}.issubset(ignore_params),
             f"Pooler CNPG deve ignorar extra_float_digits e options em ignore_startup_parameters (obtido: {ignore_params!r})",
         )
-        pooler_containers = pooler_spec.get("template", {}).get("spec", {}).get("containers", [])
+        pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
+        pooler_pod_seccomp = (
+            pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
+        )
+        pooler_containers = pooler_pod_spec.get("containers", [])
         self.assertGreater(
             len(pooler_containers),
             0,
@@ -978,6 +1003,12 @@ class InfraManifestTests(unittest.TestCase):
                 "ALL",
                 drops,
                 f"Pooler CNPG container {container.get('name')!r} deve descartar todas as capabilities (capabilities.drop: [ALL])",
+            )
+            effective_seccomp = sc.get("seccompProfile", {}).get("type") or pooler_pod_seccomp
+            self.assertEqual(
+                effective_seccomp,
+                "RuntimeDefault",
+                f"Pooler CNPG container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
             )
 
         # 4b. Manifesto cloud packaging/core/deploy/cloud/postgres-ha.yaml endurecido (digest @sha256:,
@@ -1022,6 +1053,9 @@ class InfraManifestTests(unittest.TestCase):
             ),
             "postgres-ha.yaml Pooler deve declarar topologySpreadConstraints zonal (maxSkew: 1, DoNotSchedule)",
         )
+        cloud_pooler_pod_seccomp = (
+            cloud_pooler_pod.get("securityContext", {}).get("seccompProfile", {}).get("type")
+        )
         cloud_pooler_containers = cloud_pooler_pod.get("containers", [])
         self.assertGreater(len(cloud_pooler_containers), 0)
         for container in cloud_pooler_containers:
@@ -1046,6 +1080,14 @@ class InfraManifestTests(unittest.TestCase):
                 "ALL",
                 drops,
                 f"postgres-ha.yaml Pooler container {container.get('name')!r} deve descartar capabilities [ALL]",
+            )
+            effective_cloud_seccomp = (
+                sc.get("seccompProfile", {}).get("type") or cloud_pooler_pod_seccomp
+            )
+            self.assertEqual(
+                effective_cloud_seccomp,
+                "RuntimeDefault",
+                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
             )
 
         pooler_containers = pooler_spec.get("template", {}).get("spec", {}).get("containers", [])
@@ -2655,6 +2697,9 @@ class InfraManifestTests(unittest.TestCase):
             "readOnlyRootFilesystem",
             "allowPrivilegeEscalation",
             "capabilities",
+            "seccompProfile",
+            "RuntimeDefault",
+            "Localhost",
             "@sha256:",
             "emptyDir",
             "sizeLimit",
@@ -2664,6 +2709,11 @@ class InfraManifestTests(unittest.TestCase):
                 k8s_rego,
                 f"ops/multicloud/policies/kubernetes.rego deve validar {required_k8s_token}",
             )
+        self.assertRegex(
+            k8s_rego,
+            r"deny\s+contains\s+\w+\s+if\s*\{[^}]*seccomp",
+            "ops/multicloud/policies/kubernetes.rego deve declarar regra 'deny' fail-closed para seccompProfile",
+        )
 
         # 1b. Contrato emptyDir.sizeLimit no template workload.yaml e schema de arkhe-service
         workload_tpl = (
@@ -2820,6 +2870,8 @@ class InfraManifestTests(unittest.TestCase):
                         "    spec:",
                         "      securityContext:",
                         "        runAsNonRoot: true",
+                        "        seccompProfile:",
+                        "          type: RuntimeDefault",
                         "      containers:",
                         "        - name: service",
                         "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
@@ -2999,7 +3051,12 @@ class InfraManifestTests(unittest.TestCase):
             self.assertNotEqual(
                 k8s_bad.returncode,
                 0,
-                "conftest test (kubernetes) deve rejeitar Deployment sem runAsNonRoot, readOnlyRootFilesystem ou digest @sha256:",
+                "conftest test (kubernetes) deve rejeitar Deployment sem runAsNonRoot, readOnlyRootFilesystem, seccompProfile ou digest @sha256:",
+            )
+            self.assertIn(
+                "seccompProfile",
+                k8s_bad.stdout + k8s_bad.stderr,
+                "conftest deve reportar violação de seccompProfile em Deployment inseguro",
             )
 
             # Caso positivo RayCluster (head e worker conformes)
@@ -3017,6 +3074,8 @@ class InfraManifestTests(unittest.TestCase):
                         "      spec:",
                         "        securityContext:",
                         "          runAsNonRoot: true",
+                        "          seccompProfile:",
+                        "            type: RuntimeDefault",
                         "        containers:",
                         "          - name: ray-head",
                         "            image: rayproject/ray@sha256:" + "a" * 64,
@@ -3032,6 +3091,8 @@ class InfraManifestTests(unittest.TestCase):
                         "        spec:",
                         "          securityContext:",
                         "            runAsNonRoot: true",
+                        "            seccompProfile:",
+                        "              type: RuntimeDefault",
                         "          containers:",
                         "            - name: ray-worker",
                         "              image: rayproject/ray@sha256:" + "a" * 64,
@@ -3165,6 +3226,9 @@ class InfraManifestTests(unittest.TestCase):
                         "  type: rw",
                         "  template:",
                         "    spec:",
+                        "      securityContext:",
+                        "        seccompProfile:",
+                        "          type: RuntimeDefault",
                         "      containers:",
                         "        - name: pgbouncer",
                         "          securityContext:",
@@ -3289,6 +3353,7 @@ class InfraManifestTests(unittest.TestCase):
                 "readOnlyRootFilesystem",
                 "allowPrivilegeEscalation",
                 "capabilities.drop",
+                "seccompProfile",
             ):
                 self.assertIn(
                     expected_msg,
@@ -3565,6 +3630,26 @@ class InfraManifestTests(unittest.TestCase):
             {"extra_float_digits", "options"}.issubset(ignore_params),
             f"Pooler deve ignorar extra_float_digits e options, obtido: {ignore_params}",
         )
+        pooler_pod_spec = pooler_spec.get("template", {}).get("spec", {})
+        pooler_pod_seccomp = (
+            pooler_pod_spec.get("securityContext", {}).get("seccompProfile", {}).get("type")
+        )
+        pooler_containers = pooler_pod_spec.get("containers", [])
+        self.assertGreater(
+            len(pooler_containers),
+            0,
+            "postgres-ha.yaml Pooler deve declarar container pgbouncer endurecido",
+        )
+        for container in pooler_containers:
+            effective_seccomp = (
+                container.get("securityContext", {}).get("seccompProfile", {}).get("type")
+                or pooler_pod_seccomp
+            )
+            self.assertEqual(
+                effective_seccomp,
+                "RuntimeDefault",
+                f"postgres-ha.yaml Pooler container {container.get('name')!r} deve definir seccompProfile.type: RuntimeDefault",
+            )
 
         # 2. deployment.yaml conecta ao Pooler na porta 6432 com ARKHE_PG_TRANSACTION_POOLING=true
         deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
@@ -3651,6 +3736,11 @@ class InfraManifestTests(unittest.TestCase):
         finally:
             sys.modules.pop(val_spec.name, None)
 
+        self.assertEqual(
+            val_mod.check_postgres_ha_multi_az_parity(pg_ha_path),
+            [],
+            "postgres-ha.yaml deve atender ao contrato HA multi-AZ e seccompProfile",
+        )
         self.assertEqual(
             val_mod.check_nats_jetstream_ha(nats_path),
             [],
@@ -3743,6 +3833,26 @@ class InfraManifestTests(unittest.TestCase):
                 self.assertTrue(
                     any("spec.replicas" in e for e in errs),
                     f"Esperado erro ao reintroduzir spec.replicas com HPA ativo, obtido: {errs}",
+                )
+
+            with self.subTest("pooler_missing_seccomp_profile_fails"):
+                mutated_pg_docs = [
+                    d
+                    for d in yaml.safe_load_all(pg_ha_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_pg_docs:
+                    if d.get("kind") == "Pooler":
+                        pod_spec = d["spec"]["template"]["spec"]
+                        pod_spec.get("securityContext", {}).pop("seccompProfile", None)
+                        for container in pod_spec.get("containers", []):
+                            container.get("securityContext", {}).pop("seccompProfile", None)
+                errs = val_mod.check_postgres_ha_multi_az_parity(
+                    _write_yaml_docs(tmp / "postgres-ha-no-seccomp.yaml", mutated_pg_docs)
+                )
+                self.assertTrue(
+                    any("seccompProfile" in e for e in errs),
+                    f"Esperado erro ao omitir seccompProfile do Pooler, obtido: {errs}",
                 )
 
         # 5. validate_cloud_manifests.py executa sem falhas

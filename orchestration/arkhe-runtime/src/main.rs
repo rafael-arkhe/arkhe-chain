@@ -6,14 +6,14 @@ use arkhe_kernel::{
 use arkhe_runtime::{
     ap2_role_connector::build_ap2_role_router_from_env,
     control_plane::{
-        self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
+        self, load_trust_store_from_json_with_options, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
     exec_dispatch::ExecAdapterCapabilityExecutor,
     federation::{FederationConfig, FederationCoordinator},
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
-    policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
+    policy::{load_capability_gate_from_env, load_runtime_policy_from_env, TrustStoreLoadOptions},
     server::{build_router, LiveDispatchPipeline, LiveState},
     Runtime,
 };
@@ -314,7 +314,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let trust_store = match env::var("ARKHE_POLICY_TRUST_STORE") {
         Ok(path) => {
             let raw = std::fs::read_to_string(&path)?;
-            load_trust_store_from_json(&raw).map_err(std::io::Error::other)?
+            let trust_opts =
+                TrustStoreLoadOptions::production_from_env().map_err(std::io::Error::other)?;
+            load_trust_store_from_json_with_options(&raw, trust_opts)
+                .map_err(std::io::Error::other)?
         }
         Err(_) => arkhe_governance::policy_bundle::TrustStore::new(),
     };

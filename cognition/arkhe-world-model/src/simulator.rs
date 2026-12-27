@@ -492,6 +492,7 @@ impl CapabilityTier {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CausalEdge {
     pub from: String,
     pub to: String,
@@ -500,18 +501,21 @@ pub struct CausalEdge {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CausalGraph {
     pub nodes: Vec<String>,
     pub edges: Vec<CausalEdge>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Intervention {
     pub variable: String,
     pub value_bps: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CausalScenario {
     pub graph: CausalGraph,
     pub initial_values_bps: BTreeMap<String, i64>,
@@ -1166,7 +1170,7 @@ fn hash_forecast(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value")]
+#[serde(tag = "type", content = "value", deny_unknown_fields)]
 pub enum StateValue {
     Int(i64),
     Bool(bool),
@@ -1176,6 +1180,7 @@ pub enum StateValue {
 pub type WorldState = BTreeMap<String, StateValue>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum StateCondition {
     Equals { key: String, expected: StateValue },
     AtLeast { key: String, min: i64 },
@@ -1183,12 +1188,14 @@ pub enum StateCondition {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum StateEffect {
     Set { key: String, value: StateValue },
     AddInt { key: String, delta: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CausalInvariant {
     MinInt {
         key: String,
@@ -1214,6 +1221,7 @@ pub enum CausalInvariant {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StateIntervention {
     pub intervention_id: String,
     pub preconditions: Vec<StateCondition>,
@@ -1222,6 +1230,7 @@ pub struct StateIntervention {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimulationScenario {
     pub scenario_id: String,
     pub candidate_evidence_ref: Digest32,

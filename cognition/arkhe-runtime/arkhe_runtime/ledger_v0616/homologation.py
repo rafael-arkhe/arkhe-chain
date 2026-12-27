@@ -12,6 +12,7 @@ já existentes no subpacote ``arkhe_runtime.ledger_v0616``, sem qualquer uso de
 
 from __future__ import annotations
 
+import argparse
 import math
 import os
 import re
@@ -21,8 +22,11 @@ from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from .adversarial_catalog import (
+    ADVERSARIAL_CATALOG_IDS,
+    ADVERSARIAL_CATALOG_SCHEMA,
     ADVERSARIAL_CATALOG_TOTAL_CASES,
     AdversarialCoverageReport,
+    AdversarialTestState,
 )
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
@@ -44,13 +48,19 @@ from .contracts import (
 from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
     PrincipalSigner,
+    canonical_bytes,
+    sha256_file,
     sha256_json,
+    strict_json_loads,
+    write_atomic_replace,
 )
 from .nca001_adapter import (
     NCA001AntiRollbackGateResult,
     NCA001LedgerAdapter,
     evaluate_platform_lock_matrix,
     verify_platform_attestation,
+    verify_v0617_sha256_manifest,
+    write_v0617_sha256_manifest,
 )
 
 # ---------------------------------------------------------------------------
@@ -765,6 +775,7 @@ class HomologationMatrixReport:
     anti_rollback_verdict: dict[str, Any] | None = None
     platform_lock_matrix: dict[str, str] | None = None
     adversarial_coverage: dict[str, Any] | None = None
+    benchmark_k1_k24: dict[str, Any] | None = None
     manifest_verification: dict[str, Any] | None = None
     agi_status: str = AGI_STATUS_NOT_DEMONSTRATED
     schema: str = HOMOLOGATION_SCHEMA
@@ -831,6 +842,7 @@ class HomologationMatrixReport:
             "anti_rollback_verdict": self.anti_rollback_verdict,
             "platform_lock_matrix": self.platform_lock_matrix,
             "adversarial_coverage": self.adversarial_coverage,
+            "benchmark_k1_k24": self.benchmark_k1_k24,
             "manifest_verification": self.manifest_verification,
         }
 
@@ -1113,6 +1125,41 @@ class BenchmarkK1K24Report:
             commit_sha=commit_sha,
             verifier_id=verifier_id,
             report_sha256=sha256_json(unsigned),
+        )
+
+    @classmethod
+    def from_dict(cls, data: object) -> BenchmarkK1K24Report:
+        """Desserializa e valida fail-closed um ``BenchmarkK1K24Report`` a partir de dicionário."""
+        if not isinstance(data, dict):
+            raise IntegrityError("BENCHMARK_K1_K24_REPORT_MUST_BE_DICT")
+        raw_cases = data.get("cases")
+        if not isinstance(raw_cases, list):
+            raise IntegrityError("BENCHMARK_K1_K24_CASES_MUST_BE_LIST")
+        parsed_cases: list[BenchmarkCaseMetric] = []
+        for item in raw_cases:
+            if not isinstance(item, dict):
+                raise IntegrityError("BENCHMARK_CASE_METRIC_MUST_BE_DICT")
+            parsed_cases.append(
+                BenchmarkCaseMetric(
+                    case_id=item.get("case_id"),  # type: ignore[arg-type]
+                    category=item.get("category"),  # type: ignore[arg-type]
+                    passed=item.get("passed"),  # type: ignore[arg-type]
+                    measured_value=item.get("measured_value"),  # type: ignore[arg-type]
+                    threshold_value=item.get("threshold_value"),  # type: ignore[arg-type]
+                    unit=item.get("unit"),  # type: ignore[arg-type]
+                    detail=item.get("detail", ""),  # type: ignore[arg-type]
+                )
+            )
+        return cls(
+            cases=tuple(parsed_cases),
+            all_passed=data.get("all_passed"),  # type: ignore[arg-type]
+            quadratic_regression_detected=data.get("quadratic_regression_detected"),  # type: ignore[arg-type]
+            commit_sha=data.get("commit_sha"),  # type: ignore[arg-type]
+            verifier_id=data.get("verifier_id"),  # type: ignore[arg-type]
+            report_sha256=data.get("report_sha256"),  # type: ignore[arg-type]
+            agi_status=data.get("agi_status", AGI_STATUS_NOT_DEMONSTRATED),  # type: ignore[arg-type]
+            schema=data.get("schema", ""),  # type: ignore[arg-type]
+            policy_version=data.get("policy_version", ""),  # type: ignore[arg-type]
         )
 
 
@@ -1436,6 +1483,84 @@ class PlatformNativeProbeResult:
             signed_attestation=signed_att,
         )
 
+    @classmethod
+    def from_dict(cls, data: object) -> PlatformNativeProbeResult:
+        """Desserializa e valida fail-closed um ``PlatformNativeProbeResult`` a partir de dicionário."""
+        if not isinstance(data, dict):
+            raise IntegrityError("PLATFORM_NATIVE_PROBE_MUST_BE_DICT")
+        raw_checks = data.get("j1_j12_results")
+        if not isinstance(raw_checks, list):
+            raise IntegrityError("PLATFORM_J1_J12_RESULTS_MUST_BE_LIST")
+        checks: list[PlatformCheckJResult] = []
+        for item in raw_checks:
+            if not isinstance(item, dict):
+                raise IntegrityError("PLATFORM_J_CHECK_MUST_BE_DICT")
+            raw_state = item.get("state")
+            try:
+                st = ChecklistItemState(raw_state)
+            except ValueError as exc:
+                raise IntegrityError(f"INVALID_PLATFORM_J_STATE ({raw_state!r})") from exc
+            checks.append(
+                PlatformCheckJResult(
+                    check_id=item.get("check_id"),  # type: ignore[arg-type]
+                    title=item.get("title"),  # type: ignore[arg-type]
+                    state=st,
+                    detail=item.get("detail", ""),  # type: ignore[arg-type]
+                )
+            )
+        raw_eff = data.get("effective_state")
+        try:
+            eff_state = ChecklistItemState(raw_eff)
+        except ValueError as exc:
+            raise IntegrityError(f"INVALID_PLATFORM_PROBE_STATE ({raw_eff!r})") from exc
+
+        raw_reasons = data.get("blocking_reasons", [])
+        if not isinstance(raw_reasons, list):
+            raise IntegrityError("PLATFORM_PROBE_BLOCKING_REASONS_MUST_BE_LIST")
+
+        durability: PlatformDurabilityEvidence | None = None
+        raw_dur = data.get("durability_evidence")
+        if raw_dur is not None:
+            if not isinstance(raw_dur, dict):
+                raise IntegrityError("INVALID_DURABILITY_EVIDENCE_TYPE")
+            raw_dur_state = raw_dur.get("state")
+            try:
+                dur_state = ChecklistItemState(raw_dur_state)
+            except ValueError as exc:
+                raise IntegrityError(f"INVALID_PLATFORM_STATE ({raw_dur_state!r})") from exc
+            durability = PlatformDurabilityEvidence(
+                platform_id=raw_dur.get("platform_id"),  # type: ignore[arg-type]
+                state=dur_state,
+                artifact_sha256=raw_dur.get("artifact_sha256"),
+                commit_sha=raw_dur.get("commit_sha"),
+                verifier_id=raw_dur.get("verifier_id"),
+                notes=str(raw_dur.get("notes", "")),
+            )
+
+        signed_att: SignedPlatformAttestation | None = None
+        raw_att = data.get("signed_attestation")
+        if raw_att is not None:
+            signed_att = SignedPlatformAttestation.from_dict(raw_att)
+
+        return cls(
+            os_name=data.get("os_name"),  # type: ignore[arg-type]
+            platform_info=data.get("platform_info"),  # type: ignore[arg-type]
+            detected_filesystem=data.get("detected_filesystem"),  # type: ignore[arg-type]
+            target_platform_id=data.get("target_platform_id"),
+            g9_promotable=data.get("g9_promotable"),  # type: ignore[arg-type]
+            effective_state=eff_state,
+            j1_j12_results=tuple(checks),
+            commit_sha=data.get("commit_sha"),  # type: ignore[arg-type]
+            verifier_id=data.get("verifier_id"),  # type: ignore[arg-type]
+            probe_sha256=data.get("probe_sha256"),  # type: ignore[arg-type]
+            blocking_reasons=tuple(raw_reasons),
+            durability_evidence=durability,
+            signed_attestation=signed_att,
+            agi_status=data.get("agi_status", AGI_STATUS_NOT_DEMONSTRATED),  # type: ignore[arg-type]
+            schema=data.get("schema", ""),  # type: ignore[arg-type]
+            policy_version=data.get("policy_version", ""),  # type: ignore[arg-type]
+        )
+
 
 @runtime_checkable
 class PlatformNativeCollectorProtocol(Protocol):
@@ -1579,6 +1704,7 @@ def _aggregate_gate_evidence(
 def _evaluate_g9_platforms(
     g9_platforms: Sequence[PlatformDurabilityEvidence],
     g9_evidence: Sequence[EvidenceRecord],
+    platform_probes: Sequence[PlatformNativeProbeResult] = (),
     *,
     trust_store: AuthorityTrustStoreProtocol | None = None,
     enforce_signed_attestations: bool = False,
@@ -1607,6 +1733,52 @@ def _evaluate_g9_platforms(
             raise IntegrityError(f"INVALID_PLATFORM_EVIDENCE_TYPE ({type(entry).__name__})")
         norm_plat = entry.platform_id.strip().lower()
         platform_entries.setdefault(norm_plat, []).append(entry)
+
+    # Ingestão direta de PlatformNativeProbeResult em O(len(platform_probes))
+    for probe in platform_probes:
+        if not isinstance(probe, PlatformNativeProbeResult):
+            raise IntegrityError(f"INVALID_PLATFORM_PROBE_TYPE ({type(probe).__name__})")
+        if _is_valid_hex64(probe.probe_sha256):
+            extra_shas.append(probe.probe_sha256)
+        expected_plat, fs_supported, fs_reason = classify_g9_filesystem(probe.detected_filesystem)
+        if probe.durability_evidence is not None:
+            norm_plat = probe.durability_evidence.platform_id.strip().lower()
+            platform_entries.setdefault(norm_plat, []).append(probe.durability_evidence)
+        elif probe.g9_promotable and fs_supported and expected_plat is not None:
+            platform_entries.setdefault(expected_plat, []).append(
+                PlatformDurabilityEvidence(
+                    platform_id=expected_plat,
+                    state=probe.effective_state,
+                    artifact_sha256=probe.probe_sha256,
+                    commit_sha=probe.commit_sha,
+                    verifier_id=probe.verifier_id,
+                    notes=f"Sonda nativa J1–J12 em {expected_plat} (fs={probe.detected_filesystem}).",
+                    signed_attestation=probe.signed_attestation,
+                )
+            )
+
+        if not fs_supported:
+            has_block = True
+            blocking_reasons.append(fs_reason)
+            if _is_blocked_network_fs(probe.detected_filesystem):
+                network_fs_status[probe.detected_filesystem.strip().lower()] = (
+                    NETWORK_FS_SUPPORT_STATUS
+                )
+
+        if not probe.g9_promotable:
+            blocking_reasons.extend(probe.blocking_reasons)
+            if probe.effective_state is ChecklistItemState.TESTED_FAIL:
+                has_fail = True
+                if not probe.blocking_reasons:
+                    blocking_reasons.append(
+                        f"G9_PLATFORM_PROBE_FAILED:{probe.target_platform_id or probe.detected_filesystem}"
+                    )
+            else:
+                has_block = True
+                if not probe.blocking_reasons and fs_supported:
+                    blocking_reasons.append(
+                        f"G9_PLATFORM_PROBE_NOT_PROMOTABLE:{probe.target_platform_id or probe.detected_filesystem}"
+                    )
 
     # Incorpora evidências de G9 que indiquem platform_id sem re-varrer outras listas
     for rec in g9_evidence:
@@ -1938,6 +2110,45 @@ def _evaluate_g11_adversarial_report(
     return state, reasons, details
 
 
+def _evaluate_g11_benchmark_report(
+    effective_state: ChecklistItemState,
+    benchmark_report: BenchmarkK1K24Report,
+) -> tuple[ChecklistItemState, list[str], list[str]]:
+    """Aplica regras contratuais fail-closed da bateria ``K1–K24`` sobre o gate ``G11``.
+
+    Rebaixa ``G11`` para ``TESTED_FAIL`` sempre que ``quadratic_regression_detected`` for
+    ``True`` ou ``not all_passed``, em tempo ``O(K)`` (``K=24``).
+    """
+    reasons: list[str] = []
+    details: list[str] = []
+    state = effective_state
+
+    failed_case_ids = [case.case_id for case in benchmark_report.cases if not case.passed]
+    if benchmark_report.quadratic_regression_detected or not benchmark_report.all_passed:
+        state = ChecklistItemState.TESTED_FAIL
+        if benchmark_report.quadratic_regression_detected:
+            reasons.append("G11_QUADRATIC_REGRESSION_DETECTED")
+            details.append(
+                "Regressão quadrática detectada na bateria K1–K24: gate G11 reprovado fail-closed."
+            )
+        if not benchmark_report.all_passed:
+            reasons.append("G11_BENCHMARK_K1_K24_FAILED")
+            if failed_case_ids:
+                details.append(
+                    "Bateria K1–K24 reprovada em G11 "
+                    f"(casos com falha: {','.join(failed_case_ids)})."
+                )
+            elif not benchmark_report.quadratic_regression_detected:
+                details.append("Bateria K1–K24 reprovada fail-closed em G11.")
+    else:
+        details.append(
+            "Bateria de benchmarks e anti-DoS K1–K24 aprovada em G11 "
+            "(24/24 casos aprovados, sem regressão quadrática)."
+        )
+
+    return state, reasons, details
+
+
 # ---------------------------------------------------------------------------
 # API pública de avaliação determinística O(G + E) e inspeção do baseline
 # ---------------------------------------------------------------------------
@@ -1959,16 +2170,19 @@ def evaluate_homologation_matrix(
     fs_type_detector: FsTypeDetector | None = None,
     adversarial_report: AdversarialCoverageReport | None = None,
     manifest_verification: V0617ManifestVerificationResult | None = None,
+    benchmark_report: BenchmarkK1K24Report | None = None,
+    platform_probes: Sequence[PlatformNativeProbeResult] = (),
     require_signed_attestations: bool = False,
 ) -> HomologationMatrixReport:
-    """Avalia deterministicamente a matriz de homologação ``G0–G12`` em tempo ``O(G + E)``.
+    """Avalia deterministicamente a matriz de homologação ``G0–G12`` em tempo ``O(G + E + P + K)``.
 
     Rejeita evidência declarada sem ``artifact_sha256`` válido, bloqueia fechamento
     sem qualquer campo obrigatório, impõe ``NFS/SMB = NOT_ESTABLISHED``, exige as 4
-    plataformas em ``G9``, bloqueia ``G8`` quando ``MANIFEST.sha256`` contiver arquivos
-    não manifestados ou falhar, exige ``115/115`` sem falhas em ``G11`` quando
-    ``adversarial_report`` for fornecido, bloqueia auto-aprovação em ``G12`` e preserva
-    ``agi_status == "NOT_DEMONSTRATED"``.
+    plataformas em ``G9`` (ingerindo ``platform_probes`` fail-closed), bloqueia ``G8``
+    quando ``MANIFEST.sha256`` contiver arquivos não manifestados ou falhar, exige
+    ``115/115`` sem falhas em ``G11`` quando ``adversarial_report`` for fornecido,
+    reprova ``G11`` em caso de falha ou regressão quadrática em ``benchmark_report``,
+    bloqueia auto-aprovação em ``G12`` e preserva ``agi_status == "NOT_DEMONSTRATED"``.
 
     Quando ``require_signed_attestations=True`` ou ``trust_store`` é fornecido, exige
     assinaturas Ed25519 válidas em ``G9`` (``PlatformDurabilityEvidence.signed_attestation``)
@@ -1990,6 +2204,13 @@ def evaluate_homologation_matrix(
         raise IntegrityError(
             f"INVALID_MANIFEST_VERIFICATION_TYPE ({type(manifest_verification).__name__})"
         )
+    if benchmark_report is not None and not isinstance(benchmark_report, BenchmarkK1K24Report):
+        raise IntegrityError(f"INVALID_BENCHMARK_REPORT_TYPE ({type(benchmark_report).__name__})")
+    if isinstance(platform_probes, (str, bytes)) or not isinstance(platform_probes, Sequence):
+        raise IntegrityError(f"INVALID_PLATFORM_PROBES_TYPE ({type(platform_probes).__name__})")
+    for probe in platform_probes:
+        if not isinstance(probe, PlatformNativeProbeResult):
+            raise IntegrityError(f"INVALID_PLATFORM_PROBE_TYPE ({type(probe).__name__})")
     enforce_signed_attestations = require_signed_attestations or (trust_store is not None)
     # 1. Indexação única O(E) por GateId (zero varreduras quadráticas)
     evidence_by_gate: dict[GateId, list[EvidenceRecord]] = {gid: [] for gid in ALL_GATE_IDS}
@@ -2027,6 +2248,7 @@ def evaluate_homologation_matrix(
         _evaluate_g9_platforms(
             g9_platforms,
             evidence_by_gate[GateId.G9],
+            platform_probes=platform_probes,
             trust_store=trust_store,
             enforce_signed_attestations=enforce_signed_attestations,
             expected_commit_sha=expected_commit_sha,
@@ -2106,6 +2328,15 @@ def evaluate_homologation_matrix(
             reasons.extend(g11_adv_reasons)
             detail_parts.extend(g11_adv_details)
             art_shas = tuple(dict.fromkeys((*art_shas, adversarial_report.report_sha256)))
+
+        # Integração real de G11 com BenchmarkK1K24Report (K1–K24)
+        if gid is GateId.G11 and benchmark_report is not None:
+            effective_state, g11_bench_reasons, g11_bench_details = _evaluate_g11_benchmark_report(
+                effective_state, benchmark_report
+            )
+            reasons.extend(g11_bench_reasons)
+            detail_parts.extend(g11_bench_details)
+            art_shas = tuple(dict.fromkeys((*art_shas, benchmark_report.report_sha256)))
 
         # Regra das 4 plataformas obrigatórias e bloqueio NFS/SMB em G9
         if gid is GateId.G9:
@@ -2263,6 +2494,7 @@ def evaluate_homologation_matrix(
         adversarial_coverage=adversarial_report.to_dict()
         if adversarial_report is not None
         else None,
+        benchmark_k1_k24=benchmark_report.to_dict() if benchmark_report is not None else None,
         manifest_verification=manifest_verification.to_dict()
         if manifest_verification is not None
         else None,
@@ -2381,6 +2613,325 @@ def inspect_ledger_v0616_baseline(
     )
 
 
+# ---------------------------------------------------------------------------
+# Carregadores fail-closed e CLI reproduzível de consolidação da matriz
+# ---------------------------------------------------------------------------
+
+
+def _read_strict_json_object(path: str) -> dict[str, Any]:
+    abs_path = os.path.abspath(path)
+    if not os.path.isfile(abs_path):
+        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_FILE_NOT_FOUND ({abs_path!r})")
+    with open(abs_path, encoding="utf-8") as fh:
+        parsed = strict_json_loads(fh.read())
+    if not isinstance(parsed, dict):
+        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_MUST_BE_JSON_OBJECT ({abs_path!r})")
+    return parsed
+
+
+def _load_adversarial_coverage_report_dict(data: object) -> AdversarialCoverageReport:
+    if not isinstance(data, dict):
+        raise IntegrityError("ADVERSARIAL_COVERAGE_REPORT_MUST_BE_DICT")
+    raw_results = data.get("results_by_id")
+    if not isinstance(raw_results, dict):
+        raise IntegrityError("ADVERSARIAL_RESULTS_BY_ID_MUST_BE_DICT")
+    results_by_id: dict[str, AdversarialTestState] = {}
+    for tid in ADVERSARIAL_CATALOG_IDS:
+        raw_st = raw_results.get(tid)
+        try:
+            results_by_id[tid] = AdversarialTestState(raw_st)
+        except ValueError as exc:
+            raise IntegrityError(f"INVALID_ADVERSARIAL_RESULT_STATE ({tid}={raw_st!r})") from exc
+    if set(raw_results.keys()) != set(ADVERSARIAL_CATALOG_IDS):
+        raise IntegrityError("ADVERSARIAL_RESULTS_BY_ID_INCOMPLETE_OR_EXTRA")
+
+    def _str_tuple(field_name: str) -> tuple[str, ...]:
+        raw_list = data.get(field_name)
+        if not isinstance(raw_list, list) or not all(isinstance(x, str) for x in raw_list):
+            raise IntegrityError(f"INVALID_ADVERSARIAL_LIST_FIELD ({field_name})")
+        return tuple(raw_list)
+
+    raw_ratio = data.get("coverage_ratio")
+    if not _is_finite_nonneg_number(raw_ratio):
+        raise IntegrityError(f"INVALID_ADVERSARIAL_COVERAGE_RATIO ({raw_ratio!r})")
+
+    return AdversarialCoverageReport(
+        total_catalog_cases=data.get("total_catalog_cases"),  # type: ignore[arg-type]
+        executed_real_count=data.get("executed_real_count"),  # type: ignore[arg-type]
+        tested_pass_count=data.get("tested_pass_count"),  # type: ignore[arg-type]
+        tested_fail_count=data.get("tested_fail_count"),  # type: ignore[arg-type]
+        blocked_count=data.get("blocked_count"),  # type: ignore[arg-type]
+        not_started_count=data.get("not_started_count"),  # type: ignore[arg-type]
+        priority_total_count=data.get("priority_total_count"),  # type: ignore[arg-type]
+        priority_pass_count=data.get("priority_pass_count"),  # type: ignore[arg-type]
+        results_by_id=results_by_id,
+        passed_ids=_str_tuple("passed_ids"),
+        failed_ids=_str_tuple("failed_ids"),
+        blocked_ids=_str_tuple("blocked_ids"),
+        not_started_ids=_str_tuple("not_started_ids"),
+        coverage_ratio=float(raw_ratio),
+        report_sha256=data.get("report_sha256"),  # type: ignore[arg-type]
+        epistemic_boundary=data.get("epistemic_boundary", ""),  # type: ignore[arg-type]
+        schema=data.get("schema", ""),  # type: ignore[arg-type]
+        policy_version=data.get("policy_version", ""),  # type: ignore[arg-type]
+    )
+
+
+def _resolve_artifact_file(path_or_dir: str, expected_schema: str) -> str:
+    abs_target = os.path.abspath(path_or_dir)
+    if os.path.isfile(abs_target):
+        return abs_target
+    if not os.path.isdir(abs_target):
+        raise IntegrityError(f"HOMOLOGATION_ARTIFACT_PATH_NOT_FOUND ({abs_target!r})")
+    for entry in sorted(os.listdir(abs_target)):
+        if not entry.endswith(".json"):
+            continue
+        candidate = os.path.join(abs_target, entry)
+        if not os.path.isfile(candidate):
+            continue
+        doc = _read_strict_json_object(candidate)
+        if doc.get("schema") == expected_schema:
+            return candidate
+    raise IntegrityError(
+        f"HOMOLOGATION_ARTIFACT_SCHEMA_NOT_FOUND (dir={abs_target!r}, schema={expected_schema!r})"
+    )
+
+
+def _adversarial_report_to_g11_evidence(
+    report: AdversarialCoverageReport,
+    *,
+    commit_sha: str,
+    verifier_id: str,
+    artifact_path: str,
+) -> EvidenceRecord:
+    if report.failed_ids or report.tested_fail_count > 0:
+        claimed = ChecklistItemState.TESTED_FAIL
+    elif report.blocked_ids or report.blocked_count > 0:
+        claimed = ChecklistItemState.BLOCKED
+    elif report.tested_pass_count == ADVERSARIAL_CATALOG_TOTAL_CASES and not report.not_started_ids:
+        claimed = ChecklistItemState.TESTED_PASS
+    elif report.tested_pass_count > 0:
+        claimed = ChecklistItemState.PARTIAL
+    else:
+        claimed = ChecklistItemState.NOT_STARTED
+
+    return EvidenceRecord(
+        evidence_id="ev-g11-adversarial-coverage",
+        gate_id=GateId.G11,
+        claimed_state=claimed,
+        artifact_sha256=report.report_sha256,
+        artifact_path=artifact_path,
+        commit_sha=commit_sha,
+        verifier_id=verifier_id,
+        command="homologation.main",
+        summary=(
+            f"Cobertura adversarial consolidada: "
+            f"{report.tested_pass_count}/{ADVERSARIAL_CATALOG_TOTAL_CASES} em TESTED_PASS."
+        ),
+        checklist_id=ChecklistId.L,
+        manifest_ids=("M22",),
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI reproduzível para consolidar artefatos locais na matriz ``G0–G12``.
+
+    Consolida ``adversarial_coverage``, ``benchmarks_k1_k24``, ``platform_j1_j12`` e
+    ``MANIFEST.sha256`` em ``homologation_matrix_report.json`` + ``MANIFEST.sha256``
+    (com verificação bijetiva imediata), mantendo ``G12=BLOCKED`` e
+    ``agi_status == "NOT_DEMONSTRATED"`` sem aprovação independente.
+    """
+    parser = argparse.ArgumentParser(
+        description=(
+            "Consolidador CLI reproduzível da matriz de homologação G0–G12 "
+            "(LedgerV0616 / v0.6.17; G12=BLOCKED sem aprovação independente; "
+            "AGI=NOT_DEMONSTRATED)."
+        )
+    )
+    parser.add_argument(
+        "--commit-sha",
+        required=True,
+        help="Hash SHA do commit git alvo (7–64 caracteres hexadecimais).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        required=True,
+        help="Diretório de saída para homologation_matrix_report.json e MANIFEST.sha256.",
+    )
+    parser.add_argument(
+        "--verifier-id",
+        default="arkhe-cli-homologation-matrix",
+        help="Identificador do verificador responsável pela consolidação.",
+    )
+    parser.add_argument(
+        "--artifacts-dir",
+        action="append",
+        default=None,
+        help=(
+            "Diretório contendo artefatos locais (adversarial_coverage, benchmarks_k1_k24, "
+            "platform_j1_j12 e/ou MANIFEST.sha256). Pode ser repetido."
+        ),
+    )
+    parser.add_argument(
+        "--adversarial-coverage",
+        default=None,
+        help="Arquivo JSON ou diretório contendo AdversarialCoverageReport.",
+    )
+    parser.add_argument(
+        "--benchmarks-k1-k24",
+        default=None,
+        help="Arquivo JSON ou diretório contendo BenchmarkK1K24Report.",
+    )
+    parser.add_argument(
+        "--platform-j1-j12",
+        action="append",
+        default=None,
+        help="Arquivo JSON ou diretório contendo PlatformNativeProbeResult. Pode ser repetido.",
+    )
+    parser.add_argument(
+        "--manifest-dir",
+        default=None,
+        help="Diretório contendo MANIFEST.sha256 de entrada para verificação bijetiva em G8.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if not _is_valid_commit_sha(args.commit_sha):
+        raise IntegrityError(f"INVALID_CLI_COMMIT_SHA ({args.commit_sha!r})")
+    if not _is_nonempty_str(args.verifier_id):
+        raise IntegrityError("INVALID_CLI_VERIFIER_ID")
+
+    adversarial_report: AdversarialCoverageReport | None = None
+    adversarial_path: str | None = None
+    benchmark_report: BenchmarkK1K24Report | None = None
+    benchmark_path: str | None = None
+    platform_probes: list[PlatformNativeProbeResult] = []
+    seen_probe_shas: set[str] = set()
+    manifest_verification: V0617ManifestVerificationResult | None = None
+    manifest_source_dir: str | None = None
+
+    # 1. Ingestão de diretórios de artefatos (--artifacts-dir) com verificação bijetiva de MANIFEST.sha256
+    for raw_dir in args.artifacts_dir or ():
+        art_dir = os.path.abspath(raw_dir)
+        if not os.path.isdir(art_dir):
+            raise IntegrityError(f"HOMOLOGATION_ARTIFACTS_DIR_NOT_FOUND ({art_dir!r})")
+        mf_candidate = os.path.join(art_dir, "MANIFEST.sha256")
+        if os.path.isfile(mf_candidate):
+            mf_res = verify_v0617_sha256_manifest(art_dir)
+            if manifest_verification is None:
+                manifest_verification = mf_res
+                manifest_source_dir = art_dir
+        for entry in sorted(os.listdir(art_dir)):
+            if not entry.endswith(".json"):
+                continue
+            full_path = os.path.join(art_dir, entry)
+            if not os.path.isfile(full_path):
+                continue
+            doc = _read_strict_json_object(full_path)
+            schema = doc.get("schema")
+            if schema == ADVERSARIAL_CATALOG_SCHEMA and adversarial_report is None:
+                adversarial_report = _load_adversarial_coverage_report_dict(doc)
+                adversarial_path = full_path
+            elif schema == BENCHMARK_K1_K24_SCHEMA and benchmark_report is None:
+                benchmark_report = BenchmarkK1K24Report.from_dict(doc)
+                benchmark_path = full_path
+            elif schema == PLATFORM_NATIVE_PROBE_SCHEMA:
+                probe = PlatformNativeProbeResult.from_dict(doc)
+                if probe.probe_sha256 not in seen_probe_shas:
+                    seen_probe_shas.add(probe.probe_sha256)
+                    platform_probes.append(probe)
+
+    # 2. Ingestão explícita por flag (sobrescreve ou complementa --artifacts-dir)
+    if args.manifest_dir is not None:
+        mf_dir = os.path.abspath(args.manifest_dir)
+        manifest_verification = verify_v0617_sha256_manifest(mf_dir)
+        manifest_source_dir = mf_dir
+
+    if args.adversarial_coverage is not None:
+        adv_file = _resolve_artifact_file(args.adversarial_coverage, ADVERSARIAL_CATALOG_SCHEMA)
+        adversarial_report = _load_adversarial_coverage_report_dict(
+            _read_strict_json_object(adv_file)
+        )
+        adversarial_path = adv_file
+
+    if args.benchmarks_k1_k24 is not None:
+        bench_file = _resolve_artifact_file(args.benchmarks_k1_k24, BENCHMARK_K1_K24_SCHEMA)
+        benchmark_report = BenchmarkK1K24Report.from_dict(_read_strict_json_object(bench_file))
+        benchmark_path = bench_file
+
+    for raw_probe in args.platform_j1_j12 or ():
+        probe_file = _resolve_artifact_file(raw_probe, PLATFORM_NATIVE_PROBE_SCHEMA)
+        probe = PlatformNativeProbeResult.from_dict(_read_strict_json_object(probe_file))
+        if probe.probe_sha256 not in seen_probe_shas:
+            seen_probe_shas.add(probe.probe_sha256)
+            platform_probes.append(probe)
+
+    # 3. Construção de EvidenceRecords reais a partir dos artefatos consolidados
+    evidence: list[EvidenceRecord] = []
+    if manifest_verification is not None and manifest_source_dir is not None:
+        mf_file = os.path.join(manifest_source_dir, "MANIFEST.sha256")
+        mf_ok = (
+            bool(manifest_verification.verified_files)
+            and not manifest_verification.unmanifested_files
+            and not manifest_verification.warnings
+        )
+        evidence.append(
+            EvidenceRecord(
+                evidence_id="ev-g8-manifest-sha256",
+                gate_id=GateId.G8,
+                claimed_state=(
+                    ChecklistItemState.TESTED_PASS if mf_ok else ChecklistItemState.BLOCKED
+                ),
+                artifact_sha256=sha256_file(mf_file),
+                artifact_path=mf_file,
+                commit_sha=args.commit_sha,
+                verifier_id=args.verifier_id,
+                command="verify_v0617_sha256_manifest",
+                summary=(
+                    f"MANIFEST.sha256 verificado bijetivamente "
+                    f"({len(manifest_verification.verified_files)} arquivo(s))."
+                ),
+                checklist_id=ChecklistId.I,
+                manifest_ids=("M18",),
+            )
+        )
+
+    if adversarial_report is not None and adversarial_path is not None:
+        evidence.append(
+            _adversarial_report_to_g11_evidence(
+                adversarial_report,
+                commit_sha=args.commit_sha,
+                verifier_id=args.verifier_id,
+                artifact_path=adversarial_path,
+            )
+        )
+
+    if benchmark_report is not None and benchmark_path is not None:
+        evidence.append(
+            benchmark_report.to_g11_evidence_record(
+                artifact_path=benchmark_path,
+                command="homologation.main",
+            )
+        )
+
+    # 4. Avaliação determinística mantendo G12=BLOCKED (g12_approval=None) e AGI=NOT_DEMONSTRATED
+    matrix_report = evaluate_homologation_matrix(
+        evidence,
+        g12_approval=None,
+        adversarial_report=adversarial_report,
+        manifest_verification=manifest_verification,
+        benchmark_report=benchmark_report,
+        platform_probes=tuple(platform_probes),
+    )
+
+    out_dir = os.path.abspath(args.output_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    report_path = os.path.join(out_dir, "homologation_matrix_report.json")
+    write_atomic_replace(report_path, canonical_bytes(matrix_report.to_dict()))
+    write_v0617_sha256_manifest(out_dir)
+    verify_v0617_sha256_manifest(out_dir)
+    return 0
+
+
 __all__ = [
     "AGI_STATUS_NOT_DEMONSTRATED",
     "ALL_CHECKLIST_IDS",
@@ -2432,3 +2983,6 @@ __all__ = [
     "sign_g12_approval",
     "verify_g12_approval",
 ]
+
+if __name__ == "__main__":
+    raise SystemExit(main())

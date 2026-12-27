@@ -26,6 +26,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_est001_contracts import EvidenceClassId
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 if TYPE_CHECKING:
@@ -59,31 +60,6 @@ class Est001MetricsContractError(ValueError):
         super().__init__(message)
         self.reason_code = reason_code
         self.invariant = invariant
-
-
-class EvidenceClassId(str, Enum):
-    """Catálogo fechado das 20 classes de evidência científica `EV-01..EV-20` (AACA-EST-001)."""
-
-    EV_01 = "EV-01"
-    EV_02 = "EV-02"
-    EV_03 = "EV-03"
-    EV_04 = "EV-04"
-    EV_05 = "EV-05"
-    EV_06 = "EV-06"
-    EV_07 = "EV-07"
-    EV_08 = "EV-08"
-    EV_09 = "EV-09"
-    EV_10 = "EV-10"
-    EV_11 = "EV-11"
-    EV_12 = "EV-12"
-    EV_13 = "EV-13"
-    EV_14 = "EV-14"
-    EV_15 = "EV-15"
-    EV_16 = "EV-16"
-    EV_17 = "EV-17"
-    EV_18 = "EV-18"
-    EV_19 = "EV-19"
-    EV_20 = "EV-20"
 
 
 ALL_EVIDENCE_CLASS_IDS: tuple[EvidenceClassId, ...] = tuple(EvidenceClassId)

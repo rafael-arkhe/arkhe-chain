@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import json
+import struct
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +20,26 @@ sys.path.insert(0, str(WINDOWS_DIR))
 
 import build as win_build  # noqa: E402
 import sign  # noqa: E402
+
+
+def _load_verify_artifacts_module():
+    module_path = WINDOWS_DIR / "verify-artifacts.py"
+    spec = importlib.util.spec_from_file_location("windows_verify_artifacts", module_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _make_minimal_pe(subsystem: int) -> bytes:
+    """Build a minimal valid PE buffer with MZ header, PE signature, and subsystem field."""
+    pe_offset = 0x80
+    buf = bytearray(pe_offset + 96)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_offset)
+    buf[pe_offset : pe_offset + 4] = b"PE\0\0"
+    struct.pack_into("<H", buf, pe_offset + 92, subsystem)
+    return bytes(buf)
 
 
 class WindowsSigningTests(unittest.TestCase):
@@ -320,6 +344,160 @@ class UnifiedReleaseManifestTests(unittest.TestCase):
             deb_file.write_bytes(b"corrupted-deb-bytes")
             with self.assertRaisesRegex(ValueError, "Tamanho divergente|SHA-256 divergente"):
                 contract.verify_unified_manifest(manifest, out_dir, sums_path=sums_path)
+
+
+class WindowsArtifactVerificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.verifier = _load_verify_artifacts_module()
+
+    def _populate_valid_root(
+        self,
+        root: Path,
+        extra_files: dict[str, bytes] | None = None,
+    ) -> dict[str, str]:
+        root.mkdir(parents=True, exist_ok=True)
+        payloads: dict[str, bytes] = {
+            "Arkhe.exe": _make_minimal_pe(2),
+            "arkhe-cli.exe": _make_minimal_pe(3),
+            "README.md": b"Arkhe Windows distribution\n",
+        }
+        if extra_files:
+            payloads.update(extra_files)
+        manifest: dict[str, str] = {}
+        for rel, data in payloads.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            manifest[rel] = hashlib.sha256(data).hexdigest()
+        (root / "manifest.sha256.json").write_text(
+            json.dumps(manifest, indent=2),
+            encoding="utf-8",
+        )
+        return manifest
+
+    def _pack_portable_zip(self, src_dir: Path, zip_path: Path) -> None:
+        with zipfile.ZipFile(zip_path, "w") as bundle:
+            for item in sorted(src_dir.rglob("*")):
+                if item.is_file():
+                    arcname = f"{zip_path.stem}/{item.relative_to(src_dir).as_posix()}"
+                    bundle.write(item, arcname)
+
+    def test_verify_msi_image_and_portable_archive_accept_valid_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            msi_image = base / "msi-image"
+            msi_root = msi_image / "LocalAppData" / "Programs" / "Arkhe"
+            self._populate_valid_root(msi_root)
+            report_path = base / "msi-report.json"
+
+            msi_report = self.verifier.verify_msi_image(msi_image, report_out=report_path)
+            self.assertEqual(msi_report["status"], "PASS")
+            self.assertEqual(msi_report["files"], 3)
+            self.assertTrue(report_path.is_file())
+
+            zip_path = base / "Arkhe-0.2.0-windows-x64.zip"
+            self._pack_portable_zip(msi_root, zip_path)
+            extract_dest = base / "extract-ok"
+            zip_report = self.verifier.verify_portable_archive(zip_path, extract_dest)
+            self.assertEqual(zip_report["status"], "PASS")
+            self.assertEqual(zip_report["files"], 3)
+
+    def test_verify_msi_image_rejects_manifest_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside.txt"
+            outside.write_bytes(b"secret-outside-root")
+            msi_image = base / "msi-image"
+            msi_root = msi_image / "Arkhe"
+            manifest = self._populate_valid_root(msi_root)
+            manifest["../../outside.txt"] = hashlib.sha256(b"secret-outside-root").hexdigest()
+            (msi_root / "manifest.sha256.json").write_text(
+                json.dumps(manifest, indent=2),
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(SystemExit):
+                self.verifier.verify_msi_image(msi_image)
+
+    def test_verify_msi_image_rejects_extra_unlisted_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            msi_image = Path(tmp) / "msi-image"
+            msi_root = msi_image / "Arkhe"
+            self._populate_valid_root(msi_root)
+            (msi_root / "unlisted-payload.dll").write_bytes(b"unauthenticated")
+
+            with self.assertRaises(SystemExit):
+                self.verifier.verify_msi_image(msi_image)
+
+    def test_verify_msi_image_rejects_forbidden_secrets_and_private_keys(self) -> None:
+        for secret_name in ("credentials.json", "nested/signing.private.pem"):
+            with self.subTest(secret=secret_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    msi_image = Path(tmp) / "msi-image"
+                    msi_root = msi_image / "Arkhe"
+                    self._populate_valid_root(msi_root, extra_files={secret_name: b"secret-data"})
+
+                    with self.assertRaises(SystemExit):
+                        self.verifier.verify_msi_image(msi_image)
+
+    def test_verify_rejects_invalid_and_truncated_pe_headers_fail_closed(self) -> None:
+        cases = [
+            ("wrong_subsystem", _make_minimal_pe(3)),
+            ("truncated_dos_header", b"MZ\x90\x00"),
+            (
+                "truncated_pe_header",
+                b"MZ" + b"\x00" * 0x3A + struct.pack("<I", 0x80) + b"\x00" * 16,
+            ),
+        ]
+        for label, bad_exe in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp)
+                    msi_image = base / "msi-image"
+                    msi_root = msi_image / "Arkhe"
+                    self._populate_valid_root(msi_root, extra_files={"Arkhe.exe": bad_exe})
+
+                    with self.assertRaises(SystemExit):
+                        self.verifier.verify_msi_image(msi_image)
+
+                    zip_path = base / "Arkhe-0.2.0-windows-x64.zip"
+                    self._pack_portable_zip(msi_root, zip_path)
+                    with self.assertRaises(SystemExit):
+                        self.verifier.verify_portable_archive(zip_path, base / "extract-bad-pe")
+
+    def test_verify_rejects_duplicate_json_keys_and_non_finite_constants_in_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            msi_image = base / "msi-image"
+            msi_root = msi_image / "Arkhe"
+            manifest = self._populate_valid_root(msi_root)
+
+            # Duplicate JSON key in manifest.sha256.json
+            duplicate_json = (
+                "{\n"
+                f'  "Arkhe.exe": "{manifest["Arkhe.exe"]}",\n'
+                f'  "arkhe-cli.exe": "{manifest["arkhe-cli.exe"]}",\n'
+                '  "README.md": "0000000000000000000000000000000000000000000000000000000000000000",\n'
+                f'  "README.md": "{manifest["README.md"]}"\n'
+                "}\n"
+            )
+            (msi_root / "manifest.sha256.json").write_text(duplicate_json, encoding="utf-8")
+
+            with self.assertRaises(SystemExit):
+                self.verifier.verify_msi_image(msi_image)
+
+            zip_path = base / "Arkhe-dup-windows-x64.zip"
+            self._pack_portable_zip(msi_root, zip_path)
+            with self.assertRaises(SystemExit):
+                self.verifier.verify_portable_archive(zip_path, base / "extract-dup")
+
+            # Non-finite JSON constant (NaN)
+            nan_json = (
+                f'{{\n  "Arkhe.exe": "{manifest["Arkhe.exe"]}",\n  "arkhe-cli.exe": NaN\n}}\n'
+            )
+            (msi_root / "manifest.sha256.json").write_text(nan_json, encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                self.verifier.verify_msi_image(msi_image)
 
 
 if __name__ == "__main__":

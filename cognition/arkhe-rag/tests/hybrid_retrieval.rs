@@ -1557,3 +1557,247 @@ fn bm25_search_filtered_matches_full_scan_and_preserves_deterministic_tie_break(
     assert_eq!(tied_ids, vec!["doc-b", "doc-c"]);
     assert_eq!(tied[0].1.to_bits(), tied[1].1.to_bits());
 }
+
+#[test]
+fn calibrated_reranker_deterministic_parity_and_fail_closed_contract() {
+    use arkhe_rag::retrieval::CalibratedScoreReranker;
+    use std::collections::BTreeSet;
+
+    fn reference_rerank(
+        weights: (f64, f64, f64, f64),
+        query: &str,
+        hits: &[Hit],
+        index: &Bm25Index,
+    ) -> Vec<Hit> {
+        let sum = weights.0 + weights.1 + weights.2 + weights.3;
+        let (idf_w, bigram_w, density_w, rrf_w) = (
+            weights.0 / sum,
+            weights.1 / sum,
+            weights.2 / sum,
+            weights.3 / sum,
+        );
+        let query_tokens = tokenize(query);
+        let query_unique: BTreeSet<&str> = query_tokens.iter().map(String::as_str).collect();
+        let query_bigrams: BTreeSet<(&str, &str)> = query_tokens
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+
+        let doc_count = index.doc_count() as f64;
+        let term_idf = |term: &str| -> f64 {
+            let df = index.term_df(term) as f64;
+            (1.0 + (doc_count - df + 0.5).max(0.0) / (df + 0.5)).ln()
+        };
+        let total_query_idf: f64 = query_unique.iter().map(|t| term_idf(t)).sum();
+        let max_rrf = hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+
+        let mut scored: Vec<(Hit, f64)> = hits
+            .iter()
+            .map(|hit| {
+                let doc = index.document(&hit.id).unwrap();
+                let doc_tokens = tokenize(&doc.text);
+                let doc_unique: BTreeSet<&str> = doc_tokens.iter().map(String::as_str).collect();
+
+                let idf_coverage = if total_query_idf > 0.0 {
+                    let matched_idf: f64 = query_unique
+                        .iter()
+                        .filter(|t| doc_unique.contains(*t))
+                        .map(|t| term_idf(t))
+                        .sum();
+                    (matched_idf / total_query_idf).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+
+                let bigram_coverage = if !query_bigrams.is_empty() {
+                    let doc_bigrams: BTreeSet<(&str, &str)> = doc_tokens
+                        .windows(2)
+                        .map(|w| (w[0].as_str(), w[1].as_str()))
+                        .collect();
+                    let matched = query_bigrams.intersection(&doc_bigrams).count();
+                    (matched as f64 / query_bigrams.len() as f64).clamp(0.0, 1.0)
+                } else {
+                    idf_coverage
+                };
+
+                let lexical_density = if !query_unique.is_empty() && !doc_unique.is_empty() {
+                    let overlap = query_unique.intersection(&doc_unique).count() as f64;
+                    (overlap / ((query_unique.len() as f64) * (doc_unique.len() as f64)).sqrt())
+                        .clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+
+                let rrf_norm = if max_rrf > 0.0 && hit.score > 0.0 {
+                    (hit.score / max_rrf).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+
+                let calibrated = (idf_w * idf_coverage
+                    + bigram_w * bigram_coverage
+                    + density_w * lexical_density
+                    + rrf_w * rrf_norm)
+                    .clamp(0.0, 1.0);
+
+                (
+                    Hit {
+                        id: hit.id.clone(),
+                        score: calibrated,
+                    },
+                    hit.score,
+                )
+            })
+            .collect();
+
+        scored.sort_by(|(a, a_rrf), (b, b_rrf)| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b_rrf.total_cmp(a_rrf))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        scored.into_iter().map(|(hit, _)| hit).collect()
+    }
+
+    let docs = vec![
+        Document::new(
+            "doc-rel",
+            "Política de pagamentos Pix exige aprovação humana obrigatória e recibo AFiR assinado.",
+        ),
+        Document::new(
+            "doc-rep",
+            "pagamentos pagamentos pix pix aprovação aprovação política dados dados sistema",
+        ),
+        Document::new("doc-tie-b", "auditoria pagamento recibo consenso"),
+        Document::new("doc-tie-a", "auditoria pagamento recibo consenso"),
+        Document::new("doc-tie-c", "auditoria pagamento recibo consenso"),
+        Document::new("doc-empty", ""),
+        Document::new("doc-single", "pix"),
+        Document::new("doc-other", "telemetria manutenção janela semanal logs"),
+    ];
+    let index = Bm25Index::new(docs, 1.2, 0.75).unwrap();
+
+    let hits = vec![
+        Hit {
+            id: "doc-tie-b".into(),
+            score: 0.030,
+        },
+        Hit {
+            id: "doc-tie-a".into(),
+            score: 0.030,
+        },
+        Hit {
+            id: "doc-tie-c".into(),
+            score: 0.045,
+        },
+        Hit {
+            id: "doc-rep".into(),
+            score: 0.025,
+        },
+        Hit {
+            id: "doc-rel".into(),
+            score: 0.015,
+        },
+        Hit {
+            id: "doc-empty".into(),
+            score: 0.0,
+        },
+        Hit {
+            id: "doc-single".into(),
+            score: -0.01,
+        },
+        Hit {
+            id: "doc-other".into(),
+            score: 0.020,
+        },
+    ];
+
+    let reranker_configs = [
+        (CalibratedScoreReranker::default(), (0.45, 0.25, 0.15, 0.15)),
+        (
+            CalibratedScoreReranker::new(0.50, 0.20, 0.15, 0.15).unwrap(),
+            (0.50, 0.20, 0.15, 0.15),
+        ),
+    ];
+
+    let queries = [
+        "política pagamentos pix pagamentos pix aprovação humana",
+        "auditoria pagamento recibo",
+        "pix",
+        "termo-inexistente outro-oov",
+        "   ... --- !!! ",
+        "",
+    ];
+
+    for (reranker, weights) in &reranker_configs {
+        for query in queries {
+            let expected = reference_rerank(*weights, query, &hits, &index);
+            let got = reranker.rerank(query, hits.clone(), &index).unwrap();
+            let got_repeat = reranker.rerank(query, hits.clone(), &index).unwrap();
+
+            assert_eq!(got.len(), expected.len());
+            for (actual, exp) in got.iter().zip(expected.iter()) {
+                assert_eq!(
+                    actual.id, exp.id,
+                    "ordem divergente para query='{query}': got={got:?}, expected={expected:?}"
+                );
+                assert_eq!(
+                    actual.score.to_bits(),
+                    exp.score.to_bits(),
+                    "score divergente para doc='{}' query='{query}': got={} expected={}",
+                    actual.id,
+                    actual.score,
+                    exp.score
+                );
+            }
+            for (first, second) in got.iter().zip(got_repeat.iter()) {
+                assert_eq!(first.id, second.id);
+                assert_eq!(first.score.to_bits(), second.score.to_bits());
+            }
+        }
+    }
+
+    // Contrato fail-closed: hits vazio, score não-finito e documento desconhecido.
+    let default_reranker = CalibratedScoreReranker::default();
+    assert!(default_reranker
+        .rerank("pix", Vec::new(), &index)
+        .unwrap()
+        .is_empty());
+
+    let nan_err = default_reranker
+        .rerank(
+            "pix",
+            vec![Hit {
+                id: "doc-rel".into(),
+                score: f64::NAN,
+            }],
+            &index,
+        )
+        .unwrap_err();
+    assert!(nan_err.contains("non-finite"));
+
+    let inf_err = default_reranker
+        .rerank(
+            "pix",
+            vec![Hit {
+                id: "doc-rel".into(),
+                score: f64::INFINITY,
+            }],
+            &index,
+        )
+        .unwrap_err();
+    assert!(inf_err.contains("non-finite"));
+
+    let unknown_err = default_reranker
+        .rerank(
+            "pix",
+            vec![Hit {
+                id: "doc-desconhecido".into(),
+                score: 0.5,
+            }],
+            &index,
+        )
+        .unwrap_err();
+    assert!(unknown_err.contains("unknown document"));
+}

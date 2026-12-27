@@ -4,7 +4,7 @@ import rego.v1
 
 # Políticas declarativas OPA/Rego (Conftest) para manifestos Kubernetes e templates Helm renderizados.
 # Cobrem execução não-root (runAsNonRoot), filesystem raiz somente leitura (readOnlyRootFilesystem),
-# redução de privilégios e pinagem imutável de imagens por digest @sha256:.
+# redução de privilégios, perfil seccomp (seccompProfile) e pinagem imutável de imagens por digest @sha256:.
 
 workload_kinds := {
 	"Deployment",
@@ -189,4 +189,27 @@ deny contains msg if {
 	"emptyDir" in object.keys(vol)
 	not empty_dir_has_valid_size_limit(vol.emptyDir)
 	msg := sprintf("%s/%s volume %q com emptyDir deve definir emptyDir.sizeLimit válido (ex.: 128Mi)", [input.kind, input.metadata.name, object.get(vol, "name", "<sem-nome>")])
+}
+
+# --- 7. Perfil Seccomp obrigatório (seccompProfile: RuntimeDefault ou Localhost) ---
+
+allowed_seccomp_types := {"RuntimeDefault", "Localhost"}
+
+container_has_valid_seccomp_profile(container, spec) if {
+	container_type := object.get(object.get(object.get(container, "securityContext", {}), "seccompProfile", {}), "type", "")
+	container_type in allowed_seccomp_types
+}
+
+container_has_valid_seccomp_profile(container, spec) if {
+	pod_type := object.get(object.get(object.get(spec, "securityContext", {}), "seccompProfile", {}), "type", "")
+	pod_type in allowed_seccomp_types
+	container_type := object.get(object.get(object.get(container, "securityContext", {}), "seccompProfile", {}), "type", "")
+	container_type == ""
+}
+
+deny contains msg if {
+	is_workload
+	some entry in container_with_pod_spec
+	not container_has_valid_seccomp_profile(entry.container, entry.pod_spec)
+	msg := sprintf("%s/%s container %q deve definir securityContext.seccompProfile.type como RuntimeDefault ou Localhost", [input.kind, input.metadata.name, entry.container.name])
 }
