@@ -25,6 +25,7 @@ use arkhe_core::{CanonicalEncode, Digest32};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// Roles a verifier key may hold in governance. Declarations, not
 /// permissions: what a role may do is decided by consumers (ContainmentGate,
@@ -213,27 +214,32 @@ impl GovernanceRoster {
         if self.version == 0 {
             return Err(RosterViolation::MalformedVersion);
         }
+        let mut seen_entries: HashSet<[u8; 32]> = HashSet::with_capacity(self.entries.len());
         for entry in &self.entries {
             if let Some(until) = entry.valid_until {
                 if entry.valid_from > until {
                     return Err(RosterViolation::MalformedEntry);
                 }
             }
-        }
-        for (i, a) in self.entries.iter().enumerate() {
-            if self.entries[i + 1..]
-                .iter()
-                .any(|b| b.verifier_public_key == a.verifier_public_key)
-            {
+            if !seen_entries.insert(entry.verifier_public_key) {
                 return Err(RosterViolation::MalformedEntry);
             }
         }
+        let parent_keys: Option<HashSet<[u8; 32]>> = match authority {
+            Authority::GenesisSelf => None,
+            Authority::Parent(parent) => {
+                let mut keys = HashSet::with_capacity(parent.entries.len());
+                for entry in &parent.entries {
+                    keys.insert(entry.verifier_public_key);
+                }
+                Some(keys)
+            }
+        };
+        let authority_keys = parent_keys.as_ref().unwrap_or(&seen_entries);
         let bytes = self.canonical_bytes();
-        for (i, approval) in self.approvals.iter().enumerate() {
-            if self.approvals[i + 1..]
-                .iter()
-                .any(|b| b.signer_public_key == approval.signer_public_key)
-            {
+        let mut seen_signers: HashSet<[u8; 32]> = HashSet::with_capacity(self.approvals.len());
+        for approval in &self.approvals {
+            if !seen_signers.insert(approval.signer_public_key) {
                 return Err(RosterViolation::DuplicateSigner);
             }
             let key = VerifyingKey::from_bytes(&approval.signer_public_key)
@@ -244,17 +250,7 @@ impl GovernanceRoster {
             {
                 return Err(RosterViolation::SignatureInvalid);
             }
-            let authorized = match authority {
-                Authority::GenesisSelf => self
-                    .entries
-                    .iter()
-                    .any(|e| e.verifier_public_key == approval.signer_public_key),
-                Authority::Parent(parent) => parent
-                    .entries
-                    .iter()
-                    .any(|e| e.verifier_public_key == approval.signer_public_key),
-            };
-            if !authorized {
+            if !authority_keys.contains(&approval.signer_public_key) {
                 return Err(RosterViolation::SignerNotInAuthority);
             }
         }
