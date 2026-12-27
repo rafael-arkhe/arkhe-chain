@@ -568,3 +568,63 @@ test('buildDocumentShareUrl builds canonical http(s) URL and rejects invalid ori
   assert.equal(buildDocumentShareUrl(null, 'doc-123'), null);
   assert.equal(buildDocumentShareUrl('https://intra.arkhe.org', undefined), null);
 });
+
+test('DocumentDetail exposes Copiar link in toolbar and CopyButton for archived cycle digests', () => {
+  const detailSrc = readFileSync(join(appRoot, 'components/document-detail.tsx'), 'utf8');
+  const editorIdx = detailSrc.indexOf('function InlineDraftEditor(');
+  assert.notEqual(editorIdx, -1, 'InlineDraftEditor must exist in components/document-detail.tsx');
+  const detailBody = detailSrc.slice(0, editorIdx);
+
+  // 1. Imports & hook wiring
+  assert.match(
+    detailBody,
+    /import\s*\{[^}]*\bbuildDocumentShareUrl\b[^}]*\}\s*from\s*['"]@\/lib\/document-drafts['"]/,
+    'DocumentDetail must import buildDocumentShareUrl from @/lib/document-drafts',
+  );
+  assert.match(
+    detailBody,
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@\/lib\/use-clipboard-copy['"]/,
+    'DocumentDetail must import useClipboardCopy from @/lib/use-clipboard-copy',
+  );
+  assert.match(
+    detailBody,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]\.\/ui['"]/,
+    'DocumentDetail must import CopyButton from ./ui',
+  );
+  assert.match(
+    detailBody,
+    /\buseClipboardCopy\s*\(/,
+    'DocumentDetail must instantiate useClipboardCopy for toolbar link copy',
+  );
+  assert.match(
+    detailBody,
+    /buildDocumentShareUrl\s*\(/,
+    'DocumentDetail must build the shareable document URL via buildDocumentShareUrl',
+  );
+
+  // 2. .document-toolbar Copiar link button + accessible live region
+  assert.match(
+    detailBody,
+    /<div className="document-toolbar">[\s\S]*?Copiar link[\s\S]*?role="status"[\s\S]*?aria-live="polite"[\s\S]*?<\/div>/,
+    'DocumentDetail .document-toolbar must render Copiar link button with role="status" aria-live="polite" feedback',
+  );
+
+  // 3. Memoized archivedCyclesDescending (no inline [...history].reverse() in JSX)
+  assert.match(
+    detailBody,
+    /const\s+archivedCyclesDescending\s*=\s*useMemo\(\s*\(\)\s*=>\s*\[\.\.\.history\]\.reverse\(\)\s*,\s*\[history\]\s*\)/,
+    'DocumentDetail must memoize archivedCyclesDescending with useMemo(() => [...history].reverse(), [history])',
+  );
+  assert.equal(
+    /\{\[\.\.\.history\]\.reverse\(\)\.map\(/.test(detailBody),
+    false,
+    'DocumentDetail must remove inline [...history].reverse().map(...) from archived cycles list',
+  );
+
+  // 4. Archived cycles CopyButton copying full cycle.digest
+  assert.match(
+    detailBody,
+    /<ul className="archived-cycle-list">[\s\S]*?archivedCyclesDescending\.map\(cycle =>[\s\S]*?\{cycle\.digest\.slice\(0,\s*10\)\}…[\s\S]*?<CopyButton[\s\S]*?value=\{cycle\.digest\}/,
+    'DocumentDetail archived cycles must render truncated digest with CopyButton copying full cycle.digest',
+  );
+});
