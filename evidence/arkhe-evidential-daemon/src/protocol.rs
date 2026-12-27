@@ -73,6 +73,7 @@ pub enum EvidentialError {
 
 /// Credenciais autenticadas pelo kernel via `SO_PEERCRED`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidentialPeerCredentials {
     pub uid: u32,
     pub gid: u32,
@@ -131,7 +132,7 @@ impl EvidentialPeerPolicy {
 
 /// Comandos IPC aceitos pelo `arkhe-evidential-daemon` em linha única JSON (NDJSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EvidentialIpcCommand {
     AppendEvidence { envelope: EvidenceEnvelope },
     GetEvidence { record_hash_hex: String },
@@ -141,6 +142,7 @@ pub enum EvidentialIpcCommand {
 
 /// Compromisso submetido à âncora externa ANTES de efetivar a gravação no WAL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnchorCommitment {
     pub record_hash: Digest32,
     pub prospective_mmr_root: Digest32,
@@ -150,6 +152,7 @@ pub struct AnchorCommitment {
 
 /// Prova criptográfica retornada pela âncora externa antes do commit no WAL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnchorProof {
     pub anchor_id: String,
     pub record_hash_hex: String,
@@ -192,6 +195,7 @@ impl AnchorProof {
 
 /// Recibo evidencial assinado pelo daemon com chave `ML-DSA-65` fixada.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidentialReceipt {
     pub record_hash_hex: String,
     pub mmr_root_hex: String,
@@ -231,6 +235,7 @@ impl EvidentialReceipt {
 
 /// Resposta IPC retornada pelo `arkhe-evidential-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvidentialIpcResponse {
     pub ok: bool,
     pub code: String,
@@ -251,6 +256,7 @@ pub struct EvidentialIpcResponse {
 
 /// Entrada persistida atomicamente no WAL evidencial somente após ancoragem verificada.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WalEntry {
     pub wal_sequence: u64,
     pub envelope: EvidenceEnvelope,
@@ -260,6 +266,7 @@ pub struct WalEntry {
 
 /// Resumo do estado comprometido no topo do WAL evidencial usado para reconciliação de âncoras.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WalTip {
     pub wal_sequence: u64,
     pub record_hash: Option<Digest32>,
@@ -268,6 +275,7 @@ pub struct WalTip {
 
 /// Resultado da reconciliação de registros de âncora órfãos na inicialização do daemon.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnchorReconciliationReport {
     pub retained_anchors: u64,
     pub reconciled_orphans: u64,
