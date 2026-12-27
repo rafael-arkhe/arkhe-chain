@@ -26,6 +26,12 @@ DEFAULT_UTILITY_TABLE: dict[str, dict[str, float]] = {
     "stable": {"AGRESSIVA": -20.0, "MODERADA": 50.0, "SUAVE": 100.0},
 }
 
+ALLOWED_SATURATION_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"cpu_weight", "latency_weight", "bias", "temperature", "utilities"}
+)
+ALLOWED_UTILITY_BUCKETS: frozenset[str] = frozenset({"saturated", "stable"})
+ALLOWED_PURGE_POLICIES: frozenset[str] = frozenset({"SUAVE", "MODERADA", "AGRESSIVA"})
+
 
 @dataclass(frozen=True)
 class SaturationCalibration:

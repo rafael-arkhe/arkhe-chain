@@ -241,6 +241,13 @@ impl Camada0ConstitutionAnchor {
     }
 
     /// Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico.
+    ///
+    /// Contrato F0.1 *fail-closed*:
+    /// - rejeita chaves JSON duplicadas exatas ou colisões após normalização Unicode NFC
+    ///   em qualquer nível de aninhamento;
+    /// - impõe esquema fechado (`#[serde(deny_unknown_fields)]`) em arquivo, payload,
+    ///   statements e ceilings;
+    /// - rejeita conteúdo excedente após o objeto JSON raiz.
     pub fn from_json(raw_json: &str) -> Result<Self, String> {
         let parsed: RawCamada0ConstitutionFile = serde_json::from_str(raw_json)
             .map_err(|err| format!("falha ao desserializar CONSTITUTION-v1.json: {err}"))?;
@@ -3366,5 +3373,114 @@ mod tests {
         let trace_lesioned = gate.ingest_live_attention_observation(&in_envelope);
         assert_eq!(trace_lesioned.tau_status, TauEpistemicStatus::Hold);
         assert_eq!(trace_lesioned.tau_label, "HOLD");
+    }
+
+    #[test]
+    fn camada0_constitution_from_json_rejects_unknown_fields_duplicate_keys_and_nfc_collisions() {
+        // 1. Documento canônico embutido deve continuar válido sob esquema fechado F0.1.
+        let embedded = Camada0ConstitutionAnchor::embedded()
+            .expect("CONSTITUTION-v1.json canônica deve validar sob esquema fechado F0.1");
+        assert_eq!(embedded.policy_id, CAMADA0_CONSTITUTION_POLICY_ID);
+
+        // 2. Campo desconhecido na raiz deve ser rejeitado (deny_unknown_fields).
+        let unknown_root = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"]
+                }
+            },
+            "version": 1,
+            "unexpected_field": true
+        }"#;
+        let err_root = Camada0ConstitutionAnchor::from_json(unknown_root)
+            .expect_err("campo desconhecido na raiz deve falhar fechado");
+        assert!(
+            err_root.contains("unknown field"),
+            "erro esperado de unknown field na raiz, obtido: {err_root}"
+        );
+
+        // 3. Campo desconhecido em statements e ceilings deve ser rejeitado.
+        let unknown_statements = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "rogue_statement": "bypass"
+                }
+            },
+            "version": 1
+        }"#;
+        let err_stmt = Camada0ConstitutionAnchor::from_json(unknown_statements)
+            .expect_err("campo desconhecido em statements deve falhar fechado");
+        assert!(
+            err_stmt.contains("unknown field"),
+            "erro esperado de unknown field em statements, obtido: {err_stmt}"
+        );
+
+        // 4. Chave "effects" duplicada deve ser rejeitada pelo guard F0.1.
+        let dup_effects = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "effects": ["simulate"],
+                    "reserved": ["sign_constitution"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_dup_effects = Camada0ConstitutionAnchor::from_json(dup_effects)
+            .expect_err("chave effects duplicada deve falhar fechado");
+        assert!(
+            err_dup_effects.contains("F0.1"),
+            "erro esperado de violação F0.1 para chave duplicada effects, obtido: {err_dup_effects}"
+        );
+
+        // 5. Chave "reserved" duplicada deve ser rejeitada pelo guard F0.1.
+        let dup_reserved = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "reserved": []
+                }
+            },
+            "version": 1
+        }"#;
+        let err_dup_reserved = Camada0ConstitutionAnchor::from_json(dup_reserved)
+            .expect_err("chave reserved duplicada deve falhar fechado");
+        assert!(
+            err_dup_reserved.contains("F0.1"),
+            "erro esperado de violação F0.1 para chave duplicada reserved, obtido: {err_dup_reserved}"
+        );
+
+        // 6. Colisão de chaves após normalização Unicode NFC deve ser rejeitada pelo guard F0.1.
+        let nfc_collision = "{\
+            \"payload\": {\
+                \"policy_id\": \"arkhe-constitution\",\
+                \"statements\": {\
+                    \"schema\": \"arkhe.governance.constitution/1\",\
+                    \"effects\": [\"run_tests\"],\
+                    \"reserved\": [\"sign_constitution\"],\
+                    \"caf\\u00e9\": 1,\
+                    \"cafe\\u0301\": 2\
+                }\
+            },\
+            \"version\": 1\
+        }";
+        let err_nfc = Camada0ConstitutionAnchor::from_json(nfc_collision)
+            .expect_err("colisão NFC de chaves JSON deve falhar fechado");
+        assert!(
+            err_nfc.contains("NFC") && err_nfc.contains("F0.1"),
+            "erro esperado de colisão NFC F0.1, obtido: {err_nfc}"
+        );
     }
 }
