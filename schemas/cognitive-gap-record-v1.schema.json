@@ -168,7 +168,7 @@
       "uniqueItems": true,
       "items": {
         "type": "string",
-        "pattern": "^H(0[1-9]|[1-7][0-9]|80)$"
+        "pattern": "^H(0[1-9]|[1-7][0-9]|8[0-8])$"
       }
     },
     "human_phenomenon": {
