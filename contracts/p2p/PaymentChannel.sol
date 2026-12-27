@@ -11,7 +11,7 @@ import {IZkVerifier} from "./IZkVerifier.sol";
  *      - Collision-safe `channelId` derived from `(chainid, address(this), sender, recipient, senderPubkeyHash, ++channelCreationNonce)`.
  *      - On-chain SNARK verification in `settleWithProof` binding `chainId`, `verifyingContract`,
  *        `channelId`, `senderPubkeyHash`, `cumulativeAmount`, and monotonic `nonce`.
- *      - Two-phase close (`initiateClose` -> challenge period >= `MIN_CHALLENGE_PERIOD` -> `finalizeClose`)
+ *      - Two-phase close (`initiateClose` -> challenge period in `[MIN_CHALLENGE_PERIOD, MAX_CHALLENGE_PERIOD]` -> `finalizeClose`)
  *        blocking unilateral fund drain while allowing higher-nonce dispute proofs during the window.
  *      - Pull-based withdrawals (`pendingWithdrawals` + `withdraw()`) replacing unsafe `.transfer()`.
  */
@@ -108,7 +108,9 @@ contract PaymentChannel {
     constructor(IZkVerifier _verifier, bytes32 _settlementProgramVKey, address _governance, uint256 _challengePeriod) {
         if (address(_verifier) == address(0) || _governance == address(0)) revert ZeroAddress();
         if (_settlementProgramVKey == bytes32(0)) revert InvalidVKey();
-        if (_challengePeriod < MIN_CHALLENGE_PERIOD) revert InvalidChallengePeriod();
+        if (_challengePeriod < MIN_CHALLENGE_PERIOD || _challengePeriod > MAX_CHALLENGE_PERIOD) {
+            revert InvalidChallengePeriod();
+        }
 
         verifier = _verifier;
         settlementProgramVKey = _settlementProgramVKey;
@@ -243,7 +245,7 @@ contract PaymentChannel {
     }
 
     function updateChallengePeriod(uint256 newPeriod) external onlyGovernance {
-        if (newPeriod < MIN_CHALLENGE_PERIOD) revert InvalidChallengePeriod();
+        if (newPeriod < MIN_CHALLENGE_PERIOD || newPeriod > MAX_CHALLENGE_PERIOD) revert InvalidChallengePeriod();
         uint256 previous = challengePeriod;
         challengePeriod = newPeriod;
         emit ChallengePeriodUpdated(previous, newPeriod);
