@@ -16,6 +16,7 @@ DEEPINFER_PROFILE_HTTP_ENABLE=1 开启。
 # query 参数（表现为所有请求 422）。
 import asyncio
 import concurrent.futures
+import contextlib
 import hmac
 import ipaddress
 import json
@@ -139,6 +140,28 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def _nvtx_range_push(label: str) -> bool:
+    cuda = getattr(torch, "cuda", None)
+    nvtx = getattr(cuda, "nvtx", None)
+    push = getattr(nvtx, "range_push", None)
+    if not callable(push):
+        return False
+    try:
+        push(label)
+        return True
+    except Exception:
+        return False
+
+
+def _nvtx_range_pop() -> None:
+    cuda = getattr(torch, "cuda", None)
+    nvtx = getattr(cuda, "nvtx", None)
+    pop = getattr(nvtx, "range_pop", None)
+    if callable(pop):
+        with contextlib.suppress(Exception):
+            pop()
+
+
 class ProfileManager:
     """engine 侧的 profiling 状态机。
 
@@ -160,6 +183,7 @@ class ProfileManager:
         self._profiler: torch.profiler.profile | None = None
         self._output_dir = ""
         self._remaining_steps = 0
+        self._nvtx_active = False
         # 正在等结果的那个 /profile 请求
         self._pending: Future[_Reply | _PendingTrace] | None = None
         # 落盘/mkdir 这类阻塞 IO 丢到这里，不占 event loop。固定 1 个 worker：同时只可能有
@@ -357,6 +381,7 @@ class ProfileManager:
         self._output_dir = req.output_dir
         self._remaining_steps = req.num_steps
         self._pending = req.reply
+        self._nvtx_active = _nvtx_range_push(f"deepinfer.profile.gpu{self._gpu_id}.rank{self._global_rank}")
         logger.info(f"gpu{self._gpu_id}: profiling started, output_dir={req.output_dir!r}, num_steps={req.num_steps}")
 
     def _finish(self) -> None:
@@ -377,6 +402,9 @@ class ProfileManager:
         # 先摘下来再 stop，失败也不会留下僵尸 profiler
         profiler, self._profiler = self._profiler, None
         self._remaining_steps = 0
+        if self._nvtx_active:
+            self._nvtx_active = False
+            _nvtx_range_pop()
         profiler.stop()
         # 带 ip：gpu_id/rank 只在单部署内唯一，PE/CE 或多节点会撞名；到毫秒：同一秒连采两次会覆盖
         ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]

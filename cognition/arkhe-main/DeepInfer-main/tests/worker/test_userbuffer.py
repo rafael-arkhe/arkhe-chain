@@ -90,3 +90,29 @@ def test_close_releases_all_userbuffer_resources(manager: _UserBufferManager) ->
     assert not manager._sym_buffers
 
     manager.close()  # idempotent on the emptied manager
+
+
+def test_cuda_utils_rejects_non_positive_size_and_null_ipc() -> None:
+    import struct
+
+    pytest.importorskip("torch")
+    cuda_utils = pytest.importorskip("deepinfer._C.cuda_utils")
+
+    # Non-positive allocation sizes must fail closed before unsigned page rounding.
+    for bad_size in (0, -1, -4096):
+        with pytest.raises(RuntimeError):
+            cuda_utils.alloc_tensor(bad_size)
+
+    # Null device pointer or non-positive nbytes must fail closed on IPC export.
+    with pytest.raises(RuntimeError):
+        cuda_utils.export_ipc_tensor(0, 4096)
+    with pytest.raises(RuntimeError):
+        cuda_utils.export_ipc_tensor(0x1000, 0)
+    with pytest.raises(RuntimeError):
+        cuda_utils.export_ipc_tensor(0x1000, -64)
+
+    # IPC import with zero or negative nbytes must fail closed before opening handle.
+    for bad_nbytes in (0, -1):
+        payload = b"\x00" * 64 + struct.pack("q", bad_nbytes)
+        with pytest.raises(RuntimeError):
+            cuda_utils.import_ipc_tensor(payload)

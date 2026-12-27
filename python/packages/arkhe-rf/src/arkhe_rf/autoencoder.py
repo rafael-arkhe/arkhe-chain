@@ -181,7 +181,7 @@ if TORCH_AVAILABLE:  # pragma: no cover
             if len(rf) < 8:
                 raise ValueError("poucos exemplos para treino+validação")
 
-            perm = np.random.default_rng(0).permutation(len(rf))
+            perm = self._rng.permutation(len(rf))
             n_tr = max(4, int(len(rf) * (1.0 - val_fraction)))
             tr_idx = perm[:n_tr]
             va_idx = perm[n_tr:]
@@ -191,15 +191,16 @@ if TORCH_AVAILABLE:  # pragma: no cover
             self.elf_mean = elf[tr_idx].mean(axis=0)
             self.elf_std = elf[tr_idx].std(axis=0) + 1e-12
 
-            t_tr = self._standardize(rf[tr_idx], elf[tr_idx])
+            t_tr_rf, t_tr_elf = self._standardize(rf[tr_idx], elf[tr_idx])
             history = train_autoencoder(
                 self.model,
-                t_tr[0],
-                t_tr[1],
+                t_tr_rf,
+                t_tr_elf,
                 epochs=epochs,
                 batch_size=batch_size,
                 lr=lr,
                 verbose=verbose,
+                rng=self._rng,
                 seed=self._seed,
             )
             # Distribuição do erro em validação (operacão normal real de teste).
@@ -262,18 +263,19 @@ if TORCH_AVAILABLE:  # pragma: no cover
 
     def train_autoencoder(
         model: MultiModalAutoencoder,
-        rf: "np.ndarray | torch.Tensor",
-        elf: "np.ndarray | torch.Tensor",
+        rf: np.ndarray | torch.Tensor,
+        elf: np.ndarray | torch.Tensor,
         epochs: int = _config.AE_EPOCHS,
         batch_size: int = _config.AE_BATCH_SIZE,
         lr: float = _config.AE_LR,
         verbose: int = 0,
+        rng: np.random.Generator | None = None,
         seed: int | None = None,
     ) -> dict:
         """
         Treina o modelo com SGD/Adam em minilotes. `rf`/`elf` devem estar
-        padronizados (z-score) como `np.ndarray` ou `torch.Tensor`.
-        Retorna histórico {epoch: loss}.
+        padronizados (z-score) como `np.ndarray` ou `torch.Tensor` já no
+        dispositivo do modelo. Retorna histórico {epoch: loss}.
         """
         device = next(model.parameters()).device
         if isinstance(rf, torch.Tensor):
@@ -297,7 +299,9 @@ if TORCH_AVAILABLE:  # pragma: no cover
         model.train()
         optimizer = torch.optim.Adam(model.parameters(), lr=lr)
         generator = torch.Generator(device=device)
-        if seed is not None:
+        if rng is not None:
+            generator.manual_seed(int(rng.integers(0, 2**63 - 1)))
+        elif seed is not None:
             generator.manual_seed(seed)
 
         n_epochs = int(epochs)

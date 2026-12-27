@@ -331,3 +331,57 @@ def test_cuda_sync_guard_nesting_and_baseline_restore(monkeypatch):
             assert torch.tensor(5.0).item() == 5.0
         assert state["mode"] == "error"
     assert state["mode"] == "warn"
+
+
+def test_autoencoder_toggles_train_eval_without_global_rng_mutation():
+    """Garante alternância explícita train()/eval(), entrada Tensor direta e RNG global intacto."""
+    np.random.seed(12345)
+    state_before = np.random.get_state()
+
+    rf, elf = _normal_batch(48, seed=7)
+    det = ReconstructionAnomalyDetector(sigma=3.0, seed=42)
+
+    observed_modes: list[bool] = []
+    orig_forward = det.model.forward
+
+    def _recording_forward(rf_in, elf_in):
+        observed_modes.append(det.model.training)
+        return orig_forward(rf_in, elf_in)
+
+    det.model.forward = _recording_forward  # type: ignore[method-assign]
+
+    # Inicia em eval() para provar que fit/train_autoencoder alterna para train()
+    det.model.eval()
+    det.fit(rf, elf, epochs=5, batch_size=16)
+    assert True in observed_modes
+    assert observed_modes[-1] is False
+    assert det.model.training is False
+
+    # Força train() antes de detect() para provar que a pontuação alterna para eval()
+    observed_modes.clear()
+    det.model.train()
+    det.detect(rf[:4], elf[:4])
+    assert observed_modes == [False]
+    assert det.model.training is False
+
+    # train_autoencoder aceita tensores já padronizados no device sem mutar RNG global
+    t_rf = torch.from_numpy(rf.astype(np.float32))
+    t_elf = torch.from_numpy(elf.astype(np.float32))
+    model = MultiModalAutoencoder()
+    model.eval()
+    history = train_autoencoder(
+        model,
+        t_rf,
+        t_elf,
+        epochs=3,
+        batch_size=16,
+        lr=1e-3,
+        rng=np.random.default_rng(99),
+    )
+    assert len(history) == 3
+    assert model.training is True
+
+    state_after = np.random.get_state()
+    assert state_before[0] == state_after[0]
+    assert np.array_equal(state_before[1], state_after[1])
+    assert state_before[2:] == state_after[2:]
