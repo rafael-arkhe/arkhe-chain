@@ -6,6 +6,7 @@ import { Download, StopCircle } from 'lucide-react';
 import { api, readValidatedPemFile, signLocally, signHexLocally } from '@/lib/client';
 import {
   developmentStateLabels as labels,
+  type DevelopmentCatalog as Catalog,
   type DevelopmentOverview as Overview,
   type DevelopmentPreview as Preview,
   type DevelopmentRun as Run,
@@ -86,6 +87,14 @@ function DevelopmentWorkbench() {
     enabled: owner,
     refetchInterval: 5000,
   });
+  const catalog = useQuery({
+    queryKey: ['development-catalog'],
+    queryFn: () =>
+      api<Catalog>('development/catalog', undefined, 'GET', {}, { cache: 'no-cache' }),
+    enabled: owner,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+  });
 
   const [moduleId, setModule] = useState('arkhe-agent');
   const [objective, setObjective] = useState('');
@@ -144,7 +153,7 @@ function DevelopmentWorkbench() {
   });
   const [nativeChallenge, setNativeChallenge] = useState<NativeChallenge | null>(null);
 
-  const modules = overview.data?.modules ?? [];
+  const modules = catalog.data?.modules ?? [];
   const module = modules.find(row => row.id === moduleId);
   const referenceModules = modules.filter(row => row.boundary === 'reference');
   const baselineModules = modules.filter(row => row.boundary === 'implemented-baseline');
@@ -740,6 +749,27 @@ function DevelopmentWorkbench() {
                 ))}
               </div>
             </div>
+            {catalog.isError && (
+              <div className="query-panel-error">
+                <Notice error>
+                  <span className="query-panel-error-text">
+                    {catalog.error instanceof Error && catalog.error.message.trim()
+                      ? catalog.error.message
+                      : 'Não foi possível carregar o catálogo estático de módulos.'}
+                  </span>
+                  <div className="query-panel-error-actions">
+                    <button
+                      type="button"
+                      className="billing-retry-btn"
+                      disabled={catalog.isFetching}
+                      onClick={() => void catalog.refetch()}
+                    >
+                      Tentar novamente
+                    </button>
+                  </div>
+                </Notice>
+              </div>
+            )}
             <SearchFilterField
               className="catalog-search"
               value={catalogFilter}

@@ -250,6 +250,7 @@ export type DevelopmentModule = {
 
 export type DevelopmentRun = {
   id: string;
+  studyId?: string;
   moduleId: string;
   objective: string;
   state: string;
@@ -267,8 +268,11 @@ export type DevelopmentRun = {
   review?: { statement: string; signature: string; publicKey: string; at: string };
 };
 
-export type DevelopmentOverview = {
+export type DevelopmentCatalog = {
   modules: DevelopmentModule[];
+};
+
+export type DevelopmentOverview = {
   runs: DevelopmentRun[];
   busy: boolean;
   policy: {

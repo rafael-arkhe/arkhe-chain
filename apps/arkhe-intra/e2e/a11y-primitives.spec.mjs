@@ -450,11 +450,20 @@ test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, AppLaunch
         body: JSON.stringify({
           busy: state === 'running',
           policy: { sandboxConfigured: true },
-          modules: [{ id: 'arkhe-agent', path: 'cognition/arkhe-agent', boundary: 'reference', criterion: 'ok', test: 'cargo test' }],
           runs: [makeRun(state)],
         }),
       });
     });
+    await page.route('**/api/development/catalog', route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { etag: '"e2e-catalog-v1"', 'cache-control': 'private, no-cache' },
+        body: JSON.stringify({
+          modules: [{ id: 'arkhe-agent', path: 'cognition/arkhe-agent', boundary: 'reference', criterion: 'ok', test: 'cargo test' }],
+        }),
+      }),
+    );
     await page.route('**/api/development/runs/run-1', route => {
       const state = pollCount >= 2 ? 'passed' : 'running';
       return route.fulfill({
