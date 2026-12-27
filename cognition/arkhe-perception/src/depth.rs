@@ -189,11 +189,14 @@ impl PointCloud3D {
             sy += y;
             sz += z;
         }
-        let centroid_m = if self.points.is_empty() {
-            [0.0; 3]
+        let (nearest_point_m, centroid_m) = if self.points.is_empty() {
+            (0.0, [0.0; 3])
         } else {
             let inv = 1.0 / (self.points.len() as f64);
-            [(sx * inv) as f32, (sy * inv) as f32, (sz * inv) as f32]
+            (
+                nearest_m as f32,
+                [(sx * inv) as f32, (sy * inv) as f32, (sz * inv) as f32],
+            )
         };
         DepthCloudSummary {
             frame_id: self.frame_id,
@@ -203,7 +206,7 @@ impl PointCloud3D {
             valid_pixels: u32::try_from(self.valid_pixels).unwrap_or(u32::MAX),
             invalid_pixels: u32::try_from(self.invalid_pixels).unwrap_or(u32::MAX),
             point_count: u32::try_from(self.points.len()).unwrap_or(u32::MAX),
-            nearest_point_m: nearest_m as f32,
+            nearest_point_m,
             centroid_m,
         }
     }
@@ -245,7 +248,24 @@ impl FixedWords<DEPTH_CLOUD_SUMMARY_WORDS> for DepthCloudSummary {
     }
 }
 
-type VoxelKey = (i32, i32, i32);
+type VoxelKey = (i64, i64, i64);
+
+const MIN_VOXEL_INDEX_F64: f64 = i64::MIN as f64;
+// `(i64::MAX as f64)` arredonda para `2^63`; exigir `< MAX_VOXEL_INDEX_EXCLUSIVE_F64`
+// evita saturação silenciosa na conversão `as i64`.
+const MAX_VOXEL_INDEX_EXCLUSIVE_F64: f64 = i64::MAX as f64;
+
+#[inline]
+fn quantize_voxel_axis(coord_m: f64, voxel_size_m: f64) -> Option<i64> {
+    let scaled = (coord_m / voxel_size_m).floor();
+    if !scaled.is_finite()
+        || scaled < MIN_VOXEL_INDEX_F64
+        || scaled >= MAX_VOXEL_INDEX_EXCLUSIVE_F64
+    {
+        return None;
+    }
+    Some(scaled as i64)
+}
 
 #[derive(Default)]
 struct VoxelAccumulator {
@@ -330,9 +350,24 @@ impl DepthFrame {
             }
 
             let key: VoxelKey = (
-                (x / voxel_size).floor() as i32,
-                (y / voxel_size).floor() as i32,
-                (z / voxel_size).floor() as i32,
+                quantize_voxel_axis(x, voxel_size).ok_or_else(|| {
+                    SensorFusionError::OutOfPhysicalBounds {
+                        modality: SensorModality::DepthCloud,
+                        field: format!("voxel_key.x[{idx}]"),
+                    }
+                })?,
+                quantize_voxel_axis(y, voxel_size).ok_or_else(|| {
+                    SensorFusionError::OutOfPhysicalBounds {
+                        modality: SensorModality::DepthCloud,
+                        field: format!("voxel_key.y[{idx}]"),
+                    }
+                })?,
+                quantize_voxel_axis(z, voxel_size).ok_or_else(|| {
+                    SensorFusionError::OutOfPhysicalBounds {
+                        modality: SensorModality::DepthCloud,
+                        field: format!("voxel_key.z[{idx}]"),
+                    }
+                })?,
             );
             if voxels.len() >= MAX_DEPTH_CLOUD_POINTS && !voxels.contains_key(&key) {
                 return Err(SensorFusionError::InvalidDimensions {

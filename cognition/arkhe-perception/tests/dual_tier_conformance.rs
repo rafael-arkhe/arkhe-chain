@@ -2911,3 +2911,156 @@ fn proprioceptive_ekf_rejeita_encoder_timestamp_zero_e_regressivo_nos_primeiros_
     assert!(recovered.joint_positions_rad[0] > baseline.joint_positions_rad[0]);
     assert!(recovered.joint_positions_rad[0] < 1.0);
 }
+
+#[test]
+fn depth_cloud_summary_stays_finite_on_empty_cloud_and_rejects_voxel_key_overflow() {
+    use arkhe_perception::{
+        DepthCloudSummary, DepthFilterConfig, DepthFrame, DepthIntrinsics, SensorFusionError,
+        SensorModality, DEPTH_CLOUD_SUMMARY_WORDS,
+    };
+
+    let now_ns = 1_000_000_000u64;
+    let intrinsics = DepthIntrinsics {
+        fx: 500.0,
+        fy: 500.0,
+        cx: 1.0,
+        cy: 1.0,
+    };
+
+    // 1. Nuvem vazia (todos os pixels finitos porém fora de [z_min_m, z_max_m], com max_invalid_ratio = 1.0):
+    //    `DepthCloudSummary::nearest_point_m` deve permanecer finito (`0.0`), inclusive após
+    //    publicação/leitura lock-free no `AtomicSnapshotBus`.
+    let allow_empty_cfg = DepthFilterConfig {
+        z_min_m: 0.5,
+        z_max_m: 5.0,
+        voxel_size_m: 0.05,
+        max_age_ns: 100_000_000,
+        max_skew_ns: 5_000_000,
+        max_invalid_ratio: 1.0,
+    };
+    let empty_frame = DepthFrame {
+        frame_id: 700,
+        width: 2,
+        height: 2,
+        captured_at_ns: now_ns - 1_000_000,
+        intrinsics,
+        depth_m: vec![0.1, 0.2, 9.5, 12.0],
+    };
+    let empty_cloud = empty_frame
+        .to_point_cloud(now_ns, &allow_empty_cfg)
+        .expect("quadro com max_invalid_ratio=1.0 deve produzir nuvem vazia determinística");
+    assert!(empty_cloud.points.is_empty());
+    assert_eq!(empty_cloud.valid_pixels, 0);
+    assert_eq!(empty_cloud.invalid_pixels, 4);
+
+    let summary = empty_cloud.summary();
+    assert_eq!(summary.point_count, 0);
+    assert!(
+        summary.nearest_point_m.is_finite(),
+        "nearest_point_m deve ser finito para nuvem vazia, obtido: {}",
+        summary.nearest_point_m
+    );
+    assert_eq!(summary.nearest_point_m, 0.0);
+    assert_eq!(summary.centroid_m, [0.0; 3]);
+
+    let bus = AtomicSnapshotBus::<DEPTH_CLOUD_SUMMARY_WORDS>::new();
+    bus.publish(&summary);
+    let (_seq, published) = bus
+        .latest::<DepthCloudSummary>()
+        .expect("resumo de nuvem vazia deve ser legível no AtomicSnapshotBus");
+    assert!(published.nearest_point_m.is_finite());
+    assert_eq!(published.nearest_point_m, 0.0);
+    assert_eq!(published, summary);
+
+    // 2. Coordenadas voxelizadas acima de `i32::MAX` (mas dentro de `i64`):
+    //    com `cx = cy = -10.0`, `fx = fy = 1.0` e `voxel_size_m = 1e-9`, todos os eixos
+    //    excedem `i32::MAX` (2_147_483_647) e colapsariam em 1 único voxel saturado se `VoxelKey` fosse `i32`.
+    let sub_nanometer_cfg = DepthFilterConfig {
+        z_min_m: 0.2,
+        z_max_m: 10.0,
+        voxel_size_m: 1e-9,
+        max_age_ns: 100_000_000,
+        max_skew_ns: 5_000_000,
+        max_invalid_ratio: 0.5,
+    };
+    let fine_voxel_frame = DepthFrame {
+        frame_id: 701,
+        width: 2,
+        height: 1,
+        captured_at_ns: now_ns - 1_000_000,
+        intrinsics: DepthIntrinsics {
+            fx: 1.0,
+            fy: 1.0,
+            cx: -10.0,
+            cy: -10.0,
+        },
+        depth_m: vec![3.0, 4.0],
+    };
+    let fine_cloud = fine_voxel_frame
+        .to_point_cloud(now_ns, &sub_nanometer_cfg)
+        .expect("voxelização em faixa i64 acima de i32::MAX deve suceder sem saturação");
+    assert_eq!(
+        fine_cloud.points.len(),
+        2,
+        "chaves de voxel > i32::MAX devem permanecer distintas em i64"
+    );
+
+    // 3. Overflow de `VoxelKey` acima da faixa finita de `i64` (positivo e negativo):
+    //    deve falhar fechado com `SensorFusionError::OutOfPhysicalBounds` sem saturação silenciosa.
+    let overflow_cfg = DepthFilterConfig {
+        z_min_m: 0.2,
+        z_max_m: 10.0,
+        voxel_size_m: 1e-30,
+        max_age_ns: 100_000_000,
+        max_skew_ns: 5_000_000,
+        max_invalid_ratio: 0.5,
+    };
+    let overflow_pos_frame = DepthFrame {
+        frame_id: 702,
+        width: 2,
+        height: 1,
+        captured_at_ns: now_ns - 1_000_000,
+        intrinsics,
+        depth_m: vec![1.0, 2.0],
+    };
+    let overflow_pos_err = overflow_pos_frame
+        .to_point_cloud(now_ns, &overflow_cfg)
+        .expect_err("overflow positivo de VoxelKey deve falhar fechado");
+    assert!(
+        matches!(
+            overflow_pos_err,
+            SensorFusionError::OutOfPhysicalBounds {
+                modality: SensorModality::DepthCloud,
+                ..
+            }
+        ),
+        "esperado OutOfPhysicalBounds para overflow positivo de VoxelKey, obtido: {overflow_pos_err:?}"
+    );
+
+    let overflow_neg_frame = DepthFrame {
+        frame_id: 703,
+        width: 1,
+        height: 1,
+        captured_at_ns: now_ns - 1_000_000,
+        intrinsics: DepthIntrinsics {
+            fx: 1.0,
+            fy: 1.0,
+            cx: 2.0,
+            cy: 0.0,
+        },
+        depth_m: vec![1.0],
+    };
+    let overflow_neg_err = overflow_neg_frame
+        .to_point_cloud(now_ns, &overflow_cfg)
+        .expect_err("overflow negativo de VoxelKey deve falhar fechado");
+    assert!(
+        matches!(
+            overflow_neg_err,
+            SensorFusionError::OutOfPhysicalBounds {
+                modality: SensorModality::DepthCloud,
+                ..
+            }
+        ),
+        "esperado OutOfPhysicalBounds para overflow negativo de VoxelKey, obtido: {overflow_neg_err:?}"
+    );
+}
