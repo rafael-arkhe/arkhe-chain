@@ -25,12 +25,17 @@ Endpoint de referência:
 """
 
 import base64
+import http.client
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
+import ssl
 import time
-from collections.abc import Generator
+import urllib.parse
+from collections.abc import Generator, Iterator
 from typing import Any
 
 try:
@@ -60,6 +65,228 @@ DEFAULT_BASE_URL = "https://api.clusterprotocol.ai"
 DEFAULT_PRICE_USDC = 0.003  # por chamada /v1/chat/completions
 MAX_CLUSTER_RESPONSE_BYTES: int = 2 * 1024 * 1024
 MAX_CLUSTER_STREAM_BYTES: int = 4 * 1024 * 1024
+_READ_CHUNK_BYTES: int = 8192
+_MAX_ERROR_SNIPPET_BYTES: int = 4096
+
+_ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+_ALWAYS_BLOCKED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("169.254.0.0/16"),  # link-local / IMDSv1/v2 (169.254.169.254)
+    ipaddress.IPv4Network("0.0.0.0/8"),  # não especificado
+    ipaddress.IPv4Network("224.0.0.0/4"),  # multicast
+    ipaddress.IPv4Network("240.0.0.0/4"),  # reservado / broadcast
+)
+_ALWAYS_BLOCKED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("fd00:ec2::254/128"),  # AWS IPv6 IMDS
+    ipaddress.IPv6Network("fe80::/10"),  # link-local
+    ipaddress.IPv6Network("::/128"),  # não especificado
+    ipaddress.IPv6Network("ff00::/8"),  # multicast
+)
+_PRIVATE_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("127.0.0.0/8"),  # loopback
+    ipaddress.IPv4Network("10.0.0.0/8"),  # RFC 1918
+    ipaddress.IPv4Network("172.16.0.0/12"),  # RFC 1918
+    ipaddress.IPv4Network("192.168.0.0/16"),  # RFC 1918
+    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT (RFC 6598)
+)
+_PRIVATE_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("::1/128"),  # loopback
+    ipaddress.IPv6Network("fc00::/7"),  # ULA (RFC 4193)
+)
+
+_NETWORK_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    (requests.exceptions.RequestException, OSError, http.client.HTTPException)
+    if requests is not None
+    else (OSError, http.client.HTTPException)
+)
+
+
+def _iter_ip_candidates(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Desembrulha endereços IPv6 mapeados/tunelados (IPv4-mapped, 6to4, Teredo) em O(1)."""
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip]
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            candidates.append(ip.ipv4_mapped)
+        if ip.sixtofour is not None:
+            candidates.append(ip.sixtofour)
+        if ip.teredo is not None:
+            candidates.extend(ip.teredo)
+    return candidates
+
+
+def _is_private_or_loopback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Retorna True se o IP (ou sua forma desembrulhada) pertence a loopback/RFC1918/CGNAT/ULA."""
+    for candidate in _iter_ip_candidates(ip):
+        if isinstance(candidate, ipaddress.IPv4Address):
+            if (
+                any(candidate in net for net in _PRIVATE_IPV4_NETWORKS)
+                or candidate.is_loopback
+                or candidate.is_private
+            ):
+                return True
+        else:
+            if (
+                any(candidate in net for net in _PRIVATE_IPV6_NETWORKS)
+                or candidate.is_loopback
+                or candidate.is_private
+            ):
+                return True
+    return False
+
+
+def _assert_safe_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private_endpoints: bool,
+) -> None:
+    """Valida um endereço IP em O(1), bloqueando IMDS/link-local sempre e privadas por padrão."""
+    for candidate in _iter_ip_candidates(ip):
+        if isinstance(candidate, ipaddress.IPv4Address):
+            if (
+                any(candidate in net for net in _ALWAYS_BLOCKED_IPV4_NETWORKS)
+                or candidate.is_link_local
+                or candidate.is_unspecified
+                or candidate.is_multicast
+            ):
+                raise ValueError(
+                    f"FAIL_CLOSED: endereço IMDS/link-local/reservado bloqueado ({candidate})."
+                )
+            if not allow_private_endpoints and (
+                any(candidate in net for net in _PRIVATE_IPV4_NETWORKS)
+                or candidate.is_loopback
+                or candidate.is_private
+            ):
+                raise ValueError(
+                    f"FAIL_CLOSED: endereço privado/loopback/CGNAT bloqueado ({candidate}); "
+                    "habilite allow_private_endpoints=True apenas para loopback/VPC controlada."
+                )
+        else:
+            if (
+                any(candidate in net for net in _ALWAYS_BLOCKED_IPV6_NETWORKS)
+                or candidate.is_link_local
+                or candidate.is_unspecified
+                or candidate.is_multicast
+            ):
+                raise ValueError(
+                    f"FAIL_CLOSED: endereço IPv6 IMDS/link-local/reservado bloqueado ({candidate})."
+                )
+            if not allow_private_endpoints and (
+                any(candidate in net for net in _PRIVATE_IPV6_NETWORKS)
+                or candidate.is_loopback
+                or candidate.is_private
+            ):
+                raise ValueError(
+                    f"FAIL_CLOSED: endereço IPv6 privado/loopback/ULA bloqueado ({candidate}); "
+                    "habilite allow_private_endpoints=True apenas para loopback/VPC controlada."
+                )
+
+
+def _encode_json_body(payload: Any) -> bytes:
+    """Serializa payload JSON em UTF-8 para envio HTTP."""
+    return json.dumps(payload).encode("utf-8")
+
+
+class _StdlibHttpResponse:
+    """Resposta HTTP mínima compatível com `requests.Response` quando `requests` não está instalado."""
+
+    def __init__(
+        self,
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+    ) -> None:
+        self._conn = conn
+        self._resp = resp
+        self.status_code: int = resp.status
+        self.headers = resp.headers
+
+    def iter_content(self, chunk_size: int = _READ_CHUNK_BYTES) -> Iterator[bytes]:
+        size = max(1, int(chunk_size))
+        while True:
+            chunk = self._resp.read(size)
+            if not chunk:
+                break
+            yield chunk
+
+    def close(self) -> None:
+        try:
+            self._resp.close()
+        finally:
+            self._conn.close()
+
+    def __enter__(self) -> "_StdlibHttpResponse":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        del exc_type, exc_val, exc_tb
+        self.close()
+
+
+class _StdlibHttpSession:
+    """Sessão HTTP/HTTPS fail-closed sobre `http.client` (ignora `HTTP_PROXY` e não segue redirects)."""
+
+    def __init__(self) -> None:
+        self.headers: dict[str, str] = {}
+        self.trust_env: bool = False
+
+    def post(
+        self,
+        url: str,
+        *,
+        json: Any = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30,
+        allow_redirects: bool = False,
+        stream: bool = True,
+    ) -> _StdlibHttpResponse:
+        del allow_redirects, stream
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if not host:
+            raise ValueError("FAIL_CLOSED: URL sem hostname válido.")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        body = _encode_json_body(json) if json is not None else b""
+        req_headers: dict[str, str] = dict(self.headers)
+        if headers:
+            req_headers.update(headers)
+        if not any(k.lower() == "content-type" for k in req_headers):
+            req_headers["Content-Type"] = "application/json"
+        req_headers["Content-Length"] = str(len(body))
+
+        conn: http.client.HTTPConnection
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(
+                host,
+                port=port,
+                timeout=timeout,
+                context=ssl.create_default_context(),
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+
+        try:
+            conn.request("POST", path, body=body, headers=req_headers)
+            resp = conn.getresponse()
+        except Exception:
+            conn.close()
+            raise
+        return _StdlibHttpResponse(conn, resp)
 
 
 class ClusterConfig:
@@ -105,9 +332,93 @@ class ClusterConfig:
         allow_private_endpoints: bool = False,
         resolve_dns: bool = False,
     ) -> str:
-        """Contrato de validação fail-closed para URLs de endpoint da Cluster Protocol."""
-        del allow_private_endpoints, resolve_dns
-        return endpoint_url.rstrip("/")
+        """Valida URL de endpoint em modo fail-closed (HTTPS, sem userinfo, anti-SSRF/IMDS/DNS)."""
+        if not isinstance(endpoint_url, str) or not endpoint_url.strip():
+            raise ValueError("FAIL_CLOSED: endpoint_url ausente ou vazio.")
+        if any(ch in endpoint_url for ch in ("\r", "\n", "\x00")):
+            raise ValueError("FAIL_CLOSED: endpoint_url contém caracteres de controle proibidos.")
+
+        normalized = endpoint_url.strip()
+        parsed = urllib.parse.urlsplit(normalized)
+        scheme = parsed.scheme.lower()
+        if scheme not in _ALLOWED_SCHEMES:
+            raise ValueError(
+                f"FAIL_CLOSED: esquema de URL não permitido para ClusterClient: {parsed.scheme!r}."
+            )
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError(
+                "FAIL_CLOSED: credenciais embutidas (userinfo '@') na URL são proibidas."
+            )
+
+        raw_host = parsed.hostname
+        if not raw_host:
+            raise ValueError("FAIL_CLOSED: endpoint_url sem hostname válido.")
+
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError as exc:
+            raise ValueError(f"FAIL_CLOSED: porta inválida em endpoint_url: {exc}") from exc
+
+        host = raw_host.lower().rstrip(".")
+        if host in _BLOCKED_METADATA_HOSTS:
+            raise ValueError(
+                f"FAIL_CLOSED: destino de metadados de nuvem bloqueado ({raw_host!r})."
+            )
+
+        ip_literal = host.split("%", 1)[0]
+        try:
+            ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(
+                ip_literal
+            )
+        except ValueError:
+            ip_obj = None
+
+        if ip_obj is not None:
+            _assert_safe_ip(ip_obj, allow_private_endpoints=allow_private_endpoints)
+            if scheme == "http" and not (
+                allow_private_endpoints and _is_private_or_loopback_ip(ip_obj)
+            ):
+                raise ValueError(
+                    "FAIL_CLOSED: HTTPS é obrigatório fora de loopback/VPC explicitamente autorizada."
+                )
+        else:
+            is_localhost = host == "localhost" or host.endswith(".localhost")
+            if is_localhost and not allow_private_endpoints:
+                raise ValueError(
+                    f"FAIL_CLOSED: loopback ({raw_host!r}) bloqueado sem allow_private_endpoints=True."
+                )
+            if scheme == "http" and not (allow_private_endpoints and is_localhost):
+                raise ValueError(
+                    "FAIL_CLOSED: HTTPS é obrigatório para endpoints públicos da Cluster Protocol."
+                )
+            if resolve_dns:
+                try:
+                    addrinfos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                except OSError as exc:
+                    raise ValueError(
+                        f"FAIL_CLOSED: falha ao resolver DNS para endpoint '{host}': {exc}"
+                    ) from exc
+                if not addrinfos:
+                    raise ValueError(
+                        f"FAIL_CLOSED: DNS não retornou endereços para endpoint '{host}'."
+                    )
+                for entry in addrinfos:
+                    try:
+                        resolved_raw = str(entry[4][0]).split("%", 1)[0]
+                        resolved_ip = ipaddress.ip_address(resolved_raw)
+                    except (IndexError, TypeError, ValueError) as exc:
+                        raise ValueError(
+                            f"FAIL_CLOSED: registro DNS inválido para endpoint '{host}'."
+                        ) from exc
+                    _assert_safe_ip(resolved_ip, allow_private_endpoints=allow_private_endpoints)
+                    if scheme == "http" and not (
+                        allow_private_endpoints and _is_private_or_loopback_ip(resolved_ip)
+                    ):
+                        raise ValueError(
+                            "FAIL_CLOSED: HTTP em texto claro bloqueado para destino público resolvido via DNS."
+                        )
+
+        return normalized.rstrip("/")
 
     @classmethod
     def from_env(cls) -> "ClusterConfig":
@@ -142,16 +453,28 @@ class ClusterClient:
 
     def __init__(self, config: ClusterConfig | None = None) -> None:
         self.config = config or ClusterConfig.from_env()
-        self.session = requests.Session() if requests is not None else None
+        self._session: Any = requests.Session() if requests is not None else _StdlibHttpSession()
+        self._session.trust_env = False
         self._cost_accumulator = {"requests": 0, "tokens": 0}
 
-        if self.config.api_key and self.session is not None:
-            self.session.headers.update({"Authorization": f"Bearer {self.config.api_key}"})
+        if self.config.api_key:
+            self._session.headers.update({"Authorization": f"Bearer {self.config.api_key}"})
         elif not self.config.api_key and not self.config.use_x402:
             logger.warning(
                 "Nenhuma autenticação configurada: defina CLUSTER_API_KEY "
                 "ou habilite use_x402=True."
             )
+
+    @property
+    def session(self) -> Any:
+        """Retorna a sessão HTTP configurada com `trust_env=False`."""
+        return self._session
+
+    @session.setter
+    def session(self, value: Any) -> None:
+        self._session = value
+        if value is not None and hasattr(value, "trust_env"):
+            value.trust_env = False
 
     # ------------------------------------------------------------------
     # HELPERS
@@ -283,36 +606,131 @@ class ClusterClient:
             payload["provider"] = provider
         return payload
 
+    def _validate_request_url(self, url: str) -> str:
+        """Valida URL de destino com resolução DNS em modo fail-closed imediatamente antes do egress."""
+        return ClusterConfig._validate_endpoint_url(
+            url,
+            allow_private_endpoints=self.config.allow_private_endpoints,
+            resolve_dns=True,
+        )
+
+    @staticmethod
+    def _reject_if_redirect(response: Any) -> None:
+        """Rejeita respostas 3xx em modo fail-closed sem seguir redirecionamentos."""
+        status = int(getattr(response, "status_code", 0))
+        if 300 <= status <= 399:
+            raise ClusterError(
+                status,
+                "FAIL_CLOSED: redirecionamento HTTP bloqueado pela política de egress.",
+            )
+
+    @staticmethod
+    def _read_bounded_bytes(response: Any, *, max_bytes: int) -> bytes:
+        """Lê corpo HTTP incrementalmente em `bytearray` com teto rígido O(min(N, B)) tempo e O(B) espaço."""
+        if max_bytes <= 0:
+            raise ClusterError(413, "FAIL_CLOSED: max_bytes deve ser estritamente positivo.")
+
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            raw_cl = headers.get("Content-Length")
+            if raw_cl is not None:
+                try:
+                    declared_len = int(str(raw_cl).strip())
+                except ValueError:
+                    declared_len = -1
+                if declared_len > max_bytes:
+                    if hasattr(response, "close"):
+                        response.close()
+                    raise ClusterError(
+                        413,
+                        f"FAIL_CLOSED: resposta excedeu o limite máximo de {max_bytes} bytes "
+                        f"(Content-Length={declared_len}).",
+                    )
+
+        buf = bytearray()
+        iter_content = getattr(response, "iter_content", None)
+        if callable(iter_content):
+            for chunk in iter_content(chunk_size=_READ_CHUNK_BYTES):
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > max_bytes:
+                    if hasattr(response, "close"):
+                        response.close()
+                    raise ClusterError(
+                        413,
+                        f"FAIL_CLOSED: resposta excedeu o limite máximo de {max_bytes} bytes.",
+                    )
+                buf.extend(chunk)
+            return bytes(buf)
+
+        raw_content = getattr(response, "content", None)
+        if isinstance(raw_content, (bytes, bytearray)):
+            if len(raw_content) > max_bytes:
+                raise ClusterError(
+                    413,
+                    f"FAIL_CLOSED: resposta excedeu o limite máximo de {max_bytes} bytes.",
+                )
+            return bytes(raw_content)
+
+        raw_text = getattr(response, "text", "")
+        encoded = str(raw_text).encode("utf-8")
+        if len(encoded) > max_bytes:
+            raise ClusterError(
+                413,
+                f"FAIL_CLOSED: resposta excedeu o limite máximo de {max_bytes} bytes.",
+            )
+        return encoded
+
+    @classmethod
+    def _read_error_snippet(cls, response: Any, max_chars: int = 400) -> str:
+        """Lê trecho limitado do corpo de erro sem carregar payloads ilimitados em memória."""
+        try:
+            raw = cls._read_bounded_bytes(response, max_bytes=_MAX_ERROR_SNIPPET_BYTES)
+            return raw.decode("utf-8", errors="replace")[:max_chars]
+        except ClusterError:
+            return "[corpo de erro truncado por exceder limite de leitura]"
+
     def _chat_with_api_key(self, payload: dict[str, Any], url: str, stream: bool) -> dict[str, Any]:
-        """Chamada com API Key (Bearer); retries com backoff exponencial."""
+        """Chamada com API Key (Bearer); retries com backoff exponencial e egress fail-closed."""
+        del stream
+        validated_url = self._validate_request_url(url)
         last_error: str | None = None
         for attempt in range(self.config.max_retries):
             try:
-                response = self.session.post(
-                    url,
+                with self._session.post(
+                    validated_url,
                     json=payload,
                     timeout=self.config.timeout,
-                )
-            except requests.exceptions.RequestException as exc:
+                    allow_redirects=False,
+                    stream=True,
+                ) as response:
+                    self._reject_if_redirect(response)
+                    if response.status_code == 200:
+                        return self._parse_json(response)
+                    if response.status_code == 402:
+                        raise ClusterError(
+                            402,
+                            f"Balance insuficiente: {self._read_error_snippet(response)}",
+                        )
+                    if response.status_code == 429:
+                        logger.warning(
+                            f"Rate limit (429); aguardando backoff. Tentativa {attempt + 1}"
+                        )
+                        self._sleep_backoff(attempt, response)
+                        continue
+                    if 500 <= response.status_code <= 599:
+                        logger.warning(
+                            f"Erro 5xx ({response.status_code}); tentativa {attempt + 1}"
+                        )
+                        self._sleep_backoff(attempt, response)
+                        continue
+
+                    raise ClusterError(response.status_code, self._read_error_snippet(response))
+            except _NETWORK_EXCEPTIONS as exc:
                 last_error = f"network: {exc}"
                 logger.warning(f"Tentativa {attempt + 1} falhou: {exc}")
                 self._sleep_backoff(attempt)
                 continue
-
-            if response.status_code == 200:
-                return self._parse_json(response)
-            if response.status_code == 402:
-                raise ClusterError(402, f"Balance insuficiente: {response.text[:400]}")
-            if response.status_code == 429:
-                logger.warning(f"Rate limit (429); aguardando backoff. Tentativa {attempt + 1}")
-                self._sleep_backoff(attempt, response)
-                continue
-            if 500 <= response.status_code <= 599:
-                logger.warning(f"Erro 5xx ({response.status_code}); tentativa {attempt + 1}")
-                self._sleep_backoff(attempt, response)
-                continue
-
-            raise ClusterError(response.status_code, response.text[:400])
 
         raise ClusterError(599, f"MAX_RETRIES_EXCEEDED ({last_error or 'sem resposta'})")
 
@@ -323,36 +741,60 @@ class ClusterClient:
         A assinatura real (EIP-3009 transferWithAuthorization) exige carteira
         Base; esta implementação assina off-chain apenas em modo de teste.
         """
+        validated_url = self._validate_request_url(url)
         headers = {"Content-Type": "application/json"}
-        response = self.session.post(
-            url, json=payload, headers=headers, timeout=self.config.timeout
-        )
+        with self._session.post(
+            validated_url,
+            json=payload,
+            headers=headers,
+            timeout=self.config.timeout,
+            allow_redirects=False,
+            stream=True,
+        ) as response:
+            self._reject_if_redirect(response)
 
-        if response.status_code == 402:
-            payment_info = None
-            raw = response.headers.get("payment-required")
-            if raw:
-                try:
-                    payment_info = json.loads(base64.b64decode(raw))
-                except (ValueError, json.JSONDecodeError):
-                    payment_info = {"raw": raw}
+            if response.status_code == 402:
+                payment_info = None
+                raw = response.headers.get("payment-required")
+                if raw:
+                    try:
+                        payment_info = json.loads(base64.b64decode(raw))
+                    except (ValueError, json.JSONDecodeError):
+                        payment_info = {"raw": raw}
 
-            signed = self._sign_payment(payment_info or {})
-            if signed is not None:
-                headers["X-PAYMENT"] = signed
-                retry = self.session.post(
-                    url, json=payload, headers=headers, timeout=self.config.timeout
-                )
-                if retry.status_code == 200:
-                    return self._parse_json(retry)
-                return {"error": f"HTTP_{retry.status_code}", "details": retry.text[:400]}
+                signed = self._sign_payment(payment_info or {})
+                if signed is not None:
+                    headers["X-PAYMENT"] = signed
+                    retry_url = self._validate_request_url(url)
+                    with self._session.post(
+                        retry_url,
+                        json=payload,
+                        headers=headers,
+                        timeout=self.config.timeout,
+                        allow_redirects=False,
+                        stream=True,
+                    ) as retry:
+                        self._reject_if_redirect(retry)
+                        if retry.status_code == 200:
+                            return self._parse_json(retry)
+                        return {
+                            "error": f"HTTP_{retry.status_code}",
+                            "details": self._read_error_snippet(retry),
+                        }
 
-            logger.warning("Pagamento requerido e não pôde ser assinado (sem carteira).")
-            return {"error": "PAYMENT_REQUIRED", "payment_info": payment_info, "status_code": 402}
+                logger.warning("Pagamento requerido e não pôde ser assinado (sem carteira).")
+                return {
+                    "error": "PAYMENT_REQUIRED",
+                    "payment_info": payment_info,
+                    "status_code": 402,
+                }
 
-        if response.status_code == 200:
-            return self._parse_json(response)
-        return {"error": f"HTTP_{response.status_code}", "details": response.text[:400]}
+            if response.status_code == 200:
+                return self._parse_json(response)
+            return {
+                "error": f"HTTP_{response.status_code}",
+                "details": self._read_error_snippet(response),
+            }
 
     def _sign_payment(self, payment_info: dict[str, Any]) -> str | None:
         """
@@ -369,23 +811,52 @@ class ClusterClient:
             return None
         return None
 
-    @staticmethod
-    def _parse_json(response: Any) -> dict[str, Any]:
+    @classmethod
+    def _parse_json(
+        cls,
+        response: Any,
+        *,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Decodifica resposta JSON com leitura incremental limitada por `MAX_CLUSTER_RESPONSE_BYTES`."""
+        limit = MAX_CLUSTER_RESPONSE_BYTES if max_bytes is None else max_bytes
+        raw = cls._read_bounded_bytes(response, max_bytes=limit)
+        text = raw.decode("utf-8", errors="replace")
         try:
-            return response.json()
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+            return {"data": parsed}
         except ValueError:
-            logger.warning("Resposta 200 não-JSON; devolvendo texto cru.")
-            return {"raw_text": response.text}
+            logger.warning("Resposta 200 não-JSON; devolvendo texto cru limitado.")
+            return {"raw_text": text}
 
     # ------------------------------------------------------------------
     # STREAMING (SSE)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _extract_sse_content(raw_line: bytes) -> tuple[bool, str | None]:
+        """Processa uma linha SSE retornando `(done, content_delta)`."""
+        line = raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
+        if not line or not line.startswith("data: "):
+            return False, None
+        data = line[len("data: ") :].strip()
+        if data == "[DONE]":
+            return True, None
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            return False, None
+        delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+        content = delta.get("content")
+        return False, content if isinstance(content, str) and content else None
+
     def stream_chunks(
         self, messages: list[dict[str, str]], **kwargs: Any
     ) -> Generator[str, None, None]:
         """
-        Streaming SSE: produz os deltas de conteúdo conforme chegam.
+        Streaming SSE: produz os deltas de conteúdo conforme chegam com limite rígido de bytes.
         Uso típico: pesquisa incremental no Arkhe-JAX.
         """
         payload = self._build_payload(
@@ -396,29 +867,47 @@ class ClusterClient:
             kwargs.get("max_tokens", 256),
             stream=True,
         )
-        url = f"{self.config.base_url}/v1/chat/completions"
-        with self.session.post(
+        url = self._validate_request_url(f"{self.config.base_url}/v1/chat/completions")
+        max_stream_bytes = MAX_CLUSTER_STREAM_BYTES
+        with self._session.post(
             url,
             json=payload,
             timeout=self.config.timeout,
+            allow_redirects=False,
             stream=True,
-            headers=self.session.headers,
+            headers=dict(self._session.headers),
         ) as response:
+            self._reject_if_redirect(response)
             if response.status_code != 200:
-                raise ClusterError(response.status_code, response.text[:400])
-            for line in response.iter_lines(decode_unicode=True):
-                if not line or not line.startswith("data: "):
+                raise ClusterError(response.status_code, self._read_error_snippet(response))
+
+            total_bytes = 0
+            line_buf = bytearray()
+            for chunk in response.iter_content(chunk_size=_READ_CHUNK_BYTES):
+                if not chunk:
                     continue
-                data = line[len("data: ") :].strip()
-                if data == "[DONE]":
-                    return
-                try:
-                    chunk = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-                delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
-                content = delta.get("content")
-                if content:
+                total_bytes += len(chunk)
+                if total_bytes > max_stream_bytes:
+                    raise ClusterError(
+                        413,
+                        f"FAIL_CLOSED: stream SSE excedeu o limite máximo de {max_stream_bytes} bytes.",
+                    )
+                line_buf.extend(chunk)
+                while True:
+                    nl_idx = line_buf.find(b"\n")
+                    if nl_idx == -1:
+                        break
+                    raw_line = bytes(line_buf[:nl_idx])
+                    del line_buf[: nl_idx + 1]
+                    done, content = self._extract_sse_content(raw_line)
+                    if done:
+                        return
+                    if content:
+                        yield content
+
+            if line_buf:
+                done, content = self._extract_sse_content(bytes(line_buf))
+                if not done and content:
                     yield content
 
     # ------------------------------------------------------------------

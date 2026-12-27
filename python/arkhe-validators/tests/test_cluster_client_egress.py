@@ -131,9 +131,7 @@ def test_dns_rebinding_resolution_is_blocked_fail_closed(
 ) -> None:
     """Bloqueia DNS rebinding que resolve domínio público para IMDS ou faixas privadas/CGNAT/ULA."""
 
-    def fake_getaddrinfo(
-        host: str, port: Any, *args: Any, **kwargs: Any
-    ) -> list[tuple[Any, ...]]:
+    def fake_getaddrinfo(host: str, port: Any, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
         del host, args, kwargs
         sockaddr: tuple[Any, ...] = (
             (resolved_ip, int(port or 443), 0, 0)
@@ -400,3 +398,50 @@ def test_default_limits_are_strictly_positive_constants() -> None:
     assert MAX_CLUSTER_RESPONSE_BYTES > 0
     assert isinstance(MAX_CLUSTER_STREAM_BYTES, int)
     assert MAX_CLUSTER_STREAM_BYTES >= MAX_CLUSTER_RESPONSE_BYTES
+
+
+def test_valid_sse_stream_and_content_length_fast_fail() -> None:
+    """Valida streaming SSE nominal até `[DONE]` e rejeição imediata por `Content-Length` acima do limite."""
+
+    class SseAndHeaderLimitHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            req = json.loads(raw.decode("utf-8"))
+            if req.get("stream"):
+                payload = (
+                    'data: {"choices":[{"delta":{"content":"olá "}}]}\n\n'
+                    'data: {"choices":[{"delta":{"content":"mundo"}}]}\n\n'
+                    "data: [DONE]\n\n"
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            # Anuncia Content-Length muito acima do limite configurado
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(MAX_CLUSTER_RESPONSE_BYTES + 1024))
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    with _local_http_server(SseAndHeaderLimitHandler) as (_, server_url):
+        client = ClusterClient(
+            ClusterConfig(
+                base_url=server_url,
+                api_key="sk-test",
+                max_retries=1,
+                allow_private_endpoints=True,
+            )
+        )
+        chunks = list(client.stream_chunks([{"role": "user", "content": "diga olá"}]))
+        assert "".join(chunks) == "olá mundo"
+
+        res = client.chat_completion([{"role": "user", "content": "header-overflow"}])
+        assert res["error"] == "HTTP_413"
+        assert "Content-Length" in res["details"]
