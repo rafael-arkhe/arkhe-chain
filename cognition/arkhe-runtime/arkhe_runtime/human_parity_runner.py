@@ -660,6 +660,47 @@ def assess_human_skill_atrophy(
     )
 
 
+def _enforce_pol_g3_hitl_supervision(
+    escalation_decision: HumanEscalationDecision,
+) -> None:
+    """Enforça fail-closed telemetria HITL no gate POL-G3 (`HUMAN_SUPERVISION_DEGRADED`)."""
+    if not isinstance(escalation_decision, HumanEscalationDecision):
+        raise HumanParityRunnerError(
+            f"Gate POL-G3 bloqueado ({HUMAN_SUPERVISION_DEGRADED_REASON_CODE}): "
+            "decisão HITL inválida (esperado HumanEscalationDecision).",
+            reason=HUMAN_SUPERVISION_DEGRADED_REASON_CODE,
+            invariant=POL_G3_GATE_ID,
+        )
+    rubber_stamp_count = escalation_decision.suspected_rubber_stamp_count
+    high_load_count = escalation_decision.reviewer_high_load_count
+    if (
+        not isinstance(escalation_decision.allowed, bool)
+        or not _is_exact_int(rubber_stamp_count)
+        or rubber_stamp_count < 0
+        or not _is_exact_int(high_load_count)
+        or high_load_count < 0
+    ):
+        raise HumanParityRunnerError(
+            f"Gate POL-G3 bloqueado ({HUMAN_SUPERVISION_DEGRADED_REASON_CODE}): "
+            "telemetria HITL malformada ou negativa.",
+            reason=HUMAN_SUPERVISION_DEGRADED_REASON_CODE,
+            invariant=POL_G3_GATE_ID,
+        )
+    if (not escalation_decision.allowed) or rubber_stamp_count > 0 or high_load_count > 0:
+        raise HumanParityRunnerError(
+            f"Gate POL-G3 bloqueado ({HUMAN_SUPERVISION_DEGRADED_REASON_CODE}): "
+            f"supervisão HITL degradada "
+            f"(allowed={escalation_decision.allowed}, "
+            f"reason_code={escalation_decision.reason_code}, "
+            f"suspected_rubber_stamp_count={rubber_stamp_count}, "
+            f"reviewer_high_load_count={high_load_count}, "
+            f"window_id={escalation_decision.window_id}, "
+            f"decision_digest={escalation_decision.decision_digest_sha256}).",
+            reason=HUMAN_SUPERVISION_DEGRADED_REASON_CODE,
+            invariant=POL_G3_GATE_ID,
+        )
+
+
 def enforce_pol_g3_atrophy(
     assessment: HumanSkillAtrophyAssessment | None,
     escalation_decision: HumanEscalationDecision | None = None,
@@ -670,7 +711,6 @@ def enforce_pol_g3_atrophy(
     `HUMAN_SUPERVISION_DEGRADED`) caso `not allowed`, `suspected_rubber_stamp_count > 0`
     ou `reviewer_high_load_count > 0`.
     """
-    _ = escalation_decision
     if assessment is None:
         raise HumanParityRunnerError(
             "Gate POL-G3 bloqueado: sonda longitudinal sem assistência de IA ausente.",
@@ -696,6 +736,8 @@ def enforce_pol_g3_atrophy(
             reason=assessment.reason_code,
             invariant=POL_G3_GATE_ID,
         )
+    if escalation_decision is not None:
+        _enforce_pol_g3_hitl_supervision(escalation_decision)
     return assessment
 
 
@@ -1363,6 +1405,8 @@ class DeterministicHumanParityRunner:
                 atrophy_assessment,
                 escalation_decision=escalation_decision,
             )
+        elif escalation_decision is not None:
+            _enforce_pol_g3_hitl_supervision(escalation_decision)
         if (
             not isinstance(parity_boundary, HumanParityEvaluatorBoundary)
             or not parity_boundary.is_read_only

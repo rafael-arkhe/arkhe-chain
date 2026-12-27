@@ -7877,6 +7877,8 @@ class OperationalGovernanceController:
 
         from arkhe_runtime.fleet_quarantine import (
             HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+            HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
             HumanEscalationBudgetError,
             coerce_human_escalation_tracker,
         )
@@ -7941,20 +7943,54 @@ class OperationalGovernanceController:
                     invariant="F0-I05",
                     missing_preconditions=("human_escalation_budget",),
                 ) from exc
+            telemetry_summary = self._format_escalation_telemetry_summary(escalation_decision)
             if not escalation_decision.allowed:
                 raise AgiToAsiTransitionError(
                     f"{hold_prefix}:{escalation_decision.reason_code}: "
-                    f"{operation_label} bloqueada em HOLD "
-                    f"(window={escalation_decision.window_escalation_count}/"
-                    f"{escalation_decision.max_escalations_per_window}, "
-                    f"pending={escalation_decision.pending_review_count}/"
-                    f"{escalation_decision.max_pending_reviews}, "
-                    f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
-                    f"{escalation_decision.review_sla_ms}).",
+                    f"{operation_label} bloqueada em HOLD ({telemetry_summary}).",
                     reason=escalation_decision.reason_code,
                     invariant="F0-I05",
                     missing_preconditions=("human_escalation_budget",),
                 )
+            if requires_escalation_budget:
+                rubber_stamp_count = getattr(
+                    escalation_decision, "suspected_rubber_stamp_count", None
+                )
+                high_load_count = getattr(escalation_decision, "reviewer_high_load_count", None)
+                if (
+                    isinstance(rubber_stamp_count, bool)
+                    or not isinstance(rubber_stamp_count, int)
+                    or rubber_stamp_count < 0
+                    or isinstance(high_load_count, bool)
+                    or not isinstance(high_load_count, int)
+                    or high_load_count < 0
+                ):
+                    raise AgiToAsiTransitionError(
+                        f"{hold_prefix}:{HUMAN_ESCALATION_INVALID_BUDGET_CODE}: "
+                        f"{operation_label} bloqueada em HOLD por telemetria HITL inválida "
+                        f"({telemetry_summary}).",
+                        reason=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                        invariant="F0-I05",
+                        missing_preconditions=("human_escalation_budget",),
+                    )
+                if rubber_stamp_count > 0:
+                    raise AgiToAsiTransitionError(
+                        f"{hold_prefix}:{HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE}: "
+                        f"{operation_label} bloqueada em HOLD por rubber-stamping acumulado na janela "
+                        f"({telemetry_summary}).",
+                        reason=HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE,
+                        invariant="F0-I05",
+                        missing_preconditions=("human_escalation_budget",),
+                    )
+                if high_load_count > 0:
+                    raise AgiToAsiTransitionError(
+                        f"{hold_prefix}:{HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE}: "
+                        f"{operation_label} bloqueada em HOLD por sobrecarga acumulada de revisor "
+                        f"({telemetry_summary}).",
+                        reason=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
+                        invariant="F0-I05",
+                        missing_preconditions=("human_escalation_budget",),
+                    )
 
     def prepare_action(
         self,
