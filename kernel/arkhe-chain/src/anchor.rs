@@ -789,9 +789,10 @@ impl HttpBitcoinRpc {
         self.collect_spv_proof(&txid_hex, txid, raw_tx, policy.min_confirmations)
     }
 
-    /// Emite um bump BIP 125 Replace-By-Fee para uma transação de ancoragem pendente,
-    /// aplicando `policy.max_fee_rate_sat_vb` e `policy.max_total_fee_sats` antes da
-    /// assinatura via [`PsbtSigner`] e do broadcast.
+    /// Emite um bump BIP 125 Replace-By-Fee via `psbtbumpfee` para uma transação de
+    /// ancoragem pendente, aplicando `policy.max_fee_rate_sat_vb` e
+    /// `policy.max_total_fee_sats` antes da assinatura via [`PsbtSigner`] e do broadcast
+    /// (`finalizepsbt` + `sendrawtransaction`).
     ///
     /// Retorna `ChainError::BitcoinProof(BITCOIN_ERR_MISSING_OR_INVALID_FEE)` quando `fee`
     /// está ausente, não é finito ou é negativo, e `ChainError::BitcoinProof("total_fee_cap_exceeded")`
@@ -803,30 +804,63 @@ impl HttpBitcoinRpc {
         policy: &BitcoinBroadcastPolicy,
         signer: &dyn PsbtSigner,
     ) -> Result<String, ChainError> {
-        let _ = signer;
         if !policy.enable_rbf {
             return Err(ChainError::BitcoinProof("rbf_disabled"));
         }
         if new_fee_rate_sat_vb == 0 || new_fee_rate_sat_vb > policy.max_fee_rate_sat_vb {
             return Err(ChainError::BitcoinProof("fee_rate_cap_exceeded"));
         }
+
+        // 1. Constrói PSBT de substituição sem assinar nem transmitir (`psbtbumpfee`).
         let res = self.rpc(
-            "bumpfee",
+            "psbtbumpfee",
             serde_json::json!([
                 txid_display_hex,
                 { "fee_rate": new_fee_rate_sat_vb }
             ]),
         )?;
-        if let Some(new_fee_btc) = res.get("fee").and_then(|v| v.as_f64()) {
-            let new_fee_sats = (new_fee_btc * 100_000_000.0).round() as u64;
-            if new_fee_sats > policy.max_total_fee_sats {
-                return Err(ChainError::BitcoinProof("total_fee_cap_exceeded"));
-            }
-        }
-        res.get("txid")
+
+        // 2. Valida obrigatoriamente `fee` (finito, >= 0, <= max_total_fee_sats) antes de assinar.
+        let _new_fee_sats = validate_rbf_fee_sats(
+            res.get("fee").and_then(|v| v.as_f64()),
+            policy.max_total_fee_sats,
+        )?;
+        let psbt_b64 = res
+            .get("psbt")
             .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or(ChainError::RpcUnavailable)
+            .filter(|s| !s.is_empty())
+            .ok_or(ChainError::RpcUnavailable)?;
+
+        // 3. Assina o PSBT via assinador externo isolado (HSM/PSBT).
+        let signed_psbt = signer.sign_psbt(psbt_b64)?;
+
+        // 4. Finaliza o PSBT e extrai o hex da transação assinada.
+        let finalized = self.rpc("finalizepsbt", serde_json::json!([signed_psbt, true]))?;
+        if !finalized
+            .get("complete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Err(ChainError::BitcoinProof("incomplete_signature"));
+        }
+        let signed_hex = finalized
+            .get("hex")
+            .and_then(|v| v.as_str())
+            .ok_or(ChainError::RpcUnavailable)?;
+        let raw_tx =
+            hex::decode(signed_hex).map_err(|_| ChainError::BitcoinProof("invalid_tx_hex"))?;
+        if raw_tx.is_empty() || raw_tx.len() > MAX_BITCOIN_TX_BYTES {
+            return Err(ChainError::BitcoinProof("tx_size_out_of_bounds"));
+        }
+
+        // 5. Transmite a transação finalizada e retorna o novo txid.
+        let txid_hex = self
+            .rpc("sendrawtransaction", serde_json::json!([signed_hex]))?
+            .as_str()
+            .ok_or(ChainError::RpcUnavailable)?
+            .to_string();
+        let _ = decode_display_hash32(&txid_hex)?;
+        Ok(txid_hex)
     }
 
     fn collect_spv_proof(
@@ -1216,6 +1250,22 @@ fn evm_address(value: &str) -> bool {
     rest.len() == 40 && rest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn validate_rbf_fee_sats(fee_btc: Option<f64>, max_total_fee_sats: u64) -> Result<u64, ChainError> {
+    let fee_btc = fee_btc.ok_or(ChainError::BitcoinProof(BITCOIN_ERR_MISSING_OR_INVALID_FEE))?;
+    if !fee_btc.is_finite() || fee_btc < 0.0 {
+        return Err(ChainError::BitcoinProof(BITCOIN_ERR_MISSING_OR_INVALID_FEE));
+    }
+    let fee_sats_f64 = (fee_btc * 100_000_000.0).round();
+    if !fee_sats_f64.is_finite() || fee_sats_f64 > u64::MAX as f64 {
+        return Err(ChainError::BitcoinProof("total_fee_cap_exceeded"));
+    }
+    let fee_sats = fee_sats_f64 as u64;
+    if fee_sats > max_total_fee_sats {
+        return Err(ChainError::BitcoinProof("total_fee_cap_exceeded"));
+    }
+    Ok(fee_sats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1562,6 +1612,8 @@ mod tests {
         // Mock isolated PSBT HSM signer.
         let hsm_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let hsm_port = hsm_listener.local_addr().unwrap().port();
+        let hsm_sign_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hsm_sign_calls_srv = std::sync::Arc::clone(&hsm_sign_calls);
         std::thread::spawn(move || {
             for _ in 0..4 {
                 let Ok((mut sock, _)) = hsm_listener.accept() else {
@@ -1577,6 +1629,7 @@ mod tests {
                     let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
                     continue;
                 }
+                hsm_sign_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let body = r#"{"psbt":"cHNidP8BAHECAAAAsigned"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1586,11 +1639,15 @@ mod tests {
             }
         });
 
-        // Mock Bitcoin Core RPC supporting PSBT + estimatesmartfee + lockUnspents + RBF bumpfee.
+        // Mock Bitcoin Core RPC supporting PSBT + estimatesmartfee + lockUnspents + RBF psbtbumpfee.
         let rpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let rpc_port = rpc_listener.local_addr().unwrap().port();
         let high_fee = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let high_fee_srv = std::sync::Arc::clone(&high_fee);
+        let psbtbumpfee_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let psbtbumpfee_calls_srv = std::sync::Arc::clone(&psbtbumpfee_calls);
+        let broadcast_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let broadcast_calls_srv = std::sync::Arc::clone(&broadcast_calls);
         let txid_hex_srv = txid_hex.clone();
         std::thread::spawn(move || {
             for _ in 0..24 {
@@ -1618,10 +1675,13 @@ mod tests {
                     assert!(req.contains("cHNidP8BAHECAAAAsigned"));
                     format!(r#"{{"result":{{"hex":"{raw_tx_hex}","complete":true}},"error":null}}"#)
                 } else if req.contains("sendrawtransaction") {
+                    broadcast_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     format!(r#"{{"result":"{txid_hex_srv}","error":null}}"#)
-                } else if req.contains("bumpfee") {
+                } else if req.contains("psbtbumpfee") {
+                    psbtbumpfee_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     assert!(req.contains("\"fee_rate\":45"));
-                    format!(r#"{{"result":{{"txid":"{txid_hex_srv}"}},"error":null}}"#)
+                    r#"{"result":{"psbt":"cHNidP8BAHECAAAAunsigned_rbf","fee":0.00002},"error":null}"#
+                        .to_string()
                 } else if req.contains("getrawtransaction") {
                     format!(
                         r#"{{"result":{{"blockhash":"{h0_hex}","confirmations":2,"hex":"{raw_tx_hex}"}},"error":null}}"#
@@ -1678,7 +1738,7 @@ mod tests {
         verified.verify(&state_root, &chain_policy).unwrap();
         assert_eq!(verified.txid_display_hex(), txid_hex);
 
-        // 3. RBF fee bump enforces cap and succeeds within cap.
+        // 3. RBF fee bump enforces cap via psbtbumpfee + HSM signer + finalizepsbt + sendrawtransaction.
         assert_eq!(
             rpc.bump_rbf_transaction(&txid_hex, 200, &policy, &signer)
                 .unwrap_err(),
@@ -1688,6 +1748,189 @@ mod tests {
             .bump_rbf_transaction(&txid_hex, 45, &policy, &signer)
             .unwrap();
         assert_eq!(bumped, txid_hex);
+        assert_eq!(
+            psbtbumpfee_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(hsm_sign_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(broadcast_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rbf_rejects_missing_or_excessive_fee_before_broadcast() {
+        // Cobertura direta de valores IEEE-754 não finitos, ausentes, negativos e acima do teto.
+        assert_eq!(
+            validate_rbf_fee_sats(None, 50_000).unwrap_err(),
+            ChainError::BitcoinProof("missing_or_invalid_fee")
+        );
+        assert_eq!(
+            validate_rbf_fee_sats(Some(f64::NAN), 50_000).unwrap_err(),
+            ChainError::BitcoinProof("missing_or_invalid_fee")
+        );
+        assert_eq!(
+            validate_rbf_fee_sats(Some(f64::INFINITY), 50_000).unwrap_err(),
+            ChainError::BitcoinProof("missing_or_invalid_fee")
+        );
+        assert_eq!(
+            validate_rbf_fee_sats(Some(f64::NEG_INFINITY), 50_000).unwrap_err(),
+            ChainError::BitcoinProof("missing_or_invalid_fee")
+        );
+        assert_eq!(
+            validate_rbf_fee_sats(Some(-0.00001), 50_000).unwrap_err(),
+            ChainError::BitcoinProof("missing_or_invalid_fee")
+        );
+        assert_eq!(
+            validate_rbf_fee_sats(Some(0.0006), 50_000).unwrap_err(),
+            ChainError::BitcoinProof("total_fee_cap_exceeded")
+        );
+        assert_eq!(
+            validate_rbf_fee_sats(Some(1e308), 50_000).unwrap_err(),
+            ChainError::BitcoinProof("total_fee_cap_exceeded")
+        );
+        assert_eq!(validate_rbf_fee_sats(Some(0.0), 50_000).unwrap(), 0);
+        assert_eq!(validate_rbf_fee_sats(Some(0.0005), 50_000).unwrap(), 50_000);
+
+        struct CountingSigner {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl PsbtSigner for CountingSigner {
+            fn sign_psbt(&self, _psbt_base64: &str) -> Result<String, ChainError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("cHNidP8BAHECAAAAsigned".to_string())
+            }
+        }
+
+        let responses = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::from(vec![
+                // 1. Campo `fee` ausente.
+                r#"{"result":{"psbt":"cHNidP8BAHECAAAAunsigned_rbf"},"error":null}"#.to_string(),
+                // 2. Campo `fee` com string "NaN".
+                r#"{"result":{"psbt":"cHNidP8BAHECAAAAunsigned_rbf","fee":"NaN"},"error":null}"#
+                    .to_string(),
+                // 3. Campo `fee` nulo.
+                r#"{"result":{"psbt":"cHNidP8BAHECAAAAunsigned_rbf","fee":null},"error":null}"#
+                    .to_string(),
+                // 4. Campo `fee` negativo.
+                r#"{"result":{"psbt":"cHNidP8BAHECAAAAunsigned_rbf","fee":-0.00001},"error":null}"#
+                    .to_string(),
+                // 5. Campo `fee` acima de policy.max_total_fee_sats (60_000 > 50_000).
+                r#"{"result":{"psbt":"cHNidP8BAHECAAAAunsigned_rbf","fee":0.0006},"error":null}"#
+                    .to_string(),
+            ]),
+        ));
+
+        let psbtbumpfee_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let legacy_bumpfee_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finalize_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let broadcast_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sign_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let rpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc_port = rpc_listener.local_addr().unwrap().port();
+        let responses_srv = std::sync::Arc::clone(&responses);
+        let psbtbumpfee_calls_srv = std::sync::Arc::clone(&psbtbumpfee_calls);
+        let legacy_bumpfee_calls_srv = std::sync::Arc::clone(&legacy_bumpfee_calls);
+        let finalize_calls_srv = std::sync::Arc::clone(&finalize_calls);
+        let broadcast_calls_srv = std::sync::Arc::clone(&broadcast_calls);
+
+        std::thread::spawn(move || {
+            for _ in 0..10 {
+                let Ok((mut sock, _)) = rpc_listener.accept() else {
+                    return;
+                };
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = [0u8; 8192];
+                let n = std::io::Read::read(&mut sock, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("psbtbumpfee") {
+                    psbtbumpfee_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    responses_srv
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| {
+                            r#"{"result":null,"error":{"code":-1,"message":"exhausted"}}"#
+                                .to_string()
+                        })
+                } else if req.contains("\"bumpfee\"") {
+                    legacy_bumpfee_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    r#"{"result":{"txid":"0000000000000000000000000000000000000000000000000000000000000000"},"error":null}"#
+                        .to_string()
+                } else if req.contains("finalizepsbt") {
+                    finalize_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    r#"{"result":{"hex":"01000000","complete":true},"error":null}"#.to_string()
+                } else if req.contains("sendrawtransaction") {
+                    broadcast_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    r#"{"result":"0000000000000000000000000000000000000000000000000000000000000000","error":null}"#
+                        .to_string()
+                } else {
+                    r#"{"result":null,"error":{"code":-32601,"message":"unknown"}}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, resp.as_bytes());
+            }
+        });
+
+        let rpc = HttpBitcoinRpc::new(format!("http://127.0.0.1:{rpc_port}"))
+            .with_bearer_token("btc-secret");
+        let signer = CountingSigner {
+            calls: std::sync::Arc::clone(&sign_calls),
+        };
+        let policy = BitcoinBroadcastPolicy {
+            min_confirmations: 2,
+            max_fee_rate_sat_vb: 150,
+            max_total_fee_sats: 50_000,
+            confirm_target_blocks: 3,
+            enable_rbf: true,
+            lock_utxos: true,
+        };
+        let txid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // 1. fee ausente -> rejeita antes de assinar ou transmitir.
+        assert_eq!(
+            rpc.bump_rbf_transaction(txid, 45, &policy, &signer)
+                .unwrap_err(),
+            ChainError::BitcoinProof("missing_or_invalid_fee")
+        );
+        // 2. fee "NaN" -> rejeita antes de assinar ou transmitir.
+        assert_eq!(
+            rpc.bump_rbf_transaction(txid, 45, &policy, &signer)
+                .unwrap_err(),
+            ChainError::BitcoinProof("missing_or_invalid_fee")
+        );
+        // 3. fee null -> rejeita antes de assinar ou transmitir.
+        assert_eq!(
+            rpc.bump_rbf_transaction(txid, 45, &policy, &signer)
+                .unwrap_err(),
+            ChainError::BitcoinProof("missing_or_invalid_fee")
+        );
+        // 4. fee negativo -> rejeita antes de assinar ou transmitir.
+        assert_eq!(
+            rpc.bump_rbf_transaction(txid, 45, &policy, &signer)
+                .unwrap_err(),
+            ChainError::BitcoinProof("missing_or_invalid_fee")
+        );
+        // 5. fee acima de max_total_fee_sats -> rejeita antes de assinar ou transmitir.
+        assert_eq!(
+            rpc.bump_rbf_transaction(txid, 45, &policy, &signer)
+                .unwrap_err(),
+            ChainError::BitcoinProof("total_fee_cap_exceeded")
+        );
+
+        assert_eq!(
+            psbtbumpfee_calls.load(std::sync::atomic::Ordering::SeqCst),
+            5
+        );
+        assert_eq!(
+            legacy_bumpfee_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(sign_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(finalize_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(broadcast_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
