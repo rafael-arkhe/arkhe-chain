@@ -635,7 +635,7 @@ def test_homologation_matrix_blocks_g11_and_g12_with_partial_20_of_115_adversari
             evidence_sha256=_sha(f"adv-{tid}"),
             detail=f"Execução real do cenário {tid}.",
         )
-        for tid in SUITE_I_IMPLEMENTED_IDS
+        for tid in SUITE_I_IMPLEMENTED_IDS[:20]
     ]
     partial_report = evaluate_adversarial_coverage(partial_results)
     assert partial_report.tested_pass_count == 20
