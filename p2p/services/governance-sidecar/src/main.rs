@@ -81,7 +81,6 @@ fn validate_nfc_key_map(map: &HashMap<String, String>, field_name: &str) -> Resu
 ///   (`arkhe_core::from_strict_json_slice`),
 /// - rejeita colisões Unicode NFC e chaves fora da forma canônica NFC em
 ///   `validators` e `human_operators`.
-#[allow(dead_code)]
 fn parse_sidecar_file_config(raw: &[u8]) -> Result<SidecarFileConfig, String> {
     let cfg: SidecarFileConfig = arkhe_core::from_strict_json_slice(raw)
         .map_err(|e| format!("FAIL_CLOSED: configuração JSON inválida: {e}"))?;
@@ -210,8 +209,8 @@ async fn main() {
                 eprintln!("Falha ao ler configuração '{}': {e}", cfg_path.display());
                 std::process::exit(1);
             });
-            let file_cfg: SidecarFileConfig = serde_json::from_str(&raw).unwrap_or_else(|e| {
-                eprintln!("Configuração JSON inválida: {e}");
+            let file_cfg = parse_sidecar_file_config(raw.as_bytes()).unwrap_or_else(|e| {
+                eprintln!("{e}");
                 std::process::exit(1);
             });
             file_cfg
@@ -347,7 +346,7 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-        let file_cfg: SidecarFileConfig = match serde_json::from_str(&raw) {
+        let file_cfg = match parse_sidecar_file_config(raw.as_bytes()) {
             Ok(cfg) => cfg,
             Err(e) => {
                 tracing::error!(service = "governance-sidecar", error = %e, "Configuração JSON inválida");
@@ -645,5 +644,141 @@ async fn main() {
     telemetry.shutdown().await;
     if exit_code != 0 {
         std::process::exit(exit_code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_file_config_rejects_unknown_fields_and_duplicate_keys() {
+        let valid_pk_a = "11".repeat(32);
+        let valid_pk_b = "22".repeat(32);
+
+        // Controle positivo: configuração canônica NFC sem campos desconhecidos ou chaves duplicadas.
+        let valid_json = format!(
+            r#"{{
+                "validators": {{ "validador_\u00e9": "{valid_pk_a}" }},
+                "byzantine_nodes": 0,
+                "human_operators": {{ "operador_0": "{valid_pk_b}" }},
+                "human_quorum_threshold": 1
+            }}"#
+        );
+        let parsed = parse_sidecar_file_config(valid_json.as_bytes())
+            .expect("configuração canônica válida deve ser aceita");
+        assert_eq!(parsed.byzantine_nodes, 0);
+        assert_eq!(parsed.human_quorum_threshold, 1);
+        assert_eq!(parsed.validators.len(), 1);
+        assert_eq!(parsed.human_operators.len(), 1);
+
+        // (a) Campo desconhecido (ex.: erro de digitação `byzantine_node`) deve falhar fechado.
+        let unknown_field_json = format!(
+            r#"{{
+                "validators": {{ "validator_0": "{valid_pk_a}" }},
+                "byzantine_node": 1,
+                "human_operators": {{ "operator_0": "{valid_pk_b}" }},
+                "human_quorum_threshold": 1
+            }}"#
+        );
+        let err_unknown = parse_sidecar_file_config(unknown_field_json.as_bytes())
+            .err()
+            .expect("campo desconhecido 'byzantine_node' deve ser rejeitado (deny_unknown_fields)");
+        assert!(
+            err_unknown.contains("byzantine_node") || err_unknown.contains("unknown field"),
+            "erro inesperado para campo desconhecido: {err_unknown}"
+        );
+
+        // (b1) Chave duplicada em `validators` deve ser rejeitada (from_strict_json_slice).
+        let dup_validator_json = format!(
+            r#"{{
+                "validators": {{
+                    "validator_0": "{valid_pk_a}",
+                    "validator_0": "{valid_pk_b}"
+                }},
+                "human_operators": {{ "operator_0": "{valid_pk_b}" }},
+                "human_quorum_threshold": 1
+            }}"#
+        );
+        let err_dup_val = parse_sidecar_file_config(dup_validator_json.as_bytes())
+            .err()
+            .expect("chave duplicada em 'validators' deve ser rejeitada");
+        assert!(
+            err_dup_val.contains("validator_0") || err_dup_val.contains("duplicada"),
+            "erro inesperado para chave duplicada em validators: {err_dup_val}"
+        );
+
+        // (b2) Chave duplicada no objeto raiz (`human_quorum_threshold`) deve ser rejeitada.
+        let dup_root_json = format!(
+            r#"{{
+                "validators": {{ "validator_0": "{valid_pk_a}" }},
+                "human_operators": {{ "operator_0": "{valid_pk_b}" }},
+                "human_quorum_threshold": 3,
+                "human_quorum_threshold": 1
+            }}"#
+        );
+        let err_dup_root = parse_sidecar_file_config(dup_root_json.as_bytes())
+            .err()
+            .expect("chave duplicada 'human_quorum_threshold' na raiz deve ser rejeitada");
+        assert!(
+            err_dup_root.contains("human_quorum_threshold") || err_dup_root.contains("duplicada"),
+            "erro inesperado para chave duplicada na raiz: {err_dup_root}"
+        );
+
+        // (c1) Colisão Unicode NFC/NFD em ID de validador ('é' U+00E9 vs 'e' + U+0301) deve ser rejeitada.
+        let nfc_collision_json = format!(
+            r#"{{
+                "validators": {{
+                    "validador_\u00e9": "{valid_pk_a}",
+                    "validador_e\u0301": "{valid_pk_b}"
+                }},
+                "human_operators": {{ "operator_0": "{valid_pk_b}" }},
+                "human_quorum_threshold": 1
+            }}"#
+        );
+        let err_nfc_collision = parse_sidecar_file_config(nfc_collision_json.as_bytes())
+            .err()
+            .expect("colisão Unicode NFC/NFD em ID de validador deve ser rejeitada fail-closed");
+        assert!(
+            err_nfc_collision.contains("NFC"),
+            "erro deve indicar violação Unicode NFC: {err_nfc_collision}"
+        );
+
+        // (c2) ID de validador não-NFC isolado ('e' + U+0301) também deve ser rejeitado fail-closed.
+        let non_nfc_single_json = format!(
+            r#"{{
+                "validators": {{
+                    "validador_e\u0301": "{valid_pk_a}"
+                }},
+                "human_operators": {{ "operator_0": "{valid_pk_b}" }},
+                "human_quorum_threshold": 1
+            }}"#
+        );
+        let err_non_nfc = parse_sidecar_file_config(non_nfc_single_json.as_bytes())
+            .err()
+            .expect("ID de validador fora da forma canônica NFC deve ser rejeitado fail-closed");
+        assert!(
+            err_non_nfc.contains("NFC"),
+            "erro deve indicar violação Unicode NFC: {err_non_nfc}"
+        );
+
+        // (c3) Colisão Unicode NFC/NFD em `human_operators` também deve ser rejeitada.
+        let op_nfc_collision_json = format!(
+            r#"{{
+                "validators": {{ "validator_0": "{valid_pk_a}" }},
+                "human_operators": {{
+                    "operador_\u00e9": "{valid_pk_a}",
+                    "operador_e\u0301": "{valid_pk_b}"
+                }},
+                "human_quorum_threshold": 1
+            }}"#
+        );
+        let err_op_nfc = parse_sidecar_file_config(op_nfc_collision_json.as_bytes())
+            .err()
+            .expect("colisão Unicode NFC/NFD em human_operators deve ser rejeitada fail-closed");
+        assert!(
+            err_op_nfc.contains("NFC"),
+            "erro deve indicar violação Unicode NFC em human_operators: {err_op_nfc}"
+        );
     }
 }
