@@ -121,6 +121,7 @@ from arkhe_runtime.trajectory_safety import (
     CompositionalTrajectoryPolicy,
     DefaultTrajectorySafetyEvaluator,
     IncrementalTrajectoryState,
+    TrajectorySafetyDecision,
     TrajectorySafetyEvaluator,
     TrajectorySafetyVerdict,
     TrajectoryStepRecord,
@@ -2675,7 +2676,7 @@ class ActionGateClient:
         except Exception as exc:
             return (
                 TrajectorySafetyVerdict(
-                    decision=TrajectorySafetyVerdict.DENY_COMPOSITIONAL,
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
                     risk_score=float(candidate.risk_weight),
                     triggered_rule="trajectory_evaluator_error",
                     offending_step_index=candidate.step_index,
@@ -2689,7 +2690,7 @@ class ActionGateClient:
         if not isinstance(verdict, TrajectorySafetyVerdict):
             return (
                 TrajectorySafetyVerdict(
-                    decision=TrajectorySafetyVerdict.DENY_COMPOSITIONAL,
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
                     risk_score=float(candidate.risk_weight),
                     triggered_rule="invalid_trajectory_verdict",
                     offending_step_index=candidate.step_index,

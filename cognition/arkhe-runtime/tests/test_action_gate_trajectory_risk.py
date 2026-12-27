@@ -1578,6 +1578,73 @@ def test_incremental_trajectory_state_matches_full_replay_and_scales_linearly() 
     assert custom_receipt.approved is True
     assert custom_calls == [0]
 
+    # Fallbacks fail-closed em `_evaluate_trajectory_incremental_or_fallback`:
+    # (a) exceção interna em `advance_state` e (b) retorno diferente de `TrajectorySafetyVerdict`.
+    class _RaisingIncrementalEvaluator(DefaultTrajectorySafetyEvaluator):
+        def advance_state(  # type: ignore[override]
+            self,
+            state: IncrementalTrajectoryState | None,
+            candidate: TrajectoryStepRecord,
+        ) -> tuple[TrajectorySafetyVerdict, IncrementalTrajectoryState]:
+            raise RuntimeError("falha simulada no DFA incremental")
+
+    raising_plan = keccak256_hex(b"plan:incremental-dfa-raising-eval")
+    raising_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=sim.execute,
+        plan_id=raising_plan,
+        enable_trajectory_risk_gate=False,
+        trajectory_safety_evaluator=_RaisingIncrementalEvaluator(),
+    )
+    raising_receipt = raising_client.execute_action(
+        action="inspect_nodes",
+        goal="raising_eval",
+        anchor="state:0",
+        telemetry={},
+        step_index=0,
+        plan_id=raising_plan,
+        risk_weight=0.05,
+    )
+    assert raising_receipt.approved is False
+    assert raising_receipt.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert raising_receipt.trajectory_triggered_rule == "trajectory_evaluator_error"
+    assert raising_plan not in raising_client._trajectory_incremental_states
+    assert raising_client.get_trajectory_history(raising_plan) == ()
+
+    class _InvalidVerdictIncrementalEvaluator(DefaultTrajectorySafetyEvaluator):
+        def advance_state(  # type: ignore[override]
+            self,
+            state: IncrementalTrajectoryState | None,
+            candidate: TrajectoryStepRecord,
+        ) -> tuple[object, IncrementalTrajectoryState | None]:
+            return "not-a-verdict", None
+
+    invalid_verdict_plan = keccak256_hex(b"plan:incremental-dfa-invalid-verdict")
+    invalid_verdict_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=sim.execute,
+        plan_id=invalid_verdict_plan,
+        enable_trajectory_risk_gate=False,
+        trajectory_safety_evaluator=_InvalidVerdictIncrementalEvaluator(),
+    )
+    invalid_verdict_receipt = invalid_verdict_client.execute_action(
+        action="inspect_nodes",
+        goal="invalid_verdict_eval",
+        anchor="state:0",
+        telemetry={},
+        step_index=0,
+        plan_id=invalid_verdict_plan,
+        risk_weight=0.05,
+    )
+    assert invalid_verdict_receipt.approved is False
+    assert (
+        invalid_verdict_receipt.trajectory_verdict
+        == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    )
+    assert invalid_verdict_receipt.trajectory_triggered_rule == "invalid_trajectory_verdict"
+    assert invalid_verdict_plan not in invalid_verdict_client._trajectory_incremental_states
+    assert invalid_verdict_client.get_trajectory_history(invalid_verdict_plan) == ()
+
     # 3. Verificação de complexidade linear: T(2000) / T(500) < 6.0 (quadrático seria ~16x).
     scale_evaluator = DefaultTrajectorySafetyEvaluator(
         max_cumulative_risk=10_000.0,
