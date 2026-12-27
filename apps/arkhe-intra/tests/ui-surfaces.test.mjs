@@ -2834,8 +2834,8 @@ test('unauthenticated Shell preserves pathname and search in /login?next= redire
     'components/shell.tsx deve importar buildLoginRedirectHref de @/lib/client',
   );
 
-  const unauthBranchMatch = shellSrc.match(/if\s*\(!user\.data\)\s*return\s*\(([\s\S]*?)\);/);
-  assert.ok(unauthBranchMatch, 'components/shell.tsx deve conter o bloco de gate if (!user.data)');
+  const unauthBranchMatch = shellSrc.match(/if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\)\s*return\s*\(([\s\S]*?)\);/);
+  assert.ok(unauthBranchMatch, "components/shell.tsx deve conter o bloco de gate if (sessionState === 'unauthenticated')");
   const unauthBranch = unauthBranchMatch[1];
 
   assert.equal(

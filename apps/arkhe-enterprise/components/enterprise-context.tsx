@@ -10,7 +10,8 @@ import {
   type ArkheSurfaceId,
   type SurfaceUrlOverrides,
 } from '@arkhe/ui';
-import { api } from '@intra/lib/client';
+import { api, formatUiError } from '@intra/lib/client';
+import { resolveSessionBootstrapState } from '@intra/lib/session-bootstrap-state.mjs';
 import type { EnterpriseState, Persona, Preferences } from '@intra/lib/enterprise-types';
 import type { User } from '@intra/lib/types';
 import {
@@ -198,7 +199,9 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
     }
   };
 
-  if (userQuery.isPending) {
+  const sessionState = resolveSessionBootstrapState(userQuery);
+
+  if (sessionState === 'loading') {
     return (
       <main className="loading" role="status">
         <span className="spinner" aria-hidden="true" />
@@ -208,7 +211,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
     );
   }
 
-  if (!userQuery.data) {
+  if (sessionState === 'unauthenticated') {
     const loginHref = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
     return (
       <main className="loading">
@@ -218,6 +221,29 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
         <a className="ent-button" href={loginHref}>
           Entrar no Arkhe Enterprise
         </a>
+      </main>
+    );
+  }
+
+  if (sessionState === 'session_error' || !userQuery.data) {
+    return (
+      <main className="loading" role="alert" aria-live="assertive" aria-atomic="true">
+        <ShieldCheck size={40} aria-hidden="true" />
+        <h1>Não foi possível verificar sua sessão</h1>
+        <p>
+          {formatUiError(
+            userQuery.error,
+            'Serviço temporariamente indisponível ao consultar sua sessão.',
+          )}
+        </p>
+        <button
+          type="button"
+          className="ent-button secondary"
+          disabled={userQuery.isFetching}
+          onClick={() => void userQuery.refetch()}
+        >
+          {userQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+        </button>
       </main>
     );
   }

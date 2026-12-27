@@ -10,7 +10,8 @@ import {
   type ArkheSurfaceId,
   type SurfaceUrlOverrides,
 } from '@arkhe/ui';
-import { api } from '@intra/lib/client';
+import { api, formatUiError } from '@intra/lib/client';
+import { resolveSessionBootstrapState } from '@intra/lib/session-bootstrap-state.mjs';
 import type { User } from '@intra/lib/types';
 
 function userInitials(name: string): string {
@@ -91,14 +92,15 @@ export function GovtechShell({ children }: { children: ReactNode }) {
     },
   });
 
-  useEffect(() => {
-    if (userQuery.isError) {
-      const next = encodeURIComponent(window.location.href);
-      window.location.replace(`${surfaces.core}/login?next=${next}`);
-    }
-  }, [userQuery.isError, surfaces.core]);
+  const sessionState = resolveSessionBootstrapState(userQuery);
 
-  if (userQuery.isPending) {
+  useEffect(() => {
+    if (sessionState !== 'unauthenticated') return;
+    const next = encodeURIComponent(window.location.href);
+    window.location.replace(`${surfaces.core}/login?next=${next}`);
+  }, [sessionState, surfaces.core]);
+
+  if (sessionState === 'loading') {
     return (
       <div className="gov-shell">
         <div className="gov-loading" role="status" aria-live="polite" aria-atomic="true">
@@ -109,7 +111,7 @@ export function GovtechShell({ children }: { children: ReactNode }) {
     );
   }
 
-  if (!userQuery.data) {
+  if (sessionState === 'unauthenticated') {
     return (
       <div className="gov-shell">
         <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">
@@ -121,6 +123,31 @@ export function GovtechShell({ children }: { children: ReactNode }) {
           >
             Entrar pelo Arkhe Core
           </a>
+        </div>
+      </div>
+    );
+  }
+
+  if (sessionState === 'session_error' || !userQuery.data) {
+    return (
+      <div className="gov-shell">
+        <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">
+          <ShieldCheck size={28} aria-hidden="true" />
+          <h1>Não foi possível verificar sua sessão</h1>
+          <p>
+            {formatUiError(
+              userQuery.error,
+              'Serviço temporariamente indisponível ao consultar sua sessão.',
+            )}
+          </p>
+          <button
+            type="button"
+            className="gov-primary"
+            disabled={userQuery.isFetching}
+            onClick={() => void userQuery.refetch()}
+          >
+            {userQuery.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
+          </button>
         </div>
       </div>
     );
