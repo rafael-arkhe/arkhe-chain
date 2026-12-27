@@ -80,10 +80,12 @@ class ICOQKDProtocol:
           via ``1 - (1 - p_detect_honest) * (1 - p_eve_only)``, garantindo
           monotonicidade ``p_det(Eve) >= p_detect_honest``.
         """
+        if not (0.0 <= eve_strength <= 1.0):
+            raise ValueError(f"eve_strength deve estar em [0.0, 1.0], recebido: {eve_strength}")
         if not has_eve:
             return self.p_detect_honest
-        V = max(0.0, 1.0 - eve_strength)
-        return (1.0 - V) / 2.0
+        p_eve_only = 0.5 * eve_strength
+        return 1.0 - (1.0 - self.p_detect_honest) * (1.0 - p_eve_only)
 
     def run_session(
         self,
@@ -105,26 +107,33 @@ class ICOQKDProtocol:
         """
         if seed is not None and rng is not None:
             raise ValueError("Forneça apenas 'seed' ou 'rng', não ambos.")
+        if rng is not None:
+            session_rng = rng
+        elif seed is not None:
+            session_rng = np.random.default_rng(seed)
+        else:
+            session_rng = self._rng
+
         control_measurements = []
         key_bits = []
         n_detected = 0
 
-        for i in range(self.n_qubits):
+        for _ in range(self.n_qubits):
             # Eve intercepta?
-            if has_eve and np.random.random() < eve_intercept_prob:
+            if has_eve and session_rng.random() < eve_intercept_prob:
                 p_det = self._detection_probability(True, eve_strength)
             else:
                 p_det = self.p_detect_honest
 
             # Detecção?
-            if np.random.random() < p_det:
+            if session_rng.random() < p_det:
                 control_measurements.append(1)
                 n_detected += 1
             else:
                 control_measurements.append(0)
 
             # Bit de chave (simulado)
-            key_bits.append(np.random.randint(0, 2))
+            key_bits.append(int(session_rng.integers(0, 2)))
 
         self.n_detected_total = n_detected
         session_aborted = n_detected >= self.detection_threshold
