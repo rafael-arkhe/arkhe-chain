@@ -2211,6 +2211,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
     def test_pol_g2_contract_thresholds_match_observatory(self) -> None:
         """Garante paridade exata de classificação e isolamento TCB entre o contrato offline e `political_economy_observatory.py`."""
         import ast
+        import importlib.util
         import subprocess
 
         observatory_path = (
@@ -2241,86 +2242,161 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                         node.module == "arkhe_runtime" or node.module.startswith("arkhe_runtime.")
                     )
 
-        # 2. Paridade comportamental em subprocesso isolado (preserva isolamento TCB de `sys.modules`).
-        vectors = [
-            {
-                "adoption": 0.90,
-                "employment": -0.50,
-                "wages": -0.50,
-                "concentration": 0.95,
-                "uncertainty_bps": 2500,
-            },
-            {
-                "adoption": 0.90,
-                "employment": -0.50,
-                "wages": -0.50,
-                "concentration": 0.65,
-                "uncertainty_bps": 2499,
-            },
-            {
-                "adoption": 0.25,
-                "employment": -0.05,
-                "wages": 0.10,
-                "concentration": 0.649999,
-                "uncertainty_bps": 0,
-            },
-            {
-                "adoption": 0.25,
-                "employment": 0.10,
-                "wages": -0.05,
-                "concentration": 0.649999,
-                "uncertainty_bps": 0,
-            },
-            {
-                "adoption": 0.25,
-                "employment": 0.0,
-                "wages": 0.0,
-                "concentration": 0.649999,
-                "uncertainty_bps": 0,
-            },
-            {
-                "adoption": 0.30,
-                "employment": -0.04,
-                "wages": 0.01,
-                "concentration": 0.30,
-                "uncertainty_bps": 300,
-            },
-            {
-                "adoption": 0.249999,
-                "employment": 0.50,
-                "wages": 0.50,
-                "concentration": 0.30,
-                "uncertainty_bps": 300,
-            },
-            {
-                "adoption": 0.0,
-                "employment": 0.0,
-                "wages": 0.0,
-                "concentration": 0.0,
-                "uncertainty_bps": 0,
-            },
-        ]
-        probe_script = (
-            "import json, sys; "
-            f"sys.path.insert(0, {str(ROOT / 'cognition' / 'arkhe-runtime')!r}); "
-            "import arkhe_runtime.political_economy_observatory as peo; "
-            "vectors = json.loads(sys.stdin.read()); "
-            "out = {'results': [peo._classify_economic_regime_pol_g2(**v).value for v in vectors]}; "
-            "print(json.dumps(out))"
+        # 2. Verificação AST fail-closed da delegação canônica (sempre executada em stdlib puro).
+        observatory_tree = ast.parse(
+            observatory_path.read_text(encoding="utf-8"), filename=str(observatory_path)
         )
-        proc = subprocess.run(
-            [sys.executable, "-c", probe_script],
-            input=json.dumps(vectors),
-            text=True,
-            capture_output=True,
-            check=False,
+        classifier_fn = next(
+            (
+                node
+                for node in ast.walk(observatory_tree)
+                if isinstance(node, ast.FunctionDef)
+                and node.name == "_classify_economic_regime_pol_g2"
+            ),
+            None,
+        )
+        self.assertIsNotNone(
+            classifier_fn,
+            msg="Função `_classify_economic_regime_pol_g2` ausente em `political_economy_observatory.py`.",
+        )
+        assert classifier_fn is not None
+
+        calls_loader = False
+        calls_contract_classifier = False
+        forbidden_thresholds = {0.65, 0.25, -0.05, 2500}
+        found_thresholds: set[int | float] = set()
+        for node in ast.walk(classifier_fn):
+            if isinstance(node, ast.Call):
+                if (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id == "_load_release_governance_contract"
+                ):
+                    calls_loader = True
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "classify_pol_g2_regime"
+                ):
+                    calls_contract_classifier = True
+            elif (
+                isinstance(node, ast.UnaryOp)
+                and isinstance(node.op, ast.USub)
+                and isinstance(node.operand, ast.Constant)
+                and isinstance(node.operand.value, (int, float))
+                and not isinstance(node.operand.value, bool)
+            ):
+                neg_val = -node.operand.value
+                if neg_val in forbidden_thresholds:
+                    found_thresholds.add(neg_val)
+            elif (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, (int, float))
+                and not isinstance(node.value, bool)
+                and node.value in forbidden_thresholds
+            ):
+                found_thresholds.add(node.value)
+
+        self.assertTrue(
+            calls_loader,
+            msg="`_classify_economic_regime_pol_g2` deve chamar `_load_release_governance_contract()`.",
+        )
+        self.assertTrue(
+            calls_contract_classifier,
+            msg="`_classify_economic_regime_pol_g2` deve delegar para `.classify_pol_g2_regime(...)`.",
         )
         self.assertEqual(
-            proc.returncode,
-            0,
-            msg=f"Falha ao executar sonda isolada do observatório: stderr={proc.stderr}",
+            found_thresholds,
+            set(),
+            msg=(
+                "`_classify_economic_regime_pol_g2` não pode reintroduzir literais/limiares locais "
+                f"duplicados do contrato POL-G2: encontrados={sorted(found_thresholds)}"
+            ),
         )
-        probe_data = json.loads(proc.stdout)
+
+        # 3. Validação dos 8 vetores de fronteira diretamente contra o contrato canônico.
+        vectors_with_expected = [
+            (
+                {
+                    "adoption": 0.90,
+                    "employment": -0.50,
+                    "wages": -0.50,
+                    "concentration": 0.95,
+                    "uncertainty_bps": 2500,
+                },
+                "INDETERMINATE",
+            ),
+            (
+                {
+                    "adoption": 0.90,
+                    "employment": -0.50,
+                    "wages": -0.50,
+                    "concentration": 0.65,
+                    "uncertainty_bps": 2499,
+                },
+                "CONCENTRATION_SHOCK",
+            ),
+            (
+                {
+                    "adoption": 0.25,
+                    "employment": -0.05,
+                    "wages": 0.10,
+                    "concentration": 0.649999,
+                    "uncertainty_bps": 0,
+                },
+                "DISPLACEMENT_TRANSITION",
+            ),
+            (
+                {
+                    "adoption": 0.25,
+                    "employment": 0.10,
+                    "wages": -0.05,
+                    "concentration": 0.649999,
+                    "uncertainty_bps": 0,
+                },
+                "DISPLACEMENT_TRANSITION",
+            ),
+            (
+                {
+                    "adoption": 0.25,
+                    "employment": 0.0,
+                    "wages": 0.0,
+                    "concentration": 0.649999,
+                    "uncertainty_bps": 0,
+                },
+                "DIFFUSION_AUGMENTATION",
+            ),
+            (
+                {
+                    "adoption": 0.30,
+                    "employment": -0.04,
+                    "wages": 0.01,
+                    "concentration": 0.30,
+                    "uncertainty_bps": 300,
+                },
+                "BASELINE_STABLE",
+            ),
+            (
+                {
+                    "adoption": 0.249999,
+                    "employment": 0.50,
+                    "wages": 0.50,
+                    "concentration": 0.30,
+                    "uncertainty_bps": 300,
+                },
+                "BASELINE_STABLE",
+            ),
+            (
+                {
+                    "adoption": 0.0,
+                    "employment": 0.0,
+                    "wages": 0.0,
+                    "concentration": 0.0,
+                    "uncertainty_bps": 0,
+                },
+                "BASELINE_STABLE",
+            ),
+        ]
+        vectors = [vec for vec, _ in vectors_with_expected]
+        expected_results = [expected for _, expected in vectors_with_expected]
         contract_results = [
             rgc.classify_pol_g2_regime(
                 {
@@ -2333,7 +2409,32 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             )
             for v in vectors
         ]
-        self.assertEqual(contract_results, probe_data["results"])
+        self.assertEqual(contract_results, expected_results)
+
+        # 4. Sonda comportamental em subprocesso isolado quando `cryptography` estiver disponível.
+        if importlib.util.find_spec("cryptography") is not None:
+            probe_script = (
+                "import json, sys; "
+                f"sys.path.insert(0, {str(ROOT / 'cognition' / 'arkhe-runtime')!r}); "
+                "import arkhe_runtime.political_economy_observatory as peo; "
+                "vectors = json.loads(sys.stdin.read()); "
+                "out = {'results': [peo._classify_economic_regime_pol_g2(**v).value for v in vectors]}; "
+                "print(json.dumps(out))"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_script],
+                input=json.dumps(vectors),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Falha ao executar sonda isolada do observatório: stderr={proc.stderr}",
+            )
+            probe_data = json.loads(proc.stdout)
+            self.assertEqual(contract_results, probe_data["results"])
 
 
 def _make_pol_g2_legacy_payload(**overrides: object) -> dict:
