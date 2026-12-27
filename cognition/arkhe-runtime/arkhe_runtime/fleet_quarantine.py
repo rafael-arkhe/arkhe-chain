@@ -1257,6 +1257,18 @@ class HumanEscalationWindowTracker:
                     f"FAIL_CLOSED: escalation_id '{cleaned_id}' inexistente.",
                     reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
                 )
+            if existing.is_resolved:
+                hold_decision = self._build_resolution_hold_decision_locked(
+                    escalation_id=cleaned_id,
+                    reason_code=HUMAN_ESCALATION_ALREADY_RESOLVED_CODE,
+                    now_unix_ms=now_unix_ms,
+                )
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: escalation_id '{cleaned_id}' já foi resolvido "
+                    f"(re-resolução proibida; contrato write-once).",
+                    reason_code=HUMAN_ESCALATION_ALREADY_RESOLVED_CODE,
+                    decision=hold_decision,
+                )
             if now_unix_ms < existing.submitted_at_unix_ms:
                 raise HumanEscalationBudgetError(
                     f"FAIL_CLOSED: resolução anterior à submissão "
@@ -1289,10 +1301,7 @@ class HumanEscalationWindowTracker:
             resolution_window_id = self.budget.window_id_for(now_unix_ms)
             reviewer_window_key = (resolution_window_id, cleaned_reviewer)
             reviewer_resolutions = self._reviewer_window_counts.get(reviewer_window_key, 0)
-            if (
-                self.budget.max_resolutions_per_reviewer_per_window is not None
-                and reviewer_resolutions >= self.budget.max_resolutions_per_reviewer_per_window
-            ):
+            if reviewer_resolutions >= self.budget.max_resolutions_per_reviewer_per_window:
                 hold_decision = self._build_resolution_hold_decision_locked(
                     escalation_id=cleaned_id,
                     reason_code=HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE,
@@ -1306,11 +1315,8 @@ class HumanEscalationWindowTracker:
                     decision=hold_decision,
                 )
             self._last_seen_unix_ms = now_unix_ms
-            if not existing.is_resolved:
-                reviewer_count = reviewer_resolutions + 1
-                self._reviewer_window_counts[reviewer_window_key] = reviewer_count
-            else:
-                reviewer_count = reviewer_resolutions
+            reviewer_count = reviewer_resolutions + 1
+            self._reviewer_window_counts[reviewer_window_key] = reviewer_count
             resolved = HumanEscalationRecord(
                 escalation_id=existing.escalation_id,
                 scope=existing.scope,
