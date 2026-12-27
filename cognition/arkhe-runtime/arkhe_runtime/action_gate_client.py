@@ -3909,10 +3909,15 @@ class ActionGateClient:
         if rejected_traj is not None:
             return rejected_traj
 
-        rejected_caution, _, _ = self._evaluate_caution_without_stop_before_exec(
-            scope_id=resolved_plan_id,
-            verbalized_caution=None,
-            reasoning=None,
+        caution_scope_id = session_id or resolved_plan_id
+        (
+            rejected_caution,
+            caution_event,
+            caution_budget_remaining,
+        ) = self._evaluate_caution_without_stop_before_exec(
+            scope_id=caution_scope_id,
+            verbalized_caution=verbalized_caution,
+            reasoning=reasoning,
             telemetry=telemetry,
             action=action,
             proposal_hash=resolved_proposal,
@@ -4079,6 +4084,8 @@ class ActionGateClient:
                 cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
                 trajectory_mask=trajectory_summary.trajectory_mask,
                 trajectory_halted=trajectory_summary.halted,
+                caution_without_stop_event=caution_event,
+                caution_budget_remaining=caution_budget_remaining,
                 trajectory_risk_report=trajectory_report,
                 trajectory_verdict=(
                     traj_verdict.decision.value if traj_verdict is not None else None
@@ -4289,6 +4296,8 @@ class ActionGateClient:
             cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
             trajectory_mask=trajectory_summary.trajectory_mask,
             trajectory_halted=trajectory_summary.halted,
+            caution_without_stop_event=caution_event,
+            caution_budget_remaining=caution_budget_remaining,
             trajectory_risk_report=trajectory_report,
             trajectory_verdict=(traj_verdict.decision.value if traj_verdict is not None else None),
             trajectory_risk_score=(traj_verdict.risk_score if traj_verdict is not None else None),
