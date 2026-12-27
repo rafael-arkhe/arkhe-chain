@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Notify,
 };
@@ -35,16 +35,30 @@ pub const MAX_KILL_SWITCH_IPC_LINE_BYTES: usize = 64 * 1024;
 /// Timeout padrão para leitura de linhas IPC no socket Unix do kill switch.
 pub const DEFAULT_KILL_SWITCH_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[allow(dead_code)]
 async fn read_bounded_ipc_line<R>(
-    _reader: R,
-    _max_bytes: usize,
-    _timeout: Duration,
+    reader: R,
+    max_bytes: usize,
+    timeout: Duration,
 ) -> Result<Option<String>, String>
 where
     R: AsyncRead + Unpin,
 {
-    Err("read_bounded_ipc_line_unimplemented".to_string())
+    let limited = reader.take(max_bytes as u64 + 1);
+    let mut buf_reader = BufReader::new(limited);
+    let mut buf = Vec::new();
+    let read_bytes = tokio::time::timeout(timeout, buf_reader.read_until(b'\n', &mut buf))
+        .await
+        .map_err(|_| format!("ipc_read_timeout: exceeded {}ms", timeout.as_millis()))?
+        .map_err(|e| format!("ipc_read_error: {e}"))?;
+    if read_bytes == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(format!("ipc_line_too_large: exceeded {max_bytes} bytes"));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| format!("ipc_invalid_utf8: {e}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,15 +420,6 @@ async fn handle_peer(
     let pid = cred.pid();
 
     let (reader_half, mut writer_half) = stream.split();
-    let mut reader = BufReader::new(reader_half);
-    let mut line = String::new();
-    let read_bytes = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
-    if read_bytes == 0 {
-        return Ok(());
-    }
 
     if !allowed_operator_uids.contains(&uid) {
         let elapsed = start.elapsed();
@@ -436,14 +441,52 @@ async fn handle_peer(
         };
         let mut out = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
         out.push(b'\n');
-        writer_half
-            .write_all(&out)
-            .await
-            .map_err(|e| e.to_string())?;
+        let _ = tokio::time::timeout(DEFAULT_KILL_SWITCH_IPC_TIMEOUT, writer_half.write_all(&out))
+            .await;
         return Ok(());
     }
 
     let operator = AuthenticatedOperator::from_os_peer(uid, pid);
+    let line = match read_bounded_ipc_line(
+        reader_half,
+        MAX_KILL_SWITCH_IPC_LINE_BYTES,
+        DEFAULT_KILL_SWITCH_IPC_TIMEOUT,
+    )
+    .await
+    {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            let elapsed = start.elapsed();
+            let status = arkhe_telemetry::rpc_status(false);
+            arkhe_telemetry::record_rpc_duration("kill_switch_ipc_read", status, elapsed);
+            arkhe_observability::record_rpc_request(
+                "arkhe-broker-daemon",
+                "kill_switch_ipc_read",
+                status,
+                elapsed,
+            );
+            if !err.starts_with("ipc_read_timeout") {
+                let resp = KillSwitchResponse {
+                    ok: false,
+                    engaged: controller.is_engaged(),
+                    operator: Some(operator.as_str().to_owned()),
+                    epoch: None,
+                    preempted_operations: Vec::new(),
+                    error: Some(err.clone()),
+                };
+                if let Ok(mut out) = serde_json::to_vec(&resp) {
+                    out.push(b'\n');
+                    let _ = tokio::time::timeout(
+                        DEFAULT_KILL_SWITCH_IPC_TIMEOUT,
+                        writer_half.write_all(&out),
+                    )
+                    .await;
+                }
+            }
+            return Err(err);
+        }
+    };
     let parsed = serde_json::from_str::<KillSwitchCommand>(line.trim());
     if matches!(parsed, Ok(KillSwitchCommand::Health)) {
         let report = health_registry.readiness().await;
@@ -574,12 +617,13 @@ pub async fn send_unix_command(
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
+    let line = read_bounded_ipc_line(
+        stream,
+        MAX_KILL_SWITCH_IPC_LINE_BYTES,
+        DEFAULT_KILL_SWITCH_IPC_TIMEOUT,
+    )
+    .await?
+    .ok_or_else(|| "empty response from kill-switch socket".to_string())?;
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid response: {e}"))
 }
 
@@ -597,12 +641,13 @@ pub async fn send_health_probe(
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
+    let line = read_bounded_ipc_line(
+        stream,
+        MAX_KILL_SWITCH_IPC_LINE_BYTES,
+        DEFAULT_KILL_SWITCH_IPC_TIMEOUT,
+    )
+    .await?
+    .ok_or_else(|| "empty health response from kill-switch socket".to_string())?;
     serde_json::from_str(line.trim()).map_err(|e| format!("invalid health response: {e}"))
 }
 
