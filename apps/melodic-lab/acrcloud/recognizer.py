@@ -108,7 +108,7 @@ def _read_limited_response(resp, max_bytes: int = MAX_ACRCLOUD_RESPONSE_BYTES) -
 
 def _send_acrcloud_request(req: urllib.request.Request, timeout: int | float) -> str:
     """Executa requisição HTTP sem redirecionamentos e com leitura limitada de resposta."""
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     try:
         with opener.open(req, timeout=timeout) as resp:
             return _read_limited_response(resp, MAX_ACRCLOUD_RESPONSE_BYTES)
