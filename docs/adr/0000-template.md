@@ -14,6 +14,7 @@ revisit_trigger: "Métrica objetiva, prazo ou evento verificável que dispara a 
 Status: Proposto
 Data: AAAA-MM-DD
 Escopo: GLOBAL
+strategic_scope: institutional
 Reversibilidade: 1-way | 2-way
 
 > **Valores válidos de `Status:`:** `Proposto` | `Aceito` | `Depreciado` | `Substituído` (se substituído, indicar o ID sucessor, por exemplo `Substituído por ADR-031`).
@@ -22,6 +23,8 @@ Reversibilidade: 1-way | 2-way
 > - `1-way` (*porta de mão única*): decisão irreversível ou com custo elevado de reversão (por exemplo, alterações de formato criptográfico, migrações destrutivas de schema, quebra de ABI/contrato on-chain ou protocolo público). Exige análise rigorosa antes da aprovação.
 > - `2-way` (*porta de mão dupla*): decisão reversível com baixo custo operacional (por exemplo, ajuste de configuração, *feature flag*, refatoração interna sem quebra de contrato externo).
 >
+> **Escopo estratégico (`strategic_scope: institutional`):** obrigatório em todos os novos ADRs (`ADR-032+`) e em qualquer ADR que toque **governança, criptografia, rede, regulação ou custódia**. O verificador `scripts/check_architecture.py` falha fechado caso a seção `## Contexto Geopolítico, Histórico e de Sistemas de Poder` esteja ausente.
+>
 > **Frontmatter YAML obrigatório (`>= ADR-032`):** todo novo ADR deve declarar o bloco YAML acima conforme o contrato fechado [`schemas/adr-decision-record.v1.schema.json`](../../schemas/adr-decision-record.v1.schema.json) (`additionalProperties: false`), validado automaticamente por `scripts/check_architecture.py`.
 >
 > **Numeração e registro:** todos os novos ADRs são criados diretamente em `docs/adr/` usando o próximo número sequencial livre após o último ADR do Índice Mestre (atualmente `ADR-032`). Consulte [`docs/adr/README.md`](README.md) e registre toda nova entrada na tabela mestra antes de abrir o pull request.
@@ -29,6 +32,15 @@ Reversibilidade: 1-way | 2-way
 ## Contexto
 
 Descreva de forma objetiva o problema arquitetural, as restrições técnicas, os invariantes de segurança ou conformidade (por exemplo, `fail-closed`, `ADR-021`, `pt-BR`) e o estado atual que motivam esta decisão.
+
+## Contexto Geopolítico, Histórico e de Sistemas de Poder
+
+> **Aplicabilidade e fronteira com `POL-G1..G3`:** obrigatória para `ADR-032+` e para ADRs marcados com `strategic_scope: institutional` (governança, criptografia, rede, regulação ou custódia). Esta seção audita o contexto estratégico da decisão arquitetural sem sobrepor os portões empíricos `POL-G1..G3` (economia política específica da AGI validada em bundles de evidência de release). Caso algum subitem não se aplique, justifique explicitamente — nunca omita o tópico.
+
+1. **Exposição geopolítica e conflito de leis:** analise riscos de sanções econômicas, controles de exportação (criptografia, hardware TEE/TPM, pesos ou nuvem soberana) e conflitos normativos entre jurisdições (`BR`/`EU`/`US`), incluindo mitigação de dependência jurisdicional única.
+2. **Filosofia política e sistemas de poder:** declare quem detém poder de veto, como opera a separação de poderes, quais são os mecanismos de reversibilidade institucional e quais controles impedem captura regulatória, estatal ou corporativa.
+3. **Precedentes históricos:** registre lições aplicáveis da **história militar** (tecnologias de uso dual e degradação sob coerção) e da **história econômica e história mundial** de infraestruturas críticas (liquidação, custódia, estrangulamento de redes e padrões abertos).
+4. **Dinâmica sociológica e antropológica:** avalie incentivos organizacionais, riscos de deriva principal-agente, práticas reais de operadores e mantenedores e mecanismos de preservação da confiança institucional sob estresse.
 
 ## Decisão
 

@@ -56,6 +56,14 @@ pub enum TrustStoreError {
 #[derive(Debug, Clone, Default)]
 pub struct TrustStore {
     anchors: Vec<TrustAnchor>,
+    /// Época monotônica de revogação do snapshot de confiança.
+    pub revocation_epoch: u64,
+    /// TTL máximo de frescor do snapshot de confiança em segundos (`0` quando não configurado).
+    pub snapshot_ttl_seconds: u64,
+    /// Instante UNIX (segundos) em que o snapshot de confiança foi obtido/carregado.
+    pub snapshot_fetched_at: Option<i64>,
+    /// Piso monotônico mínimo de `revocation_epoch` exigido localmente pelo verificador.
+    min_revocation_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +114,98 @@ impl TrustStore {
 
     pub fn len(&self) -> usize {
         self.anchors.len()
+    }
+
+    /// Retorna a época monotônica de revogação declarada no snapshot atual.
+    pub fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch
+    }
+
+    /// Retorna o TTL máximo de frescor do snapshot em segundos.
+    pub fn snapshot_ttl_seconds(&self) -> u64 {
+        self.snapshot_ttl_seconds
+    }
+
+    /// Retorna o timestamp UNIX (segundos) de captura/recarga do snapshot, se configurado.
+    pub fn snapshot_fetched_at(&self) -> Option<i64> {
+        self.snapshot_fetched_at
+    }
+
+    /// Retorna o piso monotônico mínimo de `revocation_epoch` configurado neste `TrustStore`.
+    pub fn min_revocation_epoch(&self) -> u64 {
+        self.min_revocation_epoch
+    }
+
+    /// Define a época de revogação do snapshot atual.
+    pub fn with_revocation_epoch(mut self, revocation_epoch: u64) -> Self {
+        self.revocation_epoch = revocation_epoch;
+        self
+    }
+
+    /// Define o piso monotônico mínimo de `revocation_epoch` exigido pelo verificador.
+    pub fn with_min_revocation_epoch(mut self, min_revocation_epoch: u64) -> Self {
+        self.min_revocation_epoch = self.min_revocation_epoch.max(min_revocation_epoch);
+        self
+    }
+
+    /// Configura o timestamp de obtenção e o TTL (em segundos) do snapshot de confiança.
+    pub fn with_snapshot_ttl(
+        mut self,
+        snapshot_fetched_at: i64,
+        snapshot_ttl_seconds: u64,
+    ) -> Self {
+        self.snapshot_fetched_at = Some(snapshot_fetched_at);
+        self.snapshot_ttl_seconds = snapshot_ttl_seconds;
+        self
+    }
+
+    /// Atualiza o TTL (em segundos) do snapshot de confiança.
+    pub fn set_snapshot_ttl_seconds(&mut self, snapshot_ttl_seconds: u64) {
+        self.snapshot_ttl_seconds = snapshot_ttl_seconds;
+    }
+
+    /// Atualiza o timestamp UNIX (segundos) de obtenção do snapshot de confiança.
+    pub fn set_snapshot_fetched_at(&mut self, snapshot_fetched_at: i64) {
+        self.snapshot_fetched_at = Some(snapshot_fetched_at);
+    }
+
+    /// Avança monotonicamente o piso mínimo de `revocation_epoch` aceito por este `TrustStore`.
+    pub fn advance_min_revocation_epoch(&mut self, epoch: u64) {
+        self.min_revocation_epoch = self.min_revocation_epoch.max(epoch);
+    }
+
+    /// Verifica fail-closed a monotonicidade de `revocation_epoch` e o frescor do
+    /// snapshot de confiança (`snapshot_ttl_seconds`).
+    pub fn check_freshness(
+        &self,
+        min_revocation_epoch: u64,
+        now: i64,
+    ) -> Result<(), PolicyBundleError> {
+        let required_epoch = min_revocation_epoch.max(self.min_revocation_epoch);
+        if self.revocation_epoch < required_epoch {
+            return Err(PolicyBundleError::StaleRevocationEpoch);
+        }
+        match self.snapshot_fetched_at {
+            None => {
+                if self.snapshot_ttl_seconds > 0 {
+                    // TTL declarado sem instante de captura comprovável: falha fechada.
+                    return Err(PolicyBundleError::SnapshotExpired);
+                }
+            }
+            Some(fetched_at) => {
+                if self.snapshot_ttl_seconds == 0 || now < fetched_at {
+                    return Err(PolicyBundleError::SnapshotExpired);
+                }
+                let elapsed = now
+                    .checked_sub(fetched_at)
+                    .and_then(|delta| u64::try_from(delta).ok())
+                    .ok_or(PolicyBundleError::SnapshotExpired)?;
+                if elapsed >= self.snapshot_ttl_seconds {
+                    return Err(PolicyBundleError::SnapshotExpired);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -519,6 +619,10 @@ pub enum PolicyBundleError {
     Expired,
     /// Development-only key identifier (`NOT-FOR-PRODUCTION`) refused under `SignaturePolicy::Required`.
     DevKeyForbiddenInProduction,
+    /// `revocation_epoch` do snapshot de confiança é menor que o piso monotônico exigido.
+    StaleRevocationEpoch,
+    /// Snapshot de confiança expirou além de `snapshot_ttl_seconds` ou carece de frescor comprovável.
+    SnapshotExpired,
 }
 
 /// Versioned policy payload with issuer metadata and an Ed25519 signature
@@ -578,12 +682,32 @@ impl SignedPolicyBundle {
         policy: SignaturePolicy,
         now: i64,
     ) -> Result<PolicyBinding, PolicyBundleError> {
+        self.verify_with_revocation_epoch(
+            trust_store,
+            current_version,
+            trust_store.min_revocation_epoch(),
+            policy,
+            now,
+        )
+    }
+
+    /// Verifica o bundle exigindo também um piso explícito de `revocation_epoch`
+    /// e o frescor do snapshot de confiança (`snapshot_ttl_seconds`).
+    pub fn verify_with_revocation_epoch(
+        &self,
+        trust_store: &TrustStore,
+        current_version: u64,
+        min_revocation_epoch: u64,
+        policy: SignaturePolicy,
+        now: i64,
+    ) -> Result<PolicyBinding, PolicyBundleError> {
         if policy == SignaturePolicy::Required && trust_store.is_empty() {
             return Err(PolicyBundleError::TrustStoreRequired);
         }
         if policy == SignaturePolicy::Required && self.key_id.contains("NOT-FOR-PRODUCTION") {
             return Err(PolicyBundleError::DevKeyForbiddenInProduction);
         }
+        trust_store.check_freshness(min_revocation_epoch, now)?;
         if self.version == 0 || self.version < self.min_version {
             return Err(PolicyBundleError::MalformedVersion);
         }
@@ -995,6 +1119,93 @@ mod tests {
             let verdict = b.verify(&store, CURRENT_VERSION, SignaturePolicy::Required, NOW);
             assert!(verdict.is_err(), "corruption accepted: {verdict:?}");
         }
+    }
+
+    #[test]
+    fn revocation_epoch_and_snapshot_ttl_are_fail_closed() {
+        let mut s = store()
+            .with_revocation_epoch(5)
+            .with_snapshot_ttl(NOW - 30, 60);
+        // Fresco e na época exigida: aceito.
+        assert!(bundle(CURRENT_VERSION)
+            .verify_with_revocation_epoch(&s, CURRENT_VERSION, 5, SignaturePolicy::Required, NOW)
+            .is_ok());
+
+        // Rollback de revocation_epoch via argumento explícito: rejeitado.
+        assert_eq!(
+            bundle(CURRENT_VERSION).verify_with_revocation_epoch(
+                &s,
+                CURRENT_VERSION,
+                6,
+                SignaturePolicy::Required,
+                NOW
+            ),
+            Err(PolicyBundleError::StaleRevocationEpoch)
+        );
+
+        // Piso monotônico interno no TrustStore também rejeita via verify().
+        s.advance_min_revocation_epoch(6);
+        assert_eq!(
+            bundle(CURRENT_VERSION).verify(&s, CURRENT_VERSION, SignaturePolicy::Required, NOW),
+            Err(PolicyBundleError::StaleRevocationEpoch)
+        );
+        // Tentar regredir o piso monotônico não reduz o mínimo exigido.
+        s.advance_min_revocation_epoch(2);
+        assert_eq!(s.min_revocation_epoch(), 6);
+
+        // Snapshot expirado no limite exato (fetched_at + ttl == now): rejeitado.
+        let expired = store()
+            .with_revocation_epoch(5)
+            .with_snapshot_ttl(NOW - 60, 60);
+        assert_eq!(
+            bundle(CURRENT_VERSION).verify_with_revocation_epoch(
+                &expired,
+                CURRENT_VERSION,
+                5,
+                SignaturePolicy::Required,
+                NOW
+            ),
+            Err(PolicyBundleError::SnapshotExpired)
+        );
+
+        // TTL zero com timestamp definido: falha fechada.
+        let zero_ttl = store().with_revocation_epoch(5).with_snapshot_ttl(NOW, 0);
+        assert_eq!(
+            bundle(CURRENT_VERSION).verify(
+                &zero_ttl,
+                CURRENT_VERSION,
+                SignaturePolicy::Required,
+                NOW
+            ),
+            Err(PolicyBundleError::SnapshotExpired)
+        );
+
+        // TTL positivo sem snapshot_fetched_at: falha fechada.
+        let mut missing_fetched = store().with_revocation_epoch(5);
+        missing_fetched.set_snapshot_ttl_seconds(3600);
+        assert_eq!(
+            bundle(CURRENT_VERSION).verify(
+                &missing_fetched,
+                CURRENT_VERSION,
+                SignaturePolicy::Required,
+                NOW
+            ),
+            Err(PolicyBundleError::SnapshotExpired)
+        );
+
+        // Relógio retrocedido (now < snapshot_fetched_at): falha fechada.
+        let future_snapshot = store()
+            .with_revocation_epoch(5)
+            .with_snapshot_ttl(NOW + 1, 3600);
+        assert_eq!(
+            bundle(CURRENT_VERSION).verify(
+                &future_snapshot,
+                CURRENT_VERSION,
+                SignaturePolicy::Required,
+                NOW
+            ),
+            Err(PolicyBundleError::SnapshotExpired)
+        );
     }
 }
 

@@ -31,23 +31,38 @@ mede, nao que algum humano tenha esses numeros.
 
 from __future__ import annotations
 
+import argparse
+import hmac
 import json
+import math
 import os
 import random
 import sys
+from collections.abc import Sequence
 
-from arkhe_attestation import (
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+for _extra_path in (
+    HERE,
+    os.path.join(REPO_ROOT, "python", "arkhe-attestation", "src"),
+    os.path.join(REPO_ROOT, "python", "arkhe-native", "python"),
+):
+    if os.path.isdir(_extra_path) and _extra_path not in sys.path:
+        sys.path.insert(0, _extra_path)
+
+from arkhe_attestation import (  # noqa: E402
     BUNDLE_VERSION,
     Attestation,
     SignedAttestation,
     evaluate_signed,
     generate_ed25519_keypair,
 )
-from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
+from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion  # noqa: E402
+from scheduler import (  # noqa: E402
+    FeynmanGateResult,
+    SpacedRepetitionScheduler,
+    verify_feynman_counterexample,
+)
 
 from specs import SPECS  # noqa: E402
 
@@ -56,6 +71,7 @@ DOM_ITEM = b"ARKHE/LEARN/ITEM/v1"
 DOM_ATTEMPT = b"ARKHE/LEARN/ATTEMPT/v1"
 CREATOR_KEY_ID = "arkhe:learn:creator:local"
 CONF_BUCKETS = (0.5, 0.7, 0.9, 1.0)
+CALIBRATION_TOLERANCE = 1e-4
 
 
 def h(*parts):
@@ -92,7 +108,8 @@ def build_bank(exercises_path):
     O banco PRECISA de itens corretos. Se fosse so mutante, a resposta certa
     seria sempre "rejeito" e o exercicio nao mediria julgamento nenhum.
     """
-    blob = json.load(open(exercises_path, encoding="utf-8"))
+    with open(exercises_path, encoding="utf-8") as fh:
+        blob = json.load(fh)
     by_spec = {s["id"]: s for s in SPECS}
     digests = {sid: spec_digest(s) for sid, s in by_spec.items()}
     pyver = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -104,6 +121,7 @@ def build_bank(exercises_path):
         sd = digests[e["spec"]]
         if e["spec"] not in seen_base:
             seen_base.add(e["spec"])
+            first_case = by_spec[e["spec"]]["cases"][0]
             bank.append(
                 {
                     "item_id": h(DOM_ITEM, sd, e["baseline"], str(e["budget"]), pyver),
@@ -113,6 +131,11 @@ def build_bank(exercises_path):
                     "correto": True,
                     "tipo": "baseline",
                     "erro_nomeado": None,
+                    "tensao": None,
+                    "contraexemplo": {
+                        "args": first_case["args"],
+                        "expected": first_case["expected"],
+                    },
                     "budget": e["budget"],
                     "python": pyver,
                 }
@@ -126,6 +149,8 @@ def build_bank(exercises_path):
                 "correto": False,
                 "tipo": e["tipo"],
                 "erro_nomeado": e["erro_nomeado"],
+                "tensao": e.get("tensao"),
+                "contraexemplo": e.get("contraexemplo"),
                 "budget": e["budget"],
                 "python": pyver,
             }
@@ -142,6 +167,7 @@ DIFICULDADE = {
     "nunca_termina": 0.88,  # loop infinito e visivel
     "ache_o_bug": 0.74,
     "spec_fraca": 0.42,  # passa nos testes: o mais dificil
+    "paradoxo_tensao": 0.45,  # tensao de engenharia: parece plausivel, viola invariante
 }
 
 # Facilidade PERCEBIDA pelo aluno, que nao e a real. `spec_fraca` e o caso
@@ -153,6 +179,7 @@ PERCEPCAO = {
     "nunca_termina": 0.82,
     "ache_o_bug": 0.76,
     "spec_fraca": 0.78,  # parece facil, acerta 42%
+    "paradoxo_tensao": 0.78,  # paradoxo parece limpo, induz falso_aprovado
 }
 
 
@@ -176,6 +203,27 @@ class StudentModel:
         alvo = min(percebida + self.over + self.rng.uniform(-0.30, 0.18), 1.0)
         conf = min(CONF_BUCKETS, key=lambda b: abs(b - alvo))
         return julga_correto, conf
+
+    def feynman_attempt(self, item, acertou):
+        """Gera explicacao Feynman + contraexemplo minimo na sessao simulada."""
+        if not acertou:
+            return None
+        # Em 25% dos acertos simulados o aluno nao consegue formular o contraexemplo.
+        if self.rng.random() < 0.25:
+            return None
+        ce = item.get("contraexemplo")
+        if not ce or "args" not in ce:
+            return None
+        explanation = (
+            item.get("tensao")
+            or item.get("erro_nomeado")
+            or f"preserva a invariante da especificacao {item['spec']}"
+        )
+        return {
+            "invariant_violated": explanation,
+            "args": ce["args"],
+            "expected": ce.get("expected"),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -214,21 +262,18 @@ def build_node(
     }
 
 
-def run_session(bank, bank_fp, n_attempts, seed=99):
-    rng = random.Random(seed)
-    student = StudentModel(seed=seed)
+def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
+    if policy != "spaced":
+        raise ValueError(f"politica nao suportada: {policy}")
 
-    # sessao balanceada entre corretos e incorretos
-    corretos = [i for i in bank if i["correto"]]
-    errados = [i for i in bank if not i["correto"]]
-    picks = []
-    for k in range(n_attempts):
-        pool = corretos if (k % 2 == 0 and corretos) else errados
-        picks.append(rng.choice(pool))
+    student = StudentModel(seed=seed)
+    scheduler = SpacedRepetitionScheduler(bank)
+    spec_by_id = {s["id"]: s for s in SPECS}
 
     nodes, attempts, leaves = [], [], []
     prev = None
-    for k, item in enumerate(picks):
+    for k in range(n_attempts):
+        item = scheduler.select_next(step=k, want_correct=(k % 2 == 0))
         julga_correto, conf = student.answer(item)
         nonce = h(DOM_ATTEMPT, str(seed), str(k))[:32]
         commit = h(DOM_ATTEMPT, nonce, "correto" if julga_correto else "incorreto", f"{conf:.2f}")
@@ -237,6 +282,20 @@ def run_session(bank, bank_fp, n_attempts, seed=99):
         certo = julga_correto == item["correto"]
         verdict = "Allow" if certo else "Reject"
         reason = None if certo else ("falso_aprovado" if julga_correto else "falso_rejeitado")
+
+        feynman_ce = student.feynman_attempt(item, certo)
+        if certo:
+            feynman_result = verify_feynman_counterexample(item, feynman_ce, spec_by_id=spec_by_id)
+        else:
+            feynman_result = FeynmanGateResult(passed=False, reason="resposta_incorreta")
+
+        card_state = scheduler.record_outcome(
+            item["item_id"],
+            step=k,
+            acertou=certo,
+            reject_reason=reason,
+            feynman_result=feynman_result,
+        )
 
         content = canon(
             {
@@ -247,6 +306,7 @@ def run_session(bank, bank_fp, n_attempts, seed=99):
                 "confianca": conf,
                 "nonce": nonce,
                 "gabarito": "correto" if item["correto"] else "incorreto",
+                "feynman_gate_passed": feynman_result.passed,
             }
         )
         state_id = h(content)
@@ -279,6 +339,10 @@ def run_session(bank, bank_fp, n_attempts, seed=99):
                 "acertou": certo,
                 "verdict": verdict,
                 "reject_reason": reason,
+                "feynman_counterexample": feynman_ce,
+                "feynman_gate_passed": feynman_result.passed,
+                "feynman_gate_reason": feynman_result.reason,
+                "card_state": card_state.to_dict(),
                 "node_id": node["node_id"],
             }
         )
@@ -332,7 +396,148 @@ def canonical_identity(nodes):
     return h(canon(nodes))
 
 
-def verify(ovb):
+def sign_progress_attestation(
+    nodes,
+    agent_identity,
+    mmr_root,
+    sec_key,
+    pub_key,
+    *,
+    counterexamples_executed: int | None = None,
+):
+    """Cria e assina um envelope SignedAttestation estruturalmente valido vinculado ao OVB."""
+    executed = len(nodes) if counterexamples_executed is None else counterexamples_executed
+    base = Attestation(
+        name="arkhe-learn-slice:progress",
+        item_count=len(nodes),
+        falsifier_count=len(nodes),
+        status="verified",
+        artifact_hash=agent_identity,
+        tree_commit=mmr_root,
+        counterexamples_executed=executed,
+    )
+    att = Attestation(
+        name=base.name,
+        item_count=base.item_count,
+        falsifier_count=base.falsifier_count,
+        status=base.status,
+        artifact_hash=base.artifact_hash,
+        tree_commit=base.tree_commit,
+        counterexamples_executed=base.counterexamples_executed,
+        record_hash=base.compute_digest(),
+    )
+    return SignedAttestation.sign_ed25519(att, sec_key, pub_key)
+
+
+def _is_strict_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _normalize_trusted_keys(trusted_keys: Sequence[str | bytes] | None) -> list[bytes] | None:
+    if (
+        trusted_keys is None
+        or isinstance(trusted_keys, (str, bytes, bytearray))
+        or not isinstance(trusted_keys, Sequence)
+    ):
+        return None
+    normalized: list[bytes] = []
+    for key in trusted_keys:
+        if isinstance(key, (bytes, bytearray)):
+            if not key:
+                return None
+            normalized.append(bytes(key))
+        elif isinstance(key, str):
+            if not key or key != key.strip():
+                return None
+            try:
+                raw = bytes.fromhex(key)
+            except ValueError:
+                return None
+            if not raw:
+                return None
+            normalized.append(raw)
+        else:
+            return None
+    return normalized if normalized else None
+
+
+def _calibration_matches(actual, expected, tol: float = CALIBRATION_TOLERANCE) -> bool:
+    if not isinstance(actual, dict):
+        return False
+    for int_field in ("samples", "falsos_aprovados", "falsos_rejeitados"):
+        val = actual.get(int_field)
+        if not _is_strict_int(val) or val != expected[int_field]:
+            return False
+    for float_field in (
+        "mean_confidence",
+        "mean_observed_accuracy",
+        "mean_gap",
+        "max_gap",
+        "ece",
+    ):
+        val = actual.get(float_field)
+        if not _is_finite_number(val) or abs(float(val) - float(expected[float_field])) > tol:
+            return False
+    actual_buckets = actual.get("buckets")
+    expected_buckets = expected["buckets"]
+    if not isinstance(actual_buckets, list) or len(actual_buckets) != len(expected_buckets):
+        return False
+    for ab, eb in zip(actual_buckets, expected_buckets):
+        if not isinstance(ab, dict):
+            return False
+        if not _is_strict_int(ab.get("n")) or ab["n"] != eb["n"]:
+            return False
+        for bf in ("confianca", "acuracia", "gap"):
+            bval = ab.get(bf)
+            if not _is_finite_number(bval) or abs(float(bval) - float(eb[bf])) > tol:
+                return False
+    return True
+
+
+def _verify_bound_signature(
+    ovb,
+    nodes,
+    trusted_keys: Sequence[str | bytes] | None,
+    require_signature: bool,
+) -> bool:
+    signed_env = ovb.get("signed_attestation")
+    if not require_signature and signed_env is None:
+        return True
+    if signed_env is None:
+        return False
+    norm_keys = _normalize_trusted_keys(trusted_keys)
+    if norm_keys is None:
+        return False
+    try:
+        env = SignedAttestation.from_dict(signed_env)
+    except (TypeError, ValueError):
+        return False
+    if not evaluate_signed(env, trusted_keys=norm_keys).allowed:
+        return False
+    return (
+        hmac.compare_digest(env.attestation.tree_commit, ovb["mmr_root"])
+        and hmac.compare_digest(env.attestation.artifact_hash, ovb["agent_identity"])
+        and env.attestation.item_count == len(nodes)
+    )
+
+
+def verify(
+    ovb,
+    *,
+    trusted_keys: Sequence[str | bytes] | None = None,
+    require_signature: bool = True,
+):
+    """Verifica um OVB de progresso em modo fail-closed.
+
+    Contrato:
+      - `trusted_keys`: sequencia explicita de chaves publicas confiaveis (hex ou bytes).
+      - `require_signature`: quando True (padrao), exige `signed_attestation` nao-nulo
+        validado contra `trusted_keys` e vinculado a `mmr_root` + `agent_identity`.
+    """
     errs = []
     nodes = ovb.get("wormgraph_nodes") or []
     for field in ("mmr_root", "agent_identity", "trust_root_id"):
@@ -382,27 +587,17 @@ def verify(ovb):
     # as mesmas que foram comprometidas ANTES de o aluno ver o veredito.
     # Mexer na confianca depois quebra aqui, no state_id e no node_id.
     commits_ok = True
-    for nd in nodes:
-        try:
-            c = json.loads(nd["content"])
-            commit = h(DOM_ATTEMPT, c["nonce"], c["resposta"], f"{c['confianca']:.2f}")
-            if h(DOM_ATTEMPT, c["item_id"], commit) != nd["intent_id"]:
-                commits_ok = False
-                break
-        except (KeyError, ValueError, TypeError):
-            commits_ok = False
-            break
-
-    # Recomputa visao canonica das tentativas a partir dos nos encadeados para
-    # validar bijecao 1-para-1 `attempts <-> wormgraph_nodes` e `calibration_summary`.
-    node_records = []
-    nodes_semantically_valid = True
+    parsed_nodes = []
     seen_node_ids = set()
     for nd in nodes:
         try:
             c = json.loads(nd["content"])
             if not isinstance(c, dict):
-                nodes_semantically_valid = False
+                commits_ok = False
+                break
+            commit = h(DOM_ATTEMPT, c["nonce"], c["resposta"], f"{c['confianca']:.2f}")
+            if h(DOM_ATTEMPT, c["item_id"], commit) != nd["intent_id"]:
+                commits_ok = False
                 break
             acertou = c["resposta"] == c["gabarito"]
             expected_verdict = "Allow" if acertou else "Reject"
@@ -412,74 +607,72 @@ def verify(ovb):
                 else ("falso_aprovado" if c["resposta"] == "correto" else "falso_rejeitado")
             )
             if nd["verdict"] != expected_verdict or nd["reject_reason"] != expected_reason:
-                nodes_semantically_valid = False
+                commits_ok = False
                 break
-            expected_commit = h(DOM_ATTEMPT, c["nonce"], c["resposta"], f"{c['confianca']:.2f}")
             node_id = nd["node_id"]
             if node_id in seen_node_ids:
-                nodes_semantically_valid = False
+                commits_ok = False
                 break
             seen_node_ids.add(node_id)
-            node_records.append(
-                (nd, c, expected_commit, acertou, expected_verdict, expected_reason)
-            )
+            parsed_nodes.append((c, commit, acertou))
         except (KeyError, ValueError, TypeError):
-            nodes_semantically_valid = False
+            commits_ok = False
             break
 
-    attempts = ovb.get("attempts")
-    attempts_bijection_ok = (
-        nodes_semantically_valid and isinstance(attempts, list) and len(attempts) == len(nodes)
-    )
-    if attempts_bijection_ok:
-        for (nd, c, expected_commit, acertou, expected_verdict, expected_reason), a in zip(
-            node_records, attempts
-        ):
-            if not isinstance(a, dict):
-                attempts_bijection_ok = False
-                break
-            if (
-                a.get("node_id") != nd["node_id"]
-                or a.get("k") != nd["timestamp"]
-                or a.get("item_id") != c["item_id"]
-                or a.get("spec") != c["spec"]
-                or a.get("tipo") != c["tipo"]
-                or a.get("nonce") != c["nonce"]
-                or a.get("resposta") != c["resposta"]
-                or a.get("confianca") != c["confianca"]
-                or a.get("gabarito") != c["gabarito"]
-                or a.get("answer_commit") != expected_commit
-                or a.get("verdict") != expected_verdict
-                or a.get("reject_reason") != expected_reason
-                or a.get("acertou") is not acertou
-            ):
-                attempts_bijection_ok = False
-                break
-
-    stored_cal = ovb.get("calibration_summary")
-    if nodes_semantically_valid and isinstance(stored_cal, dict):
-        expected_cal = calibration(
-            [
-                {
-                    "acertou": acertou,
-                    "confianca": c["confianca"],
-                    "reject_reason": expected_reason,
-                }
-                for _nd, c, _commit, acertou, _verdict, expected_reason in node_records
-            ]
+    # Recomputa calibration_summary a partir dos nos verificados (fail-closed).
+    if commits_ok and len(parsed_nodes) == len(nodes):
+        node_records = [
+            {
+                "acertou": acertou,
+                "confianca": c["confianca"],
+                "reject_reason": nd["reject_reason"],
+            }
+            for (c, _commit, acertou), nd in zip(parsed_nodes, nodes)
+        ]
+        calibration_ok = _calibration_matches(
+            ovb.get("calibration_summary"),
+            calibration(node_records),
         )
-        calibration_recomputed_ok = stored_cal == expected_cal
     else:
-        calibration_recomputed_ok = False
+        calibration_ok = False
 
-    signed_env = ovb.get("signed_attestation")
-    signature_ok = True
-    if signed_env is not None:
-        try:
-            env = SignedAttestation.from_dict(signed_env)
-            signature_ok = evaluate_signed(env, trusted_keys=[env.public_key]).allowed
-        except ValueError:
-            signature_ok = False
+    # Bijecao 1:1 entre `attempts` e `wormgraph_nodes` (item_id, answer_commit, intent_id, node_id).
+    attempts = ovb.get("attempts")
+    attempts_consistent = commits_ok and isinstance(attempts, list) and len(attempts) == len(nodes)
+    if attempts_consistent:
+        for k, (a, nd, (c, expected_commit, acertou)) in enumerate(
+            zip(attempts, nodes, parsed_nodes)
+        ):
+            try:
+                if not isinstance(a, dict):
+                    attempts_consistent = False
+                    break
+                a_commit = h(DOM_ATTEMPT, a["nonce"], a["resposta"], f"{a['confianca']:.2f}")
+                if (
+                    a_commit != a["answer_commit"]
+                    or a["answer_commit"] != expected_commit
+                    or a["item_id"] != c["item_id"]
+                    or h(DOM_ATTEMPT, a["item_id"], a["answer_commit"]) != nd["intent_id"]
+                    or a["node_id"] != nd["node_id"]
+                    or a["spec"] != c["spec"]
+                    or a["tipo"] != c["tipo"]
+                    or a["nonce"] != c["nonce"]
+                    or a["resposta"] != c["resposta"]
+                    or a["confianca"] != c["confianca"]
+                    or a["gabarito"] != c["gabarito"]
+                    or a["verdict"] != nd["verdict"]
+                    or a["reject_reason"] != nd["reject_reason"]
+                    or a["acertou"] is not acertou
+                    or a["k"] != k
+                    or a["k"] != nd["timestamp"]
+                ):
+                    attempts_consistent = False
+                    break
+            except (KeyError, ValueError, TypeError):
+                attempts_consistent = False
+                break
+
+    signature_ok = _verify_bound_signature(ovb, nodes, trusted_keys, require_signature)
 
     allows = sum(1 for nd in nodes if nd["verdict"] == "Allow")
     return {
@@ -492,8 +685,8 @@ def verify(ovb):
                 mmr_ok,
                 trust_ok,
                 commits_ok,
-                attempts_bijection_ok,
-                calibration_recomputed_ok,
+                calibration_ok,
+                attempts_consistent,
                 signature_ok,
             ]
         ),
@@ -508,22 +701,40 @@ def verify(ovb):
         "signature_ok": signature_ok,
         "trust_root_derivation_ok": trust_ok,
         "answer_commitments_ok": commits_ok,
-        "attempts_match_nodes": attempts_bijection_ok,
-        "attempts_bijection_ok": attempts_bijection_ok,
-        "calibration_recomputed_ok": calibration_recomputed_ok,
+        "calibration_ok": calibration_ok,
+        "calibration_recomputed_ok": calibration_ok,
+        "attempts_match_nodes": attempts_consistent,
+        "attempts_bijection_ok": attempts_consistent,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
     }
 
 
 def main():
-    n_attempts = int(sys.argv[1]) if len(sys.argv) > 1 else 60
+    parser = argparse.ArgumentParser(description="Atesta o progresso da sessao de aprendizado.")
+    parser.add_argument("n_attempts", nargs="?", type=int, default=60, help="numero de tentativas")
+    parser.add_argument(
+        "--policy",
+        choices=("spaced",),
+        default="spaced",
+        help="politica deterministica de selecao de exercicios",
+    )
+    parser.add_argument("--seed", type=int, default=99, help="semente deterministica da simulacao")
+    parser.add_argument(
+        "--no-write",
+        action="store_true",
+        help="executa e verifica sem sobrescrever progress/ovb.json",
+    )
+    args = parser.parse_args()
+
     ex_path = os.path.join(HERE, "exercises", "exercises.json")
     if not os.path.isfile(ex_path):
         sys.exit("rode `python -I run_slice.py` primeiro")
 
     bank, bank_fp = build_bank(ex_path)
-    nodes, attempts, leaves = run_session(bank, bank_fp, n_attempts)
+    nodes, attempts, leaves = run_session(
+        bank, bank_fp, args.n_attempts, seed=args.seed, policy=args.policy
+    )
 
     mmr_tree = MmrV2()
     for leaf in leaves:
@@ -531,24 +742,40 @@ def main():
     mmr_root = mmr_tree.root_hex()
     agent_identity = canonical_identity(nodes)
     cal = calibration(attempts)
-    pub_key, sec_key = generate_ed25519_keypair()
-    signed_att = SignedAttestation.sign_ed25519(
-        Attestation(
-            name="arkhe-learn-slice:progress",
-            item_count=len(nodes),
-            falsifier_count=1,
-            status="verified",
-            artifact_hash=agent_identity,
-            tree_commit=mmr_root,
+    paradox_items = sum(1 for item in bank if item["tipo"] == "paradoxo_tensao")
+    retention_methods = {
+        "spaced_repetition": args.policy == "spaced",
+        "active_recall_falso_aprovado": True,
+        "feynman_gate": True,
+        "paradox_tension_exercises": paradox_items >= 2,
+    }
+    active_count = sum(1 for active in retention_methods.values() if active)
+    retention_summary = {
+        **retention_methods,
+        "active_count": active_count,
+        "total_count": len(retention_methods),
+        "percent": round(100.0 * active_count / len(retention_methods), 1),
+        "feynman_passed": sum(1 for a in attempts if a["feynman_gate_passed"]),
+        "consolidated_items": len(
+            {a["item_id"] for a in attempts if a["card_state"]["consolidated"]}
         ),
+    }
+
+    pub_key, sec_key = generate_ed25519_keypair()
+    signed_att = sign_progress_attestation(
+        nodes,
+        agent_identity,
+        mmr_root,
         sec_key,
         pub_key,
+        counterexamples_executed=max(1, retention_summary["feynman_passed"]),
     )
 
     ovb = {
         "bundle_version": BUNDLE_VERSION,
-        "subject": "aluno:simulado:seed99",
+        "subject": f"aluno:simulado:seed{args.seed}",
         "SIMULADO": "sessao sintetica; nao ha aluno real. Ver docstring.",
+        "policy": args.policy,
         "exercise_bank_fingerprint": bank_fp,
         "bank_items": len(bank),
         "mmr_root": mmr_root,
@@ -557,17 +784,13 @@ def main():
         "signatures": [signed_att.signature.hex()],
         "signed_attestation": signed_att.to_dict(),
         "calibration_summary": cal,
+        "retention_methods": retention_summary,
         "wormgraph_nodes": nodes,
         "attempts": attempts,
     }
-    report = verify(ovb)
+    report = verify(ovb, trusted_keys=[pub_key.hex()])
 
     out = os.path.join(HERE, "progress")
-    os.makedirs(out, exist_ok=True)
-    with open(os.path.join(out, "ovb.json"), "w", encoding="utf-8") as fh:
-        json.dump(ovb, fh, ensure_ascii=False, indent=2)
-
-    # prova de inclusao de uma tentativa, pra mostrar o caso de uso
     idx = min(7, len(leaves) - 1)
     proof = mmr_tree.inclusion_proof(idx)
     proof_ok = verify_mmr_v2_inclusion(
@@ -579,18 +802,32 @@ def main():
         mmr_root,
         proof["profile"],
     )
-    with open(os.path.join(out, "inclusion_proof.json"), "w", encoding="utf-8") as fh:
-        json.dump(
-            {"attempt": attempts[idx], "proof": proof, "mmr_root": mmr_root, "verifica": proof_ok},
-            fh,
-            ensure_ascii=False,
-            indent=2,
-        )
+    if not args.no_write:
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, "ovb.json"), "w", encoding="utf-8") as fh:
+            json.dump(ovb, fh, ensure_ascii=False, indent=2)
+        with open(os.path.join(out, "inclusion_proof.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "attempt": attempts[idx],
+                    "proof": proof,
+                    "mmr_root": mmr_root,
+                    "verifica": proof_ok,
+                },
+                fh,
+                ensure_ascii=False,
+                indent=2,
+            )
 
     print(
         f"banco de itens        : {len(bank)} "
         f"({sum(1 for i in bank if i['correto'])} corretos, "
         f"{sum(1 for i in bank if not i['correto'])} incorretos)"
+    )
+    print(f"politica              : {args.policy}")
+    print(
+        f"retention_methods     : {retention_summary['active_count']}/"
+        f"{retention_summary['total_count']} ({retention_summary['percent']}%)"
     )
     print(f"fingerprint do banco  : {bank_fp[:32]}...")
     print(f"tentativas            : {len(attempts)}")
@@ -598,6 +835,8 @@ def main():
     print(f"  erros (Reject)      : {report['rejects']}")
     print(f"    falso aprovado    : {cal['falsos_aprovados']}")
     print(f"    falso rejeitado   : {cal['falsos_rejeitados']}")
+    print(f"  Feynman Gate ok     : {retention_summary['feynman_passed']}")
+    print(f"  itens consolidados  : {retention_summary['consolidated_items']}")
     print()
     print("CALIBRACAO (a metrica do produto)")
     print(f"  confianca media     : {cal['mean_confidence']}")
@@ -619,7 +858,8 @@ def main():
         f"{'OK' if proof_ok else 'FALHOU'} "
         f"({len(proof['hashes'])} hashes, perfil {proof['profile']})"
     )
-    print(f"saida                 : {out}")
+    if not args.no_write:
+        print(f"saida                 : {out}")
     return ovb
 
 

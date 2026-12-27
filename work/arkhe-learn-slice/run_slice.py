@@ -33,11 +33,11 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import fuzz  # noqa: E402
 import grade  # noqa: E402
 import mutate  # noqa: E402
 
-from specs import SPECS  # noqa: E402
+import fuzz  # noqa: E402
+from specs import PARADOX_EXERCISES, SPECS  # noqa: E402
 
 MAX_LINES = 12
 MAX_WIDTH = 48
@@ -194,6 +194,51 @@ def fingerprint(exercises):
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def process_paradox_exercises(tmp, all_ex):
+    """Avalia deterministicamente os exercicios curados de paradoxo/tensao."""
+    by_spec = {s["id"]: s for s in SPECS}
+    added = 0
+    for item in PARADOX_EXERCISES:
+        spec = by_spec[item["spec"]]
+        base, _ = mutate.generate(spec["source"])
+        budget, _, base_outcome = grade.measure_budget(base, spec["entry"], spec["cases"], tmp)
+        if base_outcome != "passed":
+            continue
+        msrc = item["candidato"]
+        probe_cases = list(item["probe_cases"]) + list(spec["cases"])
+        outcome, res = grade.run_cases(msrc, spec["entry"], probe_cases, tmp, budget=budget)
+        if outcome not in ("failed", "budget_exceeded"):
+            continue
+        ce = grade.minimal_counterexample(probe_cases, res)
+        dl = mutate.diff_lines(base, msrc)
+        checks = {
+            "cabe_na_tela": fits_phone(msrc),
+            "diff_local": dl <= MAX_DIFF_LINES,
+            "contraexemplo_pequeno": ce is not None and ce["size"] <= MAX_INPUT_SIZE,
+        }
+        all_ex.append(
+            {
+                "spec": spec["id"],
+                "requirement": spec["requirement"],
+                "mutant_id": item["mutant_id"],
+                "erro_nomeado": item["erro_nomeado"],
+                "tensao": item["tensao"],
+                "tipo": item["tipo"],
+                "baseline": base,
+                "candidato": msrc,
+                "diff_linhas": dl,
+                "linhas": len(msrc.split("\n")),
+                "largura_max": max(len(line) for line in msrc.split("\n")),
+                "budget": budget,
+                "contraexemplo": ce,
+                "checks": checks,
+                "legivel": all(checks.values()),
+            }
+        )
+        added += 1
+    return added
+
+
 def main():
     tmp = grade.make_tmpdir()
     out_dir = os.path.join(HERE, "exercises")
@@ -202,6 +247,7 @@ def main():
         all_ex, summary = [], []
         for spec in SPECS:
             summary.append(process_spec(spec, tmp, all_ex))
+        paradox_count = process_paradox_exercises(tmp, all_ex)
 
         fp = fingerprint(all_ex)
         with open(os.path.join(out_dir, "exercises.json"), "w", encoding="utf-8") as fh:
@@ -260,6 +306,7 @@ def main():
         print(f"  'ache o bug'                 : {t['legible_bug']}")
         print(f"  'nunca termina'              : {t['legible_hang']}")
         print(f"  'spec fraca'                 : {t['legible_weak']}")
+        print(f"  'paradoxo / tensao'          : {paradox_count}")
         print(f"legiveis por spec              : {leg_tot / max(len(SPECS), 1):.1f}")
         print()
         print(

@@ -186,6 +186,13 @@ ADR_FILENAME_RE = re.compile(r"^ADR-(\d+)(?:-.+)?\.md$")
 ADR_SCOPED_ID_RE = re.compile(r"^`?([A-Z][A-Z0-9]*)-(\d+)`?$")
 ADR_MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)$")
 ADR_STATUS_LINE_RE = re.compile(r"^\s*(?:\*\*)?Status(?:\*\*)?\s*:\s*(.+?)\s*$", re.IGNORECASE)
+ADR_STRATEGIC_SCOPE_LINE_RE = re.compile(
+    r"^\s*(?:\*\*)?(?:strategic_scope|escopo[\s_-]+estrat[eé]gico)(?:\*\*)?\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+STRATEGIC_ADR_MIN_NUM = 32
+STRATEGIC_ADR_SCOPES = frozenset({"institutional"})
+GEOPOLITICAL_POWER_SECTION_LABEL = "Contexto Geopolítico, Histórico e de Sistemas de Poder"
 ADR_REVERSIBILITY_LINE_RE = re.compile(
     r"^\s*(?:\*\*)?(?:Reversibilidade|Reversibility)(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+?)\s*$",
     re.IGNORECASE,
@@ -359,6 +366,49 @@ def discover_adr_files(root=ROOT):
             if ADR_FILENAME_RE.match(name):
                 found.append((current / name).relative_to(root_resolved).as_posix())
     return sorted(found)
+
+
+def _extract_h2_headings(text):
+    """Extract lowercased H2 heading texts outside fenced code blocks."""
+    headings = []
+    in_fence = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        heading_match = MARKDOWN_HEADING_RE.match(raw_line)
+        if heading_match and len(heading_match.group(1)) == 2:
+            headings.append(heading_match.group(2).strip().lower())
+    return headings
+
+
+def _has_geopolitical_power_section(headings):
+    """Return True if H2 headings include the mandatory geopolitical/power-systems section."""
+    return any(
+        ("geopolítico" in heading or "geopolitico" in heading) and "sistemas de poder" in heading
+        for heading in headings
+    )
+
+
+def _has_institutional_strategic_scope(text):
+    """Return True if an ADR declares strategic_scope: institutional outside code fences."""
+    in_fence = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        scope_match = ADR_STRATEGIC_SCOPE_LINE_RE.match(raw_line)
+        if scope_match:
+            raw_scopes = re.split(r"[\s,;]+", scope_match.group(1).strip().strip("*_`"))
+            if any(token.lower() in STRATEGIC_ADR_SCOPES for token in raw_scopes if token):
+                return True
+    return False
 
 
 def extract_adr_frontmatter(text):
@@ -729,7 +779,7 @@ def _validate_adr_frontmatter(rel_path, text, schema):
     return [f"adr_catalog: {rel_path} frontmatter schema violation: {err}" for err in violations]
 
 
-def _validate_new_adr_document(rel_path, text):
+def _validate_new_adr_document(rel_path, text, adr_num=None):
     """Validate mandatory Status/Reversibilidade headers and MADR sections on non-legacy ADR documents."""
     errors = []
     _frontmatter_raw, body_text, _extract_err = extract_adr_frontmatter(text)
@@ -778,6 +828,15 @@ def _validate_new_adr_document(rel_path, text):
     for label, keywords in REQUIRED_ADR_SECTION_MATCHERS:
         if not any(any(kw in heading for kw in keywords) for heading in headings):
             errors.append(f"adr_catalog: {rel_path} missing mandatory section '## {label}'")
+
+    requires_geopolitical = (
+        adr_num is not None and adr_num >= STRATEGIC_ADR_MIN_NUM
+    ) or _has_institutional_strategic_scope(text)
+    if requires_geopolitical and not _has_geopolitical_power_section(headings):
+        errors.append(
+            f"adr_catalog: {rel_path} missing mandatory strategic section "
+            f"'## {GEOPOLITICAL_POWER_SECTION_LABEL}'"
+        )
     return errors
 
 
@@ -795,6 +854,13 @@ def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS, schema_path=N
 
     if not template_path.is_file():
         errors.append(f"adr_catalog: missing standard template {ADR_TEMPLATE_REL_PATH}")
+    else:
+        template_headings = _extract_h2_headings(template_path.read_text(encoding="utf-8"))
+        if not _has_geopolitical_power_section(template_headings):
+            errors.append(
+                f"adr_catalog: template {ADR_TEMPLATE_REL_PATH} missing mandatory section "
+                f"'## {GEOPOLITICAL_POWER_SECTION_LABEL}'"
+            )
 
     if not catalog_path.is_file():
         errors.append(f"adr_catalog: missing master catalog {ADR_CATALOG_REL_PATH}")
@@ -961,7 +1027,7 @@ def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS, schema_path=N
         if rel_path not in legacy_exempt or requires_frontmatter:
             text = (root_resolved / rel_path).read_text(encoding="utf-8")
             if rel_path not in legacy_exempt:
-                errors.extend(_validate_new_adr_document(rel_path, text))
+                errors.extend(_validate_new_adr_document(rel_path, text, adr_num=file_num))
             if requires_frontmatter and decision_schema is not None:
                 errors.extend(_validate_adr_frontmatter(rel_path, text, decision_schema))
 
