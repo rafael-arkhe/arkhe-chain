@@ -25,6 +25,7 @@ import {
   resetFormFileInput,
   resolveApiErrorMessage,
   resolveCredentialsTab,
+  resolveHomeDashboardState,
   resolveShellStatusBannerState,
   resolveTotpSectionState,
   shouldSubmitAssistantShortcut,
@@ -4816,6 +4817,117 @@ test('DocumentDetail exibe aviso de erro com retry inline quando query native-dr
     docDetailSrc,
     /\{native\.isError\s*\|\|\s*\(native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\)\s*\?\s*\(\s*<section\s+className="panel">[\s\S]*?<h2>Registro da versão no kernel<\/h2>[\s\S]*?<QueryPanelState[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?errorMessage="Não foi possível consultar o registro nativo desta versão no kernel\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?<\/QueryPanelState>[\s\S]*?<\/section>\s*\)\s*:\s*null\}/,
     'DocumentDetail deve exibir estado de erro com retry inline via QueryPanelState quando native.isError for verdadeiro e preservar fallback null quando native.data?.configured for falso',
+  );
+});
+
+test('home dashboard error suppresses false empty states and pending Rekor status', () => {
+  // 1. Contrato puro resolveHomeDashboardState: máquina fechada loading | error | ready
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: true,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    'loading',
+    'isPending=true sem data e sem erro deve resolver loading',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: true,
+      error: new Error('Falha 503'),
+      data: undefined,
+    }),
+    'error',
+    'isError=true deve resolver error',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: new Error('Erro de rede'),
+      data: undefined,
+    }),
+    'error',
+    'Boolean(error) verdadeiro deve resolver error mesmo se isError for falso',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: true,
+      error: new Error('Falha ao atualizar'),
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    'error',
+    'erro em refetch com data anterior deve permanecer fail-closed em error',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    'loading',
+    'ausência de data sem erro não deve resolver ready',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    'ready',
+    'data validado sem erro deve resolver ready',
+  );
+
+  // 2. Consumidor apps/arkhe-intra/app/page.tsx: guarda explícita nos 3 painéis
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+
+  assert.match(
+    homeSrc,
+    /import\s*\{[^}]*\bresolveHomeDashboardState\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/page.tsx deve importar resolveHomeDashboardState de @/lib/client',
+  );
+  assert.match(
+    homeSrc,
+    /const\s+dashboardState\s*=\s*resolveHomeDashboardState\(\s*dashboard\s*\)/,
+    'app/page.tsx deve derivar dashboardState via resolveHomeDashboardState(dashboard)',
+  );
+
+  // Sem o ternário aberto que exibe "Pendente" em loading/error
+  assert.equal(
+    homeSrc.includes("data?.rekorConfigured ? 'Configurada' : 'Pendente'"),
+    false,
+    'app/page.tsx não deve usar o ternário aberto data?.rekorConfigured ? Configurada : Pendente fora de dashboardState === ready',
+  );
+
+  // Painel Documentos & diretrizes: loading -> LoadingCards, error -> QueryPanelState, ready -> documentos ou COMECE POR UMA MINUTA
+  assert.match(
+    homeSrc,
+    /Documentos &amp; diretrizes[\s\S]*?dashboardState === 'loading'\s*\?\s*[\s\S]*?<LoadingCards\s*\/>[\s\S]*?dashboardState === 'error'\s*\?\s*[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError[\s\S]*?error=\{dashboard\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}[\s\S]*?\/>[\s\S]*?COMECE POR UMA MINUTA/,
+    'Documentos & diretrizes deve renderizar QueryPanelState no ramo dashboardState === error e suprimir COMECE POR UMA MINUTA',
+  );
+
+  // Painel Minhas tarefas: loading -> status, error -> QueryPanelState, ready -> tarefas ou Você está em dia
+  assert.match(
+    homeSrc,
+    /Minhas tarefas[\s\S]*?dashboardState === 'loading'\s*\?\s*[\s\S]*?Consultando suas tarefas…[\s\S]*?dashboardState === 'error'\s*\?\s*[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError[\s\S]*?error=\{dashboard\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}[\s\S]*?\/>[\s\S]*?Você está em dia/,
+    'Minhas tarefas deve renderizar QueryPanelState no ramo dashboardState === error e suprimir Você está em dia',
+  );
+
+  // Camada fiduciária: Âncora Rekor exibe – em loading, Indisponível em error e Configurada/Pendente apenas em ready
+  assert.match(
+    homeSrc,
+    /dashboardState === 'ready'\s*&&\s*data[\s\S]*?data\.rekorConfigured[\s\S]*?'Configurada'[\s\S]*?'Pendente'[\s\S]*?dashboardState === 'error'[\s\S]*?'Indisponível'[\s\S]*?'–'/,
+    'Âncora Rekor deve exibir – em loading, Indisponível em error e Configurada/Pendente somente quando dashboardState === ready',
+  );
+  assert.match(
+    homeSrc,
+    /<dt>Âncora Rekor<\/dt>\s*<dd>\{rekorStatusLabel\}<\/dd>/,
+    'Camada fiduciária deve renderizar rekorStatusLabel fechado em <dt>Âncora Rekor</dt>',
   );
 });
 
