@@ -563,6 +563,11 @@ def sync_parent_dir(path: str) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     dfd = os.open(parent, os.O_RDONLY)
     try:
+        if sys.platform == "darwin":
+            fullfsync = getattr(fcntl, "F_FULLFSYNC", None)
+            if fullfsync is not None:
+                fcntl.fcntl(dfd, fullfsync)
+                return
         os.fsync(dfd)
     finally:
         os.close(dfd)

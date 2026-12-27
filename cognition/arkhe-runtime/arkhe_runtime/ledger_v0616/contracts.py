@@ -789,7 +789,27 @@ def assert_disjoint_directories(
     Nota de escopo (V617-I13): esta verificação comprova apenas `DIRECTORY_PATH_DISJOINTNESS`;
     não reivindica independência de volume (`st_dev`) nem de domínio físico de falha.
     """
-    raise NotImplementedError("assert_disjoint_directories será implementado no commit seguinte")
+    if (
+        not isinstance(dir_a, str)
+        or not dir_a.strip()
+        or "\x00" in dir_a
+        or not isinstance(dir_b, str)
+        or not dir_b.strip()
+        or "\x00" in dir_b
+    ):
+        raise IntegrityError(
+            f"{WITNESS_DIRECTORY_NOT_DISJOINT} ({label_a}={dir_a!r}, {label_b}={dir_b!r})"
+        )
+    ca = os.path.normcase(os.path.realpath(os.path.abspath(dir_a)))
+    cb = os.path.normcase(os.path.realpath(os.path.abspath(dir_b)))
+    try:
+        common = os.path.commonpath([ca, cb])
+    except ValueError:
+        return  # Unidades distintas no Windows -> diretórios disjuntos
+    if common == ca or common == cb:
+        raise IntegrityError(
+            f"{WITNESS_DIRECTORY_NOT_DISJOINT} ({label_a}={dir_a} sobrepõe {label_b}={dir_b})"
+        )
 
 
 # ---------------------------------------------------------------------------
