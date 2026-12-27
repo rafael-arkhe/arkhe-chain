@@ -59,6 +59,7 @@ from arkhe_runtime.ledger_v0616.contracts import (
     IntegrityError,
     NCA001GateStatus,
     NCA001SignedGateReport,
+    V0617ManifestFailureReason,
     classify_quarantined_superseded_variant_v0617,
     validate_approval_op_v0617,
     validate_recovery_op_v0617,
@@ -594,12 +595,12 @@ def _run_t114(work: Path) -> AdversarialExecutionResult:
 
     # Adulteração de conteúdo após manifesto falha fechado
     art.write_text('{"ok":false}\n', encoding="utf-8")
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_HASH_MISMATCH"):
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.DIGEST_MISMATCH.value):
         verify_v0617_sha256_manifest(str(ev_dir))
 
     # Path traversal no manifesto falha fechado
     write_atomic_replace(mf_path, f"{'a' * 64}  ../escape.txt\n".encode())
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_PARENT_TRAVERSAL"):
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.PATH_TRAVERSAL.value):
         verify_v0617_sha256_manifest(str(ev_dir))
 
     # Promoção restrita bloqueada quando qualquer gate != PASS

@@ -245,6 +245,25 @@ CLAUSE_PATTERNS = {
         re.MULTILINE,
     ),
 }
+LEADERSHIP_HEADING = "## Liderança Epistêmica & Post-mortem sem Culpa"
+LEADERSHIP_CLAUSE_PATTERNS = {
+    "fato_vs_hipotese": re.compile(
+        r"^-\s+\*\*Separação fato vs\. hipótese:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "dissenso_produtivo": re.compile(
+        r"^-\s+\*\*Registro de dissenso produtivo e alternativa minoritária:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "dono_mitigacao_risco_residual": re.compile(
+        r"^-\s+\*\*Dono de mitigação e risco residual explícito:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "gatilho_escalonamento": re.compile(
+        r"^-\s+\*\*Gatilho de escalonamento:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+}
 
 from specs import SPECS  # noqa: E402
 
@@ -301,6 +320,28 @@ def validate_curriculum_rubric(text: str) -> list[str]:
                         f"Módulo {mod_id}: Checkpoint Feynman deve exigir contraexemplo concreto"
                     )
 
+    return errors
+
+
+def validate_epistemic_leadership_protocol(text: str) -> list[str]:
+    """Valida a seção de Liderança Epistêmica & Post-mortem sem Culpa e suas 4 cláusulas."""
+    errors: list[str] = []
+    heading_match = re.search(
+        rf"^{re.escape(LEADERSHIP_HEADING)}\s*$",
+        text,
+        flags=re.MULTILINE,
+    )
+    if heading_match is None:
+        return [f"seção '{LEADERSHIP_HEADING}' ausente em AI-CURRICULUM-SDE.md"]
+
+    after = text[heading_match.end() :]
+    next_heading = re.search(r"^##\s+", after, flags=re.MULTILINE)
+    section_body = after[: next_heading.start()] if next_heading else after
+
+    for clause_name, pattern in LEADERSHIP_CLAUSE_PATTERNS.items():
+        clause_match = pattern.search(section_body)
+        if not clause_match or len(clause_match.group(1).strip()) < 20:
+            errors.append(f"Liderança Epistêmica: cláusula '{clause_name}' ausente ou insuficiente")
     return errors
 
 
@@ -1046,6 +1087,164 @@ class TestAttestProgress(unittest.TestCase):
 
     def test_curriculum_rubric_passes(self):
         test_curriculum_rubric()
+
+
+class TestDomainCoverage(unittest.TestCase):
+    """Testes consumidores para cobertura 100% dos 3 tópicos restantes do domínio."""
+
+    def test_memorization_cues_cover_all_named_errors(self):
+        exercises_path = os.path.join(HERE, "exercises", "exercises.json")
+        bank, _ = A.build_bank(exercises_path)
+        errors = S.validate_bank_memorization_cues(bank)
+        self.assertEqual(errors, [], f"erros de cobertura de MemorizationCue no banco: {errors}")
+
+        with open(exercises_path, encoding="utf-8") as fh:
+            raw_items = json.load(fh)["exercicios"]
+        raw_errors = S.validate_bank_memorization_cues(raw_items)
+        self.assertEqual(
+            raw_errors, [], f"erros de cobertura de MemorizationCue no exercises.json: {raw_errors}"
+        )
+
+        sched = S.SpacedRepetitionScheduler(bank)
+        named_items = [item for item in bank if item.get("erro_nomeado")]
+        self.assertGreater(len(named_items), 0)
+        for item in named_items:
+            cue = sched.get_cue_for_item(item["item_id"])
+            self.assertIsInstance(cue, S.MemorizationCue)
+            self.assertGreaterEqual(len(cue.chunk_cue.strip()), 8)
+            self.assertGreaterEqual(len(cue.invariant.strip()), 8)
+            self.assertGreaterEqual(len(cue.minimal_counterexample.strip()), 8)
+
+        # Caso negativo (fail-closed): erro_nomeado sem cue deve falhar a validação.
+        unmapped = [{"item_id": "item-unmapped", "erro_nomeado": "classe_inedita_sem_cue: exemplo"}]
+        self.assertTrue(
+            S.validate_bank_memorization_cues(unmapped),
+            "validador deve falhar quando erro_nomeado não possui MemorizationCue",
+        )
+
+    def test_curiosity_anomaly_hook_triggers_on_paradox_false_approval(self):
+        bank = [
+            {
+                "item_id": "item-paradox",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n < lo:\n"
+                    "        return 0\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "paradoxo_tensao",
+                "erro_nomeado": (
+                    "paradoxo de atalho: piso fixo 0 passa na spec com lo=0 mas viola lo deslocado"
+                ),
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-spec-fraca",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n < lo:\n"
+                    "        return 0\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "spec_fraca",
+                "erro_nomeado": "retorno fixo: devolve sempre 0",
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-bug-comum",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n > lo:\n"
+                    "        return lo\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "ache_o_bug",
+                "erro_nomeado": "comparacao invertida: < virou >",
+                "budget": 2000,
+            },
+        ]
+        sched = S.SpacedRepetitionScheduler(bank)
+        self.assertTrue(sched.can_close_review())
+
+        # falso_aprovado em ache_o_bug não abre hipótese de anomalia.
+        sched.record_outcome(
+            "item-bug-comum", step=0, acertou=False, reject_reason="falso_aprovado"
+        )
+        self.assertNotIn("item-bug-comum", sched.open_hypotheses)
+        self.assertTrue(sched.can_close_review())
+
+        # falso_aprovado em paradoxo_tensao abre hipótese e bloqueia encerramento da revisão.
+        sched.record_outcome("item-paradox", step=1, acertou=False, reject_reason="falso_aprovado")
+        self.assertIn("item-paradox", sched.open_hypotheses)
+        prompt = sched.open_hypotheses["item-paradox"]
+        self.assertIsInstance(prompt, S.CuriosityAnomalyPrompt)
+        self.assertFalse(prompt.resolved)
+        self.assertFalse(sched.can_close_review("item-paradox"))
+        self.assertFalse(sched.can_close_review())
+
+        # falso_aprovado em spec_fraca também abre hipótese.
+        sched.record_outcome(
+            "item-spec-fraca", step=2, acertou=False, reject_reason="falso_aprovado"
+        )
+        self.assertIn("item-spec-fraca", sched.open_hypotheses)
+        self.assertEqual(len(sched.pending_hypotheses()), 2)
+
+        # Fail-closed: tentar encerrar sem pergunta falsificável ou sem experimento mínimo falha.
+        with self.assertRaises(ValueError):
+            sched.resolve_hypothesis("item-paradox", "sem interrogacao", "testar clamp(1, 2, 5)")
+        with self.assertRaises(ValueError):
+            sched.resolve_hypothesis("item-paradox", "Por que lo != 0 quebra return 0?", "curto")
+        self.assertFalse(sched.can_close_review("item-paradox"))
+
+        # Resolução válida desbloqueia cada hipótese e permite encerrar a revisão.
+        resolved_p = sched.resolve_hypothesis(
+            "item-paradox",
+            "Se lo > 0 e n < lo, retornar 0 viola n in [lo, hi]?",
+            "Executar clamp(1, 2, 5) e comparar saída observada (0) com esperada (2).",
+        )
+        self.assertTrue(resolved_p.resolved)
+        self.assertTrue(resolved_p.is_complete())
+        self.assertTrue(sched.can_close_review("item-paradox"))
+        self.assertFalse(sched.can_close_review())
+
+        sched.resolve_hypothesis(
+            "item-spec-fraca",
+            "Qual caso ausente na spec permite sobreviver return 0?",
+            "Adicionar caso clamp(-1, 4, 4) -> 4 e verificar refutação imediata.",
+        )
+        self.assertTrue(sched.can_close_review())
+        self.assertEqual(sched.pending_hypotheses(), [])
+
+    def test_curriculum_includes_epistemic_leadership_protocol(self):
+        text = CURRICULUM_PATH.read_text(encoding="utf-8")
+        errors = validate_epistemic_leadership_protocol(text)
+        self.assertEqual(errors, [], f"protocolo de Liderança Epistêmica inválido: {errors}")
+
+        # Casos negativos (fail-closed): remover a seção ou qualquer uma das 4 cláusulas deve falhar.
+        without_section = text.replace(LEADERSHIP_HEADING, "## Seção Removida")
+        self.assertTrue(
+            validate_epistemic_leadership_protocol(without_section),
+            "validador deve falhar ao remover a seção de Liderança Epistêmica",
+        )
+
+        for clause_name, pattern in LEADERSHIP_CLAUSE_PATTERNS.items():
+            mutated = pattern.sub("", text, count=1)
+            self.assertTrue(
+                validate_epistemic_leadership_protocol(mutated),
+                f"validador deve falhar ao remover a cláusula '{clause_name}'",
+            )
 
 
 if __name__ == "__main__":

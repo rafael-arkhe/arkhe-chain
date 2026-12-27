@@ -1,9 +1,11 @@
 'use client';
-import { useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Info, Search, ShieldAlert } from 'lucide-react';
+import { Info, ShieldAlert } from 'lucide-react';
 import { api, buildRecoveryLink, formatUiError, signLocally } from '@/lib/client';
 import { CopyButton, Empty, Notice, QueryPanelState } from './ui';
+import { SearchFilterField } from './search-filter-field';
 import { SlideOverDialog } from './slide-over-dialog';
 import {
   PemKeyFileInput,
@@ -11,6 +13,16 @@ import {
   type PemKeyFileInputHandle,
 } from './pem-key-file-input';
 import { resolveDefaultAccountAction } from '@/lib/governance-action';
+import {
+  DEFAULT_ACCOUNT_DIRECTORY_FILTERS,
+  filterDirectoryAccounts,
+  indexRecoveryRequestsByAccount,
+  parseAccountDirectoryFilters,
+  serializeAccountDirectoryFilters,
+  type AccountDirectoryFilters,
+  type AccountDirectoryRoleFilter,
+  type AccountDirectoryStatusFilter,
+} from '@/lib/account-directory-filters.mjs';
 
 type Account = {
   id: string;
@@ -61,11 +73,19 @@ function shortFingerprint(value: string) {
 
 export function AccountManagement({ onReinviteRoleChange }: AccountManagementProps) {
   const client = useQueryClient();
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
   const overview = useQuery({
     queryKey: ['accounts'],
     queryFn: () => api<{ accounts: Account[]; recoveryRequests: Recovery[] }>('accounts'),
   });
-  const [search, setSearch] = useState('');
+  const [filters, setFilters] = useState<AccountDirectoryFilters>(() =>
+    parseAccountDirectoryFilters(searchParams),
+  );
+  const latestFiltersRef = useRef<AccountDirectoryFilters>(filters);
+  latestFiltersRef.current = filters;
+  const prevSearchParamsKeyRef = useRef<string>(searchParams.toString());
   const [selected, setSelected] = useState('');
   const [action, setAction] = useState<'revoke' | 'issue-recovery' | 'approve-recovery'>('revoke');
   const [requestId, setRequestId] = useState('');
@@ -77,30 +97,58 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
   const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const ownerKeyInputRef = useRef<PemKeyFileInputHandle | null>(null);
 
+  useEffect(() => {
+    const currentKey = searchParams.toString();
+    if (currentKey === prevSearchParamsKeyRef.current) return;
+    prevSearchParamsKeyRef.current = currentKey;
+    const parsed = parseAccountDirectoryFilters(searchParams);
+    setFilters(prev => {
+      if (
+        prev.q.trim() === parsed.q &&
+        prev.status === parsed.status &&
+        prev.role === parsed.role
+      ) {
+        return prev;
+      }
+      latestFiltersRef.current = parsed;
+      return parsed;
+    });
+  }, [searchParams]);
+
+  function updateFilters(
+    updater: AccountDirectoryFilters | ((prev: AccountDirectoryFilters) => AccountDirectoryFilters),
+  ) {
+    const next = typeof updater === 'function' ? updater(latestFiltersRef.current) : updater;
+    latestFiltersRef.current = next;
+    setFilters(next);
+    const nextParams = serializeAccountDirectoryFilters(next, searchParams);
+    const nextQuery = nextParams.toString();
+    if (nextQuery === searchParams.toString()) return;
+    const targetPath = pathname || '/credenciais';
+    router.replace(nextQuery ? `${targetPath}?${nextQuery}` : targetPath, { scroll: false });
+  }
+
+  function clearFilters() {
+    updateFilters({ ...DEFAULT_ACCOUNT_DIRECTORY_FILTERS });
+  }
+
   const allAccounts = overview.data?.accounts ?? [];
-  const normalizedQuery = search.trim().toLocaleLowerCase('pt-BR');
-  const filteredAccounts = normalizedQuery
-    ? allAccounts.filter(account =>
-        [
-          account.name,
-          account.email,
-          account.role,
-          roleLabel(account.role),
-          account.status === 'revoked' ? 'revogada' : 'ativa',
-          account.fingerprint,
-          shortFingerprint(account.fingerprint),
-        ]
-          .join(' ')
-          .toLocaleLowerCase('pt-BR')
-          .includes(normalizedQuery),
-      )
-    : allAccounts;
+  const hasActiveFilters = Boolean(
+    filters.q.trim() || filters.status !== 'all' || filters.role !== 'all',
+  );
+  const filteredAccounts = useMemo(
+    () => filterDirectoryAccounts(allAccounts, filters),
+    [allAccounts, filters],
+  );
+  const recoveryRequestsByAccount = useMemo(
+    () => indexRecoveryRequestsByAccount(overview.data?.recoveryRequests),
+    [overview.data?.recoveryRequests],
+  );
 
   const target = allAccounts.find(account => account.id === selected && account.role !== 'owner');
-  const requests =
-    overview.data?.recoveryRequests.filter(
-      request => request.targetId === selected && request.revision === target?.revision,
-    ) || [];
+  const requests = target
+    ? (recoveryRequestsByAccount.get(`${target.id}:${target.revision}`) ?? [])
+    : [];
   const request = requests.find(item => item.id === requestId);
 
   function closeActionDrawer() {
@@ -155,16 +203,69 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
             {filteredAccounts.length}
           </span>
         </div>
-        <label className="filter directory-search">
-          <Search size={16} aria-hidden="true" />
-          <input
-            type="search"
-            aria-label="Filtrar diretório da equipe"
+      </div>
+
+      <div className="api-keys-toolbar" role="search" aria-label="Filtrar diretório da equipe">
+        <div className="api-keys-toolbar-controls">
+          <SearchFilterField
+            id="directory-search"
+            name="dirQ"
+            className="directory-search"
+            value={filters.q}
+            onChange={q => updateFilters(prev => ({ ...prev, q }))}
+            ariaLabel="Filtrar diretório da equipe"
             placeholder="Filtrar por nome, e-mail ou chave…"
-            value={search}
-            onChange={event => setSearch(event.target.value)}
+            clearLabel="Limpar busca"
+            searchIconSize={16}
+            clearIconSize={15}
           />
-        </label>
+          <label className="api-keys-filter-field">
+            <span className="api-keys-filter-label">Status</span>
+            <select
+              name="dirStatus"
+              aria-label="Filtrar por status"
+              value={filters.status}
+              onChange={event =>
+                updateFilters(prev => ({
+                  ...prev,
+                  status: event.target.value as AccountDirectoryStatusFilter,
+                }))
+              }
+            >
+              <option value="all">Todos</option>
+              <option value="active">Ativa</option>
+              <option value="revoked">Revogada</option>
+            </select>
+          </label>
+          <label className="api-keys-filter-field">
+            <span className="api-keys-filter-label">Papel</span>
+            <select
+              name="dirRole"
+              aria-label="Filtrar por papel"
+              value={filters.role}
+              onChange={event =>
+                updateFilters(prev => ({
+                  ...prev,
+                  role: event.target.value as AccountDirectoryRoleFilter,
+                }))
+              }
+            >
+              <option value="all">Todos</option>
+              <option value="owner">Governança</option>
+              <option value="reviewer">Revisão</option>
+              <option value="author">Autoria</option>
+            </select>
+          </label>
+          {hasActiveFilters ? (
+            <button
+              type="button"
+              className="button secondary"
+              onClick={clearFilters}
+            >
+              Limpar filtros
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {error ? <Notice error>{error}</Notice> : null}
@@ -196,9 +297,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                 const isRevoked = account.status === 'revoked';
                 const isSelected = selected === account.id;
                 const accountRecoveryRequests =
-                  overview.data?.recoveryRequests.filter(
-                    item => item.targetId === account.id && item.revision === account.revision,
-                  ) || [];
+                  recoveryRequestsByAccount.get(`${account.id}:${account.revision}`) ?? [];
                 return (
                   <tr key={account.id} className={isSelected ? 'is-selected' : undefined}>
                     <td>
@@ -296,17 +395,17 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
         <div className="directory-state">
           <Empty title="Nenhuma conta encontrada">
             <p>
-              {search
-                ? 'Ajuste o termo de busca por nome, e-mail, papel ou fingerprint.'
+              {hasActiveFilters
+                ? 'Ajuste a busca, o status ou o papel selecionado para visualizar outras contas.'
                 : 'As contas cadastradas no espaço de trabalho aparecerão aqui.'}
             </p>
-            {search ? (
+            {hasActiveFilters ? (
               <button
                 type="button"
                 className="button secondary"
-                onClick={() => setSearch('')}
+                onClick={clearFilters}
               >
-                Limpar filtro
+                Limpar filtros
               </button>
             ) : null}
           </Empty>

@@ -25,9 +25,9 @@
     },
     "confidence_p": {
       "type": "number",
-      "minimum": 0.0,
-      "maximum": 1.0,
-      "description": "Probabilidade subjetiva calibrada de sucesso da decisão no intervalo [0.0, 1.0]."
+      "minimum": 0.01,
+      "maximum": 0.99,
+      "description": "Probabilidade subjetiva calibrada de sucesso da decisão no intervalo [0.01, 0.99] (regra de Cromwell)."
     },
     "premortem_failure_modes": {
       "type": "array",

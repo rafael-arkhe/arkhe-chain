@@ -4,7 +4,7 @@
 
 ## Conteúdo do Template Canônico (`templates/rust-crate`)
 
-- `Cargo.toml`: manifesto mínimo herdando `version`, `edition` e `license` do workspace raiz (sem `[workspace]` próprio), declarando metadados `[package.metadata.arkhe]` (`owner_repo`, `layer`, `registry_section`) e `proptest.workspace = true` em `[dev-dependencies]`, mantendo `cargo-fuzz` opcional (`enable_fuzz` em `cargo-generate.toml`).
+- `Cargo.toml.liquid` (renderizado para `Cargo.toml` pelo `cargo-generate`): manifesto mínimo herdando `version`, `edition` e `license` do workspace raiz (sem `[workspace]` próprio), declarando metadados `[package.metadata.arkhe]` (`owner_repo`, `layer`, `registry_section`) e `proptest.workspace = true` em `[dev-dependencies]`, mantendo `cargo-fuzz` opcional (`enable_fuzz` em `cargo-generate.toml`).
 - `src/lib.rs`: verificação básica (`healthcheck`), diretrizes de API Rust (`#![deny(missing_docs, missing_debug_implementations)]`, `#[non_exhaustive]` em `ServiceError`, `ServiceRequest` e `ServiceResponse`) e contrato inicial *fail-closed* com testes unitários.
 - `tests/contract.rs`: teste de integração consumidor com `proptest!` que falha se a invariante *fail-closed* do contrato for removida ou enfraquecida.
 - `hooks/post-gen.rhai`: registra automaticamente o crate em `Cargo.toml` e `architecture-registry.toml` via `scripts/scaffold_register.py`.

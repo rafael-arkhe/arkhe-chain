@@ -399,6 +399,33 @@ fn push_bool(buf: &mut Vec<u8>, b: bool) {
     buf.push(u8::from(b));
 }
 
+fn push_opt_f64(buf: &mut Vec<u8>, value: Option<f64>) {
+    match value {
+        Some(v) => {
+            buf.push(1);
+            let bits = if v == 0.0 {
+                0.0f64.to_bits()
+            } else if v.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                v.to_bits()
+            };
+            push_u64(buf, bits);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn push_opt_str(buf: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            buf.push(1);
+            push_str(buf, s);
+        }
+        None => buf.push(0),
+    }
+}
+
 fn push_logical_clock(buf: &mut Vec<u8>, clock: Option<&LogicalClock>) {
     match clock {
         Some(c) => {
@@ -546,6 +573,8 @@ pub fn canonical_work_intent_digest(msg: &WorkIntent) -> [u8; 32] {
     push_i64(&mut buf, msg.claimed_created_at);
     push_str(&mut buf, &msg.prompt);
     push_logical_clock(&mut buf, msg.logical_clock.as_ref());
+    push_opt_f64(&mut buf, msg.phi_c);
+    push_opt_str(&mut buf, msg.declared_effect.as_deref());
     blake3_domain(DOMAIN_WORK_INTENT, &buf)
 }
 
@@ -2000,10 +2029,26 @@ mod tests {
                     counter: 1,
                 }],
             }),
+            phi_c: Some(0.85),
+            declared_effect: Some("prepare_release".into()),
         };
         let digest = sign_work_intent(&mut intent, &key);
         let verified = verify_work_intent(&intent, &key.verifying_key()).unwrap();
         assert_eq!(digest, verified);
+
+        // Tampering with constitutional signals fails closed.
+        let mut tampered_phi = intent.clone();
+        tampered_phi.phi_c = Some(0.95);
+        assert!(matches!(
+            verify_work_intent(&tampered_phi, &key.verifying_key()),
+            Err(ContractError::DigestMismatch { .. })
+        ));
+        let mut tampered_effect = intent.clone();
+        tampered_effect.declared_effect = Some("bypass_constitution".into());
+        assert!(matches!(
+            verify_work_intent(&tampered_effect, &key.verifying_key()),
+            Err(ContractError::DigestMismatch { .. })
+        ));
 
         // Tampering fails closed.
         let mut tampered = intent.clone();
@@ -2046,6 +2091,8 @@ mod tests {
                 lamport: 1,
                 vector: vec![],
             }),
+            phi_c: None,
+            declared_effect: None,
         };
         let d_intent = sign_work_intent(&mut intent, &k1);
 
@@ -2181,6 +2228,8 @@ mod tests {
                 lamport: 1,
                 vector: vec![],
             }),
+            phi_c: None,
+            declared_effect: None,
         };
         let d_intent = sign_work_intent(&mut intent, &throwaway);
         assert!(matches!(

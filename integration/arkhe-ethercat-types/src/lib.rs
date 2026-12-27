@@ -39,10 +39,11 @@ pub use kinematic_parity::{
 };
 pub use kinematics::{
     export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_mjcf,
-    export_humanoid_33dof_urdf, CollisionEnvelope, CollisionGeometry, HumanoidModelValidator,
-    InertiaTensor, InertialSpec, JointKinematicSpec, KinematicExportConfig, KinematicJointType,
-    KinematicModel33Dof, LinkSpec, ModelValidationError, CANONICAL_LINK_COUNT,
-    CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
+    export_humanoid_33dof_urdf, validate_kinematic_tree_acyclicity, CollisionEnvelope,
+    CollisionGeometry, HumanoidModelValidator, InertiaTensor, InertialSpec, JointKinematicSpec,
+    KinematicExportConfig, KinematicJointType, KinematicModel33Dof, KinematicParityInvariants,
+    LinkSpec, ModelValidationError, ParsedJointSpec, ParsedKinematicModel33Dof, ParsedLinkSpec,
+    CANONICAL_LINK_COUNT, CANONICAL_MODEL_NAME, CANONICAL_ROOT_LINK, LIMIT_PARITY_EPSILON,
 };
 pub use ring::{
     reconcile_domain_ring_cycle, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,
@@ -58,7 +59,7 @@ pub use sdo::{
 pub use sim_to_real::{
     ContainmentGateHook, ContainmentVetoVerdict, DeterministicSimClock, DomainPerturbationProfile,
     DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
-    PhysicsBackend33Dof, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
+    PassThroughContainmentGate, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
     SimClockMode, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
     SimStepOutput, SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock, CONTROL_BUDGET_P99_NS,
     DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, MAX_BUS_DELAY_CYCLES,

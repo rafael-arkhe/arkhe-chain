@@ -38,6 +38,7 @@ ANCHOR_SIGN_DOMAIN = "AACA-ANCHOR-REGISTRY-v0.6.16"
 APPROVAL_SIGN_DOMAIN = "AACA-RECOVERY-APPROVAL-v0.6.16"
 NCA001_REPORT_SIGN_DOMAIN = "AACA-NCA001-GATE-REPORT-v0.6.17"
 PLATFORM_ATTESTATION_SIGN_DOMAIN = "AACA-PLATFORM-LOCK-ATTESTATION-v0.6.17"
+ADVERSARIAL_ATTESTATION_DOMAIN_TAG = "ARKHE_LEDGER_V0617_ADVERSARIAL_RESULTS_V1"
 
 ANCHOR_SCHEMA = "aaca-anchor-registry-v0.6.16"
 MANIFEST_SCHEMA = "aaca-recovery-manifest-v0.6.16"
@@ -54,6 +55,7 @@ ROTATION_FAULT_POINTS: frozenset[str] = frozenset(
     }
 )
 PLATFORM_ATTESTATION_SCHEMA = "aaca-platform-lock-attestation-v0.6.17"
+ADVERSARIAL_ATTESTATION_SCHEMA = "aaca-adversarial-results-attestation-v0.6.17"
 PLATFORM_ATTESTATION_OS_NAMES: frozenset[str] = frozenset({"posix", "nt"})
 PLATFORM_ATTESTATION_KEYS: frozenset[str] = frozenset(
     {
@@ -70,7 +72,41 @@ PLATFORM_ATTESTATION_KEYS: frozenset[str] = frozenset(
         "signature_ed25519",
     }
 )
+ADVERSARIAL_ATTESTATION_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "policy_version",
+        "domain_tag",
+        "commit_sha",
+        "h173_h184_results",
+        "fault_matrix",
+        "signer_key_id",
+        "signer_role",
+        "signature_hex",
+    }
+)
 H173_H184_CHECK_IDS: tuple[str, ...] = tuple(f"H-{idx}" for idx in range(173, 185))
+CANONICAL_H173_H184_IDS: frozenset[str] = frozenset(H173_H184_CHECK_IDS)
+CANONICAL_FAULT_BOUNDARY_IDS: frozenset[str] = frozenset(
+    {
+        "recovery:AFTER_STARTED",
+        "recovery:AFTER_QUARANTINE_PUBLISHED",
+        "recovery:AFTER_RECOVERED_PUBLISHED",
+        "recovery:AFTER_MANIFEST_PUBLISHED",
+        "recovery:AFTER_PENDING_PUBLISHED",
+        "recovery:AFTER_ANCHOR_COMMITTED",
+        "approval:AFTER_APPROVAL_JOURNAL",
+        "approval:AFTER_APPROVAL_PUBLISHED",
+        "approval:AFTER_ANCHOR_APPROVED",
+        "approval:AFTER_MARKER_REMOVED",
+        "approval:BETWEEN_PUBLISH_AND_JOURNAL_UPDATE",
+        "tx:AFTER_TX_INTENT",
+        "tx:DURING_APPEND_PARTIAL_WRITE",
+        "tx:DURING_APPEND_FSYNC_ERROR",
+        "tx:AFTER_EVENT_APPENDED",
+        "tx:AFTER_ANCHOR_HEAD_UPDATED",
+    }
+)
 
 VALID_ROLES = frozenset(
     {
@@ -95,6 +131,7 @@ OPERATION_ROLES: dict[str, frozenset[str]] = {
     "SIGN_ANCHOR_REGISTRY": frozenset({"anchor_authority"}),
     "SIGN_NCA001_REPORT": frozenset({"m4_gate", "anchor_authority"}),
     "SIGN_PLATFORM_ATTESTATION": frozenset({"m4_gate", "anchor_authority"}),
+    "SIGN_ADVERSARIAL_RESULTS": frozenset({"m4_gate", "anchor_authority"}),
 }
 
 RETENTION_ENUM = frozenset({"REQUIRED", "NOT_RETAINED"})
@@ -527,6 +564,123 @@ class SignedPlatformAttestation:
             signer_principal_id=data["signer_principal_id"],
             signer_role=data["signer_role"],
             signature_ed25519=data["signature_ed25519"],
+            schema=data["schema"],
+            policy_version=data["policy_version"],
+        )
+
+
+@dataclass(frozen=True)
+class SignedAdversarialResultsAttestation:
+    """Contrato imutável e fechado de atestação Ed25519 dos resultados adversariais `v0.6.17`.
+
+    Substitui JSONs não assinados e contagens permissivas (`len(fault_matrix) >= 16`)
+    por um envelope criptográfico vinculado a `commit_sha`, `domain_tag` dedicado
+    (`ADVERSARIAL_ATTESTATION_DOMAIN_TAG`), conjunto exato `CANONICAL_H173_H184_IDS`
+    (12 checks) e conjunto fechado `CANONICAL_FAULT_BOUNDARY_IDS` (16 fronteiras reais
+    de persistência).
+    """
+
+    commit_sha: str
+    h173_h184_results: dict[str, bool]
+    fault_matrix: dict[str, FaultRecoveryStatus]
+    signer_key_id: str
+    signature_hex: str
+    signer_role: str = "m4_gate"
+    domain_tag: str = ADVERSARIAL_ATTESTATION_DOMAIN_TAG
+    schema: str = ADVERSARIAL_ATTESTATION_SCHEMA
+    policy_version: str = POLICY_VERSION
+
+    def __post_init__(self) -> None:
+        if self.schema != ADVERSARIAL_ATTESTATION_SCHEMA:
+            raise IntegrityError(f"INVALID_ADVERSARIAL_ATTESTATION_SCHEMA ({self.schema!r})")
+        if self.policy_version != POLICY_VERSION:
+            raise IntegrityError(
+                f"INVALID_ADVERSARIAL_ATTESTATION_POLICY ({self.policy_version!r})"
+            )
+        if self.domain_tag != ADVERSARIAL_ATTESTATION_DOMAIN_TAG:
+            raise IntegrityError(
+                f"INVALID_ADVERSARIAL_ATTESTATION_DOMAIN_TAG ({self.domain_tag!r})"
+            )
+        if not isinstance(self.commit_sha, str) or not _COMMIT_SHA_RE.match(self.commit_sha):
+            raise IntegrityError(
+                f"INVALID_ADVERSARIAL_ATTESTATION_COMMIT_SHA ({self.commit_sha!r})"
+            )
+        if (
+            not isinstance(self.h173_h184_results, dict)
+            or frozenset(self.h173_h184_results.keys()) != CANONICAL_H173_H184_IDS
+        ):
+            raise IntegrityError("ADVERSARIAL_ATTESTATION_H173_H184_INCOMPLETE_OR_EXTRA")
+        for check_id, passed in self.h173_h184_results.items():
+            if not isinstance(passed, bool):
+                raise IntegrityError(
+                    f"ADVERSARIAL_ATTESTATION_H173_H184_MUST_BE_BOOL ({check_id}={passed!r})"
+                )
+        if (
+            not isinstance(self.fault_matrix, dict)
+            or frozenset(self.fault_matrix.keys()) != CANONICAL_FAULT_BOUNDARY_IDS
+        ):
+            raise IntegrityError("ADVERSARIAL_ATTESTATION_FAULT_MATRIX_NON_CANONICAL")
+        for boundary, outcome in self.fault_matrix.items():
+            if not isinstance(outcome, FaultRecoveryStatus):
+                raise IntegrityError(
+                    f"ADVERSARIAL_ATTESTATION_INVALID_FAULT_OUTCOME ({boundary}={outcome!r})"
+                )
+        if not isinstance(self.signer_key_id, str) or not _SAFE_ID_RE.match(self.signer_key_id):
+            raise IntegrityError(
+                f"INVALID_ADVERSARIAL_ATTESTATION_SIGNER_KEY_ID ({self.signer_key_id!r})"
+            )
+        if not isinstance(self.signer_role, str) or self.signer_role not in VALID_ROLES:
+            raise IntegrityError(
+                f"INVALID_ADVERSARIAL_ATTESTATION_SIGNER_ROLE ({self.signer_role!r})"
+            )
+        if not isinstance(self.signature_hex, str) or not _HEX128_RE.match(self.signature_hex):
+            raise IntegrityError("INVALID_ADVERSARIAL_ATTESTATION_SIGNATURE_HEX")
+
+    def unsigned_payload_dict(self) -> dict[str, Any]:
+        """Retorna o payload canônico sem `signature_hex` submetido à assinatura Ed25519."""
+        return {
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "domain_tag": self.domain_tag,
+            "commit_sha": self.commit_sha,
+            "h173_h184_results": {c: self.h173_h184_results[c] for c in H173_H184_CHECK_IDS},
+            "fault_matrix": {k: self.fault_matrix[k].value for k in sorted(self.fault_matrix)},
+            "signer_key_id": self.signer_key_id,
+            "signer_role": self.signer_role,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a atestação adversarial assinada em dicionário JSON-compatível."""
+        payload = self.unsigned_payload_dict()
+        payload["signature_hex"] = self.signature_hex
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: object) -> SignedAdversarialResultsAttestation:
+        """Desserializa e valida em schema fechado uma `SignedAdversarialResultsAttestation`."""
+        if not isinstance(data, dict) or frozenset(data.keys()) != ADVERSARIAL_ATTESTATION_KEYS:
+            raise IntegrityError("INVALID_ADVERSARIAL_ATTESTATION_KEYS")
+        raw_faults = data["fault_matrix"]
+        if (
+            not isinstance(raw_faults, dict)
+            or frozenset(raw_faults.keys()) != CANONICAL_FAULT_BOUNDARY_IDS
+        ):
+            raise IntegrityError("ADVERSARIAL_ATTESTATION_FAULT_MATRIX_NON_CANONICAL")
+        parsed_faults: dict[str, FaultRecoveryStatus] = {}
+        for boundary, outcome_str in raw_faults.items():
+            if not isinstance(outcome_str, str) or outcome_str not in FAULT_RECOVERY_OUTCOMES:
+                raise IntegrityError(
+                    f"ADVERSARIAL_ATTESTATION_INVALID_FAULT_OUTCOME ({boundary}={outcome_str!r})"
+                )
+            parsed_faults[boundary] = FaultRecoveryStatus(outcome_str)
+        return cls(
+            commit_sha=data["commit_sha"],
+            h173_h184_results=data["h173_h184_results"],
+            fault_matrix=parsed_faults,
+            signer_key_id=data["signer_key_id"],
+            signature_hex=data["signature_hex"],
+            signer_role=data["signer_role"],
+            domain_tag=data["domain_tag"],
             schema=data["schema"],
             policy_version=data["policy_version"],
         )
@@ -980,6 +1134,18 @@ class AntiRollbackPolicy(str, Enum):
     LOCAL_DEV_ONLY_RESTRICTED = "LOCAL_DEV_ONLY_RESTRICTED"
 
 
+class V0617ManifestFailureReason(str, Enum):
+    """Razões canônicas de falha fail-closed na verificação de `MANIFEST.sha256` (M1–M24 / G11)."""
+
+    PATH_TRAVERSAL = "PATH_TRAVERSAL"
+    SYMLINK_REJECTED = "SYMLINK_REJECTED"
+    INVALID_SHA256_FORMAT = "INVALID_SHA256_FORMAT"
+    DUPLICATE_ENTRY = "DUPLICATE_ENTRY"
+    UNMANIFESTED_EXTRA_FILE = "UNMANIFESTED_EXTRA_FILE"
+    MISSING_FILE = "MISSING_FILE"
+    DIGEST_MISMATCH = "DIGEST_MISMATCH"
+
+
 @runtime_checkable
 class MonotonicEpochWitnessProtocol(Protocol):
     """Contrato de testemunha monotônica externa anti-rollback para `registry_epoch`."""
@@ -1333,6 +1499,9 @@ class V0617ManifestVerificationResult:
 
 
 __all__ = [
+    "ADVERSARIAL_ATTESTATION_DOMAIN_TAG",
+    "ADVERSARIAL_ATTESTATION_KEYS",
+    "ADVERSARIAL_ATTESTATION_SCHEMA",
     "ANCHOR_DEPLOYMENT_SCOPE",
     "ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY",
     "ANCHOR_SCHEMA",
@@ -1352,6 +1521,8 @@ __all__ = [
     "BLOCKED_NETWORK_FILESYSTEM_PREFIXES",
     "BLOCKED_NETWORK_FILESYSTEM_TYPES",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
+    "CANONICAL_FAULT_BOUNDARY_IDS",
+    "CANONICAL_H173_H184_IDS",
     "CLI_EVIDENCE_EXECUTION_REQUIRED",
     "EVENT_ALLOWED_KEYS_BY_KIND",
     "EVENT_COMMON_KEYS",
@@ -1409,11 +1580,13 @@ __all__ = [
     "ROTATION_INTENT_SCHEMA",
     "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
     "SerializationContractProtocol",
+    "SignedAdversarialResultsAttestation",
     "SignedPlatformAttestation",
     "SourceRecoveryPreconditionResult",
     "StrictJsonLoaderProtocol",
     "TX_INTENT_KEYS",
     "TX_INTENT_SCHEMA",
+    "V0617ManifestFailureReason",
     "V0617ManifestVerificationResult",
     "VALID_ROLES",
     "WITNESS_DIRECTORY_NOT_DISJOINT",

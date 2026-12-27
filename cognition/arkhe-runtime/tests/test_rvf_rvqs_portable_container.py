@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, AnchoredReceipt, compute_mmr_root
+from arkhe_runtime import episodic_memory, rvf_rvqs_codec
+from arkhe_runtime.episodic_memory import (
+    ZERO_BYTES32_HEX,
+    AnchoredReceipt,
+    compute_mmr_root,
+    keccak256,
+)
 from arkhe_runtime.eval_receipt import canonical_json_bytes, sha256_canonical
 from arkhe_runtime.experiment_contract import (
     AcceptanceCriteria,
@@ -27,12 +33,14 @@ from arkhe_runtime.rvf_rvqs_codec import (
     build_rvf_container_from_artifacts,
     decode_rvqs_header,
     encode_rvqs_header,
+    load_offline_wasm_verifier,
     pack_rvf,
     pack_rvqs,
     read_rvf,
     read_rvqs,
     unpack_rvf,
     unpack_rvqs,
+    validate_afir_mmr_section,
     validate_rvf_container,
     write_rvf,
     write_rvqs,
@@ -415,3 +423,206 @@ def test_rvf_and_rvqs_disk_roundtrip_and_io_fail_closed(tmp_path: Path) -> None:
     with pytest.raises(RvfRvqsContractError) as missing_rvqs_exc:
         read_rvqs(tmp_path / "missing.rvqs")
     assert missing_rvqs_exc.value.code is RvfRvqsErrorCode.IO_ERROR
+
+
+def _wrap_rvf_payload_as_rvqs(rvf_payload: bytes) -> bytes:
+    header = RvqsHeader(
+        magic=RVQS_MAGIC,
+        version=RVQS_VERSION_V1,
+        flags=RVQS_REQUIRED_FLAGS_V1,
+        payload_length=len(rvf_payload),
+        payload_sha256=hashlib.sha256(rvf_payload).digest(),
+    )
+    return encode_rvqs_header(header) + rvf_payload
+
+
+def test_rvf_rvqs_rejects_unknown_smuggled_keys_duplicate_json_keys_and_non_finite_constants(
+    tmp_path: Path,
+) -> None:
+    """Rejeita fail-closed chaves extras contrabandeadas, duplicatas JSON, colisões NFC e NaN/Infinity."""
+    contract = build_rvf_container_from_artifacts(
+        container_id="rvf-neg-smuggling-001",
+        manifest=_build_f1_manifest(),
+        receipts=_build_afir_mmr_receipts(),
+        created_at=1_766_500_300,
+    )
+    rvf_bytes = pack_rvf(contract)
+    base_obj = json.loads(rvf_bytes.decode("utf-8"))
+
+    # 1. Chave desconhecida contrabandeada na raiz .rvf (mantendo container_digest original válido)
+    smuggled_root = json.loads(rvf_bytes.decode("utf-8"))
+    smuggled_root["smuggled_root_field"] = "unexpected"
+    smuggled_root_rvf = canonical_json_bytes(smuggled_root)
+    with pytest.raises(RvfRvqsContractError) as root_rvf_exc:
+        unpack_rvf(smuggled_root_rvf)
+    assert root_rvf_exc.value.code is RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING
+
+    with pytest.raises(RvfRvqsContractError) as root_rvqs_exc:
+        unpack_rvqs(_wrap_rvf_payload_as_rvqs(smuggled_root_rvf))
+    assert root_rvqs_exc.value.code is RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING
+
+    # 2. Chave desconhecida contrabandeada em afir_mmr_receipts[0] (via unpack_rvf e unpack_rvqs)
+    smuggled_receipt = json.loads(rvf_bytes.decode("utf-8"))
+    smuggled_receipt["afir_mmr_receipts"][0]["smuggled_receipt_field"] = "unexpected"
+    smuggled_receipt_rvf = canonical_json_bytes(smuggled_receipt)
+    with pytest.raises(RvfRvqsContractError) as rec_rvf_exc:
+        unpack_rvf(smuggled_receipt_rvf)
+    assert rec_rvf_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+    with pytest.raises(RvfRvqsContractError) as rec_rvqs_exc:
+        unpack_rvqs(_wrap_rvf_payload_as_rvqs(smuggled_receipt_rvf))
+    assert rec_rvqs_exc.value.code is RvfRvqsErrorCode.INVALID_AFIR_MMR_RECEIPT
+
+    # 3. Chave desconhecida contrabandeada em wasm_verifier (via unpack_rvf e unpack_rvqs)
+    smuggled_wasm = json.loads(rvf_bytes.decode("utf-8"))
+    smuggled_wasm["wasm_verifier"]["smuggled_wasm_field"] = "unexpected"
+    smuggled_wasm_rvf = canonical_json_bytes(smuggled_wasm)
+    with pytest.raises(RvfRvqsContractError) as wasm_rvf_exc:
+        unpack_rvf(smuggled_wasm_rvf)
+    assert wasm_rvf_exc.value.code is RvfRvqsErrorCode.INVALID_WASM_BINARY
+
+    with pytest.raises(RvfRvqsContractError) as wasm_rvqs_exc:
+        unpack_rvqs(_wrap_rvf_payload_as_rvqs(smuggled_wasm_rvf))
+    assert wasm_rvqs_exc.value.code is RvfRvqsErrorCode.INVALID_WASM_BINARY
+
+    # 4. Chave JSON duplicada em .rvf (via unpack_rvf e unpack_rvqs)
+    rvf_text = rvf_bytes.decode("utf-8")
+    dup_rvf = rvf_text.replace(
+        '"container_id":"rvf-neg-smuggling-001"',
+        '"container_id":"shadow-id","container_id":"rvf-neg-smuggling-001"',
+        1,
+    ).encode("utf-8")
+    with pytest.raises(RvfRvqsContractError) as dup_rvf_exc:
+        unpack_rvf(dup_rvf)
+    assert dup_rvf_exc.value.code is RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING
+
+    with pytest.raises(RvfRvqsContractError) as dup_rvqs_exc:
+        unpack_rvqs(_wrap_rvf_payload_as_rvqs(dup_rvf))
+    assert dup_rvqs_exc.value.code is RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING
+
+    # 5. Colisão de chaves Unicode NFC em .rvf
+    nfc_rvf = rvf_text.replace(
+        '"metadata":{}',
+        '"metadata":{"caf\\u00e9":1,"cafe\\u0301":2}',
+        1,
+    ).encode("utf-8")
+    with pytest.raises(RvfRvqsContractError) as nfc_rvf_exc:
+        unpack_rvf(nfc_rvf)
+    assert nfc_rvf_exc.value.code is RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING
+
+    # 6. Constantes não-finitas (NaN e Infinity) em .rvf
+    for token in ("NaN", "Infinity", "-Infinity"):
+        non_finite_rvf = rvf_text.replace(
+            '"metadata":{}',
+            f'"metadata":{{"score":{token}}}',
+            1,
+        ).encode("utf-8")
+        with pytest.raises(RvfRvqsContractError) as nf_exc:
+            unpack_rvf(non_finite_rvf)
+        assert nf_exc.value.code is RvfRvqsErrorCode.INVALID_CONTAINER_ENCODING
+
+    # 7. Chave JSON duplicada, colisão NFC e NaN/Infinity no manifesto .wasm
+    real_wasm_sha = base_obj["wasm_verifier"]["sha256"]
+    bad_manifests = [
+        f'{{"sha256":"{real_wasm_sha}","sha256":"{real_wasm_sha}"}}',
+        f'{{"sha256":"{real_wasm_sha}","caf\\u00e9":1,"cafe\\u0301":2}}',
+        f'{{"sha256":"{real_wasm_sha}","abi_version":NaN}}',
+        f'{{"sha256":"{real_wasm_sha}","abi_version":Infinity}}',
+    ]
+    for idx, manifest_raw in enumerate(bad_manifests):
+        manifest_file = tmp_path / f"bad_wasm_manifest_{idx}.json"
+        manifest_file.write_text(manifest_raw, encoding="utf-8")
+        with pytest.raises(RvfRvqsContractError) as manifest_exc:
+            load_offline_wasm_verifier(
+                DEFAULT_OFFLINE_WASM_PATH,
+                manifest_path=manifest_file,
+            )
+        assert manifest_exc.value.code is RvfRvqsErrorCode.WASM_DIGEST_MISMATCH
+
+
+def test_validate_afir_mmr_section_scales_linearly_without_quadratic_recomputation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida paridade bit-a-bit da MMR incremental contra compute_mmr_root sem recomputação O(N²)."""
+    num_receipts = 200
+    receipt_hashes = [
+        "0x" + hashlib.sha256(f"afir-scale-receipt-{i}".encode()).hexdigest()
+        for i in range(num_receipts)
+    ]
+
+    # Constrói as raízes esperadas de forma incremental e confere paridade bit-a-bit com compute_mmr_root
+    peaks: dict[int, bytes] = {}
+    max_height = 0
+    entries: list[RvfAfirMmrReceiptEntry] = []
+    previous_hash = ZERO_BYTES32_HEX
+    for idx, receipt_hash in enumerate(receipt_hashes):
+        node = bytes.fromhex(receipt_hash[2:])
+        height = 0
+        leaf_idx = idx
+        while (leaf_idx & 1) == 1:
+            node = keccak256(peaks.pop(height) + node)
+            leaf_idx >>= 1
+            height += 1
+        peaks[height] = node
+        if height > max_height:
+            max_height = height
+        root_bytes = b""
+        for h in range(max_height, -1, -1):
+            peak = peaks.get(h)
+            if peak is not None:
+                root_bytes = peak if not root_bytes else keccak256(root_bytes + peak)
+        running_root = "0x" + root_bytes.hex()
+        entries.append(
+            RvfAfirMmrReceiptEntry(
+                receipt_hash=receipt_hash,
+                parent_hash=previous_hash,
+                mmr_root=running_root,
+                sequence=idx + 1,
+            )
+        )
+        previous_hash = receipt_hash
+
+    for prefix_len in (1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 199, num_receipts):
+        expected_prefix_root = compute_mmr_root(receipt_hashes[:prefix_len])
+        assert entries[prefix_len - 1].mmr_root == expected_prefix_root
+
+    expected_final_root = compute_mmr_root(receipt_hashes)
+    assert entries[-1].mmr_root == expected_final_root
+
+    # Instrumenta chamadas para impedir regressão O(N²) (201 chamadas / ~20.099 keccak256)
+    compute_mmr_root_calls = 0
+    keccak_calls = 0
+    orig_compute_mmr_root = rvf_rvqs_codec.compute_mmr_root
+    orig_keccak256 = episodic_memory.keccak256
+
+    def _counting_compute_mmr_root(hashes: Any) -> str:
+        nonlocal compute_mmr_root_calls
+        compute_mmr_root_calls += 1
+        return orig_compute_mmr_root(hashes)
+
+    def _counting_keccak256(data: bytes) -> bytes:
+        nonlocal keccak_calls
+        keccak_calls += 1
+        return orig_keccak256(data)
+
+    monkeypatch.setattr(rvf_rvqs_codec, "compute_mmr_root", _counting_compute_mmr_root)
+    monkeypatch.setattr(episodic_memory, "keccak256", _counting_keccak256)
+    if hasattr(rvf_rvqs_codec, "keccak256"):
+        monkeypatch.setattr(rvf_rvqs_codec, "keccak256", _counting_keccak256)
+
+    recomputed = validate_afir_mmr_section(entries, expected_final_root)
+    assert recomputed == expected_final_root
+    assert compute_mmr_root_calls == 0
+    assert 0 < keccak_calls < 2_000
+
+    # Confirma que adulteração em raiz intermediária ainda falha fechado
+    tampered_entries = list(entries)
+    tampered_entries[150] = RvfAfirMmrReceiptEntry(
+        receipt_hash=entries[150].receipt_hash,
+        parent_hash=entries[150].parent_hash,
+        mmr_root="0x" + _flip_hex_char(entries[150].mmr_root[2:]),
+        sequence=entries[150].sequence,
+    )
+    with pytest.raises(RvfRvqsContractError) as tampered_exc:
+        validate_afir_mmr_section(tampered_entries, expected_final_root)
+    assert tampered_exc.value.code is RvfRvqsErrorCode.MMR_ROOT_MISMATCH

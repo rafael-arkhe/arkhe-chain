@@ -14,12 +14,11 @@
 use arkhe_core::decision::Decision;
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
-use arkhe_ethercat_bus::sim_to_real::SimToRealHarness;
 use arkhe_ethercat_bus::{
-    ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, JointCommand, JointId,
-    MujocoCpuBaselineBackend, OperationMode, PhysicsEngineKind, SceneDescriptor, SimClockMode,
-    SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput, DOF_COUNT,
-    SIM_CONTROL_BUDGET_US,
+    ActuatorMap, ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile,
+    JointCommand, JointId, JointPhysicsState33Dof, MujocoCpuBaselineBackend, OperationMode,
+    PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClockMode, SimFaultReason,
+    SimPhysicsBackend, SimStepInput, SimToRealHarness, DOF_COUNT, SIM_CONTROL_BUDGET_US,
 };
 use arkhe_governance::event_policy::{Resolution, RuleAction};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
@@ -432,20 +431,26 @@ fn sim_to_real_consumer_fails_without_containment_gate_or_1khz_budget() {
 /// Backend stub mínimo validando que o contrato `SimPhysicsBackend` aceita
 /// estágios Isaac Sim / OpenUSD herdando todos os guardrails fail-closed.
 struct IsaacSimUsdContractAdapter {
+    actuator_map: ActuatorMap,
     scene: SceneDescriptor,
-    state: [SimJointState; DOF_COUNT],
+    state: JointPhysicsState33Dof,
 }
 
 impl IsaacSimUsdContractAdapter {
     fn new() -> Self {
         Self {
+            actuator_map: ActuatorMap::humanoid_33dof(),
             scene: SceneDescriptor::canonical_isaac_usd_33dof("usd://arkhe/humanoid_33dof_v1.usd"),
-            state: [SimJointState::default(); DOF_COUNT],
+            state: JointPhysicsState33Dof::default(),
         }
     }
 }
 
 impl SimPhysicsBackend for IsaacSimUsdContractAdapter {
+    fn backend_name(&self) -> &'static str {
+        "isaac-sim-usd-contract-adapter"
+    }
+
     fn engine_kind(&self) -> PhysicsEngineKind {
         PhysicsEngineKind::IsaacSimUsd
     }
@@ -454,12 +459,16 @@ impl SimPhysicsBackend for IsaacSimUsdContractAdapter {
         &self.scene
     }
 
+    fn actuator_map(&self) -> &ActuatorMap {
+        &self.actuator_map
+    }
+
     fn reset(
         &mut self,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
         perturbation.validate()?;
-        self.state = [SimJointState::default(); DOF_COUNT];
+        self.state = JointPhysicsState33Dof::default();
         Ok(self.state)
     }
 
@@ -467,20 +476,21 @@ impl SimPhysicsBackend for IsaacSimUsdContractAdapter {
         &mut self,
         dt_s: f64,
         torques_nm: &[f64; DOF_COUNT],
+        _passive_brake_engaged: bool,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
         perturbation.validate()?;
-        for i in 0..DOF_COUNT {
-            let acc = torques_nm[i] / (0.3 * perturbation.mass_scale);
-            self.state[i].velocity_rad_s += acc * dt_s;
-            self.state[i].position_rad += self.state[i].velocity_rad_s * dt_s;
-            self.state[i].applied_torque_nm = torques_nm[i];
+        for (i, &tau) in torques_nm.iter().enumerate() {
+            let acc = tau / (0.3 * perturbation.mass_scale);
+            self.state.velocities_rad_s[i] += acc * dt_s;
+            self.state.positions_rad[i] += self.state.velocities_rad_s[i] * dt_s;
         }
+        self.state.applied_torques_nm.copy_from_slice(torques_nm);
         Ok(self.state)
     }
 
-    fn current_state(&self) -> [SimJointState; DOF_COUNT] {
-        self.state
+    fn physics_state(&self) -> &JointPhysicsState33Dof {
+        &self.state
     }
 }
 
@@ -529,6 +539,10 @@ impl CpuLoadBackendWrapper {
 }
 
 impl SimPhysicsBackend for CpuLoadBackendWrapper {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+
     fn engine_kind(&self) -> PhysicsEngineKind {
         self.inner.engine_kind()
     }
@@ -537,10 +551,14 @@ impl SimPhysicsBackend for CpuLoadBackendWrapper {
         self.inner.scene_descriptor()
     }
 
+    fn actuator_map(&self) -> &ActuatorMap {
+        self.inner.actuator_map()
+    }
+
     fn reset(
         &mut self,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
         self.inner.reset(perturbation)
     }
 
@@ -548,17 +566,19 @@ impl SimPhysicsBackend for CpuLoadBackendWrapper {
         &mut self,
         dt_s: f64,
         torques_nm: &[f64; DOF_COUNT],
+        passive_brake_engaged: bool,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
         let spin_start = std::time::Instant::now();
         while spin_start.elapsed() < self.simulated_wall_load {
             std::hint::spin_loop();
         }
-        self.inner.step_physics(dt_s, torques_nm, perturbation)
+        self.inner
+            .step_physics(dt_s, torques_nm, passive_brake_engaged, perturbation)
     }
 
-    fn current_state(&self) -> [SimJointState; DOF_COUNT] {
-        self.inner.current_state()
+    fn physics_state(&self) -> &JointPhysicsState33Dof {
+        self.inner.physics_state()
     }
 }
 
