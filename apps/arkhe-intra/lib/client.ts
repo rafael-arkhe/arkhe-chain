@@ -847,6 +847,7 @@ export function resolveShellStatusBannerState({
       verdict,
       summaryText,
       liveMessage: `Integridade da trilha local: ${statusLabel} · ${summaryText}`,
+      rekorText: data.rekorConfigured ? 'Rekor configurado' : 'Rekor não configurado',
     };
   }
   if (isError) {
@@ -855,6 +856,7 @@ export function resolveShellStatusBannerState({
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
+      rekorText: 'Rekor: indisponível',
     };
   }
   return {
@@ -862,6 +864,7 @@ export function resolveShellStatusBannerState({
     verdict: 'INCONCLUSIVE',
     summaryText: 'Consultando…',
     liveMessage: 'Integridade da trilha local: Consultando…',
+    rekorText: 'Rekor: consultando…',
   };
 }
 
