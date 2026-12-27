@@ -82,7 +82,7 @@ pub use sdo::{
 };
 pub use sim_to_real::{
     Deterministic33DofBackend, MujocoCpuBaselineBackend, MujocoMjcfBackend, SimRunSummary,
-    SimToRealHarness, SimToRealSuiteHarness,
+    SimToRealHarness,
 };
 pub use telemetry::{
     BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter, McapChannelSchema,

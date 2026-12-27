@@ -8,7 +8,7 @@
 
 use arkhe_ethercat_bus::{
     Deterministic33DofBackend, DomainRandomizationConfig, IntegratorKind, JointId, SimBackendError,
-    SimPhysicsBackend, SimToRealSuiteHarness as SimToRealHarness, CONTROL_BUDGET_P99_NS, DOF_COUNT,
+    SimPhysicsBackend, SimToRealHarness, CONTROL_BUDGET_P99_NS, DOF_COUNT,
 };
 use arkhe_safety_core::{JointActuationCommand, WatchdogStage};
 
@@ -35,7 +35,7 @@ fn scenario_a_static_posture_under_mass_perturbation_pm15_percent() {
             ..DomainRandomizationConfig::default()
         };
         let backend = Deterministic33DofBackend::new(cfg).expect("backend 33-DOF válido");
-        let mut harness = SimToRealHarness::new(backend, cfg).expect("harness válido");
+        let mut harness = SimToRealHarness::for_suite(backend, cfg).expect("harness válido");
 
         let mut last = None;
         for _ in 0..500 {
@@ -89,7 +89,7 @@ fn scenario_b_ground_friction_variation_0_3_to_1_2() {
             ..DomainRandomizationConfig::default()
         };
         let backend = Deterministic33DofBackend::new(cfg).expect("backend 33-DOF válido");
-        let mut harness = SimToRealHarness::new(backend, cfg).expect("harness válido");
+        let mut harness = SimToRealHarness::for_suite(backend, cfg).expect("harness válido");
 
         let mut last = None;
         for _ in 0..350 {
@@ -146,7 +146,7 @@ fn scenario_c_bus_latency_fault_triggers_hierarchical_watchdog_10ms_500ms_2000ms
         ..DomainRandomizationConfig::default()
     };
     let backend = Deterministic33DofBackend::new(cfg).expect("backend 33-DOF válido");
-    let mut harness = SimToRealHarness::new(backend, cfg).expect("harness válido");
+    let mut harness = SimToRealHarness::for_suite(backend, cfg).expect("harness válido");
 
     // 1. Operação nominal com latência 0 ms.
     let active_cmds = core::array::from_fn(|i| JointActuationCommand {
@@ -234,7 +234,7 @@ fn scenario_d_overtorque_command_clamped_pre_pwm_without_kinematic_violation() {
         ..DomainRandomizationConfig::default()
     };
     let backend = Deterministic33DofBackend::new(cfg).expect("backend 33-DOF válido");
-    let mut harness = SimToRealHarness::new(backend, cfg).expect("harness válido");
+    let mut harness = SimToRealHarness::for_suite(backend, cfg).expect("harness válido");
     let specs = *harness.backend().actuator_map().specs();
 
     // Alterna comandos extremos positivos e negativos muito acima dos limites físicos em todas as 33 juntas.
@@ -292,7 +292,7 @@ fn scenario_e_estop_mid_step_ensures_safe_deceleration_and_1khz_p99_budget() {
         ..DomainRandomizationConfig::default()
     };
     let backend = Deterministic33DofBackend::new(cfg).expect("backend 33-DOF válido");
-    let mut harness = SimToRealHarness::new(backend, cfg).expect("harness válido");
+    let mut harness = SimToRealHarness::for_suite(backend, cfg).expect("harness válido");
 
     // 1. Fase de marcha ativa (mid-step): excita quadris, joelhos, tornozelos e braços.
     let mut step_cmds = [JointActuationCommand::default(); DOF_COUNT];
@@ -395,8 +395,10 @@ fn domain_randomization_fails_closed_out_of_bounds_and_preserves_determinism() {
         integrator: IntegratorKind::Rk2Midpoint,
         ..DomainRandomizationConfig::default()
     };
-    let mut h1 = SimToRealHarness::new(Deterministic33DofBackend::new(cfg).unwrap(), cfg).unwrap();
-    let mut h2 = SimToRealHarness::new(Deterministic33DofBackend::new(cfg).unwrap(), cfg).unwrap();
+    let mut h1 =
+        SimToRealHarness::for_suite(Deterministic33DofBackend::new(cfg).unwrap(), cfg).unwrap();
+    let mut h2 =
+        SimToRealHarness::for_suite(Deterministic33DofBackend::new(cfg).unwrap(), cfg).unwrap();
 
     let cmds = core::array::from_fn(|i| JointActuationCommand {
         joint_index: i as u8,
