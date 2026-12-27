@@ -80,6 +80,34 @@ VALID_ZERO_TRUST_BOUNDARIES: tuple[str, ...] = (
     "P2P/Consensus & Signers",
     "On-Chain EVM/CosmWasm & Relayers",
 )
+ALLOWED_MANIFEST_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "enums",
+        "boundaries",
+    }
+)
+ALLOWED_MANIFEST_ENUM_KEYS: frozenset[str] = frozenset(
+    {
+        "ring",
+        "repo",
+        "surface",
+        "zero_trust_boundary",
+        "symbol_kind",
+    }
+)
+ALLOWED_MANIFEST_BOUNDARY_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "ring",
+        "repo",
+        "surface",
+        "zero_trust_boundary",
+        "path",
+        "symbol",
+        "symbol_kind",
+    }
+)
 _SYMBOL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BOUNDARY_ID_RE = re.compile(r"^SB-[0-9]{3,}$")
 _FORBIDDEN_PLACEHOLDERS: frozenset[str] = frozenset(
@@ -195,6 +223,19 @@ def load_security_boundaries_manifest(
             ],
         )
 
+    unknown_root_keys = sorted(set(payload.keys()) - ALLOWED_MANIFEST_ROOT_KEYS)
+    if unknown_root_keys:
+        findings.append(
+            Finding(
+                code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                path=rel_manifest,
+                message=(
+                    "Chaves desconhecidas na raiz do manifesto (schema fechado F0.1): "
+                    f"{unknown_root_keys}."
+                ),
+            )
+        )
+
     if payload.get("schema_version") != SCHEMA_VERSION:
         findings.append(
             Finding(
@@ -224,6 +265,18 @@ def load_security_boundaries_manifest(
             )
         )
     else:
+        unknown_enum_keys = sorted(set(enums.keys()) - ALLOWED_MANIFEST_ENUM_KEYS)
+        if unknown_enum_keys:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=(
+                        "Chaves desconhecidas em `enums` (schema fechado F0.1): "
+                        f"{unknown_enum_keys}."
+                    ),
+                )
+            )
         for enum_name, expected_vals in expected_enums.items():
             actual_vals = enums.get(enum_name)
             if actual_vals != list(expected_vals):
@@ -293,6 +346,19 @@ def load_security_boundaries_manifest(
                     )
                 )
             seen_ids.add(entry_id)
+
+        unknown_entry_keys = sorted(set(entry.keys()) - ALLOWED_MANIFEST_BOUNDARY_KEYS)
+        if unknown_entry_keys:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=(
+                        f"{label}: chaves desconhecidas no objeto de fronteira "
+                        f"(schema fechado F0.1): {unknown_entry_keys}."
+                    ),
+                )
+            )
 
         ring = entry.get("ring")
         if not isinstance(ring, str) or ring not in valid_rings:
