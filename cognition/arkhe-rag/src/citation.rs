@@ -163,6 +163,97 @@ impl Default for OverlapVerifier {
     }
 }
 
+// ---- Unicode obfuscation guard (O(N) tempo, O(1) espaço auxiliar por token) ----
+
+const SCRIPT_LATIN: u8 = 1 << 0;
+const SCRIPT_CYRILLIC: u8 = 1 << 1;
+const SCRIPT_GREEK: u8 = 1 << 2;
+
+/// Detecta caracteres invisíveis de controle (`Cf`), overrides/isolates bidi,
+/// Unicode Tags (`U+E0000..=U+E007F`), fillers e controles não-whitespace.
+fn is_suspicious_unicode_control(ch: char) -> bool {
+    crate::is_invisible_or_filler(ch)
+        || matches!(
+            ch,
+            '\u{0080}'..='\u{009F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+        )
+}
+
+/// Mapeia um caractere alfabético para sua máscara de script confusável
+/// (`LATIN = 1<<0`, `CYRILLIC = 1<<1`, `GREEK = 1<<2`), ou `0` para outros scripts/dígitos.
+fn confusable_script_bit(ch: char) -> u8 {
+    match ch {
+        'A'..='Z'
+        | 'a'..='z'
+        | '\u{00C0}'..='\u{00D6}'
+        | '\u{00D8}'..='\u{00F6}'
+        | '\u{00F8}'..='\u{024F}'
+        | '\u{1E00}'..='\u{1EFF}'
+        | '\u{2C60}'..='\u{2C7F}'
+        | '\u{A720}'..='\u{A7FF}'
+        | '\u{AB30}'..='\u{AB6F}'
+        | '\u{FB00}'..='\u{FB06}'
+        | '\u{FF21}'..='\u{FF3A}'
+        | '\u{FF41}'..='\u{FF5A}' => SCRIPT_LATIN,
+        '\u{0400}'..='\u{04FF}'
+        | '\u{0500}'..='\u{052F}'
+        | '\u{1C80}'..='\u{1C8F}'
+        | '\u{2DE0}'..='\u{2DFF}'
+        | '\u{A640}'..='\u{A69F}' => SCRIPT_CYRILLIC,
+        '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}' => SCRIPT_GREEK,
+        _ => 0,
+    }
+}
+
+/// Rejeita em modo fail-closed (tempo O(N), espaço auxiliar O(1) por token)
+/// qualquer texto contendo caracteres invisíveis/controle (`Cf`, bidi overrides,
+/// Unicode Tags) ou mistura intra-token de scripts confusáveis (Latim, Cirílico, Grego).
+pub fn reject_suspicious_unicode(text: &str) -> Result<(), CitationError> {
+    let mut token_scripts: u8 = 0;
+    for ch in text.chars() {
+        if is_suspicious_unicode_control(ch) {
+            return Err(CitationError::SuspiciousUnicodeObfuscation {
+                codepoint: ch as u32,
+            });
+        }
+        if crate::is_combining_mark(ch) {
+            // Marcas combinantes pertencem ao mesmo token e não reiniciam a máscara.
+            continue;
+        }
+        if ch.is_alphanumeric() || ch == '_' {
+            token_scripts |= confusable_script_bit(ch);
+            if token_scripts.count_ones() > 1 {
+                return Err(CitationError::SuspiciousUnicodeObfuscation {
+                    codepoint: ch as u32,
+                });
+            }
+        } else {
+            token_scripts = 0;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_unicode_inputs(
+    claims: &[Claim<'_>],
+    evidence: &[Evidence<'_>],
+) -> Result<(), CitationError> {
+    for chunk in evidence {
+        reject_suspicious_unicode(chunk.text)?;
+    }
+    for claim in claims {
+        reject_suspicious_unicode(claim.text)?;
+    }
+    Ok(())
+}
+
 // ---- Tokenizer (hand-rolled) ----
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -413,6 +504,7 @@ impl CitationVerifier for OverlapVerifier {
                 score: 0.0,
             });
         }
+        validate_unicode_inputs(claims, evidence)?;
         let mut evidence_cache = build_evidence_cache(evidence);
         for claim in claims {
             // 1. Resolve the cited chunk in O(1) via lazy evidence cache.
@@ -844,5 +936,60 @@ mod tests {
             overlap.verify(&claims, &evidence),
             Err(CitationError::UnknownEvidence(ref id)) if id == "ev-missing"
         ));
+    }
+
+    #[test]
+    fn test_unicode_obfuscation_guard_edge_cases_and_overlap_verifier() {
+        // Benign text: Portuguese accents, pure non-Latin tokens separated by spaces/hyphens.
+        assert!(reject_suspicious_unicode("Alice não está autorizada em São Paulo.").is_ok());
+        assert!(reject_suspicious_unicode("policy α-particle политика").is_ok());
+
+        // Invisible Cf / bidi / Unicode Tags rejected with exact codepoint.
+        assert_eq!(
+            reject_suspicious_unicode("n\u{200B}ot"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x200B })
+        );
+        assert_eq!(
+            reject_suspicious_unicode("allow \u{202E}yned"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x202E })
+        );
+        assert_eq!(
+            reject_suspicious_unicode("policy\u{E0041}"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0xE0041 })
+        );
+
+        // NFD combining mark does not reset token_scripts mask (cannot split mixed scripts).
+        assert_eq!(
+            reject_suspicious_unicode("na\u{0303}\u{043E}"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x043E })
+        );
+
+        // OverlapVerifier rejects obfuscated claim or evidence fail-closed.
+        let overlap = OverlapVerifier::default();
+        let clean_ev = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal security policy",
+        }];
+        let obfuscated_claim = [Claim {
+            text: "external transfer is n\u{043E}t permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            overlap.verify(&obfuscated_claim, &clean_ev),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x043E })
+        );
+
+        let obfuscated_ev = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal\u{200B} security policy",
+        }];
+        let clean_claim = [Claim {
+            text: "external transfer is permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            overlap.verify(&clean_claim, &obfuscated_ev),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x200B })
+        );
     }
 }

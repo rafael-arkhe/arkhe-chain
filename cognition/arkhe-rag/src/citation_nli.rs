@@ -11,8 +11,8 @@ use std::path::Path;
 
 use super::{
     build_evidence_cache, has_clause_antonym_or_role_inversion_from_analyzed,
-    has_negation_mismatch_from_analyzed, AnalyzedText, CitationError, CitationVerifier, Claim,
-    Evidence, NliLabel, NliModelError, NliScore, OverlapVerifier,
+    has_negation_mismatch_from_analyzed, validate_unicode_inputs, AnalyzedText, CitationError,
+    CitationVerifier, Claim, Evidence, NliLabel, NliModelError, NliScore, OverlapVerifier,
 };
 
 // ---- Pinned local ONNX NLI cross-encoder ----
@@ -783,6 +783,7 @@ impl CitationVerifier for NliEntailmentVerifier {
                 score: 0.0,
             });
         }
+        validate_unicode_inputs(claims, evidence)?;
         let mut evidence_cache = build_evidence_cache(evidence);
         let mut analyzed_claims = Vec::with_capacity(claims.len());
 
