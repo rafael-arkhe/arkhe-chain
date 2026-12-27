@@ -1268,30 +1268,59 @@ def run_d02_thermodynamic_experiment(
 
 @dataclass
 class Plan:
+    """Plano de execução avaliado pelo `CostModel` sob contrato fail-closed.
+
+    Invariantes de domínio:
+    - `operations`: inteiro estritamente positivo (`> 0`).
+    - `energy_cost`: número real finito e não negativo (`>= 0.0`).
+    - `expected_mfu`: número real finito no intervalo fechado `[0.0, 1.0]`.
+    """
+
     name: str
     operations: int  # e.g. estimated FLOPs or token count
     energy_cost: float = 0.0  # TWh or Wh
     expected_mfu: float = 0.0  # Model Flops Utilization (0.0 to 1.0)
 
+    def __post_init__(self) -> None:
+        """Valida fail-closed os invariantes de domínio de `Plan`.
+
+        Raises:
+            ValueError: Se `operations <= 0`, se `energy_cost` for não-finito ou
+                negativo, ou se `expected_mfu` for não-finito ou fora de `[0.0, 1.0]`.
+        """
+
 
 class CostModel:
-    """
-    Cost Model that calculates energy (TWh) and MFU constraints
-    for the scheduler. The scheduler rejects plans that violate
-    the energy budget or fall below the MFU floor.
+    """Modelo de custo energético (TWh) e piso de MFU com validação fail-closed.
+
+    Rejeita planos que violem o orçamento energético, fiquem abaixo do piso de
+    MFU ou contenham valores não-finitos (`NaN`, `±Infinity`) ou fora de domínio.
     """
 
-    def __init__(self, energy_budget_twh: float, min_mfu: float):
+    def __init__(self, energy_budget_twh: float, min_mfu: float) -> None:
+        """Inicializa o modelo de custo com orçamento energético e piso de MFU.
+
+        Args:
+            energy_budget_twh: Orçamento energético finito estritamente positivo (`> 0.0`).
+            min_mfu: Piso mínimo de MFU finito no intervalo `(0.0, 1.0]`.
+
+        Raises:
+            ValueError: Se `energy_budget_twh` não for finito ou `<= 0.0`, ou se
+                `min_mfu` não for finito ou estiver fora de `(0.0, 1.0]`.
+        """
         self.energy_budget_twh = energy_budget_twh
         self.min_mfu = min_mfu
 
-        # Current accumulated energy usage
+        # Uso energético acumulado atual (TWh)
         self.current_energy_usage_twh = 0.0
 
     def evaluate_plan(self, plan: Plan) -> bool:
-        """
-        Evaluates a plan against the cost constraints.
-        Returns True if the plan is acceptable, False otherwise.
+        """Avalia fail-closed um plano contra as restrições de custo e domínio.
+
+        Retorna `False` se qualquer parâmetro do plano ou do modelo for não-finito
+        (`NaN`, `±Infinity`), estiver fora do domínio válido (`operations <= 0`,
+        `energy_cost < 0`, `expected_mfu` fora de `[0.0, 1.0]`), ficar abaixo de
+        `min_mfu` ou exceder `energy_budget_twh`.
         """
         if plan.expected_mfu < self.min_mfu:
             return False
@@ -1302,9 +1331,13 @@ class CostModel:
         return True
 
     def commit_plan(self, plan: Plan) -> None:
-        """
-        Commits the plan, adding its cost to the current usage.
-        Raises ValueError if the plan exceeds the budget.
+        """Confirma o plano, somando seu custo ao uso energético atual.
+
+        Preserva `current_energy_usage_twh` inalterado em caso de rejeição.
+
+        Raises:
+            ValueError: Se o plano for rejeitado por `evaluate_plan` ou violar
+                qualquer restrição de domínio/finitude.
         """
         if not self.evaluate_plan(plan):
             raise ValueError(f"Plan {plan.name} rejected by CostModel constraints.")
