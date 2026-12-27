@@ -69,6 +69,30 @@ def _write_minimal_catalog(root: Path, rows: list[str]) -> None:
     (root / ADR_CATALOG_REL_PATH).write_text("\n".join(table), encoding="utf-8")
 
 
+ADR_TEMPLATE_REQUIRED_EPISTEMIC_SECTIONS = (
+    "## Alternativas Rejeitadas",
+    "## Premissas & Incertezas",
+    "## Tensões / Paradoxos Aceitos",
+    "## Critério de Falsificação / Gatilho de Revisão",
+)
+
+
+def _find_missing_adr_template_epistemic_sections(content: str) -> list[str]:
+    """Retorna erros caso alguma seção epistêmica obrigatória esteja ausente ou vazia no template."""
+    errors: list[str] = []
+    for heading in ADR_TEMPLATE_REQUIRED_EPISTEMIC_SECTIONS:
+        marker = f"\n{heading}\n"
+        padded = f"\n{content}\n"
+        if marker not in padded:
+            errors.append(f"missing epistemic section '{heading}'")
+            continue
+        _, after_heading = padded.split(marker, 1)
+        section_body = after_heading.split("\n## ", 1)[0].strip()
+        if not section_body:
+            errors.append(f"empty epistemic section '{heading}'")
+    return errors
+
+
 class AdrCatalogCheckTests(unittest.TestCase):
     def test_adr_catalog_check(self):
         """Real repository catalog must index all ADRs with valid scoped IDs and zero errors."""
@@ -219,6 +243,39 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     for err in no_premortem_errors
                 ),
                 msg=f"expected missing pre-mortem section error, got: {no_premortem_errors}",
+            )
+
+    def test_adr_template_has_epistemic_sections(self):
+        """Garante que docs/adr/0000-template.md mantém as quatro seções epistêmicas obrigatórias (fail-closed)."""
+        template_path = ROOT / ADR_TEMPLATE_REL_PATH
+        self.assertTrue(
+            template_path.is_file(),
+            msg=f"template de ADR obrigatório ausente: {template_path}",
+        )
+        content = template_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            _find_missing_adr_template_epistemic_sections(content),
+            [],
+            msg="docs/adr/0000-template.md deve manter todas as seções epistêmicas obrigatórias",
+        )
+
+        # Controle negativo fail-closed: remover ou esvaziar qualquer seção epistêmica deve falhar imediatamente.
+        for heading in ADR_TEMPLATE_REQUIRED_EPISTEMIC_SECTIONS:
+            without_heading = content.replace(heading, "## Seção Removida")
+            missing_errors = _find_missing_adr_template_epistemic_sections(without_heading)
+            self.assertTrue(
+                any(f"missing epistemic section '{heading}'" in err for err in missing_errors),
+                msg=f"remoção de '{heading}' deve falhar fechado, obtido: {missing_errors}",
+            )
+
+            before, after = content.split(f"{heading}\n", 1)
+            next_idx = after.find("\n## ")
+            tail = after[next_idx:] if next_idx != -1 else "\n"
+            emptied = f"{before}{heading}\n{tail}"
+            empty_errors = _find_missing_adr_template_epistemic_sections(emptied)
+            self.assertTrue(
+                any(f"empty epistemic section '{heading}'" in err for err in empty_errors),
+                msg=f"esvaziamento de '{heading}' deve falhar fechado, obtido: {empty_errors}",
             )
 
 
@@ -800,6 +857,12 @@ def test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem():
     AdrCatalogCheckTests(
         "test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem"
     ).test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem()
+
+
+def test_adr_template_has_epistemic_sections():
+    AdrCatalogCheckTests(
+        "test_adr_template_has_epistemic_sections"
+    ).test_adr_template_has_epistemic_sections()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():
