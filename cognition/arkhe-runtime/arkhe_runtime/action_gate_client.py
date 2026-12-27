@@ -9,6 +9,7 @@ e retornando um `ActionGateReceipt` com `chat_seed`, `model_id`, `receipt_hash`,
 
 from __future__ import annotations
 
+import math
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -2698,7 +2699,7 @@ class ActionGateClient:
             )
         return verdict, (next_state if verdict.allowed else None)
 
-    def _enforce_trajectory_safety_before_exec(
+    def _enforce_trajectory_safety_with_state_before_exec(
         self,
         *,
         action: str,
@@ -2729,13 +2730,33 @@ class ActionGateClient:
         if not requires_traj:
             return None, None, None, None
 
-        effective_tags = (
-            tuple(capability_tags)
-            if capability_tags is not None
-            else infer_capability_tags(action, resolved_scope)
-        )
-        effective_risk = DEFAULT_STEP_RISK_WEIGHT if risk_weight is None else risk_weight
+        inferred_tags = infer_capability_tags(action, resolved_scope)
         try:
+            if capability_tags is None:
+                effective_tags = inferred_tags
+            else:
+                if isinstance(capability_tags, (str, bytes)) or not isinstance(
+                    capability_tags, Sequence
+                ):
+                    raise ValueError(
+                        "FAIL_CLOSED: campo 'capability_tags' deve ser sequência de strings não vazias."
+                    )
+                effective_tags = tuple(dict.fromkeys((*inferred_tags, *capability_tags)))
+
+            if risk_weight is None:
+                effective_risk = DEFAULT_STEP_RISK_WEIGHT
+            else:
+                if isinstance(risk_weight, bool) or not isinstance(risk_weight, (int, float)):
+                    raise ValueError(
+                        "FAIL_CLOSED: campo 'risk_weight' deve ser numérico finito >= 0."
+                    )
+                caller_risk = float(risk_weight)
+                if not math.isfinite(caller_risk) or caller_risk < 0.0:
+                    raise ValueError(
+                        "FAIL_CLOSED: campo 'risk_weight' deve ser numérico finito >= 0."
+                    )
+                effective_risk = max(DEFAULT_STEP_RISK_WEIGHT, caller_risk)
+
             candidate = TrajectoryStepRecord(
                 plan_id=resolved_plan_id,
                 step_index=resolved_step_index,
@@ -2830,6 +2851,43 @@ class ActionGateClient:
             )
             return rejected, None, verdict, None
         return None, candidate, verdict, next_state
+
+    def _enforce_trajectory_safety_before_exec(
+        self,
+        *,
+        action: str,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        capability_tags: Sequence[str] | None,
+        risk_weight: float | None,
+        use_htn_cap: bool = False,
+    ) -> tuple[
+        ActionGateReceipt | None,
+        TrajectoryStepRecord | None,
+        TrajectorySafetyVerdict | None,
+    ]:
+        """Wrapper compatível (3-tupla) de `_enforce_trajectory_safety_with_state_before_exec`."""
+        rejected, candidate, verdict, _ = self._enforce_trajectory_safety_with_state_before_exec(
+            action=action,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            capability_tags=capability_tags,
+            risk_weight=risk_weight,
+            use_htn_cap=use_htn_cap,
+        )
+        return rejected, candidate, verdict
 
     @staticmethod
     def map_onchain_step_index(step_index: int, *, enable_htn_step: bool) -> int:
@@ -3193,7 +3251,7 @@ class ActionGateClient:
             return rejected_compositional
 
         rejected_traj, traj_candidate, traj_verdict, traj_next_state = (
-            self._enforce_trajectory_safety_before_exec(
+            self._enforce_trajectory_safety_with_state_before_exec(
                 action=action,
                 resolved_scope=resolved_scope,
                 resolved_plan_id=resolved_plan_id,
@@ -3826,7 +3884,7 @@ class ActionGateClient:
             return rejected_compositional
 
         rejected_traj, traj_candidate, traj_verdict, traj_next_state = (
-            self._enforce_trajectory_safety_before_exec(
+            self._enforce_trajectory_safety_with_state_before_exec(
                 action=action,
                 resolved_scope=resolved_scope,
                 resolved_plan_id=resolved_plan_id,

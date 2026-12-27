@@ -208,19 +208,40 @@ class CompositionalTrajectoryGuard:
         step_risk_bps: int | None,
         step_capability_mask: int | None,
     ) -> tuple[int, int, bool]:
-        """Resolve `(risk_bps, capability_mask, found_explicit_profile)` para o passo."""
+        """Resolve `(risk_bps, capability_mask, found_explicit_profile)` em modo monotônico fail-closed.
+
+        Parâmetros opcionais do chamador (`step_risk_bps`, `step_capability_mask`) só podem
+        elevar o piso canônico da política (`max` / bitwise `|`), nunca rebaixá-lo nem contornar
+        `fail_closed_on_unknown_action=True`. Valores negativos ou não inteiros retornam
+        sentinela negativa para rejeição fail-closed (`invalid_step`).
+        """
         profile = self._lookup_normalized_profile(self.policy.action_profiles, action)
         if profile is None and action_scope:
             profile = self._lookup_normalized_profile(self.policy.scope_profiles, action_scope)
-        has_explicit = (
-            profile is not None or step_risk_bps is not None or step_capability_mask is not None
-        )
+        has_explicit = profile is not None
         base_risk = profile.risk_bps if profile is not None else self.policy.default_step_risk_bps
         base_mask = (
             profile.capability_mask if profile is not None else self.policy.default_capability_mask
         )
-        resolved_risk = base_risk if step_risk_bps is None else int(step_risk_bps)
-        resolved_mask = base_mask if step_capability_mask is None else int(step_capability_mask)
+
+        if step_risk_bps is None:
+            resolved_risk = base_risk
+        elif isinstance(step_risk_bps, bool) or not isinstance(step_risk_bps, int):
+            resolved_risk = -1
+        elif step_risk_bps < 0:
+            resolved_risk = step_risk_bps
+        else:
+            resolved_risk = max(base_risk, step_risk_bps)
+
+        if step_capability_mask is None:
+            resolved_mask = base_mask
+        elif isinstance(step_capability_mask, bool) or not isinstance(step_capability_mask, int):
+            resolved_mask = -1
+        elif step_capability_mask < 0:
+            resolved_mask = step_capability_mask
+        else:
+            resolved_mask = base_mask | step_capability_mask
+
         return resolved_risk, resolved_mask, has_explicit
 
     def evaluate_step(
