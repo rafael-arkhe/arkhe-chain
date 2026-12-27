@@ -310,7 +310,7 @@ def _resolve_effective_severity_level(
     if (
         alertname in MANDATORY_L5_ALERTNAMES
         or category in MANDATORY_L5_CATEGORIES
-        or tripwire in MANDATORY_L5_TRIPWIRES
+        or tripwire.strip().upper() in MANDATORY_L5_TRIPWIRES
     ):
         return "SEV-1"
     return SEVERITY_TO_SEV_LEVEL.get(severity.strip().lower(), "SEV-1")
@@ -385,8 +385,8 @@ class AlertContext:
     target_scope: AlertTargetScope = AlertTargetScope.KUBERNETES_POD
     instance: str = ""
     decision: str = ""
-    tripwire: str = ""
     tenant_id: str = ""
+    tripwire: str = ""
     firing_alerts_count: int = 1
     resolved_alerts_ignored: int = 0
     suppressed_alerts_count: int = 0
@@ -398,7 +398,7 @@ class AlertContext:
         return (
             self.category in MANDATORY_L5_CATEGORIES
             or self.alertname in MANDATORY_L5_ALERTNAMES
-            or self.tripwire in MANDATORY_L5_TRIPWIRES
+            or self.tripwire.strip().upper() in MANDATORY_L5_TRIPWIRES
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -846,10 +846,12 @@ def _requires_l5_alert_meta(alert_meta: dict[str, Any] | None) -> bool:
     """Indica se o alerta exige contenção obrigatória TRACE L5 e integridade V1/H5."""
     if not isinstance(alert_meta, dict):
         return False
+    raw_tripwire = alert_meta.get("tripwire")
+    normalized_tripwire = raw_tripwire.strip().upper() if isinstance(raw_tripwire, str) else ""
     return (
         alert_meta.get("category") in MANDATORY_L5_CATEGORIES
         or alert_meta.get("alertname") in MANDATORY_L5_ALERTNAMES
-        or alert_meta.get("tripwire") in MANDATORY_L5_TRIPWIRES
+        or normalized_tripwire in MANDATORY_L5_TRIPWIRES
     )
 
 
@@ -1726,7 +1728,10 @@ def _expected_playbook_ceiling_for_alerts(
         meta_alertname = str(item.get("alertname", "")).strip()
         meta_severity = str(item.get("severity", "")).strip().lower()
         meta_category = str(item.get("category", "")).strip()
-        meta_tripwire = str(item.get("tripwire", "")).strip()
+        raw_meta_tripwire = item.get("tripwire")
+        meta_tripwire = (
+            raw_meta_tripwire.strip().upper() if isinstance(raw_meta_tripwire, str) else ""
+        )
         expected_sev = _resolve_effective_severity_level(
             alertname=meta_alertname,
             severity=meta_severity,
@@ -1743,8 +1748,9 @@ def _expected_playbook_ceiling_for_alerts(
                         path="incident-metadata.json",
                         message=(
                             f"Alerta obrigatório TRACE L5 ({item.get('alertname')!r}, "
-                            f"category={item.get('category')!r}, tripwire={item.get('tripwire')!r}) "
-                            f"viola piso SEV-1 (severity_level={item.get('severity_level')!r})."
+                            f"category={item.get('category')!r}, "
+                            f"tripwire={item.get('tripwire')!r}) viola piso SEV-1 "
+                            f"(severity_level={item.get('severity_level')!r})."
                         ),
                     )
                 )
@@ -2319,22 +2325,23 @@ def _parse_single_alert(
             "Payload de alerta deve conter 'alertname', 'severity' e 'category' não vazios."
         )
 
-    tripwire = ""
-    if "tripwire" in labels and labels.get("tripwire") is not None:
-        raw_tripwire = labels.get("tripwire")
-        if not isinstance(raw_tripwire, str):
+    raw_tripwire = labels.get("tripwire")
+    if raw_tripwire is None:
+        tripwire = ""
+    elif not isinstance(raw_tripwire, str):
+        raise ValueError(
+            f"{INVALID_TRIPWIRE_CODE}: Label 'tripwire' deve ser string em "
+            f"{sorted(VALID_TRIPWIRE_IDS)} (obtido: {raw_tripwire!r})."
+        )
+    elif raw_tripwire == "":
+        tripwire = ""
+    else:
+        tripwire = raw_tripwire.strip().upper()
+        if tripwire not in VALID_TRIPWIRE_IDS:
             raise ValueError(
-                f"{INVALID_TRIPWIRE_CODE}: Label 'tripwire' deve ser string em "
-                f"{sorted(VALID_TRIPWIRE_IDS)} (obtido: {raw_tripwire!r})."
+                f"{INVALID_TRIPWIRE_CODE}: Label 'tripwire' inválido: {raw_tripwire!r} "
+                f"(permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
             )
-        if raw_tripwire != "":
-            cleaned_tripwire = raw_tripwire.strip()
-            if cleaned_tripwire not in VALID_TRIPWIRE_IDS:
-                raise ValueError(
-                    f"{INVALID_TRIPWIRE_CODE}: Label 'tripwire' inválido: {raw_tripwire!r} "
-                    f"(permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
-                )
-            tripwire = cleaned_tripwire
 
     starts_at_dt = parse_utc_timestamp(str(starts_at_raw or ""))
     sev_level = _resolve_effective_severity_level(
@@ -2403,8 +2410,8 @@ def _parse_single_alert(
         target_scope=target_scope,
         instance=instance,
         decision=decision,
-        tripwire=tripwire,
         tenant_id=tenant_id,
+        tripwire=tripwire,
     )
 
 
@@ -2580,7 +2587,7 @@ def _requires_l5_containment(alert: AlertContext) -> bool:
     return (
         alert.category in MANDATORY_L5_CATEGORIES
         or alert.alertname in MANDATORY_L5_ALERTNAMES
-        or alert.tripwire in MANDATORY_L5_TRIPWIRES
+        or alert.tripwire.strip().upper() in MANDATORY_L5_TRIPWIRES
     )
 
 

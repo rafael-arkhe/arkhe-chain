@@ -5,15 +5,202 @@
 //! Schema (AST) e acoplamento GWT+HOT, preservando o `ContainmentGate` como único
 //! portão de autorização e mantendo disciplina epistemológica explícita (`τ`).
 
+use std::collections::HashSet;
+use std::fmt;
+
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 
 /// Versão canônica do esquema IPC JSON para telemetria ACAL entre Python e Rust.
 pub const ACAL_IPC_SCHEMA_VERSION: &str = "acal-ipc/v2";
 
+/// Allowlist fechada de chaves permitidas no objeto JSON raiz de [`AcalTelemetryIpc`],
+/// contornando a restrição do `serde` entre `#[serde(flatten)]` e `#[serde(deny_unknown_fields)]`.
+pub const ACAL_TELEMETRY_IPC_ALLOWED_KEYS: &[&str] = &[
+    "schema_version",
+    "provenance",
+    "attestation_digest",
+    "tau_status",
+    "modeling_scope",
+    "observation",
+    "self_report",
+    "broadcast_event",
+    "focus_dwell_steps",
+    "focus_transitions_tracked",
+    "signature_mldsa65",
+    "signer_key_id",
+    "nonce",
+    "fips204_context",
+];
+
+/// Valida a allowlist fechada de chaves do objeto JSON raiz de [`AcalTelemetryIpc`].
+pub fn validate_acal_telemetry_ipc_keys(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AcalSchemaError> {
+    for key in obj.keys() {
+        if !ACAL_TELEMETRY_IPC_ALLOWED_KEYS.contains(&key.as_str()) {
+            return Err(AcalSchemaError::MalformedField(format!(
+                "campo desconhecido em AcalTelemetryIpc (F0.1 fail-closed): '{key}'"
+            )));
+        }
+    }
+    if obj.contains_key("attestation_digest")
+        && obj.get("provenance").and_then(serde_json::Value::as_str) != Some("hardware_attested")
+    {
+        return Err(AcalSchemaError::MalformedField(
+            "attestation_digest só é permitido quando provenance == 'hardware_attested'".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum F01DuplicateKeyKind {
+    Exact,
+    NfcCollision,
+}
+
+struct StrictF01JsonKeyGuard<'a>(&'a mut Option<F01DuplicateKeyKind>);
+
+impl<'de> DeserializeSeed<'de> for StrictF01JsonKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictF01JsonKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("valor JSON F0.1 válido sem chaves duplicadas ou colisões NFC")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_byte_buf<E>(self, _v: Vec<u8>) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(StrictF01JsonKeyGuard(self.0))?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen_raw = HashSet::new();
+        let mut seen_nfc = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen_raw.insert(key.clone()) {
+                *self.0 = Some(F01DuplicateKeyKind::Exact);
+                return Err(de::Error::custom("chave JSON duplicada (violação F0.1)"));
+            }
+            let nfc_key: String = key.nfc().collect();
+            if !seen_nfc.insert(nfc_key) {
+                *self.0 = Some(F01DuplicateKeyKind::NfcCollision);
+                return Err(de::Error::custom(
+                    "colisão de chave JSON após normalização Unicode NFC (violação F0.1)",
+                ));
+            }
+            map.next_value_seed(StrictF01JsonKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// Valida um slice JSON sob disciplina estrita F0.1 (UTF-8 válido, sem chaves duplicadas
+/// exatas ou colisões após normalização Unicode NFC em qualquer profundidade, e sem
+/// bytes excedentes após o valor raiz).
+pub(crate) fn scan_strict_f01_json_slice(bytes: &[u8]) -> Result<&str, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "payload JSON não é UTF-8 válido (violação F0.1)".to_string())?;
+    let mut duplicate = None;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let scan = StrictF01JsonKeyGuard(&mut duplicate).deserialize(&mut deserializer);
+    if let Some(kind) = duplicate {
+        return Err(match kind {
+            F01DuplicateKeyKind::Exact => "chave JSON duplicada no payload IPC (violação F0.1)",
+            F01DuplicateKeyKind::NfcCollision => {
+                "colisão de chave JSON após normalização NFC no payload IPC (violação F0.1)"
+            }
+        }
+        .to_string());
+    }
+    scan.map_err(|e| format!("JSON malformado (F0.1): {e}"))?;
+    deserializer
+        .end()
+        .map_err(|e| format!("bytes excedentes após valor JSON raiz (F0.1): {e}"))?;
+    Ok(text)
+}
+
 /// Referência estruturada e validada de atestação criptográfica de hardware
 /// contendo um digest de 32 bytes (64 caracteres hexadecimais) garantidamente não-zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcalAttestationRef {
     pub digest: [u8; 32],
 }
@@ -332,6 +519,7 @@ impl AcalLesionMode {
 
 /// Sinal competidor serializado no payload IPC ACAL.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcalCompetingSignalIpc {
     pub signal_id: String,
     pub label: String,
@@ -341,6 +529,7 @@ pub struct AcalCompetingSignalIpc {
 
 /// Observação de primeira ordem do processo atencional exportada pelo worker Python.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcalProcessObservationIpc {
     pub step_index: u64,
     pub competing_signals: Vec<AcalCompetingSignalIpc>,
@@ -353,6 +542,7 @@ pub struct AcalProcessObservationIpc {
 
 /// Auto-relato metacognitivo do processo atencional exportado pelo worker Python.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcalSelfReportIpc {
     pub modeling_scope: String,
     pub reported_focus_id: Option<String>,
@@ -367,6 +557,7 @@ pub struct AcalSelfReportIpc {
 
 /// Evento de broadcast GWT+HOT exportado pelo worker Python.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcalBroadcastEventIpc {
     pub broadcast_id: String,
     pub source_module: String,
@@ -417,6 +608,25 @@ fn is_valid_scope(value: &str) -> bool {
 }
 
 impl AcalTelemetryIpc {
+    /// Decodifica um slice JSON em [`AcalTelemetryIpc`] sob disciplina estrita F0.1
+    /// (UTF-8 válido, sem chaves duplicadas/colisões Unicode NFC e allowlist fechada).
+    pub fn from_strict_json_slice(bytes: &[u8]) -> Result<Self, AcalSchemaError> {
+        let text = scan_strict_f01_json_slice(bytes).map_err(AcalSchemaError::MalformedField)?;
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|e| AcalSchemaError::MalformedField(format!("JSON ACAL inválido: {e}")))?;
+        let obj = value.as_object().ok_or_else(|| {
+            AcalSchemaError::MalformedField("AcalTelemetryIpc deve ser um objeto JSON".into())
+        })?;
+        validate_acal_telemetry_ipc_keys(obj)?;
+        serde_json::from_str(text)
+            .map_err(|e| AcalSchemaError::MalformedField(format!("JSON ACAL inválido: {e}")))
+    }
+
+    /// Decodifica uma string JSON em [`AcalTelemetryIpc`] sob disciplina estrita F0.1.
+    pub fn from_strict_json_str(raw: &str) -> Result<Self, AcalSchemaError> {
+        Self::from_strict_json_slice(raw.as_bytes())
+    }
+
     /// Serializa de forma determinística o payload canônico assinado por ML-DSA-65
     /// (todos os campos do envelope exceto `signature_mldsa65`).
     pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, AcalSchemaError> {
@@ -1940,6 +2150,79 @@ mod tests {
         assert!(
             saw_lesion_rejections.iter().all(|&seen| seen),
             "todos os 4 modos de lesão ACAL devem ser cobertos e rejeitados"
+        );
+    }
+
+    #[test]
+    fn strict_json_decode_rejects_duplicate_keys_nfc_collision_and_unknown_fields() {
+        let base = sample_telemetry(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalProvenance::InMemorySimulation,
+            AcalTauLabel::Derivado,
+        );
+        let valid_json = serde_json::to_string(&base).expect("serializar AcalTelemetryIpc");
+        let decoded = AcalTelemetryIpc::from_strict_json_str(&valid_json)
+            .expect("payload ACAL válido deve ser aceito");
+        assert_eq!(decoded, base);
+
+        // 1. Chave duplicada exata no objeto raiz de AcalTelemetryIpc
+        let dup_root = valid_json.replacen(
+            "\"schema_version\":\"acal-ipc/v2\"",
+            "\"schema_version\":\"acal-ipc/v2\",\"schema_version\":\"acal-ipc/v2\"",
+            1,
+        );
+        assert!(
+            AcalTelemetryIpc::from_strict_json_str(&dup_root).is_err(),
+            "chave duplicada em AcalTelemetryIpc deve falhar fechado"
+        );
+
+        // 2. Colisão Unicode NFC de chaves em AcalTelemetryIpc
+        let nfc_collision = format!(
+            "{},\"caf\\u00e9\":1,\"cafe\\u0301\":2}}",
+            valid_json.trim_end_matches('}')
+        );
+        assert!(
+            AcalTelemetryIpc::from_strict_json_str(&nfc_collision).is_err(),
+            "colisão Unicode NFC em AcalTelemetryIpc deve falhar fechado"
+        );
+
+        // 3. Campo extra desconhecido no objeto raiz de AcalTelemetryIpc (contorno de #[serde(flatten)])
+        let unknown_root = format!(
+            "{},\"injected_extra_field\":true}}",
+            valid_json.trim_end_matches('}')
+        );
+        assert!(
+            AcalTelemetryIpc::from_strict_json_str(&unknown_root).is_err(),
+            "campo desconhecido em AcalTelemetryIpc deve falhar fechado"
+        );
+
+        // 4. attestation_digest presente em proveniência in_memory_simulation
+        let stray_digest = format!(
+            "{},\"attestation_digest\":\"{}\"}}",
+            valid_json.trim_end_matches('}'),
+            "ab".repeat(32)
+        );
+        assert!(
+            AcalTelemetryIpc::from_strict_json_str(&stray_digest).is_err(),
+            "attestation_digest fora de hardware_attested deve falhar fechado"
+        );
+
+        // 5. Campo extra desconhecido em struct aninhado (observation)
+        let unknown_nested = valid_json.replacen(
+            "\"first_order_task_succeeded\":true",
+            "\"first_order_task_succeeded\":true,\"extra_obs_field\":1",
+            1,
+        );
+        assert!(
+            AcalTelemetryIpc::from_strict_json_str(&unknown_nested).is_err(),
+            "campo desconhecido em AcalProcessObservationIpc deve falhar fechado"
+        );
+
+        // 6. Campo extra desconhecido em AcalAttestationRef
+        let att_ref_unknown = format!("{{\"digest\":{:?},\"extra_field\":1}}", [0x11u8; 32]);
+        assert!(
+            serde_json::from_str::<AcalAttestationRef>(&att_ref_unknown).is_err(),
+            "campo desconhecido em AcalAttestationRef deve falhar fechado"
         );
     }
 }

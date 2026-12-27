@@ -788,6 +788,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "wait-timeout",
 ]
 
@@ -1294,6 +1295,7 @@ name = "arkhe-lease-distributor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-core",
  "arkhe-health",
  "arkhe-kernel",
  "arkhe-observability",
@@ -1370,6 +1372,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "unicode-normalization",
 ]
 
 [[package]]

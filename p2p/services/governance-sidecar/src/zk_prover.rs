@@ -178,6 +178,7 @@ pub fn bft_quorum_from_openclaw(
             approve: vote.approve,
             round: vote.round,
             signature: vote.signature.clone(),
+            consensus_core_signature: vote.consensus_core_signature.clone(),
         })
         .collect();
 
@@ -357,27 +358,58 @@ pub fn spawn_bft_quorum_backend_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_openclaw::BftVote;
-    use arkhe_zkvm_prover::{encode_canonical_risc0_seal, sha256_bytes, PINNED_GUEST_IMAGE_ID};
+    use std::collections::HashMap;
+
+    use arkhe_ann_spec::{
+        rsi_evidence::{RsiEvidenceBundle, RsiVerificationPolicy},
+        ConvergenceBounds,
+    };
+    use arkhe_core::Digest32;
+    use arkhe_openclaw::{
+        AgentReputationTracker, BftVote, L4GovernancePipeline, ProposalScope,
+        SelfImprovementProposal, DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+    };
+    use arkhe_zkvm_prover::{
+        encode_canonical_risc0_seal, sha256_bytes, GuestError, GuestJournalHeader, GuestRequest,
+        BFT_QUORUM_WORKLOAD_ID, PINNED_GUEST_IMAGE_ID, ZKVM_JOURNAL_ABI_VERSION,
+    };
     use ed25519_dalek::SigningKey;
 
-    struct StubRisc0BftBackend {
+    const REAL_RSI_FIXTURE: &str =
+        include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+    const TRUSTED_RSI_PUBKEY_BYTES: [u8; 32] = [
+        0x4f, 0x35, 0x5b, 0xdc, 0xb7, 0xcc, 0x0a, 0xf7, 0x28, 0xef, 0x3c, 0xce, 0xb9, 0x61, 0x5d,
+        0x90, 0x68, 0x4b, 0xb5, 0xb2, 0xca, 0x5f, 0x85, 0x9a, 0xb0, 0xf0, 0xb7, 0x04, 0x07, 0x58,
+        0x71, 0xaa,
+    ];
+
+    struct PreflightBackedRisc0BftBackend {
         selector: [u8; 4],
+        prover: EmbeddedZkvmProver,
+    }
+
+    impl PreflightBackedRisc0BftBackend {
+        fn new(selector: [u8; 4]) -> Self {
+            Self {
+                selector,
+                prover: EmbeddedZkvmProver::new(ProverConfig::local()).expect("prover"),
+            }
+        }
     }
 
     #[async_trait]
-    impl BftQuorumProofBackend for StubRisc0BftBackend {
+    impl BftQuorumProofBackend for PreflightBackedRisc0BftBackend {
         fn image_id(&self) -> [u8; 32] {
             PINNED_GUEST_IMAGE_ID
         }
 
         async fn prove_bft_quorum(
             &self,
-            _input: BftQuorumInput,
+            input: BftQuorumInput,
         ) -> Result<ProofOutput, ProverError> {
+            let public_values = self.prover.preflight(&GuestRequest::BftQuorum(input))?;
             let raw_seal = vec![0x66u8; RISC0_RAW_GROTH16_PROOF_LEN];
             let proof_bytes = encode_canonical_risc0_seal(self.selector, &raw_seal);
-            let public_values = vec![0x33u8; 384];
             let journal_digest = sha256_bytes(&public_values);
             Ok(ProofOutput {
                 image_id: self.image_id(),
@@ -389,7 +421,9 @@ mod tests {
         }
     }
 
-    fn sample_bft_quorum() -> (ValidatorSet, QuorumCertificate) {
+    /// Constrói um `ValidatorSet` real com 4 chaves Ed25519, emite 3 votos via `BftVote::new_signed`
+    /// e sela um `QuorumCertificate` real por meio do `arkhe-openclaw::L4GovernancePipeline`.
+    fn seal_real_openclaw_bft_quorum() -> (ValidatorSet, QuorumCertificate) {
         let mut keys = Vec::new();
         let mut validators = Vec::new();
         for i in 1..=4u8 {
@@ -399,37 +433,124 @@ mod tests {
             keys.push((id, sk));
         }
         let vs = ValidatorSet::new("arkhe-testnet-1", 1, validators, 1).expect("validator set");
-        let proposal_id = arkhe_core::hash_blake3(b"proposal-risc0");
 
-        let mut votes = Vec::new();
-        for (id, sk) in keys.iter().take(3) {
-            let vote = BftVote::new_signed(&vs, id.clone(), proposal_id, true, 1, sk)
-                .expect("signed vote");
-            votes.push(vote);
+        let mut reputation = AgentReputationTracker::new();
+        for pubkey in vs.validators().values() {
+            reputation
+                .enroll_validator(*pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
+                .expect("enroll validator");
+            if let Some(rep) = reputation.get_mut(pubkey) {
+                rep.record_success();
+            }
         }
-        let cert = QuorumCertificate {
-            chain_id: vs.chain_id().to_string(),
-            epoch: vs.epoch(),
-            validator_set_hash: vs.validator_set_hash(),
-            proposal_id,
-            round: 1,
-            approve: true,
-            votes,
-            certificate_hash: arkhe_core::hash_blake3(b"qc-hash"),
-        };
+
+        let bundle: RsiEvidenceBundle =
+            serde_json::from_str(REAL_RSI_FIXTURE).expect("parse RSI fixture");
+        let rsi_policy = RsiVerificationPolicy::new(
+            vec![hex::encode(TRUSTED_RSI_PUBKEY_BYTES)],
+            ConvergenceBounds::default(),
+        );
+        let human_key = SigningKey::from_bytes(&[0xA5u8; 32]);
+        let mut human_signers = HashMap::new();
+        human_signers.insert("human-op-1".to_string(), human_key.verifying_key());
+
+        let mut pipeline = L4GovernancePipeline::new(
+            vs.clone(),
+            reputation,
+            rsi_policy,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            human_signers,
+            1,
+        )
+        .expect("pipeline");
+
+        let bundle_digest =
+            Digest32::from_hex(&bundle.final_accumulator_hash).expect("bundle digest");
+        let proposal = SelfImprovementProposal::new(
+            "governance-sidecar-zkvm-test".to_string(),
+            "Ratificação BFT real para preflight zkVM".to_string(),
+            "bafk2-zkvm-bft-test".to_string(),
+            bundle_digest,
+            1_750_000_000,
+            ProposalScope::ProtectedWeights,
+        );
+        pipeline
+            .admit_proposal(&proposal, &bundle)
+            .expect("admit proposal");
+
+        for (id, sk) in keys.iter().take(3) {
+            let vote = BftVote::new_signed(&vs, id.clone(), proposal.proposal_id, true, 1, sk)
+                .expect("signed vote");
+            assert!(
+                !vote.consensus_core_signature.is_empty(),
+                "BftVote::new_signed deve popular consensus_core_signature"
+            );
+            pipeline.cast_vote(vote).expect("cast vote");
+        }
+
+        let cert = pipeline
+            .quorum_certificate(&proposal.proposal_id, 1)
+            .expect("QuorumCertificate real deve ser selado pelo arkhe-openclaw")
+            .clone();
+        cert.verify(&vs)
+            .expect("QuorumCertificate selado deve verificar contra ValidatorSet");
         (vs, cert)
+    }
+
+    #[test]
+    fn openclaw_sealed_qc_passes_zkvm_guest_preflight() {
+        let (vs, cert) = seal_real_openclaw_bft_quorum();
+        let input = bft_quorum_from_openclaw(31_337, [0x11u8; 20], &vs, &cert)
+            .expect("conversão BftQuorumInput");
+        let prover = EmbeddedZkvmProver::new(ProverConfig::local()).expect("prover");
+
+        let journal = prover
+            .preflight(&GuestRequest::BftQuorum(input.clone()))
+            .expect(
+                "QuorumCertificate real selado pelo arkhe-openclaw deve passar no preflight zkVM",
+            );
+
+        assert_eq!(journal.len(), 384);
+        assert_eq!(
+            GuestJournalHeader::abi_decode_prefix(&journal).expect("header"),
+            GuestJournalHeader {
+                workload_id: BFT_QUORUM_WORKLOAD_ID,
+                abi_version: ZKVM_JOURNAL_ABI_VERSION,
+            }
+        );
+        assert_eq!(
+            &journal[352..384],
+            cert.certificate_hash.as_bytes(),
+            "journal ABI deve comprometer o certificate_hash real selado pelo arkhe-openclaw"
+        );
+
+        // Prova fail-closed (teste consumidor): descartar consensus_core_signature deve falhar
+        // imediatamente com GuestError::CertificateHashMismatch.
+        let mut stripped = input;
+        for vote in &mut stripped.certificate.votes {
+            vote.consensus_core_signature.clear();
+        }
+        let err = prover
+            .preflight(&GuestRequest::BftQuorum(stripped))
+            .expect_err("descartar consensus_core_signature deve falhar no preflight");
+        assert!(
+            matches!(
+                err,
+                ProverError::PreflightFailed(GuestError::CertificateHashMismatch)
+            ),
+            "esperado CertificateHashMismatch, obtido: {err:?}"
+        );
     }
 
     #[tokio::test]
     async fn bft_quorum_dispatcher_emits_risc0_selector() {
-        let backend: Arc<dyn BftQuorumProofBackend> = Arc::new(StubRisc0BftBackend {
-            selector: RISC0_GROTH16_SELECTOR,
-        });
+        let backend: Arc<dyn BftQuorumProofBackend> =
+            Arc::new(PreflightBackedRisc0BftBackend::new(RISC0_GROTH16_SELECTOR));
         let dispatcher =
             BftQuorumProofDispatcher::new(backend, 31_337, [0x11u8; 20]).expect("dispatcher");
         assert_eq!(dispatcher.image_id(), PINNED_GUEST_IMAGE_ID);
 
-        let (vs, cert) = sample_bft_quorum();
+        let (vs, cert) = seal_real_openclaw_bft_quorum();
         let proof = dispatcher
             .spawn_quorum_certificate_proof(&vs, &cert)
             .expect("spawn")
@@ -456,12 +577,11 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_legacy_sp1_selector_zero_seal_and_zero_contract_fail_closed() {
-        let (vs, cert) = sample_bft_quorum();
+        let (vs, cert) = seal_real_openclaw_bft_quorum();
 
         // Endereço de contrato zerado e chain_id zero devem ser rejeitados fail-closed.
-        let valid_backend: Arc<dyn BftQuorumProofBackend> = Arc::new(StubRisc0BftBackend {
-            selector: RISC0_GROTH16_SELECTOR,
-        });
+        let valid_backend: Arc<dyn BftQuorumProofBackend> =
+            Arc::new(PreflightBackedRisc0BftBackend::new(RISC0_GROTH16_SELECTOR));
         assert!(
             BftQuorumProofDispatcher::new(Arc::clone(&valid_backend), 31_337, [0u8; 20]).is_err()
         );
@@ -490,9 +610,10 @@ mod tests {
         );
 
         // Seletor legado SP1 v5 (`0xa4594c59`) deve ser rejeitado fail-closed.
-        let legacy_backend: Arc<dyn BftQuorumProofBackend> = Arc::new(StubRisc0BftBackend {
-            selector: [0xa4, 0x59, 0x4c, 0x59],
-        });
+        let legacy_backend: Arc<dyn BftQuorumProofBackend> =
+            Arc::new(PreflightBackedRisc0BftBackend::new([
+                0xa4, 0x59, 0x4c, 0x59,
+            ]));
         let dispatcher = BftQuorumProofDispatcher::new(legacy_backend, 31_337, [0x11u8; 20])
             .expect("dispatcher");
         let err = dispatcher
