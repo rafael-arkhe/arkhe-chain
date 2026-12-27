@@ -36,6 +36,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import check_release_gates as rg  # noqa: E402
 import verify_release_evidence as ev  # noqa: E402
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 GATE_SUBDIRS: dict[str, str] = {
     "M1": "m1",
@@ -285,9 +286,10 @@ def build_salesforce_bundle_from_validation(
     trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an arkhe-evidence-salesforce-sandbox/v1 bundle from validate-sandbox.py output."""
-    raw = json.loads(validation_json.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("Salesforce validation JSON must be an object")
+    raw = loads_strict_json_object(
+        validation_json.read_text(encoding="utf-8"),
+        context="Salesforce validation JSON",
+    )
 
     payload: dict[str, Any] = {
         "schema": ev.SCHEMA_SALESFORCE,
@@ -387,9 +389,10 @@ def build_podman_bundle_from_report(
     trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an arkhe-evidence-podman-containment/v1 bundle from runtime_containment.py verify report."""
-    raw = json.loads(report_json.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("Podman verification report must be a JSON object")
+    raw = loads_strict_json_object(
+        report_json.read_text(encoding="utf-8"),
+        context="Podman verification report",
+    )
 
     vectors = raw.get("vectors", [])
     if isinstance(vectors, list) and vectors:
@@ -461,9 +464,10 @@ def build_onprem_staging_bundle(
     trusted_base_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build an ephemeral_staging on-prem rehearsal bundle (NEVER closes customer_production)."""
-    rehearsals = json.loads(rehearsals_json.read_text(encoding="utf-8"))
-    if not isinstance(rehearsals, dict):
-        raise ValueError("rehearsals_json must be a JSON object keyed by the 6 operational checks")
+    rehearsals = loads_strict_json_object(
+        rehearsals_json.read_text(encoding="utf-8"),
+        context="rehearsals_json",
+    )
 
     payload: dict[str, Any] = {
         "schema": ev.SCHEMA_ONPREM,
@@ -539,9 +543,10 @@ def ingest_verified_bundle(
     sync_manifest: bool = True,
 ) -> dict[str, Any]:
     """Verify a signed evidence bundle offline and commit it into evidence/release-ledger/<gate>/."""
-    raw = json.loads(bundle_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("Evidence bundle must be a JSON object")
+    raw = loads_strict_json_object(
+        bundle_path.read_text(encoding="utf-8"),
+        context="Evidence bundle",
+    )
 
     # Stage copy alongside sigstore bundle if provided separately so offline DSSE verification checks it.
     verify_result = ev.verify_evidence_file(bundle_path)
@@ -782,12 +787,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "build-m1":
         prereg_ref = (
-            json.loads(args.prereg_manifest_ref.read_text(encoding="utf-8"))
+            loads_strict_json_object(
+                args.prereg_manifest_ref.read_text(encoding="utf-8"),
+                context=str(args.prereg_manifest_ref),
+            )
             if args.prereg_manifest_ref
             else None
         )
         tcb_manifest = (
-            json.loads(args.trusted_base_manifest.read_text(encoding="utf-8"))
+            loads_strict_json_object(
+                args.trusted_base_manifest.read_text(encoding="utf-8"),
+                context=str(args.trusted_base_manifest),
+            )
             if args.trusted_base_manifest
             else None
         )
@@ -807,8 +818,14 @@ def main(argv: list[str] | None = None) -> int:
             trusted_base_manifest=tcb_manifest,
         )
     elif args.command == "build-m4":
-        prereg_ref = json.loads(args.prereg_manifest_ref.read_text(encoding="utf-8"))
-        tcb_manifest = json.loads(args.trusted_base_manifest.read_text(encoding="utf-8"))
+        prereg_ref = loads_strict_json_object(
+            args.prereg_manifest_ref.read_text(encoding="utf-8"),
+            context=str(args.prereg_manifest_ref),
+        )
+        tcb_manifest = loads_strict_json_object(
+            args.trusted_base_manifest.read_text(encoding="utf-8"),
+            context=str(args.trusted_base_manifest),
+        )
         bundle = build_m4_bundle(
             invoice_id=args.invoice_id,
             payer_organization=args.payer_organization,
