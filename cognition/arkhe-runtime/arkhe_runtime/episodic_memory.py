@@ -113,7 +113,7 @@ def _keccak_f1600(state: list[int]) -> None:
         state[0] ^= rc
 
 
-def keccak256(data: bytes) -> bytes:
+def _keccak256_pure_python(data: bytes) -> bytes:
     """Calcula Ethereum Keccak-256 (padding 0x01) em Python puro sem dependências externas."""
     rate = 136
     padded = bytearray(data)
@@ -133,6 +133,11 @@ def keccak256(data: bytes) -> bytes:
     for lane in range(4):
         out.extend(state[lane].to_bytes(8, "little"))
     return bytes(out)
+
+
+def keccak256(data: bytes) -> bytes:
+    """Calcula Ethereum Keccak-256 (padding 0x01) com fallback determinístico em Python puro."""
+    return _keccak256_pure_python(data)
 
 
 def keccak256_hex(data: bytes) -> str:
@@ -1558,7 +1563,7 @@ def triage_context_metadata(
     )
 
 
-class _IncrementalMmrAccumulator:
+class IncrementalMmrAccumulator:
     """Acumulador incremental de picos MMR compatível com `WormGraphReceiptAnchor._appendMmrLeaf`.
 
     Mantém apenas os `O(log N)` picos ativos indexados por altura `h ∈ [0, floor(log2 N)]`:
@@ -1598,9 +1603,12 @@ class _IncrementalMmrAccumulator:
         return "0x" + (root.hex() if root else ("00" * 32))
 
 
+_IncrementalMmrAccumulator = IncrementalMmrAccumulator
+
+
 def compute_mmr_root(receipt_hashes_hex: Sequence[str]) -> str:
     """Recomputa a raiz MMR determinística idêntica a `WormGraphReceiptAnchor._appendMmrLeaf`."""
-    accumulator = _IncrementalMmrAccumulator()
+    accumulator = IncrementalMmrAccumulator()
     for receipt_hex in receipt_hashes_hex:
         accumulator.append(receipt_hex)
     return accumulator.root_hex()
@@ -1653,7 +1661,7 @@ def verify_receipt_chain(receipts: Sequence[AnchoredReceipt]) -> tuple[bool, lis
     if not receipts:
         return True, errors
 
-    mmr = _IncrementalMmrAccumulator()
+    mmr = IncrementalMmrAccumulator()
     expected_parent = ZERO_BYTES32_HEX
 
     for index, receipt in enumerate(receipts):
