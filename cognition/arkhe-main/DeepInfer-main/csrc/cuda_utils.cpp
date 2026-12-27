@@ -1,6 +1,7 @@
 #include "cuda_utils.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string.h>
 #include <torch/extension.h>
@@ -33,7 +34,7 @@ struct ipc_mem_handle_info {
 };
 
 std::optional<torch::Tensor> import_ipc_tensor(py::bytes data) {
-    ipc_mem_handle_info info;
+    ipc_mem_handle_info info = {};
     void *ptr = nullptr;
     {
         const char *buffer = PYBIND11_BYTES_AS_STRING(data.ptr());
@@ -85,10 +86,10 @@ std::optional<torch::Tensor> alloc_tensor(ssize_t size) {
     TORCH_CHECK(size > 0, "FAIL_CLOSED: alloc_tensor requires size > 0, got ", size);
     const size_t raw_size = static_cast<size_t>(size);
     TORCH_CHECK(raw_size <= kMaxAllocBytes, "FAIL_CLOSED: alloc_tensor size exceeds SIZE_MAX - 4095, got ", size);
-    void *ptr = NULL;
+    void *ptr = nullptr;
     CUresult result = cuMemAlloc((CUdeviceptr *)&ptr, round_up_page_size(raw_size));
     if (result == CUDA_SUCCESS) {
-        TORCH_CHECK(ptr != NULL, "FAIL_CLOSED: cuMemAlloc returned null pointer");
+        TORCH_CHECK(ptr != nullptr, "FAIL_CLOSED: cuMemAlloc returned null pointer");
         LOG_INFO("cuMemAlloc: allocated CUDA memory of size {} at {}", size, ptr);
         return {make_from_blob(ptr, {size}, direct_cuda_free, at::TensorOptions().device(torch::kCUDA).dtype(torch::kByte))};
     } else {

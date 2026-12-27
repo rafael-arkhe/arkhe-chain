@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch  # noqa: F401  Load torch libraries before the C++ extension.
 
-from deepinfer._C.engine import Sequence, encode_compressed
+from deepinfer._C.engine import PrepareArgs, Sequence, SequenceData, SequenceMetadata, encode_compressed, prepare_decode_v4
 from deepinfer.sampling_params import SamplingParams
 
 
@@ -167,9 +167,7 @@ def _make_decode_prepare_args(
     compressed_tokens: list[int] | None = None,
     seqlen_q: int = 2,
     seqlen_k: int = 3,
-) -> object:
-    from deepinfer._C.engine import PrepareArgs, SequenceData, SequenceMetadata
-
+) -> PrepareArgs:
     seq_data = SequenceData([10, 20])
     compressed_seq_data = SequenceData(compressed_tokens if compressed_tokens is not None else [1, 2])
     sampling_params = SamplingParams(max_tokens=4)
@@ -205,8 +203,27 @@ def _make_decode_prepare_args(
     return args
 
 
+def _make_valid_decode_out_dict(total_q: int = 2, max_num_blocks: int = 4) -> dict[str, object]:
+    return {
+        "gate_force_random": torch.empty((total_q,), dtype=torch.bool),
+        "positions": torch.empty((total_q,), dtype=torch.int32),
+        "input_ids": torch.empty((total_q,), dtype=torch.int32),
+        "valid_token_mask": torch.empty((total_q,), dtype=torch.bool),
+        "positions_c": {"1": torch.empty((total_q,), dtype=torch.int32)},
+        "slot_mapping_store_ca": {"1": torch.empty((total_q,), dtype=torch.int32)},
+        "slot_mapping_store_swa": torch.empty((total_q,), dtype=torch.int32),
+        "state_block_idx": torch.empty((total_q,), dtype=torch.int32),
+        "context_lens": torch.empty((total_q,), dtype=torch.int32),
+        "block_tables": torch.empty((total_q, max_num_blocks), dtype=torch.int32),
+        "klen": {"1": torch.empty((total_q,), dtype=torch.int32)},
+        "query_indices": torch.empty((total_q,), dtype=torch.int32),
+        "kv_ca_index_offset_len": {"1": torch.empty((total_q, 2), dtype=torch.int32)},
+        "kv_swa_index_offset_len": torch.empty((total_q, 2), dtype=torch.int32),
+    }
+
+
 def test_prepare_tensor_input_rejects_non_contiguous_and_cuda_out() -> None:
-    from deepinfer._C.engine import prepare_decode_v4, set_engram_lookup_table
+    from deepinfer._C.engine import set_engram_lookup_table
 
     total_q = 2
 
@@ -263,3 +280,9 @@ def test_prepare_tensor_input_rejects_non_contiguous_and_cuda_out() -> None:
             )
     finally:
         set_engram_lookup_table([])
+
+    # 5. Valid contiguous CPU out dict succeeds.
+    valid_out = _make_valid_decode_out_dict(total_q=total_q)
+    result = prepare_decode_v4(_make_decode_prepare_args(out=valid_out, draft_tokens=[40]))
+    assert result["positions"].tolist() == [1, 2]
+    assert result["input_ids"].tolist() == [20, 40]
