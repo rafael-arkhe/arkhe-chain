@@ -143,6 +143,7 @@ pub struct OfflineVerificationBundle {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerificationReport {
     pub wer_hash: Digest32,
     pub mmr_inclusion_valid: bool,
@@ -1096,5 +1097,91 @@ mod tests {
             OfflineBundleVerifier::verify_bundle_with_zkml(&bundle, &trust_root, &risc0_verifier);
         assert!(!report.zkml_proof_valid);
         assert!(!report.overall_valid);
+    }
+
+    #[test]
+    fn offline_bundle_nested_wer_and_report_reject_unknown_fields() {
+        use arkhe_mobile_wer::{AttestationData, VerifiedTitanM2Attestation};
+
+        let inference_root = arkhe_core::hash_blake3(b"f01-bundle-root");
+        let (bundle, trust_root, _) = build_signed_bundle(vec![inference_root], true);
+
+        // 1. OfflineVerificationBundle rejeita campo desconhecido dentro de wer (MobileWER)
+        let mut bundle_wer_val =
+            serde_json::to_value(&bundle).expect("serializar OfflineVerificationBundle");
+        bundle_wer_val["wer"]
+            .as_object_mut()
+            .expect("objeto wer")
+            .insert("rogue_wer_field".into(), serde_json::json!(true));
+        let wer_err = serde_json::from_value::<OfflineVerificationBundle>(bundle_wer_val)
+            .expect_err("MobileWER aninhado deve rejeitar campo desconhecido");
+        assert!(wer_err.to_string().contains("unknown field"));
+
+        // 2. OfflineVerificationBundle rejeita campo desconhecido dentro de wer.action (MobileAction)
+        let mut bundle_action_val =
+            serde_json::to_value(&bundle).expect("serializar OfflineVerificationBundle");
+        bundle_action_val["wer"]["action"]["InferenceExecution"]
+            .as_object_mut()
+            .expect("objeto InferenceExecution")
+            .insert("rogue_action_field".into(), serde_json::json!("x"));
+        let action_err = serde_json::from_value::<OfflineVerificationBundle>(bundle_action_val)
+            .expect_err("MobileAction aninhado deve rejeitar campo desconhecido");
+        assert!(action_err.to_string().contains("unknown field"));
+
+        // 3. OfflineTrustRoot rejeita campo desconhecido dentro de titan_m2_policy (TitanM2Policy)
+        let mut trust_val = serde_json::to_value(&trust_root).expect("serializar OfflineTrustRoot");
+        trust_val["titan_m2_policy"]
+            .as_object_mut()
+            .expect("objeto titan_m2_policy")
+            .insert("rogue_policy_field".into(), serde_json::json!(1));
+        let policy_err = serde_json::from_value::<OfflineTrustRoot>(trust_val)
+            .expect_err("TitanM2Policy aninhada deve rejeitar campo desconhecido");
+        assert!(policy_err.to_string().contains("unknown field"));
+
+        // 4. AttestationData rejeita campo desconhecido
+        let att_data = AttestationData {
+            attestation_blob: vec![1, 2, 3],
+            verified_boot_state: "VERIFIED_GREEN".into(),
+            verified_boot_key: arkhe_core::hash_blake3(b"boot-key"),
+            os_patch_level: 202604,
+        };
+        let mut att_data_val = serde_json::to_value(&att_data).expect("serializar AttestationData");
+        att_data_val
+            .as_object_mut()
+            .expect("objeto AttestationData")
+            .insert("rogue_attestation_data".into(), serde_json::json!(true));
+        let att_data_err = serde_json::from_value::<AttestationData>(att_data_val)
+            .expect_err("AttestationData deve rejeitar campo desconhecido");
+        assert!(att_data_err.to_string().contains("unknown field"));
+
+        // 5. VerifiedTitanM2Attestation rejeita campo desconhecido
+        let verified_att = VerifiedTitanM2Attestation {
+            attestation_challenge: vec![0xAA; 32],
+            verified_boot_state: "VERIFIED_GREEN".into(),
+            device_locked: true,
+            verified_boot_key: vec![0xBB; 32],
+            chain_len: 2,
+        };
+        let mut verified_att_val =
+            serde_json::to_value(&verified_att).expect("serializar VerifiedTitanM2Attestation");
+        verified_att_val
+            .as_object_mut()
+            .expect("objeto VerifiedTitanM2Attestation")
+            .insert("rogue_verified_att".into(), serde_json::json!(99));
+        let verified_att_err =
+            serde_json::from_value::<VerifiedTitanM2Attestation>(verified_att_val)
+                .expect_err("VerifiedTitanM2Attestation deve rejeitar campo desconhecido");
+        assert!(verified_att_err.to_string().contains("unknown field"));
+
+        // 6. VerificationReport rejeita campo desconhecido
+        let report = OfflineBundleVerifier::verify_bundle(&bundle, &trust_root);
+        let mut report_val = serde_json::to_value(&report).expect("serializar VerificationReport");
+        report_val
+            .as_object_mut()
+            .expect("objeto VerificationReport")
+            .insert("rogue_report_field".into(), serde_json::json!(false));
+        let report_err = serde_json::from_value::<VerificationReport>(report_val)
+            .expect_err("VerificationReport deve rejeitar campo desconhecido");
+        assert!(report_err.to_string().contains("unknown field"));
     }
 }

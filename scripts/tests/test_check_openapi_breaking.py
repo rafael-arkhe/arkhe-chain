@@ -14,6 +14,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
@@ -609,6 +610,115 @@ class CheckOpenApiBreakingTest(unittest.TestCase):
             .get("$ref"),
             "#/components/schemas/ProblemDetails",
         )
+
+    def test_rejects_duplicate_keys_nfc_collision_and_nan_in_openapi_spec(self) -> None:
+        """Falha em modo fail-closed (CODE_SPEC_INVALID) para chaves duplicadas, colisão NFC e NaN/Infinity."""
+        payloads = (
+            (
+                "duplicate_path_key",
+                '{"openapi": "3.1.0", "paths": {"/v1/items": {"get": {}}, "/v1/items": {"post": {}}}}',
+            ),
+            (
+                "nfc_collision",
+                '{"openapi": "3.1.0", "paths": {}, "x-meta": {"caf\\u00e9": 1, "cafe\\u0301": 2}}',
+            ),
+            (
+                "non_finite_nan",
+                '{"openapi": "3.1.0", "paths": {}, "x-score": NaN}',
+            ),
+            (
+                "non_finite_infinity",
+                '{"openapi": "3.1.0", "paths": {}, "x-score": Infinity}',
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir, base_sha = _init_openapi_git_fixture(Path(tmpdir))
+            ask_path = repo_dir / ASK_SPEC_REL
+            for label, raw_json in payloads:
+                with self.subTest(case=label):
+                    ask_path.write_text(raw_json + "\n", encoding="utf-8")
+                    rc, stdout_text, _ = _run_main(
+                        [
+                            "--check-breaking",
+                            base_sha,
+                            "--allow-breaking",
+                            "--repo-root",
+                            str(repo_dir),
+                            "--spec",
+                            ASK_SPEC_REL,
+                        ]
+                    )
+                    self.assertEqual(
+                        rc, 1, msg=f"{label} deveria retornar exit 1, stdout={stdout_text}"
+                    )
+                    report = json.loads(stdout_text)
+                    self.assertEqual(report["status"], "breaking_rejected", msg=report)
+                    codes = {item["code"] for item in report["breaking_changes"]}
+                    self.assertIn(openapi_gate.CODE_SPEC_INVALID, codes, msg=report)
+
+    def test_git_subprocess_timeout_fails_closed(self) -> None:
+        """Timeout em subprocesso `git` deve retornar CODE_INVALID_BASE_REF com exit 1 e passar timeout=30."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir, base_sha = _init_openapi_git_fixture(Path(tmpdir))
+            real_run = subprocess.run
+
+            # 1. Timeout em `git rev-parse --verify`.
+            seen_timeouts: list[object] = []
+
+            def _timeout_on_rev_parse(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+                seen_timeouts.append(kwargs.get("timeout"))
+                if "rev-parse" in cmd and "--verify" in cmd:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+                return real_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(
+                openapi_gate.subprocess, "run", side_effect=_timeout_on_rev_parse
+            ):
+                rc, report = openapi_gate.check_openapi_breaking_against_ref(
+                    base_sha,
+                    specs=(ASK_SPEC_REL,),
+                    allow_breaking=True,
+                    repo_root=repo_dir,
+                )
+            self.assertEqual(rc, 1, msg=report)
+            self.assertEqual(report["status"], "breaking_rejected", msg=report)
+            self.assertEqual(
+                report["breaking_changes"][0]["code"],
+                openapi_gate.CODE_INVALID_BASE_REF,
+                msg=report,
+            )
+            self.assertTrue(
+                seen_timeouts and all(t == 30 for t in seen_timeouts),
+                msg=f"todas as chamadas subprocess.run devem passar timeout=30, obtido: {seen_timeouts}",
+            )
+
+            # 2. Timeout em `git show`.
+            seen_show_timeouts: list[object] = []
+
+            def _timeout_on_show(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+                seen_show_timeouts.append(kwargs.get("timeout"))
+                if "show" in cmd:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+                return real_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(openapi_gate.subprocess, "run", side_effect=_timeout_on_show):
+                rc_show, report_show = openapi_gate.check_openapi_breaking_against_ref(
+                    base_sha,
+                    specs=(ASK_SPEC_REL,),
+                    allow_breaking=True,
+                    repo_root=repo_dir,
+                )
+            self.assertEqual(rc_show, 1, msg=report_show)
+            self.assertEqual(report_show["status"], "breaking_rejected", msg=report_show)
+            self.assertEqual(
+                report_show["breaking_changes"][0]["code"],
+                openapi_gate.CODE_INVALID_BASE_REF,
+                msg=report_show,
+            )
+            self.assertTrue(
+                seen_show_timeouts and all(t == 30 for t in seen_show_timeouts),
+                msg=f"todas as chamadas subprocess.run devem passar timeout=30, obtido: {seen_show_timeouts}",
+            )
 
 
 def test_default_specs_include_serving_gateway() -> None:

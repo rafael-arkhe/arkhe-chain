@@ -8,11 +8,10 @@
 //!   monotônicos via instrução `post_mmr_root(root: [u8; 32], leaf_count: u64)` no programa
 //!   Solana `arkhe-verify`.
 
-use reqwest::{redirect::Policy, Client, Response, Url};
+use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::net::IpAddr;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -69,77 +68,23 @@ pub enum EvmHubError {
 }
 
 /// Valida uma URL RPC contra credenciais embutidas, esquemas não suportados e
-/// endereços link-local/metadata (SSRF fail-closed).
+/// endereços link-local/metadata (SSRF fail-closed) delegando à política canônica
+/// [`arkhe_core::egress::validate_rpc_or_http_endpoint`].
 pub fn validate_rpc_url(raw: &str) -> Result<String, EvmHubError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(EvmHubError::InvalidUrl("URL RPC não pode ser vazia".into()));
-    }
-    let parsed = Url::parse(trimmed)
-        .map_err(|e| EvmHubError::InvalidUrl(format!("falha ao analisar URL '{trimmed}': {e}")))?;
-
-    match parsed.scheme() {
-        "http" | "https" => {}
-        scheme => {
-            return Err(EvmHubError::InvalidUrl(format!(
-                "esquema '{scheme}' não permitido (apenas http/https)"
-            )));
-        }
-    }
-
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(EvmHubError::InvalidUrl(
-            "credenciais embutidas na URL RPC não são permitidas".into(),
-        ));
-    }
-
-    let host_raw = parsed
-        .host_str()
-        .ok_or_else(|| EvmHubError::InvalidUrl("URL RPC sem host".into()))?;
-    let host_clean = host_raw
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
-    let host_lower = host_clean.to_ascii_lowercase();
-
-    if matches!(
-        host_lower.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "instance-data"
-    ) {
-        return Err(EvmHubError::InvalidUrl(format!(
-            "host de metadata bloqueado: {host_clean}"
-        )));
-    }
-
-    if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        let is_blocked = match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
-            IpAddr::V6(v6) => {
-                let is_link_local_v6 = (v6.segments()[0] & 0xffc0) == 0xfe80;
-                let mapped_blocked = v6.to_ipv4_mapped().is_some_and(|v4| {
-                    v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
-                });
-                is_link_local_v6 || v6.is_unspecified() || v6.is_multicast() || mapped_blocked
-            }
-        };
-        if is_blocked {
-            return Err(EvmHubError::InvalidUrl(format!(
-                "endereço IP link-local ou reservado bloqueado: {ip}"
-            )));
-        }
-    }
-
-    Ok(parsed.to_string())
+    arkhe_core::egress::validate_rpc_or_http_endpoint(raw, true)
+        .map(|parsed| parsed.to_string())
+        .map_err(|e| EvmHubError::InvalidUrl(e.to_string()))
 }
 
-/// Constrói um cliente HTTP endurecido com timeouts explícitos e redirecionamentos desabilitados.
+/// Constrói um cliente HTTP endurecido canônico via [`arkhe_core::egress::build_hardened_http_client`]
+/// com timeouts explícitos, `.no_proxy()`, `SafeEgressResolver` e redirecionamentos desabilitados.
 pub fn build_hardened_http_client() -> Result<Client, EvmHubError> {
-    Client::builder()
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .timeout(DEFAULT_REQUEST_TIMEOUT)
-        .redirect(Policy::none())
-        .build()
-        .map_err(EvmHubError::Transport)
+    arkhe_core::egress::build_hardened_http_client(
+        DEFAULT_REQUEST_TIMEOUT,
+        DEFAULT_CONNECT_TIMEOUT,
+        true,
+    )
+    .map_err(EvmHubError::Transport)
 }
 
 async fn read_json_bounded(response: Response, max_bytes: usize) -> Result<Value, EvmHubError> {

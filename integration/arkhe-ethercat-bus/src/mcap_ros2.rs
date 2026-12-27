@@ -21,11 +21,13 @@ pub use arkhe_ethercat_types::telemetry::{
     DeterministicMcapReader, DeterministicMcapWriter, MAX_MCAP_FILE_BYTES,
 };
 use arkhe_safety_core::{HardwareEStopState, SafetyPlane33Dof};
-use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+    Deserialize, Serialize,
+};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,8 +45,57 @@ const MCAP_OP_DATA_END: u8 = 0x0F;
 
 const MCAP_LIBRARY_ID: &str = "arkhe-ethercat-bus/0.1.0";
 
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Escreve `bytes` atomicamente em `path` usando arquivo temporário no mesmo diretório
+/// (`<nome>.tmp.<pid>.<seq>`), `sync_all`, `fs::rename` e `fsync` do diretório pai,
+/// removendo o temporário em caso de erro.
+fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), McapReplayError> {
+    let file_name = path.file_name().ok_or_else(|| {
+        McapReplayError::Io("caminho MCAP inválido: nome de arquivo ausente".to_string())
+    })?;
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = parent_dir.join(tmp_name);
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(McapReplayError::Io(err.to_string()));
+    }
+
+    #[cfg(unix)]
+    {
+        let dir = File::open(parent_dir).map_err(|e| McapReplayError::Io(e.to_string()))?;
+        dir.sync_all()
+            .map_err(|e| McapReplayError::Io(e.to_string()))?;
+    }
+
+    Ok(())
+}
+
+/// Guardião AACA F0.1 que percorre o valor JSON inteiro validando ausência de chaves
+/// duplicadas em qualquer nível de aninhamento (`HashSet<String>` escopado por objeto).
 struct DuplicateKeyGuard<'a>(&'a mut Option<String>);
 
 impl<'de> DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
@@ -129,9 +180,9 @@ impl<'de> Visitor<'de> for DuplicateKeyGuard<'_> {
     }
 }
 
-/// Decodifica um payload JSON em modo estrito (AACA F0.1), rejeitando fail-closed
-/// chaves JSON duplicadas em qualquer nível de aninhamento e bytes residuais.
-fn decode_strict_json_f01<T: DeserializeOwned>(payload: &[u8]) -> Result<T, McapReplayError> {
+/// Decodifica um payload JSON de mensagem MCAP em modo estrito AACA F0.1,
+/// rejeitando fail-closed chaves duplicadas em qualquer nível de objeto e bytes residuais.
+fn decode_mcap_json_strict<T: DeserializeOwned>(payload: &[u8]) -> Result<T, McapReplayError> {
     let mut duplicate_key = None;
     let mut deserializer = serde_json::Deserializer::from_slice(payload);
     let scan = DuplicateKeyGuard(&mut duplicate_key).deserialize(&mut deserializer);
@@ -143,53 +194,6 @@ fn decode_strict_json_f01<T: DeserializeOwned>(payload: &[u8]) -> Result<T, Mcap
         .end()
         .map_err(|e| McapReplayError::Serialization(e.to_string()))?;
     serde_json::from_slice(payload).map_err(|e| McapReplayError::Serialization(e.to_string()))
-}
-
-/// Grava bytes em disco de forma atômica no mesmo diretório do destino
-/// (`<path>.tmp.<pid>.<seq>` -> `sync_all` -> `rename` -> `fsync` do diretório pai),
-/// garantindo remoção do arquivo temporário em caso de erro.
-fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), McapReplayError> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| McapReplayError::Io("caminho MCAP sem nome de arquivo".into()))?;
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(format!(".tmp.{pid}.{seq}"));
-    let tmp_path = parent.join(tmp_name);
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(McapReplayError::Io(err.to_string()));
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(McapReplayError::Io(err.to_string()));
-    }
-
-    #[cfg(unix)]
-    {
-        let dir = fs::File::open(parent).map_err(|e| McapReplayError::Io(e.to_string()))?;
-        dir.sync_all()
-            .map_err(|e| McapReplayError::Io(e.to_string()))?;
-    }
-
-    Ok(())
 }
 
 /// Constrói em tempo de compilação a tabela de consulta CRC-32 IEEE-802.3 (`[u32; 256]`).
@@ -442,9 +446,8 @@ impl McapEpisodeWriter {
         self.record_frame(&frame)
     }
 
-    /// Finaliza o episódio e grava os bytes MCAP v0 de forma atômica no caminho informado
-    /// (`<path>.tmp.<pid>.<seq>` -> `sync_all` -> `rename` -> `fsync` do diretório pai),
-    /// removendo o arquivo temporário em caso de falha.
+    /// Finaliza o episódio e grava os bytes MCAP v0 atomicamente no caminho de arquivo informado
+    /// (arquivo temporário no mesmo diretório + `sync_all` + `rename` atômico + `fsync` do diretório pai).
     pub fn finish_to_path(self, path: &Path) -> Result<McapReplaySummary, McapReplayError> {
         let (bytes, summary) = self.finish()?;
         write_bytes_atomically(path, &bytes)?;
@@ -597,10 +600,10 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
 /// Leitor/reprodutor determinístico offline de episódios em formato MCAP v0 / Foxglove.
 ///
 /// Invariantes fail-closed:
-/// - CRC-32 IEEE-802.3 obrigatório e não nulo em `DataEnd` e `Footer` (`summary_crc`).
-/// - Leitura em disco restrita a arquivos regulares dentro do limite de bytes configurado
-///   (padrão [`MAX_MCAP_FILE_BYTES`], 64 MiB).
-/// - Decodificação JSON estrita conforme AACA F0.1 (rejeita chaves duplicadas em qualquer nível).
+/// - Exige CRC-32 IEEE-802.3 não-zero e estritamente válido em `DataEnd` e `Footer` (`summary_end`).
+/// - Rejeita payloads JSON com chaves duplicadas em qualquer nível de aninhamento (AACA F0.1).
+/// - Exige arquivo regular (`metadata().is_file()`) e aplica teto estrito de bytes na leitura
+///   para evitar TOCTOU e exaustão de memória (OOM).
 pub struct McapEpisodeReader {
     bytes: Vec<u8>,
 }
@@ -614,33 +617,31 @@ impl McapEpisodeReader {
     }
 
     /// Carrega um container MCAP v0 diretamente do sistema de arquivos para replay offline,
-    /// aplicando o limite padrão [`MAX_MCAP_FILE_BYTES`] (64 MiB) e exigindo arquivo regular.
+    /// aplicando o limite padrão [`MAX_MCAP_FILE_BYTES`] (64 MiB).
     pub fn from_path(path: &Path) -> Result<Self, McapReplayError> {
         Self::from_path_with_limit(path, MAX_MCAP_FILE_BYTES)
     }
 
-    /// Carrega um container MCAP v0 diretamente do sistema de arquivos com limite explícito
-    /// de bytes (`max_bytes`), validando fail-closed que o descritor aponta para um arquivo
-    /// regular (`metadata().is_file()`), que o tamanho inicial não excede `max_bytes` e
-    /// limitando a leitura com `Read::take(max_bytes + 1)` contra crescimento TOCTOU/OOM.
+    /// Carrega um container MCAP v0 do sistema de arquivos impondo invariantes fail-closed:
+    /// apenas arquivos regulares (`NonRegularFile`) cujo tamanho não exceda `max_bytes`
+    /// (`FileTooLarge`), com leitura limitada para prevenir TOCTOU/OOM.
     pub fn from_path_with_limit(path: &Path, max_bytes: u64) -> Result<Self, McapReplayError> {
-        let file = fs::File::open(path).map_err(|e| McapReplayError::Io(e.to_string()))?;
+        let file = File::open(path).map_err(|e| McapReplayError::Io(e.to_string()))?;
         let metadata = file
             .metadata()
             .map_err(|e| McapReplayError::Io(e.to_string()))?;
         if !metadata.is_file() {
             return Err(McapReplayError::NonRegularFile);
         }
-        let reported_len = metadata.len();
-        if reported_len > max_bytes {
+        let file_len = metadata.len();
+        if file_len > max_bytes {
             return Err(McapReplayError::FileTooLarge {
-                actual: reported_len,
+                actual: file_len,
                 max: max_bytes,
             });
         }
-        let mut bytes = Vec::with_capacity(usize::try_from(reported_len).unwrap_or(0));
-        let mut limited = file.take(max_bytes.saturating_add(1));
-        limited
+        let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+        file.take(max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|e| McapReplayError::Io(e.to_string()))?;
         if (bytes.len() as u64) > max_bytes {
@@ -767,7 +768,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
                         }
                     }
 
-                    let frame: RoboticsTelemetryFrame = decode_strict_json_f01(payload)?;
+                    let frame: RoboticsTelemetryFrame = decode_mcap_json_strict(payload)?;
                     frame.snapshot.validate_finite()?;
 
                     if let Some(prev_seq) = last_cycle_seq {
