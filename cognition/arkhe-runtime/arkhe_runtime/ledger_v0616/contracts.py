@@ -30,6 +30,9 @@ ANCHOR_DEPLOYMENT_SCOPE = "LOCAL_SIGNED_ANCHOR_FILE_NOT_REMOTE_IMMUTABLE_SERVICE
 ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY = "LOCAL_DEV_ONLY_NO_EXTERNAL_WITNESS"
 NCA_001_CONTROLLED_PROFILE = "NCA_001_CONTROLLED"
 
+DEFAULT_MAX_JSON_BYTES: int = 1_048_576  # 1 MiB (AACA-F0.1 MAX_PAYLOAD_BYTES)
+DEFAULT_MAX_JSON_DEPTH: int = 32  # Raiz = nível 1 (AACA-F0.1 MAX_JSON_DEPTH)
+
 EVENT_SIGN_DOMAIN = "AACA-LEDGER-EVENT-v0.6.16"
 ANCHOR_SIGN_DOMAIN = "AACA-ANCHOR-REGISTRY-v0.6.16"
 APPROVAL_SIGN_DOMAIN = "AACA-RECOVERY-APPROVAL-v0.6.16"
@@ -119,9 +122,12 @@ QUARANTINE_BLOCKED_SOURCE_STATUSES = frozenset(
     }
 )
 
-# Códigos de falha fail-closed (P0-01 / P0-04)
+# Códigos de falha fail-closed (P0-01 / P0-04 / G1 / G3)
 SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR = "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR"
 APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH"
+PRINCIPAL_REVOKED_REUSE_FORBIDDEN = "PRINCIPAL_REVOKED_REUSE_FORBIDDEN"
+PRINCIPAL_ALREADY_REGISTERED = "PRINCIPAL_ALREADY_REGISTERED"
+PRINCIPAL_ALREADY_REVOKED = "PRINCIPAL_ALREADY_REVOKED"
 
 
 @dataclass(frozen=True)
@@ -523,6 +529,19 @@ class NCA001SignedGateReport:
         if not isinstance(self.promotion_status, EpistemicPromotionStatus):
             raise IntegrityError(f"INVALID_PROMOTION_STATUS ({self.promotion_status!r})")
 
+        if self.platform_matrix and self.gates["G3"] is NCA001GateStatus.PASS:
+            if (
+                self.platform_matrix.get("posix") != "EXECUTED_PASS"
+                or self.platform_matrix.get("windows") != "EXECUTED_PASS"
+                or self.platform_matrix.get("nfs_negative") != "PASS"
+            ):
+                raise IntegrityError(
+                    "G3_CANNOT_PASS_WITHOUT_BOTH_PLATFORMS_AND_NFS_NEGATIVE "
+                    f"(posix={self.platform_matrix.get('posix')!r}, "
+                    f"windows={self.platform_matrix.get('windows')!r}, "
+                    f"nfs_negative={self.platform_matrix.get('nfs_negative')!r})"
+                )
+
         if self.promotion_status in RESTRICTED_PROMOTION_STATUSES and not self.can_promote():
             failing_gates = [
                 g for g in sorted(NCA001_GATE_IDS) if self.gates[g] is not NCA001GateStatus.PASS
@@ -725,9 +744,14 @@ def classify_quarantined_superseded_variant_v0617(
 
 @runtime_checkable
 class StrictJsonLoaderProtocol(Protocol):
-    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas e NaN/Infinity)."""
+    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas, NaN/Infinity e limites anti-DoS)."""
 
-    def __call__(self, raw: str | bytes | bytearray) -> Any: ...
+    def __call__(
+        self,
+        raw: str | bytes | bytearray,
+        max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+        max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    ) -> Any: ...
 
 
 @runtime_checkable
@@ -736,7 +760,12 @@ class SerializationContractProtocol(Protocol):
 
     def canonical_json(self, obj: Any) -> str: ...
 
-    def strict_json_loads(self, raw: str | bytes | bytearray) -> Any: ...
+    def strict_json_loads(
+        self,
+        raw: str | bytes | bytearray,
+        max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+        max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    ) -> Any: ...
 
 
 @runtime_checkable
@@ -753,7 +782,7 @@ class PrincipalSignerProtocol(Protocol):
 
 @runtime_checkable
 class AuthorityTrustStoreProtocol(Protocol):
-    """Contrato do trust store local de chaves públicas e papéis."""
+    """Contrato do trust store local de chaves públicas, papéis e ciclo de vida por época."""
 
     def register_principal(
         self,
@@ -761,9 +790,18 @@ class AuthorityTrustStoreProtocol(Protocol):
         public_key_hex: str,
         roles: Any,
         active: bool = True,
+        revoked_at_anchor_seq: int | None = None,
+    ) -> None: ...
+
+    def revoke_principal(
+        self,
+        principal_id: str,
+        revoked_at_anchor_seq: int | None = None,
     ) -> None: ...
 
     def trust_store_digest(self) -> str: ...
+
+    def trust_store_digest_at_epoch(self, anchor_seq: int) -> str: ...
 
     def verify_action_signature(
         self,
@@ -773,6 +811,17 @@ class AuthorityTrustStoreProtocol(Protocol):
         domain_tag: str,
         signed_payload: dict[str, Any],
         signature_hex: str,
+    ) -> None: ...
+
+    def verify_action_signature_at_epoch(
+        self,
+        operation: str,
+        principal_id: str,
+        claimed_role: str,
+        domain_tag: str,
+        signed_payload: dict[str, Any],
+        signature_hex: str,
+        anchor_seq: int | None = None,
     ) -> None: ...
 
 
@@ -857,6 +906,13 @@ class LedgerV0616Protocol(Protocol):
     def verify_ledger_integrity(self) -> dict[str, Any]:
         """Fachada compatível delegando para `verify_writable_state()`."""
         ...
+
+
+@runtime_checkable
+class FilesystemTypeDetectorProtocol(Protocol):
+    """Contrato de detector injetável do tipo de filesystem POSIX (sem monkeypatch)."""
+
+    def __call__(self, path: str) -> str | None: ...
 
 
 @runtime_checkable
@@ -1081,6 +1137,7 @@ __all__ = [
     "FaultInjectedError",
     "FaultInjectionOutcome",
     "FaultRecoveryStatus",
+    "FilesystemTypeDetectorProtocol",
     "FsTypeDetector",
     "H173_H184_CHECK_IDS",
     "IntegrityError",
@@ -1103,6 +1160,9 @@ __all__ = [
     "PLATFORM_ATTESTATION_SCHEMA",
     "PLATFORM_ATTESTATION_SIGN_DOMAIN",
     "POLICY_VERSION",
+    "PRINCIPAL_ALREADY_REGISTERED",
+    "PRINCIPAL_ALREADY_REVOKED",
+    "PRINCIPAL_REVOKED_REUSE_FORBIDDEN",
     "PlatformLockMatrixEvaluatorProtocol",
     "PrincipalSignerProtocol",
     "QUARANTINE_ALLOWED_SOURCE_STATUSES",

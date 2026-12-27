@@ -16,4 +16,5 @@ pub mod audit;
 pub mod clamp;
 pub mod hardware;
 pub mod ipc;
+pub mod sim_bridge;
 pub mod watchdog;

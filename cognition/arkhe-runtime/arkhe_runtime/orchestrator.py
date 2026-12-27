@@ -1694,6 +1694,8 @@ class AgenticCognitiveCycle:
             phi_c=effective_phi_c,
             declared_effect=effective_effect,
             constitutional_receipt_digest=receipt.receipt_digest,
+            constitution_sha256=receipt.constitution_sha256,
+            target_scope=receipt.target_scope,
         )
 
     def evaluate_l4_gate_readonly(

@@ -310,7 +310,7 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=87a797ab8e59ee154ad3166c1c81bb6ead721e76#87a797ab8e59ee154ad3166c1c81bb6ead721e76"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "hex",
  "serde",
@@ -324,11 +324,12 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-lean-bridge",
  "arkhe-cognition-sdk",
- "arkhe-pqc-core 0.2.0",
+ "arkhe-pqc-core 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292)",
  "hex",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "wait-timeout",
 ]
 
@@ -364,6 +365,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 
@@ -372,7 +374,7 @@ name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
  "arkhe-p2p-core",
- "arkhe-pqc-core 0.2.0",
+ "arkhe-pqc-core 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292)",
  "ed25519-dalek",
  "hex",
  "k256",
@@ -400,7 +402,7 @@ dependencies = [
 [[package]]
 name = "arkhe-mmr"
 version = "0.3.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "blake3",
  "hex",
@@ -422,10 +424,12 @@ dependencies = [
 
 [[package]]
 name = "arkhe-pqc-core"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "fips204",
+ "fips205",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -435,7 +439,6 @@ source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bba
 dependencies = [
  "fips204",
  "fips205",
- "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -490,7 +493,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
- "arkhe-pqc-core 0.2.0",
+ "arkhe-pqc-core 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292)",
  "arkhe-spdx-eval",
  "arkhe-tee",
  "arkhe-verify-primitives",
@@ -514,15 +517,16 @@ dependencies = [
  "spki 0.7.3",
  "subtle",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "x509-cert 0.2.5",
 ]
 
 [[package]]
 name = "arkhe-verify-primitives"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
- "arkhe-pqc-core 0.1.0",
+ "arkhe-pqc-core 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292)",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -533,13 +537,14 @@ dependencies = [
 name = "arkhe-zkvm-guest"
 version = "0.1.0"
 dependencies = [
- "arkhe-pqc-core 0.2.0",
+ "arkhe-pqc-core 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292)",
  "blake3",
  "ciborium",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "risc0-zkvm",
  "serde",
+ "sha3",
  "thiserror 2.0.21",
 ]
 
@@ -550,7 +555,7 @@ dependencies = [
  "arkhe-afir",
  "arkhe-crypto",
  "arkhe-hyperspace-sdk",
- "arkhe-pqc-core 0.2.0",
+ "arkhe-pqc-core 0.2.0 (git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192)",
  "arkhe-zkvm-guest",
  "ciborium",
  "ed25519-dalek",
@@ -5554,6 +5559,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

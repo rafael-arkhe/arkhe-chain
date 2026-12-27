@@ -2211,6 +2211,14 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
         """Verificador forense rejeita divergência do alvo primário em quarantine-plan.json."""
         test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_plan()
 
+    def test_tripwire_tw4_tw5_enforces_l5_and_sev1_floor_even_on_warning_alert(self) -> None:
+        """Tripwires TW4/TW5 impõem piso SEV-1 (300s) e contenção TRACE L5 mesmo em alerta warning."""
+        test_tripwire_tw4_tw5_enforces_l5_and_sev1_floor_even_on_warning_alert()
+
+    def test_verify_forensic_bundle_rejects_unknown_keys_f01(self) -> None:
+        """Schema fechado F0.1 rejeita chaves desconhecidas nos 4 JSONs forenses e v1_h5_integrity_check."""
+        test_verify_forensic_bundle_rejects_unknown_keys_f01()
+
 
 def test_multi_alert_emits_quarantine_actions_for_all_firing_targets() -> None:
     """Falha se alertas firing secundários deixarem de gerar ações de contenção em quarantine-plan.json."""
@@ -3217,6 +3225,401 @@ def test_verify_forensic_bundle_rejects_primary_target_mismatch_in_quarantine_pl
         assert ir.QUARANTINE_TARGET_MISMATCH_CODE in codes, (
             f"Esperado {ir.QUARANTINE_TARGET_MISMATCH_CODE} nos achados; obtido {codes}."
         )
+
+
+def test_tripwire_tw4_tw5_enforces_l5_and_sev1_floor_even_on_warning_alert() -> None:
+    """Tripwires TW4/TW5 impõem piso SEV-1 (300s) e contenção TRACE L5 mesmo em alerta warning."""
+    assert ir.VALID_TRIPWIRE_IDS == frozenset({"TW1", "TW2", "TW3", "TW4", "TW5"})
+    assert ir.MANDATORY_L5_TRIPWIRES == frozenset({"TW4", "TW5"})
+
+    # 1. TW4 e TW5 (inclusive em minúsculas) elevam alerta warning não-L5 para SEV-1 + TRACE L5
+    for raw_tripwire, expected_tripwire in (("TW4", "TW4"), ("TW5", "TW5"), ("tw4", "TW4")):
+        warning_webhook: dict[str, Any] = {
+            "receiver": "soc-webhook-warning",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocCustomTripwireWarning",
+                        "severity": "warning",
+                        "category": "ai-telemetry",
+                        "tripwire": raw_tripwire,
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": f"arkhe-tw-{expected_tripwire.lower()}-0",
+                    },
+                    "annotations": {
+                        "summary": f"Alerta warning com tripwire {expected_tripwire}",
+                    },
+                    "startsAt": "2026-12-27T12:00:00Z",
+                }
+            ],
+        }
+
+        parsed = ir.parse_alert_payload(warning_webhook, mode="dry-run")
+        assert parsed.tripwire == expected_tripwire
+        assert parsed.severity == "warning"
+        assert parsed.severity_level == "SEV-1", (
+            f"tripwire={expected_tripwire} deveria impor piso SEV-1 em alerta warning; "
+            f"obtido {parsed.severity_level!r}."
+        )
+        assert parsed.requires_l5 is True
+        assert ir._requires_l5_containment(parsed) is True
+
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-ir-tw-{expected_tripwire}-") as tmp:
+            bundle_dir = Path(tmp) / "bundle"
+            _summary, verification = ir.execute_incident_response(
+                warning_webhook,
+                mode="dry-run",
+                output_dir=bundle_dir,
+                detected_at="2026-12-27T12:00:00Z",
+                contained_at="2026-12-27T12:00:20Z",
+            )
+            assert verification.ok, (
+                f"Bundle falhou para {expected_tripwire}: {verification.findings}"
+            )
+
+            metadata = json.loads(
+                (bundle_dir / "incident-metadata.json").read_text(encoding="utf-8")
+            )
+            assert metadata["alert"]["tripwire"] == expected_tripwire
+            assert metadata["alert"]["severity_level"] == "SEV-1"
+            assert metadata["playbook_containment_ceiling_seconds"] == 300.0
+            assert ir._requires_l5_alert_meta(metadata["alert"]) is True
+
+            timeline = json.loads((bundle_dir / "timeline.json").read_text(encoding="utf-8"))
+            assert timeline["playbook_containment_ceiling_seconds"] == 300.0
+            assert timeline["playbook_mttr_ceiling_seconds"] == 300.0
+
+            plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+            assert plan["trace_level"] == "L5"
+            assert plan["audit_anchor"] == ir.AUDIT_ANCHOR_FS_H5_V1
+            assert plan["v1_h5_integrity_check"] == {
+                "required": True,
+                "targets": ["V1", "H5"],
+                "preserve_before_termination": True,
+            }
+
+            # Negativo fail-closed: rebaixar severity_level/teto/trace_level/V1-H5 em bundle TW4/TW5
+            tampered_meta = json.loads(json.dumps(metadata))
+            tampered_meta["alert"]["severity_level"] = "SEV-2"
+            (bundle_dir / "incident-metadata.json").write_text(
+                json.dumps(tampered_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            tampered_timeline = json.loads(json.dumps(timeline))
+            tampered_timeline["playbook_containment_ceiling_seconds"] = 900.0
+            tampered_timeline["playbook_mttr_ceiling_seconds"] = 900.0
+            (bundle_dir / "timeline.json").write_text(
+                json.dumps(tampered_timeline, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            tampered_plan = json.loads(json.dumps(plan))
+            tampered_plan["trace_level"] = "L4"
+            tampered_plan["v1_h5_integrity_check"]["required"] = False
+            (bundle_dir / "quarantine-plan.json").write_text(
+                json.dumps(tampered_plan, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+            tampered_res = ir.verify_forensic_bundle(bundle_dir)
+            assert not tampered_res.ok, (
+                f"verify_forensic_bundle aceitou rebaixamento de SEV-1/L5 em bundle {expected_tripwire}."
+            )
+            tampered_codes = {finding.code for finding in tampered_res.findings}
+            assert ir.L5_SEVERITY_FLOOR_VIOLATION_CODE in tampered_codes
+            assert ir.TIMELINE_CEILING_INFLATED_CODE in tampered_codes
+            assert ir.L5_TRACE_LEVEL_INVALID_CODE in tampered_codes
+            assert ir.V1_H5_INTEGRITY_REQUIRED_CODE in tampered_codes
+
+    # 2. Escopo tenant com warning + TW5 também impõe tenant_containment TRACE L5 e teto SEV-1 (300s)
+    tenant_tw5_webhook: dict[str, Any] = {
+        "receiver": "soc-webhook-warning",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": "ArkheSocTenantDriftWarning",
+                    "severity": "warning",
+                    "category": "ai-telemetry",
+                    "tripwire": "TW5",
+                    "tenant_id": "tenant-tw5-drift",
+                },
+                "startsAt": "2026-12-27T12:05:00Z",
+            }
+        ],
+    }
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-tenant-tw5-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _summary, verification = ir.execute_incident_response(
+            tenant_tw5_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T12:05:00Z",
+            contained_at="2026-12-27T12:05:15Z",
+        )
+        assert verification.ok, f"Bundle tenant TW5 falhou: {verification.findings}"
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["trace_level"] == "L5"
+        assert plan["tenant_containment"]["trace_level"] == "L5"
+        assert plan["tenant_containment"]["v1_h5_integrity_check"]["required"] is True
+
+    # 3. Tripwires não-L5 (TW1/TW2/TW3) preservam SEV-2 em alerta warning sem forçar L5
+    for non_l5_tw in ("TW1", "TW2", "TW3"):
+        non_l5_webhook: dict[str, Any] = {
+            "receiver": "soc-webhook-warning",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocCustomTripwireWarning",
+                        "severity": "warning",
+                        "category": "ai-telemetry",
+                        "tripwire": non_l5_tw,
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": f"arkhe-tw-{non_l5_tw.lower()}-0",
+                    },
+                    "startsAt": "2026-12-27T12:10:00Z",
+                }
+            ],
+        }
+        parsed_non_l5 = ir.parse_alert_payload(non_l5_webhook, mode="dry-run")
+        assert parsed_non_l5.tripwire == non_l5_tw
+        assert parsed_non_l5.severity_level == "SEV-2"
+        assert parsed_non_l5.requires_l5 is False
+        assert ir._requires_l5_containment(parsed_non_l5) is False
+        assert parsed_non_l5.to_dict()["tripwire"] == non_l5_tw
+
+    # 4. Negativo fail-closed: tripwire inválido deve ser rejeitado com ValueError + INVALID_TRIPWIRE
+    for bad_tw in ("TW0", "TW6", "TW99", "TW4;rm -rf /", "   ", 123):
+        bad_webhook: dict[str, Any] = {
+            "receiver": "soc-webhook-warning",
+            "status": "firing",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "labels": {
+                        "alertname": "ArkheSocCustomTripwireWarning",
+                        "severity": "warning",
+                        "category": "ai-telemetry",
+                        "tripwire": bad_tw,
+                        "k8s_ns_name": "arkhe-prod",
+                        "k8s_pod_name": "arkhe-bad-tw-0",
+                    },
+                    "startsAt": "2026-12-27T12:15:00Z",
+                }
+            ],
+        }
+        try:
+            ir.parse_alert_payload(bad_webhook, mode="dry-run")
+        except ValueError as exc:
+            assert ir.INVALID_TRIPWIRE_CODE in str(exc), (
+                f"Erro esperado com {ir.INVALID_TRIPWIRE_CODE} para tripwire={bad_tw!r}: {exc}"
+            )
+        else:
+            raise AssertionError(
+                f"parse_alert_payload deveria rejeitar tripwire inválido {bad_tw!r}."
+            )
+
+    # 5. Adulteração de tripwire para valor inválido em incident-metadata.json falha com INVALID_TRIPWIRE
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rag_warning_rule = soc_rules["ArkheSocRagSecurityCollectionSpike"]
+    valid_webhook = _build_tenant_alertmanager_webhook(
+        rag_warning_rule,
+        tenant_id="tenant-tw-verify",
+        starts_at="2026-12-23T14:15:00Z",
+        siem="arkhe-rag",
+        mitre_atlas="AML.T0024",
+    )
+    valid_webhook["alerts"][0]["labels"]["tripwire"] = "TW2"  # type: ignore[index]
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-bad-tw-verify-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            valid_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T14:15:00Z",
+            contained_at="2026-12-23T14:15:20Z",
+        )
+        assert baseline.ok
+        meta_path = bundle_dir / "incident-metadata.json"
+        tampered_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        tampered_meta["alert"]["tripwire"] = "TW9"
+        meta_path.write_text(
+            json.dumps(tampered_meta, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.INVALID_TRIPWIRE_CODE in {f.code for f in res.findings}
+
+
+def test_verify_forensic_bundle_rejects_unknown_keys_f01() -> None:
+    """Schema fechado F0.1 rejeita qualquer chave desconhecida nos 4 JSONs forenses e v1_h5_integrity_check."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-f01-1",
+                    "tripwire": "TW5",
+                },
+                "annotations": {"summary": "alvo primario L5"},
+                "startsAt": "2026-12-23T15:00:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-f01-2",
+                },
+                "annotations": {"summary": "alvo secundario"},
+                "startsAt": "2026-12-23T15:00:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-f01-closed-schema-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-23T15:00:00Z",
+            contained_at="2026-12-23T15:00:25Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        originals = {
+            name: (bundle_dir / name).read_text(encoding="utf-8")
+            for name in (
+                "incident-metadata.json",
+                "quarantine-plan.json",
+                "timeline.json",
+                ir.SHA256SUMS_FILENAME,
+            )
+        }
+
+        def _restore_originals() -> None:
+            for name, content in originals.items():
+                (bundle_dir / name).write_text(content, encoding="utf-8")
+
+        def _rewrite_and_rehash(filename: str, doc: dict[str, Any]) -> None:
+            (bundle_dir / filename).write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # 1. incident-metadata.json (raiz)
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["rogue_meta_key"] = "inject"
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 2. incident-metadata.json (alert)
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["alert"]["rogue_alert_key"] = "inject"
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 3. quarantine-plan.json (raiz)
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["rogue_plan_key"] = True
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 4. quarantine-plan.json (additional_targets[0])
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["additional_targets"][0]["rogue_additional_target_key"] = "inject"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 5. quarantine-plan.json (v1_h5_integrity_check)
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["v1_h5_integrity_check"]["rogue_v1_h5_key"] = "bypass"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 6. timeline.json (raiz)
+        timeline_doc = json.loads(originals["timeline.json"])
+        timeline_doc["rogue_timeline_key"] = 999
+        _rewrite_and_rehash("timeline.json", timeline_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 7. SHA256SUMS.json (raiz)
+        sums_doc = json.loads(originals[ir.SHA256SUMS_FILENAME])
+        sums_doc["rogue_sums_key"] = "inject"
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(sums_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 8. SHA256SUMS.json (bundle_files[*] com manifest_digest_sha256 recalculado)
+        sums_doc = json.loads(originals[ir.SHA256SUMS_FILENAME])
+        sums_doc["bundle_files"]["timeline.json"]["rogue_entry_key"] = "inject"
+        sums_doc["manifest_digest_sha256"] = hashlib.sha256(
+            ir._canonical_json_bytes(sums_doc["bundle_files"])
+        ).hexdigest()
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(sums_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
 
 
 if __name__ == "__main__":

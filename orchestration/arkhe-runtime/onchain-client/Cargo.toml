@@ -6,6 +6,7 @@ license.workspace = true
 description = "Cliente on-chain AGIEVM (EVM/Anvil) e ancoragem MMR Solana (arkhe-verify) para arkhe-runtime"
 
 [dependencies]
+arkhe-core = { path = "../../../kernel/arkhe-core", features = ["egress"] }
 hex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

@@ -40,7 +40,12 @@ from .contracts import (
 )
 from .contracts import (
     AUTHORITY_SCOPE,
+    DEFAULT_MAX_JSON_BYTES,
+    DEFAULT_MAX_JSON_DEPTH,
     OPERATION_ROLES,
+    PRINCIPAL_ALREADY_REGISTERED,
+    PRINCIPAL_ALREADY_REVOKED,
+    PRINCIPAL_REVOKED_REUSE_FORBIDDEN,
     VALID_ROLES,
     AdjudicationError,
     FaultInjectedError,
@@ -89,17 +94,63 @@ def _reject_non_json_constant(token: str) -> Any:
     raise IntegrityError(f"NON_JSON_CONSTANT_REJECTED ({token!r})")
 
 
-def strict_json_loads(raw: str | bytes | bytearray) -> Any:
-    """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
+def _assert_json_max_depth(text: str, max_depth: int) -> None:
+    """Valida profundidade estrutural máxima de objetos/arrays JSON (raiz = nível 1) sem recursão."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise IntegrityError(f"JSON_MAX_DEPTH_EXCEEDED ({depth} > {max_depth})")
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def strict_json_loads(
+    raw: str | bytes | bytearray,
+    max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+) -> Any:
+    """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas, NaN/Infinity e excesso de bytes/profundidade."""
+    if not is_pos_int(max_bytes):
+        raise IntegrityError(f"INVALID_JSON_MAX_BYTES ({max_bytes!r})")
+    if not is_pos_int(max_depth):
+        raise IntegrityError(f"INVALID_JSON_MAX_DEPTH ({max_depth!r})")
+
     if isinstance(raw, (bytes, bytearray)):
+        if len(raw) > max_bytes:
+            raise IntegrityError(f"JSON_PAYLOAD_TOO_LARGE ({len(raw)} > {max_bytes})")
         try:
             text = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise IntegrityError("INVALID_JSON_UTF8") from exc
     elif isinstance(raw, str):
+        if len(raw) > max_bytes:
+            raise IntegrityError(f"JSON_PAYLOAD_TOO_LARGE ({len(raw)} > {max_bytes})")
+        try:
+            encoded = raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise IntegrityError("INVALID_JSON_UTF8") from exc
+        if len(encoded) > max_bytes:
+            raise IntegrityError(f"JSON_PAYLOAD_TOO_LARGE ({len(encoded)} > {max_bytes})")
         text = raw
     else:
         raise IntegrityError(f"INVALID_JSON_INPUT_TYPE ({type(raw).__name__})")
+
+    _assert_json_max_depth(text, max_depth)
+
     try:
         return json.loads(
             text,
@@ -108,6 +159,8 @@ def strict_json_loads(raw: str | bytes | bytearray) -> Any:
         )
     except IntegrityError:
         raise
+    except RecursionError as exc:
+        raise IntegrityError(f"JSON_MAX_DEPTH_EXCEEDED (> {max_depth})") from exc
     except json.JSONDecodeError as exc:
         raise IntegrityError(f"INVALID_JSON_SYNTAX ({exc})") from exc
 
@@ -195,6 +248,7 @@ class AuthorityTrustStore:
                     public_key_hex=rec["public_key_hex"],
                     roles=rec["roles"],
                     active=rec.get("active", True),
+                    revoked_at_anchor_seq=rec.get("revoked_at_anchor_seq"),
                 )
 
     def register_principal(
@@ -203,8 +257,14 @@ class AuthorityTrustStore:
         public_key_hex: str,
         roles: Iterable[str],
         active: bool = True,
+        revoked_at_anchor_seq: int | None = None,
     ) -> None:
         validate_identifier(principal_id, "principal_id")
+        if principal_id in self._records:
+            existing = self._records[principal_id]
+            if not existing["active"] or existing.get("revoked_at_anchor_seq") is not None:
+                raise IntegrityError(f"{PRINCIPAL_REVOKED_REUSE_FORBIDDEN} ({principal_id})")
+            raise IntegrityError(f"{PRINCIPAL_ALREADY_REGISTERED} ({principal_id})")
         if not isinstance(public_key_hex, str) or not HEX64_RE.match(public_key_hex):
             raise IntegrityError(f"INVALID_ED25519_PUBKEY_HEX ({principal_id})")
         role_set = sorted(set(roles))
@@ -212,6 +272,10 @@ class AuthorityTrustStore:
             raise IntegrityError(f"INVALID_PRINCIPAL_ROLES ({principal_id}: {role_set})")
         if not isinstance(active, bool):
             raise IntegrityError("ACTIVE_FLAG_MUST_BE_BOOL")
+        if revoked_at_anchor_seq is not None and not is_nonneg_int(revoked_at_anchor_seq):
+            raise IntegrityError("INVALID_REVOKED_AT_ANCHOR_SEQ")
+        if active and revoked_at_anchor_seq is not None:
+            raise IntegrityError("ACTIVE_PRINCIPAL_CANNOT_HAVE_REVOKED_AT_ANCHOR_SEQ")
         # Validate point decoding upfront
         try:
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
@@ -222,12 +286,28 @@ class AuthorityTrustStore:
             "public_key_hex": public_key_hex,
             "roles": role_set,
             "active": active,
+            "revoked_at_anchor_seq": revoked_at_anchor_seq,
         }
 
-    def revoke_principal(self, principal_id: str) -> None:
+    def revoke_principal(
+        self,
+        principal_id: str,
+        revoked_at_anchor_seq: int | None = None,
+    ) -> None:
         if principal_id not in self._records:
             raise IntegrityError(f"UNKNOWN_PRINCIPAL ({principal_id})")
-        self._records[principal_id]["active"] = False
+        if revoked_at_anchor_seq is not None and not is_nonneg_int(revoked_at_anchor_seq):
+            raise IntegrityError("INVALID_REVOKED_AT_ANCHOR_SEQ")
+        existing = self._records[principal_id]
+        if not existing["active"] or existing.get("revoked_at_anchor_seq") is not None:
+            raise IntegrityError(f"{PRINCIPAL_ALREADY_REVOKED} ({principal_id})")
+        self._records[principal_id] = {
+            "principal_id": existing["principal_id"],
+            "public_key_hex": existing["public_key_hex"],
+            "roles": list(existing["roles"]),
+            "active": False,
+            "revoked_at_anchor_seq": revoked_at_anchor_seq,
+        }
 
     def to_dict(self) -> dict:
         return {
@@ -236,8 +316,41 @@ class AuthorityTrustStore:
             "principals": {k: dict(v) for k, v in sorted(self._records.items())},
         }
 
+    def to_dict_at_epoch(self, anchor_seq: int) -> dict:
+        """Reconstrói o snapshot determinístico do trust store na época histórica informada."""
+        if not is_nonneg_int(anchor_seq):
+            raise IntegrityError(f"INVALID_ANCHOR_SEQ ({anchor_seq!r})")
+        principals_at_epoch: dict[str, dict] = {}
+        for k, rec in sorted(self._records.items()):
+            revoked_seq = rec.get("revoked_at_anchor_seq")
+            if not rec["active"] and revoked_seq is not None and anchor_seq < revoked_seq:
+                principals_at_epoch[k] = {
+                    "principal_id": rec["principal_id"],
+                    "public_key_hex": rec["public_key_hex"],
+                    "roles": list(rec["roles"]),
+                    "active": True,
+                    "revoked_at_anchor_seq": None,
+                }
+            else:
+                principals_at_epoch[k] = {
+                    "principal_id": rec["principal_id"],
+                    "public_key_hex": rec["public_key_hex"],
+                    "roles": list(rec["roles"]),
+                    "active": rec["active"],
+                    "revoked_at_anchor_seq": revoked_seq,
+                }
+        return {
+            "schema": "aaca-trust-store-v0.6.16",
+            "authority_scope": AUTHORITY_SCOPE,
+            "principals": principals_at_epoch,
+        }
+
     def trust_store_digest(self) -> str:
         return sha256_json(self.to_dict())
+
+    def trust_store_digest_at_epoch(self, anchor_seq: int) -> str:
+        """Retorna o digest do trust store na época histórica informada."""
+        return sha256_json(self.to_dict_at_epoch(anchor_seq))
 
     def verify_action_signature(
         self,
@@ -248,6 +361,35 @@ class AuthorityTrustStore:
         signed_payload: dict,
         signature_hex: str,
     ) -> None:
+        self.verify_action_signature_at_epoch(
+            operation=operation,
+            principal_id=principal_id,
+            claimed_role=claimed_role,
+            domain_tag=domain_tag,
+            signed_payload=signed_payload,
+            signature_hex=signature_hex,
+            anchor_seq=None,
+        )
+
+    def verify_action_signature_at_epoch(
+        self,
+        operation: str,
+        principal_id: str,
+        claimed_role: str,
+        domain_tag: str,
+        signed_payload: dict,
+        signature_hex: str,
+        anchor_seq: int | None = None,
+    ) -> None:
+        """Verifica assinatura Ed25519 considerando a época de revogação do principal.
+
+        - Quando `anchor_seq is None` (escrita corrente): qualquer principal revogado falha fechado.
+        - Quando `anchor_seq` é fornecido (replay histórico): assinaturas com
+          `anchor_seq < revoked_at_anchor_seq` permanecem válidas; assinaturas com
+          `anchor_seq >= revoked_at_anchor_seq` (ou revogação sem época) falham fechado.
+        """
+        if anchor_seq is not None and not is_nonneg_int(anchor_seq):
+            raise AdjudicationError(f"INVALID_ANCHOR_SEQ ({anchor_seq!r})")
         allowed_roles = OPERATION_ROLES.get(operation)
         if not allowed_roles:
             raise AdjudicationError(f"UNKNOWN_OPERATION ({operation})")
@@ -255,7 +397,9 @@ class AuthorityTrustStore:
             raise AdjudicationError(f"UNKNOWN_PRINCIPAL ({principal_id!r})")
         rec = self._records[principal_id]
         if not rec["active"]:
-            raise AdjudicationError(f"REVOKED_PRINCIPAL ({principal_id})")
+            revoked_seq = rec.get("revoked_at_anchor_seq")
+            if anchor_seq is None or revoked_seq is None or anchor_seq >= revoked_seq:
+                raise AdjudicationError(f"REVOKED_PRINCIPAL ({principal_id})")
         if claimed_role not in allowed_roles or claimed_role not in rec["roles"]:
             raise AdjudicationError(
                 f"UNAUTHORIZED_ROLE ({principal_id} with role={claimed_role!r} cannot {operation})"
@@ -544,7 +688,7 @@ def assert_not_nfs_filesystem(
     """Falha fechado quando o lockfile reside em filesystem NFS."""
     detector = fs_type_detector if fs_type_detector is not None else _detect_filesystem_type
     fs_type = detector(path)
-    if fs_type is not None and fs_type.lower().startswith("nfs"):
+    if isinstance(fs_type, str) and fs_type.lower().startswith("nfs"):
         raise IntegrityError(f"NFS_UNSUPPORTED_FAIL_CLOSED ({path}: fs_type={fs_type})")
 
 
@@ -567,6 +711,8 @@ class KernelFileLock:
     ):
         self.lock_path = lock_path
         self.timeout_sec = float(timeout_sec)
+        if fs_type_detector is not None and not callable(fs_type_detector):
+            raise IntegrityError("FS_TYPE_DETECTOR_MUST_BE_CALLABLE")
         self._fs_type_detector = fs_type_detector
         self._fd: int | None = None
         self._dev_ino: tuple[int, int] | None = None
