@@ -43,6 +43,7 @@ ERR_PATH_TRAVERSAL = "DB_T_PATH_TRAVERSAL"
 ERR_MAPPED_FILE_MISSING = "DB_T_MAPPED_TEST_FILE_MISSING"
 ERR_MAPPED_TEST_MISSING = "DB_T_MAPPED_TEST_FUNCTION_MISSING"
 ERR_IGNORED_MISMATCH = "DB_T_MAPPED_TEST_IGNORE_MISMATCH"
+ERR_DUPLICATE_RUST_TEST_MAPPING = "ERR_DUPLICATE_RUST_TEST_MAPPING"
 
 _TEST_ATTR_RE = re.compile(
     r"^#\[\s*(?:(?:tokio|async_std|core::prelude::v1)::)?test(?:\s*\([^]]*\))?\s*\]$",
@@ -359,6 +360,7 @@ def validate_manifest(
 
     seen_ids: set[str] = set()
     extracted_cache: dict[Path, dict[str, bool]] = {}
+    seen_test_mappings: dict[tuple[Path, str], str] = {}
 
     for idx, entry in enumerate(protocols):
         if not isinstance(entry, dict):
@@ -582,6 +584,23 @@ def validate_manifest(
         any_ignored = False
         for fn_name in test_functions:
             leaf_fn_name = fn_name.rsplit("::", 1)[-1]
+            mapping_key = (resolved_source, leaf_fn_name)
+            if mapping_key in seen_test_mappings:
+                first_protocol = seen_test_mappings[mapping_key]
+                violations.append(
+                    MappingViolation(
+                        protocol_id=protocol_id,
+                        code=ERR_DUPLICATE_RUST_TEST_MAPPING,
+                        message=(
+                            f"FAIL_CLOSED: função de teste Rust '{fn_name}' em '{source_file}' "
+                            f"já está mapeada por '{first_protocol}' "
+                            "(reuso duplicado proibido para evitar inflação de cobertura)."
+                        ),
+                        file=manifest_rel,
+                    )
+                )
+            else:
+                seen_test_mappings[mapping_key] = protocol_id
             if leaf_fn_name not in discovered_tests:
                 violations.append(
                     MappingViolation(

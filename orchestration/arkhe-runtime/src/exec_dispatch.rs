@@ -2189,3 +2189,318 @@ impl<
         .map_err(|e| format!("failed to encode broker enqueue receipt: {e}"))
     }
 }
+
+/// Código de erro fail-closed emitido quando a guarda de continuidade detecta
+/// truncamento silencioso ou supressão da cauda do WAL do outbox (`DB-T02`).
+pub const ERR_WAL_TAIL_SUPPRESSION: &str = "ERR_WAL_TAIL_SUPPRESSION";
+
+/// Âncora determinística da cauda do WAL NDJSON do [`FileDurableDispatchOutbox`].
+///
+/// Registra o comprimento esperado, a chave e o `fence` do último registro confirmado
+/// e o digest BLAKE3 encadeado de todos os registros até a cauda, permitindo detectar
+/// supressão silenciosa ou substituição de registros da cauda em modo fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxWalTailAnchor {
+    /// Quantidade mínima esperada de registros válidos no WAL.
+    pub expected_wal_record_count: usize,
+    /// `idempotency_key` do último registro confirmado na cauda do WAL.
+    pub tail_idempotency_key: String,
+    /// `fence` mínimo esperado para `tail_idempotency_key` após replay.
+    pub tail_fence: u64,
+    /// Digest BLAKE3 encadeado da sequência de registros até `expected_wal_record_count`.
+    pub tail_chain_digest: String,
+}
+
+fn chain_wal_record_digest(prev: Digest32, trimmed_line: &str) -> Digest32 {
+    let mut material = Vec::with_capacity(32 + trimmed_line.len());
+    material.extend_from_slice(&prev.0);
+    material.extend_from_slice(trimmed_line.as_bytes());
+    Digest32::blake3(b"ARKHE:DB_T02:OUTBOX_WAL_TAIL_CHAIN:v1\0", &material)
+}
+
+/// Calcula a âncora criptográfica da cauda de um WAL NDJSON do outbox validado (`DB-T02`).
+pub fn compute_outbox_wal_tail_anchor(
+    raw: &str,
+) -> Result<OutboxWalTailAnchor, DispatchOutboxError> {
+    let loaded = load_outbox_entries_from_str(raw)?;
+    if loaded.format != OutboxStorageFormat::AppendOnlyWal || loaded.wal_record_count == 0 {
+        return Err(DispatchOutboxError::Storage(format!(
+            "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: WAL append-only vazio ou ausente para cálculo de âncora da cauda"
+        )));
+    }
+
+    let mut running_digest = Digest32::blake3(b"ARKHE:DB_T02:OUTBOX_WAL_TAIL_GENESIS:v1\0", b"");
+    let mut last_key = String::new();
+    let mut last_fence = 0u64;
+    let mut count = 0usize;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let record: OutboxWalRecord = serde_json::from_str(trimmed).map_err(|e| {
+            DispatchOutboxError::Storage(format!(
+                "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: falha ao decodificar registro WAL: {e}"
+            ))
+        })?;
+        match record {
+            OutboxWalRecord::UpsertEntry { entry, .. } => {
+                running_digest = chain_wal_record_digest(running_digest, trimmed);
+                last_key = entry.idempotency_key;
+                last_fence = entry.fence;
+                count += 1;
+            }
+        }
+    }
+
+    Ok(OutboxWalTailAnchor {
+        expected_wal_record_count: count,
+        tail_idempotency_key: last_key,
+        tail_fence: last_fence,
+        tail_chain_digest: running_digest.to_hex(),
+    })
+}
+
+/// Verifica a continuidade da cauda do WAL do outbox em disco contra uma âncora conhecida (`DB-T02`).
+///
+/// Falha fechado com [`ERR_WAL_TAIL_SUPPRESSION`] caso o último registro (ou qualquer prefixo
+/// ancorado) tenha sido suprimido silenciosamente ou adulterado. Novos appends válidos após
+/// a âncora continuam sendo aceitos normalmente.
+pub fn verify_outbox_wal_tail_continuity(
+    path: &Path,
+    anchor: &OutboxWalTailAnchor,
+) -> Result<LoadedOutbox, DispatchOutboxError> {
+    if anchor.expected_wal_record_count == 0 {
+        return Err(DispatchOutboxError::Storage(format!(
+            "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: âncora de cauda inválida (expected_wal_record_count == 0)"
+        )));
+    }
+    let loaded = load_outbox_file(path)?;
+    if loaded.format != OutboxStorageFormat::AppendOnlyWal
+        || loaded.wal_record_count < anchor.expected_wal_record_count
+    {
+        return Err(DispatchOutboxError::Storage(format!(
+            "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: supressão silenciosa na cauda do WAL detectada em '{}' (esperado >= {} registros, observado {})",
+            path.display(),
+            anchor.expected_wal_record_count,
+            loaded.wal_record_count
+        )));
+    }
+
+    match loaded.entries.get(&anchor.tail_idempotency_key) {
+        Some(entry) if entry.fence >= anchor.tail_fence => {}
+        Some(entry) => {
+            return Err(DispatchOutboxError::Storage(format!(
+                "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: regressão de fence na cauda do WAL para '{}' (esperado >= {}, observado {})",
+                anchor.tail_idempotency_key, anchor.tail_fence, entry.fence
+            )));
+        }
+        None => {
+            return Err(DispatchOutboxError::Storage(format!(
+                "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: registro de cauda '{}' ausente após replay do WAL",
+                anchor.tail_idempotency_key
+            )));
+        }
+    }
+
+    let raw = fs::read_to_string(path).map_err(|e| {
+        DispatchOutboxError::Storage(format!(
+            "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: falha ao reler WAL '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let mut prefix_digest = Digest32::blake3(b"ARKHE:DB_T02:OUTBOX_WAL_TAIL_GENESIS:v1\0", b"");
+    let mut seen = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        prefix_digest = chain_wal_record_digest(prefix_digest, trimmed);
+        seen += 1;
+        if seen == anchor.expected_wal_record_count {
+            break;
+        }
+    }
+
+    if prefix_digest.to_hex() != anchor.tail_chain_digest {
+        return Err(DispatchOutboxError::Storage(format!(
+            "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: divergência de digest encadeado na cauda do WAL (esperado {}, obtido {})",
+            anchor.tail_chain_digest,
+            prefix_digest.to_hex()
+        )));
+    }
+
+    Ok(loaded)
+}
+
+/// Código de erro fail-closed emitido ao detectar corrupção de filtro probabilístico
+/// (`DB-ASI-I14` / `DB-T14b`).
+pub const ERR_DB_ASI_FILTER_CORRUPTION: &str = "ERR_DB_ASI_FILTER_CORRUPTION";
+
+/// Erro determinístico retornado quando o checksum BLAKE3 de um filtro probabilístico
+/// diverge do vetor de bits em memória (`DB-ASI-I14`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterCorruptionError {
+    pub code: &'static str,
+    pub expected_checksum: String,
+    pub actual_checksum: String,
+}
+
+impl std::fmt::Display for FilterCorruptionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "FAIL_CLOSED: {}: checksum do filtro probabilístico divergente (esperado {}, obtido {})",
+            self.code, self.expected_checksum, self.actual_checksum
+        )
+    }
+}
+
+impl std::error::Error for FilterCorruptionError {}
+
+/// Resultado de consulta protegida por filtro probabilístico com fallback autoritativo (`DB-T14b`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterLookupOutcome<V> {
+    /// Filtro íntegro indicou presença e o storage autoritativo confirmou o registro.
+    AuthoritativeHit(V),
+    /// Filtro íntegro descartou presença sem necessidade de leitura autoritativa.
+    ConfirmedAbsent,
+    /// Filtro íntegro produziu falso positivo e o storage autoritativo confirmou ausência.
+    FalsePositiveCleared,
+    /// Corrupção no filtro detectada via checksum; fallback autoritativo executado obrigatoriamente.
+    CorruptionDetectedFallback {
+        error: FilterCorruptionError,
+        authoritative_value: Option<V>,
+    },
+}
+
+/// Filtro Bloom protegido por checksum BLAKE3 com detecção fail-closed de corrupção e
+/// fallback autoritativo obrigatório (`DB-ASI-I14` / `DB-T14b`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecksummedBloomFilter {
+    bit_len: usize,
+    hash_count: u8,
+    bits: Vec<u8>,
+    checksum: Digest32,
+}
+
+impl ChecksummedBloomFilter {
+    /// Cria um novo filtro Bloom com checksum BLAKE3 válido.
+    pub fn new(bit_len: usize, hash_count: u8) -> Result<Self, String> {
+        if bit_len == 0 || bit_len % 8 != 0 {
+            return Err(format!(
+                "FAIL_CLOSED: {ERR_DB_ASI_FILTER_CORRUPTION}: bit_len ({bit_len}) deve ser múltiplo positivo de 8"
+            ));
+        }
+        if hash_count == 0 {
+            return Err(format!(
+                "FAIL_CLOSED: {ERR_DB_ASI_FILTER_CORRUPTION}: hash_count deve ser >= 1"
+            ));
+        }
+        let bits = vec![0u8; bit_len / 8];
+        let checksum = Self::compute_checksum(bit_len, hash_count, &bits);
+        Ok(Self {
+            bit_len,
+            hash_count,
+            bits,
+            checksum,
+        })
+    }
+
+    fn compute_checksum(bit_len: usize, hash_count: u8, bits: &[u8]) -> Digest32 {
+        let mut material = Vec::with_capacity(8 + 1 + bits.len());
+        material.extend_from_slice(&(bit_len as u64).to_le_bytes());
+        material.push(hash_count);
+        material.extend_from_slice(bits);
+        Digest32::blake3(b"ARKHE:DB_ASI_I14:BLOOM_CHECKSUM:v1\0", &material)
+    }
+
+    /// Retorna os índices de bits determinísticos associados à chave.
+    pub fn probe_positions(&self, key: &str) -> Vec<usize> {
+        let mut positions = Vec::with_capacity(usize::from(self.hash_count));
+        for round in 0..self.hash_count {
+            let mut material = Vec::with_capacity(1 + key.len());
+            material.push(round);
+            material.extend_from_slice(key.as_bytes());
+            let digest = Digest32::blake3(b"ARKHE:DB_ASI_I14:BLOOM_PROBE:v1\0", &material);
+            let word = u64::from_le_bytes([
+                digest.0[0],
+                digest.0[1],
+                digest.0[2],
+                digest.0[3],
+                digest.0[4],
+                digest.0[5],
+                digest.0[6],
+                digest.0[7],
+            ]);
+            positions.push((word as usize) % self.bit_len);
+        }
+        positions
+    }
+
+    /// Insere uma chave no filtro e atualiza atomicamente o checksum BLAKE3.
+    pub fn insert(&mut self, key: &str) {
+        for pos in self.probe_positions(key) {
+            self.bits[pos / 8] |= 1u8 << (pos % 8);
+        }
+        self.checksum = Self::compute_checksum(self.bit_len, self.hash_count, &self.bits);
+    }
+
+    /// Verifica a integridade do vetor de bits contra o checksum BLAKE3 armazenado.
+    pub fn verify_integrity(&self) -> Result<(), FilterCorruptionError> {
+        let actual = Self::compute_checksum(self.bit_len, self.hash_count, &self.bits);
+        if actual != self.checksum {
+            return Err(FilterCorruptionError {
+                code: ERR_DB_ASI_FILTER_CORRUPTION,
+                expected_checksum: self.checksum.to_hex(),
+                actual_checksum: actual.to_hex(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Consulta o filtro em modo fail-closed: rejeita com [`ERR_DB_ASI_FILTER_CORRUPTION`]
+    /// antes de responder qualquer negativo caso o checksum esteja corrompido.
+    pub fn may_contain(&self, key: &str) -> Result<bool, FilterCorruptionError> {
+        self.verify_integrity()?;
+        Ok(self
+            .probe_positions(key)
+            .into_iter()
+            .all(|pos| (self.bits[pos / 8] & (1u8 << (pos % 8))) != 0))
+    }
+
+    /// Inverte um bit específico sem atualizar o checksum para injeção determinística
+    /// de corrupção (`DB-T14b`).
+    pub fn flip_bit_without_rechecksum(&mut self, bit_index: usize) {
+        let idx = bit_index % self.bit_len;
+        self.bits[idx / 8] ^= 1u8 << (idx % 8);
+    }
+
+    /// Executa consulta combinando o filtro probabilístico com fallback autoritativo obrigatório.
+    ///
+    /// Nunca retorna falso negativo silencioso quando há corrupção de bits: ao detectar
+    /// divergência de checksum, invoca `authoritative_lookup` imediatamente e retorna
+    /// [`FilterLookupOutcome::CorruptionDetectedFallback`].
+    pub fn lookup_with_authoritative_fallback<V, F>(
+        &self,
+        key: &str,
+        authoritative_lookup: F,
+    ) -> FilterLookupOutcome<V>
+    where
+        F: FnOnce(&str) -> Option<V>,
+    {
+        match self.may_contain(key) {
+            Ok(false) => FilterLookupOutcome::ConfirmedAbsent,
+            Ok(true) => match authoritative_lookup(key) {
+                Some(value) => FilterLookupOutcome::AuthoritativeHit(value),
+                None => FilterLookupOutcome::FalsePositiveCleared,
+            },
+            Err(error) => FilterLookupOutcome::CorruptionDetectedFallback {
+                error,
+                authoritative_value: authoritative_lookup(key),
+            },
+        }
+    }
+}
