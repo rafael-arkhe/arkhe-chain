@@ -18,6 +18,9 @@ import pytest
 MELODIC_LAB_DIR = Path(__file__).resolve().parents[1]
 PIPELINE_PATH = MELODIC_LAB_DIR / "arkhe_melodic_pipeline.py"
 RECOGNIZER_PATH = MELODIC_LAB_DIR / "acrcloud" / "recognizer.py"
+F01_JSON_PATH = MELODIC_LAB_DIR / "f01_json.py"
+PREFLIGHT_PATH = MELODIC_LAB_DIR / "preflight_check.py"
+AUDIT_REPORT_PATH = MELODIC_LAB_DIR / "audit_report.py"
 
 SENSITIVE_CONFIG_KEYS = frozenset(
     {
@@ -76,6 +79,16 @@ def _load_pipeline_module():
 
 def _load_recognizer_module():
     spec = importlib.util.spec_from_file_location("acrcloud_recognizer", RECOGNIZER_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_melodic_lab_module(name: str, path: Path):
+    if str(MELODIC_LAB_DIR) not in sys.path:
+        sys.path.insert(0, str(MELODIC_LAB_DIR))
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -1004,3 +1017,157 @@ def test_strict_f01_json_blocks_nan_and_duplicate_keys_in_progress_and_acrcloud(
         res = pipeline.acrcloud_identify(sample_wav, cache=None)
         assert res.status == "error"
         assert resp_holder["resp"].closed is True
+
+
+def test_preflight_check_and_audit_report_enforce_f01_strict_json_and_reject_bool_as_int(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falha se preflight_check/audit_report regredirem para json.loads permissivo, NFD divergente ou bool como int."""
+    f01 = _load_melodic_lab_module("f01_json", F01_JSON_PATH)
+    pipeline = _load_pipeline_module()
+    preflight = _load_melodic_lab_module("preflight_check", PREFLIGHT_PATH)
+    audit_mod = _load_melodic_lab_module("audit_report", AUDIT_REPORT_PATH)
+
+    # 1. Contrato de tipos estritos em f01_json (rejeita bool e não finitos).
+    assert f01.is_strict_int(0) is True
+    assert f01.is_strict_int(42) is True
+    assert f01.is_strict_int(True) is False
+    assert f01.is_strict_int(False) is False
+    assert f01.is_strict_int(1.0) is False
+
+    assert f01.is_strict_finite_number(0) is True
+    assert f01.is_strict_finite_number(0.5) is True
+    assert f01.is_strict_finite_number(True) is False
+    assert f01.is_strict_finite_number(False) is False
+    assert f01.is_strict_finite_number(float("nan")) is False
+    assert f01.is_strict_finite_number(float("inf")) is False
+    assert f01.is_strict_finite_number(float("-inf")) is False
+
+    # 2. Paridade de report_hash em NFD entre pipeline.canonical() e preflight_check.canonicalize().
+    nfd_title = unicodedata.normalize("NFD", "extração_café")
+    nfc_title = unicodedata.normalize("NFC", "extração_café")
+    assert nfd_title != nfc_title
+
+    sample_nfd_body = {"target_a": {"title": nfd_title}, "score": 0.75}
+    canon_pipeline = pipeline.canonical(sample_nfd_body)
+    canon_preflight = preflight.canonicalize(sample_nfd_body)
+    assert canon_pipeline == canon_preflight
+    assert (
+        hashlib.sha256(canon_pipeline.encode("utf-8")).hexdigest()
+        == hashlib.sha256(canon_preflight.encode("utf-8")).hexdigest()
+    )
+
+    nfc_key = unicodedata.normalize("NFC", "título")
+    nfd_key = unicodedata.normalize("NFD", "título")
+    assert nfc_key != nfd_key
+
+    for bad_obj in (
+        {"score": float("nan")},
+        {"score": float("inf")},
+        {"score": float("-inf")},
+        {nfc_key: 1, nfd_key: 2},
+    ):
+        with pytest.raises(ValueError):
+            preflight.canonicalize(bad_obj)
+
+    # Constrói relatório válido base (passa em preflight_check e audit_report).
+    base_report = json.loads((MELODIC_LAB_DIR / "arkhe_report.json").read_text(encoding="utf-8"))
+    base_report["target_a"]["title"] = nfd_title
+    body_without_envelope = {
+        k: v for k, v in base_report.items() if k not in ("anchor", "c2pa", "report_hash")
+    }
+    base_report["report_hash"] = hashlib.sha256(
+        pipeline.canonical(body_without_envelope).encode("utf-8")
+    ).hexdigest()
+
+    def _run_preflight(report_path: Path) -> int:
+        monkeypatch.setattr(sys, "argv", ["preflight_check.py", str(report_path)])
+        return preflight.main()
+
+    valid_nfd_path = tmp_path / "valid_nfd_report.json"
+    # Serializa em NFD explícito para garantir que preflight_check normaliza NFC ao validar report_hash.
+    valid_nfd_path.write_text(json.dumps(base_report, ensure_ascii=False), encoding="utf-8")
+    assert _run_preflight(valid_nfd_path) == 0
+    assert audit_mod.audit(str(valid_nfd_path)) == 0
+
+    # 3. Rejeição fail-closed de NaN, Infinity, -Infinity, chaves duplicadas e colisões pós-NFC.
+    malicious_raw_payloads = [
+        ("nan", '{"score": NaN}'),
+        ("inf", '{"score": Infinity}'),
+        ("neg_inf", '{"score": -Infinity}'),
+        ("dup_key", '{"score": 0.5, "score": 0.9}'),
+        ("nfc_collision", f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'),
+    ]
+    for label, raw_json in malicious_raw_payloads:
+        bad_path = tmp_path / f"bad_{label}.json"
+        bad_path.write_text(raw_json, encoding="utf-8")
+        assert _run_preflight(bad_path) != 0, f"preflight_check aceitou payload inválido: {label}"
+        assert audit_mod.audit(str(bad_path)) != 0, f"audit_report aceitou payload inválido: {label}"
+
+    # 4. Rejeição de bool em similarity.score no preflight_check (aninhado e topo).
+    for bool_score in (True, False):
+        nested_bool_report = json.loads(json.dumps(base_report))
+        nested_bool_report["similarity"]["melodic"]["similarity"]["score"] = bool_score
+        nested_body = {
+            k: v
+            for k, v in nested_bool_report.items()
+            if k not in ("anchor", "c2pa", "report_hash")
+        }
+        nested_bool_report["report_hash"] = hashlib.sha256(
+            pipeline.canonical(nested_body).encode("utf-8")
+        ).hexdigest()
+        nested_path = tmp_path / f"bool_nested_score_{bool_score}.json"
+        nested_path.write_text(json.dumps(nested_bool_report, ensure_ascii=False), encoding="utf-8")
+        assert _run_preflight(nested_path) != 0
+
+        top_bool_report = json.loads(json.dumps(base_report))
+        del top_bool_report["similarity"]["melodic"]["similarity"]["score"]
+        top_bool_report["similarity"]["score"] = bool_score
+        top_body = {
+            k: v for k, v in top_bool_report.items() if k not in ("anchor", "c2pa", "report_hash")
+        }
+        top_bool_report["report_hash"] = hashlib.sha256(
+            pipeline.canonical(top_body).encode("utf-8")
+        ).hexdigest()
+        top_path = tmp_path / f"bool_top_score_{bool_score}.json"
+        top_path.write_text(json.dumps(top_bool_report, ensure_ascii=False), encoding="utf-8")
+        assert _run_preflight(top_path) != 0
+
+    # 5. Rejeição de bool em leaf_index, leaf_count, peak_index e peaks[].height no audit_report.
+    bool_anchor_mutations: list[tuple[str, dict]] = [
+        ("leaf_index_false", {"leaf_index": False}),
+        ("leaf_index_true", {"leaf_index": True}),
+        ("leaf_count_true", {"leaf_count": True}),
+        ("peak_index_false", {"peak_index": False}),
+        ("peak_index_true", {"peak_index": True}),
+        (
+            "peak_height_false",
+            {"peaks": [{"height": False, "hash": base_report["anchor"]["peaks"][0]["hash"]}]},
+        ),
+        (
+            "peak_height_true",
+            {"peaks": [{"height": True, "hash": base_report["anchor"]["peaks"][0]["hash"]}]},
+        ),
+    ]
+    for label, mutation in bool_anchor_mutations:
+        mutated = json.loads(json.dumps(base_report))
+        mutated["anchor"].update(mutation)
+        mutated_path = tmp_path / f"bool_anchor_{label}.json"
+        mutated_path.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
+        assert audit_mod.audit(str(mutated_path)) != 0, (
+            f"audit_report aceitou bool como int em {label}"
+        )
+
+    # 6. Payload combinado (bools + NaN + chave duplicada) deve ser rejeitado por ambos.
+    combined_report = json.loads(json.dumps(base_report))
+    combined_report["anchor"]["leaf_index"] = False
+    combined_report["anchor"]["leaf_count"] = True
+    combined_report["anchor"]["peak_index"] = False
+    combined_report["anchor"]["peaks"][0]["height"] = False
+    combined_raw = json.dumps(combined_report, ensure_ascii=False)
+    combined_raw = combined_raw[:-1] + ', "score": NaN, "score": true}'
+    combined_path = tmp_path / "combined_tampered.json"
+    combined_path.write_text(combined_raw, encoding="utf-8")
+    assert _run_preflight(combined_path) != 0
+    assert audit_mod.audit(str(combined_path)) != 0
