@@ -8,6 +8,7 @@ pub use arkhe_ethercat_types::{actuators, barrier, cia402, ipc, sdo, telemetry};
 pub mod daemon;
 pub mod master;
 pub mod mcap_export;
+pub mod mcap_foxglove;
 pub mod mcap_ros2;
 pub mod ring;
 pub mod ros2_bridge;
@@ -51,6 +52,20 @@ pub use mcap_export::{
     SafetyPlaneTelemetryState, TelemetryRecorder, TelemetrySampleBundle, SCHEMA_ARKHE_SAFETY_STATE,
     SCHEMA_FOXGLOVE_IMU, SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU, TOPIC_JOINT_STATES,
     TOPIC_SAFETY_STATE,
+};
+pub use mcap_foxglove::{
+    canonical_foxglove_schemas, read_mcap_recording, validate_bus_telemetry_snapshot,
+    DecodedMcapMessage as FoxgloveDecodedMcapMessage, FoxgloveSchemaSpec, McapChannelRecord,
+    McapExportError as FoxgloveMcapExportError, McapHeaderInfo, McapRecording, McapSchemaRecord,
+    McapStatisticsRecord, McapTelemetryWriter, ProprioceptiveTelemetryRecord, RecordingStats,
+    SafetyJointLimitSnapshot, SafetyPlane33DofSnapshot,
+    TelemetryRecorder as OfflineTelemetryRecorder, BUS_TELEMETRY_SCHEMA_JSON,
+    CHANNEL_ID_BUS_TELEMETRY, CHANNEL_ID_PROPRIOCEPTIVE, CHANNEL_ID_SAFETY_PLANE,
+    FOXGLOVE_MESSAGE_ENCODING_JSON, FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA, MCAP_LIBRARY,
+    MCAP_PROFILE, PROPRIOCEPTIVE_SCHEMA_JSON, SAFETY_PLANE_SCHEMA_JSON, SCHEMA_ID_BUS_TELEMETRY,
+    SCHEMA_ID_PROPRIOCEPTIVE, SCHEMA_ID_SAFETY_PLANE, SCHEMA_NAME_BUS_TELEMETRY,
+    SCHEMA_NAME_PROPRIOCEPTIVE, SCHEMA_NAME_SAFETY_PLANE, TOPIC_BUS_TELEMETRY,
+    TOPIC_PROPRIOCEPTIVE_STATE, TOPIC_SAFETY_PLANE_33DOF,
 };
 pub use mcap_ros2::{
     read_telemetry_frame_from_seqlock, BoundedReadOnlyRos2Bridge, InMemoryRos2ReadOnlySink,
