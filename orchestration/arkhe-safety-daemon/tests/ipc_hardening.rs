@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Barrier, Mutex, OnceLock, Weak,
+        mpsc, Arc, Barrier, Mutex, Weak,
     },
     time::{Duration, Instant},
 };
@@ -43,10 +43,10 @@ use tokio::{
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-static RECORDING_METER_PROVIDER: OnceLock<Arc<RecordingMeterProvider>> = OnceLock::new();
+static METER_PROVIDER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// Provedor OpenTelemetry em memória para validar a inicialização única (`OnceLock`) dos
-/// contadores estáticos, a contagem concorrente de `safety.watchdog.ticks` e `safety.commands`,
+/// Provedor OpenTelemetry em memória para validar a construção única por instância dos
+/// contadores cacheados, a contagem concorrente de `safety.watchdog.ticks` e `safety.commands`,
 /// e a liberação do `MutexGuard<SafetyPlaneInner>` antes da emissão de telemetria.
 #[derive(Default)]
 struct RecordingMeterProvider {
@@ -188,14 +188,6 @@ impl MeterProvider for RecordingMeterProviderHandle {
     }
 }
 
-fn ensure_recording_meter_provider() -> Arc<RecordingMeterProvider> {
-    Arc::clone(RECORDING_METER_PROVIDER.get_or_init(|| {
-        let provider = Arc::new(RecordingMeterProvider::default());
-        global::set_meter_provider(RecordingMeterProviderHandle(Arc::clone(&provider)));
-        provider
-    }))
-}
-
 fn current_uid() -> u32 {
     #[cfg(unix)]
     unsafe {
@@ -216,7 +208,6 @@ struct TestSafetyServer {
 
 impl TestSafetyServer {
     async fn spawn(label: &str) -> Self {
-        let _ = ensure_recording_meter_provider();
         let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "arkhe-safety-ipc-hardening-{label}-{}-{seq}",
@@ -235,25 +226,30 @@ impl TestSafetyServer {
         )
         .expect("iniciar journal de auditoria");
 
-        let engine = Arc::new(
-            common::build_test_engine(
-                SafetyPlaneConfig {
-                    arkhe_uids: vec![uid],
-                    operator_uids: vec![uid],
-                    limits: HashMap::new(),
-                    initial_joints: vec![],
-                    verifying_key: None,
-                    watchdog_thresholds: WatchdogThresholds::default(),
-                    active_stop_config: ActiveStopConfig::default(),
-                    pinned_cpu: None,
-                    capabilities: vec![],
-                },
-                Arc::new(SystemMonotonicClock::new()),
-                key,
-                journal,
+        let engine = {
+            let _provider_guard = METER_PROVIDER_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::new(
+                common::build_test_engine(
+                    SafetyPlaneConfig {
+                        arkhe_uids: vec![uid],
+                        operator_uids: vec![uid],
+                        limits: HashMap::new(),
+                        initial_joints: vec![],
+                        verifying_key: None,
+                        watchdog_thresholds: WatchdogThresholds::default(),
+                        active_stop_config: ActiveStopConfig::default(),
+                        pinned_cpu: None,
+                        capabilities: vec![],
+                    },
+                    Arc::new(SystemMonotonicClock::new()),
+                    key,
+                    journal,
+                )
+                .expect("construir engine de segurança"),
             )
-            .expect("construir engine de segurança"),
-        );
+        };
 
         let handle = serve_unix_socket(&socket_path, engine)
             .await
@@ -821,7 +817,6 @@ async fn client_ipc_helpers_reject_oversized_response_and_timeout_fail_closed() 
 
 #[test]
 fn poisoned_engine_mutex_triggers_safe_torque_off_and_returns_de_energized_fail_closed() {
-    let _ = ensure_recording_meter_provider();
     use arkhe_gate::WatchdogStage;
     use arkhe_kernel::safety_lease::{
         derive_evm_proof_hash, SafetyEpochLease, SafetyEpochLeaseVerifier, SafetyLeaseError,
@@ -952,28 +947,33 @@ fn poisoned_engine_mutex_triggers_safe_torque_off_and_returns_de_energized_fail_
 
     let driver = Arc::new(PoisonInjectingHardwareDriver::default());
     let clock = Arc::new(MockMonotonicClock::new(1_000_000));
-    let engine = Arc::new(
-        SafetyPlaneEngine::new(
-            SafetyPlaneConfig {
-                arkhe_uids: vec![uid],
-                operator_uids: vec![uid],
-                limits: HashMap::new(),
-                initial_joints: vec![],
-                verifying_key: None,
-                watchdog_thresholds: WatchdogThresholds::default(),
-                active_stop_config: ActiveStopConfig::default(),
-                pinned_cpu: None,
-                capabilities: vec![],
-            },
-            clock,
-            receipt_key,
-            journal,
+    let engine = {
+        let _provider_guard = METER_PROVIDER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::new(
+            SafetyPlaneEngine::new(
+                SafetyPlaneConfig {
+                    arkhe_uids: vec![uid],
+                    operator_uids: vec![uid],
+                    limits: HashMap::new(),
+                    initial_joints: vec![],
+                    verifying_key: None,
+                    watchdog_thresholds: WatchdogThresholds::default(),
+                    active_stop_config: ActiveStopConfig::default(),
+                    pinned_cpu: None,
+                    capabilities: vec![],
+                },
+                clock,
+                receipt_key,
+                journal,
+            )
+            .expect("construir SafetyPlaneEngine")
+            .with_hardware_driver(driver.clone())
+            .with_lease_verifier(verifier.clone())
+            .with_lease_revocation_signer("dist-v1", lease_key),
         )
-        .expect("construir SafetyPlaneEngine")
-        .with_hardware_driver(driver.clone())
-        .with_lease_verifier(verifier.clone())
-        .with_lease_revocation_signer("dist-v1", lease_key),
-    );
+    };
 
     // Controle positivo antes do envenenamento: estado nominal e STO desarmado.
     assert_eq!(engine.safety_state(), EStopState::Nominal);
@@ -1072,7 +1072,7 @@ fn poisoned_engine_mutex_triggers_safe_torque_off_and_returns_de_energized_fail_
 }
 
 #[test]
-fn concurrent_watchdog_ticks_and_commands_record_static_otel_counters() {
+fn concurrent_watchdog_ticks_and_commands_record_cached_otel_counters_without_holding_mutex() {
     use arkhe_safety_daemon::watchdog::{MockMonotonicClock, WatchdogLevel};
 
     const WORKERS: usize = 8;
@@ -1081,11 +1081,15 @@ fn concurrent_watchdog_ticks_and_commands_record_static_otel_counters() {
     const EXPECTED_TICKS: u64 = (WORKERS * TICKS_PER_WORKER) as u64;
     const EXPECTED_COMMANDS: u64 = (WORKERS * COMMANDS_PER_WORKER) as u64;
 
-    let provider = ensure_recording_meter_provider();
+    let _provider_guard = METER_PROVIDER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let provider = Arc::new(RecordingMeterProvider::default());
+    global::set_meter_provider(RecordingMeterProviderHandle(Arc::clone(&provider)));
 
     let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "arkhe-safety-static-counters-{}-{seq}",
+        "arkhe-safety-cached-counters-lock-probe-{}-{seq}",
         std::process::id(),
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1121,10 +1125,6 @@ fn concurrent_watchdog_ticks_and_commands_record_static_otel_counters() {
         .expect("construir engine de segurança"),
     );
 
-    let ticks_before = provider
-        .watchdog_ticks_nominal_healthy
-        .load(Ordering::SeqCst);
-    let commands_before = provider.commands_heartbeat_ok.load(Ordering::SeqCst);
     provider.arm_lock_release_probe(&engine);
 
     let barrier = Arc::new(Barrier::new(WORKERS));
@@ -1171,29 +1171,27 @@ fn concurrent_watchdog_ticks_and_commands_record_static_otel_counters() {
     }
     provider.clear_lock_release_probe();
 
-    let ticks_delta = provider
-        .watchdog_ticks_nominal_healthy
-        .load(Ordering::SeqCst)
-        - ticks_before;
-    let commands_delta = provider.commands_heartbeat_ok.load(Ordering::SeqCst) - commands_before;
-
     assert_eq!(
-        ticks_delta, EXPECTED_TICKS,
+        provider
+            .watchdog_ticks_nominal_healthy
+            .load(Ordering::SeqCst),
+        EXPECTED_TICKS,
         "safety.watchdog.ticks deve registrar exatamente {EXPECTED_TICKS} ticks concorrentes"
     );
     assert_eq!(
-        commands_delta, EXPECTED_COMMANDS,
+        provider.commands_heartbeat_ok.load(Ordering::SeqCst),
+        EXPECTED_COMMANDS,
         "safety.commands deve registrar exatamente {EXPECTED_COMMANDS} comandos concorrentes"
     );
     assert_eq!(
         provider.watchdog_counter_builds.load(Ordering::SeqCst),
         1,
-        "safety.watchdog.ticks deve ser construído uma única vez via OnceLock"
+        "safety.watchdog.ticks deve ser construído uma única vez por instância em SafetyPlaneMetrics"
     );
     assert_eq!(
         provider.commands_counter_builds.load(Ordering::SeqCst),
         1,
-        "safety.commands deve ser construído uma única vez via OnceLock"
+        "safety.commands deve ser construído uma única vez por instância em SafetyPlaneMetrics"
     );
     assert!(
         provider.lock_release_verified.load(Ordering::Acquire),
@@ -1204,5 +1202,203 @@ fn concurrent_watchdog_ticks_and_commands_record_static_otel_counters() {
         "MutexGuard<SafetyPlaneInner> deve ser liberado antes de chamar .add(1, ...) em tick_watchdog()"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn safety_plane_cached_metrics_increment_without_rebuilding_per_tick() {
+    use arkhe_safety_daemon::watchdog::WatchdogLevel;
+    use opentelemetry_sdk::metrics::{
+        data::{AggregatedMetrics, MetricData},
+        InMemoryMetricExporter, SdkMeterProvider,
+    };
+
+    fn sum_u64_counter(
+        exporter: &InMemoryMetricExporter,
+        metric_name: &str,
+        required_attrs: &[(&str, &str)],
+    ) -> u64 {
+        let finished = exporter
+            .get_finished_metrics()
+            .expect("InMemoryMetricExporter deve retornar métricas coletadas");
+        let mut total = 0u64;
+        for rm in &finished {
+            for sm in rm.scope_metrics() {
+                if sm.scope().name() != "arkhe-safety-daemon" {
+                    continue;
+                }
+                for metric in sm.metrics() {
+                    if metric.name() != metric_name {
+                        continue;
+                    }
+                    if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
+                        assert!(
+                            sum.is_monotonic(),
+                            "contador OTLP {metric_name} deve ser monotônico"
+                        );
+                        for dp in sum.data_points() {
+                            let matches_all = required_attrs.iter().all(|(k, v)| {
+                                dp.attributes()
+                                    .any(|kv| kv.key.as_str() == *k && kv.value.as_str() == *v)
+                            });
+                            if matches_all {
+                                total += dp.value();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    let _provider_guard = METER_PROVIDER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // 1. Instala provider A antes de construir `SafetyPlaneEngine` para que os
+    //    `Counter<u64>` cacheados em `SafetyPlaneEngine::new()` sejam vinculados ao provider A.
+    let exporter_a = InMemoryMetricExporter::default();
+    let provider_a = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter_a.clone())
+        .build();
+    opentelemetry::global::set_meter_provider(provider_a.clone());
+
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-cached-metrics-{}-{seq}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário de teste");
+
+    let uid = current_uid();
+    let key = SigningKey::from_bytes(&[0x73u8; 32]);
+    let (journal, _audit_writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("iniciar journal de auditoria");
+
+    let engine = Arc::new(
+        common::build_test_engine(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            Arc::new(SystemMonotonicClock::new()),
+            key,
+            journal,
+        )
+        .expect("construir SafetyPlaneEngine"),
+    );
+
+    // 2. Troca o provedor global para provider B após a construção do motor.
+    //    Se `tick_watchdog()` ou `handle_command()` reconstruírem os counters via
+    //    `arkhe_telemetry::meter("arkhe-safety-daemon")` a cada chamada, os incrementos
+    //    vazarão para provider B e provider A ficará em zero — falhando imediatamente.
+    let exporter_b = InMemoryMetricExporter::default();
+    let provider_b = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter_b.clone())
+        .build();
+    opentelemetry::global::set_meter_provider(provider_b.clone());
+
+    const SEQ_CALLS: u64 = 16;
+    for _ in 0..SEQ_CALLS {
+        let (state, level) = engine.tick_watchdog();
+        assert_eq!(state, EStopState::Nominal);
+        assert_eq!(level, WatchdogLevel::Healthy);
+
+        let resp = engine.handle_command(uid, None, SafetyIpcCommand::Health);
+        assert!(resp.ok, "comando Health nominal deve retornar ok=true");
+    }
+
+    // 3. Contenção concorrente de `tick_watchdog()` + `handle_command()` com orçamento determinístico.
+    const CONCURRENT_TICKS: u64 = 200;
+    const CONCURRENT_COMMANDS: u64 = 200;
+    let started = Instant::now();
+    let engine_ticks = Arc::clone(&engine);
+    let tick_thread = std::thread::spawn(move || {
+        for _ in 0..CONCURRENT_TICKS {
+            let (state, level) = engine_ticks.tick_watchdog();
+            assert_eq!(state, EStopState::Nominal);
+            assert_eq!(level, WatchdogLevel::Healthy);
+        }
+    });
+    let engine_cmds = Arc::clone(&engine);
+    let cmd_thread = std::thread::spawn(move || {
+        for _ in 0..CONCURRENT_COMMANDS {
+            let resp = engine_cmds.handle_command(uid, None, SafetyIpcCommand::Health);
+            assert!(
+                resp.ok,
+                "comando Health sob contenção concorrente deve retornar ok=true"
+            );
+        }
+    });
+    tick_thread
+        .join()
+        .expect("thread de tick_watchdog não deve entrar em panic");
+    cmd_thread
+        .join()
+        .expect("thread de handle_command não deve entrar em panic");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "contenção concorrente de {} ticks + {} comandos excedeu orçamento determinístico: {:?}",
+        CONCURRENT_TICKS,
+        CONCURRENT_COMMANDS,
+        elapsed
+    );
+
+    provider_a
+        .force_flush()
+        .expect("force_flush do provider A deve concluir");
+    provider_b
+        .force_flush()
+        .expect("force_flush do provider B deve concluir");
+
+    let expected_ticks = SEQ_CALLS + CONCURRENT_TICKS;
+    let expected_commands = SEQ_CALLS + CONCURRENT_COMMANDS;
+
+    let ticks_a = sum_u64_counter(
+        &exporter_a,
+        "safety.watchdog.ticks",
+        &[("state", "nominal"), ("level", "healthy")],
+    );
+    let commands_a = sum_u64_counter(
+        &exporter_a,
+        "safety.commands",
+        &[("rpc.method", "health"), ("rpc.status", "ok")],
+    );
+    assert_eq!(
+        ticks_a, expected_ticks,
+        "provider A deve registrar exatamente {expected_ticks} incrementos em safety.watchdog.ticks via counter cacheado"
+    );
+    assert_eq!(
+        commands_a, expected_commands,
+        "provider A deve registrar exatamente {expected_commands} incrementos em safety.commands via counter cacheado"
+    );
+
+    let ticks_b = sum_u64_counter(&exporter_b, "safety.watchdog.ticks", &[]);
+    let commands_b = sum_u64_counter(&exporter_b, "safety.commands", &[]);
+    assert_eq!(
+        ticks_b, 0,
+        "provider B não deve receber safety.watchdog.ticks (reconstrução por tick detectada)"
+    );
+    assert_eq!(
+        commands_b, 0,
+        "provider B não deve receber safety.commands (reconstrução por comando detectada)"
+    );
+
+    let _ = provider_a.shutdown();
+    let _ = provider_b.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

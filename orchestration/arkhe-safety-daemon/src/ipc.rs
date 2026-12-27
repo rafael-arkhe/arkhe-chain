@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -408,30 +408,27 @@ struct SafetyPlaneInner {
     external_heartbeat_deadline_ns: Option<u64>,
 }
 
-/// Contador OpenTelemetry estático para ticks monotônicos do watchdog (`safety.watchdog.ticks`).
-static WATCHDOG_TICKS_COUNTER: OnceLock<Counter<u64>> = OnceLock::new();
-
-/// Contador OpenTelemetry estático para comandos IPC avaliados pelo plano de segurança (`safety.commands`).
-static SAFETY_COMMANDS_COUNTER: OnceLock<Counter<u64>> = OnceLock::new();
-
-/// Retorna o contador estático `safety.watchdog.ticks` em acesso amortizado `O(1)`.
-fn watchdog_ticks_counter() -> &'static Counter<u64> {
-    WATCHDOG_TICKS_COUNTER.get_or_init(|| {
-        arkhe_telemetry::meter("arkhe-safety-daemon")
-            .u64_counter("safety.watchdog.ticks")
-            .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
-            .build()
-    })
+/// Instrumentos OpenTelemetry cacheados uma única vez na construção de [`SafetyPlaneEngine`]
+/// para evitar reconstrução por tick de watchdog ou por comando IPC.
+struct SafetyPlaneMetrics {
+    watchdog_ticks_counter: Counter<u64>,
+    commands_counter: Counter<u64>,
 }
 
-/// Retorna o contador estático `safety.commands` em acesso amortizado `O(1)`.
-fn safety_commands_counter() -> &'static Counter<u64> {
-    SAFETY_COMMANDS_COUNTER.get_or_init(|| {
-        arkhe_telemetry::meter("arkhe-safety-daemon")
-            .u64_counter("safety.commands")
-            .with_description("Total safety-plane IPC commands evaluated")
-            .build()
-    })
+impl SafetyPlaneMetrics {
+    fn new() -> Self {
+        let meter = arkhe_telemetry::meter("arkhe-safety-daemon");
+        Self {
+            watchdog_ticks_counter: meter
+                .u64_counter("safety.watchdog.ticks")
+                .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
+                .build(),
+            commands_counter: meter
+                .u64_counter("safety.commands")
+                .with_description("Total safety-plane IPC commands evaluated")
+                .build(),
+        }
+    }
 }
 
 /// Lock-minimal, zero-blocking-disk-I/O unified safety plane engine.
@@ -454,6 +451,7 @@ pub struct SafetyPlaneEngine {
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
     lease_bus: Option<Arc<SharedMemoryLeaseBus>>,
     lease_revocation_signer: Option<(String, SigningKey)>,
+    metrics: SafetyPlaneMetrics,
     inner: Mutex<SafetyPlaneInner>,
 }
 
@@ -499,6 +497,7 @@ impl SafetyPlaneEngine {
             lease_verifier: None,
             lease_bus: None,
             lease_revocation_signer: None,
+            metrics: SafetyPlaneMetrics::new(),
             inner: Mutex::new(SafetyPlaneInner {
                 safety_state: EStopState::Nominal,
                 watchdog: HierarchicalWatchdog::new(now_ns, config.watchdog_thresholds),
@@ -1168,7 +1167,7 @@ impl SafetyPlaneEngine {
             WatchdogLevel::CertifiedDeEnergized => "certified_de_energized",
             WatchdogLevel::ClockFault => "clock_fault",
         };
-        watchdog_ticks_counter().add(
+        self.metrics.watchdog_ticks_counter.add(
             1,
             &[
                 KeyValue::new("state", state_label),
@@ -1242,7 +1241,7 @@ impl SafetyPlaneEngine {
         let status = arkhe_telemetry::rpc_status(response.ok);
         arkhe_telemetry::record_rpc_duration(rpc_method, status, elapsed);
         arkhe_observability::record_rpc_request("arkhe-safety-daemon", rpc_method, status, elapsed);
-        safety_commands_counter().add(
+        self.metrics.commands_counter.add(
             1,
             &[
                 KeyValue::new("rpc.method", rpc_method),

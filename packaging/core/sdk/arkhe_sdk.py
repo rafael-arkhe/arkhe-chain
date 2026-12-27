@@ -131,7 +131,7 @@ def _safe_urlopen_json(
     if not math.isfinite(timeout_secs) or timeout_secs <= 0:
         raise ValueError("FAIL_CLOSED: timeout_secs deve ser finito e positivo")
     _validate_egress_url(request.full_url, allow_loopback_http=allow_loopback_http)
-    opener = urllib.request.build_opener(_NoRedirectHandler)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
     with opener.open(request, timeout=timeout_secs) as response:
         raw = _read_bounded_bytes(response, max_bytes=max_bytes)
     return json.loads(raw.decode("utf-8"))

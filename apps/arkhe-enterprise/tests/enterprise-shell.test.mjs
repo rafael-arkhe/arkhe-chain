@@ -11,6 +11,7 @@ import {
   MAX_REPRESENTATION_KEY_PEM_BYTES,
   PROFILE_PREFERENCE_STORAGE_KEY,
   buildDocumentsDeepLink,
+  buildEnterpriseMetricCards,
   buildExecutiveFocusRows,
   buildFinanceFocusRows,
   buildProfilesSearchHref,
@@ -2209,5 +2210,148 @@ test('PersonaFocus gera deep-links ?state=/?dept= e agrega documentos em passage
     personaFocusSrc,
     /href:\s*`\$\{coreUrl\}\/documentos`/,
     'enterprise-persona-focus.tsx não deve manter links estáticos `${coreUrl}/documentos` sem deep-link ?state=/?dept=',
+  );
+});
+
+test('buildEnterpriseMetricCards maps KPI widgets to deterministic coreUrl deep-links', () => {
+  const widgets = ['Pendências de revisão', 'Publicados verificáveis', 'Total de registros'];
+  const counts = { pending: 4, published: 12, documents: 19 };
+
+  const cards = buildEnterpriseMetricCards(widgets, counts, 'https://core.arkhe.br///');
+  assert.equal(cards.length, 3);
+  assert.deepEqual(cards, [
+    {
+      key: 'pending',
+      label: 'Pendências de revisão',
+      value: 4,
+      displayValue: '4',
+      href: 'https://core.arkhe.br/documentos?state=submitted',
+      ariaLabel: 'Pendências de revisão: 4. Abrir documentos pendentes de revisão',
+    },
+    {
+      key: 'published',
+      label: 'Publicados verificáveis',
+      value: 12,
+      displayValue: '12',
+      href: 'https://core.arkhe.br/documentos?state=published',
+      ariaLabel: 'Publicados verificáveis: 12. Abrir documentos publicados',
+    },
+    {
+      key: 'documents',
+      label: 'Total de registros',
+      value: 19,
+      displayValue: '19',
+      href: 'https://core.arkhe.br/documentos',
+      ariaLabel: 'Total de registros: 19. Abrir biblioteca completa de documentos',
+    },
+  ]);
+
+  // Fail-closed: coreUrl vazio, relativo ou esquema inválido cai em DEFAULT_ENTERPRISE_CORE_URL.
+  for (const invalidCoreUrl of ['', '   ', '///', '/documentos', 'javascript:alert(1)', null, undefined]) {
+    const fallbackCards = buildEnterpriseMetricCards(widgets, { pending: 0, published: null, documents: Number.NaN }, invalidCoreUrl);
+    assert.equal(fallbackCards[0].href, `${DEFAULT_ENTERPRISE_CORE_URL}/documentos?state=submitted`);
+    assert.equal(fallbackCards[0].value, 0);
+    assert.equal(fallbackCards[0].displayValue, '0');
+    assert.equal(fallbackCards[1].href, `${DEFAULT_ENTERPRISE_CORE_URL}/documentos?state=published`);
+    assert.equal(fallbackCards[1].value, null);
+    assert.equal(fallbackCards[1].displayValue, '—');
+    assert.equal(fallbackCards[2].href, `${DEFAULT_ENTERPRISE_CORE_URL}/documentos`);
+    assert.equal(fallbackCards[2].value, null);
+    assert.equal(fallbackCards[2].displayValue, '—');
+    assert.match(fallbackCards[1].ariaLabel, /indisponível/i);
+  }
+
+  // Complexidade O(1): limita a 3 cards mesmo com lista excedente e retorna [] quando vazio.
+  assert.deepEqual(buildEnterpriseMetricCards([], counts, 'https://core.arkhe.br'), []);
+  assert.deepEqual(buildEnterpriseMetricCards(null, counts, 'https://core.arkhe.br'), []);
+  const single = buildEnterpriseMetricCards(['Pendências técnicas'], counts, 'https://core.arkhe.br');
+  assert.equal(single.length, 1);
+  assert.equal(single[0].href, 'https://core.arkhe.br/documentos?state=submitted');
+
+  const extra = buildEnterpriseMetricCards(
+    [...widgets, 'Extra 4', 'Extra 5'],
+    counts,
+    'https://core.arkhe.br',
+  );
+  assert.equal(extra.length, 3);
+});
+
+test('EnterpriseDashboard renders clickable KPI drill-down links and CopyButton for recent record digests', () => {
+  const dashboardSrc = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  const dashboardSection = dashboardSrc.slice(
+    dashboardSrc.indexOf('export function EnterpriseDashboard'),
+  );
+
+  // 1. Delete-first: o card KPI <section> estático e o <code> cru sem ação de cópia devem ter sido removidos.
+  assert.doesNotMatch(
+    dashboardSection,
+    /<section[^>]*className="ent-panel ent-metric"/,
+    'EnterpriseDashboard não pode manter <section className="ent-panel ent-metric"> estático',
+  );
+  assert.equal(
+    dashboardSection.includes('<code>{doc.digest.slice(0, 20)}…</code>'),
+    false,
+    'EnterpriseDashboard não pode manter <code>{doc.digest.slice(0, 20)}…</code> cru sem CopyButton',
+  );
+
+  // 2. Cards KPI clicáveis derivados de buildEnterpriseMetricCards com href e aria-label descritivo.
+  assert.match(
+    dashboardSrc,
+    /import\s*\{[^}]*\bbuildEnterpriseMetricCards\b[^}]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+    'enterprise-dashboard.tsx deve importar buildEnterpriseMetricCards de @/lib/onboarding-draft',
+  );
+  assert.match(
+    dashboardSection,
+    /const\s+metricCards\s*=\s*buildEnterpriseMetricCards\(\s*persona\.widgets\s*,\s*value\?\.counts\s*,\s*coreUrl\s*\)/,
+    'EnterpriseDashboard deve derivar metricCards via buildEnterpriseMetricCards(persona.widgets, value?.counts, coreUrl)',
+  );
+  assert.match(
+    dashboardSection,
+    /<a\s+key=\{card\.key\}\s+className="ent-panel ent-metric"\s+href=\{card\.href\}\s+aria-label=\{card\.ariaLabel\}\s*>/,
+    'EnterpriseDashboard deve renderizar <a className="ent-panel ent-metric" href={card.href} aria-label={card.ariaLabel}> para cada KPI',
+  );
+
+  // 3. Registros recentes: exibição truncada acompanhada de CopyButton fail-closed copiando fullDigest (doc.digest completo).
+  const recordsSection = dashboardSection.slice(
+    dashboardSection.indexOf('className="ent-records"'),
+    dashboardSection.indexOf('<aside>'),
+  );
+  assert.match(
+    recordsSection,
+    /const\s+fullDigest\s*=\s*typeof\s+doc\.digest\s*===\s*'string'\s*\?\s*doc\.digest\.trim\(\)\s*:\s*''/,
+    'Registros recentes deve normalizar doc.digest completo em fullDigest',
+  );
+  assert.match(
+    recordsSection,
+    /<code\s+title=\{fullDigest\s*\|\|\s*undefined\}>\{truncatedDigest\}<\/code>/,
+    'Registros recentes deve renderizar o digest truncado em <code>',
+  );
+  assert.match(
+    recordsSection,
+    /<CopyButton[\s\S]*?value=\{fullDigest\}[\s\S]*?ariaLabel=\{`Copiar digest completo de \$\{doc\.title\}`\}[\s\S]*?disabled=\{!fullDigest\}[\s\S]*?onCopyError=\{/,
+    'Registros recentes deve renderizar CopyButton fail-closed copiando fullDigest completo',
+  );
+
+  // 4. CSS de acessibilidade: :hover e :focus-visible em a.ent-metric e .ent-record-copy usando apenas tokens @arkhe/tokens.
+  const a11yCss = readFileSync(join(root, 'app/enterprise-a11y.css'), 'utf8');
+  assert.match(
+    a11yCss,
+    /a\.ent-metric:hover\s*\{[^}]*var\(--arkhe-primary\)/s,
+    'enterprise-a11y.css deve estilizar a.ent-metric:hover com var(--arkhe-primary)',
+  );
+  assert.match(
+    a11yCss,
+    /a\.ent-metric:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--arkhe-primary\)/s,
+    'enterprise-a11y.css deve estilizar a.ent-metric:focus-visible com outline acessível',
+  );
+  assert.match(
+    a11yCss,
+    /\.ent-record-copy:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--arkhe-primary\)/s,
+    'enterprise-a11y.css deve estilizar .ent-record-copy:focus-visible com outline acessível',
+  );
+  assert.equal(
+    /#[0-9a-fA-F]{3,8}\b/.test(a11yCss),
+    false,
+    'enterprise-a11y.css não pode conter cores hex cruas',
   );
 });
