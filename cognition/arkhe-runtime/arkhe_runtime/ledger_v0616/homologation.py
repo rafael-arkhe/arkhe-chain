@@ -20,6 +20,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
 from .adversarial_catalog import (
     ADVERSARIAL_CATALOG_TOTAL_CASES,
     AdversarialCoverageReport,
@@ -30,6 +33,7 @@ from .contracts import (
     BLOCKED_NETWORK_FILESYSTEM_TYPES,
     PLATFORM_ATTESTATION_OS_NAMES,
     POLICY_VERSION,
+    AdjudicationError,
     AuthorityTrustStoreProtocol,
     FsTypeDetector,
     IntegrityError,
@@ -41,6 +45,7 @@ from .contracts import (
 from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
     PrincipalSigner,
+    canonical_bytes,
     sha256_json,
 )
 from .nca001_adapter import (
@@ -56,6 +61,7 @@ from .nca001_adapter import (
 HOMOLOGATION_SCHEMA = "aaca-ledger-homologation-matrix-v0.6.17"
 BENCHMARK_K1_K24_SCHEMA = "aaca-benchmark-k1-k24-report-v0.6.17"
 PLATFORM_NATIVE_PROBE_SCHEMA = "aaca-platform-native-probe-v0.6.17"
+G12_APPROVAL_SIGN_DOMAIN = "aaca-g12-approval-v0.6.17"
 AGI_STATUS_NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
 NETWORK_FS_SUPPORT_STATUS = "NOT_ESTABLISHED"
 
@@ -564,12 +570,19 @@ class PlatformDurabilityEvidence:
     commit_sha: str | None = None
     verifier_id: str | None = None
     notes: str = ""
+    signed_attestation: SignedPlatformAttestation | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.platform_id, str) or not self.platform_id.strip():
             raise IntegrityError("PLATFORM_ID_REQUIRED")
         if not isinstance(self.state, ChecklistItemState):
             raise IntegrityError(f"INVALID_PLATFORM_STATE ({self.state!r})")
+        if self.signed_attestation is not None and not isinstance(
+            self.signed_attestation, SignedPlatformAttestation
+        ):
+            raise IntegrityError(
+                f"INVALID_PLATFORM_SIGNED_ATTESTATION_TYPE ({type(self.signed_attestation).__name__})"
+            )
 
 
 @dataclass(frozen=True)
@@ -583,10 +596,182 @@ class G12ApprovalRecord:
     artifact_sha256: str
     commit_sha: str
     approved_for_freeze: bool = False
+    approver_role: str | None = None
+    approver_public_key_hex: str | None = None
+    signature_hex: str | None = None
+    signature_domain: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.approved_for_freeze, bool):
             raise IntegrityError("APPROVED_FOR_FREEZE_MUST_BE_BOOL")
+        if self.approver_role is not None and not isinstance(self.approver_role, str):
+            raise IntegrityError("APPROVER_ROLE_MUST_BE_STR_OR_NONE")
+        if self.approver_public_key_hex is not None and not isinstance(
+            self.approver_public_key_hex, str
+        ):
+            raise IntegrityError("APPROVER_PUBLIC_KEY_HEX_MUST_BE_STR_OR_NONE")
+        if self.signature_hex is not None and not isinstance(self.signature_hex, str):
+            raise IntegrityError("SIGNATURE_HEX_MUST_BE_STR_OR_NONE")
+        if self.signature_domain is not None and not isinstance(self.signature_domain, str):
+            raise IntegrityError("SIGNATURE_DOMAIN_MUST_BE_STR_OR_NONE")
+
+    def unsigned_payload_dict(self) -> dict[str, Any]:
+        """Retorna o payload canônico determinístico assinado em Ed25519 para aprovação ``G12``."""
+        return {
+            "schema": HOMOLOGATION_SCHEMA,
+            "policy_version": POLICY_VERSION,
+            "signature_domain": G12_APPROVAL_SIGN_DOMAIN,
+            "author_id": self.author_id,
+            "executor_id": self.executor_id,
+            "approver_id": self.approver_id,
+            "approver_role": self.approver_role,
+            "approver_public_key_hex": self.approver_public_key_hex,
+            "scope_statement": self.scope_statement,
+            "artifact_sha256": self.artifact_sha256,
+            "commit_sha": self.commit_sha,
+            "approved_for_freeze": self.approved_for_freeze,
+        }
+
+
+def sign_g12_approval(
+    *,
+    author_id: str,
+    executor_id: str,
+    scope_statement: str,
+    artifact_sha256: str,
+    commit_sha: str,
+    signer: PrincipalSignerProtocol,
+    approved_for_freeze: bool = False,
+    approver_id: str | None = None,
+) -> G12ApprovalRecord:
+    """Assina em Ed25519 um ``G12ApprovalRecord`` no domínio fechado ``G12_APPROVAL_SIGN_DOMAIN``."""
+    if not isinstance(signer, PrincipalSignerProtocol):
+        raise IntegrityError(f"INVALID_G12_APPROVAL_SIGNER_TYPE ({type(signer).__name__})")
+    resolved_approver_id = signer.principal_id if approver_id is None else approver_id
+    if not isinstance(resolved_approver_id, str) or resolved_approver_id != signer.principal_id:
+        raise IntegrityError(
+            "G12_APPROVER_ID_SIGNER_MISMATCH "
+            f"(approver_id={resolved_approver_id!r}, signer={signer.principal_id!r})"
+        )
+    pub_hex = signer.public_key_hex()
+    draft = G12ApprovalRecord(
+        author_id=author_id,
+        executor_id=executor_id,
+        approver_id=resolved_approver_id,
+        scope_statement=scope_statement,
+        artifact_sha256=artifact_sha256,
+        commit_sha=commit_sha,
+        approved_for_freeze=approved_for_freeze,
+        approver_role=signer.role,
+        approver_public_key_hex=pub_hex,
+        signature_hex=None,
+        signature_domain=G12_APPROVAL_SIGN_DOMAIN,
+    )
+    signature_hex = signer.sign_obj(G12_APPROVAL_SIGN_DOMAIN, draft.unsigned_payload_dict())
+    return G12ApprovalRecord(
+        author_id=author_id,
+        executor_id=executor_id,
+        approver_id=resolved_approver_id,
+        scope_statement=scope_statement,
+        artifact_sha256=artifact_sha256,
+        commit_sha=commit_sha,
+        approved_for_freeze=approved_for_freeze,
+        approver_role=signer.role,
+        approver_public_key_hex=pub_hex,
+        signature_hex=signature_hex,
+        signature_domain=G12_APPROVAL_SIGN_DOMAIN,
+    )
+
+
+def verify_g12_approval(
+    approval: G12ApprovalRecord,
+    trust_store: AuthorityTrustStoreProtocol | None,
+    *,
+    expected_commit_sha: str | None = None,
+    expected_artifact_sha256: str | None = None,
+) -> G12ApprovalRecord:
+    """Verifica fail-closed a assinatura Ed25519 de ``G12ApprovalRecord`` contra ``trust_store``."""
+    if not isinstance(approval, G12ApprovalRecord):
+        raise IntegrityError(f"INVALID_G12_APPROVAL_TYPE ({type(approval).__name__})")
+    if trust_store is None:
+        raise IntegrityError("G12_APPROVAL_TRUST_STORE_REQUIRED")
+
+    if (
+        not _is_nonempty_str(approval.author_id)
+        or not _is_nonempty_str(approval.executor_id)
+        or not _is_nonempty_str(approval.approver_id)
+        or not _is_nonempty_str(approval.scope_statement)
+        or not _is_valid_hex64(approval.artifact_sha256)
+        or not _is_valid_commit_sha(approval.commit_sha)
+    ):
+        raise IntegrityError("G12_APPROVAL_SIGNATURE_INVALID:MISSING_REQUIRED_FIELD")
+
+    approver_norm = approval.approver_id.strip().lower()
+    author_norm = approval.author_id.strip().lower()
+    executor_norm = approval.executor_id.strip().lower()
+    if approver_norm == author_norm or approver_norm == executor_norm:
+        raise IntegrityError("G12_SELF_APPROVAL_FORBIDDEN")
+
+    if (
+        not _is_nonempty_str(approval.signature_hex)
+        or not _is_nonempty_str(approval.approver_public_key_hex)
+        or not _is_nonempty_str(approval.signature_domain)
+    ):
+        raise IntegrityError("G12_APPROVAL_SIGNATURE_REQUIRED")
+
+    if approval.signature_domain != G12_APPROVAL_SIGN_DOMAIN:
+        raise IntegrityError(
+            f"G12_APPROVAL_SIGNATURE_INVALID:DOMAIN_MISMATCH ({approval.signature_domain!r})"
+        )
+    if not _is_nonempty_str(approval.approver_role) or approval.approver_role is None:
+        raise IntegrityError("G12_APPROVAL_SIGNATURE_INVALID:MISSING_APPROVER_ROLE")
+    if not _is_valid_hex64(approval.approver_public_key_hex) or (
+        approval.approver_public_key_hex is None
+    ):
+        raise IntegrityError("G12_APPROVAL_SIGNATURE_INVALID:MALFORMED_PUBLIC_KEY_HEX")
+    if not isinstance(approval.signature_hex, str) or len(approval.signature_hex) != 128:
+        raise IntegrityError("G12_APPROVAL_SIGNATURE_INVALID:MALFORMED_SIGNATURE_HEX")
+    try:
+        sig_bytes = bytes.fromhex(approval.signature_hex)
+        pub_bytes = bytes.fromhex(approval.approver_public_key_hex)
+    except ValueError as exc:
+        raise IntegrityError("G12_APPROVAL_SIGNATURE_INVALID:NON_HEX_ENCODING") from exc
+
+    if expected_commit_sha is not None and approval.commit_sha != expected_commit_sha:
+        raise IntegrityError(
+            "G12_APPROVAL_SIGNATURE_INVALID:COMMIT_SHA_MISMATCH "
+            f"(expected={expected_commit_sha!r}, got={approval.commit_sha!r})"
+        )
+    if (
+        expected_artifact_sha256 is not None
+        and approval.artifact_sha256 != expected_artifact_sha256
+    ):
+        raise IntegrityError(
+            "G12_APPROVAL_SIGNATURE_INVALID:ARTIFACT_SHA256_MISMATCH "
+            f"(expected={expected_artifact_sha256!r}, got={approval.artifact_sha256!r})"
+        )
+
+    unsigned_payload = approval.unsigned_payload_dict()
+    try:
+        trust_store.verify_action_signature(
+            operation="APPROVE_G12_HOMOLOGATION",
+            principal_id=approval.approver_id,
+            claimed_role=approval.approver_role,
+            domain_tag=G12_APPROVAL_SIGN_DOMAIN,
+            signed_payload=unsigned_payload,
+            signature_hex=approval.signature_hex,
+        )
+    except (AdjudicationError, IntegrityError) as exc:
+        raise IntegrityError(f"G12_APPROVAL_SIGNATURE_INVALID:{exc}") from exc
+
+    msg = G12_APPROVAL_SIGN_DOMAIN.encode("utf-8") + b"\x00" + canonical_bytes(unsigned_payload)
+    try:
+        pub_key = Ed25519PublicKey.from_public_bytes(pub_bytes)
+        pub_key.verify(sig_bytes, msg)
+    except (InvalidSignature, ValueError) as exc:
+        raise IntegrityError("G12_APPROVAL_SIGNATURE_INVALID:PUBLIC_KEY_MISMATCH") from exc
+
+    return approval
 
 
 @dataclass(frozen=True)
@@ -1256,6 +1441,20 @@ class PlatformNativeProbeResult:
         }
         probe_sha = sha256_json(unsigned)
 
+        signed_att: SignedPlatformAttestation | None = None
+        if signer is not None:
+            from .nca001_adapter import sign_platform_attestation
+
+            signed_att = sign_platform_attestation(
+                os_name=os_name,
+                platform_info=platform_info,
+                commit_sha=commit_sha,
+                executed=True,
+                passed=g9_promotable,
+                lock_probe_sha256=probe_sha,
+                signer=signer,
+            )
+
         durability = PlatformDurabilityEvidence(
             platform_id=target_platform_id if target_platform_id is not None else fs_norm,
             state=effective_state,
@@ -1270,21 +1469,8 @@ class PlatformNativeProbeResult:
                     f"{', '.join(dedup_reasons) or effective_state.value}."
                 )
             ),
+            signed_attestation=signed_att,
         )
-
-        signed_att: SignedPlatformAttestation | None = None
-        if signer is not None:
-            from .nca001_adapter import sign_platform_attestation
-
-            signed_att = sign_platform_attestation(
-                os_name=os_name,
-                platform_info=platform_info,
-                commit_sha=commit_sha,
-                executed=True,
-                passed=g9_promotable,
-                lock_probe_sha256=probe_sha,
-                signer=signer,
-            )
 
         return cls(
             os_name=os_name,
@@ -2170,6 +2356,7 @@ __all__ = [
     "ChecklistItemState",
     "EvidenceRecord",
     "G9_FILESYSTEM_TO_PLATFORM_ID",
+    "G12_APPROVAL_SIGN_DOMAIN",
     "G12ApprovalRecord",
     "GATE_CATALOG",
     "GateDescriptor",
@@ -2195,4 +2382,6 @@ __all__ = [
     "classify_g9_filesystem",
     "evaluate_homologation_matrix",
     "inspect_ledger_v0616_baseline",
+    "sign_g12_approval",
+    "verify_g12_approval",
 ]

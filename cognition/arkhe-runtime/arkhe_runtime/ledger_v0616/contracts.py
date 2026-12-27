@@ -132,6 +132,7 @@ OPERATION_ROLES: dict[str, frozenset[str]] = {
     "SIGN_NCA001_REPORT": frozenset({"m4_gate", "anchor_authority"}),
     "SIGN_PLATFORM_ATTESTATION": frozenset({"m4_gate", "anchor_authority"}),
     "SIGN_ADVERSARIAL_RESULTS": frozenset({"m4_gate", "anchor_authority"}),
+    "APPROVE_G12_HOMOLOGATION": frozenset({"recovery_approver", "adjudicator", "anchor_authority"}),
 }
 
 RETENTION_ENUM = frozenset({"REQUIRED", "NOT_RETAINED"})
