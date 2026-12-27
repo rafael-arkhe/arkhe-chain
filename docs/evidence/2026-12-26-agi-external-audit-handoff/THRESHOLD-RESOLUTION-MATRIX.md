@@ -1,7 +1,7 @@
 # Matriz de Resolução dos Limiares `THRESHOLD_PENDING_VALIDATION` (`AACA-EST-001`)
 
-- **Commit base:** `f1def2b034772a0543ba9e29c7b8da7cd22f6048`
-- **Fonte canônica:** [`docs/specs/AACA-EST-001-CANONICAL.md`](../../specs/AACA-EST-001-CANONICAL.md) (`SHA-256: 1f32de901b272d66797a87c2cc5a598e7a7a8f5019cb74a79174c55d487b9e10`)
+- **Commit base:** `6ddc3b604399280c622ccbf4310690c34eaecfa5`
+- **Fonte canônica:** [`docs/specs/AACA-EST-001-CANONICAL.md`](../../specs/AACA-EST-001-CANONICAL.md) (`SHA-256: 3a2fbac7bfcb404f53334702fa57538d5cd9d437d21dc7de4cabc9635f05cc00`)
 - **Linhas com marcador:** **122**
 - **Total de ocorrências:** **125**
 - **Aprovadas por humano:** **0** (`est_i12_blocks_promotion = true`)
