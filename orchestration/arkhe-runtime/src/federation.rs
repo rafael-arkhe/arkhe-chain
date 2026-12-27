@@ -1930,6 +1930,111 @@ impl FederationCoordinator {
             .await;
     }
 
+    /// Registra o bloqueio fail-closed e, caso um `AuthorityToken` já tenha sido publicado no
+    /// Seam S7 após o commit L9, executa a revogação compensatória on-chain (`revokeAuthorityToken`)
+    /// e a baixa correspondente no `SeamS7AuthorityStore` (WAL).
+    ///
+    /// Caso a revogação compensatória ou sua persistência no WAL falhem, promove o erro para
+    /// [`FederationError::SeamS7CompensationFailed`], preservando o token ativo no WAL para retry
+    /// fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    async fn abort_and_revoke_seam_s7<S: EvidenceCommitter>(
+        &self,
+        store: &S,
+        correlation_id: &str,
+        intent_digest: [u8; 32],
+        policy_digest: Digest32,
+        stage: &'static str,
+        published_seam_s7: Option<&PublishedSeamS7Authority>,
+        err: FederationError,
+    ) -> FederationError {
+        self.record_block(
+            store,
+            correlation_id,
+            intent_digest,
+            policy_digest,
+            stage,
+            err.error_code(),
+            &err.to_string(),
+        )
+        .await;
+
+        let (Some(published), Some(publisher)) =
+            (published_seam_s7, self.seam_s7_publisher.as_ref())
+        else {
+            return err;
+        };
+
+        match publisher
+            .revoke_authority_token(
+                published.proposal_hash,
+                published.model_id,
+                published.message_hash,
+                published.signer_key,
+            )
+            .await
+        {
+            Ok(revoke_tx_hash) => {
+                let revoked_at_unix = current_unix_secs();
+                if let Err(wal_err) = self.seam_s7_authority_store.record_revoked(
+                    &published.token_id,
+                    revoked_at_unix,
+                    &revoke_tx_hash,
+                ) {
+                    let comp_err = FederationError::SeamS7CompensationFailed {
+                        stage,
+                        token_id: published.token_id.clone(),
+                        original_error: err.to_string(),
+                        compensation_error: format!(
+                            "falha ao registrar revogação compensatória no WAL Seam S7 (tx_hash={revoke_tx_hash}): {wal_err}"
+                        ),
+                    };
+                    let _ = self
+                        .emit_correlated_audit(
+                            correlation_id,
+                            "seam_s7_compensating_revocation",
+                            intent_digest,
+                            comp_err.error_code(),
+                            &comp_err.to_string(),
+                        )
+                        .await;
+                    return comp_err;
+                }
+                let _ = self
+                    .emit_correlated_audit(
+                        correlation_id,
+                        "seam_s7_compensating_revocation",
+                        intent_digest,
+                        "",
+                        &format!(
+                            "revoked;stage={stage};token_id={};tx_hash={revoke_tx_hash}",
+                            published.token_id
+                        ),
+                    )
+                    .await;
+                err
+            }
+            Err(pub_err) => {
+                let comp_err = FederationError::SeamS7CompensationFailed {
+                    stage,
+                    token_id: published.token_id.clone(),
+                    original_error: err.to_string(),
+                    compensation_error: pub_err.to_string(),
+                };
+                let _ = self
+                    .emit_correlated_audit(
+                        correlation_id,
+                        "seam_s7_compensating_revocation",
+                        intent_digest,
+                        comp_err.error_code(),
+                        &comp_err.to_string(),
+                    )
+                    .await;
+                comp_err
+            }
+        }
+    }
+
     /// Executes the full 5-layer multi-hub `k-of-n` pipeline with collective quarantine,
     /// fail-closed emergent effect aggregation, and durable correlated auditing.
     #[allow(clippy::too_many_arguments)]
@@ -2761,7 +2866,7 @@ impl FederationCoordinator {
             expires_at: seam_s7_expires_at,
             prereg_refutation_hash: self.seam_s7_prereg_refutation_hash,
         };
-        if let Some(ref publisher) = self.seam_s7_publisher {
+        let published_seam_s7 = if let Some(ref publisher) = self.seam_s7_publisher {
             if let Err(grant_err) = seam_s7_grant.validate() {
                 let err = FederationError::SeamS7PublicationFailed {
                     reason: grant_err.to_string(),
@@ -2795,7 +2900,10 @@ impl FederationCoordinator {
                         envelope: seam_s7_envelope.clone(),
                         tx_hash: tx_hash.clone(),
                     };
-                    if let Err(wal_err) = self.seam_s7_authority_store.record_published(published) {
+                    if let Err(wal_err) = self
+                        .seam_s7_authority_store
+                        .record_published(published.clone())
+                    {
                         let err = FederationError::SeamS7PublicationFailed {
                             reason: format!(
                                 "falha ao persistir AuthorityToken no WAL Seam S7: {wal_err}"
@@ -2825,6 +2933,7 @@ impl FederationCoordinator {
                             ),
                         )
                         .await;
+                    Some(published)
                 }
                 Err(pub_err) => {
                     let err = FederationError::SeamS7PublicationFailed {
@@ -2859,7 +2968,9 @@ impl FederationCoordinator {
             )
             .await;
             return Err(err);
-        }
+        } else {
+            None
+        };
 
         let core_authority_token = CoreAuthorityToken {
             token_id,
@@ -2898,18 +3009,17 @@ impl FederationCoordinator {
         {
             Ok(metrics) => metrics,
             Err(reason) => {
-                let err = FederationError::ContainmentRejected(reason.to_string());
-                self.record_block(
-                    store,
-                    &correlation_id,
-                    intent_digest,
-                    policy.policy_digest,
-                    "containment",
-                    err.error_code(),
-                    &err.to_string(),
-                )
-                .await;
-                return Err(err);
+                return Err(self
+                    .abort_and_revoke_seam_s7(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "containment",
+                        published_seam_s7.as_ref(),
+                        FederationError::ContainmentRejected(reason.to_string()),
+                    )
+                    .await);
             }
         };
 
@@ -2942,18 +3052,17 @@ impl FederationCoordinator {
                     &constitutional_ctx,
                 )
             {
-                let err = FederationError::ContainmentRejected(reason);
-                self.record_block(
-                    store,
-                    &correlation_id,
-                    intent_digest,
-                    policy.policy_digest,
-                    "containment",
-                    err.error_code(),
-                    &err.to_string(),
-                )
-                .await;
-                return Err(err);
+                return Err(self
+                    .abort_and_revoke_seam_s7(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "containment",
+                        published_seam_s7.as_ref(),
+                        FederationError::ContainmentRejected(reason),
+                    )
+                    .await);
             }
         }
 
@@ -2965,18 +3074,17 @@ impl FederationCoordinator {
         ) {
             AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             AuthorizationDecision::Reject { reason } => {
-                let err = FederationError::ContainmentRejected(reason);
-                self.record_block(
-                    store,
-                    &correlation_id,
-                    intent_digest,
-                    policy.policy_digest,
-                    "containment",
-                    err.error_code(),
-                    &err.to_string(),
-                )
-                .await;
-                return Err(err);
+                return Err(self
+                    .abort_and_revoke_seam_s7(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "containment",
+                        published_seam_s7.as_ref(),
+                        FederationError::ContainmentRejected(reason),
+                    )
+                    .await);
             }
         };
 
@@ -2987,21 +3095,21 @@ impl FederationCoordinator {
                 Some(clock) => clock,
                 None => {
                     drop(effect_clock_guard);
-                    let err = FederationError::EmergentInvariantViolated {
-                        reason: "FAIL_CLOSED: emergent effect logical_clock overflow (u64::MAX)"
-                            .into(),
-                    };
-                    self.record_block(
-                        store,
-                        &correlation_id,
-                        intent_digest,
-                        policy.policy_digest,
-                        "emergent_aggregation",
-                        err.error_code(),
-                        &err.to_string(),
-                    )
-                    .await;
-                    return Err(err);
+                    return Err(self
+                        .abort_and_revoke_seam_s7(
+                            store,
+                            &correlation_id,
+                            intent_digest,
+                            policy.policy_digest,
+                            "emergent_aggregation",
+                            published_seam_s7.as_ref(),
+                            FederationError::EmergentInvariantViolated {
+                                reason:
+                                    "FAIL_CLOSED: emergent effect logical_clock overflow (u64::MAX)"
+                                        .into(),
+                            },
+                        )
+                        .await);
                 }
             };
             let effect_vector = EffectVector {
@@ -3027,36 +3135,34 @@ impl FederationCoordinator {
         match eval_result {
             Ok(ev) if ev.allowed => {}
             Ok(ev) => {
-                let err = FederationError::EmergentInvariantViolated { reason: ev.reason };
-                self.record_block(
-                    store,
-                    &correlation_id,
-                    intent_digest,
-                    policy.policy_digest,
-                    "emergent_aggregation",
-                    err.error_code(),
-                    &err.to_string(),
-                )
-                .await;
-                return Err(err);
+                return Err(self
+                    .abort_and_revoke_seam_s7(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "emergent_aggregation",
+                        published_seam_s7.as_ref(),
+                        FederationError::EmergentInvariantViolated { reason: ev.reason },
+                    )
+                    .await);
             }
             Err(agg_err) => {
-                let err = FederationError::EmergentInvariantViolated { reason: agg_err };
-                self.record_block(
-                    store,
-                    &correlation_id,
-                    intent_digest,
-                    policy.policy_digest,
-                    "emergent_aggregation",
-                    err.error_code(),
-                    &err.to_string(),
-                )
-                .await;
-                return Err(err);
+                return Err(self
+                    .abort_and_revoke_seam_s7(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "emergent_aggregation",
+                        published_seam_s7.as_ref(),
+                        FederationError::EmergentInvariantViolated { reason: agg_err },
+                    )
+                    .await);
             }
         }
 
-        let committed_record_hash = store
+        let committed_record_hash = match store
             .append_verified(CoreEvidenceEnvelope {
                 record_hash: authorization_ref,
                 kind: "work-authorization".into(),
@@ -3066,7 +3172,22 @@ impl FederationCoordinator {
                 causal_parents: vec![Digest32(verdict_digest)],
             })
             .await
-            .map_err(FederationError::EvidenceCommitFailed)?;
+        {
+            Ok(hash) => hash,
+            Err(commit_err) => {
+                return Err(self
+                    .abort_and_revoke_seam_s7(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "evidence_commit",
+                        published_seam_s7.as_ref(),
+                        FederationError::EvidenceCommitFailed(commit_err),
+                    )
+                    .await);
+            }
+        };
 
         // Layer 5: Execution dispatch.
         let exec_output = executor
