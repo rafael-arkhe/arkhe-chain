@@ -23,7 +23,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError:
+    np = None  # type: ignore[assignment]
 
 SHM_MAGIC = b"ARKV"
 SHM_PROTOCOL_VERSION = 1
@@ -37,6 +40,120 @@ IPC_RESP_MAGIC = b"ARKR"
 IPC_RESP_HEADER_STRUCT = struct.Struct("<4sIIIQ")  # 24 bytes
 IPC_OBSTACLE_STRUCT = struct.Struct("<Ifffff")  # 24 bytes
 MAX_OBSTACLES = 16
+
+
+def _require_numpy() -> Any:
+    """Garante fail-closed que `numpy` está disponível antes de operações de tensor/GPU."""
+    if np is None:
+        raise RuntimeError(
+            "Dependência opcional 'numpy' indisponível neste host para inferência/estéreo GPU."
+        )
+    return np
+
+
+def pack_ipc_req(slot_index: int, frame_id: int) -> bytes:
+    """Empacota uma notificação binária `ARKQ` (16 bytes) em Python stdlib."""
+    return IPC_REQ_STRUCT.pack(IPC_REQ_MAGIC, slot_index, frame_id)
+
+
+def unpack_ipc_req(data: bytes | bytearray | memoryview) -> tuple[int, int]:
+    """Desempacota e valida uma notificação binária `ARKQ` (16 bytes) em Python stdlib."""
+    if len(data) != IPC_REQ_STRUCT.size:
+        raise ValueError(
+            f"Tamanho inválido de requisição IPC: {len(data)} != {IPC_REQ_STRUCT.size}"
+        )
+    magic, slot_index, frame_id = IPC_REQ_STRUCT.unpack(data)
+    if magic != IPC_REQ_MAGIC:
+        raise ValueError(f"Assinatura mágica IPC ARKQ inválida: {magic!r}")
+    return int(slot_index), int(frame_id)
+
+
+def pack_ipc_resp_header(
+    status: int,
+    hw_accel: int,
+    obstacle_count: int,
+    inference_ns: int,
+) -> bytes:
+    """Empacota cabeçalho binário `ARKR` (24 bytes) em Python stdlib."""
+    return IPC_RESP_HEADER_STRUCT.pack(
+        IPC_RESP_MAGIC, status, hw_accel, obstacle_count, inference_ns
+    )
+
+
+def unpack_ipc_resp_header(data: bytes | bytearray | memoryview) -> tuple[int, int, int, int]:
+    """Desempacota e valida cabeçalho binário `ARKR` (24 bytes) em Python stdlib."""
+    if len(data) != IPC_RESP_HEADER_STRUCT.size:
+        raise ValueError(
+            f"Tamanho inválido de cabeçalho ARKR: {len(data)} != {IPC_RESP_HEADER_STRUCT.size}"
+        )
+    magic, status, hw_accel, obstacle_count, inference_ns = IPC_RESP_HEADER_STRUCT.unpack(data)
+    if magic != IPC_RESP_MAGIC:
+        raise ValueError(f"Assinatura mágica IPC ARKR inválida: {magic!r}")
+    return int(status), int(hw_accel), int(obstacle_count), int(inference_ns)
+
+
+def unpack_shm_header(
+    mm: bytes | bytearray | mmap.mmap | memoryview,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Lê e valida o cabeçalho binário fixo `ARKV` (64 bytes) sem depender de `numpy`."""
+    (
+        magic,
+        version,
+        slot_count,
+        stride,
+        frame_id,
+        width,
+        height,
+        focal_px,
+        baseline_m,
+        left_len,
+        right_len,
+        header_slot,
+        flags,
+        _r0,
+        _r1,
+        _r2,
+    ) = SHM_HEADER_STRUCT.unpack_from(mm, offset)
+
+    if magic != SHM_MAGIC or version != SHM_PROTOCOL_VERSION:
+        raise ValueError(f"Cabeçalho binário shm inválido (magic={magic!r}, version={version})")
+    expected_len = int(width) * int(height)
+    if expected_len == 0 or left_len < expected_len or right_len < expected_len:
+        raise ValueError("Dimensões do quadro estéreo incompatíveis com cabeçalho shm")
+
+    return {
+        "frame_id": frame_id,
+        "width": int(width),
+        "height": int(height),
+        "focal_px": float(focal_px),
+        "baseline_m": float(baseline_m),
+        "slot_count": int(slot_count),
+        "slot_stride": int(stride),
+        "slot_index": int(header_slot),
+        "flags": int(flags),
+        "left_len": int(left_len),
+        "right_len": int(right_len),
+    }
+
+
+def read_shm_slot_bytes(
+    mm: mmap.mmap | memoryview,
+    slot_index: int,
+    slot_stride: int,
+) -> tuple[dict[str, Any], memoryview, memoryview]:
+    """Lê cabeçalho `ARKV` (64 bytes) e retorna fatias `memoryview` zero-copy em Python stdlib."""
+    offset = slot_index * slot_stride
+    meta = unpack_shm_header(mm, offset)
+    expected_len = meta["width"] * meta["height"]
+    view = memoryview(mm)
+    left_off = offset + SHM_HEADER_BYTES
+    right_off = left_off + expected_len
+    return (
+        meta,
+        view[left_off : left_off + expected_len],
+        view[right_off : right_off + expected_len],
+    )
 
 
 def _load_trt_and_cuda(engine_path: Path) -> tuple[Any, Any, Any]:
@@ -83,51 +200,21 @@ def read_shm_slot(
     slot_stride: int,
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
     """Lê cabeçalho binário fixo (64 bytes) e cria visões NumPy zero-copy dos planos estéreo."""
+    numpy_mod = _require_numpy()
     offset = slot_index * slot_stride
-    (
-        magic,
-        version,
-        slot_count,
-        stride,
-        frame_id,
-        width,
-        height,
-        focal_px,
-        baseline_m,
-        left_len,
-        right_len,
-        header_slot,
-        flags,
-        _r0,
-        _r1,
-        _r2,
-    ) = SHM_HEADER_STRUCT.unpack_from(mm, offset)
-
-    if magic != SHM_MAGIC or version != SHM_PROTOCOL_VERSION:
-        raise ValueError(f"Cabeçalho binário shm inválido (magic={magic!r}, version={version})")
-    expected_len = int(width) * int(height)
-    if expected_len == 0 or left_len < expected_len or right_len < expected_len:
-        raise ValueError("Dimensões do quadro estéreo incompatíveis com cabeçalho shm")
+    meta = unpack_shm_header(mm, offset)
+    width = meta["width"]
+    height = meta["height"]
+    expected_len = width * height
 
     left_off = offset + SHM_HEADER_BYTES
     right_off = left_off + expected_len
-    left = np.frombuffer(mm, dtype=np.uint8, count=expected_len, offset=left_off).reshape(
-        (height, width)
-    )
-    right = np.frombuffer(mm, dtype=np.uint8, count=expected_len, offset=right_off).reshape(
-        (height, width)
-    )
-    meta = {
-        "frame_id": frame_id,
-        "width": int(width),
-        "height": int(height),
-        "focal_px": float(focal_px),
-        "baseline_m": float(baseline_m),
-        "slot_count": int(slot_count),
-        "slot_stride": int(stride),
-        "slot_index": int(header_slot),
-        "flags": int(flags),
-    }
+    left = numpy_mod.frombuffer(
+        mm, dtype=numpy_mod.uint8, count=expected_len, offset=left_off
+    ).reshape((height, width))
+    right = numpy_mod.frombuffer(
+        mm, dtype=numpy_mod.uint8, count=expected_len, offset=right_off
+    ).reshape((height, width))
     return meta, left, right
 
 
@@ -352,6 +439,7 @@ class TrtYoloV8Session:
             self.d_input.free()
         if hasattr(self.d_output, "free"):
             self.d_output.free()
+
 
 def _project_detections_3d(
     detections: list[dict[str, float | int]],

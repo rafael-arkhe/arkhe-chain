@@ -282,6 +282,18 @@ pub struct ProprioceptiveEkf {
     joint_pos: [f64; JOINT_DOF_COUNT],
     /// Velocidades articulares estimadas `[rad/s]` para os 33 DOF.
     joint_vel: [f64; JOINT_DOF_COUNT],
+    /// Variância diagonal de posição articular por DOF.
+    joint_pos_var: [f64; JOINT_DOF_COUNT],
+    /// Variância diagonal de velocidade articular por DOF.
+    joint_vel_var: [f64; JOINT_DOF_COUNT],
+    /// Ruído de processo da posição articular.
+    q_joint_pos: f64,
+    /// Ruído de processo da velocidade articular.
+    q_joint_vel: f64,
+    /// Ruído de medição do encoder de posição articular.
+    r_joint_pos: f64,
+    /// Ruído de medição do encoder de velocidade articular.
+    r_joint_vel: f64,
     /// Timestamp da última telemetria articular aceita (ns).
     last_joint_timestamp_ns: u64,
     /// Máscara de bits das juntas válidas na última fusão (`0..33`).
@@ -311,6 +323,12 @@ impl ProprioceptiveEkf {
             velocity_damping: 0.995,
             joint_pos: [0.0; JOINT_DOF_COUNT],
             joint_vel: [0.0; JOINT_DOF_COUNT],
+            joint_pos_var: [1e-2; JOINT_DOF_COUNT],
+            joint_vel_var: [1e-2; JOINT_DOF_COUNT],
+            q_joint_pos: 1e-5,
+            q_joint_vel: 1e-4,
+            r_joint_pos: 5e-4,
+            r_joint_vel: 2e-3,
             last_joint_timestamp_ns: 0,
             last_joint_valid_mask: 0,
             last_joint_flags: 0,
@@ -320,8 +338,13 @@ impl ProprioceptiveEkf {
     /// Retorna o snapshot atual finito do estado EKF (IMU + 33 DOF articulares).
     #[inline]
     pub fn current_state(&self) -> EkfState {
-        let trace =
+        let mut trace =
             self.p[0][0] + self.p[1][1] + self.p[2][2] + self.p[3][3] + self.p[4][4] + self.p[5][5];
+        if (self.last_joint_flags & FLAG_JOINTS_AVAILABLE) != 0 {
+            for i in 0..JOINT_DOF_COUNT {
+                trace += self.joint_pos_var[i] + self.joint_vel_var[i];
+            }
+        }
         let mut joint_positions_rad = [0.0f32; JOINT_DOF_COUNT];
         let mut joint_velocities_rad_s = [0.0f32; JOINT_DOF_COUNT];
         for i in 0..JOINT_DOF_COUNT {
@@ -419,8 +442,97 @@ impl ProprioceptiveEkf {
         dt_s: f64,
         max_joint_age_ns: u64,
     ) -> EkfState {
-        let _ = (joints, joint_timestamp_ns, max_joint_age_ns);
-        self.step(imu, dt_s)
+        // 1. Executa primeiro o passo de 6 estados da IMU (com guarda fail-closed própria).
+        let _ = self.step(imu, dt_s);
+
+        if !dt_s.is_finite() || dt_s <= 0.0 || dt_s > MAX_PHYSICAL_DT_S {
+            self.last_joint_flags = FLAG_JOINTS_INVALID;
+            return self.current_state();
+        }
+
+        // 2. Validação temporal fail-closed: rejeita feedback articular sem timestamp,
+        // obsoleto (`age_ns > max_joint_age_ns`) ou adiantado acima do skew permitido.
+        let imu_ts = imu.timing.captured_at_ns;
+        let age_ns = imu_ts.saturating_sub(joint_timestamp_ns);
+        let future_skew_ns = joint_timestamp_ns.saturating_sub(imu_ts);
+        if joint_timestamp_ns == 0 || age_ns > max_joint_age_ns || future_skew_ns > max_joint_age_ns
+        {
+            self.last_joint_flags = FLAG_JOINTS_STALE;
+            return self.current_state();
+        }
+
+        // 3. Predição e atualização de Kalman diagonal por junta (33 DOF em pilha, zero alocação).
+        let dt = dt_s.clamp(1e-5, 0.05);
+        let mut next_pos = self.joint_pos;
+        let mut next_vel = self.joint_vel;
+        let mut next_pos_var = self.joint_pos_var;
+        let mut next_vel_var = self.joint_vel_var;
+        let mut valid_mask = 0u64;
+        let mut any_invalid = false;
+
+        for (i, fb) in joints.iter().enumerate() {
+            let pos_meas = f64::from(fb.position_rad);
+            let vel_meas = f64::from(fb.velocity_rad_s);
+            let joint_ok = fb.joint.index() == i
+                && fb.error_code == 0
+                && pos_meas.is_finite()
+                && pos_meas.abs() <= MAX_JOINT_POSITION_RAD
+                && vel_meas.is_finite()
+                && vel_meas.abs() <= MAX_JOINT_VELOCITY_RADPS;
+
+            if !joint_ok {
+                any_invalid = true;
+                continue;
+            }
+
+            let pred_pos = self.joint_pos[i] + self.joint_vel[i] * dt;
+            let pred_vel = self.joint_vel[i];
+            let pred_pos_var = self.joint_pos_var[i] + self.q_joint_pos * dt * 1_000.0;
+            let pred_vel_var = self.joint_vel_var[i] + self.q_joint_vel * dt * 1_000.0;
+
+            let k_pos = pred_pos_var / (pred_pos_var + self.r_joint_pos);
+            let k_vel = pred_vel_var / (pred_vel_var + self.r_joint_vel);
+
+            let upd_pos = pred_pos + k_pos * (pos_meas - pred_pos);
+            let upd_vel = pred_vel + k_vel * (vel_meas - pred_vel);
+            let upd_pos_var = (1.0 - k_pos) * pred_pos_var;
+            let upd_vel_var = (1.0 - k_vel) * pred_vel_var;
+
+            if upd_pos.is_finite()
+                && upd_vel.is_finite()
+                && upd_pos_var.is_finite()
+                && upd_pos_var >= 0.0
+                && upd_vel_var.is_finite()
+                && upd_vel_var >= 0.0
+            {
+                next_pos[i] = upd_pos;
+                next_vel[i] = upd_vel;
+                next_pos_var[i] = upd_pos_var;
+                next_vel_var[i] = upd_vel_var;
+                valid_mask |= 1u64 << i;
+            } else {
+                any_invalid = true;
+            }
+        }
+
+        if valid_mask != 0 {
+            self.joint_pos = next_pos;
+            self.joint_vel = next_vel;
+            self.joint_pos_var = next_pos_var;
+            self.joint_vel_var = next_vel_var;
+            self.last_joint_timestamp_ns = joint_timestamp_ns;
+            self.last_joint_valid_mask = valid_mask;
+            self.last_joint_flags = if any_invalid {
+                FLAG_JOINTS_AVAILABLE | FLAG_JOINTS_INVALID
+            } else {
+                FLAG_JOINTS_AVAILABLE
+            };
+        } else {
+            self.last_joint_valid_mask = 0;
+            self.last_joint_flags = FLAG_JOINTS_INVALID;
+        }
+
+        self.current_state()
     }
 }
 
@@ -685,5 +797,164 @@ pub fn fuse_proprioceptive_and_vision(
         joint_valid_mask: ekf_state.joint_valid_mask,
         joint_positions_rad: ekf_state.joint_positions_rad,
         joint_velocities_rad_s: ekf_state.joint_velocities_rad_s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::DEFAULT_MAX_SKEW_NS;
+    use arkhe_ethercat_types::{Cia402State, JointId};
+
+    fn make_imu(seq: u64, captured_at_ns: u64, accel: [f64; 3], gyro: [f64; 3]) -> ImuSample {
+        ImuSample {
+            sequence: seq,
+            accel_mps2: accel,
+            gyro_radps: gyro,
+            timing: CaptureTiming {
+                captured_at_ns,
+                stamped_at_ns: captured_at_ns + 250,
+                capture_to_timestamp_ns: 250,
+            },
+        }
+    }
+
+    fn make_33dof_feedback(pos_scale: f32, vel_scale: f32) -> [JointFeedback; JOINT_DOF_COUNT] {
+        core::array::from_fn(|i| JointFeedback {
+            joint: JointId::ALL[i],
+            state: Cia402State::OperationEnabled,
+            position_rad: pos_scale * ((i as f32) + 1.0) * 0.02,
+            velocity_rad_s: vel_scale * (((i as f32) % 5.0) - 2.0) * 0.1,
+            torque_nm: 1.5,
+            temperature_c: 34.0,
+            error_code: 0,
+        })
+    }
+
+    #[test]
+    fn ekf_fuses_imu_and_33_joint_encoders_and_rejects_stale_feedback() {
+        let mut ekf = ProprioceptiveEkf::new();
+        let joints_nominal = make_33dof_feedback(1.0, 1.0);
+        let all_33_mask = (1u64 << JOINT_DOF_COUNT) - 1;
+
+        // 1. Fusão nominal de IMU 6-eixos + 33 encoders articulares em 1 kHz.
+        let mut last_state = EkfState::default();
+        let mut first_cov = 0.0;
+        for step in 1..=25u64 {
+            let ts_ns = 1_000_000_000 + step * 1_000_000;
+            let imu = make_imu(step, ts_ns, [0.0, 0.98, 9.75], [0.01, -0.005, 0.002]);
+            let joint_ts_ns = ts_ns - 400_000; // 0.4 ms de atraso causal (< 5 ms)
+            last_state = ekf.update_with_joints(
+                &imu,
+                &joints_nominal,
+                joint_ts_ns,
+                0.001,
+                DEFAULT_JOINT_STALE_THRESHOLD_NS,
+            );
+            if step == 1 {
+                first_cov = last_state.covariance_trace;
+            }
+        }
+
+        assert_eq!(last_state.joint_valid_mask, all_33_mask);
+        assert_eq!(last_state.joint_flags, FLAG_JOINTS_AVAILABLE);
+        assert!(last_state.covariance_trace.is_finite() && last_state.covariance_trace > 0.0);
+        assert!(
+            last_state.covariance_trace < first_cov,
+            "covariância do EKF deve convergir com medições válidas de IMU + 33 DOF"
+        );
+        assert!(
+            last_state.roll_rad.abs() > 0.01,
+            "atitude IMU deve refletir inclinação gravitacional lateral"
+        );
+
+        for (i, fb) in joints_nominal.iter().enumerate() {
+            let pos_err = (last_state.joint_positions_rad[i] - fb.position_rad).abs();
+            let vel_err = (last_state.joint_velocities_rad_s[i] - fb.velocity_rad_s).abs();
+            assert!(
+                pos_err < 0.02,
+                "junta {i} deve convergir para posição medida (erro={pos_err})"
+            );
+            assert!(
+                vel_err < 0.02,
+                "junta {i} deve convergir para velocidade medida (erro={vel_err})"
+            );
+        }
+
+        // 2. Propagação em `FusedProprioceptiveState` e roundtrip lock-free `FixedWords`.
+        let imu_now = make_imu(26, 1_026_000_000, [0.0, 0.98, 9.75], [0.0, 0.0, 0.0]);
+        let skew_validator = TemporalAlignmentValidator::new(DEFAULT_MAX_SKEW_NS);
+        let fused = fuse_proprioceptive_and_vision(
+            &imu_now,
+            &last_state,
+            None,
+            1_026_050_000,
+            1_026_000_000,
+            100_000_000,
+            &skew_validator,
+        );
+        assert!(fused.joints_available());
+        assert!(!fused.joints_stale());
+        assert!(!fused.joints_invalid());
+        assert_eq!(fused.joint_valid_mask, all_33_mask);
+
+        let roundtrip = FusedProprioceptiveState::from_words(&fused.to_words());
+        assert_eq!(roundtrip, fused);
+
+        // 3. Rejeição fail-closed de feedback articular obsoleto (> max_joint_age_ns).
+        let poisoned_stale = make_33dof_feedback(5.0, -5.0);
+        let stale_imu = make_imu(27, 1_050_000_000, [0.0, 0.98, 9.75], [0.0, 0.0, 0.0]);
+        let stale_ts = stale_imu.timing.captured_at_ns - (DEFAULT_JOINT_STALE_THRESHOLD_NS + 1);
+        let after_stale = ekf.update_with_joints(
+            &stale_imu,
+            &poisoned_stale,
+            stale_ts,
+            0.001,
+            DEFAULT_JOINT_STALE_THRESHOLD_NS,
+        );
+        assert_eq!(
+            after_stale.joint_flags & FLAG_JOINTS_STALE,
+            FLAG_JOINTS_STALE
+        );
+        assert_eq!(after_stale.joint_flags & FLAG_JOINTS_AVAILABLE, 0);
+        assert_eq!(
+            after_stale.joint_positions_rad, last_state.joint_positions_rad,
+            "feedback obsoleto não deve sobrescrever posições articulares estimadas"
+        );
+        assert_eq!(
+            after_stale.joint_velocities_rad_s, last_state.joint_velocities_rad_s,
+            "feedback obsoleto não deve sobrescrever velocidades articulares estimadas"
+        );
+
+        let fused_stale = fuse_proprioceptive_and_vision(
+            &stale_imu,
+            &after_stale,
+            None,
+            1_050_050_000,
+            1_050_000_000,
+            100_000_000,
+            &skew_validator,
+        );
+        assert!(fused_stale.joints_stale());
+        assert!(!fused_stale.joints_available());
+
+        // 4. Isolamento fail-closed de junta individual com NaN/código de erro.
+        let mut partial_fault = joints_nominal;
+        partial_fault[7].position_rad = f32::NAN;
+        partial_fault[19].error_code = 0x2310;
+        let fault_imu = make_imu(28, 1_051_000_000, [0.0, 0.98, 9.75], [0.0, 0.0, 0.0]);
+        let after_partial = ekf.update_with_joints(
+            &fault_imu,
+            &partial_fault,
+            1_050_800_000,
+            0.001,
+            DEFAULT_JOINT_STALE_THRESHOLD_NS,
+        );
+        assert_ne!(after_partial.joint_flags & FLAG_JOINTS_AVAILABLE, 0);
+        assert_ne!(after_partial.joint_flags & FLAG_JOINTS_INVALID, 0);
+        assert_eq!(after_partial.joint_valid_mask & (1u64 << 7), 0);
+        assert_eq!(after_partial.joint_valid_mask & (1u64 << 19), 0);
+        assert!(after_partial.joint_positions_rad[7].is_finite());
+        assert!(after_partial.joint_positions_rad[19].is_finite());
     }
 }
