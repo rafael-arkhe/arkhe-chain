@@ -32,6 +32,7 @@ from .contracts import (
     G12_APPROVAL_SIGN_DOMAIN,
     PLATFORM_ATTESTATION_OS_NAMES,
     POLICY_VERSION,
+    AdjudicationError,
     AuthorityTrustStoreProtocol,
     FsTypeDetector,
     IntegrityError,
@@ -49,6 +50,7 @@ from .nca001_adapter import (
     NCA001AntiRollbackGateResult,
     NCA001LedgerAdapter,
     evaluate_platform_lock_matrix,
+    verify_platform_attestation,
 )
 
 # ---------------------------------------------------------------------------
@@ -1387,6 +1389,20 @@ class PlatformNativeProbeResult:
         }
         probe_sha = sha256_json(unsigned)
 
+        signed_att: SignedPlatformAttestation | None = None
+        if signer is not None:
+            from .nca001_adapter import sign_platform_attestation
+
+            signed_att = sign_platform_attestation(
+                os_name=os_name,
+                platform_info=platform_info,
+                commit_sha=commit_sha,
+                executed=True,
+                passed=g9_promotable,
+                lock_probe_sha256=probe_sha,
+                signer=signer,
+            )
+
         durability = PlatformDurabilityEvidence(
             platform_id=target_platform_id if target_platform_id is not None else fs_norm,
             state=effective_state,
@@ -1401,21 +1417,8 @@ class PlatformNativeProbeResult:
                     f"{', '.join(dedup_reasons) or effective_state.value}."
                 )
             ),
+            signed_attestation=signed_att,
         )
-
-        signed_att: SignedPlatformAttestation | None = None
-        if signer is not None:
-            from .nca001_adapter import sign_platform_attestation
-
-            signed_att = sign_platform_attestation(
-                os_name=os_name,
-                platform_info=platform_info,
-                commit_sha=commit_sha,
-                executed=True,
-                passed=g9_promotable,
-                lock_probe_sha256=probe_sha,
-                signer=signer,
-            )
 
         return cls(
             os_name=os_name,
@@ -1576,6 +1579,10 @@ def _aggregate_gate_evidence(
 def _evaluate_g9_platforms(
     g9_platforms: Sequence[PlatformDurabilityEvidence],
     g9_evidence: Sequence[EvidenceRecord],
+    *,
+    trust_store: AuthorityTrustStoreProtocol | None = None,
+    enforce_signed_attestations: bool = False,
+    expected_commit_sha: str | None = None,
 ) -> tuple[
     dict[str, ChecklistItemState],
     dict[str, str],
@@ -1674,6 +1681,51 @@ def _evaluate_g9_platforms(
                     plat_block = True
                     for mf in missing_fields:
                         blocking_reasons.append(f"G9_PLATFORM_MISSING_FIELD:{req_plat}:{mf}")
+                elif enforce_signed_attestations:
+                    if trust_store is None:
+                        plat_block = True
+                        blocking_reasons.append(f"G9_PLATFORM_TRUST_STORE_REQUIRED:{req_plat}")
+                        if entry.signed_attestation is None:
+                            blocking_reasons.append(f"G9_PLATFORM_SIGNATURE_REQUIRED:{req_plat}")
+                    elif entry.signed_attestation is None:
+                        plat_block = True
+                        blocking_reasons.append(f"G9_PLATFORM_SIGNATURE_REQUIRED:{req_plat}")
+                    elif (
+                        not entry.signed_attestation.executed or not entry.signed_attestation.passed
+                    ):
+                        plat_block = True
+                        blocking_reasons.append(f"G9_PLATFORM_ATTESTATION_NOT_PASSED:{req_plat}")
+                    elif entry.signed_attestation.lock_probe_sha256 != entry.artifact_sha256:
+                        plat_block = True
+                        blocking_reasons.append(
+                            f"G9_PLATFORM_ATTESTATION_SHA256_MISMATCH:{req_plat}"
+                        )
+                    elif entry.signed_attestation.commit_sha != entry.commit_sha:
+                        plat_block = True
+                        blocking_reasons.append(
+                            f"G9_PLATFORM_ATTESTATION_COMMIT_SHA_MISMATCH:{req_plat}"
+                        )
+                    else:
+                        expected_os: Literal["posix", "nt"] = (
+                            "nt" if req_plat == "windows_ntfs" else "posix"
+                        )
+                        try:
+                            verify_platform_attestation(
+                                entry.signed_attestation,
+                                trust_store,
+                                expected_os_name=expected_os,
+                                expected_commit_sha=expected_commit_sha,
+                            )
+                        except (IntegrityError, AdjudicationError) as exc:
+                            plat_block = True
+                            blocking_reasons.append(
+                                f"G9_PLATFORM_SIGNATURE_INVALID:{req_plat}:{exc}"
+                            )
+                        else:
+                            rank = _NON_FAILING_PRE_PASS_RANK[ChecklistItemState.TESTED_PASS]
+                            if rank > plat_rank:
+                                plat_rank = rank
+                                plat_best = ChecklistItemState.TESTED_PASS
                 else:
                     rank = _NON_FAILING_PRE_PASS_RANK[ChecklistItemState.TESTED_PASS]
                     if rank > plat_rank:
@@ -1706,7 +1758,13 @@ def _evaluate_g9_platforms(
     )
 
 
-def _validate_g12_approval(approval: G12ApprovalRecord | None) -> list[str]:
+def _validate_g12_approval(
+    approval: G12ApprovalRecord | None,
+    *,
+    trust_store: AuthorityTrustStoreProtocol | None = None,
+    enforce_signed_attestations: bool = False,
+    expected_commit_sha: str | None = None,
+) -> list[str]:
     """Valida fail-closed o registro de aprovação independente do gate ``G12``."""
     if approval is None:
         return ["G12_INDEPENDENT_APPROVAL_REQUIRED"]
@@ -1737,6 +1795,28 @@ def _validate_g12_approval(approval: G12ApprovalRecord | None) -> list[str]:
         )
         if approver_norm == author_norm or approver_norm == executor_norm:
             reasons.append("G12_SELF_APPROVAL_FORBIDDEN")
+
+    if enforce_signed_attestations:
+        has_sig_fields = (
+            _is_nonempty_str(approval.signer_principal_id)
+            and _is_nonempty_str(approval.signer_role)
+            and _is_valid_hex128(approval.signature_ed25519)
+        )
+        if trust_store is None:
+            reasons.append("G12_APPROVAL_TRUST_STORE_REQUIRED")
+            if not has_sig_fields:
+                reasons.append("G12_APPROVAL_SIGNATURE_REQUIRED")
+        elif not has_sig_fields:
+            reasons.append("G12_APPROVAL_SIGNATURE_REQUIRED")
+        else:
+            try:
+                verify_g12_approval(
+                    approval,
+                    trust_store,
+                    expected_commit_sha=expected_commit_sha,
+                )
+            except (IntegrityError, AdjudicationError) as exc:
+                reasons.append(f"G12_APPROVAL_SIGNATURE_INVALID:{exc}")
 
     return reasons
 
@@ -1879,6 +1959,7 @@ def evaluate_homologation_matrix(
     fs_type_detector: FsTypeDetector | None = None,
     adversarial_report: AdversarialCoverageReport | None = None,
     manifest_verification: V0617ManifestVerificationResult | None = None,
+    require_signed_attestations: bool = False,
 ) -> HomologationMatrixReport:
     """Avalia deterministicamente a matriz de homologação ``G0–G12`` em tempo ``O(G + E)``.
 
@@ -1888,7 +1969,15 @@ def evaluate_homologation_matrix(
     não manifestados ou falhar, exige ``115/115`` sem falhas em ``G11`` quando
     ``adversarial_report`` for fornecido, bloqueia auto-aprovação em ``G12`` e preserva
     ``agi_status == "NOT_DEMONSTRATED"``.
+
+    Quando ``require_signed_attestations=True`` ou ``trust_store`` é fornecido, exige
+    assinaturas Ed25519 válidas em ``G9`` (``PlatformDurabilityEvidence.signed_attestation``)
+    e ``G12`` (``G12ApprovalRecord`` verificado via ``verify_g12_approval()``).
     """
+    if not isinstance(require_signed_attestations, bool):
+        raise IntegrityError("REQUIRE_SIGNED_ATTESTATIONS_MUST_BE_BOOL")
+    if trust_store is not None and not isinstance(trust_store, AuthorityTrustStoreProtocol):
+        raise IntegrityError(f"INVALID_TRUST_STORE_TYPE ({type(trust_store).__name__})")
     if adversarial_report is not None and not isinstance(
         adversarial_report, AdversarialCoverageReport
     ):
@@ -1901,6 +1990,7 @@ def evaluate_homologation_matrix(
         raise IntegrityError(
             f"INVALID_MANIFEST_VERIFICATION_TYPE ({type(manifest_verification).__name__})"
         )
+    enforce_signed_attestations = require_signed_attestations or (trust_store is not None)
     # 1. Indexação única O(E) por GateId (zero varreduras quadráticas)
     evidence_by_gate: dict[GateId, list[EvidenceRecord]] = {gid: [] for gid in ALL_GATE_IDS}
     for rec in evidence:
@@ -1934,7 +2024,13 @@ def evaluate_homologation_matrix(
     all_blocking_reasons: list[str] = []
 
     g9_matrix, network_fs_status, g9_plat_reasons, g9_plat_fail, g9_plat_block, g9_plat_shas = (
-        _evaluate_g9_platforms(g9_platforms, evidence_by_gate[GateId.G9])
+        _evaluate_g9_platforms(
+            g9_platforms,
+            evidence_by_gate[GateId.G9],
+            trust_store=trust_store,
+            enforce_signed_attestations=enforce_signed_attestations,
+            expected_commit_sha=expected_commit_sha,
+        )
     )
 
     for gid in PREREQUISITE_GATE_IDS:
@@ -2070,7 +2166,12 @@ def evaluate_homologation_matrix(
             + ",".join(gid.value for gid in non_passing_prereqs)
         )
 
-    approval_reasons = _validate_g12_approval(g12_approval)
+    approval_reasons = _validate_g12_approval(
+        g12_approval,
+        trust_store=trust_store,
+        enforce_signed_attestations=enforce_signed_attestations,
+        expected_commit_sha=expected_commit_sha,
+    )
     g12_reasons.extend(approval_reasons)
 
     g12_has_evidence_fail = g12_base_state is ChecklistItemState.TESTED_FAIL
