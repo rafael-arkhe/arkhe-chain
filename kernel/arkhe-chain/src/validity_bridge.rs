@@ -386,6 +386,7 @@ impl HttpSettlementRpc {
         let poll_interval = self.config.poll_interval;
         let max_poll_attempts = self.config.max_poll_attempts.max(1);
         let raw_tx_hex = format!("0x{}", hex::encode(raw_tx));
+        let w3c_headers = arkhe_telemetry::current_w3c_headers();
 
         let run_future = move || -> Result<RpcOutcome, ChainError> {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -401,8 +402,14 @@ impl HttpSettlementRpc {
                     "method": "eth_sendRawTransaction",
                     "params": [raw_tx_hex]
                 });
-                let send_body =
-                    post_jsonrpc(&client, &rpc_url, auth.as_ref(), &send_payload).await?;
+                let send_body = post_jsonrpc(
+                    &client,
+                    &rpc_url,
+                    auth.as_ref(),
+                    &w3c_headers,
+                    &send_payload,
+                )
+                .await?;
                 if let Some(error_obj) = send_body.get("error").filter(|v| !v.is_null()) {
                     return Self::map_jsonrpc_error(error_obj);
                 }
@@ -420,8 +427,14 @@ impl HttpSettlementRpc {
                         "method": "eth_getTransactionReceipt",
                         "params": [&tx_hash_hex]
                     });
-                    let receipt_body =
-                        post_jsonrpc(&client, &rpc_url, auth.as_ref(), &receipt_payload).await?;
+                    let receipt_body = post_jsonrpc(
+                        &client,
+                        &rpc_url,
+                        auth.as_ref(),
+                        &w3c_headers,
+                        &receipt_payload,
+                    )
+                    .await?;
                     if let Some(error_obj) = receipt_body.get("error").filter(|v| !v.is_null()) {
                         return Self::map_jsonrpc_error(error_obj);
                     }
@@ -489,12 +502,14 @@ async fn post_jsonrpc(
     client: &reqwest::Client,
     rpc_url: &str,
     auth: Option<&RpcAuth>,
+    w3c_headers: &[(&'static str, String)],
     payload: &Value,
 ) -> Result<Value, ChainError> {
     let mut req = client.post(rpc_url).json(payload);
     if let Some(auth) = auth {
         req = auth.apply_reqwest(req)?;
     }
+    req = crate::ethereum::apply_captured_w3c_trace_headers_to_reqwest(req, w3c_headers);
     let response = req.send().await.map_err(|err| {
         if err.is_timeout() {
             ChainError::RpcTimeout

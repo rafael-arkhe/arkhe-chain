@@ -105,7 +105,6 @@ pub(crate) async fn read_bounded_json(
 /// Aplica os cabeçalhos W3C Trace Context (`traceparent` e opcionalmente `tracestate`)
 /// do span ativo a uma requisição `reqwest::RequestBuilder`, sem sobrescrever cabeçalhos
 /// já definidos explicitamente pelo chamador.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply_w3c_trace_headers_to_reqwest(
     req: reqwest::RequestBuilder,
 ) -> reqwest::RequestBuilder {
@@ -124,7 +123,6 @@ pub(crate) fn apply_w3c_trace_headers_to_reqwest(
 /// Aplica cabeçalhos W3C Trace Context previamente capturados (por exemplo, antes de
 /// cruzar uma fronteira `std::thread::spawn`) a uma requisição `reqwest::RequestBuilder`,
 /// sem sobrescrever cabeçalhos já definidos explicitamente pelo chamador.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply_captured_w3c_trace_headers_to_reqwest(
     mut req: reqwest::RequestBuilder,
     w3c_headers: &[(&'static str, String)],
