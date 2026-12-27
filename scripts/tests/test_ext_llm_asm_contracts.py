@@ -44,7 +44,7 @@ class TestExtLlmAsmContracts(unittest.TestCase):
 
     @unittest.skipUnless(
         Draft202012Validator is not None,
-        "jsonschema dependency absent; dedicated workflow installs it",
+        "dependência jsonschema ausente; execute via `uv run` com o grupo dev ou workflow dedicado para validar schemas Draft 2020-12",
     )
     def test_schemas_valid_draft_2020_12(self):
         for fn in [
@@ -157,7 +157,7 @@ class TestExtLlmAsmContracts(unittest.TestCase):
 
     @unittest.skipUnless(
         Draft202012Validator is not None,
-        "jsonschema dependency absent; dedicated workflow installs it",
+        "dependência jsonschema ausente; execute via `uv run` com o grupo dev ou workflow dedicado para validar schemas Draft 2020-12",
     )
     def test_TSM_06_schema_rejects_collapsed_status_fields(self):
         # Schema rejects collapsed status fields

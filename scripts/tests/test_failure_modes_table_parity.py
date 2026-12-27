@@ -3,7 +3,7 @@
 Valida automaticamente que:
 1. Todos os códigos `REJECTED_*` e `SAFETY_VETO` declarados nos contratos críticos
    (`ActionGate`, `AgiN1GateFacade`, `SafetyPlane`, `AegisPolicyRegistry` / `PinnedSkillRegistry`,
-   `ReasonCodes` e `ReceiptAnchor` CosmWasm) estão documentados em `docs/ops/MODOS-DE-FALHA-CONTRATOS.md`.
+   `ReasonCodes`, `HtnStepVerifier` e `ReceiptAnchor` CosmWasm) estão documentados em `docs/ops/MODOS-DE-FALHA-CONTRATOS.md`.
 2. Nenhum código `REJECTED_*` ou `SAFETY_VETO` inexistente nesses contratos foi inventado na tabela.
 3. Todos os custom errors Solidity dos contratos críticos (incluindo `WormGraphReceiptAnchor`
    e `WormGraphN1Anchor`) estão documentados na tabela operacional.
@@ -31,6 +31,7 @@ REJECTION_CODE_CONTRACTS: tuple[Path, ...] = (
     REPO_ROOT / "contracts/agievm/src/SafetyPlane.sol",
     REPO_ROOT / "contracts/agievm/src/AegisPolicyRegistry.sol",
     REPO_ROOT / "contracts/agievm/src/ReasonCodes.sol",
+    REPO_ROOT / "contracts/agievm/src/HtnStepVerifier.sol",
     REPO_ROOT / "contracts/cosmwasm/receipt-anchor/src/error.rs",
 )
 
@@ -193,7 +194,7 @@ class FailureModesTableParityTests(unittest.TestCase):
         )
 
         # 2. .pre-commit-config.yaml: deve declarar hook executando o teste de paridade
-        # e monitorar `contracts/agievm/src/ReasonCodes.sol` em `files:`.
+        # e monitorar `contracts/agievm/src/ReasonCodes.sol` e `contracts/agievm/src/HtnStepVerifier.sol` em `files:`.
         self.assertTrue(PRECOMMIT_PATH.is_file(), f"Pre-commit config ausente: {PRECOMMIT_PATH}")
         precommit_text = PRECOMMIT_PATH.read_text(encoding="utf-8")
         self.assertRegex(
@@ -225,6 +226,11 @@ class FailureModesTableParityTests(unittest.TestCase):
             "contracts/agievm/src/ReasonCodes.sol",
             files_match.group(1),
             "Hook `failure-modes-table-parity` em `.pre-commit-config.yaml` deve cobrir `contracts/agievm/src/ReasonCodes.sol` em `files:`.",
+        )
+        self.assertRegex(
+            "contracts/agievm/src/HtnStepVerifier.sol",
+            files_match.group(1),
+            "Hook `failure-modes-table-parity` em `.pre-commit-config.yaml` deve cobrir `contracts/agievm/src/HtnStepVerifier.sol` em `files:`.",
         )
 
         # 3. .github/workflows/agievm-contracts.yml: deve executar o teste e monitorar doc + teste em extra-paths.

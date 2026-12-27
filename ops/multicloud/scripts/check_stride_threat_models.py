@@ -108,6 +108,7 @@ ALLOWED_MANIFEST_BOUNDARY_KEYS: frozenset[str] = frozenset(
         "symbol_kind",
     }
 )
+ALLOWED_BOUNDARY_ENTRY_KEYS: frozenset[str] = ALLOWED_MANIFEST_BOUNDARY_KEYS
 _SYMBOL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BOUNDARY_ID_RE = re.compile(r"^SB-[0-9]{3,}$")
 _FORBIDDEN_PLACEHOLDERS: frozenset[str] = frozenset(
