@@ -294,3 +294,134 @@ async fn chat_with_headers_propagates_w3c_and_rejects_reserved_or_crlf_headers()
 
     task.abort();
 }
+
+#[test]
+fn rejects_max_output_tokens_not_less_than_context_tokens() {
+    use arkhe_ollama::providers::{RemoteProviderConfig, RemoteProviderKind, SecretKey};
+
+    for (context_tokens, max_output_tokens) in [(512, 512), (512, 8192), (1024, 2048)] {
+        let cfg = Config {
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "local:test".into(),
+            model_digest: "aa".repeat(32),
+            timeout_seconds: 5,
+            context_tokens,
+            max_output_tokens,
+        };
+        assert!(
+            matches!(OllamaClient::new(cfg), Err(Error::Configuration(_))),
+            "OllamaClient::new deve rejeitar max_output_tokens ({max_output_tokens}) >= context_tokens ({context_tokens})"
+        );
+    }
+
+    // Limite válido: max_output_tokens < context_tokens deve ser aceito.
+    let ok_cfg = Config {
+        base_url: "http://127.0.0.1:11434".into(),
+        model: "local:test".into(),
+        model_digest: "aa".repeat(32),
+        timeout_seconds: 5,
+        context_tokens: 512,
+        max_output_tokens: 511,
+    };
+    assert!(OllamaClient::new(ok_cfg).is_ok());
+
+    // Contrato RemoteProviderConfig: default_max_output_tokens >= max_context_tokens deve falhar.
+    let remote_err = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("test-key").unwrap(),
+        "qwen2.5-7b-instruct",
+        "qwen2.5-7b-instruct-awq",
+    )
+    .unwrap()
+    .with_default_max_output_tokens(1024)
+    .unwrap()
+    .with_max_context_tokens(1024);
+    assert!(
+        remote_err.is_err(),
+        "RemoteProviderConfig deve rejeitar default_max_output_tokens >= max_context_tokens"
+    );
+}
+
+#[tokio::test]
+async fn rejects_duplicate_json_keys_in_ollama_responses_f01() {
+    use axum::http::header;
+
+    // 1. Config::load deve rejeitar chaves duplicadas (literal e colisão NFC) em JSON F0.1.
+    let tmp_dir = std::env::temp_dir();
+    let cfg_path = tmp_dir.join(format!("arkhe_ollama_f01_dup_{}.json", std::process::id()));
+    let dup_config = format!(
+        r#"{{"base_url":"http://127.0.0.1:11434","model":"evil","model":"local:test","model_digest":"{}","timeout_seconds":5,"context_tokens":4096,"max_output_tokens":128}}"#,
+        "aa".repeat(32)
+    );
+    std::fs::write(&cfg_path, dup_config).unwrap();
+    let load_res = Config::load(&cfg_path);
+    let _ = std::fs::remove_file(&cfg_path);
+    assert!(
+        matches!(load_res, Err(Error::Configuration(_))),
+        "Config::load deve rejeitar chave JSON duplicada (F0.1), obteve {load_res:?}"
+    );
+
+    // 2. Respostas HTTP do Ollama com chaves duplicadas (literal e colisão NFC) devem falhar.
+    let mode = Arc::new(AtomicU8::new(0));
+    let mode_chat = Arc::clone(&mode);
+    let digest = "aa".repeat(32);
+    let digest_tags = digest.clone();
+
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(move || {
+                let digest = digest_tags.clone();
+                async move {
+                    Json(json!({
+                        "models": [{"name": "local:test", "digest": digest}]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(move || {
+                let mode = Arc::clone(&mode_chat);
+                async move {
+                    let raw = match mode.load(Ordering::SeqCst) {
+                        0 => r#"{"model":"local:test","done":true,"done_reason":"length","done_reason":"stop","message":{"role":"assistant","content":"shadowed"}}"#,
+                        _ => "{\"model\":\"local:test\",\"done\":true,\"done_reason\":\"stop\",\"caf\u{00e9}\":1,\"cafe\u{0301}\":2,\"message\":{\"role\":\"assistant\",\"content\":\"nfc-shadowed\"}}",
+                    };
+                    ([(header::CONTENT_TYPE, "application/json")], raw).into_response()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = OllamaClient::new(Config {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model: "local:test".into(),
+        model_digest: digest,
+        timeout_seconds: 5,
+        context_tokens: 4096,
+        max_output_tokens: 128,
+    })
+    .unwrap();
+
+    mode.store(0, Ordering::SeqCst);
+    let dup_res = client.chat("system", "hello", None).await;
+    assert!(
+        matches!(dup_res, Err(Error::InvalidResponse(_))),
+        "OllamaClient deve rejeitar chave duplicada done_reason (F0.1), obteve {dup_res:?}"
+    );
+
+    mode.store(1, Ordering::SeqCst);
+    let nfc_res = client.chat("system", "hello", None).await;
+    assert!(
+        matches!(nfc_res, Err(Error::InvalidResponse(_))),
+        "OllamaClient deve rejeitar colisão NFC de chaves JSON (F0.1), obteve {nfc_res:?}"
+    );
+
+    task.abort();
+}

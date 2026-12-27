@@ -263,6 +263,7 @@ pub enum ServingBackendConfig {
         model_family: String,
         snapshot_id: String,
         timeout_seconds: u64,
+        max_context_tokens: u32,
         max_output_tokens: u32,
     },
 }
@@ -350,6 +351,8 @@ impl ServingBackendConfig {
                 let snapshot_id =
                     non_empty("ARKHE_VLLM_SNAPSHOT_ID").unwrap_or_else(|| model_id.clone());
                 let timeout_seconds = parse_env_u64(&non_empty, "ARKHE_VLLM_TIMEOUT_SECONDS", 30)?;
+                let max_context_tokens =
+                    parse_env_u32(&non_empty, "ARKHE_VLLM_CONTEXT_TOKENS", 8192)?;
                 let max_output_tokens =
                     parse_env_u32(&non_empty, "ARKHE_VLLM_MAX_OUTPUT_TOKENS", 512)?;
                 Ok(Self::VllmOpenAiCompatible {
@@ -359,6 +362,7 @@ impl ServingBackendConfig {
                     model_family,
                     snapshot_id,
                     timeout_seconds,
+                    max_context_tokens,
                     max_output_tokens,
                 })
             }

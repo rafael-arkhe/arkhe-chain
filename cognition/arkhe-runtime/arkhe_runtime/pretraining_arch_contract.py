@@ -62,6 +62,7 @@ from arkhe_runtime.model_artifact_manifest import (
 PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
 
 ALLOWED_COMPUTE_DTYPES: frozenset[str] = frozenset({"BF16", "FP16", "FP8"})
+COMPUTE_DTYPE_PARAM_BYTES: dict[str, float] = {"BF16": 2.0, "FP16": 2.0, "FP8": 1.0}
 ALLOWED_LOSS_SCALING_MODES: frozenset[str] = frozenset({"none", "dynamic_grad_scaler"})
 ALLOWED_FP8_SCALING_STRATEGIES: frozenset[str] = frozenset({"delayed_scaling", "current_scaling"})
 REQUIRED_FP8_FORMAT = "E4M3_FWD_E5M2_BWD"
@@ -78,6 +79,8 @@ REASON_FP8_MISSING_SCALING_STRATEGY = "fp8_missing_scaling_strategy"
 REASON_FP8_INVALID_SCALING_STRATEGY = "fp8_invalid_scaling_strategy"
 REASON_FP8_INVALID_AMAX_HISTORY_LEN = "fp8_invalid_amax_history_len"
 REASON_FP8_INVALID_FORMAT = "fp8_invalid_format"
+REASON_NON_FP8_FORBIDS_FP8_FIELDS = "non_fp8_forbids_fp8_fields"
+REASON_FP8_FORBIDS_LOSS_SCALING = "fp8_forbids_loss_scaling"
 REASON_INVALID_GRAD_CLIP_NORM = "invalid_grad_clip_norm"
 REASON_NON_FINITE_LOSS_OR_GRAD = "non_finite_loss_or_grad"
 REQUIRED_LR_SCHEDULE = "WSD"
@@ -1300,6 +1303,15 @@ def _validate_numeric_precision(precision: NumericPrecisionSpec) -> None:
                 "Modo BF16 exige loss_scaling_mode=='none' e ausência de init_scale.",
                 reason=REASON_BF16_FORBIDS_LOSS_SCALING,
             )
+        if any(
+            key in prec_dict
+            for key in ("fp8_scaling_strategy", "fp8_amax_history_len", "fp8_format")
+        ):
+            raise PretrainingArchContractError(
+                "Modo BF16 proíbe campos exclusivos de FP8 "
+                "(fp8_scaling_strategy, fp8_amax_history_len, fp8_format).",
+                reason=REASON_NON_FP8_FORBIDS_FP8_FIELDS,
+            )
         return
 
     if compute_dtype == "FP16":
@@ -1313,9 +1325,23 @@ def _validate_numeric_precision(precision: NumericPrecisionSpec) -> None:
                 "Modo FP16 exige init_scale finito e estritamente positivo (> 0).",
                 reason=REASON_INVALID_LOSS_SCALING_INIT_SCALE,
             )
+        if any(
+            key in prec_dict
+            for key in ("fp8_scaling_strategy", "fp8_amax_history_len", "fp8_format")
+        ):
+            raise PretrainingArchContractError(
+                "Modo FP16 proíbe campos exclusivos de FP8 "
+                "(fp8_scaling_strategy, fp8_amax_history_len, fp8_format).",
+                reason=REASON_NON_FP8_FORBIDS_FP8_FIELDS,
+            )
         return
 
     if compute_dtype == "FP8":
+        if loss_scaling_mode != "none" or "init_scale" in prec_dict:
+            raise PretrainingArchContractError(
+                "Modo FP8 exige loss_scaling_mode=='none' e ausência de init_scale.",
+                reason=REASON_FP8_FORBIDS_LOSS_SCALING,
+            )
         strategy = prec_dict.get("fp8_scaling_strategy")
         if strategy is None:
             raise PretrainingArchContractError(
@@ -1374,7 +1400,7 @@ def estimate_distributed_vram_gb(
             reason="invalid_compute_dtype",
         )
 
-    param_bytes = 2.0 if dtype == "BF16" else 1.0
+    param_bytes = COMPUTE_DTYPE_PARAM_BYTES[dtype]
     grad_bytes = 2.0
     optimizer_bytes = 12.0  # FP32 master weights (4B) + estados de otimizador m/v (8B)
 
@@ -1636,6 +1662,7 @@ __all__ = [
     "ALLOWED_FRONTIER_MOE_FAMILIES",
     "ALLOWED_LOSS_SCALING_MODES",
     "ALLOWED_PARAMETERIZATION_MODES",
+    "COMPUTE_DTYPE_PARAM_BYTES",
     "DEBUG_MUP_MAX_PARAMS",
     "DEBUG_MUP_MIN_PARAMS",
     "DEFAULT_FP8_AMAX_HISTORY_LEN",
@@ -1672,6 +1699,7 @@ __all__ = [
     "REASON_DIST_TP_KV_HEADS_NOT_DIVISIBLE",
     "REASON_DIST_TP_MISSING_HEADS",
     "REASON_DIST_VRAM_BUDGET_EXCEEDED",
+    "REASON_FP8_FORBIDS_LOSS_SCALING",
     "REASON_FP8_INVALID_AMAX_HISTORY_LEN",
     "REASON_FP8_INVALID_FORMAT",
     "REASON_FP8_INVALID_SCALING_STRATEGY",
@@ -1681,6 +1709,7 @@ __all__ = [
     "REASON_INVALID_LOSS_SCALING_INIT_SCALE",
     "REASON_INVALID_LOSS_SCALING_MODE",
     "REASON_NON_FINITE_LOSS_OR_GRAD",
+    "REASON_NON_FP8_FORBIDS_FP8_FIELDS",
     "REQUIRED_FP8_FORMAT",
     "REQUIRED_LOCAL_FIRST_ATTENTION",
     "REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M",
