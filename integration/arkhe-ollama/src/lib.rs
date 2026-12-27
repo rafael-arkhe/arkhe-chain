@@ -64,6 +64,11 @@ pub enum Error {
     #[error("configured model is missing or its digest changed")]
     ModelMismatch,
 }
+/// Configuração validada do cliente local Ollama.
+///
+/// Invariante Stage 3 KV: `max_output_tokens < context_tokens` (com `context_tokens` em
+/// `512..=32768` e `max_output_tokens` em `1..=8192`), garantindo reserva positiva para o
+/// prompt de entrada dentro da janela de contexto.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {

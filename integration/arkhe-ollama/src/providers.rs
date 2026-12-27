@@ -264,6 +264,9 @@ impl RemoteProviderKind {
 }
 
 /// Configuração validada de um provedor remoto sob a fronteira de egress.
+///
+/// Invariante Stage 3 KV: quando `max_context_tokens` está definido, deve respeitar
+/// `default_max_output_tokens < max_context_tokens` para reservar orçamento ao prompt.
 #[derive(Debug, Clone)]
 pub struct RemoteProviderConfig {
     pub kind: RemoteProviderKind,
@@ -274,6 +277,8 @@ pub struct RemoteProviderConfig {
     pub snapshot_id: String,
     pub timeout_seconds: u64,
     pub default_max_output_tokens: u32,
+    /// Janela máxima de contexto KV (entrada + saída) opcional para validação de orçamento.
+    pub max_context_tokens: Option<u32>,
     pub extra_headers: Vec<(String, String)>,
 }
 
@@ -294,6 +299,7 @@ impl RemoteProviderConfig {
             snapshot_id: snapshot_id.into(),
             timeout_seconds: 30,
             default_max_output_tokens: 1024,
+            max_context_tokens: None,
             extra_headers: Vec::new(),
         };
         cfg.validate()?;
@@ -353,6 +359,17 @@ impl RemoteProviderConfig {
         max_tokens: u32,
     ) -> Result<Self, ModelProviderError> {
         self.default_max_output_tokens = max_tokens;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Define a janela máxima de contexto KV (`512..=2_097_152`), exigindo
+    /// `default_max_output_tokens < max_context_tokens`.
+    pub fn with_max_context_tokens(
+        mut self,
+        max_context_tokens: u32,
+    ) -> Result<Self, ModelProviderError> {
+        self.max_context_tokens = Some(max_context_tokens);
         self.validate()?;
         Ok(self)
     }

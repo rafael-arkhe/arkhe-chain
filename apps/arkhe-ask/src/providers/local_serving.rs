@@ -653,6 +653,7 @@ pub fn select_llm_from_config(config: ServingBackendConfig) -> Result<SelectedLl
             model_family,
             snapshot_id,
             timeout_seconds,
+            max_context_tokens,
             max_output_tokens,
         } => {
             let secret = SecretKey::new(api_key).map_err(|e| format!("vllm api key: {e}"))?;
@@ -666,6 +667,7 @@ pub fn select_llm_from_config(config: ServingBackendConfig) -> Result<SelectedLl
             .and_then(|c| c.with_model_family(model_family))
             .and_then(|c| c.with_timeout_seconds(timeout_seconds))
             .and_then(|c| c.with_default_max_output_tokens(max_output_tokens))
+            .and_then(|c| c.with_max_context_tokens(max_context_tokens))
             .map_err(|e| format!("vllm config: {e}"))?;
             let provider = VllmOpenAiCompatibleProvider::new(remote_cfg)?;
             tracing::info!(
