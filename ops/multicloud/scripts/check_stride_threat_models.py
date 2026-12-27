@@ -223,6 +223,19 @@ def load_security_boundaries_manifest(
             ],
         )
 
+    unknown_root_keys = sorted(set(payload.keys()) - ALLOWED_MANIFEST_ROOT_KEYS)
+    if unknown_root_keys:
+        findings.append(
+            Finding(
+                code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                path=rel_manifest,
+                message=(
+                    "Chaves desconhecidas na raiz do manifesto de fronteiras "
+                    f"(schema fechado F0.1): {unknown_root_keys}."
+                ),
+            )
+        )
+
     if payload.get("schema_version") != SCHEMA_VERSION:
         findings.append(
             Finding(
@@ -252,6 +265,18 @@ def load_security_boundaries_manifest(
             )
         )
     else:
+        unknown_enum_keys = sorted(set(enums.keys()) - ALLOWED_MANIFEST_ENUM_KEYS)
+        if unknown_enum_keys:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=(
+                        "Chaves desconhecidas em `enums` do manifesto de fronteiras "
+                        f"(schema fechado F0.1): {unknown_enum_keys}."
+                    ),
+                )
+            )
         for enum_name, expected_vals in expected_enums.items():
             actual_vals = enums.get(enum_name)
             if actual_vals != list(expected_vals):
@@ -321,6 +346,19 @@ def load_security_boundaries_manifest(
                     )
                 )
             seen_ids.add(entry_id)
+
+        unknown_entry_keys = sorted(set(entry.keys()) - ALLOWED_BOUNDARY_ENTRY_KEYS)
+        if unknown_entry_keys:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=(
+                        f"{label}: chaves desconhecidas na entrada do manifesto "
+                        f"(schema fechado F0.1): {unknown_entry_keys}."
+                    ),
+                )
+            )
 
         ring = entry.get("ring")
         if not isinstance(ring, str) or ring not in valid_rings:
