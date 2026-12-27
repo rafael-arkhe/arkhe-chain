@@ -10,12 +10,16 @@
 //!   sob saturação ou contenção descarta quadros contabilizando `dropped_frames` sem jamais
 //!   bloquear o produtor de 1 kHz, e rejeita fail-closed qualquer tentativa de comando/escrita.
 
+use crate::actuators::DOF_COUNT;
 use arkhe_ethercat_types::telemetry::{
-    DeterministicMcapReader, DeterministicMcapWriter, McapChannelSchema, McapReplayError,
-    McapReplaySummary, ReadOnlyRos2Bridge, RoboticsTelemetryFrame, Ros2BridgeError,
-    Ros2BridgeMetrics, Ros2PublishedMessage, Ros2ReadOnlySink, TelemetrySeqlock,
-    DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
+    BusTelemetrySnapshot, McapChannelSchema, McapReplayError, McapReplaySummary,
+    ReadOnlyRos2Bridge, RoboticsTelemetryFrame, Ros2BridgeError, Ros2BridgeMetrics,
+    Ros2PublishedMessage, Ros2ReadOnlySink, TelemetrySeqlock, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC,
+    MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
 };
+pub use arkhe_ethercat_types::telemetry::{DeterministicMcapReader, DeterministicMcapWriter};
+use arkhe_safety_core::{HardwareEStopState, SafetyPlane33Dof};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -35,7 +39,7 @@ const MCAP_OP_DATA_END: u8 = 0x0F;
 const MCAP_LIBRARY_ID: &str = "arkhe-ethercat-bus/0.1.0";
 
 /// Calcula CRC32 IEEE-802.3 (polinômio refletido `0xEDB88320`) conforme especificação MCAP v0.
-fn crc32_ieee(bytes: &[u8]) -> u32 {
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in bytes {
         crc ^= u32::from(byte);
@@ -231,6 +235,29 @@ impl McapEpisodeWriter {
             first_cycle_seq: None,
             last_cycle_seq: None,
         })
+    }
+
+    /// Valida e grava um [`TelemetrySampleBundle`] (33 juntas finitas e IMU opcional finita)
+    /// como um [`RoboticsTelemetryFrame`] no contêiner MCAP v0 unificado.
+    pub fn record_sample_bundle(
+        &mut self,
+        sample: &TelemetrySampleBundle,
+    ) -> Result<(), McapReplayError> {
+        validate_bus_snapshot_for_export(&sample.bus)?;
+        if let Some(imu) = sample.imu.as_ref() {
+            if !imu.is_finite() {
+                return Err(McapReplayError::Serialization(
+                    "telemetria contém valor não finito (NaN/Inf) em imu".to_string(),
+                ));
+            }
+        }
+        let frame = RoboticsTelemetryFrame::from_snapshot(
+            self.episode_id.clone(),
+            sample.log_time_ns,
+            sample.publish_time_ns,
+            sample.bus.clone(),
+        );
+        self.record_frame(&frame)
     }
 
     /// Finaliza o episódio e grava os bytes MCAP v0 diretamente no caminho de arquivo informado.
@@ -858,4 +885,315 @@ pub fn read_telemetry_frame_from_seqlock(
 ) -> RoboticsTelemetryFrame {
     let rt_state = seqlock.read();
     RoboticsTelemetryFrame::from_rt_state(episode_id, log_time_ns, publish_time_ns, rt_state)
+}
+
+/// Espelho serializável e sem alocação de `FusedProprioceptiveState` (`arkhe-perception`)
+/// para exportação determinística de telemetria IMU fora do laço RT de 1 kHz.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ProprioceptiveImuSnapshot {
+    pub sequence: u64,
+    pub imu_timestamp_ns: u64,
+    pub capture_to_timestamp_ns: u64,
+    pub fused_at_ns: u64,
+    pub cycle_latency_ns: u64,
+    pub roll_rad: f64,
+    pub pitch_rad: f64,
+    pub yaw_rad: f64,
+    pub vx_mps: f64,
+    pub vy_mps: f64,
+    pub vz_mps: f64,
+    pub accel_norm_mps2: f64,
+    pub covariance_trace: f64,
+    pub vision_timestamp_ns: u64,
+    pub vision_obstacle_count: u32,
+    pub nearest_obstacle_distance_m: f64,
+    pub flags: u64,
+}
+
+impl ProprioceptiveImuSnapshot {
+    /// Valida se todos os campos contínuos essenciais da IMU são finitos.
+    pub fn is_finite(&self) -> bool {
+        self.roll_rad.is_finite()
+            && self.pitch_rad.is_finite()
+            && self.yaw_rad.is_finite()
+            && self.vx_mps.is_finite()
+            && self.vy_mps.is_finite()
+            && self.vz_mps.is_finite()
+            && self.accel_norm_mps2.is_finite()
+            && self.covariance_trace.is_finite()
+    }
+}
+
+/// Snapshot serializável do estado do [`SafetyPlane33Dof`] e erros de WKC do barramento.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyPlaneTelemetryState {
+    pub watchdog_stage: String,
+    pub estop_active: bool,
+    pub de_energized_latched: bool,
+    pub audit_ring_full_latched: bool,
+    pub authority_violations: u64,
+    pub clamp_activations: u64,
+    pub wkc_errors: u64,
+}
+
+impl SafetyPlaneTelemetryState {
+    /// Captura o estado observável atual de um [`SafetyPlane33Dof`] somado ao contador de erros WKC.
+    pub fn from_safety_plane(plane: &SafetyPlane33Dof, wkc_errors: u64) -> Self {
+        let core = plane.core();
+        Self {
+            watchdog_stage: core.stage().as_str().to_string(),
+            estop_active: core.estop_state() == HardwareEStopState::Tripped,
+            de_energized_latched: core.is_de_energized_latched(),
+            audit_ring_full_latched: core.audit_ring_full_latched(),
+            authority_violations: core.authority_violations(),
+            clamp_activations: core.clamp_activations(),
+            wkc_errors,
+        }
+    }
+}
+
+/// Pacote completo de telemetria capturado fora do caminho crítico RT de 1 kHz para gravação MCAP
+/// ou publicação somente-leitura na ponte ROS 2.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetrySampleBundle {
+    pub log_time_ns: u64,
+    pub publish_time_ns: u64,
+    pub bus: BusTelemetrySnapshot,
+    pub imu: Option<ProprioceptiveImuSnapshot>,
+    pub safety: SafetyPlaneTelemetryState,
+}
+
+impl TelemetrySampleBundle {
+    /// Materializa um [`TelemetrySampleBundle`] a partir de um [`TelemetrySeqlock`] lock-free
+    /// fora da thread RT de 1 kHz, combinando o snapshot do barramento, IMU e `SafetyPlane33Dof`.
+    pub fn from_seqlock(
+        seqlock: &TelemetrySeqlock,
+        imu: Option<ProprioceptiveImuSnapshot>,
+        safety_plane: &SafetyPlane33Dof,
+        wkc_errors: u64,
+        log_time_ns: u64,
+    ) -> Self {
+        let bus = seqlock.read().into_snapshot();
+        let safety = SafetyPlaneTelemetryState::from_safety_plane(safety_plane, wkc_errors);
+        Self {
+            log_time_ns,
+            publish_time_ns: log_time_ns,
+            bus,
+            imu,
+            safety,
+        }
+    }
+}
+
+/// Carimbo temporal compatível com schemas Foxglove (`sec` + `nsec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoxgloveTimestamp {
+    pub sec: u32,
+    pub nsec: u32,
+}
+
+impl FoxgloveTimestamp {
+    /// Converte um timestamp monotônico em nanossegundos para `(sec, nsec)`.
+    pub fn from_nanos(timestamp_ns: u64) -> Self {
+        Self {
+            sec: (timestamp_ns / 1_000_000_000) as u32,
+            nsec: (timestamp_ns % 1_000_000_000) as u32,
+        }
+    }
+}
+
+/// Quatérnio unitário compatível com `foxglove.Quaternion`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FoxgloveQuaternion {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub w: f64,
+}
+
+impl FoxgloveQuaternion {
+    /// Quatérnio identidade `(0, 0, 0, 1)`.
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
+
+    /// Converte ângulos de Euler intrínsecos ZYX (`roll`, `pitch`, `yaw`) para quatérnio unitário.
+    pub fn from_euler_zyx(roll_rad: f64, pitch_rad: f64, yaw_rad: f64) -> Self {
+        let (sr, cr) = (roll_rad * 0.5).sin_cos();
+        let (sp, cp) = (pitch_rad * 0.5).sin_cos();
+        let (sy, cy) = (yaw_rad * 0.5).sin_cos();
+        Self {
+            x: sr * cp * cy - cr * sp * sy,
+            y: cr * sp * cy + sr * cp * sy,
+            z: cr * cp * sy - sr * sp * cy,
+            w: cr * cp * cy + sr * sp * sy,
+        }
+    }
+}
+
+/// Vetor tridimensional compatível com `foxglove.Vector3`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FoxgloveVector3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Mensagem serializada no canal `foxglove.JointStates` (`/joint_states`) para os 33 DOF.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoxgloveJointStatesMessage {
+    pub timestamp: FoxgloveTimestamp,
+    pub cycle_seq: u64,
+    pub names: Vec<String>,
+    pub positions: Vec<f64>,
+    pub velocities: Vec<f64>,
+    pub efforts: Vec<f64>,
+    pub temperatures_c: Vec<f64>,
+    pub error_codes: Vec<u16>,
+}
+
+/// Mensagem serializada no canal `foxglove.Imu` (`/imu`) a partir do estado proprioceptivo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoxgloveImuMessage {
+    pub timestamp: FoxgloveTimestamp,
+    pub frame_id: String,
+    pub sequence: u64,
+    pub orientation: FoxgloveQuaternion,
+    pub linear_velocity_mps: FoxgloveVector3,
+    pub accel_norm_mps2: f64,
+    pub roll_rad: f64,
+    pub pitch_rad: f64,
+    pub yaw_rad: f64,
+    pub covariance_trace: f64,
+    pub flags: u64,
+}
+
+/// Mensagem serializada no canal `/arkhe/safety_state` (`arkhe.SafetyPlaneState`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyPlaneStateMessage {
+    pub timestamp: FoxgloveTimestamp,
+    pub cycle_seq: u64,
+    pub watchdog_stage: String,
+    pub estop_active: bool,
+    pub de_energized_latched: bool,
+    pub audit_ring_full_latched: bool,
+    pub authority_violations: u64,
+    pub clamp_activations: u64,
+    pub wkc_errors: u64,
+    pub reconciled_wkc: u16,
+    pub expected_wkc: u16,
+    pub energized: bool,
+    pub barrier_permitted: bool,
+}
+
+/// Valida que o snapshot de barramento possui exatamente `DOF_COUNT` (33) juntas com valores finitos.
+pub fn validate_bus_snapshot_for_export(bus: &BusTelemetrySnapshot) -> Result<(), McapReplayError> {
+    if bus.joints.len() != DOF_COUNT {
+        return Err(McapReplayError::InvalidSchema(format!(
+            "esperadas exatamente {DOF_COUNT} juntas no snapshot, recebidas {}",
+            bus.joints.len()
+        )));
+    }
+    for joint in &bus.joints {
+        if !joint.position_rad.is_finite()
+            || !joint.velocity_rad_s.is_finite()
+            || !joint.torque_nm.is_finite()
+            || !joint.temperature_c.is_finite()
+        {
+            return Err(McapReplayError::Serialization(format!(
+                "telemetria contém valor não finito (NaN/Inf) em {}",
+                joint.joint.name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Constrói a mensagem canônica `foxglove.JointStates` a partir de um [`TelemetrySampleBundle`].
+pub fn build_joint_states_message(
+    sample: &TelemetrySampleBundle,
+) -> Result<FoxgloveJointStatesMessage, McapReplayError> {
+    validate_bus_snapshot_for_export(&sample.bus)?;
+    let mut names = Vec::with_capacity(DOF_COUNT);
+    let mut positions = Vec::with_capacity(DOF_COUNT);
+    let mut velocities = Vec::with_capacity(DOF_COUNT);
+    let mut efforts = Vec::with_capacity(DOF_COUNT);
+    let mut temperatures_c = Vec::with_capacity(DOF_COUNT);
+    let mut error_codes = Vec::with_capacity(DOF_COUNT);
+
+    for joint in &sample.bus.joints {
+        names.push(joint.joint.name().to_string());
+        positions.push(f64::from(joint.position_rad));
+        velocities.push(f64::from(joint.velocity_rad_s));
+        efforts.push(f64::from(joint.torque_nm));
+        temperatures_c.push(f64::from(joint.temperature_c));
+        error_codes.push(joint.error_code);
+    }
+
+    Ok(FoxgloveJointStatesMessage {
+        timestamp: FoxgloveTimestamp::from_nanos(sample.publish_time_ns),
+        cycle_seq: sample.bus.cycle_seq,
+        names,
+        positions,
+        velocities,
+        efforts,
+        temperatures_c,
+        error_codes,
+    })
+}
+
+/// Constrói a mensagem canônica `foxglove.Imu` a partir de um [`ProprioceptiveImuSnapshot`].
+pub fn build_imu_message(
+    imu: &ProprioceptiveImuSnapshot,
+    publish_time_ns: u64,
+) -> Result<FoxgloveImuMessage, McapReplayError> {
+    if !imu.is_finite() {
+        return Err(McapReplayError::Serialization(
+            "telemetria contém valor não finito (NaN/Inf) em imu".to_string(),
+        ));
+    }
+    let ts_ns = if imu.imu_timestamp_ns != 0 {
+        imu.imu_timestamp_ns
+    } else {
+        publish_time_ns
+    };
+    Ok(FoxgloveImuMessage {
+        timestamp: FoxgloveTimestamp::from_nanos(ts_ns),
+        frame_id: "imu_link".to_string(),
+        sequence: imu.sequence,
+        orientation: FoxgloveQuaternion::from_euler_zyx(imu.roll_rad, imu.pitch_rad, imu.yaw_rad),
+        linear_velocity_mps: FoxgloveVector3 {
+            x: imu.vx_mps,
+            y: imu.vy_mps,
+            z: imu.vz_mps,
+        },
+        accel_norm_mps2: imu.accel_norm_mps2,
+        roll_rad: imu.roll_rad,
+        pitch_rad: imu.pitch_rad,
+        yaw_rad: imu.yaw_rad,
+        covariance_trace: imu.covariance_trace,
+        flags: imu.flags,
+    })
+}
+
+/// Constrói a mensagem canônica `/arkhe/safety_state` a partir de um [`TelemetrySampleBundle`].
+pub fn build_safety_state_message(sample: &TelemetrySampleBundle) -> SafetyPlaneStateMessage {
+    SafetyPlaneStateMessage {
+        timestamp: FoxgloveTimestamp::from_nanos(sample.publish_time_ns),
+        cycle_seq: sample.bus.cycle_seq,
+        watchdog_stage: sample.safety.watchdog_stage.clone(),
+        estop_active: sample.safety.estop_active,
+        de_energized_latched: sample.safety.de_energized_latched,
+        audit_ring_full_latched: sample.safety.audit_ring_full_latched,
+        authority_violations: sample.safety.authority_violations,
+        clamp_activations: sample.safety.clamp_activations,
+        wkc_errors: sample.safety.wkc_errors,
+        reconciled_wkc: sample.bus.ring.reconciled_wkc,
+        expected_wkc: sample.bus.ring.expected_wkc,
+        energized: sample.bus.energized,
+        barrier_permitted: sample.bus.barrier_permitted,
+    }
 }
