@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildDocumentListQuery,
+  buildDocumentShareUrl,
   buildGlobalSearchHref,
   clearLocalDraft,
   clearStaleDocumentDrafts,
@@ -538,4 +539,32 @@ test('Shell global search syncs with /documentos ?q= query string and ui-store r
     /aria-label="Limpar pesquisa"[\s\S]*?onClick=\{[\s\S]*?pathname === ['"]\/documentos['"][\s\S]*?router\.push\(/,
     'components/shell.tsx Limpar pesquisa button must clear ?q in the URL when already on /documentos',
   );
+});
+
+test('buildDocumentShareUrl builds canonical http(s) URL and rejects invalid origin or empty id', () => {
+  assert.equal(
+    buildDocumentShareUrl('http://127.0.0.1:3003', 'doc-123'),
+    'http://127.0.0.1:3003/documentos/doc-123',
+  );
+  assert.equal(
+    buildDocumentShareUrl('https://intra.arkhe.org/', '  doc-456  '),
+    'https://intra.arkhe.org/documentos/doc-456',
+  );
+  assert.equal(
+    buildDocumentShareUrl('https://intra.arkhe.org/qualquer/caminho?x=1', 'doc/a b?c#d'),
+    'https://intra.arkhe.org/documentos/doc%2Fa%20b%3Fc%23d',
+  );
+
+  // Fail-closed on invalid, empty, or non-http(s) origins and empty ids
+  assert.equal(buildDocumentShareUrl('', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('   ', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('not-a-url', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('javascript:alert(1)', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('file:///etc/passwd', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('data:text/html,hi', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('ftp://intra.arkhe.org', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('https://intra.arkhe.org', ''), null);
+  assert.equal(buildDocumentShareUrl('https://intra.arkhe.org', '   '), null);
+  assert.equal(buildDocumentShareUrl(null, 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('https://intra.arkhe.org', undefined), null);
 });
