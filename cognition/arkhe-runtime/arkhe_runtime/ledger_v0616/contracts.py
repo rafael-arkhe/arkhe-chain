@@ -45,6 +45,14 @@ APPROVAL_SCHEMA = "aaca-recovery-approval-v0.6.16"
 RECOVERY_OP_SCHEMA = "aaca-recovery-op-journal-v0.6.16"
 APPROVAL_OP_SCHEMA = "aaca-approval-op-journal-v0.6.16"
 TX_INTENT_SCHEMA = "aaca-tx-intent-journal-v0.6.16"
+ROTATION_INTENT_SCHEMA = "aaca-rotation-intent-journal-v0.6.17"
+ROTATION_FAULT_POINTS: frozenset[str] = frozenset(
+    {
+        "AFTER_ROTATION_INTENT",
+        "AFTER_ARCHIVE_WRITTEN",
+        "AFTER_ACTIVE_REPLACED_BEFORE_ANCHOR",
+    }
+)
 PLATFORM_ATTESTATION_SCHEMA = "aaca-platform-lock-attestation-v0.6.17"
 PLATFORM_ATTESTATION_OS_NAMES: frozenset[str] = frozenset({"posix", "nt"})
 PLATFORM_ATTESTATION_KEYS: frozenset[str] = frozenset(
@@ -226,6 +234,21 @@ TX_INTENT_KEYS = frozenset(
         "new_event_count",
         "new_file_sha256",
         "signed_event",
+    }
+)
+
+ROTATION_INTENT_KEYS = frozenset(
+    {
+        "schema",
+        "ledger_id",
+        "prev_segment_id",
+        "next_segment_id",
+        "prev_head_digest",
+        "prev_event_count",
+        "prev_file_sha256",
+        "archive_path",
+        "new_file_sha256",
+        "checkpoint",
     }
 )
 
@@ -684,6 +707,56 @@ def validate_tx_intent_v0617(intent: object) -> dict[str, Any]:
         raise IntegrityError(f"{prefix}: SIGNED_EVENT_DIGEST_MISMATCH")
     if ev.get("previous_event_digest") != intent["prev_head_digest"]:
         raise IntegrityError(f"{prefix}: SIGNED_EVENT_PREV_HEAD_MISMATCH")
+    return intent
+
+
+def validate_rotation_intent_v0617(intent: object) -> dict[str, Any]:
+    """Valida `.rotation_intent.json` em schema fechado para rotação fail-closed de segmento."""
+    prefix = "ROTATION_INTENT_CORRUPT_FAIL_CLOSED (CORRUPT_ROTATION_INTENT_JOURNAL)"
+    if not isinstance(intent, dict) or set(intent.keys()) != ROTATION_INTENT_KEYS:
+        raise IntegrityError(f"{prefix}: INVALID_ROTATION_INTENT_KEYS")
+    if intent["schema"] != ROTATION_INTENT_SCHEMA:
+        raise IntegrityError(f"{prefix}: INVALID_ROTATION_INTENT_SCHEMA")
+    if not _is_safe_id(intent["ledger_id"]):
+        raise IntegrityError(f"{prefix}: INVALID_LEDGER_ID")
+
+    prev_seg_id = intent["prev_segment_id"]
+    next_seg_id = intent["next_segment_id"]
+    if not _is_nonneg_int(prev_seg_id):
+        raise IntegrityError(f"{prefix}: INVALID_PREV_SEGMENT_ID")
+    if not _is_pos_int(next_seg_id) or next_seg_id != prev_seg_id + 1:
+        raise IntegrityError(f"{prefix}: INVALID_SEGMENT_ID_TRANSITION")
+
+    prev_cnt = intent["prev_event_count"]
+    if not _is_pos_int(prev_cnt):
+        raise IntegrityError(f"{prefix}: INVALID_PREV_EVENT_COUNT")
+    if not _is_hex64(intent["prev_head_digest"]):
+        raise IntegrityError(f"{prefix}: INVALID_PREV_HEAD_DIGEST")
+    if not _is_hex64(intent["prev_file_sha256"]) or not _is_hex64(intent["new_file_sha256"]):
+        raise IntegrityError(f"{prefix}: INVALID_FILE_SHA256")
+    if not _is_abs_path_str(intent["archive_path"]):
+        raise IntegrityError(f"{prefix}: INVALID_ARCHIVE_PATH")
+
+    cp = intent["checkpoint"]
+    if not isinstance(cp, dict):
+        raise IntegrityError(f"{prefix}: CHECKPOINT_MUST_BE_DICT")
+    if cp.get("ledger_id") != intent["ledger_id"]:
+        raise IntegrityError(f"{prefix}: CHECKPOINT_LEDGER_ID_MISMATCH")
+    if cp.get("segment_id") != next_seg_id:
+        raise IntegrityError(f"{prefix}: CHECKPOINT_SEGMENT_ID_MISMATCH")
+    if cp.get("prev_segment_head_digest") != intent["prev_head_digest"]:
+        raise IntegrityError(f"{prefix}: CHECKPOINT_PREV_HEAD_MISMATCH")
+    if cp.get("prev_segment_file_sha256") != intent["prev_file_sha256"]:
+        raise IntegrityError(f"{prefix}: CHECKPOINT_PREV_FILE_SHA256_MISMATCH")
+    if cp.get("base_sequence") != prev_cnt:
+        raise IntegrityError(f"{prefix}: CHECKPOINT_BASE_SEQUENCE_MISMATCH")
+    if not _is_hex64(cp.get("state_digest")):
+        raise IntegrityError(f"{prefix}: INVALID_CHECKPOINT_STATE_DIGEST")
+    if not _is_pos_int(cp.get("anchor_epoch")):
+        raise IntegrityError(f"{prefix}: INVALID_CHECKPOINT_ANCHOR_EPOCH")
+    sig_hex = cp.get("signature_ed25519")
+    if not isinstance(sig_hex, str) or not _HEX128_RE.match(sig_hex):
+        raise IntegrityError(f"{prefix}: INVALID_CHECKPOINT_SIGNATURE_HEX")
     return intent
 
 
@@ -1331,6 +1404,9 @@ __all__ = [
     "REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT",
     "RESTRICTED_PROMOTION_STATUSES",
     "RETENTION_ENUM",
+    "ROTATION_FAULT_POINTS",
+    "ROTATION_INTENT_KEYS",
+    "ROTATION_INTENT_SCHEMA",
     "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
     "SerializationContractProtocol",
     "SignedPlatformAttestation",
@@ -1346,5 +1422,6 @@ __all__ = [
     "classify_quarantined_superseded_variant_v0617",
     "validate_approval_op_v0617",
     "validate_recovery_op_v0617",
+    "validate_rotation_intent_v0617",
     "validate_tx_intent_v0617",
 ]
