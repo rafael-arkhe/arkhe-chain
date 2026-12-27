@@ -414,6 +414,35 @@ struct RawCamada0ConstitutionStatements {
     max_mandate_seconds: Option<u64>,
 }
 
+fn validate_camada0_jurisdictions(raw: Option<Vec<String>>) -> Result<Vec<String>, String> {
+    let Some(mut jurisdictions) = raw else {
+        return Err(
+            "CONSTITUTION-v1.json não declara statements.jurisdictions (ISO-3166-1 alpha-2)".into(),
+        );
+    };
+    if jurisdictions.is_empty() {
+        return Err(
+            "CONSTITUTION-v1.json declara statements.jurisdictions vazio (ISO-3166-1 alpha-2)"
+                .into(),
+        );
+    }
+    let mut seen = HashSet::with_capacity(jurisdictions.len());
+    for code in &jurisdictions {
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(format!(
+                "CONSTITUTION-v1.json declara statements.jurisdictions inválido: esperado código ISO-3166-1 alpha-2 em caixa alta, obtido '{code}'"
+            ));
+        }
+        if !seen.insert(code.as_str()) {
+            return Err(format!(
+                "CONSTITUTION-v1.json declara statements.jurisdictions duplicado: '{code}'"
+            ));
+        }
+    }
+    jurisdictions.sort();
+    Ok(jurisdictions)
+}
+
 impl Camada0ConstitutionAnchor {
     /// Carrega e valida a âncora constitucional canônica embutida de `governance/camada0/CONSTITUTION-v1.json`.
     pub fn embedded() -> Result<Self, String> {
@@ -427,7 +456,8 @@ impl Camada0ConstitutionAnchor {
     ///   em qualquer nível de aninhamento;
     /// - impõe esquema fechado (`#[serde(deny_unknown_fields)]`) em arquivo, payload,
     ///   statements e ceilings;
-    /// - rejeita conteúdo excedente após o objeto JSON raiz.
+    /// - rejeita conteúdo excedente após o objeto JSON raiz;
+    /// - exige `statements.jurisdictions` não vazio, sem duplicatas e em formato ISO-3166-1 alpha-2.
     pub fn from_json(raw_json: &str) -> Result<Self, String> {
         let parsed: RawCamada0ConstitutionFile = parse_strict_f01_json_str(raw_json)?;
         if parsed.payload.policy_id != CAMADA0_CONSTITUTION_POLICY_ID {
@@ -458,13 +488,15 @@ impl Camada0ConstitutionAnchor {
                 ));
             }
         }
+        let jurisdictions =
+            validate_camada0_jurisdictions(parsed.payload.statements.jurisdictions)?;
         Ok(Self {
             policy_id: parsed.payload.policy_id,
             schema: parsed.payload.statements.schema,
             version: parsed.version,
             effects: parsed.payload.statements.effects,
             reserved: parsed.payload.statements.reserved,
-            jurisdictions: parsed.payload.statements.jurisdictions.unwrap_or_default(),
+            jurisdictions,
             sha256: sha256_hex(raw_json.as_bytes()),
         })
     }

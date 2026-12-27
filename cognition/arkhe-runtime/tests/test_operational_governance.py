@@ -6743,6 +6743,7 @@ def test_root_policy_derived_from_camada0_snapshot_rejects_divergent_policy() ->
     from arkhe_runtime.operational_governance import (
         GovernanceCeilings,
         SessionIdentityBinding,
+        compute_authority_policy_digest,
         sign_governance_authority_snapshot,
     )
 
@@ -6811,7 +6812,131 @@ def test_root_policy_derived_from_camada0_snapshot_rejects_divergent_policy() ->
     assert derived.policy_digest == snapshot.policy_digest
     assert derived.allowed_actions == ("dispatch_webhook", "read_state")
     assert derived.reserved_decisions == ("sign_constitution", "rotate_master_key")
+    assert derived.jurisdictions == ("BR",)
     assert derived.kill_switch_epoch == 2
+    assert snapshot.jurisdictions == ("BR",)
+    assert snapshot.canonical_signing_payload()["jurisdictions"] == ["BR"]
+
+    # 2b. Paridade canônica do digest com ordenação determinística de jurisdictions e propagação em RootPolicy.
+    digest_br_us = compute_authority_policy_digest(
+        constitution_digest=const_digest,
+        mandate_digest=mand_digest,
+        allowed_effects=("dispatch_webhook", "read_state"),
+        reserved_decisions=("sign_constitution", "rotate_master_key"),
+        ceilings=snapshot.ceilings,
+        jurisdictions=("US", "BR"),
+        kill_switch_epoch=2,
+        kill_switch_engaged=False,
+        session_identity=session_identity,
+    )
+    digest_us_br = compute_authority_policy_digest(
+        constitution_digest=const_digest,
+        mandate_digest=mand_digest,
+        allowed_effects=("dispatch_webhook", "read_state"),
+        reserved_decisions=("sign_constitution", "rotate_master_key"),
+        ceilings=snapshot.ceilings,
+        jurisdictions=("BR", "US"),
+        kill_switch_epoch=2,
+        kill_switch_engaged=False,
+        session_identity=session_identity,
+    )
+    assert digest_br_us == digest_us_br
+    assert digest_br_us != snapshot.policy_digest
+
+    multi_jurisdiction_snapshot = sign_governance_authority_snapshot(
+        policy_id="mandate-m0-ssot",
+        version=1,
+        constitution_digest=const_digest,
+        mandate_digest=mand_digest,
+        allowed_effects=("dispatch_webhook", "read_state"),
+        reserved_decisions=("sign_constitution", "rotate_master_key"),
+        ceilings=snapshot.ceilings,
+        jurisdictions=("US", "BR"),
+        kill_switch_epoch=2,
+        kill_switch_engaged=False,
+        issuer="camada0-rust-ssot",
+        key_id="camada0-rust-ssot",
+        issued_at=NOW - 10,
+        expires_at=NOW + 3_600,
+        signer_private_key_hex=authority_priv,
+        session_identity=session_identity,
+    )
+    assert multi_jurisdiction_snapshot.jurisdictions == ("BR", "US")
+    derived_multi = RootPolicy.from_camada0_snapshot(
+        multi_jurisdiction_snapshot,
+        key_registry=registry,
+        expected_jurisdictions=("BR", "US"),
+        now=NOW,
+    )
+    assert derived_multi.jurisdictions == ("BR", "US")
+
+    # 2c. Rejeição fail-closed de jurisdictions vazio, minúsculo, inválido, duplicado ou divergente.
+    for invalid_jurisdictions in ((), ("br",), ("BRA",), ("B1",), ("BR", "BR")):
+        with pytest.raises(CapabilityViolationError):
+            sign_governance_authority_snapshot(
+                policy_id="mandate-m0-ssot",
+                version=1,
+                constitution_digest=const_digest,
+                mandate_digest=mand_digest,
+                allowed_effects=("dispatch_webhook",),
+                reserved_decisions=("sign_constitution",),
+                ceilings=snapshot.ceilings,
+                jurisdictions=invalid_jurisdictions,
+                kill_switch_epoch=2,
+                kill_switch_engaged=False,
+                issuer="camada0-rust-ssot",
+                key_id="camada0-rust-ssot",
+                issued_at=NOW - 10,
+                expires_at=NOW + 3_600,
+                signer_private_key_hex=authority_priv,
+            )
+        with pytest.raises(CapabilityViolationError):
+            RootPolicy.from_camada0_snapshot(
+                replace(snapshot, jurisdictions=invalid_jurisdictions),
+                key_registry=registry,
+                now=NOW,
+            )
+
+    with pytest.raises(CapabilityViolationError) as exc_jur_mismatch:
+        RootPolicy.from_camada0_snapshot(
+            snapshot,
+            key_registry=registry,
+            expected_jurisdictions=("US",),
+            now=NOW,
+        )
+    assert exc_jur_mismatch.value.reason == "camada0_jurisdictions_mismatch"
+
+    tampered_jurisdictions_snapshot = replace(snapshot, jurisdictions=("US",))
+    with pytest.raises(CapabilityViolationError) as exc_jur_tamper:
+        RootPolicy.from_camada0_snapshot(
+            tampered_jurisdictions_snapshot,
+            key_registry=registry,
+            now=NOW,
+        )
+    assert exc_jur_tamper.value.reason == "camada0_policy_digest_mismatch"
+
+    rehashed_jurisdictions_snapshot = replace(
+        snapshot,
+        jurisdictions=("US",),
+        policy_digest=compute_authority_policy_digest(
+            constitution_digest=const_digest,
+            mandate_digest=mand_digest,
+            allowed_effects=snapshot.allowed_effects,
+            reserved_decisions=snapshot.reserved_decisions,
+            ceilings=snapshot.ceilings,
+            jurisdictions=("US",),
+            kill_switch_epoch=snapshot.kill_switch_epoch,
+            kill_switch_engaged=snapshot.kill_switch_engaged,
+            session_identity=snapshot.session_identity,
+        ),
+    )
+    with pytest.raises(CapabilityViolationError) as exc_jur_sig:
+        RootPolicy.from_camada0_snapshot(
+            rehashed_jurisdictions_snapshot,
+            key_registry=registry,
+            now=NOW,
+        )
+    assert exc_jur_sig.value.reason == "invalid_camada0_snapshot_signature"
 
     # 3. Divergência de constitution_digest -> fail-closed.
     with pytest.raises(CapabilityViolationError) as exc_const:
@@ -10537,6 +10662,7 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
     # Controle positivo: arquivo canônico e âncora mínima sem opcionais são aceitos.
     canonical_anchor = Camada0ConstitutionAnchor.from_json(canonical_raw)
     assert canonical_anchor.policy_id == "arkhe-constitution"
+    assert canonical_anchor.jurisdictions == ("BR",)
 
     minimal_obj = {
         "payload": {
@@ -10601,7 +10727,7 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
             "ceilings_daily_missing",
             lambda obj: obj["payload"]["statements"]["ceilings"].pop("daily_minor"),
         ),
-        # jurisdictions: list[str]
+        # jurisdictions: list[str] ISO-3166-1 alpha-2 não vazia, maiúscula e sem duplicatas
         (
             "jurisdictions_not_list",
             lambda obj: obj["payload"]["statements"].__setitem__("jurisdictions", "NOT_A_LIST"),
@@ -10609,6 +10735,26 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
         (
             "jurisdictions_non_str_item",
             lambda obj: obj["payload"]["statements"].__setitem__("jurisdictions", ["BR", 123]),
+        ),
+        (
+            "jurisdictions_empty",
+            lambda obj: obj["payload"]["statements"].__setitem__("jurisdictions", []),
+        ),
+        (
+            "jurisdictions_lowercase",
+            lambda obj: obj["payload"]["statements"].__setitem__("jurisdictions", ["br"]),
+        ),
+        (
+            "jurisdictions_three_letters",
+            lambda obj: obj["payload"]["statements"].__setitem__("jurisdictions", ["BRA"]),
+        ),
+        (
+            "jurisdictions_non_alpha",
+            lambda obj: obj["payload"]["statements"].__setitem__("jurisdictions", ["B1"]),
+        ),
+        (
+            "jurisdictions_duplicate",
+            lambda obj: obj["payload"]["statements"].__setitem__("jurisdictions", ["BR", "BR"]),
         ),
         # max_mandate_seconds: int >= 0 (sem bool)
         (
