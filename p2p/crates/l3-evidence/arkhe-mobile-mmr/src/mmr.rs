@@ -2,12 +2,39 @@ use arkhe_core::Digest32;
 pub use arkhe_mmr::{ConsistencyProof, PROFILE_ID};
 use serde::{Deserialize, Serialize};
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalMmrWire {
+    leaves: Vec<Digest32>,
+}
+
 /// Lightweight, deterministic `AKG-MMR-v2` Merkle Mountain Range (MMR) adapter for local mobile storage.
 /// Delegates all hashing, right-to-left peak bagging, O(log N) inclusion proofs, and M-to-N
 /// consistency proofs to `arkhe-mmr`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(from = "LocalMmrWire")]
 pub struct LocalMmr {
     pub leaves: Vec<Digest32>,
+    #[serde(skip)]
+    core: arkhe_mmr::Mmr,
+}
+
+impl PartialEq for LocalMmr {
+    fn eq(&self, other: &Self) -> bool {
+        self.leaves == other.leaves
+    }
+}
+
+impl Eq for LocalMmr {}
+
+impl From<LocalMmrWire> for LocalMmr {
+    fn from(wire: LocalMmrWire) -> Self {
+        let core = Self::rebuild_core(&wire.leaves);
+        Self {
+            leaves: wire.leaves,
+            core,
+        }
+    }
 }
 
 /// Versioned `AKG-MMR-v2` O(log N) inclusion proof.
@@ -58,12 +85,19 @@ impl MmrProof {
 
 impl LocalMmr {
     pub fn new() -> Self {
-        Self { leaves: Vec::new() }
+        Self {
+            leaves: Vec::new(),
+            core: arkhe_mmr::Mmr::new(),
+        }
     }
 
     pub fn append_leaf(&mut self, leaf: Digest32) -> usize {
+        if self.core.len() != self.leaves.len() {
+            self.core = Self::rebuild_core(&self.leaves);
+        }
         let index = self.leaves.len();
         self.leaves.push(leaf);
+        self.core.append(*leaf.as_bytes());
         index
     }
 
@@ -75,17 +109,26 @@ impl LocalMmr {
         self.leaves.is_empty()
     }
 
-    fn to_core_mmr(&self) -> arkhe_mmr::Mmr {
+    fn rebuild_core(leaves: &[Digest32]) -> arkhe_mmr::Mmr {
         let mut mmr = arkhe_mmr::Mmr::new();
-        for leaf in &self.leaves {
+        for leaf in leaves {
             mmr.append(*leaf.as_bytes());
         }
         mmr
     }
 
+    fn with_core<T>(&self, f: impl FnOnce(&arkhe_mmr::Mmr) -> T) -> T {
+        if self.core.len() == self.leaves.len() {
+            f(&self.core)
+        } else {
+            let rebuilt = Self::rebuild_core(&self.leaves);
+            f(&rebuilt)
+        }
+    }
+
     /// Computes the normative `AKG-MMR-v2` bagged root of the MMR.
     pub fn compute_bagged_peak(&self) -> Digest32 {
-        Digest32::new(self.to_core_mmr().root())
+        self.with_core(|core| Digest32::new(core.root()))
     }
 
     /// Generates an O(log N) `AKG-MMR-v2` inclusion proof for `leaf_index`.
@@ -94,17 +137,18 @@ impl LocalMmr {
             return Err(MmrError::IndexOutOfBounds);
         }
 
-        let core_mmr = self.to_core_mmr();
-        let bagged_peak_hash = Digest32::new(core_mmr.root());
-        let core_proof = core_mmr
-            .generate_proof(leaf_index)
-            .map_err(|_| MmrError::IndexOutOfBounds)?;
+        self.with_core(|core_mmr| {
+            let bagged_peak_hash = Digest32::new(core_mmr.root());
+            let core_proof = core_mmr
+                .generate_proof(leaf_index)
+                .map_err(|_| MmrError::IndexOutOfBounds)?;
 
-        Ok(MmrProof::from_core_proof(
-            self.leaves[leaf_index],
-            bagged_peak_hash,
-            &core_proof,
-        ))
+            Ok(MmrProof::from_core_proof(
+                self.leaves[leaf_index],
+                bagged_peak_hash,
+                &core_proof,
+            ))
+        })
     }
 
     /// Generates an O(log N) `AKG-MMR-v2` M-to-N consistency proof for `old_size`.
@@ -112,9 +156,11 @@ impl LocalMmr {
         &self,
         old_size: usize,
     ) -> Result<ConsistencyProof, MmrError> {
-        self.to_core_mmr()
-            .generate_consistency_proof(old_size)
-            .map_err(MmrError::from)
+        self.with_core(|core_mmr| {
+            core_mmr
+                .generate_consistency_proof(old_size)
+                .map_err(MmrError::from)
+        })
     }
 
     /// Strictly validates and verifies an `AKG-MMR-v2` inclusion proof for `leaf`.

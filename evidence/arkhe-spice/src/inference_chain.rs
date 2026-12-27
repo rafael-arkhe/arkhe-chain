@@ -152,15 +152,30 @@ impl InferenceStepNode {
 }
 
 /// Append-only Merkle tree for SPICE Inference Chain.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InferenceChain {
     steps: Vec<InferenceStepNode>,
+    /// Fronteira incremental de subárvores completas (tamanho `<= ceil(log2(N + 1))`),
+    /// reconstruída sob demanda apenas após desserialização.
+    #[serde(skip)]
+    frontier: Vec<Option<Digest32>>,
 }
+
+impl PartialEq for InferenceChain {
+    fn eq(&self, other: &Self) -> bool {
+        self.steps == other.steps
+    }
+}
+
+impl Eq for InferenceChain {}
 
 impl InferenceChain {
     pub fn new() -> Self {
-        Self { steps: Vec::new() }
+        Self {
+            steps: Vec::new(),
+            frontier: Vec::new(),
+        }
     }
 
     pub fn steps(&self) -> &[InferenceStepNode] {
@@ -180,10 +195,15 @@ impl InferenceChain {
     }
 
     pub fn append_step(&mut self, input_digest: Digest32, output_digest: Digest32) -> Digest32 {
+        if self.frontier.is_empty() && !self.steps.is_empty() {
+            self.frontier = Self::build_frontier(&self.steps);
+        }
         let index = self.steps.len() as u64;
         let node = InferenceStepNode::new(index, input_digest, output_digest);
+        let leaf_hash = node.step_hash;
         self.steps.push(node);
-        self.compute_root()
+        Self::push_frontier(&mut self.frontier, leaf_hash);
+        Self::fold_frontier(self.steps.len() as u64, &self.frontier)
     }
 
     /// Computes the candidate Merkle root that would result from appending
@@ -191,10 +211,13 @@ impl InferenceChain {
     pub fn preview_append_root(&self, input_digest: Digest32, output_digest: Digest32) -> Digest32 {
         let index = self.steps.len() as u64;
         let candidate_hash = compute_leaf_hash(index, &input_digest, &output_digest);
-        let mut hashes: Vec<Digest32> = Vec::with_capacity(self.steps.len() + 1);
-        hashes.extend(self.steps.iter().map(InferenceStepNode::recompute_hash));
-        hashes.push(candidate_hash);
-        Self::compute_root_from_hashes(hashes)
+        let mut candidate_frontier = if self.frontier.is_empty() && !self.steps.is_empty() {
+            Self::build_frontier(&self.steps)
+        } else {
+            self.frontier.clone()
+        };
+        Self::push_frontier(&mut candidate_frontier, candidate_hash);
+        Self::fold_frontier(index + 1, &candidate_frontier)
     }
 
     /// Computes the domain-separated, leaf-count-bound Merkle root by recomputing every leaf
@@ -412,6 +435,41 @@ impl InferenceChain {
             }
         }
         Ok(())
+    }
+
+    fn build_frontier(steps: &[InferenceStepNode]) -> Vec<Option<Digest32>> {
+        let mut frontier = Vec::new();
+        for step in steps {
+            Self::push_frontier(&mut frontier, step.recompute_hash());
+        }
+        frontier
+    }
+
+    fn push_frontier(frontier: &mut Vec<Option<Digest32>>, mut carry: Digest32) {
+        for slot in frontier.iter_mut() {
+            if let Some(left) = slot.take() {
+                carry = compute_internal_hash(&left, &carry);
+            } else {
+                *slot = Some(carry);
+                return;
+            }
+        }
+        frontier.push(Some(carry));
+    }
+
+    fn fold_frontier(leaf_count: u64, frontier: &[Option<Digest32>]) -> Digest32 {
+        if leaf_count == 0 {
+            return Digest32::ZERO;
+        }
+        let mut acc: Option<Digest32> = None;
+        for peak in frontier.iter().flatten() {
+            acc = Some(match acc {
+                None => *peak,
+                Some(right) => compute_internal_hash(peak, &right),
+            });
+        }
+        let merkle_root = acc.unwrap_or(Digest32::ZERO);
+        finalize_root(leaf_count, &merkle_root)
     }
 
     fn compute_root_from_hashes(mut current_hashes: Vec<Digest32>) -> Digest32 {
