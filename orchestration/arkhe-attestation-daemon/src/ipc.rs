@@ -1521,4 +1521,17 @@ mod tests {
             "timeout não deve disparar prematuramente (elapsed={elapsed:?})"
         );
     }
+
+    #[tokio::test]
+    async fn read_bounded_ipc_line_rejects_invalid_utf8_within_limit() {
+        let err = read_bounded_ipc_line(&[0xffu8, 0xfe, b'\n'][..], 16, Duration::from_secs(1))
+            .await
+            .expect_err("UTF-8 inválido dentro do limite deve retornar erro de I/O");
+        match err {
+            BoundedIpcReadError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("esperado BoundedIpcReadError::Io(InvalidData), obtido: {other:?}"),
+        }
+    }
 }
