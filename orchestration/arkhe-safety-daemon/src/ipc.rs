@@ -2523,7 +2523,40 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
     write_ipc_response(&mut writer_half, &response).await
 }
 
+/// Lê uma linha NDJSON de resposta Unix IPC respeitando o limite máximo
+/// [`MAX_SAFETY_IPC_LINE_BYTES`] e o timeout fail-closed [`SAFETY_IPC_READ_TIMEOUT`].
+async fn read_bounded_ipc_response_line(stream: UnixStream) -> Result<String, String> {
+    let mut reader = BufReader::new(stream.take(MAX_SAFETY_IPC_LINE_BYTES as u64 + 1));
+    let mut line = String::new();
+    let read_bytes =
+        match tokio::time::timeout(SAFETY_IPC_READ_TIMEOUT, reader.read_line(&mut line)).await {
+            Ok(Ok(0)) => {
+                return Err(
+                    "FAIL_CLOSED_IPC_EOF: safety daemon closed connection without response"
+                        .to_string(),
+                );
+            }
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => return Err(format!("FAIL_CLOSED_IPC_READ_ERROR: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "FAIL_CLOSED_IPC_READ_TIMEOUT: ipc_read_timeout_exceeded: {}ms",
+                    SAFETY_IPC_READ_TIMEOUT.as_millis()
+                ));
+            }
+        };
+    if read_bytes > MAX_SAFETY_IPC_LINE_BYTES {
+        return Err(format!(
+            "FAIL_CLOSED_PAYLOAD_TOO_LARGE: ipc_response_too_large: max={MAX_SAFETY_IPC_LINE_BYTES}"
+        ));
+    }
+    Ok(line)
+}
+
 /// Client helper to send a command to `arkhe-safety-daemon` over its Unix domain socket.
+///
+/// A leitura da resposta é estritamente fail-closed via [`read_bounded_ipc_response_line`]
+/// (teto de [`MAX_SAFETY_IPC_LINE_BYTES`] bytes e timeout de [`SAFETY_IPC_READ_TIMEOUT`]).
 pub async fn send_ipc_command(
     socket_path: &Path,
     command: &SafetyIpcCommand,
@@ -2538,16 +2571,14 @@ pub async fn send_ipc_command(
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
+    let line = read_bounded_ipc_response_line(stream).await?;
     decode_json_line(&line).map_err(|e| format!("invalid safety response: {e}"))
 }
 
 /// Consulta estruturada de saúde (`{"command":"health"}`) sobre o socket Unix autenticado.
+///
+/// A leitura da resposta é estritamente fail-closed via [`read_bounded_ipc_response_line`]
+/// (teto de [`MAX_SAFETY_IPC_LINE_BYTES`] bytes e timeout de [`SAFETY_IPC_READ_TIMEOUT`]).
 pub async fn send_health_probe(
     socket_path: &Path,
 ) -> Result<arkhe_health::ipc::HealthIpcResponse, String> {
@@ -2561,12 +2592,7 @@ pub async fn send_health_probe(
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
+    let line = read_bounded_ipc_response_line(stream).await?;
     decode_json_line(&line).map_err(|e| format!("invalid safety health response: {e}"))
 }
 
