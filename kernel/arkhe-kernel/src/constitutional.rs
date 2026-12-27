@@ -705,3 +705,23 @@ pub fn strict_constitutional_enforcer() -> ConstitutionalEnforcer {
     enforcer.register(Arc::new(AntiExpansionVerifier));
     enforcer
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inv_arkhe_17_reuses_cached_camada0_anchor_pointer() {
+        let first: &'static Camada0ConstitutionAnchor = load_validated_camada0_anchor()
+            .expect("âncora constitucional Camada 0 embutida deve validar");
+        let second: &'static Camada0ConstitutionAnchor = load_validated_camada0_anchor()
+            .expect("âncora constitucional Camada 0 embutida deve continuar válida");
+
+        assert!(
+            std::ptr::eq(first, second),
+            "load_validated_camada0_anchor deve reutilizar a mesma referência estática em OnceLock"
+        );
+        assert_eq!(first.policy_id, CAMADA0_CONSTITUTION_POLICY_ID);
+        assert_eq!(first.schema, CAMADA0_CONSTITUTION_SCHEMA);
+    }
+}

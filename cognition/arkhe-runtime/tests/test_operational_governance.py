@@ -10516,3 +10516,153 @@ def test_rejects_boolean_non_shadow_authority_token_in_promotion_and_prepare_act
     )
     with pytest.raises(AuthorityTokenError, match="authority_token_revoked"):
         controller.prepare_action(post_estop_req, now=NOW + 30)
+
+
+def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: falha se a validação F0.1 de tipos opcionais ou cache em Camada0ConstitutionAnchor for removida."""
+    import copy
+    import json
+    import os
+
+    from arkhe_runtime.operational_governance import _default_camada0_constitution_path
+
+    canonical_raw = _default_camada0_constitution_path().read_text(encoding="utf-8")
+    canonical_obj = json.loads(canonical_raw)
+
+    # Controle positivo: arquivo canônico e âncora mínima sem opcionais são aceitos.
+    canonical_anchor = Camada0ConstitutionAnchor.from_json(canonical_raw)
+    assert canonical_anchor.policy_id == "arkhe-constitution"
+
+    minimal_obj = {
+        "payload": {
+            "policy_id": canonical_obj["payload"]["policy_id"],
+            "statements": {
+                "schema": canonical_obj["payload"]["statements"]["schema"],
+                "effects": list(canonical_obj["payload"]["statements"]["effects"]),
+                "reserved": list(canonical_obj["payload"]["statements"]["reserved"]),
+            },
+        },
+        "version": 1,
+    }
+    minimal_anchor = Camada0ConstitutionAnchor.from_json(json.dumps(minimal_obj))
+    assert minimal_anchor.version == 1
+
+    # Vetores negativos F0.1 em paridade estrita com RawCamada0ConstitutionFile (gate.rs:368-414).
+    malformed_cases: list[tuple[str, Any]] = [
+        # ceilings.{currency, per_action_minor, daily_minor}
+        (
+            "ceilings_currency_int",
+            lambda obj: obj["payload"]["statements"]["ceilings"].__setitem__("currency", 123),
+        ),
+        (
+            "ceilings_currency_empty",
+            lambda obj: obj["payload"]["statements"]["ceilings"].__setitem__("currency", "   "),
+        ),
+        (
+            "ceilings_currency_missing",
+            lambda obj: obj["payload"]["statements"]["ceilings"].pop("currency"),
+        ),
+        (
+            "ceilings_per_action_negative",
+            lambda obj: obj["payload"]["statements"]["ceilings"].__setitem__(
+                "per_action_minor", -999
+            ),
+        ),
+        (
+            "ceilings_per_action_bool",
+            lambda obj: obj["payload"]["statements"]["ceilings"].__setitem__(
+                "per_action_minor", True
+            ),
+        ),
+        (
+            "ceilings_per_action_missing",
+            lambda obj: obj["payload"]["statements"]["ceilings"].pop("per_action_minor"),
+        ),
+        (
+            "ceilings_daily_str",
+            lambda obj: obj["payload"]["statements"]["ceilings"].__setitem__(
+                "daily_minor", "infinite"
+            ),
+        ),
+        (
+            "ceilings_daily_bool",
+            lambda obj: obj["payload"]["statements"]["ceilings"].__setitem__("daily_minor", False),
+        ),
+        (
+            "ceilings_daily_negative",
+            lambda obj: obj["payload"]["statements"]["ceilings"].__setitem__("daily_minor", -1),
+        ),
+        (
+            "ceilings_daily_missing",
+            lambda obj: obj["payload"]["statements"]["ceilings"].pop("daily_minor"),
+        ),
+        # jurisdictions: list[str]
+        (
+            "jurisdictions_not_list",
+            lambda obj: obj["payload"]["statements"].__setitem__("jurisdictions", "NOT_A_LIST"),
+        ),
+        (
+            "jurisdictions_non_str_item",
+            lambda obj: obj["payload"]["statements"].__setitem__("jurisdictions", ["BR", 123]),
+        ),
+        # max_mandate_seconds: int >= 0 (sem bool)
+        (
+            "max_mandate_seconds_str",
+            lambda obj: obj["payload"]["statements"].__setitem__("max_mandate_seconds", "never"),
+        ),
+        (
+            "max_mandate_seconds_bool",
+            lambda obj: obj["payload"]["statements"].__setitem__("max_mandate_seconds", True),
+        ),
+        (
+            "max_mandate_seconds_negative",
+            lambda obj: obj["payload"]["statements"].__setitem__("max_mandate_seconds", -10),
+        ),
+        # min_version: int >= 1 (sem bool)
+        ("min_version_negative", lambda obj: obj.__setitem__("min_version", -1)),
+        ("min_version_zero", lambda obj: obj.__setitem__("min_version", 0)),
+        ("min_version_bool", lambda obj: obj.__setitem__("min_version", True)),
+        ("min_version_str", lambda obj: obj.__setitem__("min_version", "1")),
+        # issuer / key_id: str
+        ("issuer_not_str", lambda obj: obj.__setitem__("issuer", 42)),
+        ("key_id_not_str", lambda obj: obj.__setitem__("key_id", ["k1"])),
+        # issued_at / expires_at: int >= 0 (sem bool)
+        ("issued_at_str", lambda obj: obj.__setitem__("issued_at", "now")),
+        ("issued_at_bool", lambda obj: obj.__setitem__("issued_at", False)),
+        ("issued_at_negative", lambda obj: obj.__setitem__("issued_at", -1)),
+        ("expires_at_str", lambda obj: obj.__setitem__("expires_at", "bogus")),
+        ("expires_at_bool", lambda obj: obj.__setitem__("expires_at", True)),
+        ("expires_at_negative", lambda obj: obj.__setitem__("expires_at", -5)),
+        # signature: list[int 0..255] (sem bool)
+        ("signature_not_list", lambda obj: obj.__setitem__("signature", "deadbeef")),
+        ("signature_bool_elem", lambda obj: obj.__setitem__("signature", [1, True, 3])),
+        ("signature_negative_byte", lambda obj: obj.__setitem__("signature", [0, -1, 2])),
+        ("signature_overflow_byte", lambda obj: obj.__setitem__("signature", [0, 256, 2])),
+        ("signature_str_elem", lambda obj: obj.__setitem__("signature", [0, "1", 2])),
+    ]
+
+    for case_name, mutator in malformed_cases:
+        candidate = copy.deepcopy(canonical_obj)
+        mutator(candidate)
+        with pytest.raises(ValueError, match="CONSTITUTION-v1.json"):
+            Camada0ConstitutionAnchor.from_json(json.dumps(candidate))
+
+    # Verificação do cache em load_canonical(path) por (resolved_path, st_mtime_ns, st_size).
+    anchor_file = tmp_path / "CONSTITUTION-v1.json"
+    anchor_file.write_text(canonical_raw, encoding="utf-8")
+    loaded_first = Camada0ConstitutionAnchor.load_canonical(anchor_file)
+    loaded_second = Camada0ConstitutionAnchor.load_canonical(anchor_file)
+    assert loaded_first is loaded_second
+
+    # Alterar conteúdo no disco (tamanho + mtime_ns) deve invalidar a entrada em cache.
+    updated_obj = copy.deepcopy(canonical_obj)
+    updated_obj["version"] = 2026
+    anchor_file.write_text(json.dumps(updated_obj, indent=2), encoding="utf-8")
+    current_stat = anchor_file.stat()
+    os.utime(anchor_file, ns=(current_stat.st_atime_ns, current_stat.st_mtime_ns + 1_000_000))
+    loaded_updated = Camada0ConstitutionAnchor.load_canonical(anchor_file)
+    assert loaded_updated is not loaded_first
+    assert loaded_updated.version == 2026
+
