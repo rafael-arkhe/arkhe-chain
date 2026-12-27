@@ -532,56 +532,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.billing-invoice-search {
-  min-height: 34px;
-  min-width: 200px;
-  padding: 0 10px;
-  border: 1px solid var(--arkhe-input-border);
-  border-radius: var(--radius-lg, 8px);
-  background: var(--arkhe-surface-lowest);
-  color: var(--arkhe-on-surface);
-  font-size: 13px;
-}
-
-.billing-invoice-search:focus-visible {
-  outline: 3px solid var(--arkhe-focus-ring);
-  outline-offset: 2px;
-  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
-}
-
-.billing-invoice-id-cell {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  white-space: nowrap;
-}
-
-.billing-invoice-copy-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 28px;
-  min-height: 28px;
-  padding: 4px;
-  border: 1px solid var(--arkhe-input-border);
-  border-radius: var(--radius-md, 6px);
-  background: var(--arkhe-surface-lowest);
-  color: var(--arkhe-text-muted);
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-.billing-invoice-copy-btn:hover:not(:disabled) {
-  background: var(--arkhe-surface-low);
-  color: var(--arkhe-on-surface);
-}
-
-.billing-invoice-copy-btn:focus-visible {
-  outline: 3px solid var(--arkhe-focus-ring);
-  outline-offset: 2px;
-  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
-}
-
 .billing-invoice-actions {
   display: inline-flex;
   align-items: center;

@@ -24,7 +24,13 @@ import {
   type BillingState,
   type User,
 } from '@/lib/types';
-import { CopyButton, LoadingCards, Notice, QueryPanelState } from '@/components/ui';
+import {
+  CopyButton,
+  LoadingCards,
+  Notice,
+  QueryPanelState,
+  SearchFilterField,
+} from '@/components/ui';
 import {
   MAX_BILLING_ALERT_THRESHOLDS,
   aggregateMonthlySeries,
@@ -1380,27 +1386,22 @@ function FaturamentoPageContent() {
                       ))}
                     </select>
                   </div>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <label
-                      htmlFor="billing-invoice-search"
-                      className="billing-cycle-range"
-                    >
-                      Buscar
-                    </label>
-                    <input
-                      id="billing-invoice-search"
-                      type="search"
-                      className="billing-invoice-search"
-                      aria-label="Buscar fatura por ID ou período"
-                      placeholder="ID ou período (ex.: 2026-03)"
-                      value={invoiceSearchQuery}
-                      onChange={e => setInvoiceSearchQuery(e.target.value)}
-                    />
-                  </div>
+                  <SearchFilterField
+                    id="billing-invoice-search"
+                    name="billingInvoiceSearch"
+                    className="api-tokens-search"
+                    ariaLabel="Buscar fatura por ID ou período"
+                    placeholder="ID ou período (ex.: 2026-03)"
+                    clearLabel="Limpar busca"
+                    value={invoiceSearchQuery}
+                    onChange={setInvoiceSearchQuery}
+                    searchIconSize={16}
+                    clearIconSize={15}
+                  />
                   {invoiceFiltersActive ? (
                     <button
                       type="button"
-                      className="billing-alert-add-btn"
+                      className="billing-retry-btn"
                       onClick={handleClearInvoiceFilters}
                     >
                       Limpar filtros
@@ -1470,18 +1471,18 @@ function FaturamentoPageContent() {
                         return (
                           <tr key={inv.id}>
                             <td className="billing-mono">
-                              <span className="billing-invoice-id-cell">
+                              <div className="nonce-id-cell">
                                 <span>{inv.id}</span>
                                 <CopyButton
                                   value={inv.id}
-                                  className="billing-invoice-copy-btn"
-                                  iconSize={13}
-                                  title={`Copiar ID da fatura ${inv.id}`}
                                   ariaLabel={`Copiar ID da fatura ${inv.id}`}
+                                  title={`Copiar ID da fatura ${inv.id}`}
                                   copiedAnnouncement={`ID da fatura ${inv.id} copiado para a área de transferência.`}
-                                  failedAnnouncement="Não foi possível copiar o ID da fatura."
+                                  failedAnnouncement={`Não foi possível copiar o ID da fatura ${inv.id}.`}
+                                  className="nonce-copy-btn"
+                                  iconSize={14}
                                 />
-                              </span>
+                              </div>
                             </td>
                             <td>{formatPeriodLabel(inv.period)}</td>
                             <td>

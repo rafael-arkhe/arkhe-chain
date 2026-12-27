@@ -250,10 +250,6 @@ export interface InvoiceFilterCriteria {
   query: string;
 }
 
-export function hasActiveInvoiceFilters(criteria: InvoiceFilterCriteria): boolean {
-  return criteria.status !== 'all' || criteria.query.trim().length > 0;
-}
-
 export interface BillingInvoiceRecord {
   id: string;
   period: string;
@@ -307,6 +303,10 @@ function sanitizeCsvCell(value: string | number | null | undefined): string {
     return `"${neutralized.replaceAll('"', '""')}"`;
   }
   return neutralized;
+}
+
+export function hasActiveInvoiceFilters(criteria: InvoiceFilterCriteria): boolean {
+  return criteria.status !== 'all' || criteria.query.trim().length > 0;
 }
 
 export function filterInvoices<
