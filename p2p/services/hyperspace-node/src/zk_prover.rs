@@ -439,37 +439,91 @@ pub fn spawn_settlement_proof_backend_task(
 }
 
 #[cfg(test)]
+pub(crate) struct PreflightBackedRisc0SettlementBackend {
+    prover: EmbeddedZkvmProver,
+    selector: [u8; 4],
+}
+
+#[cfg(test)]
+impl PreflightBackedRisc0SettlementBackend {
+    pub(crate) fn new(selector: [u8; 4]) -> Self {
+        Self {
+            prover: EmbeddedZkvmProver::new(ProverConfig::local()).expect("local prover"),
+            selector,
+        }
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl SettlementProofBackend for PreflightBackedRisc0SettlementBackend {
+    fn image_id(&self) -> [u8; 32] {
+        arkhe_zkvm_prover::PINNED_GUEST_IMAGE_ID
+    }
+
+    async fn prove_settlement_batch(
+        &self,
+        batch: SettlementBatchInput,
+    ) -> Result<ProofOutput, ProverError> {
+        let public_values =
+            self.prover
+                .preflight(&arkhe_zkvm_prover::GuestRequest::SettlementBatch(
+                    batch.clone(),
+                ))?;
+        let pv = arkhe_zkvm_prover::SettlementPublicValues::abi_decode(&public_values)?;
+        if pv.header.workload_id != arkhe_zkvm_prover::SETTLEMENT_WORKLOAD_ID
+            || pv.header.abi_version != arkhe_zkvm_prover::ZKVM_JOURNAL_ABI_VERSION
+            || pv.chain_id != batch.chain_id
+            || pv.verifying_contract != batch.verifying_contract
+            || pv.channel_id != batch.channel_id
+            || pv.sender_pubkey_hash != batch.expected_sender_pubkey_hash
+            || pv.cumulative_amount > batch.max_deposit
+        {
+            return Err(ProverError::JournalMismatch);
+        }
+        let raw_seal = vec![0x55u8; RISC0_RAW_GROTH16_PROOF_LEN];
+        let proof_bytes = arkhe_zkvm_prover::encode_canonical_risc0_seal(self.selector, &raw_seal);
+        let journal_digest = arkhe_zkvm_prover::sha256_bytes(&public_values);
+        Ok(ProofOutput {
+            image_id: self.image_id(),
+            public_values,
+            proof_bytes,
+            raw_seal,
+            journal_digest,
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consensus::MysticetiConsensusEngine;
     use arkhe_crypto::MlDsa65KeyPair;
     use arkhe_hyperspace_sdk::PaymentChannel;
-    use arkhe_zkvm_prover::{encode_canonical_risc0_seal, sha256_bytes, PINNED_GUEST_IMAGE_ID};
+    use arkhe_zkvm_prover::{
+        encode_canonical_risc0_seal, sha256_bytes, GuestRequest, SettlementPublicValues,
+        PINNED_GUEST_IMAGE_ID, SETTLEMENT_WORKLOAD_ID, ZKVM_JOURNAL_ABI_VERSION,
+    };
+    use std::time::Duration;
 
-    struct StubRisc0Backend {
-        selector: [u8; 4],
+    struct BlockingSettlementBackend {
+        gate: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait]
-    impl SettlementProofBackend for StubRisc0Backend {
+    impl SettlementProofBackend for BlockingSettlementBackend {
         fn image_id(&self) -> [u8; 32] {
             PINNED_GUEST_IMAGE_ID
         }
 
         async fn prove_settlement_batch(
             &self,
-            _batch: SettlementBatchInput,
+            batch: SettlementBatchInput,
         ) -> Result<ProofOutput, ProverError> {
-            let raw_seal = vec![0x55u8; RISC0_RAW_GROTH16_PROOF_LEN];
-            let proof_bytes = encode_canonical_risc0_seal(self.selector, &raw_seal);
-            let public_values = vec![0x11u8; 256];
-            let journal_digest = sha256_bytes(&public_values);
-            Ok(ProofOutput {
-                image_id: self.image_id(),
-                public_values,
-                proof_bytes,
-                raw_seal,
-                journal_digest,
-            })
+            self.gate.notified().await;
+            PreflightBackedRisc0SettlementBackend::new(RISC0_GROTH16_SELECTOR)
+                .prove_settlement_batch(batch)
+                .await
         }
     }
 
@@ -487,9 +541,9 @@ mod tests {
         let voucher = chan.stream_payment(250, &kp).expect("voucher");
         let batch = settlement_batch_from_sdk(1_000, &[voucher]).expect("batch");
 
-        let backend: Arc<dyn SettlementProofBackend> = Arc::new(StubRisc0Backend {
-            selector: RISC0_GROTH16_SELECTOR,
-        });
+        let backend: Arc<dyn SettlementProofBackend> = Arc::new(
+            PreflightBackedRisc0SettlementBackend::new(RISC0_GROTH16_SELECTOR),
+        );
         assert_eq!(backend.image_id(), PINNED_GUEST_IMAGE_ID);
 
         let proof = spawn_settlement_proof_backend_task(backend, batch)
@@ -498,6 +552,127 @@ mod tests {
             .expect("canonical 260-byte RISC Zero proof must succeed");
         assert_eq!(proof.proof_bytes.len(), RISC0_CANONICAL_SEAL_LEN);
         assert_eq!(&proof.proof_bytes[..4], &[0xe7, 0x1e, 0x66, 0x20]);
+        assert_eq!(proof.journal_digest, sha256_bytes(&proof.public_values));
+    }
+
+    #[tokio::test]
+    async fn settlement_proof_preflight_matches_payment_channel_abi() {
+        let kp = MlDsa65KeyPair::generate();
+        let chain_id = 421_614u64;
+        let verifying_contract = [0x42u8; 20];
+        let max_deposit = 1_000u64;
+        let mut chan = PaymentChannel::new_with_domain(
+            "alice".into(),
+            kp.public.clone(),
+            "bob".into(),
+            max_deposit,
+            chain_id,
+            verifying_contract,
+        );
+        let v1 = chan.stream_payment(250, &kp).expect("voucher 1");
+        let v2 = chan.stream_payment(300, &kp).expect("voucher 2");
+        let expected_channel_id = *v1.channel_id.as_bytes();
+        let expected_sender_pubkey_hash = hash_blake3(&kp.public.key_bytes);
+
+        let batch =
+            settlement_batch_from_sdk(max_deposit, &[v1.clone(), v2.clone()]).expect("batch");
+
+        let backend: Arc<dyn SettlementProofBackend> = Arc::new(
+            PreflightBackedRisc0SettlementBackend::new(RISC0_GROTH16_SELECTOR),
+        );
+        let proof = spawn_settlement_proof_backend_task(Arc::clone(&backend), batch.clone())
+            .await
+            .expect("join")
+            .expect("preflight de liquidação deve passar");
+
+        // Deve falhar imediatamente se algum stub retornar `vec![0x11; 256]` ou divergir do ABI.
+        assert_eq!(
+            proof.public_values.len(),
+            SettlementPublicValues::ABI_ENCODED_LEN
+        );
+        assert_ne!(proof.public_values, vec![0x11u8; 256]);
+        let decoded = SettlementPublicValues::abi_decode(&proof.public_values)
+            .expect("public_values deve decodificar como PaymentChannel.SettlementPublicValues");
+        assert_eq!(decoded.header.workload_id, SETTLEMENT_WORKLOAD_ID);
+        assert_eq!(decoded.header.abi_version, ZKVM_JOURNAL_ABI_VERSION);
+        assert_eq!(decoded.chain_id, chain_id);
+        assert_eq!(decoded.verifying_contract, verifying_contract);
+        assert_eq!(decoded.channel_id, expected_channel_id);
+        assert_eq!(decoded.sender_pubkey_hash, expected_sender_pubkey_hash);
+        assert_eq!(decoded.cumulative_amount, 550);
+        assert_eq!(decoded.nonce, 2);
+
+        // Verifica alinhamento direto com contracts/p2p/PaymentChannel.sol.
+        let payment_channel_sol = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../contracts/p2p/PaymentChannel.sol"
+        ))
+        .expect("contracts/p2p/PaymentChannel.sol deve existir");
+        assert!(payment_channel_sol.contains("struct SettlementPublicValues"));
+        assert!(payment_channel_sol.contains(&hex::encode(SETTLEMENT_WORKLOAD_ID)));
+
+        // Regressão fail-closed: assinatura ML-DSA-65 adulterada deve falhar no preflight.
+        let mut tampered = batch.clone();
+        tampered.vouchers[0].signature[0] ^= 0xff;
+        let err = EmbeddedZkvmProver::new(ProverConfig::local())
+            .expect("prover")
+            .preflight(&GuestRequest::SettlementBatch(tampered))
+            .expect_err("assinatura ML-DSA-65 adulterada deve ser rejeitada");
+        assert!(matches!(err, ProverError::PreflightFailed(_)));
+
+        // Integração com MysticetiConsensusEngine::close_payment_settlement_batch e fila O(1).
+        let dispatcher =
+            Arc::new(SettlementProofDispatcher::with_capacity(backend, 4).expect("disp"));
+        let engine = MysticetiConsensusEngine::new("hyperspace-zk-test".into())
+            .with_settlement_proof_dispatcher(Some(Arc::clone(&dispatcher)));
+        let dispatched = engine
+            .close_payment_settlement_batch(max_deposit, &[v1.clone(), v2.clone()])
+            .expect("fechamento de lote deve enfileirar prova");
+        assert!(dispatched);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while dispatcher.metrics_snapshot().proved < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "worker zkVM de liquidação não concluiu prova a tempo: {:?}",
+                dispatcher.metrics_snapshot()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snap = dispatcher.metrics_snapshot();
+        assert_eq!(snap.enqueued, 1);
+        assert_eq!(snap.proved, 1);
+        assert_eq!(snap.dropped_backpressure, 0);
+
+        // Backpressure O(1): fila de capacidade 1 bloqueada deve retornar QueueFull sem bloquear.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let blocking = Arc::new(
+            SettlementProofDispatcher::with_capacity(
+                Arc::new(BlockingSettlementBackend {
+                    gate: Arc::clone(&gate),
+                }),
+                1,
+            )
+            .expect("blocking dispatcher"),
+        );
+        // Envia itens até saturar (1 em processamento + 1 na fila -> próximo retorna QueueFull).
+        let mut saw_queue_full = false;
+        for _ in 0..8 {
+            match blocking.try_enqueue_settlement_batch(batch.clone()) {
+                Ok(()) => {}
+                Err(ProverDispatchError::QueueFull { capacity: 1 }) => {
+                    saw_queue_full = true;
+                    break;
+                }
+                Err(other) => panic!("erro inesperado de backpressure: {other:?}"),
+            }
+        }
+        assert!(
+            saw_queue_full,
+            "fila limitada de capacidade 1 deve retornar QueueFull"
+        );
+        assert!(blocking.metrics_snapshot().dropped_backpressure >= 1);
+        gate.notify_waiters();
     }
 
     #[tokio::test]
@@ -515,9 +690,10 @@ mod tests {
         let batch = settlement_batch_from_sdk(1_000, &[voucher]).expect("batch");
 
         // Seletor legado SP1 v5 (`0xa4594c59`) deve ser rejeitado fail-closed.
-        let legacy_backend: Arc<dyn SettlementProofBackend> = Arc::new(StubRisc0Backend {
-            selector: [0xa4, 0x59, 0x4c, 0x59],
-        });
+        let legacy_backend: Arc<dyn SettlementProofBackend> =
+            Arc::new(PreflightBackedRisc0SettlementBackend::new([
+                0xa4, 0x59, 0x4c, 0x59,
+            ]));
         let err = spawn_settlement_proof_backend_task(legacy_backend, batch)
             .await
             .expect("join")

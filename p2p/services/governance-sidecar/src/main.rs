@@ -516,29 +516,29 @@ async fn main() {
         }
     };
     #[cfg(feature = "risc0-prover")]
-    let _risc0_prover_dispatcher =
-        match governance_sidecar::zk_prover::BftQuorumProofDispatcher::try_from_env() {
-            Ok(Some(dispatcher)) => {
-                tracing::info!(
-                    service = "governance-sidecar",
-                    image_id = %hex::encode(dispatcher.image_id()),
-                    evm_chain_id = dispatcher.evm_chain_id(),
-                    governance_contract = %format!("0x{}", hex::encode(dispatcher.governance_contract())),
-                    "Despachante RISC Zero 3.1.0 Groth16 de quórum BFT inicializado"
-                );
-                Some(dispatcher)
-            }
-            Ok(None) => None,
-            Err(err) => {
-                tracing::error!(
-                    service = "governance-sidecar",
-                    error = %err,
-                    "Falha ao inicializar despachante RISC Zero Groth16 no governance-sidecar"
-                );
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
+    let engine = match governance_sidecar::zk_prover::BftQuorumProofDispatcher::try_from_env() {
+        Ok(Some(dispatcher)) => {
+            tracing::info!(
+                service = "governance-sidecar",
+                image_id = %hex::encode(dispatcher.image_id()),
+                evm_chain_id = dispatcher.evm_chain_id(),
+                governance_contract = %format!("0x{}", hex::encode(dispatcher.governance_contract())),
+                queue_capacity = dispatcher.queue_capacity(),
+                "Despachante RISC Zero 3.1.0 Groth16 de quórum BFT conectado ao GovernanceEngine"
+            );
+            engine.with_bft_proof_dispatcher(Some(std::sync::Arc::new(dispatcher)))
+        }
+        Ok(None) => engine,
+        Err(err) => {
+            tracing::error!(
+                service = "governance-sidecar",
+                error = %err,
+                "Falha ao inicializar despachante RISC Zero Groth16 no governance-sidecar"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
 
     let (bound_metrics_addr, metrics_task) =
         match arkhe_observability::spawn_metrics_http_server(metrics_addr, "governance-sidecar")

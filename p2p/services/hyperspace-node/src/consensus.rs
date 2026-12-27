@@ -1206,6 +1206,24 @@ impl MysticetiConsensusEngine {
         self.settlement_proof_dispatcher.as_ref()
     }
 
+    /// Fecha um lote de pagamentos `StreamingSettlement` e despacha a prova RISC Zero 3.1.0
+    /// em tempo O(1) via fila limitada quando o despachante está configurado.
+    ///
+    /// Retorna `Ok(true)` quando enfileirado, `Ok(false)` quando o provador RISC Zero não está
+    /// habilitado, ou `Err(ProverDispatchError)` em entrada inválida ou backpressure (`QueueFull`).
+    #[cfg(feature = "risc0-prover")]
+    pub fn close_payment_settlement_batch(
+        &self,
+        max_deposit: u64,
+        vouchers: &[arkhe_hyperspace_sdk::payment::StreamingSettlement],
+    ) -> Result<bool, crate::zk_prover::ProverDispatchError> {
+        let Some(dispatcher) = &self.settlement_proof_dispatcher else {
+            return Ok(false);
+        };
+        dispatcher.try_enqueue_sdk_vouchers(max_deposit, vouchers)?;
+        Ok(true)
+    }
+
     pub fn with_signing_key(
         node_id: String,
         signing_key: SigningKey,

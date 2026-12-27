@@ -651,58 +651,61 @@ pub fn spawn_inference_claim_backend_task(
     })
 }
 
+/// Backend de teste respaldado pelo `EmbeddedZkvmProver::preflight` real: executa a
+/// verificação determinística completa do guest (`arkhe-zkvm-guest`) sobre `input` e
+/// compromete o journal ABI real (320 bytes), rejeitando qualquer assinatura ou hash inválido.
+#[cfg(test)]
+pub(crate) struct PreflightBackedRisc0Backend {
+    prover: EmbeddedZkvmProver,
+    selector: [u8; 4],
+}
+
+#[cfg(test)]
+impl PreflightBackedRisc0Backend {
+    pub(crate) fn new(selector: [u8; 4]) -> Self {
+        Self {
+            prover: EmbeddedZkvmProver::new(ProverConfig::local()).expect("local prover"),
+            selector,
+        }
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl InferenceProofBackend for PreflightBackedRisc0Backend {
+    fn image_id(&self) -> [u8; 32] {
+        arkhe_zkvm_prover::PINNED_GUEST_IMAGE_ID
+    }
+
+    async fn prove_inference_claim(
+        &self,
+        input: InferenceClaimInput,
+    ) -> Result<ProofOutput, ProverError> {
+        let public_values = self
+            .prover
+            .preflight(&arkhe_zkvm_prover::GuestRequest::InferenceClaim(input))?;
+        let raw_seal = vec![0x77u8; RISC0_RAW_GROTH16_PROOF_LEN];
+        let proof_bytes = arkhe_zkvm_prover::encode_canonical_risc0_seal(self.selector, &raw_seal);
+        let journal_digest = arkhe_zkvm_prover::sha256_bytes(&public_values);
+        Ok(ProofOutput {
+            image_id: self.image_id(),
+            public_values,
+            proof_bytes,
+            raw_seal,
+            journal_digest,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use arkhe_afir::AfirSigner;
     use arkhe_crypto::MlDsa65KeyPair;
     use arkhe_zkvm_prover::{
-        encode_canonical_risc0_seal, sha256_bytes, GuestRequest, InferencePublicValues,
+        encode_canonical_risc0_seal, GuestRequest, InferencePublicValues,
         INFERENCE_CLAIM_WORKLOAD_ID, PINNED_GUEST_IMAGE_ID, ZKVM_JOURNAL_ABI_VERSION,
     };
-
-    /// Backend de teste respaldado pelo `EmbeddedZkvmProver::preflight` real: executa a
-    /// verificação determinística completa do guest (`arkhe-zkvm-guest`) sobre `input` e
-    /// compromete o journal ABI real (320 bytes), rejeitando qualquer assinatura ou hash inválido.
-    struct PreflightBackedRisc0Backend {
-        prover: EmbeddedZkvmProver,
-        selector: [u8; 4],
-    }
-
-    impl PreflightBackedRisc0Backend {
-        fn new(selector: [u8; 4]) -> Self {
-            Self {
-                prover: EmbeddedZkvmProver::new(ProverConfig::local()).expect("local prover"),
-                selector,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl InferenceProofBackend for PreflightBackedRisc0Backend {
-        fn image_id(&self) -> [u8; 32] {
-            PINNED_GUEST_IMAGE_ID
-        }
-
-        async fn prove_inference_claim(
-            &self,
-            input: InferenceClaimInput,
-        ) -> Result<ProofOutput, ProverError> {
-            let public_values = self
-                .prover
-                .preflight(&GuestRequest::InferenceClaim(input))?;
-            let raw_seal = vec![0x77u8; RISC0_RAW_GROTH16_PROOF_LEN];
-            let proof_bytes = encode_canonical_risc0_seal(self.selector, &raw_seal);
-            let journal_digest = sha256_bytes(&public_values);
-            Ok(ProofOutput {
-                image_id: self.image_id(),
-                public_values,
-                proof_bytes,
-                raw_seal,
-                journal_digest,
-            })
-        }
-    }
 
     fn sample_routed_inference_envelope() -> RoutedInferenceEnvelope {
         let signer = AfirSigner::new(MlDsa65KeyPair::generate());

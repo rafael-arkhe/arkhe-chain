@@ -640,6 +640,46 @@ pub fn spawn_bft_quorum_backend_task(
 }
 
 #[cfg(test)]
+pub(crate) struct PreflightBackedRisc0BftBackend {
+    selector: [u8; 4],
+    prover: EmbeddedZkvmProver,
+}
+
+#[cfg(test)]
+impl PreflightBackedRisc0BftBackend {
+    pub(crate) fn new(selector: [u8; 4]) -> Self {
+        Self {
+            selector,
+            prover: EmbeddedZkvmProver::new(ProverConfig::local()).expect("prover"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl BftQuorumProofBackend for PreflightBackedRisc0BftBackend {
+    fn image_id(&self) -> [u8; 32] {
+        arkhe_zkvm_prover::PINNED_GUEST_IMAGE_ID
+    }
+
+    async fn prove_bft_quorum(&self, input: BftQuorumInput) -> Result<ProofOutput, ProverError> {
+        let public_values = self
+            .prover
+            .preflight(&arkhe_zkvm_prover::GuestRequest::BftQuorum(input))?;
+        let raw_seal = vec![0x66u8; RISC0_RAW_GROTH16_PROOF_LEN];
+        let proof_bytes = arkhe_zkvm_prover::encode_canonical_risc0_seal(self.selector, &raw_seal);
+        let journal_digest = arkhe_zkvm_prover::sha256_bytes(&public_values);
+        Ok(ProofOutput {
+            image_id: self.image_id(),
+            public_values,
+            proof_bytes,
+            raw_seal,
+            journal_digest,
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
@@ -654,7 +694,7 @@ mod tests {
         SelfImprovementProposal, DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
     };
     use arkhe_zkvm_prover::{
-        encode_canonical_risc0_seal, sha256_bytes, GuestError, GuestJournalHeader, GuestRequest,
+        encode_canonical_risc0_seal, GuestError, GuestJournalHeader, GuestRequest,
         BFT_QUORUM_WORKLOAD_ID, PINNED_GUEST_IMAGE_ID, ZKVM_JOURNAL_ABI_VERSION,
     };
     use ed25519_dalek::SigningKey;
@@ -666,44 +706,6 @@ mod tests {
         0x90, 0x68, 0x4b, 0xb5, 0xb2, 0xca, 0x5f, 0x85, 0x9a, 0xb0, 0xf0, 0xb7, 0x04, 0x07, 0x58,
         0x71, 0xaa,
     ];
-
-    struct PreflightBackedRisc0BftBackend {
-        selector: [u8; 4],
-        prover: EmbeddedZkvmProver,
-    }
-
-    impl PreflightBackedRisc0BftBackend {
-        fn new(selector: [u8; 4]) -> Self {
-            Self {
-                selector,
-                prover: EmbeddedZkvmProver::new(ProverConfig::local()).expect("prover"),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl BftQuorumProofBackend for PreflightBackedRisc0BftBackend {
-        fn image_id(&self) -> [u8; 32] {
-            PINNED_GUEST_IMAGE_ID
-        }
-
-        async fn prove_bft_quorum(
-            &self,
-            input: BftQuorumInput,
-        ) -> Result<ProofOutput, ProverError> {
-            let public_values = self.prover.preflight(&GuestRequest::BftQuorum(input))?;
-            let raw_seal = vec![0x66u8; RISC0_RAW_GROTH16_PROOF_LEN];
-            let proof_bytes = encode_canonical_risc0_seal(self.selector, &raw_seal);
-            let journal_digest = sha256_bytes(&public_values);
-            Ok(ProofOutput {
-                image_id: self.image_id(),
-                public_values,
-                proof_bytes,
-                raw_seal,
-                journal_digest,
-            })
-        }
-    }
 
     /// Constrói um `ValidatorSet` real com 4 chaves Ed25519, emite 3 votos via `BftVote::new_signed`
     /// e sela um `QuorumCertificate` real por meio do `arkhe-openclaw::L4GovernancePipeline`.
