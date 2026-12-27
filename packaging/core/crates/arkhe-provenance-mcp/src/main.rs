@@ -5,7 +5,7 @@ use arkhe_provenance_mcp::{
     TenantRosters,
 };
 use clap::{Parser, Subcommand};
-use cli_verify::{VerifyArgs, VerifyZkAgentArgs};
+use cli_verify::{run_verify, run_verify_zkagent, VerifyArgs, VerifyZkAgentArgs};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -43,8 +43,8 @@ enum Command {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
-        Command::Verify(args) => cli_verify::run_verify(*args)?,
-        Command::VerifyZkAgent(args) => cli_verify::run_verify_zkagent(*args)?,
+        Command::Verify(args) => run_verify(*args)?,
+        Command::VerifyZkAgent(args) => run_verify_zkagent(*args)?,
         Command::Serve { bind } => {
             let telemetry = arkhe_platform::telemetry::init(
                 "arkhe-provenance-mcp",

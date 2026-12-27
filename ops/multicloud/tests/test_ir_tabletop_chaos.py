@@ -3622,5 +3622,158 @@ def test_verify_forensic_bundle_rejects_unknown_keys_f01() -> None:
         _restore_originals()
 
 
+def test_verify_forensic_bundle_reconciles_additional_target_tripwire_and_nested_f01() -> None:
+    """Reconcilia tripwire em additional_targets[] e aplica schema fechado F0.1 em target/containment_actions[]."""
+    assert ir.TRIPWIRE_MISMATCH_CODE == "TRIPWIRE_MISMATCH"
+    assert isinstance(ir.QUARANTINE_TARGET_ALLOWED_KEYS, frozenset)
+    assert isinstance(ir.QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS, frozenset)
+
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    indicator_rule = soc_rules["ArkheSocIndicatorRemovalDetected"]
+    shell_rule = soc_rules["ArkheSocFalcoShellInContainer"]
+
+    multi_webhook: dict[str, Any] = {
+        "receiver": "arkhe-soc-ir-webhook",
+        "status": "firing",
+        "alerts": [
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": indicator_rule["alertname"],
+                    "severity": "critical",
+                    "category": indicator_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-nested-primary-1",
+                    "tripwire": "TW5",
+                },
+                "annotations": {"summary": "alvo primario L5"},
+                "startsAt": "2026-12-27T15:00:00Z",
+            },
+            {
+                "status": "firing",
+                "labels": {
+                    "alertname": shell_rule["alertname"],
+                    "severity": "critical",
+                    "category": shell_rule["category"],
+                    "k8s_ns_name": "arkhe-prod",
+                    "k8s_pod_name": "pod-nested-secondary-2",
+                    "tripwire": "TW4",
+                },
+                "annotations": {"summary": "alvo secundario TW4"},
+                "startsAt": "2026-12-27T15:00:05Z",
+            },
+        ],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-tripwire-nested-f01-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            multi_webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-27T15:00:00Z",
+            contained_at="2026-12-27T15:00:25Z",
+        )
+        assert baseline.ok, f"Baseline falhou: {baseline.findings}"
+
+        originals = {
+            name: (bundle_dir / name).read_text(encoding="utf-8")
+            for name in (
+                "incident-metadata.json",
+                "quarantine-plan.json",
+                ir.SHA256SUMS_FILENAME,
+            )
+        }
+
+        def _restore_originals() -> None:
+            for name, content in originals.items():
+                (bundle_dir / name).write_text(content, encoding="utf-8")
+
+        def _rewrite_and_rehash(filename: str, doc: dict[str, Any]) -> None:
+            (bundle_dir / filename).write_text(
+                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        # 1. Omissão de tripwire em additional_targets[0] deve falhar com TRIPWIRE_MISMATCH
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        assert plan_doc["additional_targets"][0]["tripwire"] == "TW4"
+        plan_doc["additional_targets"][0].pop("tripwire")
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Omissão de tripwire em additional_targets[0] deveria falhar."
+        assert ir.TRIPWIRE_MISMATCH_CODE in {f.code for f in res.findings}, (
+            f"Esperado {ir.TRIPWIRE_MISMATCH_CODE} ao omitir tripwire; obtido {[f.code for f in res.findings]}."
+        )
+        _restore_originals()
+
+        # 2. Divergência de tripwire em additional_targets[0] (TW1 vs TW4) deve falhar com TRIPWIRE_MISMATCH
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["additional_targets"][0]["tripwire"] = "TW1"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Divergência de tripwire em additional_targets[0] deveria falhar."
+        assert ir.TRIPWIRE_MISMATCH_CODE in {f.code for f in res.findings}, (
+            f"Esperado {ir.TRIPWIRE_MISMATCH_CODE} ao divergir tripwire; obtido {[f.code for f in res.findings]}."
+        )
+        _restore_originals()
+
+        # 3. Injeção de tripwire em additional_targets[0] quando ausente em additional_alerts[0] deve falhar
+        meta_doc = json.loads(originals["incident-metadata.json"])
+        meta_doc["additional_alerts"][0].pop("tripwire")
+        _rewrite_and_rehash("incident-metadata.json", meta_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Injeção de tripwire em additional_targets[0] deveria falhar."
+        assert ir.TRIPWIRE_MISMATCH_CODE in {f.code for f in res.findings}, (
+            f"Esperado {ir.TRIPWIRE_MISMATCH_CODE} ao injetar tripwire; obtido {[f.code for f in res.findings]}."
+        )
+        _restore_originals()
+
+        # 4. Chave desconhecida em target do alvo primário -> FORENSIC_UNKNOWN_FIELD
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["target"]["rogue_primary_target_key"] = "inject"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Chave desconhecida em target primário deveria falhar."
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 5. Chave desconhecida em containment_actions[0] do alvo primário -> FORENSIC_UNKNOWN_FIELD
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["containment_actions"][0]["rogue_primary_action_key"] = "inject"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Chave desconhecida em containment_actions[0] primário deveria falhar."
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 6. Chave desconhecida em additional_targets[0].target -> FORENSIC_UNKNOWN_FIELD
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["additional_targets"][0]["target"]["rogue_secondary_target_key"] = "inject"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, "Chave desconhecida em additional_targets[0].target deveria falhar."
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+        # 7. Chave desconhecida em additional_targets[0].containment_actions[0] -> FORENSIC_UNKNOWN_FIELD
+        plan_doc = json.loads(originals["quarantine-plan.json"])
+        plan_doc["additional_targets"][0]["containment_actions"][0][
+            "rogue_secondary_action_key"
+        ] = "inject"
+        _rewrite_and_rehash("quarantine-plan.json", plan_doc)
+        res = ir.verify_forensic_bundle(bundle_dir)
+        assert not res.ok, (
+            "Chave desconhecida em additional_targets[0].containment_actions[0] deveria falhar."
+        )
+        assert ir.FORENSIC_UNKNOWN_FIELD_CODE in {f.code for f in res.findings}
+        _restore_originals()
+
+
 if __name__ == "__main__":
     unittest.main()

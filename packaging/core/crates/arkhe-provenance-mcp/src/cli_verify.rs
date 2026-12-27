@@ -1,5 +1,4 @@
-//! Interface e execução dos subcomandos CLI de verificação offline
-//! (`verify` e `verify-zkagent`) de `arkhe-provenance-mcp`.
+//! Subcomandos CLI de verificação offline (`verify` e `verify-zkagent`).
 
 use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
@@ -9,7 +8,7 @@ use arkhe_provenance_mcp::{
     ZkAgentVerifyRequest, ZkAgentWireVerifyRequest, ZKAGENT_ENVELOPE_MAX_BYTES,
 };
 use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub(crate) struct VerifyArgs {
@@ -61,6 +60,24 @@ pub(crate) struct VerifyArgs {
     /// (objeto JSON inline ou caminho para arquivo JSON).
     #[arg(long, value_name = "JSON")]
     pub(crate) workload_identity: Option<String>,
+}
+
+pub(crate) fn parse_workload_identity(
+    raw: Option<String>,
+) -> anyhow::Result<Option<WorkloadIdentity>> {
+    match raw {
+        Some(value) => {
+            let trimmed = value.trim();
+            let wi: WorkloadIdentity = if trimmed.starts_with('{') {
+                serde_json::from_str(trimmed)
+                    .map_err(|err| anyhow::anyhow!("workload_identity JSON inválido: {err}"))?
+            } else {
+                read_json(std::path::Path::new(trimmed))?
+            };
+            Ok(Some(wi))
+        }
+        None => Ok(None),
+    }
 }
 
 #[derive(clap::Args)]
@@ -122,25 +139,7 @@ pub(crate) struct VerifyZkAgentArgs {
     pub(crate) workload_identity: Option<String>,
 }
 
-pub(crate) fn parse_workload_identity(
-    raw: Option<String>,
-) -> anyhow::Result<Option<WorkloadIdentity>> {
-    match raw {
-        Some(value) => {
-            let trimmed = value.trim();
-            let wi: WorkloadIdentity = if trimmed.starts_with('{') {
-                serde_json::from_str(trimmed)
-                    .map_err(|err| anyhow::anyhow!("workload_identity JSON inválido: {err}"))?
-            } else {
-                read_json(Path::new(trimmed))?
-            };
-            Ok(Some(wi))
-        }
-        None => Ok(None),
-    }
-}
-
-fn read_zkagent_file_bounded(path: &Path) -> anyhow::Result<Vec<u8>> {
+fn read_zkagent_file_bounded(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
 
     let file = std::fs::File::open(path)?;
@@ -228,7 +227,7 @@ pub(crate) fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
         workload_identity,
     });
     println!("{}", serde_json::to_string_pretty(&verdict)?);
-    std::process::exit(verdict.exit_code())
+    std::process::exit(verdict.exit_code());
 }
 
 pub(crate) fn run_verify_zkagent(args: VerifyZkAgentArgs) -> anyhow::Result<()> {
@@ -332,5 +331,5 @@ pub(crate) fn run_verify_zkagent(args: VerifyZkAgentArgs) -> anyhow::Result<()> 
         Err(reason) => fail_closed_parse_verdict(reason),
     };
     println!("{}", serde_json::to_string_pretty(&verdict)?);
-    std::process::exit(verdict.exit_code())
+    std::process::exit(verdict.exit_code());
 }

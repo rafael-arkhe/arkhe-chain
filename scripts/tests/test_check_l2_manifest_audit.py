@@ -364,6 +364,145 @@ class L2ManifestSchemaAndAuditTests(unittest.TestCase):
         self.assertIn(l2a.ERR_NON_PASSIVE_REGISTRY, codes)
         self.assertIn(l2a.ERR_NEGATIVE_BENCHMARK_MISSING, codes)
 
+    def test_audit_file_rejects_duplicate_json_keys_fail_closed(self) -> None:
+        base_json = json.dumps(_make_manifest())
+        dup_expr_json = base_json.replace(
+            '"expressivity_class": "NC1"',
+            '"expressivity_class": "TC0", "expressivity_class": "NC1"',
+            1,
+        )
+        dup_claims_json = base_json.replace(
+            '"claims_solves": true',
+            '"claims_solves": false, "claims_solves": true',
+            1,
+        )
+        dup_nfc_json = (
+            '{"e\\u0301": 1, "\\u00e9": 2, "schema_version": "arkhe.l2.model-manifest.v1"}'
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            for name, raw_payload in (
+                ("dup-expr.json", dup_expr_json),
+                ("dup-claims.json", dup_claims_json),
+                ("dup-nfc.json", dup_nfc_json),
+            ):
+                manifest_path = Path(td) / name
+                manifest_path.write_text(raw_payload, encoding="utf-8")
+                rep = l2a.audit_l2_manifest_file(manifest_path, root=Path(td))
+                self.assertFalse(rep.passed, msg=f"{name} deveria falhar em modo fail-closed")
+                self.assertTrue(
+                    any(v.code == l2a.ERR_INVALID_JSON for v in rep.violations),
+                    msg=f"{name} deveria emitir {l2a.ERR_INVALID_JSON}, obtido {rep.violations}",
+                )
+
+            # Schema com chave duplicada também deve falhar fechado via validate_schema_contract
+            schema_root = Path(td) / "schema_root"
+            schema_file = schema_root / l2a.L2_MANIFEST_SCHEMA_REL
+            schema_file.parent.mkdir(parents=True, exist_ok=True)
+            schema_file.write_text(
+                '{"type": "object", "type": "object", "properties": {}, "required": []}',
+                encoding="utf-8",
+            )
+            schema_violations = l2a.validate_schema_contract(schema_root)
+            self.assertTrue(
+                any(v.code == l2a.ERR_SCHEMA_INVALID for v in schema_violations),
+                msg=f"Schema duplicado deveria emitir {l2a.ERR_SCHEMA_INVALID}, obtido {schema_violations}",
+            )
+
+    def test_audit_file_rejects_non_finite_json_constants(self) -> None:
+        base_json = json.dumps(_make_manifest())
+        payloads = (
+            (
+                "nan-claimed.json",
+                base_json.replace('"claimed_accuracy": 1.0', '"claimed_accuracy": NaN', 1),
+            ),
+            (
+                "inf-min-pass.json",
+                base_json.replace('"min_pass_accuracy": 0.95', '"min_pass_accuracy": Infinity', 1),
+            ),
+            (
+                "neg-inf-nested.json",
+                base_json.replace('"measured_accuracy": 0.0', '"measured_accuracy": -Infinity', 1),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for name, raw_payload in payloads:
+                manifest_path = Path(td) / name
+                manifest_path.write_text(raw_payload, encoding="utf-8")
+                rep = l2a.audit_l2_manifest_file(manifest_path, root=Path(td))
+                self.assertFalse(rep.passed, msg=f"{name} deveria rejeitar constante não-finita")
+                self.assertTrue(
+                    any(v.code == l2a.ERR_INVALID_JSON for v in rep.violations),
+                    msg=f"{name} deveria emitir {l2a.ERR_INVALID_JSON}, obtido {rep.violations}",
+                )
+
+    def test_audit_dict_rejects_unknown_nested_keys_per_schema(self) -> None:
+        extra_perm = _make_manifest()
+        extra_perm["permutation_composition"]["unexpected_flag"] = True
+        rep_perm = l2a.audit_l2_manifest_dict(extra_perm, source="extra-perm.json")
+        self.assertFalse(rep_perm.passed)
+        self.assertTrue(
+            any(
+                v.code in {l2a.ERR_SCHEMA_VIOLATION, l2a.ERR_PERMUTATION_BENCHMARK_INVALID}
+                for v in rep_perm.violations
+            ),
+            msg=rep_perm.violations,
+        )
+
+        extra_case = _make_manifest()
+        extra_case["permutation_composition"]["cases"][0]["extra_case_field"] = "bypass"
+        rep_case = l2a.audit_l2_manifest_dict(extra_case, source="extra-case.json")
+        self.assertFalse(rep_case.passed)
+        self.assertTrue(
+            any(
+                v.code in {l2a.ERR_SCHEMA_VIOLATION, l2a.ERR_PERMUTATION_BENCHMARK_INVALID}
+                for v in rep_case.violations
+            ),
+            msg=rep_case.violations,
+        )
+
+        extra_neg = _make_manifest()
+        extra_neg["negative_benchmarks"][0]["extra_neg_field"] = 123
+        rep_neg = l2a.audit_l2_manifest_dict(extra_neg, source="extra-neg.json")
+        self.assertFalse(rep_neg.passed)
+        self.assertTrue(
+            any(
+                v.code in {l2a.ERR_SCHEMA_VIOLATION, l2a.ERR_NEGATIVE_BENCHMARK_INVALID}
+                for v in rep_neg.violations
+            ),
+            msg=rep_neg.violations,
+        )
+
+    def test_audit_dict_rejects_missing_or_empty_case_id(self) -> None:
+        missing_case_id = _make_manifest()
+        del missing_case_id["permutation_composition"]["cases"][0]["case_id"]
+        rep_missing = l2a.audit_l2_manifest_dict(missing_case_id, source="missing-case-id.json")
+        self.assertFalse(rep_missing.passed)
+        self.assertTrue(
+            any(
+                v.code in {l2a.ERR_SCHEMA_VIOLATION, l2a.ERR_PERMUTATION_BENCHMARK_INVALID}
+                for v in rep_missing.violations
+            ),
+            msg=rep_missing.violations,
+        )
+
+        for label, bad_case_id in (
+            ("empty-case-id.json", ""),
+            ("whitespace-case-id.json", "   "),
+            ("non-str-case-id.json", 42),
+        ):
+            bad_doc = _make_manifest()
+            bad_doc["permutation_composition"]["cases"][0]["case_id"] = bad_case_id
+            rep_bad = l2a.audit_l2_manifest_dict(bad_doc, source=label)
+            self.assertFalse(rep_bad.passed, msg=f"{label} deveria ser rejeitado")
+            self.assertTrue(
+                any(
+                    v.code in {l2a.ERR_SCHEMA_VIOLATION, l2a.ERR_PERMUTATION_BENCHMARK_INVALID}
+                    for v in rep_bad.violations
+                ),
+                msg=rep_bad.violations,
+            )
+
 
 class L2ManifestAuditCiConsumerContractTests(unittest.TestCase):
     """Teste consumidor que falha se o script de auditoria L2 ou a etapa de CI forem removidos."""
