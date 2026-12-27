@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{watch, Mutex, Semaphore};
 
@@ -515,11 +515,54 @@ pub async fn read_bounded_ipc_line<R>(
 where
     R: AsyncBufRead + Unpin,
 {
-    let _ = (reader, max_bytes, timeout);
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "read_bounded_ipc_line ainda não implementado",
-    ))
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let read_res = tokio::time::timeout(timeout, async {
+        let mut limited = AsyncReadExt::take(reader, limit);
+        limited.read_until(b'\n', &mut buf).await
+    })
+    .await;
+
+    let bytes_read = match read_res {
+        Ok(Ok(n)) => n,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timeout de leitura IPC após {timeout:?} (fail-closed)"),
+            ));
+        }
+    };
+
+    if bytes_read == 0 {
+        return Ok(None);
+    }
+
+    let ended_with_newline = buf.last() == Some(&b'\n');
+    if buf.len() > max_bytes && !(buf.len() == max_bytes.saturating_add(1) && ended_with_newline) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "linha IPC excedeu o limite máximo de {max_bytes} bytes sem terminador '\\n' (fail-closed)"
+            ),
+        ));
+    }
+
+    if ended_with_newline {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+
+    let line = String::from_utf8(buf).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("linha IPC contém UTF-8 inválido: {err}"),
+        )
+    })?;
+
+    Ok(Some(line))
 }
 
 /// Inicia o servidor de socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`.
@@ -612,7 +655,7 @@ async fn handle_connection(
     };
 
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
 
     loop {
         if *shutdown_rx.borrow() {
@@ -625,12 +668,12 @@ async fn handle_connection(
                 }
                 continue;
             }
-            res = tokio::time::timeout(read_timeout, lines.next_line()) => res,
+            res = read_bounded_ipc_line(&mut reader, MAX_EVIDENTIAL_IPC_LINE_BYTES, read_timeout) => res,
         };
         let line = match next_line {
-            Ok(Ok(Some(line))) => line,
-            Ok(Ok(None)) | Ok(Err(_)) => break,
-            Err(_) => {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
                 arkhe_telemetry::record_rpc_duration("peer_read_timeout", "error", read_timeout);
                 arkhe_observability::record_rpc_request(
                     "arkhe-evidential-daemon",
@@ -643,6 +686,21 @@ async fn handle_connection(
                 );
                 break;
             }
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                arkhe_telemetry::record_rpc_duration("peer_read_invalid", "error", Duration::ZERO);
+                arkhe_observability::record_rpc_request(
+                    "arkhe-evidential-daemon",
+                    "peer_read_invalid",
+                    "error",
+                    Duration::ZERO,
+                );
+                tracing::warn!(
+                    error = %err,
+                    "linha IPC inválida ou acima do limite no socket evidencial; encerrando peer (fail-closed)"
+                );
+                break;
+            }
+            Err(_) => break,
         };
         if line.trim().is_empty() {
             continue;
@@ -722,32 +780,65 @@ impl EvidentialDaemonClient {
         &self,
         cmd: &EvidentialIpcCommand,
     ) -> Result<EvidentialIpcResponse, EvidentialError> {
-        let mut stream = UnixStream::connect(&self.socket_path)
-            .await
-            .map_err(|e| EvidentialError::Io(format!("falha ao conectar ao socket: {e}")))?;
+        let mut stream = tokio::time::timeout(
+            DEFAULT_CLIENT_IPC_TIMEOUT,
+            UnixStream::connect(&self.socket_path),
+        )
+        .await
+        .map_err(|_| {
+            EvidentialError::Io(format!(
+                "timeout ao conectar ao socket IPC após {DEFAULT_CLIENT_IPC_TIMEOUT:?} (fail-closed)"
+            ))
+        })?
+        .map_err(|e| EvidentialError::Io(format!("falha ao conectar ao socket: {e}")))?;
+
         let mut encoded = serde_json::to_vec(cmd)
             .map_err(|e| EvidentialError::Protocol(format!("falha ao serializar comando: {e}")))?;
         encoded.push(b'\n');
-        stream
-            .write_all(&encoded)
-            .await
-            .map_err(|e| EvidentialError::Io(format!("falha ao enviar comando: {e}")))?;
-        stream
-            .flush()
-            .await
-            .map_err(|e| EvidentialError::Io(format!("falha ao dar flush no comando: {e}")))?;
+
+        tokio::time::timeout(DEFAULT_CLIENT_IPC_TIMEOUT, async {
+            stream
+                .write_all(&encoded)
+                .await
+                .map_err(|e| EvidentialError::Io(format!("falha ao enviar comando: {e}")))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| EvidentialError::Io(format!("falha ao dar flush no comando: {e}")))?;
+            Ok::<(), EvidentialError>(())
+        })
+        .await
+        .map_err(|_| {
+            EvidentialError::Io(format!(
+                "timeout ao enviar comando IPC após {DEFAULT_CLIENT_IPC_TIMEOUT:?} (fail-closed)"
+            ))
+        })??;
 
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| EvidentialError::Io(format!("falha ao ler resposta IPC: {e}")))?;
-        if n == 0 {
-            return Err(EvidentialError::Protocol(
-                "daemon fechou a conexão sem resposta".into(),
-            ));
-        }
+        let line = match read_bounded_ipc_line(
+            &mut reader,
+            MAX_EVIDENTIAL_IPC_LINE_BYTES,
+            DEFAULT_CLIENT_IPC_TIMEOUT,
+        )
+        .await
+        {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                return Err(EvidentialError::Protocol(
+                    "daemon fechou a conexão sem resposta".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(EvidentialError::Protocol(format!(
+                    "falha ao ler resposta IPC: {e}"
+                )));
+            }
+            Err(e) => {
+                return Err(EvidentialError::Io(format!(
+                    "falha ao ler resposta IPC: {e}"
+                )));
+            }
+        };
 
         let resp: EvidentialIpcResponse = serde_json::from_str(&line)
             .map_err(|e| EvidentialError::Protocol(format!("resposta IPC JSON malformada: {e}")))?;
@@ -803,7 +894,6 @@ mod tests {
         SyncHealthCheck,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn http_get_readyz(addr: std::net::SocketAddr) -> (u16, String) {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
