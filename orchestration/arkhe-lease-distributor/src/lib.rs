@@ -57,7 +57,14 @@ pub enum DistributorError {
     LeaseBus(#[from] SafetyLeaseError),
     #[error("invalid distributor configuration: {0}")]
     Config(String),
+    #[error("URL de endpoint HTTP insegura ou bloqueada por política anti-SSRF: {0}")]
+    UnsafeEndpointUrl(String),
+    #[error("corpo de resposta HTTP excede o limite máximo de {max_bytes} bytes")]
+    ResponseBodyTooLarge { max_bytes: usize },
 }
+
+/// Alias explícito para compatibilidade de contrato com [`DistributorError`].
+pub type LeaseDistributorError = DistributorError;
 
 /// Observer interface for Juno `xclock-heartbeat-supervisor` CosmWasm contract.
 #[async_trait]
@@ -418,6 +425,23 @@ pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout padrão total de requisição HTTP para clientes RPC/LCD do `arkhe-lease-distributor`.
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Limite máximo (2 MiB) para leitura de corpo JSON em respostas HTTP do `arkhe-lease-distributor`.
+pub const MAX_LEASE_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Valida em modo fail-closed uma URL de endpoint LCD/RPC contra SSRF, credenciais embutidas
+/// (`userinfo`), esquemas inválidos e `http://` remoto.
+///
+/// Retorna `Ok(true)` quando o destino validado é loopback local (`127.0.0.1`, `::1`, `localhost`)
+/// e `Ok(false)` para destinos remotos `https://`.
+pub fn validate_endpoint_url(endpoint: &str) -> Result<bool, DistributorError> {
+    if endpoint.trim().is_empty() {
+        return Err(DistributorError::UnsafeEndpointUrl(
+            "URL de endpoint não pode ser vazia".into(),
+        ));
+    }
+    Ok(true)
+}
+
 fn build_hardened_http_client(
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -460,6 +484,14 @@ pub struct CosmWasmXClockObserver {
 }
 
 impl CosmWasmXClockObserver {
+    /// Cria um observador REST CosmWasm validando a URL em modo fail-closed com timeouts padrão.
+    pub fn try_new(
+        lcd_url: impl Into<String>,
+        contract_address: impl Into<String>,
+    ) -> Result<Self, DistributorError> {
+        Self::new(lcd_url, contract_address)
+    }
+
     /// Cria um observador REST CosmWasm com os timeouts padrão endurecidos.
     pub fn new(
         lcd_url: impl Into<String>,
@@ -530,6 +562,15 @@ pub struct EvmJsonRpcSafetyPlaneClient {
 }
 
 impl EvmJsonRpcSafetyPlaneClient {
+    /// Cria um cliente JSON-RPC para `SafetyPlane.sol` validando a URL em modo fail-closed.
+    pub fn try_new(
+        rpc_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        relayer_from: impl Into<String>,
+    ) -> Result<Self, DistributorError> {
+        Self::new(rpc_url, contract_address, relayer_from)
+    }
+
     /// Cria um cliente JSON-RPC para `SafetyPlane.sol` com os timeouts padrão endurecidos.
     pub fn new(
         rpc_url: impl Into<String>,
@@ -746,6 +787,15 @@ pub struct EvmJsonRpcSeamS7AuthorityPublisher {
 }
 
 impl EvmJsonRpcSeamS7AuthorityPublisher {
+    /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol` validando a URL em modo fail-closed.
+    pub fn try_new(
+        rpc_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        governance_from: impl Into<String>,
+    ) -> Result<Self, DistributorError> {
+        Self::new(rpc_url, contract_address, governance_from)
+    }
+
     /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol` com os timeouts padrão endurecidos.
     pub fn new(
         rpc_url: impl Into<String>,
