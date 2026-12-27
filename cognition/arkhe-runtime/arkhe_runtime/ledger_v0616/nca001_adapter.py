@@ -15,9 +15,7 @@ import json
 import os
 import platform
 from typing import Any
-from unittest import mock
 
-from . import crypto_and_locks_v0616 as cl_mod
 from .contracts import (
     H173_H184_CHECK_IDS,
     NCA001_GATE_IDS,
@@ -89,15 +87,14 @@ def verify_v0617_sha256_manifest(evidence_root: str) -> dict[str, str]:
 
 def evaluate_platform_lock_matrix(
     work_dir: str,
-    windows_attestation: dict[str, Any] | None = None,
-    posix_attestation: dict[str, Any] | None = None,
 ) -> tuple[NCA001GateStatus, dict[str, str], str]:
     """Avalia a matriz real POSIX/Windows (sem NFS) sem mascarar plataforma ausente com skip.
 
     - Executa trava real de kernel (`KernelFileLock`) no SO corrente (incluindo contenção real).
-    - Executa teste negativo rejeitando NFS (`nfs` e `nfs4`) fail-closed.
-    - Marca `G3=PASS` somente quando POSIX e Windows têm execução real comprovada + NFS rejeitado.
-    - Marca `G3=PARTIAL` explicitamente quando apenas uma das plataformas executou.
+    - Executa teste negativo rejeitando NFS (`nfs` e `nfs4`) fail-closed via injeção
+      explícita de `fs_type_detector` (sem `unittest.mock`).
+    - Não aceita atestação não assinada de plataforma externa; em SO único retorna
+      estritamente `G3=PARTIAL` até introdução de atestação criptográfica assinada.
     """
     os.makedirs(work_dir, exist_ok=True)
     lock_file = os.path.join(work_dir, "platform_matrix_probe.lock")
@@ -117,29 +114,24 @@ def evaluate_platform_lock_matrix(
     nfs_rejected = True
     nfs_lock = os.path.join(work_dir, "nfs_negative_probe.lock")
     for fs_name in ("nfs", "nfs4"):
-        with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
-            try:
-                with KernelFileLock(nfs_lock, timeout_sec=0.05):
-                    nfs_rejected = False
-            except IntegrityError as exc:
-                if "NFS_UNSUPPORTED_FAIL_CLOSED" not in str(exc):
-                    nfs_rejected = False
+        try:
+            with KernelFileLock(
+                nfs_lock,
+                timeout_sec=0.05,
+                fs_type_detector=lambda _path, detected=fs_name: detected,
+            ):
+                nfs_rejected = False
+        except IntegrityError as exc:
+            if "NFS_UNSUPPORTED_FAIL_CLOSED" not in str(exc):
+                nfs_rejected = False
 
     posix_status = "NOT_EXECUTED"
     windows_status = "NOT_EXECUTED"
 
     if os.name == "posix":
         posix_status = "EXECUTED_PASS" if current_os_ok else "EXECUTED_FAIL"
-        if windows_attestation and windows_attestation.get("executed") is True:
-            windows_status = (
-                "EXECUTED_PASS" if windows_attestation.get("passed") is True else "EXECUTED_FAIL"
-            )
     elif os.name == "nt":
         windows_status = "EXECUTED_PASS" if current_os_ok else "EXECUTED_FAIL"
-        if posix_attestation and posix_attestation.get("executed") is True:
-            posix_status = (
-                "EXECUTED_PASS" if posix_attestation.get("passed") is True else "EXECUTED_FAIL"
-            )
 
     matrix = {
         "active_os_name": os.name,
@@ -156,17 +148,10 @@ def evaluate_platform_lock_matrix(
             f"Falha na matriz de travas: posix={posix_status}, windows={windows_status}, nfs_negative={matrix['nfs_negative']}",
         )
 
-    if posix_status == "EXECUTED_PASS" and windows_status == "EXECUTED_PASS":
-        return (
-            NCA001GateStatus.PASS,
-            matrix,
-            "Execução real POSIX + Windows comprovada e rejeição NFS fail-closed aprovada.",
-        )
-
     return (
         NCA001GateStatus.PARTIAL,
         matrix,
-        f"G3=PARTIAL explícito (sem skip silencioso): posix={posix_status}, windows={windows_status}, nfs_negative=PASS.",
+        f"G3=PARTIAL explícito (sem skip silencioso nem atestação não assinada): posix={posix_status}, windows={windows_status}, nfs_negative=PASS.",
     )
 
 

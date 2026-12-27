@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -537,10 +537,14 @@ def _detect_filesystem_type(path: str) -> str | None:
     return None
 
 
-def assert_not_nfs_filesystem(path: str) -> None:
+def assert_not_nfs_filesystem(
+    path: str,
+    fs_type_detector: Callable[[str], str | None] | None = None,
+) -> None:
     """Falha fechado quando o lockfile reside em filesystem NFS."""
-    fs_type = _detect_filesystem_type(path)
-    if fs_type is not None and fs_type.lower().startswith("nfs"):
+    detector = fs_type_detector if fs_type_detector is not None else _detect_filesystem_type
+    fs_type = detector(path)
+    if isinstance(fs_type, str) and fs_type.lower().startswith("nfs"):
         raise IntegrityError(f"NFS_UNSUPPORTED_FAIL_CLOSED ({path}: fs_type={fs_type})")
 
 
@@ -555,9 +559,17 @@ class KernelFileLock:
       metadata is written at offset >= 16 only while holding the lock.
     """
 
-    def __init__(self, lock_path: str, timeout_sec: float = 5.0):
+    def __init__(
+        self,
+        lock_path: str,
+        timeout_sec: float = 5.0,
+        fs_type_detector: Callable[[str], str | None] | None = None,
+    ):
         self.lock_path = lock_path
         self.timeout_sec = float(timeout_sec)
+        if fs_type_detector is not None and not callable(fs_type_detector):
+            raise IntegrityError("FS_TYPE_DETECTOR_MUST_BE_CALLABLE")
+        self._fs_type_detector = fs_type_detector
         self._fd: int | None = None
         self._dev_ino: tuple[int, int] | None = None
         self.token: str | None = None
@@ -566,7 +578,7 @@ class KernelFileLock:
         assert_safe_path_no_symlinks(os.path.abspath(self.lock_path), label="lock_path")
         parent = os.path.dirname(os.path.abspath(self.lock_path))
         os.makedirs(parent, exist_ok=True)
-        assert_not_nfs_filesystem(parent)
+        assert_not_nfs_filesystem(parent, fs_type_detector=self._fs_type_detector)
         deadline = time.monotonic() + max(0.0, self.timeout_sec)
 
         while True:
