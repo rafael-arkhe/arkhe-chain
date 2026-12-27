@@ -1,8 +1,9 @@
 //! Adaptadores de compensação Saga, DLQ e barramento `KafkaBus` para `arkhe-ask`.
 
 use crate::events::{
-    record_saga_compensation_pending, record_saga_compensation_retry, EventPublisher,
-    PgProofJournal, SagaCompensationCandidate, SagaCompensationCycleOutcome, SagaCompensationStore,
+    record_saga_compensation_pending, record_saga_compensation_retry, BatchPublishFailure,
+    BatchPublishResult, EventPublisher, OutboxBatchOutcome, OutboxRelayStore, PgProofJournal,
+    SagaCompensationCandidate, SagaCompensationCycleOutcome, SagaCompensationStore,
     SagaCompensator, SagaReconcilerConfig, VerifiedEvent,
 };
 use async_trait::async_trait;
@@ -13,7 +14,12 @@ use rskafka::{
     },
     record::Record,
 };
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
+use tracing::Instrument;
 
 #[async_trait]
 impl SagaCompensationStore for PgProofJournal {
@@ -472,6 +478,281 @@ impl DlqPublisher for KafkaBus {
     }
 }
 
+/// Concorrência máxima padrão para RPCs `produce` por partição em `publish_batch`.
+pub const DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY: usize = 8;
+
+/// Seleciona deterministicamente o ID de partição para `routing_key` sobre uma lista
+/// ordenada de `partition_ids` usando BLAKE3 (mesmo roteamento de [`KafkaBus::partition_for_key`]).
+pub fn select_partition_id(partition_ids: &[i32], routing_key: &str) -> Option<i32> {
+    if partition_ids.is_empty() {
+        return None;
+    }
+    let digest = blake3::hash(routing_key.as_bytes());
+    let mut idx_bytes = [0u8; 8];
+    idx_bytes.copy_from_slice(&digest.as_bytes()[..8]);
+    let target_idx = (u64::from_le_bytes(idx_bytes) as usize) % partition_ids.len();
+    partition_ids.get(target_idx).copied()
+}
+
+/// Contrato testável para envio em lote de registros a uma partição Kafka.
+#[async_trait]
+pub trait PartitionProduceClient: Send + Sync {
+    async fn produce_batch(
+        &self,
+        records: Vec<Record>,
+        compression: Compression,
+    ) -> Result<Vec<i64>, String>;
+}
+
+#[async_trait]
+impl PartitionProduceClient for PartitionClient {
+    async fn produce_batch(
+        &self,
+        records: Vec<Record>,
+        compression: Compression,
+    ) -> Result<Vec<i64>, String> {
+        self.produce(records, compression)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Agrupa eventos por partição preservando a ordem FIFO intra-partição e despacha um único
+/// `produce_batch` por partição com concorrência limitada (`max_concurrency`).
+pub async fn publish_events_batched_by_partition<P, F>(
+    events: &[VerifiedEvent],
+    partitions: &BTreeMap<i32, Arc<P>>,
+    partition_for_event: F,
+    rpc_timeout: Duration,
+    max_concurrency: usize,
+) -> Result<BatchPublishResult, String>
+where
+    P: PartitionProduceClient + 'static,
+    F: Fn(&VerifiedEvent) -> i32,
+{
+    if events.is_empty() {
+        return Ok(BatchPublishResult::default());
+    }
+
+    let headers: BTreeMap<String, Vec<u8>> = crate::telemetry::capture_context()
+        .into_iter()
+        .map(|(k, v)| (k, v.into_bytes()))
+        .collect();
+    let timestamp = rskafka::chrono::Utc::now();
+
+    let mut grouped: HashMap<i32, Vec<(String, Record)>> =
+        HashMap::with_capacity(partitions.len().min(events.len()));
+
+    for event in events {
+        let pid = partition_for_event(event);
+        if !partitions.contains_key(&pid) {
+            return Err(format!("unknown Kafka partition {pid}"));
+        }
+        let record = Record {
+            key: Some(event.event_id.as_bytes().to_vec()),
+            value: Some(serde_json::to_vec(event).map_err(|e| e.to_string())?),
+            headers: headers.clone(),
+            timestamp,
+        };
+        grouped
+            .entry(pid)
+            .or_default()
+            .push((event.event_id.clone(), record));
+    }
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (pid, items) in grouped {
+        let client = Arc::clone(
+            partitions
+                .get(&pid)
+                .ok_or_else(|| format!("unknown Kafka partition {pid}"))?,
+        );
+        let sem = Arc::clone(&semaphore);
+        let (event_ids, records): (Vec<String>, Vec<Record>) = items.into_iter().unzip();
+        let expected_len = event_ids.len();
+
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|_| "Kafka publish batch semaphore closed".to_string())?;
+            let produce_res = tokio::time::timeout(
+                rpc_timeout,
+                client.produce_batch(records, Compression::NoCompression),
+            )
+            .await
+            .map_err(|_| format!("Kafka produce batch timed out on partition {pid}"))
+            .and_then(|res| res);
+
+            let outcome = match produce_res {
+                Ok(offsets) if offsets.len() == expected_len => Ok(event_ids),
+                Ok(offsets) => Err((
+                    event_ids,
+                    format!(
+                        "Kafka produce batch offset count mismatch on partition {pid}: expected {expected_len}, got {}",
+                        offsets.len()
+                    ),
+                )),
+                Err(err) => Err((event_ids, err)),
+            };
+            Ok::<(i32, Result<Vec<String>, (Vec<String>, String)>), String>((pid, outcome))
+        });
+    }
+
+    let mut partition_outcomes = Vec::with_capacity(join_set.len());
+    while let Some(joined) = join_set.join_next().await {
+        let item = joined.map_err(|e| format!("Kafka publish batch task failed: {e}"))??;
+        partition_outcomes.push(item);
+    }
+    partition_outcomes.sort_unstable_by_key(|(pid, _)| *pid);
+
+    let mut result = BatchPublishResult {
+        published_event_ids: Vec::with_capacity(events.len()),
+        failed_events: Vec::new(),
+    };
+    for (pid, outcome) in partition_outcomes {
+        match outcome {
+            Ok(ids) => result.published_event_ids.extend(ids),
+            Err((ids, err)) => {
+                for event_id in ids {
+                    result.failed_events.push(BatchPublishFailure {
+                        event_id,
+                        partition_id: Some(pid),
+                        error: err.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+/// Executa o ciclo de outbox relay em lote sob lease limitado:
+/// 1) `claim_next_pending_batch` em 1 transação curta;
+/// 2) `publisher.publish_batch` completamente fora de qualquer transação SQL;
+/// 3) `mark_published_batch` para IDs confirmados e `release_claim_batch` apenas para falhos.
+pub async fn relay_batch_with_lease<S: OutboxRelayStore + ?Sized>(
+    store: &S,
+    publisher: &dyn EventPublisher,
+    claim_token: &str,
+    lease_duration: Duration,
+    limit: usize,
+) -> Result<OutboxBatchOutcome, String> {
+    if limit == 0 {
+        return Ok(OutboxBatchOutcome::default());
+    }
+
+    // Etapa 1: transação curta única para reivindicar até `limit` eventos em ordem FIFO.
+    let claimed = store
+        .claim_next_pending_batch(claim_token, lease_duration, limit)
+        .await?;
+    if claimed.is_empty() {
+        return Ok(OutboxBatchOutcome::default());
+    }
+
+    let claimed_count = claimed.len();
+    let all_claimed_ids: Vec<String> = claimed.iter().map(|c| c.event_id.clone()).collect();
+
+    let mut events = Vec::with_capacity(claimed_count);
+    let mut first_trace_context: Option<HashMap<String, String>> = None;
+    for row in claimed {
+        match serde_json::from_value::<VerifiedEvent>(row.payload) {
+            Ok(ev) => events.push(ev),
+            Err(err) => {
+                let _ = store
+                    .release_claim_batch(&all_claimed_ids, claim_token)
+                    .await;
+                return Err(format!(
+                    "falha ao desserializar evento '{}' do outbox: {err}",
+                    row.event_id
+                ));
+            }
+        }
+        if first_trace_context.is_none() {
+            if let Ok(ctx) = serde_json::from_value::<HashMap<String, String>>(row.trace_context) {
+                if !ctx.is_empty() {
+                    first_trace_context = Some(ctx);
+                }
+            }
+        }
+    }
+
+    // Etapa 2: publicação em lote no Kafka completamente fora de qualquer transação PostgreSQL.
+    let span = tracing::info_span!(
+        "arkhe.ask.proof.publish_batch",
+        otel.kind = "producer",
+        messaging.system = "kafka",
+        messaging.batch.message_count = claimed_count
+    );
+    if let Some(ref context) = first_trace_context {
+        crate::telemetry::restore_parent(&span, context);
+    }
+
+    let publish_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        publisher.publish_batch(&events).instrument(span),
+    )
+    .await
+    .map_err(|_| "Kafka publish_batch timed out".to_string())
+    .and_then(|res| res);
+
+    let report = match publish_res {
+        Ok(report) => report,
+        Err(err) => {
+            let _ = store
+                .release_claim_batch(&all_claimed_ids, claim_token)
+                .await;
+            return Err(err);
+        }
+    };
+
+    // Etapa 3a: confirmar em uma única transação apenas os eventos aceitos pelo broker.
+    let acked_count = if !report.published_event_ids.is_empty() {
+        let updated = store
+            .mark_published_batch(&report.published_event_ids, claim_token)
+            .await?;
+        if (updated as usize) < report.published_event_ids.len() {
+            tracing::warn!(
+                expected = report.published_event_ids.len(),
+                updated,
+                "alguns leases do outbox foram reivindicados por outro worker ou já publicados antes do ack em lote"
+            );
+        }
+        updated
+    } else {
+        0
+    };
+
+    // Etapa 3b: liberar em uma única transação apenas os leases dos eventos que falharam.
+    let mut released_event_ids = Vec::new();
+    if !report.failed_events.is_empty() {
+        let failed_ids = report.failed_event_ids();
+        match store.release_claim_batch(&failed_ids, claim_token).await {
+            Ok(_) => {
+                released_event_ids = failed_ids;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    failed_count = failed_ids.len(),
+                    "falha ao liberar lease em lote para eventos com erro de publicação; aguardando expiração do lease"
+                );
+            }
+        }
+    }
+
+    Ok(OutboxBatchOutcome {
+        claimed_count,
+        published_event_ids: report.published_event_ids,
+        released_event_ids,
+        acked_count,
+        publish_errors: report.failed_events,
+    })
+}
+
 #[async_trait]
 impl EventPublisher for KafkaBus {
     async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
@@ -490,5 +771,16 @@ impl EventPublisher for KafkaBus {
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    async fn publish_batch(&self, events: &[VerifiedEvent]) -> Result<BatchPublishResult, String> {
+        publish_events_batched_by_partition(
+            events,
+            &self.partitions,
+            |event| self.partition_for_key(&event.proof.tenant_id).0,
+            Duration::from_secs(10),
+            DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY,
+        )
+        .await
     }
 }

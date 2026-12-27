@@ -386,6 +386,7 @@ impl HttpSettlementRpc {
         let poll_interval = self.config.poll_interval;
         let max_poll_attempts = self.config.max_poll_attempts.max(1);
         let raw_tx_hex = format!("0x{}", hex::encode(raw_tx));
+        let w3c_headers = arkhe_telemetry::current_w3c_headers();
 
         let run_future = move || -> Result<RpcOutcome, ChainError> {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -401,8 +402,14 @@ impl HttpSettlementRpc {
                     "method": "eth_sendRawTransaction",
                     "params": [raw_tx_hex]
                 });
-                let send_body =
-                    post_jsonrpc(&client, &rpc_url, auth.as_ref(), &send_payload).await?;
+                let send_body = post_jsonrpc(
+                    &client,
+                    &rpc_url,
+                    auth.as_ref(),
+                    &w3c_headers,
+                    &send_payload,
+                )
+                .await?;
                 if let Some(error_obj) = send_body.get("error").filter(|v| !v.is_null()) {
                     return Self::map_jsonrpc_error(error_obj);
                 }
@@ -420,8 +427,14 @@ impl HttpSettlementRpc {
                         "method": "eth_getTransactionReceipt",
                         "params": [&tx_hash_hex]
                     });
-                    let receipt_body =
-                        post_jsonrpc(&client, &rpc_url, auth.as_ref(), &receipt_payload).await?;
+                    let receipt_body = post_jsonrpc(
+                        &client,
+                        &rpc_url,
+                        auth.as_ref(),
+                        &w3c_headers,
+                        &receipt_payload,
+                    )
+                    .await?;
                     if let Some(error_obj) = receipt_body.get("error").filter(|v| !v.is_null()) {
                         return Self::map_jsonrpc_error(error_obj);
                     }
@@ -489,12 +502,14 @@ async fn post_jsonrpc(
     client: &reqwest::Client,
     rpc_url: &str,
     auth: Option<&RpcAuth>,
+    w3c_headers: &[(&'static str, String)],
     payload: &Value,
 ) -> Result<Value, ChainError> {
     let mut req = client.post(rpc_url).json(payload);
     if let Some(auth) = auth {
         req = auth.apply_reqwest(req)?;
     }
+    req = crate::ethereum::apply_captured_w3c_trace_headers_to_reqwest(req, w3c_headers);
     let response = req.send().await.map_err(|err| {
         if err.is_timeout() {
             ChainError::RpcTimeout
@@ -890,5 +905,277 @@ mod tests {
             "resposta acima de MAX_SETTLEMENT_RESPONSE_BYTES deve falhar fechado"
         );
         let _ = big_handle.join();
+    }
+
+    fn extract_header_value(raw_http_request: &str, header_name: &str) -> Option<String> {
+        let head = raw_http_request.split("\r\n\r\n").next().unwrap_or("");
+        for line in head.lines().skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case(header_name) {
+                    return Some(value.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn read_http_request_head(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        while let Ok(n) = stream.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            if buf.len() >= 16 * 1024 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn kernel_http_clients_propagate_w3c_traceparent_headers() {
+        use crate::proof_verification::{
+            EvmStaticCallGroth16Verifier, Groth16Verifier, PHASE0_SELECTOR,
+        };
+        use crate::rekor_witness::{HttpRekorSubmitter, DEFAULT_REKOR_ORIGIN};
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tracing::instrument::WithSubscriber;
+        use tracing::Instrument;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+        let provider = SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer("kernel-arkhe-chain-w3c-test")),
+        );
+
+        let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let expected_traceparent_prefix = format!("00-{expected_trace_id}-");
+        let expected_tracestate = "arkhe=kernel-http-clients";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+
+        // 1. Servidor local para HttpSettlementRpc (eth_sendRawTransaction + eth_getTransactionReceipt).
+        let settlement_listener = TcpListener::bind("127.0.0.1:0").expect("bind settlement");
+        let settlement_addr = settlement_listener.local_addr().expect("settlement addr");
+        let settlement_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let settlement_requests_bg = Arc::clone(&settlement_requests);
+        let tx_hash_hex = format!("0x{}", hex::encode([0x99u8; 32]));
+        let settlement_handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = settlement_listener.accept() {
+                    let raw = read_http_request_head(&mut stream);
+                    settlement_requests_bg.lock().unwrap().push(raw);
+                    let body = if idx == 0 {
+                        json!({"jsonrpc": "2.0", "id": 1, "result": tx_hash_hex}).to_string()
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "result": {
+                                "status": "0x1",
+                                "transactionHash": tx_hash_hex
+                            }
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        // 2. Servidor local para HttpRekorSubmitter (POST -> 409 Conflict + GET same-origin).
+        let rekor_listener = TcpListener::bind("127.0.0.1:0").expect("bind rekor");
+        let rekor_addr = rekor_listener.local_addr().expect("rekor addr");
+        let rekor_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rekor_requests_bg = Arc::clone(&rekor_requests);
+        let rekor_handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = rekor_listener.accept() {
+                    let raw = read_http_request_head(&mut stream);
+                    rekor_requests_bg.lock().unwrap().push(raw);
+                    let resp = if idx == 0 {
+                        "HTTP/1.1 409 Conflict\r\nLocation: /api/v1/log/entries/test-entry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        // 3. Servidor local para EvmStaticCallGroth16Verifier::execute_eth_call (chamado dentro do Tokio runtime).
+        let verifier_listener = TcpListener::bind("127.0.0.1:0").expect("bind verifier");
+        let verifier_addr = verifier_listener.local_addr().expect("verifier addr");
+        let verifier_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let verifier_requests_bg = Arc::clone(&verifier_requests);
+        let verifier_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = verifier_listener.accept() {
+                let raw = read_http_request_head(&mut stream);
+                verifier_requests_bg.lock().unwrap().push(raw);
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": format!("0x{:0>64}", "1")
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        async {
+            let span = tracing::info_span!("kernel.http_clients.w3c_trace_propagation");
+            arkhe_telemetry::restore_parent(&span, &incoming);
+
+            async {
+                // (a) HttpSettlementRpc chamado dentro do runtime Tokio (aciona std::thread::spawn).
+                let seal = sample_seal();
+                let req = sample_request(&seal);
+                let settlement_rpc = HttpSettlementRpc::new(
+                    SettlementBridgeConfig::new(
+                        [0x22; 20],
+                        [0x33; 20],
+                        format!("http://{settlement_addr}"),
+                    )
+                    .with_timeout(Duration::from_secs(2))
+                    .with_poll_interval(Duration::from_millis(1)),
+                );
+                let outcome = settlement_rpc
+                    .settle(&req)
+                    .expect("HttpSettlementRpc::settle deve suceder contra servidor local");
+                assert_eq!(
+                    outcome,
+                    RpcOutcome::Mined {
+                        tx_hash: [0x99; 32]
+                    }
+                );
+
+                // (b) HttpRekorSubmitter POST + GET de 409 Conflict.
+                let submitter = HttpRekorSubmitter::from_secret_bytes(
+                    format!("http://{rekor_addr}"),
+                    DEFAULT_REKOR_ORIGIN,
+                    &[0x55u8; 32],
+                )
+                .expect("HttpRekorSubmitter válido");
+                let _ = submitter.submit_checkpoint_digest(&[0xAAu8; 32]).await;
+
+                // (c) EvmStaticCallGroth16Verifier::execute_eth_call chamado dentro do runtime Tokio (aciona std::thread::spawn).
+                let verifier = EvmStaticCallGroth16Verifier::new(
+                    format!("http://{verifier_addr}"),
+                    [0x22; 20],
+                )
+                .with_timeout(Duration::from_secs(2));
+                let anchor = btc_op_return(&[0x44; 32]);
+                let verified = verifier.verify(PHASE0_SELECTOR, &seal, &anchor).expect(
+                    "EvmStaticCallGroth16Verifier::verify deve suceder contra servidor local",
+                );
+                assert!(verified);
+            }
+            .instrument(span)
+            .await;
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        settlement_handle.join().expect("join settlement");
+        rekor_handle.join().expect("join rekor");
+        verifier_handle.join().expect("join verifier");
+
+        let settlement_reqs = settlement_requests.lock().unwrap();
+        assert_eq!(
+            settlement_reqs.len(),
+            2,
+            "HttpSettlementRpc deve emitir POST de envio e POST de recibo"
+        );
+        for (idx, raw) in settlement_reqs.iter().enumerate() {
+            let tp = extract_header_value(raw, "traceparent").unwrap_or_else(|| {
+                panic!("HttpSettlementRpc req #{idx} sem header traceparent:\n{raw}")
+            });
+            assert!(
+                tp.starts_with(&expected_traceparent_prefix),
+                "HttpSettlementRpc req #{idx} traceparent inesperado: {tp}"
+            );
+            assert_eq!(
+                extract_header_value(raw, "tracestate").as_deref(),
+                Some(expected_tracestate),
+                "HttpSettlementRpc req #{idx} tracestate inesperado"
+            );
+        }
+
+        let rekor_reqs = rekor_requests.lock().unwrap();
+        assert_eq!(
+            rekor_reqs.len(),
+            2,
+            "HttpRekorSubmitter deve emitir POST e GET de 409 Conflict"
+        );
+        assert!(rekor_reqs[0].starts_with("POST /api/v1/log/entries "));
+        assert!(rekor_reqs[1].starts_with("GET /api/v1/log/entries/test-entry "));
+        for (idx, raw) in rekor_reqs.iter().enumerate() {
+            let tp = extract_header_value(raw, "traceparent").unwrap_or_else(|| {
+                panic!("HttpRekorSubmitter req #{idx} sem header traceparent:\n{raw}")
+            });
+            assert!(
+                tp.starts_with(&expected_traceparent_prefix),
+                "HttpRekorSubmitter req #{idx} traceparent inesperado: {tp}"
+            );
+            assert_eq!(
+                extract_header_value(raw, "tracestate").as_deref(),
+                Some(expected_tracestate),
+                "HttpRekorSubmitter req #{idx} tracestate inesperado"
+            );
+        }
+
+        let verifier_reqs = verifier_requests.lock().unwrap();
+        assert_eq!(
+            verifier_reqs.len(),
+            1,
+            "EvmStaticCallGroth16Verifier deve emitir 1 POST eth_call"
+        );
+        let verifier_tp =
+            extract_header_value(&verifier_reqs[0], "traceparent").unwrap_or_else(|| {
+                panic!(
+                    "EvmStaticCallGroth16Verifier sem header traceparent:\n{}",
+                    verifier_reqs[0]
+                )
+            });
+        assert!(
+            verifier_tp.starts_with(&expected_traceparent_prefix),
+            "EvmStaticCallGroth16Verifier traceparent inesperado: {verifier_tp}"
+        );
+        assert_eq!(
+            extract_header_value(&verifier_reqs[0], "tracestate").as_deref(),
+            Some(expected_tracestate),
+            "EvmStaticCallGroth16Verifier tracestate inesperado"
+        );
+
+        let _ = provider.shutdown();
     }
 }

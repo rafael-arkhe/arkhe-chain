@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-ollama = { path = "../arkhe-ollama" }
-arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-core = { path = "../../kernel/arkhe-core", features = ["egress"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 async-trait.workspace = true

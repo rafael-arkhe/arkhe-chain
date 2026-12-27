@@ -133,6 +133,17 @@ function normalizeQueryState(input?: Partial<TeamHubQueryState> | null): TeamHub
   };
 }
 
+export function hasActiveMemberFilters(
+  state?: Partial<TeamHubQueryState> | null,
+): boolean {
+  const normalized = normalizeQueryState(state);
+  return (
+    normalized.q.length > 0 ||
+    normalized.role !== DEFAULT_TEAM_HUB_QUERY.role ||
+    normalized.status !== DEFAULT_TEAM_HUB_QUERY.status
+  );
+}
+
 export function hasActiveInviteFilters(
   state?: Partial<TeamHubQueryState> | null,
 ): boolean {
@@ -142,6 +153,24 @@ export function hasActiveInviteFilters(
     normalized.irole !== DEFAULT_TEAM_HUB_QUERY.irole ||
     normalized.istatus !== DEFAULT_TEAM_HUB_QUERY.istatus
   );
+}
+
+export function partitionActivationRequests<T extends { status: string }>(
+  requests?: readonly T[] | null,
+): { pending: T[]; decided: T[] } {
+  const pending: T[] = [];
+  const decided: T[] = [];
+  if (!Array.isArray(requests)) {
+    return { pending, decided };
+  }
+  for (const request of requests) {
+    if (request.status === 'pending') {
+      pending.push(request);
+    } else {
+      decided.push(request);
+    }
+  }
+  return { pending, decided };
 }
 
 export function parseTeamHubQuery(

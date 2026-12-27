@@ -296,8 +296,8 @@ pub const SCHEMA_ARKHE_SAFETY_STATE: &str = "arkhe.SafetyPlaneState";
 pub const MCAP_SCHEMA_ENCODING_JSONSCHEMA: &str = "jsonschema";
 /// Codificação de mensagem utilizada nos registros `Channel` MCAP v0.
 pub const MCAP_MESSAGE_ENCODING_JSON: &str = "json";
-/// Limite máximo de tamanho permitido para leitura de container MCAP em memória (64 MiB).
-pub const MAX_MCAP_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Limite máximo padrão de tamanho (64 MiB) para leitura fail-closed de arquivos MCAP v0.
+pub const MAX_MCAP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Política de verificação de integridade CRC-32 na leitura de containers MCAP v0.
 ///
@@ -597,14 +597,14 @@ pub enum McapReplayError {
     InvalidSchema(String),
     #[error("telemetria não finita (NaN/Inf) rejeitada fail-closed no campo {field}")]
     NonFiniteTelemetry { field: &'static str },
-    #[error("CRC-32 zerado (0x00000000) proibido pela política Strict na seção {section}")]
-    UnverifiedCrcForbidden { section: &'static str },
-    #[error(
-        "container MCAP excede limite máximo permitido: atual={actual} bytes, máximo={max} bytes"
-    )]
+    #[error("CRC-32 IEEE-802.3 ausente ou zerado na seção MCAP {section} (fail-closed)")]
+    MissingChecksum { section: &'static str },
+    #[error("chave JSON duplicada detectada no payload MCAP (violação AACA F0.1): {0}")]
+    DuplicateJsonKey(String),
+    #[error("arquivo MCAP excede o limite máximo de {max} bytes (observado >= {actual} bytes)")]
     FileTooLarge { actual: u64, max: u64 },
-    #[error("chave JSON duplicada proibida pela disciplina AACA/F0.1 no payload MCAP: {key}")]
-    DuplicateJsonKey { key: String },
+    #[error("caminho MCAP não aponta para um arquivo regular (fail-closed)")]
+    NonRegularFile,
 }
 
 /// Contrato de gravador determinístico de episódios robóticos em formato MCAP/Foxglove.

@@ -12,8 +12,10 @@ use arkhe_flow::{
     SOLANA_CHECKPOINT_PDA_TRANSPORT, SOLANA_CHECKPOINT_PROFILE, SOLANA_MMR_PROFILE_DIGEST_HEX,
 };
 use arkhe_provenance_mcp::{
-    canonical_receipt_payload_digest, Fips204Context, MmrProofRef, ReceiptEnvelope, ZkAgentBundle,
-    ZKAGENT_BUNDLE_SCHEMA, ZKAGENT_ENVELOPE_MAX_BYTES, ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
+    canonical_receipt_payload_digest, Fips204Context, MmrProofRef, OperatorSigningSeed,
+    ReceiptEnvelope, TenantRosters, ZkAgentBundle, MAX_SIGNING_SEED_BYTES,
+    MAX_TENANT_ROSTERS_BYTES, TENANT_ROSTERS_SCHEMA, ZKAGENT_BUNDLE_SCHEMA,
+    ZKAGENT_ENVELOPE_MAX_BYTES, ZKAGENT_ENVELOPE_SCHEMA, ZKAGENT_MAGIC,
 };
 use arkhe_verify_core::afir::{AfirV2Receipt, AFIR_RECEIPT_VERSION, AFIR_V2_FIPS204_CONTEXT};
 use arkhe_verify_core::mmr::{InclusionProof, Mmr};
@@ -944,4 +946,147 @@ fn cli_verify_zkagent_rejects_oversized_file_above_envelope_max_bytes_fail_close
         notes.contains("FAIL_CLOSED:") && notes.contains(&expected_bounded_cap),
         "leitura deve ser limitada a ZKAGENT_ENVELOPE_MAX_BYTES + 1 bytes ({expected_bounded_cap}); obtido: {notes}"
     );
+}
+
+#[test]
+fn provenance_mcp_bounded_config_loads_and_streaming_sha256_parity() {
+    let dir = unique_temp_dir("bounded-io-streaming-sha256");
+
+    // 1. TenantRosters::load deve rejeitar fail-closed arquivo válido JSON acima de MAX_TENANT_ROSTERS_BYTES.
+    let oversized_rosters_path = dir.join("oversized_tenant_rosters.json");
+    let mut rosters_payload =
+        format!(r#"{{"schema":"{TENANT_ROSTERS_SCHEMA}","tenants":{{}}}}"#).into_bytes();
+    rosters_payload.resize(MAX_TENANT_ROSTERS_BYTES + 1, b' ');
+    std::fs::write(&oversized_rosters_path, &rosters_payload)
+        .expect("gravar tenant rosters acima do limite");
+    let rosters_err = TenantRosters::load(&oversized_rosters_path)
+        .expect_err("TenantRosters::load deve rejeitar arquivo acima de MAX_TENANT_ROSTERS_BYTES");
+    assert!(
+        rosters_err.to_string().contains("FAIL_CLOSED:"),
+        "erro de TenantRosters oversized deve sinalizar FAIL_CLOSED: {rosters_err}"
+    );
+
+    // 2. OperatorSigningSeed::load_file deve aceitar arquivo regular 0o600 e rejeitar
+    //    permissão insegura (0o644), symlink e excesso de tamanho (> MAX_SIGNING_SEED_BYTES).
+    let valid_seed_hex = "11".repeat(32);
+    let valid_seed_path = dir.join("operator_seed_0600.hex");
+    std::fs::write(&valid_seed_path, format!("{valid_seed_hex}\n")).expect("gravar semente válida");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        std::fs::set_permissions(&valid_seed_path, std::fs::Permissions::from_mode(0o600))
+            .expect("aplicar chmod 0600 na semente válida");
+
+        let loaded = OperatorSigningSeed::load_file(&valid_seed_path)
+            .expect("semente regular 0o600 dentro do limite deve carregar");
+        assert_eq!(loaded.as_bytes(), [0x11u8; 32]);
+
+        // Rejeita permissão 0o644 (world/group readable).
+        let insecure_seed_path = dir.join("operator_seed_0644.hex");
+        std::fs::write(&insecure_seed_path, format!("{valid_seed_hex}\n"))
+            .expect("gravar semente insegura");
+        std::fs::set_permissions(&insecure_seed_path, std::fs::Permissions::from_mode(0o644))
+            .expect("aplicar chmod 0644");
+        let perm_err = OperatorSigningSeed::load_file(&insecure_seed_path)
+            .expect_err("semente com permissão 0o644 deve ser rejeitada fail-closed");
+        assert!(
+            perm_err.to_string().contains("FAIL_CLOSED:"),
+            "erro de permissão insegura deve sinalizar FAIL_CLOSED: {perm_err}"
+        );
+
+        // Rejeita symlink mesmo apontando para arquivo 0o600 válido.
+        let symlink_seed_path = dir.join("operator_seed_link.hex");
+        symlink(&valid_seed_path, &symlink_seed_path).expect("criar symlink da semente");
+        let symlink_err = OperatorSigningSeed::load_file(&symlink_seed_path)
+            .expect_err("symlink de semente deve ser rejeitado fail-closed");
+        assert!(
+            symlink_err.to_string().contains("FAIL_CLOSED:"),
+            "erro de symlink deve sinalizar FAIL_CLOSED: {symlink_err}"
+        );
+
+        // Rejeita arquivo 0o600 acima de MAX_SIGNING_SEED_BYTES (mesmo sendo hex válido com espaços).
+        let oversized_seed_path = dir.join("operator_seed_oversized.hex");
+        let mut oversized_seed = valid_seed_hex.as_bytes().to_vec();
+        oversized_seed.resize(MAX_SIGNING_SEED_BYTES + 1, b' ');
+        std::fs::write(&oversized_seed_path, &oversized_seed)
+            .expect("gravar semente acima do limite");
+        std::fs::set_permissions(&oversized_seed_path, std::fs::Permissions::from_mode(0o600))
+            .expect("aplicar chmod 0600 na semente oversized");
+        let size_err = OperatorSigningSeed::load_file(&oversized_seed_path)
+            .expect_err("semente acima de MAX_SIGNING_SEED_BYTES deve ser rejeitada fail-closed");
+        assert!(
+            size_err.to_string().contains("FAIL_CLOSED:"),
+            "erro de tamanho da semente deve sinalizar FAIL_CLOSED: {size_err}"
+        );
+    }
+
+    // 3. Paridade SHA-256 em streaming multi-chunk (> 64 KiB) via CLI verify-zkagent --subject.
+    let large_subject: Vec<u8> = (0..(3 * 64 * 1024 + 137))
+        .map(|i| ((i * 31 + 17) & 0xff) as u8)
+        .collect();
+    let expected_subject_sha256 = sha256_hex(&large_subject);
+
+    let flow = secret_from_seed("flow", GATE0_FLOW_SEED).expect("flow secret");
+    let storage = secret_from_seed("storage", GATE0_STORAGE_SEED).expect("storage secret");
+    let anchor = secret_from_seed("anchor", GATE0_ANCHOR_SEED).expect("anchor secret");
+    let trust =
+        trust_from_secrets(GATE0_PURPOSE, &[flow.clone(), storage, anchor]).expect("trust roster");
+    let policy = policy_bytes();
+    let policy_sha256 = sha256_hex(&policy);
+    let receipt = sign_body(
+        &flow,
+        &admission_body("gate0", "record", &expected_subject_sha256, &policy_sha256)
+            .expect("admission body"),
+    )
+    .expect("assinar recibo");
+
+    let payload_digest = canonical_receipt_payload_digest(&receipt);
+    let mut mmr = Mmr::new();
+    let leaf_index = mmr.append(payload_digest);
+    let mmr_root_hex = hex::encode(mmr.root());
+    let mmr_proof = mmr
+        .generate_proof(leaf_index as usize)
+        .expect("gerar prova AKG-MMR-v2");
+    let bundle = ZkAgentBundle {
+        schema: ZKAGENT_BUNDLE_SCHEMA.to_string(),
+        agent_id: "arkhe.agent.streaming-sha256".to_string(),
+        receipt,
+        receipt_envelope: None,
+        mmr_root_hex: mmr_root_hex.clone(),
+        mmr_proof: Some(mmr_proof),
+        workload_identity: None,
+    };
+
+    let bundle_path = dir.join("streaming.zkagent");
+    let trust_path = dir.join("trust.json");
+    let subject_path = dir.join("large_subject.bin");
+    let policy_path = dir.join("policy.json");
+    write_json(&bundle_path, &bundle).expect("gravar bundle");
+    write_json(&trust_path, &trust).expect("gravar trust");
+    std::fs::write(&subject_path, &large_subject).expect("gravar subject multi-chunk");
+    std::fs::write(&policy_path, &policy).expect("gravar policy");
+
+    let (code, verdict, stderr) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&bundle_path),
+        "--trust",
+        path_str(&trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+        "--expect-mmr-root",
+        &mmr_root_hex,
+        "--subject",
+        path_str(&subject_path),
+        "--policy",
+        path_str(&policy_path),
+    ]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        code, 0,
+        "verify-zkagent com subject multi-chunk (>64 KiB) deve ter paridade SHA-256 exata: verdict={verdict}, stderr={stderr}"
+    );
+    assert_eq!(verdict["overall"], "PASS");
 }
