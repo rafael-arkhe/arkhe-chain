@@ -19,6 +19,7 @@ Ações (4):
 from __future__ import annotations
 
 import logging
+import math
 import random
 from collections import deque
 from typing import Any
@@ -65,6 +66,17 @@ class NHSE_DQN(_BaseModule):
         return self.net(x) * att
 
 
+def _reset_parameters_with_generator(module: nn.Module, generator: torch.Generator) -> None:
+    """Inicializa pesos e vieses das camadas lineares usando um torch.Generator determinístico."""
+    for layer in module.modules():
+        if isinstance(layer, nn.Linear):
+            nn.init.kaiming_uniform_(layer.weight, a=math.sqrt(5), generator=generator)
+            if layer.bias is not None:
+                fan_in, _ = nn.init._calculate_fan_in_and_fan_out(layer.weight)
+                bound = 1.0 / math.sqrt(fan_in) if fan_in > 0 else 0.0
+                nn.init.uniform_(layer.bias, -bound, bound, generator=generator)
+
+
 class NHSEDecider:
     """Decisor que otimiza a amplificação topológica da coerência (CQFI)."""
 
@@ -98,7 +110,15 @@ class NHSEDecider:
             else torch.device("cuda" if torch.cuda.is_available() else "cpu")
         )
 
-        self.q_net = NHSE_DQN(self.state_dim, 64, self.action_dim).to(self.device)
+        self.torch_generator: torch.Generator | None = None
+        if seed is not None:
+            self.torch_generator = torch.Generator(device="cpu")
+            self.torch_generator.manual_seed(int(seed))
+
+        q_net = NHSE_DQN(self.state_dim, 64, self.action_dim)
+        if self.torch_generator is not None:
+            _reset_parameters_with_generator(q_net, self.torch_generator)
+        self.q_net = q_net.to(self.device)
         self.target_net = NHSE_DQN(self.state_dim, 64, self.action_dim).to(self.device)
         self.target_net.load_state_dict(self.q_net.state_dict())
         self.target_net.eval()
@@ -115,14 +135,15 @@ class NHSEDecider:
 
     # ------------------------------------------------------------------ #
     def act(self, state: np.ndarray, epsilon: float | None = None) -> int:
-        """Seleção epsilon-greedy da ação (0..3)."""
+        """Seleção epsilon-greedy da ação (0..action_dim-1)."""
         eps = self.epsilon if epsilon is None else epsilon
         if self.rng.random() < eps:
-            return self.rng.randrange(0, 4)
-        state_t = (
-            torch.FloatTensor(np.asarray(state, dtype=np.float32)).unsqueeze(0).to(self.device)
-        )
-        with torch.no_grad():
+            return self.rng.randrange(0, self.action_dim)
+        state_t = torch.as_tensor(
+            np.asarray(state, dtype=np.float32), dtype=torch.float32, device=self.device
+        ).unsqueeze(0)
+        self.q_net.eval()
+        with torch.inference_mode():
             q_values = self.q_net(state_t)
         return int(q_values.argmax(dim=1).item())
 
@@ -143,21 +164,32 @@ class NHSEDecider:
         """Um passo de Double DQN; retorna o TD médio absoluto."""
         if len(self.buffer) < self.batch_size:
             return 0.0
+        self.q_net.train()
         batch = self.rng.sample(self.buffer, self.batch_size)
         states, actions, rewards, next_states, dones = zip(*batch)
 
-        states = torch.FloatTensor(np.array(states)).to(self.device)
-        actions = torch.LongTensor(np.array(actions)).to(self.device)
-        rewards = torch.FloatTensor(np.array(rewards)).to(self.device)
-        next_states = torch.FloatTensor(np.array(next_states)).to(self.device)
-        dones = torch.FloatTensor(np.array(dones, dtype=np.float32)).to(self.device)
+        states_t = torch.as_tensor(
+            np.asarray(states, dtype=np.float32), dtype=torch.float32, device=self.device
+        )
+        actions_t = torch.as_tensor(
+            np.asarray(actions, dtype=np.int64), dtype=torch.int64, device=self.device
+        )
+        rewards_t = torch.as_tensor(
+            np.asarray(rewards, dtype=np.float32), dtype=torch.float32, device=self.device
+        )
+        next_states_t = torch.as_tensor(
+            np.asarray(next_states, dtype=np.float32), dtype=torch.float32, device=self.device
+        )
+        dones_t = torch.as_tensor(
+            np.asarray(dones, dtype=np.float32), dtype=torch.float32, device=self.device
+        )
 
         with torch.no_grad():
-            next_actions = self.q_net(next_states).argmax(dim=1)
-            next_q = self.target_net(next_states).gather(1, next_actions.unsqueeze(1)).squeeze(1)
-        target = rewards + self.gamma * next_q * (1.0 - dones)
+            next_actions = self.q_net(next_states_t).argmax(dim=1)
+            next_q = self.target_net(next_states_t).gather(1, next_actions.unsqueeze(1)).squeeze(1)
+        target = rewards_t + self.gamma * next_q * (1.0 - dones_t)
 
-        current_q = self.q_net(states).gather(1, actions.unsqueeze(1)).squeeze(1)
+        current_q = self.q_net(states_t).gather(1, actions_t.unsqueeze(1)).squeeze(1)
         loss = self.loss_fn(current_q, target.detach())
 
         self.optimizer.zero_grad()
@@ -167,6 +199,7 @@ class NHSEDecider:
 
         if self.steps % self.update_target_every == 0:
             self.target_net.load_state_dict(self.q_net.state_dict())
+            self.target_net.eval()
 
         return float(loss.item())
 
