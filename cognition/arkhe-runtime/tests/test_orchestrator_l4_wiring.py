@@ -4876,3 +4876,52 @@ def test_orchestrator_decide_rejects_lgpd_tombstoned_belief_premise(tmp_path):
         required_verified_beliefs=("fact-estavel",),
     )
     assert decision_after["belief_state_snapshot"].snapshot_digest == snap_after.snapshot_digest
+
+
+def test_bridge_worker_main_rejects_duplicate_keys_and_nan_stdin(monkeypatch) -> None:
+    """Contrato F0.1: bridge_worker.main() rejeita chaves duplicadas, colisão NFC e NaN/Infinity."""
+    import io
+    import sys
+
+    from arkhe_runtime import bridge_worker
+    from arkhe_runtime.experiment_contract import strict_json_loads
+
+    monkeypatch.setattr(bridge_worker, "_apply_cpu_limit", lambda: None)
+
+    def _run_main(raw_stdin: str) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        monkeypatch.setattr(sys, "stdin", io.StringIO(raw_stdin))
+        monkeypatch.setattr(sys, "stdout", out_buf)
+        monkeypatch.setattr(sys, "stderr", err_buf)
+        rc = bridge_worker.main()
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    # 1) Entrada nominal válida produz resposta JSON canônica parseável via strict_json_loads.
+    rc_ok, out_ok, err_ok = _run_main(json.dumps({"telemetry": NOMINAL}, allow_nan=False))
+    assert rc_ok == 0
+    assert err_ok == ""
+    parsed_ok = strict_json_loads(out_ok)
+    assert parsed_ok["l4_gate"]["allowed"] is True
+
+    # 2) Entradas ambíguas/não finitas em stdin devem falhar fechado (rc=1, stdout vazio).
+    bad_inputs = (
+        '{"op":"propose","op":"propose","telemetry":{"cpu_usage":35.0}}',
+        '{"telemetry":{"cpu_usage":35.0,"cpu_usage":99.0}}',
+        '{"caf\\u00e9":1,"cafe\\u0301":2}',
+        '{"telemetry":{"cpu_usage":NaN}}',
+        '{"telemetry":{"cpu_usage":Infinity}}',
+        '{"telemetry":{"cpu_usage":-Infinity}}',
+    )
+    for bad_raw in bad_inputs:
+        rc, out, err = _run_main(bad_raw)
+        assert rc == 1, f"Esperado rc=1 para entrada F0.1 inválida: {bad_raw!r}"
+        assert out == ""
+        assert "bridge_worker error:" in err
+
+    # 3) Resposta contendo float não finito também falha fechado na serialização de saída.
+    monkeypatch.setattr(bridge_worker, "handle_request", lambda _payload: {"score": float("nan")})
+    rc_nan, out_nan, err_nan = _run_main('{"op":"propose"}')
+    assert rc_nan == 1
+    assert out_nan == ""
+    assert "bridge_worker error:" in err_nan

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // helperSignedEnvelope constrói um SignedEvidenceEnvelope válido usando a
@@ -903,6 +904,155 @@ func TestNegativeJCSDuplicateKeysHashTamperingAndScopeIsolation(t *testing.T) {
 	}
 }
 
+type blockingResponseWriter struct {
+	header       http.Header
+	status       int
+	writeOnce    sync.Once
+	writeStarted chan struct{}
+	releaseWrite chan struct{}
+	body         bytes.Buffer
+}
+
+func newBlockingResponseWriter() *blockingResponseWriter {
+	return &blockingResponseWriter{
+		header:       make(http.Header),
+		writeStarted: make(chan struct{}),
+		releaseWrite: make(chan struct{}),
+	}
+}
+
+func (b *blockingResponseWriter) Header() http.Header {
+	return b.header
+}
+
+func (b *blockingResponseWriter) WriteHeader(statusCode int) {
+	b.status = statusCode
+}
+
+func (b *blockingResponseWriter) Write(p []byte) (int, error) {
+	b.writeOnce.Do(func() {
+		close(b.writeStarted)
+	})
+	<-b.releaseWrite
+	return b.body.Write(p)
+}
+
+// TestPrometheusMetricsRecordRequestDoesNotBlockDuringSlowWrite verifica que
+// PrometheusMetrics.Handler libera m.mu antes da escrita HTTP, impedindo que
+// um scrape lento bloqueie RecordRequest no hot-path das requisições.
+func TestPrometheusMetricsRecordRequestDoesNotBlockDuringSlowWrite(t *testing.T) {
+	metrics := NewPrometheusMetrics()
+	metrics.RecordRequest(http.MethodGet, "/v1/evidences/{id}", http.StatusOK, 5*time.Millisecond)
+	metrics.RecordRejection("not_ready")
+	metrics.RecordIdempotentReplay()
+	metrics.RecordTraceparent(true, "")
+	metrics.SetReady(true)
+
+	bw := newBlockingResponseWriter()
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		metrics.Handler().ServeHTTP(bw, req)
+	}()
+
+	select {
+	case <-bw.writeStarted:
+	case <-time.After(2 * time.Second):
+		close(bw.releaseWrite)
+		t.Fatal("timeout aguardando PrometheusMetrics.Handler iniciar Write()")
+	}
+
+	recordDone := make(chan struct{})
+	go func() {
+		defer close(recordDone)
+		metrics.RecordRequest(http.MethodGet, "/v1/evidences/{id}", http.StatusNotModified, 2*time.Millisecond)
+	}()
+
+	select {
+	case <-recordDone:
+	case <-time.After(500 * time.Millisecond):
+		close(bw.releaseWrite)
+		<-handlerDone
+		t.Fatal("RecordRequest bloqueou enquanto PrometheusMetrics.Handler escrevia na resposta HTTP (lock retido durante I/O)")
+	}
+
+	close(bw.releaseWrite)
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout aguardando finalização de PrometheusMetrics.Handler")
+	}
+
+	if bw.status != http.StatusOK {
+		t.Fatalf("esperado status 200 em /metrics, obtido %d", bw.status)
+	}
+	if !strings.Contains(bw.body.String(), `aaca_evidence_requests_total{method="GET",route="/v1/evidences/{id}",status="200"} 1`) {
+		t.Fatalf("saída Prometheus do snapshot divergente: %s", bw.body.String())
+	}
+}
+
+// TestSQLRLSPolicyAuditorFailClosedAndZeroReparsing verifica que
+// SQLRLSPolicyAuditor permanece fail-closed para SQL inválida, receptor nil e
+// zero-value, e retorna o resultado em cache sem re-parsing ou alocações.
+func TestSQLRLSPolicyAuditorFailClosedAndZeroReparsing(t *testing.T) {
+	ctx := context.Background()
+
+	var nilAuditor *SQLRLSPolicyAuditor
+	if err := nilAuditor.AuditRLSPolicy(ctx); !errors.Is(err, ErrRLSPolicyInvalid) {
+		t.Fatalf("esperado ErrRLSPolicyInvalid para receptor nil, obtido %v", err)
+	}
+
+	var zeroAuditor SQLRLSPolicyAuditor
+	if err := zeroAuditor.AuditRLSPolicy(ctx); !errors.Is(err, ErrRLSPolicyInvalid) {
+		t.Fatalf("esperado ErrRLSPolicyInvalid para zero-value, obtido %v", err)
+	}
+
+	invalidSQL := strings.ReplaceAll(PostgresRLSMigrationSQL, "FORCE ROW LEVEL SECURITY", "-- removido")
+	invalidAuditor := NewSQLRLSPolicyAuditor(invalidSQL)
+	firstErr := invalidAuditor.AuditRLSPolicy(ctx)
+	if !errors.Is(firstErr, ErrRLSPolicyInvalid) {
+		t.Fatalf("esperado ErrRLSPolicyInvalid para SQL sem FORCE RLS, obtido %v", firstErr)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if err := invalidAuditor.AuditRLSPolicy(ctx); err != firstErr {
+					t.Errorf("erro retornado por AuditRLSPolicy divergiu do resultado em cache: %v != %v", err, firstErr)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	validAuditor := NewSQLRLSPolicyAuditor(PostgresRLSMigrationSQL)
+	if err := validAuditor.AuditRLSPolicy(ctx); err != nil {
+		t.Fatalf("migração válida deveria passar: %v", err)
+	}
+
+	validAllocs := testing.AllocsPerRun(100, func() {
+		if err := validAuditor.AuditRLSPolicy(ctx); err != nil {
+			t.Fatalf("erro inesperado em auditor válido: %v", err)
+		}
+	})
+	if validAllocs != 0 {
+		t.Fatalf("esperado 0 alocações (zero re-parsing) em AuditRLSPolicy válido, obtido %.2f", validAllocs)
+	}
+
+	invalidAllocs := testing.AllocsPerRun(100, func() {
+		if err := invalidAuditor.AuditRLSPolicy(ctx); err == nil {
+			t.Fatal("esperado erro fail-closed em auditor inválido")
+		}
+	})
+	if invalidAllocs != 0 {
+		t.Fatalf("esperado 0 alocações (zero re-parsing) em AuditRLSPolicy inválido, obtido %.2f", invalidAllocs)
+	}
+}
+
 // TestSQLRLSPolicyAuditorCachesValidationConcurrently verifica que
 // SQLRLSPolicyAuditor avalia ValidatePostgresRLSMigration uma única vez via
 // sync.Once, mantém semântica fail-closed para receptor nil ou DDL inválida
@@ -985,4 +1135,90 @@ func BenchmarkSQLRLSPolicyAuditorAuditRLSPolicy(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkGetEvidence304 mede o hot-path de GET /v1/evidences/{id} com
+// If-None-Match correspondente (304 Not Modified), exercitando checkReadiness
+// e AuditRLSPolicy em O(1).
+func BenchmarkGetEvidence304(b *testing.B) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		b.Fatalf("falha ao gerar chave Ed25519: %v", err)
+	}
+	store := NewInMemoryEvidenceStore()
+	verifier := NewStaticEd25519Verifier(map[string]ed25519.PublicKey{
+		"key-aaca-1": pub,
+	})
+	auditor := NewSQLRLSPolicyAuditor(PostgresRLSMigrationSQL)
+	metrics := NewPrometheusMetrics()
+	handler := NewHandler(Config{
+		Store:      store,
+		Verifier:   verifier,
+		RLSAuditor: auditor,
+		Metrics:    metrics,
+	})
+
+	canonical, err := CanonicalizeJCS([]byte(`{"benchmark":"get_evidence_304","metric":1}`))
+	if err != nil {
+		b.Fatalf("falha ao canonicalizar payload JCS: %v", err)
+	}
+	digest := sha256.Sum256(canonical)
+	sig := ed25519.Sign(priv, canonical)
+	env := SignedEvidenceEnvelope{
+		EnvelopeVersion: EnvelopeVersionV1,
+		TenantID:        "tenant-bench",
+		IdempotencyKey:  "idem-bench-304",
+		EvidenceType:    "aaca.algorithm_card.audit",
+		Payload:         json.RawMessage(canonical),
+		PayloadSHA256:   hex.EncodeToString(digest[:]),
+		Signature: DetachedSignature{
+			Algorithm: SignatureAlgorithmEd25519,
+			KeyID:     "key-aaca-1",
+			Value:     base64.StdEncoding.EncodeToString(sig),
+		},
+	}
+	bodyBytes, err := json.Marshal(env)
+	if err != nil {
+		b.Fatalf("falha ao serializar envelope: %v", err)
+	}
+
+	postReq := httptest.NewRequest(http.MethodPost, "/v1/evidences", bytes.NewReader(bodyBytes))
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq.Header.Set(HeaderTenantID, "tenant-bench")
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusCreated {
+		b.Fatalf("esperado 201 no setup do benchmark, obtido %d: %s", postRec.Code, postRec.Body.String())
+	}
+
+	var created EvidenceRecord
+	if err := json.Unmarshal(postRec.Body.Bytes(), &created); err != nil {
+		b.Fatalf("falha ao decodificar registro criado: %v", err)
+	}
+
+	initialGet := httptest.NewRequest(http.MethodGet, "/v1/evidences/"+created.ID, nil)
+	initialGet.Header.Set(HeaderTenantID, "tenant-bench")
+	initialRec := httptest.NewRecorder()
+	handler.ServeHTTP(initialRec, initialGet)
+	if initialRec.Code != http.StatusOK {
+		b.Fatalf("esperado 200 no GET inicial do benchmark, obtido %d", initialRec.Code)
+	}
+	etag := initialRec.Header().Get(HeaderETag)
+	if etag == "" {
+		b.Fatal("ETag ausente no GET inicial do benchmark")
+	}
+
+	targetPath := "/v1/evidences/" + created.ID
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodGet, targetPath, nil)
+		req.Header.Set(HeaderTenantID, "tenant-bench")
+		req.Header.Set(HeaderIfNoneMatch, etag)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotModified {
+			b.Fatalf("esperado 304 Not Modified, obtido %d", rec.Code)
+		}
+	}
 }
