@@ -1266,6 +1266,19 @@ def run_d02_thermodynamic_experiment(
     return manifest
 
 
+def _is_finite_real(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _is_positive_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
 class ReservationStatus(str, Enum):
     """Estado contábil de uma reserva de orçamento energético no `CostModel`."""
 
@@ -1289,17 +1302,47 @@ class EnergyReservation:
 
 @dataclass
 class Plan:
+    """Plano de execução avaliado pelo `CostModel` sob contrato fail-closed.
+
+    Invariantes de domínio:
+    - `operations`: inteiro estritamente positivo (`> 0`).
+    - `energy_cost`: número real finito e não negativo (`>= 0.0`).
+    - `expected_mfu`: número real finito no intervalo fechado `[0.0, 1.0]`.
+    """
+
     name: str
     operations: int  # e.g. estimated FLOPs or token count
     energy_cost: float = 0.0  # TWh or Wh
     expected_mfu: float = 0.0  # Model Flops Utilization (0.0 to 1.0)
 
+    def __post_init__(self) -> None:
+        """Valida fail-closed os invariantes de domínio de `Plan`.
+
+        Raises:
+            ValueError: Se `operations <= 0`, se `energy_cost` for não-finito ou
+                negativo, ou se `expected_mfu` for não-finito ou fora de `[0.0, 1.0]`.
+        """
+        if not _is_positive_int(self.operations):
+            raise ValueError(
+                f"Plan.operations deve ser inteiro estritamente positivo (obtido: {self.operations!r})."
+            )
+        if not _is_finite_real(self.energy_cost) or float(self.energy_cost) < 0.0:
+            raise ValueError(
+                f"Plan.energy_cost deve ser finito e >= 0.0 (obtido: {self.energy_cost!r})."
+            )
+        if not _is_finite_real(self.expected_mfu) or not (0.0 <= float(self.expected_mfu) <= 1.0):
+            raise ValueError(
+                f"Plan.expected_mfu deve ser finito em [0.0, 1.0] (obtido: {self.expected_mfu!r})."
+            )
+        self.energy_cost = float(self.energy_cost)
+        self.expected_mfu = float(self.expected_mfu)
+
 
 def _validate_non_negative_finite_number(value: Any, *, field_name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if not _is_finite_real(value):
         raise ValueError(f"{field_name} deve ser número finito não negativo (obtido: {value!r}).")
     parsed = float(value)
-    if not math.isfinite(parsed) or parsed < 0.0:
+    if parsed < 0.0:
         raise ValueError(f"{field_name} deve ser finito e >= 0.0 (obtido: {value!r}).")
     return 0.0 if parsed == 0.0 else parsed
 
@@ -1316,12 +1359,10 @@ def _validate_plan_fields(plan: Plan) -> tuple[str, int, float, float]:
         raise ValueError(f"plan deve ser instância de Plan (obtido: {type(plan).__name__}).")
     if not isinstance(plan.name, str) or not plan.name.strip():
         raise ValueError("plan.name deve ser string não vazia.")
-    if isinstance(plan.operations, bool) or not isinstance(plan.operations, int):
+    if not _is_positive_int(plan.operations):
         raise ValueError(
-            f"plan.operations deve ser inteiro não negativo (obtido: {plan.operations!r})."
+            f"plan.operations deve ser inteiro estritamente positivo (obtido: {plan.operations!r})."
         )
-    if plan.operations < 0:
-        raise ValueError(f"plan.operations deve ser >= 0 (obtido: {plan.operations!r}).")
     energy_cost = _validate_non_negative_finite_number(
         plan.energy_cost, field_name="plan.energy_cost"
     )
@@ -1330,17 +1371,35 @@ def _validate_plan_fields(plan: Plan) -> tuple[str, int, float, float]:
 
 
 class CostModel:
-    """
-    Modelo de custo energético (TWh) e piso de MFU com ledger contábil conservativo
-    de reservas pré-execução, confirmação, estorno e ranqueamento por eficiência marginal.
+    """Modelo de custo energético (TWh) e piso de MFU com ledger contábil conservativo.
+
+    Suporta reservas pré-execução, confirmação, estorno e ranqueamento por eficiência
+    marginal, rejeitando de forma fail-closed planos que violem o orçamento energético,
+    fiquem abaixo do piso de MFU ou contenham valores não-finitos (`NaN`, `±Infinity`)
+    ou fora de domínio.
     """
 
-    def __init__(self, energy_budget_twh: float, min_mfu: float):
-        self.energy_budget_twh = _validate_non_negative_finite_number(
-            energy_budget_twh,
-            field_name="energy_budget_twh",
-        )
-        self.min_mfu = _validate_unit_interval_number(min_mfu, field_name="min_mfu")
+    def __init__(self, energy_budget_twh: float, min_mfu: float) -> None:
+        """Inicializa o modelo de custo com orçamento energético e piso de MFU.
+
+        Args:
+            energy_budget_twh: Orçamento energético finito estritamente positivo (`> 0.0`).
+            min_mfu: Piso mínimo de MFU finito no intervalo `(0.0, 1.0]`.
+
+        Raises:
+            ValueError: Se `energy_budget_twh` não for finito ou `<= 0.0`, ou se
+                `min_mfu` não for finito ou estiver fora de `(0.0, 1.0]`.
+        """
+        if not _is_finite_real(energy_budget_twh) or float(energy_budget_twh) <= 0.0:
+            raise ValueError(
+                f"CostModel.energy_budget_twh deve ser finito e > 0.0 (obtido: {energy_budget_twh!r})."
+            )
+        if not _is_finite_real(min_mfu) or not (0.0 < float(min_mfu) <= 1.0):
+            raise ValueError(
+                f"CostModel.min_mfu deve ser finito em (0.0, 1.0] (obtido: {min_mfu!r})."
+            )
+        self.energy_budget_twh = float(energy_budget_twh)
+        self.min_mfu = float(min_mfu)
 
         # Estado contábil auditável substituindo o acumulador escalar mutável
         self._reservations: dict[str, EnergyReservation] = {}
@@ -1430,22 +1489,35 @@ class CostModel:
         return stored
 
     def evaluate_plan(self, plan: Plan) -> bool:
-        """
-        Avalia fail-closed se o plano respeita o piso de MFU e o saldo energético disponível.
-        Retorna `True` se o plano for factível, `False` caso contrário.
+        """Avalia fail-closed um plano contra as restrições de custo, domínio e saldo disponível.
+
+        Retorna `False` se qualquer parâmetro do plano ou do modelo for não-finito
+        (`NaN`, `±Infinity`), estiver fora do domínio válido (`operations <= 0`,
+        `energy_cost < 0`, `expected_mfu` fora de `[0.0, 1.0]`), ficar abaixo de
+        `min_mfu` ou exceder o saldo disponível em `energy_budget_twh`.
         """
         try:
             _, _, energy_cost, expected_mfu = _validate_plan_fields(plan)
         except ValueError:
             return False
 
-        if expected_mfu < self.min_mfu:
+        if not _is_finite_real(self.energy_budget_twh) or float(self.energy_budget_twh) <= 0.0:
+            return False
+        if not _is_finite_real(self.min_mfu) or not (0.0 < float(self.min_mfu) <= 1.0):
             return False
 
-        if (
-            self.reserved_energy_twh + self.committed_energy_twh + energy_cost
-            > self.energy_budget_twh
-        ):
+        reserved = self.reserved_energy_twh
+        committed = self.committed_energy_twh
+        if not _is_finite_real(reserved) or reserved < 0.0:
+            return False
+        if not _is_finite_real(committed) or committed < 0.0:
+            return False
+
+        if expected_mfu < float(self.min_mfu):
+            return False
+
+        projected_usage = reserved + committed + energy_cost
+        if not math.isfinite(projected_usage) or projected_usage > float(self.energy_budget_twh):
             return False
 
         return True
@@ -1453,14 +1525,16 @@ class CostModel:
     def reserve_plan(self, plan: Plan) -> EnergyReservation:
         """Reserva orçamento energético pré-execução de forma conservativa (fail-closed)."""
         name, operations, energy_cost, expected_mfu = _validate_plan_fields(plan)
-        if expected_mfu < self.min_mfu:
+        if not _is_finite_real(self.energy_budget_twh) or float(self.energy_budget_twh) <= 0.0:
+            raise ValueError(f"CostModel.energy_budget_twh inválido: {self.energy_budget_twh!r}.")
+        if not _is_finite_real(self.min_mfu) or not (0.0 < float(self.min_mfu) <= 1.0):
+            raise ValueError(f"CostModel.min_mfu inválido: {self.min_mfu!r}.")
+        if expected_mfu < float(self.min_mfu):
             raise ValueError(
                 f"Plano {name!r} rejeitado: expected_mfu={expected_mfu} abaixo do piso min_mfu={self.min_mfu}."
             )
-        if (
-            self.reserved_energy_twh + self.committed_energy_twh + energy_cost
-            > self.energy_budget_twh
-        ):
+        projected_usage = self.reserved_energy_twh + self.committed_energy_twh + energy_cost
+        if not math.isfinite(projected_usage) or projected_usage > float(self.energy_budget_twh):
             raise ValueError(
                 f"Plano {name!r} rejeitado: custo {energy_cost} TWh excede saldo disponível "
                 f"{self.available_energy_twh} TWh."
@@ -1532,7 +1606,14 @@ class CostModel:
         return released
 
     def commit_plan(self, plan: Plan) -> EnergyReservation:
-        """Wrapper compatível que reserva e confirma imediatamente o plano no ledger."""
+        """Wrapper compatível que reserva e confirma imediatamente o plano no ledger.
+
+        Preserva o estado contábil inalterado em caso de rejeição.
+
+        Raises:
+            ValueError: Se o plano for rejeitado por `evaluate_plan` ou violar
+                qualquer restrição de domínio/finitude.
+        """
         reservation = self.reserve_plan(plan)
         return self.commit_reservation(reservation.reservation_id)
 

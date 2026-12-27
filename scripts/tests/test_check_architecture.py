@@ -30,12 +30,13 @@ from check_architecture import (  # noqa: E402
 from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
 
 
-def _valid_madr_body(title: str, status: str = "Aceito") -> str:
+def _valid_madr_body(title: str, status: str = "Aceito", reversibility: str = "2-way") -> str:
     return (
         f"# {title}\n\n"
         f"Status: {status}\n"
         "Data: 2026-12-20\n"
-        "Escopo: GLOBAL\n\n"
+        "Escopo: GLOBAL\n"
+        f"Reversibilidade: {reversibility}\n\n"
         "## Contexto\n\n"
         "Contexto resumido da decisão.\n\n"
         "## Decisão\n\n"
@@ -44,6 +45,8 @@ def _valid_madr_body(title: str, status: str = "Aceito") -> str:
         "- Alternativa descartada.\n\n"
         "## Consequências\n\n"
         "- Consequência verificável.\n\n"
+        "## Análise Estrutural, Pre-mortem e Vieses\n\n"
+        "- Premissas, steelman, pre-mortem (3 causas + probabilidade), 2ª ordem e gatilho.\n\n"
         "## Validação e Testes Consumidores\n\n"
         "- `python3 -m unittest scripts/tests/test_check_architecture.py -v`\n"
     )
@@ -151,6 +154,71 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     for err in bad_errors
                 ),
                 msg=f"expected missing validation section error, got: {bad_errors}",
+            )
+
+    def test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem(self):
+        """Fail closed when a new ADR (>= ADR-032) omits Reversibilidade, uses invalid value, or lacks structural pre-mortem section."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adr_path = "docs/adr/ADR-032-nova-decisao.md"
+            (root / adr_path).parent.mkdir(parents=True, exist_ok=True)
+            catalog_row = (
+                "| `ADR-032` | Nova Decisão | Proposto | 2026-12-27 | "
+                "[docs/adr/ADR-032-nova-decisao.md](ADR-032-nova-decisao.md) |"
+            )
+            _write_minimal_catalog(root, [catalog_row])
+
+            # 1. Valid new ADR with 1-way reversibility and structural pre-mortem section passes.
+            (root / adr_path).write_text(
+                _valid_madr_body("ADR-032 — Nova Decisão", reversibility="1-way"),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_adr_catalog(root), [])
+
+            # 2. Missing Reversibilidade header must fail closed.
+            no_rev_body = _valid_madr_body("ADR-032 — Nova Decisão").replace(
+                "Reversibilidade: 2-way\n", ""
+            )
+            (root / adr_path).write_text(no_rev_body, encoding="utf-8")
+            no_rev_errors = check_adr_catalog(root)
+            self.assertTrue(
+                any("missing mandatory 'Reversibilidade:' header" in err for err in no_rev_errors),
+                msg=f"expected missing Reversibilidade error, got: {no_rev_errors}",
+            )
+
+            # 3. Invalid Reversibilidade values (including unfilled template placeholder) must fail closed.
+            for invalid_rev in ("3-way", "1-way | 2-way"):
+                invalid_rev_body = _valid_madr_body(
+                    "ADR-032 — Nova Decisão", reversibility=invalid_rev
+                )
+                (root / adr_path).write_text(invalid_rev_body, encoding="utf-8")
+                invalid_rev_errors = check_adr_catalog(root)
+                self.assertTrue(
+                    any("invalid Reversibilidade value" in err for err in invalid_rev_errors),
+                    msg=f"expected invalid Reversibilidade error for {invalid_rev!r}, got: {invalid_rev_errors}",
+                )
+
+            # 4. Missing '## Análise Estrutural, Pre-mortem e Vieses' section must fail closed.
+            no_premortem_body = (
+                "# ADR-032 — Nova Decisão\n\n"
+                "Status: Proposto\n"
+                "Data: 2026-12-27\n"
+                "Escopo: GLOBAL\n"
+                "Reversibilidade: 2-way\n\n"
+                "## Contexto\n\nContexto.\n\n"
+                "## Decisão\n\nDecisão.\n\n"
+                "## Alternativas Rejeitadas\n\n- Alternativa.\n\n"
+                "## Consequências\n\n- Consequência.\n\n"
+                "## Validação e Testes Consumidores\n\n- Teste.\n"
+            )
+            (root / adr_path).write_text(no_premortem_body, encoding="utf-8")
+            no_premortem_errors = check_adr_catalog(root)
+            self.assertTrue(
+                any(
+                    "missing mandatory section '## Análise Estrutural, Pre-mortem e Vieses'" in err
+                    for err in no_premortem_errors
+                ),
+                msg=f"expected missing pre-mortem section error, got: {no_premortem_errors}",
             )
 
 
@@ -666,6 +734,58 @@ class ConnectorBlueprintsGuardTests(unittest.TestCase):
             )
 
 
+PR_TEMPLATE_DECISION_SECTION = "## Checagem Decisória (Reversibilidade & Anti-Viés)"
+PR_TEMPLATE_REQUIRED_DECISION_ITEMS = (
+    "Classificação de porta (`2-way` vs `1-way`)",
+    "*Steelman* da alternativa descartada (anti-viés de confirmação)",
+    "Pre-mortem e efeito de 2ª ordem",
+    "rollback",
+)
+
+
+def _find_missing_pr_template_decision_checks(content: str) -> list[str]:
+    """Valida a presença da seção de checagem decisória e dos 3 itens de reversibilidade e anti-viés."""
+    if PR_TEMPLATE_DECISION_SECTION not in content:
+        return [f"missing section '{PR_TEMPLATE_DECISION_SECTION}'"]
+    _, after_heading = content.split(PR_TEMPLATE_DECISION_SECTION, 1)
+    section_body = after_heading.split("\n## ", 1)[0]
+    missing = [item for item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS if item not in section_body]
+    return [f"missing decision check item '{item}'" for item in missing]
+
+
+class PrTemplateDecisionChecksTests(unittest.TestCase):
+    def test_pr_template_includes_reversibility_and_antibias_checks(self):
+        """Garante que .github/PULL_REQUEST_TEMPLATE.md mantém a seção de reversibilidade e anti-viés (fail-closed)."""
+        template_path = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        self.assertTrue(
+            template_path.is_file(),
+            msg=f"template obrigatório ausente: {template_path}",
+        )
+        content = template_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            _find_missing_pr_template_decision_checks(content),
+            [],
+            msg=".github/PULL_REQUEST_TEMPLATE.md deve manter o bloco de reversibilidade e anti-viés",
+        )
+
+        # Controle negativo fail-closed: remover a seção ou qualquer item obrigatório deve falhar imediatamente.
+        without_section = content.replace(PR_TEMPLATE_DECISION_SECTION, "## Outra Seção")
+        self.assertTrue(
+            any(
+                PR_TEMPLATE_DECISION_SECTION in err
+                for err in _find_missing_pr_template_decision_checks(without_section)
+            ),
+            msg="remoção da seção de checagem decisória deve falhar fechado",
+        )
+        for required_item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS:
+            mutated = content.replace(required_item, "item-removido")
+            errors = _find_missing_pr_template_decision_checks(mutated)
+            self.assertTrue(
+                any(required_item in err for err in errors),
+                msg=f"remoção do item '{required_item}' deve falhar fechado, obtido: {errors}",
+            )
+
+
 def test_adr_catalog_check():
     AdrCatalogCheckTests("test_adr_catalog_check").test_adr_catalog_check()
 
@@ -674,6 +794,12 @@ def test_adr_catalog_rejects_unindexed_or_duplicate_id():
     AdrCatalogCheckTests(
         "test_adr_catalog_rejects_unindexed_or_duplicate_id"
     ).test_adr_catalog_rejects_unindexed_or_duplicate_id()
+
+
+def test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem():
+    AdrCatalogCheckTests(
+        "test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem"
+    ).test_adr_catalog_rejects_new_adr_without_reversibility_or_premortem()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():
@@ -710,6 +836,12 @@ def test_every_openapi_gateway_has_slo_budget_entry():
     SloBudgetsParityTests(
         "test_every_openapi_gateway_has_slo_budget_entry"
     ).test_every_openapi_gateway_has_slo_budget_entry()
+
+
+def test_pr_template_includes_reversibility_and_antibias_checks():
+    PrTemplateDecisionChecksTests(
+        "test_pr_template_includes_reversibility_and_antibias_checks"
+    ).test_pr_template_includes_reversibility_and_antibias_checks()
 
 
 if __name__ == "__main__":

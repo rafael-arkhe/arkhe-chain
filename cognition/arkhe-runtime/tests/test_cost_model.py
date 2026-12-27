@@ -47,10 +47,10 @@ def test_cost_model_commit():
 
 def test_cost_model_reservation_commit_and_rollback_ledger():
     # Construtor fail-closed para orçamento e min_mfu inválidos
-    for bad_budget in (float("nan"), float("inf"), float("-inf"), -1.0, True):
+    for bad_budget in (0.0, float("nan"), float("inf"), float("-inf"), -1.0, True):
         with pytest.raises(ValueError):
             CostModel(energy_budget_twh=bad_budget, min_mfu=0.1)
-    for bad_mfu in (float("nan"), float("inf"), -0.1, 1.1, False):
+    for bad_mfu in (0.0, float("nan"), float("inf"), -0.1, 1.1, False):
         with pytest.raises(ValueError):
             CostModel(energy_budget_twh=100.0, min_mfu=bad_mfu)
 
@@ -60,23 +60,34 @@ def test_cost_model_reservation_commit_and_rollback_ledger():
     assert model.reserved_energy_twh == 0.0
     assert model.committed_energy_twh == 0.0
 
-    # Reprodução fail-closed: NaN, +/-inf e negativos não podem passar nem envenenar o ledger
-    poison_plans = [
-        Plan(name="nan_both", operations=1000, energy_cost=float("nan"), expected_mfu=float("nan")),
-        Plan(name="nan_energy", operations=1000, energy_cost=float("nan"), expected_mfu=0.5),
-        Plan(name="nan_mfu", operations=1000, energy_cost=10.0, expected_mfu=float("nan")),
-        Plan(name="inf_energy", operations=1000, energy_cost=float("inf"), expected_mfu=0.5),
-        Plan(name="neg_inf_energy", operations=1000, energy_cost=float("-inf"), expected_mfu=0.5),
-        Plan(name="neg_energy", operations=1000, energy_cost=-100.0, expected_mfu=0.5),
-        Plan(name="mfu_above_one", operations=1000, energy_cost=10.0, expected_mfu=1.5),
-        Plan(name="neg_ops", operations=-10, energy_cost=10.0, expected_mfu=0.5),
+    # Reprodução fail-closed: NaN, +/-inf e negativos são bloqueados tanto em Plan quanto
+    # se o objeto for adulterado após a construção, sem envenenar o ledger.
+    poison_mutations = [
+        ("nan_both", {"energy_cost": float("nan"), "expected_mfu": float("nan")}),
+        ("nan_energy", {"energy_cost": float("nan")}),
+        ("nan_mfu", {"expected_mfu": float("nan")}),
+        ("inf_energy", {"energy_cost": float("inf")}),
+        ("neg_inf_energy", {"energy_cost": float("-inf")}),
+        ("neg_energy", {"energy_cost": -100.0}),
+        ("mfu_above_one", {"expected_mfu": 1.5}),
+        ("neg_ops", {"operations": -10}),
+        ("zero_ops", {"operations": 0}),
     ]
-    for bad_plan in poison_plans:
-        assert model.evaluate_plan(bad_plan) is False
+    for name, overrides in poison_mutations:
+        bad_kwargs = {"name": name, "operations": 1000, "energy_cost": 10.0, "expected_mfu": 0.5}
+        bad_kwargs.update(overrides)
         with pytest.raises(ValueError):
-            model.reserve_plan(bad_plan)
+            Plan(**bad_kwargs)
+
+        tampered = Plan(name=name, operations=1000, energy_cost=10.0, expected_mfu=0.5)
+        for attr, bad_val in overrides.items():
+            setattr(tampered, attr, bad_val)
+
+        assert model.evaluate_plan(tampered) is False
         with pytest.raises(ValueError):
-            model.commit_plan(bad_plan)
+            model.reserve_plan(tampered)
+        with pytest.raises(ValueError):
+            model.commit_plan(tampered)
         _assert_budget_conserved(model)
 
     # Após tentativas de envenenamento, plano gigante continua rejeitado
@@ -179,13 +190,17 @@ def test_cost_model_marginal_efficiency_ranking():
     assert model.marginal_efficiency(high_eff) == pytest.approx(200.0)
     assert model.marginal_efficiency(low_eff) == pytest.approx(40.0)
 
-    for invalid_eff_plan in (
-        Plan(name="zero_cost", operations=100, energy_cost=0.0, expected_mfu=0.3),
-        Plan(name="neg_cost", operations=100, energy_cost=-5.0, expected_mfu=0.3),
-        Plan(name="nan_cost", operations=100, energy_cost=float("nan"), expected_mfu=0.3),
-    ):
+    # Custo zero é válido em Plan, mas eficiência marginal falha fechada (divisão por zero)
+    zero_cost = Plan(name="zero_cost", operations=100, energy_cost=0.0, expected_mfu=0.3)
+    with pytest.raises(ValueError):
+        model.marginal_efficiency(zero_cost)
+
+    # Planos adulterados após construção também falham fechados em marginal_efficiency
+    for bad_cost in (-5.0, float("nan"), float("inf")):
+        tampered = Plan(name="tampered_eff", operations=100, energy_cost=10.0, expected_mfu=0.3)
+        tampered.energy_cost = bad_cost
         with pytest.raises(ValueError):
-            model.marginal_efficiency(invalid_eff_plan)
+            model.marginal_efficiency(tampered)
 
     candidates = [low_eff, mid_eff, over_budget, low_mfu, high_eff, tie_b]
 
@@ -208,3 +223,106 @@ def test_cost_model_marginal_efficiency_ranking():
     model.reserve_plan(low_eff)
     remaining_ranked = model.rank_plans_by_marginal_efficiency(candidates, only_feasible=True)
     assert [plan.name for plan in remaining_ranked] == ["high_eff", "tie_b", "low_eff"]
+
+
+def test_cost_model_rejects_non_finite_and_negative_plans():
+    model = CostModel(energy_budget_twh=100.0, min_mfu=0.1)
+
+    baseline = Plan(name="baseline", operations=1000, energy_cost=25.0, expected_mfu=0.2)
+    model.commit_plan(baseline)
+    assert model.current_energy_usage_twh == 25.0
+
+    # Construção direta de Plan deve rejeitar NaN, ±inf, negativos e domínio inválido
+    invalid_plan_kwargs = [
+        {"name": "nan_cost", "operations": 1000, "energy_cost": float("nan"), "expected_mfu": 0.2},
+        {
+            "name": "pos_inf_cost",
+            "operations": 1000,
+            "energy_cost": float("inf"),
+            "expected_mfu": 0.2,
+        },
+        {
+            "name": "neg_inf_cost",
+            "operations": 1000,
+            "energy_cost": float("-inf"),
+            "expected_mfu": 0.2,
+        },
+        {"name": "neg_cost", "operations": 1000, "energy_cost": -100.0, "expected_mfu": 0.2},
+        {"name": "nan_mfu", "operations": 1000, "energy_cost": 10.0, "expected_mfu": float("nan")},
+        {
+            "name": "pos_inf_mfu",
+            "operations": 1000,
+            "energy_cost": 10.0,
+            "expected_mfu": float("inf"),
+        },
+        {
+            "name": "neg_inf_mfu",
+            "operations": 1000,
+            "energy_cost": 10.0,
+            "expected_mfu": float("-inf"),
+        },
+        {"name": "neg_mfu", "operations": 1000, "energy_cost": 10.0, "expected_mfu": -0.1},
+        {"name": "gt_one_mfu", "operations": 1000, "energy_cost": 10.0, "expected_mfu": 1.01},
+        {"name": "zero_ops", "operations": 0, "energy_cost": 10.0, "expected_mfu": 0.2},
+        {"name": "neg_ops", "operations": -5, "energy_cost": 10.0, "expected_mfu": 0.2},
+        {"name": "bool_ops", "operations": True, "energy_cost": 10.0, "expected_mfu": 0.2},
+    ]
+    for kwargs in invalid_plan_kwargs:
+        with pytest.raises(ValueError):
+            Plan(**kwargs)
+
+    # Mesmo que um Plan seja mutado após a construção, evaluate_plan e commit_plan
+    # devem falhar fechado sem envenenar current_energy_usage_twh.
+    mutated_cases = [
+        ("energy_cost", float("nan")),
+        ("energy_cost", float("inf")),
+        ("energy_cost", float("-inf")),
+        ("energy_cost", -100.0),
+        ("expected_mfu", float("nan")),
+        ("expected_mfu", float("inf")),
+        ("expected_mfu", float("-inf")),
+        ("expected_mfu", -0.1),
+        ("expected_mfu", 1.5),
+        ("operations", 0),
+        ("operations", -10),
+    ]
+    for attr, bad_value in mutated_cases:
+        tampered = Plan(
+            name=f"tampered_{attr}", operations=1000, energy_cost=10.0, expected_mfu=0.2
+        )
+        setattr(tampered, attr, bad_value)
+
+        assert model.evaluate_plan(tampered) is False
+        with pytest.raises(ValueError):
+            model.commit_plan(tampered)
+        assert model.current_energy_usage_twh == 25.0
+
+    # Plano subsequente acima do orçamento continua sendo rejeitado (sem envenenamento por NaN ou crédito negativo)
+    over_budget = Plan(name="over_budget", operations=1000, energy_cost=999999.0, expected_mfu=0.5)
+    assert model.evaluate_plan(over_budget) is False
+    with pytest.raises(ValueError):
+        model.commit_plan(over_budget)
+    assert model.current_energy_usage_twh == 25.0
+
+
+@pytest.mark.parametrize(
+    ("energy_budget_twh", "min_mfu"),
+    [
+        (0.0, 0.1),
+        (-10.0, 0.1),
+        (float("nan"), 0.1),
+        (float("inf"), 0.1),
+        (float("-inf"), 0.1),
+        (True, 0.1),
+        (100.0, 0.0),
+        (100.0, -0.1),
+        (100.0, 1.01),
+        (100.0, float("nan")),
+        (100.0, float("inf")),
+        (100.0, float("-inf")),
+        (100.0, True),
+    ],
+)
+def test_cost_model_constructor_rejects_invalid_budget_and_mfu(energy_budget_twh, min_mfu):
+    with pytest.raises(ValueError):
+        CostModel(energy_budget_twh=energy_budget_twh, min_mfu=min_mfu)
