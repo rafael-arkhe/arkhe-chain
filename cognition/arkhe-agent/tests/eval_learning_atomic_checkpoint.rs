@@ -701,3 +701,69 @@ fn checkpoint_promotion_rejects_harness_selection_regression_below_baseline() {
         .expect("promover candidato vencedor sem regressão");
     assert_eq!(receipt.promoted_digest, valid_candidate.payload_digest);
 }
+
+#[test]
+fn read_and_verify_checkpoint_rejects_duplicate_key_and_unknown_field() {
+    let tmp = TempTestDir::new("strict-json-checkpoint");
+    let store = FilesystemCheckpointStore::new();
+
+    let ckpt = RsiConvergenceCheckpoint::new("rsi-strict-001", 1, 42, 3, 2, 9_400, 18_500, None)
+        .expect("construir checkpoint válido");
+    let valid_json = serde_json::to_string(&ckpt).expect("serializar checkpoint válido");
+
+    // 1. Campo desconhecido deve ser rejeitado fail-closed.
+    let unknown_field_path = tmp.path().join("unknown_field.checkpoint.json");
+    let unknown_field_json = format!(
+        "{},\"unexpected_extra\":true}}",
+        valid_json
+            .strip_suffix('}')
+            .expect("JSON de checkpoint deve terminar com '}'")
+    );
+    fs::write(&unknown_field_path, unknown_field_json.as_bytes())
+        .expect("gravar checkpoint com campo desconhecido");
+    assert!(
+        matches!(
+            store.load_verified(&unknown_field_path),
+            Err(CheckpointCommitError::CorruptedActiveCheckpoint(_))
+        ),
+        "checkpoint com campo desconhecido deve ser rejeitado fail-closed"
+    );
+
+    // 2. Chave duplicada em campo válido (`epoch`) deve ser rejeitada fail-closed.
+    let dup_key_path = tmp.path().join("duplicate_key.checkpoint.json");
+    let dup_key_json = valid_json.replacen("\"epoch\":1", "\"epoch\":1,\"epoch\":1", 1);
+    assert_ne!(
+        dup_key_json, valid_json,
+        "fixture deve duplicar chave epoch"
+    );
+    fs::write(&dup_key_path, dup_key_json.as_bytes())
+        .expect("gravar checkpoint com chave duplicada");
+    match store.load_verified(&dup_key_path) {
+        Err(CheckpointCommitError::CorruptedActiveCheckpoint(msg)) => {
+            assert!(
+                msg.contains("chave JSON duplicada"),
+                "erro esperado de chave duplicada no checkpoint, obteve: {msg}"
+            );
+        }
+        other => panic!("esperava CorruptedActiveCheckpoint por chave duplicada, obteve {other:?}"),
+    }
+
+    // 3. Colisão Unicode NFC (`caf\u{00e9}` vs `cafe\u{0301}`) deve ser rejeitada antes da desserialização.
+    let nfc_path = tmp.path().join("nfc_collision.checkpoint.json");
+    let nfc_json = format!(
+        "{},\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}}",
+        valid_json
+            .strip_suffix('}')
+            .expect("JSON de checkpoint deve terminar com '}'")
+    );
+    fs::write(&nfc_path, nfc_json.as_bytes()).expect("gravar checkpoint com colisão NFC");
+    match store.load_verified(&nfc_path) {
+        Err(CheckpointCommitError::CorruptedActiveCheckpoint(msg)) => {
+            assert!(
+                msg.contains("chave JSON duplicada"),
+                "erro esperado de colisão NFC no checkpoint, obteve: {msg}"
+            );
+        }
+        other => panic!("esperava CorruptedActiveCheckpoint por colisão NFC, obteve {other:?}"),
+    }
+}
