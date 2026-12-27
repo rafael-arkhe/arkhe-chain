@@ -2656,12 +2656,58 @@ class InfraManifestTests(unittest.TestCase):
             "allowPrivilegeEscalation",
             "capabilities",
             "@sha256:",
+            "emptyDir",
+            "sizeLimit",
         ):
             self.assertIn(
                 required_k8s_token,
                 k8s_rego,
                 f"ops/multicloud/policies/kubernetes.rego deve validar {required_k8s_token}",
             )
+
+        # 1b. Contrato emptyDir.sizeLimit no template workload.yaml e schema de arkhe-service
+        workload_tpl = (
+            ROOT / "ops/multicloud/charts/arkhe-service/templates/workload.yaml"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn(
+            "emptyDir: {}",
+            workload_tpl,
+            "arkhe-service/templates/workload.yaml não pode declarar emptyDir: {} sem sizeLimit",
+        )
+        self.assertIn(
+            "sizeLimit:",
+            workload_tpl,
+            "arkhe-service/templates/workload.yaml deve configurar emptyDir.sizeLimit",
+        )
+        arkhe_service_values = yaml.safe_load(
+            (ROOT / "ops/multicloud/charts/arkhe-service/values.yaml").read_text(encoding="utf-8")
+        )
+        arkhe_service_schema = json.loads(ARKHE_SERVICE_SCHEMA.read_text(encoding="utf-8"))
+        self.assertIn("tmpSizeLimit", arkhe_service_values)
+        self.assertIn("sharedRunSizeLimit", arkhe_service_values["healthSidecar"])
+        self.assertIn("tmpSizeLimit", arkhe_service_schema["properties"])
+        self.assertIn("healthSidecar", arkhe_service_schema["properties"])
+        jsonschema.validate(
+            instance=arkhe_service_values["tmpSizeLimit"],
+            schema=arkhe_service_schema["properties"]["tmpSizeLimit"],
+        )
+        jsonschema.validate(
+            instance=arkhe_service_values["healthSidecar"],
+            schema=arkhe_service_schema["properties"]["healthSidecar"],
+        )
+        for bad_limit in ("", "0", "0Mi", "-1Gi", "invalid"):
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(
+                    instance=bad_limit,
+                    schema=arkhe_service_schema["properties"]["tmpSizeLimit"],
+                )
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(
+                    instance=bad_limit,
+                    schema=arkhe_service_schema["properties"]["healthSidecar"]["properties"][
+                        "sharedRunSizeLimit"
+                    ],
+                )
 
         # 2. Wiring fail-closed no workflow multicloud-validate.yml
         multicloud_wf = MULTICLOUD_WORKFLOW.read_text(encoding="utf-8")
@@ -2783,6 +2829,10 @@ class InfraManifestTests(unittest.TestCase):
                         "            capabilities:",
                         "              drop:",
                         "                - ALL",
+                        "      volumes:",
+                        "        - name: tmp",
+                        "          emptyDir:",
+                        "            sizeLimit: 128Mi",
                         "",
                     ]
                 ),
@@ -2807,6 +2857,63 @@ class InfraManifestTests(unittest.TestCase):
                 k8s_ok.returncode,
                 0,
                 f"conftest test (kubernetes) rejeitou Deployment conforme:\n{k8s_ok.stdout}\n{k8s_ok.stderr}",
+            )
+
+            # Caso negativo Kubernetes: emptyDir sem sizeLimit
+            bad_emptydir = tmp_path / "bad-emptydir.yaml"
+            bad_emptydir.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: apps/v1",
+                        "kind: Deployment",
+                        "metadata:",
+                        "  name: arkhe-unbounded-emptydir",
+                        "spec:",
+                        "  template:",
+                        "    spec:",
+                        "      securityContext:",
+                        "        runAsNonRoot: true",
+                        "      containers:",
+                        "        - name: service",
+                        "          image: ghcr.io/rafael-arkhe/arkhe-ask@sha256:" + "a" * 64,
+                        "          securityContext:",
+                        "            allowPrivilegeEscalation: false",
+                        "            readOnlyRootFilesystem: true",
+                        "            capabilities:",
+                        "              drop:",
+                        "                - ALL",
+                        "      volumes:",
+                        "        - name: tmp",
+                        "          emptyDir: {}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            k8s_bad_emptydir = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(bad_emptydir),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                k8s_bad_emptydir.returncode,
+                0,
+                "conftest test (kubernetes) deve rejeitar Deployment com emptyDir sem sizeLimit",
+            )
+            self.assertIn(
+                "sizeLimit",
+                k8s_bad_emptydir.stdout + k8s_bad_emptydir.stderr,
+                "conftest deve reportar violação de emptyDir.sizeLimit",
             )
 
             # Caso negativo Terraform: ingress 0.0.0.0/0, S3 sem WORM/SSE e sem tags FinOps

@@ -168,3 +168,25 @@ deny contains msg if {
 	count(containers) == 0
 	msg := sprintf("Pooler/%s deve declarar spec.template.spec.containers com securityContext endurecido", [input.metadata.name])
 }
+
+# --- 6. Limite explícito de tamanho em volumes emptyDir (emptyDir.sizeLimit) ---
+
+valid_k8s_size_limit(limit) if {
+	is_string(limit)
+	regex.match("^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)?$", limit)
+}
+
+empty_dir_has_valid_size_limit(empty_dir) if {
+	is_object(empty_dir)
+	limit := object.get(empty_dir, "sizeLimit", "")
+	valid_k8s_size_limit(limit)
+}
+
+deny contains msg if {
+	is_workload
+	some spec in pod_specs
+	some vol in object.get(spec, "volumes", [])
+	"emptyDir" in object.keys(vol)
+	not empty_dir_has_valid_size_limit(vol.emptyDir)
+	msg := sprintf("%s/%s volume %q com emptyDir deve definir emptyDir.sizeLimit válido (ex.: 128Mi)", [input.kind, input.metadata.name, object.get(vol, "name", "<sem-nome>")])
+}
