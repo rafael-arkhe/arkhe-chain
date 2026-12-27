@@ -5,7 +5,7 @@ use crate::lgpd_retention::{
 };
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -1040,51 +1040,83 @@ impl Reranker for CalibratedScoreReranker {
             query_term_map.insert(term, (idx, idf));
         }
 
-        let mut query_bigram_map: HashMap<(&str, &str), usize> =
+        let mut query_bigram_map: HashMap<(usize, usize), usize> =
             HashMap::with_capacity(query_tokens.len().saturating_sub(1));
         for w in query_tokens.windows(2) {
-            let next_id = query_bigram_map.len();
+            let prev_idx = query_term_map[w[0].as_str()].0;
+            let cur_idx = query_term_map[w[1].as_str()].0;
+            let next_idx = query_bigram_map.len();
             query_bigram_map
-                .entry((w[0].as_str(), w[1].as_str()))
-                .or_insert(next_id);
+                .entry((prev_idx, cur_idx))
+                .or_insert(next_idx);
         }
 
         let query_unique_len = query_term_map.len();
         let query_bigrams_len = query_bigram_map.len();
 
-        let mut seen_q_terms: Vec<u64> = vec![0; query_unique_len];
+        let mut token_buf = String::with_capacity(64);
+        let mut seen_q_terms = vec![0u32; query_unique_len];
         let mut matched_terms: Vec<(usize, f64)> = Vec::with_capacity(query_unique_len);
-        let mut seen_q_bigrams: Vec<u64> = vec![0; query_bigrams_len];
-        let mut doc_unique: HashSet<String> = HashSet::new();
+        let mut seen_q_bigrams = vec![0u32; query_bigrams_len];
+        let mut generation: u32 = 0;
 
         let mut scored: Vec<(Hit, f64)> = Vec::with_capacity(hits.len());
-        for (hit_idx, (hit, document)) in hits.into_iter().zip(hit_docs).enumerate() {
-            let generation = (hit_idx as u64) + 1;
+        for (hit, document) in hits.into_iter().zip(hit_docs) {
             matched_terms.clear();
-            doc_unique.clear();
-
             let mut matched_bigrams: usize = 0;
+            let mut total_tokens: usize = 0;
+
             if query_unique_len > 0 {
-                let doc_tokens = tokenize(&document.text);
-                if query_bigrams_len > 0 {
-                    for w in doc_tokens.windows(2) {
-                        if let Some(&bg_idx) = query_bigram_map.get(&(w[0].as_str(), w[1].as_str()))
-                        {
-                            if seen_q_bigrams[bg_idx] != generation {
-                                seen_q_bigrams[bg_idx] = generation;
-                                matched_bigrams += 1;
+                generation = generation.wrapping_add(1);
+                if generation == 0 {
+                    seen_q_terms.fill(0);
+                    seen_q_bigrams.fill(0);
+                    generation = 1;
+                }
+                let mut prev_q_idx: Option<usize> = None;
+
+                for raw in document
+                    .text
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                {
+                    total_tokens += 1;
+                    let token: &str =
+                        if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+                            raw
+                        } else if raw.is_ascii() {
+                            token_buf.clear();
+                            token_buf.push_str(raw);
+                            token_buf.make_ascii_lowercase();
+                            token_buf.as_str()
+                        } else {
+                            token_buf.clear();
+                            for ch in raw.chars() {
+                                for lc in ch.to_lowercase() {
+                                    token_buf.push(lc);
+                                }
+                            }
+                            token_buf.as_str()
+                        };
+
+                    let cur_q_idx = if let Some(&(q_idx, idf)) = query_term_map.get(token) {
+                        if seen_q_terms[q_idx] != generation {
+                            seen_q_terms[q_idx] = generation;
+                            matched_terms.push((q_idx, idf));
+                        }
+                        if let Some(prev_idx) = prev_q_idx {
+                            if let Some(&bi_idx) = query_bigram_map.get(&(prev_idx, q_idx)) {
+                                if seen_q_bigrams[bi_idx] != generation {
+                                    seen_q_bigrams[bi_idx] = generation;
+                                    matched_bigrams += 1;
+                                }
                             }
                         }
-                    }
-                }
-                for tok in doc_tokens {
-                    if let Some(&(term_idx, idf)) = query_term_map.get(tok.as_str()) {
-                        if seen_q_terms[term_idx] != generation {
-                            seen_q_terms[term_idx] = generation;
-                            matched_terms.push((term_idx, idf));
-                        }
-                    }
-                    doc_unique.insert(tok);
+                        Some(q_idx)
+                    } else {
+                        None
+                    };
+                    prev_q_idx = cur_q_idx;
                 }
             }
 
@@ -1102,9 +1134,10 @@ impl Reranker for CalibratedScoreReranker {
                 idf_coverage
             };
 
-            let lexical_density = if query_unique_len > 0 && !doc_unique.is_empty() {
+            let doc_unique_len = index.doc_unique_term_count(&hit.id).unwrap_or(total_tokens);
+            let lexical_density = if query_unique_len > 0 && doc_unique_len > 0 {
                 let overlap = matched_terms.len() as f64;
-                (overlap / ((query_unique_len as f64) * (doc_unique.len() as f64)).sqrt())
+                (overlap / ((query_unique_len as f64) * (doc_unique_len as f64)).sqrt())
                     .clamp(0.0, 1.0)
             } else {
                 0.0
@@ -2217,9 +2250,10 @@ pub fn tokenize(text: &str) -> Vec<String> {
 }
 
 pub struct Bm25Index {
-    documents: BTreeMap<String, Document>,
+    documents: BTreeMap<String, (Document, u32)>,
     doc_ids: Vec<String>,
     norm_factors: Vec<f64>,
+    unique_term_counts: Vec<u32>,
     postings: HashMap<String, Vec<(u32, u32)>>,
     average_length: f64,
     k1: f64,
@@ -2237,6 +2271,7 @@ impl Bm25Index {
         let mut doc_map = BTreeMap::new();
         let mut doc_ids = Vec::with_capacity(cap);
         let mut lengths = Vec::with_capacity(cap);
+        let mut unique_term_counts = Vec::with_capacity(cap);
         let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         let mut total_length: usize = 0;
 
@@ -2260,11 +2295,14 @@ impl Bm25Index {
                     .checked_add(1)
                     .ok_or_else(|| "BM25 term frequency exceeds u32 capacity".to_string())?;
             }
+            let unique_count = u32::try_from(frequencies.len())
+                .map_err(|_| "BM25 unique term count exceeds u32 capacity".to_string())?;
+            unique_term_counts.push(unique_count);
             for (term, frequency) in frequencies {
                 postings.entry(term).or_default().push((doc_idx, frequency));
             }
             doc_ids.push(document.id.clone());
-            doc_map.insert(document.id.clone(), document);
+            doc_map.insert(document.id.clone(), (document, doc_idx));
         }
 
         let average_length = if doc_ids.is_empty() {
@@ -2285,6 +2323,7 @@ impl Bm25Index {
             documents: doc_map,
             doc_ids,
             norm_factors,
+            unique_term_counts,
             postings,
             average_length,
             k1,
@@ -2308,13 +2347,20 @@ impl Bm25Index {
     }
 
     pub fn document(&self, id: &str) -> Option<&Document> {
-        self.documents.get(id)
+        self.documents.get(id).map(|(doc, _)| doc)
     }
     pub fn documents(&self) -> impl Iterator<Item = &Document> {
-        self.documents.values()
+        self.documents.values().map(|(doc, _)| doc)
     }
     pub fn doc_count(&self) -> usize {
         self.documents.len()
+    }
+    /// Retorna a quantidade de termos únicos indexados para o documento `id`.
+    pub fn doc_unique_term_count(&self, id: &str) -> Option<usize> {
+        self.documents
+            .get(id)
+            .and_then(|(_, doc_idx)| self.unique_term_counts.get(*doc_idx as usize))
+            .map(|&count| count as usize)
     }
     pub fn term_df(&self, term: &str) -> usize {
         self.postings.get(term).map_or(0, Vec::len)
