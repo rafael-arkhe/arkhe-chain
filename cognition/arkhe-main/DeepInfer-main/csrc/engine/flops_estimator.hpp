@@ -27,6 +27,15 @@ constexpr int64_t FP32 = TF32; // Accounting reference, not actual kernel precis
 // Scheduled q/k ignore acceptance/ZOS corrections.
 class FlopsEstimator {
 public:
+    // Contrato de validação fail-closed:
+    // - metadata e metadata.shared_layer_metadata devem ser não-nulos;
+    // - n_layer >= 0 e 0 <= n_prefill_layer <= n_layer;
+    // - os 12 vetores por camada extraídos de metadata e shared_layer_metadata
+    //   devem ter tamanho >= static_cast<size_t>(n_layer);
+    // - ratio > 0 sempre que packed[i], local_index, add_pairs(...) ou
+    //   kproj_coefs[ratio] forem usados;
+    // - index_candidate_block_size[i] > 0 quando index_candidate_blocks[i] > 0;
+    // - floor_prefix(n, ratio) e calc_kproj_flops(...) exigem ratio > 0.
     FlopsEstimator(const py::object &metadata, const std::string &yoco_mode = "off", int keep_tokens = 0)
         : compact(yoco_mode == "compact"), keep_tokens(keep_tokens) {
         init_attention(metadata, yoco_mode != "off");
