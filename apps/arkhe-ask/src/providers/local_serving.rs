@@ -21,6 +21,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const MAX_STREAM_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_LOCAL_PROMPT_BYTES: usize = 32 * 1024;
+const DEFAULT_VLLM_CONTEXT_TOKENS: u32 = 8_192;
 
 const GROUNDED_SYSTEM_PROMPT: &str = "Answer ONLY with a JSON object \
     {\"answer\": string, \"claims\": [{\"text\": string, \"evidence_id\": string}]}. \
@@ -145,15 +147,65 @@ fn validate_streaming_endpoint(raw_url: &str) -> Result<reqwest::Url, String> {
         .map_err(|e| format!("endpoint de streaming bloqueado por política de egresso: {e}"))
 }
 
+/// Valida `finish_reason` OpenAI-compatible em modo fail-closed.
+///
+/// Rejeita `"content_filter"`, `"length"` (truncamento por `max_tokens`) e qualquer
+/// valor presente diferente de `"stop"`.
+fn validate_openai_finish_reason(finish_reason: Option<&str>) -> Result<(), String> {
+    match finish_reason {
+        None | Some("stop") => Ok(()),
+        Some("content_filter") => Err("vllm: resposta bloqueada por filtro de conteúdo".into()),
+        Some("length") => {
+            Err("vllm: geração truncada por limite de tokens (finish_reason=length)".into())
+        }
+        Some(other) => Err(format!(
+            "vllm: finish_reason não permitido em inferência grounded: {other}"
+        )),
+    }
+}
+
+/// Estima tokens de entrada de forma conservadora em `O(n)` tempo e `O(1)` espaço.
+fn estimate_prompt_tokens(system: &str, user: &str) -> u32 {
+    let char_count = system.chars().count().saturating_add(user.chars().count());
+    let word_count = system
+        .split_whitespace()
+        .count()
+        .saturating_add(user.split_whitespace().count());
+    let estimated = char_count.div_ceil(4).max(word_count);
+    u32::try_from(estimated).unwrap_or(u32::MAX)
+}
+
+/// Valida o orçamento Stage 3 KV (bytes e tokens de contexto) antes do envio HTTP ao vLLM.
+fn validate_vllm_prompt_budget(
+    system: &str,
+    user: &str,
+    max_output_tokens: u32,
+    max_context_tokens: u32,
+) -> Result<(), String> {
+    if system.len().saturating_add(user.len()) > MAX_LOCAL_PROMPT_BYTES {
+        return Err("vllm: prompt excede limite de 32 KiB".into());
+    }
+    if max_output_tokens >= max_context_tokens {
+        return Err(format!(
+            "vllm: max_output_tokens ({max_output_tokens}) deve ser menor que max_context_tokens ({max_context_tokens})"
+        ));
+    }
+    let estimated_input_tokens = estimate_prompt_tokens(system, user);
+    if estimated_input_tokens.saturating_add(max_output_tokens) > max_context_tokens {
+        return Err(format!(
+            "vllm: orçamento de contexto KV excedido (entrada estimada {estimated_input_tokens} + max_tokens {max_output_tokens} > max_context_tokens {max_context_tokens})"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_openai_non_streaming_content(payload: &Value) -> Result<String, String> {
     let choice = payload
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
         .ok_or_else(|| "vllm: resposta sem choices".to_string())?;
-    if choice.get("finish_reason").and_then(Value::as_str) == Some("content_filter") {
-        return Err("vllm: resposta bloqueada por filtro de conteúdo".into());
-    }
+    validate_openai_finish_reason(choice.get("finish_reason").and_then(Value::as_str))?;
     let message = choice
         .get("message")
         .ok_or_else(|| "vllm: choice sem objeto message".to_string())?;
@@ -349,8 +401,8 @@ async fn process_ollama_ndjson_line(
     accumulated: &mut String,
     delta_tx: &mpsc::Sender<String>,
 ) -> Result<bool, String> {
-    let value: Value =
-        serde_json::from_str(line).map_err(|e| format!("ollama: JSON NDJSON inválido: {e}"))?;
+    let value: Value = arkhe_rag::from_strict_json_str(line)
+        .map_err(|e| format!("ollama: JSON NDJSON inválido: {e}"))?;
     if value.get("error").is_some() {
         return Err("ollama: provedor retornou erro no stream".into());
     }
@@ -428,7 +480,18 @@ impl<T: HttpTransport> VllmOpenAiCompatibleProvider<T> {
 #[async_trait]
 impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
     async fn answer(&self, query: &str, chunks: &[StoredChunk]) -> Result<GeneratedAnswer, String> {
+        let cfg = self.adapter.config();
         let user = format_grounded_user_prompt(query, chunks);
+        let max_tokens = cfg.default_max_output_tokens.clamp(1, 65_536);
+        let max_context_tokens = cfg
+            .max_context_tokens
+            .unwrap_or(DEFAULT_VLLM_CONTEXT_TOKENS);
+        validate_vllm_prompt_budget(
+            GROUNDED_SYSTEM_PROMPT,
+            &user,
+            max_tokens,
+            max_context_tokens,
+        )?;
         let extra_headers = current_w3c_extra_headers();
         let content = self
             .adapter
@@ -456,6 +519,16 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
 
         let cfg = self.adapter.config();
         let user = format_grounded_user_prompt(query, chunks);
+        let max_tokens = cfg.default_max_output_tokens.clamp(1, 65_536);
+        let max_context_tokens = cfg
+            .max_context_tokens
+            .unwrap_or(DEFAULT_VLLM_CONTEXT_TOKENS);
+        validate_vllm_prompt_budget(
+            GROUNDED_SYSTEM_PROMPT,
+            &user,
+            max_tokens,
+            max_context_tokens,
+        )?;
         let body = json!({
             "model": cfg.model_id,
             "messages": [
@@ -463,7 +536,7 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
                 { "role": "user", "content": user }
             ],
             "temperature": 0,
-            "max_tokens": cfg.default_max_output_tokens.clamp(1, 65_536),
+            "max_tokens": max_tokens,
             "stream": true,
             "response_format": { "type": "json_object" }
         });
@@ -506,7 +579,7 @@ impl<T: HttpTransport> LlmProvider for VllmOpenAiCompatibleProvider<T> {
                 }
                 raw.extend_from_slice(&chunk);
             }
-            let payload: Value = serde_json::from_slice(&raw)
+            let payload: Value = arkhe_rag::from_strict_json_slice(&raw)
                 .map_err(|e| format!("vllm: JSON de resposta inválido: {e}"))?;
             let content = parse_openai_non_streaming_content(&payload)?;
             return parse_grounded_answer(&content);
@@ -572,8 +645,8 @@ async fn process_vllm_sse_line(
     if payload == "[DONE]" {
         return Ok(true);
     }
-    let frame: Value =
-        serde_json::from_str(payload).map_err(|e| format!("vllm: frame SSE JSON inválido: {e}"))?;
+    let frame: Value = arkhe_rag::from_strict_json_str(payload)
+        .map_err(|e| format!("vllm: frame SSE JSON inválido: {e}"))?;
     let Some(choice) = frame
         .get("choices")
         .and_then(Value::as_array)
@@ -581,9 +654,7 @@ async fn process_vllm_sse_line(
     else {
         return Ok(false);
     };
-    if choice.get("finish_reason").and_then(Value::as_str) == Some("content_filter") {
-        return Err("vllm: resposta bloqueada por filtro de conteúdo".into());
-    }
+    validate_openai_finish_reason(choice.get("finish_reason").and_then(Value::as_str))?;
     if let Some(delta) = choice.get("delta") {
         if delta
             .get("tool_calls")

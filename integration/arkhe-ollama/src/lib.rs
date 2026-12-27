@@ -6,7 +6,140 @@ use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
+
+struct StrictJsonKeyChecker<'a> {
+    duplicate_key: &'a mut Option<String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonKeyChecker<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_byte_buf<E>(self, _v: Vec<u8>) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(StrictJsonKeyChecker {
+                duplicate_key: self.duplicate_key,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let normalized: String = key.nfc().collect();
+            if !seen.insert(normalized) {
+                *self.duplicate_key = Some(key);
+                return Err(serde::de::Error::custom("chave JSON duplicada"));
+            }
+            map.next_value_seed(StrictJsonKeyChecker {
+                duplicate_key: self.duplicate_key,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Desserializa um slice JSON em modo estrito F0.1 (`O(n)` tempo, `O(d + k)` espaço),
+/// rejeitando chaves duplicadas literais e colisões Unicode NFC em qualquer nível.
+pub(crate) fn from_strict_json_slice<T: serde::de::DeserializeOwned>(
+    slice: &[u8],
+) -> Result<T, String> {
+    let mut duplicate_key: Option<String> = None;
+    let mut deserializer = serde_json::Deserializer::from_slice(slice);
+
+    let scan_result = serde::de::DeserializeSeed::deserialize(
+        StrictJsonKeyChecker {
+            duplicate_key: &mut duplicate_key,
+        },
+        &mut deserializer,
+    );
+
+    if let Some(key) = duplicate_key {
+        return Err(format!("chave JSON duplicada: {key}"));
+    }
+    scan_result.map_err(|e| e.to_string())?;
+    deserializer.end().map_err(|e| e.to_string())?;
+
+    serde_json::from_slice(slice).map_err(|e| e.to_string())
+}
+
+/// Desserializa uma string JSON em modo estrito F0.1, rejeitando chaves duplicadas
+/// literais e colisões Unicode NFC em qualquer nível.
+pub(crate) fn from_strict_json_str<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    from_strict_json_slice(raw.as_bytes())
+}
 
 const RESERVED_EXTRA_HEADERS: &[&str] = &[
     "authorization",
@@ -83,7 +216,7 @@ impl Config {
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
         let text =
             std::fs::read_to_string(path).map_err(|e| Error::Configuration(e.to_string()))?;
-        serde_json::from_str(&text).map_err(|e| Error::Configuration(e.to_string()))
+        from_strict_json_str(&text).map_err(Error::Configuration)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +263,7 @@ impl OllamaClient {
             || !(1..=600).contains(&config.timeout_seconds)
             || !(512..=32768).contains(&config.context_tokens)
             || !(1..=8192).contains(&config.max_output_tokens)
+            || config.max_output_tokens >= config.context_tokens
         {
             return Err(Error::Configuration(
                 "invalid model pin or generation bounds".into(),
@@ -173,7 +307,7 @@ impl OllamaClient {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let value: Value = serde_json::from_slice(&bytes)
+        let value: Value = from_strict_json_slice(&bytes)
             .map_err(|_| Error::InvalidResponse("invalid JSON".into()))?;
         if value.get("error").is_some() {
             return Err(Error::InvalidResponse("provider returned an error".into()));
