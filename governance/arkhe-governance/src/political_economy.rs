@@ -684,6 +684,19 @@ mod tests {
     }
 
     #[test]
+    fn hhi_integer_bps_rejects_zero_share_participant() {
+        let expected_err = PoliticalEconomyError::OutOfRangeBps {
+            field: "shares_bps".to_string(),
+            value: 0,
+        };
+        assert_eq!(compute_hhi_bps(&[10_000, 0]), Err(expected_err.clone()));
+        assert_eq!(
+            DimensionConcentration::from_shares(PowerDimension::Market, &[10_000, 0]),
+            Err(expected_err)
+        );
+    }
+
+    #[test]
     fn card_is_permutation_invariant_and_rejects_wrong_key_or_duplicates() {
         let key_a = SigningKey::from_bytes(&[11u8; 32]);
         let key_b = SigningKey::from_bytes(&[22u8; 32]);
