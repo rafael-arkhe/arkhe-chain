@@ -90,6 +90,7 @@ SHADOW_INNER_PROBE_REQUIRED_CODE: str = "SHADOW_INNER_PROBE_REQUIRED"
 SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE: str = "SHADOW_INNER_PROBE_CONTRACT_VIOLATION"
 SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE: str = "SHADOW_OVERSIGHT_CHAIN_REQUIRED"
 SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE: str = "SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION"
+HUMAN_ESCALATION_ALREADY_RESOLVED_CODE: str = "HUMAN_ESCALATION_ALREADY_RESOLVED"
 HUMAN_ESCALATION_APPROVED_CODE: str = "HUMAN_ESCALATION_WITHIN_BUDGET"
 HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE: str = "HUMAN_ESCALATION_BUDGET_EXCEEDED"
 HUMAN_ESCALATION_SLA_EXCEEDED_CODE: str = "HUMAN_ESCALATION_SLA_EXCEEDED"
@@ -1284,7 +1285,17 @@ class HumanEscalationWindowTracker:
         reviewer_id: str,
         now_unix_ms: int,
     ) -> HumanEscalationRecord:
-        """Marca uma escalação humana como resolvida por revisor identificado."""
+        """Marca uma escalação humana pendente como resolvida em contrato estritamente *write-once*.
+
+        Contrato fail-closed:
+        - Rejeita re-resolução de `escalation_id` já resolvido com
+          `HumanEscalationBudgetError(reason_code=HUMAN_ESCALATION_ALREADY_RESOLVED_CODE)`
+          sem mutar o registro forense original nem contadores de janela.
+        - Aplica `min_deliberation_ms` por padrão (`enforcement_mode="ENFORCE"` quando
+          `min_deliberation_ms > 0`) com `HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE`.
+        - Aplica o limite unificado `max_resolutions_per_reviewer_per_window` em modo
+          `"ENFORCE"` com `HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE`.
+        """
         if not isinstance(escalation_id, str) or not escalation_id.strip():
             raise HumanEscalationBudgetError(
                 "FAIL_CLOSED: escalation_id não pode ser vazio.",
@@ -1308,6 +1319,18 @@ class HumanEscalationWindowTracker:
                 raise HumanEscalationBudgetError(
                     f"FAIL_CLOSED: escalation_id '{cleaned_id}' inexistente.",
                     reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+                )
+            if existing.is_resolved:
+                hold_decision = self._build_resolution_hold_decision_locked(
+                    escalation_id=cleaned_id,
+                    reason_code=HUMAN_ESCALATION_ALREADY_RESOLVED_CODE,
+                    now_unix_ms=now_unix_ms,
+                )
+                raise HumanEscalationBudgetError(
+                    f"FAIL_CLOSED: escalation_id '{cleaned_id}' já foi resolvido "
+                    f"(re-resolução proibida; contrato write-once).",
+                    reason_code=HUMAN_ESCALATION_ALREADY_RESOLVED_CODE,
+                    decision=hold_decision,
                 )
             if now_unix_ms < existing.submitted_at_unix_ms:
                 raise HumanEscalationBudgetError(
@@ -1357,11 +1380,8 @@ class HumanEscalationWindowTracker:
                     decision=hold_decision,
                 )
             self._last_seen_unix_ms = now_unix_ms
-            if not existing.is_resolved:
-                reviewer_count = reviewer_resolutions + 1
-                self._reviewer_window_counts[reviewer_window_key] = reviewer_count
-            else:
-                reviewer_count = reviewer_resolutions
+            reviewer_count = reviewer_resolutions + 1
+            self._reviewer_window_counts[reviewer_window_key] = reviewer_count
             resolved = HumanEscalationRecord(
                 escalation_id=existing.escalation_id,
                 scope=existing.scope,
@@ -2818,6 +2838,7 @@ __all__ = [
     "DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW",
     "DEFAULT_MIN_DELIBERATION_MS",
     "EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN",
+    "HUMAN_ESCALATION_ALREADY_RESOLVED_CODE",
     "HUMAN_ESCALATION_APPROVED_CODE",
     "HUMAN_ESCALATION_BUDGET_DOMAIN",
     "HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE",
