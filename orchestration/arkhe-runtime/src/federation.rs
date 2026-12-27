@@ -256,6 +256,7 @@ pub struct FederationCoordinator {
     max_cross_instance_calibration_divergence_e6: u64,
     effect_profile: EffectProfile,
     quarantine_ledger: Arc<dyn QuarantineLedgerStore>,
+    quarantine_controller: Arc<crate::fleet_quarantine::QuarantineController>,
     logical_clock: AtomicU64,
     last_audit_hash: Mutex<[u8; 32]>,
     client_registry: Arc<dyn HubClientRegistry>,
@@ -391,6 +392,13 @@ impl FederationCoordinator {
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_COGNITION_HEDGE_DELAY);
 
+        let quarantine_controller = Arc::new(crate::fleet_quarantine::QuarantineController::new(
+            Arc::clone(&quarantine_ledger),
+            config.runtime_signing_key.clone(),
+            config.instance_id.clone(),
+            config.region_id.clone(),
+        ));
+
         Ok(Self {
             config,
             round_counter: AtomicU64::new(1),
@@ -405,6 +413,7 @@ impl FederationCoordinator {
                 DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
             effect_profile: EffectProfile::default(),
             quarantine_ledger,
+            quarantine_controller,
             logical_clock: AtomicU64::new(0),
             last_audit_hash: Mutex::new([0u8; 32]),
             client_registry,
@@ -1007,6 +1016,12 @@ impl FederationCoordinator {
     /// Injeta um [`QuarantineLedgerStore`] durável explícito para o ciclo de vida da quarentena L10.
     #[must_use]
     pub fn with_quarantine_ledger(mut self, ledger: Arc<dyn QuarantineLedgerStore>) -> Self {
+        self.quarantine_controller = Arc::new(crate::fleet_quarantine::QuarantineController::new(
+            Arc::clone(&ledger),
+            self.config.runtime_signing_key.clone(),
+            self.config.instance_id.clone(),
+            self.config.region_id.clone(),
+        ));
         self.quarantine_ledger = ledger;
         self
     }
@@ -1237,16 +1252,12 @@ impl FederationCoordinator {
         quarantine_order_from_snapshot(&entry.order).ok()
     }
 
-    /// Constrói um [`crate::fleet_quarantine::QuarantineController`] acoplado ao
-    /// [`QuarantineLedgerStore`] durável (`EffectLedgerState`) deste coordenador L10.
+    /// Retorna o [`crate::fleet_quarantine::QuarantineController`] compartilhado acoplado ao
+    /// [`QuarantineLedgerStore`] durável (`EffectLedgerState`) deste coordenador L10,
+    /// preservando isolamento de credenciais e snapshots forenses L3 entre chamadas.
     #[must_use]
-    pub fn quarantine_controller(&self) -> crate::fleet_quarantine::QuarantineController {
-        crate::fleet_quarantine::QuarantineController::new(
-            Arc::clone(&self.quarantine_ledger),
-            self.config.runtime_signing_key.clone(),
-            self.config.instance_id.clone(),
-            self.config.region_id.clone(),
-        )
+    pub fn quarantine_controller(&self) -> Arc<crate::fleet_quarantine::QuarantineController> {
+        Arc::clone(&self.quarantine_controller)
     }
 
     /// Gancho consumidor de revogação proveniente do Seam S7 (`authorityRevoked` /
@@ -1262,8 +1273,11 @@ impl FederationCoordinator {
         crate::fleet_quarantine::FleetQuarantineError,
     > {
         use crate::fleet_quarantine::IFleetQuarantine;
-        let controller = self.quarantine_controller();
-        controller.consume_seam_s7_revocation(signal, credentials, forensic_state_digest_hex)
+        self.quarantine_controller.consume_seam_s7_revocation(
+            signal,
+            credentials,
+            forensic_state_digest_hex,
+        )
     }
 
     /// Propaga uma [`NetworkQuarantineOrder`] assinada para um hub par reutilizando o pool mTLS

@@ -1,9 +1,10 @@
 //! Persistência WAL durável de quarentena L10, autoridades Seam S7 e helpers de snapshot (`arkhe-runtime`).
 
 use crate::effect_ledger::{
-    quarantine_operation_id_hex, validate_effect_transition, EffectLedgerState,
-    EffectLedgerTransitionRecord, QuarantineLedgerEntry, QuarantineLedgerError, QuarantineLedgerOp,
-    QuarantineLedgerStore, QuarantineOrderSnapshot,
+    normalize_target_instance_id, quarantine_operation_id_hex, validate_effect_transition,
+    validate_persisted_target_instance_id, EffectLedgerState, EffectLedgerTransitionRecord,
+    QuarantineLedgerEntry, QuarantineLedgerError, QuarantineLedgerOp, QuarantineLedgerStore,
+    QuarantineOrderSnapshot,
 };
 use crate::federation_config::PublishedSeamS7Authority;
 use arkhe_federation_proto::NetworkQuarantineOrder;
@@ -308,13 +309,54 @@ struct WalBatchRequest {
     reply: WalBatchReply,
 }
 
+#[derive(Debug, Clone, Default)]
+struct PublishedLedgerState {
+    entries: BTreeMap<String, QuarantineLedgerEntry>,
+    /// Índice secundário `target_instance_id -> {order_id}` para entradas em estados ativos
+    /// ou potencialmente ativos (`Prepare`, `Execute`, `ReconciliationRequired`, `Commit`).
+    /// Entradas em `Compensate` são removidas do índice para evitar acúmulo ilimitado.
+    instance_index: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl PublishedLedgerState {
+    fn from_entries(entries: BTreeMap<String, QuarantineLedgerEntry>) -> Self {
+        let mut published = Self {
+            entries: BTreeMap::new(),
+            instance_index: BTreeMap::new(),
+        };
+        for entry in entries.values() {
+            published.index_entry(entry);
+        }
+        published.entries = entries;
+        published
+    }
+
+    fn index_entry(&mut self, entry: &QuarantineLedgerEntry) {
+        if let Some(ref instance_id) = entry.target_instance_id {
+            if entry.state == EffectLedgerState::Compensate {
+                if let Some(order_ids) = self.instance_index.get_mut(instance_id) {
+                    order_ids.remove(&entry.order_id);
+                    if order_ids.is_empty() {
+                        self.instance_index.remove(instance_id);
+                    }
+                }
+            } else {
+                self.instance_index
+                    .entry(instance_id.clone())
+                    .or_default()
+                    .insert(entry.order_id.clone());
+            }
+        }
+    }
+}
+
 /// Implementação durável em disco/WAL (NDJSON append-only com `flush` + `sync_data` / `fsync`)
 /// da interface [`QuarantineLedgerStore`], com actor de escrita dedicado em thread bloqueante
 /// dono de um único descritor de arquivo aberto em modo append e canal limitado com backpressure.
 pub struct WalQuarantineLedgerStore {
     path: PathBuf,
     remove_on_drop: bool,
-    entries: Arc<RwLock<BTreeMap<String, QuarantineLedgerEntry>>>,
+    published: Arc<RwLock<PublishedLedgerState>>,
     writer_tx: Option<tokio::sync::mpsc::Sender<WalBatchRequest>>,
     writer_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -384,14 +426,16 @@ impl WalQuarantineLedgerStore {
             })?;
 
         let initial_entries = Self::replay_wal(&path)?;
-        let entries = Arc::new(RwLock::new(initial_entries.clone()));
-        let published_entries = Arc::clone(&entries);
+        let published = Arc::new(RwLock::new(PublishedLedgerState::from_entries(
+            initial_entries.clone(),
+        )));
+        let published_for_actor = Arc::clone(&published);
         let (writer_tx, mut writer_rx) =
             tokio::sync::mpsc::channel::<WalBatchRequest>(QUARANTINE_WAL_WRITER_QUEUE_CAPACITY);
         let writer_handle = std::thread::Builder::new()
             .name("arkhe-quarantine-wal-writer".into())
             .spawn(move || {
-                Self::run_writer_actor(file, initial_entries, published_entries, &mut writer_rx);
+                Self::run_writer_actor(file, initial_entries, published_for_actor, &mut writer_rx);
             })
             .map_err(|e| {
                 QuarantineLedgerError::Persistence(format!(
@@ -402,7 +446,7 @@ impl WalQuarantineLedgerStore {
         Ok(Self {
             path,
             remove_on_drop,
-            entries,
+            published,
             writer_tx: Some(writer_tx),
             writer_handle: Some(writer_handle),
         })
@@ -417,12 +461,11 @@ impl WalQuarantineLedgerStore {
     fn run_writer_actor(
         mut file: File,
         mut state: BTreeMap<String, QuarantineLedgerEntry>,
-        published_entries: Arc<RwLock<BTreeMap<String, QuarantineLedgerEntry>>>,
+        published: Arc<RwLock<PublishedLedgerState>>,
         rx: &mut tokio::sync::mpsc::Receiver<WalBatchRequest>,
     ) {
         while let Some(req) = rx.blocking_recv() {
-            let result =
-                Self::apply_batch_on_actor(&mut file, &mut state, &published_entries, req.ops);
+            let result = Self::apply_batch_on_actor(&mut file, &mut state, &published, req.ops);
             req.reply.send(result);
         }
     }
@@ -440,7 +483,7 @@ impl WalQuarantineLedgerStore {
     fn apply_batch_on_actor(
         file: &mut File,
         state: &mut BTreeMap<String, QuarantineLedgerEntry>,
-        published_entries: &Arc<RwLock<BTreeMap<String, QuarantineLedgerEntry>>>,
+        published: &Arc<RwLock<PublishedLedgerState>>,
         ops: Vec<QuarantineLedgerOp>,
     ) -> Result<Vec<QuarantineLedgerEntry>, QuarantineLedgerError> {
         if ops.is_empty() {
@@ -471,6 +514,10 @@ impl WalQuarantineLedgerStore {
                     {
                         return Err(QuarantineLedgerError::DuplicateOrder(order.order_id));
                     }
+                    let normalized_target = target_instance_id
+                        .as_deref()
+                        .map(normalize_target_instance_id)
+                        .transpose()?;
                     let entry = QuarantineLedgerEntry {
                         operation_id: quarantine_operation_id_hex(&order.order_id),
                         order_id: order.order_id.clone(),
@@ -479,7 +526,7 @@ impl WalQuarantineLedgerStore {
                         pending_peer_hub_ids: normalize_peer_ids(required_peer_hub_ids),
                         acked_peer_hub_ids: Vec::new(),
                         order,
-                        target_instance_id,
+                        target_instance_id: normalized_target,
                         receipt_digest: None,
                         reason: None,
                         updated_at_unix: now_unix,
@@ -620,12 +667,13 @@ impl WalQuarantineLedgerStore {
         Self::write_payload_fsync(file, &payload).map_err(QuarantineLedgerError::Persistence)?;
 
         {
-            let mut guard = published_entries
+            let mut guard = published
                 .write()
                 .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
             for (order_id, entry) in overlay {
                 state.insert(order_id.clone(), entry.clone());
-                guard.insert(order_id, entry);
+                guard.index_entry(&entry);
+                guard.entries.insert(order_id, entry);
             }
         }
 
@@ -745,6 +793,11 @@ impl WalQuarantineLedgerStore {
                             entry.order_id
                         )));
                     }
+                    if let Some(ref target) = entry.target_instance_id {
+                        validate_persisted_target_instance_id(target).map_err(|e| {
+                            QuarantineLedgerError::CorruptedWal(format!("linha {line_no}: {e}"))
+                        })?;
+                    }
                     let _ = quarantine_order_from_snapshot(&entry.order)?;
                     entries.insert(entry.order_id.clone(), entry);
                 }
@@ -761,6 +814,7 @@ impl WalQuarantineLedgerStore {
                         || transition.to_state != entry.state
                         || transition.fence != existing.fence.saturating_add(1)
                         || entry.fence != transition.fence
+                        || entry.target_instance_id != existing.target_instance_id
                     {
                         return Err(QuarantineLedgerError::CorruptedWal(format!(
                             "linha {line_no}: sequência de transição/fence inválida para '{}'",
@@ -893,18 +947,42 @@ impl QuarantineLedgerStore for WalQuarantineLedgerStore {
 
     fn get(&self, order_id: &str) -> Result<Option<QuarantineLedgerEntry>, QuarantineLedgerError> {
         let guard = self
-            .entries
+            .published
             .read()
             .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
-        Ok(guard.get(order_id).cloned())
+        Ok(guard.entries.get(order_id).cloned())
     }
 
     fn list_entries(&self) -> Result<Vec<QuarantineLedgerEntry>, QuarantineLedgerError> {
         let guard = self
-            .entries
+            .published
             .read()
             .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
-        Ok(guard.values().cloned().collect())
+        Ok(guard.entries.values().cloned().collect())
+    }
+
+    fn active_entries_for_instance(
+        &self,
+        instance_id: &str,
+        now_unix: i64,
+    ) -> Result<Vec<QuarantineLedgerEntry>, QuarantineLedgerError> {
+        let normalized = normalize_target_instance_id(instance_id)?;
+        let guard = self
+            .published
+            .read()
+            .map_err(|_| QuarantineLedgerError::LockPoisoned)?;
+        let Some(order_ids) = guard.instance_index.get(&normalized) else {
+            return Ok(Vec::new());
+        };
+        let mut active = Vec::with_capacity(order_ids.len());
+        for order_id in order_ids {
+            if let Some(entry) = guard.entries.get(order_id) {
+                if entry.is_quarantine_active(now_unix) {
+                    active.push(entry.clone());
+                }
+            }
+        }
+        Ok(active)
     }
 }
 
@@ -1356,5 +1434,191 @@ mod tests {
         .err()
         .expect("WalSeamS7AuthorityStore deve rejeitar ReplicatedControlPlane");
         assert!(s7_err.to_string().contains(WAL_FSYNC_LOCAL_BACKEND));
+    }
+
+    fn sample_order_snapshot(
+        order_id: &str,
+        issued_at_unix: i64,
+        expires_at_unix: i64,
+    ) -> QuarantineOrderSnapshot {
+        QuarantineOrderSnapshot {
+            protocol_version: "arkhe.federation.v1".into(),
+            order_id: order_id.to_owned(),
+            issuer_hub_id: "hub-primary".into(),
+            region_id: "sa-east-1".into(),
+            reason: format!("reason-for-{order_id}"),
+            coherence_score_e6: 0,
+            threshold_e6: 1_000_000,
+            issued_at_unix,
+            expires_at_unix,
+            canonical_digest_hex: "aa".repeat(32),
+            signer_public_key_hex: "bb".repeat(32),
+            signature_hex: "cc".repeat(64),
+            ood_hold_state: 2,
+        }
+    }
+
+    #[test]
+    fn wal_quarantine_ledger_secondary_index_persists_exact_instance_and_rehydrates() {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-quarantine-index-{}-{}.wal.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let now = 1_760_000_000;
+        let receipt_digest = "dd".repeat(32);
+
+        {
+            let store = WalQuarantineLedgerStore::open(wal_path.clone()).unwrap();
+            // 1. Ordem Commit para "node-10" (válida até now + 300).
+            store
+                .prepare_for_instance(
+                    sample_order_snapshot("q-node-10", now, now + 300),
+                    vec!["plane:p2p".into()],
+                    Some("node-10".into()),
+                    now,
+                )
+                .unwrap();
+            store
+                .transition(
+                    "q-node-10",
+                    EffectLedgerState::Execute,
+                    vec!["plane:p2p".into()],
+                    vec![],
+                    None,
+                    None,
+                    now,
+                )
+                .unwrap();
+            store
+                .transition(
+                    "q-node-10",
+                    EffectLedgerState::Commit,
+                    vec![],
+                    vec!["plane:p2p".into()],
+                    Some(receipt_digest.clone()),
+                    None,
+                    now,
+                )
+                .unwrap();
+
+            // 2. Ordem Compensate para "node-compensated" deve sair do índice.
+            store
+                .prepare_for_instance(
+                    sample_order_snapshot("q-comp", now, now + 300),
+                    vec!["plane:p2p".into()],
+                    Some("node-compensated".into()),
+                    now,
+                )
+                .unwrap();
+            store
+                .transition(
+                    "q-comp",
+                    EffectLedgerState::Compensate,
+                    vec![],
+                    vec![],
+                    None,
+                    Some("cleared".into()),
+                    now,
+                )
+                .unwrap();
+
+            // 3. Ordem em NFD ("node-e\u{0301}") deve normalizar para NFC e casar com NFC.
+            store
+                .prepare_for_instance(
+                    sample_order_snapshot("q-nfc", now, now + 300),
+                    vec!["plane:p2p".into()],
+                    Some("node-e\u{0301}".into()),
+                    now,
+                )
+                .unwrap();
+
+            // 4. target_instance_id vazio deve falhar fechado.
+            assert!(store
+                .prepare_for_instance(
+                    sample_order_snapshot("q-empty", now, now + 300),
+                    vec![],
+                    Some("   ".into()),
+                    now,
+                )
+                .is_err());
+        }
+
+        // Reabrir o WAL (simulação de reinício) e validar reidratação do índice secundário.
+        let reopened = WalQuarantineLedgerStore::open(wal_path.clone()).unwrap();
+        assert_eq!(
+            reopened
+                .active_entries_for_instance("node-10", now + 100)
+                .unwrap()
+                .len(),
+            1
+        );
+        // Sem colisão de prefixo: "node-1" não casa com "node-10".
+        assert!(reopened
+            .active_entries_for_instance("node-1", now + 100)
+            .unwrap()
+            .is_empty());
+        // Commit expirado retorna vazio.
+        assert!(reopened
+            .active_entries_for_instance("node-10", now + 300)
+            .unwrap()
+            .is_empty());
+        // Compensate foi removido do índice.
+        assert!(reopened
+            .active_entries_for_instance("node-compensated", now + 100)
+            .unwrap()
+            .is_empty());
+        // Entrada não terminal (Prepare) em NFD/NFC permanece ativa mesmo após expires_at_unix.
+        assert_eq!(
+            reopened
+                .active_entries_for_instance("node-\u{00e9}", now + 999)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            reopened
+                .active_entries_for_instance("node-e\u{0301}", now + 999)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn wal_quarantine_ledger_rejects_non_nfc_target_instance_id_on_replay() {
+        let wal_path = env::temp_dir().join(format!(
+            "arkhe-quarantine-non-nfc-{}-{}.wal.ndjson",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let order_id = "q-bad-nfc".to_owned();
+        let bad_entry = QuarantineLedgerEntry {
+            order_id: order_id.clone(),
+            operation_id: quarantine_operation_id_hex(&order_id),
+            state: EffectLedgerState::Prepare,
+            fence: 1,
+            pending_peer_hub_ids: vec![],
+            acked_peer_hub_ids: vec![],
+            order: sample_order_snapshot(&order_id, 1_760_000_000, 1_760_000_300),
+            target_instance_id: Some("node-e\u{0301}".into()),
+            receipt_digest: None,
+            reason: None,
+            updated_at_unix: 1_760_000_000,
+        };
+        let line = serde_json::to_string(&QuarantineWalRecord::Prepare { entry: bad_entry })
+            .expect("serialização de registro corrompido");
+        std::fs::write(&wal_path, format!("{line}\n")).unwrap();
+
+        let err = WalQuarantineLedgerStore::open(wal_path.clone())
+            .err()
+            .expect("WAL com target_instance_id fora de NFC deve falhar fechado");
+        assert!(
+            matches!(err, QuarantineLedgerError::CorruptedWal(_)),
+            "esperado CorruptedWal, recebido: {err:?}"
+        );
+        let _ = std::fs::remove_file(&wal_path);
     }
 }
