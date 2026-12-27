@@ -43,6 +43,31 @@ const MCAP_OP_MESSAGE: u8 = 0x05;
 const MCAP_OP_STATISTICS: u8 = 0x0B;
 const MCAP_OP_DATA_END: u8 = 0x0F;
 
+/// Cabeçalho fixo de qualquer registro MCAP v0: `opcode (1 B) + body_len (8 B)`.
+const MCAP_RECORD_HEADER_BYTES: u64 = 1 + 8;
+/// Cabeçalho fixo de payload em `MCAP_OP_MESSAGE`: `channel_id (2) + sequence (4) + log_time (8) + publish_time (8)`.
+const MCAP_MESSAGE_HEADER_BYTES: u64 = 2 + 4 + 8 + 8;
+
+/// Máquina de estados estrita de seções MCAP v0 (`O(1)` tempo e `O(1)` espaço por registro).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McapReadSection {
+    ExpectHeader,
+    Data,
+    Summary,
+    Finished,
+}
+
+impl McapReadSection {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExpectHeader => "ExpectHeader",
+            Self::Data => "Data",
+            Self::Summary => "Summary",
+            Self::Finished => "Finished",
+        }
+    }
+}
+
 const MCAP_LIBRARY_ID: &str = "arkhe-ethercat-bus/0.1.0";
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -437,6 +462,19 @@ impl McapEpisodeWriter {
         channel_body.extend_from_slice(&meta_bytes);
         push_record(&mut buffer, MCAP_OP_CHANNEL, &channel_body);
 
+        let min_required_bytes = (buffer.len() as u64)
+            .checked_add(Self::FIXED_TRAILER_BYTES)
+            .ok_or(McapReplayError::FileTooLarge {
+                actual: u64::MAX,
+                max: max_file_bytes,
+            })?;
+        if min_required_bytes > max_file_bytes {
+            return Err(McapReplayError::FileTooLarge {
+                actual: min_required_bytes,
+                max: max_file_bytes,
+            });
+        }
+
         let mut frames_hasher = blake3::Hasher::new();
         frames_hasher.update(b"arkhe-mcap-frames-v1:");
         frames_hasher.update(episode_id.as_bytes());
@@ -539,6 +577,27 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
             McapReplayError::Serialization("limite u32 de sequência MCAP excedido".into())
         })?;
 
+        let msg_record_bytes = MCAP_RECORD_HEADER_BYTES
+            .checked_add(MCAP_MESSAGE_HEADER_BYTES)
+            .and_then(|n| n.checked_add(payload.len() as u64))
+            .ok_or(McapReplayError::FileTooLarge {
+                actual: u64::MAX,
+                max: self.max_file_bytes,
+            })?;
+        let projected_total = (self.buffer.len() as u64)
+            .checked_add(msg_record_bytes)
+            .and_then(|n| n.checked_add(Self::FIXED_TRAILER_BYTES))
+            .ok_or(McapReplayError::FileTooLarge {
+                actual: u64::MAX,
+                max: self.max_file_bytes,
+            })?;
+        if projected_total > self.max_file_bytes {
+            return Err(McapReplayError::FileTooLarge {
+                actual: projected_total,
+                max: self.max_file_bytes,
+            });
+        }
+
         let mut msg_body = Vec::with_capacity(22 + payload.len());
         msg_body.extend_from_slice(&self.schema.channel_id.to_le_bytes());
         msg_body.extend_from_slice(&sequence.to_le_bytes());
@@ -572,6 +631,18 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
     fn finish(mut self) -> Result<(Vec<u8>, McapReplaySummary), McapReplayError> {
         if self.frame_count == 0 {
             return Err(McapReplayError::EmptyEpisode);
+        }
+        let projected_final = (self.buffer.len() as u64)
+            .checked_add(Self::FIXED_TRAILER_BYTES)
+            .ok_or(McapReplayError::FileTooLarge {
+                actual: u64::MAX,
+                max: self.max_file_bytes,
+            })?;
+        if projected_final > self.max_file_bytes {
+            return Err(McapReplayError::FileTooLarge {
+                actual: projected_final,
+                max: self.max_file_bytes,
+            });
         }
         let first_timestamp_ns = self.first_timestamp_ns.unwrap_or(0);
         let last_timestamp_ns = self.last_log_time_ns.unwrap_or(0);
@@ -617,6 +688,13 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
 
         // 8. Magic final MCAP0
         self.buffer.extend_from_slice(&MCAP_MAGIC);
+
+        if (self.buffer.len() as u64) > self.max_file_bytes {
+            return Err(McapReplayError::FileTooLarge {
+                actual: self.buffer.len() as u64,
+                max: self.max_file_bytes,
+            });
+        }
 
         let frames_digest_blake3 = *self.frames_hasher.finalize().as_bytes();
         let container_digest_blake3 = *blake3::hash(&self.buffer).as_bytes();
@@ -765,9 +843,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
         let end_without_trailing_magic = self.bytes.len() - MCAP_MAGIC.len();
         let mut cursor = MCAP_MAGIC.len();
 
-        let mut seen_header = false;
-        let mut seen_data_end = false;
-        let mut seen_footer = false;
+        let mut section = McapReadSection::ExpectHeader;
         let mut unverified_crc = false;
         let mut stats_message_count: Option<u64> = None;
 
@@ -798,14 +874,20 @@ impl DeterministicMcapReader for McapEpisodeReader {
             let body = &self.bytes[cursor..body_end];
             cursor = body_end;
 
-            match opcode {
-                MCAP_OP_HEADER => {
+            match (section, opcode) {
+                (McapReadSection::ExpectHeader, MCAP_OP_HEADER) => {
                     let mut c = 0;
                     let _profile = read_string(body, &mut c)?;
                     let _library = read_string(body, &mut c)?;
-                    seen_header = true;
+                    section = McapReadSection::Data;
                 }
-                MCAP_OP_SCHEMA => {
+                (McapReadSection::ExpectHeader, _) => {
+                    return Err(McapReplayError::InvalidSectionOrder {
+                        opcode,
+                        state: section.as_str(),
+                    });
+                }
+                (McapReadSection::Data, MCAP_OP_SCHEMA) => {
                     let mut c = 0;
                     let schema_id = read_u16_le(body, &mut c)?;
                     let schema_name = read_string(body, &mut c)?;
@@ -816,7 +898,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
                     }
                     registered_schemas.insert(schema_id, schema_name);
                 }
-                MCAP_OP_CHANNEL => {
+                (McapReadSection::Data, MCAP_OP_CHANNEL) => {
                     let mut c = 0;
                     let channel_id = read_u16_le(body, &mut c)?;
                     let schema_id = read_u16_le(body, &mut c)?;
@@ -836,7 +918,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
                     }
                     registered_channels.insert(channel_id, (schema_id, topic));
                 }
-                MCAP_OP_MESSAGE => {
+                (McapReadSection::Data, MCAP_OP_MESSAGE) => {
                     let mut c = 0;
                     let channel_id = read_u16_le(body, &mut c)?;
                     let Some((_, topic)) = registered_channels.get(&channel_id) else {
@@ -906,7 +988,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
                     last_cycle_seq = Some(frame.cycle_seq);
                     frames.push(frame);
                 }
-                MCAP_OP_DATA_END => {
+                (McapReadSection::Data, MCAP_OP_DATA_END) => {
                     let mut c = 0;
                     let expected_crc = read_u32_le(body, &mut c)?;
                     if expected_crc == 0 {
@@ -929,14 +1011,29 @@ impl DeterministicMcapReader for McapEpisodeReader {
                             });
                         }
                     }
-                    seen_data_end = true;
+                    section = McapReadSection::Summary;
                 }
-                MCAP_OP_STATISTICS => {
+                (McapReadSection::Data, MCAP_OP_HEADER | MCAP_OP_STATISTICS | MCAP_OP_FOOTER) => {
+                    return Err(McapReplayError::InvalidSectionOrder {
+                        opcode,
+                        state: section.as_str(),
+                    });
+                }
+                (McapReadSection::Data, _) => {
+                    // Ignora registros opcionais desconhecidos na seção de dados mantendo validação estrutural.
+                }
+                (McapReadSection::Summary, MCAP_OP_STATISTICS) => {
+                    if stats_message_count.is_some() {
+                        return Err(McapReplayError::InvalidSectionOrder {
+                            opcode,
+                            state: section.as_str(),
+                        });
+                    }
                     let mut c = 0;
                     let msg_count = read_u64_le(body, &mut c)?;
                     stats_message_count = Some(msg_count);
                 }
-                MCAP_OP_FOOTER => {
+                (McapReadSection::Summary, MCAP_OP_FOOTER) => {
                     let mut c = 0;
                     let summary_start = read_u64_le(body, &mut c)? as usize;
                     let _summary_offset_start = read_u64_le(body, &mut c)?;
@@ -965,15 +1062,31 @@ impl DeterministicMcapReader for McapEpisodeReader {
                             });
                         }
                     }
-                    seen_footer = true;
+                    section = McapReadSection::Finished;
                 }
-                _ => {
-                    // Ignora registros opcionais desconhecidos mantendo validação estrutural.
+                (
+                    McapReadSection::Summary,
+                    MCAP_OP_HEADER | MCAP_OP_SCHEMA | MCAP_OP_CHANNEL | MCAP_OP_MESSAGE
+                    | MCAP_OP_DATA_END,
+                ) => {
+                    return Err(McapReplayError::InvalidSectionOrder {
+                        opcode,
+                        state: section.as_str(),
+                    });
+                }
+                (McapReadSection::Summary, _) => {
+                    // Ignora registros opcionais desconhecidos na seção de sumário mantendo validação estrutural.
+                }
+                (McapReadSection::Finished, _) => {
+                    return Err(McapReplayError::InvalidSectionOrder {
+                        opcode,
+                        state: section.as_str(),
+                    });
                 }
             }
         }
 
-        if !seen_header || !seen_data_end || !seen_footer {
+        if section != McapReadSection::Finished {
             return Err(McapReplayError::TruncatedRecord);
         }
         if frames.is_empty() {
