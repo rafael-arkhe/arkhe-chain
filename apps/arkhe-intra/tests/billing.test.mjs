@@ -1364,3 +1364,131 @@ test('purgeExpiredBillingOperationalRecords removes expired alert deliveries PII
   }
 });
 
+test('billingAction(checkout|portal) and billingInvoices fail closed on non-http(s) URLs from gateway/storage', async () => {
+  const originalFetch = globalThis.fetch;
+  const savedGatewayUrl = process.env.ARKHE_BILLING_GATEWAY_URL;
+  process.env.ARKHE_BILLING_GATEWAY_URL = 'https://mcp.arkhe.test';
+
+  try {
+    // 1. billingAction('checkout') fails closed with 502 on javascript:/data: URLs from gateway
+    for (const badUrl of ['javascript:alert(1)', 'data:text/html,<script>alert(1)</script>', 'file:///etc/passwd']) {
+      globalThis.fetch = async () =>
+        Response.json({
+          session_id: 'cs_bad_scheme',
+          url: badUrl,
+          plan_tier: 'pro',
+          tenant_id: 'test-tenant',
+        });
+      await assert.rejects(
+        billingAction('checkout', { plan: 'pro', currency: 'USD' }, { role: 'owner' }, 'https://intra.arkhe.test'),
+        { status: 502 },
+        `checkout must reject non-http(s) gateway url=${badUrl} with 502`,
+      );
+    }
+
+    // 2. billingAction('portal') fails closed with 502 on javascript:/data:/file: URLs from gateway
+    for (const badUrl of ['javascript:alert(1)', 'JAVASCRIPT:alert(1)', 'file:///etc/passwd']) {
+      globalThis.fetch = async () =>
+        Response.json({
+          session_id: 'bps_bad_scheme',
+          url: badUrl,
+          tenant_id: 'test-tenant',
+        });
+      await assert.rejects(
+        billingAction('portal', {}, { role: 'owner' }, 'https://intra.arkhe.test'),
+        { status: 502 },
+        `portal must reject non-http(s) gateway url=${badUrl} with 502`,
+      );
+    }
+
+    // 3. billingInvoices in cloud-gateway mode strips non-http(s) URLs to null while preserving https: URLs
+    globalThis.fetch = async () =>
+      Response.json({
+        schema: 'arkhe-billing-invoices/v1',
+        tenant_id: 'test-tenant',
+        invoices: [
+          {
+            stripe_invoice_id: 'in_cloud_unsafe',
+            status: 'paid',
+            currency: 'USD',
+            total_minor: 5000,
+            updated_at: '2026-12-20T10:00:00Z',
+            hosted_invoice_url: 'javascript:alert(1)',
+            invoice_pdf_url: 'data:text/html,<script>alert(1)</script>',
+          },
+          {
+            stripe_invoice_id: 'in_cloud_safe',
+            status: 'paid',
+            currency: 'USD',
+            total_minor: 7500,
+            updated_at: '2026-12-21T10:00:00Z',
+            hosted_invoice_url: 'https://invoice.stripe.com/i/acct_1/in_cloud_safe',
+            invoice_pdf_url: 'https://pay.stripe.com/invoice/acct_1/in_cloud_safe/pdf',
+          },
+        ],
+        next_cursor: null,
+        has_more: false,
+      });
+
+    const cloudResult = await billingInvoices();
+    const cloudUnsafe = cloudResult.invoices.find(inv => inv.id === 'in_cloud_unsafe');
+    const cloudSafe = cloudResult.invoices.find(inv => inv.id === 'in_cloud_safe');
+    assert.ok(cloudUnsafe, 'expected unsafe cloud invoice row');
+    assert.equal(cloudUnsafe.hostedInvoiceUrl, null, 'cloud hostedInvoiceUrl must fail closed to null');
+    assert.equal(cloudUnsafe.invoicePdfUrl, null, 'cloud invoicePdfUrl must fail closed to null');
+    assert.equal(cloudSafe?.hostedInvoiceUrl, 'https://invoice.stripe.com/i/acct_1/in_cloud_safe');
+    assert.equal(cloudSafe?.invoicePdfUrl, 'https://pay.stripe.com/invoice/acct_1/in_cloud_safe/pdf');
+
+    // 4. billingInvoices in local SQLite mode strips poisoned non-http(s) URLs from storage to null
+    delete process.env.ARKHE_BILLING_GATEWAY_URL;
+    const sql = billingStore();
+    const nowSec = Math.floor(Date.now() / 1000) + 60;
+    sql.prepare(
+      `INSERT OR REPLACE INTO billing_invoices(
+        id, tenant_id, status, created, amount_minor, currency, hosted_invoice_url, invoice_pdf_url, settled_at
+      ) VALUES(?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      'in_local_unsafe',
+      'test-tenant',
+      'paid',
+      nowSec,
+      4200,
+      'usd',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      nowSec,
+    );
+    sql.prepare(
+      `INSERT OR REPLACE INTO billing_invoices(
+        id, tenant_id, status, created, amount_minor, currency, hosted_invoice_url, invoice_pdf_url, settled_at
+      ) VALUES(?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      'in_local_safe',
+      'test-tenant',
+      'paid',
+      nowSec - 1,
+      4200,
+      'usd',
+      'https://invoice.stripe.com/i/acct_1/in_local_safe',
+      'https://pay.stripe.com/invoice/acct_1/in_local_safe/pdf',
+      nowSec - 1,
+    );
+
+    const localResult = await billingInvoices({ limit: '50' });
+    const localUnsafe = localResult.invoices.find(inv => inv.id === 'in_local_unsafe');
+    const localSafe = localResult.invoices.find(inv => inv.id === 'in_local_safe');
+    assert.ok(localUnsafe, 'expected unsafe local invoice row');
+    assert.equal(localUnsafe.hostedInvoiceUrl, null, 'local hostedInvoiceUrl must fail closed to null');
+    assert.equal(localUnsafe.invoicePdfUrl, null, 'local invoicePdfUrl must fail closed to null');
+    assert.equal(localSafe?.hostedInvoiceUrl, 'https://invoice.stripe.com/i/acct_1/in_local_safe');
+    assert.equal(localSafe?.invoicePdfUrl, 'https://pay.stripe.com/invoice/acct_1/in_local_safe/pdf');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (savedGatewayUrl !== undefined) {
+      process.env.ARKHE_BILLING_GATEWAY_URL = savedGatewayUrl;
+    } else {
+      delete process.env.ARKHE_BILLING_GATEWAY_URL;
+    }
+  }
+});
+

@@ -507,6 +507,51 @@ export function buildBillingViewQuery(
   return params.toString();
 }
 
+export function sanitizeExternalHttpUrl(url: string | null | undefined): string | null {
+  const trimmed = typeof url === 'string' ? url.trim() : '';
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+
+  return parsed.toString();
+}
+
+export type CheckoutNavigationResult = 'navigated' | 'invalid';
+
+export type CheckoutNavigator = (url: string) => void;
+
+export function navigateToCheckoutUrl(
+  url: string,
+  assignFn?: CheckoutNavigator,
+): CheckoutNavigationResult {
+  const safeUrl = sanitizeExternalHttpUrl(url);
+  if (!safeUrl) return 'invalid';
+
+  const navigatorFn: CheckoutNavigator | undefined =
+    assignFn ??
+    (typeof window !== 'undefined' && typeof window.location?.assign === 'function'
+      ? targetUrl => window.location.assign(targetUrl)
+      : undefined);
+
+  if (!navigatorFn) return 'invalid';
+
+  try {
+    navigatorFn(safeUrl);
+    return 'navigated';
+  } catch {
+    return 'invalid';
+  }
+}
+
 export type PortalOpenResult = 'opened' | 'blocked' | 'invalid';
 
 export type ExternalPortalOpener = (

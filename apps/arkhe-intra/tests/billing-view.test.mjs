@@ -12,10 +12,12 @@ import {
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
+  navigateToCheckoutUrl,
   openExternalPortalUrl,
   parseBillingViewQuery,
   pickNextAlertThreshold,
   resolvePanelState,
+  sanitizeExternalHttpUrl,
   toAlertRowDrafts,
   validateAlertRowDrafts,
 } from '../lib/billing-view.ts';
@@ -808,5 +810,108 @@ test('billing UI surface contracts: billingStateQuery inline retry and no duplic
     page,
     /<QueryPanelState(?:(?!<QueryPanelState\b)[\s\S])*?onRetry=\{\(\)\s*=>\s*void\s+alertsQuery\.refetch\(\)\}(?:(?!<QueryPanelState\b)[\s\S])*?retryDisabled=\{alertsQuery\.isFetching\}/,
     'alerts QueryPanelState panel must pass retryDisabled={alertsQuery.isFetching}',
+  );
+});
+
+test('sanitizeExternalHttpUrl rejects non-http(s) schemes and navigateToCheckoutUrl blocks javascript:/data: redirects', () => {
+  assert.equal(
+    sanitizeExternalHttpUrl('https://checkout.stripe.com/c/pay/cs_test_123'),
+    'https://checkout.stripe.com/c/pay/cs_test_123',
+  );
+  assert.equal(
+    sanitizeExternalHttpUrl('  HTTP://127.0.0.1:4242/checkout?session=1  '),
+    'http://127.0.0.1:4242/checkout?session=1',
+  );
+
+  for (const badUrl of [
+    null,
+    undefined,
+    '',
+    '   ',
+    '/faturamento',
+    '//evil.example/phish',
+    'not-a-url',
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(1)',
+    'java\tscript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'vbscript:msgbox(1)',
+    'file:///etc/passwd',
+    'ftp://billing.stripe.com/invoice.pdf',
+    'https://checkout.stripe.com/c/pay/cs_test\r\nSet-Cookie:x=1',
+  ]) {
+    assert.equal(
+      sanitizeExternalHttpUrl(badUrl),
+      null,
+      `expected null for url=${JSON.stringify(badUrl)}`,
+    );
+  }
+
+  const navigated = [];
+  assert.equal(
+    navigateToCheckoutUrl('https://checkout.stripe.com/c/pay/cs_valid', url => {
+      navigated.push(url);
+    }),
+    'navigated',
+  );
+  assert.deepEqual(navigated, ['https://checkout.stripe.com/c/pay/cs_valid']);
+
+  let unsafeNavCalls = 0;
+  const spyAssign = () => {
+    unsafeNavCalls += 1;
+  };
+  for (const unsafeUrl of [
+    '',
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(document.domain)',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'not-a-url',
+  ]) {
+    assert.equal(
+      navigateToCheckoutUrl(unsafeUrl, spyAssign),
+      'invalid',
+      `expected invalid checkout redirect for url=${JSON.stringify(unsafeUrl)}`,
+    );
+  }
+  assert.equal(unsafeNavCalls, 0, 'assignFn must never be called for invalid or non-http(s) URLs');
+
+  assert.equal(
+    navigateToCheckoutUrl('https://checkout.stripe.com/c/pay/cs_throw', () => {
+      throw new Error('navigation blocked');
+    }),
+    'invalid',
+  );
+});
+
+test('billing UI surface contracts: handleStartCheckout and invoice links enforce sanitizeExternalHttpUrl without raw window.location.assign', () => {
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.ok(
+    page.includes('navigateToCheckoutUrl('),
+    'handleStartCheckout must delegate checkout redirects to navigateToCheckoutUrl',
+  );
+  assert.equal(
+    page.includes('window.location.assign('),
+    false,
+    'app/faturamento/page.tsx must not call raw window.location.assign(...) directly',
+  );
+  assert.ok(
+    page.includes('sanitizeExternalHttpUrl(inv.invoicePdfUrl)'),
+    'invoice table must sanitize inv.invoicePdfUrl with sanitizeExternalHttpUrl',
+  );
+  assert.ok(
+    page.includes('sanitizeExternalHttpUrl(inv.hostedInvoiceUrl)'),
+    'invoice table must sanitize inv.hostedInvoiceUrl with sanitizeExternalHttpUrl',
+  );
+  assert.equal(
+    page.includes('href={inv.invoicePdfUrl}'),
+    false,
+    'invoice table must not render raw href={inv.invoicePdfUrl} without scheme sanitization',
+  );
+  assert.equal(
+    page.includes('href={inv.hostedInvoiceUrl}'),
+    false,
+    'invoice table must not render raw href={inv.hostedInvoiceUrl} without scheme sanitization',
   );
 });
