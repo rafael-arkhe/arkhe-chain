@@ -513,37 +513,60 @@ fn store_entitlement(raw: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn license(command: LicenseCommand) -> anyhow::Result<()> {
+/// Valida a URL base do emissor de licença sob a política canônica anti-SSRF
+/// (HTTPS-only, sem `userinfo`, sem IPs privados/loopback/IMDS e sem query/fragmento)
+/// e retorna o endpoint normalizado `/v1/activate`.
+fn validate_license_issuer_url(issuer: &str) -> anyhow::Result<String> {
+    let parsed = arkhe_core::egress::validate_rpc_or_http_endpoint(issuer, false)
+        .context("invalid license issuer URL")?;
+    anyhow::ensure!(
+        parsed.query().is_none() && parsed.fragment().is_none(),
+        "invalid license issuer URL: query and fragment are forbidden"
+    );
+    Ok(format!(
+        "{}/v1/activate",
+        parsed.as_str().trim_end_matches('/')
+    ))
+}
+
+fn post_license_activation(url: &str, body: &serde_json::Value) -> anyhow::Result<Vec<u8>> {
     use arkhe_verify_core::entitlement::MAX_TOKEN;
     use std::io::Read;
+
+    let response = match ureq::post(url)
+        .timeout(std::time::Duration::from_secs(30))
+        .set("content-type", "application/json")
+        .send_string(&body.to_string())
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => anyhow::bail!(
+            "activation refused ({code}): {}",
+            r.into_string().unwrap_or_default()
+        ),
+        Err(e) => return Err(anyhow::Error::new(e).context("contact license issuer")),
+    };
+    let mut raw = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_TOKEN as u64 + 1)
+        .read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
+fn license(command: LicenseCommand) -> anyhow::Result<()> {
+    use arkhe_verify_core::entitlement::MAX_TOKEN;
     match command {
         LicenseCommand::Activate { key, issuer, name } => {
             let issuer = issuer
                 .or_else(|| std::env::var("ARKHE_LICENSE_ISSUER").ok())
                 .context("pass --issuer or set ARKHE_LICENSE_ISSUER")?;
+            let url = validate_license_issuer_url(&issuer)?;
             let name = name
                 .or_else(|| std::env::var("COMPUTERNAME").ok())
                 .or_else(|| std::env::var("HOSTNAME").ok())
                 .unwrap_or_else(|| "arkhe-verify".into());
             let body = serde_json::json!({ "key": key.trim(), "instance_name": name });
-            let url = format!("{}/v1/activate", issuer.trim_end_matches('/'));
-            let response = match ureq::post(&url)
-                .timeout(std::time::Duration::from_secs(30))
-                .set("content-type", "application/json")
-                .send_string(&body.to_string())
-            {
-                Ok(r) => r,
-                Err(ureq::Error::Status(code, r)) => anyhow::bail!(
-                    "activation refused ({code}): {}",
-                    r.into_string().unwrap_or_default()
-                ),
-                Err(e) => return Err(anyhow::Error::new(e).context("contact license issuer")),
-            };
-            let mut raw = Vec::new();
-            response
-                .into_reader()
-                .take(MAX_TOKEN as u64 + 1)
-                .read_to_end(&mut raw)?;
+            let raw = post_license_activation(&url, &body)?;
             store_entitlement(&raw)?;
         }
         LicenseCommand::Install { token_file } => {
@@ -1186,5 +1209,117 @@ mod tests {
         assert!(run_verify_rvf(bad_rvf_path.to_str().unwrap(), None, false, true, true).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn license_activate_rejects_http_imds_userinfo_and_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        assert_eq!(
+            validate_license_issuer_url("https://license.arkhe.os/").unwrap(),
+            "https://license.arkhe.os/v1/activate"
+        );
+        assert_eq!(
+            validate_license_issuer_url("https://license.arkhe.os/api").unwrap(),
+            "https://license.arkhe.os/api/v1/activate"
+        );
+
+        let rejected_issuers = [
+            "http://license.arkhe.os",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "https://[fd00:ec2::254]",
+            "https://metadata.google.internal",
+            "https://10.0.0.1",
+            "https://127.0.0.1",
+            "https://localhost:8443",
+            "https://user:pass@license.arkhe.os",
+            "https://license.arkhe.os?redirect=1",
+            "https://license.arkhe.os#frag",
+        ];
+
+        for bad_issuer in rejected_issuers {
+            let err = license(LicenseCommand::Activate {
+                key: "test-key".to_string(),
+                issuer: Some(bad_issuer.to_string()),
+                name: Some("test-host".to_string()),
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid license issuer URL"),
+                "issuer '{bad_issuer}' deveria ser rejeitado antes da rede, erro obtido: {err:#}"
+            );
+        }
+
+        // Servidor alvo sentinela: não deve ser contatado se redirecionamentos estiverem bloqueados.
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let stop_target = Arc::new(AtomicBool::new(false));
+        let target_hit_clone = Arc::clone(&target_hit);
+        let stop_target_clone = Arc::clone(&stop_target);
+        let target_handle = std::thread::spawn(move || {
+            while !stop_target_clone.load(Ordering::SeqCst) {
+                match target_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        target_hit_clone.store(true, Ordering::SeqCst);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                        let _ = stream.flush();
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Servidor de redirecionamento 302 apontando para o servidor sentinela.
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/activate\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let body = serde_json::json!({ "key": "test-key", "instance_name": "test-host" });
+        let redirect_result =
+            post_license_activation(&format!("http://{redirect_addr}/v1/activate"), &body);
+
+        stop_target.store(true, Ordering::SeqCst);
+        let _ = redirect_handle.join();
+        let _ = target_handle.join();
+
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "redirecionamento HTTP 302 não deve ser seguido"
+        );
+        let redirect_err =
+            redirect_result.expect_err("resposta HTTP 302 deve falhar de forma fechada");
+        assert!(
+            redirect_err.to_string().contains("redirect"),
+            "erro deve indicar bloqueio de redirecionamento, obtido: {redirect_err:#}"
+        );
     }
 }
