@@ -1,11 +1,16 @@
 import json
+import os
+import socket
 import sys
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arkhe_sdk import (
+    _build_egress_opener,
     create_checkout_session,
     create_portal_session,
     get_billing_account,
@@ -179,11 +184,19 @@ def test_billing_sdk_helpers():
         except ValueError as exc:
             assert "FAIL_CLOSED" in str(exc)
 
-        # Guardrail fail-closed: rejeita esquemas fora de http/https, IMDS e HTTP não-loopback.
+        # Guardrail fail-closed: rejeita esquemas fora de http/https, IMDS,
+        # faixas RFC1918/CGNAT/ULA e HTTP não-loopback.
         for bad_url in (
             "file:///etc/passwd",
             "http://169.254.169.254",
             "https://169.254.169.254",
+            "http://10.0.0.1",
+            "https://10.0.0.1",
+            "http://100.64.0.1",
+            "https://100.64.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.1",
+            "https://[fd12:3456:789a::1]",
             "http://example.com",
             "https://user:pass@example.com",
         ):
@@ -192,6 +205,83 @@ def test_billing_sdk_helpers():
                 raise AssertionError(f"URL insegura deveria ter sido rejeitada: {bad_url}")
             except ValueError as exc:
                 assert "FAIL_CLOSED" in str(exc)
+
+        # Guardrail fail-closed: DNS resolvendo para RFC1918/CGNAT/ULA/loopback é bloqueado.
+        for resolved_ip, family in (
+            ("10.0.0.5", socket.AF_INET),
+            ("100.64.0.9", socket.AF_INET),
+            ("172.16.10.2", socket.AF_INET),
+            ("192.168.1.25", socket.AF_INET),
+            ("fd12:3456:789a::1", socket.AF_INET6),
+            ("127.0.0.1", socket.AF_INET),
+        ):
+            sockaddr = (resolved_ip, 443) if family == socket.AF_INET else (resolved_ip, 443, 0, 0)
+            fake_addrinfo = [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+            with patch("arkhe_sdk.socket.getaddrinfo", return_value=fake_addrinfo):
+                try:
+                    list_billing_plans("https://rebind.arkhe.test")
+                    raise AssertionError(
+                        f"DNS resolvendo para {resolved_ip} deveria ter sido bloqueado"
+                    )
+                except ValueError as exc:
+                    assert "FAIL_CLOSED" in str(exc)
+
+        # Guardrail fail-closed: HTTP_PROXY nunca intercepta Authorization: Bearer de billing.
+        opener = _build_egress_opener()
+        proxy_handlers = [
+            handler
+            for handler in opener.handlers
+            if isinstance(handler, urllib.request.ProxyHandler)
+        ]
+        assert proxy_handlers and all(handler.proxies == {} for handler in proxy_handlers)
+
+        proxy_hits = []
+
+        class ProxyTrapHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                proxy_hits.append((self.path, self.headers.get("Authorization")))
+                body = b'{"intercepted": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        proxy_server = HTTPServer(("127.0.0.1", 0), ProxyTrapHandler)
+        proxy_port = proxy_server.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+        proxy_thread.start()
+        saved_env = {
+            key: os.environ.get(key)
+            for key in (
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            )
+        }
+        try:
+            proxy_url = f"http://127.0.0.1:{proxy_port}"
+            os.environ["HTTP_PROXY"] = proxy_url
+            os.environ["http_proxy"] = proxy_url
+            os.environ.pop("NO_PROXY", None)
+            os.environ.pop("no_proxy", None)
+
+            acc_no_proxy = get_billing_account(base_url, "tok_no_proxy_secret")
+            assert acc_no_proxy["status"] == "active"
+            assert proxy_hits == []
+        finally:
+            for key, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            proxy_server.shutdown()
     finally:
         server.shutdown()
 

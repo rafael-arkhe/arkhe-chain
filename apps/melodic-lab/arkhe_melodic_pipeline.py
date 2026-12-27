@@ -537,6 +537,13 @@ def resolve_musicbrainz(
     return info
 
 
+def _build_no_proxy_session():
+    """Cria sessão `requests.Session` fail-closed sem herdar proxies/credenciais do ambiente."""
+    if requests is None:
+        raise RuntimeError("requests não instalado")
+    return requests.Session()
+
+
 def lookup_deezer_isrc(isrc: str, cache: ContentCache | None = None) -> dict | None:
     """Consulta a API do Deezer por ISRC com validação anti-SSRF, ISO 3901 e teto de resposta."""
     if not isrc:

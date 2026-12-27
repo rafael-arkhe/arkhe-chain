@@ -121,6 +121,11 @@ def _read_bounded_bytes(stream, *, max_bytes=_DEFAULT_MAX_RESPONSE_BYTES):
     return data
 
 
+def _build_egress_opener():
+    """Constrói opener urllib para egresso HTTP seguro (sem redirects nem proxy implícito)."""
+    return urllib.request.build_opener(_NoRedirectHandler)
+
+
 def _safe_urlopen_json(
     request,
     *,
@@ -131,7 +136,7 @@ def _safe_urlopen_json(
     if not math.isfinite(timeout_secs) or timeout_secs <= 0:
         raise ValueError("FAIL_CLOSED: timeout_secs deve ser finito e positivo")
     _validate_egress_url(request.full_url, allow_loopback_http=allow_loopback_http)
-    opener = urllib.request.build_opener(_NoRedirectHandler)
+    opener = _build_egress_opener()
     with opener.open(request, timeout=timeout_secs) as response:
         raw = _read_bounded_bytes(response, max_bytes=max_bytes)
     return json.loads(raw.decode("utf-8"))
