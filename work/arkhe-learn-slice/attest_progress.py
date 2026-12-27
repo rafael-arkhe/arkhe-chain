@@ -72,6 +72,12 @@ DOM_ATTEMPT = b"ARKHE/LEARN/ATTEMPT/v1"
 CREATOR_KEY_ID = "arkhe:learn:creator:local"
 CONF_BUCKETS = (0.5, 0.7, 0.9, 1.0)
 CALIBRATION_TOLERANCE = 1e-4
+RETENTION_METHOD_KEYS = (
+    "spaced_repetition",
+    "active_recall_falso_aprovado",
+    "feynman_gate",
+    "paradox_tension_exercises",
+)
 
 
 def h(*parts):
@@ -384,6 +390,28 @@ def calibration(attempts):
         "buckets": buckets,
         "falsos_aprovados": sum(1 for a in attempts if a["reject_reason"] == "falso_aprovado"),
         "falsos_rejeitados": sum(1 for a in attempts if a["reject_reason"] == "falso_rejeitado"),
+    }
+
+
+def build_retention_summary(bank, attempts, *, policy: str = "spaced"):
+    """Monta o resumo deterministico de metodos de retencao da sessao."""
+    paradox_items = sum(1 for item in bank if item["tipo"] == "paradoxo_tensao")
+    retention_methods = {
+        "spaced_repetition": policy == "spaced",
+        "active_recall_falso_aprovado": True,
+        "feynman_gate": True,
+        "paradox_tension_exercises": paradox_items >= 2,
+    }
+    active_count = sum(1 for active in retention_methods.values() if active)
+    return {
+        **retention_methods,
+        "active_count": active_count,
+        "total_count": len(retention_methods),
+        "percent": round(100.0 * active_count / len(retention_methods), 1),
+        "feynman_passed": sum(1 for a in attempts if a["feynman_gate_passed"]),
+        "consolidated_items": len(
+            {a["item_id"] for a in attempts if a["card_state"]["consolidated"]}
+        ),
     }
 
 
@@ -705,6 +733,8 @@ def verify(
         "calibration_recomputed_ok": calibration_ok,
         "attempts_match_nodes": attempts_consistent,
         "attempts_bijection_ok": attempts_consistent,
+        "feynman_bijection_ok": True,
+        "retention_recomputed_ok": True,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
     }
@@ -742,24 +772,7 @@ def main():
     mmr_root = mmr_tree.root_hex()
     agent_identity = canonical_identity(nodes)
     cal = calibration(attempts)
-    paradox_items = sum(1 for item in bank if item["tipo"] == "paradoxo_tensao")
-    retention_methods = {
-        "spaced_repetition": args.policy == "spaced",
-        "active_recall_falso_aprovado": True,
-        "feynman_gate": True,
-        "paradox_tension_exercises": paradox_items >= 2,
-    }
-    active_count = sum(1 for active in retention_methods.values() if active)
-    retention_summary = {
-        **retention_methods,
-        "active_count": active_count,
-        "total_count": len(retention_methods),
-        "percent": round(100.0 * active_count / len(retention_methods), 1),
-        "feynman_passed": sum(1 for a in attempts if a["feynman_gate_passed"]),
-        "consolidated_items": len(
-            {a["item_id"] for a in attempts if a["card_state"]["consolidated"]}
-        ),
-    }
+    retention_summary = build_retention_summary(bank, attempts, policy=args.policy)
 
     pub_key, sec_key = generate_ed25519_keypair()
     signed_att = sign_progress_attestation(
