@@ -382,11 +382,16 @@ func NewSQLRLSPolicyAuditor(migrationSQL string) *SQLRLSPolicyAuditor {
 }
 
 // AuditRLSPolicy valida a política RLS em modo fail-closed.
+// A validação de migrationSQL é executada uma única vez por instância via
+// sync.Once, reutilizando o resultado (válido ou erro) em chamadas subsequentes.
 func (a *SQLRLSPolicyAuditor) AuditRLSPolicy(_ context.Context) error {
 	if a == nil {
 		return ErrRLSPolicyInvalid
 	}
-	return ValidatePostgresRLSMigration(a.migrationSQL)
+	a.once.Do(func() {
+		a.err = ValidatePostgresRLSMigration(a.migrationSQL)
+	})
+	return a.err
 }
 
 // ValidatePostgresRLSMigration verifica que o schema PostgreSQL impõe
