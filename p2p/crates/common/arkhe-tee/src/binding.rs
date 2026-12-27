@@ -17,6 +17,7 @@ use crate::types::{Digest32, Digest48, ReportData64};
 
 /// A binding between an agent identity and the measurements of a TDX quote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProvenanceBinding {
     /// GDID of the agent the binding belongs to.
     pub gdid: String,

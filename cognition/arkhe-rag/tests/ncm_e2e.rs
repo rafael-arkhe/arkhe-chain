@@ -239,3 +239,117 @@ fn record_hash_binds_policy_and_levels() {
     let b = arkhe_rag::ncm_harness::compute_record_hash(&levels, &Digest32([0xBB; 32]));
     assert_ne!(a, b);
 }
+
+struct RawPayloadNcmGenerator {
+    payload: String,
+}
+
+impl ModelProvider for RawPayloadNcmGenerator {
+    fn model_family(&self) -> &str {
+        "arkhe-ncm"
+    }
+
+    fn weight_pin(&self) -> WeightPin {
+        WeightPin::LocalDigest(Digest32([0x42; 32]))
+    }
+
+    fn propose<'a>(
+        &'a self,
+        _request: &'a ModelRequest,
+    ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+        let payload = self.payload.clone();
+        let proposal_digest = Digest32::blake3(b"AKG:NCM:PROPOSAL:v1\0", payload.as_bytes());
+        Box::pin(std::future::ready(Ok(ModelProposal {
+            model_family: self.model_family().to_string(),
+            model_id: "ncm-raw-mock-v1".to_string(),
+            weight_pin: self.weight_pin(),
+            finish_reason: FinishReason::Stop,
+            comparable: ComparableProposal {
+                proposal_digest,
+                supports_proposal: true,
+                action_class: "ncm:generate".to_string(),
+            },
+            confidence_bps: Some(10_000),
+            unattested_remote_inference: false,
+            output_payload: payload,
+            worker_record: None,
+        })))
+    }
+}
+
+#[test]
+fn ncm_harness_rejects_unknown_field_duplicate_key_and_nfc_collision() {
+    let claims = vec![ClaimData {
+        text: "Sydney is the capital of Australia".into(),
+        evidence_id: "e1".into(),
+    }];
+    let valid_level = NcmLevel {
+        level: 1,
+        content_digest: compute_level_digest(&claims),
+        claims,
+    };
+    let valid_level_json = serde_json::to_string(&valid_level).expect("serializar NcmLevel válido");
+    let level_with_extra_field = format!(
+        "{},\"extra_level_field\":true}}",
+        valid_level_json
+            .strip_suffix('}')
+            .expect("objeto JSON de NcmLevel deve terminar com '}'")
+    );
+
+    let evidence = [Evidence {
+        id: "e1",
+        text: "Sydney is the capital of Australia.",
+    }];
+
+    let cases = [
+        (
+            "campo desconhecido em NcmOutput",
+            format!(r#"{{"levels":[{valid_level_json}],"extra_output_field":1}}"#),
+            "unknown field",
+        ),
+        (
+            "campo desconhecido em NcmLevel",
+            format!(r#"{{"levels":[{level_with_extra_field}]}}"#),
+            "unknown field",
+        ),
+        (
+            "chave duplicada literal",
+            format!(r#"{{"levels":[{valid_level_json}],"levels":[{valid_level_json}]}}"#),
+            "chave JSON duplicada",
+        ),
+        (
+            "colisão NFC de chaves",
+            format!("{{\"levels\":[{valid_level_json}],\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}}"),
+            "chave JSON duplicada",
+        ),
+    ];
+
+    for (label, payload, expected_fragment) in cases {
+        let (anchor, log) = MockAnchor::new();
+        let harness = NcmHarness::new(
+            RawPayloadNcmGenerator { payload },
+            OverlapVerifier::default(),
+            anchor,
+            policy_digest_from_signed_bundle(),
+        );
+
+        let err = harness
+            .generate_and_verify("capital of Australia", &evidence)
+            .expect_err(&format!("payload inválido ({label}) deve falhar fechado"));
+
+        match err {
+            NcmError::GeneratorFailed(msg) => {
+                assert!(
+                    msg.contains(expected_fragment),
+                    "caso '{label}' deveria conter '{expected_fragment}', obtido: {msg}"
+                );
+            }
+            other => panic!("caso '{label}': esperado NcmError::GeneratorFailed, obtido {other:?}"),
+        }
+
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "caso '{label}': ProofAnchor::anchor não pode ser invocado quando o payload é rejeitado"
+        );
+    }
+}

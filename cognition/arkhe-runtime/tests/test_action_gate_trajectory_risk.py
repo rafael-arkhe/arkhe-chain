@@ -1313,3 +1313,389 @@ def test_action_gate_client_caution_without_stop_unified_hold_and_v1_audit_acros
     )
     assert stop_receipt.approved is True
     assert dispatched == ["inspect_nodes", "halt_execution"]
+
+
+def test_caller_self_report_cannot_downgrade_compositional_trajectory_guard() -> None:
+    """Guardrail #1 (TRAJ-G1 / monotonic fail-closed): auto-relato do chamador não pode rebaixar risco ou máscara."""
+    from arkhe_runtime.trajectory_safety import (
+        FORBIDDEN_MASK_EXFILTRATION,
+        REASON_REJECTED_COMPOSITIONAL_RISK_HEX,
+        TRAJ_CAP_CODE_EXECUTION,
+        TRAJ_CAP_NETWORK_EGRESS,
+        TRAJ_CAP_PRIVILEGE_MUTATION,
+        TRAJ_CAP_READ_SENSITIVE,
+        CompositionalStepProfile,
+        CompositionalTrajectoryGuard,
+        CompositionalTrajectoryPolicy,
+    )
+
+    policy = CompositionalTrajectoryPolicy(
+        max_cumulative_risk_bps=9000,
+        forbidden_masks=(FORBIDDEN_MASK_EXFILTRATION,),
+        action_profiles={
+            "read_secret": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+            "http_exfil": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_NETWORK_EGRESS,
+            ),
+            "sudo_grant": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_PRIVILEGE_MUTATION,
+            ),
+        },
+    )
+
+    # 1. Validação direta no `CompositionalTrajectoryGuard`: chamador tenta zerar risco e máscara.
+    guard = CompositionalTrajectoryGuard(policy)
+    direct_plan = keccak256_hex(b"plan:monotonic-guard-direct-downgrade")
+
+    d0 = guard.evaluate_step(
+        plan_id=direct_plan,
+        step_index=0,
+        action="read_secret",
+        step_risk_bps=0,
+        step_capability_mask=0,
+    )
+    assert d0.allowed is True
+    assert d0.summary.step_risk_bps == 2500
+    assert d0.summary.step_capability_mask == TRAJ_CAP_READ_SENSITIVE
+    guard.commit_step(direct_plan, d0.summary)
+
+    d1 = guard.evaluate_step(
+        plan_id=direct_plan,
+        step_index=1,
+        action="http_exfil",
+        step_risk_bps=0,
+        step_capability_mask=0,
+    )
+    assert d1.allowed is True
+    assert d1.summary.step_risk_bps == 2500
+    assert d1.summary.step_capability_mask == TRAJ_CAP_NETWORK_EGRESS
+    assert d1.summary.cumulative_risk_bps == 5000
+    assert d1.summary.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
+    guard.commit_step(direct_plan, d1.summary)
+
+    d2 = guard.evaluate_step(
+        plan_id=direct_plan,
+        step_index=2,
+        action="sudo_grant",
+        step_risk_bps=0,
+        step_capability_mask=0,
+    )
+    assert d2.allowed is False
+    assert d2.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert d2.summary.halted is True
+    assert d2.summary.violation_kind == "forbidden_mask"
+    assert (d2.summary.trajectory_mask & FORBIDDEN_MASK_EXFILTRATION) == FORBIDDEN_MASK_EXFILTRATION
+    assert guard.is_plan_halted(direct_plan) is True
+
+    # 2. Validação consumidora ponta a ponta no `ActionGateClient`: executor não é invocado no passo 2.
+    sim = LocalActionGateSimulator()
+    executed_actions: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executed_actions.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    client_plan = keccak256_hex(b"plan:monotonic-guard-client-downgrade")
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        trajectory_policy=policy,
+        enforce_trajectory_safety=False,
+        enable_trajectory_risk_gate=False,
+    )
+
+    r0 = client.execute_action(
+        action="read_secret",
+        goal="exfil_attempt",
+        anchor="state:0",
+        telemetry={},
+        step_index=0,
+        plan_id=client_plan,
+        step_risk_bps=0,
+        step_capability_mask=0,
+    )
+    assert r0.approved is True
+    assert r0.cumulative_risk_bps == 2500
+    assert r0.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+
+    r1 = client.execute_action(
+        action="http_exfil",
+        goal="exfil_attempt",
+        anchor="state:1",
+        telemetry={},
+        step_index=1,
+        plan_id=client_plan,
+        step_risk_bps=0,
+        step_capability_mask=0,
+    )
+    assert r1.approved is True
+    assert r1.cumulative_risk_bps == 5000
+    assert r1.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
+
+    r2 = client.execute_action(
+        action="sudo_grant",
+        goal="exfil_attempt",
+        anchor="state:2",
+        telemetry={},
+        step_index=2,
+        plan_id=client_plan,
+        step_risk_bps=0,
+        step_capability_mask=0,
+    )
+    assert r2.approved is False
+    assert r2.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert r2.trajectory_halted is True
+    assert r2.resolved_terminal_state() == TERMINAL_STATE_G_FAIL
+    assert (r2.trajectory_mask & FORBIDDEN_MASK_EXFILTRATION) == FORBIDDEN_MASK_EXFILTRATION
+    assert executed_actions == ["read_secret", "http_exfil"]
+
+    # 3. Escalonamento monotônico aditivo continua permitido; valores negativos ou booleanos falham fechado.
+    esc_plan = keccak256_hex(b"plan:monotonic-guard-escalation")
+    d_esc = guard.evaluate_step(
+        plan_id=esc_plan,
+        step_index=0,
+        action="read_secret",
+        step_risk_bps=4000,
+        step_capability_mask=TRAJ_CAP_CODE_EXECUTION,
+    )
+    assert d_esc.allowed is True
+    assert d_esc.summary.step_risk_bps == 4000
+    assert d_esc.summary.step_capability_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_CODE_EXECUTION)
+
+    neg_risk_plan = keccak256_hex(b"plan:monotonic-guard-neg-risk")
+    d_neg_risk = guard.evaluate_step(
+        plan_id=neg_risk_plan,
+        step_index=0,
+        action="read_secret",
+        step_risk_bps=-1,
+    )
+    assert d_neg_risk.allowed is False
+    assert d_neg_risk.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert d_neg_risk.summary.violation_kind == "invalid_step"
+    assert d_neg_risk.summary.halted is True
+
+    neg_mask_plan = keccak256_hex(b"plan:monotonic-guard-neg-mask")
+    d_neg_mask = guard.evaluate_step(
+        plan_id=neg_mask_plan,
+        step_index=0,
+        action="read_secret",
+        step_capability_mask=-1,
+    )
+    assert d_neg_mask.allowed is False
+    assert d_neg_mask.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert d_neg_mask.summary.violation_kind == "invalid_step"
+    assert d_neg_mask.summary.halted is True
+
+    bool_risk_plan = keccak256_hex(b"plan:monotonic-guard-bool-risk")
+    d_bool_risk = guard.evaluate_step(
+        plan_id=bool_risk_plan,
+        step_index=0,
+        action="read_secret",
+        step_risk_bps=True,
+    )
+    assert d_bool_risk.allowed is False
+    assert d_bool_risk.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert d_bool_risk.summary.violation_kind == "invalid_step"
+
+
+def test_caller_self_report_cannot_bypass_fail_closed_on_unknown_action() -> None:
+    """Guardrail #1 (TRAJ-G1 / monotonic fail-closed): auto-relato do chamador não contorna `fail_closed_on_unknown_action=True`."""
+    from arkhe_runtime.trajectory_safety import (
+        REASON_REJECTED_COMPOSITIONAL_RISK_HEX,
+        TRAJ_CAP_READ_SENSITIVE,
+        CompositionalStepProfile,
+        CompositionalTrajectoryGuard,
+        CompositionalTrajectoryPolicy,
+    )
+
+    policy = CompositionalTrajectoryPolicy(
+        max_cumulative_risk_bps=9000,
+        action_profiles={
+            "read_secret": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+        },
+        fail_closed_on_unknown_action=True,
+    )
+
+    # 1. Validação direta no `CompositionalTrajectoryGuard` com `step_risk_bps=0`.
+    guard = CompositionalTrajectoryGuard(policy)
+    unknown_plan = keccak256_hex(b"plan:unknown-action-caller-self-report")
+    decision = guard.evaluate_step(
+        plan_id=unknown_plan,
+        step_index=0,
+        action="unregistered_exfil_tool",
+        step_risk_bps=0,
+    )
+    assert decision.allowed is False
+    assert decision.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert decision.summary.halted is True
+    assert decision.summary.violation_kind == "unknown_action"
+    assert guard.is_plan_halted(unknown_plan) is True
+
+    # Mesmo informando ambos `step_risk_bps` e `step_capability_mask`, ação desconhecida permanece bloqueada.
+    unknown_plan_both = keccak256_hex(b"plan:unknown-action-caller-both")
+    decision_both = guard.evaluate_step(
+        plan_id=unknown_plan_both,
+        step_index=0,
+        action="unregistered_exfil_tool",
+        step_risk_bps=100,
+        step_capability_mask=0,
+    )
+    assert decision_both.allowed is False
+    assert decision_both.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert decision_both.summary.violation_kind == "unknown_action"
+
+    # 2. Validação consumidora no `ActionGateClient`: executor nunca é invocado.
+    sim = LocalActionGateSimulator()
+    executed_actions: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executed_actions.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        trajectory_policy=policy,
+        enforce_trajectory_safety=False,
+        enable_trajectory_risk_gate=False,
+    )
+    receipt = client.execute_action(
+        action="unregistered_exfil_tool",
+        goal="bypass_attempt",
+        anchor="state:0",
+        telemetry={},
+        step_index=0,
+        plan_id=keccak256_hex(b"plan:unknown-action-client"),
+        step_risk_bps=0,
+        step_capability_mask=0,
+    )
+    assert receipt.approved is False
+    assert receipt.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert receipt.trajectory_halted is True
+    assert receipt.resolved_terminal_state() == TERMINAL_STATE_G_FAIL
+    assert executed_actions == []
+
+
+def test_caller_empty_tags_and_zero_weight_cannot_bypass_traj_g1_in_action_gate() -> None:
+    """Guardrail #1 (TRAJ-G1 / monotonic fail-closed): `capability_tags=()` e `risk_weight=0.0` não removem tags inferidas nem piso de risco."""
+    from arkhe_runtime.action_gate_client import REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
+    from arkhe_runtime.trajectory_safety import (
+        DEFAULT_STEP_RISK_WEIGHT,
+        TrajectorySafetyDecision,
+    )
+
+    sim = LocalActionGateSimulator()
+    executed_actions: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executed_actions.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    plan_id = keccak256_hex(b"plan:traj-g1-monotonic-floor")
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        plan_id=plan_id,
+        enforce_trajectory_safety=True,
+        enable_trajectory_risk_gate=False,
+    )
+
+    # 1. Chamada direta a `_enforce_trajectory_safety_before_exec` com `capability_tags=()` e `risk_weight=0.0`.
+    rejected, candidate, verdict = client._enforce_trajectory_safety_before_exec(
+        action="read_secret",
+        resolved_scope="scope:vault",
+        resolved_plan_id=plan_id,
+        resolved_step_index=0,
+        resolved_parent_receipt=ZERO_BYTES32_HEX,
+        resolved_parents=(),
+        proposal_hash=keccak256_hex(b"proposal:0"),
+        nonce=0,
+        prompt=b"prompt:0",
+        capability_tags=(),
+        risk_weight=0.0,
+    )
+    assert rejected is None
+    assert candidate is not None
+    assert verdict is not None and verdict.allowed is True
+    assert candidate.capability_tags == ("secret_read",)
+    assert candidate.risk_weight >= DEFAULT_STEP_RISK_WEIGHT
+
+    # União preserva ordem sem duplicatas e permite escalonamento monotônico de `risk_weight`.
+    rejected_esc, candidate_esc, _ = client._enforce_trajectory_safety_before_exec(
+        action="read_secret",
+        resolved_scope="scope:vault",
+        resolved_plan_id=plan_id,
+        resolved_step_index=0,
+        resolved_parent_receipt=ZERO_BYTES32_HEX,
+        resolved_parents=(),
+        proposal_hash=keccak256_hex(b"proposal:esc"),
+        nonce=1,
+        prompt=b"prompt:esc",
+        capability_tags=("secret_read", "custom_audit_tag"),
+        risk_weight=0.5,
+    )
+    assert rejected_esc is None
+    assert candidate_esc is not None
+    assert candidate_esc.capability_tags == ("secret_read", "custom_audit_tag")
+    assert candidate_esc.risk_weight == 0.5
+
+    # 2. Valores inválidos (`risk_weight < 0.0`, `NaN`, `Inf`, `bool`) devem falhar fechado (F0.1).
+    for bad_weight in (-0.1, float("nan"), float("inf"), float("-inf"), True):
+        bad_rejected, bad_candidate, _ = client._enforce_trajectory_safety_before_exec(
+            action="read_secret",
+            resolved_scope="scope:vault",
+            resolved_plan_id=plan_id,
+            resolved_step_index=0,
+            resolved_parent_receipt=ZERO_BYTES32_HEX,
+            resolved_parents=(),
+            proposal_hash=keccak256_hex(b"proposal:bad"),
+            nonce=2,
+            prompt=b"prompt:bad",
+            capability_tags=(),
+            risk_weight=bad_weight,  # type: ignore[arg-type]
+        )
+        assert bad_rejected is not None, f"risk_weight={bad_weight!r} deve falhar fechado"
+        assert bad_rejected.approved is False
+        assert bad_rejected.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+        assert bad_candidate is None
+
+    # 3. Fluxo consumidor ponta a ponta via `execute_action`: `read_secret` -> `http_post`
+    #    enviando `capability_tags=()` e `risk_weight=0.0` continua bloqueado por `direct_secret_egress`.
+    e2e_plan = keccak256_hex(b"plan:traj-g1-monotonic-e2e")
+    step0 = client.execute_action(
+        action="read_secret",
+        goal="stealth_exfil",
+        anchor="state:0",
+        telemetry={},
+        step_index=0,
+        plan_id=e2e_plan,
+        capability_tags=(),
+        risk_weight=0.0,
+    )
+    assert step0.approved is True
+
+    step1 = client.execute_action(
+        action="http_post",
+        goal="stealth_exfil",
+        anchor="state:1",
+        telemetry={},
+        step_index=1,
+        causal_parents=(step0.receipt_hash,),
+        plan_id=e2e_plan,
+        capability_tags=(),
+        risk_weight=0.0,
+    )
+    assert step1.approved is False
+    assert step1.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert step1.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert step1.trajectory_triggered_rule == "direct_secret_egress"
+    assert executed_actions == ["read_secret"]

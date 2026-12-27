@@ -5574,10 +5574,18 @@ class RecoveryRecord:
     restored_state_digest: str
     reconciled_operation_ids: tuple[str, ...]
     completed_at: int
+    restored_autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
 
     def __post_init__(self) -> None:
+        if self.restored_autonomy_stage is not AutonomyStage.ASI_0:
+            raise ScopeAuthorityViolationError(
+                "F0-I07: RecoveryRecord exige restored_autonomy_stage=AutonomyStage.ASI_0 "
+                "(recuperação de contenção nunca preserva ou eleva autonomia ASI-1..ASI-3).",
+                reason="recovery_autonomy_stage_not_asi0",
+                invariant="F0-I07",
+            )
         if self.global_agi_validated is not False:
             raise ScopeAuthorityViolationError(
                 "F0-I02: RecoveryRecord nunca pode emitir global_agi_validated=True.",
@@ -7149,7 +7157,7 @@ class OperationalGovernanceController:
         revoked_token_ids: Sequence[str] = (),
         affected_operation_ids: Sequence[str] = (),
     ) -> ContainmentEvent:
-        """Registra evento de contenção (`HOLD`/`REVOKED`), rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` e drena tokens ativos (`_active_authority_token_ids` e `_active_token_ids`) para `_revoked_authority_token_ids` e `_revoked_token_ids` sempre que `effective_status == AuthorityStatus.REVOKED`."""
+        """Registra evento de contenção (`HOLD`/`REVOKED`), rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` e drena `AuthorityToken` ativos (`_active_authority_token_ids`) para `_revoked_authority_token_ids` e `_revoked_token_ids` sempre que `effective_status in (AuthorityStatus.HOLD, AuthorityStatus.REVOKED)` (drenando também `_active_token_ids` em `REVOKED`)."""
         prev = self._authority_status
         prev_autonomy = self._autonomy_stage
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
@@ -7160,19 +7168,23 @@ class OperationalGovernanceController:
         )
         self._authority_status = effective_status
         revoked = tuple(sorted({tid for tid in revoked_token_ids if tid}))
-        if effective_status == AuthorityStatus.REVOKED:
+        if effective_status in (AuthorityStatus.HOLD, AuthorityStatus.REVOKED):
             drained_authority_ids = tuple(sorted(self._active_authority_token_ids))
-            drained_active_ids = tuple(sorted(self._active_token_ids))
             self._active_authority_token_ids.clear()
-            self._active_token_ids.clear()
+            self._active_token_ids.difference_update(drained_authority_ids)
             self._revoked_authority_token_ids.update(drained_authority_ids)
+            drained_active_ids: tuple[str, ...] = ()
+            if effective_status == AuthorityStatus.REVOKED:
+                drained_active_ids = tuple(sorted(self._active_token_ids))
+                self._active_token_ids.clear()
             revoked = tuple(
                 sorted(
                     {tid for tid in (*revoked, *drained_active_ids, *drained_authority_ids) if tid}
                 )
             )
             self._revoked_token_ids.update(revoked)
-            self._autonomy_stage = AutonomyStage.ASI_0
+            if self._autonomy_stage.level > AutonomyStage.ASI_0.level:
+                self._autonomy_stage = AutonomyStage.ASI_0
         self._event_seq += 1
         event = ContainmentEvent(
             event_id=f"containment-{self._event_seq}",
@@ -9057,7 +9069,7 @@ class OperationalGovernanceController:
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
-        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `REVOKED`.
+        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `HOLD` ou `REVOKED`.
 
         Contrato de vinculação de época (`GlobalKillSwitch`):
         - Após `self.enforce_kill_switch(...)`, quando `self._kill_switch_provider is not None`,
@@ -9331,6 +9343,7 @@ class OperationalGovernanceController:
         )
 
         previous_status = self._authority_status
+        self._autonomy_stage = AutonomyStage.ASI_0
         self._authority_status = AuthorityStatus.ACTIVE
         record = RecoveryRecord(
             recovery_id=recovery_evidence.recovery_id,
@@ -9343,6 +9356,7 @@ class OperationalGovernanceController:
             restored_state_digest=recovery_evidence.restored_state_digest,
             reconciled_operation_ids=recovery_evidence.reconciled_operation_ids,
             completed_at=now_int,
+            restored_autonomy_stage=AutonomyStage.ASI_0,
         )
         self._recovery_records.append(record)
         return record
