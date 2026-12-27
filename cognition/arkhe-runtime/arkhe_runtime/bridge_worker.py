@@ -7,7 +7,6 @@ applies RLIMIT_CPU to bound worst-case CPU consumption.
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 
@@ -16,7 +15,7 @@ try:
 except ImportError:  # pragma: no cover - non-Unix fallback
     resource = None  # type: ignore[assignment]
 
-from arkhe_runtime.experiment_contract import strict_json_loads
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes, strict_json_loads
 from arkhe_runtime.metacognition.rollback import _compute_live_digest
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.self_model import SelfModel
@@ -120,7 +119,7 @@ def _handle_propose_rsi_jax(
     if not isinstance(scenario_metadata, dict):
         scenario_metadata = {}
 
-    scenario_bytes = json.dumps(
+    scenario_bytes = jcs_canonical_bytes(
         {
             "cpu_usage": cpu_usage,
             "network_latency": network_latency,
@@ -129,11 +128,8 @@ def _handle_propose_rsi_jax(
             "external_goal": external_goal,
             "scenario_id": scenario_id,
             "scenario_metadata": scenario_metadata,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+        }
+    )
 
     forecast, world_record = world_model_simulate(scenario_bytes)
     worker_record = build_worker_execution_record(
@@ -440,7 +436,7 @@ def _handle_verify_rsi_evidence(payload: dict) -> dict:
     if isinstance(bundle, str):
         bundle_json = bundle
     elif isinstance(bundle, dict):
-        bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        bundle_json = jcs_canonical_bytes(bundle).decode("utf-8")
     else:
         raise ValueError("bundle must be a JSON object or string")
 
@@ -490,17 +486,6 @@ def handle_request(payload: dict) -> dict:
     raise ValueError(f"unsupported bridge operation: {op!r}")
 
 
-def _decode_request_payload(raw: str) -> dict:
-    payload = strict_json_loads(raw)
-    if not isinstance(payload, dict):
-        raise ValueError("request must be a JSON object")
-    return payload
-
-
-def _encode_json_response(response: dict) -> str:
-    return json.dumps(response, sort_keys=True, allow_nan=False)
-
-
 def main() -> int:
     _apply_cpu_limit()
     raw = sys.stdin.read()
@@ -508,13 +493,15 @@ def main() -> int:
         sys.stderr.write("empty request\n")
         return 2
     try:
-        payload = _decode_request_payload(raw)
+        payload = strict_json_loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("request must be a JSON object")
         response = handle_request(payload)
-        encoded = _encode_json_response(response)
+        encoded_response = jcs_canonical_bytes(response).decode("utf-8")
     except Exception as exc:
         sys.stderr.write(f"bridge_worker error: {exc}\n")
         return 1
-    sys.stdout.write(encoded)
+    sys.stdout.write(encoded_response)
     sys.stdout.flush()
     return 0
 
