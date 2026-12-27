@@ -267,6 +267,11 @@ ALLOWED_NCCL_ANTI_DEADLOCK_KEYS = frozenset(
     )
 )
 PCIE_TOPO_TOKENS = frozenset(("PIX", "PXB", "PHB", "NODE", "SYS"))
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+GPU_TOPO_DEV_RE = re.compile(r"^GPU\d+$")
+RDMA_TOPO_DEV_RE = re.compile(r"^(?:NIC\d+|IB\d+|HCA\d+|mlx\d+_\d+)$", re.IGNORECASE)
+NVLINK_TOKEN_RE = re.compile(r"^NV\d+$", re.IGNORECASE)
+NVSWITCH_TOKENS = frozenset(("NVSWITCH", "NVS"))
 
 
 class ValidationError(RuntimeError):
@@ -502,14 +507,159 @@ def probe_gpu() -> dict[str, Any]:
     }
 
 
+def _empty_gpu_topology(reason: str) -> dict[str, Any]:
+    return {
+        "available": False,
+        "gpu_count": 0,
+        "interconnect_class": "NONE",
+        "interconnects": {
+            "nvlink": False,
+            "nvswitch": False,
+            "pcie": False,
+            "rdma_ib": False,
+        },
+        "nvlink_links": 0,
+        "pcie_links": 0,
+        "rdma_devices": [],
+        "gpu_pair_links": {},
+        "matrix": {},
+        "reason": reason,
+    }
+
+
+def _is_topo_device(token: str) -> bool:
+    return bool(GPU_TOPO_DEV_RE.match(token) or RDMA_TOPO_DEV_RE.match(token))
+
+
 def parse_nvidia_smi_topo(stdout: str) -> dict[str, Any]:
     """Faz parsing deterministico de `nvidia-smi topo -m` classificando NVLink/NVSwitch, PCIe e RDMA/IB."""
-    raise NotImplementedError("parse_nvidia_smi_topo ainda nao implementado")
+    cleaned = ANSI_ESCAPE_RE.sub("", stdout)
+    device_columns: list[str] = []
+    matrix: dict[str, dict[str, str]] = {}
+
+    for raw_line in cleaned.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        lowered = stripped.lower()
+        if lowered.startswith("legend:") or lowered.startswith("nic legend:"):
+            break
+        tokens = stripped.split()
+        if not tokens:
+            continue
+        if not device_columns:
+            cols: list[str] = []
+            for tok in tokens:
+                if _is_topo_device(tok):
+                    cols.append(tok)
+                elif cols:
+                    break
+            if cols:
+                device_columns = cols
+            continue
+
+        row_dev = tokens[0]
+        if not _is_topo_device(row_dev):
+            continue
+        cell_tokens = tokens[1 : 1 + len(device_columns)]
+        if len(cell_tokens) < len(device_columns):
+            continue
+        matrix[row_dev] = {
+            col_dev: cell.strip() for col_dev, cell in zip(device_columns, cell_tokens, strict=True)
+        }
+
+    gpu_devs = [dev for dev in device_columns if GPU_TOPO_DEV_RE.match(dev) and dev in matrix]
+    if not gpu_devs:
+        return _empty_gpu_topology("nenhuma GPU listada na matriz nvidia-smi topo -m")
+
+    rdma_devices = sorted(dev for dev in device_columns if RDMA_TOPO_DEV_RE.match(dev))
+    nvlink_detected = False
+    nvswitch_detected = False
+    pcie_detected = False
+    nvlink_links = 0
+    pcie_links = 0
+    gpu_pair_links: dict[str, str] = {}
+
+    for idx_a, dev_a in enumerate(gpu_devs):
+        for dev_b in gpu_devs[idx_a + 1 :]:
+            link = matrix[dev_a].get(dev_b, "").strip()
+            if not link or link.upper() == "X":
+                continue
+            gpu_pair_links[f"{dev_a}-{dev_b}"] = link
+            upper_link = link.upper()
+            if upper_link in NVSWITCH_TOKENS:
+                nvswitch_detected = True
+                nvlink_detected = True
+                nvlink_links += 1
+            elif NVLINK_TOKEN_RE.match(upper_link):
+                nvlink_detected = True
+                nvlink_links += 1
+            elif upper_link in PCIE_TOPO_TOKENS:
+                pcie_detected = True
+                pcie_links += 1
+
+    rdma_ib_detected = bool(rdma_devices)
+    if nvswitch_detected:
+        interconnect_class = "NVSwitch"
+    elif nvlink_detected:
+        interconnect_class = "NVLink"
+    elif pcie_detected:
+        interconnect_class = "PCIe"
+    elif rdma_ib_detected:
+        interconnect_class = "RDMA/IB"
+    elif len(gpu_devs) == 1:
+        interconnect_class = "SINGLE_GPU"
+    else:
+        interconnect_class = "NONE"
+
+    return {
+        "available": True,
+        "gpu_count": len(gpu_devs),
+        "interconnect_class": interconnect_class,
+        "interconnects": {
+            "nvlink": nvlink_detected,
+            "nvswitch": nvswitch_detected,
+            "pcie": pcie_detected,
+            "rdma_ib": rdma_ib_detected,
+        },
+        "nvlink_links": nvlink_links,
+        "pcie_links": pcie_links,
+        "rdma_devices": rdma_devices,
+        "gpu_pair_links": gpu_pair_links,
+        "matrix": matrix,
+        "reason": "ok",
+    }
 
 
 def probe_gpu_topology() -> dict[str, Any]:
     """Executa `nvidia-smi topo -m` com degradacao honesta quando sem GPU."""
-    raise NotImplementedError("probe_gpu_topology ainda nao implementado")
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return _empty_gpu_topology("nvidia-smi nao encontrado")
+    try:
+        proc = subprocess.run(
+            [smi, "topo", "-m"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _empty_gpu_topology(str(exc))
+    if proc.returncode != 0:
+        reason = proc.stderr.strip() or proc.stdout.strip() or f"exit={proc.returncode}"
+        return _empty_gpu_topology(reason)
+    return parse_nvidia_smi_topo(proc.stdout)
+
+
+def default_nccl_collective_report() -> dict[str, Any]:
+    return {
+        "provided": False,
+        "validated": False,
+        "schema": None,
+        "world_size": None,
+        "sha256": None,
+    }
 
 
 def validate_nccl_collective_report(
@@ -519,7 +669,142 @@ def validate_nccl_collective_report(
     max_straggler_ratio: float = DEFAULT_MAX_STRAGGLER_RATIO,
 ) -> dict[str, Any]:
     """Valida de forma fail-closed um relatorio no contrato arkhe-nccl-collective/v1."""
-    raise NotImplementedError("validate_nccl_collective_report ainda nao implementado")
+    if not _is_finite_number(min_overlap_ratio) or not (0.0 <= float(min_overlap_ratio) <= 1.0):
+        raise ValidationError("min_overlap_ratio deve ser numero finito no intervalo [0.0, 1.0]")
+    if not _is_finite_number(max_straggler_ratio) or float(max_straggler_ratio) < 1.0:
+        raise ValidationError("max_straggler_ratio deve ser numero finito >= 1.0")
+    if not isinstance(report, dict):
+        raise ValidationError("relatorio NCCL deve ser um objeto JSON")
+    unknown = sorted(set(report) - ALLOWED_NCCL_COLLECTIVE_KEYS)
+    if unknown:
+        raise ValidationError(f"campos desconhecidos em {NCCL_COLLECTIVE_SCHEMA}: {unknown}")
+    missing = [k for k in REQUIRED_NCCL_COLLECTIVE_KEYS if k not in report]
+    if missing:
+        raise ValidationError(
+            f"campos obrigatorios ausentes em {NCCL_COLLECTIVE_SCHEMA}: {missing}"
+        )
+    if report["schema"] != NCCL_COLLECTIVE_SCHEMA:
+        raise ValidationError(
+            f"schema NCCL nao suportado: {report['schema']!r} (esperado: {NCCL_COLLECTIVE_SCHEMA!r})"
+        )
+    for flag in ("authority", "capability_demonstrated", "agi_established"):
+        if report[flag] is not False:
+            raise ValidationError(f"{NCCL_COLLECTIVE_SCHEMA}.{flag} deve ser false")
+
+    world_size = report["world_size"]
+    if not isinstance(world_size, int) or isinstance(world_size, bool) or world_size < 2:
+        raise ValidationError("world_size deve ser inteiro >= 2")
+
+    collectives = report["collectives"]
+    if not isinstance(collectives, dict):
+        raise ValidationError("collectives deve ser um objeto JSON")
+    unknown_ops = sorted(set(collectives) - ALLOWED_NCCL_COLLECTIVES)
+    if unknown_ops:
+        raise ValidationError(f"coletivas NCCL desconhecidas: {unknown_ops}")
+    missing_ops = [op for op in REQUIRED_NCCL_COLLECTIVES if op not in collectives]
+    if missing_ops:
+        raise ValidationError(f"coletivas NCCL obrigatorias ausentes: {missing_ops}")
+
+    for op_name, op_data in collectives.items():
+        if not isinstance(op_data, dict):
+            raise ValidationError(f"collectives.{op_name} deve ser um objeto JSON")
+        unknown_op_keys = sorted(set(op_data) - ALLOWED_NCCL_OP_KEYS)
+        if unknown_op_keys:
+            raise ValidationError(
+                f"campos desconhecidos em collectives.{op_name}: {unknown_op_keys}"
+            )
+        missing_op_keys = [k for k in REQUIRED_NCCL_OP_KEYS if k not in op_data]
+        if missing_op_keys:
+            raise ValidationError(
+                f"campos obrigatorios ausentes em collectives.{op_name}: {missing_op_keys}"
+            )
+        for metric_key in (
+            "busbw_gb_s",
+            "algbw_gb_s",
+            "latency_ms",
+            "max_rank_ms",
+            "median_rank_ms",
+        ):
+            _require_finite_float(op_data, metric_key, strictly_positive=True)
+        max_rank_ms = float(op_data["max_rank_ms"])
+        median_rank_ms = float(op_data["median_rank_ms"])
+        if max_rank_ms < median_rank_ms:
+            raise ValidationError(
+                f"collectives.{op_name}: max_rank_ms ({max_rank_ms}) < median_rank_ms ({median_rank_ms})"
+            )
+        computed_straggler = max_rank_ms / median_rank_ms
+        if "straggler_ratio" in op_data:
+            provided_straggler = _require_finite_float(
+                op_data, "straggler_ratio", strictly_positive=True
+            )
+            if abs(provided_straggler - computed_straggler) > 1e-3:
+                raise ValidationError(
+                    f"collectives.{op_name}.straggler_ratio inconsistente: "
+                    f"declarado={provided_straggler}, calculado={computed_straggler:.4f}"
+                )
+        if computed_straggler > float(max_straggler_ratio):
+            raise ValidationError(
+                f"collectives.{op_name}.straggler_ratio acima do limiar fail-closed: "
+                f"{computed_straggler:.4f} > {float(max_straggler_ratio):.4f}"
+            )
+        if "message_bytes" in op_data:
+            _require_pos_int(op_data, "message_bytes")
+        if "iterations" in op_data:
+            _require_pos_int(op_data, "iterations")
+        if "dtype" in op_data:
+            dtype_val = op_data["dtype"]
+            if not isinstance(dtype_val, str) or not dtype_val.strip():
+                raise ValidationError(f"collectives.{op_name}.dtype deve ser string nao vazia")
+
+    overlap_raw = report["overlap_ratio"]
+    if not _is_finite_number(overlap_raw):
+        raise ValidationError("overlap_ratio deve ser numero finito")
+    overlap_ratio = float(overlap_raw)
+    if not (0.0 <= overlap_ratio <= 1.0):
+        raise ValidationError(f"overlap_ratio fora do intervalo [0.0, 1.0]: {overlap_ratio}")
+    if overlap_ratio < float(min_overlap_ratio):
+        raise ValidationError(
+            f"overlap_ratio abaixo do piso minimo: {overlap_ratio:.4f} < {float(min_overlap_ratio):.4f}"
+        )
+
+    anti_deadlock = report["anti_deadlock"]
+    if not isinstance(anti_deadlock, dict):
+        raise ValidationError("anti_deadlock deve ser um objeto JSON")
+    unknown_ad = sorted(set(anti_deadlock) - ALLOWED_NCCL_ANTI_DEADLOCK_KEYS)
+    if unknown_ad:
+        raise ValidationError(f"campos desconhecidos em anti_deadlock: {unknown_ad}")
+    missing_ad = [k for k in REQUIRED_NCCL_ANTI_DEADLOCK_KEYS if k not in anti_deadlock]
+    if missing_ad:
+        raise ValidationError(f"campos obrigatorios ausentes em anti_deadlock: {missing_ad}")
+    if anti_deadlock["torch_nccl_async_error_handling"] is not True:
+        raise ValidationError(
+            "anti_deadlock.torch_nccl_async_error_handling deve ser true (guarda anti-deadlock)"
+        )
+    timeout_sec = _require_finite_float(anti_deadlock, "nccl_timeout_sec", strictly_positive=True)
+    if timeout_sec > MAX_NCCL_TIMEOUT_SEC:
+        raise ValidationError(
+            f"anti_deadlock.nccl_timeout_sec excede o teto fail-closed ({MAX_NCCL_TIMEOUT_SEC}s): {timeout_sec}"
+        )
+    if "nccl_blocking_wait" in anti_deadlock and not isinstance(
+        anti_deadlock["nccl_blocking_wait"], bool
+    ):
+        raise ValidationError("anti_deadlock.nccl_blocking_wait deve ser booleano")
+    if "shm_size" in anti_deadlock:
+        shm_val = anti_deadlock["shm_size"]
+        if not isinstance(shm_val, str) or not shm_val.strip():
+            raise ValidationError("anti_deadlock.shm_size deve ser string nao vazia")
+
+    for text_field in ("collected_at_utc", "nccl_version", "backend"):
+        if text_field in report:
+            val = report[text_field]
+            if not isinstance(val, str) or not val.strip():
+                raise ValidationError(f"{text_field} deve ser string nao vazia")
+    if "notes" in report and not isinstance(report["notes"], str):
+        raise ValidationError("notes deve ser string")
+    if "topology" in report and not isinstance(report["topology"], dict):
+        raise ValidationError("topology deve ser um objeto JSON")
+
+    return report
 
 
 def load_strict_nccl_collective(
@@ -529,7 +814,15 @@ def load_strict_nccl_collective(
     max_straggler_ratio: float = DEFAULT_MAX_STRAGGLER_RATIO,
 ) -> dict[str, Any]:
     """Carrega e valida de forma fail-closed um JSON no contrato arkhe-nccl-collective/v1."""
-    raise NotImplementedError("load_strict_nccl_collective ainda nao implementado")
+    if not path.is_file():
+        raise ValidationError(f"relatorio NCCL nao encontrado: {path}")
+    raw = path.read_text(encoding="utf-8")
+    data = parse_strict_json(raw)
+    return validate_nccl_collective_report(
+        data,
+        min_overlap_ratio=min_overlap_ratio,
+        max_straggler_ratio=max_straggler_ratio,
+    )
 
 
 def detect_python_packages() -> dict[str, bool]:
@@ -1186,6 +1479,7 @@ def collect_environment(output_dir: Path) -> dict[str, Any]:
         "disk_free_bytes": disk.free,
         "disk_total_bytes": disk.total,
         "gpu": probe_gpu(),
+        "gpu_topology": probe_gpu_topology(),
         "optional_runtimes": detect_python_packages(),
         "toolchain": probe_toolchain(),
     }
@@ -1493,6 +1787,9 @@ def execute(
     require_gpu_backends: bool = False,
     nsight: bool = False,
     profile_cmd: list[str] | None = None,
+    nccl_collective_path: Path | None = None,
+    min_overlap_ratio: float = DEFAULT_MIN_OVERLAP_RATIO,
+    max_straggler_ratio: float = DEFAULT_MAX_STRAGGLER_RATIO,
 ) -> int:
     if mode not in ALLOWED_MODES:
         raise ValidationError(f"modo invalido: {mode!r} (permitidos: {ALLOWED_MODES})")
@@ -1519,6 +1816,28 @@ def execute(
             "sha256": sha256_file(nsight_summary_path),
         }
 
+    nccl_report = default_nccl_collective_report()
+    if nccl_collective_path is not None:
+        nccl_data = load_strict_nccl_collective(
+            nccl_collective_path,
+            min_overlap_ratio=min_overlap_ratio,
+            max_straggler_ratio=max_straggler_ratio,
+        )
+        max_observed_straggler = max(
+            float(op["max_rank_ms"]) / float(op["median_rank_ms"])
+            for op in nccl_data["collectives"].values()
+        )
+        nccl_report = {
+            "provided": True,
+            "validated": True,
+            "schema": nccl_data["schema"],
+            "world_size": nccl_data["world_size"],
+            "overlap_ratio": float(nccl_data["overlap_ratio"]),
+            "max_straggler_ratio": round(max_observed_straggler, 4),
+            "collectives": sorted(nccl_data["collectives"]),
+            "sha256": sha256_file(nccl_collective_path),
+        }
+
     summary: dict[str, Any] = {
         "schema": "arkhe-gpu-run-summary/v1",
         "mode": mode,
@@ -1527,6 +1846,7 @@ def execute(
         "capability_demonstrated": False,
         "agi_established": False,
         "gpu_available": env["gpu"]["available"],
+        "gpu_topology_interconnect": env["gpu_topology"]["interconnect_class"],
         "model_verified": False,
         "benchmarks": [],
         "toolchain": {
@@ -1537,6 +1857,7 @@ def execute(
             for tool, info in env["toolchain"].items()
         },
         "nsight_summary": nsight_report,
+        "nccl_collective": nccl_report,
     }
 
     parity_seed = 42
@@ -1658,6 +1979,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Comando alvo para profiling com ncu/nsys (separado via shlex).",
     )
+    parser.add_argument(
+        "--nccl-collective",
+        type=Path,
+        default=None,
+        help="Relatorio JSON externo no contrato arkhe-nccl-collective/v1 para validacao fail-closed.",
+    )
+    parser.add_argument(
+        "--nccl-min-overlap-ratio",
+        type=float,
+        default=DEFAULT_MIN_OVERLAP_RATIO,
+        help="Piso minimo para overlap_ratio em [0.0, 1.0].",
+    )
+    parser.add_argument(
+        "--nccl-max-straggler-ratio",
+        type=float,
+        default=DEFAULT_MAX_STRAGGLER_RATIO,
+        help="Teto maximo fail-closed para straggler_ratio (max_rank_ms / median_rank_ms).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1678,6 +2017,9 @@ def main(argv: list[str] | None = None) -> int:
             require_gpu_backends=args.require_gpu,
             nsight=args.nsight,
             profile_cmd=cmd,
+            nccl_collective_path=args.nccl_collective,
+            min_overlap_ratio=args.nccl_min_overlap_ratio,
+            max_straggler_ratio=args.nccl_max_straggler_ratio,
         )
     except ValidationError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
