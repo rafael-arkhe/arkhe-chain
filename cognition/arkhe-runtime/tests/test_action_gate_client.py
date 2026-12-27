@@ -3652,4 +3652,3 @@ def test_all_five_action_gate_entry_points_enforce_unified_open_weight_pre_exec_
     assert executor_calls == []
     assert gateway_calls == []
     assert bitllm_exec_calls == []
-

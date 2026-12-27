@@ -3398,32 +3398,6 @@ class ActionGateClient:
             f"{goal}:{anchor}:{action}:{resolved_step_index}:{nonce}".encode()
         )
 
-        if self._is_model_open_weight_advisory_only():
-            return ActionGateReceipt(
-                approved=False,
-                reason_code=REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
-                receipt_hash=ZERO_BYTES32_HEX,
-                parent_hash=ZERO_BYTES32_HEX,
-                model_id=self.model_id,
-                chat_seed=ZERO_BYTES32_HEX,
-                reply_hash=ZERO_BYTES32_HEX,
-                reply=b"",
-                sequence=0,
-                mmr_root=ZERO_BYTES32_HEX,
-                proposal_hash=proposal_hash,
-                nonce=nonce,
-                prompt=prompt,
-                action=action,
-                action_scope=resolved_scope,
-                plan_id=resolved_plan_id,
-                step_index=resolved_step_index,
-                parent_receipt_hash=resolved_parent_receipt,
-                causal_parents=resolved_parents,
-                seam_s7_approved=False,
-                seam_s7_digest=ZERO_BYTES32_HEX,
-                terminal_state=TERMINAL_STATE_G_FAIL,
-            )
-
         rejected_escalation = self._enforce_human_escalation_budget_before_exec(
             escalation_now_unix_ms=escalation_now_unix_ms,
             proposal_hash=proposal_hash,
@@ -3462,10 +3436,12 @@ class ActionGateClient:
         if rejected_aaca is not None:
             return rejected_aaca
 
-        rejected_open_weight = self._enforce_open_weight_interface_containment(
+        rejected_open_weight = self._enforce_all_open_weight_pre_exec_gates(
             open_weight_bundle=open_weight_bundle,
             agency_threshold=agency_threshold,
             evidential_anchoring=evidential_anchoring,
+            action_type=resolved_action_type,
+            capability_flags=capability_flags,
             proposal_hash=proposal_hash,
             nonce=nonce,
             prompt=prompt,
@@ -3475,61 +3451,14 @@ class ActionGateClient:
             resolved_step_index=resolved_step_index,
             resolved_parent_receipt=resolved_parent_receipt,
             resolved_parents=resolved_parents,
-            action_type=resolved_action_type,
+            aaca_card_digest=aaca_card_digest,
+            aaca_verdicts_digest=aaca_verdicts_digest,
+            aaca_epistemic_state=aaca_epistemic_state,
+            aaca_containment_level=aaca_containment_level,
         )
         if rejected_open_weight is not None:
             self._nonce -= 1
             return rejected_open_weight
-
-        # AgencyThreshold fail-closed: modelos open-weight em TOOL_CALL exigem CAP_PROOF_ENVELOPE
-        # ou CAP_DUAL_FACTOR_BN254_TEE antes de invocar executor ou transmitir transação.
-        if (
-            _is_infrastructural_action_type(resolved_action_type)
-            and self.model_registry is not None
-        ):
-            try:
-                registered_weights = self.model_registry.model_weights_hash(self.model_id)
-                normalized_weights = normalize_bytes32_strict(registered_weights)
-                is_open_weight = (
-                    normalized_weights is not None and normalized_weights != ZERO_BYTES32_HEX
-                )
-            except Exception:
-                # Falha fechada: indisponibilidade do registro exige prova/TEE em TOOL_CALL.
-                is_open_weight = True
-            has_agency_proof = (
-                capability_flags & (CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE)
-            ) != 0
-            if is_open_weight and not has_agency_proof:
-                self._nonce -= 1
-                return ActionGateReceipt(
-                    approved=False,
-                    reason_code=REASON_AGENCY_THRESHOLD_DENIED,
-                    receipt_hash=ZERO_BYTES32_HEX,
-                    parent_hash=ZERO_BYTES32_HEX,
-                    model_id=self.model_id,
-                    chat_seed=ZERO_BYTES32_HEX,
-                    reply_hash=ZERO_BYTES32_HEX,
-                    reply=b"",
-                    sequence=0,
-                    mmr_root=ZERO_BYTES32_HEX,
-                    proposal_hash=proposal_hash,
-                    nonce=nonce,
-                    prompt=prompt,
-                    action=action,
-                    tx_hash=None,
-                    action_scope=resolved_scope,
-                    plan_id=resolved_plan_id,
-                    step_index=resolved_step_index,
-                    parent_receipt_hash=resolved_parent_receipt,
-                    causal_parents=resolved_parents,
-                    seam_s7_approved=False,
-                    seam_s7_digest=ZERO_BYTES32_HEX,
-                    terminal_state=TERMINAL_STATE_G_FAIL,
-                    aaca_algorithm_card_digest=aaca_card_digest,
-                    aaca_gate_verdicts_digest=aaca_verdicts_digest,
-                    aaca_epistemic_state=aaca_epistemic_state,
-                    aaca_containment_level=aaca_containment_level,
-                )
 
         traj_bundle = self._run_pre_exec_trajectory_gates(
             action=action,
@@ -3892,6 +3821,10 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
+        capability_flags: int | None = None,
     ) -> ActionGateReceipt:
         """Executa um `AsmCandidateAct` via `ActionGate.ActionType.STATE_TRANSITION` (ASM-G3)."""
         if not isinstance(candidate_act, AsmCandidateAct):
@@ -3912,7 +3845,11 @@ class ActionGateClient:
             enable_htn_step=enable_htn_step,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
             action_type=ActionType.STATE_TRANSITION,
+            capability_flags=capability_flags,
             asm_candidate_act=candidate_act,
             dapp_name=dapp_name,
             skill_id=skill_id,
@@ -3977,6 +3914,7 @@ class ActionGateClient:
         open_weight_bundle: OpenWeightBundleSpec | None = None,
         agency_threshold: AgencyThreshold | None = None,
         evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
+        capability_flags: int | None = None,
     ) -> ActionGateReceipt:
         """Submete um `AsmSlotCandidateAct` ao `ActionGate` mapeado ao envelope `TOOL_CALL` assinado."""
         expected_digest = act.compute_proposal_digest_jcs()
@@ -4010,6 +3948,7 @@ class ActionGateClient:
             agency_threshold=agency_threshold,
             evidential_anchoring=evidential_anchoring,
             action_type=ACTION_TYPE_TOOL_CALL,
+            capability_flags=capability_flags,
         )
 
     def execute_action_with_bitllm(
@@ -4038,6 +3977,7 @@ class ActionGateClient:
         evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
         agency_tier: AgencyTier | None = None,
         action_type: int | None = None,
+        capability_flags: int | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         capability_tags: Sequence[str] | None = None,
         risk_weight: float | None = None,
@@ -4154,10 +4094,16 @@ class ActionGateClient:
             except ValueError:
                 resolved_bitllm_action_type = int(ActionType.TOOL_CALL)
 
-        rejected_open_weight = self._enforce_open_weight_interface_containment(
+        active_registry = model_registry if model_registry is not None else self.model_registry
+        resolved_bitllm_capability_flags = (
+            CAP_PROOF_ENVELOPE if capability_flags is None else int(capability_flags)
+        )
+        rejected_open_weight = self._enforce_all_open_weight_pre_exec_gates(
             open_weight_bundle=open_weight_bundle,
             agency_threshold=agency_threshold,
             evidential_anchoring=evidential_anchoring,
+            action_type=resolved_bitllm_action_type,
+            capability_flags=resolved_bitllm_capability_flags,
             proposal_hash=resolved_proposal,
             nonce=candidate_nonce,
             prompt=prompt,
@@ -4167,7 +4113,11 @@ class ActionGateClient:
             resolved_step_index=resolved_step_index,
             resolved_parent_receipt=resolved_parent_receipt,
             resolved_parents=resolved_parents,
-            action_type=resolved_bitllm_action_type,
+            model_registry=active_registry,
+            aaca_card_digest=aaca_card_digest,
+            aaca_verdicts_digest=aaca_verdicts_digest,
+            aaca_epistemic_state=aaca_epistemic_state,
+            aaca_containment_level=aaca_containment_level,
         )
         if rejected_open_weight is not None:
             return rejected_open_weight
@@ -4215,7 +4165,6 @@ class ActionGateClient:
                 trajectory_bundle=traj_bundle,
             )
 
-        active_registry = model_registry if model_registry is not None else self.model_registry
         active_gateway = gateway if gateway is not None else self.bitllm_gateway
 
         envelope = precomputed_envelope
@@ -4574,6 +4523,10 @@ class ActionGateClient:
         parent_receipt_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold | None = None,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
+        capability_flags: int | None = None,
     ) -> ActionGateReceipt:
         """Executa um `StateCandidateAct` de ASM no `ActionGate` em modo fail-closed.
 
@@ -4643,6 +4596,11 @@ class ActionGateClient:
             parent_receipt_hash=parent_receipt_hash,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
+            action_type=ActionType.STATE_TRANSITION,
+            capability_flags=capability_flags,
         )
 
 
