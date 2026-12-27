@@ -17,6 +17,7 @@ import {
   Users,
 } from 'lucide-react';
 import { api } from '@/lib/client';
+import { resolveHomeViewState } from '@/lib/home-view-state.mjs';
 import type { Dashboard, User } from '@/lib/types';
 import { canAccessRoute, stateNames } from '@/lib/types';
 import { Badge, Empty, LoadingCards, QueryPanelState } from '@/components/ui';
@@ -28,7 +29,13 @@ export default function Home() {
     queryKey: ['dashboard', 'home'],
     queryFn: () => api<Dashboard>('dashboard?limit=5'),
   });
-  const data = dashboard.data;
+  const viewState = resolveHomeViewState({
+    isPending: dashboard.isPending,
+    isError: dashboard.isError,
+    error: dashboard.error,
+    data: dashboard.data,
+  });
+  const data = viewState.kind === 'ready' ? dashboard.data : undefined;
   const isOwner = user.data?.role === 'owner';
   const team = data?.team;
   const showOnboarding = Boolean(
@@ -191,7 +198,7 @@ export default function Home() {
                 Ver biblioteca <ArrowRight size={15} />
               </Link>
             </div>
-            {dashboard.isPending ? (
+            {viewState.kind === 'loading' ? (
               <LoadingCards />
             ) : data?.documents.length ? (
               <div className="document-grid">
@@ -199,7 +206,7 @@ export default function Home() {
                   <DocumentCard key={document.id} document={document} />
                 ))}
               </div>
-            ) : (
+            ) : viewState.showEmptyDocs ? (
               <div className="first-document">
                 <div className="feature-icon">
                   <FileCheck2 size={30} />
@@ -228,7 +235,7 @@ export default function Home() {
                   <ArrowRight size={16} />
                 </Link>
               </div>
-            )}
+            ) : null}
           </section>
 
           <section>
@@ -303,7 +310,7 @@ export default function Home() {
               </h2>
               <span className="pill">{data ? data.counts.pending : '–'} pendentes</span>
             </div>
-            {dashboard.isPending ? (
+            {viewState.kind === 'loading' ? (
               <p className="thinking" role="status">
                 <span className="spinner" />
                 Consultando suas tarefas…
@@ -318,11 +325,11 @@ export default function Home() {
                   </span>
                 </Link>
               ))
-            ) : (
+            ) : viewState.showEmptyTasks ? (
               <Empty title="Você está em dia">
                 <p>Novas revisões e aprovações aparecerão aqui.</p>
               </Empty>
-            )}
+            ) : null}
           </section>
 
           <section className="panel">
@@ -343,7 +350,7 @@ export default function Home() {
               </div>
               <div>
                 <dt>Âncora Rekor</dt>
-                <dd>{data?.rekorConfigured ? 'Configurada' : 'Pendente'}</dd>
+                <dd>{viewState.rekorLabel}</dd>
               </div>
               <div>
                 <dt>Atestação de tenant</dt>
