@@ -1082,22 +1082,20 @@ async fn handle_connection(
 ) -> std::io::Result<()> {
     let start = std::time::Instant::now();
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let bytes = reader.read_line(&mut line).await?;
-    if bytes == 0 {
-        return Ok(());
-    }
-    let (rpc_method, response) = if line.len() > MAX_IPC_LINE_BYTES {
-        (
+    let line = match read_bounded_ipc_line(read_half, MAX_IPC_LINE_BYTES).await? {
+        BoundedLine::Eof => return Ok(()),
+        BoundedLine::TooLarge => None,
+        BoundedLine::Line(line) => Some(line),
+    };
+    let (rpc_method, response) = match line {
+        None => (
             "payload_too_large",
             AttestationIpcResponse::fail_closed(
                 AttestationIpcErrorCode::PayloadTooLarge,
                 "FAIL_CLOSED: payload IPC excede limite máximo",
             ),
-        )
-    } else {
-        match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
+        ),
+        Some(line) => match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
             Ok(AttestationIpcCommand::Health) => {
                 let report = health_registry.readiness().await;
                 let health = HealthIpcResponse::from_report(report);
@@ -1246,7 +1244,7 @@ async fn handle_connection(
                     format!("FAIL_CLOSED: comando IPC inválido: {err}"),
                 ),
             ),
-        }
+        },
     };
 
     let elapsed = start.elapsed();
@@ -1289,12 +1287,20 @@ pub async fn send_ipc_command(
         .await
         .map_err(|err| format!("FAIL_CLOSED: falha ao encerrar escrita IPC: {err}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
+    let response_line = match read_bounded_ipc_line(stream, MAX_IPC_LINE_BYTES)
         .await
-        .map_err(|err| format!("FAIL_CLOSED: falha ao ler resposta IPC: {err}"))?;
+        .map_err(|err| format!("FAIL_CLOSED: falha ao ler resposta IPC: {err}"))?
+    {
+        BoundedLine::Line(line) => line,
+        BoundedLine::Eof => {
+            return Err("FAIL_CLOSED: resposta IPC vazia (EOF)".into());
+        }
+        BoundedLine::TooLarge => {
+            return Err(format!(
+                "FAIL_CLOSED: resposta IPC excede limite máximo ({MAX_IPC_LINE_BYTES} bytes)"
+            ));
+        }
+    };
     serde_json::from_str::<AttestationIpcResponse>(response_line.trim())
         .map_err(|err| format!("FAIL_CLOSED: resposta IPC inválida: {err}"))
 }
