@@ -22,9 +22,11 @@ from typing import Any
 
 try:
     from jsonschema import Draft202012Validator, FormatChecker
+    from jsonschema.exceptions import SchemaError
 except ImportError:  # pragma: no cover - fallback stdlib fail-closed quando jsonschema esta ausente
     Draft202012Validator = None  # type: ignore[assignment,misc]
     FormatChecker = None  # type: ignore[assignment,misc]
+    SchemaError = ValueError  # type: ignore[assignment,misc]
 
 SCHEMA_DIR = Path(__file__).resolve().parents[2] / "schemas" / "merge-protocol"
 SCHEMA_FILES = {
@@ -33,26 +35,52 @@ SCHEMA_FILES = {
     "authorization": "authorization-record.schema.json",
     "decision": "merge-decision-record.schema.json",
 }
+DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"
 REQUIRED_GATES = tuple(f"AG-{i:02d}" for i in range(1, 11))
 VALID_AUTH_TYPES = ("MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED")
 # Blocker 4: strict positive closed allowlist for branch deletion
 ELIGIBLE_DELETE_CATEGORIES = frozenset({"MERGED_AND_RETAINED", "STALE_NO_UNIQUE_COMMITS"})
 
 
-@lru_cache(maxsize=1)
-def _authorization_schema() -> dict[str, Any]:
-    schema_path = SCHEMA_DIR / SCHEMA_FILES["authorization"]
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"constante JSON nao permitida no schema: {value!r}")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"chave duplicada no schema JSON: {key!r}")
+        obj[key] = value
+    return obj
+
+
+@lru_cache(maxsize=len(SCHEMA_FILES))
+def _load_merge_protocol_schema(name: str) -> dict[str, Any]:
+    """Carrega schema oficial do protocolo de merge em modo estrito (Draft 2020-12)."""
+    filename = SCHEMA_FILES.get(name)
+    if filename is None:
+        raise ValueError(f"schema de protocolo de merge desconhecido: {name!r}")
+    schema_path = SCHEMA_DIR / filename
+    schema = json.loads(
+        schema_path.read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_reject_duplicate_keys,
+    )
     if not isinstance(schema, dict):
-        raise ValueError("authorization-record schema must be a JSON object")
+        raise ValueError(f"schema {name!r} deve ser um objeto JSON")
+    if schema.get("$schema") != DRAFT_2020_12_URI:
+        raise ValueError(f"schema {name!r} deve declarar $schema Draft 2020-12")
+    if schema.get("type") != "object" or not isinstance(schema.get("properties"), dict) or not isinstance(schema.get("required"), list):
+        raise ValueError(f"schema {name!r} com estrutura de objeto raiz invalida")
     return schema
 
 
-@lru_cache(maxsize=1)
-def _authorization_validator() -> Any:
+@lru_cache(maxsize=len(SCHEMA_FILES))
+def _merge_protocol_validator(name: str) -> Any:
     if Draft202012Validator is None or FormatChecker is None:
         return None
-    schema = _authorization_schema()
+    schema = _load_merge_protocol_schema(name)
     Draft202012Validator.check_schema(schema)
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
@@ -117,17 +145,47 @@ def _validate_authorization_record_stdlib(authorization: Any, schema: dict[str, 
     return errors
 
 
+def validate_merge_readiness_manifest(manifest: dict[str, Any]) -> list[str]:
+    """Valida manifesto contra schemas/merge-protocol/merge-readiness-manifest.schema.json (fail-closed)."""
+    try:
+        if Draft202012Validator is not None and FormatChecker is not None:
+            validator = _merge_protocol_validator("manifest")
+            return [
+                f"merge-readiness-manifest:{error.json_path}:{error.message}"
+                for error in validator.iter_errors(manifest)
+            ]
+        _load_merge_protocol_schema("manifest")
+        return ["merge-readiness-manifest:$:validador stdlib pendente de implementacao"]
+    except (OSError, json.JSONDecodeError, ValueError, SchemaError) as exc:
+        return [f"erro ao carregar schema merge-readiness-manifest: {type(exc).__name__}"]
+
+
+def validate_invariant_impact_matrix(invariant_matrix: dict[str, Any]) -> list[str]:
+    """Valida matriz contra schemas/merge-protocol/invariant-impact-matrix.schema.json (fail-closed)."""
+    try:
+        if Draft202012Validator is not None and FormatChecker is not None:
+            validator = _merge_protocol_validator("invariant_matrix")
+            return [
+                f"invariant-impact-matrix:{error.json_path}:{error.message}"
+                for error in validator.iter_errors(invariant_matrix)
+            ]
+        _load_merge_protocol_schema("invariant_matrix")
+        return ["invariant-impact-matrix:$:validador stdlib pendente de implementacao"]
+    except (OSError, json.JSONDecodeError, ValueError, SchemaError) as exc:
+        return [f"erro ao carregar schema invariant-impact-matrix: {type(exc).__name__}"]
+
+
 def validate_authorization_record(authorization: dict[str, Any]) -> list[str]:
     """Valida registro de autorizacao contra schemas/merge-protocol/authorization-record.schema.json (fail-closed)."""
     try:
         if Draft202012Validator is not None and FormatChecker is not None:
-            validator = _authorization_validator()
+            validator = _merge_protocol_validator("authorization")
             return [
                 f"authorization-record:{error.json_path}:{error.message}"
                 for error in validator.iter_errors(authorization)
             ]
-        return _validate_authorization_record_stdlib(authorization, _authorization_schema())
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        return _validate_authorization_record_stdlib(authorization, _load_merge_protocol_schema("authorization"))
+    except (OSError, json.JSONDecodeError, ValueError, SchemaError) as exc:
         return [f"erro ao carregar schema authorization-record: {type(exc).__name__}"]
 
 
