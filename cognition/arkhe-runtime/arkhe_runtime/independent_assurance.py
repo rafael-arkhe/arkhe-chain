@@ -53,6 +53,10 @@ if TYPE_CHECKING:
         EstablishmentEvaluatorProtocol,
         EstTraceabilityMatrix,
     )
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        Est001EvidenceManifest,
+        Est001MetricsSnapshot,
+    )
     from arkhe_runtime.model_foundry_assurance import (
         ModelPassport,
         VectorVEvaluationInput,
@@ -5938,6 +5942,8 @@ class AGIValidationGate:
         *,
         claim_class: ClaimClass | None = None,
         evaluator: EstablishmentEvaluatorProtocol | None = None,
+        metrics_snapshot: Est001MetricsSnapshot | None = None,
+        evidence_manifest: Est001EvidenceManifest | None = None,
         now: int | None = None,
     ) -> ValidationGateDecision:
         """Avalia fail-closed uma matriz `AACA-EST-001` acoplada ao `AGIValidationGate`.
@@ -5945,7 +5951,9 @@ class AGIValidationGate:
         Preserva `global_agi_validated = False` na ausência de todos os 9 predicados
         (`D & V & R & I & G & X & A & P & Q`), bloqueando qualquer ausência de item
         (`355/355` `B0–B15`, `30/30` `ASI-A/B/C` para `ASI`), teste adversarial
-        (`18/18` `ADV`), portão (`EST-G0..EST-G6`) ou invariante (`EST-I01..EST-I12`).
+        (`18/18` `ADV`), portão (`EST-G0..EST-G6`), invariante (`EST-I01..EST-I12`)
+        ou prontidão quantitativa/manifesto (`metrics_snapshot` + `evidence_manifest`
+        via `evaluate_est001_gate_readiness`).
         """
         from arkhe_runtime.aaca_est001_contracts import (
             AacaEst001Error,

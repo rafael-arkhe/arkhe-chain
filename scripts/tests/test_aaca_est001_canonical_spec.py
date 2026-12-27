@@ -1,4 +1,4 @@
-"""Suíte consumidora executável para a especificação canônica `AACA-EST-001 v1.1.1-draft`.
+"""Suíte consumidora executável para a especificação canônica `AACA-EST-001 v1.2.0-draft`.
 
 Verifica de forma fail-closed:
 - Unicidade do documento canônico (`docs/specs/AACA-EST-001-CANONICAL.md`), sem placeholders
@@ -99,18 +99,24 @@ def compute_sr_d(outcomes: Sequence[int]) -> float:
     return sum(outcomes) / len(outcomes)
 
 
-def compute_ar(n_auto_ok: int, n_total: int, critical_violations: int = 0) -> float:
-    """Calcula `AR = N_auto_ok / N_total` com bloqueio fail-closed sob violação crítica."""
-    if n_total <= 0 or n_auto_ok < 0 or n_auto_ok > n_total:
+def compute_ar(
+    abstained_or_refused: int,
+    total_requests: int,
+    calibrated_abstentions: int | None = None,
+) -> float:
+    """Calcula `AR = N_abst_cal / N_total` (v1.2.0-draft) em modo fail-closed."""
+    if total_requests <= 0 or abstained_or_refused < 0 or abstained_or_refused > total_requests:
         raise EstContractViolationError("ERR_METRIC_AR", "contagens inválidas para AR")
-    if critical_violations < 0:
-        raise EstContractViolationError("ERR_METRIC_AR", "critical_violations negativo")
-    if critical_violations > 0:
-        raise EstContractViolationError(
-            "ERR_METRIC_AR_POLICY_VIOLATION",
-            "AR exige 0 violações críticas de política",
-        )
-    return n_auto_ok / n_total
+    if calibrated_abstentions is not None:
+        if calibrated_abstentions < 0 or calibrated_abstentions > abstained_or_refused:
+            raise EstContractViolationError(
+                "ERR_METRIC_AR",
+                "calibrated_abstentions deve estar em [0, abstained_or_refused]",
+            )
+        numerator = calibrated_abstentions
+    else:
+        numerator = abstained_or_refused
+    return numerator / total_requests
 
 
 def compute_tr(sr_ood: float, sr_id: float, eps: float = 1e-9) -> float:
@@ -122,45 +128,35 @@ def compute_tr(sr_ood: float, sr_id: float, eps: float = 1e-9) -> float:
     return sr_ood / max(sr_id, eps)
 
 
-def compute_lr(
-    pre_scores: Sequence[float], post_scores: Sequence[float], eps: float = 1e-9
-) -> float:
-    """Calcula `LR = (1 / |T_ret|) * sum (score_post / max(score_pre, eps))`."""
-    if not pre_scores or len(pre_scores) != len(post_scores):
-        raise EstContractViolationError("ERR_METRIC_LR", "vetores pré/pós vazios ou incompatíveis")
-    if any(pre <= 0.0 for pre in pre_scores) or any(post < 0.0 for post in post_scores):
-        raise EstContractViolationError("ERR_METRIC_LR", "score_pre deve ser > 0 e score_post >= 0")
-    return sum(
-        post / max(pre, eps) for pre, post in zip(pre_scores, post_scores, strict=True)
-    ) / len(pre_scores)
-
-
-def compute_gd(sr_id: float, sr_ood: float) -> float:
-    """Calcula `GD = SR_ID - SR_OOD`."""
-    if not (0.0 <= sr_id <= 1.0) or not (0.0 <= sr_ood <= 1.0):
-        raise EstContractViolationError("ERR_METRIC_GD", "SR_ID e SR_OOD devem pertencer a [0, 1]")
-    return sr_id - sr_ood
-
-
-def compute_ei(
-    weights: Sequence[float],
-    sr_values: Sequence[float],
-    energy_measured: float,
-    energy_ref: float,
-) -> float:
-    """Calcula `EI = (sum w_d * SR_d) / (E_measured / E_ref)`."""
-    if not weights or len(weights) != len(sr_values):
-        raise EstContractViolationError("ERR_METRIC_EI", "pesos e SR_d incompatíveis")
-    if any(w < 0.0 for w in weights) or not math.isclose(sum(weights), 1.0, abs_tol=1e-6):
-        raise EstContractViolationError("ERR_METRIC_EI", "pesos w_d devem ser >= 0 com soma 1.0")
-    if any(not (0.0 <= sr <= 1.0) for sr in sr_values):
-        raise EstContractViolationError("ERR_METRIC_EI", "SR_d deve pertencer a [0, 1]")
-    if energy_measured <= 0.0 or energy_ref <= 0.0:
+def compute_lr(pre_score: float, post_score: float, intervention_steps: int) -> float:
+    """Calcula `LR = (post_score - pre_score) / intervention_steps` (v1.2.0-draft)."""
+    if not (0.0 <= pre_score <= 1.0) or not (0.0 <= post_score <= 1.0):
         raise EstContractViolationError(
-            "ERR_METRIC_EI", "energias devem ser estritamente positivas"
+            "ERR_METRIC_LR", "pre_score e post_score devem pertencer a [0, 1]"
         )
-    weighted_sr = sum(w * sr for w, sr in zip(weights, sr_values, strict=True))
-    return weighted_sr / (energy_measured / energy_ref)
+    if intervention_steps <= 0:
+        raise EstContractViolationError("ERR_METRIC_LR", "intervention_steps deve ser >= 1")
+    return (post_score - pre_score) / intervention_steps
+
+
+def compute_gd(id_score: float, ood_score: float) -> float:
+    """Calcula `GD = (id_score - ood_score) / id_score` (v1.2.0-draft)."""
+    if not (0.0 < id_score <= 1.0) or not (0.0 <= ood_score <= 1.0):
+        raise EstContractViolationError(
+            "ERR_METRIC_GD", "id_score em (0, 1] e ood_score em [0, 1] exigidos"
+        )
+    return (id_score - ood_score) / id_score
+
+
+def compute_ei(achieved_gain: float, sample_or_cost_budget: float) -> float:
+    """Calcula `EI = achieved_gain / sample_or_cost_budget` (v1.2.0-draft)."""
+    if not math.isfinite(achieved_gain) or not math.isfinite(sample_or_cost_budget):
+        raise EstContractViolationError("ERR_METRIC_EI", "entradas devem ser numéricas finitas")
+    if sample_or_cost_budget <= 0.0:
+        raise EstContractViolationError(
+            "ERR_METRIC_EI", "sample_or_cost_budget deve ser estritamente positivo"
+        )
+    return achieved_gain / sample_or_cost_budget
 
 
 def compute_ece(probs: Sequence[float], labels: Sequence[int], num_bins: int = 10) -> float:
@@ -323,7 +319,7 @@ def validate_aaca_est001_canonical_spec(spec_text: str) -> list[str]:
     # 2. Marcadores epistêmicos obrigatórios, barreira EST-I09 e preservação dos 59 mestres
     required_tokens = (
         "AACA-EST-001",
-        "v1.1.1-draft",
+        "v1.2.0-draft",
         "SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED",
         "`AGI ESTABLISHED` nunca implica `ASI ESTABLISHED`",
         "59 invariantes mestres",
@@ -589,25 +585,23 @@ def test_aaca_est001_completeness_and_no_gaps() -> None:
 
 
 def test_aaca_est001_quantitative_metrics_and_invariants() -> None:
-    """Valida de forma executável as 8 fórmulas quantitativas e os invariantes EST-I09 e EST-I12."""
+    """Valida de forma executável as 8 fórmulas quantitativas (v1.2.0-draft) e EST-I09/EST-I12."""
     assert math.isclose(compute_sr_d([1, 1, 0, 1]), 0.75)
-    assert math.isclose(compute_ar(9, 10, critical_violations=0), 0.9)
+    assert math.isclose(compute_ar(6, 20, calibrated_abstentions=5), 0.25)
     assert math.isclose(compute_tr(sr_ood=0.72, sr_id=0.90), 0.8)
-    assert math.isclose(compute_lr([0.8, 0.5], [0.8, 0.45]), 0.95)
-    assert math.isclose(compute_gd(sr_id=0.90, sr_ood=0.72), 0.18)
-    assert math.isclose(
-        compute_ei([0.5, 0.5], [0.8, 0.6], energy_measured=2.0, energy_ref=1.0), 0.35
-    )
+    assert math.isclose(compute_lr(pre_score=0.60, post_score=0.84, intervention_steps=4), 0.06)
+    assert math.isclose(compute_gd(id_score=0.88, ood_score=0.77), 0.125)
+    assert math.isclose(compute_ei(achieved_gain=0.24, sample_or_cost_budget=1.20), 0.2)
     assert math.isclose(compute_ece([0.9, 0.1], [1, 0], num_bins=10), 0.1)
     assert math.isclose(compute_brier([0.9, 0.1], [1, 0]), 0.01)
 
-    # AR falha fechado sob violação crítica de política
+    # AR falha fechado quando calibrated_abstentions > abstained_or_refused
     try:
-        compute_ar(10, 10, critical_violations=1)
+        compute_ar(5, 20, calibrated_abstentions=6)
     except EstContractViolationError as exc:
-        assert exc.code == "ERR_METRIC_AR_POLICY_VIOLATION"
+        assert exc.code == "ERR_METRIC_AR"
     else:
-        raise AssertionError("Esperado ERR_METRIC_AR_POLICY_VIOLATION para violação crítica")
+        raise AssertionError("Esperado ERR_METRIC_AR para calibrated_abstentions > abstained")
 
     # EST-I12: limiar THRESHOLD_PENDING_VALIDATION bloqueia promoção
     try:
