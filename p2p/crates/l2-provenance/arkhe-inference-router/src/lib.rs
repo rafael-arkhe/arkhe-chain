@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProvenanceRoute {
     /// Default path: Post-quantum ML-DSA-65, TEE-free, ~0.785ms overhead
     AfirDefault,
@@ -29,6 +30,7 @@ pub enum ProvenanceRoute {
 
 /// Typed attestation proof submitted to [`SemanticInferenceRouter::route_inference`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum AttestationProof {
     Afir(AfirReceipt),
     Tee(TeeQuote),
@@ -41,6 +43,7 @@ pub enum AttestationProof {
 
 /// Verified proof artifact attached to [`RoutedInferenceEnvelope`] for downstream audit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum VerifiedProofArtifact {
     Afir(AfirReceipt),
     Tee(Box<VerifiedTeeAttestation>),
@@ -72,6 +75,7 @@ impl VerifiedProofArtifact {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoutedInferenceEnvelope {
     pub route: ProvenanceRoute,
     pub session_id: String,
@@ -114,6 +118,7 @@ pub enum RoutingError {
 /// Estado persistível do [`SemanticInferenceRouter`] combinando os passos da `InferenceChain`
 /// e o instantâneo de nonces vistos do [`AfirReplayGuard`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouterPersistedState {
     pub chain: InferenceChain,
     pub replay_snapshot: AfirReplaySnapshot,
@@ -2866,5 +2871,113 @@ mod tests {
             err,
             RoutingError::CorruptedPersistedChain(InferenceChainError::StepHashMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn router_envelopes_and_persisted_state_reject_unknown_fields() {
+        let root = arkhe_core::hash_blake3(b"f01-root");
+        let quote = TeeQuote {
+            vendor: INTEL_TDX_VENDOR.into(),
+            enclave_measurement: arkhe_core::hash_blake3(b"f01-mr"),
+            report_data: root,
+            raw_quote: vec![0xAB; 16],
+        };
+        let zkml = ZkmlProof {
+            proof_system: arkhe_spice::HALO2_PROOF_SYSTEM.into(),
+            model_commitment: arkhe_core::hash_blake3(b"f01-model"),
+            proof_bytes: vec![0xCD; 8],
+        };
+        let verified_tee = VerifiedTeeAttestation {
+            vendor: INTEL_TDX_VENDOR.to_string(),
+            quote_version: 4,
+            report_kind: arkhe_tee::TdReportKind::Td10,
+            mr_td: arkhe_tee::Digest48::from([0xaa; 48]),
+            rtmrs: [arkhe_tee::Digest48::from([0x11; 48]); 4],
+            report_data: arkhe_tee::ReportData64::from(arkhe_tee::derive_report_data(
+                root.as_bytes(),
+            )),
+            tcb_status: "UpToDate".into(),
+            advisory_ids: vec![],
+            collateral_source: arkhe_tee::CollateralSource::LocalCache {
+                path: "test-cache".into(),
+            },
+            collateral_validity: arkhe_tee::CollateralValidity::Fresh,
+            degraded: false,
+            verified_at_unix_us: 1_770_000_000_000_000,
+            quote_digest: arkhe_core::hash_blake3(&quote.raw_quote),
+        };
+
+        // 1. ProvenanceRoute rejeita variante desconhecida
+        let route_err = serde_json::from_str::<ProvenanceRoute>("\"UnknownRoute\"")
+            .expect_err("ProvenanceRoute deve rejeitar variante desconhecida");
+        assert!(route_err.to_string().contains("unknown variant"));
+
+        // 2. AttestationProof::DualTeeZkml rejeita campo desconhecido
+        let mut proof_val = serde_json::to_value(AttestationProof::DualTeeZkml {
+            tee_quote: quote,
+            zkml_proof: zkml.clone(),
+        })
+        .expect("serializar AttestationProof");
+        proof_val["DualTeeZkml"]
+            .as_object_mut()
+            .expect("objeto DualTeeZkml")
+            .insert("rogue_field".into(), serde_json::json!(true));
+        let proof_err = serde_json::from_value::<AttestationProof>(proof_val)
+            .expect_err("AttestationProof deve rejeitar campo desconhecido");
+        assert!(proof_err.to_string().contains("unknown field"));
+
+        // 3. VerifiedProofArtifact::DualTeeZkml rejeita campo desconhecido
+        let verified_artifact = VerifiedProofArtifact::DualTeeZkml {
+            tee: Box::new(verified_tee),
+            zkml,
+        };
+        let mut artifact_val =
+            serde_json::to_value(&verified_artifact).expect("serializar VerifiedProofArtifact");
+        artifact_val["DualTeeZkml"]
+            .as_object_mut()
+            .expect("objeto DualTeeZkml")
+            .insert("rogue_field".into(), serde_json::json!(1));
+        let artifact_err = serde_json::from_value::<VerifiedProofArtifact>(artifact_val)
+            .expect_err("VerifiedProofArtifact deve rejeitar campo desconhecido");
+        assert!(artifact_err.to_string().contains("unknown field"));
+
+        // 4. RoutedInferenceEnvelope rejeita campo desconhecido no topo e no artefato aninhado
+        let envelope = RoutedInferenceEnvelope {
+            route: ProvenanceRoute::DualTeeZkml,
+            session_id: "sess-f01".into(),
+            inference_root: root,
+            proof: verified_artifact,
+        };
+        let mut env_val =
+            serde_json::to_value(&envelope).expect("serializar RoutedInferenceEnvelope");
+        env_val
+            .as_object_mut()
+            .expect("objeto envelope")
+            .insert("extra_envelope_field".into(), serde_json::json!("x"));
+        let env_err = serde_json::from_value::<RoutedInferenceEnvelope>(env_val)
+            .expect_err("RoutedInferenceEnvelope deve rejeitar campo desconhecido");
+        assert!(env_err.to_string().contains("unknown field"));
+
+        // 5. RouterPersistedState rejeita campo desconhecido no topo e em replay_snapshot
+        let persisted = RouterPersistedState::default();
+        let mut persisted_val =
+            serde_json::to_value(&persisted).expect("serializar RouterPersistedState");
+        persisted_val
+            .as_object_mut()
+            .expect("objeto RouterPersistedState")
+            .insert("unexpected_state_field".into(), serde_json::json!(42));
+        let persisted_err = serde_json::from_value::<RouterPersistedState>(persisted_val)
+            .expect_err("RouterPersistedState deve rejeitar campo desconhecido");
+        assert!(persisted_err.to_string().contains("unknown field"));
+
+        let mut nested_persisted_val =
+            serde_json::to_value(&persisted).expect("serializar RouterPersistedState");
+        nested_persisted_val["replay_snapshot"]
+            .as_object_mut()
+            .expect("objeto replay_snapshot")
+            .insert("rogue_snapshot_field".into(), serde_json::json!(true));
+        let nested_err = serde_json::from_value::<RouterPersistedState>(nested_persisted_val)
+            .expect_err("RouterPersistedState deve rejeitar campo desconhecido em replay_snapshot");
+        assert!(nested_err.to_string().contains("unknown field"));
     }
 }
