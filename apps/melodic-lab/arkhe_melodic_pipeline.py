@@ -31,20 +31,40 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
-from f01_json import (
-    _normalize_utf8_nfc_str,
-    canonical,
-    is_strict_finite_number,
-)
-from f01_json import (
-    dumps_strict_json as _dumps_strict_json,
-)
-from f01_json import (
-    loads_strict_json as _loads_strict_json,
-)
-from f01_json import (
-    normalize_nfc_structure as normalize_nfc_structure,
-)
+try:
+    from f01_json import (
+        _normalize_utf8_nfc_str,
+        canonical,
+        dumps_strict_json,
+        is_strict_finite_number,
+        loads_strict_json,
+    )
+    from f01_json import (
+        is_strict_int as is_strict_int,
+    )
+    from f01_json import (
+        normalize_nfc_structure as normalize_nfc_structure,
+    )
+except ImportError:
+    _melodic_lab_dir = str(Path(__file__).resolve().parent)
+    if _melodic_lab_dir not in sys.path:
+        sys.path.insert(0, _melodic_lab_dir)
+    from f01_json import (
+        _normalize_utf8_nfc_str,
+        canonical,
+        dumps_strict_json,
+        is_strict_finite_number,
+        loads_strict_json,
+    )
+    from f01_json import (
+        is_strict_int as is_strict_int,
+    )
+    from f01_json import (
+        normalize_nfc_structure as normalize_nfc_structure,
+    )
+
+_dumps_strict_json = dumps_strict_json
+_loads_strict_json = loads_strict_json
 
 try:
     import requests

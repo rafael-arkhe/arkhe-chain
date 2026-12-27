@@ -20,7 +20,13 @@ import re
 import sys
 from pathlib import Path
 
-from f01_json import is_strict_int, loads_strict_json
+try:
+    from f01_json import is_strict_int, loads_strict_json
+except ImportError:
+    _melodic_lab_dir = str(Path(__file__).resolve().parent)
+    if _melodic_lab_dir not in sys.path:
+        sys.path.insert(0, _melodic_lab_dir)
+    from f01_json import is_strict_int, loads_strict_json
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 MMR_VERSION = "aegis-mmr-inclusion-v1"
@@ -33,6 +39,10 @@ def _is_hex64(v):
 
 def audit_mmr(anchor, issues):
     """Audita o bloco anchor para conformidade com aegis-mmr-inclusion-v1."""
+    if not isinstance(anchor, dict):
+        issues.append("anchor não é objeto")
+        return
+
     required = [
         "mmr_version",
         "mmr_algorithm",
@@ -70,20 +80,26 @@ def audit_mmr(anchor, issues):
     lc = anchor["leaf_count"]
     pi = anchor["peak_index"]
 
-    if not is_strict_int(li) or li < 0:
+    li_ok = is_strict_int(li)
+    lc_ok = is_strict_int(lc)
+    pi_ok = is_strict_int(pi)
+
+    if not li_ok or li < 0:
         issues.append(f"leaf_index inválido: {li}")
-    if not is_strict_int(lc) or lc < 1:
+    if not lc_ok or lc < 1:
         issues.append(f"leaf_count inválido: {lc}")
-    if not is_strict_int(pi) or pi < 0:
+    if not pi_ok or pi < 0:
         issues.append(f"peak_index inválido: {pi}")
-    if is_strict_int(li) and is_strict_int(lc) and not (0 <= li < lc):
+    if li_ok and lc_ok and not (0 <= li < lc):
         issues.append(f"leaf_index fora de [0, {lc}): {li}")
 
     peaks = anchor["peaks"]
     if not isinstance(peaks, list) or len(peaks) == 0:
         issues.append("peaks vazio ou não é lista")
     else:
-        expected_peaks = bin(lc).count("1") if is_strict_int(lc) and lc > 0 else 0
+        if pi_ok and not (0 <= pi < len(peaks)):
+            issues.append(f"peak_index fora de [0, {len(peaks)}): {pi}")
+        expected_peaks = bin(lc).count("1") if lc_ok and lc > 0 else 0
         if expected_peaks and len(peaks) != expected_peaks:
             issues.append(f"peaks: {len(peaks)} ≠ popcount(leaf_count)={expected_peaks}")
         for i, p in enumerate(peaks):
@@ -154,7 +170,7 @@ def audit(report_path):
     try:
         raw = loads_strict_json(Path(report_path).read_bytes())
         if not isinstance(raw, dict):
-            raise ValueError("Raiz do relatório JSON deve ser um objeto")
+            raise ValueError(f"Raiz JSON deve ser objeto, recebido: {type(raw).__name__}")
     except Exception as e:
         print(f"✗ Erro ao ler {report_path}: {e}")
         return 2

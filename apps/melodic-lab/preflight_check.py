@@ -19,8 +19,13 @@ import re
 import sys
 from pathlib import Path
 
-from f01_json import canonical as canonicalize
-from f01_json import is_strict_finite_number, loads_strict_json
+try:
+    from f01_json import canonical, is_strict_finite_number, loads_strict_json
+except ImportError:
+    _melodic_lab_dir = str(Path(__file__).resolve().parent)
+    if _melodic_lab_dir not in sys.path:
+        sys.path.insert(0, _melodic_lab_dir)
+    from f01_json import canonical, is_strict_finite_number, loads_strict_json
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -72,7 +77,7 @@ def main():
     try:
         raw = loads_strict_json(args.report.read_bytes())
         if not isinstance(raw, dict):
-            raise ValueError("Raiz do relatório JSON deve ser um objeto")
+            raise ValueError(f"Raiz JSON deve ser objeto, recebido: {type(raw).__name__}")
     except Exception as e:
         print(f"[FAIL] JSON inválido: {e}")
         return 2
@@ -107,7 +112,7 @@ def main():
 
     # Recompute sobre corpo sem anchor/c2pa/report_hash
     body = {k: v for k, v in raw.items() if k not in ("anchor", "c2pa", "report_hash")}
-    computed = hashlib.sha256(canonicalize(body).encode("utf-8")).hexdigest()
+    computed = hashlib.sha256(canonical(body).encode("utf-8")).hexdigest()
     if computed == claimed:
         print(f"[OK] report_hash == sha256(canonical(corpo)): {computed[:16]}…")
         checks.append(True)

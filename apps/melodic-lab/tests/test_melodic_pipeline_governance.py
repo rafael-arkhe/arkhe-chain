@@ -1023,35 +1023,42 @@ def test_preflight_check_and_audit_report_enforce_f01_strict_json_and_reject_boo
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Falha se preflight_check/audit_report regredirem para json.loads permissivo, NFD divergente ou bool como int."""
+    """Falha se canonical NFC/JCS, parser F0.1 estrito ou guarda contra bool forem removidos."""
     f01 = _load_melodic_lab_module("f01_json", F01_JSON_PATH)
     pipeline = _load_pipeline_module()
     preflight = _load_melodic_lab_module("preflight_check", PREFLIGHT_PATH)
-    audit_mod = _load_melodic_lab_module("audit_report", AUDIT_REPORT_PATH)
+    auditor = _load_melodic_lab_module("audit_report", AUDIT_REPORT_PATH)
 
-    # 1. Contrato de tipos estritos em f01_json (rejeita bool e não finitos).
-    assert f01.is_strict_int(0) is True
-    assert f01.is_strict_int(42) is True
-    assert f01.is_strict_int(True) is False
-    assert f01.is_strict_int(False) is False
-    assert f01.is_strict_int(1.0) is False
+    # 1. Contrato público F0.1/F0.2 em f01_json e reexportado em arkhe_melodic_pipeline;
+    # remoção de canonicalize() duplicado em preflight_check.
+    for mod in (f01, pipeline):
+        assert callable(mod.loads_strict_json)
+        assert mod.is_strict_int(0) is True
+        assert mod.is_strict_int(42) is True
+        assert mod.is_strict_int(True) is False
+        assert mod.is_strict_int(False) is False
+        assert mod.is_strict_int(1.0) is False
+        assert mod.is_strict_int("1") is False
 
-    assert f01.is_strict_finite_number(0) is True
-    assert f01.is_strict_finite_number(0.5) is True
-    assert f01.is_strict_finite_number(True) is False
-    assert f01.is_strict_finite_number(False) is False
-    assert f01.is_strict_finite_number(float("nan")) is False
-    assert f01.is_strict_finite_number(float("inf")) is False
-    assert f01.is_strict_finite_number(float("-inf")) is False
+        assert mod.is_strict_finite_number(0) is True
+        assert mod.is_strict_finite_number(0.75) is True
+        assert mod.is_strict_finite_number(True) is False
+        assert mod.is_strict_finite_number(False) is False
+        assert mod.is_strict_finite_number(float("nan")) is False
+        assert mod.is_strict_finite_number(float("inf")) is False
+        assert mod.is_strict_finite_number(float("-inf")) is False
+        assert mod.is_strict_finite_number("0.5") is False
 
-    # 2. Paridade de report_hash em NFD entre pipeline.canonical() e preflight_check.canonicalize().
+    assert not hasattr(preflight, "canonicalize")
+
+    # 2. Paridade de report_hash em NFD entre f01_json, pipeline.canonical() e preflight.canonical().
     nfd_title = unicodedata.normalize("NFD", "extração_café")
     nfc_title = unicodedata.normalize("NFC", "extração_café")
     assert nfd_title != nfc_title
 
     sample_nfd_body = {"target_a": {"title": nfd_title}, "score": 0.75}
     canon_pipeline = pipeline.canonical(sample_nfd_body)
-    canon_preflight = preflight.canonicalize(sample_nfd_body)
+    canon_preflight = preflight.canonical(sample_nfd_body)
     assert canon_pipeline == canon_preflight
     assert (
         hashlib.sha256(canon_pipeline.encode("utf-8")).hexdigest()
@@ -1069,99 +1076,126 @@ def test_preflight_check_and_audit_report_enforce_f01_strict_json_and_reject_boo
         {nfc_key: 1, nfd_key: 2},
     ):
         with pytest.raises(ValueError):
-            preflight.canonicalize(bad_obj)
+            preflight.canonical(bad_obj)
 
-    # Constrói relatório válido base (passa em preflight_check e audit_report).
-    base_report = json.loads((MELODIC_LAB_DIR / "arkhe_report.json").read_text(encoding="utf-8"))
-    base_report["target_a"]["title"] = nfd_title
-    body_without_envelope = {
-        k: v for k, v in base_report.items() if k not in ("anchor", "c2pa", "report_hash")
-    }
-    base_report["report_hash"] = hashlib.sha256(
-        pipeline.canonical(body_without_envelope).encode("utf-8")
-    ).hexdigest()
+    base_report = pipeline.loads_strict_json(
+        (MELODIC_LAB_DIR / "arkhe_report.json").read_text(encoding="utf-8")
+    )
+
+    def _with_recomputed_hash(report: dict) -> dict:
+        cloned = json.loads(json.dumps(report))
+        body = {k: v for k, v in cloned.items() if k not in ("anchor", "c2pa", "report_hash")}
+        cloned["report_hash"] = hashlib.sha256(pipeline.canonical(body).encode("utf-8")).hexdigest()
+        return cloned
 
     def _run_preflight(report_path: Path) -> int:
         monkeypatch.setattr(sys, "argv", ["preflight_check.py", str(report_path)])
         return preflight.main()
 
-    valid_nfd_path = tmp_path / "valid_nfd_report.json"
-    # Serializa em NFD explícito para garantir que preflight_check normaliza NFC ao validar report_hash.
-    valid_nfd_path.write_text(json.dumps(base_report, ensure_ascii=False), encoding="utf-8")
-    assert _run_preflight(valid_nfd_path) == 0
-    assert audit_mod.audit(str(valid_nfd_path)) == 0
+    # Baseline válido deve retornar 0 em ambos os consumidores.
+    valid_path = tmp_path / "valid_report.json"
+    valid_path.write_text(
+        json.dumps(_with_recomputed_hash(base_report), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert _run_preflight(valid_path) == 0
+    assert auditor.audit(str(valid_path)) == 0
 
-    # 3. Rejeição fail-closed de NaN, Infinity, -Infinity, chaves duplicadas e colisões pós-NFC.
-    malicious_raw_payloads = [
-        ("nan", '{"score": NaN}'),
-        ("inf", '{"score": Infinity}'),
-        ("neg_inf", '{"score": -Infinity}'),
-        ("dup_key", '{"score": 0.5, "score": 0.9}'),
-        ("nfc_collision", f'{{"{nfc_key}": 1, "{nfd_key}": 2}}'),
+    # (a) Paridade estrita de report_hash em payload NFD vs arkhe_melodic_pipeline.canonical().
+    nfd_report = json.loads(json.dumps(base_report))
+    nfd_report["target_a"]["title"] = nfd_title
+    nfd_body = {k: v for k, v in nfd_report.items() if k not in ("anchor", "c2pa", "report_hash")}
+    nfd_report["report_hash"] = hashlib.sha256(
+        pipeline.canonical(nfd_body).encode("utf-8")
+    ).hexdigest()
+    nfd_path = tmp_path / "nfd_report.json"
+    nfd_path.write_text(json.dumps(nfd_report, ensure_ascii=False), encoding="utf-8")
+    assert _run_preflight(nfd_path) == 0
+    assert auditor.audit(str(nfd_path)) == 0
+
+    # (b) Rejeição fail-closed de NaN/Infinity/-Infinity e UTF-8 inválido em ambos.
+    base_valid_text = valid_path.read_text(encoding="utf-8")
+    for idx, non_finite_literal in enumerate(("NaN", "Infinity", "-Infinity")):
+        bad_nf_path = tmp_path / f"non_finite_{idx}.json"
+        bad_nf_text = base_valid_text.replace('"score": 1.0', f'"score": {non_finite_literal}', 1)
+        assert non_finite_literal in bad_nf_text
+        bad_nf_path.write_text(bad_nf_text, encoding="utf-8")
+        assert _run_preflight(bad_nf_path) != 0
+        assert auditor.audit(str(bad_nf_path)) != 0
+
+    bad_utf8_path = tmp_path / "invalid_utf8.json"
+    bad_utf8_path.write_bytes(b"\xff\xfe{}")
+    assert _run_preflight(bad_utf8_path) != 0
+    assert auditor.audit(str(bad_utf8_path)) != 0
+
+    # (c) Rejeição fail-closed de chaves duplicadas e colisão pós-NFC em ambos.
+    dup_key_path = tmp_path / "dup_key.json"
+    dup_key_text = base_valid_text.replace('"score": 1.0', '"score": 0.25, "score": 1.0', 1)
+    dup_key_path.write_text(dup_key_text, encoding="utf-8")
+    assert _run_preflight(dup_key_path) != 0
+    assert auditor.audit(str(dup_key_path)) != 0
+
+    nfc_collision_path = tmp_path / "nfc_collision.json"
+    nfc_collision_text = base_valid_text.replace(
+        '"schema_version": "1.0"',
+        f'"{nfc_key}": "a", "{nfd_key}": "b", "schema_version": "1.0"',
+        1,
+    )
+    nfc_collision_path.write_text(nfc_collision_text, encoding="utf-8")
+    assert _run_preflight(nfc_collision_path) != 0
+    assert auditor.audit(str(nfc_collision_path)) != 0
+
+    # (d) Rejeição de bool em campos inteiros/numéricos de MMR e score, além de peak_index OOB.
+    bool_mmr_mutations = [
+        ("leaf_index_false", lambda r: r["anchor"].__setitem__("leaf_index", False)),
+        ("leaf_index_true", lambda r: r["anchor"].__setitem__("leaf_index", True)),
+        ("leaf_count_true", lambda r: r["anchor"].__setitem__("leaf_count", True)),
+        ("peak_index_false", lambda r: r["anchor"].__setitem__("peak_index", False)),
+        ("peak_index_true", lambda r: r["anchor"].__setitem__("peak_index", True)),
+        ("peak_height_false", lambda r: r["anchor"]["peaks"][0].__setitem__("height", False)),
+        ("peak_height_true", lambda r: r["anchor"]["peaks"][0].__setitem__("height", True)),
+        (
+            "all_bools",
+            lambda r: (
+                r["anchor"].__setitem__("leaf_index", False),
+                r["anchor"].__setitem__("leaf_count", True),
+                r["anchor"].__setitem__("peak_index", False),
+                r["anchor"]["peaks"][0].__setitem__("height", False),
+            ),
+        ),
+        (
+            "peak_index_oob",
+            lambda r: r["anchor"].__setitem__("peak_index", len(r["anchor"]["peaks"])),
+        ),
     ]
-    for label, raw_json in malicious_raw_payloads:
-        bad_path = tmp_path / f"bad_{label}.json"
-        bad_path.write_text(raw_json, encoding="utf-8")
-        assert _run_preflight(bad_path) != 0, f"preflight_check aceitou payload inválido: {label}"
-        assert audit_mod.audit(str(bad_path)) != 0, (
-            f"audit_report aceitou payload inválido: {label}"
-        )
+    for name, mutate in bool_mmr_mutations:
+        mutated = _with_recomputed_hash(base_report)
+        mutate(mutated)
+        mut_path = tmp_path / f"mmr_{name}.json"
+        mut_path.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
+        assert auditor.audit(str(mut_path)) != 0, f"audit_report aceitou mutação inválida: {name}"
 
-    # 4. Rejeição de bool em similarity.score no preflight_check (aninhado e topo).
     for bool_score in (True, False):
-        nested_bool_report = json.loads(json.dumps(base_report))
-        nested_bool_report["similarity"]["melodic"]["similarity"]["score"] = bool_score
-        nested_body = {
-            k: v
-            for k, v in nested_bool_report.items()
-            if k not in ("anchor", "c2pa", "report_hash")
-        }
-        nested_bool_report["report_hash"] = hashlib.sha256(
-            pipeline.canonical(nested_body).encode("utf-8")
-        ).hexdigest()
-        nested_path = tmp_path / f"bool_nested_score_{bool_score}.json"
-        nested_path.write_text(json.dumps(nested_bool_report, ensure_ascii=False), encoding="utf-8")
-        assert _run_preflight(nested_path) != 0
-
-        top_bool_report = json.loads(json.dumps(base_report))
-        del top_bool_report["similarity"]["melodic"]["similarity"]["score"]
-        top_bool_report["similarity"]["score"] = bool_score
-        top_body = {
-            k: v for k, v in top_bool_report.items() if k not in ("anchor", "c2pa", "report_hash")
-        }
-        top_bool_report["report_hash"] = hashlib.sha256(
-            pipeline.canonical(top_body).encode("utf-8")
-        ).hexdigest()
-        top_path = tmp_path / f"bool_top_score_{bool_score}.json"
-        top_path.write_text(json.dumps(top_bool_report, ensure_ascii=False), encoding="utf-8")
-        assert _run_preflight(top_path) != 0
-
-    # 5. Rejeição de bool em leaf_index, leaf_count, peak_index e peaks[].height no audit_report.
-    bool_anchor_mutations: list[tuple[str, dict]] = [
-        ("leaf_index_false", {"leaf_index": False}),
-        ("leaf_index_true", {"leaf_index": True}),
-        ("leaf_count_true", {"leaf_count": True}),
-        ("peak_index_false", {"peak_index": False}),
-        ("peak_index_true", {"peak_index": True}),
-        (
-            "peak_height_false",
-            {"peaks": [{"height": False, "hash": base_report["anchor"]["peaks"][0]["hash"]}]},
-        ),
-        (
-            "peak_height_true",
-            {"peaks": [{"height": True, "hash": base_report["anchor"]["peaks"][0]["hash"]}]},
-        ),
-    ]
-    for label, mutation in bool_anchor_mutations:
         mutated = json.loads(json.dumps(base_report))
-        mutated["anchor"].update(mutation)
-        mutated_path = tmp_path / f"bool_anchor_{label}.json"
-        mutated_path.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
-        assert audit_mod.audit(str(mutated_path)) != 0, (
-            f"audit_report aceitou bool como int em {label}"
+        mutated["similarity"]["melodic"]["similarity"]["score"] = bool_score
+        mutated = _with_recomputed_hash(mutated)
+        score_path = tmp_path / f"bool_score_{bool_score}.json"
+        score_path.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
+        assert _run_preflight(score_path) != 0, (
+            f"preflight_check aceitou similarity.melodic.similarity.score={bool_score!r}"
         )
 
-    # 6. Payload combinado (bools + NaN + chave duplicada) deve ser rejeitado por ambos.
+        top_mutated = json.loads(json.dumps(base_report))
+        del top_mutated["similarity"]["melodic"]["similarity"]["score"]
+        top_mutated["similarity"]["score"] = bool_score
+        top_mutated = _with_recomputed_hash(top_mutated)
+        top_score_path = tmp_path / f"bool_top_score_{bool_score}.json"
+        top_score_path.write_text(json.dumps(top_mutated, ensure_ascii=False), encoding="utf-8")
+        assert _run_preflight(top_score_path) != 0, (
+            f"preflight_check aceitou similarity.score={bool_score!r}"
+        )
+
+    # (e) Payload combinado (bools + NaN + chave duplicada) deve ser rejeitado por ambos.
     combined_report = json.loads(json.dumps(base_report))
     combined_report["anchor"]["leaf_index"] = False
     combined_report["anchor"]["leaf_count"] = True
@@ -1172,4 +1206,4 @@ def test_preflight_check_and_audit_report_enforce_f01_strict_json_and_reject_boo
     combined_path = tmp_path / "combined_tampered.json"
     combined_path.write_text(combined_raw, encoding="utf-8")
     assert _run_preflight(combined_path) != 0
-    assert audit_mod.audit(str(combined_path)) != 0
+    assert auditor.audit(str(combined_path)) != 0
