@@ -29,8 +29,11 @@ use tokio::{
     sync::Notify,
 };
 
+/// Teto máximo de bytes aceitos em uma única linha JSON do IPC Unix do kill switch (`INT-10`).
+pub const MAX_KILL_SWITCH_IPC_LINE_BYTES: usize = 16_384;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum KillSwitchCommand {
     Engage { reason: String },
     Disengage { reason: String },
@@ -39,6 +42,7 @@ pub enum KillSwitchCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KillSwitchResponse {
     pub ok: bool,
     pub engaged: bool,
