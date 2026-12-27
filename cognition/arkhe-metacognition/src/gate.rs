@@ -566,7 +566,7 @@ impl Camada0ConstitutionAnchor {
             return None;
         }
         for reserved in &self.reserved {
-            let reserved_norm = reserved.to_ascii_lowercase();
+            let reserved_norm = reserved.trim().to_ascii_lowercase();
             if normalized == reserved_norm || normalized.contains(&reserved_norm) {
                 return Some(NonPredatoryViolation::ReservedFounderDecision(
                     reserved.clone(),
@@ -623,7 +623,7 @@ impl Camada0ConstitutionAnchor {
         let effect_permitted = self
             .effects
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&normalized_effect));
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&normalized_effect));
         if !effect_permitted {
             return NonPredatoryCheckResult {
                 verdict: PhiCBoundaryVerdict::Fail,

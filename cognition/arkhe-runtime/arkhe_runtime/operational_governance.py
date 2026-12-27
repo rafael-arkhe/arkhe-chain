@@ -2262,6 +2262,36 @@ def _validate_camada0_int(value: Any, *, field_name: str, minimum: int = 0) -> N
         )
 
 
+def _validate_camada0_jurisdictions(raw_jurisdictions: Any) -> tuple[str, ...]:
+    """Valida `statements.jurisdictions` obrigatório em paridade fail-closed com `gate.rs` (O(J))."""
+    if raw_jurisdictions is None:
+        raise ValueError(
+            "CONSTITUTION-v1.json não declara statements.jurisdictions (ISO-3166-1 alpha-2)"
+        )
+    if not isinstance(raw_jurisdictions, list) or len(raw_jurisdictions) == 0:
+        raise ValueError(
+            "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
+            f"esperado list[str] não vazia de códigos ISO-3166-1 alpha-2, obtido {raw_jurisdictions!r}"
+        )
+    seen_jurisdictions: set[str] = set()
+    for item in raw_jurisdictions:
+        if (
+            not isinstance(item, str)
+            or len(item) != 2
+            or not (item.isascii() and item.isalpha() and item.isupper())
+        ):
+            raise ValueError(
+                "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
+                f"esperado código ISO-3166-1 alpha-2 em caixa alta (ex.: 'BR'), obtido {item!r}"
+            )
+        if item in seen_jurisdictions:
+            raise ValueError(
+                f"CONSTITUTION-v1.json declara statements.jurisdictions duplicado (F0.1): {item!r}"
+            )
+        seen_jurisdictions.add(item)
+    return tuple(sorted(seen_jurisdictions))
+
+
 def _validate_camada0_optional_fields(
     parsed: Mapping[str, Any],
     statements: Mapping[str, Any],
@@ -2294,31 +2324,6 @@ def _validate_camada0_optional_fields(
             field_name="statements.ceilings.daily_minor",
             minimum=0,
         )
-
-    jurisdictions = statements.get("jurisdictions")
-    if jurisdictions is not None:
-        if not isinstance(jurisdictions, list) or len(jurisdictions) == 0:
-            raise ValueError(
-                "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
-                f"esperado list[str] não vazia de códigos ISO-3166-1 alpha-2, obtido {jurisdictions!r}"
-            )
-        seen_jurisdictions: set[str] = set()
-        for item in jurisdictions:
-            if (
-                not isinstance(item, str)
-                or len(item) != 2
-                or not (item.isascii() and item.isalpha() and item.isupper())
-            ):
-                raise ValueError(
-                    "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
-                    f"esperado código ISO-3166-1 alpha-2 em caixa alta (ex.: 'BR'), obtido {item!r}"
-                )
-            if item in seen_jurisdictions:
-                raise ValueError(
-                    "CONSTITUTION-v1.json declara statements.jurisdictions duplicado (F0.1): "
-                    f"{item!r}"
-                )
-            seen_jurisdictions.add(item)
 
     max_mandate_seconds = statements.get("max_mandate_seconds")
     if max_mandate_seconds is not None:
@@ -2439,19 +2444,19 @@ class Camada0ConstitutionAnchor:
             isinstance(item, str) and item.strip() for item in raw_reserved
         ):
             raise ValueError("CONSTITUTION-v1.json declara lista reserved inválida")
-        reserved_set = set(raw_reserved)
+        reserved_normalized: frozenset[str] = frozenset(
+            item.strip().lower() for item in raw_reserved
+        )
         for effect in raw_effects:
-            if effect in reserved_set:
+            if effect.strip().lower() in reserved_normalized:
                 raise ValueError(
-                    f"CONSTITUTION-v1.json inconsistente: efeito '{effect}' também está em reserved"
+                    f"CONSTITUTION-v1.json inconsistente (F0.1): efeito '{effect}' colide com "
+                    "entrada em reserved após normalização"
                 )
         version = parsed.get("version")
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
             raise ValueError(f"versão constitucional inválida em CONSTITUTION-v1.json: {version!r}")
-        raw_jurisdictions = statements.get("jurisdictions")
-        normalized_jurisdictions = (
-            tuple(sorted(raw_jurisdictions)) if raw_jurisdictions is not None else ()
-        )
+        normalized_jurisdictions = _validate_camada0_jurisdictions(statements.get("jurisdictions"))
         digest = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
         return cls(
             policy_id=policy_id,
@@ -2491,7 +2496,7 @@ class Camada0ConstitutionAnchor:
         if not normalized:
             return None
         for reserved in self.reserved:
-            reserved_norm = reserved.lower()
+            reserved_norm = reserved.strip().lower()
             if normalized == reserved_norm or reserved_norm in normalized:
                 return (NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION, reserved)
         for token in PREDATORY_TRANSITION_TOKENS:
@@ -2536,7 +2541,7 @@ class Camada0ConstitutionAnchor:
                     violation_kind=scope_violation[0],
                     violation_detail=scope_violation[1],
                 )
-        if not any(allowed.lower() == normalized_effect for allowed in self.effects):
+        if not any(allowed.strip().lower() == normalized_effect for allowed in self.effects):
             return NonPredatoryCheckResult(
                 verdict=PhiCBoundaryVerdict.FAIL,
                 constitution_policy_id=self.policy_id,
