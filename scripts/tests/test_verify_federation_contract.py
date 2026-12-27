@@ -1043,6 +1043,49 @@ def _find_bare_json_loads_calls(source: str, filename: str) -> list[str]:
     return violations
 
 
+def _find_permissive_json_dumps_calls(source: str, filename: str) -> list[str]:
+    """Inspeciona AST Python e retorna violações de `json.dumps`/`json.dump` sem `allow_nan=False`."""
+    tree = ast.parse(source, filename=filename)
+    json_module_aliases: set[str] = set()
+    json_dump_fn_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                if alias.name in ("dumps", "dump"):
+                    json_dump_fn_aliases.add(alias.asname or alias.name)
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        is_json_dump_call = False
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("dumps", "dump")
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in json_module_aliases
+        ):
+            is_json_dump_call = True
+        elif isinstance(node.func, ast.Name) and node.func.id in json_dump_fn_aliases:
+            is_json_dump_call = True
+        if not is_json_dump_call:
+            continue
+
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+        has_allow_nan_false = (
+            "allow_nan" in kw_map
+            and isinstance(kw_map["allow_nan"], ast.Constant)
+            and kw_map["allow_nan"].value is False
+        )
+        if not has_allow_nan_false:
+            violations.append(f"{filename}:{node.lineno}")
+    return violations
+
+
 class VerifyFederationContractTests(unittest.TestCase):
     """Guarda AST F0.1, contrato JSON estrito/NFC-JCS e cobertura dos 5 espelhos federados."""
 
@@ -1096,6 +1139,80 @@ class VerifyFederationContractTests(unittest.TestCase):
             "Chamadas diretas a `json.loads`/`json.load` sem `object_pairs_hook` e `parse_constant` "
             "detectadas em verificadores (use `loads_strict_json` / `loads_strict_json_object` de "
             f"`verify_federation_contract`): {violations}",
+        )
+
+    def test_verify_scripts_ast_forbids_permissive_json_dumps(self) -> None:
+        """Guarda estrutural (AST): proíbe `json.dumps`/`json.dump` sem `allow_nan=False` em verificadores."""
+        # Anti-vacuidade: o próprio detector deve sinalizar `json.dumps` / `json.dump` sem `allow_nan=False`.
+        self.assertEqual(
+            _find_permissive_json_dumps_calls("import json\nx = json.dumps(obj)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls("import json\njson.dump(obj, fp)\n", "<synthetic>"),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dumps as jd\nx = jd(obj, sort_keys=True)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dump as jdump\njdump(obj, fp, allow_nan=True)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\nx = json.dumps(obj, allow_nan=flag)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\nx = json.dumps(obj, allow_nan=0)\n", "<synthetic>"
+            ),
+            ["<synthetic>:2"],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "import json\n"
+                "x = json.dumps(obj, allow_nan=False)\n"
+                "json.dump(obj, fp, allow_nan=False)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+        self.assertEqual(
+            _find_permissive_json_dumps_calls(
+                "from json import dumps as jd, dump as jdump\n"
+                "x = jd(obj, allow_nan=False)\n"
+                "jdump(obj, fp, allow_nan=False)\n",
+                "<synthetic>",
+            ),
+            [],
+        )
+
+        verifier_files = sorted(SCRIPTS_DIR.glob("verify_*.py"))
+        verify_vectors_path = REPO_ROOT / "verification" / "scripts" / "verify-vectors.py"
+        self.assertTrue(verifier_files, "Nenhum script `scripts/verify_*.py` encontrado")
+        self.assertTrue(verify_vectors_path.is_file(), f"Ausente: {verify_vectors_path}")
+
+        audit_targets = [*verifier_files, verify_vectors_path]
+        violations: list[str] = []
+        for path in audit_targets:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(
+                _find_permissive_json_dumps_calls(path.read_text(encoding="utf-8"), rel)
+            )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Chamadas a `json.dumps`/`json.dump` sem `allow_nan=False` detectadas em "
+            f"verificadores (AACA/F0.1 exige serialização JSON estrita): {violations}",
         )
 
     def test_photonic_receipt_wrapper_enforces_strict_json_f01(self) -> None:

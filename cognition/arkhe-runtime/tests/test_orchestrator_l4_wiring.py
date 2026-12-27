@@ -4673,6 +4673,62 @@ def test_decide_forbids_unmediated_working_memory_mutation():
     assert len(cycle_ok.asm_state_transition_receipts) >= 1
 
 
+def test_orchestrator_couples_constitutional_self_reference_and_rejects_none_or_forged():
+    """Garante acoplamento de SelfReferenceEnvelope com recibo constitucional no orchestrator.py."""
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+
+    decision = cycle.decide(NOMINAL)
+
+    # 1. evaluate_l4_gate_readonly emite e passa SelfReferenceEnvelope constitucional válido.
+    ro_ok = cycle.evaluate_l4_gate_readonly(decision)
+    assert ro_ok["allowed"] is True
+
+    # 2. evaluate_l4_gate_readonly rejeita fail-closed self_reference=None e recibo forjado.
+    ro_none = cycle.evaluate_l4_gate_readonly(decision, self_reference=None)
+    assert ro_none["allowed"] is False
+    assert ro_none["action"] == "halt"
+    assert ro_none["error"] is not None
+    assert "self_reference_missing" in ro_none["error"]
+
+    forged_env = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=("sha256:forged-orch",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest="sha256:" + "0" * 64,
+    )
+    ro_forged = cycle.evaluate_l4_gate_readonly(decision, self_reference=forged_env)
+    assert ro_forged["allowed"] is False
+    assert ro_forged["action"] == "halt"
+    assert ro_forged["error"] is not None
+    assert "self_reference_invalid_constitutional_receipt" in ro_forged["error"]
+
+    # 3. step() normal emite SelfReferenceEnvelope constitucional válido e permite atuação.
+    step_ok = cycle.step(NOMINAL, authority_token=_orch_authority_token())
+    assert step_ok["halted"] is False
+    assert step_ok["l4_gate"]["allowed"] is True
+    assert len(body.apply_calls) == 1
+
+    # 4. step() com self_reference=None falha fechado (halt) sem atuar no corpo.
+    step_none = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(),
+        self_reference=None,
+    )
+    assert step_none["halted"] is True
+    assert step_none["l4_gate"]["allowed"] is False
+    assert "self_reference_missing" in str(step_none["l4_gate"]["error"])
+    assert len(body.apply_calls) == 1
+
+
 def test_orchestrator_decide_rejects_lgpd_tombstoned_belief_premise(tmp_path):
     """F2/M1: AgenticCognitiveCycle.decide() aceita premissas verificadas antes da retração,
     rejeita fail-closed premissa retratada via tombstone LGPD (`INT-03`) e mantém premissa ativa.

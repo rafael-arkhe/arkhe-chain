@@ -891,3 +891,41 @@ async fn mtls_accepts_trusted_proxy_with_valid_hmac_and_rejects_expired_or_tampe
         .unwrap();
     assert_eq!(bad_sig_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 }
+
+#[test]
+fn witness_and_rpc_reject_private_and_metadata_egress() {
+    use arkhe_anchor_gateway::HttpWitnessSigner;
+
+    let forbidden_endpoints = [
+        "https://10.0.0.1/sign",
+        "https://172.16.0.1/sign",
+        "https://192.168.1.1/sign",
+        "https://100.64.0.1/sign",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[fc00::1]/sign",
+        "https://[fe80::1]/sign",
+        "https://[fd00:ec2::254]/sign",
+        "https://[::ffff:10.0.0.1]/sign",
+        "https://[::ffff:169.254.169.254]/sign",
+        "https://metadata.google.internal/sign",
+        "https://metadata.aws.internal/sign",
+        "https://metadata.azure.internal/sign",
+    ];
+
+    for endpoint in forbidden_endpoints {
+        assert!(
+            HttpWitnessSigner::new(endpoint, "witness-token", 1_000).is_err(),
+            "HttpWitnessSigner::new deve rejeitar endpoint privado/metadata: {endpoint}"
+        );
+
+        let rpc = RpcQuorumConfig {
+            endpoints: vec![endpoint.to_string()],
+            min_agreement: 1,
+            timeout_ms: 1_000,
+        };
+        assert!(
+            rpc.validate().is_err(),
+            "RpcQuorumConfig::validate deve rejeitar endpoint privado/metadata: {endpoint}"
+        );
+    }
+}

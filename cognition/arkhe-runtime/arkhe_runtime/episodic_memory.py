@@ -258,6 +258,17 @@ def _loads_json_bounded(
     return parsed
 
 
+ALLOWED_SELF_REFERENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "recursion_depth",
+        "lineage_hashes",
+        "phi_c",
+        "declared_effect",
+        "constitutional_receipt_digest",
+    }
+)
+
+
 def serialize_self_reference_envelope(
     envelope: SelfReferenceEnvelope,
     *,
@@ -293,6 +304,7 @@ def serialize_self_reference_envelope(
         "lineage_hashes": list(envelope.lineage_hashes),
         "phi_c": float(envelope.phi_c),
         "declared_effect": str(envelope.declared_effect),
+        "constitutional_receipt_digest": envelope.constitutional_receipt_digest,
     }
 
 
@@ -340,9 +352,15 @@ def deserialize_self_reference_envelope(
     unknown_keys = sorted(set(safe_raw.keys()) - ALLOWED_SELF_REFERENCE_KEYS)
     if unknown_keys:
         raise SelfReferenceContinuityError(
-            f"FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS:{unknown_keys}"
+            f"FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS:unknown_keys={unknown_keys}"
         )
-    required_keys = ("recursion_depth", "lineage_hashes", "phi_c", "declared_effect")
+    required_keys = (
+        "recursion_depth",
+        "lineage_hashes",
+        "phi_c",
+        "declared_effect",
+        "constitutional_receipt_digest",
+    )
     missing = [key for key in required_keys if key not in safe_raw]
     if missing:
         raise SelfReferenceContinuityError(
@@ -361,6 +379,7 @@ def deserialize_self_reference_envelope(
         lineage_hashes=tuple(raw_lineage),
         phi_c=safe_raw["phi_c"],
         declared_effect=safe_raw["declared_effect"],
+        constitutional_receipt_digest=safe_raw["constitutional_receipt_digest"],
     )
     try:
         envelope.validate(max_depth=effective_max_depth)
@@ -3182,6 +3201,7 @@ class EpisodicMemoryWormGraphAdapter:
                 lineage_hashes=(*prev_env.lineage_hashes, anchor.anchor_hash),
                 phi_c=prev_env.phi_c,
                 declared_effect=prev_env.declared_effect,
+                constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
             )
             serialized_self_ref = serialize_self_reference_envelope(
                 advanced_env,
