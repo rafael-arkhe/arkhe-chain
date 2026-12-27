@@ -16,7 +16,7 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
-import { api } from '@/lib/client';
+import { api, resolveHomeDashboardState } from '@/lib/client';
 import type { Dashboard, User } from '@/lib/types';
 import { canAccessRoute, stateNames } from '@/lib/types';
 import { Badge, Empty, LoadingCards, QueryPanelState } from '@/components/ui';
@@ -28,7 +28,16 @@ export default function Home() {
     queryKey: ['dashboard', 'home'],
     queryFn: () => api<Dashboard>('dashboard?limit=5'),
   });
-  const data = dashboard.data;
+  const dashboardState = resolveHomeDashboardState(dashboard);
+  const data = dashboardState === 'ready' ? dashboard.data : undefined;
+  const rekorStatusLabel =
+    dashboardState === 'ready' && data
+      ? data.rekorConfigured
+        ? 'Configurada'
+        : 'Pendente'
+      : dashboardState === 'error'
+        ? 'Indisponível'
+        : '–';
   const isOwner = user.data?.role === 'owner';
   const team = data?.team;
   const showOnboarding = Boolean(
@@ -191,8 +200,17 @@ export default function Home() {
                 Ver biblioteca <ArrowRight size={15} />
               </Link>
             </div>
-            {dashboard.isPending ? (
+            {dashboardState === 'loading' ? (
               <LoadingCards />
+            ) : dashboardState === 'error' ? (
+              <QueryPanelState
+                isPending={false}
+                isError
+                error={dashboard.error}
+                errorMessage="Não foi possível carregar os documentos e diretrizes."
+                onRetry={() => void dashboard.refetch()}
+                retryDisabled={dashboard.isFetching}
+              />
             ) : data?.documents.length ? (
               <div className="document-grid">
                 {data.documents.slice(0, 3).map(document => (
@@ -303,11 +321,20 @@ export default function Home() {
               </h2>
               <span className="pill">{data ? data.counts.pending : '–'} pendentes</span>
             </div>
-            {dashboard.isPending ? (
+            {dashboardState === 'loading' ? (
               <p className="thinking" role="status">
                 <span className="spinner" />
                 Consultando suas tarefas…
               </p>
+            ) : dashboardState === 'error' ? (
+              <QueryPanelState
+                isPending={false}
+                isError
+                error={dashboard.error}
+                errorMessage="Não foi possível carregar suas tarefas."
+                onRetry={() => void dashboard.refetch()}
+                retryDisabled={dashboard.isFetching}
+              />
             ) : data?.tasks.length ? (
               data.tasks.slice(0, 5).map(doc => (
                 <Link href={'/documentos/' + doc.id} className="task" key={doc.id}>
@@ -343,7 +370,7 @@ export default function Home() {
               </div>
               <div>
                 <dt>Âncora Rekor</dt>
-                <dd>{data?.rekorConfigured ? 'Configurada' : 'Pendente'}</dd>
+                <dd>{rekorStatusLabel}</dd>
               </div>
               <div>
                 <dt>Atestação de tenant</dt>
