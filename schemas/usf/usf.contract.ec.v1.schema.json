@@ -1,0 +1,221 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:usf:schema:usf.contract.ec.v1",
+  "title": "USF Execution Contract (EC) v1",
+  "description": "Contrato fechado de execução gerenciada pelo Execution Broker sobre o plano P1 (HostBridge & SandboxAdapter) com encerramento fail-closed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_kind",
+    "contract_version",
+    "execution_id",
+    "artifact_id",
+    "artifact_digest",
+    "policy_decision_ref",
+    "runtime",
+    "target_architecture",
+    "sandbox_adapter_profile",
+    "inputs",
+    "expected_outputs",
+    "permissions",
+    "resource_budget",
+    "timeout_ms",
+    "termination_policy",
+    "network_policy",
+    "filesystem_policy",
+    "persistence_policy",
+    "observability_policy"
+  ],
+  "properties": {
+    "contract_kind": {
+      "const": "usf.contract.ec.v1"
+    },
+    "contract_version": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/SemVer"
+    },
+    "execution_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "artifact_id": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "artifact_digest": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+    },
+    "policy_decision_ref": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+    },
+    "runtime": {
+      "type": "string",
+      "enum": ["NATIVE_SANDBOX", "OCI_CONTAINER", "MICROVM", "WASM_SANDBOX", "QEMU_EMULATOR"]
+    },
+    "target_architecture": {
+      "type": "string",
+      "enum": ["x86_64", "aarch64", "riscv64", "wasm32"]
+    },
+    "sandbox_adapter_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plane", "adapter_id", "isolation_level"],
+      "properties": {
+        "plane": {
+          "const": "P1"
+        },
+        "adapter_id": {
+          "$ref": "urn:usf:schema:usf.common.v1#/$defs/OpaqueId"
+        },
+        "isolation_level": {
+          "type": "string",
+          "enum": ["SECCOMP_LANDLOCK", "ROOTLESS_CONTAINER", "MICROVM_FIRECRACKER", "WASM_ISOLATE"]
+        }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "digest"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "digest": {
+            "$ref": "urn:usf:schema:usf.common.v1#/$defs/Sha256Digest"
+          }
+        }
+      }
+    },
+    "expected_outputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "media_type", "required"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "media_type": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "required": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "uniqueItems": true
+    },
+    "resource_budget": {
+      "$ref": "urn:usf:schema:usf.common.v1#/$defs/ResourceBudget"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400000
+    },
+    "termination_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["on_timeout", "on_budget_exceeded", "emit_evc_on_termination"],
+      "properties": {
+        "on_timeout": {
+          "const": "KILL_FAIL_CLOSED"
+        },
+        "on_budget_exceeded": {
+          "const": "KILL_FAIL_CLOSED"
+        },
+        "emit_evc_on_termination": {
+          "const": true
+        },
+        "grace_period_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30000
+        }
+      }
+    },
+    "network_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "allowed_endpoints"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["NONE", "ALLOWLIST_ONLY", "LOOPBACK_ONLY"]
+        },
+        "allowed_endpoints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        }
+      }
+    },
+    "filesystem_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root_readonly", "allowed_mounts"],
+      "properties": {
+        "root_readonly": {
+          "type": "boolean"
+        },
+        "allowed_mounts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mount_path", "access"],
+            "properties": {
+              "mount_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "access": {
+                "type": "string",
+                "enum": ["RO", "RW_EPHEMERAL"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "persistence_policy": {
+      "type": "string",
+      "enum": ["EPHEMERAL_DISCARD", "ARTIFACT_STORE_ON_SUCCESS", "QUARANTINE_ON_FAILURE"]
+    },
+    "observability_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capture_stdout", "capture_stderr", "capture_resource_metrics"],
+      "properties": {
+        "capture_stdout": {
+          "type": "boolean"
+        },
+        "capture_stderr": {
+          "type": "boolean"
+        },
+        "capture_resource_metrics": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
