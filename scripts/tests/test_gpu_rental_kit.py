@@ -1,4 +1,5 @@
 """Testes unitarios fail-closed para o kit ops/gpu/ de validacao em GPU alugada."""
+
 from __future__ import annotations
 
 import hashlib
@@ -79,7 +80,14 @@ class TestGpuRentalKit(unittest.TestCase):
 
             fake_gpu = {
                 "available": True,
-                "gpus": [{"name": "NVIDIA A100", "driver_version": "550.54", "memory_total_mb": 40960, "compute_cap": "8.0"}],
+                "gpus": [
+                    {
+                        "name": "NVIDIA A100",
+                        "driver_version": "550.54",
+                        "memory_total_mb": 40960,
+                        "compute_cap": "8.0",
+                    }
+                ],
                 "reason": "ok",
             }
             with mock.patch.object(runner, "probe_gpu", return_value=fake_gpu):
@@ -105,7 +113,14 @@ class TestGpuRentalKit(unittest.TestCase):
 
             small_gpu = {
                 "available": True,
-                "gpus": [{"name": "NVIDIA T4", "driver_version": "550.54", "memory_total_mb": 15360, "compute_cap": "7.5"}],
+                "gpus": [
+                    {
+                        "name": "NVIDIA T4",
+                        "driver_version": "550.54",
+                        "memory_total_mb": 15360,
+                        "compute_cap": "7.5",
+                    }
+                ],
                 "reason": "ok",
             }
             with mock.patch.object(runner, "probe_gpu", return_value=small_gpu):
@@ -160,6 +175,77 @@ class TestGpuRentalKit(unittest.TestCase):
             with self.assertRaises(runner.ValidationError) as ctx:
                 runner.load_strict_manifest(p_dup_nested)
             self.assertIn("duplicada", str(ctx.exception))
+
+    def test_kernel_parity_contract_rejects_unverified_or_divergent_results(self) -> None:
+        valid_record = {
+            "schema": "arkhe-gpu-kernel-parity/v1",
+            "backend": "cuda",
+            "M": 129,
+            "N": 131,
+            "K": 67,
+            "tile_m": 32,
+            "tile_n": 32,
+            "tile_k": 32,
+            "shared_mem_bytes": 8448,
+            "atol": 1e-3,
+            "rtol": 1e-3,
+            "max_abs_err": 1.2e-5,
+            "tflops": 1.42,
+            "gb_s": 210.5,
+            "verified": True,
+        }
+        validated = runner.validate_kernel_parity_record(valid_record)
+        self.assertEqual(validated["schema"], "arkhe-gpu-kernel-parity/v1")
+
+        # Rejeita resultado nao verificado (fail-closed)
+        unverified = dict(valid_record, verified=False)
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.validate_kernel_parity_record(unverified)
+        self.assertIn("nao verificado", str(ctx.exception))
+
+        # Rejeita divergencia numerica acima de atol mesmo se verified=True
+        divergent = dict(valid_record, max_abs_err=2.5e-3, verified=True)
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.validate_kernel_parity_record(divergent)
+        self.assertIn("max_abs_err", str(ctx.exception))
+
+        # Rejeita NaN, backend desconhecido, campo extra e CUDA sem shared_mem_bytes
+        for bad_patch in (
+            {"max_abs_err": float("nan")},
+            {"backend": "opencl"},
+            {"extra_field": 1},
+            {"shared_mem_bytes": 0},
+            {"M": True},
+        ):
+            bad = dict(valid_record, **bad_patch)
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_kernel_parity_record(bad)
+
+        # Rejeita JSON com chave duplicada via load_strict_kernel_parity
+        with tempfile.TemporaryDirectory() as tmp:
+            dup_path = Path(tmp) / "dup_parity.json"
+            raw = json.dumps(valid_record).replace('"M": 129,', '"M": 129, "M": 130,', 1)
+            dup_path.write_text(raw, encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_kernel_parity(dup_path)
+            self.assertIn("duplicada", str(ctx.exception))
+
+    def test_kernel_parity_mode_runs_cpu_reference_and_emits_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "parity"
+            rc = runner.execute(
+                "kernel-parity", out, None, None, kernel_m=33, kernel_n=35, kernel_k=19
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue((out / "kernel-parity.json").is_file())
+            self.assertTrue((out / "MANIFEST.sha256").is_file())
+            payload = json.loads((out / "kernel-parity.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["record_schema"], "arkhe-gpu-kernel-parity/v1")
+            self.assertEqual(payload["records"][0]["backend"], "cpu-ref")
+            self.assertTrue(payload["records"][0]["verified"])
+            self.assertLessEqual(payload["records"][0]["max_abs_err"], 1e-3)
+            manifest_text = (out / "MANIFEST.sha256").read_text(encoding="utf-8")
+            self.assertIn("kernel-parity.json", manifest_text)
 
 
 if __name__ == "__main__":

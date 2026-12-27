@@ -1,17 +1,21 @@
 """Runner fail-closed e autocontido (stdlib) para validacao do arkhe-chain em GPU alugada.
 
 Modos:
-  - dry-run: valida manifesto, hardware probe e integridade do pacote sem exigir GPU nem modelo real.
-  - probe:   coleta inventario de hardware (nvidia-smi, CPU, memoria, disco, runtimes Python).
-  - run:     exige GPU NVIDIA disponivel, VRAM minima do manifesto e modelo com SHA-256 exato;
-             emite pacote de evidencias com MANIFEST.sha256 e capability_demonstrated=false.
+  - dry-run:       valida manifesto, hardware probe e integridade do pacote sem exigir GPU nem modelo real.
+  - probe:         coleta inventario de hardware (nvidia-smi, CPU, memoria, disco, runtimes Python).
+  - run:           exige GPU NVIDIA disponivel, VRAM minima do manifesto e modelo com SHA-256 exato;
+                   emite pacote de evidencias com MANIFEST.sha256 e capability_demonstrated=false.
+  - kernel-parity: executa a suite de paridade de kernels Stage 2 (arkhe-gpu-kernel-parity/v1)
+                   e valida registros de forma fail-closed contra referencia CPU/PyTorch.
 """
+
 from __future__ import annotations
 
 import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -24,7 +28,39 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ALLOWED_MODES = ("dry-run", "probe", "run")
+ALLOWED_MODES = ("dry-run", "probe", "run", "kernel-parity")
+KERNEL_PARITY_SCHEMA = "arkhe-gpu-kernel-parity/v1"
+ALLOWED_KERNEL_BACKENDS = ("cuda", "triton", "cpu-ref")
+ALLOWED_REFERENCE_BACKENDS = ("cpu-ref", "torch", "cuda")
+CUDA_KERNEL_PATH = Path(__file__).resolve().parent / "kernels" / "tiled_matmul.cu"
+TRITON_KERNEL_PATH = Path(__file__).resolve().parent / "kernels" / "triton_matmul.py"
+REQUIRED_KERNEL_PARITY_KEYS = (
+    "schema",
+    "backend",
+    "M",
+    "N",
+    "K",
+    "tile_m",
+    "tile_n",
+    "tile_k",
+    "shared_mem_bytes",
+    "atol",
+    "rtol",
+    "max_abs_err",
+    "tflops",
+    "gb_s",
+    "verified",
+)
+ALLOWED_KERNEL_PARITY_KEYS = frozenset(
+    (
+        *REQUIRED_KERNEL_PARITY_KEYS,
+        "reference_backend",
+        "latency_ms",
+        "kernel_sha256",
+        "autotune_config",
+        "cuda_comparison",
+    )
+)
 REQUIRED_MANIFEST_KEYS = (
     "schema",
     "authority",
@@ -115,7 +151,11 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
     if data["authority"] is not False:
         raise ValidationError("manifesto deve declarar authority=false")
     expected_sha = data["expected_weights_sha256"]
-    if not isinstance(expected_sha, str) or not SHA256_RE.match(expected_sha) or expected_sha == "0" * 64:
+    if (
+        not isinstance(expected_sha, str)
+        or not SHA256_RE.match(expected_sha)
+        or expected_sha == "0" * 64
+    ):
         raise ValidationError("expected_weights_sha256 invalido ou nulo")
     min_vram = data["min_gpu_vram_mb"]
     if not isinstance(min_vram, int) or isinstance(min_vram, bool) or min_vram <= 0:
@@ -162,7 +202,11 @@ def probe_gpu() -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError) as exc:
         return {"available": False, "gpus": [], "reason": str(exc)}
     if proc.returncode != 0:
-        return {"available": False, "gpus": [], "reason": proc.stderr.strip() or f"exit={proc.returncode}"}
+        return {
+            "available": False,
+            "gpus": [],
+            "reason": proc.stderr.strip() or f"exit={proc.returncode}",
+        }
     gpus: list[dict[str, Any]] = []
     for line in proc.stdout.splitlines():
         parts = [p.strip() for p in line.split(",")]
@@ -180,12 +224,319 @@ def probe_gpu() -> dict[str, Any]:
                 "compute_cap": parts[3],
             }
         )
-    return {"available": bool(gpus), "gpus": gpus, "reason": "ok" if gpus else "nenhuma GPU listada"}
+    return {
+        "available": bool(gpus),
+        "gpus": gpus,
+        "reason": "ok" if gpus else "nenhuma GPU listada",
+    }
 
 
 def detect_python_packages() -> dict[str, bool]:
-    pkgs = ("torch", "jax", "llama_cpp", "transformers", "vllm")
+    pkgs = ("torch", "triton", "jax", "llama_cpp", "transformers", "vllm")
     return {name: importlib.util.find_spec(name) is not None for name in pkgs}
+
+
+def _require_pos_int(data: dict[str, Any], key: str) -> int:
+    val = data.get(key)
+    if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+        raise ValidationError(f"campo {key!r} deve ser inteiro positivo")
+    return val
+
+
+def _require_non_neg_int(data: dict[str, Any], key: str) -> int:
+    val = data.get(key)
+    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+        raise ValidationError(f"campo {key!r} deve ser inteiro nao negativo")
+    return val
+
+
+def _require_finite_float(
+    data: dict[str, Any], key: str, *, strictly_positive: bool = False
+) -> float:
+    val = data.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValidationError(f"campo {key!r} deve ser numero finito")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValidationError(f"campo {key!r} nao e finito")
+    if strictly_positive and fval <= 0.0:
+        raise ValidationError(f"campo {key!r} deve ser estritamente positivo")
+    if not strictly_positive and fval < 0.0:
+        raise ValidationError(f"campo {key!r} deve ser nao negativo")
+    return fval
+
+
+def validate_kernel_parity_record(
+    record: dict[str, Any],
+    *,
+    require_verified: bool = True,
+) -> dict[str, Any]:
+    """Valida contrato JSON arkhe-gpu-kernel-parity/v1 de forma fail-closed."""
+    if not isinstance(record, dict):
+        raise ValidationError("registro de paridade de kernel deve ser um objeto JSON")
+    unknown = sorted(set(record) - ALLOWED_KERNEL_PARITY_KEYS)
+    if unknown:
+        raise ValidationError(f"campos desconhecidos em {KERNEL_PARITY_SCHEMA}: {unknown}")
+    missing = [k for k in REQUIRED_KERNEL_PARITY_KEYS if k not in record]
+    if missing:
+        raise ValidationError(f"campos obrigatorios ausentes em {KERNEL_PARITY_SCHEMA}: {missing}")
+    if record["schema"] != KERNEL_PARITY_SCHEMA:
+        raise ValidationError(f"schema de paridade nao suportado: {record['schema']!r}")
+    backend = record["backend"]
+    if not isinstance(backend, str) or backend not in ALLOWED_KERNEL_BACKENDS:
+        raise ValidationError(
+            f"backend de kernel invalido: {backend!r} (permitidos: {ALLOWED_KERNEL_BACKENDS})"
+        )
+
+    for key in ("M", "N", "K", "tile_m", "tile_n", "tile_k"):
+        _require_pos_int(record, key)
+    shared_mem_bytes = _require_non_neg_int(record, "shared_mem_bytes")
+    if backend == "cuda" and shared_mem_bytes <= 0:
+        raise ValidationError("backend cuda exige shared_mem_bytes > 0")
+
+    atol = _require_finite_float(record, "atol", strictly_positive=True)
+    _require_finite_float(record, "rtol", strictly_positive=False)
+    max_abs_err = _require_finite_float(record, "max_abs_err", strictly_positive=False)
+    _require_finite_float(record, "tflops", strictly_positive=False)
+    _require_finite_float(record, "gb_s", strictly_positive=False)
+
+    if "latency_ms" in record:
+        _require_finite_float(record, "latency_ms", strictly_positive=False)
+    if "reference_backend" in record:
+        ref = record["reference_backend"]
+        if not isinstance(ref, str) or ref not in ALLOWED_REFERENCE_BACKENDS:
+            raise ValidationError(f"reference_backend invalido: {ref!r}")
+    if "kernel_sha256" in record:
+        ksha = record["kernel_sha256"]
+        if not isinstance(ksha, str) or not SHA256_RE.match(ksha):
+            raise ValidationError("kernel_sha256 deve ser SHA-256 hexadecimal valido")
+    if "autotune_config" in record and not isinstance(record["autotune_config"], dict):
+        raise ValidationError("autotune_config deve ser um objeto JSON")
+    if "cuda_comparison" in record and not isinstance(record["cuda_comparison"], dict):
+        raise ValidationError("cuda_comparison deve ser um objeto JSON")
+
+    verified = record["verified"]
+    if not isinstance(verified, bool):
+        raise ValidationError("campo 'verified' deve ser booleano")
+    if verified and max_abs_err > atol:
+        raise ValidationError(
+            f"registro inconsistente: verified=true com max_abs_err={max_abs_err} > atol={atol}"
+        )
+    if require_verified:
+        if not verified:
+            raise ValidationError(f"resultado de paridade nao verificado para backend={backend!r}")
+        if max_abs_err > atol:
+            raise ValidationError(
+                f"divergencia numerica acima de atol para backend={backend!r}: "
+                f"max_abs_err={max_abs_err} > atol={atol}"
+            )
+    return record
+
+
+def load_strict_kernel_parity(path: Path, *, require_verified: bool = True) -> dict[str, Any]:
+    if not path.is_file():
+        raise ValidationError(f"registro de paridade nao encontrado: {path}")
+    raw = path.read_text(encoding="utf-8")
+    data = parse_strict_json(raw)
+    return validate_kernel_parity_record(data, require_verified=require_verified)
+
+
+def generate_deterministic_matrices(
+    m: int, n: int, k: int, seed: int = 42
+) -> tuple[list[float], list[float]]:
+    """Gera matrizes A (M x K) e B (K x N) com fracoes diadicas exatas em IEEE 754 float32."""
+    if m <= 0 or n <= 0 or k <= 0:
+        raise ValidationError("dimensoes M, N e K devem ser inteiros positivos")
+    a = [(((i * 131 + p * 17 + seed) % 97) - 48) / 32.0 for i in range(m) for p in range(k)]
+    b = [(((p * 53 + j * 29 + seed) % 89) - 44) / 32.0 for p in range(k) for j in range(n)]
+    return a, b
+
+
+def cpu_reference_matmul(
+    m: int, n: int, k: int, seed: int = 42
+) -> tuple[list[float], list[float], list[float]]:
+    """Calcula C = A @ B em CPU (stdlib pura) para referencia deterministica."""
+    a, b = generate_deterministic_matrices(m, n, k, seed=seed)
+    c = [0.0] * (m * n)
+    for i in range(m):
+        row_a = i * k
+        row_c = i * n
+        for p in range(k):
+            a_ip = a[row_a + p]
+            row_b = p * n
+            for j in range(n):
+                c[row_c + j] += a_ip * b[row_b + j]
+    return a, b, c
+
+
+def run_cpu_ref_matmul_parity(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    seed: int = 42,
+    atol: float = 1e-3,
+    rtol: float = 1e-3,
+) -> dict[str, Any]:
+    """Executa multiplicacao matricial de referencia em CPU e emite registro arkhe-gpu-kernel-parity/v1."""
+    t0 = time.perf_counter()
+    _, _, c_ref = cpu_reference_matmul(m, n, k, seed=seed)
+    elapsed_s = max(time.perf_counter() - t0, 1e-9)
+    # Verifica consistencia interna contra uma segunda passada em bloco pequeno (tile=16)
+    a, b = generate_deterministic_matrices(m, n, k, seed=seed)
+    tile = 16
+    c_tiled = [0.0] * (m * n)
+    for i0 in range(0, m, tile):
+        i_max = min(i0 + tile, m)
+        for j0 in range(0, n, tile):
+            j_max = min(j0 + tile, n)
+            for p0 in range(0, k, tile):
+                p_max = min(p0 + tile, k)
+                for i in range(i0, i_max):
+                    row_a = i * k
+                    row_c = i * n
+                    for p in range(p0, p_max):
+                        a_ip = a[row_a + p]
+                        row_b = p * n
+                        for j in range(j0, j_max):
+                            c_tiled[row_c + j] += a_ip * b[row_b + j]
+
+    max_abs_err = max((abs(x - y) for x, y in zip(c_ref, c_tiled, strict=True)), default=0.0)
+    flops = 2.0 * m * n * k
+    bytes_moved = 4.0 * (m * k + k * n + m * n)
+    record: dict[str, Any] = {
+        "schema": KERNEL_PARITY_SCHEMA,
+        "backend": "cpu-ref",
+        "reference_backend": "cpu-ref",
+        "M": m,
+        "N": n,
+        "K": k,
+        "tile_m": tile,
+        "tile_n": tile,
+        "tile_k": tile,
+        "shared_mem_bytes": 0,
+        "atol": atol,
+        "rtol": rtol,
+        "max_abs_err": float(max_abs_err),
+        "tflops": round(flops / (elapsed_s * 1e12), 8),
+        "gb_s": round(bytes_moved / (elapsed_s * 1e9), 6),
+        "latency_ms": round(elapsed_s * 1000.0, 4),
+        "verified": max_abs_err <= atol,
+    }
+    return validate_kernel_parity_record(record, require_verified=True)
+
+
+def run_cuda_tiled_matmul_parity(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    output_dir: Path,
+    seed: int = 42,
+    atol: float = 1e-3,
+    rtol: float = 1e-3,
+) -> dict[str, Any]:
+    """Compila e executa o kernel CUDA tiled_matmul.cu via nvcc com checagem fail-closed."""
+    del m, n, k, output_dir, seed, atol, rtol
+    if not CUDA_KERNEL_PATH.is_file():
+        raise ValidationError(f"kernel CUDA nao encontrado: {CUDA_KERNEL_PATH}")
+    raise ValidationError("executor CUDA ainda nao integrado neste commit de contrato")
+
+
+def run_triton_matmul_parity(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    seed: int = 42,
+    atol: float = 1e-3,
+    rtol: float = 1e-3,
+    cuda_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Executa o kernel Triton triton_matmul.py e valida paridade contra PyTorch e CUDA."""
+    del m, n, k, seed, atol, rtol, cuda_result
+    if not TRITON_KERNEL_PATH.is_file():
+        raise ValidationError(f"kernel Triton nao encontrado: {TRITON_KERNEL_PATH}")
+    raise ValidationError("executor Triton ainda nao integrado neste commit de contrato")
+
+
+def run_kernel_parity_suite(
+    output_dir: Path,
+    *,
+    m: int = 129,
+    n: int = 131,
+    k: int = 67,
+    seed: int = 42,
+    atol: float = 1e-3,
+    rtol: float = 1e-3,
+    require_gpu_backends: bool = False,
+    env: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Executa a suite de paridade de kernels (CPU ref + CUDA + Triton quando disponiveis)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    current_env = env if env is not None else collect_environment(output_dir)
+    gpu_available = bool(current_env.get("gpu", {}).get("available", False))
+    records: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+
+    cpu_record = run_cpu_ref_matmul_parity(m, n, k, seed=seed, atol=atol, rtol=rtol)
+    records.append(cpu_record)
+
+    cuda_record: dict[str, Any] | None = None
+    if gpu_available and CUDA_KERNEL_PATH.is_file() and shutil.which("nvcc"):
+        cuda_record = run_cuda_tiled_matmul_parity(
+            m, n, k, output_dir=output_dir, seed=seed, atol=atol, rtol=rtol
+        )
+        records.append(cuda_record)
+    elif require_gpu_backends:
+        raise ValidationError(
+            "backend CUDA indisponivel (exige GPU NVIDIA, nvcc e ops/gpu/kernels/tiled_matmul.cu)"
+        )
+    else:
+        reason = (
+            "GPU NVIDIA indisponivel"
+            if not gpu_available
+            else "nvcc ou tiled_matmul.cu indisponivel"
+        )
+        skipped.append({"backend": "cuda", "reason": reason})
+
+    optional_rt = current_env.get("optional_runtimes", {})
+    triton_ready = (
+        gpu_available
+        and TRITON_KERNEL_PATH.is_file()
+        and optional_rt.get("torch")
+        and optional_rt.get("triton")
+    )
+    if triton_ready:
+        triton_record = run_triton_matmul_parity(
+            m, n, k, seed=seed, atol=atol, rtol=rtol, cuda_result=cuda_record
+        )
+        records.append(triton_record)
+    elif require_gpu_backends:
+        raise ValidationError(
+            "backend Triton indisponivel (exige GPU NVIDIA, torch, triton e triton_matmul.py)"
+        )
+    else:
+        reason = (
+            "GPU NVIDIA indisponivel"
+            if not gpu_available
+            else "torch/triton ou triton_matmul.py indisponivel"
+        )
+        skipped.append({"backend": "triton", "reason": reason})
+
+    backends_verified = [r["backend"] for r in records]
+    gpu_kernels_verified = "cuda" in backends_verified and "triton" in backends_verified
+    return {
+        "schema": "arkhe-gpu-kernel-parity-suite/v1",
+        "record_schema": KERNEL_PARITY_SCHEMA,
+        "dimensions": {"M": m, "N": n, "K": k},
+        "seed": seed,
+        "atol": atol,
+        "rtol": rtol,
+        "gpu_kernels_verified": gpu_kernels_verified,
+        "records": records,
+        "skipped_backends": skipped,
+    }
 
 
 def collect_environment(output_dir: Path) -> dict[str, Any]:
@@ -219,7 +570,9 @@ def verify_benchmark_files(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         target = REPO_ROOT / rel
         if not target.is_file():
             raise ValidationError(f"benchmark listado no manifesto nao encontrado: {rel}")
-        line_count = sum(1 for line in target.read_text(encoding="utf-8").splitlines() if line.strip())
+        line_count = sum(
+            1 for line in target.read_text(encoding="utf-8").splitlines() if line.strip()
+        )
         results.append(
             {
                 "path": rel,
@@ -240,7 +593,17 @@ def write_manifest_sha256(output_dir: Path, names: list[str]) -> Path:
     return manifest_file
 
 
-def execute(mode: str, output_dir: Path, manifest_path: Path | None, model_path: Path | None) -> int:
+def execute(
+    mode: str,
+    output_dir: Path,
+    manifest_path: Path | None,
+    model_path: Path | None,
+    *,
+    kernel_m: int = 129,
+    kernel_n: int = 131,
+    kernel_k: int = 67,
+    require_gpu_backends: bool = False,
+) -> int:
     if mode not in ALLOWED_MODES:
         raise ValidationError(f"modo invalido: {mode!r} (permitidos: {ALLOWED_MODES})")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -262,7 +625,26 @@ def execute(mode: str, output_dir: Path, manifest_path: Path | None, model_path:
         "benchmarks": [],
     }
 
-    if mode in ("dry-run", "run"):
+    if mode == "kernel-parity":
+        parity_suite = run_kernel_parity_suite(
+            output_dir,
+            m=kernel_m,
+            n=kernel_n,
+            k=kernel_k,
+            require_gpu_backends=require_gpu_backends,
+            env=env,
+        )
+        write_strict_json(output_dir / "kernel-parity.json", parity_suite)
+        emitted.append("kernel-parity.json")
+        summary["kernel_parity_schema"] = KERNEL_PARITY_SCHEMA
+        summary["kernel_parity_backends"] = [r["backend"] for r in parity_suite["records"]]
+        summary["gpu_kernels_verified"] = parity_suite["gpu_kernels_verified"]
+        summary["status"] = (
+            "KERNEL_PARITY_VERIFIED"
+            if parity_suite["gpu_kernels_verified"]
+            else "KERNEL_PARITY_CPU_REF_ONLY"
+        )
+    elif mode in ("dry-run", "run"):
         if manifest_path is None:
             raise ValidationError(f"--manifest e obrigatorio no modo {mode}")
         manifest = load_strict_manifest(manifest_path)
@@ -312,13 +694,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--model", type=Path, default=None)
+    parser.add_argument("--kernel-m", type=int, default=129)
+    parser.add_argument("--kernel-n", type=int, default=131)
+    parser.add_argument("--kernel-k", type=int, default=67)
+    parser.add_argument("--require-gpu", action="store_true")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        return execute(args.mode, args.output_dir.resolve(), args.manifest, args.model)
+        return execute(
+            args.mode,
+            args.output_dir.resolve(),
+            args.manifest,
+            args.model,
+            kernel_m=args.kernel_m,
+            kernel_n=args.kernel_n,
+            kernel_k=args.kernel_k,
+            require_gpu_backends=args.require_gpu,
+        )
     except ValidationError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
