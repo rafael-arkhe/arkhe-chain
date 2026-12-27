@@ -55,6 +55,18 @@ NAO_RE = re.compile(r"\bn[aã]o\b", re.I)
 KKK_RE = re.compile(r"\bk{3,}\b", re.I)
 
 
+def _ratio_pct(numerator: int, denominator: int) -> float | None:
+    """Percentual arredondado ou None quando o denominador é zero.
+
+    Indefinido não é zero (honesty-note.md #24): sem isto, uma amostra que
+    nunca escreve nenhuma das formas marca 0% e parece o pior caso possível,
+    quando na verdade a dimensão não se aplica.
+    """
+    if denominator == 0:
+        return None
+    return round(100.0 * numerator / denominator, 1)
+
+
 def score(lines):
     """Vetor de metricas de um conjunto de linhas."""
     lines = [line.strip() for line in lines if line.strip()]
@@ -107,19 +119,6 @@ def score(lines):
     def pct(c):
         return round(100.0 * c / n, 2)
 
-    def ratio(pair):
-        """None quando a forma nao ocorre -- indefinido nao e zero.
-
-        Sem isto, um braco que simplesmente nunca escreve `nao` nem `nao`
-        marca 0% de retencao de acento e parece o pior caso possivel,
-        quando na verdade a dimensao nao se aplica. Foi o que aconteceu na
-        primeira rodada desta avaliacao.
-        """
-        a, b = pair
-        if a + b == 0:
-            return None
-        return round(100.0 * a / (a + b), 1)
-
     return {
         "n_linhas": len(lines),
         "len_media": round(statistics.fmean(lens), 1) if lens else 0.0,
@@ -135,9 +134,9 @@ def score(lines):
         "emotes_por_linha": round(emotes / n, 3),
         "voice_score_medio": round(vs_total / n, 3),
         "voice_cat_pct": {c: pct(v) for c, v in voice_cat.items()},
-        "reducao_pct": {k: ratio(v) for k, v in ortho.items()},
-        "acento_mantido_pct": {k: ratio(v) for k, v in accent.items()},
-        "negacao_num_pct": ratio((num, nao)),
+        "reducao_pct": {k: _ratio_pct(v[0], v[0] + v[1]) for k, v in ortho.items()},
+        "acento_mantido_pct": {k: _ratio_pct(v[0], v[0] + v[1]) for k, v in accent.items()},
+        "negacao_num_pct": _ratio_pct(num, num + nao),
         "movimento_pct": {m: pct(v) for m, v in moves.items()},
     }
 
@@ -209,6 +208,8 @@ def reference_from_lexicon(out_dir):
     lex = json.load(open(os.path.join(out_dir, "persona", "lexicon.json"), encoding="utf-8"))
     o, red, acc = lex["ortografia"], lex["reducoes"], lex["acentuacao"]
     neg = lex["negacao"]
+    neg_num = neg.get("num", 0)
+    neg_total = neg_num + neg.get("nao_com_til", 0) + neg.get("nao_sem_til", 0)
     sig = lex["base"]["signal_lines"]
     kkk = lex["marcadores_de_voz"]["risada"].get("kkk", {}).get("lines", 0)
     return {
@@ -230,7 +231,5 @@ def reference_from_lexicon(out_dir):
         "voice_score_medio": None,
         "reducao_pct": {k: red[k]["preferencia_reduzido_pct"] for k in ORTHO if k in red},
         "acento_mantido_pct": {k: acc[k]["mantem_acento_pct"] for k in ACCENT if k in acc},
-        "negacao_num_pct": round(
-            100.0 * neg.get("num", 0) / max(neg.get("num", 0) + neg.get("nao_com_til", 0), 1), 1
-        ),
+        "negacao_num_pct": _ratio_pct(neg_num, neg_total),
     }
