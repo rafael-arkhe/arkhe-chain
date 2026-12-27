@@ -410,7 +410,6 @@ struct SafetyPlaneInner {
 
 /// Instrumentos OpenTelemetry cacheados uma única vez na construção de [`SafetyPlaneEngine`]
 /// para evitar reconstrução por tick de watchdog ou por comando IPC.
-#[allow(dead_code)]
 struct SafetyPlaneMetrics {
     watchdog_ticks_counter: Counter<u64>,
     commands_counter: Counter<u64>,
@@ -1152,31 +1151,30 @@ impl SafetyPlaneEngine {
                 },
             );
         }
-        let state_label = match inner.safety_state {
+        let safety_state = inner.safety_state;
+        let watchdog_level = inner.watchdog_level;
+        let state_label = match safety_state {
             EStopState::Nominal => "nominal",
             EStopState::ActiveStop => "active_stop",
             EStopState::StablePosture => "stable_posture",
             EStopState::DeEnergized => "de_energized",
         };
-        let level_label = match inner.watchdog_level {
+        let level_label = match watchdog_level {
             WatchdogLevel::Healthy => "healthy",
             WatchdogLevel::TickWarning => "tick_warning",
             WatchdogLevel::ActiveStopEscalated => "active_stop_escalated",
             WatchdogLevel::CertifiedDeEnergized => "certified_de_energized",
             WatchdogLevel::ClockFault => "clock_fault",
         };
-        arkhe_telemetry::meter("arkhe-safety-daemon")
-            .u64_counter("safety.watchdog.ticks")
-            .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
-            .build()
-            .add(
-                1,
-                &[
-                    KeyValue::new("state", state_label),
-                    KeyValue::new("level", level_label),
-                ],
-            );
-        (inner.safety_state, inner.watchdog_level)
+        drop(inner);
+        self.metrics.watchdog_ticks_counter.add(
+            1,
+            &[
+                KeyValue::new("state", state_label),
+                KeyValue::new("level", level_label),
+            ],
+        );
+        (safety_state, watchdog_level)
     }
 
     /// Fail-closed notification when IPC becomes unavailable.
@@ -1243,17 +1241,13 @@ impl SafetyPlaneEngine {
         let status = arkhe_telemetry::rpc_status(response.ok);
         arkhe_telemetry::record_rpc_duration(rpc_method, status, elapsed);
         arkhe_observability::record_rpc_request("arkhe-safety-daemon", rpc_method, status, elapsed);
-        arkhe_telemetry::meter("arkhe-safety-daemon")
-            .u64_counter("safety.commands")
-            .with_description("Total safety-plane IPC commands evaluated")
-            .build()
-            .add(
-                1,
-                &[
-                    KeyValue::new("rpc.method", rpc_method),
-                    KeyValue::new("rpc.status", status),
-                ],
-            );
+        self.metrics.commands_counter.add(
+            1,
+            &[
+                KeyValue::new("rpc.method", rpc_method),
+                KeyValue::new("rpc.status", status),
+            ],
+        );
         response
     }
 
