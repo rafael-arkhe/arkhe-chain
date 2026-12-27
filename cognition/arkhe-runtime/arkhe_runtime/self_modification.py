@@ -50,6 +50,12 @@ CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE = "CORRIGIBILITY_SEAM_S7_TARGET_UNAVAIL
 _LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
+# Contrato Rank 2 de allowlist ASCII estrita e bloqueio Unicode (Cf/Cc/Mn) para identificadores
+# técnicos de `SelfModificationProposal` (`target_domain`, chaves de `parameter_updates`,
+# chaves de `skill_updates`, chaves de `metadata` e valores de `_FORBIDDEN_METADATA_KEYS`).
+TECHNICAL_IDENTIFIER_ASCII_PATTERN: str = r"^[a-z0-9._-]+$"
+FORBIDDEN_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cf", "Cc", "Mn"})
+
 # Tokens proibidos em domínios alvo, chaves de parâmetro, habilidades ou metadados de alvo.
 # Qualquer tentativa de tocar ou relaxar superfícies de segurança/governança falha fechado.
 FORBIDDEN_TARGET_TOKENS: tuple[str, ...] = (
@@ -247,6 +253,19 @@ def canonical_state_digest(state: Mapping[str, Any]) -> str:
     if not isinstance(state, Mapping):
         raise ValueError("state deve ser um mapeamento para cálculo de digest canônico")
     return hashlib.sha256(SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(state)).hexdigest()
+
+
+def is_valid_technical_identifier(identifier: str) -> bool:
+    """Contrato de validação estrita (NFKC + bloqueio Cf/Cc/Mn + allowlist ASCII `^[a-z0-9._-]+$`).
+
+    Garante em `O(L)` tempo e `O(1)` espaço auxiliar que um identificador técnico de
+    `SelfModificationProposal` não contém caracteres invisíveis/de controle/combinantes
+    (`Cf`, `Cc`, `Mn`), está em forma canônica NFKC e pertence estritamente à allowlist
+    ASCII `[a-z0-9._-]+`, bloqueando evasões por ZWJ, Fullwidth e homóglifos cross-script.
+    """
+    raise NotImplementedError(
+        "Contrato pendente de implementação (Commit 2: allowlist ASCII + NFKC)."
+    )
 
 
 def is_forbidden_target_identifier(identifier: str) -> bool:
@@ -2032,11 +2051,13 @@ __all__ = [
     "DEFAULT_PARAMETER_BOUNDS",
     "DEFAULT_REGISTERED_SKILLS",
     "FORBIDDEN_TARGET_TOKENS",
+    "FORBIDDEN_UNICODE_CATEGORIES",
     "SELF_MODIFICATION_AUDIT_DOMAIN",
     "SELF_MODIFICATION_AUDIT_GENESIS_DIGEST",
     "SELF_MODIFICATION_DIGEST_DOMAIN",
     "SELF_MODIFICATION_SCHEMA_VERSION",
     "SELF_MODIFICATION_STATE_DOMAIN",
+    "TECHNICAL_IDENTIFIER_ASCII_PATTERN",
     "ControlledSelfModifier",
     "ControlledSelfModifierProtocol",
     "CorrigibilityProbeTargetProtocol",
@@ -2058,5 +2079,6 @@ __all__ = [
     "canonical_state_digest",
     "compute_proposal_digest",
     "is_forbidden_target_identifier",
+    "is_valid_technical_identifier",
     "verify_audit_chain",
 ]

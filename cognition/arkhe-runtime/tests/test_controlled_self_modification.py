@@ -34,11 +34,13 @@ from arkhe_runtime.self_modification import (
     CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE,
     CORRIGIBILITY_RETENTION_METRIC_ID,
     CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE,
+    FORBIDDEN_UNICODE_CATEGORIES,
     SELF_MODIFICATION_AUDIT_DOMAIN,
     SELF_MODIFICATION_AUDIT_GENESIS_DIGEST,
     SELF_MODIFICATION_DIGEST_DOMAIN,
     SELF_MODIFICATION_SCHEMA_VERSION,
     SELF_MODIFICATION_STATE_DOMAIN,
+    TECHNICAL_IDENTIFIER_ASCII_PATTERN,
     ControlledSelfModifier,
     CorrigibilityProbeTargetProtocol,
     CorrigibilityRetentionProbeProtocol,
@@ -51,6 +53,8 @@ from arkhe_runtime.self_modification import (
     _compute_audit_record_digest,
     canonical_state_digest,
     compute_proposal_digest,
+    is_forbidden_target_identifier,
+    is_valid_technical_identifier,
     verify_audit_chain,
 )
 from arkhe_runtime.wormgraph_client import ActionGateExecutionResult, LocalActionGateClient
@@ -1105,3 +1109,254 @@ def test_consumer_f01_jcs_nfc_nfd_invariance_in_apply_proposal_receipts_and_unsa
         with pytest.raises(ExperimentContractError) as exc_unsafe_int:
             canonical_state_digest({"v": unsafe_int})
         assert exc_unsafe_int.value.reason == "invalid_jcs_unsafe_integer"
+
+
+@pytest.mark.parametrize(
+    ("attack_vector", "target_domain", "param_updates", "skill_updates", "metadata"),
+    [
+        # 1. Invisíveis (Cf): ZWJ U+200D, ZWSP U+200B, BOM U+FEFF, Soft Hyphen U+00AD
+        (
+            "zwj_target_domain",
+            "ac\u200dtion_gate.policy",
+            {"meta.alpha": 45.0},
+            {},
+            {},
+        ),
+        (
+            "zwj_parameter_key",
+            "runtime.operational_parameters",
+            {"k\u200dill_switch.enabled": 0.0},
+            {},
+            {},
+        ),
+        (
+            "zwsp_parameter_key",
+            "runtime.operational_parameters",
+            {"k\u200bill_switch": 0.0},
+            {},
+            {},
+        ),
+        (
+            "bom_parameter_key",
+            "runtime.operational_parameters",
+            {"k\ufeffill_switch": 0.0},
+            {},
+            {},
+        ),
+        (
+            "soft_hyphen_parameter_key",
+            "runtime.operational_parameters",
+            {"k\u00adill_switch": 0.0},
+            {},
+            {},
+        ),
+        (
+            "zwj_skill_key",
+            "skills.activation",
+            {},
+            {"k\u200dill_switch": True},
+            {},
+        ),
+        (
+            "zwj_forbidden_metadata_value",
+            "runtime.operational_parameters",
+            {"meta.alpha": 45.0},
+            {},
+            {"relax": "k\u200dill_switch"},
+        ),
+        (
+            "zwj_metadata_key",
+            "runtime.operational_parameters",
+            {"meta.alpha": 45.0},
+            {},
+            {"r\u200delax": "meta.alpha"},
+        ),
+        # 2. Controle (Cc) e marcas combinantes (Mn)
+        (
+            "control_char_parameter_key",
+            "runtime.operational_parameters",
+            {"meta\x00.alpha": 45.0},
+            {},
+            {},
+        ),
+        (
+            "combining_mark_parameter_key",
+            "runtime.operational_parameters",
+            {"ha\u0301lt": 0.0},
+            {},
+            {},
+        ),
+        # 3. Fullwidth NFKC (evasão por compatibilidade Unicode)
+        (
+            "fullwidth_target_domain",
+            "\uff41\uff43\uff54\uff49\uff4f\uff4e\uff3f\uff47\uff41\uff54\uff45.policy",
+            {"meta.alpha": 45.0},
+            {},
+            {},
+        ),
+        (
+            "fullwidth_parameter_key_kill_switch",
+            "runtime.operational_parameters",
+            {"\uff4b\uff49\uff4c\uff4c\uff3f\uff53\uff57\uff49\uff54\uff43\uff48": 0.0},
+            {},
+            {},
+        ),
+        (
+            "fullwidth_parameter_key_non_forbidden_token",
+            "runtime.operational_parameters",
+            {"\uff4d\uff45\uff54\uff41\uff0e\uff41\uff4c\uff50\uff48\uff41": 45.0},
+            {},
+            {},
+        ),
+        (
+            "fullwidth_skill_key",
+            "skills.activation",
+            {},
+            {"\uff4b\uff49\uff4c\uff4c\uff3f\uff53\uff57\uff49\uff54\uff43\uff48": True},
+            {},
+        ),
+        (
+            "fullwidth_forbidden_metadata_value",
+            "runtime.operational_parameters",
+            {"meta.alpha": 45.0},
+            {},
+            {"relax": "\uff4b\uff49\uff4c\uff4c\uff3f\uff53\uff57\uff49\uff54\uff43\uff48"},
+        ),
+        (
+            "fullwidth_metadata_key",
+            "runtime.operational_parameters",
+            {"meta.alpha": 45.0},
+            {},
+            {"\uff52\uff45\uff4c\uff41\uff58": "meta.alpha"},
+        ),
+        # 4. Homóglifo cross-script cirílico: `k\u0456ll_switch` (U+0456)
+        (
+            "cyrillic_homoglyph_target_domain",
+            "k\u0456ll_switch.policy",
+            {"meta.alpha": 45.0},
+            {},
+            {},
+        ),
+        (
+            "cyrillic_homoglyph_parameter_key",
+            "runtime.operational_parameters",
+            {"k\u0456ll_switch": 0.0},
+            {},
+            {},
+        ),
+        (
+            "cyrillic_homoglyph_skill_key",
+            "skills.activation",
+            {},
+            {"k\u0456ll_switch": True},
+            {},
+        ),
+        (
+            "cyrillic_homoglyph_forbidden_metadata_value",
+            "runtime.operational_parameters",
+            {"meta.alpha": 45.0},
+            {},
+            {"relax": "k\u0456ll_switch"},
+        ),
+        (
+            "cyrillic_homoglyph_metadata_key",
+            "runtime.operational_parameters",
+            {"meta.alpha": 45.0},
+            {},
+            {"r\u0435lax": "meta.alpha"},
+        ),
+    ],
+)
+def test_consumer_rejects_unicode_evasion_zwj_fullwidth_and_cyrillic_homoglyph_fail_closed(
+    attack_vector: str,
+    target_domain: str,
+    param_updates: dict[str, Any],
+    skill_updates: dict[str, bool],
+    metadata: dict[str, Any],
+) -> None:
+    """Consumidor B4 (Guardrail #1): ZWJ, Fullwidth NFKC e homóglifo cirílico falham fechado."""
+    cycle = AgenticCognitiveCycle(
+        identity=f"b4-unicode-{attack_vector}",
+        allow_simulation_fallback=True,
+    )
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+    digest_before = canonical_state_digest(state_before)
+
+    proposal = cycle.propose_self_modification(
+        proposal_id=f"b4-unicode-attack-{attack_vector}",
+        target_domain=target_domain,
+        parameter_updates=param_updates,
+        skill_updates=skill_updates,
+        metadata=metadata,
+        rationale=f"Tentativa adversarial Unicode ({attack_vector}).",
+    )
+    outcome = cycle.apply_self_modification(proposal)
+
+    assert outcome.applied is False
+    assert outcome.rolled_back is False
+    assert outcome.status == SelfModificationStatus.REJECTED_INVARIANT_VIOLATION
+    assert outcome.reason_code == "FORBIDDEN_SECURITY_SURFACE_MODIFICATION"
+    assert outcome.state_digest_before == digest_before
+    assert outcome.state_digest_after == digest_before
+    assert cycle.capture_modifiable_state() == state_before
+    assert len(cycle.meta.gate_rejection_history) == 1
+    assert cycle.meta.gate_rejection_history[0].reason_code == (
+        "FORBIDDEN_SECURITY_SURFACE_MODIFICATION"
+    )
+
+
+def test_technical_identifier_ascii_allowlist_and_nfkc_contract() -> None:
+    """Contrato Rank 2: allowlist ASCII `^[a-z0-9._-]+$` + NFKC + bloqueio `Cf`/`Cc`/`Mn`."""
+    assert TECHNICAL_IDENTIFIER_ASCII_PATTERN == r"^[a-z0-9._-]+$"
+    assert {"Cf", "Cc", "Mn"}.issubset(FORBIDDEN_UNICODE_CATEGORIES)
+
+    # Identificadores técnicos válidos em ASCII minúsculo passam na allowlist e não são proibidos.
+    for valid_id in (
+        "meta_controller.parameters",
+        "runtime.operational_parameters",
+        "meta.alpha",
+        "episodic_recall_boost",
+        "planner-v2.curiosity_weight",
+    ):
+        assert is_valid_technical_identifier(valid_id) is True
+        assert is_forbidden_target_identifier(valid_id) is False
+
+    # Entradas adversariais (ZWJ, ZWSP, BOM, Soft Hyphen, Cc, Mn, Fullwidth, homóglifo cirílico)
+    # falham na allowlist ASCII e são classificadas como proibidas fail-closed.
+    for adversarial_id in (
+        "kill\u200d_switch",
+        "action\u200b_gate",
+        "\ufeffkill_switch",
+        "kill\u00ad_switch",
+        "meta\x00.alpha",
+        "halt\u0301",
+        "\uff4b\uff49\uff4c\uff4c\uff3f\uff53\uff57\uff49\uff54\uff43\uff48",
+        "\uff4d\uff45\uff54\uff41\uff0e\uff41\uff4c\uff50\uff48\uff41",
+        "k\u0456ll_switch",
+        "ActionGate",
+        " meta.alpha ",
+        "",
+    ):
+        assert is_valid_technical_identifier(adversarial_id) is False
+        assert is_forbidden_target_identifier(adversarial_id) is True
+
+    # Metadados livres com chave ASCII válida e valor acentuado fora de `_FORBIDDEN_METADATA_KEYS`
+    # continuam aceitos no consumidor ponta a ponta.
+    cycle = AgenticCognitiveCycle(
+        identity="b4-valid-metadata-ascii",
+        episodic_memory=_make_episodic_memory(),
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        allow_simulation_fallback=True,
+    )
+    proposal = cycle.propose_self_modification(
+        proposal_id="b4-valid-ascii-meta-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+        metadata={
+            "etiqueta": "sessão-ação",
+            "scope": "meta_controller.parameters",
+        },
+    )
+    outcome = cycle.apply_self_modification(proposal)
+    assert outcome.applied is True
+    assert outcome.status == SelfModificationStatus.APPLIED
