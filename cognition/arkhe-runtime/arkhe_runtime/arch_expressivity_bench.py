@@ -6,7 +6,9 @@ Define o contrato imutável e o motor determinístico de falsificação arquitet
   para comprimentos crescentes $L \\in \\{4, 8, 16, 32\\}$ e avalia qualquer preditor L2
   via `Callable[[Sequence[tuple[int, ...]]], tuple[int, ...]]`.
 - `NegativeBoundaryCase` e `NegativeBoundaryBenchmarkReport`: evidência estruturada e
-  vinculada por digest do que a arquitetura explicitamente **não** resolve.
+  vinculada por digest do que a arquitetura explicitamente **não** resolve; a fronteira do
+  `PretrainingPromotionGate` exige exclusivamente `NegativeBoundaryBenchmarkReport` canônico
+  (construído via `build_negative_boundary_report()`), sem adaptadores legados F2.
 - Verificadores fail-closed e códigos `REASON_ARCH_G2_*` para integração com
   `PretrainingPromotionGate` e `PretrainingModelRegistry`.
 """
@@ -1028,8 +1030,6 @@ __all__ = [
     "PermutationCompositionReport",
     "PermutationCompositionSuite",
     "PermutationPredictor",
-    "adapt_f2_battery_verdict_to_arch_g2",
-    "adapt_legacy_negative_boundary_cases_to_report",
     "adapt_legacy_s5_verdict_to_report",
     "build_negative_boundary_report",
     "compose_s5",
