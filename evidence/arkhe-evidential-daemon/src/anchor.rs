@@ -18,6 +18,12 @@ use tokio::sync::{mpsc, oneshot};
 pub const DEFAULT_MAX_PENDING_ANCHOR_WRITES: usize = 16;
 const DEFAULT_ANCHOR_QUEUE_CAPACITY: usize = 64;
 
+/// Limite máximo de bytes por linha JSON (NDJSON) no ledger de ancoragem em arquivo.
+pub const MAX_ANCHOR_LEDGER_LINE_BYTES: usize = 64 * 1024;
+
+/// Limite máximo de bytes totais lidos do ledger de ancoragem em arquivo (fail-closed).
+pub const MAX_ANCHOR_LEDGER_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
 /// Verifica fail-closed uma `AnchorProof` contra `AnchorCommitment` e a chave pública `ML-DSA-65`
 /// fixada da autoridade de ancoragem.
 ///
