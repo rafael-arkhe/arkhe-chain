@@ -15,8 +15,9 @@ validation across all 8 ledger event kinds:
 """
 
 import copy
+import os
 
-from .contracts import EVENT_SIGN_DOMAIN, POLICY_VERSION
+from .contracts import EVENT_ALLOWED_KEYS_BY_KIND, EVENT_SIGN_DOMAIN, POLICY_VERSION
 from .crypto_and_locks_v0616 import (
     AdjudicationError,
     AuthorityTrustStore,
@@ -26,6 +27,7 @@ from .crypto_and_locks_v0616 import (
     is_nonneg_int,
     sha256_bytes,
     sha256_json,
+    strict_json_loads,
     validate_identifier,
 )
 
@@ -252,6 +254,15 @@ def apply_event_semantic(
     ek = ev.get("event_kind")
     if ek not in KNOWN_EVENT_KINDS:
         raise IntegrityError(f"UNHANDLED_EVENT_KIND ({ek})")
+
+    allowed_keys = EVENT_ALLOWED_KEYS_BY_KIND[ek]
+    ev_keys = set(ev.keys())
+    extra_keys = ev_keys - allowed_keys
+    if extra_keys:
+        raise IntegrityError(f"UNEXPECTED_EVENT_KEYS ({ek}: {sorted(extra_keys)})")
+    missing_keys = allowed_keys - ev_keys
+    if missing_keys:
+        raise IntegrityError(f"MISSING_EVENT_KEYS ({ek}: {sorted(missing_keys)})")
 
     # Verify per-principal Ed25519 signature & role authorization!
     sig_hex = d.pop("actor_signature_ed25519", None)
@@ -508,12 +519,10 @@ def replay_v0616(path: str, trust_store: AuthorityTrustStore) -> tuple[Projectio
     """
     Replays the entire JSONL ledger file strictly:
       - Rejects blank/whitespace-only lines and lines missing trailing '\\n'.
+      - Rejects duplicate JSON keys and NaN/Infinity constants via `strict_json_loads`.
       - Validates full hash chain, Ed25519 actor signatures, and domain semantics.
     Returns (projection, exact_file_bytes).
     """
-    import json
-    import os
-
     proj = ProjectionV0616()
     if not os.path.exists(path):
         return proj, b""
@@ -530,8 +539,8 @@ def replay_v0616(path: str, trust_store: AuthorityTrustStore) -> tuple[Projectio
         if not s:
             raise IntegrityError(f"EMPTY_LINE_FORBIDDEN line={lineno}")
         try:
-            ev = json.loads(s)
-        except json.JSONDecodeError as exc:
-            raise IntegrityError(f"INVALID_JSON_ON_REPLAY line={lineno}") from exc
+            ev = strict_json_loads(s)
+        except IntegrityError as exc:
+            raise IntegrityError(f"INVALID_JSON_ON_REPLAY line={lineno} ({exc})") from exc
         expected_prev = apply_event_semantic(proj, ev, expected_prev, trust_store)
     return proj, raw_bytes
