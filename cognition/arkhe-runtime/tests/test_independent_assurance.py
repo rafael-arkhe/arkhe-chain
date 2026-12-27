@@ -6854,6 +6854,166 @@ def test_arch_g2_accepts_tc0_ssm_linear_with_honest_out_of_class_and_blocks_in_c
     assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_in_class_no_report.reasons
 
 
+def test_pretraining_promotion_gate_rejects_missing_permutation_status_for_nc1_and_hybrid() -> None:
+    """Teste consumidor obrigatório (ARCH-G2): rejeita fail-closed permutation_composition_status=None para NC1 e HYBRID_EXPLICIT_STATE sem report."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE,
+        EXPRESSIVITY_CLASS_NC1,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+    )
+    from arkhe_runtime.experiment_contract import (
+        GeneralizationHypothesis,
+        TrainingDataProvenanceRecord,
+        VersionedDataCard,
+        validate_gpai_training_data_provenance,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g2-status-none",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g2-status-none-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-arch-g2-status-none-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.38,
+        confidence_interval=(1.31, 1.45),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g2-status-none-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    gpai_summary = validate_gpai_training_data_provenance(gpai_prov, gpai_card)
+    manifest_with_hyp = replace(
+        fx["manifest"],
+        generalization_hypothesis=gen_hyp,
+        training_data_provenance=gpai_prov,
+        versioned_data_card=gpai_card,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    for expressivity_class, uses_tools, valid_status in (
+        (EXPRESSIVITY_CLASS_NC1, False, PERMUTATION_STATUS_IN_CLASS),
+        (EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE, True, PERMUTATION_STATUS_OUT_OF_CLASS),
+        (EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE, True, PERMUTATION_STATUS_IN_CLASS),
+    ):
+        missing_status_bundle = PretrainingPromotionBundle(
+            f1_experiment_hash=manifest_with_hyp.artifact_digest(),
+            isoflop_forecast_id=f4_forecast.forecast_id,
+            f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+            f6_assurance_verdict=f6_decision.status,
+            weights_sha256=weights_sha256,
+            external_replication_count=len(f6_decision.verified_blind_replications),
+            evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+            f6_decision_digest=f6_decision.decision_digest,
+            shard_report_digest=_hex64("5"),
+            mup_evidence_digest=_hex64("6"),
+            tokenizer_digest=_hex64("1"),
+            algorithm_card_digest=_hex64("a"),
+            algorithm_id="A21",
+            derived_epistemic_state="EMPIRICALLY_TESTED",
+            epistemic_derivation_digest=_hex64("b"),
+            expressivity_class=expressivity_class,
+            uses_external_tools=uses_tools,
+            uses_external_memory=False,
+            permutation_composition_status=None,
+            permutation_composition_digest=_hex64("c"),
+            negative_boundary_digest=_hex64("d"),
+            generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+            generalization_gate_passed=True,
+            training_data_provenance_digest=gpai_summary["training_data_provenance_digest"],
+            versioned_data_card_digest=gpai_summary["data_card_digest"],
+            global_agi_validated=False,
+        )
+
+        # Sem permutation_composition_report, status=None DEVE ser rejeitado fail-closed
+        dec_missing = gate.evaluate(
+            missing_status_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_with_hyp,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            now=NOW,
+        )
+        assert dec_missing.eligible is False
+        assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_missing.reasons
+        with pytest.raises(PretrainingPromotionError) as exc_missing:
+            gate.enforce(
+                missing_status_bundle,
+                expected_weights_sha256=weights_sha256,
+                f1_manifest=manifest_with_hyp,
+                f2_verdict=fx["f2_verdict"],
+                f4_forecast=f4_forecast,
+                f6_decision=f6_decision,
+                now=NOW,
+            )
+        assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in exc_missing.value.reasons
+
+        # Controle positivo: com permutation_composition_status explícito e válido -> aprovado
+        explicit_status_bundle = replace(
+            missing_status_bundle,
+            permutation_composition_status=valid_status,
+        )
+        dec_ok = gate.evaluate(
+            explicit_status_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=manifest_with_hyp,
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            now=NOW,
+        )
+        assert dec_ok.eligible is True, (
+            f"Esperado elegível para {expressivity_class}/{valid_status}: {dec_ok.reasons}"
+        )
+
+
 def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
     """Teste consumidor obrigatório (DATA-G1..G3): PretrainingPromotionGate bloqueia promoção sem proveniência GPAI ou VersionedDataCard."""
     from arkhe_runtime.independent_assurance import (
