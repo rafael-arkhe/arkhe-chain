@@ -1976,7 +1976,7 @@ contract ActionGate {
             bool compOk, uint256, uint256, bytes32 reason
         ) {
             if (!compOk) {
-                return (false, reason == bytes32(0) ? keccak256("REJECTED_COMPOSITIONAL_RISK") : reason);
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_COMPOSITIONAL_RISK : reason);
             }
             return (true, ReasonCodes.APPROVED);
         } catch (bytes memory revertData) {
@@ -1985,10 +1985,10 @@ contract ActionGate {
                 assembly ("memory-safe") {
                     revertReason := mload(add(revertData, 164))
                 }
-                return (false, revertReason == bytes32(0) ? keccak256("REJECTED_COMPOSITIONAL_RISK") : revertReason);
+                return (false, revertReason == bytes32(0) ? ReasonCodes.REJECTED_COMPOSITIONAL_RISK : revertReason);
             }
             if (revertData.length >= 4 && bytes4(revertData) == IHTNStepVerifier.PlanHorizonHalted.selector) {
-                return (false, keccak256("REJECTED_COMPOSITIONAL_RISK"));
+                return (false, ReasonCodes.REJECTED_COMPOSITIONAL_RISK);
             }
             // Retrocompatibilidade para implementações legadas de IHTNStepVerifier sem extensão composicional.
             if (revertData.length == 0) {
