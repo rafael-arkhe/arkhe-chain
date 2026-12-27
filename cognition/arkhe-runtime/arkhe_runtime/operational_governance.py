@@ -9360,7 +9360,8 @@ class OperationalGovernanceController:
             actions=() if autonomy_stage is not None else capability_token.allowed_actions,
         )
         requires_agi_to_asi = (
-            detected_autonomy is not None
+            self._autonomy_stage.level > AutonomyStage.ASI_0.level
+            or detected_autonomy is not None
             or requested_c2_level != 0
             or validated_authority_token is not None
             or transition_gate_preconditions is not None
@@ -9525,6 +9526,20 @@ class OperationalGovernanceController:
                     f"authority_token_epoch_mismatch: epoch_id={epoch_id} é inferior à época "
                     f"autoritativa do GlobalKillSwitch ({self._last_kill_switch_epoch})."
                 )
+
+        if (
+            isinstance(shadow_only, bool)
+            and not shadow_only
+            and self._agi_to_asi_transition_gate.require_stepwise_progression
+            and (effective_stage.level - self._autonomy_stage.level) > 1
+        ):
+            raise AgiToAsiTransitionError(
+                f"Salto de estágio de autonomia proibido na emissão de AuthorityToken: "
+                f"{self._autonomy_stage.value} -> {effective_stage.value} "
+                "(progressão deve ser estritamente degrau a degrau).",
+                reason="autonomy_stage_jump_forbidden",
+                invariant="F0-I07",
+            )
 
         requires_strict_escalation_budget = (
             isinstance(shadow_only, bool)

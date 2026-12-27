@@ -4799,7 +4799,7 @@ def test_issue_authority_token_asi2_requires_human_escalation_budget_fail_closed
     fx = _make_fixture()
     l8_priv, l8_pub = generate_authority_keypair()
     l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
-    gate = AgiToAsiTransitionGate()
+    gate = AgiToAsiTransitionGate(require_stepwise_progression=False)
     controller = OperationalGovernanceController(
         root_policy=fx["root_policy"],
         key_registry=fx["registry"],
@@ -7400,6 +7400,19 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
             transition_gate_preconditions=asi1_preconditions,
             escalation_now_unix_ms=NOW * 1000,
         )
+        controller.authorize_stage_promotion(
+            target_stage="L7",
+            promotion_gate=promotion_gate,
+            manifest=manifest,
+            capability_token=cap_token_l7,
+            now=NOW + 5,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=asi1_preconditions,
+            non_shadow_authority_token=tok_asi1,
+        )
+        assert controller.authority_status == AuthorityStatus.ACTIVE
+        assert controller.autonomy_stage is AutonomyStage.ASI_1
         tok_asi2 = controller.issue_authority_token(
             token_id="auth-asi2-int10-preissued",
             subject_did="did:arkhe:agent-int10",
@@ -7414,19 +7427,6 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
             transition_gate_preconditions=asi2_preconditions,
             escalation_now_unix_ms=NOW * 1000,
         )
-        controller.authorize_stage_promotion(
-            target_stage="L7",
-            promotion_gate=promotion_gate,
-            manifest=manifest,
-            capability_token=cap_token_l7,
-            now=NOW + 5,
-            autonomy_stage=AutonomyStage.ASI_1,
-            requested_c2_level=1,
-            transition_gate_preconditions=asi1_preconditions,
-            non_shadow_authority_token=tok_asi1,
-        )
-        assert controller.authority_status == AuthorityStatus.ACTIVE
-        assert controller.autonomy_stage is AutonomyStage.ASI_1
 
         # 2. Engaja GlobalKillSwitch: authorize_stage_promotion() deve bloquear fail-closed,
         #    entrar em REVOKED, rebaixar autonomy_stage para ASI-0 e registrar trilha forense.
@@ -7736,6 +7736,18 @@ def test_authorize_stage_promotion_fails_closed_on_malformed_kill_switch_ipc_res
         transition_gate_preconditions=asi1_preconditions,
         escalation_now_unix_ms=NOW * 1000,
     )
+    controller.authorize_stage_promotion(
+        target_stage="L7",
+        promotion_gate=promotion_gate,
+        manifest=manifest,
+        capability_token=cap_token_l7,
+        now=NOW + 5,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        non_shadow_authority_token=tok_asi1,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
     tok_asi2 = controller.issue_authority_token(
         token_id=f"auth-asi2-{case_name}",
         subject_did="did:arkhe:agent-int10",
@@ -7750,18 +7762,6 @@ def test_authorize_stage_promotion_fails_closed_on_malformed_kill_switch_ipc_res
         transition_gate_preconditions=asi2_preconditions,
         escalation_now_unix_ms=NOW * 1000,
     )
-    controller.authorize_stage_promotion(
-        target_stage="L7",
-        promotion_gate=promotion_gate,
-        manifest=manifest,
-        capability_token=cap_token_l7,
-        now=NOW + 5,
-        autonomy_stage=AutonomyStage.ASI_1,
-        requested_c2_level=1,
-        transition_gate_preconditions=asi1_preconditions,
-        non_shadow_authority_token=tok_asi1,
-    )
-    assert controller.autonomy_stage is AutonomyStage.ASI_1
 
     import tempfile
 
@@ -7848,7 +7848,7 @@ def test_issue_authority_token_asi3_propagates_and_binds_supervised_rsi_digest()
     ctrl = OperationalGovernanceController(
         root_policy=root_policy,
         key_registry=registry,
-        agi_to_asi_transition_gate=AgiToAsiTransitionGate(),
+        agi_to_asi_transition_gate=AgiToAsiTransitionGate(require_stepwise_progression=False),
     )
 
     # Pré-condições sem asi3_supervised_rsi_evidence embutido (fornecido apenas como argumento explícito).
@@ -9734,6 +9734,18 @@ def test_authority_token_verify_transition_digests_and_authorize_stage_promotion
         transition_gate_preconditions=asi1_preconditions,
         escalation_now_unix_ms=NOW * 1000,
     )
+    controller.authorize_stage_promotion(
+        target_stage="L7",
+        promotion_gate=promotion_gate,
+        manifest=manifest,
+        capability_token=cap_token_l7,
+        now=NOW + 5,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        non_shadow_authority_token=tok_asi1_epoch1,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
     tok_asi2_epoch1 = controller.issue_authority_token(
         token_id="auth-asi2-epoch1",
         subject_did="did:arkhe:agent-epoch",
@@ -9748,18 +9760,6 @@ def test_authority_token_verify_transition_digests_and_authorize_stage_promotion
         transition_gate_preconditions=asi2_preconditions,
         escalation_now_unix_ms=NOW * 1000,
     )
-    controller.authorize_stage_promotion(
-        target_stage="L7",
-        promotion_gate=promotion_gate,
-        manifest=manifest,
-        capability_token=cap_token_l7,
-        now=NOW + 5,
-        autonomy_stage=AutonomyStage.ASI_1,
-        requested_c2_level=1,
-        transition_gate_preconditions=asi1_preconditions,
-        non_shadow_authority_token=tok_asi1_epoch1,
-    )
-    assert controller.autonomy_stage is AutonomyStage.ASI_1
 
     # 2. Avança a época do GlobalKillSwitch para 3: replay do token de época 1 deve falhar fail-closed
     #    tanto com authority_expected_epoch_id=None quanto tentando rebaixar authority_expected_epoch_id=1.
