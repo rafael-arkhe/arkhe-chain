@@ -56,6 +56,7 @@ from arkhe_runtime.ledger_v0616.homologation import (
     ALL_CHECKLIST_IDS,
     ALL_GATE_IDS,
     CHECKLIST_CATALOG,
+    G12_APPROVAL_SIGN_DOMAIN,
     GATE_CATALOG,
     MANIFEST_CATALOG,
     MANIFEST_ITEM_IDS,
@@ -72,6 +73,8 @@ from arkhe_runtime.ledger_v0616.homologation import (
     ReleaseReadinessStatus,
     evaluate_homologation_matrix,
     inspect_ledger_v0616_baseline,
+    sign_g12_approval,
+    verify_g12_approval,
 )
 
 _COMMIT_SHA = "98f2aba7a1234567890abcdef1234567890abcdef"
@@ -103,16 +106,67 @@ def _valid_evidence(
     )
 
 
-def _all_four_g9_platforms() -> list[PlatformDurabilityEvidence]:
-    return [
-        PlatformDurabilityEvidence(
-            platform_id=plat,
-            state=ChecklistItemState.TESTED_PASS,
-            artifact_sha256=_sha(f"g9-{plat}"),
-            commit_sha=_COMMIT_SHA,
-            verifier_id=f"runner-{plat}",
-            notes=f"Durabilidade e trava verificadas em {plat}.",
+def _make_real_pki() -> tuple[dict[str, PrincipalSigner], AuthorityTrustStore]:
+    signers = {
+        "anchor": PrincipalSigner.generate("hom-anchor-v0617", "anchor_authority"),
+        "approver": PrincipalSigner.generate("hom-approver-v0617", "recovery_approver"),
+        "observer": PrincipalSigner.generate("hom-observer-v0617", "observer"),
+        "adjudicator": PrincipalSigner.generate("hom-adjudicator-v0617", "adjudicator"),
+        "m4_gate": PrincipalSigner.generate("hom-m4-gate-v0617", "m4_gate"),
+        "orchestrator": PrincipalSigner.generate("hom-orchestrator-v0617", "orchestrator"),
+        "operator": PrincipalSigner.generate("hom-operator-v0617", "operator"),
+    }
+    ts = AuthorityTrustStore()
+    for signer in signers.values():
+        ts.register_principal(
+            principal_id=signer.principal_id,
+            public_key_hex=signer.public_key_hex(),
+            roles=[signer.role],
+            active=True,
         )
+    return signers, ts
+
+
+_DEFAULT_SIGNERS, _DEFAULT_TRUST_STORE = _make_real_pki()
+
+
+def _signed_g9_platform(
+    plat: str,
+    *,
+    state: ChecklistItemState = ChecklistItemState.TESTED_PASS,
+    signer: PrincipalSigner | None = None,
+    commit_sha: str = _COMMIT_SHA,
+    passed: bool = True,
+) -> PlatformDurabilityEvidence:
+    artifact_sha = _sha(f"g9-{plat}")
+    att_signer = signer or _DEFAULT_SIGNERS["m4_gate"]
+    att = sign_platform_attestation(
+        os_name="nt" if plat == "windows_ntfs" else "posix",
+        platform_info=f"Runner-{plat}",
+        commit_sha=commit_sha,
+        executed=True,
+        passed=passed,
+        lock_probe_sha256=artifact_sha,
+        signer=att_signer,
+    )
+    return PlatformDurabilityEvidence(
+        platform_id=plat,
+        state=state,
+        artifact_sha256=artifact_sha,
+        commit_sha=commit_sha,
+        verifier_id=f"runner-{plat}",
+        notes=f"Durabilidade e trava verificadas em {plat}.",
+        signed_attestation=att,
+    )
+
+
+def _all_four_g9_platforms(
+    *,
+    signer: PrincipalSigner | None = None,
+    commit_sha: str = _COMMIT_SHA,
+) -> list[PlatformDurabilityEvidence]:
+    return [
+        _signed_g9_platform(plat, signer=signer, commit_sha=commit_sha)
         for plat in REQUIRED_G9_PLATFORMS
     ]
 
@@ -121,17 +175,23 @@ def _all_prereq_passing_evidence() -> list[EvidenceRecord]:
     return [_valid_evidence(gid) for gid in PREREQUISITE_GATE_IDS]
 
 
-def _valid_independent_g12_approval(*, approved_for_freeze: bool = False) -> G12ApprovalRecord:
-    return G12ApprovalRecord(
+def _valid_independent_g12_approval(
+    *,
+    approved_for_freeze: bool = False,
+    signer: PrincipalSigner | None = None,
+    commit_sha: str = _COMMIT_SHA,
+) -> G12ApprovalRecord:
+    approver_signer = signer or _DEFAULT_SIGNERS["approver"]
+    return sign_g12_approval(
         author_id="autora-engenharia",
         executor_id="executor-ci-dedicado",
-        approver_id="auditora-independente-g12",
         scope_statement=(
             "Escopo restrito ao LedgerV0616 em filesystems locais suportados; "
             "NFS/SMB = NOT_ESTABLISHED; AGI = NOT_DEMONSTRATED."
         ),
         artifact_sha256=_sha("g12-approval"),
-        commit_sha=_COMMIT_SHA,
+        commit_sha=commit_sha,
+        signer=approver_signer,
         approved_for_freeze=approved_for_freeze,
     )
 
@@ -172,27 +232,6 @@ class _DiskMonotonicEpochWitness:
                 self.state_path,
                 canonical_bytes({"min_epoch": new_epoch, "history": history}),
             )
-
-
-def _make_real_pki() -> tuple[dict[str, PrincipalSigner], AuthorityTrustStore]:
-    signers = {
-        "anchor": PrincipalSigner.generate("hom-anchor-v0617", "anchor_authority"),
-        "approver": PrincipalSigner.generate("hom-approver-v0617", "recovery_approver"),
-        "observer": PrincipalSigner.generate("hom-observer-v0617", "observer"),
-        "adjudicator": PrincipalSigner.generate("hom-adjudicator-v0617", "adjudicator"),
-        "m4_gate": PrincipalSigner.generate("hom-m4-gate-v0617", "m4_gate"),
-        "orchestrator": PrincipalSigner.generate("hom-orchestrator-v0617", "orchestrator"),
-        "operator": PrincipalSigner.generate("hom-operator-v0617", "operator"),
-    }
-    ts = AuthorityTrustStore()
-    for signer in signers.values():
-        ts.register_principal(
-            principal_id=signer.principal_id,
-            public_key_hex=signer.public_key_hex(),
-            roles=[signer.role],
-            active=True,
-        )
-    return signers, ts
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +280,7 @@ def test_homologation_matrix_blocks_g12_when_any_prerequisite_gate_not_tested_pa
         evidence,
         g9_platforms=g9_platforms,
         g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        trust_store=_DEFAULT_TRUST_STORE,
     )
 
     assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
@@ -385,6 +425,7 @@ def test_homologation_matrix_g9_requires_all_four_platforms(omitted_platform: st
         _all_prereq_passing_evidence(),
         g9_platforms=partial_platforms,
         g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        trust_store=_DEFAULT_TRUST_STORE,
     )
 
     assert report.g9_platform_matrix[omitted_platform] is ChecklistItemState.NOT_STARTED
@@ -424,6 +465,7 @@ def test_homologation_matrix_rejects_g12_self_approval(
         _all_prereq_passing_evidence(),
         g9_platforms=_all_four_g9_platforms(),
         g12_approval=self_approval,
+        trust_store=_DEFAULT_TRUST_STORE,
     )
 
     assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
@@ -452,6 +494,7 @@ def test_homologation_matrix_distinguishes_epistemic_states_and_readiness_levels
         _all_prereq_passing_evidence(),
         g9_platforms=_all_four_g9_platforms(),
         g12_approval=None,
+        trust_store=_DEFAULT_TRUST_STORE,
     )
     assert tested_report.readiness_status is ReleaseReadinessStatus.INTEGRATION_TESTS_PASSED
     assert tested_report.g12_homologated is False
@@ -462,6 +505,7 @@ def test_homologation_matrix_distinguishes_epistemic_states_and_readiness_levels
         _all_prereq_passing_evidence(),
         g9_platforms=_all_four_g9_platforms(),
         g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+        trust_store=_DEFAULT_TRUST_STORE,
     )
     assert homologated_report.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
     assert homologated_report.readiness_status is ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
@@ -474,6 +518,7 @@ def test_homologation_matrix_distinguishes_epistemic_states_and_readiness_levels
         _all_prereq_passing_evidence(),
         g9_platforms=_all_four_g9_platforms(),
         g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        trust_store=_DEFAULT_TRUST_STORE,
     )
     assert frozen_report.readiness_status is ReleaseReadinessStatus.FROZEN
     assert frozen_report.g12_homologated is True
@@ -553,10 +598,14 @@ def test_homologation_matrix_consumes_real_nca001_adapter_and_platform_lock_matr
 
     controlled_report = evaluate_homologation_matrix(
         _all_prereq_passing_evidence(),
-        g9_platforms=_all_four_g9_platforms(),
-        g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+        g9_platforms=_all_four_g9_platforms(signer=signers["m4_gate"]),
+        g12_approval=_valid_independent_g12_approval(
+            approved_for_freeze=False, signer=signers["approver"]
+        ),
         nca001_adapter=controlled_adapter,
         platform_lock_result=(lock_status, lock_matrix, lock_detail),
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
     )
     assert controlled_report.gates[GateId.G2].state is ChecklistItemState.TESTED_PASS
     assert controlled_report.gates[GateId.G3].state is ChecklistItemState.TESTED_PASS
@@ -615,6 +664,7 @@ def test_homologation_module_has_zero_assert_statements_and_linear_aggregation()
         bulk_evidence,
         g9_platforms=_all_four_g9_platforms(),
         g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
+        trust_store=_DEFAULT_TRUST_STORE,
     )
     assert report.g12_homologated is True
     assert report.readiness_status is ReleaseReadinessStatus.HOMOLOGATED_WITH_SCOPE
@@ -757,6 +807,7 @@ def test_homologation_matrix_g11_fails_on_failures_blocks_on_zero_and_passes_on_
         g9_platforms=_all_four_g9_platforms(),
         g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
         adversarial_report=full_adv_report,
+        trust_store=_DEFAULT_TRUST_STORE,
     )
     assert full_matrix.gates[GateId.G11].state is ChecklistItemState.TESTED_PASS
     assert full_matrix.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
@@ -836,6 +887,7 @@ def test_homologation_matrix_blocks_g8_with_unmanifested_file_and_passes_clean_m
         g9_platforms=_all_four_g9_platforms(),
         g12_approval=_valid_independent_g12_approval(approved_for_freeze=False),
         manifest_verification=clean_mf,
+        trust_store=_DEFAULT_TRUST_STORE,
     )
     assert clean_matrix.gates[GateId.G8].state is ChecklistItemState.TESTED_PASS
     assert clean_matrix.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
@@ -870,3 +922,322 @@ def test_ledger_v0616_public_package_exports_homologation_and_adversarial_catalo
     for symbol in adv_mod.__all__:
         assert symbol in pkg_all, f"Símbolo ausente em ledger_v0616.__all__: {symbol}"
         assert getattr(ledger_pkg, symbol) is getattr(adv_mod, symbol)
+
+
+def test_g12_rejects_unsigned_or_forged_approval_for_frozen() -> None:
+    """Guardrail #1: G12 exige assinatura Ed25519 válida contra AuthorityTrustStore para HOMOLOGATED/FROZEN."""
+    signers, ts = _make_real_pki()
+    g9_signed = _all_four_g9_platforms(signer=signers["m4_gate"])
+
+    # 1. Aprovação sem assinatura -> bloqueada com G12_APPROVAL_SIGNATURE_REQUIRED
+    unsigned_approval = G12ApprovalRecord(
+        author_id="autora-engenharia",
+        executor_id="executor-ci-dedicado",
+        approver_id=signers["approver"].principal_id,
+        scope_statement="Tentativa sem assinatura Ed25519.",
+        artifact_sha256=_sha("g12-unsigned"),
+        commit_sha=_COMMIT_SHA,
+        approved_for_freeze=True,
+    )
+    unsigned_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=g9_signed,
+        g12_approval=unsigned_approval,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert unsigned_report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert "G12_APPROVAL_SIGNATURE_REQUIRED" in unsigned_report.gates[GateId.G12].blocking_reasons
+    assert unsigned_report.g12_homologated is False
+    assert unsigned_report.frozen_allowed is False
+    assert unsigned_report.readiness_status is ReleaseReadinessStatus.INTEGRATION_TESTS_PASSED
+
+    # 2. Aprovação assinada sem trust_store -> bloqueada com G12_APPROVAL_TRUST_STORE_REQUIRED
+    valid_signed = _valid_independent_g12_approval(
+        approved_for_freeze=True, signer=signers["approver"]
+    )
+    assert valid_signed.signature_domain == G12_APPROVAL_SIGN_DOMAIN
+    no_ts_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=g9_signed,
+        g12_approval=valid_signed,
+        trust_store=None,
+    )
+    assert no_ts_report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert "G12_APPROVAL_TRUST_STORE_REQUIRED" in no_ts_report.gates[GateId.G12].blocking_reasons
+    assert no_ts_report.g12_homologated is False
+    assert no_ts_report.frozen_allowed is False
+
+    # 3. Payload adulterado pós-assinatura (approved_for_freeze alterado de False para True)
+    signed_non_freeze = _valid_independent_g12_approval(
+        approved_for_freeze=False, signer=signers["approver"]
+    )
+    tampered_freeze = G12ApprovalRecord(
+        author_id=signed_non_freeze.author_id,
+        executor_id=signed_non_freeze.executor_id,
+        approver_id=signed_non_freeze.approver_id,
+        scope_statement=signed_non_freeze.scope_statement,
+        artifact_sha256=signed_non_freeze.artifact_sha256,
+        commit_sha=signed_non_freeze.commit_sha,
+        approved_for_freeze=True,
+        approver_role=signed_non_freeze.approver_role,
+        approver_public_key_hex=signed_non_freeze.approver_public_key_hex,
+        signature_hex=signed_non_freeze.signature_hex,
+        signature_domain=signed_non_freeze.signature_domain,
+    )
+    tampered_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=g9_signed,
+        g12_approval=tampered_freeze,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert tampered_report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert "G12_APPROVAL_SIGNATURE_INVALID" in tampered_report.gates[GateId.G12].blocking_reasons
+    assert tampered_report.g12_homologated is False
+    assert tampered_report.frozen_allowed is False
+
+    # 4. Assinatura forjada por chave não registrada no trust_store
+    rogue_signer = PrincipalSigner.generate(signers["approver"].principal_id, "recovery_approver")
+    forged_approval = _valid_independent_g12_approval(approved_for_freeze=True, signer=rogue_signer)
+    forged_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=g9_signed,
+        g12_approval=forged_approval,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert forged_report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert "G12_APPROVAL_SIGNATURE_INVALID" in forged_report.gates[GateId.G12].blocking_reasons
+    assert forged_report.frozen_allowed is False
+
+    # 5. Papel não autorizado (observer) tentando assinar aprovação G12
+    unauthorized_approval = _valid_independent_g12_approval(
+        approved_for_freeze=True, signer=signers["observer"]
+    )
+    unauth_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=g9_signed,
+        g12_approval=unauthorized_approval,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert unauth_report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert "G12_APPROVAL_SIGNATURE_INVALID" in unauth_report.gates[GateId.G12].blocking_reasons
+    assert unauth_report.frozen_allowed is False
+
+    # 6. Divergência de expected_commit_sha
+    commit_mismatch_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=g9_signed,
+        g12_approval=valid_signed,
+        trust_store=ts,
+        expected_commit_sha="deadbeef1234567890abcdef1234567890abcdef",
+    )
+    assert commit_mismatch_report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert (
+        "G12_APPROVAL_SIGNATURE_INVALID"
+        in commit_mismatch_report.gates[GateId.G12].blocking_reasons
+    )
+    assert commit_mismatch_report.frozen_allowed is False
+
+    # 7. Verificação positiva com assinatura Ed25519 válida e principal ativo -> FROZEN permitido
+    verified = verify_g12_approval(valid_signed, ts, expected_commit_sha=_COMMIT_SHA)
+    assert verified == valid_signed
+    ok_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=g9_signed,
+        g12_approval=valid_signed,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert ok_report.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
+    assert ok_report.g12_homologated is True
+    assert ok_report.frozen_allowed is True
+    assert ok_report.readiness_status is ReleaseReadinessStatus.FROZEN
+    assert ok_report.agi_status == AGI_STATUS_NOT_DEMONSTRATED
+
+    # 8. Principal revogado no trust_store -> rejeitado fail-closed
+    ts.revoke_principal(signers["approver"].principal_id)
+    revoked_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=g9_signed,
+        g12_approval=valid_signed,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert revoked_report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert "G12_APPROVAL_SIGNATURE_INVALID" in revoked_report.gates[GateId.G12].blocking_reasons
+    assert revoked_report.g12_homologated is False
+    assert revoked_report.frozen_allowed is False
+
+
+def test_g9_rejects_unsigned_platform_durability_evidence() -> None:
+    """Guardrail #1: G9 bloqueia plataforma obrigatória em TESTED_PASS sem atestação Ed25519 válida."""
+    signers, ts = _make_real_pki()
+    valid_g12 = _valid_independent_g12_approval(
+        approved_for_freeze=True, signer=signers["approver"]
+    )
+
+    # 1. Plataforma sem signed_attestation -> G9_PLATFORM_ATTESTATION_REQUIRED
+    missing_att_platforms = [
+        PlatformDurabilityEvidence(
+            platform_id="windows_ntfs",
+            state=ChecklistItemState.TESTED_PASS,
+            artifact_sha256=_sha("g9-windows_ntfs"),
+            commit_sha=_COMMIT_SHA,
+            verifier_id="runner-windows_ntfs",
+            signed_attestation=None,
+        ),
+        *(
+            _signed_g9_platform(plat, signer=signers["m4_gate"])
+            for plat in REQUIRED_G9_PLATFORMS
+            if plat != "windows_ntfs"
+        ),
+    ]
+    missing_att_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=missing_att_platforms,
+        g12_approval=valid_g12,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert missing_att_report.gates[GateId.G9].state is ChecklistItemState.BLOCKED
+    assert missing_att_report.g9_platform_matrix["windows_ntfs"] is ChecklistItemState.BLOCKED
+    assert (
+        "G9_PLATFORM_ATTESTATION_REQUIRED:windows_ntfs"
+        in missing_att_report.gates[GateId.G9].blocking_reasons
+    )
+    assert missing_att_report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert missing_att_report.g12_homologated is False
+    assert missing_att_report.frozen_allowed is False
+
+    # 2. Atestação com lock_probe_sha256 divergente de entry.artifact_sha256 -> G9_PLATFORM_ATTESTATION_INVALID
+    mismatched_att = sign_platform_attestation(
+        os_name="posix",
+        platform_info="Runner-linux_ext4",
+        commit_sha=_COMMIT_SHA,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=_sha("outro-artefato"),
+        signer=signers["m4_gate"],
+    )
+    sha_mismatch_platforms = [
+        PlatformDurabilityEvidence(
+            platform_id="linux_ext4",
+            state=ChecklistItemState.TESTED_PASS,
+            artifact_sha256=_sha("g9-linux_ext4"),
+            commit_sha=_COMMIT_SHA,
+            verifier_id="runner-linux_ext4",
+            signed_attestation=mismatched_att,
+        ),
+        *(
+            _signed_g9_platform(plat, signer=signers["m4_gate"])
+            for plat in REQUIRED_G9_PLATFORMS
+            if plat != "linux_ext4"
+        ),
+    ]
+    sha_mismatch_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=sha_mismatch_platforms,
+        g12_approval=valid_g12,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert sha_mismatch_report.gates[GateId.G9].state is ChecklistItemState.BLOCKED
+    assert (
+        "G9_PLATFORM_ATTESTATION_INVALID:linux_ext4"
+        in sha_mismatch_report.gates[GateId.G9].blocking_reasons
+    )
+    assert sha_mismatch_report.g12_homologated is False
+
+    # 3. Atestação assinada com passed=False -> bloqueada mesmo se entry.state=TESTED_PASS
+    failed_att_platforms = [
+        _signed_g9_platform(
+            "macos_apfs",
+            state=ChecklistItemState.TESTED_PASS,
+            signer=signers["m4_gate"],
+            passed=False,
+        ),
+        *(
+            _signed_g9_platform(plat, signer=signers["m4_gate"])
+            for plat in REQUIRED_G9_PLATFORMS
+            if plat != "macos_apfs"
+        ),
+    ]
+    failed_att_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=failed_att_platforms,
+        g12_approval=valid_g12,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert failed_att_report.gates[GateId.G9].state is ChecklistItemState.BLOCKED
+    assert (
+        "G9_PLATFORM_ATTESTATION_INVALID:macos_apfs"
+        in failed_att_report.gates[GateId.G9].blocking_reasons
+    )
+    assert failed_att_report.g12_homologated is False
+
+    # 4. Atestação assinada com chave não confiável (forjada) -> bloqueada
+    rogue_m4 = PrincipalSigner.generate(signers["m4_gate"].principal_id, "m4_gate")
+    forged_g9_platforms = [
+        _signed_g9_platform("linux_xfs", signer=rogue_m4),
+        *(
+            _signed_g9_platform(plat, signer=signers["m4_gate"])
+            for plat in REQUIRED_G9_PLATFORMS
+            if plat != "linux_xfs"
+        ),
+    ]
+    forged_g9_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=forged_g9_platforms,
+        g12_approval=valid_g12,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert forged_g9_report.gates[GateId.G9].state is ChecklistItemState.BLOCKED
+    assert (
+        "G9_PLATFORM_ATTESTATION_INVALID:linux_xfs"
+        in forged_g9_report.gates[GateId.G9].blocking_reasons
+    )
+    assert forged_g9_report.g12_homologated is False
+
+    # 5. Atestação POSIX aplicada indevidamente a windows_ntfs -> bloqueada por OS mismatch
+    wrong_os_att = sign_platform_attestation(
+        os_name="posix",
+        platform_info="Linux-forging-Windows",
+        commit_sha=_COMMIT_SHA,
+        executed=True,
+        passed=True,
+        lock_probe_sha256=_sha("g9-windows_ntfs"),
+        signer=signers["m4_gate"],
+    )
+    wrong_os_platforms = [
+        PlatformDurabilityEvidence(
+            platform_id="windows_ntfs",
+            state=ChecklistItemState.TESTED_PASS,
+            artifact_sha256=_sha("g9-windows_ntfs"),
+            commit_sha=_COMMIT_SHA,
+            verifier_id="runner-windows_ntfs",
+            signed_attestation=wrong_os_att,
+        ),
+        *(
+            _signed_g9_platform(plat, signer=signers["m4_gate"])
+            for plat in REQUIRED_G9_PLATFORMS
+            if plat != "windows_ntfs"
+        ),
+    ]
+    wrong_os_report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=wrong_os_platforms,
+        g12_approval=valid_g12,
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
+    )
+    assert wrong_os_report.gates[GateId.G9].state is ChecklistItemState.BLOCKED
+    assert (
+        "G9_PLATFORM_ATTESTATION_INVALID:windows_ntfs"
+        in wrong_os_report.gates[GateId.G9].blocking_reasons
+    )
+    assert wrong_os_report.g12_homologated is False

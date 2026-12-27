@@ -52,6 +52,7 @@ from .nca001_adapter import (
     NCA001AntiRollbackGateResult,
     NCA001LedgerAdapter,
     evaluate_platform_lock_matrix,
+    verify_platform_attestation,
 )
 
 # ---------------------------------------------------------------------------
@@ -82,6 +83,13 @@ G9_FILESYSTEM_TO_PLATFORM_ID: dict[str, str] = {
     "xfs": "linux_xfs",
     "apfs": "macos_apfs",
     "ntfs": "windows_ntfs",
+}
+
+_G9_PLATFORM_EXPECTED_OS: dict[str, Literal["posix", "nt"]] = {
+    "linux_ext4": "posix",
+    "linux_xfs": "posix",
+    "macos_apfs": "posix",
+    "windows_ntfs": "nt",
 }
 
 BLOCKED_EPHEMERAL_G9_FS_TYPES: frozenset[str] = frozenset(
@@ -1631,6 +1639,9 @@ def _aggregate_gate_evidence(
 def _evaluate_g9_platforms(
     g9_platforms: Sequence[PlatformDurabilityEvidence],
     g9_evidence: Sequence[EvidenceRecord],
+    *,
+    trust_store: AuthorityTrustStoreProtocol | None = None,
+    expected_commit_sha: str | None = None,
 ) -> tuple[
     dict[str, ChecklistItemState],
     dict[str, str],
@@ -1729,11 +1740,41 @@ def _evaluate_g9_platforms(
                     plat_block = True
                     for mf in missing_fields:
                         blocking_reasons.append(f"G9_PLATFORM_MISSING_FIELD:{req_plat}:{mf}")
+                elif entry.signed_attestation is None:
+                    plat_block = True
+                    blocking_reasons.append(f"G9_PLATFORM_ATTESTATION_REQUIRED:{req_plat}")
+                elif trust_store is None:
+                    plat_block = True
+                    blocking_reasons.append(f"G9_PLATFORM_ATTESTATION_INVALID:{req_plat}")
                 else:
-                    rank = _NON_FAILING_PRE_PASS_RANK[ChecklistItemState.TESTED_PASS]
-                    if rank > plat_rank:
-                        plat_rank = rank
-                        plat_best = ChecklistItemState.TESTED_PASS
+                    expected_os = _G9_PLATFORM_EXPECTED_OS[req_plat]
+                    resolved_commit = (
+                        expected_commit_sha if expected_commit_sha is not None else entry.commit_sha
+                    )
+                    try:
+                        verified_att = verify_platform_attestation(
+                            entry.signed_attestation,
+                            trust_store,
+                            expected_os_name=expected_os,
+                            expected_commit_sha=resolved_commit,
+                        )
+                    except (IntegrityError, AdjudicationError):
+                        plat_block = True
+                        blocking_reasons.append(f"G9_PLATFORM_ATTESTATION_INVALID:{req_plat}")
+                    else:
+                        if (
+                            not verified_att.executed
+                            or not verified_att.passed
+                            or verified_att.lock_probe_sha256 != entry.artifact_sha256
+                            or verified_att.commit_sha != entry.commit_sha
+                        ):
+                            plat_block = True
+                            blocking_reasons.append(f"G9_PLATFORM_ATTESTATION_INVALID:{req_plat}")
+                        else:
+                            rank = _NON_FAILING_PRE_PASS_RANK[ChecklistItemState.TESTED_PASS]
+                            if rank > plat_rank:
+                                plat_rank = rank
+                                plat_best = ChecklistItemState.TESTED_PASS
             else:
                 rank = _NON_FAILING_PRE_PASS_RANK.get(entry.state, 0)
                 if rank > plat_rank:
@@ -1761,7 +1802,12 @@ def _evaluate_g9_platforms(
     )
 
 
-def _validate_g12_approval(approval: G12ApprovalRecord | None) -> list[str]:
+def _validate_g12_approval(
+    approval: G12ApprovalRecord | None,
+    *,
+    trust_store: AuthorityTrustStoreProtocol | None = None,
+    expected_commit_sha: str | None = None,
+) -> list[str]:
     """Valida fail-closed o registro de aprovação independente do gate ``G12``."""
     if approval is None:
         return ["G12_INDEPENDENT_APPROVAL_REQUIRED"]
@@ -1792,6 +1838,34 @@ def _validate_g12_approval(approval: G12ApprovalRecord | None) -> list[str]:
         )
         if approver_norm == author_norm or approver_norm == executor_norm:
             reasons.append("G12_SELF_APPROVAL_FORBIDDEN")
+
+    has_sig_fields = (
+        _is_nonempty_str(approval.signature_hex)
+        and _is_nonempty_str(approval.approver_public_key_hex)
+        and _is_nonempty_str(approval.signature_domain)
+    )
+    if not has_sig_fields:
+        reasons.append("G12_APPROVAL_SIGNATURE_REQUIRED")
+    if trust_store is None:
+        reasons.append("G12_APPROVAL_TRUST_STORE_REQUIRED")
+
+    if has_sig_fields and trust_store is not None and not reasons:
+        try:
+            verify_g12_approval(
+                approval,
+                trust_store,
+                expected_commit_sha=expected_commit_sha,
+            )
+        except IntegrityError as exc:
+            err_msg = str(exc)
+            if err_msg == "G12_SELF_APPROVAL_FORBIDDEN":
+                reasons.append("G12_SELF_APPROVAL_FORBIDDEN")
+            elif err_msg == "G12_APPROVAL_SIGNATURE_REQUIRED":
+                reasons.append("G12_APPROVAL_SIGNATURE_REQUIRED")
+            elif err_msg == "G12_APPROVAL_TRUST_STORE_REQUIRED":
+                reasons.append("G12_APPROVAL_TRUST_STORE_REQUIRED")
+            else:
+                reasons.append("G12_APPROVAL_SIGNATURE_INVALID")
 
     return reasons
 
@@ -1989,7 +2063,12 @@ def evaluate_homologation_matrix(
     all_blocking_reasons: list[str] = []
 
     g9_matrix, network_fs_status, g9_plat_reasons, g9_plat_fail, g9_plat_block, g9_plat_shas = (
-        _evaluate_g9_platforms(g9_platforms, evidence_by_gate[GateId.G9])
+        _evaluate_g9_platforms(
+            g9_platforms,
+            evidence_by_gate[GateId.G9],
+            trust_store=trust_store,
+            expected_commit_sha=expected_commit_sha,
+        )
     )
 
     for gid in PREREQUISITE_GATE_IDS:
@@ -2125,7 +2204,11 @@ def evaluate_homologation_matrix(
             + ",".join(gid.value for gid in non_passing_prereqs)
         )
 
-    approval_reasons = _validate_g12_approval(g12_approval)
+    approval_reasons = _validate_g12_approval(
+        g12_approval,
+        trust_store=trust_store,
+        expected_commit_sha=expected_commit_sha,
+    )
     g12_reasons.extend(approval_reasons)
 
     g12_has_evidence_fail = g12_base_state is ChecklistItemState.TESTED_FAIL

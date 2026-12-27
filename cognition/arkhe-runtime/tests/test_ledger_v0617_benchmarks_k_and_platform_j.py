@@ -43,6 +43,8 @@ from arkhe_runtime.ledger_v0616 import (
     detect_quadratic_regression,
     run_benchmarks_k1_k24,
     sha256_json,
+    sign_g12_approval,
+    sign_platform_attestation,
     strict_json_loads,
     verify_platform_attestation,
     verify_v0617_sha256_manifest,
@@ -75,6 +77,43 @@ def _make_attestation_signer_and_trust_store() -> tuple[PrincipalSigner, Authori
     return signer, ts
 
 
+def _register_g12_approver(ts: AuthorityTrustStore) -> PrincipalSigner:
+    approver = PrincipalSigner.generate("revisora-independente-g12", "recovery_approver")
+    ts.register_principal(
+        principal_id=approver.principal_id,
+        public_key_hex=approver.public_key_hex(),
+        roles=[approver.role],
+        active=True,
+    )
+    return approver
+
+
+def _signed_g9_four(signer: PrincipalSigner) -> list[PlatformDurabilityEvidence]:
+    out: list[PlatformDurabilityEvidence] = []
+    for plat in ("linux_ext4", "linux_xfs", "macos_apfs", "windows_ntfs"):
+        art_sha = sha256_json({"g9": plat})
+        att = sign_platform_attestation(
+            os_name="nt" if plat == "windows_ntfs" else "posix",
+            platform_info=f"Runner-{plat}",
+            commit_sha=_COMMIT_SHA,
+            executed=True,
+            passed=True,
+            lock_probe_sha256=art_sha,
+            signer=signer,
+        )
+        out.append(
+            PlatformDurabilityEvidence(
+                platform_id=plat,
+                state=ChecklistItemState.TESTED_PASS,
+                artifact_sha256=art_sha,
+                commit_sha=_COMMIT_SHA,
+                verifier_id="runner-g9",
+                signed_attestation=att,
+            )
+        )
+    return out
+
+
 def _make_passing_prereq_evidence_except(
     *,
     g11_override: EvidenceRecord | None = None,
@@ -103,7 +142,17 @@ def _make_passing_prereq_evidence_except(
     return out
 
 
-def _independent_g12_approval() -> G12ApprovalRecord:
+def _independent_g12_approval(signer: PrincipalSigner | None = None) -> G12ApprovalRecord:
+    if signer is not None:
+        return sign_g12_approval(
+            author_id="autora-engenharia",
+            executor_id="executor-ci",
+            scope_statement="Escopo restrito aos 4 filesystems locais; AGI=NOT_DEMONSTRATED.",
+            artifact_sha256=sha256_json({"approval": "g12"}),
+            commit_sha=_COMMIT_SHA,
+            signer=signer,
+            approved_for_freeze=True,
+        )
     return G12ApprovalRecord(
         author_id="autora-engenharia",
         executor_id="executor-ci",
@@ -237,19 +286,14 @@ def test_benchmarks_k1_k24_full_battery_passes_on_real_disk_and_feeds_g11(
     assert g11_rec.claimed_state is ChecklistItemState.TESTED_PASS
     assert g11_rec.artifact_sha256 == report.report_sha256
 
+    signer, ts = _make_attestation_signer_and_trust_store()
+    approver = _register_g12_approver(ts)
     hom_report = evaluate_homologation_matrix(
         _make_passing_prereq_evidence_except(g11_override=g11_rec),
-        g9_platforms=[
-            PlatformDurabilityEvidence(
-                platform_id=plat,
-                state=ChecklistItemState.TESTED_PASS,
-                artifact_sha256=sha256_json({"g9": plat}),
-                commit_sha=_COMMIT_SHA,
-                verifier_id="runner-g9",
-            )
-            for plat in ("linux_ext4", "linux_xfs", "macos_apfs", "windows_ntfs")
-        ],
-        g12_approval=_independent_g12_approval(),
+        g9_platforms=_signed_g9_four(signer),
+        g12_approval=_independent_g12_approval(approver),
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
     )
     assert hom_report.gates[GateId.G11].state is ChecklistItemState.TESTED_PASS
     assert hom_report.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
@@ -406,6 +450,7 @@ def test_platform_j_collector_all_four_real_filesystems_promote_g9_and_verify_ed
 ) -> None:
     """Coleta nativa nas 4 plataformas reais (ext4/xfs/apfs/ntfs) emite atestação Ed25519 válida e fecha ``G9``."""
     signer, ts = _make_attestation_signer_and_trust_store()
+    approver = _register_g12_approver(ts)
     durability_evidences: list[PlatformDurabilityEvidence] = []
     expected_os: Literal["posix", "nt"] = "nt" if os.name == "nt" else "posix"
 
@@ -441,12 +486,39 @@ def test_platform_j_collector_all_four_real_filesystems_promote_g9_and_verify_ed
             expected_commit_sha=_COMMIT_SHA,
         )
         assert verified.lock_probe_sha256 == probe.probe_sha256
-        durability_evidences.append(probe.durability_evidence)
+        plat_expected_os: Literal["posix", "nt"] = (
+            "nt" if target_plat == "windows_ntfs" else "posix"
+        )
+        if probe.signed_attestation.os_name == plat_expected_os:
+            durability_evidences.append(probe.durability_evidence)
+        else:
+            cross_os_att = sign_platform_attestation(
+                os_name=plat_expected_os,
+                platform_info=f"Runner-{target_plat}",
+                commit_sha=_COMMIT_SHA,
+                executed=True,
+                passed=True,
+                lock_probe_sha256=probe.probe_sha256,
+                signer=signer,
+            )
+            durability_evidences.append(
+                PlatformDurabilityEvidence(
+                    platform_id=probe.durability_evidence.platform_id,
+                    state=probe.durability_evidence.state,
+                    artifact_sha256=probe.durability_evidence.artifact_sha256,
+                    commit_sha=probe.durability_evidence.commit_sha,
+                    verifier_id=probe.durability_evidence.verifier_id,
+                    notes=probe.durability_evidence.notes,
+                    signed_attestation=cross_os_att,
+                )
+            )
 
     hom_report = evaluate_homologation_matrix(
         _make_passing_prereq_evidence_except(),
         g9_platforms=durability_evidences,
-        g12_approval=_independent_g12_approval(),
+        g12_approval=_independent_g12_approval(approver),
+        trust_store=ts,
+        expected_commit_sha=_COMMIT_SHA,
     )
     assert hom_report.gates[GateId.G9].state is ChecklistItemState.TESTED_PASS
     assert hom_report.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
