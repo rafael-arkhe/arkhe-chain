@@ -41,6 +41,7 @@ pub struct ClaimData {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NcmLevel {
     pub level: u8,
     pub claims: Vec<ClaimData>,
@@ -48,6 +49,7 @@ pub struct NcmLevel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NcmOutput {
     pub levels: Vec<NcmLevel>,
 }
