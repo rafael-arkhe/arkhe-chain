@@ -1257,39 +1257,92 @@ class ConnectorBlueprintsGuardTests(unittest.TestCase):
             )
 
 
-PR_TEMPLATE_DECISION_SECTION = "## Checagem Decisória (Reversibilidade & Anti-Viés)"
-PR_TEMPLATE_REQUIRED_DECISION_ITEMS = (
-    "Classificação de porta (`2-way` vs `1-way`)",
-    "*Steelman* da alternativa descartada (anti-viés de confirmação)",
-    "Pre-mortem e efeito de 2ª ordem",
-    "rollback",
+PR_TEMPLATE_DECISION_BLOCK_START = "<!-- BEGIN: arkhe-decision-block -->"
+PR_TEMPLATE_DECISION_BLOCK_END = "<!-- END: arkhe-decision-block -->"
+PR_TEMPLATE_DECISION_SECTION = "## Bloco Decisório (Reversibilidade e Anti-Viés)"
+PR_TEMPLATE_DECISION_HEADING_RE = re.compile(
+    r"^##\s+(?:Bloco Decisório|Checagem Decisória)\b.*$",
+    flags=re.MULTILINE,
+)
+PR_TEMPLATE_REQUIRED_DECISION_ELEMENTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("reversibilidade", ("reversibilidade",)),
+    ("plano de rollback / reversão", ("rollback", "reversão", "reversao")),
+    ("anti-viés", ("anti-viés", "anti-vies")),
+    ("alternativas consideradas", ("alternativas",)),
+    ("pré-morte (pre-mortem)", ("pré-morte", "pre-mortem", "pre-morte")),
+    (
+        "critério de falha (fail-closed)",
+        ("fail-closed", "critério de falha", "criterio de falha"),
+    ),
+    ("raio de impacto (blast radius)", ("raio de impacto", "blast radius")),
+    (
+        "evidência falsificável / teste consumidor",
+        ("evidência falsificável", "evidencia falsificavel", "teste consumidor"),
+    ),
 )
 
 
 def _find_missing_pr_template_decision_checks(content: str) -> list[str]:
-    """Valida a presença da seção de checagem decisória e dos 3 itens de reversibilidade e anti-viés."""
-    if PR_TEMPLATE_DECISION_SECTION not in content:
-        return [f"missing section '{PR_TEMPLATE_DECISION_SECTION}'"]
-    _, after_heading = content.split(PR_TEMPLATE_DECISION_SECTION, 1)
-    next_heading = re.search(r"^##\s+", after_heading, flags=re.MULTILINE)
-    section_body = after_heading[: next_heading.start()] if next_heading else after_heading
-    checkbox_lines = [
-        line.strip() for line in section_body.splitlines() if line.strip().startswith("- [ ]")
-    ]
+    """Valida o bloco decisório canônico delimitado por BEGIN/END, seus 8 elementos e ausência de duplicatas."""
     errors: list[str] = []
-    if len(checkbox_lines) < 3:
+
+    decision_headings = PR_TEMPLATE_DECISION_HEADING_RE.findall(content)
+    if len(decision_headings) > 1:
         errors.append(
-            f"expected at least 3 checklist items ('- [ ]') in '{PR_TEMPLATE_DECISION_SECTION}', found {len(checkbox_lines)}"
+            f"duplicate decision section headings ({len(decision_headings)}): {decision_headings}"
         )
-    for item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS:
-        if not any(item in line for line in checkbox_lines):
-            errors.append(f"missing decision check item '{item}'")
+    if any("Checagem Decisória" in heading for heading in decision_headings):
+        errors.append(
+            "legacy decision heading '## Checagem Decisória' must be replaced by canonical block"
+        )
+
+    start_count = content.count(PR_TEMPLATE_DECISION_BLOCK_START)
+    end_count = content.count(PR_TEMPLATE_DECISION_BLOCK_END)
+    if start_count == 0:
+        errors.append(f"missing marker '{PR_TEMPLATE_DECISION_BLOCK_START}'")
+    elif start_count > 1:
+        errors.append(f"duplicate marker '{PR_TEMPLATE_DECISION_BLOCK_START}' ({start_count})")
+    if end_count == 0:
+        errors.append(f"missing marker '{PR_TEMPLATE_DECISION_BLOCK_END}'")
+    elif end_count > 1:
+        errors.append(f"duplicate marker '{PR_TEMPLATE_DECISION_BLOCK_END}' ({end_count})")
+    if start_count != 1 or end_count != 1:
+        return errors
+
+    start_idx = content.find(PR_TEMPLATE_DECISION_BLOCK_START)
+    end_idx = content.find(PR_TEMPLATE_DECISION_BLOCK_END)
+    if end_idx <= start_idx:
+        errors.append(
+            f"markers out of order ('{PR_TEMPLATE_DECISION_BLOCK_END}' before '{PR_TEMPLATE_DECISION_BLOCK_START}')"
+        )
+        return errors
+
+    block_body = content[start_idx + len(PR_TEMPLATE_DECISION_BLOCK_START) : end_idx].strip()
+    if not block_body:
+        errors.append("empty canonical decision block")
+        return errors
+
+    if PR_TEMPLATE_DECISION_SECTION not in block_body:
+        errors.append(f"missing section '{PR_TEMPLATE_DECISION_SECTION}' inside canonical block")
+
+    checkbox_lines = [
+        line.strip() for line in block_body.splitlines() if line.strip().startswith("- [ ]")
+    ]
+    if not any("2-way" in line for line in checkbox_lines):
+        errors.append("missing '2-way' reversibility checkbox ('- [ ]') in canonical block")
+    if not any("1-way" in line for line in checkbox_lines):
+        errors.append("missing '1-way' reversibility checkbox ('- [ ]') in canonical block")
+
+    normalized_block = block_body.lower()
+    for label, keywords in PR_TEMPLATE_REQUIRED_DECISION_ELEMENTS:
+        if not any(kw in normalized_block for kw in keywords):
+            errors.append(f"missing decision element '{label}'")
     return errors
 
 
 class PrTemplateDecisionChecksTests(unittest.TestCase):
     def test_pr_template_includes_reversibility_and_antibias_checks(self):
-        """Garante que .github/PULL_REQUEST_TEMPLATE.md mantém a seção de reversibilidade e anti-viés (fail-closed)."""
+        """Garante que .github/PULL_REQUEST_TEMPLATE.md mantém o bloco decisório canônico sem duplicatas (fail-closed)."""
         template_path = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
         self.assertTrue(
             template_path.is_file(),
@@ -1299,24 +1352,55 @@ class PrTemplateDecisionChecksTests(unittest.TestCase):
         self.assertEqual(
             _find_missing_pr_template_decision_checks(content),
             [],
-            msg=".github/PULL_REQUEST_TEMPLATE.md deve manter o bloco de reversibilidade e anti-viés",
+            msg=".github/PULL_REQUEST_TEMPLATE.md deve manter o bloco decisório canônico com marcadores BEGIN/END e sem duplicatas",
         )
 
-        # Controle negativo fail-closed: remover a seção ou qualquer item obrigatório deve falhar imediatamente.
-        without_section = content.replace(PR_TEMPLATE_DECISION_SECTION, "## Outra Seção")
-        self.assertTrue(
-            any(
-                PR_TEMPLATE_DECISION_SECTION in err
-                for err in _find_missing_pr_template_decision_checks(without_section)
-            ),
-            msg="remoção da seção de checagem decisória deve falhar fechado",
-        )
-        for required_item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS:
-            mutated = content.replace(required_item, "item-removido")
-            errors = _find_missing_pr_template_decision_checks(mutated)
+        # Controle negativo fail-closed: remover marcadores BEGIN/END ou invertê-los deve falhar imediatamente.
+        for marker in (PR_TEMPLATE_DECISION_BLOCK_START, PR_TEMPLATE_DECISION_BLOCK_END):
+            without_marker = content.replace(marker, "")
+            marker_errors = _find_missing_pr_template_decision_checks(without_marker)
             self.assertTrue(
-                any(required_item in err for err in errors),
-                msg=f"remoção do item '{required_item}' deve falhar fechado, obtido: {errors}",
+                any(marker in err for err in marker_errors),
+                msg=f"remoção do marcador '{marker}' deve falhar fechado, obtido: {marker_errors}",
+            )
+
+        inverted = (
+            content.replace(PR_TEMPLATE_DECISION_BLOCK_START, "__TMP_END__")
+            .replace(PR_TEMPLATE_DECISION_BLOCK_END, PR_TEMPLATE_DECISION_BLOCK_START)
+            .replace("__TMP_END__", PR_TEMPLATE_DECISION_BLOCK_END)
+        )
+        inverted_errors = _find_missing_pr_template_decision_checks(inverted)
+        self.assertTrue(
+            any("markers out of order" in err for err in inverted_errors),
+            msg=f"marcadores invertidos devem falhar fechado, obtido: {inverted_errors}",
+        )
+
+        # Controle negativo fail-closed: cabeçalho decisório duplicado ou seção legada residual deve falhar imediatamente.
+        duplicated = content + f"\n{PR_TEMPLATE_DECISION_SECTION}\n\n- [ ] Duplicado\n"
+        dup_errors = _find_missing_pr_template_decision_checks(duplicated)
+        self.assertTrue(
+            any("duplicate decision section headings" in err for err in dup_errors),
+            msg=f"cabeçalho decisório duplicado deve falhar fechado, obtido: {dup_errors}",
+        )
+
+        with_legacy = (
+            content + "\n## Checagem Decisória (Reversibilidade & Anti-Viés)\n\n- [ ] Legado\n"
+        )
+        legacy_errors = _find_missing_pr_template_decision_checks(with_legacy)
+        self.assertTrue(
+            any("duplicate decision section headings" in err for err in legacy_errors),
+            msg=f"seção decisória legada duplicada deve falhar fechado, obtido: {legacy_errors}",
+        )
+
+        # Controle negativo fail-closed: remover qualquer um dos 8 elementos obrigatórios deve falhar imediatamente.
+        for label, keywords in PR_TEMPLATE_REQUIRED_DECISION_ELEMENTS:
+            mutated = content
+            for kw in keywords:
+                mutated = re.sub(re.escape(kw), "termo-removido", mutated, flags=re.IGNORECASE)
+            elem_errors = _find_missing_pr_template_decision_checks(mutated)
+            self.assertTrue(
+                any(label in err for err in elem_errors),
+                msg=f"remoção do elemento '{label}' deve falhar fechado, obtido: {elem_errors}",
             )
 
 
