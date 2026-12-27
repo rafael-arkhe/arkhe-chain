@@ -257,6 +257,9 @@ int main(int argc, char** argv) {
   std::printf(
       "{\n"
       "  \"schema\": \"arkhe-gpu-kernel-parity/v1\",\n"
+      "  \"authority\": false,\n"
+      "  \"capability_demonstrated\": false,\n"
+      "  \"agi_established\": false,\n"
       "  \"backend\": \"cuda\",\n"
       "  \"reference_backend\": \"cpu-ref\",\n"
       "  \"M\": %d,\n"
