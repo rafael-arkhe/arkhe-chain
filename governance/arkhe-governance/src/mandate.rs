@@ -20,6 +20,8 @@
 //! Money is in minor units as integers. There are no floats here, for the same
 //! reason the AID payload has none: two readers must agree on the number.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 pub const CONSTITUTION_SCHEMA: &str = "arkhe.governance.constitution/1";
@@ -67,6 +69,8 @@ pub struct Mandate {
     pub purpose: String,
     pub effects: Vec<String>,
     pub ceilings: Ceilings,
+    /// Jurisdições em que esta delegação está autorizada a atuar (ISO-3166-1 alpha-2 em caixa alta).
+    pub jurisdictions: Vec<String>,
     /// Who answers for this delegation. A name, not a key.
     pub responsible: String,
 }
@@ -99,10 +103,12 @@ pub enum MandateError {
     WindowTooLong { maximum: i64, requested: i64 },
     /// `issued_at > expires_at`.
     MalformedWindow,
-    /// Constituição sem nenhuma jurisdição declarada não autoriza operação.
+    /// Lista de jurisdições vazia (invariante fail-closed exige ao menos uma jurisdição válida).
     EmptyJurisdictions,
-    /// Código de jurisdição inválido (esperado ISO-3166-1 alpha-2 em maiúsculas).
+    /// Código de jurisdição inválido ou duplicado (esperado ISO-3166-1 alpha-2 em caixa alta, ex.: `BR`, `US`, `EU`).
     InvalidJurisdiction(String),
+    /// Jurisdição solicitada não permitida pela Constituição ou pelo mandato-pai.
+    JurisdictionNotPermitted(String),
 }
 
 impl Constitution {
@@ -135,23 +141,6 @@ impl Constitution {
     }
 }
 
-/// Valida que a lista de jurisdições não é vazia e contém apenas códigos ISO-3166-1 alpha-2 maiúsculos.
-pub(crate) fn validate_jurisdictions(jurisdictions: &[String]) -> Result<(), MandateError> {
-    if jurisdictions.is_empty() {
-        return Err(MandateError::EmptyJurisdictions);
-    }
-    for code in jurisdictions {
-        if !is_iso3166_1_alpha2(code) {
-            return Err(MandateError::InvalidJurisdiction(code.clone()));
-        }
-    }
-    Ok(())
-}
-
-fn is_iso3166_1_alpha2(code: &str) -> bool {
-    code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase())
-}
-
 /// A mandate issued directly under the constitution.
 pub fn mandate_within_constitution(
     constitution: &Constitution,
@@ -182,8 +171,10 @@ pub fn mandate_within_constitution(
     contains(
         &constitution.effects,
         &constitution.ceilings,
+        &constitution.jurisdictions,
         &mandate.effects,
         &mandate.ceilings,
+        &mandate.jurisdictions,
     )?;
     check_window(constitution.max_mandate_seconds, issued_at, expires_at)
 }
@@ -202,6 +193,7 @@ pub fn mandate_within_mandate(
     constitution.validate()?;
     check_mandate_schema(parent)?;
     check_mandate_schema(child)?;
+    validate_jurisdictions(&parent.jurisdictions)?;
     if child.constitution_digest != constitution_digest {
         return Err(MandateError::ConstitutionMismatch {
             expected: constitution_digest.to_owned(),
@@ -222,10 +214,30 @@ pub fn mandate_within_mandate(
     contains(
         &parent.effects,
         &parent.ceilings,
+        &parent.jurisdictions,
         &child.effects,
         &child.ceilings,
+        &child.jurisdictions,
     )?;
     check_window(constitution.max_mandate_seconds, issued_at, expires_at)
+}
+
+/// Valida que a lista de jurisdições não é vazia, não possui duplicatas e contém apenas
+/// códigos ISO-3166-1 alpha-2 em caixa alta (ex.: `BR`, `US`, `EU`).
+pub(crate) fn validate_jurisdictions(jurisdictions: &[String]) -> Result<(), MandateError> {
+    if jurisdictions.is_empty() {
+        return Err(MandateError::EmptyJurisdictions);
+    }
+    let mut seen = HashSet::with_capacity(jurisdictions.len());
+    for code in jurisdictions {
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(MandateError::InvalidJurisdiction(code.clone()));
+        }
+        if !seen.insert(code.as_str()) {
+            return Err(MandateError::InvalidJurisdiction(code.clone()));
+        }
+    }
+    Ok(())
 }
 
 fn check_mandate_schema(mandate: &Mandate) -> Result<(), MandateError> {
@@ -239,12 +251,15 @@ fn check_mandate_schema(mandate: &Mandate) -> Result<(), MandateError> {
 }
 
 /// The child's scope is inside the parent's: every effect permitted, no ceiling
-/// raised, the same currency, and at least one effect.
+/// raised, the same currency, at least one effect, and valid jurisdictions within
+/// the parent's authorized set.
 fn contains(
     parent_effects: &[String],
     parent_ceilings: &Ceilings,
+    parent_jurisdictions: &[String],
     child_effects: &[String],
     child_ceilings: &Ceilings,
+    child_jurisdictions: &[String],
 ) -> Result<(), MandateError> {
     if child_effects.is_empty() {
         return Err(MandateError::EmptyScope);
@@ -252,6 +267,15 @@ fn contains(
     for effect in child_effects {
         if !parent_effects.iter().any(|permitted| permitted == effect) {
             return Err(MandateError::EffectNotPermitted(effect.clone()));
+        }
+    }
+    validate_jurisdictions(child_jurisdictions)?;
+    for jurisdiction in child_jurisdictions {
+        if !parent_jurisdictions
+            .iter()
+            .any(|permitted| permitted == jurisdiction)
+        {
+            return Err(MandateError::JurisdictionNotPermitted(jurisdiction.clone()));
         }
     }
     if parent_ceilings.currency != child_ceilings.currency {
