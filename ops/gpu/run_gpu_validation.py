@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+TRITON_MATMUL_PATH = Path(__file__).resolve().parent / "kernels" / "triton_matmul.py"
 ALLOWED_MODES = ("dry-run", "probe", "run", "profile")
 REQUIRED_MANIFEST_KEYS = (
     "schema",
@@ -109,6 +110,50 @@ DEFAULT_PROFILE_CMD: tuple[str, ...] = (
     "import torch; x = torch.randn((1024, 1024), device='cuda'); _ = x @ x; torch.cuda.synchronize()",
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+KERNEL_PARITY_SCHEMA = "arkhe-gpu-kernel-parity/v1"
+KERNEL_PARITY_STATUSES = frozenset(
+    (
+        "PARITY_PASSED",
+        "PARITY_FAILED",
+        "SKIPPED_NO_CUDA",
+        "SKIPPED_NO_TRITON",
+    )
+)
+REQUIRED_KERNEL_PARITY_KEYS = (
+    "schema",
+    "authority",
+    "capability_demonstrated",
+    "agi_established",
+    "kernel_name",
+    "backend",
+    "status",
+    "dtype",
+    "atol",
+    "rtol",
+    "shapes",
+    "autotune_configs",
+    "reason",
+)
+ALLOWED_KERNEL_PARITY_KEYS = frozenset(
+    (
+        *REQUIRED_KERNEL_PARITY_KEYS,
+        "selected_config",
+        "device_name",
+        "triton_version",
+        "torch_version",
+    )
+)
+REQUIRED_KERNEL_SHAPE_KEYS = frozenset(("m", "n", "k", "max_abs_err", "max_rel_err", "passed"))
+REQUIRED_AUTOTUNE_CONFIG_KEYS = frozenset(
+    (
+        "BLOCK_SIZE_M",
+        "BLOCK_SIZE_N",
+        "BLOCK_SIZE_K",
+        "GROUP_SIZE_M",
+        "num_stages",
+        "num_warps",
+    )
+)
 
 
 class ValidationError(RuntimeError):
@@ -200,6 +245,100 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
     if ep.get("agi_established") is not False:
         raise ValidationError("epistemic_limits.agi_established deve ser false neste runner")
     return data
+
+
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _is_non_negative_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0.0
+    )
+
+
+def validate_kernel_parity_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Valida de forma fail-closed um relatorio no contrato arkhe-gpu-kernel-parity/v1."""
+    if not isinstance(report, dict):
+        raise ValidationError("relatorio de paridade de kernel deve ser um objeto JSON")
+    unknown = sorted(set(report) - ALLOWED_KERNEL_PARITY_KEYS)
+    if unknown:
+        raise ValidationError(f"campos desconhecidos em kernel-parity: {unknown}")
+    missing = [k for k in REQUIRED_KERNEL_PARITY_KEYS if k not in report]
+    if missing:
+        raise ValidationError(f"campos obrigatorios ausentes em kernel-parity: {missing}")
+    if report["schema"] != KERNEL_PARITY_SCHEMA:
+        raise ValidationError(f"schema de paridade nao suportado: {report['schema']!r}")
+    for flag in ("authority", "capability_demonstrated", "agi_established"):
+        if report[flag] is not False:
+            raise ValidationError(f"kernel-parity.{flag} deve ser false")
+    for text_field in ("kernel_name", "backend", "dtype", "reason"):
+        val = report[text_field]
+        if not isinstance(val, str) or not val.strip():
+            raise ValidationError(f"kernel-parity.{text_field} deve ser string nao vazia")
+    status = report["status"]
+    if status not in KERNEL_PARITY_STATUSES:
+        raise ValidationError(f"status de paridade invalido: {status!r}")
+    if not _is_non_negative_finite_number(report["atol"]):
+        raise ValidationError("kernel-parity.atol deve ser numero finito nao negativo")
+    if not _is_non_negative_finite_number(report["rtol"]):
+        raise ValidationError("kernel-parity.rtol deve ser numero finito nao negativo")
+
+    autotune_configs = report["autotune_configs"]
+    if not isinstance(autotune_configs, list) or not autotune_configs:
+        raise ValidationError("kernel-parity.autotune_configs deve ser lista nao vazia")
+    seen_configs: set[tuple[int, ...]] = set()
+    for idx, cfg in enumerate(autotune_configs):
+        if not isinstance(cfg, dict):
+            raise ValidationError(f"autotune_configs[{idx}] deve ser objeto JSON")
+        if set(cfg) != REQUIRED_AUTOTUNE_CONFIG_KEYS:
+            raise ValidationError(f"chaves invalidas em autotune_configs[{idx}]: {sorted(cfg)}")
+        for key in REQUIRED_AUTOTUNE_CONFIG_KEYS:
+            if not _is_positive_int(cfg[key]):
+                raise ValidationError(f"autotune_configs[{idx}].{key} deve ser inteiro positivo")
+        sig = tuple(cfg[k] for k in sorted(REQUIRED_AUTOTUNE_CONFIG_KEYS))
+        if sig in seen_configs:
+            raise ValidationError(f"configuracao de autotune duplicada no indice {idx}")
+        seen_configs.add(sig)
+
+    shapes = report["shapes"]
+    if not isinstance(shapes, list):
+        raise ValidationError("kernel-parity.shapes deve ser uma lista")
+    for idx, entry in enumerate(shapes):
+        if not isinstance(entry, dict):
+            raise ValidationError(f"shapes[{idx}] deve ser objeto JSON")
+        if set(entry) != REQUIRED_KERNEL_SHAPE_KEYS:
+            raise ValidationError(f"chaves invalidas em shapes[{idx}]: {sorted(entry)}")
+        for dim in ("m", "n", "k"):
+            if not _is_positive_int(entry[dim]):
+                raise ValidationError(f"shapes[{idx}].{dim} deve ser inteiro positivo")
+        if not isinstance(entry["passed"], bool):
+            raise ValidationError(f"shapes[{idx}].passed deve ser booleano")
+        for err_key in ("max_abs_err", "max_rel_err"):
+            err_val = entry[err_key]
+            if err_val is not None and not _is_non_negative_finite_number(err_val):
+                raise ValidationError(
+                    f"shapes[{idx}].{err_key} deve ser finito nao negativo ou null"
+                )
+
+    if status == "PARITY_PASSED":
+        if not shapes:
+            raise ValidationError("PARITY_PASSED exige ao menos uma forma validada")
+        for idx, entry in enumerate(shapes):
+            if entry["passed"] is not True:
+                raise ValidationError(f"PARITY_PASSED inconsistente com shapes[{idx}].passed=false")
+            if entry["max_abs_err"] is None or entry["max_rel_err"] is None:
+                raise ValidationError(f"PARITY_PASSED exige erros numericos em shapes[{idx}]")
+    elif status == "PARITY_FAILED":
+        if not shapes or all(entry["passed"] is True for entry in shapes):
+            raise ValidationError("PARITY_FAILED exige ao menos uma forma com passed=false")
+    else:
+        if any(entry["passed"] is True for entry in shapes):
+            raise ValidationError(f"{status} nao pode reportar shapes com passed=true")
+    return report
 
 
 def probe_gpu() -> dict[str, Any]:
@@ -460,6 +599,35 @@ def write_manifest_sha256(output_dir: Path, names: list[str]) -> Path:
     return manifest_file
 
 
+def load_triton_matmul_module() -> Any:
+    """Carrega ops/gpu/kernels/triton_matmul.py de forma fail-closed."""
+    if not TRITON_MATMUL_PATH.is_file():
+        raise ValidationError(
+            f"FAIL_CLOSED: modulo Triton matmul nao encontrado: {TRITON_MATMUL_PATH}"
+        )
+    spec = importlib.util.spec_from_file_location("arkhe_triton_matmul", TRITON_MATMUL_PATH)
+    if spec is None or spec.loader is None:
+        raise ValidationError(
+            f"FAIL_CLOSED: nao foi possivel carregar especificacao do modulo: {TRITON_MATMUL_PATH}"
+        )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["arkhe_triton_matmul"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_triton_matmul_parity(*, require_gpu: bool = False, seed: int = 42) -> dict[str, Any]:
+    """Executa e valida o contrato arkhe-gpu-kernel-parity/v1 para triton_matmul."""
+    module = load_triton_matmul_module()
+    if not hasattr(module, "run_parity_check"):
+        raise ValidationError("FAIL_CLOSED: modulo Triton matmul sem run_parity_check")
+    try:
+        report = module.run_parity_check(seed=seed, require_gpu=require_gpu)
+    except (RuntimeError, ValueError) as exc:
+        raise ValidationError(str(exc)) from exc
+    return validate_kernel_parity_report(report)
+
+
 def _parse_numeric_str(raw: str) -> float | None:
     cleaned = raw.strip().replace(",", "").replace("%", "")
     if not cleaned:
@@ -662,6 +830,7 @@ def execute(
     manifest_path: Path | None,
     model_path: Path | None,
     *,
+    kernel_parity: bool = False,
     nsight: bool = False,
     profile_cmd: list[str] | None = None,
 ) -> int:
@@ -686,10 +855,12 @@ def execute(
         "benchmarks": [],
     }
 
+    parity_seed = 42
     if mode in ("dry-run", "run") or (mode == "profile" and manifest_path is not None):
         if manifest_path is None:
             raise ValidationError(f"--manifest e obrigatorio no modo {mode}")
         manifest = load_strict_manifest(manifest_path)
+        parity_seed = int(manifest["seed"])
         summary["manifest_schema"] = manifest["schema"]
         summary["manifest_sha256"] = sha256_file(manifest_path)
         summary["benchmarks"] = verify_benchmark_files(manifest)
@@ -722,6 +893,20 @@ def execute(
     elif mode == "probe":
         summary["status"] = "PROBE_COMPLETE"
 
+    if kernel_parity:
+        parity_report = run_triton_matmul_parity(require_gpu=(mode == "run"), seed=parity_seed)
+        write_strict_json(output_dir / "kernel-parity.json", parity_report)
+        emitted.append("kernel-parity.json")
+        summary["kernel_parity"] = {
+            "schema": parity_report["schema"],
+            "kernel_name": parity_report["kernel_name"],
+            "status": parity_report["status"],
+        }
+        if mode == "run" and parity_report["status"] != "PARITY_PASSED":
+            raise ValidationError(
+                f"FAIL_CLOSED: paridade do kernel Triton falhou: {parity_report['status']} ({parity_report['reason']})"
+            )
+
     run_nsight = mode == "profile" or nsight
     if run_nsight:
         summary["nsight_requested"] = True
@@ -750,6 +935,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--model", type=Path, default=None)
     parser.add_argument(
+        "--kernel-parity",
+        action="store_true",
+        help="Executa e valida o contrato arkhe-gpu-kernel-parity/v1 para triton_matmul.",
+    )
+    parser.add_argument(
         "--nsight",
         action="store_true",
         help="Ativa coleta Nsight (ncu e nsys); falha fail-closed fora de dry-run se ausentes.",
@@ -772,6 +962,7 @@ def main(argv: list[str] | None = None) -> int:
             args.output_dir.resolve(),
             args.manifest,
             args.model,
+            kernel_parity=args.kernel_parity,
             nsight=args.nsight,
             profile_cmd=cmd,
         )
