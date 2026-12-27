@@ -352,8 +352,9 @@ export function createMcpServer(options = {}) {
           );
         }
 
-        const rawDecision = await containmentClient.authorize(mediatedRequest);
-        const decision = assertContainmentDecision(rawDecision);
+        const decision = assertContainmentDecision(
+          await containmentClient.authorize(mediatedRequest),
+        );
         containmentAllowed++;
 
         res.writeHead(200, { "content-type": "application/json" });

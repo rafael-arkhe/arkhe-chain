@@ -17,6 +17,7 @@ import {
   CONTAINMENT_GATE_TIMEOUT,
   ContainmentMediationError,
   DEFAULT_CONTAINMENT_TIMEOUT_MS,
+  MCP_AUTHORITY_MODE,
   assertContainmentDecision,
   parseStrictJsonF01,
 } from "../src/containment-contract.js";
@@ -745,6 +746,265 @@ test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async 
     assert.equal(upstreamCalls, 3);
   } finally {
     await stopServer(mcpServer);
+    await stopServer(runtimeMock);
+  }
+});
+
+test("test_mcp_f01_strict_json_closed_authority_and_contradictory_decision", async () => {
+  assert.deepEqual(ALLOWED_AUTHORITY_MODES, [MCP_AUTHORITY_MODE]);
+  assert.equal(typeof parseStrictJsonF01, "function");
+
+  const delegationKey = "arkhe-test-delegation-secret-key-32b";
+  let upstreamCalls = 0;
+  let nextRuntimeResponse = {
+    status: 200,
+    rawBody: JSON.stringify({
+      admitted: true,
+      decision: "Allow",
+      operation_id: "op-f01-valid",
+      receipt_digest: "b".repeat(64),
+    }),
+  };
+
+  const runtimeMock = http.createServer(async (req, res) => {
+    upstreamCalls++;
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/v1/work/simple");
+    verifyDelegatedHmacToken(req.headers.authorization, delegationKey);
+    res.writeHead(nextRuntimeResponse.status, { "content-type": "application/json" });
+    res.end(nextRuntimeResponse.rawBody);
+  });
+  const runtimeUrl = await startServer(runtimeMock);
+
+  const mediatedServer = createMcpServer({ runtimeUrl, delegationKey });
+  const mcpUrl = await startServer(mediatedServer);
+
+  try {
+    // 1a. POST /mcp com chave duplicada em `authority` ("none" seguido de "containment_gate") -> HTTP 400.
+    const dupAuthorityBody =
+      '{"jsonrpc":"2.0","id":10,"method":"tools/call","authority":"none","authority":"containment_gate","params":{"name":"arkhe_submit_work","arguments":{"tenant_id":"tenant-prod","capability":"publish","prompt":"dup authority"}}}';
+    const resDupAuthority = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: dupAuthorityBody,
+    });
+    assert.equal(resDupAuthority.status, 400);
+    assert.equal((await resDupAuthority.json()).error.code, "INVALID_MCP_REQUEST");
+    assert.equal(upstreamCalls, 0);
+
+    // 1b. POST /mcp com chave duplicada em `tenant_id` ("victim" seguido de "attacker") -> HTTP 400.
+    const dupTenantBody =
+      '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"arkhe_submit_work","arguments":{"tenant_id":"victim","tenant_id":"attacker","capability":"publish","prompt":"dup tenant"}}}';
+    const resDupTenant = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: dupTenantBody,
+    });
+    assert.equal(resDupTenant.status, 400);
+    assert.equal((await resDupTenant.json()).error.code, "INVALID_MCP_REQUEST");
+    assert.equal(upstreamCalls, 0);
+
+    // 1c. POST /mcp com colisão Unicode NFC ("e\u0301" vs "\u00e9") -> HTTP 400.
+    const nfcCollisionBody =
+      '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"arkhe_submit_work","arguments":{"tenant_id":"tenant-prod","capability":"publish","prompt":"nfc collision","e\\u0301":"a","\\u00e9":"b"}}}';
+    const resNfcCollision = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: nfcCollisionBody,
+    });
+    assert.equal(resNfcCollision.status, 400);
+    assert.equal((await resNfcCollision.json()).error.code, "INVALID_MCP_REQUEST");
+    assert.equal(upstreamCalls, 0);
+
+    // 2a. POST /mcp com "authority": "admin_override" no payload -> HTTP 403 (allowlist fechada).
+    const resAdminPayload = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 13,
+        method: "tools/call",
+        authority: "admin_override",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "tentativa de admin_override no payload",
+          },
+        },
+      }),
+    });
+    assert.equal(resAdminPayload.status, 403);
+    assert.equal((await resAdminPayload.json()).error.code, "UNMEDIATED_CALL_REJECTED");
+    assert.equal(upstreamCalls, 0);
+
+    // 2b. POST /mcp com cabeçalho x-arkhe-authority: admin_override -> HTTP 403 (allowlist fechada).
+    const resAdminHeader = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+        "x-arkhe-authority": "admin_override",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 14,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "tentativa de admin_override no cabeçalho",
+          },
+        },
+      }),
+    });
+    assert.equal(resAdminHeader.status, 403);
+    assert.equal((await resAdminHeader.json()).error.code, "UNMEDIATED_CALL_REJECTED");
+    assert.equal(upstreamCalls, 0);
+
+    // 3a. Resposta contraditória do ContainmentGate ({ admitted: true, decision: "Deny" }) -> HTTP 403.
+    nextRuntimeResponse = {
+      status: 200,
+      rawBody: JSON.stringify({ admitted: true, decision: "Deny", reason: "contradictory_deny" }),
+    };
+    const resContradictory1 = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "2",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 15,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "decisão contraditória admitted+Deny",
+          },
+        },
+      }),
+    });
+    assert.equal(resContradictory1.status, 403);
+    assert.equal((await resContradictory1.json()).error.code, "CONTAINMENT_GATE_DENIED");
+    assert.equal(upstreamCalls, 1);
+
+    // 3b. Resposta contraditória do ContainmentGate ({ allowed: false, decision: "Allow" }) -> HTTP 403.
+    nextRuntimeResponse = {
+      status: 200,
+      rawBody: JSON.stringify({ allowed: false, decision: "Allow", reason: "contradictory_allowed_false" }),
+    };
+    const resContradictory2 = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "3",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 16,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "decisão contraditória allowed_false+Allow",
+          },
+        },
+      }),
+    });
+    assert.equal(resContradictory2.status, 403);
+    assert.equal((await resContradictory2.json()).error.code, "CONTAINMENT_GATE_DENIED");
+    assert.equal(upstreamCalls, 2);
+
+    // 3c. Resposta do ContainmentGate com chave duplicada -> rejeição fail-closed (HTTP 503).
+    nextRuntimeResponse = {
+      status: 200,
+      rawBody: '{"admitted":false,"admitted":true,"decision":"Allow"}',
+    };
+    const resUpstreamDupKey = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "4",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 17,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "resposta upstream com chave duplicada",
+          },
+        },
+      }),
+    });
+    assert.equal(resUpstreamDupKey.status, 503);
+    assert.equal((await resUpstreamDupKey.json()).error.code, "CONTAINMENT_GATE_UNAVAILABLE");
+    assert.equal(upstreamCalls, 3);
+
+    // 4. Resposta válida não duplica `decision.raw.raw` e aceita authority explícita na allowlist.
+    nextRuntimeResponse = {
+      status: 200,
+      rawBody: JSON.stringify({
+        admitted: true,
+        decision: "Allow",
+        operation_id: "op-f01-valid",
+        receipt_digest: "b".repeat(64),
+      }),
+    };
+    const resValid = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "5",
+        "x-arkhe-authority": "containment_gate",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 18,
+        method: "tools/call",
+        authority: "containment_gate",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "chamada válida F0.1",
+          },
+        },
+      }),
+    });
+    assert.equal(resValid.status, 200);
+    const validBody = await resValid.json();
+    assert.equal(validBody.result.ok, true);
+    assert.equal(validBody.result.decision.operationId, "op-f01-valid");
+    assert.equal(validBody.result.decision.raw.raw, undefined);
+    assert.equal(validBody.result.decision.raw.operation_id, "op-f01-valid");
+    assert.equal(upstreamCalls, 4);
+  } finally {
+    await stopServer(mediatedServer);
     await stopServer(runtimeMock);
   }
 });

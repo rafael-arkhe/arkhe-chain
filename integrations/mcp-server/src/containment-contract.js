@@ -9,6 +9,7 @@ import crypto from "node:crypto";
  */
 
 export const MCP_AUTHORITY_MODE = "containment_gate";
+export const ALLOWED_AUTHORITY_MODES = Object.freeze([MCP_AUTHORITY_MODE]);
 export const MCP_MEDIATION_POLICY = "fail_closed";
 export const DEFAULT_CONTAINMENT_ENDPOINT = "/v1/work/simple";
 export const DEFAULT_CONTAINMENT_TIMEOUT_MS = 5000;
@@ -18,8 +19,6 @@ export const RUNTIME_SCOPE_WORK_SUBMIT = "work:submit";
 export const DEFAULT_TOKEN_TTL_SECS = 60;
 export const MAX_DELEGATED_TOKEN_TTL_SECS = 300;
 export const HEADER_FENCING_EPOCH = "x-arkhe-fencing-epoch";
-
-export const ALLOWED_AUTHORITY_MODES = Object.freeze([MCP_AUTHORITY_MODE]);
 
 export const ALLOWED_MCP_TOP_LEVEL_KEYS = Object.freeze([
   "jsonrpc",
@@ -65,7 +64,6 @@ export const ALLOWED_MCP_ARGUMENT_KEYS = Object.freeze([
   "trust_anchor",
   "trustAnchor",
 ]);
-
 export const FORBIDDEN_BYPASS_FIELDS = Object.freeze([
   "bypassContainment",
   "bypass_containment",
