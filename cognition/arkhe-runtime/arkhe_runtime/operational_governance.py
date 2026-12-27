@@ -30,7 +30,6 @@ import hmac
 import math
 import re
 import socket
-import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -2275,8 +2274,16 @@ class ConstitutionalReceipt:
         )
 
 
-_ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK = threading.RLock()
-_ISSUED_CONSTITUTIONAL_RECEIPTS: dict[str, ConstitutionalReceipt] = {}
+def _canonical_phi_c_for_receipt(phi_c: Any) -> float | str | None:
+    """Normaliza `Φ_C` de forma determinística para o payload canônico do recibo constitucional."""
+    if phi_c is None:
+        return None
+    if isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
+        return repr(phi_c)
+    value = float(phi_c)
+    if math.isfinite(value):
+        return 0.0 if value == 0.0 else value
+    return str(value)
 
 
 def issue_constitutional_receipt(
@@ -2289,8 +2296,10 @@ def issue_constitutional_receipt(
 ) -> ConstitutionalReceipt:
     """Emite recibo constitucional canônico vinculando `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
 
-    Apenas recibos aprovados em ambos os portões discretos (`PhiCBoundaryVerdict.PASS`)
-    são registrados como digests válidos para verificação pelo `L4MetacognitiveGate`.
+    O digest vincula deterministicamente o valor canônico de `phi_c`, o `declared_effect`
+    normalizado, o `target_scope`, o hash da constituição (`constitution_sha256`) e os
+    veredictos discretos, permitindo verificação stateless e reproduzível entre processos
+    distintos via `verify_constitutional_receipt_digest`.
     """
     phi_verdict = evaluate_phi_c_boundary(phi_c)
     if anchor is not None:
@@ -2315,11 +2324,12 @@ def issue_constitutional_receipt(
         "constitution_sha256": non_predatory.constitution_sha256,
         "declared_effect": normalized_effect,
         "non_predatory_verdict": non_predatory.verdict.value,
+        "phi_c": _canonical_phi_c_for_receipt(phi_c),
         "phi_c_verdict": phi_verdict.value,
         "target_scope": target_scope,
     }
     digest = f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
-    receipt = ConstitutionalReceipt(
+    return ConstitutionalReceipt(
         phi_c_verdict=phi_verdict,
         non_predatory_verdict=non_predatory.verdict,
         constitution_policy_id=non_predatory.constitution_policy_id,
@@ -2328,21 +2338,38 @@ def issue_constitutional_receipt(
         target_scope=target_scope,
         receipt_digest=digest,
     )
-    if receipt.is_valid_pass:
-        with _ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK:
-            _ISSUED_CONSTITUTIONAL_RECEIPTS[digest] = receipt
-    return receipt
 
 
-def verify_constitutional_receipt_digest(receipt_digest: Any) -> bool:
-    """Valida em modo fail-closed se o digest corresponde a um recibo constitucional PASS emitido."""
+def verify_constitutional_receipt_digest(
+    receipt_digest: Any,
+    *,
+    phi_c: float | None,
+    declared_effect: str,
+    target_scope: str | None = None,
+    anchor: Camada0ConstitutionAnchor | None = None,
+    constitution_path: Path | None = None,
+) -> bool:
+    """Valida em modo stateless e fail-closed se o digest corresponde a um recibo constitucional PASS.
+
+    Recomputa deterministicamente o recibo a partir de `phi_c`, `declared_effect`,
+    `target_scope` opcional e da âncora canônica `Camada0ConstitutionAnchor`
+    (`governance/camada0/CONSTITUTION-v1.json`), rejeitando qualquer divergência
+    de `phi_c`, efeito declarado, escopo, constituição ou veredicto não-PASS.
+    """
     if not isinstance(receipt_digest, str) or not _CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(
         receipt_digest
     ):
         return False
-    with _ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK:
-        receipt = _ISSUED_CONSTITUTIONAL_RECEIPTS.get(receipt_digest)
-    return receipt is not None and receipt.is_valid_pass
+    expected = issue_constitutional_receipt(
+        phi_c=phi_c,
+        declared_effect=declared_effect,
+        target_scope=target_scope,
+        anchor=anchor,
+        constitution_path=constitution_path,
+    )
+    if not expected.is_valid_pass:
+        return False
+    return hmac.compare_digest(receipt_digest, expected.receipt_digest)
 
 
 @dataclass(frozen=True)
