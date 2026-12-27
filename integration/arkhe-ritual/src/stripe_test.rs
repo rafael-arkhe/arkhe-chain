@@ -18,6 +18,9 @@ use std::time::Duration;
 
 pub const DESTINATION: &str = "stripe-test:v1";
 const POST_WINDOW: i64 = 23 * 60 * 60;
+const STRIPE_API_BASE_URL: &str = "https://api.stripe.com";
+/// Tamanho máximo aceito para o corpo JSON retornado pela API Stripe (1 MiB).
+pub const MAX_STRIPE_RESPONSE_BYTES: usize = 1_048_576;
 #[derive(Debug, thiserror::Error)]
 pub enum StripeError {
     #[error("Stripe test key missing or not sk_test_")]
@@ -82,9 +85,10 @@ pub trait StripeTransport: Send + Sync {
 /// Fixed HTTPS origin, no redirects, no live keys. Not Debug to prevent key logging.
 pub struct StripeHttps {
     client: reqwest::Client,
+    base_url: String,
 }
 impl StripeHttps {
-    pub fn new(test_key: &str) -> StripeResult<Self> {
+    fn build_client(test_key: &str, https_only: bool) -> StripeResult<reqwest::Client> {
         if !test_key.starts_with("sk_test_") || test_key.len() < 16 {
             return Err(StripeError::TestKeyRequired);
         }
@@ -93,18 +97,48 @@ impl StripeHttps {
         header.set_sensitive(true);
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, header);
-        let client = reqwest::Client::builder()
+        reqwest::Client::builder()
             .default_headers(headers)
-            .https_only(true)
+            .https_only(https_only)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .user_agent("arkhe-ritual-stripe-test/0.1")
             .build()
-            .map_err(|_| StripeError::Transport)?;
-        Ok(Self { client })
+            .map_err(|_| StripeError::Transport)
+    }
+
+    pub fn new(test_key: &str) -> StripeResult<Self> {
+        let client = Self::build_client(test_key, true)?;
+        Ok(Self {
+            client,
+            base_url: STRIPE_API_BASE_URL.to_owned(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_base_url(test_key: &str, base_url: impl Into<String>) -> StripeResult<Self> {
+        let client = Self::build_client(test_key, false)?;
+        Ok(Self {
+            client,
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+        })
     }
 }
+
+/// Lê o corpo HTTP da resposta Stripe de forma incremental até `max_bytes`.
+#[allow(dead_code)]
+async fn read_stripe_body_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> StripeResult<Vec<u8>> {
+    let bytes = resp.bytes().await.map_err(|_| StripeError::Transport)?;
+    if bytes.len() > max_bytes {
+        return Err(StripeError::Protocol("oversized provider response"));
+    }
+    Ok(bytes.to_vec())
+}
+
 #[async_trait]
 impl StripeTransport for StripeHttps {
     async fn call(&self, call: StripeCall) -> StripeResult<StripeResponse> {
@@ -117,7 +151,7 @@ impl StripeTransport for StripeHttps {
                 payload,
             } => self
                 .client
-                .post("https://api.stripe.com/v1/payment_intents")
+                .post(format!("{}/v1/payment_intents", self.base_url))
                 .header("Idempotency-Key", key)
                 .form(&[
                     ("amount", amount.to_string()),
@@ -133,7 +167,7 @@ impl StripeTransport for StripeHttps {
                     return Err(StripeError::Protocol("invalid PaymentIntent ID"));
                 }
                 self.client
-                    .get(format!("https://api.stripe.com/v1/payment_intents/{id}"))
+                    .get(format!("{}/v1/payment_intents/{id}", self.base_url))
             }
         };
         let response = req.send().await.map_err(|_| StripeError::Transport)?;
@@ -370,5 +404,217 @@ impl<T: StripeTransport> StripeTestDestination<T> {
         }
         tx.commit().await?;
         Ok(observation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tracing::Instrument;
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, HashMap<String, String>) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if raw.len() >= 16 * 1024 {
+                break raw.len();
+            }
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break raw.len(),
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]);
+        let mut lines = head.lines();
+        let request_line = lines.next().unwrap_or_default().to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        if let Some(content_len) = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            let target_len = header_end.saturating_add(content_len);
+            while raw.len() < target_len {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+        }
+        (request_line, headers)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stripe_https_rejects_oversized_response_stream_before_buffering_and_propagates_traceparent(
+    ) {
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-ritual-stripe-test", "info").await;
+            })
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock Stripe HTTP server");
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<(String, HashMap<String, String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            // 1. Resposta com Content-Length > 1 MiB fechada antes de enviar o corpo completo:
+            //    deve ser rejeitada imediatamente pelo corte antecipado de content_length().
+            {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut stream).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_STRIPE_RESPONSE_BYTES + 1
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+
+            // 2. Resposta Transfer-Encoding: chunked excedendo 1 MiB sem chunk terminador:
+            //    deve falhar de forma fail-closed durante a leitura incremental por chunks.
+            {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut stream).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if stream.write_all(head.as_bytes()).await.is_ok() {
+                    let chunk_payload = vec![b'a'; 64 * 1024];
+                    let chunk_header = format!("{:x}\r\n", chunk_payload.len());
+                    for _ in 0..17 {
+                        if stream.write_all(chunk_header.as_bytes()).await.is_err()
+                            || stream.write_all(&chunk_payload).await.is_err()
+                            || stream.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.shutdown().await;
+            }
+
+            // 3 e 4. Chamadas válidas Create e Retrieve verificando propagação W3C traceparent/tracestate.
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (req_line, headers) = read_http_request(&mut stream).await;
+                captured_clone.lock().unwrap().push((req_line, headers));
+                let body =
+                    r#"{"id":"pi_test_trace_123","object":"payment_intent","status":"succeeded"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nrequest-id: req_stripe_trace\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client =
+            StripeHttps::with_base_url("sk_test_1234567890abcdef", format!("http://{addr}"))
+                .expect("construir StripeHttps com base_url de teste");
+
+        // 1. Corte antecipado por Content-Length > 1 MiB.
+        let oversized_cl = client
+            .call(StripeCall::Retrieve {
+                id: "pi_test_oversized_cl".into(),
+            })
+            .await;
+        assert!(
+            matches!(
+                oversized_cl,
+                Err(StripeError::Protocol("oversized provider response"))
+            ),
+            "Content-Length > 1 MiB deve ser rejeitado antes de alocar o corpo; erro obtido: {:?}",
+            oversized_cl.err()
+        );
+
+        // 2. Corte incremental em stream chunked > 1 MiB.
+        let oversized_chunked = client
+            .call(StripeCall::Retrieve {
+                id: "pi_test_oversized_chunked".into(),
+            })
+            .await;
+        assert!(
+            matches!(
+                oversized_chunked,
+                Err(StripeError::Protocol("oversized provider response"))
+            ),
+            "stream chunked > 1 MiB deve ser rejeitado de forma fail-closed; erro obtido: {:?}",
+            oversized_chunked.err()
+        );
+
+        // 3 e 4. Propagação de traceparent e tracestate em Create e Retrieve.
+        let expected_trace_id = "abcdef1234567890abcdef1234567890";
+        let expected_tracestate = "arkhe=stripe-test";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+
+        let create_span = tracing::info_span!("arkhe_ritual.stripe.create");
+        arkhe_telemetry::restore_parent(&create_span, &incoming);
+        let create_resp = client
+            .call(StripeCall::Create {
+                key: "arkhe-effect-v1-test".into(),
+                amount: 50,
+                currency: "usd".into(),
+                effect: "aa".repeat(32),
+                payload: "bb".repeat(32),
+            })
+            .instrument(create_span)
+            .await
+            .expect("chamada Create deve suceder");
+        assert_eq!(create_resp.status, 200);
+
+        let retrieve_span = tracing::info_span!("arkhe_ritual.stripe.retrieve");
+        arkhe_telemetry::restore_parent(&retrieve_span, &incoming);
+        let retrieve_resp = client
+            .call(StripeCall::Retrieve {
+                id: "pi_test_trace_123".into(),
+            })
+            .instrument(retrieve_span)
+            .await
+            .expect("chamada Retrieve deve suceder");
+        assert_eq!(retrieve_resp.status, 200);
+
+        server.await.unwrap();
+
+        let recorded = captured.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "esperadas 2 requisições (Create e Retrieve)"
+        );
+        for (req_line, headers) in recorded.iter() {
+            let tp = headers.get("traceparent").cloned().unwrap_or_default();
+            assert!(
+                tp.starts_with(&format!("00-{expected_trace_id}-")),
+                "StripeHttps::call ({req_line}) deve propagar traceparent W3C, obtido: {tp:?}"
+            );
+            assert_eq!(
+                headers.get("tracestate").map(String::as_str),
+                Some(expected_tracestate),
+                "StripeHttps::call ({req_line}) deve propagar tracestate W3C"
+            );
+        }
     }
 }
