@@ -305,6 +305,10 @@ function sanitizeCsvCell(value: string | number | null | undefined): string {
   return neutralized;
 }
 
+export function hasActiveInvoiceFilters(criteria: InvoiceFilterCriteria): boolean {
+  return criteria.status !== 'all' || criteria.query.trim().length > 0;
+}
+
 export function filterInvoices<
   T extends Pick<BillingInvoiceRecord, 'id' | 'period' | 'status'>,
 >(invoices: readonly T[], criteria: InvoiceFilterCriteria): T[] {

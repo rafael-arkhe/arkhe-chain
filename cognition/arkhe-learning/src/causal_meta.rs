@@ -453,7 +453,8 @@ pub fn evaluate_meta_learning_ood_gates(
         ));
     }
 
-    // META-G1 / META-G3: validar integridade fail-closed e calcular distância distribucional em passagem única.
+    // META-G1 / META-G3: validar integridade da distribuição de treino e do embedding alvo
+    // e calcular a distância distribucional declarada em uma única passagem (fail-closed).
     let distribution_distance = DistributionDistance::compute(
         &request.training_distribution,
         &request.target_embedding,

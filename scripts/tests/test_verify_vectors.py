@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import shutil
@@ -16,6 +17,9 @@ VERIFICATION_DIR = REPO_ROOT / "verification"
 VERIFY_SCRIPT = VERIFICATION_DIR / "scripts" / "verify-vectors.py"
 GOLDEN_VECTORS_PATH = VERIFICATION_DIR / "tests" / "golden_vectors.json"
 C2PA_MINIMAL_PATH = VERIFICATION_DIR / "vectors" / "c2pa" / "valid-minimal.json"
+RBB_REFERENCE_VECTORS_PATH = (
+    REPO_ROOT / "integration" / "arkhe-rbb" / "python" / "reference_vectors.py"
+)
 
 
 def _run_verify_vectors(script_path: Path) -> subprocess.CompletedProcess[str]:
@@ -179,6 +183,73 @@ class VerifyVectorsContractTests(unittest.TestCase):
                     f"valid-minimal.json com {label} deveria falhar fechado",
                 )
                 self.assertIn("FAIL_CLOSED", proc.stderr)
+
+    def test_rbb_reference_vectors_forbids_assert_and_bare_json_loads(self) -> None:
+        """Bloqueia via AST qualquer `assert`, `json.loads` nu ou `json.dumps` sem `allow_nan=False` no oráculo RBB."""
+        source = RBB_REFERENCE_VECTORS_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(RBB_REFERENCE_VECTORS_PATH))
+
+        json_module_aliases: set[str] = {"json"}
+        loads_aliases: set[str] = set()
+        dumps_aliases: set[str] = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name in {"loads", "load"}:
+                        loads_aliases.add(alias.asname or alias.name)
+                    elif alias.name in {"dumps", "dump"}:
+                        dumps_aliases.add(alias.asname or alias.name)
+
+        violations: list[str] = []
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                violations.append(
+                    f"linha {node.lineno}: ast.Assert proibido em {RBB_REFERENCE_VECTORS_PATH.name} (ignorado sob python -O)"
+                )
+            elif isinstance(node, ast.Call):
+                is_json_loads = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"loads", "load"}
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in json_module_aliases
+                ) or (isinstance(node.func, ast.Name) and node.func.id in loads_aliases)
+
+                if is_json_loads:
+                    kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    for required_kw in ("object_pairs_hook", "parse_constant"):
+                        val = kw_map.get(required_kw)
+                        if val is None or (isinstance(val, ast.Constant) and val.value is None):
+                            violations.append(
+                                f"linha {node.lineno}: chamada nua a json.loads/load sem {required_kw} estrito"
+                            )
+
+                is_json_dumps = (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"dumps", "dump"}
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in json_module_aliases
+                ) or (isinstance(node.func, ast.Name) and node.func.id in dumps_aliases)
+
+                if is_json_dumps:
+                    kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                    allow_nan = kw_map.get("allow_nan")
+                    if not (isinstance(allow_nan, ast.Constant) and allow_nan.value is False):
+                        violations.append(
+                            f"linha {node.lineno}: chamada a json.dumps/dump sem allow_nan=False"
+                        )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Violações fail-closed detectadas via AST em integration/arkhe-rbb/python/reference_vectors.py:\n"
+            + "\n".join(violations),
+        )
 
 
 if __name__ == "__main__":
