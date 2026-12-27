@@ -102,6 +102,9 @@ pub struct GovernanceConfig {
     pub trusted_telemetry_pubkeys: Vec<[u8; 32]>,
     pub gateway_policy: GatewayTrustPolicy,
     pub policy_manifest: Option<AuthorityPolicyManifest>,
+    /// Diretório-base permitido para leitura de arquivos `WeightPayload::ContentAddressed`.
+    /// Quando `None`, payloads `ContentAddressed` falham fechados (fail-closed).
+    pub allowed_weights_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -333,6 +336,7 @@ pub struct GovernanceEngine {
     constitutional_verifier: ConstitutionalVerifier,
     promotion_weight_gates: HashMap<String, WeightMetacognitiveGate>,
     chunk_store: WeightChunkStore,
+    allowed_weights_dir: Option<PathBuf>,
     lean_kernel: Option<AgiKernelValidator>,
 }
 
@@ -470,6 +474,7 @@ impl GovernanceEngine {
             constitutional_verifier,
             promotion_weight_gates: HashMap::new(),
             chunk_store: WeightChunkStore::default(),
+            allowed_weights_dir: config.allowed_weights_dir,
             lean_kernel,
         })
     }
@@ -954,7 +959,11 @@ impl GovernanceEngine {
     ) -> Result<(GateDecisionLease, PromotionMetrics), GovernanceError> {
         let now = current_unix_timestamp();
 
-        let before = match resolve_weight_payload(&req.weights_before, &mut self.chunk_store) {
+        let before = match resolve_weight_payload(
+            &req.weights_before,
+            &mut self.chunk_store,
+            self.allowed_weights_dir.as_deref(),
+        ) {
             Ok(t) => t,
             Err(err) => {
                 let metrics = PromotionMetrics {
@@ -981,7 +990,11 @@ impl GovernanceEngine {
             }
         };
 
-        let after = match resolve_weight_payload(&req.weights_after, &mut self.chunk_store) {
+        let after = match resolve_weight_payload(
+            &req.weights_after,
+            &mut self.chunk_store,
+            self.allowed_weights_dir.as_deref(),
+        ) {
             Ok(t) => t,
             Err(err) => {
                 let metrics = PromotionMetrics {
