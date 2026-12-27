@@ -13,14 +13,14 @@ import argparse
 import json
 import math
 import os
+import selectors
 import subprocess
 import sys
+import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
-
-import mujoco
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MJCF_PATH = REPO_ROOT / "docs" / "humanoid" / "models" / "humanoid_33dof.mjcf"
@@ -163,6 +163,17 @@ class HilScenarioReport:
         return payload
 
 
+def _require_mujoco() -> Any:
+    """Carrega `mujoco` sob demanda apenas quando o caminho de simulação física é executado."""
+    try:
+        import mujoco
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "dependência opcional 'mujoco' não instalada; instale 'mujoco' para executar simulações HIL"
+        ) from exc
+    return mujoco
+
+
 def resolve_safety_daemon_binary(explicit_path: Path | None = None) -> Path:
     """Localiza ou compila o binário `arkhe-safety-daemon` no workspace Cargo."""
     candidates: list[Path] = []
@@ -171,10 +182,24 @@ def resolve_safety_daemon_binary(explicit_path: Path | None = None) -> Path:
     env_bin = os.environ.get("ARKHE_SAFETY_DAEMON_BIN", "").strip()
     if env_bin:
         candidates.append(Path(env_bin))
+
+    cargo_target_env = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    cargo_target_dir: Path | None = None
+    if cargo_target_env:
+        cargo_target_dir = Path(cargo_target_env)
+        if not cargo_target_dir.is_absolute():
+            cargo_target_dir = REPO_ROOT / cargo_target_dir
+        candidates.extend(
+            [
+                cargo_target_dir / "release" / "arkhe-safety-daemon",
+                cargo_target_dir / "debug" / "arkhe-safety-daemon",
+            ]
+        )
+
     candidates.extend(
         [
-            REPO_ROOT / "target" / "debug" / "arkhe-safety-daemon",
             REPO_ROOT / "target" / "release" / "arkhe-safety-daemon",
+            REPO_ROOT / "target" / "debug" / "arkhe-safety-daemon",
         ]
     )
     for candidate in candidates:
@@ -198,8 +223,9 @@ def resolve_safety_daemon_binary(explicit_path: Path | None = None) -> Path:
         env=env,
         check=True,
     )
-    built = REPO_ROOT / "target" / "debug" / "arkhe-safety-daemon"
-    if not built.is_file():
+    build_root = cargo_target_dir if cargo_target_dir is not None else (REPO_ROOT / "target")
+    built = build_root / "debug" / "arkhe-safety-daemon"
+    if not (built.is_file() and os.access(built, os.X_OK)):
         raise FileNotFoundError(f"binário arkhe-safety-daemon não encontrado após build: {built}")
     return built
 
@@ -218,7 +244,8 @@ class SafetyDaemonBridge:
         self._daemon_bin = daemon_bin
         self._limits = limits or SafetyLimitsConfig()
         self._step_timeout_s = float(step_timeout_s)
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stdout_buf = bytearray()
 
     def __enter__(self) -> SafetyDaemonBridge:
         cmd = [
@@ -229,15 +256,105 @@ class SafetyDaemonBridge:
             f"--min-position-rad={self._limits.min_position_rad}",
             f"--max-position-rad={self._limits.max_position_rad}",
         ]
+        self._stdout_buf = bytearray()
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
         )
         return self
+
+    def _kill_proc(self) -> None:
+        if self._proc is None:
+            return
+        if self._proc.poll() is None:
+            self._proc.kill()
+            try:
+                self._proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _read_bounded_stderr(self) -> str:
+        if self._proc is None or self._proc.stderr is None or self._proc.stderr.closed:
+            return ""
+        stderr_fd = self._proc.stderr.fileno()
+        chunks = bytearray()
+        deadline = time.monotonic() + 0.2
+        with selectors.DefaultSelector() as selector:
+            selector.register(stderr_fd, selectors.EVENT_READ)
+            while len(chunks) < MAX_IPC_STDERR_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                if not selector.select(timeout=remaining):
+                    break
+                data = os.read(stderr_fd, MAX_IPC_STDERR_BYTES - len(chunks))
+                if not data:
+                    break
+                chunks.extend(data)
+        return chunks.decode("utf-8", errors="replace").strip()
+
+    def _read_ipc_line(self) -> str:
+        assert self._proc is not None and self._proc.stdout is not None
+        nl_idx = self._stdout_buf.find(b"\n")
+        if nl_idx != -1:
+            line_bytes = bytes(self._stdout_buf[: nl_idx + 1])
+            del self._stdout_buf[: nl_idx + 1]
+            if len(line_bytes) > MAX_IPC_LINE_BYTES:
+                self._kill_proc()
+                raise ValueError(
+                    f"resposta IPC excedeu o limite máximo de {MAX_IPC_LINE_BYTES} bytes"
+                )
+            return line_bytes.decode("utf-8")
+
+        if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
+            self._kill_proc()
+            raise ValueError(f"resposta IPC excedeu o limite máximo de {MAX_IPC_LINE_BYTES} bytes")
+
+        stdout_fd = self._proc.stdout.fileno()
+        deadline = time.monotonic() + self._step_timeout_s
+        with selectors.DefaultSelector() as selector:
+            selector.register(stdout_fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    self._kill_proc()
+                    raise TimeoutError(
+                        f"timeout IPC após {self._step_timeout_s:.3f}s aguardando "
+                        "arkhe-safety-daemon sim-bridge"
+                    )
+                events = selector.select(timeout=remaining)
+                if not events:
+                    self._kill_proc()
+                    raise TimeoutError(
+                        f"timeout IPC após {self._step_timeout_s:.3f}s aguardando "
+                        "arkhe-safety-daemon sim-bridge"
+                    )
+                max_read = min(4096, (MAX_IPC_LINE_BYTES + 1) - len(self._stdout_buf))
+                chunk = os.read(stdout_fd, max_read)
+                if not chunk:
+                    stderr = self._read_bounded_stderr()
+                    raise RuntimeError(
+                        f"arkhe-safety-daemon sim-bridge encerrou inesperadamente: {stderr}"
+                    )
+                self._stdout_buf.extend(chunk)
+                nl_idx = self._stdout_buf.find(b"\n")
+                if nl_idx != -1:
+                    line_bytes = bytes(self._stdout_buf[: nl_idx + 1])
+                    del self._stdout_buf[: nl_idx + 1]
+                    if len(line_bytes) > MAX_IPC_LINE_BYTES:
+                        self._kill_proc()
+                        raise ValueError(
+                            f"resposta IPC excedeu o limite máximo de {MAX_IPC_LINE_BYTES} bytes"
+                        )
+                    return line_bytes.decode("utf-8")
+                if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
+                    self._kill_proc()
+                    raise ValueError(
+                        f"resposta IPC excedeu o limite máximo de {MAX_IPC_LINE_BYTES} bytes"
+                    )
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._proc is None:
@@ -247,27 +364,31 @@ class SafetyDaemonBridge:
                 self._proc.stdin.close()
             self._proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait(timeout=2.0)
+            self._kill_proc()
         finally:
             for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
                 if stream is not None and not stream.closed:
                     stream.close()
             self._proc = None
+            self._stdout_buf.clear()
 
     def step(self, request: dict[str, Any]) -> dict[str, Any]:
         """Envia um `SimTickRequest` e aguarda o `SimTickResponse` correspondente."""
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
             raise RuntimeError("SafetyDaemonBridge não foi iniciado via context manager")
-        self._proc.stdin.write(json.dumps(request, separators=(",", ":")) + "\n")
-        self._proc.stdin.flush()
-        line = self._proc.stdout.readline()
-        if not line:
-            stderr = self._proc.stderr.read() if self._proc.stderr is not None else ""
+        payload = (json.dumps(request, separators=(",", ":"), allow_nan=False) + "\n").encode(
+            "utf-8"
+        )
+        try:
+            self._proc.stdin.write(payload)
+            self._proc.stdin.flush()
+        except BrokenPipeError as exc:
+            stderr = self._read_bounded_stderr()
             raise RuntimeError(
-                f"arkhe-safety-daemon sim-bridge encerrou inesperadamente: {stderr.strip()}"
-            )
-        return json.loads(line)
+                f"arkhe-safety-daemon sim-bridge encerrou inesperadamente: {stderr}"
+            ) from exc
+        line = self._read_ipc_line()
+        return parse_strict_json_object(line)
 
 
 class MujocoHilRunner:
@@ -287,8 +408,9 @@ class MujocoHilRunner:
 
     def _load_and_validate_model(
         self, perturbation: PerturbationConfig
-    ) -> tuple[mujoco.MjModel, mujoco.MjData, list[tuple[int, int]]]:
-        model = mujoco.MjModel.from_xml_path(str(self.mjcf_path))
+    ) -> tuple[Any, Any, list[tuple[int, int]]]:
+        mj = _require_mujoco()
+        model = mj.MjModel.from_xml_path(str(self.mjcf_path))
         if model.nu != DOF_COUNT:
             raise ValueError(
                 f"modelo MJCF deve declarar exatamente {DOF_COUNT} atuadores, encontrado {model.nu}"
@@ -296,9 +418,9 @@ class MujocoHilRunner:
 
         joint_addresses: list[tuple[int, int]] = []
         for idx, expected_joint in enumerate(CANONICAL_JOINT_IDS):
-            act_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, idx)
+            act_name = mj.mj_id2name(model, mj.mjtObj.mjOBJ_ACTUATOR, idx)
             joint_id = int(model.actuator_trnid[idx, 0])
-            joint_name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, joint_id)
+            joint_name = mj.mj_id2name(model, mj.mjtObj.mjOBJ_JOINT, joint_id)
             if act_name != expected_joint or joint_name != expected_joint:
                 raise ValueError(
                     f"atuador/junta divergente no índice {idx}: esperado '{expected_joint}', "
@@ -324,8 +446,8 @@ class MujocoHilRunner:
         if perturbation.friction_scale != 1.0:
             model.geom_friction[:, 0] *= perturbation.friction_scale
 
-        data = mujoco.MjData(model)
-        mujoco.mj_forward(model, data)
+        data = mj.MjData(model)
+        mj.mj_forward(model, data)
         return model, data, joint_addresses
 
     def run(
@@ -338,6 +460,7 @@ class MujocoHilRunner:
         """Executa `num_ticks` passos de 1 kHz em malha fechada com o safety daemon."""
         if num_ticks <= 0:
             raise ValueError("num_ticks deve ser > 0")
+        mj = _require_mujoco()
         pert = perturbation or PerturbationConfig()
         model, data, joint_addresses = self._load_and_validate_model(pert)
 
@@ -432,7 +555,7 @@ class MujocoHilRunner:
                     data.ctrl[idx] = tau
                     tick_max_applied = max(tick_max_applied, abs(tau))
 
-                mujoco.mj_step(model, data)
+                mj.mj_step(model, data)
 
                 stage = str(resp["watchdog_stage"])
                 if not observed_stages or observed_stages[-1] != stage:
@@ -464,7 +587,7 @@ class MujocoHilRunner:
                         )
                     )
 
-        floor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+        floor_id = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, "floor")
         floor_friction = float(model.geom_friction[floor_id, 0]) if floor_id >= 0 else 0.0
         total_mass = float(model.body_mass[1:].sum())
 
