@@ -7485,3 +7485,278 @@ async fn federation_release_software_enforces_strict_inv_arkhe_17_across_proto_b
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_correlated_audit_and_emergent_effects_preserve_blake3_chain_and_resume_state() {
+    use arkhe_runtime::emergent_aggregator::verify_correlated_audit_log;
+    use std::collections::HashMap;
+    use tokio::task::JoinSet;
+
+    let (mut cfg, gateway_key, _cog_key, _ver_keys, rt_key, _) = spawn_mesh(false, false).await;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-concurrent-audit-chain-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let audit_path = tmp_dir.join("correlated-audit.ndjson");
+    cfg.correlated_audit_path = Some(audit_path.clone());
+
+    let coordinator = FederationCoordinator::try_new_production(cfg.clone(), None)
+        .expect("try_new_production inicial deve abrir NdjsonCorrelatedAuditSink");
+
+    let gate = Arc::new(test_gate());
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let policy = Arc::new(PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    });
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // Dispara 16 chamadas concorrentes misturando 8 `execute_federated_work` válidas (exercendo
+    // Layer 4.5 `emergent_aggregator` + `emit_correlated_audit`) e 8 `execute_federated_work`
+    // rejeitadas por versão de protocolo (exercendo `record_block` -> `emit_correlated_audit`)
+    // sobre o mesmo `Arc<FederationCoordinator>`.
+    let mut join_set: JoinSet<Result<(), String>> = JoinSet::new();
+    for idx in 0..16u8 {
+        let coord = Arc::clone(&coordinator);
+        let gate = Arc::clone(&gate);
+        let store = Arc::clone(&store);
+        let exec_calls = Arc::clone(&exec_calls);
+        let policy = Arc::clone(&policy);
+        if idx % 2 == 0 {
+            let mut intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+            intent.request_identity = vec![idx.wrapping_add(10); 32];
+            sign_work_intent(&mut intent, &gateway_key);
+            let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+            join_set.spawn(async move {
+                let executor = CountingExecutor { calls: exec_calls };
+                coord
+                    .execute_federated_work(
+                        gate.as_ref(),
+                        store.as_ref(),
+                        &executor,
+                        policy.as_ref(),
+                        intent,
+                        &telemetry,
+                        &telemetry_vk,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("execute_federated_work[{idx}] falhou: {e}"))
+            });
+        } else {
+            let mut bad_intent = signed_intent(&gateway_key, "arkhe-fed/v0-invalid");
+            bad_intent.request_identity = vec![idx.wrapping_add(100); 32];
+            sign_work_intent(&mut bad_intent, &gateway_key);
+            let telemetry = signed_host_telemetry(&bad_intent, &telemetry_sk);
+            join_set.spawn(async move {
+                let executor = CountingExecutor { calls: exec_calls };
+                match coord
+                    .execute_federated_work(
+                        gate.as_ref(),
+                        store.as_ref(),
+                        &executor,
+                        policy.as_ref(),
+                        bad_intent,
+                        &telemetry,
+                        &telemetry_vk,
+                    )
+                    .await
+                {
+                    Err(FederationError::ProtocolVersionMismatch { .. }) => Ok(()),
+                    other => Err(format!(
+                        "esperado ProtocolVersionMismatch em blocked[{idx}], obtido: {other:?}"
+                    )),
+                }
+            });
+        }
+    }
+
+    let mut completed = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        let outcome = res.expect("tarefa concorrente não deve dar panic");
+        outcome.expect("todas as 16 chamadas concorrentes devem concluir sem falha de cadeia/clock");
+        completed += 1;
+    }
+    assert_eq!(completed, 16);
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 8);
+
+    // 1. Validação offline da cadeia BLAKE3 + assinaturas Ed25519 + monotonicidade estrita.
+    let mut trusted_keys = HashMap::new();
+    trusted_keys.insert(cfg.instance_id.clone(), rt_key.verifying_key());
+    let verified = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("cadeia BLAKE3 no NDJSON deve permanecer íntegra sob 16 chamadas concorrentes");
+    assert_eq!(
+        verified.len(),
+        16,
+        "todas as 16 operações concorrentes devem emitir 1 registro de auditoria correlacionada"
+    );
+    for pair in verified.windows(2) {
+        assert!(
+            pair[1].logical_clock > pair[0].logical_clock,
+            "logical_clock no NDJSON deve ser estritamente monotônico: {} -> {}",
+            pair[0].logical_clock,
+            pair[1].logical_clock
+        );
+    }
+
+    // 2. Recriação via `try_new_production()` (`resume_chain_state`) após restart deve suceder
+    //    e continuar a cadeia a partir do último `(logical_clock, last_audit_hash)`.
+    drop(coordinator);
+    let resumed = FederationCoordinator::try_new_production(cfg.clone(), None)
+        .expect("try_new_production deve retomar estado da cadeia íntegra via resume_chain_state");
+    let mut post_restart_intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    post_restart_intent.request_identity = vec![0xEE; 32];
+    sign_work_intent(&mut post_restart_intent, &gateway_key);
+    let post_restart_telemetry = signed_host_telemetry(&post_restart_intent, &telemetry_sk);
+    let post_executor = CountingExecutor {
+        calls: Arc::clone(&exec_calls),
+    };
+    resumed
+        .execute_federated_work(
+            gate.as_ref(),
+            store.as_ref(),
+            &post_executor,
+            policy.as_ref(),
+            post_restart_intent,
+            &post_restart_telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect("emissão pós-restart deve suceder");
+    drop(resumed);
+
+    let verified_after_restart = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("cadeia BLAKE3 deve permanecer íntegra após restart e nova emissão");
+    assert_eq!(verified_after_restart.len(), 17);
+    assert_eq!(
+        verified_after_restart.last().unwrap().logical_clock,
+        verified.last().unwrap().logical_clock + 1
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn correlated_audit_sink_io_failure_does_not_advance_clock_or_hash() {
+    use arkhe_runtime::emergent_aggregator::{
+        verify_correlated_audit_log, CorrelatedAuditSink, NdjsonCorrelatedAuditSink,
+    };
+    use std::collections::HashMap;
+
+    let (mut cfg, gateway_key, _cog_key, _ver_keys, rt_key, _) = spawn_mesh(false, false).await;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-audit-io-failure-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let audit_path = tmp_dir.join("correlated-audit.ndjson");
+    cfg.correlated_audit_path = Some(audit_path.clone());
+
+    let sink = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
+    let coordinator = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_audit_sink(Arc::clone(&sink) as Arc<dyn CorrelatedAuditSink>);
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // 1. Primeiro registro bem-sucedido (logical_clock = 1).
+    let mut intent1 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent1.request_identity = vec![0x11; 32];
+    sign_work_intent(&mut intent1, &gateway_key);
+    let tel1 = signed_host_telemetry(&intent1, &telemetry_sk);
+    coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent1,
+            &tel1,
+            &telemetry_vk,
+        )
+        .await
+        .expect("primeiro registro deve persistir com sucesso");
+
+    // 2. Injeta falha de I/O no sink; a tentativa seguinte deve falhar fechado sem avançar clock nem hash.
+    sink.set_unavailable(true);
+    let mut intent2 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent2.request_identity = vec![0x22; 32];
+    sign_work_intent(&mut intent2, &gateway_key);
+    let tel2 = signed_host_telemetry(&intent2, &telemetry_sk);
+    let io_err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent2,
+            &tel2,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("sink indisponível deve falhar fechado em AuditSinkFailed");
+    assert!(
+        matches!(io_err, FederationError::AuditSinkFailed(_)),
+        "esperado FederationError::AuditSinkFailed, obtido: {io_err:?}"
+    );
+
+    // 3. Restaura disponibilidade do sink; o próximo registro deve continuar em logical_clock = 2
+    //    com prev_hash igual ao canonical_digest do registro 1.
+    sink.set_unavailable(false);
+    let mut intent3 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent3.request_identity = vec![0x33; 32];
+    sign_work_intent(&mut intent3, &gateway_key);
+    let tel3 = signed_host_telemetry(&intent3, &telemetry_sk);
+    coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent3,
+            &tel3,
+            &telemetry_vk,
+        )
+        .await
+        .expect("registro após recuperação do sink deve persistir com sucesso");
+
+    drop(coordinator);
+    drop(sink);
+
+    let mut trusted_keys = HashMap::new();
+    trusted_keys.insert(cfg.instance_id.clone(), rt_key.verifying_key());
+    let verified = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("cadeia BLAKE3 deve permanecer íntegra após falha transitória de I/O");
+    assert_eq!(verified.len(), 2);
+    assert_eq!(verified[0].logical_clock, 1);
+    assert_eq!(
+        verified[1].logical_clock, 2,
+        "falha de I/O no sink não pode avançar logical_clock (esperado 2, obtido {})",
+        verified[1].logical_clock
+    );
+    assert_eq!(verified[1].prev_hash, verified[0].canonical_digest);
+
+    // Restart via try_new_production também deve validar e retomar com sucesso.
+    let _resumed = FederationCoordinator::try_new_production(cfg, None)
+        .expect("resume_chain_state deve aceitar log após recuperação de falha de I/O");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

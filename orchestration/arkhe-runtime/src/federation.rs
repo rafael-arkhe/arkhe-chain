@@ -244,6 +244,34 @@ fn compute_nearest_rank_percentile_ms(sorted_samples: &[u64], percentile: usize)
     sorted_samples[idx]
 }
 
+/// Estado unificado e indivisível da cadeia de auditoria correlacionada (`logical_clock` + `last_audit_hash`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AuditChainState {
+    logical_clock: u64,
+    last_audit_hash: [u8; 32],
+}
+
+#[allow(dead_code)]
+impl AuditChainState {
+    /// Calcula o próximo candidato `(logical_clock, prev_hash)` sem mutar o estado.
+    /// Falha fechado em overflow (`u64::MAX`) para impedir wrap-around silencioso.
+    fn next_candidate(&self) -> Result<(u64, [u8; 32]), FederationError> {
+        let next_clock = self.logical_clock.checked_add(1).ok_or_else(|| {
+            FederationError::AuditSinkFailed(
+                "FAIL_CLOSED: correlated audit logical_clock overflow (u64::MAX)".into(),
+            )
+        })?;
+        Ok((next_clock, self.last_audit_hash))
+    }
+
+    /// Confirma o avanço atômico de `(logical_clock, last_audit_hash)` somente após persistência bem-sucedida.
+    fn commit(&mut self, clock: u64, digest: [u8; 32]) {
+        self.logical_clock = clock;
+        self.last_audit_hash = digest;
+    }
+}
+
 /// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
     config: FederationConfig,
@@ -4359,6 +4387,43 @@ mod tests {
                 })
             ),
             "CrossValidationAttestation com WorkloadIdentityBinding adulterado pós-assinatura deve falhar"
+        );
+    }
+
+    #[test]
+    fn audit_chain_state_advances_monotonically_and_rejects_u64_max_overflow() {
+        let mut state = AuditChainState::default();
+        let (c1, prev1) = state
+            .next_candidate()
+            .expect("estado inicial deve produzir clock 1");
+        assert_eq!(c1, 1);
+        assert_eq!(prev1, [0u8; 32]);
+
+        // Sem commit, o estado não avança (simula erro de I/O no sink).
+        let (c1_retry, prev1_retry) = state
+            .next_candidate()
+            .expect("sem commit o candidato deve permanecer idêntico");
+        assert_eq!((c1_retry, prev1_retry), (1, [0u8; 32]));
+
+        let digest1 = [0xAA; 32];
+        state.commit(c1, digest1);
+        let (c2, prev2) = state
+            .next_candidate()
+            .expect("após commit o próximo candidato deve encadear digest1");
+        assert_eq!(c2, 2);
+        assert_eq!(prev2, digest1);
+
+        // Overflow em u64::MAX deve falhar fechado.
+        let overflow_state = AuditChainState {
+            logical_clock: u64::MAX,
+            last_audit_hash: [0xFF; 32],
+        };
+        let err = overflow_state
+            .next_candidate()
+            .expect_err("u64::MAX deve falhar fechado em next_candidate");
+        assert!(
+            matches!(err, FederationError::AuditSinkFailed(ref msg) if msg.contains("overflow")),
+            "esperado FederationError::AuditSinkFailed com overflow, obtido: {err:?}"
         );
     }
 }
