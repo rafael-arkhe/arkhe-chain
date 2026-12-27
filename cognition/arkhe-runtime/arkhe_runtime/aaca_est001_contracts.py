@@ -38,6 +38,7 @@ AACA_EST001_SCHEMA_BASE_URI: str = "https://arkhe.io/schemas/aaca-est-001"
 EST001_MATRIX_HASH_DOMAIN: str = "ARKHE:AACA:EST-001:MATRIX:v1"
 EST001_VERDICT_HASH_DOMAIN: str = "ARKHE:AACA:EST-001:VERDICT:v1"
 EST_I12_UNAPPROVED_THRESHOLD_REASON: str = "ERR_EST_I12_UNAPPROVED_THRESHOLD"
+INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON: str = "INVALID_GOVERNANCE_SNAPSHOT_JSON"
 
 REQUIRED_AGI_ITEM_COUNT: int = 355
 REQUIRED_ASI_EXTRA_ITEM_COUNT: int = 30
@@ -55,6 +56,7 @@ PREDICATE_KEYS: tuple[str, ...] = ("D", "V", "R", "I", "G", "X", "A", "P", "Q")
 SHA256_HEX_PATTERN: str = r"^[a-f0-9]{64}$"
 ITEM_ID_PATTERN: str = r"^(?:B(?:[0-9]|1[0-5])|ASI-[ABC])-[A-Za-z0-9._-]+$"
 ADV_TEST_ID_PATTERN: str = r"^ADV-(?:0[1-9]|1[0-8])$"
+THRESHOLD_PENDING_VALIDATION_MARKER: str = "THRESHOLD_PENDING_VALIDATION"
 
 
 # =============================================================================
@@ -677,6 +679,7 @@ __all__ = [
     "EstablishmentEvaluatorProtocol",
     "EstablishmentStatus",
     "EvidenceClassId",
+    "INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON",
     "ITEM_ID_PATTERN",
     "ItemAssessmentStatus",
     "JSON_SCHEMA_DRAFT_2020_12",
@@ -689,6 +692,7 @@ __all__ = [
     "REQUIRED_GATE_COUNT",
     "REQUIRED_INVARIANT_COUNT",
     "SHA256_HEX_PATTERN",
+    "THRESHOLD_PENDING_VALIDATION_MARKER",
     "get_est001_schema",
     "list_est001_schema_names",
 ]

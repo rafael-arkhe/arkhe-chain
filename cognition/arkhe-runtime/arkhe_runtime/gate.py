@@ -60,6 +60,7 @@ from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     verify_evaluation_receipt,
 )
+from arkhe_runtime.experiment_contract import strict_json_loads
 from arkhe_runtime.operational_governance import (
     Camada0ConstitutionAnchor,
     PhiCBoundaryVerdict,
@@ -248,7 +249,7 @@ class RustAuthorityClient:
         if not raw:
             raise AuthorityVerificationError("governance-sidecar encerrou conexão sem resposta")
         try:
-            resp = json.loads(raw.decode("utf-8"))
+            resp = strict_json_loads(raw.decode("utf-8"))
         except Exception as exc:
             raise AuthorityVerificationError(
                 f"Resposta IPC malformada do governance-sidecar: {exc}"
@@ -292,6 +293,9 @@ class RustAuthorityClient:
         self, proposal: SelfImprovementProposal
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Delega avaliação de promoção à autoridade Rust e retorna `(lease, metrics)`."""
+        phi_c_value: float | None = (
+            float(proposal.phi_c) if _is_valid_real_number(proposal.phi_c) else None
+        )
         req: dict[str, Any] = {
             "runtime_id": self.runtime_id,
             "proposal_id": proposal.proposal_id,
@@ -303,6 +307,8 @@ class RustAuthorityClient:
             "evidence_bundle": proposal.evidence_bundle,
             "constitutional_update": proposal.constitutional_update,
             "reference_probes": proposal.reference_probes,
+            "phi_c": phi_c_value,
+            "declared_effect": proposal.declared_effect,
         }
         resp = self.send({"type": "evaluate_promotion", "request": req})
         if resp.get("status") == "error":

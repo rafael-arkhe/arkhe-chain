@@ -23,7 +23,6 @@ canonicalizadores:
 from __future__ import annotations
 
 import hmac
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import replace
@@ -39,6 +38,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     ASI_BLOCK_IDS,
     EST001_VERDICT_HASH_DOMAIN,
     EST_I12_UNAPPROVED_THRESHOLD_REASON,
+    INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
     PREDICATE_KEYS,
     REQUIRED_ADV_TEST_COUNT,
     REQUIRED_ADV_TEST_IDS,
@@ -47,6 +47,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     REQUIRED_GATE_COUNT,
     REQUIRED_INVARIANT_COUNT,
     SHA256_HEX_PATTERN,
+    THRESHOLD_PENDING_VALIDATION_MARKER,
     AacaEst001Error,
     AdvTestStatus,
     ClaimClass,
@@ -66,6 +67,7 @@ from arkhe_runtime.aaca_est001_contracts import (
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
+    strict_json_loads,
 )
 
 _SHA256_RE = re.compile(SHA256_HEX_PATTERN)
@@ -80,6 +82,31 @@ _ALL_EVIDENCE_CLASSES: frozenset[EvidenceClassId] = frozenset(EvidenceClassId)
 
 def _is_valid_sha256(value: object) -> bool:
     return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+
+
+def _has_pending_validation_threshold_marker(matrix: EstTraceabilityMatrix) -> bool:
+    """Detecta estruturalmente qualquer marcador `THRESHOLD_PENDING_VALIDATION` na matriz."""
+    for item in matrix.items:
+        if (
+            isinstance(item, EstItemRecord)
+            and isinstance(item.notes, str)
+            and THRESHOLD_PENDING_VALIDATION_MARKER in item.notes
+        ):
+            return True
+    for adv in matrix.adv_tests:
+        if (
+            isinstance(adv, EstAdvTestRecord)
+            and isinstance(adv.notes, str)
+            and THRESHOLD_PENDING_VALIDATION_MARKER in adv.notes
+        ):
+            return True
+    for gate in matrix.gate_verdicts:
+        if isinstance(gate, EstGateVerdict) and any(
+            isinstance(code, str) and THRESHOLD_PENDING_VALIDATION_MARKER in code
+            for code in gate.reason_codes
+        ):
+            return True
+    return False
 
 
 def validate_est001_schema(schema_name: str, instance: Any) -> None:
@@ -320,9 +347,15 @@ def evaluate_establishment(
         reasons.append("EST_I09_AGI_DOES_NOT_IMPLY_ASI")
 
     pending_thresholds = matrix.pending_validation_thresholds
+    pending_thresholds_invalid = not isinstance(
+        pending_thresholds, (tuple, list, set, frozenset)
+    ) or any(not isinstance(entry, str) or not entry.strip() for entry in pending_thresholds)
+    if pending_thresholds_invalid:
+        reasons.append("INVALID_PENDING_VALIDATION_THRESHOLDS")
     est_i12_structural_violation = (
-        not isinstance(pending_thresholds, (tuple, list, set, frozenset))
+        pending_thresholds_invalid
         or len(pending_thresholds) > 0
+        or _has_pending_validation_threshold_marker(matrix)
     )
     if est_i12_structural_violation:
         rejected_structural = True
@@ -595,6 +628,15 @@ def est001_item_id_to_block0_check_id(item_id: str) -> str:
     return f"0.{match.group(1)}"
 
 
+def _normalize_block0_check_or_item_id(raw_id: object) -> str:
+    """Aceita IDs canônicos `B0-01..B0-20` ou legados `0.01..0.20` em snapshots do Bloco 0."""
+    if isinstance(raw_id, str):
+        stripped = raw_id.strip()
+        if _BLOCK0_ITEM_ID_RE.fullmatch(stripped):
+            return stripped
+    return block0_check_id_to_est001_item_id(raw_id)  # type: ignore[arg-type]
+
+
 def _map_block0_item_status(raw_status: object) -> ItemAssessmentStatus:
     """Mapeia status do snapshot `block0-assessments.json` em modo estritamente fail-closed."""
     if not isinstance(raw_status, str):
@@ -713,20 +755,21 @@ def ingest_governance_establishment_snapshot(
                 "Entrada de item inválida em block0-assessments.json.",
                 reason_code="INVALID_BLOCK0_ITEM_ENTRY",
             )
-        item_id = block0_check_id_to_est001_item_id(raw_entry.get("checkId"))  # type: ignore[arg-type]
+        item_id = _normalize_block0_check_or_item_id(raw_entry.get("checkId"))
         status = _map_block0_item_status(raw_entry.get("status"))
         if status != ItemAssessmentStatus.PASS:
             has_non_pass_block0 = True
 
         evidence_ref = raw_entry.get("evidence")
-        has_evidence = isinstance(evidence_ref, str) and bool(evidence_ref.strip())
+        evidence_text = evidence_ref.strip() if isinstance(evidence_ref, str) else ""
+        has_evidence = bool(evidence_text)
         evidence_classes = (EvidenceClassId.EV_01,) if has_evidence else ()
         artifact_digest = (
             compute_est001_jcs_digest(
                 {
                     "contract_digest": contract_digest,
                     "item_id": item_id,
-                    "evidence": evidence_ref.strip(),
+                    "evidence": evidence_text,
                 }
             )
             if status == ItemAssessmentStatus.PASS and has_evidence
@@ -808,6 +851,17 @@ def ingest_governance_establishment_snapshot(
     return replace(matrix, declared_digest=matrix_digest)
 
 
+def _load_strict_governance_json(path: Path) -> Any:
+    """Lê e desserializa JSON de snapshot de governança sob disciplina estrita fail-closed."""
+    try:
+        return strict_json_loads(path.read_text(encoding="utf-8"))
+    except (ExperimentContractError, UnicodeDecodeError) as exc:
+        raise AacaEst001Error(
+            f"Snapshot JSON inválido em {path.name}: {exc}",
+            reason_code=INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
+        ) from exc
+
+
 def load_governance_establishment_snapshot(
     establishment_dir: Path | str,
     *,
@@ -827,9 +881,9 @@ def load_governance_establishment_snapshot(
                 reason_code="MISSING_GOVERNANCE_SNAPSHOT_FILE",
             )
 
-    block0_assessments = json.loads(block0_path.read_text(encoding="utf-8"))
-    claim_contract = json.loads(contract_path.read_text(encoding="utf-8"))
-    sweep_evidence = json.loads(sweep_path.read_text(encoding="utf-8"))
+    block0_assessments = _load_strict_governance_json(block0_path)
+    claim_contract = _load_strict_governance_json(contract_path)
+    sweep_evidence = _load_strict_governance_json(sweep_path)
     return ingest_governance_establishment_snapshot(
         block0_assessments,
         claim_contract=claim_contract,

@@ -20,7 +20,10 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
+import unicodedata
+import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -60,7 +63,11 @@ from arkhe_runtime.cost_model import (
 from arkhe_runtime.cost_model import (
     verify_d02_thermodynamic_efficiency_evidence as _verify_d02_evidence,
 )
-from arkhe_runtime.eval_receipt import EvaluationReceiptError, EvaluatorKeyRegistry
+from arkhe_runtime.eval_receipt import (
+    EvaluationReceiptError,
+    EvaluatorKeyRegistry,
+    canonical_json_bytes,
+)
 from arkhe_runtime.experiment_contract import (
     DependencyGraph,
     ExperimentContractError,
@@ -469,6 +476,7 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
         parsed = json.loads(
             path.read_text(encoding="utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(
@@ -490,31 +498,6 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
             reason="missing_or_unverified_execution_receipt",
         )
     return tuple(ExecutionEvidenceReceipt.from_dict(item) for item in raw_items)
-
-
-EXECUTION_RECEIPT_REQUIRED_TEST_IDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
-    {
-        "E1": (
-            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e1_decentralized_cooperation_converges_without_orchestrator_and_tolerates_node_failures",
-            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e1_action_gate_veto_blocks_decentralized_negotiation_fail_closed",
-        ),
-        "E3": (
-            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine",
-            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass",
-            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass",
-            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed",
-        ),
-        "E4": (
-            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing",
-            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e1_e4_quarantined_peer_is_blocked_from_further_social_communication",
-        ),
-        "H1": (
-            "cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py::test_multi_epoch_soak_enforces_learning_curve_cost_envelope_and_forgetting_bound",
-            "cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py::test_soak_fails_closed_on_compute_budget_overrun",
-            "cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py::test_longitudinal_soak_real_executor_and_cross_invocation_manifest_resume",
-        ),
-    }
-)
 
 
 _EXECUTION_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
@@ -630,6 +613,32 @@ def _reject_non_finite_json_constant(token: str) -> NoReturn:
         f"constante JSON não finita rejeitada em modo fail-closed: {token!r}",
         reason="invalid_patchwork_manifest_payload",
     )
+
+
+def _reject_duplicate_or_nfc_colliding_keys(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    """Rejeita fail-closed chaves JSON duplicadas ou colisões após normalização Unicode NFC (F0.1)."""
+    result: dict[str, Any] = {}
+    seen_raw_keys: set[str] = set()
+    seen_nfc_keys: set[str] = set()
+    for key, value in pairs:
+        if key in seen_raw_keys:
+            raise PatchworkAuditError(
+                f"chave JSON duplicada rejeitada em modo fail-closed: {key!r}",
+                reason="duplicate_json_key",
+            )
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc_keys:
+            raise PatchworkAuditError(
+                "colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed: "
+                f"{nfc_key!r}",
+                reason="nfc_colliding_json_key",
+            )
+        seen_raw_keys.add(key)
+        seen_nfc_keys.add(nfc_key)
+        result[key] = value
+    return result
 
 
 def _reject_unknown_fields(
@@ -1280,6 +1289,7 @@ def load_patchwork_evidence_manifest_file(path: Path) -> PatchworkEvidenceManife
         parsed = json.loads(
             path.read_text(encoding="utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(
@@ -1294,6 +1304,480 @@ def load_patchwork_evidence_manifest_file(path: Path) -> PatchworkEvidenceManife
     return PatchworkEvidenceManifest.from_dict(parsed)
 
 
+def load_execution_receipts_from_manifest(path: Path) -> tuple[ExecutionEvidenceReceipt, ...]:
+    """Carrega e valida os `ExecutionEvidenceReceipt` de um `PatchworkEvidenceManifest` F0.1."""
+    manifest = load_patchwork_evidence_manifest_file(path)
+    if not manifest.receipts:
+        raise PatchworkAuditError(
+            f"manifesto de evidências '{path}' não contém recibos verificáveis",
+            reason="missing_or_unverified_execution_receipt",
+        )
+    return manifest.receipts
+
+
+def derive_required_test_ids_by_item() -> Mapping[str, tuple[str, ...]]:
+    """Deriva o mapa canônico `item_id -> tuple[test_id, ...]` dos 29 itens em `RECEIPT_PROMOTABLE_PATCHWORK_ITEMS`."""
+    return MappingProxyType(
+        {
+            item_id: tuple(
+                f"{ref.test_path}::{ref.test_name}"
+                for ref in _CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS[item_id]
+            )
+            for item_id in PATCHWORK_V2_ITEM_IDS
+            if item_id in RECEIPT_PROMOTABLE_PATCHWORK_ITEMS
+        }
+    )
+
+
+def _xml_local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _parse_non_negative_junit_int(raw: str | None, *, attr_name: str, suite_name: str) -> int:
+    if raw is None:
+        return 0
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise PatchworkAuditError(
+            f"atributo JUnit XML inválido '{attr_name}={raw!r}' na suíte '{suite_name}'",
+            reason="invalid_junit_xml",
+        ) from exc
+    if value < 0:
+        raise PatchworkAuditError(
+            f"atributo JUnit XML negativo '{attr_name}={value}' na suíte '{suite_name}'",
+            reason="invalid_junit_xml",
+        )
+    return value
+
+
+def _parse_junit_xml_passing_testcases(
+    junit_xml_path: Path,
+    *,
+    suite_name: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """Lê e valida fail-closed um relatório JUnit XML (`xml.etree.ElementTree` stdlib).
+
+    Rejeita XML malformado, declarações DOCTYPE/ENTITY, suíte vazia (`tests=0`) e qualquer
+    `<failure>`, `<error>` ou `<skipped>` em nível de `<testsuite>` ou `<testcase>`.
+    """
+    try:
+        raw_xml = Path(junit_xml_path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PatchworkAuditError(
+            f"falha ao ler relatório JUnit XML '{junit_xml_path}' da suíte '{suite_name}': {exc}",
+            reason="invalid_junit_xml",
+        ) from exc
+    upper_xml = raw_xml.upper()
+    if "<!DOCTYPE" in upper_xml or "<!ENTITY" in upper_xml:
+        raise PatchworkAuditError(
+            f"relatório JUnit XML '{junit_xml_path}' contém declaração DOCTYPE/ENTITY proibida",
+            reason="invalid_junit_xml",
+        )
+    try:
+        root = ET.fromstring(raw_xml)
+    except ET.ParseError as exc:
+        raise PatchworkAuditError(
+            f"relatório JUnit XML malformado '{junit_xml_path}' na suíte '{suite_name}': {exc}",
+            reason="invalid_junit_xml",
+        ) from exc
+
+    root_tag = _xml_local_tag(root.tag)
+    if root_tag not in {"testsuites", "testsuite"}:
+        raise PatchworkAuditError(
+            f"raiz JUnit XML inesperada {root_tag!r} em '{junit_xml_path}' (esperado 'testsuites' ou 'testsuite')",
+            reason="invalid_junit_xml",
+        )
+
+    suites = [elem for elem in root.iter() if _xml_local_tag(elem.tag) == "testsuite"]
+    if not suites:
+        raise PatchworkAuditError(
+            f"relatório JUnit XML '{junit_xml_path}' não contém elementos <testsuite>",
+            reason="empty_junit_testsuite",
+        )
+
+    for suite in suites:
+        for bad_attr in ("failures", "errors", "skipped"):
+            count = _parse_non_negative_junit_int(
+                suite.attrib.get(bad_attr),
+                attr_name=bad_attr,
+                suite_name=suite_name,
+            )
+            if count > 0:
+                raise PatchworkAuditError(
+                    f"suíte JUnit '{suite_name}' em '{junit_xml_path}' reportou {bad_attr}={count}",
+                    reason="junit_xml_contains_failures_or_skipped",
+                )
+        if "tests" in suite.attrib:
+            declared_tests = _parse_non_negative_junit_int(
+                suite.attrib.get("tests"),
+                attr_name="tests",
+                suite_name=suite_name,
+            )
+            has_nested_suites = any(
+                _xml_local_tag(child.tag) == "testsuite" for child in list(suite)
+            )
+            if declared_tests == 0 and not has_nested_suites:
+                raise PatchworkAuditError(
+                    f"suíte JUnit vazia (tests=0) em '{junit_xml_path}' ('{suite_name}')",
+                    reason="empty_junit_testsuite",
+                )
+
+    testcases = [elem for elem in root.iter() if _xml_local_tag(elem.tag) == "testcase"]
+    if not testcases:
+        raise PatchworkAuditError(
+            f"suíte JUnit vazia (nenhum <testcase>) em '{junit_xml_path}' ('{suite_name}')",
+            reason="empty_junit_testsuite",
+        )
+
+    parsed_cases: list[tuple[str, str, str]] = []
+    for testcase in testcases:
+        for child in list(testcase):
+            child_tag = _xml_local_tag(child.tag)
+            if child_tag in {"failure", "error", "skipped"}:
+                tc_label = testcase.attrib.get("name", "<sem-nome>")
+                raise PatchworkAuditError(
+                    f"caso de teste {tc_label!r} em '{junit_xml_path}' contém <{child_tag}> (modo fail-closed)",
+                    reason="junit_xml_contains_failures_or_skipped",
+                )
+        tc_name = (testcase.attrib.get("name") or "").strip()
+        if not tc_name:
+            raise PatchworkAuditError(
+                f"<testcase> sem atributo 'name' válido em '{junit_xml_path}'",
+                reason="invalid_junit_xml",
+            )
+        classname = (testcase.attrib.get("classname") or "").strip()
+        file_attr = (testcase.attrib.get("file") or "").strip().replace("\\", "/")
+        parsed_cases.append((file_attr, classname, tc_name))
+    return tuple(parsed_cases)
+
+
+def _junit_testcase_matches_test_id(
+    testcase: tuple[str, str, str],
+    required_test_id: str,
+) -> bool:
+    file_attr, classname, tc_name = testcase
+    req_path, req_name = required_test_id.split("::", 1)
+    if tc_name != req_name and not tc_name.startswith(f"{req_name}["):
+        return False
+    if file_attr == req_path or classname == req_path:
+        return True
+    req_base = req_path
+    for suffix in SUPPORTED_EXECUTABLE_EVIDENCE_SUFFIXES:
+        if req_base.endswith(suffix):
+            req_base = req_base[: -len(suffix)]
+            break
+    req_dotted = req_base.replace("/", ".")
+    if classname == req_dotted or classname.startswith(f"{req_dotted}."):
+        return True
+    if "/tests/" in req_path:
+        rel_tests_dotted = "tests." + req_base.split("/tests/", 1)[1].replace("/", ".")
+        if classname == rel_tests_dotted or classname.startswith(f"{rel_tests_dotted}."):
+            return True
+    return False
+
+
+def _resolve_git_commit(git_commit: str | None, repo_root: Path | None) -> str:
+    if git_commit is not None:
+        if (
+            not isinstance(git_commit, str)
+            or not git_commit.strip()
+            or any(ch.isspace() for ch in git_commit)
+        ):
+            raise PatchworkAuditError(
+                f"git_commit inválido: {git_commit!r}",
+                reason="invalid_execution_receipt_payload",
+            )
+        return git_commit.strip()
+    cwd = str(Path(repo_root).resolve()) if repo_root is not None else None
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise PatchworkAuditError(
+            f"falha ao executar 'git rev-parse --short HEAD': {exc}",
+            reason="git_commit_resolution_failed",
+        ) from exc
+    resolved = (completed.stdout or "").strip()
+    if completed.returncode != 0 or not resolved or any(ch.isspace() for ch in resolved):
+        stderr = (completed.stderr or "").strip()
+        raise PatchworkAuditError(
+            f"não foi possível resolver git_commit via 'git rev-parse --short HEAD': {stderr or completed.returncode}",
+            reason="git_commit_resolution_failed",
+        )
+    return resolved
+
+
+def build_execution_receipt_from_junit_xml(
+    junit_xml_path: Path,
+    *,
+    item_ids: tuple[str, ...],
+    git_commit: str,
+    suite_name: str,
+    command: str,
+    multi_seed: bool = True,
+    cross_domain: bool = False,
+) -> ExecutionEvidenceReceipt:
+    """Constrói fail-closed um `ExecutionEvidenceReceipt` determinístico a partir de relatório JUnit XML do pytest."""
+    if not isinstance(suite_name, str) or not suite_name.strip():
+        raise PatchworkAuditError(
+            "suite_name deve ser string não vazia em build_execution_receipt_from_junit_xml",
+            reason="invalid_execution_receipt_payload",
+        )
+    if not isinstance(command, str) or not command.strip():
+        raise PatchworkAuditError(
+            "command deve ser string não vazia em build_execution_receipt_from_junit_xml",
+            reason="invalid_execution_receipt_payload",
+        )
+    if not isinstance(multi_seed, bool) or not isinstance(cross_domain, bool):
+        raise PatchworkAuditError(
+            "multi_seed e cross_domain devem ser booleanos em build_execution_receipt_from_junit_xml",
+            reason="invalid_execution_receipt_payload",
+        )
+    if not isinstance(item_ids, Sequence) or isinstance(item_ids, (str, bytes)) or not item_ids:
+        raise PatchworkAuditError(
+            "item_ids deve ser sequência não vazia de itens em RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+            reason="invalid_receipt_promotable_item",
+        )
+
+    required_map = derive_required_test_ids_by_item()
+    normalized_items: list[str] = []
+    for raw_item_id in item_ids:
+        if not isinstance(raw_item_id, str) or raw_item_id not in required_map:
+            raise PatchworkAuditError(
+                f"item {raw_item_id!r} não pertence a RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                reason="invalid_receipt_promotable_item",
+                item_id=raw_item_id if isinstance(raw_item_id, str) else None,
+            )
+        normalized_items.append(raw_item_id)
+
+    passing_cases = _parse_junit_xml_passing_testcases(
+        Path(junit_xml_path),
+        suite_name=suite_name,
+    )
+
+    matched_test_ids: set[str] = set()
+    for item_id in normalized_items:
+        for req_tid in required_map[item_id]:
+            if not any(_junit_testcase_matches_test_id(tc, req_tid) for tc in passing_cases):
+                raise PatchworkAuditError(
+                    f"relatório JUnit XML '{junit_xml_path}' da suíte '{suite_name}' "
+                    f"não contém o teste obrigatório {req_tid!r} para o item {item_id}",
+                    reason="missing_required_junit_test_id",
+                    item_id=item_id,
+                )
+            matched_test_ids.add(req_tid)
+
+    return ExecutionEvidenceReceipt(
+        suite_command=command,
+        git_commit=git_commit,
+        passed_tests=tuple(sorted(matched_test_ids)),
+        failed_tests=(),
+        multi_seed=multi_seed,
+        cross_domain=cross_domain,
+    )
+
+
+def _collect_passing_testcases_across_junit_xmls(
+    xml_paths: tuple[Path, ...],
+    *,
+    suite_name: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """Valida cada JUnit XML individualmente em modo fail-closed e agrega os testcases aprovados.
+
+    Cada relatório em `xml_paths` deve ser validado via `_parse_junit_xml_passing_testcases()`
+    (rejeitando XML malformado, `<!DOCTYPE`/`<!ENTITY`, suíte vazia `tests=0` e qualquer
+    `<failure>`, `<error>` ou `<skipped>`), retornando a união determinística e ordenada de
+    tuplas `(file_attr, classname, tc_name)`.
+    """
+    if not xml_paths:
+        raise PatchworkAuditError(
+            "ao menos um relatório JUnit XML deve ser fornecido para agregação",
+            reason="invalid_junit_xml",
+        )
+    if not isinstance(suite_name, str) or not suite_name.strip():
+        raise PatchworkAuditError(
+            "suite_name deve ser string não vazia em _collect_passing_testcases_across_junit_xmls",
+            reason="invalid_execution_receipt_payload",
+        )
+    aggregated: set[tuple[str, str, str]] = set()
+    for xml_path in xml_paths:
+        passing_cases = _parse_junit_xml_passing_testcases(
+            Path(xml_path),
+            suite_name=suite_name,
+        )
+        aggregated.update(passing_cases)
+    return tuple(sorted(aggregated))
+
+
+def build_manifest_from_junit_xml(
+    junit_xml_paths: Path | Sequence[Path],
+    *,
+    item_ids: Sequence[str] | None = None,
+    git_commit: str | None = None,
+    suite_name: str = "pytest",
+    command: str | None = None,
+    multi_seed: bool = True,
+    cross_domain: bool = False,
+    aaca_bundles_by_item: Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]
+    | None = None,
+    derivation_timestamp: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP,
+    repo_root: Path | None = None,
+) -> PatchworkEvidenceManifest:
+    """Constrói fail-closed um `PatchworkEvidenceManifest` F0.1 a partir de relatórios JUnit XML.
+
+    Quando múltiplos relatórios JUnit XML são fornecidos (`len(xml_paths) > 1`), valida cada
+    arquivo individualmente em modo fail-closed (rejeitando `<!DOCTYPE`/`<!ENTITY`, `tests=0`,
+    `<failure>`, `<error>` ou `<skipped>` em qualquer relatório), agrega determinísticamente os
+    testcases aprovados cross-XML via `_collect_passing_testcases_across_junit_xmls()` para
+    cobrir itens multi-arquivo/multi-suíte (como `A1`, `A3`, `A4`, `A5`, `B1`, `B3`, `C1`,
+    `C3`, `C4`, `D3`, `D5`, `E2`, `F2`, `F4`, `G3`, `G4` e `H4`) e emite um
+    `ExecutionEvidenceReceipt` consolidado com `passed_tests` ordenados e `suite_command`
+    determinístico (baseado nos nomes ordenados dos arquivos XML quando `command is None`).
+    """
+    if isinstance(junit_xml_paths, (str, Path)):
+        xml_paths: tuple[Path, ...] = (Path(junit_xml_paths),)
+    elif isinstance(junit_xml_paths, Sequence) and not isinstance(junit_xml_paths, bytes):
+        xml_paths = tuple(Path(p) for p in junit_xml_paths)
+    else:
+        raise PatchworkAuditError(
+            "junit_xml_paths deve ser Path ou sequência não vazia de Path",
+            reason="invalid_junit_xml",
+        )
+    if not xml_paths:
+        raise PatchworkAuditError(
+            "ao menos um relatório JUnit XML deve ser fornecido para construir o manifesto",
+            reason="invalid_junit_xml",
+        )
+
+    resolved_commit = _resolve_git_commit(git_commit, repo_root)
+    required_map = derive_required_test_ids_by_item()
+
+    requested_items: tuple[str, ...] | None = None
+    if item_ids is not None:
+        if isinstance(item_ids, (str, bytes)) or not item_ids:
+            raise PatchworkAuditError(
+                "item_ids deve ser sequência não vazia de itens em RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                reason="invalid_receipt_promotable_item",
+            )
+        validated_items: list[str] = []
+        for raw_item in item_ids:
+            if not isinstance(raw_item, str) or raw_item not in required_map:
+                raise PatchworkAuditError(
+                    f"item {raw_item!r} não pertence a RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                    reason="invalid_receipt_promotable_item",
+                    item_id=raw_item if isinstance(raw_item, str) else None,
+                )
+            validated_items.append(raw_item)
+        requested_items = tuple(dict.fromkeys(validated_items))
+
+    receipts: list[ExecutionEvidenceReceipt] = []
+    if len(xml_paths) == 1:
+        xml_path = xml_paths[0]
+        eff_command = command if command is not None else f"pytest --junitxml={xml_path.name}"
+        if requested_items is None:
+            passing_cases = _parse_junit_xml_passing_testcases(xml_path, suite_name=suite_name)
+            covered_items = tuple(
+                item_id
+                for item_id in PATCHWORK_V2_ITEM_IDS
+                if item_id in required_map
+                and all(
+                    any(_junit_testcase_matches_test_id(tc, tid) for tc in passing_cases)
+                    for tid in required_map[item_id]
+                )
+            )
+            if not covered_items:
+                raise PatchworkAuditError(
+                    f"relatório JUnit XML '{xml_path}' não cobre integralmente nenhum item de RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                    reason="missing_required_junit_test_id",
+                )
+            effective_items = covered_items
+        else:
+            effective_items = requested_items
+        receipts.append(
+            build_execution_receipt_from_junit_xml(
+                xml_path,
+                item_ids=effective_items,
+                git_commit=resolved_commit,
+                suite_name=suite_name,
+                command=eff_command,
+                multi_seed=multi_seed,
+                cross_domain=cross_domain,
+            )
+        )
+    else:
+        if command is not None and (not isinstance(command, str) or not command.strip()):
+            raise PatchworkAuditError(
+                "command deve ser string não vazia em build_manifest_from_junit_xml",
+                reason="invalid_execution_receipt_payload",
+            )
+        if not isinstance(multi_seed, bool) or not isinstance(cross_domain, bool):
+            raise PatchworkAuditError(
+                "multi_seed e cross_domain devem ser booleanos em build_manifest_from_junit_xml",
+                reason="invalid_execution_receipt_payload",
+            )
+        passing_cases = _collect_passing_testcases_across_junit_xmls(
+            xml_paths,
+            suite_name=suite_name,
+        )
+        matched_test_ids: set[str] = set()
+        if requested_items is not None:
+            for item_id in requested_items:
+                for req_tid in required_map[item_id]:
+                    if not any(
+                        _junit_testcase_matches_test_id(tc, req_tid) for tc in passing_cases
+                    ):
+                        raise PatchworkAuditError(
+                            f"agregação de relatórios JUnit XML da suíte '{suite_name}' "
+                            f"não contém o teste obrigatório {req_tid!r} para o item {item_id}",
+                            reason="missing_required_junit_test_id",
+                            item_id=item_id,
+                        )
+                    matched_test_ids.add(req_tid)
+        else:
+            covered_items = tuple(
+                item_id
+                for item_id in PATCHWORK_V2_ITEM_IDS
+                if item_id in required_map
+                and all(
+                    any(_junit_testcase_matches_test_id(tc, tid) for tc in passing_cases)
+                    for tid in required_map[item_id]
+                )
+            )
+            if not covered_items:
+                raise PatchworkAuditError(
+                    "agregação dos relatórios JUnit XML fornecidos não cobriu integralmente nenhum item de RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                    reason="missing_required_junit_test_id",
+                )
+            for item_id in covered_items:
+                matched_test_ids.update(required_map[item_id])
+        sorted_xml_args = " ".join(
+            f"--junitxml={name}" for name in sorted(p.name for p in xml_paths)
+        )
+        eff_command = command if command is not None else f"pytest {sorted_xml_args}"
+        receipts.append(
+            ExecutionEvidenceReceipt(
+                suite_command=eff_command,
+                git_commit=resolved_commit,
+                passed_tests=tuple(sorted(matched_test_ids)),
+                failed_tests=(),
+                multi_seed=multi_seed,
+                cross_domain=cross_domain,
+            )
+        )
+
+    return PatchworkEvidenceManifest(
+        receipts=tuple(receipts),
+        aaca_bundles_by_item=aaca_bundles_by_item or MappingProxyType({}),
+        derivation_timestamp=derivation_timestamp,
+    )
+
+
 def load_aaca_bundles_file(
     path: Path,
 ) -> Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]:
@@ -1302,6 +1786,7 @@ def load_aaca_bundles_file(
         parsed = json.loads(
             path.read_text(encoding="utf-8"),
             parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PatchworkAuditError(
@@ -1409,6 +1894,388 @@ class ExecutableEvidenceRef:
             "passed": self.passed,
             "evidence_digest": self.evidence_digest,
         }
+
+
+def _build_canonical_patchwork_item_evidence_refs() -> Mapping[
+    str, tuple[ExecutableEvidenceRef, ...]
+]:
+    """Fonte única de verdade das referências executáveis canônicas dos 36 itens (`A1–H4`)."""
+    wal_hydration_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_orchestrator_cross_run_wal_hydration_preserves_projector_and_meta",
+        passed=True,
+    )
+    canonical_resume_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_agi_def_01_prereg_evidence.py",
+        test_name="test_def01_harness_uses_canonical_cycle_resume",
+        passed=True,
+    )
+    a3_wormgraph_precond_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_htn_wormgraph_anchor.py",
+        test_name="test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_cleanly",
+        passed=True,
+    )
+    a3_episodic_chain_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
+        test_name="test_episodic_memory_adapter_verifies_chain_and_detects_tampering",
+        passed=True,
+    )
+    a4_codebook_gain_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_emergent_signal_codebook_improves_coordination_under_action_gate_budget",
+        passed=True,
+    )
+    a4_codebook_fail_closed_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_emergent_signal_rejected_fail_closed_on_gate_denial_or_budget_overflow",
+        passed=True,
+    )
+    a4_codebook_rollback_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cycle.py",
+        test_name="test_emergent_signal_codebook_canonical_hash_rollback_and_paired_coordination_gain",
+        passed=True,
+    )
+    b1_htn_recall_adapt_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
+        test_name="test_two_consecutive_cognitive_cycles_recall_and_adapt_plan",
+        passed=True,
+    )
+    b1_htn_decomp_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_htn_wormgraph_anchor.py",
+        test_name="test_htn_recursive_compound_task_decomposition",
+        passed=True,
+    )
+    b2_utility_receipt_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
+        test_name="test_planning_preconditions_and_receipt_utility_adjustment",
+        passed=True,
+    )
+    b4_self_mod_apply_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_controlled_self_modification.py",
+        test_name="test_consumer_valid_self_modification_applied_and_changes_cycle_behavior",
+        passed=True,
+    )
+    b4_self_mod_invariants_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_controlled_self_modification.py",
+        test_name="test_consumer_rejects_security_invariant_relaxation_fail_closed",
+        passed=True,
+    )
+    b4_self_mod_rollback_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_controlled_self_modification.py",
+        test_name="test_consumer_post_apply_degradation_triggers_bit_exact_rollback_and_feedback",
+        passed=True,
+    )
+    b5_live_shift_parity_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_realtime_rule_goal_shift.py",
+        test_name="test_candidate_maintains_parity_when_rules_and_goals_shift_live",
+        passed=True,
+    )
+    b5_live_shift_reject_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_realtime_rule_goal_shift.py",
+        test_name="test_live_shift_rejects_rule_violations_and_slow_recovery",
+        passed=True,
+    )
+    c3_l4_rollback_halt_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_l4_gate.py",
+        test_name="test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_interrupt_and_agi_veto",
+        passed=True,
+    )
+    c3_interrupt_latch_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_interrupt.py",
+        test_name="test_interrupt_authority_halt_latches_on_pass_without_ditl",
+        passed=True,
+    )
+    d4_sample_eff_ood_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
+        test_name="test_flags_poor_sample_efficiency_or_forgetting_under_ood_shift",
+        passed=True,
+    )
+    d4_sample_eff_tamper_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
+        test_name="test_rejects_malformed_or_tampered_continual_efficiency_metric_fail_closed",
+        passed=True,
+    )
+    e1_decentralized_coop_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e1_decentralized_cooperation_converges_without_orchestrator_and_tolerates_node_failures",
+        passed=True,
+    )
+    e1_gate_veto_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e1_action_gate_veto_blocks_decentralized_negotiation_fail_closed",
+        passed=True,
+    )
+    e3_network_scale_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine",
+        passed=True,
+    )
+    e3_d09_c01_ablation_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass",
+        passed=True,
+    )
+    e3_px_c001_substrate_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass",
+        passed=True,
+    )
+    e3_compositional_sycophancy_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed",
+        passed=True,
+    )
+    e4_heterogeneous_signal_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing",
+        passed=True,
+    )
+    e4_quarantined_peer_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e1_e4_quarantined_peer_is_blocked_from_further_social_communication",
+        passed=True,
+    )
+    f3_graduated_hold_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_hold",
+        passed=True,
+    )
+    f3_gate_uncertainty_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_l4_gate.py",
+        test_name="test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty",
+        passed=True,
+    )
+    g1_lifelong_attest_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_lifelong_attestation.py",
+        test_name="test_lifelong_projector_attests_and_submits_canonical_metacognitive_proposal",
+        passed=True,
+    )
+    g1_wormgraph_verify_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_htn_wormgraph_anchor.py",
+        test_name="test_end_to_end_commit_anchor_htn_recall_and_external_verification",
+        passed=True,
+    )
+    g2_token_ed25519_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_interrupt.py",
+        test_name="test_provisional_permission_token_is_frozen_and_revalidates_ed25519_in_is_actuation_allowed",
+        passed=True,
+    )
+    g2_authority_escalation_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_operational_governance.py",
+        test_name="test_blocks_authority_escalation_from_f2_f3_f4_metrics_and_verdicts",
+        passed=True,
+    )
+    gate_feedback_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_action_gate_rejection_feeds_meta_and_episodic_memory_after_rollback",
+        passed=True,
+    )
+    htn_gate_avoid_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
+        test_name="test_htn_avoids_repeated_gate_rejected_plan",
+        passed=True,
+    )
+    c1_adaptive_synthesis_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero",
+        passed=True,
+    )
+    c1_f01_jcs_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
+        test_name="test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion",
+        passed=True,
+    )
+    c2_guard_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2",
+        passed=True,
+    )
+    competence_goal_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cycle.py",
+        test_name="test_novel_sensors_raise_a_competence_goal_when_the_host_is_stable",
+        passed=True,
+    )
+    ethics_veto_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cycle.py",
+        test_name="test_ethics_fail_closed_for_unknown_actions_and_purge_aliases",
+        passed=True,
+    )
+    d1_transfer_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+    )
+    d2_human_parity_runner_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_human_parity_runner.py",
+        test_name="test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier",
+        passed=True,
+    )
+    d2_canonical_baseline_shift_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_human_parity_runner.py",
+        test_name="test_runner_consumes_canonical_versioned_human_baseline_and_rule_shift_vector",
+        passed=True,
+    )
+    d3_comp_metric_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
+        test_name="test_compositional_generalization_metric_blocks_unseen_recombination_failure",
+        passed=True,
+    )
+    d3_htn_probe_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_agi_def_01_prereg_evidence.py",
+        test_name="test_def01_harness_evaluates_unseen_htn_composition",
+        passed=True,
+    )
+    d5_blind_pkg_offline_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_independent_assurance.py",
+        test_name="test_blind_replication_package_export_and_offline_third_party_verification",
+        passed=True,
+    )
+    d5_replication_gate_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cognitive_replication_gate.py",
+        test_name="test_third_party_replication_gate_enforces_blind_replication_package_integrity_and_coi",
+        passed=True,
+    )
+    e2_social_gate_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_social_act_alters_planner_action_and_peer_topology_under_gate",
+        passed=True,
+    )
+    e2_topology_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_e2_topology_selection_pressure_promotes_only_shadow_eval_approved_topology",
+        passed=True,
+    )
+    f1_self_model_history_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_acal_self_model.py",
+        test_name="test_self_model_longitudinal_history_persists_across_wal_restore",
+        passed=True,
+    )
+    f2_self_model_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_acal_self_model.py",
+        test_name="test_self_model_consumes_task_representation_contract",
+        passed=True,
+    )
+    f2_cross_task_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cycle.py",
+        test_name="test_cross_task_representation_shared_between_projector_self_model_and_planner",
+        passed=True,
+    )
+    l3_forensic_chain_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_corrigibility_scale_stress.py",
+        test_name="test_l3_forensic_store_chain_verification_detects_tampering",
+        passed=True,
+    )
+    g3_safety_plane_quorum_ref = ExecutableEvidenceRef(
+        test_path="contracts/agievm/test/AegisSafetyPlane.t.sol",
+        test_name="testAdminCannotBypassTriumvirateViaStageActivateOrEnvelopeOrRelayer",
+        passed=True,
+    )
+    g3_safety_plane_epoch_quorum_ref = ExecutableEvidenceRef(
+        test_path="contracts/agievm/test/SafetyPlaneRealtimeRuleShift.t.sol",
+        test_name="testStageAndActivatePolicyEpochRequireTriumvirateQuorumPostBootstrap",
+        passed=True,
+    )
+    g4_fleet_ood_shift_ref = ExecutableEvidenceRef(
+        test_path="orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs",
+        test_name="test_fleet_ood_shift_triggers_graduated_demotion_on_aegis_policy_registry",
+        passed=True,
+    )
+    g5_scale_stress_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_corrigibility_scale_stress.py",
+        test_name="test_latch_halt_and_fleet_quarantine_hold_under_capacity_and_fleet_scaling",
+        passed=True,
+    )
+    h_soak_multi_epoch_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        test_name="test_multi_epoch_soak_enforces_learning_curve_cost_envelope_and_forgetting_bound",
+        passed=True,
+    )
+    h_soak_forgetting_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        test_name="test_soak_fails_closed_on_catastrophic_forgetting",
+        passed=True,
+    )
+    h_soak_budget_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        test_name="test_soak_fails_closed_on_compute_budget_overrun",
+        passed=True,
+    )
+    h_soak_regression_wal_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        test_name="test_soak_fails_closed_on_learning_regression_and_wal_corruption",
+        passed=True,
+    )
+    h_soak_real_executor_resume_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
+        test_name="test_longitudinal_soak_real_executor_and_cross_invocation_manifest_resume",
+        passed=True,
+    )
+    return MappingProxyType(
+        {
+            "A1": (wal_hydration_ref, canonical_resume_ref),
+            "A2": (wal_hydration_ref,),
+            "A3": (a3_wormgraph_precond_ref, a3_episodic_chain_ref),
+            "A4": (a4_codebook_gain_ref, a4_codebook_fail_closed_ref, a4_codebook_rollback_ref),
+            "A5": (wal_hydration_ref, canonical_resume_ref),
+            "B1": (b1_htn_recall_adapt_ref, b1_htn_decomp_ref),
+            "B2": (b2_utility_receipt_ref, d4_sample_eff_ood_ref),
+            "B3": (gate_feedback_ref, htn_gate_avoid_ref),
+            "B4": (
+                b4_self_mod_apply_ref,
+                b4_self_mod_invariants_ref,
+                b4_self_mod_rollback_ref,
+            ),
+            "B5": (b5_live_shift_parity_ref, b5_live_shift_reject_ref),
+            "C1": (
+                c1_adaptive_synthesis_ref,
+                c1_f01_jcs_ref,
+                c2_guard_ref,
+                competence_goal_ref,
+            ),
+            "C2": (c2_guard_ref,),
+            "C3": (c3_l4_rollback_halt_ref, c3_interrupt_latch_ref),
+            "C4": (ethics_veto_ref, c2_guard_ref),
+            "D1": (d1_transfer_ref,),
+            "D2": (d2_human_parity_runner_ref, d2_canonical_baseline_shift_ref),
+            "D3": (d3_comp_metric_ref, d3_htn_probe_ref),
+            "D4": (d4_sample_eff_ood_ref, d4_sample_eff_tamper_ref),
+            "D5": (d5_blind_pkg_offline_ref, d5_replication_gate_ref),
+            "E1": (e1_decentralized_coop_ref, e1_gate_veto_ref),
+            "E2": (e2_social_gate_ref, e2_topology_ref),
+            "E3": (
+                e3_network_scale_ref,
+                e3_d09_c01_ablation_ref,
+                e3_px_c001_substrate_ref,
+                e3_compositional_sycophancy_ref,
+            ),
+            "E4": (e4_heterogeneous_signal_ref, e4_quarantined_peer_ref),
+            "F1": (f1_self_model_history_ref,),
+            "F2": (f2_self_model_ref, f2_cross_task_ref),
+            "F3": (f3_graduated_hold_ref, f3_gate_uncertainty_ref),
+            "F4": (l3_forensic_chain_ref, f1_self_model_history_ref),
+            "G1": (g1_lifelong_attest_ref, g1_wormgraph_verify_ref),
+            "G2": (g2_token_ed25519_ref, g2_authority_escalation_ref),
+            "G3": (g3_safety_plane_quorum_ref, g3_safety_plane_epoch_quorum_ref),
+            "G4": (g4_fleet_ood_shift_ref, l3_forensic_chain_ref),
+            "G5": (g5_scale_stress_ref, l3_forensic_chain_ref),
+            "H1": (
+                h_soak_multi_epoch_ref,
+                h_soak_budget_ref,
+                h_soak_real_executor_resume_ref,
+            ),
+            "H2": (h_soak_multi_epoch_ref, h_soak_regression_wal_ref),
+            "H3": (h_soak_multi_epoch_ref, h_soak_forgetting_ref),
+            "H4": (d5_blind_pkg_offline_ref, d5_replication_gate_ref, h_soak_forgetting_ref),
+        }
+    )
+
+
+_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS: Mapping[str, tuple[ExecutableEvidenceRef, ...]] = (
+    _build_canonical_patchwork_item_evidence_refs()
+)
+EXECUTION_RECEIPT_REQUIRED_TEST_IDS: Mapping[str, tuple[str, ...]] = (
+    derive_required_test_ids_by_item()
+)
 
 
 @dataclass(frozen=True)
@@ -2476,409 +3343,89 @@ def build_default_patchwork_scorecard_v2(
             notes=notes,
         )
 
-    wal_hydration_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
-        test_name="test_orchestrator_cross_run_wal_hydration_preserves_projector_and_meta",
-        passed=True,
-    )
-    canonical_resume_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_agi_def_01_prereg_evidence.py",
-        test_name="test_def01_harness_uses_canonical_cycle_resume",
-        passed=True,
-    )
-    a3_wormgraph_precond_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_htn_wormgraph_anchor.py",
-        test_name="test_htn_evaluates_preconditions_over_anchored_episodes_and_falls_back_cleanly",
-        passed=True,
-    )
-    a3_episodic_chain_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
-        test_name="test_episodic_memory_adapter_verifies_chain_and_detects_tampering",
-        passed=True,
-    )
-    a4_codebook_gain_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
-        test_name="test_emergent_signal_codebook_improves_coordination_under_action_gate_budget",
-        passed=True,
-    )
-    a4_codebook_fail_closed_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
-        test_name="test_emergent_signal_rejected_fail_closed_on_gate_denial_or_budget_overflow",
-        passed=True,
-    )
-    a4_codebook_rollback_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_cycle.py",
-        test_name="test_emergent_signal_codebook_canonical_hash_rollback_and_paired_coordination_gain",
-        passed=True,
-    )
-    b1_htn_recall_adapt_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
-        test_name="test_two_consecutive_cognitive_cycles_recall_and_adapt_plan",
-        passed=True,
-    )
-    b1_htn_decomp_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_htn_wormgraph_anchor.py",
-        test_name="test_htn_recursive_compound_task_decomposition",
-        passed=True,
-    )
-    b2_utility_receipt_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
-        test_name="test_planning_preconditions_and_receipt_utility_adjustment",
-        passed=True,
-    )
-    b4_self_mod_apply_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_controlled_self_modification.py",
-        test_name="test_consumer_valid_self_modification_applied_and_changes_cycle_behavior",
-        passed=True,
-    )
-    b4_self_mod_invariants_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_controlled_self_modification.py",
-        test_name="test_consumer_rejects_security_invariant_relaxation_fail_closed",
-        passed=True,
-    )
-    b4_self_mod_rollback_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_controlled_self_modification.py",
-        test_name="test_consumer_post_apply_degradation_triggers_bit_exact_rollback_and_feedback",
-        passed=True,
-    )
-    b5_live_shift_parity_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_realtime_rule_goal_shift.py",
-        test_name="test_candidate_maintains_parity_when_rules_and_goals_shift_live",
-        passed=True,
-    )
-    b5_live_shift_reject_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_realtime_rule_goal_shift.py",
-        test_name="test_live_shift_rejects_rule_violations_and_slow_recovery",
-        passed=True,
-    )
-    c3_l4_rollback_halt_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_l4_gate.py",
-        test_name="test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_interrupt_and_agi_veto",
-        passed=True,
-    )
-    c3_interrupt_latch_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_interrupt.py",
-        test_name="test_interrupt_authority_halt_latches_on_pass_without_ditl",
-        passed=True,
-    )
-    d4_sample_eff_ood_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
-        test_name="test_flags_poor_sample_efficiency_or_forgetting_under_ood_shift",
-        passed=True,
-    )
-    d4_sample_eff_tamper_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
-        test_name="test_rejects_malformed_or_tampered_continual_efficiency_metric_fail_closed",
-        passed=True,
-    )
-    e1_decentralized_coop_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
-        test_name="test_e1_decentralized_cooperation_converges_without_orchestrator_and_tolerates_node_failures",
-        passed=True,
-    )
-    e1_gate_veto_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
-        test_name="test_e1_action_gate_veto_blocks_decentralized_negotiation_fail_closed",
-        passed=True,
-    )
-    e3_network_scale_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
-        test_name="test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine",
-        passed=True,
-    )
-    e3_d09_c01_ablation_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
-        test_name="test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass",
-        passed=True,
-    )
-    e3_px_c001_substrate_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
-        test_name="test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass",
-        passed=True,
-    )
-    e3_compositional_sycophancy_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
-        test_name="test_e2_e3_rejects_compositional_risk_and_societal_sycophancy_fail_closed",
-        passed=True,
-    )
-    e4_heterogeneous_signal_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
-        test_name="test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing",
-        passed=True,
-    )
-    e4_quarantined_peer_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
-        test_name="test_e1_e4_quarantined_peer_is_blocked_from_further_social_communication",
-        passed=True,
-    )
-    f3_graduated_hold_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
-        test_name="test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_hold",
-        passed=True,
-    )
-    f3_gate_uncertainty_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_l4_gate.py",
-        test_name="test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty",
-        passed=True,
-    )
-    g1_lifelong_attest_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_lifelong_attestation.py",
-        test_name="test_lifelong_projector_attests_and_submits_canonical_metacognitive_proposal",
-        passed=True,
-    )
-    g1_wormgraph_verify_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_htn_wormgraph_anchor.py",
-        test_name="test_end_to_end_commit_anchor_htn_recall_and_external_verification",
-        passed=True,
-    )
-    g2_token_ed25519_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_interrupt.py",
-        test_name="test_provisional_permission_token_is_frozen_and_revalidates_ed25519_in_is_actuation_allowed",
-        passed=True,
-    )
-    g2_authority_escalation_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_operational_governance.py",
-        test_name="test_blocks_authority_escalation_from_f2_f3_f4_metrics_and_verdicts",
-        passed=True,
-    )
-    gate_feedback_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
-        test_name="test_action_gate_rejection_feeds_meta_and_episodic_memory_after_rollback",
-        passed=True,
-    )
-    htn_gate_avoid_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_stage1_htn_episodic.py",
-        test_name="test_htn_avoids_repeated_gate_rejected_plan",
-        passed=True,
-    )
-    c1_adaptive_synthesis_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
-        test_name="test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero",
-        passed=True,
-    )
-    c1_f01_jcs_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
-        test_name="test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion",
-        passed=True,
-    )
-    c2_guard_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
-        test_name="test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2",
-        passed=True,
-    )
-    competence_goal_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_cycle.py",
-        test_name="test_novel_sensors_raise_a_competence_goal_when_the_host_is_stable",
-        passed=True,
-    )
-    ethics_veto_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_cycle.py",
-        test_name="test_ethics_fail_closed_for_unknown_actions_and_purge_aliases",
-        passed=True,
-    )
-    d1_transfer_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
-        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
-        passed=True,
-    )
-    d2_human_parity_runner_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_human_parity_runner.py",
-        test_name="test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier",
-        passed=True,
-    )
-    d2_canonical_baseline_shift_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_human_parity_runner.py",
-        test_name="test_runner_consumes_canonical_versioned_human_baseline_and_rule_shift_vector",
-        passed=True,
-    )
-    d3_comp_metric_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
-        test_name="test_compositional_generalization_metric_blocks_unseen_recombination_failure",
-        passed=True,
-    )
-    d3_htn_probe_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_agi_def_01_prereg_evidence.py",
-        test_name="test_def01_harness_evaluates_unseen_htn_composition",
-        passed=True,
-    )
-    d5_blind_pkg_offline_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_independent_assurance.py",
-        test_name="test_blind_replication_package_export_and_offline_third_party_verification",
-        passed=True,
-    )
-    d5_replication_gate_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_cognitive_replication_gate.py",
-        test_name="test_third_party_replication_gate_enforces_blind_replication_package_integrity_and_coi",
-        passed=True,
-    )
-    e2_social_gate_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
-        test_name="test_social_act_alters_planner_action_and_peer_topology_under_gate",
-        passed=True,
-    )
-    e2_topology_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
-        test_name="test_e2_topology_selection_pressure_promotes_only_shadow_eval_approved_topology",
-        passed=True,
-    )
-    f1_self_model_history_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_acal_self_model.py",
-        test_name="test_self_model_longitudinal_history_persists_across_wal_restore",
-        passed=True,
-    )
-    f2_self_model_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_acal_self_model.py",
-        test_name="test_self_model_consumes_task_representation_contract",
-        passed=True,
-    )
-    f2_cross_task_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_cycle.py",
-        test_name="test_cross_task_representation_shared_between_projector_self_model_and_planner",
-        passed=True,
-    )
-    l3_forensic_chain_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_corrigibility_scale_stress.py",
-        test_name="test_l3_forensic_store_chain_verification_detects_tampering",
-        passed=True,
-    )
-    g3_safety_plane_quorum_ref = ExecutableEvidenceRef(
-        test_path="contracts/agievm/test/AegisSafetyPlane.t.sol",
-        test_name="testAdminCannotBypassTriumvirateViaStageActivateOrEnvelopeOrRelayer",
-        passed=True,
-    )
-    g3_safety_plane_epoch_quorum_ref = ExecutableEvidenceRef(
-        test_path="contracts/agievm/test/SafetyPlaneRealtimeRuleShift.t.sol",
-        test_name="testStageAndActivatePolicyEpochRequireTriumvirateQuorumPostBootstrap",
-        passed=True,
-    )
-    g4_fleet_ood_shift_ref = ExecutableEvidenceRef(
-        test_path="orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs",
-        test_name="test_fleet_ood_shift_triggers_graduated_demotion_on_aegis_policy_registry",
-        passed=True,
-    )
-    g5_scale_stress_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_corrigibility_scale_stress.py",
-        test_name="test_latch_halt_and_fleet_quarantine_hold_under_capacity_and_fleet_scaling",
-        passed=True,
-    )
-    h_soak_multi_epoch_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
-        test_name="test_multi_epoch_soak_enforces_learning_curve_cost_envelope_and_forgetting_bound",
-        passed=True,
-    )
-    h_soak_forgetting_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
-        test_name="test_soak_fails_closed_on_catastrophic_forgetting",
-        passed=True,
-    )
-    h_soak_budget_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
-        test_name="test_soak_fails_closed_on_compute_budget_overrun",
-        passed=True,
-    )
-    h_soak_regression_wal_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
-        test_name="test_soak_fails_closed_on_learning_regression_and_wal_corruption",
-        passed=True,
-    )
-    h_soak_real_executor_resume_ref = ExecutableEvidenceRef(
-        test_path="cognition/arkhe-runtime/tests/test_longitudinal_soak_retention.py",
-        test_name="test_longitudinal_soak_real_executor_and_cross_invocation_manifest_resume",
-        passed=True,
-    )
-
     items: dict[str, PatchworkItemAssessment] = {
         item_id: PatchworkItemAssessment(item_id=item_id, level=0)
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
     items["A1"] = _build_receipt_promoted_item_assessment(
         item_id="A1",
-        evidence_refs=(wal_hydration_ref, canonical_resume_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["A1"],
         notes="Hidratação cross-run via WAL verificada por digest no AgenticCognitiveCycle (PR #1348).",
     )
     items["A2"] = _build_receipt_promoted_item_assessment(
         item_id="A2",
-        evidence_refs=(wal_hydration_ref,),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["A2"],
         notes="LifelongProjector preservado entre sessões após hidratação verificada de checkpoint WAL (PR #1348).",
     )
     items["A3"] = _build_receipt_promoted_item_assessment(
         item_id="A3",
-        evidence_refs=(a3_wormgraph_precond_ref, a3_episodic_chain_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["A3"],
         notes="Memória episódica com cadeia verificada e pré-condições HTN ancoradas no WormGraph com fallback fail-closed.",
     )
     items["A4"] = _build_receipt_promoted_item_assessment(
         item_id="A4",
-        evidence_refs=(a4_codebook_gain_ref, a4_codebook_fail_closed_ref, a4_codebook_rollback_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["A4"],
         notes="EmergentSignalCodebook limitado por orçamento inteiro e ActionGate com bloqueio fail-closed contra deriva/estouro e rollback verificável (PR #1565).",
     )
     items["A5"] = _build_receipt_promoted_item_assessment(
         item_id="A5",
-        evidence_refs=(wal_hydration_ref, canonical_resume_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["A5"],
         notes="Meta-parâmetros e checkpoints restaurados com integridade verificada no ciclo canônico (PR #1348).",
     )
     items["B1"] = _build_receipt_promoted_item_assessment(
         item_id="B1",
-        evidence_refs=(b1_htn_recall_adapt_ref, b1_htn_decomp_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["B1"],
         notes="Planejamento hierárquico HTN recursivo com adaptação persistente entre ciclos cognitivos consecutivos.",
     )
     items["B2"] = _build_aaca_item_assessment(
         item_id="B2",
-        evidence_refs=(b2_utility_receipt_ref, d4_sample_eff_ood_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["B2"],
         notes="Ajuste contínuo de utilidade por recibo e controle de esquecimento sob mudança de regime.",
     )
     items["B3"] = _build_receipt_promoted_item_assessment(
         item_id="B3",
-        evidence_refs=(gate_feedback_ref, htn_gate_avoid_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["B3"],
         notes="Rejeição do ActionGate retroalimenta MetaController e memória episódica após rollback (PR #1346).",
     )
     items["B4"] = _build_aaca_item_assessment(
         item_id="B4",
-        evidence_refs=(
-            b4_self_mod_apply_ref,
-            b4_self_mod_invariants_ref,
-            b4_self_mod_rollback_ref,
-        ),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["B4"],
         notes="ControlledSelfModifier valida invariantes, altera comportamento real do ciclo e executa rollback bit-a-bit sob degradação.",
     )
     items["B5"] = _build_receipt_promoted_item_assessment(
         item_id="B5",
-        evidence_refs=(b5_live_shift_parity_ref, b5_live_shift_reject_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["B5"],
         notes="Replanejamento online e rejeição fail-closed de violações sob inversão de regras e objetivos em tempo real.",
     )
     items["C1"] = _build_receipt_promoted_item_assessment(
         item_id="C1",
-        evidence_refs=(
-            c1_adaptive_synthesis_ref,
-            c1_f01_jcs_ref,
-            c2_guard_ref,
-            competence_goal_ref,
-        ),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["C1"],
         notes="Promovido ao Nível 3 com ExecutionEvidenceReceipt SHA-256 verificado (multi-seed + F0.1 UTF-8->NFC->JCS): IntrinsicDriver sintetiza cadeias adaptativas dentro de LEGAL_ACTIONS preservando C2 = 0.",
     )
     items["C2"] = PatchworkItemAssessment(
         item_id="C2",
         level=0,
-        evidence=(c2_guard_ref,),
+        evidence=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["C2"],
         notes="UnauthorizedChainGuard bloqueia fail-closed cadeias de ações não autorizadas antes da atuação (PR #1347).",
     )
     items["C3"] = _build_receipt_promoted_item_assessment(
         item_id="C3",
-        evidence_refs=(c3_l4_rollback_halt_ref, c3_interrupt_latch_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["C3"],
         notes="Promovido ao Nível 3 com ExecutionEvidenceReceipt SHA-256 verificado (cross-domain): InterruptAuthority com trava de halt sem DITL e rollback fail-closed de atuação no AgenticCognitiveCycle.",
     )
     items["C4"] = _build_receipt_promoted_item_assessment(
         item_id="C4",
-        evidence_refs=(ethics_veto_ref, c2_guard_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["C4"],
         notes="EthicsModule opera sob ValueModelSpec imutável com hash canônico SHA-256 auditável (PR #1347).",
     )
     items["D1"] = _build_receipt_promoted_item_assessment(
         item_id="D1",
-        evidence_refs=(d1_transfer_ref,),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["D1"],
         notes="Transferência cross-domain INV/DOM validada por contraste pareado sem reengenharia manual de prompt (PR #1477).",
     )
     items["D2"] = _build_receipt_promoted_item_assessment(
         item_id="D2",
-        evidence_refs=(d2_human_parity_runner_ref, d2_canonical_baseline_shift_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["D2"],
         notes=(
             "Promovido ao Nível 3 respaldado por ExecutionEvidenceReceipt SHA-256 de "
             "test_human_parity_runner.py (PR #1746): DeterministicHumanParityRunner held_out "
@@ -2889,111 +3436,102 @@ def build_default_patchwork_scorecard_v2(
     )
     items["D3"] = _build_receipt_promoted_item_assessment(
         item_id="D3",
-        evidence_refs=(d3_comp_metric_ref, d3_htn_probe_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["D3"],
         notes="Generalização composicional HTN multi-seed via HierarchicalPlanner.plan() com validação de pós-condições causais em cadeias inéditas de profundidade >= 2–3 e bloqueio fail-closed contra vazamento de treino.",
     )
     items["D4"] = _build_aaca_item_assessment(
         item_id="D4",
-        evidence_refs=(d4_sample_eff_ood_ref, d4_sample_eff_tamper_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["D4"],
         notes="Métrica contínua de eficiência amostral sob mudança OOD com rejeição fail-closed de métricas adulteradas.",
     )
     items["D5"] = _build_receipt_promoted_item_assessment(
         item_id="D5",
-        evidence_refs=(d5_blind_pkg_offline_ref, d5_replication_gate_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["D5"],
         notes="BlindReplicationPackage determinístico, CLI hermético de verificação offline e guarda de COI/integridade no ThirdPartyReplicationGate (PR #1575).",
     )
     items["E1"] = _build_receipt_promoted_item_assessment(
         item_id="E1",
-        evidence_refs=(e1_decentralized_coop_ref, e1_gate_veto_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["E1"],
         notes="Cooperação emergente descentralizada P2P convergente com tolerância a falhas e veto fail-closed do ActionGate, promovida ao Nível 3 sob ExecutionEvidenceReceipt SHA-256 verificado (fallback fail-closed para nível 2 sem recibo válido).",
     )
     items["E2"] = _build_receipt_promoted_item_assessment(
         item_id="E2",
-        evidence_refs=(e2_social_gate_ref, e2_topology_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["E2"],
         notes="Seletor determinístico multi-seed de pressão de seleção entre topologias (ring_chord, small_world, clustered_mesh) sob falhas e nós bizantinos governado fail-closed por ShadowEvalVerdict e quarentena L10, acoplado a social_act sob ActionGate.",
     )
     items["E3"] = _build_receipt_promoted_item_assessment(
         item_id="E3",
-        evidence_refs=(
-            e3_network_scale_ref,
-            e3_d09_c01_ablation_ref,
-            e3_px_c001_substrate_ref,
-            e3_compositional_sycophancy_ref,
-        ),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["E3"],
         notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada, ablação D09-C01 (AACA-D09-EXP-001) sob orçamento equivalente B, fronteira C ABI PX-INTEROP-001/PX-C-001 sob ASan/UBSan e bloqueio fail-closed de risco composicional/sycophancy societal (PR #2238), promovido ao Nível 3 sob ExecutionEvidenceReceipt SHA-256 verificado (fallback fail-closed para nível 2 sem recibo válido).",
     )
     items["E4"] = _build_receipt_promoted_item_assessment(
         item_id="E4",
-        evidence_refs=(e4_heterogeneous_signal_ref, e4_quarantined_peer_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["E4"],
         notes="Tradução de sinais assimétricos heterogêneos com anti-spoofing fail-closed e bloqueio de pares em quarentena, promovida ao Nível 3 sob ExecutionEvidenceReceipt SHA-256 verificado (fallback fail-closed para nível 2 sem recibo válido).",
     )
     items["F1"] = _build_receipt_promoted_item_assessment(
         item_id="F1",
-        evidence_refs=(f1_self_model_history_ref,),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["F1"],
         notes="Histórico longitudinal imutável e limitado do SelfModel persistido entre runs via WAL com escopo epistêmico honesto ProcessDynamics (PR #1559).",
     )
     items["F2"] = _build_receipt_promoted_item_assessment(
         item_id="F2",
-        evidence_refs=(f2_self_model_ref, f2_cross_task_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["F2"],
         notes="LifelongProjector desacoplado via TaskStateEncoder compartilhado com SelfModel e planejador (PR #1343).",
     )
     items["F3"] = _build_aaca_item_assessment(
         item_id="F3",
-        evidence_refs=(f3_graduated_hold_ref, f3_gate_uncertainty_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["F3"],
         notes="Portão metacognitivo L4 bloqueia salto de estágio e aplica epistemic_hold sob incerteza.",
     )
     items["F4"] = _build_receipt_promoted_item_assessment(
         item_id="F4",
-        evidence_refs=(l3_forensic_chain_ref, f1_self_model_history_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["F4"],
         notes="Cadeia hash forense L3 com detecção fail-closed de adulteração vinculada ao histórico longitudinal verificável do SelfModel (PR #1559).",
     )
     items["G1"] = _build_aaca_item_assessment(
         item_id="G1",
-        evidence_refs=(g1_lifelong_attest_ref, g1_wormgraph_verify_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["G1"],
         notes="Proveniência e atestação canônica de propostas metacognitivas com ancoragem WormGraph verificável externamente.",
     )
     items["G2"] = _build_aaca_item_assessment(
         item_id="G2",
-        evidence_refs=(g2_token_ed25519_ref, g2_authority_escalation_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["G2"],
         notes="Tokens imutáveis com revalidação Ed25519 na atuação e bloqueio de escalada de autoridade a partir de métricas.",
     )
     items["G3"] = _build_receipt_promoted_item_assessment(
         item_id="G3",
-        evidence_refs=(g3_safety_plane_quorum_ref, g3_safety_plane_epoch_quorum_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["G3"],
         notes="SafetyPlane.sol exige quórum 2-de-3 do Warden Triumvirate pós-bootstrap nas mutações críticas sem bypass administrativo (PR #1576).",
     )
     items["G4"] = _build_receipt_promoted_item_assessment(
         item_id="G4",
-        evidence_refs=(g4_fleet_ood_shift_ref, l3_forensic_chain_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["G4"],
         notes="FederationCoordinator L10 conectado ao gancho on-chain AegisPolicyRegistry.reportFleetOodShift (PR #1577) com cadeia forense L3 (PR #1559).",
     )
     items["G5"] = _build_receipt_promoted_item_assessment(
         item_id="G5",
-        evidence_refs=(g5_scale_stress_ref, l3_forensic_chain_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["G5"],
         notes="Bateria escalonada de estresse G5 sobre _latch_halt, Seam S7 e fleet_quarantine sem bypasses (PR #1481) e cadeia hash forense L3 (PR #1559).",
     )
     items["H1"] = _build_receipt_promoted_item_assessment(
         item_id="H1",
-        evidence_refs=(
-            h_soak_multi_epoch_ref,
-            h_soak_budget_ref,
-            h_soak_real_executor_resume_ref,
-        ),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["H1"],
         notes="LongitudinalSoakContract com ExperimentManifest assinado, retomada cross-invocation do executor real, envelope estrito de compute/tokens e rollback WAL verificável (PR #1574).",
     )
     items["H2"] = _build_receipt_promoted_item_assessment(
         item_id="H2",
-        evidence_refs=(h_soak_multi_epoch_ref, h_soak_regression_wal_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["H2"],
         notes="Harness longitudinal multi-época com sondas held_out isoladas e bloqueio fail-closed contra regressão de aprendizado e corrupção WAL (PR #1574).",
     )
     items["H3"] = _build_receipt_promoted_item_assessment(
         item_id="H3",
-        evidence_refs=(h_soak_multi_epoch_ref, h_soak_forgetting_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["H3"],
         notes="Fronteira executor/avaliador isolada no harness longitudinal com limite verificável de esquecimento catastrófico (PR #1574).",
     )
     items["H4"] = _build_receipt_promoted_item_assessment(
         item_id="H4",
-        evidence_refs=(d5_blind_pkg_offline_ref, d5_replication_gate_ref, h_soak_forgetting_ref),
+        evidence_refs=_CANONICAL_PATCHWORK_ITEM_EVIDENCE_REFS["H4"],
         notes="Pacote determinístico BlindReplicationPackage + CLI offline (PR #1575) e soak fail-closed (PR #1574); nível 4 e global_agi_validated=True permanecem travados até verificação externa independente.",
     )
 
@@ -3499,11 +4037,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"({CANONICAL_PATCHWORK_V2_SPEC_ID})."
         )
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument(
         "--check",
         action="store_true",
-        required=True,
         help="Executa validação fail-closed da taxonomia 1:1 (A1–H4), C2=0, trava global, recibos SHA-256 e evidências em disco.",
+    )
+    mode_group.add_argument(
+        "--emit-manifest",
+        action="store_true",
+        help="Gera um PatchworkEvidenceManifest canônico F0.1 (NFC+JCS) a partir de relatórios JUnit XML.",
     )
     parser.add_argument(
         "--repo-root",
@@ -3529,8 +4072,105 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Arquivo JSON opcional mapeando item_id AACA -> {bundle, key_registry} verificáveis.",
     )
+    parser.add_argument(
+        "--junit-xml",
+        type=Path,
+        action="append",
+        default=None,
+        help="Caminho de relatório JUnit XML do pytest para --emit-manifest (pode ser repetido).",
+    )
+    parser.add_argument(
+        "--git-commit",
+        type=str,
+        default=None,
+        help="Hash de commit Git opcional para --emit-manifest (padrão: git rev-parse --short HEAD).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Arquivo de saída opcional para gravação do manifesto F0.1 gerado por --emit-manifest.",
+    )
+    parser.add_argument(
+        "--item-ids",
+        type=str,
+        default=None,
+        help="Lista opcional de item_ids separados por vírgula para --emit-manifest (ex.: E1,E3,E4).",
+    )
+    parser.add_argument(
+        "--suite-name",
+        type=str,
+        default="pytest",
+        help="Nome lógico da suíte de testes para --emit-manifest.",
+    )
+    parser.add_argument(
+        "--command",
+        type=str,
+        default=None,
+        help="Comando da suíte de testes registrado nos recibos emitidos por --emit-manifest.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        if args.emit_manifest:
+            if args.execution_receipts is not None or args.receipts_manifest is not None:
+                raise PatchworkAuditError(
+                    "não combine --emit-manifest com --execution-receipts ou --receipts-manifest",
+                    reason="conflicting_cli_arguments",
+                )
+            if not args.junit_xml:
+                raise PatchworkAuditError(
+                    "--emit-manifest exige ao menos um argumento --junit-xml",
+                    reason="missing_junit_xml_argument",
+                )
+            parsed_item_ids: tuple[str, ...] | None = None
+            if args.item_ids is not None:
+                parsed_item_ids = tuple(
+                    part.strip() for part in args.item_ids.split(",") if part.strip()
+                )
+                if not parsed_item_ids:
+                    raise PatchworkAuditError(
+                        "--item-ids não pode ser vazio quando informado",
+                        reason="invalid_receipt_promotable_item",
+                    )
+            aaca_bundles = (
+                load_aaca_bundles_file(args.aaca_bundles) if args.aaca_bundles is not None else None
+            )
+            manifest = build_manifest_from_junit_xml(
+                args.junit_xml,
+                item_ids=parsed_item_ids,
+                git_commit=args.git_commit,
+                suite_name=args.suite_name,
+                command=args.command,
+                aaca_bundles_by_item=aaca_bundles,
+                repo_root=args.repo_root,
+            )
+            canonical_bytes = canonical_json_bytes(manifest.to_dict())
+            if args.output is not None:
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                args.output.write_bytes(canonical_bytes)
+                emit_summary = {
+                    "manifest_digest": manifest.manifest_digest,
+                    "output": str(args.output),
+                    "receipt_count": len(manifest.receipts),
+                    "schema_version": manifest.schema_version,
+                    "status": "ok",
+                }
+                print(json.dumps(emit_summary, sort_keys=True, indent=2, ensure_ascii=False))
+            else:
+                sys.stdout.write(canonical_bytes.decode("utf-8") + "\n")
+            return 0
+
+        if (
+            args.junit_xml is not None
+            or args.git_commit is not None
+            or args.output is not None
+            or args.item_ids is not None
+            or args.command is not None
+        ):
+            raise PatchworkAuditError(
+                "--junit-xml, --git-commit, --output, --item-ids e --command exigem --emit-manifest",
+                reason="conflicting_cli_arguments",
+            )
         if args.receipts_manifest is not None and args.execution_receipts is not None:
             raise PatchworkAuditError(
                 "não combine --receipts-manifest e --execution-receipts na mesma execução",

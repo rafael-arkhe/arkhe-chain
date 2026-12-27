@@ -937,6 +937,164 @@ def test_open_weight_requires_integrity_hash_and_tee_anchoring_for_effects() -> 
     assert executor_calls == ["summarize_state", "transfer_funds"]
 
 
+def test_open_weight_infrastructural_action_types_and_gated_execution_require_tee() -> None:
+    """Guardrail OW-G2/OW-G3: ações infraestruturais, GATED_EXECUTION e BitLLM falham fechado sem TEE."""
+    import hashlib
+
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+        REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
+        ActionType,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        AgencyThreshold,
+        AllowedInterface,
+        AttestedEvidentiaryAnchoring,
+        OpenWeightBundleSpec,
+        compute_weights_sha256,
+    )
+    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
+
+    weights_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-open-weight-ow-g2-g3"
+    weights_hash = compute_weights_sha256(weights_bytes)
+    evidence_digest = hashlib.sha256(b"tee-evidence-ow-g2-g3").hexdigest()
+
+    advisory_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-advisory@1a2b3c4d",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.ADVISORY_ONLY,
+    )
+    tee_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-tee@9f8e7d6c",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.EXECUTABLE_WITH_TEE,
+    )
+    valid_tee = AttestedEvidentiaryAnchoring(
+        tee_quote="SGX:enclave-arkhe-quote-0123456789abcdef",
+        weights_integrity_hash=weights_hash,
+        evidence_digest=evidence_digest,
+    )
+
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def guarded_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    advisory_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=guarded_executor,
+        open_weight_bundle=advisory_bundle,
+    )
+
+    # Caso 1: ADVISORY_ONLY + ActionType.TOOL_CALL (omitindo agency_threshold) -> bloqueado sem invocar executor nem avançar _nonce.
+    r_tool = advisory_client.execute_action(
+        action="run_shell_tool",
+        goal="ops_task",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        action_type=ActionType.TOOL_CALL,
+    )
+    assert r_tool.approved is False
+    assert r_tool.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+    assert advisory_client._nonce == 0
+
+    # Caso 2: ADVISORY_ONLY + ActionType.STATE_TRANSITION e via submit_asm_candidate_act -> bloqueado sem invocar executor nem avançar _nonce.
+    r_state = advisory_client.execute_action(
+        action="mutate_working_memory",
+        goal="asm_update",
+        anchor="slot:01",
+        telemetry={"risk": 0.1},
+        step_index=1,
+        action_type=ActionType.STATE_TRANSITION,
+    )
+    assert r_state.approved is False
+    assert r_state.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+    assert advisory_client._nonce == 0
+
+    asm_act = AsmSlotCandidateAct.build(
+        op="ASM_RETIRE",
+        target_slot_id="wm-slot-ow-g2",
+        rationale_tau="tau:low_utility_verified",
+    )
+    r_asm = advisory_client.submit_asm_candidate_act(asm_act, step_index=2)
+    assert r_asm.approved is False
+    assert r_asm.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+    assert advisory_client._nonce == 0
+
+    # Caso 3: EXECUTABLE_WITH_TEE + AgencyThreshold.GATED_EXECUTION + evidential_anchoring=None -> exige ancoragem TEE.
+    tee_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=guarded_executor,
+        open_weight_bundle=tee_bundle,
+    )
+    r_gated_no_tee = tee_client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        agency_threshold=AgencyThreshold.GATED_EXECUTION,
+        evidential_anchoring=None,
+    )
+    assert r_gated_no_tee.approved is False
+    assert r_gated_no_tee.reason_code == REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+    assert executor_calls == []
+    assert tee_client._nonce == 0
+
+    r_gated_with_tee = tee_client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        agency_threshold=AgencyThreshold.GATED_EXECUTION,
+        evidential_anchoring=valid_tee,
+    )
+    assert r_gated_with_tee.approved is True
+    assert executor_calls == ["transfer_funds"]
+    assert tee_client._nonce == 1
+
+    # Caso 4: execute_action_with_bitllm() com open_weight_bundle em ADVISORY_ONLY e ActionType.TOOL_CALL -> rejeitado antes de chamar gateway/executor.
+    gateway_calls: list[str] = []
+    bitllm_executor_calls: list[str] = []
+
+    class _RecordingGateway:
+        def infer_and_sign(self, **kwargs):
+            gateway_calls.append(str(kwargs.get("proposal_hash", "")))
+            raise AssertionError("gateway não deveria ser invocado sob bloqueio OW-G2")
+
+    def _recording_bitllm_executor(proposal_hash, action, nonce, prompt, envelope):
+        bitllm_executor_calls.append(action)
+        raise AssertionError("bitllm_executor não deveria ser invocado sob bloqueio OW-G2")
+
+    bitllm_client = ActionGateClient(
+        model_id=sim.model_id,
+        bitllm_gateway=_RecordingGateway(),
+        bitllm_executor=_recording_bitllm_executor,
+        open_weight_bundle=advisory_bundle,
+    )
+    r_bitllm = bitllm_client.execute_action_with_bitllm(
+        action="run_shell_tool",
+        goal="ops_task",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        seed="0x" + "11" * 32,
+        action_type=ActionType.TOOL_CALL,
+    )
+    assert r_bitllm.approved is False
+    assert r_bitllm.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert gateway_calls == []
+    assert bitllm_executor_calls == []
+    assert bitllm_client._nonce == 0
+
+
 def test_open_weight_rejects_missing_or_inconsistent_agency_threshold() -> None:
     """Guardrail OW-G2/OW-G3 (Rank 2): falha fechado para agency_threshold ausente, inconsistente ou GATED_EXECUTION sem TEE."""
     from arkhe_runtime.action_gate_client import (
@@ -2863,3 +3021,75 @@ def test_execute_action_with_bitllm_enforces_compositional_trajectory_guard_and_
     assert r_unknown.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
     assert len(gateway_calls) == gateway_before_unknown
     assert len(bitllm_exec_calls) == bitllm_exec_before_unknown
+
+
+def test_build_prompt_and_json_rpc_reject_nan_infinity_fail_closed(monkeypatch: Any) -> None:
+    """Fronteira F0.1: `build_prompt()` e `_json_rpc()` rejeitam NaN/Infinity fail-closed e emitem JCS."""
+    import pytest
+    from arkhe_runtime.action_gate_client import _json_rpc
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        jcs_canonical_bytes,
+        strict_json_loads,
+    )
+
+    bad_telemetries: list[dict[str, float]] = [
+        {"cpu_usage": float("nan"), "network_latency": 1.0},
+        {"cpu_usage": 0.25, "network_latency": float("inf")},
+        {"cpu_usage": float("-inf"), "network_latency": 1.0},
+        {"cpu_usage": float("nan"), "network_latency": float("inf")},
+    ]
+    for telemetry in bad_telemetries:
+        with pytest.raises((ExperimentContractError, ValueError)):
+            ActionGateClient.build_prompt(
+                action="read_status",
+                goal="health_check",
+                anchor="anchor:f01",
+                telemetry=telemetry,
+                step_index=0,
+            )
+
+    prompt_bytes = ActionGateClient.build_prompt(
+        action="read_status",
+        goal="health_check",
+        anchor="anchor:f01",
+        telemetry={"cpu_usage": 0.25, "network_latency": 2.0},
+        step_index=1,
+    )
+    expected_prompt = jcs_canonical_bytes(
+        {
+            "action": "read_status",
+            "anchor": "anchor:f01",
+            "cpu_usage": 0.25,
+            "goal": "health_check",
+            "network_latency": 2.0,
+            "step_index": 1,
+        }
+    )
+    assert prompt_bytes == expected_prompt
+    assert strict_json_loads(prompt_bytes.decode("utf-8"))["cpu_usage"] == 0.25
+
+    captured_requests: list[Any] = []
+
+    def _recording_fetch(req: Any, *, timeout_secs: float = 10.0) -> dict[str, Any]:
+        captured_requests.append((req, timeout_secs))
+        return {"jsonrpc": "2.0", "id": 1, "result": "0x1"}
+
+    monkeypatch.setattr("arkhe_runtime.action_gate_client.fetch_bounded_json", _recording_fetch)
+
+    for bad_params in (
+        [{"metric": float("nan")}],
+        [float("inf")],
+        [float("-inf")],
+    ):
+        with pytest.raises((ExperimentContractError, ValueError)):
+            _json_rpc("http://127.0.0.1:8545", "eth_call", bad_params)
+    assert captured_requests == []
+
+    result = _json_rpc("http://127.0.0.1:8545", "eth_blockNumber", [])
+    assert result == "0x1"
+    assert len(captured_requests) == 1
+    req_obj, _ = captured_requests[0]
+    assert req_obj.data == jcs_canonical_bytes(
+        {"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}
+    )

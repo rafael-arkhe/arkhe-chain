@@ -1559,6 +1559,49 @@ def extract_federation_proto_deps(cargo_toml: Path) -> list[tuple[str, object]]:
     return found
 
 
+def _resolve_workspace_federation_proto_dep(
+    manifest_path: Path,
+    repo_root: Path,
+) -> tuple[dict[str, object] | None, str | None]:
+    """Resolve `arkhe-federation-proto` from the nearest enclosing `[workspace.dependencies]` up to `repo_root`."""
+    manifest_resolved = manifest_path.resolve()
+    root_resolved = repo_root.resolve()
+    current = manifest_resolved.parent
+
+    while current == root_resolved or root_resolved in current.parents:
+        candidate = current / "Cargo.toml"
+        if candidate.is_file():
+            try:
+                parsed = tomllib.loads(candidate.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return None, f"invalid workspace Cargo.toml ({candidate}): {exc}"
+
+            workspace = parsed.get("workspace")
+            if isinstance(workspace, dict):
+                ws_deps = workspace.get("dependencies")
+                if not isinstance(ws_deps, dict) or "arkhe-federation-proto" not in ws_deps:
+                    return (
+                        None,
+                        f"workspace Cargo.toml ({candidate}) missing [workspace.dependencies].arkhe-federation-proto",
+                    )
+                ws_spec = ws_deps["arkhe-federation-proto"]
+                if not isinstance(ws_spec, dict) or ws_spec.get("workspace") is True:
+                    return (
+                        None,
+                        f"invalid [workspace.dependencies].arkhe-federation-proto in {candidate}: {ws_spec!r}",
+                    )
+                return ws_spec, None
+
+        if current == root_resolved or current.parent == current:
+            break
+        current = current.parent
+
+    return (
+        None,
+        f"no ancestor Cargo.toml with [workspace.dependencies].arkhe-federation-proto found up to {root_resolved}",
+    )
+
+
 def validate_federation_proto_pins(
     repo_dirs: Mapping[str, Path],
     policy: FederationProtoPinPolicy,
@@ -1605,16 +1648,33 @@ def validate_federation_proto_pins(
                 )
                 continue
 
-            git_url = spec.get("git")
+            effective_spec = spec
+            if spec.get("workspace") is True:
+                if section == "workspace.dependencies":
+                    errors.append(
+                        f"arkhe-federation-proto cannot inherit workspace = true inside [workspace.dependencies] in {dep_id}: {spec!r}"
+                    )
+                    continue
+                resolved_ws_spec, ws_err = _resolve_workspace_federation_proto_dep(
+                    manifest_path, repo_root
+                )
+                if ws_err is not None or resolved_ws_spec is None:
+                    errors.append(
+                        f"arkhe-federation-proto workspace inheritance failed in {dep_id}: {ws_err}"
+                    )
+                    continue
+                effective_spec = resolved_ws_spec
+
+            git_url = effective_spec.get("git")
             if not isinstance(git_url, str) or _normalize_repo_url(git_url) != expected_url:
                 errors.append(
-                    f"arkhe-federation-proto must point to {policy.expected_repo_url} in {dep_id}: {spec!r}"
+                    f"arkhe-federation-proto must point to {policy.expected_repo_url} in {dep_id}: {effective_spec!r}"
                 )
 
-            raw_rev = spec.get("rev")
+            raw_rev = effective_spec.get("rev")
             if not isinstance(raw_rev, str) or not HEX_SHA_RE.match(raw_rev.strip()):
                 errors.append(
-                    f"arkhe-federation-proto must pin an explicit git commit SHA in {dep_id}: {spec!r}"
+                    f"arkhe-federation-proto must pin an explicit git commit SHA in {dep_id}: {effective_spec!r}"
                 )
                 continue
 

@@ -20,6 +20,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,17 @@ from typing import Any
 SCHEMA_ONPREM = "arkhe-evidence-onprem-rehearsals/v1"
 ONPREM_PROFILE_REF = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
 DEPLOY_DIR = Path(__file__).resolve().parent
+REPO_ROOT = DEPLOY_DIR.parents[2]
+_MULTICLOUD_SCRIPTS_DIR = str(REPO_ROOT / "ops" / "multicloud" / "scripts")
+if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
+
+from strict_io import (  # noqa: E402
+    StrictParseError,
+    strict_json_load_object,
+    strict_json_loads,
+)
+
 PG_REHEARSAL_SCRIPT = DEPLOY_DIR / "pg-backup-restore-rehearsal.sh"
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -60,9 +72,13 @@ def sha256_file(path: Path) -> str:
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
     payload = {k: v for k, v in bundle.items() if k != "signature"}
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -100,9 +116,10 @@ def _reject_forbidden(field: str, value: str) -> str:
 def _load_json_evidence(path: Path) -> tuple[dict[str, Any], str]:
     if not path.is_file():
         raise FileNotFoundError(f"Evidence file not found: {path}")
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"Evidence file must contain a JSON object: {path}")
+    try:
+        raw = strict_json_load_object(path, source=str(path))
+    except StrictParseError as exc:
+        raise ValueError(f"Invalid strict JSON evidence in {path}: {exc}") from exc
     return raw, sha256_file(path)
 
 
@@ -115,7 +132,10 @@ def _run_command_capture_json(cmd: list[str], output_file: Path) -> tuple[dict[s
         raise RuntimeError(
             f"Command failed (exit={proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}"
         )
-    parsed = json.loads(proc.stdout)
+    try:
+        parsed = strict_json_loads(proc.stdout, source=" ".join(cmd))
+    except StrictParseError as exc:
+        raise ValueError(f"Command emitted invalid strict JSON ({' '.join(cmd)}): {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"Command did not emit a JSON object: {' '.join(cmd)}")
     return parsed, digest, proc.returncode
@@ -391,7 +411,13 @@ def main(argv: list[str] | None = None) -> int:
 
     sig_env: dict[str, Any] | None = None
     if args.signature_json:
-        sig_env = json.loads(args.signature_json.read_text(encoding="utf-8"))
+        sig_path = args.signature_json.resolve()
+        try:
+            sig_env = strict_json_load_object(sig_path, source=str(sig_path))
+        except StrictParseError as exc:
+            raise ValueError(
+                f"Invalid strict JSON signature envelope in {sig_path}: {exc}"
+            ) from exc
 
     bundle = build_onprem_rehearsals_bundle(
         target_commit_sha=args.commit_sha,
@@ -411,7 +437,10 @@ def main(argv: list[str] | None = None) -> int:
 
     payload_sha = compute_canonical_payload_sha256(bundle)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    args.out.write_text(
+        json.dumps(bundle, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
     print(
         f"PASS: wrote {args.out} (schema={SCHEMA_ONPREM}, payload_sha256={payload_sha}, signed={'signature' in bundle})"
     )

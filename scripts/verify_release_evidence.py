@@ -107,6 +107,8 @@ from release_governance_contract import (  # noqa: E402
     POL_G1_SECTOR_CODE_PATTERN,
     POL_G1_SEGMENT_ALLOWED_KEYS,
     POL_G1_THRESHOLD_KEYS,
+    POL_G2_ALLOWED_REGIMES,
+    POL_G2_REQUIRED_DIMENSIONS,
     POL_G3_ALLOWED_REASON_CODES,
     POL_G3_ALLOWED_VERDICTS,
     POL_G3_ATROPHY_ALLOWED_KEYS,
@@ -418,12 +420,7 @@ POL_G2_OBS_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
         "signature",
     }
 )
-POL_G2_OBS_REQUIRED_DIMENSIONS: tuple[str, ...] = (
-    "adoption",
-    "employment",
-    "wages",
-    "concentration",
-)
+POL_G2_OBS_REQUIRED_DIMENSIONS: tuple[str, ...] = POL_G2_REQUIRED_DIMENSIONS
 POL_G2_OBS_DIMENSION_BOUNDS: dict[str, tuple[float, float]] = {
     "adoption": (0.0, 1.0),
     "employment": (-1.0, 1.0),
@@ -441,15 +438,7 @@ POL_G2_OBS_INSTRUMENT_ALLOWED_KEYS: frozenset[str] = frozenset(
         "collection_window_utc",
     }
 )
-POL_G2_OBS_ALLOWED_REGIME_KINDS: frozenset[str] = frozenset(
-    {
-        "BASELINE_STABLE",
-        "DIFFUSION_AUGMENTATION",
-        "DISPLACEMENT_TRANSITION",
-        "CONCENTRATION_SHOCK",
-        "INDETERMINATE",
-    }
-)
+POL_G2_OBS_ALLOWED_REGIME_KINDS: frozenset[str] = POL_G2_ALLOWED_REGIMES
 POL_G2_OBS_ALLOWED_URI_SCHEMES: frozenset[str] = frozenset({"https", "doi", "urn"})
 POL_G2_OBS_FORBIDDEN_HOSTS: frozenset[str] = frozenset(
     {"example.com", "example.org", "example.net", "localhost", "127.0.0.1", "0.0.0.0"}

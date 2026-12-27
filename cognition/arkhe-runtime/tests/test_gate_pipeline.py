@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import unittest
 
@@ -828,6 +829,195 @@ class NamedFactoriesAndControllersTests(unittest.TestCase):
         decision = full_gate.evaluate_proposal(prop_missing)
         self.assertFalse(decision.approved)
         self.assertEqual(decision.status, REJECTED_PHI_C_INCONCLUSIVE)
+
+    def test_rust_authority_client_propagates_phi_c_and_declared_effect(self) -> None:
+        captured: list[dict] = []
+
+        class _CapturingAuthorityClient(RustAuthorityClient):
+            def send(self, request):
+                captured.append(dict(request))
+                return {
+                    "status": "promotion_evaluated",
+                    "lease": {"decision": {"allowed": True}},
+                    "metrics": {"status": "AUTHORIZED_FOR_INTEGRATION"},
+                }
+
+        client = _CapturingAuthorityClient("/tmp/unused.sock", "0" * 64, runtime_id="rt-prop")
+        prop = _make_proposal(
+            "prop-ipc-phi",
+            self.w0,
+            self.step,
+            phi_c=0.82,
+            declared_effect="run_tests",
+        )
+        client.evaluate_promotion(prop)
+        self.assertEqual(len(captured), 1)
+        req_payload = captured[0]["request"]
+        self.assertEqual(req_payload["phi_c"], 0.82)
+        self.assertEqual(req_payload["declared_effect"], "run_tests")
+
+        # NaN é sanitizado para None (fail-closed) sem quebrar allow_nan=False
+        prop_nan = _make_proposal(
+            "prop-ipc-phi-nan",
+            self.w0,
+            self.step,
+            phi_c=float("nan"),
+            declared_effect=None,
+        )
+        client.evaluate_promotion(prop_nan)
+        req_nan = captured[1]["request"]
+        self.assertIsNone(req_nan["phi_c"])
+        self.assertIsNone(req_nan["declared_effect"])
+
+
+def _serve_single_ipc_payload(socket_path: str, response_payload: bytes) -> threading.Thread:
+    """Abre um servidor Unix-socket efêmero que responde um único frame IPC bruto."""
+    import socket
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(socket_path)
+    server.listen(1)
+    server.settimeout(5.0)
+
+    def _serve() -> None:
+        try:
+            conn, _ = server.accept()
+            with conn:
+                conn.settimeout(5.0)
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                conn.sendall(response_payload)
+        finally:
+            server.close()
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_rust_authority_client_rejects_duplicate_keys_and_nan_ipc_response() -> None:
+    """Fronteira F0.1: `RustAuthorityClient.send()` rejeita chaves duplicadas, colisão NFC e NaN/Infinity."""
+    import os
+    import tempfile
+
+    import pytest
+
+    invalid_payloads = [
+        b'{"status":"error","status":"promotion_evaluated","metrics":{"drift":NaN},"lease":{"ok":true}}\n',
+        b'{"status":"error","status":"promotion_evaluated","metrics":{},"lease":{}}\n',
+        b'{"status":"promotion_evaluated","metrics":{"drift":NaN},"lease":{"ok":true}}\n',
+        b'{"status":"promotion_evaluated","metrics":{"drift":Infinity},"lease":{"ok":true}}\n',
+        b'{"status":"promotion_evaluated","metrics":{"drift":-Infinity},"lease":{"ok":true}}\n',
+        '{"caf\u00e9":1,"cafe\u0301":2}\n'.encode("utf-8"),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-f01-ipc-") as tmp_dir:
+        for idx, payload in enumerate(invalid_payloads):
+            sock_path = os.path.join(tmp_dir, f"bad-{idx}.sock")
+            thread = _serve_single_ipc_payload(sock_path, payload)
+            client = RustAuthorityClient(sock_path, "0" * 64, timeout_secs=5.0)
+            try:
+                with pytest.raises(AuthorityVerificationError):
+                    client.send({"type": "ping"})
+            finally:
+                thread.join(timeout=5.0)
+
+        valid_sock = os.path.join(tmp_dir, "ok.sock")
+        valid_payload = (
+            b'{"status":"promotion_evaluated","metrics":{"drift":0.01},"lease":{"ok":true}}\n'
+        )
+        thread = _serve_single_ipc_payload(valid_sock, valid_payload)
+        client = RustAuthorityClient(valid_sock, "0" * 64, timeout_secs=5.0)
+        try:
+            resp = client.send({"type": "ping"})
+        finally:
+            thread.join(timeout=5.0)
+        assert resp == {
+            "status": "promotion_evaluated",
+            "metrics": {"drift": 0.01},
+            "lease": {"ok": True},
+        }
+
+
+def test_containment_modules_forbid_bare_json_loads_and_nan_dumps() -> None:
+    """Guarda estrutural AST: proíbe `json.loads` nu e `json.dumps` sem `allow_nan=False` nos módulos críticos de contenção."""
+    import ast
+    from pathlib import Path
+
+    runtime_pkg = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    containment_modules = (
+        runtime_pkg / "gate.py",
+        runtime_pkg / "metacognition" / "gate.py",
+        runtime_pkg / "action_gate_client.py",
+        runtime_pkg / "metacognition" / "rollback.py",
+        runtime_pkg / "metacognition" / "interrupt.py",
+        runtime_pkg / "metacognition" / "graduated_response.py",
+        runtime_pkg / "fleet_quarantine.py",
+    )
+
+    violations: list[str] = []
+    for module_path in containment_modules:
+        assert module_path.is_file(), f"Módulo crítico de contenção ausente: {module_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        json_aliases: set[str] = set()
+        loads_aliases: set[str] = set()
+        dumps_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.name in {"loads", "load"}:
+                        loads_aliases.add(bound)
+                    elif alias.name in {"dumps", "dump"}:
+                        dumps_aliases.add(bound)
+
+        rel_path = module_path.relative_to(runtime_pkg.parent)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            is_loads = (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in json_aliases
+                and func.attr in {"loads", "load"}
+            ) or (isinstance(func, ast.Name) and func.id in loads_aliases)
+            if is_loads:
+                violations.append(
+                    f"{rel_path}:{node.lineno}: json.loads/load nu proibido; use strict_json_loads (F0.1)"
+                )
+                continue
+
+            is_dumps = (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in json_aliases
+                and func.attr in {"dumps", "dump"}
+            ) or (isinstance(func, ast.Name) and func.id in dumps_aliases)
+            if is_dumps:
+                allow_nan_false = any(
+                    kw.arg == "allow_nan"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value is False
+                    for kw in node.keywords
+                )
+                if not allow_nan_false:
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: json.dumps/dump sem allow_nan=False; use jcs_canonical_bytes ou allow_nan=False"
+                    )
+
+    assert not violations, (
+        "Violações da disciplina F0.1 em módulos críticos de contenção:\n" + "\n".join(violations)
+    )
 
 
 if __name__ == "__main__":

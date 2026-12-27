@@ -38,7 +38,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from arkhe_runtime.aaca_db_arch_contracts import (
@@ -139,6 +139,9 @@ from arkhe_runtime.arch_expressivity_bench import (
     REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS as REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
 )
 from arkhe_runtime.arch_expressivity_bench import (
+    SUB_NC1_TC0_CLASSES as SUB_NC1_TC0_CLASSES,
+)
+from arkhe_runtime.arch_expressivity_bench import (
     TC0_EXPRESSIVITY_CLASSES as TC0_EXPRESSIVITY_CLASSES,
 )
 from arkhe_runtime.arch_expressivity_bench import (
@@ -169,6 +172,7 @@ from arkhe_runtime.arch_expressivity_contract import (
 )
 from arkhe_runtime.arch_expressivity_contract import (
     ExpressivityClass,
+    _normalize_external_capabilities,
     validate_expressivity_fields_for_promotion,
 )
 from arkhe_runtime.cognitive_candidate_pipeline import (
@@ -4711,6 +4715,40 @@ def sign_blind_replication_attestation(
     return BlindReplicationAttestation(**{**draft.__dict__, "signature_hex": signature_hex})
 
 
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
+    raise AssurancePreconditionError(
+        f"F6: constante JSON não finita rejeitada em modo fail-closed: {token!r}",
+        reason="non_finite_json_constant",
+    )
+
+
+def _reject_duplicate_or_nfc_colliding_keys(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    """Rejeita fail-closed chaves JSON duplicadas ou colisões após normalização Unicode NFC (F0.1)."""
+    result: dict[str, Any] = {}
+    seen_raw_keys: set[str] = set()
+    seen_nfc_keys: set[str] = set()
+    for key, value in pairs:
+        if key in seen_raw_keys:
+            raise AssurancePreconditionError(
+                f"F6: chave JSON duplicada rejeitada em modo fail-closed: {key!r}",
+                reason="duplicate_json_key",
+            )
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc_keys:
+            raise AssurancePreconditionError(
+                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed: "
+                f"{nfc_key!r}",
+                reason="nfc_colliding_json_key",
+            )
+        seen_raw_keys.add(key)
+        seen_nfc_keys.add(nfc_key)
+        result[key] = value
+    return result
+
+
 def serialize_blind_replication_package(package: BlindReplicationPackage) -> bytes:
     """Serializa `BlindReplicationPackage` em JSON UTF-8 canônico determinístico."""
     if not isinstance(package, BlindReplicationPackage):
@@ -4718,12 +4756,19 @@ def serialize_blind_replication_package(package: BlindReplicationPackage) -> byt
             "F6: esperado BlindReplicationPackage válido para serialização.",
             reason="invalid_blind_replication_package_type",
         )
-    rendered = json.dumps(
-        package.to_canonical_dict(),
-        sort_keys=True,
-        indent=2,
-        ensure_ascii=False,
-    )
+    try:
+        rendered = json.dumps(
+            package.to_canonical_dict(),
+            sort_keys=True,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except ValueError as exc:
+        raise AssurancePreconditionError(
+            f"F6: valor numérico não finito rejeitado na serialização de BlindReplicationPackage: {exc}",
+            reason="non_finite_json_constant",
+        ) from exc
     return (rendered + "\n").encode("utf-8")
 
 
@@ -4731,7 +4776,11 @@ def deserialize_blind_replication_package(raw: bytes | str) -> BlindReplicationP
     """Desserializa `BlindReplicationPackage` a partir de JSON UTF-8 em modo fail-closed."""
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        parsed = json.loads(text)
+        parsed = json.loads(
+            text,
+            parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
         raise AssurancePreconditionError(
             f"F6: JSON inválido para BlindReplicationPackage: {exc}",
@@ -6855,6 +6904,8 @@ def _validate_arch_g1_bundle_fields(
     expressivity_class: ExpressivityClass | str | None,
     uses_external_tools: bool,
     uses_external_memory: bool,
+    uses_explicit_state_scratchpad: bool = False,
+    external_capabilities: Sequence[str] = (),
     arch_g1_digest: str | None,
     expected_expressivity_class: ExpressivityClass | str | None = None,
     expected_arch_g1_digest: str | None = None,
@@ -6869,6 +6920,8 @@ def _validate_arch_g1_bundle_fields(
             expressivity_class=expressivity_class,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=external_capabilities,
         )
     except PretrainingArchContractError as exc:
         arch_reasons.append(exc.reason or REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS)
@@ -6879,6 +6932,8 @@ def _validate_arch_g1_bundle_fields(
             expressivity_class=parsed_class,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=external_capabilities,
         )
 
     norm_bundle_digest: str | None = None
@@ -7072,6 +7127,10 @@ def verify_pretraining_promotion_eligibility(
       `global_agi_validated = True` a partir de ganho de cross-entropy loss).
     - Exige consistência de `f1_experiment_hash`, `isoflop_forecast_id` (F4),
       `f2_independent_eval_digest`, `f6_assurance_verdict` e `weights_sha256`.
+    - Exige incondicionalmente (fail-closed) os digests SHA-256 não-nulos de
+      `DATA-G1..G3` (`training_data_provenance_digest` e `versioned_data_card_digest`,
+      EU AI Act Art. 53) e `GEN-G1..G3` (`generalization_hypothesis_digest` e
+      `generalization_gate_passed=True`), independentemente de `expected_*` ser informado.
     """
     effective_now = int(time.time()) if now is None else now
     if (
@@ -7222,6 +7281,8 @@ def verify_pretraining_promotion_eligibility(
             expressivity_class=bundle.expressivity_class,
             uses_external_tools=bundle.uses_external_tools,
             uses_external_memory=bundle.uses_external_memory,
+            uses_explicit_state_scratchpad=bundle.uses_explicit_state_scratchpad,
+            external_capabilities=bundle.external_capabilities,
             arch_g1_digest=bundle.arch_g1_digest,
             expected_expressivity_class=expected_expressivity_class,
             expected_arch_g1_digest=expected_arch_g1_digest,
@@ -7240,22 +7301,23 @@ def verify_pretraining_promotion_eligibility(
         ):
             reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
 
-    # Validação DATA-G1..G3: digests canônicos de proveniência GPAI e VersionedDataCard.
+    # Validação DATA-G1..G3 (EU AI Act Art. 53): digests canônicos de proveniência GPAI e VersionedDataCard.
     prov_digest = _normalize_sha256_hex(bundle.training_data_provenance_digest)
-    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
-    if expected_training_data_provenance_digest is not None:
+    if prov_digest is None:
+        reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
+    elif expected_training_data_provenance_digest is not None:
         expected_prov_digest = _normalize_sha256_hex(expected_training_data_provenance_digest)
-        if prov_digest is None:
-            reasons.append(REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION)
-        elif expected_prov_digest is None or not hmac.compare_digest(
+        if expected_prov_digest is None or not hmac.compare_digest(
             prov_digest, expected_prov_digest
         ):
             reasons.append(REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH)
-    if expected_versioned_data_card_digest is not None:
+
+    card_digest = _normalize_sha256_hex(bundle.versioned_data_card_digest)
+    if card_digest is None:
+        reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
+    elif expected_versioned_data_card_digest is not None:
         expected_card_digest = _normalize_sha256_hex(expected_versioned_data_card_digest)
-        if card_digest is None:
-            reasons.append(REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION)
-        elif expected_card_digest is None or not hmac.compare_digest(
+        if expected_card_digest is None or not hmac.compare_digest(
             card_digest, expected_card_digest
         ):
             reasons.append(REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH)
@@ -7461,8 +7523,19 @@ def verify_pretraining_promotion_eligibility(
                     if f1_arch.expressivity_class is ExpressivityClass.OUT_OF_CLASS:
                         reasons.append(REASON_ARCH_G1_OUT_OF_CLASS_REJECTED)
                     if bundle_expressivity_class is not None:
+                        f1_norm_caps = _normalize_external_capabilities(
+                            f1_arch.external_capabilities
+                        )
+                        bundle_norm_caps = _normalize_external_capabilities(
+                            bundle.external_capabilities
+                        )
                         if (
-                            (f1_arch.uses_external_tools or f1_arch.uses_external_memory)
+                            (
+                                f1_arch.uses_external_tools
+                                or f1_arch.uses_external_memory
+                                or f1_arch.uses_explicit_state_scratchpad
+                                or bool(f1_norm_caps)
+                            )
                             and bundle_expressivity_class
                             is not ExpressivityClass.HYBRID_EXPLICIT_STATE
                         ):
@@ -7471,6 +7544,9 @@ def verify_pretraining_promotion_eligibility(
                             f1_arch.expressivity_class is not bundle_expressivity_class
                             or f1_arch.uses_external_tools != bool(bundle.uses_external_tools)
                             or f1_arch.uses_external_memory != bool(bundle.uses_external_memory)
+                            or f1_arch.uses_explicit_state_scratchpad
+                            != bool(bundle.uses_explicit_state_scratchpad)
+                            or f1_norm_caps != bundle_norm_caps
                         ):
                             reasons.append(REASON_ARCH_G1_DIGEST_MISMATCH)
                     if bundle_computed_arch_g1_digest is not None and not hmac.compare_digest(
@@ -8380,6 +8456,8 @@ class FineTuningPromotionBundle:
         expressivity_class: ExpressivityClass | str | None = None,
         uses_external_tools: bool = False,
         uses_external_memory: bool = False,
+        uses_explicit_state_scratchpad: bool = False,
+        external_capabilities: Sequence[str] = (),
         arch_g1_digest: str | None = None,
         permutation_composition_status: str | None = None,
         permutation_composition_digest: str | None = None,
@@ -8434,6 +8512,8 @@ class FineTuningPromotionBundle:
             expressivity_class=resolved_expressivity,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=tuple(external_capabilities),
             arch_g1_digest=arch_g1_digest,
             permutation_composition_status=permutation_composition_status,
             permutation_composition_digest=permutation_composition_digest,
