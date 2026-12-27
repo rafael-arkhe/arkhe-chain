@@ -1566,9 +1566,24 @@ def _collect_passing_testcases_across_junit_xmls(
     `<failure>`, `<error>` ou `<skipped>`), retornando a união determinística e ordenada de
     tuplas `(file_attr, classname, tc_name)`.
     """
-    raise NotImplementedError(
-        "_collect_passing_testcases_across_junit_xmls ainda não implementado (contrato de interface)"
-    )
+    if not xml_paths:
+        raise PatchworkAuditError(
+            "ao menos um relatório JUnit XML deve ser fornecido para agregação",
+            reason="invalid_junit_xml",
+        )
+    if not isinstance(suite_name, str) or not suite_name.strip():
+        raise PatchworkAuditError(
+            "suite_name deve ser string não vazia em _collect_passing_testcases_across_junit_xmls",
+            reason="invalid_execution_receipt_payload",
+        )
+    aggregated: set[tuple[str, str, str]] = set()
+    for xml_path in xml_paths:
+        passing_cases = _parse_junit_xml_passing_testcases(
+            Path(xml_path),
+            suite_name=suite_name,
+        )
+        aggregated.update(passing_cases)
+    return tuple(sorted(aggregated))
 
 
 def build_manifest_from_junit_xml(
@@ -1667,51 +1682,65 @@ def build_manifest_from_junit_xml(
             )
         )
     else:
-        candidate_items = (
-            requested_items
-            if requested_items is not None
-            else tuple(item_id for item_id in PATCHWORK_V2_ITEM_IDS if item_id in required_map)
+        if command is not None and (not isinstance(command, str) or not command.strip()):
+            raise PatchworkAuditError(
+                "command deve ser string não vazia em build_manifest_from_junit_xml",
+                reason="invalid_execution_receipt_payload",
+            )
+        if not isinstance(multi_seed, bool) or not isinstance(cross_domain, bool):
+            raise PatchworkAuditError(
+                "multi_seed e cross_domain devem ser booleanos em build_manifest_from_junit_xml",
+                reason="invalid_execution_receipt_payload",
+            )
+        passing_cases = _collect_passing_testcases_across_junit_xmls(
+            xml_paths,
+            suite_name=suite_name,
         )
-        covered_union: set[str] = set()
-        for xml_path in xml_paths:
-            passing_cases = _parse_junit_xml_passing_testcases(xml_path, suite_name=suite_name)
-            covered_here = tuple(
+        matched_test_ids: set[str] = set()
+        if requested_items is not None:
+            for item_id in requested_items:
+                for req_tid in required_map[item_id]:
+                    if not any(
+                        _junit_testcase_matches_test_id(tc, req_tid) for tc in passing_cases
+                    ):
+                        raise PatchworkAuditError(
+                            f"agregação de relatórios JUnit XML da suíte '{suite_name}' "
+                            f"não contém o teste obrigatório {req_tid!r} para o item {item_id}",
+                            reason="missing_required_junit_test_id",
+                            item_id=item_id,
+                        )
+                    matched_test_ids.add(req_tid)
+        else:
+            covered_items = tuple(
                 item_id
-                for item_id in candidate_items
-                if all(
+                for item_id in PATCHWORK_V2_ITEM_IDS
+                if item_id in required_map
+                and all(
                     any(_junit_testcase_matches_test_id(tc, tid) for tc in passing_cases)
                     for tid in required_map[item_id]
                 )
             )
-            if covered_here:
-                eff_command = (
-                    command if command is not None else f"pytest --junitxml={xml_path.name}"
+            if not covered_items:
+                raise PatchworkAuditError(
+                    "agregação dos relatórios JUnit XML fornecidos não cobriu integralmente nenhum item de RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                    reason="missing_required_junit_test_id",
                 )
-                receipts.append(
-                    build_execution_receipt_from_junit_xml(
-                        xml_path,
-                        item_ids=covered_here,
-                        git_commit=resolved_commit,
-                        suite_name=suite_name,
-                        command=eff_command,
-                        multi_seed=multi_seed,
-                        cross_domain=cross_domain,
-                    )
-                )
-                covered_union.update(covered_here)
-        if requested_items is not None:
-            for item_id in requested_items:
-                if item_id not in covered_union:
-                    raise PatchworkAuditError(
-                        f"nenhum relatório JUnit XML fornecido cobriu todos os testes obrigatórios de {item_id}",
-                        reason="missing_required_junit_test_id",
-                        item_id=item_id,
-                    )
-        if not receipts:
-            raise PatchworkAuditError(
-                "nenhum relatório JUnit XML fornecido cobriu integralmente um item de RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
-                reason="missing_required_junit_test_id",
+            for item_id in covered_items:
+                matched_test_ids.update(required_map[item_id])
+        sorted_xml_args = " ".join(
+            f"--junitxml={name}" for name in sorted(p.name for p in xml_paths)
+        )
+        eff_command = command if command is not None else f"pytest {sorted_xml_args}"
+        receipts.append(
+            ExecutionEvidenceReceipt(
+                suite_command=eff_command,
+                git_commit=resolved_commit,
+                passed_tests=tuple(sorted(matched_test_ids)),
+                failed_tests=(),
+                multi_seed=multi_seed,
+                cross_domain=cross_domain,
             )
+        )
 
     return PatchworkEvidenceManifest(
         receipts=tuple(receipts),
