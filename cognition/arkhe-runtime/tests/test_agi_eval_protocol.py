@@ -3630,3 +3630,123 @@ def test_no_adhoc_json_loads_in_eval_and_soak_modules() -> None:
         assert adhoc_calls == [], (
             f"{filename} ainda contém json.loads ad-hoc nas linhas {adhoc_calls}"
         )
+
+
+def test_patchwork_loaders_reject_duplicate_keys_and_nfc_collisions_f01(
+    tmp_path: Path,
+) -> None:
+    """Consumidor F0.1 fail-closed: loaders de patchwork_audit rejeitam chaves duplicadas, colisões NFC/NFD e NaN/Infinity."""
+    import json
+
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        PatchworkEvidenceManifest,
+        build_default_execution_receipts,
+        load_aaca_bundles_file,
+        load_execution_receipts_file,
+        load_patchwork_evidence_manifest_file,
+    )
+
+    default_receipts = build_default_execution_receipts()
+    valid_receipt_json = json.dumps(default_receipts[0].to_dict(), sort_keys=True)
+    valid_manifest = PatchworkEvidenceManifest(receipts=(default_receipts[0],))
+    valid_manifest_json = json.dumps(valid_manifest.to_dict(), sort_keys=True)
+
+    # 1. load_execution_receipts_file: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    dup_receipts_path = tmp_path / "dup_receipts.json"
+    dup_receipts_path.write_text(
+        f'{{"receipts": [{valid_receipt_json}], "receipts": [{valid_receipt_json}]}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_rec_dup:
+        load_execution_receipts_file(dup_receipts_path)
+    assert exc_rec_dup.value.reason == "invalid_execution_receipt_payload"
+    assert "jcs_duplicate_key" in str(exc_rec_dup.value)
+
+    nfc_receipts_path = tmp_path / "nfc_receipts.json"
+    nfc_receipts_path.write_text(
+        f'{{"receipts": [{valid_receipt_json}], "caf\\u00e9": 1, "cafe\\u0301": 2}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_rec_nfc:
+        load_execution_receipts_file(nfc_receipts_path)
+    assert exc_rec_nfc.value.reason == "invalid_execution_receipt_payload"
+    assert "jcs_nfc_key_collision" in str(exc_rec_nfc.value)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_receipts_path = tmp_path / f"nf_receipts_{idx}.json"
+        nf_receipts_path.write_text(
+            f'{{"receipts": [{valid_receipt_json}], "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_rec_nf:
+            load_execution_receipts_file(nf_receipts_path)
+        assert exc_rec_nf.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_rec_nf.value)
+
+    # 2. load_patchwork_evidence_manifest_file: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    assert valid_manifest_json.startswith("{")
+    dup_manifest_path = tmp_path / "dup_manifest.json"
+    dup_manifest_path.write_text(
+        '{"schema_version": "arkhe.patchwork.evidence-manifest.v1", '
+        + valid_manifest_json[1:],
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_man_dup:
+        load_patchwork_evidence_manifest_file(dup_manifest_path)
+    assert exc_man_dup.value.reason == "invalid_patchwork_manifest_payload"
+    assert "jcs_duplicate_key" in str(exc_man_dup.value)
+
+    nfc_manifest_path = tmp_path / "nfc_manifest.json"
+    nfc_manifest_path.write_text(
+        '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_man_nfc:
+        load_patchwork_evidence_manifest_file(nfc_manifest_path)
+    assert exc_man_nfc.value.reason == "invalid_patchwork_manifest_payload"
+    assert "jcs_nfc_key_collision" in str(exc_man_nfc.value)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_manifest_path = tmp_path / f"nf_manifest_{idx}.json"
+        nf_manifest_path.write_text(
+            f'{{"schema_version": "arkhe.patchwork.evidence-manifest.v1", "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_man_nf:
+            load_patchwork_evidence_manifest_file(nf_manifest_path)
+        assert exc_man_nf.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_man_nf.value)
+
+    # 3. load_aaca_bundles_file: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    dup_aaca_path = tmp_path / "dup_aaca.json"
+    dup_aaca_path.write_text(
+        '{"aaca_bundles_by_item": {}, "aaca_bundles_by_item": {}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_aaca_dup:
+        load_aaca_bundles_file(dup_aaca_path)
+    assert exc_aaca_dup.value.reason == "invalid_aaca_bundles_mapping"
+    assert "jcs_duplicate_key" in str(exc_aaca_dup.value)
+
+    nfc_aaca_path = tmp_path / "nfc_aaca.json"
+    nfc_aaca_path.write_text(
+        '{"caf\\u00e9": {}, "cafe\\u0301": {}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_aaca_nfc:
+        load_aaca_bundles_file(nfc_aaca_path)
+    assert exc_aaca_nfc.value.reason == "invalid_aaca_bundles_mapping"
+    assert "jcs_nfc_key_collision" in str(exc_aaca_nfc.value)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_aaca_path = tmp_path / f"nf_aaca_{idx}.json"
+        nf_aaca_path.write_text(
+            f'{{"aaca_bundles_by_item": {{}}, "extra": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(PatchworkAuditError) as exc_aaca_nf:
+            load_aaca_bundles_file(nf_aaca_path)
+        assert exc_aaca_nf.value.reason == "invalid_patchwork_manifest_payload"
+        assert "constante JSON não finita" in str(exc_aaca_nf.value)
+

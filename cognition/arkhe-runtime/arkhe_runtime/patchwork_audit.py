@@ -71,6 +71,7 @@ from arkhe_runtime.experiment_contract import (
     DependencyGraph,
     ExperimentContractError,
     sha256_jcs_canonical,
+    strict_json_loads,
 )
 from arkhe_runtime.independent_assurance import (
     BlindReplicationAttestation,
@@ -603,6 +604,22 @@ _CONTAINMENT_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
         "reconciled",
     }
 )
+
+
+def _load_strict_patchwork_json(raw: str, *, error_reason: str) -> Any:
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    try:
+        return strict_json_loads(raw)
+    except ExperimentContractError as exc:
+        if exc.reason == "invalid_jcs_non_finite_number":
+            raise PatchworkAuditError(
+                f"constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="invalid_patchwork_manifest_payload",
+            ) from exc
+        raise PatchworkAuditError(
+            f"payload JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
+            reason=error_reason,
+        ) from exc
 
 
 def _reject_non_finite_json_constant(token: str) -> NoReturn:

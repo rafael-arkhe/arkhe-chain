@@ -261,6 +261,7 @@ from arkhe_runtime.experiment_contract import (
     GeneralizationGateReport,
     MeasurementRecord,
     ShardVerificationReport,
+    strict_json_loads,
     validate_gpai_training_data_provenance,
     verify_measurement,
 )
@@ -4713,6 +4714,22 @@ def sign_blind_replication_attestation(
         evaluator_private_key_hex,
     )
     return BlindReplicationAttestation(**{**draft.__dict__, "signature_hex": signature_hex})
+
+
+def _load_strict_assurance_json(raw: str, *, error_reason: str) -> Any:
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    try:
+        return strict_json_loads(raw)
+    except ExperimentContractError as exc:
+        if exc.reason == "invalid_jcs_non_finite_number":
+            raise AssurancePreconditionError(
+                f"F6: constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="non_finite_json_constant",
+            ) from exc
+        raise AssurancePreconditionError(
+            f"F6: JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
+            reason=error_reason,
+        ) from exc
 
 
 def serialize_blind_replication_package(package: BlindReplicationPackage) -> bytes:

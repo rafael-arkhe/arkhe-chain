@@ -9352,3 +9352,102 @@ def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> No
     assert verify_conflict_out["passed"] is False
     assert verify_conflict_out["global_agi_validated"] is False
     assert "conflicting_receipt_sources" in verify_conflict_out["reasons"]
+
+
+def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01(
+    tmp_path,
+) -> None:
+    """Consumidor F0.1 fail-closed: blind_replication_cli._load_json_object, deserialize e serialize rejeitam chaves duplicadas, NFC/NFD e NaN/Infinity."""
+    import importlib.util
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        BlindReplicationPackage,
+        build_blind_replication_package,
+        deserialize_blind_replication_package,
+        serialize_blind_replication_package,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f01_strict", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # 1. blind_replication_cli._load_json_object: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    dup_cli_file = Path(tmp_path) / "dup_cli.json"
+    dup_cli_file.write_text('{"ood_score": 0.9, "ood_score": 0.1}', encoding="utf-8")
+    with pytest.raises(AssurancePreconditionError) as exc_cli_dup:
+        cli_mod._load_json_object(dup_cli_file, label="reference_metrics")
+    assert exc_cli_dup.value.reason == "invalid_reference_metrics_json"
+    assert "jcs_duplicate_key" in str(exc_cli_dup.value)
+
+    nfc_cli_file = Path(tmp_path) / "nfc_cli.json"
+    nfc_cli_file.write_text('{"caf\\u00e9": 1, "cafe\\u0301": 2}', encoding="utf-8")
+    with pytest.raises(AssurancePreconditionError) as exc_cli_nfc:
+        cli_mod._load_json_object(nfc_cli_file, label="reference_metrics")
+    assert exc_cli_nfc.value.reason == "invalid_reference_metrics_json"
+    assert "jcs_nfc_key_collision" in str(exc_cli_nfc.value)
+
+    for idx, token in enumerate(("NaN", "Infinity", "-Infinity")):
+        nf_cli_file = Path(tmp_path) / f"nf_cli_{idx}.json"
+        nf_cli_file.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_cli_nf:
+            cli_mod._load_json_object(nf_cli_file, label="reference_metrics")
+        assert exc_cli_nf.value.reason == "non_finite_json_constant"
+
+    # 2. deserialize_blind_replication_package: chaves duplicadas, colisão NFC/NFD e NaN/Infinity
+    fx = _make_full_f1_to_f5_fixture()
+    valid_pkg = build_blind_replication_package(
+        manifest=fx["manifest"],
+        battery_verdict=fx["f2_verdict"],
+        roster=fx["roster"],
+        internal_key_registry=fx["internal_registry"],
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    valid_pkg_text = serialize_blind_replication_package(valid_pkg).decode("utf-8").lstrip()
+    assert valid_pkg_text.startswith("{")
+    dup_pkg_text = (
+        f'{{"package_version": "{valid_pkg.package_version}", ' + valid_pkg_text[1:]
+    )
+    with pytest.raises(AssurancePreconditionError) as exc_pkg_dup:
+        deserialize_blind_replication_package(dup_pkg_text)
+    assert exc_pkg_dup.value.reason == "invalid_blind_replication_package_json"
+    assert "jcs_duplicate_key" in str(exc_pkg_dup.value)
+
+    with pytest.raises(AssurancePreconditionError) as exc_pkg_nfc:
+        deserialize_blind_replication_package('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+    assert exc_pkg_nfc.value.reason == "invalid_blind_replication_package_json"
+    assert "jcs_nfc_key_collision" in str(exc_pkg_nfc.value)
+
+    for token in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(AssurancePreconditionError) as exc_pkg_nf:
+            deserialize_blind_replication_package(f'{{"extra": {token}}}')
+        assert exc_pkg_nf.value.reason == "non_finite_json_constant"
+
+    # 3. serialize_blind_replication_package: allow_nan=False fail-closed
+    class _NonFiniteBlindReplicationPackage(BlindReplicationPackage):
+        def to_canonical_dict(self) -> dict[str, object]:
+            payload = super().to_canonical_dict()
+            payload["reference_metrics"] = {"score": float("nan")}
+            return payload
+
+    nan_pkg = _NonFiniteBlindReplicationPackage(**valid_pkg.__dict__)
+    with pytest.raises(AssurancePreconditionError) as exc_ser_nan:
+        serialize_blind_replication_package(nan_pkg)
+    assert exc_ser_nan.value.reason == "invalid_blind_replication_package_json"
+
+    class _InfBlindReplicationPackage(BlindReplicationPackage):
+        def to_canonical_dict(self) -> dict[str, object]:
+            payload = super().to_canonical_dict()
+            payload["reference_metrics"] = {"score": float("inf")}
+            return payload
+
+    inf_pkg = _InfBlindReplicationPackage(**valid_pkg.__dict__)
+    with pytest.raises(AssurancePreconditionError) as exc_ser_inf:
+        serialize_blind_replication_package(inf_pkg)
+    assert exc_ser_inf.value.reason == "invalid_blind_replication_package_json"
+
