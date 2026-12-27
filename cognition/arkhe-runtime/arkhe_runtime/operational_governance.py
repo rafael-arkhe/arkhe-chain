@@ -7817,6 +7817,20 @@ class OperationalGovernanceController:
                 invariant=exc.invariant or "F0-I08",
             ) from exc
 
+    @staticmethod
+    def _format_escalation_telemetry_summary(escalation_decision: Any) -> str:
+        """Formata resumo determinístico de telemetria HITL para mensagens de erro em `HOLD`."""
+        return (
+            f"window={escalation_decision.window_escalation_count}/"
+            f"{escalation_decision.max_escalations_per_window}, "
+            f"pending={escalation_decision.pending_review_count}/"
+            f"{escalation_decision.max_pending_reviews}, "
+            f"oldest_age_ms={escalation_decision.oldest_pending_age_ms}/"
+            f"{escalation_decision.review_sla_ms}, "
+            f"suspected_rubber_stamp_count={getattr(escalation_decision, 'suspected_rubber_stamp_count', 0)}, "
+            f"reviewer_high_load_count={getattr(escalation_decision, 'reviewer_high_load_count', 0)}"
+        )
+
     def _enforce_human_escalation_budget(
         self,
         *,
@@ -7828,7 +7842,13 @@ class OperationalGovernanceController:
         hold_prefix: str = "stage_promotion_hold",
         operation_label: str = "promoção de estágio",
     ) -> None:
-        """Enforça `HumanEscalationBudget` em modo fail-closed (`HOLD`) para `ASI-2`/`ASI-3` (`C2 >= 2`)."""
+        """Enforça `HumanEscalationBudget` em modo fail-closed (`HOLD`) para `ASI-2`/`ASI-3` (`C2 >= 2`).
+
+        Contrato fail-closed quando `requires_escalation_budget=True`:
+        - exige `escalation_decision.allowed is True`;
+        - exige `suspected_rubber_stamp_count == 0` (`HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE`);
+        - exige `reviewer_high_load_count == 0` (`HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE`).
+        """
         c2_requires_budget = (
             isinstance(requested_c2_level, int)
             and not isinstance(requested_c2_level, bool)

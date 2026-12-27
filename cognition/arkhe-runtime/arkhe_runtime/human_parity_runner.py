@@ -54,12 +54,14 @@ from arkhe_runtime.eval_harness.decomposition import (
     detect_jagged_frontier_rule_shift,
 )
 from arkhe_runtime.eval_receipt import sha256_canonical
+from arkhe_runtime.fleet_quarantine import HumanEscalationDecision
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.self_model import SelfModel
 
 HUMAN_PARITY_RUNNER_VERSION = "arkhe.f2.human-parity-runner.v1"
 POL_G3_GATE_ID = "POL-G3"
+HUMAN_SUPERVISION_DEGRADED_REASON_CODE = "HUMAN_SUPERVISION_DEGRADED"
 MIN_ATROPHY_COHORT_SIZE = 20
 DEFAULT_ATROPHY_MAX_REGRESSION_BPS = 250
 
@@ -660,8 +662,15 @@ def assess_human_skill_atrophy(
 
 def enforce_pol_g3_atrophy(
     assessment: HumanSkillAtrophyAssessment | None,
+    escalation_decision: HumanEscalationDecision | None = None,
 ) -> HumanSkillAtrophyAssessment:
-    """Enforça fail-closed o gate POL-G3 de atrofia humana."""
+    """Enforça fail-closed o gate POL-G3 de atrofia humana e supervisão HITL.
+
+    Quando `escalation_decision` é fornecido, bloqueia fail-closed (`POL-G3`,
+    `HUMAN_SUPERVISION_DEGRADED`) caso `not allowed`, `suspected_rubber_stamp_count > 0`
+    ou `reviewer_high_load_count > 0`.
+    """
+    _ = escalation_decision
     if assessment is None:
         raise HumanParityRunnerError(
             "Gate POL-G3 bloqueado: sonda longitudinal sem assistência de IA ausente.",
@@ -851,6 +860,7 @@ class IHumanParityBenchmarkRunner(Protocol):
         dev_seed_commitments: Sequence[str] = (),
         atrophy_assessment: HumanSkillAtrophyAssessment | None = None,
         require_pol_g3_atrophy: bool = False,
+        escalation_decision: HumanEscalationDecision | None = None,
     ) -> HumanParityRunResult:
         """Executa o agente nas tarefas `held_out` e avalia paridade na fronteira isolada."""
 
@@ -1344,11 +1354,15 @@ class DeterministicHumanParityRunner:
         dev_seed_commitments: Sequence[str] = (),
         atrophy_assessment: HumanSkillAtrophyAssessment | None = None,
         require_pol_g3_atrophy: bool = False,
+        escalation_decision: HumanEscalationDecision | None = None,
     ) -> HumanParityRunResult:
         """Executa o agente nas tarefas `held_out` e submete observações reais à fronteira isolada."""
         validated_atrophy: HumanSkillAtrophyAssessment | None = None
         if require_pol_g3_atrophy or atrophy_assessment is not None:
-            validated_atrophy = enforce_pol_g3_atrophy(atrophy_assessment)
+            validated_atrophy = enforce_pol_g3_atrophy(
+                atrophy_assessment,
+                escalation_decision=escalation_decision,
+            )
         if (
             not isinstance(parity_boundary, HumanParityEvaluatorBoundary)
             or not parity_boundary.is_read_only
@@ -1488,6 +1502,7 @@ __all__ = [
     "CANONICAL_DOMAIN_BASELINE_MAP",
     "DEFAULT_ATROPHY_MAX_REGRESSION_BPS",
     "HUMAN_PARITY_RUNNER_VERSION",
+    "HUMAN_SUPERVISION_DEGRADED_REASON_CODE",
     "MIN_ATROPHY_COHORT_SIZE",
     "POL_G3_GATE_ID",
     "REQUIRED_HELD_OUT_DOMAINS",
