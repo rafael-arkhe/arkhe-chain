@@ -2889,3 +2889,510 @@ async fn custody_anchor_batch_inserts_in_single_unnest_statement_and_fails_close
     server.abort();
     cleanup(&base_journal, admin, schema).await;
 }
+
+#[tokio::test]
+async fn batch_prepare_concurrency_validates_bounds_and_enforces_offset_index_contract() {
+    use arkhe_ask::events::{
+        prepare_candidates_ordered, BatchPrepareConcurrency, DEFAULT_BATCH_PREPARE_CONCURRENCY,
+        MAX_BATCH_PREPARE_CONCURRENCY,
+    };
+
+    let default_concurrency = BatchPrepareConcurrency::default().get();
+    assert!(
+        default_concurrency >= 2,
+        "concorrência padrão de preparação deve ser >= 2"
+    );
+    assert_eq!(default_concurrency, DEFAULT_BATCH_PREPARE_CONCURRENCY);
+    assert_eq!(BatchPrepareConcurrency::sequential().get(), 1);
+
+    let zero_err = BatchPrepareConcurrency::new(0)
+        .expect_err("BatchPrepareConcurrency(0) deve falhar fechado");
+    assert!(zero_err.starts_with("FAIL_CLOSED:"));
+
+    let overflow_err = BatchPrepareConcurrency::new(MAX_BATCH_PREPARE_CONCURRENCY + 1)
+        .expect_err("BatchPrepareConcurrency acima do teto deve falhar fechado");
+    assert!(overflow_err.starts_with("FAIL_CLOSED:"));
+
+    let valid = BatchPrepareConcurrency::new(4).expect("concorrência válida deve ser aceita");
+    assert_eq!(valid.get(), 4);
+
+    // Contrato fail-closed: índices de offset fora de sequência devem ser rejeitados.
+    let bad_indices = vec![(1usize, 10i64, "a"), (0usize, 11i64, "b")];
+    let order_err = prepare_candidates_ordered(bad_indices, valid, |item| async move { item })
+        .await
+        .expect_err("índices de offset fora de sequência devem falhar fechado");
+    assert!(order_err.starts_with("FAIL_CLOSED:"));
+}
+
+#[tokio::test]
+async fn buffered_batch_prepare_preserves_deterministic_offset_order_under_variable_latency() {
+    use arkhe_ask::events::{prepare_candidates_ordered, BatchPrepareConcurrency};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let concurrency = BatchPrepareConcurrency::new(4).expect("concorrência válida");
+    // Latências invertidas/variáveis: offsets anteriores demoram mais do que offsets posteriores.
+    let delays_ms: [u64; 12] = [45, 35, 5, 40, 2, 30, 8, 25, 3, 20, 1, 15];
+    let base_offset = 100i64;
+    let items: Vec<(usize, i64, (usize, u64))> = delays_ms
+        .iter()
+        .enumerate()
+        .map(|(idx, &ms)| (idx, base_offset + idx as i64, (idx, ms)))
+        .collect();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let prepared = prepare_candidates_ordered(items, concurrency, {
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        move |(idx, delay_ms)| {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            async move {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                format!("prepared-offset-{idx}")
+            }
+        }
+    })
+    .await
+    .expect("preparação em lote com buffered(K) deve concluir sem erros");
+
+    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+    let observed_peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2,
+        "preparação deve executar concorrentemente (pico observado = {observed_peak}; falha se reverter para loop sequencial)"
+    );
+    assert!(
+        observed_peak <= concurrency.get(),
+        "pico de concorrência ({observed_peak}) não pode exceder K ({})",
+        concurrency.get()
+    );
+
+    assert_eq!(prepared.len(), delays_ms.len());
+    for (expected_idx, item) in prepared.iter().enumerate() {
+        assert_eq!(
+            item.offset_index, expected_idx,
+            "ordem determinística por offset_index violada na posição {expected_idx}"
+        );
+        assert_eq!(
+            item.offset,
+            base_offset + expected_idx as i64,
+            "offset Kafka fora de ordem determinística na posição {expected_idx}"
+        );
+        assert_eq!(item.outcome, format!("prepared-offset-{expected_idx}"));
+    }
+}
+
+struct CountingTopicCursorExecutor {
+    ensure_calls: usize,
+    fetch_calls: usize,
+    executed_sql: Vec<&'static str>,
+    store: std::collections::HashMap<(String, i32), i64>,
+    drop_partition_on_fetch: Option<i32>,
+    override_offset_on_fetch: Option<(i32, i64)>,
+}
+
+impl CountingTopicCursorExecutor {
+    fn new(seed: &[(String, i32, i64)]) -> Self {
+        let mut store = std::collections::HashMap::new();
+        for (topic, partition, offset) in seed {
+            store.insert((topic.clone(), *partition), *offset);
+        }
+        Self {
+            ensure_calls: 0,
+            fetch_calls: 0,
+            executed_sql: Vec::new(),
+            store,
+            drop_partition_on_fetch: None,
+            override_offset_on_fetch: None,
+        }
+    }
+}
+
+#[async_trait]
+impl arkhe_ask::events::TopicCursorBatchSqlExecutor for CountingTopicCursorExecutor {
+    async fn execute_ensure_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<(), String> {
+        self.ensure_calls += 1;
+        self.executed_sql.push(sql);
+        for &partition in partitions {
+            self.store
+                .entry((topic.to_string(), partition))
+                .or_insert(0);
+        }
+        Ok(())
+    }
+
+    async fn execute_fetch_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<Vec<(i32, i64)>, String> {
+        self.fetch_calls += 1;
+        self.executed_sql.push(sql);
+        let mut rows = Vec::new();
+        for &partition in partitions {
+            if self.drop_partition_on_fetch == Some(partition) {
+                continue;
+            }
+            if let Some((target_part, forced_offset)) = self.override_offset_on_fetch {
+                if target_part == partition {
+                    rows.push((partition, forced_offset));
+                    continue;
+                }
+            }
+            if let Some(&offset) = self.store.get(&(topic.to_string(), partition)) {
+                rows.push((partition, offset));
+            }
+        }
+        Ok(rows)
+    }
+}
+
+#[tokio::test]
+async fn ensure_and_fetch_topic_cursors_uses_single_unnest_batch_and_fails_closed_on_missing_partition(
+) {
+    use arkhe_ask::events::{ENSURE_TOPIC_CURSORS_BATCH_SQL, FETCH_TOPIC_CURSORS_BATCH_SQL};
+
+    assert!(ENSURE_TOPIC_CURSORS_BATCH_SQL.contains("INSERT INTO ask_kafka_cursors"));
+    assert!(ENSURE_TOPIC_CURSORS_BATCH_SQL.contains("FROM UNNEST($2::int4[])"));
+    assert!(ENSURE_TOPIC_CURSORS_BATCH_SQL.contains("ON CONFLICT (topic, partition) DO NOTHING"));
+    assert!(FETCH_TOPIC_CURSORS_BATCH_SQL.contains("FROM ask_kafka_cursors"));
+    assert!(FETCH_TOPIC_CURSORS_BATCH_SQL.contains("partition = ANY($2::int4[])"));
+
+    // Lista vazia não deve emitir nenhuma consulta SQL.
+    let mut empty_exec = CountingTopicCursorExecutor::new(&[]);
+    let empty_cursors = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut empty_exec,
+        "topic-a",
+        &[],
+    )
+    .await
+    .expect("lista vazia de partições deve retornar mapa vazio");
+    assert!(empty_cursors.is_empty());
+    assert_eq!(empty_exec.ensure_calls, 0);
+    assert_eq!(empty_exec.fetch_calls, 0);
+
+    // Múltiplas partições devem executar exatamente 1 INSERT UNNEST + 1 SELECT ANY,
+    // preservando offsets pré-existentes e inicializando partições novas em 0.
+    let mut exec = CountingTopicCursorExecutor::new(&[("topic-a".into(), 1, 42)]);
+    let cursors = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut exec,
+        "topic-a",
+        &[0, 1, 2, 3],
+    )
+    .await
+    .expect("inicialização e leitura em lote de cursores deve concluir");
+
+    assert_eq!(
+        exec.ensure_calls, 1,
+        "inicialização de cursores deve usar exatamente 1 instrução INSERT ... UNNEST (falha se reverter para N transações)"
+    );
+    assert_eq!(
+        exec.fetch_calls, 1,
+        "leitura de cursores deve usar exatamente 1 instrução SELECT ... ANY"
+    );
+    assert_eq!(
+        exec.executed_sql,
+        vec![
+            ENSURE_TOPIC_CURSORS_BATCH_SQL,
+            FETCH_TOPIC_CURSORS_BATCH_SQL
+        ]
+    );
+    assert_eq!(cursors.len(), 4);
+    assert_eq!(cursors.get(&0), Some(&0));
+    assert_eq!(cursors.get(&1), Some(&42));
+    assert_eq!(cursors.get(&2), Some(&0));
+    assert_eq!(cursors.get(&3), Some(&0));
+
+    // Fail-closed: partição solicitada ausente no retorno deve retornar erro.
+    let mut missing_exec = CountingTopicCursorExecutor::new(&[]);
+    missing_exec.drop_partition_on_fetch = Some(2);
+    let missing_err = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut missing_exec,
+        "topic-a",
+        &[0, 1, 2],
+    )
+    .await
+    .expect_err("partição ausente no retorno de cursores deve falhar fechado");
+    assert!(missing_err.contains("cursor ausente"));
+
+    // Fail-closed: offset negativo retornado deve falhar fechado.
+    let mut negative_offset_exec = CountingTopicCursorExecutor::new(&[]);
+    negative_offset_exec.override_offset_on_fetch = Some((1, -5));
+    let neg_offset_err = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut negative_offset_exec,
+        "topic-a",
+        &[0, 1],
+    )
+    .await
+    .expect_err("offset negativo deve falhar fechado");
+    assert!(neg_offset_err.contains("offset negativo"));
+
+    // Fail-closed: partição negativa na entrada deve falhar antes de emitir SQL.
+    let mut invalid_part_exec = CountingTopicCursorExecutor::new(&[]);
+    let invalid_part_err = PgProofJournal::ensure_and_fetch_topic_cursors_with_executor(
+        &mut invalid_part_exec,
+        "topic-a",
+        &[0, -1],
+    )
+    .await
+    .expect_err("partição negativa deve falhar fechado");
+    assert!(invalid_part_err.contains("partição Kafka inválida"));
+    assert_eq!(invalid_part_exec.ensure_calls, 0);
+    assert_eq!(invalid_part_exec.fetch_calls, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn ensure_and_fetch_topic_cursors_uses_single_unnest_statement_in_postgres() {
+    let (journal, admin, schema) = fixture().await;
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.test_cursor_insert_stmts (cnt INT NOT NULL)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.test_cursor_insert_stmts VALUES (0)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {schema}.count_cursor_insert_stmt() RETURNS TRIGGER AS $$ \
+         BEGIN \
+           UPDATE {schema}.test_cursor_insert_stmts SET cnt = cnt + 1; \
+           RETURN NULL; \
+         END; $$ LANGUAGE plpgsql"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER trg_count_cursor_insert_stmt \
+         AFTER INSERT ON {schema}.ask_kafka_cursors \
+         FOR EACH STATEMENT EXECUTE FUNCTION {schema}.count_cursor_insert_stmt()"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let topic = "ask-batch-cursor-init-test";
+    // Pre-seed partition 1 with offset 7 to confirm ON CONFLICT DO NOTHING preserves it.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.ask_kafka_cursors(topic, partition, next_offset) VALUES($1, 1, 7)"
+    )))
+    .bind(topic)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {schema}.test_cursor_insert_stmts SET cnt = 0"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let cursors = journal
+        .ensure_and_fetch_topic_cursors(topic, &[0, 1, 2])
+        .await
+        .expect("inicialização em lote via UNNEST deve concluir no Postgres");
+
+    let (insert_stmts,): (i32,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT cnt FROM {schema}.test_cursor_insert_stmts"
+    )))
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+
+    cleanup(&journal, admin, schema).await;
+
+    assert_eq!(
+        insert_stmts, 1,
+        "esperada exatamente 1 instrução SQL INSERT via UNNEST para 3 partições, obtido {insert_stmts}"
+    );
+    assert_eq!(cursors.len(), 3);
+    assert_eq!(cursors.get(&0), Some(&0));
+    assert_eq!(cursors.get(&1), Some(&7));
+    assert_eq!(cursors.get(&2), Some(&0));
+}
+
+#[tokio::test]
+async fn prefetch_partition_batches_runs_concurrently_preserves_partition_order_and_fails_closed_on_retention_gap(
+) {
+    use arkhe_ask::events::{
+        prefetch_partition_batches, PartitionFetchClient, DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+    };
+    use rskafka::record::{Record, RecordAndOffset};
+    use std::collections::{BTreeMap, HashMap};
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct FakePartitionFetchClient {
+        partition_id: i32,
+        earliest: i64,
+        high_watermark: i64,
+        delay: Duration,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        fetch_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PartitionFetchClient for FakePartitionFetchClient {
+        async fn earliest_offset(&self) -> Result<i64, String> {
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(self.earliest)
+        }
+
+        async fn fetch_records(
+            &self,
+            offset: i64,
+            _bytes: Range<i32>,
+            _max_wait_ms: i32,
+        ) -> Result<(Vec<RecordAndOffset>, i64), String> {
+            self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+            let record = RecordAndOffset {
+                record: Record {
+                    key: Some(format!("p{}", self.partition_id).into_bytes()),
+                    value: Some(format!("payload-p{}-o{offset}", self.partition_id).into_bytes()),
+                    headers: BTreeMap::new(),
+                    timestamp: rskafka::chrono::Utc::now(),
+                },
+                offset,
+            };
+            Ok((vec![record], self.high_watermark))
+        }
+    }
+
+    // 4 partições com atraso >= 50 ms cada (invertido para que partições maiores terminem antes):
+    // execução sequencial levaria >= 215 ms; paralela deve concluir em < 150 ms.
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let delays_ms: [(i32, u64); 4] = [(0, 58), (1, 55), (2, 52), (3, 50)];
+
+    let mut partitions: BTreeMap<i32, Arc<FakePartitionFetchClient>> = BTreeMap::new();
+    let mut cursors: HashMap<i32, i64> = HashMap::new();
+    for (pid, delay_ms) in delays_ms {
+        let cursor = i64::from(pid) * 10 + 5;
+        cursors.insert(pid, cursor);
+        partitions.insert(
+            pid,
+            Arc::new(FakePartitionFetchClient {
+                partition_id: pid,
+                earliest: cursor,
+                high_watermark: cursor + 3,
+                delay: Duration::from_millis(delay_ms),
+                in_flight: Arc::clone(&in_flight),
+                max_in_flight: Arc::clone(&max_in_flight),
+                fetch_calls: Arc::clone(&fetch_calls),
+            }),
+        );
+    }
+
+    let started = Instant::now();
+    let prefetched = prefetch_partition_batches(
+        &partitions,
+        &cursors,
+        Duration::from_secs(2),
+        DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+    )
+    .await
+    .expect("pré-fetch multi-partição paralelo deve concluir sem erros");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "pré-fetch multi-partição deve executar concorrentemente (< 150 ms vs >= 200 ms sequencial); observado: {elapsed:?}"
+    );
+    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+    let observed_peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        observed_peak >= 2,
+        "pré-fetch multi-partição deve manter concorrência real (pico observado = {observed_peak})"
+    );
+    assert!(
+        observed_peak <= DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+        "pico de concorrência ({observed_peak}) não pode exceder limite ({DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY})"
+    );
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 4);
+
+    // Ordenação determinística por partition_id preservada independentemente da ordem de término.
+    let observed_ids: Vec<i32> = prefetched.iter().map(|p| p.partition_id).collect();
+    assert_eq!(observed_ids, vec![0, 1, 2, 3]);
+    for item in &prefetched {
+        let expected_offset = i64::from(item.partition_id) * 10 + 5;
+        assert_eq!(item.current_offset, expected_offset);
+        assert_eq!(item.earliest_offset, expected_offset);
+        assert_eq!(item.high_watermark, expected_offset + 3);
+        assert_eq!(item.records.len(), 1);
+        assert_eq!(item.records[0].offset, expected_offset);
+    }
+
+    // Contrato fail-closed: retention gap (current_offset < earliest_offset) deve falhar fechado
+    // sem invocar fetch_records na partição afetada.
+    let gap_fetch_calls = Arc::new(AtomicUsize::new(0));
+    let mut gap_partitions: BTreeMap<i32, Arc<FakePartitionFetchClient>> = BTreeMap::new();
+    let mut gap_cursors: HashMap<i32, i64> = HashMap::new();
+    gap_cursors.insert(0, 10);
+    gap_cursors.insert(1, 4);
+    gap_partitions.insert(
+        0,
+        Arc::new(FakePartitionFetchClient {
+            partition_id: 0,
+            earliest: 10,
+            high_watermark: 12,
+            delay: Duration::from_millis(10),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            fetch_calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    gap_partitions.insert(
+        1,
+        Arc::new(FakePartitionFetchClient {
+            partition_id: 1,
+            earliest: 12,
+            high_watermark: 20,
+            delay: Duration::from_millis(5),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            fetch_calls: Arc::clone(&gap_fetch_calls),
+        }),
+    );
+
+    let err = prefetch_partition_batches(
+        &gap_partitions,
+        &gap_cursors,
+        Duration::from_secs(2),
+        DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+    )
+    .await
+    .expect_err("retention gap (current_offset < earliest) deve falhar fechado");
+    assert!(
+        err.contains("Kafka retention gap"),
+        "erro esperado de retention gap, obtido: {err}"
+    );
+    assert_eq!(
+        gap_fetch_calls.load(Ordering::SeqCst),
+        0,
+        "fetch_records não deve ser invocado em partição com retention gap"
+    );
+}

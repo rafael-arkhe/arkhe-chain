@@ -12,6 +12,9 @@ import {
   buildInviteRegistrationLink,
   buildLoginRedirectHref,
   buildRecoveryLink,
+  CLIPBOARD_UNAVAILABLE_ERROR,
+  CLIPBOARD_WRITE_ERROR,
+  copyTextToClipboard,
   extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
   formatUiError,
@@ -25,12 +28,14 @@ import {
   resetFormFileInput,
   resolveApiErrorMessage,
   resolveCredentialsTab,
+  resolveHomeDashboardState,
   resolveShellStatusBannerState,
   resolveTotpSectionState,
   shouldSubmitAssistantShortcut,
   UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
+import { resolveHomeViewState } from '../lib/home-view-state.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -159,8 +164,8 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   );
 
   const devCss = readFileSync(join(root, 'app/development.css'), 'utf8');
-  assert.match(devCss, /\.development-panel textarea,\.development-panel select\{[^}]*border:1px solid #64748b/);
-  assert.match(devCss, /\.bench-compose textarea\{[^}]*border:1px solid #64748b/);
+  assert.match(devCss, /\.development-panel textarea,\.development-panel select\{[^}]*border:1px solid var\(--arkhe-input-border\)/);
+  assert.match(devCss, /\.bench-compose textarea\{[^}]*border:1px solid var\(--arkhe-input-border\)/);
 
   const shellChunk = findUiTarballEntry(/^package\/dist\/shell-[^/]+\.js$/);
   const appLauncher = readFromUiTarball(shellChunk);
@@ -663,65 +668,79 @@ test('WCAG 2.2 offline verifiers: contrast >= 4.5:1 (SC 1.4.3), UI borders >= 3:
     return (Math.max(lumA, lumB) + 0.05) / (Math.min(lumA, lumB) + 0.05);
   }
 
+  const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
+
+  const rootVars = {};
+  const rootBlock = offlineCss.match(/:root\{([^}]+)\}/);
+  if (rootBlock) {
+    for (const [, name, value] of rootBlock[1].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+)/gi)) {
+      rootVars[name.trim()] = value.trim();
+    }
+  }
+
   function extractHex(css, pattern, label) {
     const match = css.match(pattern);
     assert.ok(match, `expected CSS rule for ${label}`);
-    return match[1].toLowerCase();
+    let raw = match[1].trim();
+    const varRef = raw.match(/^var\((--[a-z0-9-]+)\)$/i);
+    if (varRef) {
+      raw = rootVars[varRef[1]];
+      assert.ok(raw, `expected :root token ${varRef[1]} for ${label}`);
+    }
+    return raw.toLowerCase();
   }
-
-  const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
 
   // SC 1.4.3: 10 text selectors in public/offline/style.css must reach >= 4.5:1 on all rendered backgrounds
   const textChecks = [
     {
       label: '.header-label,.eyebrow',
-      pattern: /\.header-label,\.eyebrow\{[^}]*color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#ffffff', '#f3f5f9', '#eef3fd'],
+      pattern: /\.header-label,\.eyebrow\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#ffffff', '#fafafa', '#eff4ff'],
     },
     {
       label: 'p',
-      pattern: /\}p\{color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#ffffff', '#f3f5f9', '#f1f5fc', '#eef3fd', '#f5f8fe'],
+      pattern: /\}p\{color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#ffffff', '#fafafa', '#eff4ff'],
     },
     {
       label: '.step-icon',
-      pattern: /\.step-icon\{[^}]*color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#eef3fd'],
+      pattern: /\.step-icon\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#eff4ff'],
     },
     {
       label: '.required,.optional',
-      pattern: /\.required,\.optional\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      pattern: /\.required,\.optional\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
       backgrounds: ['#ffffff'],
     },
     {
       label: 'small',
-      pattern: /\}small\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      pattern: /\}small\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
       backgrounds: ['#ffffff'],
     },
     {
       label: 'li:before',
-      pattern: /li:before\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      pattern: /li:before\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
       backgrounds: ['#ffffff'],
     },
     {
       label: 'li span',
-      pattern: /li span\{[^}]*color:(#[0-9a-f]{3,6})/i,
+      pattern: /li span\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
       backgrounds: ['#ffffff'],
     },
     {
       label: 'dd[data-state=INCONCLUSIVE]',
-      pattern: /dd\[data-state=INCONCLUSIVE\]\{[^}]*color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#fff7e8'],
+      pattern: /dd\[data-state=INCONCLUSIVE\]\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#fdf3d7'],
     },
     {
       label: 'summary',
-      pattern: /\}summary\{[^}]*color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#f9fbfe'],
+      pattern: /\}summary\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#fafafa'],
     },
     {
       label: 'footer',
-      pattern: /\}footer\{[^}]*color:(#[0-9a-f]{3,6})/i,
-      backgrounds: ['#f3f5f9'],
+      pattern: /\}footer\{[^}]*color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
+      backgrounds: ['#fafafa'],
     },
   ];
 
@@ -739,29 +758,29 @@ test('WCAG 2.2 offline verifiers: contrast >= 4.5:1 (SC 1.4.3), UI borders >= 3:
   // SC 1.4.11 & SC 2.4.7 in public/offline/style.css
   const inputBorder = extractHex(
     offlineCss,
-    /\}input\{[^}]*border:1px dashed (#[0-9a-f]{3,6})/i,
+    /\}input\{[^}]*border:1px dashed (#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
     'input border',
   );
-  assert.equal(inputBorder, '#64748b', 'public/offline/style.css input border must be #64748b');
+  assert.equal(inputBorder, '#71717a', 'public/offline/style.css input border must resolve to contracted #71717a (--border-control)');
   assert.ok(contrastRatio(inputBorder, '#ffffff') >= 3.0);
-  assert.ok(contrastRatio(inputBorder, '#fbfcff') >= 3.0);
+  assert.ok(contrastRatio(inputBorder, '#fafafa') >= 3.0);
 
   const secondaryBorder = extractHex(
     offlineCss,
-    /button\.secondary\{[^}]*border-color:(#[0-9a-f]{3,6})/i,
+    /button\.secondary\{[^}]*border-color:(#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
     'button.secondary border-color',
   );
-  assert.equal(secondaryBorder, '#64748b', 'public/offline/style.css button.secondary border-color must be #64748b');
+  assert.equal(secondaryBorder, '#71717a', 'public/offline/style.css button.secondary border-color must resolve to contracted #71717a (--border-control)');
   assert.ok(contrastRatio(secondaryBorder, '#ffffff') >= 3.0);
 
   const focusOutline = extractHex(
     offlineCss,
-    /button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible\{[^}]*outline:3px solid (#[0-9a-f]{3,6})/i,
+    /button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible\{[^}]*outline:3px solid (#[0-9a-f]{3,6}|var\(--[a-z0-9-]+\))/i,
     ':focus-visible outline',
   );
-  assert.equal(focusOutline, '#1d4ed8', 'public/offline/style.css :focus-visible outline must be #1d4ed8');
+  assert.equal(focusOutline, '#004ac6', 'public/offline/style.css :focus-visible outline must resolve to contracted #004ac6 (--accent)');
   assert.ok(contrastRatio(focusOutline, '#ffffff') >= 3.0);
-  assert.ok(contrastRatio(focusOutline, '#f3f5f9') >= 3.0);
+  assert.ok(contrastRatio(focusOutline, '#fafafa') >= 3.0);
 
   // SC 1.4.11 & SC 2.4.7 in public/govtech/offline.html
   const govtechOffline = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
@@ -867,18 +886,20 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
     return rules;
   };
 
-  const extractColor = value => {
-    assert.ok(value, 'Expected non-empty CSS declaration');
-    const hex = value.match(/#[0-9a-f]{3,6}\b/i);
-    if (hex) return normalizeHex(hex[0]);
-    if (/\bwhite\b/i.test(value)) return '#ffffff';
-    if (/\bblack\b/i.test(value)) return '#000000';
-    assert.fail(`Could not extract color from "${value}"`);
-  };
-
   // 1. SC 1.4.3 (Contrast Minimum >= 4.5:1) for apps/arkhe-intra/public/offline/style.css
   const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
   const rules = parseTopLevelRules(offlineCss);
+  const rootDecls = rules.get(':root') ?? new Map();
+
+  const extractColor = value => {
+    assert.ok(value, 'Expected non-empty CSS declaration');
+    const resolved = value.replace(/var\((--[a-z0-9-]+)\)/gi, (_, name) => rootDecls.get(name) ?? '');
+    const hex = resolved.match(/#[0-9a-f]{3,6}\b/i);
+    if (hex) return normalizeHex(hex[0]);
+    if (/\bwhite\b/i.test(resolved)) return '#ffffff';
+    if (/\bblack\b/i.test(resolved)) return '#000000';
+    assert.fail(`Could not extract color from "${value}" (resolved: "${resolved}")`);
+  };
 
   const textContrastChecks = [
     { selector: ':root', bgs: ['#f3f5f9'] },
@@ -985,14 +1006,14 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
     const outlineDecl = focusRule.get('outline') ?? '';
     assert.match(
       outlineDecl,
-      /^3px\s+solid\s+#1d4ed8$/i,
-      `${focusSelector} must use outline: 3px solid #1d4ed8, got "${outlineDecl}"`,
+      /^3px\s+solid\s+(?:#004ac6|var\(--accent\))$/i,
+      `${focusSelector} must use outline: 3px solid var(--accent) (#004ac6), got "${outlineDecl}"`,
     );
     assert.equal(focusRule.get('outline-offset'), '2px', `${focusSelector} must set outline-offset: 2px`);
     assert.match(
       focusRule.get('box-shadow') ?? '',
-      /^0\s+0\s+0\s+2px\s+#(?:fff|ffffff)$/i,
-      `${focusSelector} must set box-shadow: 0 0 0 2px #ffffff`,
+      /^0\s+0\s+0\s+2px\s+(?:#(?:fff|ffffff)|var\(--panel\))$/i,
+      `${focusSelector} must set box-shadow: 0 0 0 2px var(--panel) (#ffffff)`,
     );
     const outlineColor = extractColor(outlineDecl);
     for (const bg of ['#ffffff', '#f3f5f9']) {
@@ -1140,6 +1161,96 @@ test('test_recovery_page_uses_password_field_confirmation_and_resets_pem_input',
   );
 });
 
+test('test_recovery_page_uses_password_field_for_token', () => {
+  const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+
+  assert.equal(
+    /<input\b[^>]*name=["']token["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*name=["']token["']/.test(
+      recoverySrc,
+    ),
+    false,
+    '/recuperar não deve renderizar <input name="token" type="password"> cru',
+  );
+  assert.ok(
+    (recoverySrc.match(/<PasswordField\b/g) || []).length >= 3,
+    '/recuperar deve renderizar PasswordField para código de recuperação, nova senha e confirmação de nova senha',
+  );
+  assert.match(
+    recoverySrc,
+    /<PasswordField\b[\s\S]*?id=["']recovery-token["'][\s\S]*?label=["']Código de recuperação["'][\s\S]*?showLabel=["']Mostrar código de recuperação["'][\s\S]*?hideLabel=["']Ocultar código de recuperação["'][\s\S]*?inputProps=\{\{[\s\S]*?name:\s*['"]token['"][\s\S]*?required:\s*true[\s\S]*?maxLength:\s*43[\s\S]*?autoComplete:\s*['"]off['"][\s\S]*?value:\s*token[\s\S]*?onChange:\s*event\s*=>\s*setToken\(event\.target\.value\)[\s\S]*?\}\}/,
+    '/recuperar deve usar PasswordField com id="recovery-token", label="Código de recuperação", rótulos de visibilidade em pt-BR e inputProps preservando name, required, maxLength={43}, autoComplete="off" e estado controlado token',
+  );
+});
+
+test('test_recovery_page_uses_password_field_for_token_and_copy_button_for_public_key', () => {
+  const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
+  const clipboardHookSrc = readFileSync(join(root, 'lib/use-clipboard-copy.ts'), 'utf8');
+
+  // 1. Contrato de importação do barrel @/components/ui (PasswordField + CopyButton)
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    '/recuperar deve importar CopyButton de @/components/ui',
+  );
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\bPasswordField\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    '/recuperar deve importar PasswordField de @/components/ui',
+  );
+
+  // 2. Token de recuperação deve usar PasswordField (sem <input name="token" type="password"> cru)
+  assert.equal(
+    /<input\b[^>]*name=["']token["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*name=["']token["']/.test(
+      recoverySrc,
+    ),
+    false,
+    '/recuperar não deve renderizar <input name="token" type="password"> cru',
+  );
+  assert.match(
+    recoverySrc,
+    /<PasswordField\b[\s\S]*?id=["']recovery-token["'][\s\S]*?showLabel=["']Mostrar código de recuperação["'][\s\S]*?hideLabel=["']Ocultar código de recuperação["'][\s\S]*?name:\s*['"]token['"]/,
+    '/recuperar deve renderizar PasswordField para o código de recuperação com showLabel/hideLabel em pt-BR',
+  );
+
+  // 3. Bloco da chave pública deve expor CopyButton fail-closed com onCopyError -> setError(...)
+  assert.match(
+    recoverySrc,
+    /\{signingKey\.publicKey\s*\?[\s\S]*?<textarea\s+readOnly\s+rows=\{3\}\s+value=\{signingKey\.publicKey\}\s*\/>[\s\S]*?<CopyButton\b[\s\S]*?value=\{signingKey\.publicKey\}[\s\S]*?label=["']Copiar chave pública["'][\s\S]*?copiedLabel=["']Chave pública copiada["'][\s\S]*?copiedAnnouncement=["'][^"']*chave pública[^"']*["'][\s\S]*?failedAnnouncement=["'][^"']*chave pública[^"']*["'][\s\S]*?disabled=\{isBusy\}[\s\S]*?onCopyError=\{[\s\S]*?setError\([\s\S]*?\)\s*\}[\s\S]*?\/>[\s\S]*?:\s*null\}/i,
+    '/recuperar deve renderizar CopyButton no bloco da chave pública com rótulos/anúncios em pt-BR, disabled={isBusy} e onCopyError populando setError(...)',
+  );
+
+  // 4. Fail-closed: erro de clipboard não pode limpar silenciosamente o estado da chave ou do token
+  const copyButtonMatch = recoverySrc.match(/<CopyButton\b[\s\S]*?\/>/);
+  assert.ok(copyButtonMatch, '/recuperar deve conter <CopyButton ... />');
+  assert.equal(
+    copyButtonMatch[0].includes('signingKey.reset('),
+    false,
+    'onCopyError do CopyButton não deve limpar signingKey silenciosamente',
+  );
+  assert.equal(
+    copyButtonMatch[0].includes("setToken('')"),
+    false,
+    'onCopyError do CopyButton não deve limpar token silenciosamente',
+  );
+  assert.equal(
+    copyButtonMatch[0].includes('setSaved(false)'),
+    false,
+    'onCopyError do CopyButton não deve limpar saved silenciosamente',
+  );
+
+  // 5. Garantia de acessibilidade: CopyButton mantém região aria-live="polite" via useClipboardCopy
+  assert.ok(
+    copyButtonSrc.includes('liveRegionProps'),
+    'CopyButton deve espalhar liveRegionProps para anúncio acessível',
+  );
+  assert.match(
+    clipboardHookSrc,
+    /['"]aria-live['"]\s*:\s*['"]polite['"]/,
+    'useClipboardCopy deve definir aria-live="polite" na região de status do CopyButton',
+  );
+});
+
 test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem_input', () => {
   const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
 
@@ -1168,6 +1279,71 @@ test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem
     registrationSrc,
     /accept=["']\.pem["'][^>]*onChange=\{[\s\S]*?event\.target\.value\s*=\s*['"]['"]/,
     '/registro deve limpar event.target.value = \'\' no onChange do input .pem',
+  );
+});
+
+test('test_registration_page_uses_password_field_for_invite_and_fail_closed_change_invite', () => {
+  const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+
+  assert.equal(
+    /<input\b[^>]*id=["']invitation-token["'][^>]*type=["']password["']|<input\b[^>]*type=["']password["'][^>]*id=["']invitation-token["']/.test(
+      registrationSrc,
+    ),
+    false,
+    '/registro não deve renderizar <input id="invitation-token" type="password"> cru na Etapa 01',
+  );
+  assert.ok(
+    (registrationSrc.match(/<PasswordField\b/g) || []).length >= 3,
+    '/registro deve renderizar PasswordField para código do convite, senha e confirmação de senha',
+  );
+  assert.match(
+    registrationSrc,
+    /<PasswordField\b[^>]*id=["']invitation-token["'][^>]*label=["']Código do convite["'][^>]*inputProps=\{\{[\s\S]*?autoComplete:\s*['"]off['"][\s\S]*?maxLength:\s*128[\s\S]*?disabled:\s*busy[\s\S]*?['"]aria-describedby['"]:\s*['"]invitation-help['"][\s\S]*?\}\}/,
+    '/registro deve usar PasswordField com id="invitation-token", label="Código do convite" preservando autoComplete="off", maxLength={128}, disabled={busy} e aria-describedby="invitation-help"',
+  );
+
+  const handlerMatch = registrationSrc.match(
+    /function\s+handleChangeInvite\s*\(\s*\)\s*\{([\s\S]*?)\}/,
+  );
+  assert.ok(
+    handlerMatch,
+    '/registro deve definir o handler handleChangeInvite() para reset fail-closed do convite',
+  );
+  const handlerBody = handlerMatch[1];
+  assert.match(
+    handlerBody,
+    /if\s*\(\s*busy\s*\|\|\s*signingKey\.busy\s*\)\s*return\s*;/,
+    'handleChangeInvite deve retornar imediatamente se busy || signingKey.busy (fail-closed)',
+  );
+  assert.match(
+    handlerBody,
+    /\bsetInvite\s*\(\s*null\s*\)/,
+    'handleChangeInvite deve limpar o convite com setInvite(null)',
+  );
+  assert.match(
+    handlerBody,
+    /\bsigningKey\.reset\s*\(\s*\)/,
+    'handleChangeInvite deve resetar a chave de assinatura com signingKey.reset()',
+  );
+  assert.match(
+    handlerBody,
+    /\bsetDownloaded\s*\(\s*false\s*\)/,
+    'handleChangeInvite deve resetar downloaded com setDownloaded(false)',
+  );
+  assert.match(
+    handlerBody,
+    /\bsetError\s*\(\s*['"]['"]\s*\)/,
+    'handleChangeInvite deve limpar o erro com setError(\'\')',
+  );
+
+  const summaryMatch = registrationSrc.match(
+    /<div\s+className=["']invitation-summary["']>[\s\S]*?<\/div>\s*\n/,
+  );
+  assert.ok(summaryMatch, '/registro deve renderizar div.invitation-summary na Etapa 02');
+  assert.match(
+    summaryMatch[0],
+    /<button\b[^>]*type=["']button["'][^>]*className=["']button secondary["'][^>]*disabled=\{\s*busy\s*\|\|\s*signingKey\.busy\s*\}[^>]*onClick=\{\s*handleChangeInvite\s*\}>Usar outro convite<\/button>/,
+    'div.invitation-summary deve renderizar botão type="button" "Usar outro convite" desabilitado durante busy || signingKey.busy chamando handleChangeInvite',
   );
 });
 
@@ -1981,8 +2157,8 @@ test('recovery link 1-click CopyButton in AccountManagement and #token= prefill 
   );
   assert.match(
     recuperarSrc,
-    /<input[\s\S]*?name="token"[\s\S]*?value=\{token\}[\s\S]*?onChange=\{event\s*=>\s*setToken\(event\.target\.value\)\}/,
-    'app/recuperar/page.tsx deve vincular o campo name="token" ao estado controlado token',
+    /<PasswordField\b[\s\S]*?inputProps=\{\{[\s\S]*?name:\s*['"]token['"][\s\S]*?value:\s*token[\s\S]*?onChange:\s*event\s*=>\s*setToken\(event\.target\.value\)[\s\S]*?\}\}/,
+    'app/recuperar/page.tsx deve vincular o campo name="token" no PasswordField ao estado controlado token',
   );
   assert.ok(
     recuperarSrc.includes("setToken('');"),
@@ -2475,7 +2651,9 @@ test('test_avaliacoes_and_desenvolvimento_disable_all_form_controls_while_busy',
     assert.ok(tagMatch, `app/desenvolvimento/page.tsx deve renderizar <${tag} id="${id}">`);
     assert.match(
       tagMatch[0],
-      /\bdisabled=\{(?:runFormBusy|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/,
+      id === 'development-module'
+        ? /\bdisabled=\{(?:runFormBusy(?:\s*\|\|[^}]*)?|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/
+        : /\bdisabled=\{(?:runFormBusy|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/,
       `app/desenvolvimento/page.tsx deve aplicar disabled={runFormBusy} em #${id}`,
     );
   }
@@ -2796,15 +2974,18 @@ test('credentials.css, offline details e /credenciais respeitam SC 1.4.11 (>= 3:
 
   // 2. apps/arkhe-intra/public/offline/style.css (SC 1.4.11)
   const offlineCss = readFileSync(join(root, 'public/offline/style.css'), 'utf8');
+  const offlineRootTokens = parseBlockVars(offlineCss, /:root\{([^}]+)\}/g);
   const detailsRule = offlineCss.match(/\}details\{([^}]+)\}/);
   assert.ok(detailsRule, 'public/offline/style.css deve declarar a regra details');
-  const detailsBorderMatch = detailsRule[1].match(/border:\s*1px solid (#[0-9a-f]{6})/i);
-  assert.ok(detailsBorderMatch, 'details em public/offline/style.css deve definir border: 1px solid <hex>');
-  const detailsBorderHex = detailsBorderMatch[1].toLowerCase();
+  const detailsBorderMatch = detailsRule[1].match(/border:\s*1px solid (#[0-9a-f]{6}|var\(--[a-z0-9-]+\))/i);
+  assert.ok(detailsBorderMatch, 'details em public/offline/style.css deve definir border: 1px solid <token|hex>');
+  const detailsBorderRaw = detailsBorderMatch[1];
+  const detailsBorderVar = detailsBorderRaw.match(/^var\((--[a-z0-9-]+)\)$/i);
+  const detailsBorderHex = (detailsBorderVar ? offlineRootTokens[detailsBorderVar[1]] : detailsBorderRaw).toLowerCase();
   assert.equal(
     detailsBorderHex,
-    '#64748b',
-    'details em public/offline/style.css deve usar border: 1px solid #64748b (>= 3:1)',
+    '#71717a',
+    'details em public/offline/style.css deve resolver border para #71717a (--border-control, >= 3:1)',
   );
   assert.equal(
     /#e3eaf4/i.test(detailsRule[1]),
@@ -2812,8 +2993,8 @@ test('credentials.css, offline details e /credenciais respeitam SC 1.4.11 (>= 3:
     'details em public/offline/style.css não deve usar #e3eaf4 (< 3:1)',
   );
   assert.ok(
-    contrastRatio(detailsBorderHex, '#ffffff') >= 3.0 && contrastRatio(detailsBorderHex, '#f9fbfe') >= 3.0,
-    `borda de details (${detailsBorderHex}) deve atingir >= 3:1 sobre #ffffff e #f9fbfe (SC 1.4.11)`,
+    contrastRatio(detailsBorderHex, '#ffffff') >= 3.0 && contrastRatio(detailsBorderHex, '#fafafa') >= 3.0,
+    `borda de details (${detailsBorderHex}) deve atingir >= 3:1 sobre #ffffff e #fafafa (SC 1.4.11)`,
   );
 
   // 3. apps/arkhe-intra/app/credenciais/page.tsx (SC 4.1.2)
@@ -3647,8 +3828,8 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     devSrc,
-    /user\.isPending\s*\?\s*\(\s*<LoadingCards\s*\/>\s*\)/,
-    'app/desenvolvimento/page.tsx deve renderizar <LoadingCards /> enquanto user.isPending estiver ativo',
+    /viewState\.kind\s*===\s*['"]loading-session['"][\s\S]{0,220}<LoadingCards\s*\/>/,
+    'app/desenvolvimento/page.tsx deve renderizar <LoadingCards /> no estado loading-session',
   );
   assert.match(
     devSrc,
@@ -3657,8 +3838,8 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     devSrc,
-    /effectiveSelected\s*&&\s*detail\.isError[\s\S]{0,600}<Notice\s+error>[\s\S]{0,600}disabled=\{detail\.isFetching\}[\s\S]{0,220}onClick=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}/,
-    'app/desenvolvimento/page.tsx deve oferecer retry inline via <Notice error> para detail.isError',
+    /<QueryPanelState[\s\S]*?isPending=\{viewState\.isDetailPending\}[\s\S]*?isError=\{viewState\.isDetailError\}[\s\S]*?error=\{detail\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}[\s\S]*?retryDisabled=\{detail\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve conectar QueryPanelState a detail.refetch() e detail.isFetching',
   );
   assert.match(
     devSrc,
@@ -4624,6 +4805,328 @@ test('DocumentDetail: seção Registro da versão no kernel usa QueryPanelState 
     nativeSection,
     /<QueryPanelState[\s\S]*?isPending=\{native\.isPending\}[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?>[\s\S]*?Registrar rascunho no kernel[\s\S]*?<\/QueryPanelState>/,
     'seção "Registro da versão no kernel" deve envolver o conteúdo nativo com QueryPanelState ligado a native.isPending, native.isError, native.error, native.refetch() e native.isFetching',
+  );
+});
+
+test('DocumentDetail exibe aviso de erro com retry inline quando query native-draft falha', () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+
+  // 1. A query native-draft continua condicionada ao carregamento de doc.data com retry: false
+  assert.match(
+    docDetailSrc,
+    /const\s+native\s*=\s*useQuery\(\{[\s\S]*?queryKey:\s*\['native-draft',\s*id\][\s\S]*?enabled:\s*Boolean\(doc\.data\)[\s\S]*?retry:\s*false/,
+    'DocumentDetail deve manter query native-draft condicionada a Boolean(doc.data) com retry: false',
+  );
+
+  // 2. O ramo de erro usa QueryPanelState com mensagem em pt-BR e retry inline, preservando fallback null quando { configured: false }
+  assert.match(
+    docDetailSrc,
+    /\{native\.isError\s*\|\|\s*\(native\.data\?\.configured\s*&&\s*\(nativeRecord\s*\|\|\s*d\.state\s*===\s*'draft'\)\)\s*\?\s*\(\s*<section\s+className="panel">[\s\S]*?<h2>Registro da versão no kernel<\/h2>[\s\S]*?<QueryPanelState[\s\S]*?isError=\{native\.isError\}[\s\S]*?error=\{native\.error\}[\s\S]*?errorMessage="Não foi possível consultar o registro nativo desta versão no kernel\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+native\.refetch\(\)\}[\s\S]*?retryDisabled=\{native\.isFetching\}[\s\S]*?<\/QueryPanelState>[\s\S]*?<\/section>\s*\)\s*:\s*null\}/,
+    'DocumentDetail deve exibir estado de erro com retry inline via QueryPanelState quando native.isError for verdadeiro e preservar fallback null quando native.data?.configured for falso',
+  );
+});
+
+test('resolveHomeViewState fail-closed under dashboard error', () => {
+  // 1. Contrato fechado: loading nunca exibe estados vazios nem classifica Rekor como Pendente
+  assert.deepEqual(
+    resolveHomeViewState({
+      isPending: true,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    {
+      kind: 'loading',
+      rekorLabel: '–',
+      showEmptyDocs: false,
+      showEmptyTasks: false,
+    },
+    'estado loading deve retornar rekorLabel "–" e bloquear showEmptyDocs/showEmptyTasks',
+  );
+
+  // 2. Contrato fechado: erro (via isError ou error, mesmo com data obsoleto) é estritamente fail-closed
+  for (const errorInput of [
+    { isPending: false, isError: true, error: new Error('HTTP 503'), data: undefined },
+    { isPending: false, isError: false, error: new Error('Falha de rede'), data: undefined },
+    {
+      isPending: false,
+      isError: true,
+      error: new Error('Falha ao revalidar'),
+      data: { documents: [], tasks: [], rekorConfigured: true },
+    },
+    { isPending: true, isError: true, error: new Error('Erro prioritário'), data: undefined },
+  ]) {
+    assert.deepEqual(
+      resolveHomeViewState(errorInput),
+      {
+        kind: 'error',
+        rekorLabel: 'Indisponível',
+        showEmptyDocs: false,
+        showEmptyTasks: false,
+      },
+      'erro na consulta do dashboard deve retornar kind=error, rekorLabel="Indisponível" e showEmptyDocs=showEmptyTasks=false',
+    );
+  }
+
+  // 3. Ausência de data fora de loading também falha fechado (nunca forja estado vazio ou Pendente)
+  for (const missingDataInput of [
+    undefined,
+    {},
+    { isPending: false, isError: false, error: null, data: undefined },
+    { isPending: false, isError: false, error: null, data: null },
+  ]) {
+    assert.deepEqual(
+      resolveHomeViewState(missingDataInput),
+      {
+        kind: 'error',
+        rekorLabel: 'Indisponível',
+        showEmptyDocs: false,
+        showEmptyTasks: false,
+      },
+      'ausência de data sem isPending deve resolver fail-closed como error/Indisponível',
+    );
+  }
+
+  // 4. Ready com coleções vazias e rekorConfigured=false
+  assert.deepEqual(
+    resolveHomeViewState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    {
+      kind: 'ready',
+      rekorLabel: 'Pendente',
+      showEmptyDocs: true,
+      showEmptyTasks: true,
+    },
+    'ready com arrays vazios e rekorConfigured=false deve habilitar estados vazios e rotular Rekor como Pendente',
+  );
+
+  // 5. Ready com coleções populadas e rekorConfigured=true
+  assert.deepEqual(
+    resolveHomeViewState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: {
+        documents: [{ id: 'doc-1' }],
+        tasks: [{ id: 'task-1' }],
+        rekorConfigured: true,
+      },
+    }),
+    {
+      kind: 'ready',
+      rekorLabel: 'Configurada',
+      showEmptyDocs: false,
+      showEmptyTasks: false,
+    },
+    'ready com documentos/tarefas preenchidos e rekorConfigured=true deve desabilitar estados vazios e rotular Rekor como Configurada',
+  );
+
+  // 6. Consumidor apps/arkhe-intra/app/page.tsx: importa e consome viewState sem ramos abertos legados
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+  assert.match(
+    homeSrc,
+    /import\s*\{[^}]*\bresolveHomeViewState\b[^}]*\}\s*from\s*['"]@\/lib\/home-view-state\.mjs['"]/,
+    'app/page.tsx deve importar resolveHomeViewState de @/lib/home-view-state.mjs',
+  );
+  assert.match(
+    homeSrc,
+    /const\s+viewState\s*=\s*resolveHomeViewState\(\s*\{[\s\S]*?isPending:\s*dashboard\.isPending[\s\S]*?isError:\s*dashboard\.isError[\s\S]*?error:\s*dashboard\.error[\s\S]*?data:\s*dashboard\.data[\s\S]*?\}\s*\)/,
+    'app/page.tsx deve derivar viewState via resolveHomeViewState({ isPending, isError, error, data })',
+  );
+  assert.ok(
+    homeSrc.includes('viewState.showEmptyDocs'),
+    'app/page.tsx deve condicionar o estado vazio de documentos a viewState.showEmptyDocs',
+  );
+  assert.ok(
+    homeSrc.includes('viewState.showEmptyTasks'),
+    'app/page.tsx deve condicionar o estado vazio de tarefas a viewState.showEmptyTasks',
+  );
+  assert.ok(
+    homeSrc.includes('viewState.rekorLabel'),
+    'app/page.tsx deve renderizar o rótulo fiduciário da âncora Rekor via viewState.rekorLabel',
+  );
+  assert.equal(
+    homeSrc.includes("data?.rekorConfigured ? 'Configurada' : 'Pendente'"),
+    false,
+    'app/page.tsx não deve manter o ramo aberto data?.rekorConfigured ? Configurada : Pendente',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /dashboard\.isPending\s*\?\s*\(\s*<LoadingCards\s*\/>/,
+    'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de documentos',
+  );
+  assert.doesNotMatch(
+    homeSrc,
+    /dashboard\.isPending\s*\?\s*\(\s*<p\s+className="thinking"/,
+    'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de tarefas',
+  );
+});
+
+test('home dashboard error suppresses false empty states and pending Rekor status', () => {
+  // 1. Contrato puro resolveHomeDashboardState: máquina fechada loading | error | ready
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: true,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    'loading',
+    'isPending=true sem data e sem erro deve resolver loading',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: true,
+      error: new Error('Falha 503'),
+      data: undefined,
+    }),
+    'error',
+    'isError=true deve resolver error',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: new Error('Erro de rede'),
+      data: undefined,
+    }),
+    'error',
+    'Boolean(error) verdadeiro deve resolver error mesmo se isError for falso',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: true,
+      error: new Error('Falha ao atualizar'),
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    'error',
+    'erro em refetch com data anterior deve permanecer fail-closed em error',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    'loading',
+    'ausência de data sem erro não deve resolver ready',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    'ready',
+    'data validado sem erro deve resolver ready',
+  );
+
+  // 2. Consumidor apps/arkhe-intra/app/page.tsx: guarda explícita nos 3 painéis com QueryPanelState inline em erro
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+
+  // Sem o ternário aberto que exibe "Pendente" em loading/error
+  assert.equal(
+    homeSrc.includes("data?.rekorConfigured ? 'Configurada' : 'Pendente'"),
+    false,
+    'app/page.tsx não deve usar o ternário aberto data?.rekorConfigured ? Configurada : Pendente fora de viewState.kind === ready',
+  );
+
+  // Painel Documentos & diretrizes: loading -> LoadingCards, error -> QueryPanelState, ready -> documentos ou COMECE POR UMA MINUTA
+  assert.match(
+    homeSrc,
+    /Documentos &amp; diretrizes[\s\S]*?viewState\.kind === 'loading'\s*\?\s*[\s\S]*?<LoadingCards\s*\/>[\s\S]*?viewState\.kind === 'error'\s*\?\s*[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError[\s\S]*?error=\{dashboard\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}[\s\S]*?\/>[\s\S]*?COMECE POR UMA MINUTA/,
+    'Documentos & diretrizes deve renderizar QueryPanelState no ramo viewState.kind === error e suprimir COMECE POR UMA MINUTA',
+  );
+
+  // Painel Minhas tarefas: loading -> status, error -> QueryPanelState, ready -> tarefas ou Você está em dia
+  assert.match(
+    homeSrc,
+    /Minhas tarefas[\s\S]*?viewState\.kind === 'loading'\s*\?\s*[\s\S]*?Consultando suas tarefas…[\s\S]*?viewState\.kind === 'error'\s*\?\s*[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError[\s\S]*?error=\{dashboard\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}[\s\S]*?\/>[\s\S]*?Você está em dia/,
+    'Minhas tarefas deve renderizar QueryPanelState no ramo viewState.kind === error e suprimir Você está em dia',
+  );
+
+  // Camada fiduciária: Âncora Rekor renderiza viewState.rekorLabel fechado
+  assert.match(
+    homeSrc,
+    /<dt>Âncora Rekor<\/dt>\s*<dd>\{viewState\.rekorLabel\}<\/dd>/,
+    'Camada fiduciária deve renderizar viewState.rekorLabel fechado em <dt>Âncora Rekor</dt>',
+  );
+});
+
+test('Registro: CopyButton fail-closed para chave pública Ed25519 (Etapa 2) e protocolo (Etapa 3)', async () => {
+  // 1. Contrato fechado de cópia (CopyButtonProps em components/copy-button.tsx e copyTextToClipboard em lib/client.ts)
+  const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
+  assert.match(
+    copyButtonSrc,
+    /export\s+interface\s+CopyButtonProps\s*\{[\s\S]*?copiedAnnouncement\?:\s*string;[\s\S]*?failedAnnouncement\?:\s*string;[\s\S]*?onCopyError\?:\s*\(error:\s*unknown\)\s*=>\s*void;/,
+    'components/copy-button.tsx deve expor CopyButtonProps com copiedAnnouncement, failedAnnouncement e onCopyError',
+  );
+
+  const unavailableResult = await copyTextToClipboard('ed25519-pub', null);
+  assert.deepEqual(
+    unavailableResult,
+    { ok: false, error: CLIPBOARD_UNAVAILABLE_ERROR },
+    'copyTextToClipboard deve falhar de modo fail-closed quando navigator.clipboard estiver indisponível',
+  );
+  const writeFailedResult = await copyTextToClipboard('reg-proto-01', {
+    writeText: async () => {
+      throw new Error('NotAllowedError');
+    },
+  });
+  assert.deepEqual(
+    writeFailedResult,
+    { ok: false, error: CLIPBOARD_WRITE_ERROR },
+    'copyTextToClipboard deve falhar de modo fail-closed quando clipboard.writeText rejeitar',
+  );
+
+  let copiedValue = '';
+  const okResult = await copyTextToClipboard('reg-proto-01', {
+    writeText: async (text) => {
+      copiedValue = text;
+    },
+  });
+  assert.deepEqual(okResult, { ok: true }, 'copyTextToClipboard deve retornar { ok: true } quando clipboard.writeText concluir');
+  assert.equal(copiedValue, 'reg-proto-01');
+
+  // 2. Consumidor app/registro/page.tsx importa CopyButton de @/components/ui
+  const registroSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registroSrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/registro/page.tsx deve importar CopyButton de @/components/ui',
+  );
+
+  // 3. Etapa 2 (.key-ready): CopyButton fail-closed para signingKey.publicKey
+  const keyReadyMatch = registroSrc.match(/<div className="key-ready">([\s\S]*?)<\/fieldset>/);
+  assert.ok(keyReadyMatch, 'app/registro/page.tsx deve conter o bloco .key-ready da Etapa 2');
+  const keyReadyBlock = keyReadyMatch[1];
+  assert.match(
+    keyReadyBlock,
+    /<CopyButton[\s\S]*?value=\{signingKey\.publicKey\}[\s\S]*?label="Copiar chave pública"[\s\S]*?copiedLabel="Chave pública copiada"[\s\S]*?copiedAnnouncement="Chave pública copiada para a área de transferência\."[\s\S]*?failedAnnouncement="Não foi possível copiar a chave pública\. Confira a permissão do navegador\."[\s\S]*?disabled=\{busy \|\| signingKey\.busy\}[\s\S]*?onCopyError=\{[\s\S]*?setError\(\s*formatUiError\(/,
+    'Etapa 2 (.key-ready) deve renderizar CopyButton fail-closed para signingKey.publicKey com label, copiedLabel, copiedAnnouncement, failedAnnouncement, disabled={busy || signingKey.busy} e onCopyError atualizando setError(formatUiError(...))',
+  );
+
+  // 4. Etapa 3 (.identity-receipt e .registration-success): CopyButton fail-closed para receipt.id + <Notice error>
+  const successMatch = registroSrc.match(/<div className="registration-success">([\s\S]*?)<\/div>\s*:\s*<>/);
+  assert.ok(successMatch, 'app/registro/page.tsx deve conter o bloco .registration-success da Etapa 3');
+  const successBlock = successMatch[1];
+  assert.match(
+    successBlock,
+    /<div className="identity-receipt">[\s\S]*?<dd className="mono">\{receipt\.id\}<\/dd>[\s\S]*?<CopyButton[\s\S]*?value=\{receipt\.id\}[\s\S]*?label="Copiar protocolo"[\s\S]*?copiedLabel="Protocolo copiado"[\s\S]*?copiedAnnouncement="Protocolo da solicitação copiado para a área de transferência\."[\s\S]*?failedAnnouncement="Não foi possível copiar o protocolo\. Confira a permissão do navegador\."[\s\S]*?onCopyError=\{[\s\S]*?setError\(\s*formatUiError\(/,
+    'Etapa 3 (.identity-receipt) deve renderizar CopyButton fail-closed para receipt.id ao lado de <dd className="mono">{receipt.id}</dd> com label, copiedLabel, copiedAnnouncement, failedAnnouncement e onCopyError atualizando setError(formatUiError(...))',
+  );
+  assert.match(
+    successBlock,
+    /\{activeError\s*\?\s*<Notice error>\{activeError\}<\/Notice>\s*:\s*null\}/,
+    'Etapa 3 (.registration-success) deve exibir <Notice error> fail-closed quando a cópia do protocolo falhar',
   );
 });
 

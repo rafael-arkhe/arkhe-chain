@@ -40,6 +40,8 @@ export type GovTechQueryState = {
   q: string;
   agency: string;
   status: GovTechStatusFilter;
+  evQ: string;
+  evAction: string;
 };
 
 const VALID_TABS: ReadonlySet<string> = new Set(GOVTECH_TABS);
@@ -67,6 +69,10 @@ export function isGovTechTab(value: unknown): value is GovTechTab {
 
 export function isGovTechCaseStatus(value: unknown): value is GovTechCaseStatus {
   return typeof value === 'string' && VALID_CASE_STATUSES.has(value);
+}
+
+export function isGovEvidenceAction(value: unknown): boolean {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(GOV_EVIDENCE_ACTION_LABELS, value);
 }
 
 function normalizeQueryString(raw: string): string {
@@ -121,7 +127,16 @@ export function parseGovTechQueryState(searchParams?: GovTechSearchParamsInput):
     ? trimmedStatus
     : DEFAULT_GOVTECH_FILTER_ALL;
 
-  return { tab, caseId, q, agency, status };
+  const rawEvQ = readSearchParam(searchParams, 'evQ');
+  const evQ = typeof rawEvQ === 'string' && rawEvQ.trim().length > 0 ? rawEvQ : '';
+
+  const rawEvAction = readSearchParam(searchParams, 'evAction');
+  const trimmedEvAction = typeof rawEvAction === 'string' ? rawEvAction.trim() : '';
+  const evAction = isGovEvidenceAction(trimmedEvAction)
+    ? trimmedEvAction
+    : DEFAULT_GOVTECH_FILTER_ALL;
+
+  return { tab, caseId, q, agency, status, evQ, evAction };
 }
 
 function toMutableSearchParams(currentParams?: GovTechCurrentParamsInput): URLSearchParams {
@@ -215,6 +230,23 @@ export function buildGovTechQueryUrl(
       params.set('status', trimmedStatus);
     } else {
       params.delete('status');
+    }
+  }
+
+  if (state.evQ !== undefined) {
+    if (state.evQ.trim().length > 0) {
+      params.set('evQ', state.evQ);
+    } else {
+      params.delete('evQ');
+    }
+  }
+
+  if (state.evAction !== undefined) {
+    const trimmedEvAction = state.evAction.trim();
+    if (isGovEvidenceAction(trimmedEvAction)) {
+      params.set('evAction', trimmedEvAction);
+    } else {
+      params.delete('evAction');
     }
   }
 
@@ -320,6 +352,48 @@ export async function readGovVerifyBundle(
     throw new Error('Pacote de evidências inválido: o arquivo JSON deve conter um objeto na raiz.');
   }
   return parsed as Record<string, unknown>;
+}
+
+export type GovVerifyState = {
+  bundle: unknown;
+  checkpoint: string;
+  verification: string;
+};
+
+export function createEmptyGovVerifyState(): GovVerifyState {
+  return {
+    bundle: null,
+    checkpoint: '',
+    verification: '',
+  };
+}
+
+export function hasGovVerifyStateContent(state?: Partial<GovVerifyState> | null): boolean {
+  if (!state) return false;
+  if (state.bundle != null) return true;
+  if (typeof state.checkpoint === 'string' && state.checkpoint.trim().length > 0) return true;
+  if (typeof state.verification === 'string' && state.verification.trim().length > 0) return true;
+  return false;
+}
+
+export function canClearGovVerifyState(
+  state: Partial<GovVerifyState> | null | undefined,
+  busy: boolean,
+): boolean {
+  if (busy) return false;
+  return hasGovVerifyStateContent(state);
+}
+
+export function formatGovVerifySummary(
+  verification: string,
+  checkpoint?: string | null,
+): string {
+  const summary = typeof verification === 'string' ? verification.trim() : '';
+  if (!summary) return '';
+  const normalizedCheckpoint = typeof checkpoint === 'string' ? checkpoint.trim() : '';
+  return normalizedCheckpoint
+    ? `${summary}\nCheckpoint SHA-256: ${normalizedCheckpoint}`
+    : summary;
 }
 
 export type GovEvidenceEventLike = {
@@ -694,8 +768,230 @@ export function isGovSaveShortcut(event: GovSaveShortcutEventLike): boolean {
   );
 }
 
+export type GovVerifyStateInput = {
+  bundle?: unknown;
+  checkpoint?: string | null;
+  verification?: string | null;
+  error?: string | null;
+  success?: string | null;
+};
+
+export function hasGovVerifyState(state?: GovVerifyStateInput | null): boolean {
+  if (!state) return false;
+  return Boolean(
+    state.bundle != null ||
+      hasNonEmptyText(state.checkpoint) ||
+      hasNonEmptyText(state.verification) ||
+      hasNonEmptyText(state.error) ||
+      hasNonEmptyText(state.success),
+  );
+}
+
 export function formatGovDraftSavedTime(updatedAt: string): string {
   const parsed = new Date(updatedAt);
   if (Number.isNaN(parsed.getTime())) return '';
   return parsed.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 }
+
+export const GOV_CASE_CURSOR_MAX_PAGES = 20;
+
+export type GovCaseCursorPage<TCase extends { id: string }> = {
+  cases: readonly TCase[];
+  nextCursor: string | null;
+};
+
+export type ResolveCaseByCursorOptions<TCase extends { id: string }> = {
+  caseId: string;
+  loadedCases: readonly TCase[];
+  nextCursor: string | null;
+  fetchPage: (cursor: string) => Promise<GovCaseCursorPage<TCase>>;
+  maxPages?: number;
+};
+
+export type ResolveCaseByCursorResult<TCase extends { id: string }> =
+  | {
+      status: 'found';
+      item: TCase;
+      loadedCases: TCase[];
+      nextCursor: string | null;
+      pagesFetched: number;
+    }
+  | {
+      status: 'not_found';
+      item: null;
+      loadedCases: TCase[];
+      nextCursor: string | null;
+      pagesFetched: number;
+    }
+  | {
+      status: 'page_limit_reached';
+      item: null;
+      loadedCases: TCase[];
+      nextCursor: string | null;
+      pagesFetched: number;
+    };
+
+export async function resolveCaseByCursor<TCase extends { id: string }>({
+  caseId,
+  loadedCases,
+  nextCursor,
+  fetchPage,
+  maxPages = GOV_CASE_CURSOR_MAX_PAGES,
+}: ResolveCaseByCursorOptions<TCase>): Promise<ResolveCaseByCursorResult<TCase>> {
+  const mergedCases = [...loadedCases];
+  const targetId = typeof caseId === 'string' ? caseId.trim() : '';
+  if (!targetId) {
+    return {
+      status: 'not_found',
+      item: null,
+      loadedCases: mergedCases,
+      nextCursor,
+      pagesFetched: 0,
+    };
+  }
+
+  const existing = mergedCases.find(item => item.id === targetId);
+  if (existing) {
+    return {
+      status: 'found',
+      item: existing,
+      loadedCases: mergedCases,
+      nextCursor,
+      pagesFetched: 0,
+    };
+  }
+
+  const effectiveMaxPages =
+    Number.isSafeInteger(maxPages) && maxPages >= 1 ? maxPages : 0;
+  const seenIds = new Set(mergedCases.map(item => item.id));
+  const visitedCursors = new Set<string>();
+  let cursor = nextCursor;
+  let pagesFetched = 0;
+
+  while (cursor !== null) {
+    if (pagesFetched >= effectiveMaxPages || visitedCursors.has(cursor)) {
+      return {
+        status: 'page_limit_reached',
+        item: null,
+        loadedCases: mergedCases,
+        nextCursor: cursor,
+        pagesFetched,
+      };
+    }
+
+    visitedCursors.add(cursor);
+    const page = await fetchPage(cursor);
+    pagesFetched += 1;
+
+    let found: TCase | undefined;
+    for (const item of page.cases) {
+      if (!seenIds.has(item.id)) {
+        seenIds.add(item.id);
+        mergedCases.push(item);
+      }
+      if (item.id === targetId) {
+        found = item;
+      }
+    }
+
+    cursor = page.nextCursor ?? null;
+
+    if (found) {
+      return {
+        status: 'found',
+        item: found,
+        loadedCases: mergedCases,
+        nextCursor: cursor,
+        pagesFetched,
+      };
+    }
+  }
+
+  return {
+    status: 'not_found',
+    item: null,
+    loadedCases: mergedCases,
+    nextCursor: null,
+    pagesFetched,
+  };
+}
+
+export const GOV_SELECTED_CASE_ERROR_FALLBACK = 'Não foi possível carregar o processo.';
+
+export type GovTechSelectedCaseViewState<T = unknown> =
+  | { kind: 'idle' }
+  | { kind: 'found'; item: T }
+  | { kind: 'loading' }
+  | { kind: 'not_found' }
+  | { kind: 'error'; message: string };
+
+export type ResolveGovTechSelectedCaseStateInput<T> = {
+  hasData: boolean;
+  tab: GovTechTab | string;
+  selected: string | null | undefined;
+  cachedCase: T | null | undefined;
+  fetchedCase: T | null | undefined;
+  isPending: boolean;
+  isError: boolean;
+  error?: unknown;
+  formatError?: (cause: unknown, fallback: string) => string;
+  fallbackMessage?: string;
+};
+
+export function isGovTechNotFoundError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  return (error as { status?: unknown }).status === 404;
+}
+
+function defaultFormatSelectedCaseError(cause: unknown, fallback: string): string {
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message.trim();
+  }
+  if (typeof cause === 'string' && cause.trim()) {
+    return cause.trim();
+  }
+  return fallback;
+}
+
+export function resolveGovTechSelectedCaseState<T>({
+  hasData,
+  tab,
+  selected,
+  cachedCase,
+  fetchedCase,
+  isPending,
+  isError,
+  error,
+  formatError,
+  fallbackMessage = GOV_SELECTED_CASE_ERROR_FALLBACK,
+}: ResolveGovTechSelectedCaseStateInput<T>): GovTechSelectedCaseViewState<T> {
+  if (!hasData || tab !== 'cases' || typeof selected !== 'string' || !selected.trim()) {
+    return { kind: 'idle' };
+  }
+
+  const resolvedItem = cachedCase ?? fetchedCase ?? null;
+  if (resolvedItem != null) {
+    return { kind: 'found', item: resolvedItem };
+  }
+
+  if (isError) {
+    if (isGovTechNotFoundError(error)) {
+      return { kind: 'not_found' };
+    }
+    const safeFallback =
+      typeof fallbackMessage === 'string' && fallbackMessage.trim()
+        ? fallbackMessage.trim()
+        : GOV_SELECTED_CASE_ERROR_FALLBACK;
+    const message = formatError
+      ? formatError(error, safeFallback)
+      : defaultFormatSelectedCaseError(error, safeFallback);
+    return { kind: 'error', message };
+  }
+
+  if (isPending) {
+    return { kind: 'loading' };
+  }
+
+  return { kind: 'idle' };
+}
+

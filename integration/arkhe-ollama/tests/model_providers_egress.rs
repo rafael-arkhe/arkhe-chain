@@ -1271,3 +1271,98 @@ async fn rejects_plaintext_http_for_non_loopback_and_link_local_metadata_urls() 
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn openai_chat_completion_with_headers_propagates_w3c_and_blocks_reserved_or_crlf() {
+    struct CapturingTransport {
+        seen_headers: Mutex<Vec<Vec<(String, String)>>>,
+    }
+
+    impl HttpTransport for CapturingTransport {
+        fn post_json<'a>(
+            &'a self,
+            request: HttpRequest,
+        ) -> HttpFuture<'a, Result<HttpResponse, HttpTransportError>> {
+            self.seen_headers.lock().unwrap().push(request.headers);
+            let body = serde_json::to_vec(&json!({
+                "model": "qwen2.5-7b-instruct",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "resposta" }
+                }]
+            }))
+            .unwrap();
+            Box::pin(async move { Ok(HttpResponse { status: 200, body }) })
+        }
+    }
+
+    let transport = Arc::new(CapturingTransport {
+        seen_headers: Mutex::new(Vec::new()),
+    });
+    struct ArcTransport(Arc<CapturingTransport>);
+    impl HttpTransport for ArcTransport {
+        fn post_json<'a>(
+            &'a self,
+            request: HttpRequest,
+        ) -> HttpFuture<'a, Result<HttpResponse, HttpTransportError>> {
+            self.0.post_json(request)
+        }
+    }
+
+    let cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("test-key").unwrap(),
+        "qwen2.5-7b-instruct",
+        "qwen2.5-7b-instruct-awq",
+    )
+    .unwrap();
+    let adapter =
+        OpenAiCompatibleAdapter::with_transport(cfg, ArcTransport(Arc::clone(&transport))).unwrap();
+
+    // Rejeição fail-closed de cabeçalhos reservados e injeção CRLF sem acionar o transporte.
+    for bad in [
+        vec![("Authorization".to_string(), "Bearer spoof".to_string())],
+        vec![("Content-Type".to_string(), "text/plain".to_string())],
+        vec![("Host".to_string(), "evil.invalid".to_string())],
+        vec![("traceparent".to_string(), "00-123\r\nX-Bad: 1".to_string())],
+        vec![("tracestate\n".to_string(), "k=v".to_string())],
+    ] {
+        let err = adapter
+            .chat_completion_with_headers(Some("sys"), "usr", None, None, &bad)
+            .await
+            .expect_err("cabeçalho reservado ou com CRLF deve ser rejeitado");
+        assert!(matches!(err, ModelProviderError::InvalidRequest(_)));
+    }
+    assert!(transport.seen_headers.lock().unwrap().is_empty());
+
+    // Propagação válida preserva Authorization/Content-Type e anexa cabeçalhos W3C.
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let ts = "arkhe=vllm-adapter";
+    let out = adapter
+        .chat_completion_with_headers(
+            Some("sys"),
+            "usr",
+            None,
+            None,
+            &[
+                ("traceparent".to_string(), tp.to_string()),
+                ("tracestate".to_string(), ts.to_string()),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, "resposta");
+
+    let recorded = transport.seen_headers.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0]
+        .iter()
+        .any(|(k, v)| k == "Authorization" && v == "Bearer test-key"));
+    assert!(recorded[0]
+        .iter()
+        .any(|(k, v)| k == "traceparent" && v == tp));
+    assert!(recorded[0]
+        .iter()
+        .any(|(k, v)| k == "tracestate" && v == ts));
+}

@@ -169,6 +169,7 @@ exclude = [
   "contracts/agievm/stylus-winterfell",
   "ops/solana-swap-firewall/programs/arkhe-swap-guard",
   "rattle-agi-m1a",
+  "templates/rust-crate",
 ]
 
 [workspace.package]
@@ -191,10 +192,11 @@ arkhe-pix-bcb = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb" }
 arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-native" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-agi-invariant-plane = { path = "cognition/arkhe-agi-invariant-plane" }
-arkhe-agi-lean-bridge = { git = "https://github.com/rafael-arkhe/arkhe", rev = "87a797ab8e59ee154ad3166c1c81bb6ead721e76", features = ["serde"] }
-arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
-arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "90beb63a0c843be5e8375bbaa1d5537535155192", default-features = false }
-arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "949bb637baf63a2fc12280e78b7ef317a9c591e9" }
+arkhe-agi-lean-bridge = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292", features = ["serde"] }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292" }
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292", default-features = false }
+arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292" }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
 arkhe-p2p-health = { path = "p2p/crates/common/arkhe-p2p-health" }

@@ -250,6 +250,7 @@ export type DevelopmentModule = {
 
 export type DevelopmentRun = {
   id: string;
+  studyId?: string;
   moduleId: string;
   objective: string;
   state: string;
@@ -267,8 +268,11 @@ export type DevelopmentRun = {
   review?: { statement: string; signature: string; publicKey: string; at: string };
 };
 
-export type DevelopmentOverview = {
+export type DevelopmentCatalog = {
   modules: DevelopmentModule[];
+};
+
+export type DevelopmentOverview = {
   runs: DevelopmentRun[];
   busy: boolean;
   policy: {
@@ -445,7 +449,18 @@ export type RoleplayVerificationResult = {
   readonly queueEligible: boolean;
 };
 
+export type RoleplayChainVerificationMode = 'summary' | 'full';
+
+export type RoleplayChainSummary = {
+  readonly verificationMode: 'summary';
+  readonly length: number;
+  readonly maxChainSeq: number;
+  readonly headReceiptDigest: string | null;
+  readonly headChainHash: string | null;
+};
+
 export type RoleplayChainVerificationResult = {
+  readonly verificationMode?: 'full';
   readonly valid: boolean;
   readonly status: number;
   readonly code: string;
@@ -492,7 +507,7 @@ export type RoleplayOverview = {
   readonly manifests: readonly ScenarioManifest[];
   readonly receipts: readonly CapabilityEvaluationReceipt[];
   readonly metrics: RoleplayMetrics;
-  readonly chain: RoleplayChainVerificationResult;
+  readonly chainSummary: RoleplayChainSummary;
 };
 
 export type CallerTokenRevokeConfirmTarget = {

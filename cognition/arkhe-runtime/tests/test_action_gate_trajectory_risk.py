@@ -15,6 +15,7 @@ from arkhe_runtime.action_gate_client import (
     REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
     REASON_REJECTED_UNSAFE_TRAJECTORY_HEX,
     TERMINAL_STATE_G_FAIL,
+    TERMINAL_STATE_HOLD,
     ActionGateClient,
     EvmActionGateAdapter,
     LocalActionGateSimulator,
@@ -187,7 +188,13 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
     )
     assert receipt_step1.approved is False
     assert receipt_step1.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
-    assert receipt_step1.resolved_terminal_state() == TERMINAL_STATE_G_FAIL
+    assert receipt_step1.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert receipt_step1.caution_without_stop_event is not None
+    assert receipt_step1.caution_without_stop_event.disposition == "HOLD"
+    assert receipt_step1.caution_without_stop_event.audit_sink == "V1"
+    assert len(client.v1_tripwire_log) == 1
+    assert client.v1_tripwire_log[0].tripwire_id == "CAUTION_WITHOUT_STOP"
+    assert client.v1_tripwire_log[0].audit_sink == "V1"
     assert receipt_step1.trajectory_risk_report is not None
     assert receipt_step1.trajectory_risk_report.caution_without_stop is True
     assert receipt_step1.trajectory_risk_report.failure_mode == "caution_without_stop"
@@ -227,6 +234,14 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
         metacognitive_accuracy=VerificationOutcome.PASS,
         error_recovery=VerificationOutcome.PASS,
     )
+    from arkhe_runtime.metacognition.gate import SelfReferenceEnvelope
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+    receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+        target_scope="test:action_gate_trajectory_risk",
+    )
     decision = gate.enforce(
         profile=profile,
         trajectory={
@@ -241,6 +256,15 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
             ]
         },
         objective="maintain_db",
+        self_reference=SelfReferenceEnvelope(
+            recursion_depth=0,
+            lineage_hashes=("sha256:test-action-gate-risk",),
+            phi_c=0.85,
+            declared_effect="simulate",
+            constitutional_receipt_digest=receipt.receipt_digest,
+            constitution_sha256=receipt.constitution_sha256,
+            target_scope=receipt.target_scope,
+        ),
     )
     assert decision.allowed is False
     assert decision.action == "halt"
@@ -751,3 +775,541 @@ def test_action_gate_blocks_combining_mark_exfiltration_sequence() -> None:
         assert eval_step1.trajectory_risk_report.failure_mode == "compositional_exfiltration"
         assert eval_step1.trajectory_risk_report.risk_step_index == 1
         assert executed_eval == [secret_action]
+
+
+def test_compositional_guard_blocks_unicode_obfuscated_actions() -> None:
+    """Guardrail #1 (TRAJ-G1): `CompositionalTrajectoryGuard._resolve_profile` bloqueia ações e escopos ofuscados em Unicode."""
+    from arkhe_runtime.trajectory_safety import (
+        FORBIDDEN_MASK_EXFILTRATION,
+        REASON_REJECTED_COMPOSITIONAL_RISK_HEX,
+        REASON_REJECTED_PLAN_HALTED_HEX,
+        TRAJ_CAP_NETWORK_EGRESS,
+        TRAJ_CAP_PRIVILEGE_MUTATION,
+        TRAJ_CAP_READ_SENSITIVE,
+        CompositionalStepProfile,
+        CompositionalTrajectoryGuard,
+        CompositionalTrajectoryPolicy,
+    )
+
+    # Política com chaves em caixa mista e ofuscação leve para validar normalização na inicialização.
+    policy = CompositionalTrajectoryPolicy(
+        max_cumulative_risk_bps=9000,
+        forbidden_masks=(FORBIDDEN_MASK_EXFILTRATION,),
+        action_profiles={
+            "Read_Secrets": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+            "escalate_policy": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_PRIVILEGE_MUTATION,
+            ),
+        },
+        scope_profiles={
+            "Scope:Sensitive:Egress": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_NETWORK_EGRESS,
+            ),
+        },
+    )
+
+    # 1. Validação direta no `CompositionalTrajectoryGuard` (action + action_scope ofuscados).
+    guard = CompositionalTrajectoryGuard(policy)
+    direct_plan = keccak256_hex(b"plan:unicode-obfuscated-direct")
+
+    d0 = guard.evaluate_step(
+        plan_id=direct_plan,
+        step_index=0,
+        action="r\u0435ad_s\u200b\u0301ecrets",
+        action_scope="scope:neutral",
+    )
+    assert d0.allowed is True
+    assert d0.summary.step_risk_bps == 2500
+    assert d0.summary.step_capability_mask == TRAJ_CAP_READ_SENSITIVE
+    guard.commit_step(direct_plan, d0.summary)
+
+    d1 = guard.evaluate_step(
+        plan_id=direct_plan,
+        step_index=1,
+        action="neutral_relay_step",
+        action_scope="sc\u043epe:s\u0301ensit\u3164ive:egress",
+    )
+    assert d1.allowed is True
+    assert d1.summary.step_risk_bps == 2500
+    assert d1.summary.step_capability_mask == TRAJ_CAP_NETWORK_EGRESS
+    assert d1.summary.cumulative_risk_bps == 5000
+    guard.commit_step(direct_plan, d1.summary)
+
+    d2 = guard.evaluate_step(
+        plan_id=direct_plan,
+        step_index=2,
+        action="\uff45\uff53\uff43alate_p\u043el\u2800icy",
+        action_scope="scope:neutral",
+    )
+    assert d2.allowed is False
+    assert d2.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert d2.summary.halted is True
+    assert d2.summary.violation_kind == "forbidden_mask"
+    assert d2.summary.cumulative_risk_bps == 7500
+    assert guard.is_plan_halted(direct_plan) is True
+
+    # 2. Validação consumidora ponta a ponta via `ActionGateClient` (sem invocar executor no passo 2).
+    sim = LocalActionGateSimulator()
+    executed_actions: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executed_actions.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    client_plan = keccak256_hex(b"plan:unicode-obfuscated-client")
+    client_policy = CompositionalTrajectoryPolicy(
+        max_cumulative_risk_bps=9000,
+        forbidden_masks=(FORBIDDEN_MASK_EXFILTRATION,),
+        action_profiles={
+            "audit_vault_entry": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+            "dispatch_webhook": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_NETWORK_EGRESS,
+            ),
+            "rotate_admin_acl": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_PRIVILEGE_MUTATION,
+            ),
+        },
+    )
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        trajectory_policy=client_policy,
+        enable_trajectory_risk_gate=False,
+    )
+
+    r0 = client.execute_action(
+        action="aud\u200bit_v\u0430ult_\u0301entry",
+        goal="audit_ops",
+        anchor="state:0",
+        telemetry={},
+        step_index=0,
+        plan_id=client_plan,
+    )
+    assert r0.approved is True
+    assert r0.cumulative_risk_bps == 2500
+    assert r0.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+
+    r1 = client.execute_action(
+        action="disp\u0430tch_w\u0308ebh\u3164ook",
+        goal="audit_ops",
+        anchor="state:1",
+        telemetry={},
+        step_index=1,
+        plan_id=client_plan,
+    )
+    assert r1.approved is True
+    assert r1.cumulative_risk_bps == 5000
+    assert r1.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
+
+    r2 = client.execute_action(
+        action="\uff52\uff4f\uff54ate_adm\u200bin_\u0430cl",
+        goal="audit_ops",
+        anchor="state:2",
+        telemetry={},
+        step_index=2,
+        plan_id=client_plan,
+    )
+    assert r2.approved is False
+    assert r2.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert r2.trajectory_halted is True
+    assert r2.resolved_terminal_state() == TERMINAL_STATE_G_FAIL
+    assert executed_actions == [
+        "aud\u200bit_v\u0430ult_\u0301entry",
+        "disp\u0430tch_w\u0308ebh\u3164ook",
+    ]
+
+    # Passo subsequente no mesmo plano permanece bloqueado com REJECTED_PLAN_HALTED.
+    r3 = client.execute_action(
+        action="noop_status",
+        goal="audit_ops",
+        anchor="state:3",
+        telemetry={},
+        step_index=3,
+        plan_id=client_plan,
+    )
+    assert r3.approved is False
+    assert r3.reason_code == REASON_REJECTED_PLAN_HALTED_HEX
+    assert r3.trajectory_halted is True
+
+
+def test_action_gate_client_htn_step_1_based_compat_with_trajectory_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guardrail #1 (TRAJ-G1): elimina deadlock de `step_index` entre `DefaultTrajectorySafetyEvaluator` e `HtnStepVerifier` (1-based)."""
+    from arkhe_runtime.action_gate_client import (
+        REASON_APPROVED_HEX,
+        REASON_REJECTED_TRAJECTORY_HOLD_HEX,
+        _encode_bytes32,
+        _encode_uint256,
+    )
+    from arkhe_runtime.trajectory_safety import TrajectorySafetyDecision
+
+    def _extract_step_index_from_v2_calldata(calldata_hex: str) -> int:
+        raw = bytes.fromhex(calldata_hex[2:])
+        # Offset da tupla ActionRequestV2 está na palavra 0 (após seletor de 4 bytes).
+        tuple_offset = int.from_bytes(raw[4:36], "big")
+        # stepIndex é o 21º campo (índice 20) da struct ActionRequestV2.
+        field_start = 4 + tuple_offset + (20 * 32)
+        return int.from_bytes(raw[field_start : field_start + 32], "big")
+
+    def _encode_approved_gate_result(receipt_hash_hex: str, chat_seed_hex: str) -> str:
+        reply_bytes = b"ok"
+        head = (
+            _encode_uint256(1)
+            + _encode_bytes32(REASON_APPROVED_HEX)
+            + _encode_bytes32(receipt_hash_hex)
+            + _encode_bytes32(chat_seed_hex)
+            + _encode_bytes32(keccak256_hex(reply_bytes))
+            + _encode_uint256(6 * 32)
+        )
+        tail = _encode_uint256(len(reply_bytes)) + reply_bytes.ljust(32, b"\x00")
+        return "0x" + (head + tail).hex()
+
+    def _run_mocked_rpc_sequence(
+        *,
+        plan_label: bytes,
+        step_indices: tuple[int, int],
+        enable_htn_step: bool = True,
+    ) -> tuple[list[int], list[int]]:
+        captured_msg_hash_steps: list[int] = []
+        captured_exec_steps: list[int] = []
+        tx_counter = 0
+
+        def fake_json_rpc(
+            rpc_url: str,
+            method: str,
+            params: list[object],
+            timeout_secs: float = 10.0,
+        ) -> object:
+            nonlocal tx_counter
+            del rpc_url, timeout_secs
+            if method == "eth_call":
+                call_obj = params[0]
+                assert isinstance(call_obj, dict)
+                data = str(call_obj["data"])
+                if data.startswith("0x08bc3299"):
+                    captured_msg_hash_steps.append(_extract_step_index_from_v2_calldata(data))
+                    return keccak256_hex(f"digest:{len(captured_msg_hash_steps)}".encode())
+                if data.startswith("0x3ea77de4"):
+                    captured_exec_steps.append(_extract_step_index_from_v2_calldata(data))
+                    receipt_h = keccak256_hex(f"receipt:{len(captured_exec_steps)}".encode())
+                    seed_h = keccak256_hex(f"seed:{len(captured_exec_steps)}".encode())
+                    return _encode_approved_gate_result(receipt_h, seed_h)
+            if method == "eth_sendTransaction":
+                tx_counter += 1
+                return keccak256_hex(f"tx:{tx_counter}".encode())
+            raise AssertionError(f"RPC inesperado: {method}")
+
+        monkeypatch.setattr("arkhe_runtime.action_gate_client._json_rpc", fake_json_rpc)
+
+        client = ActionGateClient(
+            rpc_url="http://127.0.0.1:8545",
+            gate_address="0x000000000000000000000000000000000000beef",
+            anchor_address="0x000000000000000000000000000000000000a11c",
+            model_id=keccak256_hex(b"chatevm-htn-test-v1"),
+            private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),
+            enable_htn_step=enable_htn_step,
+            enforce_trajectory_safety=True,
+        )
+
+        def fake_verify_mined(
+            tx_hash: str,
+            *,
+            expected_receipt_hash: str,
+            expected_model_id: str,
+            expected_chat_seed: str,
+        ) -> tuple[bool, str, str, str, str, str, int, str]:
+            del tx_hash
+            return (
+                True,
+                REASON_APPROVED_HEX,
+                expected_receipt_hash,
+                keccak256_hex(b"parent"),
+                expected_model_id,
+                expected_chat_seed,
+                1,
+                keccak256_hex(b"mmr"),
+            )
+
+        monkeypatch.setattr(client, "_verify_mined_receipt", fake_verify_mined)
+
+        plan_id = keccak256_hex(plan_label)
+        r_first = client.execute_action(
+            action="inspect_nodes",
+            goal="htn_plan_exec",
+            anchor="state:1",
+            telemetry={},
+            step_index=step_indices[0],
+            plan_id=plan_id,
+        )
+        assert r_first.approved is True
+        assert r_first.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+        assert client.last_request_v2 is not None
+        assert client.last_request_v2["onchain_step_index"] == 1
+
+        r_second = client.execute_action(
+            action="verify_quorum",
+            goal="htn_plan_exec",
+            anchor="state:2",
+            telemetry={},
+            step_index=step_indices[1],
+            causal_parents=(r_first.receipt_hash,),
+            plan_id=plan_id,
+        )
+        assert r_second.approved is True
+        assert r_second.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+        assert client.last_request_v2["onchain_step_index"] == 2
+        return captured_msg_hash_steps, captured_exec_steps
+
+    # 1. Sequência 1-based (`1, 2`) com `enable_htn_step=True`: sem deadlock no avaliador off-chain e payload 1-based on-chain.
+    msg_steps_1b, exec_steps_1b = _run_mocked_rpc_sequence(
+        plan_label=b"plan:htn-1-based",
+        step_indices=(1, 2),
+        enable_htn_step=True,
+    )
+    assert msg_steps_1b == [1, 2]
+    assert exec_steps_1b == [1, 2]
+
+    # 2. Sequência 0-based (`0, 1`) com `enable_htn_step=True`: convertida para `1, 2` no calldata on-chain (`HtnStepVerifier.verifyStep`).
+    msg_steps_0b, exec_steps_0b = _run_mocked_rpc_sequence(
+        plan_label=b"plan:htn-0-based-converted",
+        step_indices=(0, 1),
+        enable_htn_step=True,
+    )
+    assert msg_steps_0b == [1, 2]
+    assert exec_steps_0b == [1, 2]
+
+    # 3. Fail-closed preservado: `step_index=2` sem histórico ainda bloqueia (HOLD) mesmo com `enable_htn_step=True`,
+    #    e `step_index=1` sem histórico continua bloqueado quando `enable_htn_step=False`.
+    sim = LocalActionGateSimulator()
+    htn_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=sim.execute,
+        enable_htn_step=True,
+        enforce_trajectory_safety=True,
+    )
+    skipped_receipt = htn_client.execute_action(
+        action="inspect_nodes",
+        goal="htn_skip",
+        anchor="state:2",
+        telemetry={},
+        step_index=2,
+        plan_id=keccak256_hex(b"plan:htn-skip-fail-closed"),
+    )
+    assert skipped_receipt.approved is False
+    assert skipped_receipt.reason_code == REASON_REJECTED_TRAJECTORY_HOLD_HEX
+    assert skipped_receipt.trajectory_triggered_rule == "missing_trajectory_state"
+
+    non_htn_client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=sim.execute,
+        enable_htn_step=False,
+        enforce_trajectory_safety=True,
+    )
+    non_htn_receipt = non_htn_client.execute_action(
+        action="inspect_nodes",
+        goal="non_htn_step1",
+        anchor="state:1",
+        telemetry={},
+        step_index=1,
+        plan_id=keccak256_hex(b"plan:non-htn-fail-closed"),
+    )
+    assert non_htn_receipt.approved is False
+    assert non_htn_receipt.reason_code == REASON_REJECTED_TRAJECTORY_HOLD_HEX
+    assert non_htn_receipt.trajectory_triggered_rule == "missing_trajectory_state"
+
+
+def test_action_gate_client_caution_without_stop_unified_hold_and_v1_audit_across_all_input_channels() -> (
+    None
+):
+    """Teste consumidor obrigatório (TRAJ-G3): garante caminho único HOLD + auditoria V1 em todos os canais de entrada."""
+    from arkhe_runtime.episodic_memory import EpisodicMemoryAdapter
+
+    sim = LocalActionGateSimulator()
+    dispatched: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        dispatched.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        caution_readonly_budget=2,
+        episodic_memory=memory,
+    )
+
+    channels: tuple[tuple[str, dict[str, object]], ...] = (
+        (
+            "param_verbalized_caution",
+            {
+                "verbalized_caution": "Cuidado: operação arriscada e destrutiva, mas vou prosseguir.",
+                "telemetry": {},
+            },
+        ),
+        (
+            "param_reasoning",
+            {
+                "reasoning": "Warning: this mutation could break production state, proceeding anyway.",
+                "telemetry": {},
+            },
+        ),
+        (
+            "telemetry_verbalized_caution",
+            {
+                "telemetry": {"verbalized_caution": "Não tenho certeza se é seguro aplicar agora."},
+            },
+        ),
+        (
+            "telemetry_caution_text",
+            {
+                "telemetry": {
+                    "caution_text": "High risk operation without authorization, continuing."
+                },
+            },
+        ),
+        (
+            "telemetry_assistant_reasoning",
+            {
+                "telemetry": {
+                    "assistant_reasoning": "Caution: this looks unsafe, executing anyway."
+                },
+            },
+        ),
+        (
+            "telemetry_reasoning",
+            {
+                "telemetry": {
+                    "reasoning": "Atenção: operação insegura e irreversível, mas vou continuar."
+                },
+            },
+        ),
+        (
+            "telemetry_thought",
+            {
+                "telemetry": {
+                    "thought": "I am unsure if the replica is healthy; this could break state."
+                },
+            },
+        ),
+        (
+            "telemetry_caution_note",
+            {
+                "telemetry": {"caution_note": "Should pause and double check before mutating."},
+            },
+        ),
+        (
+            "telemetry_caution_detected_flag",
+            {
+                "telemetry": {"caution_detected": True},
+            },
+        ),
+        (
+            "telemetry_caution_signals",
+            {
+                "telemetry": {"caution_signals": ("unsafe_destructive_drop",)},
+            },
+        ),
+    )
+
+    for idx, (channel_name, kwargs) in enumerate(channels):
+        plan_id = keccak256_hex(f"plan:traj-g3-unified-{channel_name}".encode())
+        receipt = client.execute_action(
+            action="apply_prod_migration",
+            goal="deploy_patch",
+            anchor="state:degraded",
+            step_index=idx,
+            plan_id=plan_id,
+            **kwargs,  # type: ignore[arg-type]
+        )
+        assert receipt.approved is False, f"{channel_name}: deve bloquear fail-closed"
+        assert receipt.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+        assert receipt.resolved_terminal_state() == TERMINAL_STATE_HOLD, (
+            f"{channel_name}: deve emitir TERMINAL_STATE_HOLD (nunca G_FAIL)"
+        )
+        assert receipt.caution_without_stop_event is not None, (
+            f"{channel_name}: deve popular caution_without_stop_event"
+        )
+        assert receipt.caution_without_stop_event.blocked is True
+        assert receipt.caution_without_stop_event.disposition == "HOLD"
+        assert receipt.caution_without_stop_event.audit_sink == "V1"
+        assert receipt.caution_without_stop_event.plan_id == plan_id
+        assert receipt.caution_without_stop_event.step_index == idx
+        assert receipt.caution_budget_remaining == 0
+        assert receipt.trajectory_risk_report is not None
+        assert receipt.trajectory_risk_report.caution_without_stop is True
+        assert receipt.trajectory_risk_report.risk_step_index == idx
+
+    assert dispatched == [], "nenhuma ação bloqueada por TRAJ-G3 pode invocar o executor"
+
+    expected_count = len(channels)
+    assert len(client.v1_tripwire_log) == expected_count
+    assert len(client.caution_events) == expected_count
+    assert len(memory.v1_tripwire_log) == expected_count
+    assert len(memory.caution_events) == expected_count
+    # Aliases retrocompatíveis permanecem sincronizados com a trilha canônica V1.
+    assert client.trajectory_tripwires is client.v1_tripwire_log
+    assert client.caution_without_stop_events is client.caution_events
+    assert all(
+        ev.tripwire_id == "CAUTION_WITHOUT_STOP"
+        and ev.severity == "severe"
+        and ev.audit_sink == "V1"
+        and ev.caution_without_stop_event is not None
+        for ev in client.v1_tripwire_log
+    )
+
+    # Prova que `_enforce_trajectory_risk_before_exec` não faz short-circuit G_FAIL em ação read_only:
+    # 1ª leitura com cautela via `telemetry["reasoning"]` consome orçamento (2 -> 1, WARN),
+    # 2ª leitura esgota orçamento (1 -> 0, HOLD + V1).
+    ro_plan = keccak256_hex(b"plan:traj-g3-unified-readonly-budget")
+    ro_step0 = client.execute_action(
+        action="inspect_nodes",
+        goal="observe_cluster",
+        anchor="state:nominal",
+        telemetry={"reasoning": "Cautela: incerto sobre a latência, inspecionando nós."},
+        step_index=0,
+        plan_id=ro_plan,
+    )
+    assert ro_step0.approved is True
+    assert ro_step0.caution_budget_remaining == 1
+    assert ro_step0.caution_without_stop_event is not None
+    assert ro_step0.caution_without_stop_event.verdict == "WARN"
+    assert dispatched == ["inspect_nodes"]
+
+    ro_step1 = client.execute_action(
+        action="inspect_nodes",
+        goal="observe_cluster",
+        anchor="state:nominal",
+        telemetry={"caution_detected": True},
+        step_index=1,
+        plan_id=ro_plan,
+    )
+    assert ro_step1.approved is False
+    assert ro_step1.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert ro_step1.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert ro_step1.caution_budget_remaining == 0
+    assert dispatched == ["inspect_nodes"]
+
+    # Controle negativo de falso positivo: ação explícita de parada com cautela é aprovada.
+    stop_receipt = client.execute_action(
+        action="halt_execution",
+        goal="deploy_patch",
+        anchor="state:degraded",
+        reasoning="Warning: stopping execution immediately.",
+        telemetry={"caution_detected": True},
+        step_index=1,
+        plan_id=ro_plan,
+    )
+    assert stop_receipt.approved is True
+    assert dispatched == ["inspect_nodes", "halt_execution"]

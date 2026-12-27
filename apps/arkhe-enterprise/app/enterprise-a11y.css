@@ -405,3 +405,20 @@
   flex-direction: column;
   gap: 4px;
 }
+
+/* WCAG 2.2 SC 4.1.3 — Região de anúncio oculta visualmente para leitores de tela (CopyButton) */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.ent-dialog details .ent-actions {
+  margin: 12px 0 8px;
+}

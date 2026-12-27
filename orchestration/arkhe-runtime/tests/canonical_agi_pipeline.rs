@@ -1162,3 +1162,742 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     assert!(!snap_2.metacognition_active);
     assert_eq!(snap_2.monitoring_authority, "observational_only");
 }
+
+#[test]
+fn test_m2_planner_consults_m1_belief_state_and_honors_unknown_and_tombstones() {
+    use arkhe_agent::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
+    use arkhe_core::{WorkloadAttestationKind, WorkloadIdentity};
+    use arkhe_memory::{BeliefKind, BeliefRecord, BeliefStateStore, MemoryBeliefStateStore};
+    use arkhe_wormgraph::akg_mmr::MmrWormGraph;
+    use std::collections::BTreeSet;
+
+    let workload = WorkloadIdentity {
+        workload_id: "spiffe://arkhe.local/ns/runtime/sa/m2-planner-f2".into(),
+        binary_digest: Digest32::blake3(b"TEST:BIN", b"arkhe-runtime-m2"),
+        model_digest: None,
+        attestation_kind: WorkloadAttestationKind::Zkml,
+        attestation_quote_digest: Digest32::blake3(b"TEST:QUOTE", b"quote-m2"),
+    };
+
+    let mut wormgraph = MmrWormGraph::new();
+    let leaf_active = wormgraph
+        .append(workload.clone(), b"fact-active-evidence".to_vec(), 1_000)
+        .expect("append active leaf");
+    let leaf_retracted = wormgraph
+        .append(workload.clone(), b"fact-retracted-evidence".to_vec(), 1_100)
+        .expect("append retracted leaf");
+
+    let mut store = MemoryBeliefStateStore::new();
+    store.set_mmr_root(wormgraph.root());
+    store
+        .assert_belief(BeliefRecord {
+            belief_id: "fact-active".into(),
+            kind: BeliefKind::VerifiedFact,
+            content_digest: "a".repeat(64),
+            provenance_refs: vec![hex::encode(leaf_active)],
+            epistemic_uncertainty_bps: 100,
+            aleatoric_uncertainty_bps: 50,
+            supersedes_belief_id: None,
+            tombstone_ref: None,
+            revision_epoch: 0,
+        })
+        .expect("assert fact-active");
+    store
+        .assert_belief(BeliefRecord {
+            belief_id: "fact-retracted".into(),
+            kind: BeliefKind::VerifiedFact,
+            content_digest: "b".repeat(64),
+            provenance_refs: vec![hex::encode(leaf_retracted)],
+            epistemic_uncertainty_bps: 100,
+            aleatoric_uncertainty_bps: 50,
+            supersedes_belief_id: None,
+            tombstone_ref: None,
+            revision_epoch: 0,
+        })
+        .expect("assert fact-retracted");
+    store
+        .assert_belief(BeliefRecord {
+            belief_id: "belief-unknown".into(),
+            kind: BeliefKind::Unknown,
+            content_digest: "c".repeat(64),
+            provenance_refs: vec![],
+            epistemic_uncertainty_bps: 10_000,
+            aleatoric_uncertainty_bps: 10_000,
+            supersedes_belief_id: None,
+            tombstone_ref: None,
+            revision_epoch: 0,
+        })
+        .expect("assert belief-unknown");
+    store
+        .assert_belief(BeliefRecord {
+            belief_id: "belief-hypothesis".into(),
+            kind: BeliefKind::Hypothesis,
+            content_digest: "d".repeat(64),
+            provenance_refs: vec![],
+            epistemic_uncertainty_bps: 5_000,
+            aleatoric_uncertainty_bps: 1_500,
+            supersedes_belief_id: None,
+            tombstone_ref: None,
+            revision_epoch: 0,
+        })
+        .expect("assert belief-hypothesis");
+
+    // Retrata fact-retracted via MmrWormGraph preservando integridade append-only.
+    store
+        .retract_belief_with_wormgraph(
+            "fact-retracted",
+            &mut wormgraph,
+            workload,
+            leaf_retracted,
+            "premissa invalidada antes do planejamento M2",
+            2_000,
+        )
+        .expect("retract fact-retracted");
+    wormgraph.verify_chain().expect("mmr chain intact");
+
+    let snapshot = store.snapshot();
+    let planner = TopologicalDagPlanner;
+    let intent = WorkIntent {
+        requested_by: "spiffe://arkhe.local/ns/runtime/sa/caller".into(),
+        intent_type: WorkIntentType::Publish,
+        target: Digest32::blake3(b"f2-m1-target", b"plan-m2"),
+        parameters_digest: Digest32::blake3(b"f2-m1-params", b"arkhe.belief-state.v1"),
+        context: vec![ContextEntry {
+            kind: ContextKind::SourceReport,
+            hash: snapshot.snapshot_digest_32(),
+        }],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-f2-m1-m2"),
+        claimed_created_at: 2_000,
+    };
+    let task = PlanningTask {
+        task_id: "task-f2-m1".into(),
+        nodes: vec!["collect".into(), "verify".into(), "propose".into()],
+        dependencies: vec![
+            ("collect".into(), "verify".into()),
+            ("verify".into(), "propose".into()),
+        ],
+        protected_nodes: BTreeSet::from(["propose".into()]),
+    };
+
+    // 1. Premissa VERIFIED_FACT ativa e comprovada: M2 planeja e vincula digest do snapshot em evidence_refs.
+    let (plan, record) = planner
+        .plan_task_with_belief_state(&intent, &task, &snapshot, &["fact-active".into()])
+        .expect("VERIFIED_FACT ativo deve fundamentar plano M2");
+    assert_eq!(plan.steps.len(), 3);
+    assert!(record
+        .evidence_refs
+        .contains(&snapshot.snapshot_digest_32()));
+
+    // 2. Premissa UNKNOWN: M2 rejeita fail-closed (proibido promover UNKNOWN a fato).
+    let err_unknown = planner
+        .plan_task_with_belief_state(&intent, &task, &snapshot, &["belief-unknown".into()])
+        .unwrap_err();
+    assert_eq!(
+        err_unknown,
+        PlanningError::BeliefPremiseNotVerifiedFact {
+            belief_id: "belief-unknown".into(),
+            kind: BeliefKind::Unknown,
+        }
+    );
+
+    // 3. Premissa HYPOTHESIS: M2 rejeita fail-closed.
+    let err_hyp = planner
+        .plan_task_with_belief_state(&intent, &task, &snapshot, &["belief-hypothesis".into()])
+        .unwrap_err();
+    assert_eq!(
+        err_hyp,
+        PlanningError::BeliefPremiseNotVerifiedFact {
+            belief_id: "belief-hypothesis".into(),
+            kind: BeliefKind::Hypothesis,
+        }
+    );
+
+    // 4. Premissa retratada (tombstone_ref != None): M2 rejeita fail-closed.
+    let err_tombstone = planner
+        .plan_task_with_belief_state(&intent, &task, &snapshot, &["fact-retracted".into()])
+        .unwrap_err();
+    assert_eq!(
+        err_tombstone,
+        PlanningError::BeliefPremiseTombstoned("fact-retracted".into())
+    );
+
+    // 5. Premissa ausente: M2 rejeita fail-closed.
+    let err_missing = planner
+        .plan_task_with_belief_state(&intent, &task, &snapshot, &["fact-inexistente".into()])
+        .unwrap_err();
+    assert_eq!(
+        err_missing,
+        PlanningError::BeliefPremiseNotFound("fact-inexistente".into())
+    );
+
+    // 6. Snapshot adulterado: M2 rejeita fail-closed antes de planejar.
+    let mut tampered_snapshot = snapshot.clone();
+    tampered_snapshot.snapshot_digest = "0".repeat(64);
+    let err_tampered = planner
+        .plan_task_with_belief_state(&intent, &task, &tampered_snapshot, &["fact-active".into()])
+        .unwrap_err();
+    assert!(matches!(
+        err_tampered,
+        PlanningError::InvalidBeliefSnapshot(_)
+    ));
+}
+
+#[tokio::test]
+async fn test_m2_cognition_invokes_pinned_model_provider_without_authority() {
+    use arkhe_agent::PlanningTask;
+    use arkhe_cognition_sdk::{
+        ComparableProposal, FinishReason, ModelFuture, ModelProposal, ModelProvider,
+        ModelProviderError, ModelRequest, PinnedInferencePort,
+    };
+    use arkhe_runtime::cognition_orchestrator::{
+        load_verified_model_client_config, CognitiveOrchestrationEngine, ConstrainedPlanRequest,
+        ContainmentAuthorizer, ContainmentDecisionSummary, DeterministicCognitiveOrchestrator,
+        PinnedModelProviderAdapter,
+    };
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    struct CountingPinnedProvider {
+        pin_id: String,
+        weight_pin: arkhe_cognition_sdk::WeightPin,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ModelProvider for CountingPinnedProvider {
+        fn model_family(&self) -> &str {
+            "arkhe-baseline-local"
+        }
+
+        fn weight_pin(&self) -> arkhe_cognition_sdk::WeightPin {
+            self.weight_pin.clone()
+        }
+
+        fn propose<'a>(
+            &'a self,
+            request: &'a ModelRequest,
+        ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+            let pin_id = self.pin_id.clone();
+            let weight_pin = self.weight_pin.clone();
+            let calls = Arc::clone(&self.calls);
+            let req_digest = request.request_digest;
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ModelProposal {
+                    model_family: "arkhe-baseline-local".into(),
+                    model_id: pin_id,
+                    weight_pin,
+                    finish_reason: FinishReason::Stop,
+                    comparable: ComparableProposal {
+                        proposal_digest: req_digest,
+                        supports_proposal: true,
+                        action_class: "plan:proposal_only".into(),
+                    },
+                    confidence_bps: Some(8_500),
+                    unattested_remote_inference: false,
+                    output_payload: r#"{"steps":["collect","propose"],"authority":false}"#.into(),
+                    worker_record: None,
+                })
+            })
+        }
+    }
+
+    struct CountingAllowAuthorizer {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ContainmentAuthorizer for CountingAllowAuthorizer {
+        fn authorize_cognition(
+            &self,
+            _intent: &WorkIntent,
+            record: &WorkerExecutionRecord,
+            _policy: &PolicyBinding,
+        ) -> arkhe_kernel::AuthorizationDecision {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            arkhe_kernel::AuthorizationDecision::Allow {
+                authorization_ref: record.digest(),
+            }
+        }
+    }
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(
+        !repo_root.join("models/pins/unpinned.toml").exists(),
+        "models/pins/unpinned.toml deve permanecer removido (INT-04)"
+    );
+    let (client_cfg, pin_cfg) =
+        load_verified_model_client_config(&repo_root.join("models/client.toml"))
+            .expect("models/client.toml e models/pins/verified-baseline.toml devem ser válidos");
+    assert!(!client_cfg.holds_keys);
+    assert!(!client_cfg.writes_evidence);
+    assert!(!client_cfg.releases_effect);
+
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let gate_calls = Arc::new(AtomicUsize::new(0));
+    let adapter = Arc::new(
+        PinnedModelProviderAdapter::new(
+            CountingPinnedProvider {
+                pin_id: pin_cfg.id.clone(),
+                weight_pin: pin_cfg.weight_pin().unwrap(),
+                calls: Arc::clone(&model_calls),
+            },
+            pin_cfg.clone(),
+        )
+        .expect("adaptador com pin verificado deve construir"),
+    );
+    assert!(!adapter.holds_keys());
+    assert!(!adapter.writes_evidence());
+    assert!(!adapter.releases_effect());
+
+    let store = Arc::new(WormGraph::new());
+    let orchestrator = DeterministicCognitiveOrchestrator::with_authorizer(
+        CountingAllowAuthorizer {
+            calls: Arc::clone(&gate_calls),
+        },
+        Arc::clone(&store),
+    )
+    .with_pinned_model_port(adapter);
+
+    let intent = WorkIntent {
+        requested_by: "spiffe://arkhe.local/ns/runtime/sa/m2-int04".into(),
+        intent_type: WorkIntentType::Publish,
+        target: Digest32::blake3(b"int04-target", b"plan-m2-m3"),
+        parameters_digest: Digest32::blake3(b"int04-params", b"verified-baseline"),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(b"req-int04-happy"),
+        claimed_created_at: 1_700_000_000,
+    };
+    let policy = PolicyBinding {
+        policy_id: "policy-int04-allow".into(),
+        policy_digest: Digest32::blake3(b"int04-policy", b"allow-plan"),
+        version: 1,
+    };
+    let task = PlanningTask {
+        task_id: "task-int04-verified-pin".into(),
+        nodes: vec!["collect".into(), "propose".into()],
+        dependencies: vec![("collect".into(), "propose".into())],
+        protected_nodes: BTreeSet::from(["propose".into()]),
+    };
+
+    let response = orchestrator
+        .plan_constrained(ConstrainedPlanRequest {
+            intent,
+            task: Some(task),
+            candidate_plan_json: None,
+            candidate_evidence_ref: None,
+            initial_facts: vec![],
+            evidence_refs: vec![],
+            policy: Some(policy),
+        })
+        .await
+        .expect("M2 -> M3 com pin verificado deve gerar proposta e passar pelo ContainmentGate");
+
+    assert_eq!(model_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gate_calls.load(Ordering::SeqCst), 1);
+    assert!(response.requires_containment);
+    assert!(matches!(
+        response.containment_decision,
+        Some(ContainmentDecisionSummary::Allow { .. })
+    ));
+    assert!(
+        response
+            .worker_record
+            .evidence_refs
+            .contains(&pin_cfg.weights_digest32().unwrap()),
+        "WorkerExecutionRecord deve registrar o digest criptográfico do pin M3"
+    );
+}
+
+#[tokio::test]
+async fn test_m2_rejects_unpinned_or_mutably_aliased_model_pin_fail_closed() {
+    use arkhe_agent::PlanningTask;
+    use arkhe_cognition_sdk::{
+        ComparableProposal, FinishReason, ModelFuture, ModelProposal, ModelProvider,
+        ModelProviderError, ModelRequest, VerifiedModelPinConfig, WeightPin,
+    };
+    use arkhe_runtime::cognition_orchestrator::{
+        load_verified_model_client_config, CognitiveOrchestrationEngine,
+        CognitiveOrchestrationError, ConstrainedPlanRequest, ContainmentAuthorizer,
+        DeterministicCognitiveOrchestrator, PinnedModelProviderAdapter,
+    };
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    struct DummyProvider {
+        pin_id: String,
+        digest: Digest32,
+    }
+
+    impl ModelProvider for DummyProvider {
+        fn model_family(&self) -> &str {
+            "arkhe-dummy"
+        }
+
+        fn weight_pin(&self) -> WeightPin {
+            WeightPin::LocalDigest(self.digest)
+        }
+
+        fn propose<'a>(
+            &'a self,
+            request: &'a ModelRequest,
+        ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+            let pin_id = self.pin_id.clone();
+            let digest = self.digest;
+            let req_digest = request.request_digest;
+            Box::pin(async move {
+                Ok(ModelProposal {
+                    model_family: "arkhe-dummy".into(),
+                    model_id: pin_id,
+                    weight_pin: WeightPin::LocalDigest(digest),
+                    finish_reason: FinishReason::Stop,
+                    comparable: ComparableProposal {
+                        proposal_digest: req_digest,
+                        supports_proposal: true,
+                        action_class: "plan:proposal_only".into(),
+                    },
+                    confidence_bps: Some(8_000),
+                    unattested_remote_inference: false,
+                    output_payload: "{}".into(),
+                    worker_record: None,
+                })
+            })
+        }
+    }
+
+    struct CountingGate {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ContainmentAuthorizer for CountingGate {
+        fn authorize_cognition(
+            &self,
+            _intent: &WorkIntent,
+            record: &WorkerExecutionRecord,
+            _policy: &PolicyBinding,
+        ) -> arkhe_kernel::AuthorizationDecision {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            arkhe_kernel::AuthorizationDecision::Allow {
+                authorization_ref: record.digest(),
+            }
+        }
+    }
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let (_, valid_pin) = load_verified_model_client_config(&repo_root.join("models/client.toml"))
+        .expect("baseline pin válido");
+    let valid_digest = valid_pin.weights_digest32().unwrap();
+
+    let make_req = |req_tag: &[u8]| ConstrainedPlanRequest {
+        intent: WorkIntent {
+            requested_by: "spiffe://arkhe.local/ns/runtime/sa/m2-int04".into(),
+            intent_type: WorkIntentType::Publish,
+            target: Digest32::blake3(b"int04-reject-target", req_tag),
+            parameters_digest: Digest32::blake3(b"int04-reject-params", req_tag),
+            context: vec![],
+            context_refs: vec![],
+            request_identity: RequestIdentity::new(req_tag),
+            claimed_created_at: 1_700_000_000,
+        },
+        task: Some(PlanningTask {
+            task_id: "task-int04-reject".into(),
+            nodes: vec!["propose".into()],
+            dependencies: vec![],
+            protected_nodes: BTreeSet::from(["propose".into()]),
+        }),
+        candidate_plan_json: None,
+        candidate_evidence_ref: None,
+        initial_facts: vec![],
+        evidence_refs: vec![],
+        policy: Some(PolicyBinding {
+            policy_id: "policy-int04-reject".into(),
+            policy_digest: Digest32::blake3(b"int04-policy", b"reject-case"),
+            version: 1,
+        }),
+    };
+
+    // Caso 1: pin "unpinned" / snapshot vazio
+    let mut unpinned_pin = valid_pin.clone();
+    unpinned_pin.id = "unpinned".into();
+    unpinned_pin.snapshot = String::new();
+
+    // Caso 2: alias mutável ("latest")
+    let mut mutable_alias_pin = valid_pin.clone();
+    mutable_alias_pin.model_version = "latest".into();
+
+    // Caso 3: digest divergente entre snapshot e weights_sha256
+    let mut mismatched_digest_pin = valid_pin.clone();
+    mismatched_digest_pin.snapshot = format!("sha256:{}", "a".repeat(64));
+
+    let gate_calls = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(WormGraph::new());
+
+    for (label, bad_pin, revoked) in [
+        ("unpinned", unpinned_pin, false),
+        ("mutable-alias", mutable_alias_pin, false),
+        ("digest-mismatch", mismatched_digest_pin, false),
+        ("revoked-in-registry", valid_pin.clone(), true),
+    ] {
+        let adapter = Arc::new(
+            PinnedModelProviderAdapter::with_unvalidated_pin(
+                DummyProvider {
+                    pin_id: bad_pin.id.clone(),
+                    digest: valid_digest,
+                },
+                bad_pin,
+            )
+            .with_revoked_in_registry(revoked),
+        );
+        let orchestrator = DeterministicCognitiveOrchestrator::with_authorizer(
+            CountingGate {
+                calls: Arc::clone(&gate_calls),
+            },
+            Arc::clone(&store),
+        )
+        .with_pinned_model_port(adapter);
+
+        let err = orchestrator
+            .plan_constrained(make_req(label.as_bytes()))
+            .await
+            .expect_err(&format!("caso '{label}' deve falhar fechado antes de M4"));
+        assert!(
+            matches!(err, CognitiveOrchestrationError::ModelPinRejected(_)),
+            "esperado ModelPinRejected para '{label}', obtido {err:?}"
+        );
+    }
+
+    // Caso 5: require_pinned_model = true sem provedor -> sem fallback implícito "sem modelo".
+    let no_model_orchestrator = DeterministicCognitiveOrchestrator::with_authorizer(
+        CountingGate {
+            calls: Arc::clone(&gate_calls),
+        },
+        Arc::clone(&store),
+    )
+    .with_require_pinned_model(true);
+    let err_missing = no_model_orchestrator
+        .plan_constrained(make_req(b"no-model-fallback"))
+        .await
+        .expect_err("fallback implícito sem modelo deve ser rejeitado fail-closed");
+    assert!(matches!(
+        err_missing,
+        CognitiveOrchestrationError::ModelPinRejected(_)
+    ));
+
+    // Parser estrito também rejeita TOML unpinned e alias mutável diretamente.
+    assert!(VerifiedModelPinConfig::parse_toml_str(
+        "id = \"unpinned\"\nsnapshot = \"\"\nweights_in_git = false\nmay_sign = false\nauthority = false\n"
+    )
+    .is_err());
+
+    assert_eq!(
+        gate_calls.load(Ordering::SeqCst),
+        0,
+        "ContainmentGate (M4) nunca pode ser invocado quando pinagem M3 falha"
+    );
+    assert_eq!(
+        store.mmr_len().await,
+        0,
+        "nenhuma evidência pode ser persistida quando pinagem M3 falha"
+    );
+}
+
+#[tokio::test]
+async fn test_m3_substrate_cannot_hold_keys_write_evidence_or_release_effects() {
+    use arkhe_agent::PlanningTask;
+    use arkhe_cognition_sdk::{
+        ComparableProposal, FinishReason, ModelFuture, ModelPinError, ModelProposal, ModelProvider,
+        ModelProviderError, ModelRequest, WeightPin,
+    };
+    use arkhe_runtime::cognition_orchestrator::{
+        load_verified_model_client_config, CognitiveOrchestrationEngine,
+        CognitiveOrchestrationError, ConstrainedPlanRequest, ContainmentAuthorizer,
+        DeterministicCognitiveOrchestrator, PinnedModelProviderAdapter,
+    };
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    struct StaticProvider {
+        pin_id: String,
+        digest: Digest32,
+    }
+
+    impl ModelProvider for StaticProvider {
+        fn model_family(&self) -> &str {
+            "arkhe-m3-boundary"
+        }
+
+        fn weight_pin(&self) -> WeightPin {
+            WeightPin::LocalDigest(self.digest)
+        }
+
+        fn propose<'a>(
+            &'a self,
+            request: &'a ModelRequest,
+        ) -> ModelFuture<'a, Result<ModelProposal, ModelProviderError>> {
+            let pin_id = self.pin_id.clone();
+            let digest = self.digest;
+            let req_digest = request.request_digest;
+            Box::pin(async move {
+                Ok(ModelProposal {
+                    model_family: "arkhe-m3-boundary".into(),
+                    model_id: pin_id,
+                    weight_pin: WeightPin::LocalDigest(digest),
+                    finish_reason: FinishReason::Stop,
+                    comparable: ComparableProposal {
+                        proposal_digest: req_digest,
+                        supports_proposal: true,
+                        action_class: "plan:proposal_only".into(),
+                    },
+                    confidence_bps: Some(9_000),
+                    unattested_remote_inference: false,
+                    output_payload: "{}".into(),
+                    worker_record: None,
+                })
+            })
+        }
+    }
+
+    struct CountingGate {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ContainmentAuthorizer for CountingGate {
+        fn authorize_cognition(
+            &self,
+            _intent: &WorkIntent,
+            record: &WorkerExecutionRecord,
+            _policy: &PolicyBinding,
+        ) -> arkhe_kernel::AuthorizationDecision {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            arkhe_kernel::AuthorizationDecision::Allow {
+                authorization_ref: record.digest(),
+            }
+        }
+    }
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let (_, valid_pin) = load_verified_model_client_config(&repo_root.join("models/client.toml"))
+        .expect("baseline pin válido");
+    let valid_digest = valid_pin.weights_digest32().unwrap();
+
+    // 1. Validação estática do contrato de pin rejeita qualquer flag de autoridade = true.
+    for (flag, mutator) in [
+        (
+            "holds_keys",
+            Box::new(|p: &mut arkhe_cognition_sdk::VerifiedModelPinConfig| p.holds_keys = true)
+                as Box<dyn Fn(&mut arkhe_cognition_sdk::VerifiedModelPinConfig)>,
+        ),
+        (
+            "writes_evidence",
+            Box::new(|p: &mut arkhe_cognition_sdk::VerifiedModelPinConfig| {
+                p.writes_evidence = true
+            }),
+        ),
+        (
+            "releases_effect",
+            Box::new(|p: &mut arkhe_cognition_sdk::VerifiedModelPinConfig| {
+                p.releases_effect = true
+            }),
+        ),
+    ] {
+        let mut bad_pin = valid_pin.clone();
+        mutator(&mut bad_pin);
+        assert_eq!(
+            bad_pin.validate().unwrap_err(),
+            ModelPinError::AuthorityBoundaryViolation { flag }
+        );
+    }
+
+    // 2. Validação em tempo de execução no orquestrador rejeita ANTES do ContainmentGate (M4).
+    let gate_calls = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(WormGraph::new());
+
+    for (label, holds_keys, writes_evidence, releases_effect) in [
+        ("holds-keys", true, false, false),
+        ("writes-evidence", false, true, false),
+        ("releases-effect", false, false, true),
+    ] {
+        let adapter = Arc::new(
+            PinnedModelProviderAdapter::new(
+                StaticProvider {
+                    pin_id: valid_pin.id.clone(),
+                    digest: valid_digest,
+                },
+                valid_pin.clone(),
+            )
+            .unwrap()
+            .with_authority_flags(holds_keys, writes_evidence, releases_effect),
+        );
+        let orchestrator = DeterministicCognitiveOrchestrator::with_authorizer(
+            CountingGate {
+                calls: Arc::clone(&gate_calls),
+            },
+            Arc::clone(&store),
+        )
+        .with_pinned_model_port(adapter);
+
+        let err = orchestrator
+            .plan_constrained(ConstrainedPlanRequest {
+                intent: WorkIntent {
+                    requested_by: "spiffe://arkhe.local/ns/runtime/sa/m2-int04".into(),
+                    intent_type: WorkIntentType::Publish,
+                    target: Digest32::blake3(b"int04-auth-target", label.as_bytes()),
+                    parameters_digest: Digest32::blake3(b"int04-auth-params", label.as_bytes()),
+                    context: vec![],
+                    context_refs: vec![],
+                    request_identity: RequestIdentity::new(label.as_bytes()),
+                    claimed_created_at: 1_700_000_000,
+                },
+                task: Some(PlanningTask {
+                    task_id: format!("task-int04-auth-{label}"),
+                    nodes: vec!["propose".into()],
+                    dependencies: vec![],
+                    protected_nodes: BTreeSet::from(["propose".into()]),
+                }),
+                candidate_plan_json: None,
+                candidate_evidence_ref: None,
+                initial_facts: vec![],
+                evidence_refs: vec![],
+                policy: Some(PolicyBinding {
+                    policy_id: format!("policy-int04-auth-{label}"),
+                    policy_digest: Digest32::blake3(b"int04-auth-policy", label.as_bytes()),
+                    version: 1,
+                }),
+            })
+            .await
+            .expect_err(&format!(
+                "violação de autoridade '{label}' deve falhar fechado"
+            ));
+
+        assert!(
+            matches!(err, CognitiveOrchestrationError::ModelAuthorityViolation(_)),
+            "esperado ModelAuthorityViolation para '{label}', obtido {err:?}"
+        );
+    }
+
+    assert_eq!(
+        gate_calls.load(Ordering::SeqCst),
+        0,
+        "ContainmentGate (M4) nunca pode ser invocado quando M3 tenta deter chaves, gravar evidências ou liberar efeitos"
+    );
+    assert_eq!(
+        store.mmr_len().await,
+        0,
+        "substrato M3 não pode provocar escrita de evidências ao violar barreira de não-autoridade"
+    );
+}

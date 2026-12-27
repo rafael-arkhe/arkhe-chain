@@ -6,8 +6,15 @@
 pub mod genomic_eval;
 pub mod invariant;
 pub mod model_provider;
+pub use arkhe_core::belief_state::{
+    verify_belief_state_snapshot_json, BeliefConflictRecord, BeliefKind, BeliefRecord,
+    BeliefStateError, BeliefStateSnapshot, BELIEF_STATE_SCHEMA_VERSION, BELIEF_UNCERTAINTY_MAX_BPS,
+};
 pub use arkhe_core::evidence::EvidenceEnvelope;
 pub use arkhe_core::{CanonicalEncode, Digest32};
+pub mod belief_state {
+    pub use arkhe_core::belief_state::*;
+}
 pub use genomic_eval::{
     count_tandem_repeats, cpg_oe_bps, evaluate_genomic_bridge_json,
     evaluate_genomic_bridge_json_with_policy, evaluate_genomic_candidate, format_bps_decimal,
@@ -31,10 +38,11 @@ pub use invariant::{
     COMPILED_AGI_PARAMS_DIGEST_HEX,
 };
 pub use model_provider::{
-    ComparableProposal, ConsensusPolicy, ConsensusReviewRouter, FinishReason, ModelFuture,
-    ModelProposal, ModelProvider, ModelProviderError, ModelRequest, WeightPin,
+    is_forbidden_mutable_alias, ComparableProposal, ConsensusPolicy, ConsensusReviewRouter,
+    FinishReason, ModelClientConfig, ModelFuture, ModelPinError, ModelProposal, ModelProvider,
+    ModelProviderError, ModelRequest, PinnedInferencePort, VerifiedModelPinConfig, WeightPin,
     CONSENSUS_ROUTER_HOLDS_KEYS, CONSENSUS_ROUTER_RELEASES_EFFECT,
-    CONSENSUS_ROUTER_WRITES_EVIDENCE,
+    CONSENSUS_ROUTER_WRITES_EVIDENCE, FORBIDDEN_MUTABLE_MODEL_ALIASES,
 };
 pub mod output_proof {
     pub use arkhe_core::output_proof::*;

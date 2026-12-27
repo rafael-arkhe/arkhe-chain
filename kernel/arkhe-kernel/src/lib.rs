@@ -50,7 +50,8 @@ pub use attestation::{
 pub use constitutional::{
     default_constitutional_enforcer, evaluate_phi_c_boundary, phi_c_verdict_to_outcome,
     AntiExpansionVerifier, Camada0ConstitutionAnchor, ConfinementVerifier,
-    ConstitutionalTransitionCheck, EpistemicEconomicVerifier, GovernanceGateVerifier,
+    ConstitutionalEnforcementMode, ConstitutionalTransitionCheck, EpistemicEconomicVerifier,
+    GovernanceGateVerifier,
     NonPredatoryCheckResult, NonPredatoryViolation, PhiCBoundaryEvaluator, PhiCBoundaryVerdict,
     TcbEpistemicVerifier, CAMADA0_CONSTITUTION_PATH, CAMADA0_CONSTITUTION_POLICY_ID,
     CAMADA0_CONSTITUTION_SCHEMA, CAMADA0_CONSTITUTION_V1_JSON, CONSTITUTION_EFFECT_SIGNAL_PREFIX,
@@ -1019,9 +1020,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     }
 
     /// Exporta um [`PhotonicH5BundleV1`] canônico (`arkhe-photonic-h5-bundle/v1`) assinado com
-    /// Ed25519 para verificação independente pelo verificador externo canônico em Rust
-    /// (`verification/crates/photonic-h5-verifier`) e pelo verificador standalone em Python
-    /// (`scripts/verify_photonic_receipt_v1_h5.py`).
+    /// Ed25519 para verificação independente pelo verificador externo TCB
+    /// `verification/crates/photonic-h5-verifier`.
     pub fn export_photonic_h5_bundle(
         &self,
         act: &OpticalCandidateAct,
@@ -1153,19 +1153,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         let sig = signer.sign(&canonical_bytes);
         bundle.signature_hex = hex::encode(sig.to_bytes());
         Ok(bundle)
-    }
-
-    /// Avalia e efetiva um [`OpticalCandidateAct`] passando pelo `ActionGate` (`ContainmentGate`),
-    /// `SafetyPlane`, `Ring 6` e [`PhotonicFinalitySink`], emitindo `ExecutionHandle` `SINGLE_USE`
-    /// e [`FinalityReceipt`].
-    pub async fn authorize_photonic_act(
-        &self,
-        act: &OpticalCandidateAct,
-        envelope: &PhotonicPolicyEnvelope,
-        telemetry: Option<&OpticalTelemetry>,
-    ) -> Result<PhotonicExecutionOutcome, PhotonicFinalityError> {
-        self.authorize_photonic_act_inner(act, envelope, telemetry, None)
-            .await
     }
 
     /// Valida de forma fail-closed a política fotônica assinada (`SignedPolicyBundle::verify_at`),

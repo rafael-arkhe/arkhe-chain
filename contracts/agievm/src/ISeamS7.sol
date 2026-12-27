@@ -8,6 +8,8 @@ pragma solidity 0.8.28;
 interface ISeamS7 {
     /// @notice Concessão canônica de autoridade L8/L9 no Seam S7 vinculada ao protocolo
     ///         de refutação pré-registrado (`preregRefutationHash != bytes32(0)`).
+    /// @dev `expiresAt` exige TTL finito estritamente no futuro (`expiresAt > block.timestamp`);
+    ///      `expiresAt == 0` é inválido (sem sentinela de token perpétuo) e falha fechado.
     struct AuthorityGrant {
         bytes32 proposalHash;
         bytes32 modelId;

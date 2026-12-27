@@ -11,7 +11,23 @@ import { protocol, experimentContractVersion, agiEvalProtocolVersion, cognitiveR
 import { evaluateWorker } from './evaluation-worker.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
 const boot=randomUUID(),now=()=>new Date().toISOString(),secret=()=>randomBytes(32).toString('hex');
-const evaluator=()=>hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()});
+/**
+ * Registro congelado por processo da identidade composta do avaliador
+ * (`core` + `worker`), preservando o digest SHA-256 canônico em `evaluator()`.
+ */
+let cachedEvaluatorRecord=null;
+export function evaluatorRecord() {
+  if(!cachedEvaluatorRecord) {
+    const core=evaluatorIdentity();
+    cachedEvaluatorRecord=Object.freeze({
+      digest:hash({core,worker:evaluateWorker.toString()}),
+      core,
+      scope:'process-singleton',
+    });
+  }
+  return cachedEvaluatorRecord;
+}
+const evaluator=()=>evaluatorRecord().digest;
 const legacyHash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const owner=user=>demand(user.role==='owner',403,'A avaliação exige credencial de governança.');
 function localizeFailure(failure,state) {
@@ -52,12 +68,13 @@ function aggregateComputeAccounting(entries) {
     wallTimeMs:normalized.reduce((acc,item)=>acc+item.wallTimeMs,0),
   });
 }
-export function evaluationOverview(user) {
+export function evaluationOverview(user,resolveEvaluator=evaluator) {
   owner(user);evaluationTables();
+  const currentEvaluator=resolveEvaluator();
   const studies=db().prepare('SELECT value FROM evaluation_studies ORDER BY rowid DESC LIMIT 30').all().map(row=>{
     const study=JSON.parse(row.value);if(study.state==='measuring'&&study.boot!==boot){study.state='interrupted';saveStudy(study);}
     const failure=localizeFailure(study.failure,study.state),progress=localizeProgress(study.progress);
-    return {...study,...(failure!==undefined?{failure}:{}),...(progress!==undefined?{progress}:{}),canonicalState:mapIntraStateToTaskState(study.state),globalAgiValidated:false,compatible:study.evaluator===evaluator()};
+    return {...study,...(failure!==undefined?{failure}:{}),...(progress!==undefined?{progress}:{}),canonicalState:mapIntraStateToTaskState(study.state),globalAgiValidated:false,compatible:study.evaluator===currentEvaluator};
   });
   const cycles=db().prepare('SELECT value FROM evaluation_cycles ORDER BY rowid DESC LIMIT 100').all().map(row=>{
     const cycle=JSON.parse(row.value);if(cycle.state==='measuring'&&cycle.boot!==boot){cycle.state='interrupted';saveCycle(cycle);}

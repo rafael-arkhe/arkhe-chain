@@ -1104,6 +1104,142 @@ impl Reranker for CalibratedScoreReranker {
     }
 }
 
+struct StrictJsonKeyChecker<'a> {
+    duplicate_key: &'a mut Option<String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for StrictJsonKeyChecker<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictJsonKeyChecker<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("valor JSON válido sem chaves duplicadas")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _value: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _value: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _value: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_byte_buf<E>(self, _value: Vec<u8>) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(StrictJsonKeyChecker {
+                duplicate_key: self.duplicate_key,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                *self.duplicate_key = Some(key);
+                return Err(serde::de::Error::custom("chave JSON duplicada"));
+            }
+            map.next_value_seed(StrictJsonKeyChecker {
+                duplicate_key: self.duplicate_key,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Desserializa um slice JSON de forma estrita, rejeitando chaves duplicadas
+/// em qualquer nível de aninhamento antes da desserialização tipada.
+pub fn from_strict_json_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T, String> {
+    let mut duplicate_key: Option<String> = None;
+    let mut deserializer = serde_json::Deserializer::from_slice(slice);
+
+    let scan_result = serde::de::DeserializeSeed::deserialize(
+        StrictJsonKeyChecker {
+            duplicate_key: &mut duplicate_key,
+        },
+        &mut deserializer,
+    );
+
+    if let Some(key) = duplicate_key {
+        return Err(format!("chave JSON duplicada: {key}"));
+    }
+    scan_result.map_err(|e| e.to_string())?;
+    deserializer.end().map_err(|e| e.to_string())?;
+
+    serde_json::from_slice(slice).map_err(|e| e.to_string())
+}
+
+/// Desserializa uma string JSON de forma estrita, rejeitando chaves duplicadas
+/// em qualquer nível de aninhamento antes da desserialização tipada.
+pub fn from_strict_json_str<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    from_strict_json_slice(raw.as_bytes())
+}
+
 /// Documento enviado ao serviço HTTP de cross-encoder para reordenação.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1614,7 +1750,7 @@ fn post_http_json_with_pool(
         return Err(format!("cross-encoder retornou HTTP {status_code}"));
     }
 
-    serde_json::from_slice(&response_body)
+    from_strict_json_slice(&response_body)
         .map_err(|e| format!("JSON inválido retornado pelo cross-encoder: {e}"))
 }
 

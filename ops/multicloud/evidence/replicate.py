@@ -38,7 +38,13 @@ def sha(data):
 
 
 def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode()
 
 
 def load_manifest(raw, public_key, tenant, stream):
@@ -264,6 +270,14 @@ def replicate(
     return {"receipt": receipt_key, "manifest_sha256": digest, "objects_copied": copied}
 
 
+def load_verifier_config(config_path):
+    path = Path(config_path)
+    command = strict_json_loads(path.read_bytes(), source=str(path))
+    if not isinstance(command, list) or not command or not all(isinstance(s, str) for s in command):
+        raise ValueError("verifier configuration must be an argv array")
+    return command
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bucket", required=True)
@@ -281,9 +295,7 @@ def main():
         help="Trusted local JSON argv; directory appended as last argument",
     )
     args = parser.parse_args()
-    command = strict_json_loads(args.verifier_config.read_bytes(), source=str(args.verifier_config))
-    if not isinstance(command, list) or not command or not all(isinstance(s, str) for s in command):
-        raise ValueError("verifier configuration must be an argv array")
+    command = load_verifier_config(args.verifier_config)
 
     def verify(root, _manifest):
         subprocess.run([*command, str(root)], check=True, timeout=300, stdin=subprocess.DEVNULL)
@@ -299,7 +311,8 @@ def main():
                 args.stream,
                 verify,
                 args.previous_receipt,
-            )
+            ),
+            allow_nan=False,
         )
     )
 

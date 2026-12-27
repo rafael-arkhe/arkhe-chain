@@ -1,0 +1,24 @@
+{
+  "schema": "arkhe-gpu-eval-manifest/v1",
+  "authority": false,
+  "run_profile": "rented-gpu-validation",
+  "model_pin_ref": "models/pins/verified-baseline.toml",
+  "expected_weights_sha256": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+  "min_gpu_vram_mb": 8192,
+  "budget": {
+    "max_tokens": 1024,
+    "output_cap": 128,
+    "max_wall_clock_seconds": 300,
+    "max_tool_calls": 0
+  },
+  "seed": 42,
+  "temperature": 0.0,
+  "benchmarks": [
+    "cognition/benchmarks/v2/suite.jsonl"
+  ],
+  "epistemic_limits": {
+    "capability_demonstrated": false,
+    "agi_established": false,
+    "requires_independent_external_review": true
+  }
+}

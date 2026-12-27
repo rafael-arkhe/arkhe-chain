@@ -1,4 +1,5 @@
 pub mod agi_params_digest;
+pub mod belief_state;
 pub mod custody;
 pub mod decision;
 pub mod digest;
@@ -19,8 +20,19 @@ pub mod work;
 pub mod worker;
 pub mod workload_identity;
 
+pub use belief_state::{
+    verify_belief_state_snapshot_json, BeliefConflictRecord, BeliefKind, BeliefRecord,
+    BeliefStateError, BeliefStateSnapshot, BELIEF_STATE_SCHEMA_VERSION, BELIEF_UNCERTAINTY_MAX_BPS,
+};
 pub use digest::Digest32;
-pub use egress::{is_loopback_ip, is_metadata_hostname, validate_outbound_ip, SafeEgressResolver};
+#[cfg(feature = "egress")]
+pub use egress::{
+    build_hardened_http_client, build_hardened_http_client_with_root_ca,
+    hardened_http_client_builder, validate_rpc_or_http_endpoint,
+};
+pub use egress::{
+    is_loopback_ip, is_metadata_hostname, validate_outbound_ip, EgressError, SafeEgressResolver,
+};
 pub use error::CoreCompatError;
 pub use photonic::{
     ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, HandleSemantics, OpticalActType,

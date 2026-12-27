@@ -2,14 +2,24 @@
 
 import datetime
 import hashlib
-import json
 import math
 import os
 import re
+import sys
 import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = str(ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+_MULTICLOUD_SCRIPTS_DIR = str(ROOT / "ops" / "multicloud" / "scripts")
+if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
+
+from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
+from strict_io import StrictParseError, strict_json_load_object  # noqa: E402
+
 CANONICAL_REPO_NAME = "rafael-arkhe/arkhe-chain"
 REGISTRY_REL_PATH = "architecture-registry.toml"
 PREFLIGHT_VERSION_RE = re.compile(r"Arkhe Preflight v(\d+)")
@@ -52,7 +62,16 @@ REQUIRED_SLO_SERVICES = (
     "arkhe-intra",
     "arkhe-custody",
     "arkhe_serving_gateway",
+    "aaca-evidence-api",
 )
+OPENAPI_SPEC_TO_SLO_SERVICE = {
+    "apps/arkhe-ask/openapi.json": "arkhe-ask",
+    "apps/arkhe-custody/openapi.json": "arkhe-custody",
+    "orchestration/arkhe-runtime/openapi.json": "arkhe-runtime",
+    "orchestration/arkhe-runtime/config/solana-swap-openapi.json": "solana-swap-gateway",
+    "integrations/arkhe-python-runtime/openapi.json": "arkhe_serving_gateway",
+    "schemas/aaca/aaca-evidence-api.openapi.v1.json": "aaca-evidence-api",
+}
 REQUIRED_SLO_PROFILES = ("smoke", "load", "stress")
 STRICT_AUTH_SLO_PROFILES = ("load", "stress")
 SLO_HEALTH_ROUTE_RE = re.compile(r"(?:^|[/_-])(?:healthz?|readyz?)(?:[/_-]|$)", re.IGNORECASE)
@@ -64,6 +83,85 @@ REQUIRED_CONNECTOR_SLA_FIELDS = (
     "rpo_seconds",
     "rto_seconds",
     "max_retries",
+)
+CONNECTOR_BLUEPRINT_ROOT_KEYS = frozenset(
+    {
+        "contract",
+        "schema_version",
+        "required_connectors",
+        "schema",
+        "connectors",
+    }
+)
+CONNECTOR_BLUEPRINTS_SCHEMA_ALLOWED_KEYS = frozenset(
+    {
+        "required_connector_fields",
+        "required_sla_fields",
+    }
+)
+CONNECTOR_ENTRY_ALLOWED_KEYS = frozenset(
+    {
+        "diagram_ref",
+        "sla",
+        "multi_endpoint_failover",
+        "fail_closed_modes",
+        "integration_test_refs",
+    }
+)
+CONNECTOR_SLA_ALLOWED_KEYS = frozenset(REQUIRED_CONNECTOR_SLA_FIELDS)
+CONNECTOR_FAILOVER_ALLOWED_KEYS = frozenset({"supported", "status", "config_field"})
+SLO_BUDGETS_ROOT_KEYS = frozenset(
+    {
+        "contract",
+        "schema_version",
+        "source_blueprints",
+        "connectors",
+        "services",
+        "profiles",
+    }
+)
+SLO_CONNECTOR_ALLOWED_KEYS = frozenset({"p95_ms", "p99_ms", "timeout_ms", "max_error_rate"})
+SLO_SERVICE_ALLOWED_KEYS = frozenset(
+    {
+        "blueprint_ref",
+        "default_base_url",
+        "p95_ms",
+        "p99_ms",
+        "timeout_ms",
+        "max_error_rate",
+        "routes",
+    }
+)
+SLO_BUDGET_ROUTE_ALLOWED_KEYS = frozenset(
+    {
+        "name",
+        "method",
+        "path",
+        "expected_status",
+        "requires_auth",
+        "auth_mode",
+        "origin_header",
+        "requires_signed_body",
+        "body_env",
+        "headers",
+        "body",
+        "body_schema_example",
+    }
+)
+SLO_BUDGET_PROFILE_ALLOWED_KEYS = frozenset(
+    {
+        "vus",
+        "duration",
+        "stages",
+        "sleep_s",
+        "fail_on_missing_auth",
+    }
+)
+SLO_BUDGET_PROFILE_STAGE_ALLOWED_KEYS = frozenset(
+    {
+        "duration",
+        "target",
+    }
 )
 CONNECTOR_MAX_TIMEOUT_MS = {
     "agievm": 5000,
@@ -479,6 +577,13 @@ def _section_has_mermaid_or_ascii_diagram(markdown_text, anchor):
     return True, False
 
 
+def _check_unknown_keys(mapping, allowed_keys, prefix, errors):
+    """Append a fail-closed error if mapping contains any key outside allowed_keys."""
+    unknown = sorted(set(mapping.keys()) - allowed_keys)
+    if unknown:
+        errors.append(f"{prefix}: unknown keys not allowed by closed schema: {', '.join(unknown)}")
+
+
 def check_connector_blueprints(root=ROOT, catalog_path=None):
     """Fail closed if docs/architecture/connectors-blueprints.json is missing, incomplete, or stale."""
     errors = []
@@ -502,12 +607,26 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
         ]
 
     try:
-        catalog = json.loads(resolved_catalog.read_text(encoding="utf-8"))
-    except Exception as exc:
+        catalog = strict_json_load_object(resolved_catalog)
+    except (OSError, StrictParseError) as exc:
         return [f"connector_blueprints: invalid JSON in {resolved_catalog}: {exc}"]
 
-    if not isinstance(catalog, dict):
-        return ["connector_blueprints: catalog root must be a JSON object"]
+    _check_unknown_keys(
+        catalog,
+        CONNECTOR_BLUEPRINT_ROOT_KEYS,
+        "connector_blueprints",
+        errors,
+    )
+    if "schema" in catalog:
+        if isinstance(catalog["schema"], dict):
+            _check_unknown_keys(
+                catalog["schema"],
+                CONNECTOR_BLUEPRINTS_SCHEMA_ALLOWED_KEYS,
+                "connector_blueprints.schema",
+                errors,
+            )
+        else:
+            errors.append("connector_blueprints: 'schema' must be a JSON object")
 
     if catalog.get("contract") != CONNECTOR_BLUEPRINTS_CONTRACT:
         errors.append(
@@ -539,6 +658,13 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
         if not isinstance(entry, dict):
             errors.append(f"{prefix}: connector entry must be a JSON object")
             continue
+
+        _check_unknown_keys(
+            entry,
+            CONNECTOR_ENTRY_ALLOWED_KEYS,
+            prefix,
+            errors,
+        )
 
         # 1. diagram_ref: <relative-markdown-file>#<section-anchor> with Mermaid/ASCII diagram.
         diagram_ref = entry.get("diagram_ref")
@@ -582,6 +708,12 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
         if not isinstance(sla, dict):
             errors.append(f"{prefix}: missing or invalid 'sla' object")
         else:
+            _check_unknown_keys(
+                sla,
+                CONNECTOR_SLA_ALLOWED_KEYS,
+                f"{prefix}.sla",
+                errors,
+            )
             sla_values = {}
             for field in REQUIRED_CONNECTOR_SLA_FIELDS:
                 val = sla.get(field)
@@ -628,11 +760,17 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
                     f"{prefix}: sla.timeout_ms ({sla_values['timeout_ms']}) exceeds canonical ceiling {max_timeout_ms}"
                 )
 
+        failover = entry.get("multi_endpoint_failover")
         if name == "juno":
-            failover = entry.get("multi_endpoint_failover")
             if not isinstance(failover, dict):
                 errors.append(f"{prefix}: missing or invalid 'multi_endpoint_failover' object")
             else:
+                _check_unknown_keys(
+                    failover,
+                    CONNECTOR_FAILOVER_ALLOWED_KEYS,
+                    f"{prefix}.multi_endpoint_failover",
+                    errors,
+                )
                 if failover.get("supported") is not True:
                     errors.append(
                         f"{prefix}: multi_endpoint_failover.supported must be true, "
@@ -650,6 +788,16 @@ def check_connector_blueprints(root=ROOT, catalog_path=None):
                         f"{prefix}: multi_endpoint_failover.config_field must be a non-empty string, "
                         f"got {config_field!r}"
                     )
+        elif failover is not None:
+            if not isinstance(failover, dict):
+                errors.append(f"{prefix}: invalid 'multi_endpoint_failover' object")
+            else:
+                _check_unknown_keys(
+                    failover,
+                    CONNECTOR_FAILOVER_ALLOWED_KEYS,
+                    f"{prefix}.multi_endpoint_failover",
+                    errors,
+                )
 
         # 3. fail_closed_modes: non-empty list of verifiable error/rejection codes.
         modes = entry.get("fail_closed_modes")
@@ -951,7 +1099,7 @@ def check_migration_manifest(root, ignored_roots=None, waivers=None):
         arch_path = root / "config/architecture.json"
         if arch_path.is_file():
             try:
-                arch_data = json.loads(arch_path.read_text(encoding="utf-8"))
+                arch_data = strict_json_load_object(arch_path)
                 waivers, waiver_errors = parse_boundary_waivers(arch_data)
                 errors.extend(waiver_errors)
             except Exception:
@@ -962,7 +1110,7 @@ def check_migration_manifest(root, ignored_roots=None, waivers=None):
     if not manifest_path.is_file():
         return ["missing unified migration manifest: config/migrations.lock.json"], 0
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = strict_json_load_object(manifest_path)
     except Exception as error:
         return ["invalid config/migrations.lock.json: " + str(error)], 0
     if (
@@ -1030,7 +1178,7 @@ def check_preflight_verifier(root):
         errors.append("missing canonical preflight manifest: verification/preflight/version.json")
         return errors
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = strict_json_load_object(manifest_path)
     except Exception as error:
         errors.append("invalid verification/preflight/version.json: " + str(error))
         return errors
@@ -1075,7 +1223,7 @@ def check_preflight_verifier(root):
         errors.append("missing apps/preflight/metadata.json")
     else:
         try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata = strict_json_load_object(metadata_path)
             verify_version_label(
                 "apps/preflight/metadata.json", str(metadata.get("name", "")), "name"
             )
@@ -1095,7 +1243,7 @@ def check_preflight_verifier(root):
         errors.append("missing packages/i18n-pt-br/catalogs/preflight.pt-br.json")
     else:
         try:
-            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            catalog = strict_json_load_object(catalog_path)
             verify_version_label(
                 "packages/i18n-pt-br/catalogs/preflight.pt-br.json",
                 str(catalog.get("meta.title", "")),
@@ -1257,14 +1405,16 @@ def _extract_makefile_target_recipe(makefile_text, target_name):
     return recipe_lines
 
 
-def check_slo_budgets_parity(
+def validate_slo_budgets_parity(
     root=ROOT,
     budgets_path=None,
     blueprints_path=None,
     k6_script_path=None,
     makefile_path=None,
+    openapi_specs=None,
+    spec_to_service=None,
 ):
-    """Fail closed if scripts/load/slo-budgets.json is missing or more permissive than connectors-blueprints.json."""
+    """Fail closed if scripts/load/slo-budgets.json is missing, permissive, or breaks 1:1 OpenAPI gateway parity."""
     errors = []
     root_resolved = Path(root).resolve()
     resolved_budgets = (
@@ -1286,13 +1436,17 @@ def check_slo_budgets_parity(
         ]
 
     try:
-        budgets = json.loads(resolved_budgets.read_text(encoding="utf-8"))
-        blueprints = json.loads(resolved_blueprints.read_text(encoding="utf-8"))
-    except Exception as exc:
+        budgets = strict_json_load_object(resolved_budgets)
+        blueprints = strict_json_load_object(resolved_blueprints)
+    except (OSError, StrictParseError) as exc:
         return [f"slo_budgets: invalid JSON: {exc}"]
 
-    if not isinstance(budgets, dict):
-        return ["slo_budgets: root must be a JSON object"]
+    _check_unknown_keys(
+        budgets,
+        SLO_BUDGETS_ROOT_KEYS,
+        "slo_budgets",
+        errors,
+    )
     if budgets.get("contract") != SLO_BUDGETS_CONTRACT:
         errors.append(
             f"slo_budgets: contract must be {SLO_BUDGETS_CONTRACT!r}, got {budgets.get('contract')!r}"
@@ -1313,6 +1467,22 @@ def check_slo_budgets_parity(
     if not isinstance(slo_connectors, dict):
         errors.append("slo_budgets: missing 'connectors' object")
         slo_connectors = {}
+    else:
+        _check_unknown_keys(
+            slo_connectors,
+            frozenset(bp_connectors.keys()),
+            "slo_budgets.connectors",
+            errors,
+        )
+        for conn_name in sorted(slo_connectors.keys()):
+            slo_entry = slo_connectors[conn_name]
+            if isinstance(slo_entry, dict):
+                _check_unknown_keys(
+                    slo_entry,
+                    SLO_CONNECTOR_ALLOWED_KEYS,
+                    f"slo_budgets[connectors.{conn_name}]",
+                    errors,
+                )
 
     for conn_name, bp_entry in bp_connectors.items():
         bp_sla = bp_entry.get("sla", {}) if isinstance(bp_entry, dict) else {}
@@ -1384,6 +1554,83 @@ def check_slo_budgets_parity(
     if not isinstance(services, dict):
         errors.append("slo_budgets: missing 'services' object")
         services = {}
+    else:
+        for svc_name in sorted(services.keys()):
+            svc_cfg = services[svc_name]
+            if not isinstance(svc_cfg, dict):
+                continue
+            _check_unknown_keys(
+                svc_cfg,
+                SLO_SERVICE_ALLOWED_KEYS,
+                f"slo_budgets[services.{svc_name}]",
+                errors,
+            )
+            svc_routes = svc_cfg.get("routes")
+            if isinstance(svc_routes, list):
+                for idx, route in enumerate(svc_routes):
+                    if isinstance(route, dict):
+                        _check_unknown_keys(
+                            route,
+                            SLO_BUDGET_ROUTE_ALLOWED_KEYS,
+                            f"slo_budgets[services.{svc_name}.routes[{idx}]]",
+                            errors,
+                        )
+
+    # Structural 1:1 parity guard: every gateway spec in DEFAULT_OPENAPI_SPECS must map
+    # uniquely to a budgeted service in scripts/load/slo-budgets.json.
+    effective_openapi_specs = (
+        DEFAULT_OPENAPI_SPECS if openapi_specs is None else tuple(openapi_specs)
+    )
+    effective_spec_to_service = (
+        OPENAPI_SPEC_TO_SLO_SERVICE if spec_to_service is None else spec_to_service
+    )
+    if not isinstance(effective_spec_to_service, dict):
+        errors.append("slo_budgets[openapi_parity]: OPENAPI_SPEC_TO_SLO_SERVICE must be a mapping")
+        normalized_mapping = {}
+    else:
+        normalized_mapping = {
+            Path(str(spec_path)).as_posix(): svc_name
+            for spec_path, svc_name in effective_spec_to_service.items()
+        }
+
+    normalized_specs = set()
+    seen_mapped_services = {}
+    for raw_spec in effective_openapi_specs:
+        norm_spec = Path(str(raw_spec)).as_posix()
+        normalized_specs.add(norm_spec)
+        if norm_spec not in normalized_mapping:
+            errors.append(
+                f"slo_budgets[openapi_parity]: OpenAPI spec '{norm_spec}' in DEFAULT_OPENAPI_SPECS "
+                "has no canonical service mapping in OPENAPI_SPEC_TO_SLO_SERVICE"
+            )
+            continue
+        mapped_service = normalized_mapping[norm_spec]
+        if not isinstance(mapped_service, str) or not mapped_service.strip():
+            errors.append(
+                f"slo_budgets[openapi_parity]: OpenAPI spec '{norm_spec}' maps to invalid "
+                f"service name {mapped_service!r}"
+            )
+            continue
+        mapped_service = mapped_service.strip()
+        if mapped_service in seen_mapped_services:
+            errors.append(
+                f"slo_budgets[openapi_parity]: duplicate 1:1 mapping for service "
+                f"'{mapped_service}' from '{seen_mapped_services[mapped_service]}' and '{norm_spec}'"
+            )
+        else:
+            seen_mapped_services[mapped_service] = norm_spec
+        if not isinstance(services.get(mapped_service), dict):
+            errors.append(
+                f"slo_budgets[openapi_parity]: OpenAPI spec '{norm_spec}' maps to service "
+                f"'{mapped_service}', which is missing from {SLO_BUDGETS_REL_PATH}"
+            )
+
+    for stale_spec in sorted(set(normalized_mapping.keys()) - normalized_specs):
+        errors.append(
+            f"slo_budgets[openapi_parity]: stale mapping '{stale_spec}' in "
+            "OPENAPI_SPEC_TO_SLO_SERVICE is not present in DEFAULT_OPENAPI_SPECS"
+        )
+
     for svc_name in REQUIRED_SLO_SERVICES:
         svc = services.get(svc_name)
         if not isinstance(svc, dict):
@@ -1459,6 +1706,31 @@ def check_slo_budgets_parity(
     if not isinstance(profiles, dict):
         errors.append("slo_budgets: missing 'profiles' object")
     else:
+        _check_unknown_keys(
+            profiles,
+            frozenset(REQUIRED_SLO_PROFILES),
+            "slo_budgets.profiles",
+            errors,
+        )
+        for profile_name, profile_cfg in profiles.items():
+            if not isinstance(profile_cfg, dict):
+                continue
+            _check_unknown_keys(
+                profile_cfg,
+                SLO_BUDGET_PROFILE_ALLOWED_KEYS,
+                f"slo_budgets[profiles.{profile_name}]",
+                errors,
+            )
+            stages = profile_cfg.get("stages")
+            if isinstance(stages, list):
+                for idx, stage in enumerate(stages):
+                    if isinstance(stage, dict):
+                        _check_unknown_keys(
+                            stage,
+                            SLO_BUDGET_PROFILE_STAGE_ALLOWED_KEYS,
+                            f"slo_budgets[profiles.{profile_name}.stages[{idx}]]",
+                            errors,
+                        )
         for profile in REQUIRED_SLO_PROFILES:
             profile_cfg = profiles.get(profile)
             if not isinstance(profile_cfg, dict):
@@ -1511,6 +1783,27 @@ def check_slo_budgets_parity(
             )
 
     return errors
+
+
+def check_slo_budgets_parity(
+    root=ROOT,
+    budgets_path=None,
+    blueprints_path=None,
+    k6_script_path=None,
+    makefile_path=None,
+    openapi_specs=None,
+    spec_to_service=None,
+):
+    """Backwards-compatible entry point delegating to validate_slo_budgets_parity."""
+    return validate_slo_budgets_parity(
+        root=root,
+        budgets_path=budgets_path,
+        blueprints_path=blueprints_path,
+        k6_script_path=k6_script_path,
+        makefile_path=makefile_path,
+        openapi_specs=openapi_specs,
+        spec_to_service=spec_to_service,
+    )
 
 
 def _path_within_any(rel_path, prefixes):
@@ -1606,7 +1899,7 @@ def check_rust_members_against_registry(
         if not arch_path.is_file():
             return ["missing config/architecture.json"]
         try:
-            architecture = json.loads(arch_path.read_text(encoding="utf-8"))
+            architecture = strict_json_load_object(arch_path)
         except Exception as exc:
             return [f"invalid config/architecture.json: {exc}"]
 
@@ -1715,7 +2008,7 @@ def check_pure_verifier_dependencies(manifest, forbid_dependencies):
 
 
 def main():
-    architecture = json.loads((ROOT / "config/architecture.json").read_text())
+    architecture = strict_json_load_object(ROOT / "config/architecture.json")
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     errors = []
     waivers, waiver_errors = parse_boundary_waivers(architecture)
@@ -1881,12 +2174,32 @@ def main():
             check(
                 not crossed, member + " crosses " + wall["id"] + ": " + ", ".join(sorted(crossed))
             )
-    client = architecture["unpinned_client"]
+    check(
+        not (ROOT / "models/pins/unpinned.toml").exists(),
+        "models/pins/unpinned.toml must remain removed (INT-04)",
+    )
+    client = architecture["verified_model_pin"]
     pin = tomllib.loads((ROOT / client["path"]).read_text())
-    for key in ["id", "snapshot", "weights_in_git", "may_sign", "authority"]:
-        check(pin.get(key) == client[key], "unpinned client drifted: " + key)
+    for key in [
+        "id",
+        "model_version",
+        "checkpoint_id",
+        "weights_in_git",
+        "may_sign",
+        "authority",
+        "holds_keys",
+        "writes_evidence",
+        "releases_effect",
+    ]:
+        check(pin.get(key) == client[key], "verified model pin drifted: " + key)
+    check(
+        bool(str(pin.get("snapshot", "")).strip())
+        and len(str(pin.get("weights_sha256", ""))) == 64
+        and len(str(pin.get("tokenizer_digest", ""))) == 64,
+        "verified model pin missing cryptographic snapshot/digests",
+    )
     task_spec = architecture["eval_task"]
-    task = json.loads((ROOT / task_spec["path"]).read_text())
+    task = strict_json_load_object(ROOT / task_spec["path"])
     check(
         task.get("id") == task_spec["id"]
         and task.get("frozen") is task_spec["frozen"]
@@ -2148,7 +2461,7 @@ def main():
     )
     node_names = []
     for path in architecture["node_packages"]:
-        node_names.append(json.loads((ROOT / path / "package.json").read_text())["name"])
+        node_names.append(strict_json_load_object(ROOT / path / "package.json")["name"])
     check(len(node_names) == len(set(node_names)), "duplicate active Node package names")
     for path in ["Cargo.lock", "pnpm-lock.yaml", "rust-toolchain.toml", "pnpm-workspace.yaml"]:
         check((ROOT / path).is_file(), "missing root authority " + path)

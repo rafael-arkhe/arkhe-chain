@@ -38,6 +38,8 @@ DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
 AUTHORITY_TOKEN_STAGE_INSUFFICIENT_CODE = "authority_token_stage_insufficient"
 AUTHORITY_TOKEN_C2_MISMATCH_CODE = "authority_token_c2_mismatch"
 AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE = "authority_token_cascade_sla_digest_missing"
+AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISSING_CODE = "authority_token_asi3_rsi_digest_missing"
+AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISMATCH_CODE = "authority_token_asi3_rsi_digest_mismatch"
 
 _DITL_APPROVAL_ALLOWED_FIELDS: frozenset[str] = frozenset(
     {
@@ -164,6 +166,29 @@ def _require_cascade_sla_digest(
         raise AuthorityTokenError(
             f"authority_token_invalid_transition_binding: cascade_revocation_sla_digest deve ser "
             f"digest SHA-256 hex não-nulo (64 chars minúsculos) em token '{token_id}'."
+        )
+    return value
+
+
+def _require_asi3_supervised_rsi_digest(
+    value: Any,
+    *,
+    token_id: str,
+    required: bool,
+) -> str | None:
+    """Valida fail-closed `asi3_supervised_rsi_evidence_digest` (SHA-256 hex 64 chars minúsculos)."""
+    if value is None:
+        if required:
+            raise AuthorityTokenError(
+                f"{AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISSING_CODE}: "
+                f"asi3_supervised_rsi_evidence_digest obrigatório ausente em token '{token_id}' "
+                "para estágio ASI-3 ou C2 >= 3."
+            )
+        return None
+    if not isinstance(value, str) or not _is_hex_len(value, 64) or value == "0" * 64:
+        raise AuthorityTokenError(
+            "authority_token_invalid_transition_binding: asi3_supervised_rsi_evidence_digest deve "
+            f"ser digest SHA-256 hex não-nulo (64 chars minúsculos) em token '{token_id}'."
         )
     return value
 
@@ -618,9 +643,11 @@ class AuthorityToken:
       constitucional Camada 0 / Gap-1 (`INV-ARKHE-02`, `INV-ARKHE-17`):
       `transition_preconditions_digest`, `go_no_go_snapshot_digest`,
       `aaca_receipt_ref_digest`, `constitution_sha256`, `phi_c_verdict` (`'Pass'`),
-      `autonomy_stage` (`ASI-0..ASI-3`), `requested_c2_level` (inteiro estrito) e
-      `cascade_revocation_sla_digest` (obrigatório para estágio `>= ASI-2`),
-      verificados em modo fail-closed por `verify(require_non_shadow=True)`.
+      `autonomy_stage` (`ASI-0..ASI-3`), `requested_c2_level` (inteiro estrito),
+      `cascade_revocation_sla_digest` (obrigatório para estágio `>= ASI-2`) e
+      `asi3_supervised_rsi_evidence_digest` (obrigatório para estágio `ASI-3` ou
+      `requested_c2_level >= 3`), verificados em modo fail-closed por
+      `verify(require_non_shadow=True)`.
     """
 
     token_id: str
@@ -641,6 +668,7 @@ class AuthorityToken:
     autonomy_stage: str | None = None
     requested_c2_level: int | None = None
     cascade_revocation_sla_digest: str | None = None
+    asi3_supervised_rsi_evidence_digest: str | None = None
 
     def signing_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -679,6 +707,10 @@ class AuthorityToken:
             payload["requested_c2_level"] = self.requested_c2_level
         if self.cascade_revocation_sla_digest is not None:
             payload["cascade_revocation_sla_digest"] = self.cascade_revocation_sla_digest
+        if self.asi3_supervised_rsi_evidence_digest is not None:
+            payload["asi3_supervised_rsi_evidence_digest"] = (
+                self.asi3_supervised_rsi_evidence_digest
+            )
         return payload
 
     def signing_bytes(self) -> bytes:
@@ -700,6 +732,7 @@ class AuthorityToken:
         autonomy_stage: Any | None = None,
         requested_c2_level: int = 0,
         transition_gate_preconditions: Any | None = None,
+        asi3_supervised_rsi_evidence: Any | None = None,
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> AuthorityToken:
@@ -795,6 +828,7 @@ class AuthorityToken:
         bound_autonomy_stage: str | None = None
         bound_requested_c2_level: int | None = None
         cascade_revocation_sla_digest: str | None = None
+        asi3_supervised_rsi_evidence_digest: str | None = None
         if needs_transition_gate:
             try:
                 transition_decision = AgiToAsiTransitionGate().evaluate_authority_token_emission(
@@ -802,6 +836,7 @@ class AuthorityToken:
                     autonomy_stage=resolved_stage,
                     requested_c2_level=requested_c2_level,
                     preconditions=transition_gate_preconditions,
+                    asi3_supervised_rsi_evidence=asi3_supervised_rsi_evidence,
                 )
             except AgiToAsiTransitionError as exc:
                 raise AuthorityTokenError(
@@ -859,6 +894,11 @@ class AuthorityToken:
                     token_id=token_id,
                     required=False,
                 )
+            asi3_supervised_rsi_evidence_digest = _require_asi3_supervised_rsi_digest(
+                transition_decision.asi3_supervised_rsi_evidence_digest,
+                token_id=token_id,
+                required=bound_stage_level >= 3 or bound_requested_c2_level >= 3,
+            )
         pub_hex = authority_pubkey_hex_from_private_hex(private_key_hex)
         priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
         unsigned = cls(
@@ -880,6 +920,7 @@ class AuthorityToken:
             autonomy_stage=bound_autonomy_stage,
             requested_c2_level=bound_requested_c2_level,
             cascade_revocation_sla_digest=cascade_revocation_sla_digest,
+            asi3_supervised_rsi_evidence_digest=asi3_supervised_rsi_evidence_digest,
         )
         sig_hex = priv.sign(unsigned.signing_bytes()).hex()
         return cls(
@@ -901,6 +942,7 @@ class AuthorityToken:
             autonomy_stage=bound_autonomy_stage,
             requested_c2_level=bound_requested_c2_level,
             cascade_revocation_sla_digest=cascade_revocation_sla_digest,
+            asi3_supervised_rsi_evidence_digest=asi3_supervised_rsi_evidence_digest,
         )
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
@@ -929,6 +971,7 @@ class AuthorityToken:
         required_min_autonomy_stage: Any | None = None,
         required_min_c2_level: int | None = None,
         max_c2_level: int | None = None,
+        expected_asi3_supervised_rsi_evidence_digest: str | None = None,
     ) -> None:
         if not isinstance(self.token_id, str) or not self.token_id.strip():
             raise AuthorityTokenError("authority_token_invalid: token_id must be non-empty.")
@@ -1062,6 +1105,11 @@ class AuthorityToken:
                 token_id=self.token_id,
                 required=token_stage_level >= 2,
             )
+            _require_asi3_supervised_rsi_digest(
+                self.asi3_supervised_rsi_evidence_digest,
+                token_id=self.token_id,
+                required=token_stage_level >= 3 or token_c2_level >= 3,
+            )
         else:
             if self.autonomy_stage is not None:
                 token_stage_name, token_stage_level = _require_autonomy_stage(
@@ -1078,6 +1126,15 @@ class AuthorityToken:
                     self.cascade_revocation_sla_digest,
                     token_id=self.token_id,
                     required=False,
+                )
+            requires_asi3_digest = (token_stage_level is not None and token_stage_level >= 3) or (
+                token_c2_level is not None and token_c2_level >= 3
+            )
+            if requires_asi3_digest or self.asi3_supervised_rsi_evidence_digest is not None:
+                _require_asi3_supervised_rsi_digest(
+                    self.asi3_supervised_rsi_evidence_digest,
+                    token_id=self.token_id,
+                    required=requires_asi3_digest,
                 )
 
         if required_min_autonomy_stage is not None:
@@ -1103,6 +1160,12 @@ class AuthorityToken:
                     token_id=self.token_id,
                     required=True,
                 )
+            if req_stage_level >= 3:
+                _require_asi3_supervised_rsi_digest(
+                    self.asi3_supervised_rsi_evidence_digest,
+                    token_id=self.token_id,
+                    required=True,
+                )
 
         if required_min_c2_level is not None:
             if not _is_strict_non_neg_int(required_min_c2_level):
@@ -1120,6 +1183,12 @@ class AuthorityToken:
                     f"{AUTHORITY_TOKEN_C2_MISMATCH_CODE}: token '{self.token_id}' possui "
                     f"requested_c2_level={token_c2_level}, exigido >= {required_min_c2_level}."
                 )
+            if required_min_c2_level >= 3:
+                _require_asi3_supervised_rsi_digest(
+                    self.asi3_supervised_rsi_evidence_digest,
+                    token_id=self.token_id,
+                    required=True,
+                )
 
         if max_c2_level is not None:
             if not _is_strict_non_neg_int(max_c2_level):
@@ -1136,6 +1205,30 @@ class AuthorityToken:
                 raise AuthorityTokenError(
                     f"{AUTHORITY_TOKEN_C2_MISMATCH_CODE}: token '{self.token_id}' possui "
                     f"requested_c2_level={token_c2_level}, excede max_c2_level={max_c2_level}."
+                )
+
+        if expected_asi3_supervised_rsi_evidence_digest is not None:
+            if (
+                not isinstance(expected_asi3_supervised_rsi_evidence_digest, str)
+                or not _is_hex_len(expected_asi3_supervised_rsi_evidence_digest, 64)
+                or expected_asi3_supervised_rsi_evidence_digest == "0" * 64
+            ):
+                raise AuthorityTokenError(
+                    "authority_token_invalid: expected_asi3_supervised_rsi_evidence_digest deve "
+                    "ser digest SHA-256 hex não-nulo (64 chars minúsculos)."
+                )
+            token_asi3_digest = _require_asi3_supervised_rsi_digest(
+                self.asi3_supervised_rsi_evidence_digest,
+                token_id=self.token_id,
+                required=True,
+            )
+            if token_asi3_digest is None or not hmac.compare_digest(
+                token_asi3_digest, expected_asi3_supervised_rsi_evidence_digest
+            ):
+                raise AuthorityTokenError(
+                    f"{AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISMATCH_CODE}: token '{self.token_id}' "
+                    f"possui asi3_supervised_rsi_evidence_digest='{token_asi3_digest}', "
+                    f"esperado='{expected_asi3_supervised_rsi_evidence_digest}'."
                 )
 
 

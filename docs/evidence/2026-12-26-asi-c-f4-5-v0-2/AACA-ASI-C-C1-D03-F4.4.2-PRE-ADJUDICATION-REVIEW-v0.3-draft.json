@@ -1,0 +1,53 @@
+{
+  "artifact_id": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft",
+  "supersedes": "AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.2-draft (preservada como historico)",
+  "created_at_utc": "2026-12-26T17:28:09Z",
+  "status": "DRAFT_NOT_FROZEN_PRE_ADJUDICATION_ONLY",
+  "c1_d03_status": "NOT_ADJUDICATED",
+  "f4_5_status": "NOT_OPENED",
+  "c2_preregistration_authorized": false,
+  "approved_thresholds": 0,
+  "frozen": false,
+  "refinements_v0_3": {
+    "A_coverage_vs_gap_separation": {
+      "G_empty": "COVERAGE_COMPLETE — somente aqui OBSERVED_NO_EVENT e valido.",
+      "G_non_empty": "COVERAGE_INCOMPLETE — OBSERVED_NO_EVENT e proibido como classificacao de gap.",
+      "allowed_gap_types": [
+        "GAP_KNOWN_DURATION",
+        "GAP_UNKNOWN_DURATION",
+        "OBSERVABILITY_FAILURE"
+      ]
+    },
+    "B_input_lineage_i19": {
+      "invariant_id": "I-19",
+      "rule": "forall x in Inputs(p): t_available(x) <= t_cutoff(p)",
+      "required_linkage": [
+        "prediction_id",
+        "prediction_information_cutoff_at_utc",
+        "input_ids_and_available_timestamps",
+        "model_version",
+        "information_selection_policy_version"
+      ]
+    },
+    "C_digest_vs_authority_i20": {
+      "invariant_id": "I-20",
+      "rule": "Integridade do digest (DIGEST_MATCH = VERIFIED) nao implica autenticidade nem autoridade institucional do registry (REGISTRY_AUTHORITY = NOT_VALIDATED).",
+      "distinct_states": [
+        "DIGEST_MATCH",
+        "REGISTRY_AUTHORITY"
+      ]
+    }
+  },
+  "p01_p12_execution_evidence": {
+    "test_file": "test_f4_4_2_p01_p12.py",
+    "test_file_sha256": "23310e322680a2d4f5464450c2b40d489094ee26b272f81c109091aed81c075d",
+    "log_file": "f4_4_2_p01_p12.log",
+    "log_file_sha256": "192719a38f8f6fa65e14f206e7112bdf857eafc87c8e99e0783132d329baa199",
+    "epistemic_label": "AUTOMATED_VALIDATED_LOCAL (12/12 PASS; nao equivale a verificacao independente)"
+  },
+  "invariants_status": {
+    "I-12..I-18": "SPECIFIED",
+    "I-19": "SPECIFIED_AND_TESTED_LOCALLY",
+    "I-20": "SPECIFIED_AND_TESTED_LOCALLY"
+  }
+}

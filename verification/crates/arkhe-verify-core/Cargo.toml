@@ -10,7 +10,7 @@ arkhe-mmr = { workspace = true, optional = true }
 arkhe-pqc-core = { workspace = true, features = ["std", "verify-only", "ml-dsa-65"], optional = true }
 arkhe-spdx-eval = { path = "../arkhe-spdx-eval", optional = true }
 arkhe-tee = { workspace = true, optional = true, features = ["tdx"] }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "598d2d0e07026c1dd8366a9ded7a108b904367fb", features = ["ml-dsa-65"], optional = true }
+arkhe-verify-primitives = { workspace = true, features = ["ml-dsa-65"], optional = true }
 blake3 = { workspace = true, optional = true }
 const-oid = { version = "0.9.6", optional = true }
 dcap-qvl = { version = "0.6.6", optional = true }
@@ -51,6 +51,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 [features]
 default = ["full", "tee-tdx"]
 dev-simulated-zk = []
+belief-state = ["dep:arkhe-core"]
 f02-verifier = [
     "dep:hex",
     "dep:serde",

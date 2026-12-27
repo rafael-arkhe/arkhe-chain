@@ -928,13 +928,23 @@ mod tests {
             Arc,
         };
 
-        // 1. Rejeita URLs com userinfo ou endereços link-local/metadata.
+        // 1. Rejeita URLs com userinfo ou endereços privados/CGNAT/ULA/link-local/metadata.
         for bad_url in [
             "https://user:pass@gw.example",
+            "https://10.0.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.1",
+            "https://100.64.0.1",
             "https://169.254.169.254",
             "http://169.254.169.254:8080",
+            "https://[fc00::1]",
             "http://[fe80::1]:8080",
+            "https://[fd00:ec2::254]",
+            "https://[::ffff:10.0.0.1]",
             "http://[::ffff:169.254.169.254]:8080",
+            "https://metadata.google.internal",
+            "https://metadata.aws.internal",
+            "https://metadata.azure.internal",
         ] {
             assert!(
                 matches!(

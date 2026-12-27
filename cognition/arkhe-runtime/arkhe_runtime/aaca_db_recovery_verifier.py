@@ -592,6 +592,121 @@ class IndependentV6RecoveryVerifier:
             reason_codes=deduped,
         )
 
+    def verify_report(
+        self,
+        report: RecoveryDeterminismReport,
+    ) -> V6VerificationResult:
+        """Executa auditoria independente fail-closed `V6` diretamente sobre `RecoveryDeterminismReport`."""
+        if not isinstance(report, RecoveryDeterminismReport):
+            return V6VerificationResult(
+                v6_verified=False,
+                schema_valid=False,
+                recomputed_bundle_digest_sha256=None,
+                reason_codes=("V6_INVALID_REPORT_TYPE",),
+            )
+
+        reasons: list[str] = []
+        schema_valid = True
+
+        # 1. Validação dos JSON Schemas Draft 2020-12
+        try:
+            validate_db_recovery_schema("RecoveryDeterminismReport", report.to_dict())
+        except (ValidationError, AacaDbRecoveryError, TypeError, ValueError):
+            schema_valid = False
+            reasons.append("V6_SCHEMA_INVALID:RecoveryDeterminismReport")
+
+        if report.canonical_digest_bundle is not None:
+            try:
+                validate_db_recovery_schema(
+                    "CanonicalEvidenceDigestBundle",
+                    report.canonical_digest_bundle.to_dict(),
+                )
+            except (ValidationError, AacaDbRecoveryError, TypeError, ValueError):
+                schema_valid = False
+                reasons.append("V6_SCHEMA_INVALID:CanonicalEvidenceDigestBundle")
+
+        # 2. Recálculo independente do `bundle_digest_sha256` via JCS (`aema_p30_primitives`)
+        recomputed_digest: str | None = None
+        if report.canonical_digest_bundle is None:
+            reasons.append("V6_MISSING_CANONICAL_DIGEST_BUNDLE")
+        else:
+            if (
+                report.canonical_digest_bundle.canonicalizer_id
+                != "aema_p30_primitives.jcs_canonicalize_aema"
+            ):
+                reasons.append("V6_INVALID_CANONICALIZER_ID")
+            bundle_payload = {
+                "domain": CANONICAL_BUNDLE_DOMAIN,
+                "o0_i19_digests": list(report.canonical_digest_bundle.o0_i19_digests),
+                "o0_i20_digests": list(report.canonical_digest_bundle.o0_i20_digests),
+                "commit_receipt_digests": list(
+                    report.canonical_digest_bundle.commit_receipt_digests
+                ),
+                "effect_ledger_digests": list(report.canonical_digest_bundle.effect_ledger_digests),
+            }
+            try:
+                recomputed_digest = canonicalize_and_digest_artifact(bundle_payload)
+            except AacaDbRecoveryError as exc:
+                reasons.append(f"V6_RECOMPUTE_JCS_FAILED:{exc.reason_code}")
+
+            if recomputed_digest is not None:
+                if recomputed_digest != report.canonical_digest_bundle.bundle_digest_sha256:
+                    reasons.append("V6_CANONICAL_DIGEST_MISMATCH")
+                if report.v6_result.recomputed_bundle_digest_sha256 != recomputed_digest:
+                    reasons.append("V6_RESULT_DIGEST_MISMATCH")
+
+        # 3. Verificação fail-closed dos 3 níveis DB-T30, passividade e consistência V6
+        if report.spec_id != DB_T30_SPEC_ID:
+            reasons.append("V6_INVALID_SPEC_ID")
+        if report.level1_runs_executed < LEVEL1_REQUIRED_RUNS:
+            reasons.append("V6_INSUFFICIENT_LEVEL1_RUNS")
+        if not report.level1_mvcc_equivalent:
+            reasons.append("V6_LEVEL1_MVCC_FAILED")
+        if not report.level2_jcs_bitwise_equal:
+            reasons.append("V6_LEVEL2_JCS_FAILED")
+        if not report.level3_crash_mid_recovery_idempotent:
+            reasons.append("V6_LEVEL3_CRASH_MID_RECOVERY_FAILED")
+        if not report.passive_recovery_only:
+            reasons.append("V6_PASSIVITY_VIOLATED")
+
+        if len(report.level3_cut_results) < LEVEL3_MIN_CUT_POINTS:
+            reasons.append("V6_INSUFFICIENT_LEVEL3_CUT_POINTS")
+        else:
+            for cut in report.level3_cut_results:
+                if (
+                    not cut.l1_equivalent
+                    or not cut.l2_bitwise_equal
+                    or not cut.passive_preserved
+                    or (
+                        recomputed_digest is not None
+                        and cut.bundle_digest_sha256 != recomputed_digest
+                    )
+                ):
+                    reasons.append("V6_LEVEL3_CUT_DIGEST_OR_FLAG_INCONSISTENT")
+                    break
+
+        if (
+            not report.v6_verified
+            or not report.v6_result.v6_verified
+            or not report.v6_result.schema_valid
+        ):
+            reasons.append("V6_REPORT_NOT_V6_VERIFIED")
+        if report.verdict != RecoveryVerdict.PASS:
+            reasons.append("V6_REPORT_VERDICT_NOT_PASS")
+        if report.reason_codes or report.v6_result.reason_codes:
+            reasons.append("V6_REPORT_HAS_FAILURE_REASONS")
+
+        deduped = tuple(sorted(set(reasons)))
+        return V6VerificationResult(
+            v6_verified=(len(deduped) == 0),
+            schema_valid=schema_valid,
+            recomputed_bundle_digest_sha256=recomputed_digest,
+            reason_codes=deduped,
+        )
+
+
+IndependentV6Verifier = IndependentV6RecoveryVerifier
+
 
 # =============================================================================
 # Orquestrador do Verificador `DB-T30` (3 Níveis + Passividade + `V6`)
@@ -927,15 +1042,121 @@ def verify_recovery_determinism(
     return verifier.verify(crash_state, verified_at_utc=verified_at_utc)
 
 
+def verify_recovery_determinism_db_t30(
+    crash_state: CrashState,
+    *,
+    engine: RecoveryEngineProtocol | None = None,
+    authority_factory: Callable[[], RecoveryAuthorityProtocol] | None = None,
+    v6_verifier: IndependentV6VerifierProtocol | None = None,
+    level1_runs: int = LEVEL1_REQUIRED_RUNS,
+    verified_at_utc: str | None = None,
+) -> RecoveryDeterminismReport:
+    """Ponto de entrada canônico `DB-T30` + `V6` para acoplamento do harness e `AGIValidationGate`."""
+    return verify_recovery_determinism(
+        crash_state,
+        engine=engine,
+        authority_factory=authority_factory,
+        v6_verifier=v6_verifier,
+        level1_runs=level1_runs,
+        verified_at_utc=verified_at_utc,
+    )
+
+
+def audit_recovery_determinism_report_v6(
+    report: Any,
+) -> tuple[bool, tuple[str, ...]]:
+    """Audita fail-closed um `RecoveryDeterminismReport` exigindo 3/3 níveis `PASS` e integridade `V6`."""
+    if not isinstance(report, RecoveryDeterminismReport):
+        return False, ("invalid_db_t30_recovery_report_type",)
+
+    reasons: list[str] = []
+
+    try:
+        validate_db_recovery_schema("RecoveryDeterminismReport", report.to_dict())
+    except ValidationError:
+        reasons.append("V6_SCHEMA_INVALID:RecoveryDeterminismReport")
+
+    if report.spec_id != DB_T30_SPEC_ID:
+        reasons.append("V6_INVALID_DB_T30_SPEC_ID")
+
+    if report.verdict != RecoveryVerdict.PASS:
+        reasons.append("DB_T30_VERDICT_NOT_PASS")
+
+    if report.level1_runs_executed < LEVEL1_REQUIRED_RUNS:
+        reasons.append("V6_INSUFFICIENT_LEVEL1_RUNS")
+    if not report.level1_mvcc_equivalent:
+        reasons.append("DB_T30_LEVEL1_MVCC_FAILED")
+    if not report.level2_jcs_bitwise_equal:
+        reasons.append("DB_T30_LEVEL2_JCS_FAILED")
+    if not report.level3_crash_mid_recovery_idempotent:
+        reasons.append("DB_T30_LEVEL3_CRASH_MID_RECOVERY_FAILED")
+    if not report.passive_recovery_only:
+        reasons.append("DB_T30_PASSIVE_RECOVERY_VIOLATED")
+    if not report.v6_verified or not report.v6_result.v6_verified:
+        reasons.append("V6_VERIFICATION_NOT_PASSED")
+    if not report.v6_result.schema_valid:
+        reasons.append("V6_REPORT_SCHEMA_FLAG_INVALID")
+
+    bundle = report.canonical_digest_bundle
+    if bundle is None:
+        reasons.append("V6_MISSING_CANONICAL_DIGEST_BUNDLE")
+    else:
+        try:
+            validate_db_recovery_schema("CanonicalEvidenceDigestBundle", bundle.to_dict())
+        except ValidationError:
+            reasons.append("V6_SCHEMA_INVALID:CanonicalEvidenceDigestBundle")
+
+        bundle_payload = {
+            "domain": CANONICAL_BUNDLE_DOMAIN,
+            "o0_i19_digests": list(bundle.o0_i19_digests),
+            "o0_i20_digests": list(bundle.o0_i20_digests),
+            "commit_receipt_digests": list(bundle.commit_receipt_digests),
+            "effect_ledger_digests": list(bundle.effect_ledger_digests),
+        }
+        try:
+            recomputed_bundle_digest = canonicalize_and_digest_artifact(bundle_payload)
+        except AacaDbRecoveryError as exc:
+            recomputed_bundle_digest = None
+            reasons.append(f"V6_RECOMPUTE_JCS_FAILED:{exc.reason_code}")
+
+        if recomputed_bundle_digest is not None:
+            if bundle.bundle_digest_sha256 != recomputed_bundle_digest:
+                reasons.append("V6_CANONICAL_DIGEST_MISMATCH")
+            if report.v6_result.recomputed_bundle_digest_sha256 != recomputed_bundle_digest:
+                reasons.append("V6_RECOMPUTED_DIGEST_MISMATCH")
+
+            if len(report.level3_cut_results) < LEVEL3_MIN_CUT_POINTS:
+                reasons.append("V6_INSUFFICIENT_LEVEL3_CUT_POINTS")
+            else:
+                for cut in report.level3_cut_results:
+                    if (
+                        not cut.l1_equivalent
+                        or not cut.l2_bitwise_equal
+                        or not cut.passive_preserved
+                        or cut.bundle_digest_sha256 != recomputed_bundle_digest
+                    ):
+                        reasons.append("V6_LEVEL3_CUT_DIGEST_OR_FLAG_INCONSISTENT")
+                        break
+
+    if report.reason_codes:
+        reasons.extend(report.reason_codes)
+
+    deduped = tuple(dict.fromkeys(reasons))
+    return (len(deduped) == 0), deduped
+
+
 __all__ = [
     "DeterministicWalRecoveryEngine",
     "IndependentV6RecoveryVerifier",
+    "IndependentV6Verifier",
     "PassiveRecoveryAuthority",
     "RecoveryDeterminismVerifier",
+    "audit_recovery_determinism_report_v6",
     "build_canonical_evidence_digest_bundle",
     "canonicalize_and_digest_artifact",
     "digest_bundles_bitwise_equal",
     "logical_states_equivalent",
     "validate_db_recovery_schema",
     "verify_recovery_determinism",
+    "verify_recovery_determinism_db_t30",
 ]

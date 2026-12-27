@@ -440,24 +440,87 @@ pub trait PhotonicTelemetrySource: Send + Sync {
     async fn sample(&self) -> Result<PhotonicCollectorSample, String>;
 }
 
-/// Configuração do coletor assíncrono desacoplado de telemetria fotônica.
+/// Configuração endurecida (fail-closed) do coletor assíncrono desacoplado de telemetria fotônica.
+///
+/// Rejeita qualquer cadência nula ou superior ao teto canônico de `100 ms`
+/// ([`GNMI_TELEMETRY_CADENCE_MS`]) e não expõe modo fail-open em caso de erro da fonte gNMI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotonicTelemetryCollectorConfig {
-    /// Intervalo entre ciclos de coleta gNMI (padrão `100 ms`, teto canônico `GNMI_TELEMETRY_CADENCE_MS`).
-    pub poll_interval: Duration,
-    /// Quando `true` (padrão), qualquer erro de coleta marca o buffer como indisponível (fail-closed).
-    pub fail_closed_on_source_error: bool,
+    /// Intervalo entre ciclos de coleta gNMI (`1 ns..=100 ms`, padrão `100 ms`).
+    poll_interval: Duration,
     /// Identificador do stream gNMI propagado em [`GnmiTelemetrySample::stream_id`].
-    pub stream_id: String,
+    stream_id: String,
     /// Identificador do network tap óptico propagado em [`OpticalIoFingerprint::tap_id`].
-    pub tap_id: String,
+    tap_id: String,
+}
+
+impl PhotonicTelemetryCollectorConfig {
+    /// Constrói e valida uma configuração de coletor fotônico fail-closed.
+    ///
+    /// Rejeita `poll_interval == 0`, `poll_interval > Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS)`
+    /// e identificadores vazios de stream gNMI ou network tap.
+    pub fn try_new(
+        poll_interval: Duration,
+        stream_id: impl Into<String>,
+        tap_id: impl Into<String>,
+    ) -> Result<Self, PhotonicFinalityError> {
+        let config = Self {
+            poll_interval,
+            stream_id: stream_id.into(),
+            tap_id: tap_id.into(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Valida de forma fail-closed os invariantes de cadência (`0 < poll_interval <= 100 ms`)
+    /// e os identificadores de stream gNMI e network tap.
+    pub fn validate(&self) -> Result<(), PhotonicFinalityError> {
+        let max_interval = Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS);
+        if self.poll_interval.is_zero() || self.poll_interval > max_interval {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                format!(
+                    "cadência do coletor gNMI inválida ({:?}); intervalo permitido é (0, {} ms] (fail-closed)",
+                    self.poll_interval, GNMI_TELEMETRY_CADENCE_MS
+                ),
+            ));
+        }
+        if self.stream_id.trim().is_empty() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                "stream_id do coletor gNMI ausente (fail-closed)",
+            ));
+        }
+        if self.tap_id.trim().is_empty() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                "tap_id do coletor óptico ausente (fail-closed)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Retorna o intervalo validado entre ciclos de coleta gNMI (`<= 100 ms`).
+    pub const fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+
+    /// Retorna o identificador do stream gNMI configurado.
+    pub fn stream_id(&self) -> &str {
+        &self.stream_id
+    }
+
+    /// Retorna o identificador do network tap óptico configurado.
+    pub fn tap_id(&self) -> &str {
+        &self.tap_id
+    }
 }
 
 impl Default for PhotonicTelemetryCollectorConfig {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS),
-            fail_closed_on_source_error: true,
             stream_id: DEFAULT_LOCK_FREE_GNMI_STREAM_ID.to_owned(),
             tap_id: DEFAULT_LOCK_FREE_OPTICAL_TAP_ID.to_owned(),
         }
@@ -465,7 +528,7 @@ impl Default for PhotonicTelemetryCollectorConfig {
 }
 
 /// Coletor assíncrono desacoplado que consulta periodicamente a fonte gNMI/network tap
-/// (`100 ms` por padrão) e publica amostras imutáveis no [`LockFreePhotonicSnapshotBuffer`].
+/// (`<= 100 ms`) e publica amostras imutáveis no [`LockFreePhotonicSnapshotBuffer`].
 pub struct PhotonicTelemetryCollector {
     buffer: Arc<LockFreePhotonicSnapshotBuffer>,
     shutdown: Arc<AtomicBool>,
@@ -474,11 +537,13 @@ pub struct PhotonicTelemetryCollector {
 }
 
 impl PhotonicTelemetryCollector {
-    /// Inicia a tarefa assíncrona de coleta periódica em background no runtime `tokio` atual.
-    pub fn start(
+    /// Valida a configuração (`0 < poll_interval <= 100 ms`) e inicia a tarefa assíncrona de
+    /// coleta periódica em background no runtime `tokio` atual, sempre em modo fail-closed.
+    pub fn try_start(
         source: Arc<dyn PhotonicTelemetrySource>,
         config: PhotonicTelemetryCollectorConfig,
-    ) -> Self {
+    ) -> Result<Self, PhotonicFinalityError> {
+        config.validate()?;
         let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::with_ids(
             config.stream_id,
             config.tap_id,
@@ -489,8 +554,7 @@ impl PhotonicTelemetryCollector {
         let worker_buffer = Arc::clone(&buffer);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_notify = Arc::clone(&shutdown_notify);
-        let poll_interval = config.poll_interval.max(Duration::from_millis(1));
-        let fail_closed_on_source_error = config.fail_closed_on_source_error;
+        let poll_interval = config.poll_interval;
 
         let worker = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
@@ -511,17 +575,19 @@ impl PhotonicTelemetryCollector {
                             .fetch_add(1, Ordering::Relaxed);
                         match source.sample().await {
                             Ok(sample) => {
-                                worker_buffer.publish(sample);
+                                if sample.cadence_ms == 0
+                                    || sample.cadence_ms > GNMI_TELEMETRY_CADENCE_MS
+                                {
+                                    worker_buffer.record_source_error(format!(
+                                        "amostra gNMI com cadência inválida ({} ms > {} ms); rejeitada fail-closed",
+                                        sample.cadence_ms, GNMI_TELEMETRY_CADENCE_MS
+                                    ));
+                                } else {
+                                    worker_buffer.publish(sample);
+                                }
                             }
                             Err(err) => {
-                                if fail_closed_on_source_error {
-                                    worker_buffer.record_source_error(err);
-                                } else {
-                                    worker_buffer
-                                        .telemetry
-                                        .source_errors
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
+                                worker_buffer.record_source_error(err);
                             }
                         }
                     }
@@ -529,12 +595,12 @@ impl PhotonicTelemetryCollector {
             }
         });
 
-        Self {
+        Ok(Self {
             buffer,
             shutdown,
             shutdown_notify,
             worker: Some(worker),
-        }
+        })
     }
 
     /// Retorna um leitor lock-free clonável que implementa [`PhotonicEvidenceProvider`] para

@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use arkhe_attestation_daemon::{
     send_evidential_ipc_command_pinned, EvidentialError, EvidentialIpcCommand,
-    EvidentialSigningKey, SignedEvidentialReceipt, EVIDENTIAL_MLDSA65_PK_LEN,
-    EVIDENTIAL_MLDSA65_SIG_LEN,
+    EvidentialSigningKey, SignedEvidentialReceipt, DEFAULT_IPC_READ_TIMEOUT,
+    EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN, MAX_EVIDENTIAL_IPC_LINE_BYTES,
 };
 use arkhe_core::{Digest32, WorkloadAttestationKind, WorkloadIdentity};
 use arkhe_wormgraph::WormGraph;
@@ -1336,5 +1336,263 @@ async fn evidential_io_envelope_and_synthetic_huge_mmr_preview() {
     assert!(
         elapsed < Duration::from_millis(50),
         "prévia incremental O(log N) para 2^30 folhas demorou demais: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn rejects_oversized_evidential_payload_without_newline_and_times_out_silent_client_out_of_process(
+) {
+    use arkhe_attestation_daemon::EvidentialIpcResponse;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let my_uid = current_uid(tmp.path());
+    let my_pid = current_pid();
+
+    let att_sock = tmp.path().join("att-bounded.sock");
+    let att_db = tmp.path().join("att-bounded.sqlite");
+    let att_key = tmp.path().join("att-bounded.key");
+    let ev_sock = tmp.path().join("ev-bounded.sock");
+    let ev_db = tmp.path().join("ev-bounded.sqlite");
+    let ev_key = tmp.path().join("ev-bounded.mldsa65");
+    let ev_anchor = tmp.path().join("ev-bounded.anchor");
+
+    let daemon = EvidentialDaemonGuard::spawn(
+        &att_sock,
+        &att_db,
+        &att_key,
+        &ev_sock,
+        &ev_db,
+        &ev_key,
+        &ev_anchor,
+        &[my_uid],
+        Some(&[my_pid]),
+    );
+    wait_for_socket(&ev_sock).await;
+
+    // 1. Payload acima de MAX_EVIDENTIAL_IPC_LINE_BYTES sem '\n' mantendo o socket aberto ->
+    //    rejeitado imediatamente em modo fail-closed antes de DEFAULT_IPC_READ_TIMEOUT.
+    {
+        let stream = UnixStream::connect(&ev_sock)
+            .await
+            .expect("conectar ao socket evidencial");
+        let (read_half, mut write_half) = stream.into_split();
+        let writer = tokio::spawn(async move {
+            let oversized = vec![b'B'; MAX_EVIDENTIAL_IPC_LINE_BYTES + 4096];
+            let _ = write_half.write_all(&oversized).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let mut reader = BufReader::new(read_half);
+        let mut response_line = String::new();
+        let n = tokio::time::timeout(
+            DEFAULT_IPC_READ_TIMEOUT,
+            reader.read_line(&mut response_line),
+        )
+        .await
+        .expect("daemon evidencial deve rejeitar payload oversized sem '\\n' antes do timeout")
+        .expect("ler resposta fail-closed evidencial");
+        let elapsed = started.elapsed();
+        writer.abort();
+
+        assert!(
+            n > 0,
+            "daemon evidencial deve retornar erro JSON fail-closed"
+        );
+        assert!(
+            elapsed < DEFAULT_IPC_READ_TIMEOUT,
+            "rejeição de payload oversized evidencial deve ocorrer antes do timeout (elapsed={elapsed:?})"
+        );
+        let resp: EvidentialIpcResponse = serde_json::from_str(response_line.trim())
+            .expect("desserializar EvidentialIpcResponse");
+        assert!(!resp.ok);
+        assert!(resp.receipt.is_none());
+        let err = resp.error.unwrap_or_default();
+        assert!(
+            err.contains("FAIL_CLOSED") && err.contains("excede limite máximo"),
+            "erro deve indicar payload acima do limite em modo fail-closed, obtido: {err}"
+        );
+    }
+
+    // 2. Cliente silencioso (slowloris) que abre o socket evidencial sem enviar '\n' ->
+    //    expira em DEFAULT_IPC_READ_TIMEOUT com resposta fail-closed e fecha conexão.
+    {
+        let stream = UnixStream::connect(&ev_sock)
+            .await
+            .expect("conectar cliente silencioso ao socket evidencial");
+        let (read_half, _write_half) = stream.into_split();
+
+        let started = std::time::Instant::now();
+        let mut reader = BufReader::new(read_half);
+        let mut response_line = String::new();
+        let n = tokio::time::timeout(
+            DEFAULT_IPC_READ_TIMEOUT + Duration::from_secs(3),
+            reader.read_line(&mut response_line),
+        )
+        .await
+        .expect("daemon evidencial não aplicou DEFAULT_IPC_READ_TIMEOUT para peer silencioso")
+        .expect("ler resposta de timeout evidencial");
+        let elapsed = started.elapsed();
+
+        assert!(
+            n > 0,
+            "daemon evidencial deve enviar resposta JSON fail-closed ao expirar timeout"
+        );
+        assert!(
+            elapsed >= DEFAULT_IPC_READ_TIMEOUT.saturating_sub(Duration::from_millis(150)),
+            "timeout evidencial não deve disparar prematuramente (elapsed={elapsed:?})"
+        );
+        let resp: EvidentialIpcResponse = serde_json::from_str(response_line.trim())
+            .expect("desserializar EvidentialIpcResponse");
+        assert!(!resp.ok);
+        assert!(resp.receipt.is_none());
+        let err = resp.error.unwrap_or_default();
+        assert!(
+            err.contains("FAIL_CLOSED") && err.contains("timeout"),
+            "erro deve indicar timeout de leitura fail-closed, obtido: {err}"
+        );
+
+        let mut trailing = String::new();
+        let eof = reader
+            .read_line(&mut trailing)
+            .await
+            .expect("verificar EOF");
+        assert_eq!(eof, 0, "conexão evidencial deve ser encerrada após timeout");
+    }
+
+    // 3. Controle positivo: daemon evidencial permanece responsivo após ambos os ataques.
+    let ok_resp = send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::Health, &[])
+        .await
+        .expect("Health evidencial deve responder após vetores de ataque");
+    assert!(ok_resp.ok);
+
+    // 4. Lado cliente (`send_evidential_ipc_command_pinned`): rejeita resposta oversized sem '\n'
+    //    antes de DEFAULT_IPC_READ_TIMEOUT.
+    {
+        let mock_sock = tmp.path().join("malicious_ev_server.sock");
+        let listener = UnixListener::bind(&mock_sock).expect("bind mock evidential socket");
+        let mock_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept mock");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut req_reader = BufReader::new(read_half);
+            let mut req_line = String::new();
+            let _ = req_reader.read_line(&mut req_line).await;
+            let oversized = vec![b'Y'; MAX_EVIDENTIAL_IPC_LINE_BYTES + 4096];
+            let _ = write_half.write_all(&oversized).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let err =
+            send_evidential_ipc_command_pinned(&mock_sock, &EvidentialIpcCommand::Health, &[])
+                .await
+                .expect_err(
+                    "send_evidential_ipc_command_pinned deve rejeitar resposta oversized sem '\\n'",
+                );
+        let elapsed = started.elapsed();
+        mock_server.abort();
+
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("excede limite máximo"),
+            "erro do cliente evidencial deve indicar excesso de limite, obtido: {err_msg}"
+        );
+        assert!(
+            elapsed < DEFAULT_IPC_READ_TIMEOUT,
+            "rejeição no cliente evidencial deve ocorrer antes de DEFAULT_IPC_READ_TIMEOUT (elapsed={elapsed:?})"
+        );
+    }
+
+    daemon.stop();
+}
+
+#[test]
+fn f01_rejects_unknown_fields_in_evidential_receipt_response_and_key_file() {
+    use arkhe_attestation_daemon::EvidentialIpcResponse;
+    use serde_json::json;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let key_path = tmp.path().join("evidential.mldsa65");
+    let signing_key =
+        EvidentialSigningKey::load_or_create(&key_path).expect("criar arquivo de chave ML-DSA-65");
+
+    // 1. SignedEvidentialReceipt: controle positivo e rejeição fail-closed de campo desconhecido.
+    let receipt = SignedEvidentialReceipt {
+        record_hash: Digest32::blake3(b"EV:F01:REC", b"rec-1"),
+        mmr_root: Digest32::blake3(b"EV:F01:MMR", b"mmr-1"),
+        mmr_len: 1,
+        leaf_index: 0,
+        anchor_ref: "file:///tmp/ev.anchor#0".into(),
+        workload_identity: sample_workload_identity("f01"),
+        public_key_hex: hex::encode(signing_key.public_key_bytes()),
+        signature_hex: "00".repeat(EVIDENTIAL_MLDSA65_SIG_LEN),
+    };
+    let receipt_val = serde_json::to_value(&receipt).expect("serializar SignedEvidentialReceipt");
+    let _: SignedEvidentialReceipt = serde_json::from_value(receipt_val.clone())
+        .expect("SignedEvidentialReceipt válido deve desserializar");
+
+    let mut bad_receipt = receipt_val;
+    bad_receipt
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!("bad"));
+    let err = serde_json::from_value::<SignedEvidentialReceipt>(bad_receipt)
+        .expect_err("F0.1 fail-closed: SignedEvidentialReceipt deve rejeitar campo desconhecido");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro em SignedEvidentialReceipt deve citar 'unknown field', obtido: {err}"
+    );
+
+    // 2. EvidentialIpcResponse: controle positivo e rejeição fail-closed de campo desconhecido.
+    let response = EvidentialIpcResponse {
+        ok: true,
+        mldsa65_public_key_hex: Some(hex::encode(signing_key.public_key_bytes())),
+        receipt: Some(receipt),
+        envelope: None,
+        mmr_root: Some(Digest32::blake3(b"EV:F01:MMR", b"mmr-1")),
+        mmr_len: Some(1),
+        error: None,
+    };
+    let response_val = serde_json::to_value(&response).expect("serializar EvidentialIpcResponse");
+    let _: EvidentialIpcResponse = serde_json::from_value(response_val.clone())
+        .expect("EvidentialIpcResponse válida deve desserializar");
+
+    let mut bad_response = response_val;
+    bad_response
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!(true));
+    let err = serde_json::from_value::<EvidentialIpcResponse>(bad_response)
+        .expect_err("F0.1 fail-closed: EvidentialIpcResponse deve rejeitar campo desconhecido");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro em EvidentialIpcResponse deve citar 'unknown field', obtido: {err}"
+    );
+
+    // 3. PersistedMlDsa65KeyFile: arquivo de chave adulterado com campo desconhecido falha fechado
+    //    em EvidentialSigningKey::load_or_create.
+    let raw_key = std::fs::read_to_string(&key_path).expect("ler arquivo de chave ML-DSA-65");
+    let mut key_json: serde_json::Value =
+        serde_json::from_str(raw_key.trim()).expect("JSON válido no arquivo de chave");
+    key_json
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!("bad"));
+    std::fs::write(
+        &key_path,
+        serde_json::to_string(&key_json).expect("serializar chave adulterada"),
+    )
+    .expect("gravar arquivo de chave adulterado");
+
+    let load_err = EvidentialSigningKey::load_or_create(&key_path)
+        .err()
+        .expect("F0.1 fail-closed: PersistedMlDsa65KeyFile deve rejeitar campo desconhecido");
+    let load_msg = load_err.to_string();
+    assert!(
+        matches!(load_err, EvidentialError::InvalidKeyMaterial(_))
+            && load_msg.contains("unknown field"),
+        "erro em PersistedMlDsa65KeyFile deve ser InvalidKeyMaterial com 'unknown field', obtido: {load_msg}"
     );
 }

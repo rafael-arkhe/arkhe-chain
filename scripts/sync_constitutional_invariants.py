@@ -8,11 +8,15 @@ de verdade para ``INV-ARKHE-01``..``INV-ARKHE-18``) e gera ou valida:
   - Opcionalmente (via ``--quadratic-agi-root``):
       - ``locales/pt-BR.json`` e ``locales/en-US.json``
       - ``docs/ARCHITECTURE.md`` (seção 4)
+      - Em modo ``--check``, falha fechado (código de saída ``1``) caso o
+        diretório informado não exista ou não contenha todos os 3 alvos
+        esperados.
 
 Uso (a partir da raiz de ``arkhe-chain``):
     python3 scripts/sync_constitutional_invariants.py --generate
     python3 scripts/sync_constitutional_invariants.py --check
     python3 scripts/sync_constitutional_invariants.py --check --quadratic-agi-root ../quadratic-agi
+    python3 scripts/sync_constitutional_invariants.py --check --quadratic-agi-only --quadratic-agi-root ../quadratic-agi
     python3 scripts/sync_constitutional_invariants.py --print-hashes
 """
 
@@ -26,11 +30,28 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import (  # noqa: E402
+    canonicalize_nfc_jcs_bytes,
+    loads_strict_json_object,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_REL = Path("formal/constitutional_invariants.json")
 RUST_MODULE_REL = Path("kernel/arkhe-core/src/invariants.rs")
 L10N_PT_BR_REL = Path("kernel/arkhe-l10n/locales/pt-BR.json")
 L10N_EN_US_REL = Path("kernel/arkhe-l10n/locales/en-US.json")
+QUADRATIC_AGI_PT_BR_REL = Path("locales/pt-BR.json")
+QUADRATIC_AGI_EN_US_REL = Path("locales/en-US.json")
+QUADRATIC_AGI_ARCH_REL = Path("docs/ARCHITECTURE.md")
+QUADRATIC_AGI_EXPECTED_TARGETS: tuple[Path, ...] = (
+    QUADRATIC_AGI_PT_BR_REL,
+    QUADRATIC_AGI_EN_US_REL,
+    QUADRATIC_AGI_ARCH_REL,
+)
 
 ALLOWED_DOMAINS = (
     "TcbAndEpistemicBoundaries",
@@ -64,11 +85,13 @@ def canonical_sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def canonical_json_bytes(obj: Any) -> bytes:
+    """Serializa objeto em bytes UTF-8 canônicos `UTF-8 -> NFC -> RFC 8785 (JCS)` (sem NaN/Infinity)."""
+    return canonicalize_nfc_jcs_bytes(obj)
+
+
 def canonical_json_sha256(obj: Any) -> str:
-    encoded = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
-    return canonical_sha256_bytes(encoded)
+    return canonical_sha256_bytes(canonical_json_bytes(obj))
 
 
 def load_manifest(manifest_path: Path) -> tuple[dict[str, Any], str]:
@@ -77,10 +100,11 @@ def load_manifest(manifest_path: Path) -> tuple[dict[str, Any], str]:
 
     raw_bytes = manifest_path.read_bytes()
     manifest_sha256 = canonical_sha256_bytes(raw_bytes)
-    data = json.loads(raw_bytes.decode("utf-8"))
+    data = loads_strict_json_object(
+        raw_bytes.decode("utf-8"),
+        context=str(manifest_path),
+    )
 
-    if not isinstance(data, dict):
-        raise ValueError("Manifesto constitucional deve ser um objeto JSON de topo.")
     if data.get("schema_version") != 1:
         raise ValueError(f"schema_version não suportada: {data.get('schema_version')!r}")
 
@@ -370,9 +394,10 @@ def build_invariant_locale_entries(manifest: dict[str, Any], locale: str) -> dic
 
 def merge_locale_catalog(existing_path: Path, invariant_entries: dict[str, str]) -> str:
     if existing_path.is_file():
-        existing = json.loads(existing_path.read_text(encoding="utf-8"))
-        if not isinstance(existing, dict):
-            raise ValueError(f"Catálogo inválido (esperado objeto JSON): {existing_path}")
+        existing = loads_strict_json_object(
+            existing_path.read_text(encoding="utf-8"),
+            context=str(existing_path),
+        )
     else:
         existing = {}
 
@@ -477,6 +502,30 @@ def _check_or_write(
     return True
 
 
+def validate_quadratic_agi_targets(qroot: Path) -> list[str]:
+    """Valida que ``qroot`` existe e contém os 3 alvos esperados de ``quadratic-agi``.
+
+    Retorna uma lista de mensagens de erro (vazia se todos os 3 alvos existirem).
+    """
+    expected_labels = ", ".join(rel.as_posix() for rel in QUADRATIC_AGI_EXPECTED_TARGETS)
+    if not qroot.is_dir():
+        return [
+            f"FAIL_CLOSED: diretório --quadratic-agi-root ausente ou inválido: {qroot} "
+            f"(alvos esperados: {expected_labels})"
+        ]
+
+    missing = [
+        rel.as_posix() for rel in QUADRATIC_AGI_EXPECTED_TARGETS if not (qroot / rel).is_file()
+    ]
+    if missing:
+        return [
+            f"FAIL_CLOSED: diretório --quadratic-agi-root ({qroot}) não contém os 3 alvos "
+            f"constitucionais esperados ({expected_labels}); ausente(s): {', '.join(missing)}"
+        ]
+
+    return []
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Gera ou valida código Rust, catálogos l10n e especificação a partir de formal/constitutional_invariants.json."
@@ -496,10 +545,26 @@ def main(argv: list[str] | None = None) -> int:
         "--quadratic-agi-root",
         type=Path,
         default=None,
-        help="Raiz opcional do repositório quadratic-agi para sincronizar/validar locales e docs/ARCHITECTURE.md.",
+        help=(
+            "Raiz opcional do repositório quadratic-agi para sincronizar/validar "
+            "locales/pt-BR.json, locales/en-US.json e docs/ARCHITECTURE.md "
+            "(em --check, falha fechado se o diretório não contiver os 3 alvos esperados)."
+        ),
+    )
+    parser.add_argument(
+        "--quadratic-agi-only",
+        action="store_true",
+        help="Sincroniza/valida apenas os alvos de quadratic-agi (exige --quadratic-agi-root; não requer kernel/).",
     )
     args = parser.parse_args(argv)
     root = args.root.resolve()
+
+    if args.quadratic_agi_only and not args.print_hashes and args.quadratic_agi_root is None:
+        print(
+            "::error::FAIL_CLOSED: --quadratic-agi-only exige --quadratic-agi-root.",
+            file=sys.stderr,
+        )
+        return 1
 
     manifest, manifest_sha256 = load_manifest(root / MANIFEST_REL)
 
@@ -512,56 +577,64 @@ def main(argv: list[str] | None = None) -> int:
     check_only = bool(args.check)
     all_ok = True
 
-    rust_expected = render_rust_invariants(manifest, manifest_sha256)
-    all_ok &= _check_or_write(
-        root / RUST_MODULE_REL,
-        rust_expected,
-        check_only,
-        str(RUST_MODULE_REL),
-        normalize_rust_legacy_sources=True,
-    )
-
     pt_entries = build_invariant_locale_entries(manifest, "pt-BR")
     en_entries = build_invariant_locale_entries(manifest, "en-US")
 
-    l10n_pt_path = root / L10N_PT_BR_REL
-    l10n_en_path = root / L10N_EN_US_REL
-    all_ok &= _check_or_write(
-        l10n_pt_path,
-        merge_locale_catalog(l10n_pt_path, pt_entries),
-        check_only,
-        str(L10N_PT_BR_REL),
-    )
-    all_ok &= _check_or_write(
-        l10n_en_path,
-        merge_locale_catalog(l10n_en_path, en_entries),
-        check_only,
-        str(L10N_EN_US_REL),
-    )
+    if not args.quadratic_agi_only:
+        rust_expected = render_rust_invariants(manifest, manifest_sha256)
+        all_ok &= _check_or_write(
+            root / RUST_MODULE_REL,
+            rust_expected,
+            check_only,
+            str(RUST_MODULE_REL),
+            normalize_rust_legacy_sources=True,
+        )
+
+        l10n_pt_path = root / L10N_PT_BR_REL
+        l10n_en_path = root / L10N_EN_US_REL
+        all_ok &= _check_or_write(
+            l10n_pt_path,
+            merge_locale_catalog(l10n_pt_path, pt_entries),
+            check_only,
+            str(L10N_PT_BR_REL),
+        )
+        all_ok &= _check_or_write(
+            l10n_en_path,
+            merge_locale_catalog(l10n_en_path, en_entries),
+            check_only,
+            str(L10N_EN_US_REL),
+        )
 
     if args.quadratic_agi_root is not None:
         qroot = args.quadratic_agi_root.resolve()
-        q_pt_path = qroot / "locales/pt-BR.json"
-        q_en_path = qroot / "locales/en-US.json"
-        q_arch_path = qroot / "docs/ARCHITECTURE.md"
+        if check_only:
+            target_errors = validate_quadratic_agi_targets(qroot)
+            if target_errors:
+                for err in target_errors:
+                    print(f"::error::{err}", file=sys.stderr)
+                return 1
+
+        q_pt_path = qroot / QUADRATIC_AGI_PT_BR_REL
+        q_en_path = qroot / QUADRATIC_AGI_EN_US_REL
+        q_arch_path = qroot / QUADRATIC_AGI_ARCH_REL
 
         all_ok &= _check_or_write(
             q_pt_path,
             merge_locale_catalog(q_pt_path, pt_entries),
             check_only,
-            "quadratic-agi/locales/pt-BR.json",
+            f"quadratic-agi/{QUADRATIC_AGI_PT_BR_REL.as_posix()}",
         )
         all_ok &= _check_or_write(
             q_en_path,
             merge_locale_catalog(q_en_path, en_entries),
             check_only,
-            "quadratic-agi/locales/en-US.json",
+            f"quadratic-agi/{QUADRATIC_AGI_EN_US_REL.as_posix()}",
         )
         all_ok &= _check_or_write(
             q_arch_path,
             update_architecture_markdown(q_arch_path, manifest),
             check_only,
-            "quadratic-agi/docs/ARCHITECTURE.md",
+            f"quadratic-agi/{QUADRATIC_AGI_ARCH_REL.as_posix()}",
         )
 
     return 0 if all_ok else 1

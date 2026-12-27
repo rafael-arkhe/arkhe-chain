@@ -462,3 +462,269 @@ def test_viability_observatory_consumes_single_pol_economy_source_with_bargainin
         with pytest.raises(PoliticalEconomyReportError) as reg_err:
             validate_political_economy_report(replace(report, region=forbidden))
         assert reg_err.value.reason == "invalid_region"
+
+
+def test_unified_regime_instrument_roundtrip_pol_g2() -> None:
+    """Teste consumidor obrigatório: abstração única de instrumento e roundtrip sem perda em POL-G2."""
+    import arkhe_runtime.political_economy_observatory as peo
+    import arkhe_runtime.viability_observatory as vo
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    # 1. Fonte única de tipo: sem duplicidade entre EmpiricalRegimeInstrument, RegimeInstrument e MeasurementInstrument.
+    assert peo.RegimeInstrument is peo.EmpiricalRegimeInstrument
+    assert peo.MeasurementInstrument is peo.EmpiricalRegimeInstrument
+    assert vo.MeasurementInstrument is peo.EmpiricalRegimeInstrument
+    assert vo.RegimeInstrument is peo.EmpiricalRegimeInstrument
+    assert vo.EconomicRegimeObservation is peo.EconomicRegimeObservation
+    assert vo.identify_economic_regime_pol_g2 is peo.identify_economic_regime_pol_g2
+    assert peo.identify_economic_regime_pol_g2.__module__ == (
+        "arkhe_runtime.political_economy_observatory"
+    )
+    assert peo.EconomicRegimeObservation.__module__ == (
+        "arkhe_runtime.political_economy_observatory"
+    )
+
+    # 2. Conversão sem perda: PoliticalEconomyReport -> EconomicRegimeObservation -> PoliticalEconomyReport.
+    report_instrument = _make_instrument(instrument_id="ibge-pnad-compute-panel-v1")
+    baseline_report = _make_report(regime_instrument=report_instrument)
+    baseline_report_digest = baseline_report.compute_digest()
+
+    unified_instrument = report_instrument.with_measurement_spec(
+        cadence_days=90,
+        unit="ratio_and_yoy_delta",
+        uncertainty_bps=350,
+        collection_window_utc="2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
+    )
+    dims = {
+        "adoption": 0.45,
+        "employment": 0.04,
+        "wages": 0.03,
+        "concentration": 0.30,
+    }
+    obs_from_unified = peo.identify_economic_regime_pol_g2(
+        observation_id="obs-pol-g2-roundtrip-01",
+        dimensions=dims,
+        instrument=unified_instrument,
+        observed_at_utc="2026-12-20T12:00:00Z",
+    )
+
+    # Roundtrip preserva 100% dos metadados de relatório e de medição.
+    roundtripped_instrument = obs_from_unified.instrument
+    assert isinstance(roundtripped_instrument, peo.EmpiricalRegimeInstrument)
+    assert roundtripped_instrument == unified_instrument
+    assert roundtripped_instrument.instrument_name == report_instrument.instrument_name
+    assert roundtripped_instrument.instrument_digest == report_instrument.instrument_digest
+    assert roundtripped_instrument.covered_dimensions == report_instrument.covered_dimensions
+    assert roundtripped_instrument.economic_regime == report_instrument.economic_regime
+    assert roundtripped_instrument.cadence_days == 90
+    assert roundtripped_instrument.unit == "ratio_and_yoy_delta"
+    assert roundtripped_instrument.uncertainty_bps == 350
+    assert (
+        roundtripped_instrument.collection_window_utc == "2026-09-01T00:00:00Z/2026-12-01T00:00:00Z"
+    )
+
+    # Contrato de PoliticalEconomyReport preservado com digest idêntico.
+    roundtripped_report = validate_political_economy_report(
+        _make_report(regime_instrument=roundtripped_instrument)
+    )
+    assert roundtripped_report.compute_digest() == baseline_report_digest
+    assert set(roundtripped_report.to_canonical_payload()["regime_instrument"].keys()) == {
+        "covered_dimensions",
+        "economic_regime",
+        "instrument_digest",
+        "instrument_id",
+        "instrument_name",
+        "methodology",
+        "source_uri",
+    }
+
+    # Contrato fechado POL-G2 e digest determinístico RFC 8785 preservados bit-a-bit.
+    measurement_only = peo.MeasurementInstrument(
+        instrument_id=report_instrument.instrument_id,
+        source_uri=report_instrument.source_uri,
+        methodology=report_instrument.methodology,
+        cadence_days=90,
+        unit="ratio_and_yoy_delta",
+        uncertainty_bps=350,
+        collection_window_utc="2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
+    )
+    obs_from_measurement_only = peo.identify_economic_regime_pol_g2(
+        observation_id="obs-pol-g2-roundtrip-01",
+        dimensions=dims,
+        instrument=measurement_only,
+        observed_at_utc="2026-12-20T12:00:00Z",
+    )
+    assert obs_from_unified.observation_digest == obs_from_measurement_only.observation_digest
+    assert obs_from_unified.observation_digest == sha256_jcs_canonical(
+        obs_from_unified.to_canonical_payload()
+    )
+    assert set(obs_from_unified.instrument.to_canonical_dict().keys()) == {
+        "cadence_days",
+        "collection_window_utc",
+        "instrument_id",
+        "methodology",
+        "source_uri",
+        "uncertainty_bps",
+        "unit",
+    }
+
+    # 3. Conversão reversa: EconomicRegimeObservation -> PoliticalEconomyReport sem perda.
+    rehydrated = obs_from_measurement_only.instrument.with_report_metadata(
+        instrument_name="Painel Longitudinal de Adoção, Trabalho e Concentração",
+    )
+    assert rehydrated.cadence_days == 90
+    assert rehydrated.uncertainty_bps == 350
+    assert rehydrated.instrument_digest == sha256_jcs_canonical(
+        obs_from_measurement_only.instrument.to_measurement_dict()
+    )
+    validate_political_economy_report(_make_report(regime_instrument=rehydrated))
+
+    # 4. Fail-closed: instrumento somente de relatório falha em POL-G2; somente de medição falha em PoliticalEconomyReport.
+    with pytest.raises(peo.PoliticalEconomyRegimeError) as pol_g2_err:
+        peo.identify_economic_regime_pol_g2(
+            observation_id="obs-pol-g2-incomplete-instrument",
+            dimensions=dims,
+            instrument=report_instrument,
+            observed_at_utc="2026-12-20T12:00:00Z",
+        )
+    assert pol_g2_err.value.reason == "invalid_measurement_instrument"
+
+    with pytest.raises(PoliticalEconomyReportError) as report_err:
+        validate_political_economy_report(_make_report(regime_instrument=measurement_only))
+    assert report_err.value.reason == "invalid_regime_instrument"
+
+
+def test_pol_g2_regime_classification_parity_with_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Garante paridade exata e delegação única de POL-G2 para scripts/release_governance_contract.py."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    import arkhe_runtime.political_economy_observatory as peo
+
+    contract_path = (
+        Path(__file__).resolve().parents[3] / "scripts" / "release_governance_contract.py"
+    )
+    rgc = sys.modules.get("release_governance_contract")
+    if rgc is None:
+        spec = importlib.util.spec_from_file_location("release_governance_contract", contract_path)
+        assert spec is not None and spec.loader is not None
+        rgc = importlib.util.module_from_spec(spec)
+        sys.modules["release_governance_contract"] = rgc
+        spec.loader.exec_module(rgc)
+
+    # 1. Nenhuma cópia isolada dos limiares de classificação deve permanecer em political_economy_observatory.
+    for legacy_const in (
+        "_POL_G2_INDETERMINATE_UNCERTAINTY_BPS",
+        "_POL_G2_CONCENTRATION_SHOCK_THRESHOLD",
+        "_POL_G2_ADOPTION_ACTIVE_THRESHOLD",
+        "_POL_G2_DISPLACEMENT_DELTA_THRESHOLD",
+    ):
+        assert not hasattr(peo, legacy_const), (
+            f"Constante duplicada {legacy_const} deve ser removida em favor de release_governance_contract"
+        )
+
+    # 2. Paridade exata em todos os 5 regimes e valores de fronteira dos limiares canônicos.
+    cases: tuple[tuple[dict[str, float], int, str], ...] = (
+        (
+            {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.80},
+            rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
+            "INDETERMINATE",
+        ),
+        (
+            {
+                "adoption": 0.42,
+                "employment": 0.03,
+                "wages": 0.02,
+                "concentration": rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
+            },
+            rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS - 1,
+            "CONCENTRATION_SHOCK",
+        ),
+        (
+            {
+                "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                "employment": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                "wages": 0.02,
+                "concentration": 0.30,
+            },
+            350,
+            "DISPLACEMENT_TRANSITION",
+        ),
+        (
+            {
+                "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                "employment": 0.02,
+                "wages": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                "concentration": 0.30,
+            },
+            350,
+            "DISPLACEMENT_TRANSITION",
+        ),
+        (
+            {
+                "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                "employment": 0.0,
+                "wages": 0.0,
+                "concentration": 0.649999,
+            },
+            350,
+            "DIFFUSION_AUGMENTATION",
+        ),
+        (
+            {"adoption": 0.249999, "employment": 0.05, "wages": 0.05, "concentration": 0.30},
+            350,
+            "BASELINE_STABLE",
+        ),
+        (
+            {"adoption": 0.40, "employment": -0.02, "wages": 0.01, "concentration": 0.30},
+            350,
+            "BASELINE_STABLE",
+        ),
+    )
+
+    for idx, (dims, uncertainty_bps, expected_regime) in enumerate(cases):
+        contract_regime = rgc.classify_pol_g2_regime(dims, uncertainty_bps)
+        assert contract_regime == expected_regime
+
+        instrument = EmpiricalRegimeInstrument(
+            instrument_id=f"ibge-pnad-parity-{idx}",
+            source_uri="https://dados.gov.br/conjuntos-dados/pnad-continua-automacao-2026",
+            methodology="Painel longitudinal trimestral ponderado por setor CNAE e ocupação CBO.",
+            cadence_days=90,
+            unit="ratio_and_yoy_delta",
+            uncertainty_bps=uncertainty_bps,
+            collection_window_utc="2026-09-01T00:00:00Z/2026-12-01T00:00:00Z",
+        )
+        obs = peo.identify_economic_regime_pol_g2(
+            observation_id=f"obs-pol-g2-parity-{idx}",
+            dimensions=dims,
+            instrument=instrument,
+            observed_at_utc="2026-12-20T12:00:00Z",
+        )
+        assert obs.regime_kind.value == contract_regime
+
+    # 3. Delegação efetiva: _classify_economic_regime_pol_g2 deve invocar rgc.classify_pol_g2_regime.
+    calls: list[tuple[dict[str, float], int]] = []
+    original_classify = rgc.classify_pol_g2_regime
+
+    def _spy_classify(dimensions: dict[str, float], uncertainty_bps: int) -> str:
+        calls.append((dict(dimensions), uncertainty_bps))
+        return original_classify(dimensions, uncertainty_bps)
+
+    monkeypatch.setattr(rgc, "classify_pol_g2_regime", _spy_classify)
+    result = peo._classify_economic_regime_pol_g2(
+        adoption=0.45,
+        employment=0.04,
+        wages=0.03,
+        concentration=0.30,
+        uncertainty_bps=350,
+    )
+    assert result == peo.EconomicRegimeKind.DIFFUSION_AUGMENTATION
+    assert len(calls) == 1
+    assert calls[0] == (
+        {"adoption": 0.45, "employment": 0.04, "wages": 0.03, "concentration": 0.30},
+        350,
+    )

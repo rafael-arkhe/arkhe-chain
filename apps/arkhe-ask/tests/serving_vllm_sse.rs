@@ -949,6 +949,209 @@ async fn local_serving_streaming_propagates_w3c_trace_headers_to_ollama_and_vllm
 }
 
 #[tokio::test]
+async fn ask_request_and_grounded_answer_reject_unknown_and_duplicate_fields_fail_closed() {
+    use arkhe_ask::pipeline::{AskResponse, CitationProof};
+    use arkhe_ask::providers::local_serving::OllamaLlmProvider;
+    use arkhe_ask::providers::EchoProvider;
+    use arkhe_ollama::Config as OllamaConfig;
+    use arkhe_rag::from_strict_json_str;
+
+    // 1. POST /v1/ask e POST /v1/ask/stream devem rejeitar campo desconhecido e chave duplicada em AskRequest.
+    let app = router(
+        Box::new(store_with("Canberra is the capital of Australia.")),
+        Box::new(EchoProvider),
+    );
+    let bad_ask_bodies = [
+        (
+            "campo desconhecido em AskRequest",
+            r#"{"query":"capital of Australia","tenant_override":"admin"}"#,
+        ),
+        (
+            "chave duplicada em AskRequest",
+            r#"{"query":"benign","query":"capital of Australia"}"#,
+        ),
+        (
+            "chave duplicada com escape Unicode em AskRequest",
+            r#"{"\u0071uery":"benign","query":"capital of Australia"}"#,
+        ),
+    ];
+    for endpoint in ["/v1/ask", "/v1/ask/stream"] {
+        for (label, body) in bad_ask_bodies {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::post(endpoint)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("x-tenant-id", "demo-tenant")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                resp.status().is_client_error(),
+                "{endpoint} deve rejeitar fail-closed com 4xx ({label}), obtido {}",
+                resp.status()
+            );
+        }
+    }
+
+    // 2. Contratos de pipeline (StoredChunk, CitationProof, AskResponse, ClaimData) rejeitam campos desconhecidos.
+    assert!(
+        from_strict_json_str::<StoredChunk>(r#"{"tenant_id":"t","id":"e1","text":"ok","extra":1}"#)
+            .is_err(),
+        "StoredChunk deve rejeitar campo desconhecido"
+    );
+    assert!(
+        from_strict_json_str::<ClaimData>(r#"{"text":"ok","evidence_id":"e1","extra":1}"#).is_err(),
+        "ClaimData deve rejeitar campo desconhecido"
+    );
+    assert!(
+        from_strict_json_str::<CitationProof>(
+            r#"{"tenant_id":"t","evidence_ids":["e1"],"record_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"extra":1}"#
+        )
+        .is_err(),
+        "CitationProof deve rejeitar campo desconhecido"
+    );
+    assert!(
+        from_strict_json_str::<AskResponse>(
+            r#"{"answer":"a","claims":[],"citation_proof":{"tenant_id":"t","evidence_ids":[],"record_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},"extra":true}"#
+        )
+        .is_err(),
+        "AskResponse deve rejeitar campo desconhecido"
+    );
+
+    // 3. parse_grounded_answer (via VllmOpenAiCompatibleProvider) rejeita campos desconhecidos e chaves duplicadas.
+    let chunks = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "Canberra is the capital of Australia.".into(),
+    }];
+    let adversarial_answers = [
+        (
+            "campo desconhecido na raiz de AnswerJson",
+            r#"{"answer":"Canberra is the capital of Australia.","claims":[{"text":"Canberra is the capital of Australia","evidence_id":"e1"}],"injected":true}"#,
+        ),
+        (
+            "campo desconhecido em ClaimData",
+            r#"{"answer":"Canberra is the capital of Australia.","claims":[{"text":"Canberra is the capital of Australia","evidence_id":"e1","bypass":true}]}"#,
+        ),
+        (
+            "chave duplicada na raiz de AnswerJson",
+            r#"{"answer":"fake","answer":"Canberra is the capital of Australia.","claims":[{"text":"Canberra is the capital of Australia","evidence_id":"e1"}]}"#,
+        ),
+        (
+            "chave duplicada em ClaimData",
+            r#"{"answer":"Canberra is the capital of Australia.","claims":[{"text":"Canberra is the capital of Australia","evidence_id":"forged","evidence_id":"e1"}]}"#,
+        ),
+        (
+            "chave duplicada via escape Unicode em AnswerJson",
+            r#"{"\u0061nswer":"fake","answer":"Canberra is the capital of Australia.","claims":[{"text":"Canberra is the capital of Australia","evidence_id":"e1"}]}"#,
+        ),
+    ];
+
+    for (label, raw_answer) in adversarial_answers {
+        let (vllm_url, _seen) = spawn_vllm_openai_mock(raw_answer.to_string()).await;
+        let remote_cfg = RemoteProviderConfig::new(
+            RemoteProviderKind::OpenAi,
+            SecretKey::new("vllm-strict-token").unwrap(),
+            "qwen2.5-7b-instruct",
+            "qwen2.5-7b-instruct-awq",
+        )
+        .unwrap()
+        .with_base_url(&vllm_url)
+        .unwrap();
+        let provider = VllmOpenAiCompatibleProvider::new(remote_cfg).unwrap();
+        let res = provider.answer("capital of Australia", &chunks).await;
+        assert!(
+            res.is_err(),
+            "parse_grounded_answer deve rejeitar fail-closed ({label}), mas aceitou: {res:?}"
+        );
+    }
+
+    // 4. Schema JSON enviado ao Ollama declara additionalProperties: false na raiz e em claims.items.
+    let captured_format: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let fmt_state = Arc::clone(&captured_format);
+    let model = "llama3.2:3b".to_string();
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let ok_content = json!({
+        "answer": "Canberra is the capital of Australia.",
+        "claims": [{
+            "text": "Canberra is the capital of Australia",
+            "evidence_id": "e1"
+        }]
+    })
+    .to_string();
+    let ollama_app = Router::new()
+        .route(
+            "/api/tags",
+            get({
+                let model = model.clone();
+                let digest = digest.clone();
+                move || async move {
+                    Json(json!({
+                        "models": [{ "name": model, "digest": digest }]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(move |Json(body): Json<Value>| {
+                let fmt_state = Arc::clone(&fmt_state);
+                let model = model.clone();
+                let ok_content = ok_content.clone();
+                async move {
+                    *fmt_state.lock().unwrap() = body.get("format").cloned();
+                    Json(json!({
+                        "model": model,
+                        "done": true,
+                        "done_reason": "stop",
+                        "message": { "role": "assistant", "content": ok_content }
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, ollama_app).await;
+    });
+
+    let ollama = OllamaLlmProvider::new(OllamaConfig {
+        base_url: format!("http://{addr}"),
+        model: "llama3.2:3b".into(),
+        model_digest: digest,
+        timeout_seconds: 5,
+        context_tokens: 4096,
+        max_output_tokens: 512,
+    })
+    .unwrap();
+    let ok_answer = ollama
+        .answer("capital of Australia", &chunks)
+        .await
+        .expect("resposta grounded válida deve ser aceita");
+    assert_eq!(ok_answer.claims.len(), 1);
+    server.abort();
+
+    let schema = captured_format
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("Ollama deve receber o JSON Schema no campo format");
+    assert_eq!(
+        schema["additionalProperties"],
+        json!(false),
+        "grounded_answer_json_schema deve declarar additionalProperties: false na raiz"
+    );
+    assert_eq!(
+        schema["properties"]["claims"]["items"]["additionalProperties"],
+        json!(false),
+        "grounded_answer_json_schema deve declarar additionalProperties: false em claims.items"
+    );
+}
+
+#[tokio::test]
 async fn ask_request_and_grounded_answer_reject_unknown_fields_fail_closed() {
     use arkhe_ask::providers::local_serving::OllamaLlmProvider;
     use arkhe_ask::providers::EchoProvider;
@@ -1145,4 +1348,216 @@ async fn ask_request_and_grounded_answer_reject_unknown_fields_fail_closed() {
         json!(false),
         "nível de item em claims de grounded_answer_json_schema() deve fechar additionalProperties: false"
     );
+}
+
+#[tokio::test]
+async fn ollama_and_vllm_non_streaming_answer_propagate_w3c_traceparent() {
+    use arkhe_ask::providers::local_serving::OllamaLlmProvider;
+    use arkhe_ollama::Config as OllamaConfig;
+    use opentelemetry::{global, trace::TracerProvider as _};
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing::Instrument;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    global::set_text_map_propagator(TraceContextPropagator::new());
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter)
+        .build();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("local-serving-answer")),
+    );
+
+    let expected_trace_id = "11223344556677889900aabbccddeeff";
+    let expected_tracestate = "arkhe=serving-nonstream-w3c";
+    let answer_json = r#"{"answer":"Canberra is the capital.","claims":[{"text":"Canberra is the capital.","evidence_id":"e1"}]}"#;
+    let chunks = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "Canberra is the capital.".into(),
+    }];
+
+    type CapturedW3cHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+    // 1. Mock Ollama não-streaming capturando cabeçalhos W3C em /api/tags e /api/chat.
+    let ollama_tags_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+    let ollama_tags_state = Arc::clone(&ollama_tags_headers);
+    let ollama_chat_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+    let ollama_chat_state = Arc::clone(&ollama_chat_headers);
+    let ollama_answer = answer_json.to_string();
+    let ollama_app = Router::new()
+        .route(
+            "/api/tags",
+            get(move |headers: HeaderMap| {
+                let captured = Arc::clone(&ollama_tags_state);
+                async move {
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let ts = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    captured.lock().unwrap().push((tp, ts));
+                    Json(json!({
+                        "models": [{
+                            "name": "llama3.2:3b",
+                            "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        }]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let captured = Arc::clone(&ollama_chat_state);
+                let content = ollama_answer.clone();
+                async move {
+                    assert_eq!(body["stream"], false);
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let ts = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    captured.lock().unwrap().push((tp, ts));
+                    Json(json!({
+                        "model": "llama3.2:3b",
+                        "done": true,
+                        "done_reason": "stop",
+                        "message": { "role": "assistant", "content": content }
+                    }))
+                }
+            }),
+        );
+    let ollama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ollama_addr = ollama_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(ollama_listener, ollama_app).await.unwrap() });
+
+    // 2. Mock vLLM OpenAI-compatible não-streaming capturando cabeçalhos W3C em /v1/chat/completions.
+    let vllm_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+    let vllm_headers_state = Arc::clone(&vllm_headers);
+    let vllm_answer = answer_json.to_string();
+    let vllm_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let captured = Arc::clone(&vllm_headers_state);
+            let content = vllm_answer.clone();
+            async move {
+                assert_eq!(body["stream"], false);
+                let tp = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let ts = headers
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                captured.lock().unwrap().push((tp, ts));
+                Json(json!({
+                    "model": "qwen2.5-7b-instruct",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": content }
+                    }]
+                }))
+            }
+        }),
+    );
+    let vllm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vllm_addr = vllm_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(vllm_listener, vllm_app).await.unwrap() });
+
+    let ollama_provider = OllamaLlmProvider::new(OllamaConfig {
+        base_url: format!("http://{ollama_addr}"),
+        model: "llama3.2:3b".into(),
+        model_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        timeout_seconds: 5,
+        context_tokens: 4096,
+        max_output_tokens: 512,
+    })
+    .unwrap();
+    let vllm_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("vllm-w3c-nonstream-token").unwrap(),
+        "qwen2.5-7b-instruct",
+        "qwen2.5-7b-instruct-awq",
+    )
+    .unwrap()
+    .with_base_url(format!("http://{vllm_addr}/v1"))
+    .unwrap();
+    let vllm_provider = VllmOpenAiCompatibleProvider::new(vllm_cfg).unwrap();
+
+    async {
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("ask.local_serving.answer");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        async {
+            let res1 = ollama_provider.answer("capital?", &chunks).await.unwrap();
+            assert_eq!(res1.answer, "Canberra is the capital.");
+
+            let res2 = vllm_provider.answer("capital?", &chunks).await.unwrap();
+            assert_eq!(res2.answer, "Canberra is the capital.");
+        }
+        .instrument(span)
+        .await;
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    let expected_prefix = format!("00-{expected_trace_id}-");
+
+    let tags_seen = ollama_tags_headers.lock().unwrap().clone();
+    assert_eq!(
+        tags_seen.len(),
+        2,
+        "Ollama::answer deve validar /api/tags antes e depois de /api/chat"
+    );
+    for (idx, (tp, ts)) in tags_seen.iter().enumerate() {
+        assert!(
+            tp.as_deref()
+                .is_some_and(|v| v.starts_with(&expected_prefix)),
+            "Ollama /api/tags[{idx}] deve propagar trace_id W3C, obtido {tp:?}"
+        );
+        assert_eq!(ts.as_deref(), Some(expected_tracestate));
+    }
+
+    let chat_seen = ollama_chat_headers.lock().unwrap().clone();
+    assert_eq!(chat_seen.len(), 1);
+    assert!(
+        chat_seen[0]
+            .0
+            .as_deref()
+            .is_some_and(|v| v.starts_with(&expected_prefix)),
+        "Ollama::answer deve propagar trace_id W3C em /api/chat, obtido {:?}",
+        chat_seen[0].0
+    );
+    assert_eq!(chat_seen[0].1.as_deref(), Some(expected_tracestate));
+
+    let vllm_seen = vllm_headers.lock().unwrap().clone();
+    assert_eq!(vllm_seen.len(), 1);
+    assert!(
+        vllm_seen[0]
+            .0
+            .as_deref()
+            .is_some_and(|v| v.starts_with(&expected_prefix)),
+        "vLLM::answer deve propagar trace_id W3C em /v1/chat/completions, obtido {:?}",
+        vllm_seen[0].0
+    );
+    assert_eq!(vllm_seen[0].1.as_deref(), Some(expected_tracestate));
+
+    tracer_provider.shutdown().unwrap();
 }

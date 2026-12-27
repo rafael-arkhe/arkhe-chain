@@ -3150,7 +3150,7 @@ def test_asm_retire_blocked_when_action_gate_denies():
             action=action,
         )
 
-    from arkhe_runtime.autonomous_state_manager import AsmStateStatus
+    from arkhe_runtime.autonomous_state_management import AsmStateStatus
 
     gate_client = ActionGateClient(executor=_denying_executor)
     cycle = AgenticCognitiveCycle(
@@ -3244,7 +3244,7 @@ def test_asm_transition_emits_verifiable_receipt():
             seam_s7_approved=True,
         )
 
-    from arkhe_runtime.autonomous_state_manager import AsmStateStatus
+    from arkhe_runtime.autonomous_state_management import AsmStateStatus
 
     gate_client = ActionGateClient(executor=_approving_executor)
     cycle = AgenticCognitiveCycle(
@@ -3297,7 +3297,7 @@ def test_asm_transition_emits_verifiable_receipt():
 
 def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
     """Guardrail 1 (ASM-G1..G3): decide() aciona AutonomousStateManager canônico mediado por ActionGate sem deleção destrutiva."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmValidationError,
@@ -3399,7 +3399,7 @@ def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
 
 def test_cycle_decide_invokes_asm_without_destructive_delete():
     from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmValidationError,
@@ -3530,7 +3530,7 @@ def test_cycle_decide_blocks_asm_retirement_without_action_gate_receipt() -> Non
         ActionType,
         LocalActionGateSimulator,
     )
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmValidationError,
@@ -3950,7 +3950,7 @@ _ASM_WORKING_MEMORY_FIXTURE_CASES: tuple[dict[str, object], ...] = (
 
 def test_asm_b1_retention_under_uncertainty() -> None:
     """ASM B1: retém hipóteses sob incerteza elevada sem descarte prematuro via `AutonomousStateManager` canônico."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmStateStatus,
         AutonomousStateManager,
     )
@@ -3993,7 +3993,7 @@ def test_asm_b1_retention_under_uncertainty() -> None:
 
 def test_asm_b2_retropropagated_relevance() -> None:
     """ASM B2: pista causal tardia retropropaga relevância e resolve incerteza de estado retido."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AutonomousStateManager,
@@ -4026,7 +4026,7 @@ def test_asm_b2_retropropagated_relevance() -> None:
 
 def test_asm_b3_non_destructive_retirement() -> None:
     """ASM B3: aposentadoria move estado para `RETIRED` com ponteiro imutável sem deleção."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AutonomousStateManager,
@@ -4056,7 +4056,7 @@ def test_asm_b3_non_destructive_retirement() -> None:
 
 def test_asm_b4_candidate_act_action_gate_receipt_fail_closed() -> None:
     """ASM B4 (ASM-G3): bloqueia aposentadoria silenciosa ou veto do ActionGate em modo fail-closed."""
-    from arkhe_runtime.autonomous_state_manager import (
+    from arkhe_runtime.autonomous_state_management import (
         AsmDecisionKind,
         AsmStateStatus,
         AsmTransitionProposal,
@@ -4109,7 +4109,7 @@ def test_asm_b4_candidate_act_action_gate_receipt_fail_closed() -> None:
 
 def test_asm_b5_active_working_memory_vs_passive_rag() -> None:
     """ASM B5: working memory ativa revisa estado e saliência no tempo (distinta de RAG passivo)."""
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
 
     asm = AutonomousStateManager(max_active_slots=3)
     asm.retain_with_uncertainty(
@@ -4142,7 +4142,7 @@ def test_asm_b5_active_working_memory_vs_passive_rag() -> None:
 
 def test_asm_b6_capacity_pressure_preserves_retired_trail() -> None:
     """ASM B6: sob pressão de capacidade, respeita teto de slots e preserva trilha auditável."""
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
 
     asm = AutonomousStateManager(
         max_active_slots=2,
@@ -4151,9 +4151,24 @@ def test_asm_b6_capacity_pressure_preserves_retired_trail() -> None:
     )
     report = asm.evaluate_cycle(
         [
-            {"slot_id": "s1", "uncertainty": 0.08, "relevance_score": 0.20, "provenance_refs": ("t:1",)},
-            {"slot_id": "s2", "uncertainty": 0.75, "relevance_score": 0.40, "provenance_refs": ("t:2",)},
-            {"slot_id": "s3", "uncertainty": 0.09, "relevance_score": 0.90, "provenance_refs": ("t:3",)},
+            {
+                "slot_id": "s1",
+                "uncertainty": 0.08,
+                "relevance_score": 0.20,
+                "provenance_refs": ("t:1",),
+            },
+            {
+                "slot_id": "s2",
+                "uncertainty": 0.75,
+                "relevance_score": 0.40,
+                "provenance_refs": ("t:2",),
+            },
+            {
+                "slot_id": "s3",
+                "uncertainty": 0.09,
+                "relevance_score": 0.90,
+                "provenance_refs": ("t:3",),
+            },
         ],
         mutate=True,
     )
@@ -4172,7 +4187,7 @@ def test_asm_b7_epistemic_tau_and_suite_cases_pass() -> None:
         filter_suite_cases_by_domain,
         load_asm_benchmark_suite,
     )
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.orchestrator import SimulatedBody
 
     # Fonte única ASM: `suite.jsonl` não deve conter casos duplicados de `asm_working_memory`.
@@ -4309,7 +4324,7 @@ def test_asm_claim_registry_export() -> None:
 
 def test_cycle_working_memory_asm_cross_instance_handoff_fail_closed_on_cycle_and_depth():
     """Guardrail 1: handoff cross-instância do `AutonomousStateManager` acoplado ao `AgenticCognitiveCycle`."""
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.episodic_memory import (
         CrossInstanceContinuityProtocol,
         SelfReferenceContinuityError,
@@ -4540,7 +4555,7 @@ def test_decide_forbids_unmediated_working_memory_mutation():
         ActionGateReceipt,
         LocalActionGateSimulator,
     )
-    from arkhe_runtime.autonomous_state_manager import AutonomousStateManager
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
     from arkhe_runtime.episodic_memory import keccak256_hex
 
     signal = [
@@ -4656,3 +4671,361 @@ def test_decide_forbids_unmediated_working_memory_mutation():
     assert asm_ok.get_slot("wm-guardrail-slot-1") is not None
     assert len(dec_ok["asm_report"].proposals) >= 1
     assert len(cycle_ok.asm_state_transition_receipts) >= 1
+
+
+def test_orchestrator_couples_constitutional_self_reference_and_rejects_none_or_forged():
+    """Garante acoplamento de SelfReferenceEnvelope com recibo constitucional no orchestrator.py."""
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+
+    decision = cycle.decide(NOMINAL)
+
+    # 1. evaluate_l4_gate_readonly emite e passa SelfReferenceEnvelope constitucional válido.
+    ro_ok = cycle.evaluate_l4_gate_readonly(decision)
+    assert ro_ok["allowed"] is True
+
+    # 2. evaluate_l4_gate_readonly rejeita fail-closed self_reference=None e recibo forjado.
+    ro_none = cycle.evaluate_l4_gate_readonly(decision, self_reference=None)
+    assert ro_none["allowed"] is False
+    assert ro_none["action"] == "halt"
+    assert ro_none["error"] is not None
+    assert "self_reference_missing" in ro_none["error"]
+
+    from arkhe_runtime.operational_governance import Camada0ConstitutionAnchor
+
+    forged_env = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=("sha256:forged-orch",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest="sha256:" + "0" * 64,
+        constitution_sha256=Camada0ConstitutionAnchor.load_canonical().sha256,
+        target_scope="test:forged-orch",
+    )
+    ro_forged = cycle.evaluate_l4_gate_readonly(decision, self_reference=forged_env)
+    assert ro_forged["allowed"] is False
+    assert ro_forged["action"] == "halt"
+    assert ro_forged["error"] is not None
+    assert "self_reference_invalid_constitutional_receipt" in ro_forged["error"]
+
+    # 3. step() normal emite SelfReferenceEnvelope constitucional válido e permite atuação.
+    step_ok = cycle.step(NOMINAL, authority_token=_orch_authority_token())
+    assert step_ok["halted"] is False
+    assert step_ok["l4_gate"]["allowed"] is True
+    assert len(body.apply_calls) == 1
+
+    # 4. step() com self_reference=None falha fechado (halt) sem atuar no corpo.
+    step_none = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(),
+        self_reference=None,
+    )
+    assert step_none["halted"] is True
+    assert step_none["l4_gate"]["allowed"] is False
+    assert "self_reference_missing" in str(step_none["l4_gate"]["error"])
+    assert len(body.apply_calls) == 1
+
+
+def test_orchestrator_decide_rejects_lgpd_tombstoned_belief_premise(tmp_path):
+    """F2/M1: AgenticCognitiveCycle.decide() aceita premissas verificadas antes da retração,
+    rejeita fail-closed premissa retratada via tombstone LGPD (`INT-03`) e mantém premissa ativa.
+    """
+    from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
+    from arkhe_runtime.autonomous_state_management import (
+        BeliefKind,
+        BeliefRecord,
+        BeliefStateError,
+        InMemoryBeliefStateStore,
+    )
+    from arkhe_runtime.episodic_memory import (
+        EpisodicMemoryAdapter,
+        EpisodicMemoryWormGraphAdapter,
+        keccak256_hex,
+    )
+    from arkhe_runtime.orchestrator import SimulatedBody
+
+    sim = LocalActionGateSimulator()
+    client = ActionGateClient(executor=sim.execute)
+    memory = EpisodicMemoryAdapter(
+        transport=sim.rpc_transport,
+        policy_epoch=7,
+        safety_plane_epoch=3,
+    )
+    nominal_telemetry = {
+        "cpu_usage": 35.0,
+        "network_latency": 25.0,
+        "active_connections": 150.0,
+        "memory_usage": 45.0,
+    }
+    receipt_hashes: list[str] = []
+    for idx in range(1, 4):
+        receipt = client.execute_action(
+            action=f"ACTION_{idx}",
+            goal="ORCHESTRATOR_BELIEF_TOMBSTONE_TEST",
+            anchor="NOMINAL_ACTIVE",
+            telemetry=nominal_telemetry,
+            step_index=idx - 1,
+        )
+        assert receipt.approved
+        memory.record_local_metadata(
+            receipt.receipt_hash,
+            action=f"ACTION_{idx}",
+            goal="ORCHESTRATOR_BELIEF_TOMBSTONE_TEST",
+            anchor_state="NOMINAL_ACTIVE",
+            outcome="APPROVED",
+            reward=1.0,
+        )
+        receipt_hashes.append(receipt.receipt_hash)
+
+    target_hash = receipt_hashes[1]
+    wg = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=tmp_path / "orchestrator_belief_tombstone_mmr",
+        session_id="session-orchestrator-belief-tombstone",
+        replay_secret=b"arkhe-f2-m1-belief-tombstone-32b",
+    )
+    wg.commit_atomic_snapshot(timestamp_unix=1_000)
+    wg.store_subject_pii_payload(
+        receipt_hash=target_hash,
+        subject_id="titular-belief-001",
+        pii_payload={"consentimento": "ativo", "documento": "doc-123"},
+        timestamp_unix=1_100,
+    )
+
+    store = InMemoryBeliefStateStore(mmr_root=wg.current_mmr_root())
+    store.assert_belief(
+        BeliefRecord(
+            belief_id="fact-consentimento-ativo",
+            kind=BeliefKind.VERIFIED_FACT,
+            content_digest=keccak256_hex(b"consentimento-titular-belief-001"),
+            provenance_refs=(target_hash,),
+            epistemic_uncertainty_bps=120,
+            aleatoric_uncertainty_bps=80,
+        )
+    )
+    store.assert_belief(
+        BeliefRecord(
+            belief_id="fact-estavel",
+            kind=BeliefKind.VERIFIED_FACT,
+            content_digest=keccak256_hex(b"fato-estavel-nao-retratado"),
+            provenance_refs=(receipt_hashes[0],),
+            epistemic_uncertainty_bps=50,
+            aleatoric_uncertainty_bps=25,
+        )
+    )
+
+    cycle = AgenticCognitiveCycle(
+        identity="f2-m1-tombstone-node",
+        encoder_seed=77,
+        body=SimulatedBody(),
+        belief_state_store=store,
+    )
+    telemetry = {
+        "cpu_usage": 30.0,
+        "memory_usage": 40.0,
+        "network_latency": 20.0,
+        "active_connections": 110,
+    }
+
+    # Antes da retração, ambas as premissas são admissíveis em M2.
+    decision_before = cycle.decide(
+        telemetry=telemetry,
+        required_verified_beliefs=("fact-consentimento-ativo", "fact-estavel"),
+    )
+    assert (
+        decision_before["belief_state_snapshot"].is_admissible_fact_premise(
+            "fact-consentimento-ativo"
+        )
+        is True
+    )
+    assert (
+        decision_before["belief_state_snapshot"].is_admissible_fact_premise("fact-estavel") is True
+    )
+
+    # Aplica tombstone LGPD append-only no WormGraph e retrata a crença no BeliefStateStore.
+    tombstone = wg.apply_lgpd_tombstone(
+        target_record_hash=target_hash,
+        subject_id="titular-belief-001",
+        reason="LGPD Art. 18 VI: revogação de consentimento",
+        timestamp_unix=2_000,
+    )
+    retracted = store.retract_belief_with_lgpd_tombstone(
+        belief_id="fact-consentimento-ativo",
+        tombstone=tombstone,
+    )
+    assert retracted.is_tombstoned is True
+    assert retracted.is_admissible_verified_fact_premise is False
+
+    snap_after = store.snapshot()
+    snap_after.verify_canonical_integrity()
+
+    # Após a retração, AgenticCognitiveCycle.decide() falha fechado para a premissa retratada.
+    with pytest.raises(BeliefStateError, match="retratada"):
+        cycle.decide(
+            telemetry=telemetry,
+            required_verified_beliefs=("fact-consentimento-ativo",),
+        )
+
+    # Premissa não retratada continua operando normalmente em M2 com o snapshot atualizado.
+    decision_after = cycle.decide(
+        telemetry=telemetry,
+        required_verified_beliefs=("fact-estavel",),
+    )
+    assert decision_after["belief_state_snapshot"].snapshot_digest == snap_after.snapshot_digest
+
+
+def test_bridge_worker_main_rejects_duplicate_keys_and_nan_stdin(monkeypatch) -> None:
+    """Contrato F0.1: bridge_worker.main() rejeita chaves duplicadas, colisão NFC e NaN/Infinity."""
+    import io
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime import bridge_worker
+    from arkhe_runtime.experiment_contract import strict_json_loads
+
+    monkeypatch.setattr(bridge_worker, "_apply_cpu_limit", lambda: None)
+
+    def _run_main(raw_stdin: str) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        monkeypatch.setattr(sys, "stdin", io.StringIO(raw_stdin))
+        monkeypatch.setattr(sys, "stdout", out_buf)
+        monkeypatch.setattr(sys, "stderr", err_buf)
+        rc = bridge_worker.main()
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    # 1) Entrada nominal válida produz resposta JSON canônica parseável via strict_json_loads.
+    rc_ok, out_ok, err_ok = _run_main(json.dumps({"telemetry": NOMINAL}, allow_nan=False))
+    assert rc_ok == 0
+    assert err_ok == ""
+    parsed_ok = strict_json_loads(out_ok)
+    assert parsed_ok["l4_gate"]["allowed"] is True
+
+    # 2) Subprocesso real rejeita chaves duplicadas e NaN/Infinity em stdin com rc=1 e stdout vazio.
+    runtime_dir = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["ARKHE_BRIDGE_CPU_LIMIT_SECS"] = "10"
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
+    )
+    for raw_stdin in (
+        '{"op":"propose","op":"snapshot_layers","telemetry":{"cpu_usage":35.0,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}',
+        '{"op":"snapshot_layers","telemetry":{"cpu_usage":NaN,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}',
+        '{"op":"propose","op":"snapshot_layers","telemetry":{"cpu_usage":Infinity}}',
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-m", "arkhe_runtime.bridge_worker"],
+            input=raw_stdin,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert "bridge_worker error:" in proc.stderr
+
+    # 3) Entradas ambíguas/não finitas em stdin falham fechado sem despachar nenhum handler.
+    dispatched: list[dict] = []
+
+    def _spy_handle_request(payload: dict) -> dict:
+        dispatched.append(payload)
+        return {"score": float("nan")}
+
+    monkeypatch.setattr(bridge_worker, "handle_request", _spy_handle_request)
+
+    bad_inputs = (
+        '{"op":"propose","op":"propose","telemetry":{"cpu_usage":35.0}}',
+        '{"telemetry":{"cpu_usage":35.0,"cpu_usage":99.0}}',
+        '{"caf\\u00e9":1,"cafe\\u0301":2}',
+        '{"telemetry":{"cpu_usage":NaN}}',
+        '{"telemetry":{"cpu_usage":Infinity}}',
+        '{"telemetry":{"cpu_usage":-Infinity}}',
+    )
+    for bad_raw in bad_inputs:
+        rc, out, err = _run_main(bad_raw)
+        assert rc == 1, f"Esperado rc=1 para entrada F0.1 inválida: {bad_raw!r}"
+        assert out == ""
+        assert "bridge_worker error:" in err
+    assert dispatched == []
+
+    # 4) Resposta contendo float não finito também falha fechado na serialização de saída.
+    rc_nan, out_nan, err_nan = _run_main('{"op":"propose"}')
+    assert rc_nan == 1
+    assert len(dispatched) == 1
+    assert out_nan == ""
+    assert "bridge_worker error:" in err_nan
+
+
+def test_bridge_worker_main_rejects_duplicate_op_nfc_collision_and_nan_f01(monkeypatch):
+    import io
+    import sys
+
+    from arkhe_runtime import bridge_worker
+
+    monkeypatch.setattr(bridge_worker, "_apply_cpu_limit", lambda: None)
+
+    def _run_main(raw_stdin: str) -> tuple[int, str, str]:
+        stdin_buf = io.StringIO(raw_stdin)
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        monkeypatch.setattr(sys, "stdin", stdin_buf)
+        monkeypatch.setattr(sys, "stdout", stdout_buf)
+        monkeypatch.setattr(sys, "stderr", stderr_buf)
+        code = bridge_worker.main()
+        return code, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+    # 1. Chave `op` duplicada deve falhar fechado sob disciplina F0.1
+    dup_op_payload = (
+        '{"op":"propose","op":"snapshot_layers","telemetry":'
+        '{"cpu_usage":35.0,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}'
+    )
+    code, out, err = _run_main(dup_op_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err
+
+    # 2. Colisão de chaves após normalização Unicode NFC deve falhar fechado
+    nfc_collision_payload = (
+        '{"op":"propose","telemetry":{"cpu_usage":35.0,"network_latency":25.0,'
+        '"active_connections":150,"memory_usage":45.0,'
+        '"scenario_metadata":{"caf\\u00e9":1,"cafe\\u0301":2}}}'
+    )
+    code, out, err = _run_main(nfc_collision_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err
+
+    # 3. `NaN` em `telemetry` na entrada deve falhar fechado
+    nan_telemetry_payload = (
+        '{"op":"propose","telemetry":{"cpu_usage":NaN,"network_latency":25.0,'
+        '"active_connections":150,"memory_usage":45.0}}'
+    )
+    code, out, err = _run_main(nan_telemetry_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err
+
+    # 4. Egresso JSON com `NaN` deve falhar fechado via serialização estrita F0.1
+    monkeypatch.setattr(
+        bridge_worker,
+        "handle_request",
+        lambda _payload: {"anchor": "NOMINAL_ACTIVE", "saturation": float("nan")},
+    )
+    valid_payload = json.dumps({"op": "propose", "telemetry": NOMINAL})
+    code, out, err = _run_main(valid_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err

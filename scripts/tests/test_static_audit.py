@@ -146,6 +146,115 @@ class TestStaticAudit(unittest.TestCase):
                 msg=f"Alvo `check-contracts` deve invocar `{invocation}`.",
             )
 
+    def test_static_audit_fails_closed_on_unhardened_reqwest_client_builder(self) -> None:
+        """Exige falha (`returncode == 1`) quando código de produção usa `reqwest::Client::builder()` sem `.dns_resolver(`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            _create_minimal_repo(
+                tmp_root,
+                status_content="# Status\n\n| Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |\n",
+            )
+            prod_file = tmp_root / "integration/demo/src/client.rs"
+            prod_file.parent.mkdir(parents=True, exist_ok=True)
+            prod_file.write_text(
+                "pub fn bad() {\n"
+                "    let _ = reqwest::Client::builder()\n"
+                "        .redirect(reqwest::redirect::Policy::none())\n"
+                "        .build();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            completed = subprocess.run(
+                [sys.executable, str(STATIC_AUDIT_SCRIPT), "--root", str(tmp_root)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                completed.returncode,
+                1,
+                msg=(
+                    "scripts/static_audit.py deveria falhar (exit 1) para reqwest::Client::builder() sem .dns_resolver(.\n"
+                    f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+                ),
+            )
+            self.assertIn("FAIL hardened http egress clients", completed.stdout)
+            self.assertIn("integration/demo/src/client.rs:2", completed.stdout)
+
+            # Ao adicionar `.dns_resolver(...)`, a auditoria deve passar.
+            prod_file.write_text(
+                "pub fn good() {\n"
+                "    let _ = reqwest::Client::builder()\n"
+                "        .redirect(reqwest::redirect::Policy::none())\n"
+                "        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(false)))\n"
+                "        .build();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            passed = subprocess.run(
+                [sys.executable, str(STATIC_AUDIT_SCRIPT), "--root", str(tmp_root)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                passed.returncode,
+                0,
+                msg=f"Esperado sucesso com .dns_resolver(.\nstdout:\n{passed.stdout}\nstderr:\n{passed.stderr}",
+            )
+            self.assertIn("PASS hardened http egress clients", passed.stdout)
+
+    def test_static_audit_ignores_test_only_reqwest_client_builder(self) -> None:
+        """Permite `reqwest::Client::builder()` sem `.dns_resolver(` em `tests/` e blocos `#[cfg(test)]`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            _create_minimal_repo(
+                tmp_root,
+                status_content="# Status\n\n| Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |\n",
+            )
+            test_file = tmp_root / "integration/demo/tests/http_e2e.rs"
+            test_file.parent.mkdir(parents=True, exist_ok=True)
+            test_file.write_text(
+                "fn helper() { let _ = reqwest::Client::builder().build(); }\n",
+                encoding="utf-8",
+            )
+            unit_file = tmp_root / "integration/demo/src/lib.rs"
+            unit_file.parent.mkdir(parents=True, exist_ok=True)
+            unit_file.write_text(
+                "pub fn prod() {}\n\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    fn helper() { let _ = reqwest::Client::builder().build(); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            if str(SCRIPTS_DIR) not in sys.path:
+                sys.path.insert(0, str(SCRIPTS_DIR))
+            static_audit = importlib.import_module("static_audit")
+            self.assertEqual(static_audit.audit_unhardened_http_clients(tmp_root, frozenset()), [])
+
+    def test_static_audit_allowlist_forbids_migrated_production_crates(self) -> None:
+        """Os clientes migrados e o construtor central nunca podem constar na allowlist legada."""
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        static_audit = importlib.import_module("static_audit")
+        forbidden_in_allowlist = (
+            "kernel/arkhe-core/src/egress.rs",
+            "apps/arkhe-custody/src/service.rs",
+            "integration/arkhe-anchor-gateway/src/witness.rs",
+            "integration/arkhe-ritual/src/anchor_gateway.rs",
+            "integration/arkhe-p2p/src/transport.rs",
+            "orchestration/arkhe-runtime-client/src/http_egress.rs",
+            "orchestration/arkhe-runtime-client/src/lib.rs",
+            "packaging/core/crates/arkhe-provenance-mcp/src/billing_stripe.rs",
+            "verification/crates/arkhe-license-issuer/src/main.rs",
+        )
+        for rel in forbidden_in_allowlist:
+            self.assertNotIn(rel, static_audit.LEGACY_UNMIGRATED_HTTP_CLIENT_ALLOWLIST)
+
 
 if __name__ == "__main__":
     unittest.main()

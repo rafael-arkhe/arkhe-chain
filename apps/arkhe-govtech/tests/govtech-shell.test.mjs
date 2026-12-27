@@ -18,12 +18,14 @@ import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
   DEFAULT_GOV_BLOB_REVOKE_DELAY_MS,
+  GOV_CASE_CURSOR_MAX_PAGES,
   GOV_CASE_DRAFT_DEBOUNCE_MS,
   GOV_CASE_DRAFT_STORAGE_KEY,
   GOV_CASE_MAX_ITEMS,
   GOV_EMPTY_BUNDLE_ERROR,
   GOV_EMPTY_PEM_ERROR,
   GOV_EMPTY_SOURCE_ERROR,
+  GOV_EVIDENCE_ACTION_LABELS,
   GOV_MAX_BUNDLE_BYTES,
   GOV_MAX_PEM_BYTES,
   GOV_MAX_SOURCE_BYTES,
@@ -31,21 +33,31 @@ import {
   GOVTECH_TABS,
   buildGovTechQueryUrl,
   buildGovTechUrl,
+  canClearGovVerifyState,
   clearGovCaseDraft,
+  createEmptyGovVerifyState,
   filterGovEvidenceEvents,
   formatGovDraftSavedTime,
   formatGovEvidenceCsv,
+  formatGovVerifySummary,
   hasGovCaseDraftContent,
+  hasGovVerifyState,
+  hasGovVerifyStateContent,
+  isGovEvidenceAction,
   isGovSaveShortcut,
+  isGovTechNotFoundError,
   parseGovTechQueryState,
   parseGovTechTab,
   readGovCaseDraft,
   readGovSigningPem,
   readGovSourceDigest,
   readGovVerifyBundle,
+  resolveCaseByCursor,
+  resolveGovTechSelectedCaseState,
   triggerGovBlobDownload,
   writeGovCaseDraft,
 } from '../lib/govtech-tabs.ts';
+import { ApiError, formatUiError, isApiNotFoundError } from '../../arkhe-intra/lib/client.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -161,6 +173,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: 'contrato merenda',
     agency: 'semed',
     status: 'review',
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   };
 
   const builtUrl = buildGovTechQueryUrl(fullState);
@@ -201,6 +215,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: 'contrato merenda',
     agency: 'semed',
     status: 'review',
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Clearing queue filters removes q, agency, and status from URL
@@ -215,6 +231,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: '',
     agency: DEFAULT_GOVTECH_FILTER_ALL,
     status: DEFAULT_GOVTECH_FILTER_ALL,
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Safe fallback for invalid or missing parameters
@@ -224,6 +242,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: '',
     agency: DEFAULT_GOVTECH_FILTER_ALL,
     status: DEFAULT_GOVTECH_FILTER_ALL,
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
   assert.deepEqual(
     parseGovTechQueryState('?tab=cases&case=%20%20&q=%20%20&agency=all&status=invalido'),
@@ -233,6 +253,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
       q: '',
       agency: DEFAULT_GOVTECH_FILTER_ALL,
       status: DEFAULT_GOVTECH_FILTER_ALL,
+      evQ: '',
+      evAction: DEFAULT_GOVTECH_FILTER_ALL,
     },
   );
   assert.deepEqual(parseGovTechQueryState('?tab=overview&case=case-2026-001'), {
@@ -241,6 +263,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     q: '',
     agency: DEFAULT_GOVTECH_FILTER_ALL,
     status: DEFAULT_GOVTECH_FILTER_ALL,
+    evQ: '',
+    evAction: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Canonical case share link omits unrelated filters when built without currentParams
@@ -1813,4 +1837,709 @@ test('GovtechApp consome caseCount, nextCursor e paginação explícita por befo
     appSrc.includes('Carregar mais processos') && appSrc.includes('disabled={loadingMore || busy}'),
     'GovtechApp deve oferecer botão explícito para carregar mais processos sem reentrância',
   );
+});
+
+test('test_govtech_verify_clear_and_copy_summary_controls', () => {
+  // 1. Contrato puro dos helpers de estado do verificador
+  const empty = createEmptyGovVerifyState();
+  assert.deepEqual(empty, { bundle: null, checkpoint: '', verification: '' });
+  assert.equal(hasGovVerifyStateContent(null), false);
+  assert.equal(hasGovVerifyStateContent(undefined), false);
+  assert.equal(hasGovVerifyStateContent(empty), false);
+  assert.equal(hasGovVerifyStateContent({ bundle: null, checkpoint: '   ', verification: '  ' }), false);
+
+  assert.equal(hasGovVerifyStateContent({ bundle: {} }), true);
+  assert.equal(hasGovVerifyStateContent({ checkpoint: 'a'.repeat(64) }), true);
+  assert.equal(hasGovVerifyStateContent({ verification: '3 eventos verificados.' }), true);
+
+  // Guarda fail-closed de limpeza: exige conteúdo e busy === false
+  assert.equal(canClearGovVerifyState(empty, false), false);
+  assert.equal(canClearGovVerifyState({ bundle: {} }, true), false);
+  assert.equal(canClearGovVerifyState({ checkpoint: 'a'.repeat(64) }, true), false);
+  assert.equal(canClearGovVerifyState({ verification: '3 eventos verificados.' }, true), false);
+  assert.equal(canClearGovVerifyState({ bundle: {} }, false), true);
+  assert.equal(canClearGovVerifyState({ checkpoint: 'a'.repeat(64) }, false), true);
+  assert.equal(canClearGovVerifyState({ verification: '3 eventos verificados.' }, false), true);
+
+  // Formatação do resumo copiável
+  assert.equal(formatGovVerifySummary(''), '');
+  assert.equal(formatGovVerifySummary('   ', 'a'.repeat(64)), '');
+  assert.equal(
+    formatGovVerifySummary('  4 eventos verificados · Executado.  '),
+    '4 eventos verificados · Executado.',
+  );
+  assert.equal(
+    formatGovVerifySummary('4 eventos verificados · Executado.', '  abcd1234  '),
+    '4 eventos verificados · Executado.\nCheckpoint SHA-256: abcd1234',
+  );
+
+  // 2. Teste consumidor na aba verify de components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const verifyStart = appSrc.indexOf("tab === 'verify'");
+  const queueStart = appSrc.indexOf("tab === 'queue'");
+  assert.ok(
+    verifyStart !== -1 && queueStart > verifyStart,
+    "Aba 'verify' deve existir antes de 'queue' em components/govtech-app.tsx",
+  );
+  const verifyTabSrc = appSrc.slice(verifyStart, queueStart);
+
+  // Hook useClipboardCopy dedicado para o resumo da verificação (sem navigator.clipboard direto)
+  assert.match(
+    appSrc,
+    /const\s*\{[^}]*\bverifyCopyStatus\b[^}]*\bverifyCopyAnnouncement\b[^}]*\bcopyVerifyText\b[^}]*\bresetVerifyCopy\b[^}]*\bverifyCopyLiveRegionProps\b[^}]*\}\s*=\s*useClipboardCopy\(\s*\{[\s\S]*?copiedAnnouncement:\s*'Resumo da verificação copiado\.'[\s\S]*?errorAnnouncement:\s*'Não foi possível copiar o resumo da verificação\.'/,
+    'GovtechApp deve instanciar useClipboardCopy dedicado para o resumo da verificação em pt-BR',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /navigator\.clipboard\.writeText/,
+    'GovtechApp não deve chamar navigator.clipboard.writeText diretamente',
+  );
+
+  // Handler clearVerifyState com trava busy fail-closed e uso de createEmptyGovVerifyState()
+  assert.match(
+    appSrc,
+    /function\s+clearVerifyState\s*\(\)\s*\{[\s\S]*?if\s*\(\s*busy\s*\)\s*return;[\s\S]*?createEmptyGovVerifyState\(\)[\s\S]*?resetVerifyCopy\(\{\s*clearAnnouncement:\s*true\s*\}\)/,
+    'GovtechApp deve declarar clearVerifyState() com trava fail-closed if (busy) return e createEmptyGovVerifyState()',
+  );
+
+  // Handler copyVerifySummary usando formatGovVerifySummary e copyVerifyText
+  assert.match(
+    appSrc,
+    /async\s+function\s+copyVerifySummary\s*\(\)\s*\{[\s\S]*?if\s*\(\s*busy\s*\)\s*return;[\s\S]*?formatGovVerifySummary\(\s*verification\s*,\s*checkpoint\s*\)[\s\S]*?copyVerifyText\(/,
+    'GovtechApp deve declarar copyVerifySummary() usando formatGovVerifySummary(verification, checkpoint) e copyVerifyText()',
+  );
+
+  // Botão "Limpar" na aba verify com trava busy via canClearGovVerifyState
+  assert.match(
+    verifyTabSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{!canClearGovVerifyState\(\{\s*bundle\s*,\s*checkpoint\s*,\s*verification\s*\},\s*busy\)\}[^>]*onClick=\{clearVerifyState\}[^>]*>[\s\S]*?Limpar<\/button>/,
+    'Aba verify deve expor botão "Limpar" travado por canClearGovVerifyState({ bundle, checkpoint, verification }, busy)',
+  );
+
+  // Botão "Copiar resumo" na aba verify via useClipboardCopy + live region
+  assert.match(
+    verifyTabSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{busy\}[^>]*onClick=\{\(\)\s*=>\s*void\s+copyVerifySummary\(\)\}[^>]*>[\s\S]*?'Resumo copiado'\s*:\s*'Copiar resumo'[\s\S]*?<\/button>/,
+    'Aba verify deve expor botão "Copiar resumo" (alternando para "Resumo copiado") via copyVerifySummary()',
+  );
+  assert.match(
+    verifyTabSrc,
+    /\{\.\.\.verifyCopyLiveRegionProps\}>\{verifyCopyAnnouncement\}/,
+    'Aba verify deve expor live region acessível para o status de cópia do resumo',
+  );
+});
+
+test('test_govtech_evidence_url_sync_and_verify_state_contract', () => {
+  // Round-trip de evQ e todas as ações válidas de evidência
+  for (const action of Object.keys(GOV_EVIDENCE_ACTION_LABELS)) {
+    assert.equal(isGovEvidenceAction(action), true);
+    const url = buildGovTechQueryUrl({ tab: 'evidence', evQ: 'Ana Silva', evAction: action });
+    assert.equal(url, `/?tab=evidence&evQ=Ana+Silva&evAction=${encodeURIComponent(action)}`);
+    const parsed = parseGovTechQueryState(url);
+    assert.equal(parsed.tab, 'evidence');
+    assert.equal(parsed.evQ, 'Ana Silva');
+    assert.equal(parsed.evAction, action);
+  }
+
+  // Sanitização fail-closed para evAction inválido ou chave de protótipo -> fallback 'all'
+  for (const invalidAction of ['invalida', 'all', '  ', 'toString', '__proto__', 'constructor']) {
+    assert.equal(isGovEvidenceAction(invalidAction), false);
+    const parsed = parseGovTechQueryState(`?tab=evidence&evQ=%20%20&evAction=${encodeURIComponent(invalidAction)}`);
+    assert.equal(parsed.evQ, '');
+    assert.equal(parsed.evAction, DEFAULT_GOVTECH_FILTER_ALL);
+
+    const built = buildGovTechQueryUrl({ tab: 'evidence', evQ: '   ', evAction: invalidAction });
+    assert.equal(built, '/?tab=evidence');
+  }
+
+  // Limpeza de evQ e evAction remove ambos os parâmetros da URL preservando tab=evidence
+  const activeEvidenceUrl = buildGovTechQueryUrl({ tab: 'evidence', evQ: 'hash-42', evAction: 'approve' });
+  assert.equal(activeEvidenceUrl, '/?tab=evidence&evQ=hash-42&evAction=approve');
+  const clearedEvidenceUrl = buildGovTechQueryUrl(
+    { tab: 'evidence', evQ: '', evAction: DEFAULT_GOVTECH_FILTER_ALL },
+    new URLSearchParams(activeEvidenceUrl.slice(2)),
+  );
+  assert.equal(clearedEvidenceUrl, '/?tab=evidence');
+
+  // Helper puro hasGovVerifyState
+  assert.equal(hasGovVerifyState(undefined), false);
+  assert.equal(hasGovVerifyState(null), false);
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '', error: '', success: '' }),
+    false,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: undefined, checkpoint: '   ', verification: '  ', error: ' ', success: '' }),
+    false,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: { events: [] }, checkpoint: '', verification: '', error: '', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: 'a'.repeat(64), verification: '', error: '', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '2 eventos verificados', error: '', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '', error: 'Pacote JSON inválido.', success: '' }),
+    true,
+  );
+  assert.equal(
+    hasGovVerifyState({ bundle: null, checkpoint: '', verification: '', error: '', success: 'Pacote carregado.' }),
+    true,
+  );
+});
+
+test('test_govtech_app_consumer_evidence_url_sync_and_verify_actions', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  // 1. Aba evidence: sem useState local para evidenceQuery/evidenceAction; sincronizada via queryState + updateQuery(..., 'replace')
+  assert.doesNotMatch(
+    appSrc,
+    /\[\s*evidenceQuery\s*,\s*setEvidenceQuery\s*\]\s*=\s*useState/,
+    'govtech-app.tsx não deve manter useState local para evidenceQuery',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /\[\s*evidenceAction\s*,\s*setEvidenceAction\s*\]\s*=\s*useState/,
+    'govtech-app.tsx não deve manter useState local para evidenceAction',
+  );
+  assert.match(appSrc, /evidenceQuery\s*=\s*queryState\.evQ/, 'govtech-app.tsx deve derivar evidenceQuery de queryState.evQ');
+  assert.match(appSrc, /evidenceAction\s*=\s*queryState\.evAction/, 'govtech-app.tsx deve derivar evidenceAction de queryState.evAction');
+
+  const evidenceStart = appSrc.indexOf("tab === 'evidence'");
+  const connectorsStart = appSrc.indexOf("tab === 'connectors'");
+  assert.ok(evidenceStart !== -1 && connectorsStart > evidenceStart);
+  const evidenceTabSrc = appSrc.slice(evidenceStart, connectorsStart);
+
+  assert.match(
+    evidenceTabSrc,
+    /updateQuery\(\{\s*tab:\s*'evidence',\s*evQ:\s*e\.target\.value\s*\},\s*'replace'\)/,
+    'Input de busca na aba evidence deve atualizar evQ na URL com replace',
+  );
+  assert.match(
+    evidenceTabSrc,
+    /updateQuery\(\{\s*tab:\s*'evidence',\s*evAction:\s*e\.target\.value\s*\},\s*'replace'\)/,
+    'Select de ação na aba evidence deve atualizar evAction na URL com replace',
+  );
+  assert.match(
+    evidenceTabSrc,
+    /updateQuery\(\{\s*tab:\s*'evidence',\s*evQ:\s*'',\s*evAction:\s*DEFAULT_GOVTECH_FILTER_ALL\s*\},\s*'replace'\)/,
+    'Botão Limpar na aba evidence deve resetar evQ e evAction na URL com replace',
+  );
+
+  // 2. Aba verify: botão Limpar travado por canClearGovVerifyState e botão Copiar resumo conectado a useClipboardCopy
+  assert.match(
+    appSrc,
+    /copiedAnnouncement:\s*'Resumo da verificação copiado\.'/,
+    'govtech-app.tsx deve configurar useClipboardCopy dedicado para resumo da verificação',
+  );
+  assert.match(
+    appSrc,
+    /errorAnnouncement:\s*'Não foi possível copiar o resumo da verificação\.'/,
+    'govtech-app.tsx deve configurar anúncio de erro para cópia do resumo da verificação',
+  );
+
+  const clearMatch = appSrc.match(/function clearVerifyState\(\) \{[\s\S]*?\n  \}/);
+  assert.ok(clearMatch, 'clearVerifyState deve existir em components/govtech-app.tsx');
+  const clearSrc = clearMatch[0];
+  assert.match(clearSrc, /if\s*\(\s*busy\s*\)\s*return;/, 'clearVerifyState deve respeitar busy');
+  assert.match(clearSrc, /setBundle\(empty\.bundle\)/, 'clearVerifyState deve limpar bundle');
+  assert.match(clearSrc, /setCheckpoint\(empty\.checkpoint\)/, 'clearVerifyState deve limpar checkpoint');
+  assert.match(clearSrc, /setVerification\(empty\.verification\)/, 'clearVerifyState deve limpar verification');
+  assert.match(clearSrc, /setError\(''\)/, 'clearVerifyState deve limpar error');
+  assert.match(clearSrc, /setSuccess\(''\)/, 'clearVerifyState deve limpar success');
+  assert.match(clearSrc, /resetVerifyCopy\(\{\s*clearAnnouncement:\s*true\s*\}\)/, 'clearVerifyState deve limpar estado de cópia');
+
+  const verifyStart = appSrc.indexOf("tab === 'verify'");
+  const queueStart = appSrc.indexOf("tab === 'queue'");
+  assert.ok(verifyStart !== -1 && queueStart > verifyStart);
+  const verifyTabSrc = appSrc.slice(verifyStart, queueStart);
+
+  assert.match(
+    verifyTabSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{!canClearGovVerifyState\(\{\s*bundle,\s*checkpoint,\s*verification\s*\},\s*busy\)\}[^>]*onClick=\{clearVerifyState\}[^>]*>[\s\S]*?Limpar<\/button>/,
+    'Aba verify deve renderizar botão Limpar travado por canClearGovVerifyState',
+  );
+  assert.match(
+    verifyTabSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{busy\}[^>]*onClick=\{\(\)\s*=>\s*void\s+copyVerifySummary\(\)\}[^>]*>[\s\S]*Copiar resumo[\s\S]*<\/button>/,
+    'Aba verify deve renderizar botão Copiar resumo conectado a copyVerifySummary()',
+  );
+  assert.match(
+    verifyTabSrc,
+    /\{\.\.\.verifyCopyLiveRegionProps\}>\{verifyCopyAnnouncement\}/,
+    'Aba verify deve expor live region aria-live="polite" via verifyCopyLiveRegionProps',
+  );
+});
+
+test('test_govtech_paginated_case_deeplink_and_inspect_receipt_contract', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+
+  // 1. GovtechApp consulta GET govtech/cases/:id via useQuery antes de anunciar missingCaseNotice
+  assert.match(
+    appSrc,
+    /selectedCaseQuery\s*=\s*useQuery<Case>\(\{\s*queryKey:\s*\['govtech-case',\s*selected\],\s*queryFn:\s*\(\)\s*=>\s*api<Case>\(`govtech\/cases\/\$\{selected\}`\),\s*enabled:\s*Boolean\(data\s*&&\s*tab\s*===\s*'cases'\s*&&\s*selected\s*&&\s*!c\),\s*retry:\s*false\s*,?\s*\}\)/,
+    'GovtechApp deve consultar govtech/cases/${selected} via useQuery<Case> com retry: false quando !c',
+  );
+  assert.match(
+    appSrc,
+    /activeCase\s*=\s*c\s*\?\?\s*selectedCaseQuery\.data\s*\?\?\s*null/,
+    'GovtechApp deve unificar activeCase = c ?? selectedCaseQuery.data ?? null',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\)\s*return;\s*\n\s*setMissingCaseNotice/,
+    'GovtechApp não deve disparar missingCaseNotice imediatamente quando !c sem resolver selectedCaseState',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /selectedCaseQuery\.isError\)\s*return;\s*\n\s*setMissingCaseNotice/,
+    'GovtechApp não deve tratar selectedCaseQuery.isError genérico como missingCaseNotice (404)',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\|\|\s*!selectedCaseQuery\.isError\s*\)\s*return;/,
+    'GovtechApp não deve tratar selectedCaseQuery.isError genérico (5xx/401/403/rede) como 404 Not Found',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseState\.kind\s*!==\s*'not_found'[\s\S]*?setMissingCaseNotice\([\s\S]*?router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/,
+    'GovtechApp deve anunciar missingCaseNotice e redirecionar somente quando selectedCaseState.kind === "not_found" (HTTP 404)',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseState\.kind\s*===\s*'loading'[\s\S]*?role="status"[\s\S]*?Carregando processo…/,
+    'GovtechApp deve exibir estado explícito role="status" ("Carregando processo…") enquanto selectedCaseState.kind === "loading"',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseState\.kind\s*===\s*'error'\s*&&\s*<section[^>]*role="alert"[^>]*>[\s\S]*?formatUiError\(selectedCaseQuery\.error,\s*'Não foi possível carregar o processo\.'\)[\s\S]*?disabled=\{selectedCaseQuery\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+selectedCaseQuery\.refetch\(\)\}[\s\S]*?Tentar novamente[\s\S]*?onClick=\{closeCase\}[\s\S]*?Todos os processos/,
+    'GovtechApp deve renderizar painel role="alert" com formatUiError, botão "Tentar novamente" (refetch) e "Todos os processos" (closeCase) para erros não-404 sem apagar a URL',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseState\.kind\s*!==\s*'loading'\s*&&\s*selectedCaseState\.kind\s*!==\s*'error'/,
+    'GovtechApp não deve renderizar a lista de processos simultaneamente ao painel de erro operacional não-404',
+  );
+
+  // 2. GovtechApp expõe inspectReceipt(caseId: string) com cache, fallback GET govtech/cases/:id, trava busy/resolvingCaseId e setError/setExecutionInspectError
+  const inspectReceiptMatch = appSrc.match(/async\s+function\s+inspectReceipt\s*\(\s*caseId:\s*string\s*\)\s*(?::\s*Promise<void>\s*)?\{[\s\S]*?\n  \}/);
+  assert.ok(inspectReceiptMatch, 'GovtechApp deve declarar async function inspectReceipt(caseId: string)');
+  const inspectReceiptSrc = inspectReceiptMatch[0];
+  assert.match(inspectReceiptSrc, /if\s*\(\s*busy\s*\|\|\s*resolvingCaseId\s*\)\s*return;/, 'inspectReceipt deve respeitar trava busy/resolvingCaseId');
+  assert.match(inspectReceiptSrc, /loadedCases\.find\(/, 'inspectReceipt deve tentar cache em loadedCases antes da rede');
+  assert.match(inspectReceiptSrc, /api<Case>\(`govtech\/cases\/\$\{caseId\}`\)/, 'inspectReceipt deve buscar govtech/cases/${caseId} quando fora do cache');
+  assert.match(inspectReceiptSrc, /setExecutionInspectError\(/, 'inspectReceipt deve reportar erro inline em executionInspectError');
+  assert.match(inspectReceiptSrc, /setError\(/, 'inspectReceipt deve tratar falhas explicitamente com setError(...)');
+
+  assert.match(
+    appSrc,
+    /<GovExecution\s+data=\{mergedData!\}\s+open=\{openCase\}\s+onInspectReceipt=\{inspectReceipt\}\s+resolvingCaseId=\{resolvingCaseId\}\s+inspectError=\{executionInspectError\}\s+busy=\{busy\}\s*\/>/,
+    'GovtechApp deve passar onInspectReceipt={inspectReceipt}, resolvingCaseId, inspectError e busy para GovExecution',
+  );
+  assert.match(
+    appSrc,
+    /<GovQueue\s+data=\{mergedData!\}\s+open=\{openCase\}\s+onLoadMore=\{loadMoreCases\}\s+loadingMore=\{loadingMore\}\s+busy=\{busy\}\s*\/>/,
+    'GovtechApp deve passar onLoadMore={loadMoreCases}, loadingMore={loadingMore} e busy={busy} para GovQueue',
+  );
+
+  // 3. GovExecution remove o guard silencioso if (c) inspect(c) e aplica fallback determinístico de título
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  const controlsStart = operationsSrc.indexOf('const controls =');
+  assert.ok(execStart !== -1 && controlsStart > execStart, 'GovExecution deve existir em govtech-operations.tsx');
+  const govExecSrc = operationsSrc.slice(execStart, controlsStart);
+
+  assert.doesNotMatch(
+    govExecSrc,
+    /if\s*\(\s*c\s*\)\s*inspect\(\s*c\s*\)/,
+    'GovExecution não pode conter o guard silencioso if (c) inspect(c)',
+  );
+  assert.match(
+    govExecSrc,
+    /void\s+onInspectReceipt\(\s*r\.caseId\s*\)/,
+    'GovExecution deve invocar void onInspectReceipt(r.caseId) ao clicar em "Inspecionar recibo"',
+  );
+  assert.match(
+    govExecSrc,
+    /disabled=\{Boolean\(resolvingCaseId\)\s*\|\|\s*busy\}/,
+    'GovExecution deve desabilitar o botão de inspeção durante o carregamento (resolvingCaseId/busy)',
+  );
+  assert.match(
+    govExecSrc,
+    /role="alert"/,
+    'GovExecution deve exibir erro visível em role="alert" quando processo não for localizado',
+  );
+  assert.match(
+    govExecSrc,
+    /<strong>\{data\.cases\.find\(c => c\.id === r\.caseId\)\?\.title\s*\|\|\s*`Processo \$\{r\.caseId\.slice\(0,\s*8\)\}`\}<\/strong>/,
+    'GovExecution deve aplicar fallback determinístico `Processo ${r.caseId.slice(0, 8)}` para não renderizar <strong> vazio',
+  );
+
+  // 4. GovQueue exibe nota de escopo carregado e botão "Carregar mais processos" quando data.nextCursor !== null
+  const queueStart = operationsSrc.indexOf('export function GovQueue');
+  assert.ok(queueStart !== -1 && execStart > queueStart, 'GovQueue deve existir antes de GovExecution em govtech-operations.tsx');
+  const govQueueSrc = operationsSrc.slice(queueStart, execStart);
+
+  assert.match(
+    govQueueSrc,
+    /data\.nextCursor\s*!==\s*null/,
+    'GovQueue deve condicionar o botão de paginação a data.nextCursor !== null',
+  );
+  assert.match(
+    govQueueSrc,
+    /data\.cases\.length[\s\S]*?data\.caseCount/,
+    'GovQueue deve exibir nota de escopo carregado (data.cases.length / data.caseCount)',
+  );
+  assert.match(
+    govQueueSrc,
+    /Carregar mais processos/,
+    'GovQueue deve expor botão "Carregar mais processos" quando data.nextCursor está presente',
+  );
+});
+
+test('test_govtech_cursor_fallback_resolves_missing_case_and_blocks_silent_inspect', async () => {
+  assert.equal(GOV_CASE_CURSOR_MAX_PAGES, 20);
+
+  // 1. Contrato comportamental de resolveCaseByCursor
+  const page1 = [
+    { id: 'case-300', title: 'Processo 300' },
+    { id: 'case-299', title: 'Processo 299' },
+  ];
+  const pagesByCursor = new Map([
+    [
+      '299',
+      {
+        cases: [
+          { id: 'case-299', title: 'Processo 299 (duplicado)' },
+          { id: 'case-150', title: 'Processo 150' },
+        ],
+        nextCursor: '150',
+      },
+    ],
+    [
+      '150',
+      {
+        cases: [{ id: 'case-042', title: 'Processo 042' }],
+        nextCursor: null,
+      },
+    ],
+  ]);
+
+  // Já carregado localmente -> não chama fetchPage
+  let fetchCount = 0;
+  const localHit = await resolveCaseByCursor({
+    caseId: 'case-300',
+    loadedCases: page1,
+    nextCursor: '299',
+    fetchPage: async () => {
+      fetchCount += 1;
+      return { cases: [], nextCursor: null };
+    },
+  });
+  assert.equal(localHit.status, 'found');
+  assert.equal(localHit.item?.id, 'case-300');
+  assert.equal(localHit.pagesFetched, 0);
+  assert.equal(fetchCount, 0);
+
+  // Avança beforeRowid sob demanda até localizar processo em página posterior sem duplicar IDs
+  const fetchedCursors = [];
+  const remoteHit = await resolveCaseByCursor({
+    caseId: 'case-042',
+    loadedCases: page1,
+    nextCursor: '299',
+    fetchPage: async cursor => {
+      fetchedCursors.push(cursor);
+      return pagesByCursor.get(cursor);
+    },
+  });
+  assert.deepEqual(fetchedCursors, ['299', '150']);
+  assert.equal(remoteHit.status, 'found');
+  assert.equal(remoteHit.item?.id, 'case-042');
+  assert.equal(remoteHit.pagesFetched, 2);
+  assert.equal(remoteHit.nextCursor, null);
+  assert.deepEqual(
+    remoteHit.loadedCases.map(item => item.id),
+    ['case-300', 'case-299', 'case-150', 'case-042'],
+  );
+
+  // Só retorna not_found após esgotar nextCursor === null
+  const exhausted = await resolveCaseByCursor({
+    caseId: 'case-inexistente',
+    loadedCases: page1,
+    nextCursor: '299',
+    fetchPage: async cursor => pagesByCursor.get(cursor),
+  });
+  assert.equal(exhausted.status, 'not_found');
+  assert.equal(exhausted.item, null);
+  assert.equal(exhausted.nextCursor, null);
+  assert.equal(exhausted.pagesFetched, 2);
+
+  // Teto explícito fail-closed (maxPages) interrompe paginação sem emitir falso not_found
+  let ceilingCalls = 0;
+  const ceilingHit = await resolveCaseByCursor({
+    caseId: 'case-distante',
+    loadedCases: page1,
+    nextCursor: 'cursor-1',
+    maxPages: 2,
+    fetchPage: async cursor => {
+      ceilingCalls += 1;
+      return {
+        cases: [{ id: `case-p-${ceilingCalls}`, title: `Página ${ceilingCalls}` }],
+        nextCursor: `cursor-${ceilingCalls + 1}`,
+      };
+    },
+  });
+  assert.equal(ceilingHit.status, 'page_limit_reached');
+  assert.equal(ceilingHit.item, null);
+  assert.equal(ceilingHit.pagesFetched, 2);
+  assert.equal(ceilingHit.nextCursor, 'cursor-3');
+  assert.equal(ceilingCalls, 2);
+
+  // Cursor repetido/preso falha fechado sem loop infinito
+  let stuckCalls = 0;
+  const stuckHit = await resolveCaseByCursor({
+    caseId: 'case-preso',
+    loadedCases: page1,
+    nextCursor: 'same-cursor',
+    maxPages: 5,
+    fetchPage: async () => {
+      stuckCalls += 1;
+      return { cases: [], nextCursor: 'same-cursor' };
+    },
+  });
+  assert.equal(stuckHit.status, 'page_limit_reached');
+  assert.equal(stuckCalls, 1);
+});
+
+test('test_govtech_deeplink_distinguishes_404_from_operational_error_with_retry', () => {
+  // 1. Comportamento puro de isGovTechNotFoundError
+  assert.equal(isGovTechNotFoundError(new ApiError(404, 'Processo não encontrado.')), true);
+  assert.equal(isGovTechNotFoundError({ status: 404 }), true);
+  assert.equal(isGovTechNotFoundError(new ApiError(500, 'Erro interno do servidor.')), false);
+  assert.equal(isGovTechNotFoundError(new ApiError(401, 'Sessão expirada.')), false);
+  assert.equal(isGovTechNotFoundError(new ApiError(403, 'Acesso negado.')), false);
+  assert.equal(isGovTechNotFoundError(new TypeError('Failed to fetch')), false);
+  assert.equal(isGovTechNotFoundError({ status: '404' }), false);
+  assert.equal(isGovTechNotFoundError(null), false);
+  assert.equal(isGovTechNotFoundError(undefined), false);
+
+  // 2. Máquina de estados pura resolveGovTechSelectedCaseState
+  const sampleCase = { id: 'case-123', title: 'Processo 123' };
+
+  // idle: sem dados, fora da aba cases ou sem selected
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: false,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: true,
+      isError: false,
+      formatError: formatUiError,
+    }),
+    { kind: 'idle' },
+  );
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'overview',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: false,
+      isError: true,
+      error: new ApiError(404, 'Processo não encontrado.'),
+      formatError: formatUiError,
+    }),
+    { kind: 'idle' },
+  );
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: null,
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: false,
+      isError: false,
+      formatError: formatUiError,
+    }),
+    { kind: 'idle' },
+  );
+
+  // found: cache local ou resposta remota
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: sampleCase,
+      fetchedCase: null,
+      isPending: false,
+      isError: false,
+      formatError: formatUiError,
+    }),
+    { kind: 'found', item: sampleCase },
+  );
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: sampleCase,
+      isPending: false,
+      isError: false,
+      formatError: formatUiError,
+    }),
+    { kind: 'found', item: sampleCase },
+  );
+
+  // loading: busca pendente sem erro
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: true,
+      isError: false,
+      formatError: formatUiError,
+    }),
+    { kind: 'loading' },
+  );
+
+  // not_found: estritamente ApiError(404)
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-404',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: false,
+      isError: true,
+      error: new ApiError(404, 'Processo não encontrado.'),
+      formatError: formatUiError,
+    }),
+    { kind: 'not_found' },
+  );
+
+  // error operacional: 500, 503, 401, 403, erro de rede (TypeError) -> nunca not_found
+  const operationalErrors = [
+    new ApiError(500, 'Erro interno do servidor (HTTP 500).'),
+    new ApiError(503, 'Serviço temporariamente indisponível (HTTP 503).'),
+    new ApiError(401, 'Sessão expirada ou não autenticada.'),
+    new ApiError(403, 'Você não tem permissão para executar esta operação.'),
+    new TypeError('Failed to fetch'),
+  ];
+  for (const err of operationalErrors) {
+    const state = resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: false,
+      isError: true,
+      error: err,
+      formatError: formatUiError,
+    });
+    assert.equal(state.kind, 'error', `Erro ${err.message} deve produzir kind === "error" e nunca "not_found"`);
+    assert.equal(state.message, err.message);
+  }
+
+  // fallback de mensagem quando erro não possui texto legível
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: false,
+      isError: true,
+      error: {},
+      formatError: formatUiError,
+    }),
+    { kind: 'error', message: 'Não foi possível carregar o processo.' },
+  );
+
+  // 3. Contrato de consumidor em govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  assert.match(
+    appSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*'@intra\/lib\/client'/,
+    'govtech-app.tsx deve importar formatUiError de @intra/lib/client',
+  );
+  assert.match(
+    appSrc,
+    /import\s*\{[^}]*\bresolveGovTechSelectedCaseState\b[^}]*\}\s*from\s*'@\/lib\/govtech-tabs'/,
+    'govtech-app.tsx deve importar resolveGovTechSelectedCaseState de @/lib/govtech-tabs',
+  );
+  assert.match(
+    appSrc,
+    /const\s+selectedCaseState\s*=\s*resolveGovTechSelectedCaseState\(\{[\s\S]*?error:\s*selectedCaseQuery\.error[\s\S]*?formatError:\s*formatUiError[\s\S]*?\}\)/,
+    'govtech-app.tsx deve derivar selectedCaseState via resolveGovTechSelectedCaseState com selectedCaseQuery.error e formatUiError',
+  );
+
+  // useEffect dispara missingCaseNotice + router.replace exclusivamente em not_found
+  const effectMatch = appSrc.match(/useEffect\(\(\)\s*=>\s*\{\s*if\s*\([^)]*selectedCaseState\.kind\s*!==\s*'not_found'[\s\S]*?\},\s*\[[^\]]*\]\);/);
+  assert.ok(effectMatch, 'useEffect de deep-link deve filtrar exclusivamente por selectedCaseState.kind !== "not_found"');
+  assert.match(effectMatch[0], /setMissingCaseNotice\(/, 'useEffect de not_found deve anunciar missingCaseNotice');
+  assert.match(effectMatch[0], /router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/, 'useEffect de not_found deve substituir URL via router.replace');
+
+  // Lista não renderiza durante loading ou error
+  assert.match(
+    appSrc,
+    /selectedCaseState\.kind\s*!==\s*'loading'\s*&&\s*selectedCaseState\.kind\s*!==\s*'error'/,
+    'Aba cases não deve renderizar a lista enquanto selectedCaseState.kind for loading ou error',
+  );
+
+  // Ramo de erro operacional preserva deep-link, anuncia role="alert" e expõe Tentar novamente + Todos os processos
+  const errorBranchMatch = appSrc.match(/selectedCaseState\.kind\s*===\s*'error'\s*&&\s*<section[\s\S]*?<\/section>/);
+  assert.ok(errorBranchMatch, 'govtech-app.tsx deve renderizar painel explícito quando selectedCaseState.kind === "error"');
+  const errorBranchSrc = errorBranchMatch[0];
+  assert.match(errorBranchSrc, /role="alert"/, 'Painel de erro operacional deve declarar role="alert"');
+  assert.match(errorBranchSrc, /aria-live="assertive"/, 'Painel de erro operacional deve declarar aria-live="assertive"');
+  assert.match(errorBranchSrc, /aria-atomic="true"/, 'Painel de erro operacional deve declarar aria-atomic="true"');
+  assert.match(
+    errorBranchSrc,
+    /formatUiError\(selectedCaseQuery\.error,\s*'Não foi possível carregar o processo\.'\)/,
+    'Painel de erro operacional deve formatar erro com formatUiError(selectedCaseQuery.error, ...)',
+  );
+  assert.match(
+    errorBranchSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{selectedCaseQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+selectedCaseQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'Painel de erro operacional deve expor botão "Tentar novamente" com disabled={selectedCaseQuery.isFetching} e onClick={() => void selectedCaseQuery.refetch()}',
+  );
+  assert.match(
+    errorBranchSrc,
+    /<button[^>]*type="button"[^>]*onClick=\{closeCase\}[^>]*>[\s\S]*?Todos os processos<\/button>/,
+    'Painel de erro operacional deve expor ação secundária "Todos os processos" conectada a closeCase',
+  );
+});
+
+test('test_is_api_not_found_error_distinguishes_404_from_operational_and_network_errors', () => {
+  assert.equal(isApiNotFoundError(new ApiError(404, 'Processo não encontrado.')), true);
+  assert.equal(isApiNotFoundError(new ApiError(500, 'Erro interno do servidor.')), false);
+  assert.equal(isApiNotFoundError(new ApiError(502, 'Bad Gateway')), false);
+  assert.equal(isApiNotFoundError(new ApiError(503, 'Serviço indisponível')), false);
+  assert.equal(isApiNotFoundError(new ApiError(401, 'Não autenticado')), false);
+  assert.equal(isApiNotFoundError(new ApiError(403, 'Sem permissão')), false);
+  assert.equal(isApiNotFoundError(new TypeError('Failed to fetch')), false);
+  assert.equal(isApiNotFoundError(new Error('Network timeout')), false);
+  assert.equal(isApiNotFoundError({ status: 404, message: 'fake' }), false);
+  assert.equal(isApiNotFoundError(null), false);
+  assert.equal(isApiNotFoundError(undefined), false);
+  assert.equal(isApiNotFoundError('404'), false);
 });

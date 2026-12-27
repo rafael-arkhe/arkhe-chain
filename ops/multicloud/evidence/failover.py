@@ -101,7 +101,7 @@ def load_failover_config(path: Path) -> dict[str, Any]:
             duplicadas (literais ou NFC), constantes não finitas
             (``NaN``/``Infinity``/``-Infinity``) ou raiz não-objeto.
     """
-    return strict_json_load_object(path)
+    return strict_json_load_object(Path(path))
 
 
 if __name__ == "__main__":

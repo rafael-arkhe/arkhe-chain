@@ -3,15 +3,9 @@
 //! com validação de limites físicos antes da transmissão de quadros EtherCAT.
 
 use crate::cia402::{Cia402State, OperationMode};
+pub use arkhe_safety_core::{DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
-/// Número total de graus de liberdade (escravos EtherCAT CiA 402).
-pub const DOF_COUNT: usize = 33;
-/// Número de graus de liberdade do grupo superior (tronco, pescoço e braços).
-pub const UPPER_DOF_COUNT: usize = 18;
-/// Número de graus de liberdade do grupo inferior (pelve e pernas).
-pub const LOWER_DOF_COUNT: usize = 15;
 
 /// Agrupamento lógico de atuadores do corpo humanóide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

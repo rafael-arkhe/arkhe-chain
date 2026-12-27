@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.local/schemas/state-machine-event-v1.schema.json",
+  "title": "AACA-EXT-STATE-MACHINE-EVENT-v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["event_id", "from_state", "to_state", "timestamp_utc", "actor"],
+  "not": {
+    "anyOf": [
+      { "required": ["success"] },
+      { "required": ["verified"] },
+      { "required": ["completed"] }
+    ]
+  },
+  "properties": {
+    "event_id": { "type": "string", "minLength": 1 },
+    "from_state": { "enum": ["NONE", "MODEL_OUTPUT", "ACTION_PROPOSED", "ACTION_AUTHORIZED", "ACTION_EXECUTED", "EFFECT_OBSERVED", "EVIDENCE_RECORDED"] },
+    "to_state": { "enum": ["MODEL_OUTPUT", "ACTION_PROPOSED", "ACTION_AUTHORIZED", "ACTION_EXECUTED", "EFFECT_OBSERVED", "EVIDENCE_RECORDED", "BLOCKED", "FAILED", "TIMEOUT"] },
+    "timestamp_utc": { "type": "string", "format": "date-time" },
+    "actor": { "type": "string", "minLength": 1 }
+  }
+}
