@@ -25,6 +25,42 @@ from dataclasses import dataclass
 
 from . import governance_validators
 
+_U64_MASK = (1 << 64) - 1
+_XORSHIFT64STAR_MULT = 2_685_821_657_736_338_717
+_DEFAULT_SEED = 0xCACA_1234_5678
+_INV_2_53 = 9_007_199_254_740_992.0
+
+
+class Xorshift64Star:
+    """PRNG determinístico xorshift64* em paridade bit-a-bit com `arkhe-likelihood-kernel`."""
+
+    __slots__ = ("state",)
+
+    DEFAULT_SEED = _DEFAULT_SEED
+
+    def __init__(self, seed: int) -> None:
+        masked = seed & _U64_MASK
+        self.state = masked if masked != 0 else _DEFAULT_SEED
+
+    def next_u64(self) -> int:
+        x = self.state
+        x ^= (x >> 12) & _U64_MASK
+        x ^= (x << 25) & _U64_MASK
+        x ^= (x >> 27) & _U64_MASK
+        self.state = x
+        return (x * _XORSHIFT64STAR_MULT) & _U64_MASK
+
+    def unit(self) -> float:
+        return (self.next_u64() >> 11) / _INV_2_53
+
+    def gauss(self) -> float:
+        u1 = self.unit()
+        u2 = self.unit()
+        if u1 < 1e-15:
+            u1 = 1e-15
+        return math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
+
+
 ER_LOG10S2_MEAN0 = 3.80
 ER_LOG10S2_SIGMA0 = 0.05
 ER_S1_GAIN = 0.002
@@ -94,45 +130,15 @@ def chi2_pvalue_1dof(ts: float) -> float:
     return 1.0 - math.erf(math.sqrt(ts / 2.0))
 
 
-_U64_MASK = 0xFFFF_FFFF_FFFF_FFFF
-_XORSHIFT64_STAR_MULT = 2_685_821_657_736_338_717
-_DEFAULT_TOY_SEED = 0xCACA_1234_5678
-
-
-class _LikRng:
-    """PRNG determinístico xorshift64* idêntico ao `LikRng` de `arkhe-likelihood-kernel`."""
-
-    __slots__ = ("s",)
-
-    def __init__(self, seed: int) -> None:
-        masked = seed & _U64_MASK
-        self.s = masked if masked != 0 else _DEFAULT_TOY_SEED
-
-    def next_u64(self) -> int:
-        x = self.s
-        x ^= (x >> 12) & _U64_MASK
-        x ^= (x << 25) & _U64_MASK
-        x ^= (x >> 27) & _U64_MASK
-        self.s = x
-        return (x * _XORSHIFT64_STAR_MULT) & _U64_MASK
-
-    def unit(self) -> float:
-        return (self.next_u64() & 0xFFFF_FFFF_FFFF) / 9_007_199_254_740_992.0
-
-    def gauss(self) -> float:
-        u1 = self.unit()
-        u2 = self.unit()
-        if u1 < 1e-15:
-            u1 = 1e-15
-        return math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
-
-
 def norm_ppf(p: float) -> float:
-    """Quantil da normal padrão (aproximação racional de Acklam + refinamento de Halley), clamps HEP."""
+    """Quantil da normal padrão (aproximação racional de Acklam), com clamp HEP [-8, +8]."""
+    if math.isnan(p):
+        return math.nan
     if p <= 0.0:
         return -8.0
     if p >= 1.0:
         return 8.0
+
     a = (
         -3.969683028665376e01,
         2.209460984245205e02,
@@ -164,6 +170,7 @@ def norm_ppf(p: float) -> float:
     )
     p_low = 0.02425
     p_high = 1.0 - p_low
+
     if p < p_low:
         q = math.sqrt(-2.0 * math.log(p))
         z = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
@@ -183,27 +190,17 @@ def norm_ppf(p: float) -> float:
             (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
         )
 
-    if z <= -8.0:
-        return -8.0
-    if z >= 8.0:
-        return 8.0
-
-    if p <= 0.5:
-        e = 0.5 * math.erfc(-z / math.sqrt(2.0)) - p
-    else:
-        e = (1.0 - p) - 0.5 * math.erfc(z / math.sqrt(2.0))
-    u = e * math.sqrt(2.0 * math.pi) * math.exp(0.5 * z * z)
-    return max(-8.0, min(8.0, z - u / (1.0 + 0.5 * z * u)))
+    return max(-8.0, min(8.0, z))
 
 
 def look_elsewhere_toy(events: list[Event], phi_c: float, ts_obs: float, seed: int) -> float:
-    rng = _LikRng(seed)
+    rng = Xorshift64Star(seed)
     n_extreme = 0
     for _ in range(LEE_TOYS):
         toy = []
         for ev in events:
             sigma = ER_LOG10S2_SIGMA0 + 0.02 * (1.0 - phi_c)
-            mean = ER_LOG10S2_MEAN0 + ER_S1_GAIN * ev.S1c - 0.1 * (1.0 - phi_c)
+            mean = ER_LOG10S2_MEAN0 + ER_S1_GAIN * max(0.0, ev.S1c) - 0.1 * (1.0 - phi_c)
             toy.append(Event(ev.S1c, mean + sigma * rng.gauss()))
         _, ll_max = profile(toy, phi_c)
         ts_t = max(0.0, -2.0 * (loglik(toy, 0.0, phi_c) - ll_max))

@@ -111,6 +111,7 @@ jobs:
       - run: python scripts/record_gate.py windows-packaging-tests -- python -m unittest discover -s packaging/windows/tests -p 'test_*.py' -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
       - run: python scripts/record_gate.py architecture -- python scripts/check_architecture.py
+      - run: python scripts/record_gate.py adr-epistemic -- python scripts/check_adr_epistemic.py
       - run: python scripts/record_gate.py telemetry-deps -- python scripts/check_telemetry_deps.py
       - run: python scripts/record_gate.py evm-artifacts -- python scripts/check_evm_artifacts.py
       - run: python scripts/record_gate.py feature-backlog -- python scripts/check_feature_backlog.py

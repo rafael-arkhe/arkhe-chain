@@ -125,7 +125,8 @@ mod tests {
     fn exported_urdf_is_byte_identical_to_checked_in_model() {
         let generated = export_humanoid_33dof_urdf(&KinematicExportConfig::default());
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/humanoid/models/humanoid_33dof.urdf");
+            .join("../..")
+            .join(CANONICAL_URDF_REL_PATH);
         let checked_in = std::fs::read_to_string(&model_path).unwrap_or_else(|err| {
             panic!(
                 "modelo URDF canônico ausente ou ilegível em {}: {err}",
@@ -134,7 +135,7 @@ mod tests {
         });
         assert_eq!(
             generated, checked_in,
-            "docs/humanoid/models/humanoid_33dof.urdf divergiu de export_humanoid_33dof_urdf()"
+            "{CANONICAL_URDF_REL_PATH} divergiu de export_humanoid_33dof_urdf()"
         );
     }
 }
