@@ -6,12 +6,15 @@ Modos:
   - run:     exige GPU NVIDIA disponivel, VRAM minima do manifesto e modelo com SHA-256 exato;
              emite pacote de evidencias com MANIFEST.sha256 e capability_demonstrated=false.
 """
+
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -53,6 +56,36 @@ ALLOWED_EPISTEMIC_LIMITS_KEYS = frozenset(
         "requires_independent_external_review",
     )
 )
+NSIGHT_PROFILE_SCHEMA = "arkhe-nsight-profile/v1"
+REQUIRED_NSIGHT_METRICS = (
+    "sm_occupancy_pct",
+    "dram_throughput_pct",
+    "achieved_tflops",
+    "warp_stall_long_scoreboard_pct",
+    "kernel_launch_overhead_us",
+)
+PERCENT_NSIGHT_METRICS = frozenset(
+    (
+        "sm_occupancy_pct",
+        "dram_throughput_pct",
+        "warp_stall_long_scoreboard_pct",
+    )
+)
+REQUIRED_NSIGHT_PROFILE_KEYS = (
+    "schema",
+    "authority",
+    "capability_demonstrated",
+    "agi_established",
+    "collected_at_utc",
+    "toolchain",
+    "metrics",
+    "artifacts",
+)
+ALLOWED_NSIGHT_PROFILE_KEYS = frozenset((*REQUIRED_NSIGHT_PROFILE_KEYS, "command", "gpu"))
+REQUIRED_NSIGHT_ARTIFACT_KEYS = ("ncu_report", "nsys_report")
+ALLOWED_NSIGHT_ARTIFACT_KEYS = frozenset((*REQUIRED_NSIGHT_ARTIFACT_KEYS, "ncu_csv", "nsys_stats"))
+TOOLCHAIN_BINARIES = ("nvcc", "ncu", "nsys")
+REQUIRED_TOOLCHAIN_KEYS = frozenset((*TOOLCHAIN_BINARIES, "triton"))
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -115,7 +148,11 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
     if data["authority"] is not False:
         raise ValidationError("manifesto deve declarar authority=false")
     expected_sha = data["expected_weights_sha256"]
-    if not isinstance(expected_sha, str) or not SHA256_RE.match(expected_sha) or expected_sha == "0" * 64:
+    if (
+        not isinstance(expected_sha, str)
+        or not SHA256_RE.match(expected_sha)
+        or expected_sha == "0" * 64
+    ):
         raise ValidationError("expected_weights_sha256 invalido ou nulo")
     min_vram = data["min_gpu_vram_mb"]
     if not isinstance(min_vram, int) or isinstance(min_vram, bool) or min_vram <= 0:
@@ -162,7 +199,11 @@ def probe_gpu() -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError) as exc:
         return {"available": False, "gpus": [], "reason": str(exc)}
     if proc.returncode != 0:
-        return {"available": False, "gpus": [], "reason": proc.stderr.strip() or f"exit={proc.returncode}"}
+        return {
+            "available": False,
+            "gpus": [],
+            "reason": proc.stderr.strip() or f"exit={proc.returncode}",
+        }
     gpus: list[dict[str, Any]] = []
     for line in proc.stdout.splitlines():
         parts = [p.strip() for p in line.split(",")]
@@ -180,12 +221,166 @@ def probe_gpu() -> dict[str, Any]:
                 "compute_cap": parts[3],
             }
         )
-    return {"available": bool(gpus), "gpus": gpus, "reason": "ok" if gpus else "nenhuma GPU listada"}
+    return {
+        "available": bool(gpus),
+        "gpus": gpus,
+        "reason": "ok" if gpus else "nenhuma GPU listada",
+    }
 
 
 def detect_python_packages() -> dict[str, bool]:
-    pkgs = ("torch", "jax", "llama_cpp", "transformers", "vllm")
+    pkgs = ("torch", "jax", "llama_cpp", "transformers", "vllm", "triton")
     return {name: importlib.util.find_spec(name) is not None for name in pkgs}
+
+
+def _extract_version_line(output: str) -> str | None:
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return None
+    for line in lines:
+        lowered = line.lower()
+        if "release " in lowered or "version" in lowered:
+            return line
+    return lines[0]
+
+
+def _probe_cli_tool(name: str) -> dict[str, Any]:
+    resolved = shutil.which(name)
+    if not resolved:
+        return {
+            "available": False,
+            "path": None,
+            "version": None,
+            "reason": f"{name} nao encontrado no PATH",
+        }
+    try:
+        proc = subprocess.run(
+            [resolved, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "available": False,
+            "path": resolved,
+            "version": None,
+            "reason": str(exc),
+        }
+    if proc.returncode != 0:
+        reason = (proc.stderr or proc.stdout).strip() or f"exit={proc.returncode}"
+        return {
+            "available": False,
+            "path": resolved,
+            "version": None,
+            "reason": reason,
+        }
+    version = _extract_version_line(proc.stdout or proc.stderr)
+    return {
+        "available": True,
+        "path": resolved,
+        "version": version,
+        "reason": "ok",
+    }
+
+
+def detect_cuda_toolchain() -> dict[str, dict[str, Any]]:
+    toolchain: dict[str, dict[str, Any]] = {
+        binary: _probe_cli_tool(binary) for binary in TOOLCHAIN_BINARIES
+    }
+    triton_available = importlib.util.find_spec("triton") is not None
+    triton_version: str | None = None
+    if triton_available:
+        try:
+            triton_version = importlib.metadata.version("triton")
+        except importlib.metadata.PackageNotFoundError:
+            triton_version = None
+    toolchain["triton"] = {
+        "available": triton_available,
+        "version": triton_version,
+        "reason": "ok" if triton_available else "pacote Python triton nao instalado",
+    }
+    return toolchain
+
+
+def _validate_relative_artifact(name: str, value: Any, expected_suffix: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"artifacts.{name} deve ser string nao vazia")
+    rel_path = Path(value)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValidationError(f"artifacts.{name} deve ser caminho relativo seguro: {value!r}")
+    if not value.endswith(expected_suffix):
+        raise ValidationError(f"artifacts.{name} deve terminar com {expected_suffix!r}: {value!r}")
+    return value
+
+
+def validate_nsight_profile(data: dict[str, Any]) -> dict[str, Any]:
+    """Valida estritamente (fail-closed) um payload do schema arkhe-nsight-profile/v1."""
+    if not isinstance(data, dict):
+        raise ValidationError("perfil Nsight deve ser um objeto JSON")
+    unknown = sorted(set(data) - ALLOWED_NSIGHT_PROFILE_KEYS)
+    if unknown:
+        raise ValidationError(f"campos desconhecidos no perfil Nsight: {unknown}")
+    missing = [k for k in REQUIRED_NSIGHT_PROFILE_KEYS if k not in data]
+    if missing:
+        raise ValidationError(f"campos obrigatorios ausentes no perfil Nsight: {missing}")
+    if data["schema"] != NSIGHT_PROFILE_SCHEMA:
+        raise ValidationError(
+            f"schema Nsight nao suportado: {data['schema']!r} (esperado: {NSIGHT_PROFILE_SCHEMA!r})"
+        )
+    for flag in ("authority", "capability_demonstrated", "agi_established"):
+        if data[flag] is not False:
+            raise ValidationError(f"perfil Nsight deve declarar {flag}=false")
+    if not isinstance(data["collected_at_utc"], str) or not data["collected_at_utc"].strip():
+        raise ValidationError("collected_at_utc deve ser string nao vazia")
+
+    toolchain = data["toolchain"]
+    if not isinstance(toolchain, dict):
+        raise ValidationError("toolchain deve ser um objeto JSON")
+    missing_tc = sorted(REQUIRED_TOOLCHAIN_KEYS - set(toolchain))
+    if missing_tc:
+        raise ValidationError(f"campos obrigatorios ausentes em toolchain: {missing_tc}")
+
+    metrics = data["metrics"]
+    if not isinstance(metrics, dict):
+        raise ValidationError("metrics deve ser um objeto JSON")
+    unknown_metrics = sorted(set(metrics) - set(REQUIRED_NSIGHT_METRICS))
+    if unknown_metrics:
+        raise ValidationError(f"metricas desconhecidas em perfil Nsight: {unknown_metrics}")
+    missing_metrics = [m for m in REQUIRED_NSIGHT_METRICS if m not in metrics]
+    if missing_metrics:
+        raise ValidationError(
+            f"metricas obrigatorias de roofline ausentes em {NSIGHT_PROFILE_SCHEMA}: {missing_metrics}"
+        )
+    for metric_name in REQUIRED_NSIGHT_METRICS:
+        raw_val = metrics[metric_name]
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            raise ValidationError(f"metrics.{metric_name} deve ser numero finito")
+        val = float(raw_val)
+        if not math.isfinite(val):
+            raise ValidationError(f"metrics.{metric_name} deve ser numero finito")
+        if val < 0.0:
+            raise ValidationError(f"metrics.{metric_name} nao pode ser negativo: {val}")
+        if metric_name in PERCENT_NSIGHT_METRICS and val > 100.0:
+            raise ValidationError(f"metrics.{metric_name} deve estar no intervalo [0, 100]: {val}")
+
+    artifacts = data["artifacts"]
+    if not isinstance(artifacts, dict):
+        raise ValidationError("artifacts deve ser um objeto JSON")
+    unknown_artifacts = sorted(set(artifacts) - ALLOWED_NSIGHT_ARTIFACT_KEYS)
+    if unknown_artifacts:
+        raise ValidationError(f"chaves desconhecidas em artifacts: {unknown_artifacts}")
+    missing_artifacts = [k for k in REQUIRED_NSIGHT_ARTIFACT_KEYS if k not in artifacts]
+    if missing_artifacts:
+        raise ValidationError(f"artefatos obrigatorios ausentes em artifacts: {missing_artifacts}")
+    _validate_relative_artifact("ncu_report", artifacts["ncu_report"], ".ncu-rep")
+    _validate_relative_artifact("nsys_report", artifacts["nsys_report"], ".nsys-rep")
+    if "ncu_csv" in artifacts and artifacts["ncu_csv"] is not None:
+        _validate_relative_artifact("ncu_csv", artifacts["ncu_csv"], ".csv")
+    if "nsys_stats" in artifacts and artifacts["nsys_stats"] is not None:
+        _validate_relative_artifact("nsys_stats", artifacts["nsys_stats"], ".txt")
+    return data
 
 
 def collect_environment(output_dir: Path) -> dict[str, Any]:
@@ -210,6 +405,7 @@ def collect_environment(output_dir: Path) -> dict[str, Any]:
         "disk_total_bytes": disk.total,
         "gpu": probe_gpu(),
         "optional_runtimes": detect_python_packages(),
+        "toolchain": detect_cuda_toolchain(),
     }
 
 
@@ -219,7 +415,9 @@ def verify_benchmark_files(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         target = REPO_ROOT / rel
         if not target.is_file():
             raise ValidationError(f"benchmark listado no manifesto nao encontrado: {rel}")
-        line_count = sum(1 for line in target.read_text(encoding="utf-8").splitlines() if line.strip())
+        line_count = sum(
+            1 for line in target.read_text(encoding="utf-8").splitlines() if line.strip()
+        )
         results.append(
             {
                 "path": rel,
@@ -240,7 +438,9 @@ def write_manifest_sha256(output_dir: Path, names: list[str]) -> Path:
     return manifest_file
 
 
-def execute(mode: str, output_dir: Path, manifest_path: Path | None, model_path: Path | None) -> int:
+def execute(
+    mode: str, output_dir: Path, manifest_path: Path | None, model_path: Path | None
+) -> int:
     if mode not in ALLOWED_MODES:
         raise ValidationError(f"modo invalido: {mode!r} (permitidos: {ALLOWED_MODES})")
     output_dir.mkdir(parents=True, exist_ok=True)
