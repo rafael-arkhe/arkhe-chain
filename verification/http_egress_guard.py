@@ -12,8 +12,9 @@ import ipaddress
 import json
 import os
 import socket
+import unicodedata
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 EGRESS_ALLOWLIST_ENV = "ARKHE_VERIFICATION_EGRESS_ALLOWLIST"
@@ -40,6 +41,67 @@ _IPV4_LITERAL_CHARS = frozenset("0123456789abcdefABCDEFxX.")
 
 class EgressBlockedError(ValueError):
     """Erro fail-closed levantado quando um destino ou resposta HTTP viola a política de egresso."""
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (incluindo colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def strict_json_loads(raw_data: str | bytes | bytearray) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
+
+    Rejeita UTF-8 inválido, constantes não-finitas (`NaN`, `Infinity`, `-Infinity`)
+    e chaves duplicadas em objetos JSON (incluindo colisões após normalização NFC).
+    """
+    if isinstance(raw_data, (bytes, bytearray)):
+        try:
+            raw_text = bytes(raw_data).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+    elif isinstance(raw_data, str):
+        try:
+            raw_data.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+        raw_text = raw_data
+    else:
+        raise ValueError(
+            "FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str ou bytes, "
+            f"obtido {type(raw_data).__name__}"
+        )
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
 
 
 def _normalize_allowlist_entry(entry: str) -> str:
