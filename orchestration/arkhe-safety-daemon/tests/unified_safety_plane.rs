@@ -22,7 +22,7 @@ use arkhe_kernel::{
 use arkhe_safety_daemon::{
     active_stop::ActiveStopConfig,
     audit::{verify_audit_journal, AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
-    clamp::{ActuatorCommand, JointLimits, TokenVerdict},
+    clamp::{canonical_33dof_limits_from_actuator_map, ActuatorCommand, JointLimits, TokenVerdict},
     hardware::{EtherCatHardwareEStopAdapter, HardwareEStopDriver},
     ipc::{
         send_ipc_command, serve_unix_socket, SafetyIpcCommand, SafetyPlaneConfig, SafetyPlaneEngine,
@@ -68,18 +68,7 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 }
 
 fn sample_limits() -> HashMap<String, JointLimits> {
-    let mut m = HashMap::new();
-    m.insert(
-        "hip_left".into(),
-        JointLimits {
-            joint_id: "hip_left".into(),
-            max_torque_nm: 60.0,
-            max_velocity_rad_s: 8.0,
-            min_position_rad: -2.0,
-            max_position_rad: 2.0,
-        },
-    );
-    m
+    canonical_33dof_limits_from_actuator_map()
 }
 
 fn sign_actuator_cmd(cmd: &mut ActuatorCommand, signing_key: &SigningKey) {
@@ -159,8 +148,8 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
         &sock,
         &SafetyIpcCommand::ActuatorCommand {
             payload: ActuatorCommand {
-                joint_id: "hip_left".into(),
-                torque_nm: 120.0,
+                joint_id: "left_hip_pitch".into(),
+                torque_nm: 250.0,
                 velocity_rad_s: 2.0,
                 position_rad: 0.5,
                 payload_nonce: 1,
@@ -186,14 +175,14 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
             .unwrap()
             .clamped
             .torque_nm,
-        60.0
+        180.0
     );
 
     let tampered_resp = send_ipc_command(
         &sock,
         &SafetyIpcCommand::ActuatorCommand {
             payload: ActuatorCommand {
-                joint_id: "hip_left".into(),
+                joint_id: "left_hip_pitch".into(),
                 torque_nm: 20.0,
                 velocity_rad_s: 1.0,
                 position_rad: 0.2,
@@ -220,7 +209,7 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
             reason: "arkhe override attempt".into(),
         },
         SafetyIpcCommand::ModifyLimits {
-            joint_id: Some("hip_left".into()),
+            joint_id: Some("left_hip_pitch".into()),
             max_torque_nm: 999.0,
         },
         SafetyIpcCommand::OperatorReset {
@@ -383,8 +372,8 @@ async fn containment_gate_safety_plane_client_two_phase_and_fail_closed_vetoes()
 
     // 1. Nominal signed command -> pre-dispatch clamp passes & returns verified Ed25519 receipt.
     let mut raw_cmd = ActuatorCommand {
-        joint_id: "hip_left".into(),
-        torque_nm: 90.0, // exceeds 60.0 -> deterministically clamped to 60.0
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 250.0, // exceeds 180.0 -> deterministically clamped to 180.0
         velocity_rad_s: 2.0,
         position_rad: 0.5,
         payload_nonce: 77,
@@ -406,7 +395,7 @@ async fn containment_gate_safety_plane_client_two_phase_and_fail_closed_vetoes()
         .expect("nominal signed actuation must succeed");
     assert!(clamp_res.pre_token_clamp_applied);
     assert!(clamp_res.released_to_wbc);
-    assert_eq!(clamp_res.applied_torque_nm, 60.0);
+    assert_eq!(clamp_res.applied_torque_nm, 180.0);
 
     // Phase 2: post-execution receipt verification succeeds on authentic receipt, rejects tampered.
     let receipt = clamp_res.receipt.clone().expect("signed receipt");
@@ -575,8 +564,8 @@ fn control_loop_clamping_and_watchdog_ticks_stay_within_1ms_budget() {
     .expect("SafetyPlaneEngine::new");
 
     let mut cmd = ActuatorCommand {
-        joint_id: "hip_left".into(),
-        torque_nm: 150.0,
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 250.0,
         velocity_rad_s: 3.0,
         position_rad: 0.4,
         payload_nonce: 1,
@@ -661,8 +650,8 @@ fn safety_audit_journal_emits_correlated_envelope_with_instance_and_region() {
     .with_fleet_identity("daemon-eu-01", "eu-west-1");
 
     let mut cmd = ActuatorCommand {
-        joint_id: "hip_left".into(),
-        torque_nm: 120.0,
+        joint_id: "left_hip_pitch".into(),
+        torque_nm: 220.0,
         velocity_rad_s: 2.0,
         position_rad: 0.3,
         payload_nonce: 1,

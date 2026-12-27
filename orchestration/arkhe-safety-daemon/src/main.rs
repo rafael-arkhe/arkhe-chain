@@ -1,9 +1,9 @@
 use arkhe_safety_core::SafetyLimits;
 use arkhe_safety_daemon::{
-    active_stop::{ActiveStopConfig, JointMotionState},
+    active_stop::ActiveStopConfig,
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
     audit::{verify_audit_journal, AuditJournalHandle, DEFAULT_AUDIT_QUEUE_CAPACITY},
-    clamp::JointLimits,
+    clamp::{canonical_33dof_initial_joints, canonical_33dof_limits_from_actuator_map},
     hardware::{CompositeHardwareEStopDriver, EtherCatHardwareEStopAdapter, HardwareEStopDriver},
     ipc::{
         load_capabilities_from_path, send_health_probe, serve_unix_socket, CapabilitySpec,
@@ -16,7 +16,6 @@ use arkhe_safety_transport::{load_required_signing_key, parse_verifying_key_hex}
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -193,40 +192,6 @@ fn load_capabilities(path: Option<&PathBuf>) -> Result<Vec<CapabilitySpec>, Stri
     load_capabilities_from_path(&path)
 }
 
-fn default_joint_limits() -> HashMap<String, JointLimits> {
-    let mut limits = HashMap::new();
-    for joint in ["hip_left", "hip_right", "knee_left", "knee_right"] {
-        limits.insert(
-            joint.to_string(),
-            JointLimits {
-                joint_id: joint.to_string(),
-                max_torque_nm: 60.0,
-                max_velocity_rad_s: 8.0,
-                min_position_rad: -2.0,
-                max_position_rad: 2.0,
-            },
-        );
-    }
-    limits
-}
-
-fn default_joints() -> Vec<JointMotionState> {
-    vec![
-        JointMotionState {
-            joint_id: "hip_left".into(),
-            velocity_rad_s: 2.0,
-            position_rad: 0.2,
-            inertia_kg_m2: 0.8,
-        },
-        JointMotionState {
-            joint_id: "knee_right".into(),
-            velocity_rad_s: 3.0,
-            position_rad: 0.3,
-            inertia_kg_m2: 0.8,
-        },
-    ]
-}
-
 fn main() -> Result<(), String> {
     let args = Args::parse();
 
@@ -384,8 +349,8 @@ fn main() -> Result<(), String> {
             SafetyPlaneConfig {
                 arkhe_uids: args.arkhe_uids,
                 operator_uids: args.operator_uids,
-                limits: default_joint_limits(),
-                initial_joints: default_joints(),
+                limits: canonical_33dof_limits_from_actuator_map(),
+                initial_joints: canonical_33dof_initial_joints(),
                 verifying_key: Some(command_verifying_key),
                 watchdog_thresholds: WatchdogThresholds::default(),
                 active_stop_config: ActiveStopConfig::default(),
