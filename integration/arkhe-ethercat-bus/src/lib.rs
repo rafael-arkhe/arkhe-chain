@@ -11,10 +11,16 @@ pub mod mcap_ros2;
 pub mod ring;
 pub mod safety_mcu;
 pub mod sim_harness;
+pub mod sim_to_real;
 
 pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
     SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
+};
+pub use arkhe_ethercat_types::sim_to_real::{
+    ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
+    SceneDescriptor, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend,
+    SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
 };
 #[cfg(feature = "sim-test-only")]
 pub use barrier::SimulatedFsoePlcBridge;
@@ -64,6 +70,9 @@ pub use sim_harness::{
     JointPhysicsState33Dof, PhysicsBackend33Dof, SimBackendError, SimStepTelemetry,
     SimToRealHarness, SimToRealVerdict, CONTROL_BUDGET_P99_NS, DEFAULT_MJCF_MODEL_PATH,
     DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_SIM_DT_S,
+};
+pub use sim_to_real::{
+    MujocoCpuBaselineBackend, SimRunSummary, SimToRealHarness as ContainmentSimToRealHarness,
 };
 pub use telemetry::{
     BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter, McapChannelSchema,

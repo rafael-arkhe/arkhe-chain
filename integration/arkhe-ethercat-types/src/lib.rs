@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod kinematics;
 pub mod ring;
 pub mod sdo;
+pub mod sim_to_real;
 pub mod telemetry;
 pub mod urdf;
 
@@ -44,6 +45,11 @@ pub use ring::{
 };
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
+};
+pub use sim_to_real::{
+    ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
+    SceneDescriptor, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend,
+    SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
 };
 pub use telemetry::{
     encode_transport_kind, BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter,
