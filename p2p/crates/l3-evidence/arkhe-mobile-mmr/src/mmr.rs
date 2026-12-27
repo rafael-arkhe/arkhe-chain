@@ -2,12 +2,39 @@ use arkhe_core::Digest32;
 pub use arkhe_mmr::{ConsistencyProof, PROFILE_ID};
 use serde::{Deserialize, Serialize};
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalMmrWire {
+    leaves: Vec<Digest32>,
+}
+
 /// Lightweight, deterministic `AKG-MMR-v2` Merkle Mountain Range (MMR) adapter for local mobile storage.
 /// Delegates all hashing, right-to-left peak bagging, O(log N) inclusion proofs, and M-to-N
 /// consistency proofs to `arkhe-mmr`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(from = "LocalMmrWire")]
 pub struct LocalMmr {
     pub leaves: Vec<Digest32>,
+    #[serde(skip)]
+    core: arkhe_mmr::Mmr,
+}
+
+impl PartialEq for LocalMmr {
+    fn eq(&self, other: &Self) -> bool {
+        self.leaves == other.leaves
+    }
+}
+
+impl Eq for LocalMmr {}
+
+impl From<LocalMmrWire> for LocalMmr {
+    fn from(wire: LocalMmrWire) -> Self {
+        let core = Self::rebuild_core(&wire.leaves);
+        Self {
+            leaves: wire.leaves,
+            core,
+        }
+    }
 }
 
 /// Versioned `AKG-MMR-v2` O(log N) inclusion proof.
@@ -15,6 +42,7 @@ pub struct LocalMmr {
 /// The `profile` field MUST equal `"AKG-MMR-v2"`, ensuring verifiers cleanly reject
 /// legacy unversioned O(N) or `AKG-MMR-v1` proofs without panicking.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MmrProof {
     pub profile: String,
     pub leaf: Digest32,
@@ -57,12 +85,19 @@ impl MmrProof {
 
 impl LocalMmr {
     pub fn new() -> Self {
-        Self { leaves: Vec::new() }
+        Self {
+            leaves: Vec::new(),
+            core: arkhe_mmr::Mmr::new(),
+        }
     }
 
     pub fn append_leaf(&mut self, leaf: Digest32) -> usize {
+        if self.core.len() != self.leaves.len() {
+            self.core = Self::rebuild_core(&self.leaves);
+        }
         let index = self.leaves.len();
         self.leaves.push(leaf);
+        self.core.append(*leaf.as_bytes());
         index
     }
 
@@ -74,17 +109,26 @@ impl LocalMmr {
         self.leaves.is_empty()
     }
 
-    fn to_core_mmr(&self) -> arkhe_mmr::Mmr {
+    fn rebuild_core(leaves: &[Digest32]) -> arkhe_mmr::Mmr {
         let mut mmr = arkhe_mmr::Mmr::new();
-        for leaf in &self.leaves {
+        for leaf in leaves {
             mmr.append(*leaf.as_bytes());
         }
         mmr
     }
 
+    fn with_core<T>(&self, f: impl FnOnce(&arkhe_mmr::Mmr) -> T) -> T {
+        if self.core.len() == self.leaves.len() {
+            f(&self.core)
+        } else {
+            let rebuilt = Self::rebuild_core(&self.leaves);
+            f(&rebuilt)
+        }
+    }
+
     /// Computes the normative `AKG-MMR-v2` bagged root of the MMR.
     pub fn compute_bagged_peak(&self) -> Digest32 {
-        Digest32::new(self.to_core_mmr().root())
+        self.with_core(|core| Digest32::new(core.root()))
     }
 
     /// Generates an O(log N) `AKG-MMR-v2` inclusion proof for `leaf_index`.
@@ -93,17 +137,18 @@ impl LocalMmr {
             return Err(MmrError::IndexOutOfBounds);
         }
 
-        let core_mmr = self.to_core_mmr();
-        let bagged_peak_hash = Digest32::new(core_mmr.root());
-        let core_proof = core_mmr
-            .generate_proof(leaf_index)
-            .map_err(|_| MmrError::IndexOutOfBounds)?;
+        self.with_core(|core_mmr| {
+            let bagged_peak_hash = Digest32::new(core_mmr.root());
+            let core_proof = core_mmr
+                .generate_proof(leaf_index)
+                .map_err(|_| MmrError::IndexOutOfBounds)?;
 
-        Ok(MmrProof::from_core_proof(
-            self.leaves[leaf_index],
-            bagged_peak_hash,
-            &core_proof,
-        ))
+            Ok(MmrProof::from_core_proof(
+                self.leaves[leaf_index],
+                bagged_peak_hash,
+                &core_proof,
+            ))
+        })
     }
 
     /// Generates an O(log N) `AKG-MMR-v2` M-to-N consistency proof for `old_size`.
@@ -111,9 +156,11 @@ impl LocalMmr {
         &self,
         old_size: usize,
     ) -> Result<ConsistencyProof, MmrError> {
-        self.to_core_mmr()
-            .generate_consistency_proof(old_size)
-            .map_err(MmrError::from)
+        self.with_core(|core_mmr| {
+            core_mmr
+                .generate_consistency_proof(old_size)
+                .map_err(MmrError::from)
+        })
     }
 
     /// Strictly validates and verifies an `AKG-MMR-v2` inclusion proof for `leaf`.
@@ -255,5 +302,117 @@ mod tests {
         // Unversioned legacy JSON fails deserialization cleanly
         let legacy_json = r#"{"leaf_index":0,"total_leaves":2,"bagged_peak_hash":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"siblings":[]}"#;
         assert!(serde_json::from_str::<MmrProof>(legacy_json).is_err());
+    }
+
+    #[test]
+    fn test_local_mmr_incremental_matches_core_and_rejects_unknown_fields() {
+        use crate::checkpoint::{CheckpointTrustRoot, SealedCheckpoint};
+        use arkhe_crypto::MlDsa65KeyPair;
+        use ed25519_dalek::SigningKey;
+        use rand::rngs::OsRng;
+
+        let mut local = LocalMmr::new();
+        let mut core = arkhe_mmr::Mmr::new();
+        let mut historical_roots = Vec::with_capacity(258);
+        historical_roots.push(local.compute_bagged_peak());
+        assert_eq!(local.compute_bagged_peak(), Digest32::new(core.root()));
+
+        for n in 1usize..=257 {
+            let leaf = arkhe_core::hash_blake3(format!("mmr-leaf-{n}").as_bytes());
+            let local_idx = local.append_leaf(leaf);
+            let core_idx = core.append(*leaf.as_bytes()) as usize;
+            assert_eq!(local_idx, core_idx);
+
+            let local_root = local.compute_bagged_peak();
+            let core_root = Digest32::new(core.root());
+            assert_eq!(local_root, core_root, "divergência de raiz em N={n}");
+            historical_roots.push(local_root);
+
+            // Verifica provas de inclusão nos limites (início, meio e fim)
+            for idx in [0usize, n / 2, n - 1] {
+                let proof = local
+                    .generate_inclusion_proof(idx)
+                    .expect("prova de inclusão deve ser gerada");
+                let core_proof = core
+                    .generate_proof(idx)
+                    .expect("prova core deve ser gerada");
+                assert_eq!(proof.to_core_proof(), core_proof);
+                assert!(LocalMmr::verify_inclusion(&local.leaves[idx], &proof));
+            }
+
+            // Verifica prova de consistência em fronteiras relevantes
+            for old_size in [1usize, n / 2, n] {
+                let cons = local
+                    .generate_consistency_proof(old_size)
+                    .expect("prova de consistência deve ser gerada");
+                let core_cons = core
+                    .generate_consistency_proof(old_size)
+                    .expect("prova de consistência core deve ser gerada");
+                assert_eq!(cons, core_cons);
+                assert!(LocalMmr::verify_consistency(
+                    &historical_roots[old_size],
+                    &local_root,
+                    &cons
+                )
+                .is_ok());
+            }
+        }
+
+        // Roundtrip serde preserva raiz, provas e appends subsequentes
+        let serialized = serde_json::to_string(&local).expect("serializar LocalMmr");
+        let mut restored: LocalMmr =
+            serde_json::from_str(&serialized).expect("desserializar LocalMmr");
+        assert_eq!(restored, local);
+        assert_eq!(restored.compute_bagged_peak(), local.compute_bagged_peak());
+        let extra_leaf = arkhe_core::hash_blake3(b"mmr-leaf-258");
+        restored.append_leaf(extra_leaf);
+        core.append(*extra_leaf.as_bytes());
+        assert_eq!(restored.compute_bagged_peak(), Digest32::new(core.root()));
+        let proof_last = restored
+            .generate_inclusion_proof(restored.len() - 1)
+            .expect("prova após desserialização");
+        assert!(LocalMmr::verify_inclusion(&extra_leaf, &proof_last));
+
+        // F0.1: MmrProof deve rejeitar campos desconhecidos
+        let mut proof_json = serde_json::to_value(&proof_last).expect("serializar MmrProof");
+        proof_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        assert!(
+            serde_json::from_value::<MmrProof>(proof_json).is_err(),
+            "MmrProof deve rejeitar campos desconhecidos (F0.1)"
+        );
+
+        // F0.1: CheckpointTrustRoot e SealedCheckpoint devem rejeitar campos desconhecidos
+        let pqc_key = MlDsa65KeyPair::generate();
+        let mut rng = OsRng;
+        let ed_key = SigningKey::generate(&mut rng);
+        let trust_root = CheckpointTrustRoot {
+            trusted_strongbox_pqc_keys: vec![pqc_key.public.clone()],
+            trusted_tee_ed25519_keys: vec![ed_key.verifying_key().to_bytes()],
+        };
+        let mut trust_root_json =
+            serde_json::to_value(&trust_root).expect("serializar CheckpointTrustRoot");
+        trust_root_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!("forged"));
+        assert!(
+            serde_json::from_value::<CheckpointTrustRoot>(trust_root_json).is_err(),
+            "CheckpointTrustRoot deve rejeitar campos desconhecidos (F0.1)"
+        );
+
+        let checkpoint =
+            SealedCheckpoint::create_and_seal(1, &restored, 1770000000, &pqc_key, &ed_key);
+        let mut cp_json = serde_json::to_value(&checkpoint).expect("serializar SealedCheckpoint");
+        cp_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("unexpected_field".to_string(), serde_json::json!(123));
+        assert!(
+            serde_json::from_value::<SealedCheckpoint>(cp_json).is_err(),
+            "SealedCheckpoint deve rejeitar campos desconhecidos (F0.1)"
+        );
     }
 }

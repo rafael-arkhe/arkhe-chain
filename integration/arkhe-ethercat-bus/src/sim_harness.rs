@@ -5,7 +5,7 @@
 //! - [`PhysicsBackend33Dof`]: contrato para integradores físicos 33-DOF, implementado por
 //!   [`Deterministic33DofBackend`] (Rust puro determinístico, 100% executável em CI) e por
 //!   `MujocoMjcfBackend` (atrás da feature `mujoco-bridge`, consumindo
-//!   `docs/humanoid/models/humanoid_33dof.mjcf` via `scripts/sim_mujoco_runner.py`).
+//!   `docs/humanoid/models/humanoid_33dof.mjcf` via `scripts/sim_mujoco_hil.py`).
 //! - [`SimToRealHarness`]: acopla [`SafetyPlane33Dof`] diretamente à frente do backend
 //!   físico (`safety -> execution`), garantindo clamps pré-PWM, watchdog hierárquico
 //!   (`10 ms / 500 ms / 2000 ms`), precedência irrevogável de E-stop e auditoria do
@@ -30,8 +30,8 @@ pub const CONTROL_BUDGET_P99_NS: u64 = 1_000_000;
 /// Caminho padrão do modelo MJCF de 33 DOF para o backend opcional MuJoCo.
 pub const DEFAULT_MJCF_MODEL_PATH: &str = "docs/humanoid/models/humanoid_33dof.mjcf";
 
-/// Caminho padrão do script Python de ponte para o backend opcional MuJoCo.
-pub const DEFAULT_MUJOCO_RUNNER_SCRIPT: &str = "scripts/sim_mujoco_runner.py";
+/// Caminho padrão do script Python de ponte HIL para o backend opcional MuJoCo.
+pub const DEFAULT_MUJOCO_RUNNER_SCRIPT: &str = "scripts/sim_mujoco_hil.py";
 
 /// Escala mínima de massa permitida na randomização de domínio (`-15%`).
 pub const MIN_MASS_SCALE: f64 = 0.85;
@@ -752,7 +752,7 @@ impl PhysicsBackend33Dof for Deterministic33DofBackend {
 
 /// Backend opcional MuJoCo/MJCF atrás da feature `mujoco-bridge`.
 ///
-/// Consome `docs/humanoid/models/humanoid_33dof.mjcf` via `scripts/sim_mujoco_runner.py`
+/// Consome `docs/humanoid/models/humanoid_33dof.mjcf` via `scripts/sim_mujoco_hil.py`
 /// e opera em modo fail-closed caso o modelo MJCF ou o runner Python não estejam disponíveis.
 #[cfg(feature = "mujoco-bridge")]
 #[derive(Debug, Clone)]
@@ -1316,6 +1316,29 @@ mod tests {
             post_estop.max_abs_joint_velocity_rad_s < 0.02,
             "E-stop deve parar completamente as 33 juntas, obtido {} rad/s",
             post_estop.max_abs_joint_velocity_rad_s
+        );
+    }
+
+    #[test]
+    fn default_mujoco_runner_script_and_mjcf_model_exist_in_repo() {
+        assert_eq!(DEFAULT_MUJOCO_RUNNER_SCRIPT, "scripts/sim_mujoco_hil.py");
+
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("raiz do repositório deve ser resolvível");
+        let runner_path = repo_root.join(DEFAULT_MUJOCO_RUNNER_SCRIPT);
+        let model_path = repo_root.join(DEFAULT_MJCF_MODEL_PATH);
+
+        assert!(
+            runner_path.is_file(),
+            "DEFAULT_MUJOCO_RUNNER_SCRIPT aponta para arquivo inexistente: '{}'",
+            runner_path.display()
+        );
+        assert!(
+            model_path.is_file(),
+            "DEFAULT_MJCF_MODEL_PATH aponta para arquivo inexistente: '{}'",
+            model_path.display()
         );
     }
 }

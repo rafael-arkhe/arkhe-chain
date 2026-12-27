@@ -12,8 +12,8 @@ use crate::actuators::{ActuatorMap, DOF_COUNT};
 use crate::safety_mcu::safety_limits_from_actuator_map;
 use arkhe_ethercat_types::sim_to_real::{
     ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
-    SceneDescriptor, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend,
-    SimStepInput, SimStepOutput, SIM_CONTROL_BUDGET_US,
+    SceneDescriptor, SimClockMode, SimContractError, SimFaultReason, SimJointState,
+    SimPhysicsBackend, SimStepInput, SimStepOutput, SIM_CONTROL_BUDGET_US,
 };
 use arkhe_safety_core::{
     ClampedJointCommand, HardwareEStopState, JointActuationCommand, SafetyPlane33Dof,
@@ -251,6 +251,8 @@ pub struct SimRunSummary {
     pub trajectory_digest: [u8; 32],
     pub max_latency_us: u64,
     pub p99_latency_us: u64,
+    /// Maior tempo de parede observado em microssegundos (telemetria observacional fora do `state_digest`).
+    pub max_observed_wall_latency_us: u64,
     pub safe_stop_steps: usize,
     pub budget_violations: usize,
 }
@@ -266,14 +268,33 @@ pub struct SimToRealHarness<B: SimPhysicsBackend, G: ContainmentGateHook> {
     last_timestamp_us: Option<u64>,
     fail_closed_latched: bool,
     budget_us: u64,
+    clock_mode: SimClockMode,
+    last_observed_wall_latency_us: u64,
 }
 
 impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
-    /// Constrói o harness validando a cena física e o perfil de perturbação (fail-closed).
+    /// Constrói o harness em modo [`SimClockMode::DeterministicInjected`] validando
+    /// a cena física e o perfil de perturbação (fail-closed).
     pub fn new(
+        backend: B,
+        containment_gate: G,
+        perturbation: DomainPerturbationProfile,
+    ) -> Result<Self, SimContractError> {
+        Self::new_with_clock_mode(
+            backend,
+            containment_gate,
+            perturbation,
+            SimClockMode::DeterministicInjected,
+        )
+    }
+
+    /// Constrói o harness com o [`SimClockMode`] explícito validando a cena física
+    /// e o perfil de perturbação (fail-closed).
+    pub fn new_with_clock_mode(
         mut backend: B,
         containment_gate: G,
         perturbation: DomainPerturbationProfile,
+        clock_mode: SimClockMode,
     ) -> Result<Self, SimContractError> {
         backend.scene_descriptor().validate()?;
         perturbation.validate()?;
@@ -295,12 +316,29 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
             last_timestamp_us: None,
             fail_closed_latched: false,
             budget_us: SIM_CONTROL_BUDGET_US,
+            clock_mode,
+            last_observed_wall_latency_us: 0,
         })
     }
 
     /// Retorna o perfil de perturbação ativo.
     pub const fn perturbation(&self) -> &DomainPerturbationProfile {
         &self.perturbation
+    }
+
+    /// Retorna o modo de relógio ativo do harness.
+    pub const fn clock_mode(&self) -> SimClockMode {
+        self.clock_mode
+    }
+
+    /// Atualiza o modo de relógio utilizado na verificação do orçamento de 1 kHz.
+    pub fn set_clock_mode(&mut self, clock_mode: SimClockMode) {
+        self.clock_mode = clock_mode;
+    }
+
+    /// Retorna o último tempo de parede observado em microssegundos (telemetria observacional).
+    pub const fn last_observed_wall_latency_us(&self) -> u64 {
+        self.last_observed_wall_latency_us
     }
 
     /// Retorna o orçamento de controle em microssegundos (fixo em `1000 µs` = 1 kHz).
@@ -344,11 +382,16 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
         self.safety_plane = SafetyPlane33Dof::new(limits);
         self.perturbation = perturbation;
         self.delay_queue.clear();
+        let required_capacity = perturbation.bus_delay_cycles + 1;
+        if self.delay_queue.capacity() < required_capacity {
+            self.delay_queue = VecDeque::with_capacity(required_capacity);
+        }
         for _ in 0..perturbation.bus_delay_cycles {
             self.delay_queue.push_back([0.0; DOF_COUNT]);
         }
         self.last_timestamp_us = None;
         self.fail_closed_latched = false;
+        self.last_observed_wall_latency_us = 0;
         Ok(())
     }
 
@@ -550,7 +593,7 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
         };
 
         // 9. Verificar orçamento determinístico de 1 kHz (1000 µs) ANTES de aplicar torque.
-        let pre_step_latency_us = self.measure_effective_latency_us(cycle_start);
+        let pre_step_latency_us = self.measure_decision_latency_us(cycle_start);
         if pre_step_latency_us > self.budget_us {
             self.latch_fail_closed();
             return self.finalize_safe_stop(
@@ -609,7 +652,7 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
             };
 
         // 11. Conferência pós-passo do orçamento de 1 kHz.
-        let effective_latency_us = self.measure_effective_latency_us(cycle_start);
+        let effective_latency_us = self.measure_decision_latency_us(cycle_start);
         let within_1khz_budget = effective_latency_us <= self.budget_us;
         let mut safe_stop_engaged = watchdog_stage == WatchdogStage::DeEnergized
             || self.safety_plane.core().estop_state() == HardwareEStopState::Tripped;
@@ -663,6 +706,7 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
         let mut safe_stop_steps = 0usize;
         let mut budget_violations = 0usize;
         let mut max_latency_us = 0u64;
+        let mut max_observed_wall_latency_us = 0u64;
         let mut final_state_digest = [0u8; 32];
 
         for input in inputs {
@@ -670,6 +714,8 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
             traj_hasher.update(&out.state_digest);
             final_state_digest = out.state_digest;
             max_latency_us = max_latency_us.max(out.effective_latency_us);
+            max_observed_wall_latency_us =
+                max_observed_wall_latency_us.max(self.last_observed_wall_latency_us);
             latencies_us.push(out.effective_latency_us);
             if out.safe_stop_engaged {
                 safe_stop_steps += 1;
@@ -680,14 +726,14 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
             outputs.push(out);
         }
 
-        latencies_us.sort_unstable();
         let p99_latency_us = if latencies_us.is_empty() {
             0
         } else {
             let idx = ((latencies_us.len() as f64 * 0.99).ceil() as usize)
                 .saturating_sub(1)
                 .min(latencies_us.len() - 1);
-            latencies_us[idx]
+            let (_, nth, _) = latencies_us.select_nth_unstable(idx);
+            *nth
         };
 
         let summary = SimRunSummary {
@@ -696,6 +742,7 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
             trajectory_digest: *traj_hasher.finalize().as_bytes(),
             max_latency_us,
             p99_latency_us,
+            max_observed_wall_latency_us,
             safe_stop_steps,
             budget_violations,
         };
@@ -710,9 +757,11 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
         }
     }
 
-    fn measure_effective_latency_us(&self, cycle_start: Instant) -> u64 {
+    fn measure_decision_latency_us(&mut self, cycle_start: Instant) -> u64 {
         let wall_us = cycle_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        wall_us.saturating_add(self.perturbation.injected_step_latency_us)
+        self.last_observed_wall_latency_us = wall_us;
+        self.clock_mode
+            .decision_latency_us(wall_us, self.perturbation.injected_step_latency_us)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -731,7 +780,7 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G> {
             .step_physics(dt_s, &zero_torques, &self.perturbation)
             .unwrap_or_else(|_| self.backend.current_state());
 
-        let effective_latency_us = self.measure_effective_latency_us(cycle_start);
+        let effective_latency_us = self.measure_decision_latency_us(cycle_start);
         let within_1khz_budget = !matches!(fault, SimFaultReason::ControlBudgetExceeded { .. })
             && effective_latency_us <= self.budget_us;
 

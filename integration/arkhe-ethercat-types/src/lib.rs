@@ -56,8 +56,8 @@ pub use sdo::{
 };
 pub use sim_to_real::{
     ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
-    SceneDescriptor, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend,
-    SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
+    SceneDescriptor, SimClockMode, SimContractError, SimFaultReason, SimJointState,
+    SimPhysicsBackend, SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
 };
 pub use telemetry::{
     encode_transport_kind, BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter,
@@ -65,8 +65,10 @@ pub use telemetry::{
     ReadOnlyRos2Bridge, RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError,
     Ros2BridgeMetrics, Ros2PublishedMessage, Ros2ReadOnlySink, RtTelemetryState, TelemetrySeqlock,
     DEFAULT_FOXGLOVE_SCHEMA_NAME, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EVIDENCE_RING_CAPACITY,
-    MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
-    NOMINAL_CYCLE_PERIOD_US,
+    MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_MESSAGE_ENCODING_JSON,
+    MCAP_PROFILE_ROBOTICS, MCAP_SCHEMA_ENCODING_JSONSCHEMA, NOMINAL_CYCLE_PERIOD_US,
+    SCHEMA_ARKHE_SAFETY_STATE, SCHEMA_FOXGLOVE_IMU, SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU,
+    TOPIC_JOINT_STATES, TOPIC_SAFETY_STATE,
 };
 
 #[cfg(test)]
