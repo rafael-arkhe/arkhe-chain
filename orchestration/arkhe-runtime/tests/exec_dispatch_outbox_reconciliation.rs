@@ -1832,3 +1832,207 @@ async fn test_outbox_crash_mid_recovery_keeps_readyz_blocked_and_converges() {
     server_handle.abort();
     let _ = fs::remove_file(&outbox_path);
 }
+
+#[tokio::test]
+async fn outbox_wal_tail_suppression_is_detected_fail_closed() {
+    use arkhe_runtime::exec_dispatch::{
+        compute_outbox_wal_tail_anchor, verify_outbox_wal_tail_continuity, ERR_WAL_TAIL_SUPPRESSION,
+    };
+
+    let outbox_path = temp_outbox_path("db-t02-wal-tail-suppression");
+    let token = "host-provider-secret-token-db-t02-07";
+    let no_compaction = OutboxWalCompactionConfig {
+        min_obsolete_records: 64,
+    };
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(&outbox_path, no_compaction)
+            .expect("abertura inicial do WAL do outbox deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store.clone())
+        .with_provider(client.clone())
+        .with_outbox(outbox.clone());
+
+    let intent_1 = local_intent("db-t02-alice", b"req-db-t02-wal-1");
+    let intent_2 = local_intent("db-t02-bob", b"req-db-t02-wal-2");
+    let key_2 = deterministic_idempotency_key(&intent_2);
+    executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve confirmar Commit no WAL");
+    executor
+        .execute(&intent_2)
+        .await
+        .expect("intent_2 deve confirmar Commit no WAL");
+    drop(executor);
+    drop(outbox);
+
+    // 1. Calcula âncora da cauda sobre o WAL íntegro (4 registros: Execute+Commit x 2).
+    let intact_wal = fs::read_to_string(&outbox_path).unwrap();
+    let anchor = compute_outbox_wal_tail_anchor(&intact_wal)
+        .expect("âncora da cauda deve ser calculada sobre WAL íntegro");
+    assert_eq!(anchor.expected_wal_record_count, 4);
+    assert_eq!(anchor.tail_idempotency_key, key_2);
+    assert_eq!(anchor.tail_fence, 2);
+
+    // 2. Verificação no WAL íntegro deve suceder.
+    let verified = verify_outbox_wal_tail_continuity(&outbox_path, &anchor)
+        .expect("WAL íntegro deve passar na guarda de continuidade da cauda");
+    assert_eq!(verified.wal_record_count, 4);
+    assert_eq!(verified.entries[&key_2].state, EffectLedgerState::Commit);
+
+    // 3. DB-T02: supressão silenciosa do último registro da cauda do WAL deve falhar fechado.
+    let lines: Vec<&str> = intact_wal
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    let mut suppressed_tail = lines[..3].join("\n");
+    suppressed_tail.push('\n');
+    fs::write(&outbox_path, &suppressed_tail).unwrap();
+
+    // Mesmo que load_outbox_file veja JSON sintaticamente válido no prefixo, a guarda de cauda
+    // DEVE detectar imediatamente a supressão com ERR_WAL_TAIL_SUPPRESSION.
+    let err = verify_outbox_wal_tail_continuity(&outbox_path, &anchor)
+        .expect_err("supressão silenciosa da cauda do WAL deve falhar fechado");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("FAIL_CLOSED") && err_msg.contains(ERR_WAL_TAIL_SUPPRESSION),
+        "erro esperado com FAIL_CLOSED e {ERR_WAL_TAIL_SUPPRESSION}, obtido: {err_msg}"
+    );
+
+    // 4. Substituição silenciosa da cauda (mesma contagem de linhas, conteúdo divergente) também
+    //    deve falhar fechado por divergência do digest encadeado.
+    let mut replaced_tail = lines[..3].join("\n");
+    replaced_tail.push('\n');
+    replaced_tail.push_str(lines[0]);
+    replaced_tail.push('\n');
+    fs::write(&outbox_path, &replaced_tail).unwrap();
+    let replace_err = verify_outbox_wal_tail_continuity(&outbox_path, &anchor)
+        .expect_err("substituição silenciosa da cauda deve falhar fechado");
+    assert!(
+        replace_err.to_string().contains(ERR_WAL_TAIL_SUPPRESSION)
+            || matches!(replace_err, DispatchOutboxError::Storage(_)),
+        "substituição silenciosa da cauda deve ser rejeitada, obtido: {replace_err}"
+    );
+
+    // 5. Restaura WAL íntegro e confirma que novos appends após a âncora continuam válidos.
+    fs::write(&outbox_path, &intact_wal).unwrap();
+    let reopened = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(&outbox_path, no_compaction)
+            .expect("WAL restaurado deve reabrir"),
+    );
+    let restarted_executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(reopened);
+    let intent_3 = local_intent("db-t02-carol", b"req-db-t02-wal-3");
+    restarted_executor
+        .execute(&intent_3)
+        .await
+        .expect("intent_3 após âncora deve confirmar Commit");
+    let extended = verify_outbox_wal_tail_continuity(&outbox_path, &anchor)
+        .expect("novos appends válidos após a âncora devem preservar continuidade");
+    assert_eq!(extended.wal_record_count, 6);
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+}
+
+#[tokio::test]
+async fn probabilistic_filter_corruption_triggers_err_db_asi_filter_corruption_and_authoritative_fallback(
+) {
+    use arkhe_runtime::exec_dispatch::{
+        ChecksummedBloomFilter, FilterLookupOutcome, ERR_DB_ASI_FILTER_CORRUPTION,
+    };
+
+    let outbox_path = temp_outbox_path("db-t14b-bloom-corruption");
+    let token = "host-provider-secret-token-db-t14b-08";
+    let outbox = Arc::new(FileDurableDispatchOutbox::open(&outbox_path).unwrap());
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(outbox.clone());
+
+    let intent_present = local_intent("db-t14b-alice", b"req-db-t14b-present-1");
+    let key_present = deterministic_idempotency_key(&intent_present);
+    executor
+        .execute(&intent_present)
+        .await
+        .expect("registro autoritativo deve ser confirmado no outbox");
+
+    let authoritative_snapshot = load_outbox_file(&outbox_path)
+        .expect("storage autoritativo do outbox deve carregar")
+        .entries;
+    assert!(authoritative_snapshot.contains_key(&key_present));
+
+    // 1. Constrói filtro probabilístico com checksum BLAKE3 e valida caminho íntegro.
+    let mut filter = ChecksummedBloomFilter::new(256, 3).expect("filtro Bloom válido");
+    filter.insert(&key_present);
+    assert_eq!(filter.may_contain(&key_present), Ok(true));
+
+    let hit = filter.lookup_with_authoritative_fallback(&key_present, |k| {
+        authoritative_snapshot.get(k).cloned()
+    });
+    assert!(
+        matches!(hit, FilterLookupOutcome::AuthoritativeHit(ref entry) if entry.state == EffectLedgerState::Commit),
+        "filtro íntegro deve confirmar registro autoritativo, obtido: {hit:?}"
+    );
+
+    let absent_outcome = filter
+        .lookup_with_authoritative_fallback("non-existent-key-db-t14b", |k| {
+            authoritative_snapshot.get(k).cloned()
+        });
+    assert!(
+        matches!(
+            absent_outcome,
+            FilterLookupOutcome::ConfirmedAbsent | FilterLookupOutcome::FalsePositiveCleared
+        ),
+        "chave ausente nunca pode produzir hit fantasma, obtido: {absent_outcome:?}"
+    );
+
+    // 2. DB-T14b: corrompe um bit da chave existente sem atualizar o checksum
+    //    (simulando falso negativo silencioso por bit-rot / adulteração).
+    let target_bit = filter.probe_positions(&key_present)[0];
+    filter.flip_bit_without_rechecksum(target_bit);
+
+    let err = filter
+        .may_contain(&key_present)
+        .expect_err("corrupção de bits no filtro deve falhar fechado via checksum");
+    assert_eq!(err.code, ERR_DB_ASI_FILTER_CORRUPTION);
+    assert!(
+        err.to_string().contains("FAIL_CLOSED")
+            && err.to_string().contains(ERR_DB_ASI_FILTER_CORRUPTION),
+        "erro deve citar FAIL_CLOSED e {ERR_DB_ASI_FILTER_CORRUPTION}, obtido: {err}"
+    );
+
+    // 3. Fallback autoritativo obrigatório recupera o registro existente sem falso negativo silencioso.
+    let fallback = filter.lookup_with_authoritative_fallback(&key_present, |k| {
+        authoritative_snapshot.get(k).cloned()
+    });
+    match fallback {
+        FilterLookupOutcome::CorruptionDetectedFallback {
+            error,
+            authoritative_value,
+        } => {
+            assert_eq!(error.code, ERR_DB_ASI_FILTER_CORRUPTION);
+            let recovered = authoritative_value
+                .expect("fallback autoritativo deve recuperar registro existente no outbox");
+            assert_eq!(recovered.idempotency_key, key_present);
+            assert_eq!(recovered.state, EffectLedgerState::Commit);
+        }
+        other => panic!(
+            "esperado FilterLookupOutcome::CorruptionDetectedFallback com registro recuperado, obtido: {other:?}"
+        ),
+    }
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+}

@@ -12,6 +12,7 @@ import {
   RUNTIME_SCOPE_WORK_SUBMIT,
   assertContainmentDecision,
   normalizeContainmentTimeoutMs,
+  parseStrictJsonF01,
   signDelegatedRuntimeToken,
   validateMediationRequest,
 } from "./containment-contract.js";
@@ -118,13 +119,25 @@ export function createRuntimeContainmentClient({
 
       let parsed = null;
       try {
-        parsed = await response.json();
+        if (typeof response.text === "function") {
+          const rawText = await response.text();
+          parsed = parseStrictJsonF01(rawText);
+        } else {
+          parsed = await response.json();
+        }
       } catch (err) {
         if (isTimeoutOrAbortError(err)) {
           throw new ContainmentMediationError(
             CONTAINMENT_GATE_TIMEOUT,
             `FAIL_CLOSED: timeout ao ler resposta do ContainmentGate após ${resolvedTimeoutMs}ms`,
             504,
+          );
+        }
+        if (response.ok && err instanceof ContainmentMediationError) {
+          throw new ContainmentMediationError(
+            "CONTAINMENT_GATE_UNAVAILABLE",
+            `FAIL_CLOSED: resposta do ContainmentGate rejeitada pelo parser JSON estrito F0.1 (${err.message})`,
+            503,
           );
         }
         parsed = null;
@@ -178,8 +191,12 @@ function readJsonBody(req) {
         return;
       }
       try {
-        resolveBody(JSON.parse(raw));
-      } catch {
+        resolveBody(parseStrictJsonF01(raw));
+      } catch (err) {
+        if (err instanceof ContainmentMediationError) {
+          rejectBody(err);
+          return;
+        }
         rejectBody(
           new ContainmentMediationError(
             "INVALID_MCP_REQUEST",
@@ -319,8 +336,9 @@ export function createMcpServer(options = {}) {
           );
         }
 
-        const rawDecision = await containmentClient.authorize(mediatedRequest);
-        const decision = assertContainmentDecision(rawDecision);
+        const decision = assertContainmentDecision(
+          await containmentClient.authorize(mediatedRequest),
+        );
         containmentAllowed++;
 
         res.writeHead(200, { "content-type": "application/json" });
