@@ -244,7 +244,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=90beb63a0c843be5e8375bbaa1d5537535155192#90beb63a0c843be5e8375bbaa1d5537535155192"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
 dependencies = [
  "fips204",
  "fips205",
@@ -262,7 +262,6 @@ dependencies = [
  "rand 0.8.8",
  "risc0-zkvm",
  "serde",
- "sp1-zkvm",
  "thiserror",
 ]
 
@@ -1781,23 +1780,6 @@ dependencies = [
  "p3-symmetric",
  "serde",
  "sha2",
-]
-
-[[package]]
-name = "sp1-zkvm"
-version = "5.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6247de4d980d1f3311fa877cc5d2d3b7e111258878c8196a8bb9728aec98c8c"
-dependencies = [
- "cfg-if",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "lazy_static",
- "libm",
- "rand 0.8.8",
- "sha2",
- "sp1-lib",
- "sp1-primitives",
 ]
 
 [[package]]

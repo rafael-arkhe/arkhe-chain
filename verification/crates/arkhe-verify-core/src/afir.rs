@@ -515,4 +515,33 @@ mod tests {
         zero_nonce.nonce = [0u8; 16];
         assert_eq!(zero_nonce.verify_offline(), Err(AfirError::ZeroNonce));
     }
+
+    #[test]
+    fn afir_v2_receipt_rejects_unknown_fields_fail_closed() {
+        let receipt = AfirV2Receipt {
+            version: AFIR_RECEIPT_VERSION,
+            session_id: "sess-afir-f01".to_string(),
+            sequence_number: 1,
+            timestamp: 1_760_000_000,
+            nonce: [0xA5u8; 16],
+            model_weights_cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+                .to_string(),
+            input_digest: [0x11u8; 32],
+            output_digest: [0x22u8; 32],
+            inference_root: [0x33u8; 32],
+            signer_public_key: vec![0x01; 32],
+            signature: vec![0x02; 64],
+        };
+        let mut json = serde_json::to_value(&receipt).expect("serializar AfirV2Receipt");
+        json.as_object_mut().expect("objeto JSON").insert(
+            "campo_desconhecido_f01".to_string(),
+            serde_json::json!(true),
+        );
+        let err = serde_json::from_value::<AfirV2Receipt>(json)
+            .expect_err("FAIL_CLOSED: AfirV2Receipt aceitou campo desconhecido");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro inesperado ao rejeitar campo desconhecido em AfirV2Receipt: {err}"
+        );
+    }
 }

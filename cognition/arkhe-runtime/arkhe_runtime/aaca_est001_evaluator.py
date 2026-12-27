@@ -852,12 +852,12 @@ def ingest_governance_establishment_snapshot(
 
 
 def _load_strict_governance_json(path: Path) -> Any:
-    """Lê e desserializa JSON de snapshot de governança sob disciplina estrita fail-closed."""
+    """Lê e desserializa JSON de snapshot de governança sob disciplina estrita F0.1 fail-closed."""
     try:
         return strict_json_loads(path.read_text(encoding="utf-8"))
     except (ExperimentContractError, UnicodeDecodeError) as exc:
         raise AacaEst001Error(
-            f"Snapshot JSON inválido em {path.name}: {exc}",
+            f"Snapshot JSON inválido sob disciplina F0.1 em {path.name}: {exc}",
             reason_code=INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
         ) from exc
 

@@ -15,6 +15,27 @@ function check(ok, status, message) {
   if (!ok) throw Object.assign(new Error(message), { status });
 }
 
+/**
+ * Sanitiza uma URL externa exigindo esquema http(s): válido (fail-closed).
+ * Rejeita caracteres de controle e esquemas perigosos (javascript:, data:, file:, etc.).
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+export function sanitizeHttpUrl(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+  return parsed.toString();
+}
+
 export const MAX_UPSTREAM_RESPONSE_BYTES = 1_048_576;
 
 function isBlockedMetadataOrLinkLocalHost(rawHost) {
@@ -615,10 +636,16 @@ export async function billingAction(action, input = {}, user, baseUrl) {
     if (!ok || !data?.url) {
       mapGatewayError(status, data, 'Não foi possível criar a sessão de Checkout.');
     }
+    const checkoutUrl = sanitizeHttpUrl(data.url);
+    check(
+      Boolean(checkoutUrl),
+      502,
+      'Gateway de faturamento retornou uma URL de Checkout com esquema inválido.',
+    );
     return {
       id: data.session_id,
       sessionId: data.session_id,
-      url: data.url,
+      url: checkoutUrl,
       stripeCustomerId: data.stripe_customer_id ?? null,
       planTier: data.plan_tier ?? planTier,
       tenantId: data.tenant_id ?? null,
@@ -641,10 +668,16 @@ export async function billingAction(action, input = {}, user, baseUrl) {
         'Nenhuma conta de faturamento encontrada para abrir o Portal do Cliente.',
       );
     }
+    const portalUrl = sanitizeHttpUrl(data.url);
+    check(
+      Boolean(portalUrl),
+      502,
+      'Gateway de faturamento retornou uma URL do Portal com esquema inválido.',
+    );
     return {
       id: data.session_id,
       sessionId: data.session_id,
-      url: data.url,
+      url: portalUrl,
       stripeCustomerId: data.stripe_customer_id ?? null,
       tenantId: data.tenant_id ?? null,
     };
@@ -787,8 +820,8 @@ export function processStripeEvent(event, api = stripeRequest) {
               : 0,
             amountMinor,
             currency,
-            invoice.hosted_invoice_url ?? null,
-            invoice.invoice_pdf ?? null,
+            sanitizeHttpUrl(invoice.hosted_invoice_url),
+            sanitizeHttpUrl(invoice.invoice_pdf),
             settledAt,
             periodStart,
             periodEnd,
@@ -1298,8 +1331,8 @@ export async function billingInvoices(params = {}) {
           settledAt: inv.settled_at || null,
           periodStart: null,
           periodEnd: null,
-          hostedInvoiceUrl: inv.hosted_invoice_url ?? null,
-          invoicePdfUrl: inv.invoice_pdf_url ?? null,
+          hostedInvoiceUrl: sanitizeHttpUrl(inv.hosted_invoice_url),
+          invoicePdfUrl: sanitizeHttpUrl(inv.invoice_pdf_url),
         }))
       : [];
     return {
@@ -1388,8 +1421,8 @@ export async function billingInvoices(params = {}) {
       settledAt: row.settled_at ? new Date(row.settled_at * 1000).toISOString() : null,
       periodStart: row.period_start ? new Date(row.period_start * 1000).toISOString() : null,
       periodEnd: row.period_end ? new Date(row.period_end * 1000).toISOString() : null,
-      hostedInvoiceUrl: row.hosted_invoice_url ?? null,
-      invoicePdfUrl: row.invoice_pdf_url ?? null,
+      hostedInvoiceUrl: sanitizeHttpUrl(row.hosted_invoice_url),
+      invoicePdfUrl: sanitizeHttpUrl(row.invoice_pdf_url),
     })),
     nextCursor,
     hasMore,

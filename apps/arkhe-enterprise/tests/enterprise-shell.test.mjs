@@ -9,12 +9,15 @@ import {
   MAX_REPRESENTATION_CERT_PEM_BYTES,
   MAX_REPRESENTATION_KEY_PEM_BYTES,
   PROFILE_PREFERENCE_STORAGE_KEY,
+  buildProfilesSearchHref,
   describeEvidenceVerdict,
   executeRepresentationFlow,
   filterEnterpriseProfiles,
+  formatEvidenceJson,
   formatProfileStatusNote,
   mergeIntermediateFiles,
   mergeIntermediatePems,
+  parseProfilesSearchQuery,
   persistProfilePreference,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
@@ -1343,6 +1346,104 @@ test('EnterpriseProvider: logout fail-closed via useLogoutAction e retry travado
   );
 });
 
+test('test_enterprise_evidence_dialog_exposes_copy_actions_for_digest_and_json', () => {
+  // Serialização determinística com ordenação de chaves em objetos aninhados e arrays preservados.
+  const payloadA = {
+    verdict: 'PASS',
+    integrity: 'OK',
+    meta: { z: 2, a: 1 },
+    checks: [{ b: true, a: false }, 'local'],
+  };
+  const payloadB = {
+    checks: [{ a: false, b: true }, 'local'],
+    meta: { a: 1, z: 2 },
+    integrity: 'OK',
+    verdict: 'PASS',
+  };
+  const formattedA = formatEvidenceJson(payloadA);
+  const formattedB = formatEvidenceJson(payloadB);
+  assert.equal(formattedA, formattedB, 'formatEvidenceJson deve produzir saída determinística independente da ordem das chaves');
+  assert.equal(
+    formattedA,
+    JSON.stringify(
+      {
+        checks: [{ a: false, b: true }, 'local'],
+        integrity: 'OK',
+        meta: { a: 1, z: 2 },
+        verdict: 'PASS',
+      },
+      null,
+      2,
+    ),
+  );
+
+  // Referências compartilhadas não circulares devem serializar normalmente.
+  const shared = { b: 2, a: 1 };
+  assert.equal(
+    formatEvidenceJson({ second: shared, first: shared }),
+    JSON.stringify({ first: { a: 1, b: 2 }, second: { a: 1, b: 2 } }, null, 2),
+  );
+
+  // Fail-closed: dados indisponíveis ou não serializáveis retornam null (nunca texto vazio enganoso).
+  assert.equal(formatEvidenceJson(undefined), null);
+  assert.equal(formatEvidenceJson(null), null);
+  assert.equal(formatEvidenceJson(() => {}), null);
+  const circular = { verdict: 'PASS' };
+  circular.self = circular;
+  assert.equal(formatEvidenceJson(circular), null);
+
+  // Verifica reutilização canônica de @intra/components/copy-button e contratos no EvidenceDialog.
+  const dashboardSource = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.match(
+    dashboardSource,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@intra\/components\/copy-button['"]/,
+    'enterprise-dashboard.tsx deve importar CopyButton de @intra/components/copy-button',
+  );
+  assert.match(
+    dashboardSource,
+    /export\s*\{[\s\S]*\bformatEvidenceJson\b[\s\S]*\}/,
+    'enterprise-dashboard.tsx deve re-exportar formatEvidenceJson',
+  );
+
+  const dialogSection = dashboardSource.slice(
+    dashboardSource.indexOf('function EvidenceDialog'),
+    dashboardSource.indexOf('export function EnterpriseDashboard'),
+  );
+
+  const copyButtons = dialogSection.match(/<CopyButton\b[\s\S]*?\/>/g) ?? [];
+  assert.equal(
+    copyButtons.length,
+    2,
+    'EvidenceDialog deve expor exatamente 2 CopyButtons (digest do documento e JSON técnico)',
+  );
+
+  // Botão 1: Digest do documento ao lado do bloco DIGEST DO DOCUMENTO.
+  assert.match(
+    dialogSection,
+    /DIGEST DO DOCUMENTO[\s\S]*?<CopyButton[\s\S]*?label="Copiar digest"[\s\S]*?copiedLabel="Digest copiado"[\s\S]*?className="ent-button secondary"[\s\S]*?onCopyError=/,
+    'EvidenceDialog deve expor CopyButton para document.digest com rótulos pt-BR, className="ent-button secondary" e onCopyError',
+  );
+
+  // Botão 2: JSON técnico dentro de <details> vinculado a formatEvidenceJson(query.data).
+  assert.match(
+    dialogSection,
+    /formatEvidenceJson\(query\.data\)/,
+    'EvidenceDialog deve formatar o JSON técnico via formatEvidenceJson(query.data)',
+  );
+  assert.match(
+    dialogSection,
+    /<details>[\s\S]*?Resultado técnico JSON[\s\S]*?<CopyButton[\s\S]*?label="Copiar JSON"[\s\S]*?copiedLabel="JSON copiado"[\s\S]*?className="ent-button secondary"[\s\S]*?disabled=\{evidenceJson === null\}[\s\S]*?onCopyError=[\s\S]*?<\/details>/,
+    'EvidenceDialog deve expor CopyButton para JSON técnico dentro de <details> com rótulos pt-BR, guarda fail-closed e onCopyError',
+  );
+
+  // Erro de clipboard fail-closed anunciado em role="alert".
+  assert.match(
+    dialogSection,
+    /copyError[\s\S]*?role="alert"[\s\S]*?\{copyError\}/,
+    'EvidenceDialog deve exibir erro de cópia fail-closed em elemento role="alert"',
+  );
+});
+
 test('test_enterprise_evidence_dialog_exposes_digest_copy', async () => {
   const dashboardSrc = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
   const dialogSection = dashboardSrc.slice(
@@ -1362,17 +1463,17 @@ test('test_enterprise_evidence_dialog_exposes_digest_copy', async () => {
     'EvidenceDialog deve delegar cópia para CopyButton sem chamar navigator.clipboard diretamente',
   );
 
-  // 2. Expõe CopyButton apenas para document.digest com rótulos e anúncios em pt-BR.
+  // 2. Expõe CopyButton para digest do documento (derivado de document.digest) e JSON técnico com rótulos e anúncios em pt-BR.
   const copyButtonMatches = dialogSection.match(/<CopyButton\b/g) ?? [];
   assert.equal(
     copyButtonMatches.length,
-    1,
-    'EvidenceDialog deve renderizar exatamente um CopyButton dedicado ao document.digest (mantendo o JSON em Baixar pacote JSON e <pre>)',
+    2,
+    'EvidenceDialog deve renderizar exatamente dois CopyButtons (digest do documento e JSON técnico)',
   );
   assert.match(
     dialogSection,
-    /<CopyButton[\s\S]*?value=\{document\.digest\}[\s\S]*?\/>/,
-    'EvidenceDialog deve vincular CopyButton a value={document.digest}',
+    /const digestValue = typeof document\.digest === 'string' \? document\.digest\.trim\(\) : '';[\s\S]*?<CopyButton[\s\S]*?value=\{digestValue\}[\s\S]*?\/>/,
+    'EvidenceDialog deve vincular CopyButton do digest a digestValue derivado de document.digest',
   );
   assert.match(
     dialogSection,
@@ -1380,11 +1481,11 @@ test('test_enterprise_evidence_dialog_exposes_digest_copy', async () => {
     'CopyButton do digest em EvidenceDialog deve declarar rótulo, ariaLabel, anúncios em pt-BR e classe ent-button secondary',
   );
 
-  // 3. Mantém o JSON acessível via Baixar pacote JSON e seleção manual no <pre>.
+  // 3. Mantém o JSON acessível via Baixar pacote JSON e seleção manual no <pre> com serialização determinística.
   assert.match(
     dialogSection,
-    /<pre aria-label="Resultado da verificação">\{JSON\.stringify\(query\.data, null, 2\)\}<\/pre>/,
-    'EvidenceDialog deve preservar o bloco <pre> com o JSON da verificação',
+    /<pre aria-label="Resultado da verificação">\{evidenceJson\}<\/pre>/,
+    'EvidenceDialog deve preservar o bloco <pre> com o JSON determinístico da verificação',
   );
   assert.match(
     dialogSection,
@@ -1521,5 +1622,83 @@ test('EnterpriseDashboard conecta resolveEnterpriseDashboardViewState, trava ret
   assert.ok(
     errorBranchIdx !== -1 && emptyBranchIdx > errorBranchIdx && firstRecordCopyIdx > emptyBranchIdx,
     'Em isError, o ramo de erro deve preceder e isolar o ramo viewState === "empty" ("O primeiro registro começa aqui")',
+  );
+});
+
+test('perfis sincroniza termo de busca com URL (?q=) via parseProfilesSearchQuery e buildProfilesSearchHref', () => {
+  // 1. parseProfilesSearchQuery: ausente, whitespace, normalizado e limite de 120 chars.
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams('')), '');
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams('tab=catalogo')), '');
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams('q=   ')), '');
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams('q=%20%20Sa%C3%BAde%20%20')), 'Saúde');
+  const exact120 = 'a'.repeat(120);
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams(`q=${exact120}`)), exact120);
+  const over120 = `${'b'.repeat(120)}extra-caracteres`;
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams(`q=${over120}`)).length, 120);
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams(`q=${over120}`)), 'b'.repeat(120));
+
+  // 2. buildProfilesSearchHref: preserva outros params, define/remove q, sem '?' pendurado e sem mutar entrada.
+  const originalParams = new URLSearchParams('tab=catalogo&origem=menu');
+  assert.equal(
+    buildProfilesSearchHref('/perfis', originalParams, '  saúde  '),
+    '/perfis?tab=catalogo&origem=menu&q=sa%C3%BAde',
+  );
+  assert.equal(
+    originalParams.toString(),
+    'tab=catalogo&origem=menu',
+    'buildProfilesSearchHref não deve mutar currentSearchParams',
+  );
+
+  // Limpar busca preserva outros parâmetros e remove apenas q.
+  const withQueryAndOther = new URLSearchParams('tab=catalogo&q=saude');
+  assert.equal(
+    buildProfilesSearchHref('/perfis', withQueryAndOther, ''),
+    '/perfis?tab=catalogo',
+  );
+  assert.equal(
+    buildProfilesSearchHref('/perfis', withQueryAndOther, '   '),
+    '/perfis?tab=catalogo',
+  );
+
+  // Quando q era o único parâmetro, remover q não deixa '?' pendurado.
+  const onlyQuery = new URLSearchParams('q=saude');
+  assert.equal(buildProfilesSearchHref('/perfis', onlyQuery, ''), '/perfis');
+  assert.equal(buildProfilesSearchHref('/perfis', onlyQuery, '   '), '/perfis');
+
+  // Termos acima de 120 chars são truncados deterministicamente na URL.
+  const truncatedHref = buildProfilesSearchHref('/perfis', new URLSearchParams(), over120);
+  assert.equal(truncatedHref, `/perfis?q=${'b'.repeat(120)}`);
+
+  // 3. Verificação do consumidor em apps/arkhe-enterprise/app/perfis/page.tsx (falha ao deletar o controle).
+  const perfisSource = readFileSync(join(root, 'app/perfis/page.tsx'), 'utf8');
+  assert.equal(
+    /const\s*\[\s*query\s*,\s*setQuery\s*\]\s*=\s*useState\(\s*''\s*\)/.test(perfisSource),
+    false,
+    'app/perfis/page.tsx deve remover o useState(\'\') isolado para query',
+  );
+  assert.match(
+    perfisSource,
+    /import\s*\{[^}]*\busePathname\b[^}]*\buseRouter\b[^}]*\buseSearchParams\b[^}]*\}\s*from\s*['"]next\/navigation['"]/,
+    'app/perfis/page.tsx deve importar usePathname, useRouter e useSearchParams de next/navigation',
+  );
+  assert.match(
+    perfisSource,
+    /import\s*\{[^}]*\bbuildProfilesSearchHref\b[^}]*\bparseProfilesSearchQuery\b[^}]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+    'app/perfis/page.tsx deve importar parseProfilesSearchQuery e buildProfilesSearchHref de @/lib/onboarding-draft',
+  );
+  assert.match(
+    perfisSource,
+    /parseProfilesSearchQuery\(searchParams\)/,
+    'app/perfis/page.tsx deve hidratar o estado de busca via parseProfilesSearchQuery(searchParams)',
+  );
+  assert.match(
+    perfisSource,
+    /router\.replace\([\s\S]*buildProfilesSearchHref\([\s\S]*new URLSearchParams\(searchParams\.toString\(\)\)[\s\S]*\),\s*\{\s*scroll:\s*false\s*\},?\s*\)/,
+    'app/perfis/page.tsx deve sincronizar a busca via router.replace(buildProfilesSearchHref(...), { scroll: false })',
+  );
+  assert.match(
+    perfisSource,
+    /<Suspense\s+fallback=\{[^}]+\}>/,
+    'app/perfis/page.tsx deve envolver o conteúdo que usa useSearchParams() em <Suspense>',
   );
 });

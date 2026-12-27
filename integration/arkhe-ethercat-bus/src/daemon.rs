@@ -26,7 +26,7 @@ use arkhe_barrier::Channel;
 use arkhe_safety_mcu::{CanFdIntentFrame, McuCommandError};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::cell::UnsafeCell;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -1307,6 +1307,41 @@ fn run_ipc_accept_loop(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedLineRead {
+    Eof,
+    Line,
+    FrameTooLarge,
+}
+
+fn read_bounded_ipc_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLineRead> {
+    line.clear();
+    let mut buf = std::mem::take(line).into_bytes();
+    let limit = (max_bytes as u64).saturating_add(1);
+    match reader.take(limit).read_until(b'\n', &mut buf) {
+        Ok(0) => {
+            buf.clear();
+            *line = String::from_utf8(buf).expect("buffer vazio é UTF-8 válido");
+            Ok(BoundedLineRead::Eof)
+        }
+        Ok(n) if n > max_bytes => Ok(BoundedLineRead::FrameTooLarge),
+        Ok(_) => {
+            *line = String::from_utf8(buf)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            Ok(BoundedLineRead::Line)
+        }
+        Err(err) => {
+            buf.clear();
+            *line = String::from_utf8(buf).expect("buffer vazio é UTF-8 válido");
+            Err(err)
+        }
+    }
+}
+
 fn handle_ipc_client(
     stream: UnixStream,
     command_pool: Arc<FixedIpcCommandPool>,
@@ -1327,23 +1362,20 @@ fn handle_ipc_client(
     let mut client_authorized_or_stepped = false;
 
     while !shutdown.load(Ordering::Acquire) {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
+        match read_bounded_ipc_line(&mut reader, &mut line, MAX_IPC_FRAME_BYTES) {
+            Ok(BoundedLineRead::Eof) => {
                 // Cliente fechou a conexão ou caiu (EOF).
                 break;
             }
-            Ok(n) if n > MAX_IPC_FRAME_BYTES => {
+            Ok(BoundedLineRead::FrameTooLarge) => {
                 let err = IpcResponse::Error {
                     code: "frame_too_large".into(),
                     message: format!("quadro IPC excede {MAX_IPC_FRAME_BYTES} bytes"),
                 };
-                if write_response(&mut writer, &err).is_err() {
-                    break;
-                }
-                continue;
+                let _ = write_response(&mut writer, &err);
+                break;
             }
-            Ok(_) => {
+            Ok(BoundedLineRead::Line) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1617,5 +1649,44 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         rt_sim.join().unwrap();
+    }
+
+    #[test]
+    fn read_bounded_ipc_line_enforces_limit_without_unbounded_read() {
+        let mut line = String::new();
+
+        // 1. EOF imediato
+        let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(
+            read_bounded_ipc_line(&mut empty, &mut line, 16).unwrap(),
+            BoundedLineRead::Eof
+        );
+        assert!(line.is_empty());
+
+        // 2. Linha exatamente no limite `max_bytes` (incluindo '\n')
+        let exact = b"0123456789abcde\n";
+        assert_eq!(exact.len(), 16);
+        let mut exact_reader = std::io::Cursor::new(exact.as_slice());
+        assert_eq!(
+            read_bounded_ipc_line(&mut exact_reader, &mut line, 16).unwrap(),
+            BoundedLineRead::Line
+        );
+        assert_eq!(line, "0123456789abcde\n");
+
+        // 3. Quadro excedente sem '\n' interrompe leitura em `max_bytes + 1`
+        let oversized = vec![b'x'; 64];
+        let mut oversized_reader = std::io::Cursor::new(oversized);
+        assert_eq!(
+            read_bounded_ipc_line(&mut oversized_reader, &mut line, 16).unwrap(),
+            BoundedLineRead::FrameTooLarge
+        );
+        assert_eq!(oversized_reader.position(), 17);
+        assert!(line.is_empty());
+
+        // 4. UTF-8 inválido dentro do limite falha fechado com InvalidData
+        let mut bad_utf8 = std::io::Cursor::new(vec![0xff, 0xfe, b'\n']);
+        let err = read_bounded_ipc_line(&mut bad_utf8, &mut line, 16).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(line.is_empty());
     }
 }
