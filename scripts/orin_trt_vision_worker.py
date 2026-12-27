@@ -17,6 +17,7 @@ import argparse
 import math
 import mmap
 import os
+import re
 import struct
 import sys
 import time
@@ -32,6 +33,9 @@ SHM_MAGIC = b"ARKV"
 SHM_PROTOCOL_VERSION = 1
 SHM_HEADER_STRUCT = struct.Struct("<4sIIIQHHffIIIIIII")
 SHM_HEADER_BYTES = SHM_HEADER_STRUCT.size  # 64 bytes
+DEFAULT_SHM_DIR = Path("/dev/shm")
+SHM_NAME_MAX_LEN = 255
+SHM_NAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 
 IPC_READY_MAGIC = b"ARK0"
 IPC_REQ_MAGIC = b"ARKQ"
@@ -40,6 +44,86 @@ IPC_RESP_MAGIC = b"ARKR"
 IPC_RESP_HEADER_STRUCT = struct.Struct("<4sIIIQ")  # 24 bytes
 IPC_OBSTACLE_STRUCT = struct.Struct("<Ifffff")  # 24 bytes
 MAX_OBSTACLES = 16
+
+
+def validate_shm_name(shm_name: str) -> str:
+    """Valida e normaliza o nome de segmento POSIX SHM sob invariantes fail-closed.
+
+    Invariantes de fronteira (complexidade `O(1)` limitada por `SHM_NAME_MAX_LEN = 255`):
+    - Aceita no máximo uma barra inicial (`/`) compatível com `shm_open` (`vision.rs`);
+      rejeita barras duplicadas (`//`), separadores internos (`/` ou `\\`), bytes NUL,
+      segmentos especiais (`.` ou `..`), sequências de travessia (`..`), string vazia
+      ou comprimento superior a `SHM_NAME_MAX_LEN`.
+    - Restringe os caracteres restantes ao conjunto seguro `[A-Za-z0-9._-]`.
+
+    Retorna o nome base sem a barra inicial ou levanta `ValueError` em modo fail-closed.
+    """
+    if not isinstance(shm_name, str) or not shm_name:
+        raise ValueError("Nome de segmento shm inválido: esperado string não vazia")
+    trimmed = shm_name[1:] if shm_name.startswith("/") else shm_name
+    if not trimmed or len(trimmed) > SHM_NAME_MAX_LEN:
+        raise ValueError(
+            f"Nome de segmento shm fora dos limites (1..={SHM_NAME_MAX_LEN}): {shm_name!r}"
+        )
+    if trimmed in {".", ".."} or ".." in trimmed:
+        raise ValueError(f"Tentativa de travessia de caminho no nome shm: {shm_name!r}")
+    if SHM_NAME_PATTERN.fullmatch(trimmed) is None:
+        raise ValueError(f"Nome de segmento shm contém caracteres inválidos: {shm_name!r}")
+    return trimmed
+
+
+def validate_shm_slot_bounds(
+    slot_index: int,
+    slot_stride: int,
+    buffer_len: int,
+    *,
+    slot_count: int | None = None,
+) -> int:
+    """Valida limites de índice, stride e capacidade do buffer SHM em modo fail-closed.
+
+    Invariantes de fronteira (complexidade `O(1)` em tempo e `O(1)` em espaço extra):
+    - `slot_index`, `slot_stride`, `buffer_len` e `slot_count` (quando informado) devem ser
+      inteiros (não booleanos).
+    - `slot_index >= 0`, `slot_stride >= SHM_HEADER_BYTES` e `buffer_len >= SHM_HEADER_BYTES`.
+    - Quando `slot_count` é fornecido: `slot_count > 0` e `slot_index < slot_count`.
+    - O intervalo `[offset, offset + slot_stride)` com `offset = slot_index * slot_stride`
+      deve caber integralmente em `[0, buffer_len)`.
+
+    Retorna o deslocamento em bytes (`offset`) ou levanta `ValueError` em modo fail-closed.
+    """
+    if (
+        isinstance(slot_index, bool)
+        or not isinstance(slot_index, int)
+        or isinstance(slot_stride, bool)
+        or not isinstance(slot_stride, int)
+        or isinstance(buffer_len, bool)
+        or not isinstance(buffer_len, int)
+    ):
+        raise ValueError("Parâmetros de limites de slot shm devem ser inteiros")
+    if slot_index < 0:
+        raise ValueError(f"slot_index negativo rejeitado: {slot_index}")
+    if slot_stride < SHM_HEADER_BYTES:
+        raise ValueError(
+            f"slot_stride insuficiente para cabeçalho shm: {slot_stride} < {SHM_HEADER_BYTES}"
+        )
+    if buffer_len < SHM_HEADER_BYTES:
+        raise ValueError(
+            f"Buffer shm insuficiente para cabeçalho: {buffer_len} < {SHM_HEADER_BYTES}"
+        )
+    if slot_count is not None:
+        if isinstance(slot_count, bool) or not isinstance(slot_count, int) or slot_count <= 0:
+            raise ValueError(f"slot_count inválido no cabeçalho shm: {slot_count!r}")
+        if slot_index >= slot_count:
+            raise ValueError(
+                f"slot_index fora dos limites do anel shm: {slot_index} >= {slot_count}"
+            )
+    offset = slot_index * slot_stride
+    if offset + slot_stride > buffer_len:
+        raise ValueError(
+            f"Slot shm fora dos limites do buffer: offset={offset}, "
+            f"slot_stride={slot_stride}, buffer_len={buffer_len}"
+        )
+    return offset
 
 
 def _require_numpy() -> Any:
