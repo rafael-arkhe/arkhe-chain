@@ -17,9 +17,10 @@ use arkhe_core::Digest32;
 use arkhe_crypto::{GatewayTrustPolicy, RsiAdmissionCertificate};
 use arkhe_governance_journal::{GovernanceReplayJournal, ReplayJournalError};
 use arkhe_metacognition::{
-    GateDecision as WeightGateDecision, GatePolicy as WeightGatePolicy,
-    GateProposal as WeightGateProposal, LedgerEntry as WeightGateLedgerEntry,
-    MetacognitiveGate as WeightMetacognitiveGate, WeightPayload,
+    evaluate_phi_c_boundary, Camada0ConstitutionAnchor, GateDecision as WeightGateDecision,
+    GatePolicy as WeightGatePolicy, GateProposal as WeightGateProposal,
+    LedgerEntry as WeightGateLedgerEntry, MetacognitiveGate as WeightMetacognitiveGate,
+    PhiCBoundaryVerdict, WeightPayload,
 };
 use arkhe_openclaw::{
     AgentReputationTracker, BftError, BftRoundState, BftVote, GovernanceExecutionPermit,
@@ -102,6 +103,9 @@ pub struct GovernanceConfig {
     pub trusted_telemetry_pubkeys: Vec<[u8; 32]>,
     pub gateway_policy: GatewayTrustPolicy,
     pub policy_manifest: Option<AuthorityPolicyManifest>,
+    /// Diretório-base permitido para leitura de arquivos `WeightPayload::ContentAddressed`.
+    /// Quando `None`, payloads `ContentAddressed` falham fechados (fail-closed).
+    pub allowed_weights_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -333,6 +337,7 @@ pub struct GovernanceEngine {
     constitutional_verifier: ConstitutionalVerifier,
     promotion_weight_gates: HashMap<String, WeightMetacognitiveGate>,
     chunk_store: WeightChunkStore,
+    allowed_weights_dir: Option<PathBuf>,
     lean_kernel: Option<AgiKernelValidator>,
 }
 
@@ -470,6 +475,7 @@ impl GovernanceEngine {
             constitutional_verifier,
             promotion_weight_gates: HashMap::new(),
             chunk_store: WeightChunkStore::default(),
+            allowed_weights_dir: config.allowed_weights_dir,
             lean_kernel,
         })
     }
@@ -953,8 +959,18 @@ impl GovernanceEngine {
         req: PromotionRequest,
     ) -> Result<(GateDecisionLease, PromotionMetrics), GovernanceError> {
         let now = current_unix_timestamp();
+        let phi_c_verdict = evaluate_phi_c_boundary(req.phi_c);
+        let constitution_anchor = Camada0ConstitutionAnchor::embedded();
+        let constitution_sha256 = constitution_anchor
+            .as_ref()
+            .ok()
+            .map(|anchor| anchor.sha256.clone());
 
-        let before = match resolve_weight_payload(&req.weights_before, &mut self.chunk_store) {
+        let before = match resolve_weight_payload(
+            &req.weights_before,
+            &mut self.chunk_store,
+            self.allowed_weights_dir.as_deref(),
+        ) {
             Ok(t) => t,
             Err(err) => {
                 let metrics = PromotionMetrics {
@@ -976,12 +992,18 @@ impl GovernanceEngine {
                     format!("Falha ao resolver weights_before: {err}"),
                     Some(err),
                     metrics,
+                    phi_c_verdict,
+                    constitution_sha256.as_deref(),
                     now,
                 );
             }
         };
 
-        let after = match resolve_weight_payload(&req.weights_after, &mut self.chunk_store) {
+        let after = match resolve_weight_payload(
+            &req.weights_after,
+            &mut self.chunk_store,
+            self.allowed_weights_dir.as_deref(),
+        ) {
             Ok(t) => t,
             Err(err) => {
                 let metrics = PromotionMetrics {
@@ -1003,6 +1025,8 @@ impl GovernanceEngine {
                     format!("Falha ao resolver weights_after: {err}"),
                     Some(err),
                     metrics,
+                    phi_c_verdict,
+                    constitution_sha256.as_deref(),
                     now,
                 );
             }
@@ -1040,6 +1064,8 @@ impl GovernanceEngine {
                     format!("Falha ao adaptar PromotionRequest para WeightGateProposal: {err}"),
                     Some(err),
                     metrics,
+                    phi_c_verdict,
+                    constitution_sha256.as_deref(),
                     now,
                 );
             }
@@ -1100,6 +1126,8 @@ impl GovernanceEngine {
                 reason,
                 Some(err_code),
                 metrics,
+                phi_c_verdict,
+                constitution_sha256.as_deref(),
                 now,
             );
         }
@@ -1138,6 +1166,8 @@ impl GovernanceEngine {
                         gate_decision.reason,
                         gate_decision.error,
                         rejected,
+                        phi_c_verdict,
+                        constitution_sha256.as_deref(),
                         now,
                     );
                 }
@@ -1165,6 +1195,8 @@ impl GovernanceEngine {
                         "RsiEvidenceBundle obrigatório ausente na promoção.".to_string(),
                         Some("missing_evidence_bundle".to_string()),
                         rejected,
+                        phi_c_verdict,
+                        constitution_sha256.as_deref(),
                         now,
                     );
                 };
@@ -1194,6 +1226,8 @@ impl GovernanceEngine {
                             format!("Falha na verificação do RsiEvidenceBundle: {err}"),
                             Some(err),
                             rejected,
+                            phi_c_verdict,
+                            constitution_sha256.as_deref(),
                             now,
                         );
                     }
@@ -1229,6 +1263,8 @@ impl GovernanceEngine {
                     format!("Falha constitucional na promoção: {err}"),
                     Some(err),
                     rejected,
+                    phi_c_verdict,
+                    constitution_sha256.as_deref(),
                     now,
                 );
             }
@@ -1249,6 +1285,8 @@ impl GovernanceEngine {
             "Promoção RSI autorizada pela autoridade Rust.".to_string(),
             None,
             metrics,
+            phi_c_verdict,
+            constitution_sha256.as_deref(),
             now,
         )
     }
@@ -1265,6 +1303,8 @@ impl GovernanceEngine {
         reason: String,
         error: Option<String>,
         metrics: PromotionMetrics,
+        phi_c_verdict: PhiCBoundaryVerdict,
+        constitution_sha256: Option<&str>,
         now: u64,
     ) -> Result<(GateDecisionLease, PromotionMetrics), GovernanceError> {
         let policy_digest = self
@@ -1285,6 +1325,8 @@ impl GovernanceEngine {
                 "recomputed_delta_norm": metrics.recomputed_delta_norm,
                 "computed_budget_ratio": metrics.computed_budget_ratio,
                 "computed_forgetting_estimate": metrics.computed_forgetting_estimate,
+                "phi_c_verdict": phi_c_verdict,
+                "constitution_sha256": constitution_sha256,
                 "reason": reason,
                 "error": error,
             }),
