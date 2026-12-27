@@ -65,10 +65,12 @@ impl BlossomHttpFetcher {
             ));
         }
 
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| FetchError::Transport(err.to_string()))?;
+        let client = arkhe_kernel_core::egress::build_hardened_http_client(
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            policy.allow_cleartext_loopback,
+        )
+        .map_err(|err| FetchError::Transport(err.to_string()))?;
 
         Ok(Self {
             client,
@@ -749,6 +751,111 @@ mod tests {
         assert!(matches!(missing_err, FetchError::NotFound(_)));
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn blossom_fetcher_rejects_private_egress_and_enforces_timeouts() {
+        let strict_policy = EndpointPolicy {
+            allow_cleartext_loopback: false,
+        };
+        let limits = Limits {
+            max_bytes: 1024 * 1024,
+            deadline: Duration::from_secs(5),
+        };
+
+        for bad_origin in [
+            "https://10.0.0.1/",
+            "https://100.64.0.1/",
+            "https://[fc00::1]/",
+            "https://[fd00:ec2::254]/",
+            "https://metadata.google.internal/",
+            "http://127.0.0.1:8080/",
+        ] {
+            let url = Url::parse(bad_origin).unwrap();
+            assert!(
+                BlossomHttpFetcher::new(vec![url], strict_policy, limits).is_err(),
+                "BlossomHttpFetcher::new deve rejeitar origem privada/metadata/loopback estrito: {bad_origin}"
+            );
+        }
+
+        // SafeEgressResolver falha fechado em resolução para IPs privados/metadata e loopback em modo estrito.
+        let strict_resolver = arkhe_kernel_core::egress::SafeEgressResolver::new(false);
+        for private_addr in [
+            "10.0.0.1:443",
+            "100.64.0.1:443",
+            "[fc00::1]:443",
+            "[fd00:ec2::254]:80",
+            "127.0.0.1:8080",
+        ] {
+            assert!(
+                strict_resolver
+                    .validate_addrs(vec![private_addr.parse().unwrap()])
+                    .is_err(),
+                "SafeEgressResolver estrito deve rejeitar {private_addr}"
+            );
+        }
+
+        let strict_fetcher = BlossomHttpFetcher::new(
+            vec![Url::parse("https://blossom.example.com/").unwrap()],
+            strict_policy,
+            limits,
+        )
+        .expect("origem pública HTTPS válida");
+        let started = std::time::Instant::now();
+        assert!(
+            strict_fetcher
+                .client
+                .get("http://metadata.google.internal/")
+                .send()
+                .await
+                .is_err(),
+            "cliente HTTP do BlossomHttpFetcher deve bloquear metadata via SafeEgressResolver"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "SafeEgressResolver deve rejeitar metadata imediatamente sem I/O"
+        );
+        let loopback_probe = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let loopback_port = loopback_probe.local_addr().expect("addr").port();
+        assert!(
+            strict_fetcher
+                .client
+                .get(format!("http://localhost:{loopback_port}/"))
+                .send()
+                .await
+                .is_err(),
+            "BlossomHttpFetcher estrito (allow_cleartext_loopback=false) deve bloquear localhost via SafeEgressResolver"
+        );
+
+        // Valida enforcement de timeout em servidor silencioso.
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let silent_addr = silent_listener.local_addr().expect("addr");
+        let silent_handle = tokio::spawn(async move {
+            if let Ok((_stream, _)) = silent_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let timeout_fetcher = BlossomHttpFetcher::new(
+            vec![Url::parse(&format!("http://{silent_addr}/")).unwrap()],
+            EndpointPolicy {
+                allow_cleartext_loopback: true,
+            },
+            Limits {
+                max_bytes: 1024 * 1024,
+                deadline: Duration::from_millis(150),
+            },
+        )
+        .expect("fetcher loopback para teste de timeout");
+        let cid = CidV1::from_bytes(b"timeout-probe");
+        let err = timeout_fetcher
+            .fetch_async(&cid)
+            .await
+            .expect_err("servidor silencioso deve falhar por timeout");
+        assert!(
+            matches!(err, FetchError::Timeout),
+            "esperado FetchError::Timeout, obtido: {err:?}"
+        );
+        silent_handle.abort();
     }
 
     #[tokio::test]

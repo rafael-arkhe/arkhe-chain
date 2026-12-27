@@ -13,7 +13,6 @@ Define os contratos canônicos `arkhe.aaca.v1` para os cinco planos da AACA:
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 import time
@@ -36,6 +35,7 @@ from arkhe_runtime.aaca_calibration_conformal import (
     evaluate_conformal_shift,
     evaluate_ece,
 )
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 if TYPE_CHECKING:
     from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     )
 
 AACA_SCHEMA_VERSION = "arkhe.aaca.v1"
+AACA_CANONICALIZATION_PROFILE = "AACA-F0.1-B27-NFC-JCS-SHA256"
 AACA_CARD_DIGEST_DOMAIN = b"ARKHE:AACA:ALGORITHM_CARD:v1\x00"
 AACA_GATE_DECISION_DOMAIN = b"ARKHE:AACA:GATE_DECISION:v1\x00"
 AACA_FINALITY_RECEIPT_DOMAIN = b"ARKHE:AACA:FINALITY_RECEIPT:v1\x00"
@@ -54,12 +55,7 @@ AACA_RECONCILIATION_DOMAIN = b"ARKHE:AACA:RECONCILIATION:v1\x00"
 
 
 def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
+    return jcs_canonical_bytes(dict(payload))
 
 
 class AlgorithmId(str, Enum):
@@ -1457,6 +1453,7 @@ __all__ = [
     "A3LogisticRegressionProtocol",
     "A3LogisticRegressionResult",
     "A3SeparationDiagnostic",
+    "AACA_CANONICALIZATION_PROFILE",
     "AACA_CARD_DIGEST_DOMAIN",
     "AACA_FINALITY_RECEIPT_DOMAIN",
     "AACA_GATE_DECISION_DOMAIN",

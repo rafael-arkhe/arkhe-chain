@@ -3,7 +3,7 @@
 Valida automaticamente que:
 1. Todos os códigos `REJECTED_*` e `SAFETY_VETO` declarados nos contratos críticos
    (`ActionGate`, `AgiN1GateFacade`, `SafetyPlane`, `AegisPolicyRegistry` / `PinnedSkillRegistry`,
-   `ReasonCodes` e `ReceiptAnchor` CosmWasm) estão documentados em `docs/ops/MODOS-DE-FALHA-CONTRATOS.md`.
+   `ReasonCodes`, `HtnStepVerifier` e `ReceiptAnchor` CosmWasm) estão documentados em `docs/ops/MODOS-DE-FALHA-CONTRATOS.md`.
 2. Nenhum código `REJECTED_*` ou `SAFETY_VETO` inexistente nesses contratos foi inventado na tabela.
 3. Todos os custom errors Solidity dos contratos críticos (incluindo `WormGraphReceiptAnchor`
    e `WormGraphN1Anchor`) estão documentados na tabela operacional.
@@ -31,6 +31,7 @@ REJECTION_CODE_CONTRACTS: tuple[Path, ...] = (
     REPO_ROOT / "contracts/agievm/src/SafetyPlane.sol",
     REPO_ROOT / "contracts/agievm/src/AegisPolicyRegistry.sol",
     REPO_ROOT / "contracts/agievm/src/ReasonCodes.sol",
+    REPO_ROOT / "contracts/agievm/src/HtnStepVerifier.sol",
     REPO_ROOT / "contracts/cosmwasm/receipt-anchor/src/error.rs",
 )
 
@@ -147,6 +148,31 @@ class FailureModesTableParityTests(unittest.TestCase):
         self.assertEqual(missing_after_extra, set())
         self.assertEqual(extra_after_extra, {fabricated_code})
 
+    def test_compositional_risk_code_regression(self) -> None:
+        code = "REJECTED_COMPOSITIONAL_RISK"
+        source_codes = self._collect_source_rejection_codes()
+        self.assertIn(
+            code,
+            source_codes,
+            f"Esperava `{code}` nos contratos-fonte monitorados (`ActionGate.sol`).",
+        )
+
+        matching_rows = [
+            line for line in self.doc_text.splitlines() if line.startswith("|") and code in line
+        ]
+        self.assertTrue(
+            matching_rows,
+            f"Entrada operacional para `{code}` ausente na tabela de `{DOC_PATH.name}`.",
+        )
+        self.assertTrue(
+            any("ActionGate.sol" in row and "HtnStepVerifier.sol" in row for row in matching_rows),
+            f"Entrada de `{code}` em `{DOC_PATH.name}` deve referenciar `ActionGate.sol` e `HtnStepVerifier.sol`.",
+        )
+
+        mutated_missing = self.doc_text.replace(code, "")
+        missing, _ = check_rejection_code_parity(source_codes, mutated_missing)
+        self.assertIn(code, missing)
+
     def test_failure_modes_parity_wired_in_contracts_gate(self) -> None:
         # 1. Makefile: alvo `check-contracts:` deve executar o teste de paridade.
         self.assertTrue(MAKEFILE_PATH.is_file(), f"Makefile ausente: {MAKEFILE_PATH}")
@@ -168,7 +194,7 @@ class FailureModesTableParityTests(unittest.TestCase):
         )
 
         # 2. .pre-commit-config.yaml: deve declarar hook executando o teste de paridade
-        # e monitorar `contracts/agievm/src/ReasonCodes.sol` em `files:`.
+        # e monitorar `contracts/agievm/src/ReasonCodes.sol` e `contracts/agievm/src/HtnStepVerifier.sol` em `files:`.
         self.assertTrue(PRECOMMIT_PATH.is_file(), f"Pre-commit config ausente: {PRECOMMIT_PATH}")
         precommit_text = PRECOMMIT_PATH.read_text(encoding="utf-8")
         self.assertRegex(
@@ -200,6 +226,11 @@ class FailureModesTableParityTests(unittest.TestCase):
             "contracts/agievm/src/ReasonCodes.sol",
             files_match.group(1),
             "Hook `failure-modes-table-parity` em `.pre-commit-config.yaml` deve cobrir `contracts/agievm/src/ReasonCodes.sol` em `files:`.",
+        )
+        self.assertRegex(
+            "contracts/agievm/src/HtnStepVerifier.sol",
+            files_match.group(1),
+            "Hook `failure-modes-table-parity` em `.pre-commit-config.yaml` deve cobrir `contracts/agievm/src/HtnStepVerifier.sol` em `files:`.",
         )
 
         # 3. .github/workflows/agievm-contracts.yml: deve executar o teste e monitorar doc + teste em extra-paths.
