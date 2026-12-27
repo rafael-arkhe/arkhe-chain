@@ -123,8 +123,42 @@ def _looks_like_signup_date_predicate(cohort_id: str) -> bool:
     return any(marker in lower for marker in SIGNUP_DATE_PREDICATE_MARKERS)
 
 
+def _has_lone_surrogate(text: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
+def _assert_no_lone_surrogates(value: Any) -> None:
+    """Rejeita surrogates UTF-16 isolados (U+D800..U+DFFF) em travessia iterativa O(N)."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _has_lone_surrogate(current):
+                raise ValueError("surrogate UTF-16 isolado (U+D800..U+DFFF) rejeitado")
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str):
+                    if _has_lone_surrogate(key):
+                        raise ValueError("surrogate UTF-16 isolado (U+D800..U+DFFF) rejeitado")
+                elif isinstance(key, (dict, list, tuple)):
+                    stack.append(key)
+                if isinstance(item, str):
+                    if _has_lone_surrogate(item):
+                        raise ValueError("surrogate UTF-16 isolado (U+D800..U+DFFF) rejeitado")
+                elif isinstance(item, (dict, list, tuple)):
+                    stack.append(item)
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, str):
+                    if _has_lone_surrogate(item):
+                        raise ValueError("surrogate UTF-16 isolado (U+D800..U+DFFF) rejeitado")
+                elif isinstance(item, (dict, list, tuple)):
+                    stack.append(item)
+
+
 def canonical_json_bytes(payload: Any) -> bytes:
     """Serializa JSON canônico UTF-8 compacto com chaves ordenadas lexicograficamente."""
+    _assert_no_lone_surrogates(payload)
     return json.dumps(
         payload,
         sort_keys=True,
@@ -217,6 +251,14 @@ def verify_receipt_dict(receipt: Any) -> dict[str, Any]:
     """Verifica de forma independente e fail-closed um recibo V1/H5 deserializado."""
     checks_passed: list[str] = []
     errors: list[str] = []
+
+    try:
+        _assert_no_lone_surrogates(receipt)
+    except ValueError as exc:
+        return _fail_verdict(
+            [f"FAIL_CLOSED: JSON inválido na entrada do recibo: {exc}"],
+            [],
+        )
 
     if not isinstance(receipt, dict):
         return _fail_verdict(["FAIL_CLOSED: raiz do recibo deve ser um objeto JSON"], [])
@@ -519,13 +561,15 @@ def _reject_non_finite_constant(token: str) -> Any:
 
 
 def verify_receipt_json_text(raw_json: str) -> dict[str, Any]:
-    """Analisa JSON bruto (rejeitando chaves duplicadas e constantes não-finitas) e verifica o recibo V1/H5 em modo fail-closed."""
+    """Analisa JSON bruto (rejeitando chaves duplicadas, constantes não-finitas e surrogates isolados) e verifica o recibo V1/H5 em modo fail-closed."""
     try:
+        _assert_no_lone_surrogates(raw_json)
         parsed = json.loads(
             raw_json,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_non_finite_constant,
         )
+        _assert_no_lone_surrogates(parsed)
     except (json.JSONDecodeError, ValueError) as exc:
         detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         return _fail_verdict(
