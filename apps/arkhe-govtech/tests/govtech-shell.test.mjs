@@ -29,6 +29,7 @@ import {
   GOV_MAX_BUNDLE_BYTES,
   GOV_MAX_PEM_BYTES,
   GOV_MAX_SOURCE_BYTES,
+  GOV_QUEUE_STAGES,
   GOVTECH_CASE_STATUSES,
   GOVTECH_TABS,
   buildGovTechQueryUrl,
@@ -42,6 +43,7 @@ import {
   formatGovEvidenceCsv,
   formatGovExecutionCsv,
   formatGovVerifySummary,
+  groupGovQueueCases,
   hasGovCaseDraftContent,
   hasGovVerifyState,
   hasGovVerifyStateContent,
@@ -183,6 +185,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     evQ: '',
     evAction: DEFAULT_GOVTECH_FILTER_ALL,
     execQ: '',
+    queueQ: '',
+    queueAgency: DEFAULT_GOVTECH_FILTER_ALL,
   };
 
   const builtUrl = buildGovTechQueryUrl(fullState);
@@ -226,6 +230,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     evQ: '',
     evAction: DEFAULT_GOVTECH_FILTER_ALL,
     execQ: '',
+    queueQ: '',
+    queueAgency: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Clearing queue filters removes q, agency, and status from URL
@@ -243,6 +249,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     evQ: '',
     evAction: DEFAULT_GOVTECH_FILTER_ALL,
     execQ: '',
+    queueQ: '',
+    queueAgency: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Safe fallback for invalid or missing parameters
@@ -255,6 +263,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     evQ: '',
     evAction: DEFAULT_GOVTECH_FILTER_ALL,
     execQ: '',
+    queueQ: '',
+    queueAgency: DEFAULT_GOVTECH_FILTER_ALL,
   });
   assert.deepEqual(
     parseGovTechQueryState('?tab=cases&case=%20%20&q=%20%20&agency=all&status=invalido'),
@@ -267,6 +277,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
       evQ: '',
       evAction: DEFAULT_GOVTECH_FILTER_ALL,
       execQ: '',
+      queueQ: '',
+      queueAgency: DEFAULT_GOVTECH_FILTER_ALL,
     },
   );
   assert.deepEqual(parseGovTechQueryState('?tab=overview&case=case-2026-001'), {
@@ -278,6 +290,8 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     evQ: '',
     evAction: DEFAULT_GOVTECH_FILTER_ALL,
     execQ: '',
+    queueQ: '',
+    queueAgency: DEFAULT_GOVTECH_FILTER_ALL,
   });
 
   // Canonical case share link omits unrelated filters when built without currentParams
@@ -2158,7 +2172,7 @@ test('test_govtech_paginated_case_deeplink_and_inspect_receipt_contract', () => 
   );
   assert.match(
     appSrc,
-    /<GovQueue\s+data=\{mergedData!\}\s+open=\{openCase\}\s+onLoadMore=\{loadMoreCases\}\s+loadingMore=\{loadingMore\}\s+busy=\{busy\}\s*\/>/,
+    /<GovQueue\s+data=\{mergedData!\}\s+open=\{openCase\}\s+onLoadMore=\{loadMoreCases\}\s+loadingMore=\{loadingMore\}\s+busy=\{busy\}[\s\S]*?\/>/,
     'GovtechApp deve passar onLoadMore={loadMoreCases}, loadingMore={loadingMore} e busy={busy} para GovQueue',
   );
 
@@ -2840,5 +2854,221 @@ test('govtech shell does not redirect to login on 5xx /api/me error and exposes 
     errorBranch,
     /<button[^>]*type="button"[^>]*disabled=\{userQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+userQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
     'painel session_error deve expor botão Tentar novamente chamando userQuery.refetch() desabilitado durante userQuery.isFetching',
+  );
+});
+
+test('test_govtech_queue_filters_url_sync_and_linear_grouping', () => {
+  // 1. Round-trip de queueQ e queueAgency na URL + fallback fail-closed
+  const activeUrl = buildGovTechQueryUrl({
+    tab: 'queue',
+    queueQ: 'merenda 2026',
+    queueAgency: 'semed',
+  });
+  assert.equal(activeUrl, '/?tab=queue&queueQ=merenda+2026&queueAgency=semed');
+
+  const parsedActive = parseGovTechQueryState(activeUrl);
+  assert.equal(parsedActive.tab, 'queue');
+  assert.equal(parsedActive.queueQ, 'merenda 2026');
+  assert.equal(parsedActive.queueAgency, 'semed');
+
+  // Preserva queueQ e queueAgency ao alternar de aba
+  const switchedUrl = buildGovTechQueryUrl(
+    { tab: 'policies' },
+    new URLSearchParams(activeUrl.slice(2)),
+  );
+  assert.equal(switchedUrl, '/?tab=policies&queueQ=merenda+2026&queueAgency=semed');
+  assert.equal(parseGovTechQueryState(switchedUrl).queueQ, 'merenda 2026');
+  assert.equal(parseGovTechQueryState(switchedUrl).queueAgency, 'semed');
+
+  // Sanitização fail-closed: valores vazios, apenas espaços ou 'all' são removidos da URL
+  assert.equal(
+    buildGovTechQueryUrl({ tab: 'queue', queueQ: '', queueAgency: DEFAULT_GOVTECH_FILTER_ALL }),
+    '/?tab=queue',
+  );
+  assert.equal(
+    buildGovTechQueryUrl({ tab: 'queue', queueQ: '   ', queueAgency: '  all  ' }),
+    '/?tab=queue',
+  );
+  assert.equal(
+    buildGovTechQueryUrl(
+      { tab: 'queue', queueQ: '', queueAgency: DEFAULT_GOVTECH_FILTER_ALL },
+      new URLSearchParams(activeUrl.slice(2)),
+    ),
+    '/?tab=queue',
+  );
+
+  const sanitized = parseGovTechQueryState('?tab=queue&queueQ=%20%20&queueAgency=all');
+  assert.equal(sanitized.queueQ, '');
+  assert.equal(sanitized.queueAgency, DEFAULT_GOVTECH_FILTER_ALL);
+
+  const blankAgency = parseGovTechQueryState('?tab=queue&queueAgency=%20%20');
+  assert.equal(blankAgency.queueAgency, DEFAULT_GOVTECH_FILTER_ALL);
+
+  // 2. Contrato linear O(C + A): GOV_QUEUE_STAGES e groupGovQueueCases com Map
+  assert.deepEqual(GOV_QUEUE_STAGES, ['review', 'revalidation_required', 'authorized', 'rejected']);
+
+  const sampleAgencies = [
+    { id: 'semed', short: 'SEMED', name: 'Secretaria de Educação' },
+    { id: 'sesau', short: 'SESAU', name: 'Secretaria de Saúde' },
+    { id: 'seinfra', short: 'SEINFRA', name: 'Secretaria de Infraestrutura' },
+  ];
+  const sampleCases = [
+    { id: 'c1', title: 'Merenda Escolar Q2', reference: 'PROC-001', agency: 'semed', status: 'review' },
+    { id: 'c2', title: 'Insumos Hospitalares', reference: 'PROC-002', agency: 'sesau', status: 'revalidation_required' },
+    { id: 'c3', title: 'Reforma Escola Central', reference: 'PROC-003', agency: 'semed', status: 'authorized' },
+    { id: 'c4', title: 'Pavimentação Lote 4', reference: 'PROC-004', agency: 'seinfra', status: 'rejected' },
+    { id: 'c5', title: 'Rascunho Interno', reference: 'PROC-005', agency: 'semed', status: 'draft' },
+    { id: 'c6', title: 'Contrato Executado', reference: 'PROC-006', agency: 'sesau', status: 'executed' },
+  ];
+
+  // Sem filtros: agrupa apenas as 4 etapas da fila (exclui draft e executed)
+  const groupedAll = groupGovQueueCases(sampleCases, sampleAgencies, {
+    query: '',
+    agency: DEFAULT_GOVTECH_FILTER_ALL,
+  });
+  assert.ok(groupedAll.agenciesById instanceof Map);
+  assert.ok(groupedAll.casesByStage instanceof Map);
+  assert.equal(groupedAll.agenciesById.get('semed')?.short, 'SEMED');
+  assert.equal(groupedAll.agenciesById.get('sesau')?.short, 'SESAU');
+  assert.equal(groupedAll.filteredCount, 4);
+  assert.deepEqual(groupedAll.casesByStage.get('review')?.map(c => c.id), ['c1']);
+  assert.deepEqual(groupedAll.casesByStage.get('revalidation_required')?.map(c => c.id), ['c2']);
+  assert.deepEqual(groupedAll.casesByStage.get('authorized')?.map(c => c.id), ['c3']);
+  assert.deepEqual(groupedAll.casesByStage.get('rejected')?.map(c => c.id), ['c4']);
+
+  // Filtro por órgão
+  const groupedSemed = groupGovQueueCases(sampleCases, sampleAgencies, {
+    query: '',
+    agency: 'semed',
+  });
+  assert.equal(groupedSemed.filteredCount, 2);
+  assert.deepEqual(groupedSemed.casesByStage.get('review')?.map(c => c.id), ['c1']);
+  assert.deepEqual(groupedSemed.casesByStage.get('revalidation_required'), []);
+  assert.deepEqual(groupedSemed.casesByStage.get('authorized')?.map(c => c.id), ['c3']);
+  assert.deepEqual(groupedSemed.casesByStage.get('rejected'), []);
+
+  // Filtro por texto case-insensitive (título, referência, sigla do órgão) + órgão combinado
+  const groupedQuery = groupGovQueueCases(sampleCases, sampleAgencies, {
+    query: 'PROC-002',
+    agency: DEFAULT_GOVTECH_FILTER_ALL,
+  });
+  assert.equal(groupedQuery.filteredCount, 1);
+  assert.deepEqual(groupedQuery.casesByStage.get('revalidation_required')?.map(c => c.id), ['c2']);
+
+  const groupedCombined = groupGovQueueCases(sampleCases, sampleAgencies, {
+    query: 'merenda',
+    agency: 'semed',
+  });
+  assert.equal(groupedCombined.filteredCount, 1);
+  assert.deepEqual(groupedCombined.casesByStage.get('review')?.map(c => c.id), ['c1']);
+
+  const groupedEmpty = groupGovQueueCases(sampleCases, sampleAgencies, {
+    query: 'inexistente',
+    agency: 'semed',
+  });
+  assert.equal(groupedEmpty.filteredCount, 0);
+  for (const stage of GOV_QUEUE_STAGES) {
+    assert.deepEqual(groupedEmpty.casesByStage.get(stage), []);
+  }
+
+  // 3. Verificação de consumidor em GovQueue (govtech-operations.tsx) e GovtechApp (govtech-app.tsx)
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  const queueStart = operationsSrc.indexOf('export function GovQueue');
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  assert.ok(queueStart !== -1 && execStart > queueStart, 'GovQueue deve existir antes de GovExecution');
+  const govQueueSrc = operationsSrc.slice(queueStart, execStart);
+
+  // Remoção das varreduras aninhadas O(S × C + C × A)
+  assert.doesNotMatch(
+    govQueueSrc,
+    /data\.cases\.filter\(/,
+    'GovQueue não deve executar data.cases.filter() por coluna',
+  );
+  assert.doesNotMatch(
+    govQueueSrc,
+    /data\.cases\.some\(/,
+    'GovQueue não deve executar data.cases.some() por coluna',
+  );
+  assert.doesNotMatch(
+    govQueueSrc,
+    /data\.agencies\.find\(/,
+    'GovQueue não deve executar data.agencies.find() por cartão',
+  );
+
+  // Adoção de GOV_QUEUE_STAGES e groupGovQueueCases com lookups O(1) em Map
+  assert.match(
+    operationsSrc,
+    /import\s*\{[^}]*\bGOV_QUEUE_STAGES\b[^}]*\bgroupGovQueueCases\b[^}]*\}\s*from\s*['"]@\/lib\/govtech-tabs['"]/,
+    'govtech-operations.tsx deve importar GOV_QUEUE_STAGES e groupGovQueueCases de @/lib/govtech-tabs',
+  );
+  assert.match(
+    govQueueSrc,
+    /groupGovQueueCases\(\s*data\.cases\s*,\s*data\.agencies\s*,\s*\{\s*query\s*,\s*agency\s*\}\s*\)/,
+    'GovQueue deve agrupar processos em passagem única via groupGovQueueCases',
+  );
+  assert.match(
+    govQueueSrc,
+    /GOV_QUEUE_STAGES\.map\(/,
+    'GovQueue deve iterar sobre GOV_QUEUE_STAGES',
+  );
+  assert.match(
+    govQueueSrc,
+    /agenciesById\.get\(c\.agency\)/,
+    'GovQueue deve resolver o órgão via agenciesById.get(c.agency)',
+  );
+
+  // Controles de filtro acessíveis (.gov-filters) e estado vazio com recuperação
+  assert.match(govQueueSrc, /className="gov-filters"/, 'GovQueue deve reutilizar .gov-filters');
+  assert.match(
+    govQueueSrc,
+    /aria-label="Buscar aprovações"/,
+    'GovQueue deve expor campo de busca com aria-label="Buscar aprovações"',
+  );
+  assert.match(
+    govQueueSrc,
+    /aria-label="Filtrar órgão na fila"/,
+    'GovQueue deve expor seletor de órgão com aria-label="Filtrar órgão na fila"',
+  );
+  assert.match(
+    govQueueSrc,
+    /aria-live="polite"/,
+    'GovQueue deve expor contador com aria-live="polite"',
+  );
+  assert.match(govQueueSrc, /Limpar<\/button>/, 'GovQueue deve expor botão Limpar na barra de filtros');
+  assert.match(
+    govQueueSrc,
+    /Limpar filtros/,
+    'GovQueue deve expor botão Limpar filtros no estado vazio',
+  );
+
+  // GovtechApp: sincroniza queueQ e queueAgency via URL sem useState local
+  assert.match(
+    appSrc,
+    /queueQuery\s*=\s*queryState\.queueQ/,
+    'GovtechApp deve derivar queueQuery de queryState.queueQ',
+  );
+  assert.match(
+    appSrc,
+    /queueAgency\s*=\s*queryState\.queueAgency/,
+    'GovtechApp deve derivar queueAgency de queryState.queueAgency',
+  );
+  assert.doesNotMatch(appSrc, /\[\s*queueQuery\s*,\s*setQueueQuery\s*\]\s*=\s*useState/);
+  assert.doesNotMatch(appSrc, /\[\s*queueAgency\s*,\s*setQueueAgency\s*\]\s*=\s*useState/);
+  assert.match(
+    appSrc,
+    /updateQuery\(\{\s*tab:\s*'queue',\s*queueQ\s*\},\s*'replace'\)/,
+    'GovtechApp deve sincronizar queueQ na URL com replace',
+  );
+  assert.match(
+    appSrc,
+    /updateQuery\(\{\s*tab:\s*'queue',\s*queueAgency\s*\},\s*'replace'\)/,
+    'GovtechApp deve sincronizar queueAgency na URL com replace',
+  );
+  assert.match(
+    appSrc,
+    /updateQuery\(\{\s*tab:\s*'queue',\s*queueQ:\s*'',\s*queueAgency:\s*DEFAULT_GOVTECH_FILTER_ALL\s*\},\s*'replace'\)/,
+    'GovtechApp deve limpar queueQ e queueAgency na URL com replace',
   );
 });

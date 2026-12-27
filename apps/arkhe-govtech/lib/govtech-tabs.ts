@@ -43,6 +43,8 @@ export type GovTechQueryState = {
   evQ: string;
   evAction: string;
   execQ: string;
+  queueQ: string;
+  queueAgency: string;
 };
 
 const VALID_TABS: ReadonlySet<string> = new Set(GOVTECH_TABS);
@@ -140,7 +142,17 @@ export function parseGovTechQueryState(searchParams?: GovTechSearchParamsInput):
   const rawExecQ = readSearchParam(searchParams, 'execQ');
   const execQ = typeof rawExecQ === 'string' && rawExecQ.trim().length > 0 ? rawExecQ : '';
 
-  return { tab, caseId, q, agency, status, evQ, evAction, execQ };
+  const rawQueueQ = readSearchParam(searchParams, 'queueQ');
+  const queueQ = typeof rawQueueQ === 'string' && rawQueueQ.trim().length > 0 ? rawQueueQ : '';
+
+  const rawQueueAgency = readSearchParam(searchParams, 'queueAgency');
+  const trimmedQueueAgency = typeof rawQueueAgency === 'string' ? rawQueueAgency.trim() : '';
+  const queueAgency =
+    trimmedQueueAgency.length > 0 && trimmedQueueAgency !== DEFAULT_GOVTECH_FILTER_ALL
+      ? trimmedQueueAgency
+      : DEFAULT_GOVTECH_FILTER_ALL;
+
+  return { tab, caseId, q, agency, status, evQ, evAction, execQ, queueQ, queueAgency };
 }
 
 function toMutableSearchParams(currentParams?: GovTechCurrentParamsInput): URLSearchParams {
@@ -259,6 +271,23 @@ export function buildGovTechQueryUrl(
       params.set('execQ', state.execQ);
     } else {
       params.delete('execQ');
+    }
+  }
+
+  if (state.queueQ !== undefined) {
+    if (typeof state.queueQ === 'string' && state.queueQ.trim().length > 0) {
+      params.set('queueQ', state.queueQ);
+    } else {
+      params.delete('queueQ');
+    }
+  }
+
+  if (state.queueAgency !== undefined) {
+    const trimmedQueueAgency = typeof state.queueAgency === 'string' ? state.queueAgency.trim() : '';
+    if (trimmedQueueAgency.length > 0 && trimmedQueueAgency !== DEFAULT_GOVTECH_FILTER_ALL) {
+      params.set('queueAgency', trimmedQueueAgency);
+    } else {
+      params.delete('queueAgency');
     }
   }
 
@@ -1065,5 +1094,87 @@ export function resolveGovTechSelectedCaseState<T>({
   }
 
   return { kind: 'idle' };
+}
+
+export const GOV_QUEUE_STAGES = [
+  'review',
+  'revalidation_required',
+  'authorized',
+  'rejected',
+] as const;
+
+export type GovQueueStage = (typeof GOV_QUEUE_STAGES)[number];
+
+export type GovQueueAgencyLike = {
+  id: string;
+  short: string;
+  name?: string;
+};
+
+export type GovQueueCaseLike = {
+  id: string;
+  title: string;
+  reference: string;
+  agency: string;
+  status: string;
+};
+
+export type GovQueueFilterInput = {
+  query?: string | null;
+  agency?: string | null;
+};
+
+export type GovQueueGroupedResult<
+  TCase extends GovQueueCaseLike = GovQueueCaseLike,
+  TAgency extends GovQueueAgencyLike = GovQueueAgencyLike,
+> = {
+  agenciesById: Map<string, TAgency>;
+  casesByStage: Map<GovQueueStage, TCase[]>;
+  filteredCount: number;
+};
+
+export function groupGovQueueCases<
+  TCase extends GovQueueCaseLike,
+  TAgency extends GovQueueAgencyLike,
+>(
+  cases: readonly TCase[],
+  agencies: readonly TAgency[],
+  filter?: GovQueueFilterInput,
+): GovQueueGroupedResult<TCase, TAgency> {
+  const agenciesById = new Map<string, TAgency>();
+  for (const agencyItem of agencies) {
+    agenciesById.set(agencyItem.id, agencyItem);
+  }
+
+  const casesByStage = new Map<GovQueueStage, TCase[]>();
+  for (const stage of GOV_QUEUE_STAGES) {
+    casesByStage.set(stage, []);
+  }
+
+  const normalizedQuery = typeof filter?.query === 'string' ? filter.query.trim().toLowerCase() : '';
+  const rawAgency = typeof filter?.agency === 'string' ? filter.agency.trim() : DEFAULT_GOVTECH_FILTER_ALL;
+  const normalizedAgency = rawAgency.length > 0 ? rawAgency : DEFAULT_GOVTECH_FILTER_ALL;
+
+  let filteredCount = 0;
+
+  for (const item of cases) {
+    const bucket = casesByStage.get(item.status as GovQueueStage);
+    if (!bucket) continue;
+
+    if (normalizedAgency !== DEFAULT_GOVTECH_FILTER_ALL && item.agency !== normalizedAgency) {
+      continue;
+    }
+
+    if (normalizedQuery) {
+      const agencyInfo = agenciesById.get(item.agency);
+      const haystack = `${item.title} ${item.reference} ${item.agency} ${agencyInfo?.short ?? ''} ${agencyInfo?.name ?? ''}`.toLowerCase();
+      if (!haystack.includes(normalizedQuery)) continue;
+    }
+
+    bucket.push(item);
+    filteredCount += 1;
+  }
+
+  return { agenciesById, casesByStage, filteredCount };
 }
 
