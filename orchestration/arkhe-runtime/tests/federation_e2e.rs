@@ -6809,10 +6809,10 @@ async fn cascade_revoke_seam_s7_fails_closed_when_authority_store_errors() {
 fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
     use arkhe_lease_distributor::{OnChainOperationalContext, OnChainOperationalEnvelope};
     use arkhe_runtime::federation::{
-        quarantine_operation_id_hex, EffectLedgerState, PublishedSeamS7Authority,
-        QuarantineLedgerEntry, QuarantineLedgerError, QuarantineOrderSnapshot,
-        SeamS7AuthorityStoreError, SeamS7AuthorityWalRecord, WalQuarantineLedgerStore,
-        WalSeamS7AuthorityStore,
+        quarantine_operation_id_hex, DurabilityProfile, EffectLedgerState,
+        PublishedSeamS7Authority, QuarantineLedgerEntry, QuarantineLedgerError,
+        QuarantineOrderSnapshot, SeamS7AuthorityStoreError, SeamS7AuthorityWalRecord,
+        WalQuarantineLedgerStore, WalSeamS7AuthorityStore,
     };
 
     let sample_authority = PublishedSeamS7Authority {
@@ -6851,9 +6851,12 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&s7_path_1, format!("{s7_unknown_authority}\n")).unwrap();
-    let err_1 = WalSeamS7AuthorityStore::open(s7_path_1.clone())
-        .err()
-        .expect("campo desconhecido em authority deve falhar fechado no replay do WAL Seam S7");
+    let err_1 = WalSeamS7AuthorityStore::open_with_profile(
+        s7_path_1.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect("campo desconhecido em authority deve falhar fechado no replay do WAL Seam S7");
     assert!(
         matches!(err_1, SeamS7AuthorityStoreError::CorruptedWal(_)),
         "esperado CorruptedWal para authority com campo desconhecido, obtido: {err_1:?}"
@@ -6875,11 +6878,14 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&s7_path_2, format!("{s7_unknown_envelope}\n")).unwrap();
-    let err_2 = WalSeamS7AuthorityStore::open(s7_path_2.clone())
-        .err()
-        .expect(
-            "campo desconhecido em authority.envelope deve falhar fechado no replay do WAL Seam S7",
-        );
+    let err_2 = WalSeamS7AuthorityStore::open_with_profile(
+        s7_path_2.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect(
+        "campo desconhecido em authority.envelope deve falhar fechado no replay do WAL Seam S7",
+    );
     assert!(
         matches!(err_2, SeamS7AuthorityStoreError::CorruptedWal(_)),
         "esperado CorruptedWal para authority.envelope com campo desconhecido, obtido: {err_2:?}"
@@ -6930,9 +6936,12 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&q_path_1, format!("{q_unknown_entry}\n")).unwrap();
-    let q_err_1 = WalQuarantineLedgerStore::open(q_path_1.clone())
-        .err()
-        .expect("campo desconhecido em entry deve falhar fechado no replay do WAL de quarentena");
+    let q_err_1 = WalQuarantineLedgerStore::open_with_profile(
+        q_path_1.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect("campo desconhecido em entry deve falhar fechado no replay do WAL de quarentena");
     assert!(
         matches!(q_err_1, QuarantineLedgerError::CorruptedWal(_)),
         "esperado CorruptedWal para entry com campo desconhecido, obtido: {q_err_1:?}"
@@ -6954,11 +6963,12 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         uuid::Uuid::new_v4()
     ));
     std::fs::write(&q_path_2, format!("{q_unknown_order}\n")).unwrap();
-    let q_err_2 = WalQuarantineLedgerStore::open(q_path_2.clone())
-        .err()
-        .expect(
-            "campo desconhecido em entry.order deve falhar fechado no replay do WAL de quarentena",
-        );
+    let q_err_2 = WalQuarantineLedgerStore::open_with_profile(
+        q_path_2.clone(),
+        DurabilityProfile::SingleNodeDev,
+    )
+    .err()
+    .expect("campo desconhecido em entry.order deve falhar fechado no replay do WAL de quarentena");
     assert!(
         matches!(q_err_2, QuarantineLedgerError::CorruptedWal(_)),
         "esperado CorruptedWal para entry.order com campo desconhecido, obtido: {q_err_2:?}"
