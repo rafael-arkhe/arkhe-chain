@@ -60,6 +60,7 @@ from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     verify_evaluation_receipt,
 )
+from arkhe_runtime.experiment_contract import strict_json_loads
 from arkhe_runtime.operational_governance import (
     Camada0ConstitutionAnchor,
     PhiCBoundaryVerdict,
@@ -248,7 +249,7 @@ class RustAuthorityClient:
         if not raw:
             raise AuthorityVerificationError("governance-sidecar encerrou conexão sem resposta")
         try:
-            resp = json.loads(raw.decode("utf-8"))
+            resp = strict_json_loads(raw.decode("utf-8"))
         except Exception as exc:
             raise AuthorityVerificationError(
                 f"Resposta IPC malformada do governance-sidecar: {exc}"
