@@ -23,6 +23,14 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   de `scripts/unified_release_packaging.py`,
   `test_check_rejects_duplicate_json_keys_and_non_finite_constants_and_emits_remediation_hint`
   falha imediatamente.
+- Se `loads_strict_json` for removido de `scripts/release_governance_contract.py` ou duplicado em
+  `scripts/unified_release_packaging.py`,
+  `test_strict_json_parser_centralized_in_release_governance_contract` falha imediatamente.
+- Se qualquer endurecimento fail-closed de `packaging/linux/build.py::verify_linux_packages`
+  (JSON estrito em `SHA256SUMS.json`, inventário fechado, bloqueio de segredos/symlinks ou
+  obrigatoriedade de `dpkg-deb`) for removido ou enfraquecido,
+  `test_verify_linux_packages_fails_closed_on_strict_json_inventory_secrets_symlinks_and_missing_dpkg`
+  falha imediatamente.
 """
 
 from __future__ import annotations
@@ -38,6 +46,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
@@ -54,6 +63,7 @@ from release_governance_contract import (  # noqa: E402
     RELEASE_MANIFEST_REL,
     REQUIRED_RELEASE_INTERFACE_FAMILIES,
     UNIFIED_RELEASE_PACKAGING_SCRIPT_REL,
+    loads_strict_json,
     validate_release_manifest_contract,
     verify_release_manifest_checksums,
 )
@@ -496,6 +506,135 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             mismatch_err_text = mismatch_stderr.getvalue()
             self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", mismatch_err_text)
             self.assertIn(expected_remediation_cmd, mismatch_err_text)
+
+    def test_strict_json_parser_centralized_in_release_governance_contract(self) -> None:
+        """Falha se `loads_strict_json` for removido do contrato ou duplicado em unified_release_packaging."""
+        self.assertEqual(loads_strict_json('{"ok": true, "n": 1}'), {"ok": True, "n": 1})
+
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED.*duplicada"):
+            loads_strict_json('{"a": 1, "a": 2}')
+
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED.*duplicada"):
+            loads_strict_json('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant):
+                with self.assertRaisesRegex(ValueError, f"FAIL_CLOSED.*{re.escape(constant)}"):
+                    loads_strict_json(f'{{"x": {constant}}}')
+
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        self.assertFalse(
+            hasattr(unified, "_loads_strict_json"),
+            msg="`scripts/unified_release_packaging.py` não deve duplicar `_loads_strict_json`.",
+        )
+        self.assertIs(unified.loads_strict_json, loads_strict_json)
+
+    def test_verify_linux_packages_fails_closed_on_strict_json_inventory_secrets_symlinks_and_missing_dpkg(
+        self,
+    ) -> None:
+        """Falha se `verify_linux_packages` aceitar JSON frouxo, inventário aberto, segredos, symlinks ou ausência de `dpkg-deb`."""
+        linux_build = _import_module("arkhe_linux_build", LINUX_PACKAGING_BUILD_REL)
+
+        def _build_fresh(base: Path) -> Path:
+            out_dir = base / "dist"
+            linux_build.build_linux_packages(
+                version="0.1.0",
+                out_dir=out_dir,
+                source_date_epoch=1760000000,
+            )
+            return out_dir
+
+        # 1. JSON estrito: chave duplicada em SHA256SUMS.json deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            sums_json_path = dist / "SHA256SUMS.json"
+            raw = sums_json_path.read_text(encoding="utf-8")
+            dup_raw = raw.replace(
+                '"architecture": "amd64",',
+                '"architecture": "amd64",\n  "architecture": "amd64",',
+                1,
+            )
+            self.assertNotEqual(dup_raw, raw)
+            sums_json_path.write_text(dup_raw, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 2. JSON estrito: constantes não finitas (NaN/Infinity/-Infinity) em SHA256SUMS.json devem falhar fechado.
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(non_finite_constant=constant), tempfile.TemporaryDirectory() as tmp:
+                dist = _build_fresh(Path(tmp))
+                sums_json_path = dist / "SHA256SUMS.json"
+                raw = sums_json_path.read_text(encoding="utf-8")
+                bad_raw = re.sub(
+                    r'"source_date_epoch":\s*\d+',
+                    f'"source_date_epoch": {constant}',
+                    raw,
+                    count=1,
+                )
+                sums_json_path.write_text(bad_raw, encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                    linux_build.verify_linux_packages(dist)
+
+        # 3. Inventário fechado: arquivo extra não declarado em dist_dir deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            (dist / "unexpected-extra.bin").write_bytes(b"rogue")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 4. Inventário fechado: entrada extra em SHA256SUMS.json ausente em SHA256SUMS deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            sums_json_path = dist / "SHA256SUMS.json"
+            data = json.loads(sums_json_path.read_text(encoding="utf-8"))
+            data["files"]["ghost.deb"] = "a" * 64
+            sums_json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 5. Inventário fechado: entrada duplicada em SHA256SUMS deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            sums_txt_path = dist / "SHA256SUMS"
+            lines = sums_txt_path.read_text(encoding="utf-8").splitlines()
+            sums_txt_path.write_text("\n".join(lines + [lines[0]]) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 6. Bloqueio de segredos: arquivo proibido (ex.: credentials.json) em dist_dir deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            (dist / "credentials.json").write_text('{"token":"secret"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 7. Bloqueio de symlinks: symlink em dist_dir (ou no manifesto) deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = _build_fresh(tmp_path)
+            outside = tmp_path / "outside.txt"
+            outside.write_text("outside\n", encoding="utf-8")
+            (dist / "link.txt").symlink_to(outside)
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = _build_fresh(tmp_path)
+            real_json = tmp_path / "real-sums.json"
+            sums_json_path = dist / "SHA256SUMS.json"
+            real_json.write_text(sums_json_path.read_text(encoding="utf-8"), encoding="utf-8")
+            sums_json_path.unlink()
+            sums_json_path.symlink_to(real_json)
+            with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED"):
+                linux_build.verify_linux_packages(dist)
+
+        # 8. `dpkg-deb` obrigatório: ausência de `dpkg-deb` deve falhar fechado (não pular validação).
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _build_fresh(Path(tmp))
+            with mock.patch.object(linux_build.shutil, "which", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "FAIL_CLOSED.*dpkg-deb"):
+                    linux_build.verify_linux_packages(dist)
 
 
 if __name__ == "__main__":
