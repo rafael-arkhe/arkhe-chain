@@ -108,6 +108,85 @@ DIVERGENCE_REPORT_REQUIRED_FIELDS: tuple[str, ...] = (
 DEFAULT_PATCHWORK_INTERNAL_ORGS: tuple[str, ...] = ("arkhe internal research",)
 DEFAULT_PATCHWORK_CREATED_AT = 1_760_200_000
 _KEY_REGISTRY_ALLOWED_FIELDS: frozenset[str] = frozenset({"trusted_pubkeys", "revoked_pubkeys"})
+_INPUT_SPEC_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "bundle_digest",
+        "cost_hash",
+        "created_at",
+        "dataset_id",
+        "dependency_root_digest",
+        "experiment_id",
+        "global_agi_validated",
+        "harness_hash",
+        "internal_actor_ids",
+        "internal_credential_ids",
+        "internal_organizations",
+        "internal_process_ids",
+        "internal_pubkeys",
+        "manifest_digest",
+        "model_hash",
+        "package_version",
+        "seeds_hash",
+    }
+)
+
+
+def _require_strict_optional_str(
+    value: Any,
+    *,
+    field_name: str,
+    label: str,
+) -> str | None:
+    """Exige estritamente `str | None` sem coerção implícita de primitivos (F0.2 fail-closed)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' em {label} deve ser string (recebido {type(value).__name__}).",
+            reason=f"invalid_{label}_{field_name}",
+        )
+    return value
+
+
+def _require_strict_str_sequence(
+    value: Any,
+    *,
+    field_name: str,
+    label: str,
+) -> tuple[str, ...]:
+    """Exige sequência não-escalar contendo estritamente `str`, sem coerção ou descarte silencioso."""
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' em {label} deve ser lista de strings.",
+            reason=f"invalid_{label}_{field_name}",
+        )
+    items: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise AssurancePreconditionError(
+                f"F6: elemento inválido em '{field_name}' de {label}: "
+                f"esperado string, recebido {type(item).__name__}.",
+                reason=f"invalid_{label}_{field_name}",
+            )
+        if item.strip():
+            items.append(item)
+    return tuple(items)
+
+
+def _require_strict_non_neg_int(
+    value: Any,
+    *,
+    field_name: str,
+    label: str,
+) -> int:
+    """Exige inteiro não negativo estrito, rejeitando booleanos e strings (F0.2 fail-closed)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' em {label} deve ser inteiro não negativo "
+            f"(recebido {type(value).__name__}).",
+            reason=f"invalid_{label}_{field_name}",
+        )
+    return value
 
 
 def _sha256_label(label: str) -> str:

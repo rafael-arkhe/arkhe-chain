@@ -10582,3 +10582,181 @@ def test_blind_replication_attestation_rejects_non_string_primitives_f02() -> No
         with pytest.raises(AssurancePreconditionError):
             deserialize_blind_replication_attestation(tampered)
 
+
+def test_blind_replication_cli_export_input_spec_rejects_unknown_fields_and_coercions(
+    tmp_path,
+    capsys,
+) -> None:
+    """Consumidor F0.2 fail-closed (D5/G2): export --input-spec rejeita campos desconhecidos, coerções de primitivos e descarte COI-0."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import build_blind_replication_package
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f02_export", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    fx = _make_full_f1_to_f5_fixture()
+    valid_pkg = build_blind_replication_package(
+        manifest=fx["manifest"],
+        battery_verdict=fx["f2_verdict"],
+        roster=fx["roster"],
+        internal_key_registry=fx["internal_registry"],
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    base_spec = valid_pkg.canonical_payload()
+    assert frozenset(base_spec.keys()) == cli_mod._INPUT_SPEC_ALLOWED_FIELDS
+
+    # Controle positivo: spec canônico válido é exportado preservando global_agi_validated=False
+    valid_spec_path = Path(tmp_path) / "valid_spec.json"
+    valid_spec_path.write_text(json.dumps(base_spec, sort_keys=True), encoding="utf-8")
+    out_pkg_path = Path(tmp_path) / "valid_pkg.json"
+    rc_ok = cli_mod.main(
+        ["export", "--input-spec", str(valid_spec_path), "--output", str(out_pkg_path)]
+    )
+    assert rc_ok == 0
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["exported"] is True
+    assert ok_payload["global_agi_validated"] is False
+    assert ok_payload["package_digest"] == valid_pkg.package_digest
+
+    parser = cli_mod.build_parser()
+    invalid_cases = (
+        ("unknown_field", {**base_spec, "unknown_shadow_field": "tamper"}, "unknown_field"),
+        (
+            "int_experiment_id",
+            {**base_spec, "experiment_id": 99999},
+            "invalid_input_spec_experiment_id",
+        ),
+        ("list_dataset_id", {**base_spec, "dataset_id": ["x"]}, "invalid_input_spec_dataset_id"),
+        (
+            "scalar_internal_orgs",
+            {**base_spec, "internal_organizations": "Arkhe Internal Research"},
+            "invalid_input_spec_internal_organizations",
+        ),
+        (
+            "non_str_internal_actor_elem",
+            {**base_spec, "internal_actor_ids": [12345]},
+            "invalid_input_spec_internal_actor_ids",
+        ),
+        ("bool_created_at", {**base_spec, "created_at": True}, "invalid_input_spec_created_at"),
+        (
+            "str_created_at",
+            {**base_spec, "created_at": "not-an-int"},
+            "invalid_input_spec_created_at",
+        ),
+        ("neg_created_at", {**base_spec, "created_at": -5}, "invalid_input_spec_created_at"),
+    )
+
+    for case_name, tampered_spec, expected_reason in invalid_cases:
+        bad_spec_path = Path(tmp_path) / f"bad_spec_{case_name}.json"
+        bad_spec_path.write_text(json.dumps(tampered_spec, sort_keys=True), encoding="utf-8")
+
+        args = parser.parse_args(["export", "--input-spec", str(bad_spec_path)])
+        with pytest.raises(AssurancePreconditionError) as exc_info:
+            cli_mod.export_package_from_args(args)
+        assert exc_info.value.reason == expected_reason
+
+        rc = cli_mod.main(["export", "--input-spec", str(bad_spec_path)])
+        assert rc == 1
+        err_out = json.loads(capsys.readouterr().out)
+        assert err_out["exported"] is False
+        assert err_out["global_agi_validated"] is False
+        assert err_out["reason"] == expected_reason
+
+
+def test_blind_replication_cli_load_key_registry_rejects_non_string_and_invalid_hex_fail_closed(
+    tmp_path,
+    capsys,
+) -> None:
+    """Consumidor F0.2 fail-closed (D5/G2): _load_key_registry rejeita não-strings e hex inválido sem crash em verify e verify-patchwork-level4."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f02_registry", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # Exporta pacote patchwork válido para testar verify e verify-patchwork-level4 ponta a ponta
+    pkg_path = Path(tmp_path) / "patchwork_pkg.json"
+    rc_exp = cli_mod.main(["export", "--demo-fixture", "--output", str(pkg_path)])
+    assert rc_exp == 0
+    capsys.readouterr()
+
+    bad_registry_cases = (
+        (
+            "non_str_trusted",
+            {"trusted_pubkeys": [12345], "revoked_pubkeys": []},
+            "invalid_external_registry_trusted_pubkeys",
+        ),
+        (
+            "non_str_revoked",
+            {"trusted_pubkeys": [], "revoked_pubkeys": [True]},
+            "invalid_external_registry_revoked_pubkeys",
+        ),
+        (
+            "invalid_hex_trusted",
+            {"trusted_pubkeys": ["not-valid-hex"], "revoked_pubkeys": []},
+            "invalid_evaluator_pubkey",
+        ),
+    )
+
+    for case_name, reg_payload, expected_reason in bad_registry_cases:
+        reg_path = Path(tmp_path) / f"bad_reg_{case_name}.json"
+        reg_path.write_text(json.dumps(reg_payload, sort_keys=True), encoding="utf-8")
+
+        # 1. Falha fechada direta em _load_key_registry()
+        with pytest.raises(AssurancePreconditionError) as exc_reg:
+            cli_mod._load_key_registry(
+                registry_path=reg_path,
+                inline_pubkeys=(),
+                label="external_registry",
+            )
+        assert exc_reg.value.reason == expected_reason
+
+        # 2. cli.main(["verify", ...]) retorna rc=1 com JSON estruturado (sem crash não tratado)
+        rc_verify = cli_mod.main(
+            [
+                "verify",
+                "--package",
+                str(pkg_path),
+                "--external-registry",
+                str(reg_path),
+                "--now",
+                str(NOW),
+            ]
+        )
+        assert rc_verify == 1
+        verify_out = json.loads(capsys.readouterr().out)
+        assert verify_out["passed"] is False
+        assert verify_out["global_agi_validated"] is False
+        assert expected_reason in verify_out["reasons"]
+
+        # 3. cli.main(["verify-patchwork-level4", ...]) retorna rc=1 com JSON estruturado (sem crash não tratado)
+        rc_l4 = cli_mod.main(
+            [
+                "verify-patchwork-level4",
+                "--package",
+                str(pkg_path),
+                "--external-registry",
+                str(reg_path),
+                "--now",
+                str(NOW),
+            ]
+        )
+        assert rc_l4 == 1
+        l4_out = json.loads(capsys.readouterr().out)
+        assert l4_out["passed"] is False
+        assert l4_out["global_agi_validated"] is False
+        assert expected_reason in l4_out["reasons"]
