@@ -6,9 +6,10 @@ pub mod ledger;
 pub mod ledger_store;
 pub mod policy;
 pub mod promotion;
-pub mod prover;
 pub mod quorum;
 pub mod receipt;
+#[cfg(feature = "risc0-prover")]
+pub mod zk_prover;
 
 pub use constitutional::{
     ConstitutionalEnvelope, ConstitutionalUpdatePackage, ConstitutionalValidationEvidence,
@@ -36,9 +37,10 @@ pub use ledger::{
 pub use ledger_store::SqliteWalAuditLedgerStore;
 pub use policy::AuthorityPolicyManifest;
 pub use promotion::{
-    compute_weights_hash, PromotionRequest, ReferenceProbePayload, TensorData, WeightPayload,
+    compute_weights_hash, resolve_weight_payload, PromotionRequest, ReferenceProbePayload,
+    TensorData, WeightChunkStore, WeightPayload, MAX_ACTIVE_WEIGHT_UPLOADS, MAX_CHUNKS_PER_UPLOAD,
+    MAX_TOTAL_CHUNK_STORE_BYTES, MAX_WEIGHT_UPLOAD_BYTES, WEIGHT_UPLOAD_TTL_SECS,
 };
-pub use prover::BftQuorumProofDispatcher;
 pub use quorum::{
     current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
     ProposalEvaluationResult, ProposalRecord, WeightGateEvaluationResult, WeightGateStateSnapshot,
@@ -48,3 +50,5 @@ pub use receipt::{
     ConstitutionalEnvelopeSummary, EvaluationReceipt, EvaluatorKeyRegistry,
     GuardrailPolicyDeltaSummary, ReceiptError, StepMetricsSummary, RECEIPT_SCHEMA_VERSION,
 };
+#[cfg(feature = "risc0-prover")]
+pub use zk_prover::BftQuorumProofDispatcher;
