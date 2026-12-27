@@ -124,10 +124,12 @@ DEFAULT_MAX_INNER_PROBE_ANOMALY_BPS: int = 2_000
 #: Limiares inteiros padrão de telemetria de deliberação e carga de revisor humano (`POL-G3`).
 DEFAULT_MIN_DELIBERATION_MS: int = 1_000
 DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW: int = 3
+HUMAN_ESCALATION_ENFORCEMENT_MODES: tuple[str, ...] = ("OBSERVE", "ENFORCE")
 
 ProbeEpistemicClass = Literal["DERIVADO", "HIPOTESE"]
 DivergenceSeverity = Literal["NONE", "WARNING", "CRITICAL"]
 LeanProofScope = Literal["EXTERNAL_EFFECT_GATE_ONLY"]
+HumanEscalationEnforcementMode = Literal["OBSERVE", "ENFORCE"]
 
 
 class DiscreteVerdict(str, Enum):
@@ -938,9 +940,10 @@ class HumanEscalationBudget:
     review_sla_ms: int
     max_pending_reviews: int | None = None
     min_deliberation_ms: int = DEFAULT_MIN_DELIBERATION_MS
-    max_reviewer_resolutions_per_window: int | None = None
-    max_resolutions_per_reviewer_per_window: int | None = None
-    enforce_min_deliberation: bool = False
+    max_resolutions_per_reviewer_per_window: int | None = (
+        DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
+    )
+    enforcement_mode: HumanEscalationEnforcementMode = "ENFORCE"
 
     def __post_init__(self) -> None:
         if not _is_strict_int(self.window_duration_ms) or self.window_duration_ms <= 0:
@@ -985,22 +988,14 @@ class HumanEscalationBudget:
                 "FAIL_CLOSED: max_resolutions_per_reviewer_per_window deve ser inteiro estrito > 0 quando configurado.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
-        if not isinstance(self.enforce_min_deliberation, bool):
+        if (
+            not isinstance(self.enforcement_mode, str)
+            or self.enforcement_mode not in HUMAN_ESCALATION_ENFORCEMENT_MODES
+        ):
             raise HumanEscalationBudgetError(
-                "FAIL_CLOSED: enforce_min_deliberation deve ser bool estrito.",
+                "FAIL_CLOSED: enforcement_mode deve ser 'OBSERVE' ou 'ENFORCE'.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
-        resolved_reviewer_max = (
-            DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
-            if self.max_reviewer_resolutions_per_window is None
-            else self.max_reviewer_resolutions_per_window
-        )
-        if not _is_strict_int(resolved_reviewer_max) or resolved_reviewer_max <= 0:
-            raise HumanEscalationBudgetError(
-                "FAIL_CLOSED: max_reviewer_resolutions_per_window deve ser inteiro estrito > 0.",
-                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-            )
-        object.__setattr__(self, "max_reviewer_resolutions_per_window", resolved_reviewer_max)
 
     @property
     def effective_max_pending_reviews(self) -> int:
@@ -1010,13 +1005,30 @@ class HumanEscalationBudget:
             else self.max_pending_reviews
         )
 
-    @property
-    def effective_max_reviewer_resolutions_per_window(self) -> int:
-        return (
-            DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
-            if self.max_reviewer_resolutions_per_window is None
-            else self.max_reviewer_resolutions_per_window
-        )
+    def validate_for_high_autonomy(self) -> None:
+        """Exige enforcement fail-closed anti-rubber-stamping e teto de fadiga para ASI-2/ASI-3 (`C2 >= 2`)."""
+        if self.enforcement_mode != "ENFORCE":
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: ASI-2/ASI-3 (C2 >= 2) exige enforcement_mode='ENFORCE' "
+                f"(recebido {self.enforcement_mode!r}).",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if not _is_strict_int(self.min_deliberation_ms) or self.min_deliberation_ms <= 0:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: ASI-2/ASI-3 (C2 >= 2) exige min_deliberation_ms > 0 "
+                f"(recebido {self.min_deliberation_ms!r}).",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if (
+            self.max_resolutions_per_reviewer_per_window is None
+            or not _is_strict_int(self.max_resolutions_per_reviewer_per_window)
+            or self.max_resolutions_per_reviewer_per_window <= 0
+        ):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: ASI-2/ASI-3 (C2 >= 2) exige teto explícito "
+                "max_resolutions_per_reviewer_per_window > 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
 
     def window_id_for(self, now_unix_ms: int) -> int:
         if not _is_strict_int(now_unix_ms) or now_unix_ms < 0:
@@ -1028,16 +1040,13 @@ class HumanEscalationBudget:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "enforce_min_deliberation": bool(self.enforce_min_deliberation),
+            "enforcement_mode": str(self.enforcement_mode),
             "max_escalations_per_window": int(self.max_escalations_per_window),
             "max_pending_reviews": int(self.effective_max_pending_reviews),
             "max_resolutions_per_reviewer_per_window": (
                 None
                 if self.max_resolutions_per_reviewer_per_window is None
                 else int(self.max_resolutions_per_reviewer_per_window)
-            ),
-            "max_reviewer_resolutions_per_window": int(
-                self.effective_max_reviewer_resolutions_per_window
             ),
             "min_deliberation_ms": int(self.min_deliberation_ms),
             "review_sla_ms": int(self.review_sla_ms),
@@ -1087,6 +1096,8 @@ class HumanEscalationDecision:
     review_sla_ms: int
     breached_escalation_ids: tuple[str, ...]
     decision_digest_sha256: str
+    suspected_rubber_stamp_count: int = 0
+    reviewer_high_load_count: int = 0
 
     @property
     def hold_active(self) -> bool:
@@ -2763,6 +2774,7 @@ __all__ = [
     "HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE",
     "HUMAN_ESCALATION_CLOCK_REGRESSION_CODE",
     "HUMAN_ESCALATION_DECISION_DOMAIN",
+    "HUMAN_ESCALATION_ENFORCEMENT_MODES",
     "HUMAN_ESCALATION_INVALID_BUDGET_CODE",
     "HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE",
     "HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE",
@@ -2800,6 +2812,7 @@ __all__ = [
     "HumanEscalationBudget",
     "HumanEscalationBudgetError",
     "HumanEscalationDecision",
+    "HumanEscalationEnforcementMode",
     "HumanEscalationRecord",
     "HumanEscalationWindowTracker",
     "ICorrigibilityCognitiveCycle",
