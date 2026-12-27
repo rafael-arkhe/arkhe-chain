@@ -24,12 +24,16 @@ Invariantes preservados:
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import math
+import sys
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -178,10 +182,25 @@ _POL_G2_DIMENSION_BOUNDS: Mapping[str, tuple[float, float]] = {
     "wages": (-1.0, 1.0),
     "concentration": (0.0, 1.0),
 }
-_POL_G2_INDETERMINATE_UNCERTAINTY_BPS = 2500
-_POL_G2_CONCENTRATION_SHOCK_THRESHOLD = 0.65
-_POL_G2_ADOPTION_ACTIVE_THRESHOLD = 0.25
-_POL_G2_DISPLACEMENT_DELTA_THRESHOLD = -0.05
+
+
+def _load_release_governance_contract() -> Any:
+    """Carrega o contrato canônico `scripts/release_governance_contract.py` sem duplicar regras."""
+    existing = sys.modules.get("release_governance_contract")
+    if existing is not None:
+        return existing
+    contract_path = (
+        Path(__file__).resolve().parents[3] / "scripts" / "release_governance_contract.py"
+    )
+    if not contract_path.is_file():
+        return importlib.import_module("release_governance_contract")
+    spec = importlib.util.spec_from_file_location("release_governance_contract", contract_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Não foi possível carregar o contrato POL-G2 em {contract_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["release_governance_contract"] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _is_pol_g2_placeholder(value: str) -> bool:
@@ -639,19 +658,18 @@ def _classify_economic_regime_pol_g2(
     concentration: float,
     uncertainty_bps: int,
 ) -> EconomicRegimeKind:
-    """Classifica deterministicamente o regime econômico observado a partir das 4 dimensões."""
-    if uncertainty_bps >= _POL_G2_INDETERMINATE_UNCERTAINTY_BPS:
-        return EconomicRegimeKind.INDETERMINATE
-    if concentration >= _POL_G2_CONCENTRATION_SHOCK_THRESHOLD:
-        return EconomicRegimeKind.CONCENTRATION_SHOCK
-    if adoption >= _POL_G2_ADOPTION_ACTIVE_THRESHOLD and (
-        employment <= _POL_G2_DISPLACEMENT_DELTA_THRESHOLD
-        or wages <= _POL_G2_DISPLACEMENT_DELTA_THRESHOLD
-    ):
-        return EconomicRegimeKind.DISPLACEMENT_TRANSITION
-    if adoption >= _POL_G2_ADOPTION_ACTIVE_THRESHOLD and employment >= 0.0 and wages >= 0.0:
-        return EconomicRegimeKind.DIFFUSION_AUGMENTATION
-    return EconomicRegimeKind.BASELINE_STABLE
+    """Classifica deterministicamente o regime econômico delegando ao contrato canônico POL-G2."""
+    contract = _load_release_governance_contract()
+    regime_name = contract.classify_pol_g2_regime(
+        {
+            "adoption": adoption,
+            "employment": employment,
+            "wages": wages,
+            "concentration": concentration,
+        },
+        uncertainty_bps,
+    )
+    return EconomicRegimeKind(regime_name)
 
 
 def identify_economic_regime_pol_g2(

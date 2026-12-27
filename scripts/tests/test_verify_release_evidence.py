@@ -1910,6 +1910,129 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         self.assertFalse(res_overflow["ok"])
         self.assertIn(rgc.POL_G1_SHARES_SUM_INVALID, res_overflow["error_codes"])
 
+    def test_pol_g2_rejects_contradictory_regime_kind(self) -> None:
+        """Fail-closed: rejeita bundle POL-G2 cujo regime_kind contradiz dimensions/uncertainty_bps."""
+        # 1. Coerência da função pura canônica nos 5 regimes e limiares de fronteira.
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
+                rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
+            ),
+            "INDETERMINATE",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": 0.42,
+                    "employment": 0.03,
+                    "wages": 0.02,
+                    "concentration": rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
+                },
+                350,
+            ),
+            "CONCENTRATION_SHOCK",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                    "wages": 0.01,
+                    "concentration": 0.30,
+                },
+                350,
+            ),
+            "DISPLACEMENT_TRANSITION",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": 0.0,
+                    "wages": 0.0,
+                    "concentration": 0.30,
+                },
+                350,
+            ),
+            "DIFFUSION_AUGMENTATION",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {"adoption": 0.10, "employment": 0.01, "wages": 0.01, "concentration": 0.20},
+                350,
+            ),
+            "BASELINE_STABLE",
+        )
+
+        # 2. Bundles com regime_kind contraditório às métricas (mesmo com digest/assinatura válidos) falham fechado.
+        contradictory_cases = (
+            (
+                {
+                    "adoption": 0.42,
+                    "employment": 0.03,
+                    "wages": 0.02,
+                    "concentration": 0.80,
+                },
+                350,
+                "BASELINE_STABLE",
+                "CONCENTRATION_SHOCK",
+            ),
+            (
+                {
+                    "adoption": 0.42,
+                    "employment": 0.03,
+                    "wages": 0.02,
+                    "concentration": 0.31,
+                },
+                rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
+                "DIFFUSION_AUGMENTATION",
+                "INDETERMINATE",
+            ),
+            (
+                {
+                    "adoption": 0.55,
+                    "employment": -0.08,
+                    "wages": 0.01,
+                    "concentration": 0.30,
+                },
+                350,
+                "DIFFUSION_AUGMENTATION",
+                "DISPLACEMENT_TRANSITION",
+            ),
+        )
+        for dims, uncertainty_bps, claimed_regime, expected_regime in contradictory_cases:
+            base_payload = _make_pol_g2_payload()
+            instrument = dict(base_payload["measurement_instrument"])
+            instrument["uncertainty_bps"] = uncertainty_bps
+            contradictory_payload = _make_pol_g2_payload(
+                dimensions=dims,
+                measurement_instrument=instrument,
+                regime_kind=claimed_regime,
+            )
+            res = ev.verify_evidence_bundle(
+                _sign_bundle(contradictory_payload, signer_identity="auditor@independent-lab.org")
+            )
+            self.assertFalse(
+                res["ok"],
+                msg=f"Bundle com regime_kind={claimed_regime!r} (esperado {expected_regime!r}) deveria ser rejeitado",
+            )
+            self.assertIn(rgc.POL_G2_REGIME_CLASSIFICATION_MISMATCH, res["error_codes"])
+
+        # 3. Bundles coerentes com a classificação canônica continuam aprovados.
+        for dims, uncertainty_bps, _claimed, expected_regime in contradictory_cases:
+            base_payload = _make_pol_g2_payload()
+            instrument = dict(base_payload["measurement_instrument"])
+            instrument["uncertainty_bps"] = uncertainty_bps
+            coherent_payload = _make_pol_g2_payload(
+                dimensions=dims,
+                measurement_instrument=instrument,
+                regime_kind=expected_regime,
+            )
+            res_ok = ev.verify_evidence_bundle(
+                _sign_bundle(coherent_payload, signer_identity="auditor@independent-lab.org")
+            )
+            self.assertTrue(res_ok["ok"], msg=res_ok["errors"])
+
 
 def _make_pol_g2_legacy_payload(**overrides: object) -> dict:
     """Constrói payload legado do PR #2088 (`arkhe-evidence-political-economy-regime/v1`) para teste negativo."""
