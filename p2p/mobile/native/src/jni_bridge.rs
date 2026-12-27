@@ -24,14 +24,11 @@ pub trait KeyMintAdapter: Send + Sync {
     ) -> Result<(Vec<u8>, [u8; 32]), KeyStoreError>;
 
     /// Signs `payload` inside StrongBox using the non-exportable ML-DSA-65 key.
-    fn sign_strongbox_pqc(&self, key_alias: &str, payload: &[u8]) -> Result<Vec<u8>, KeyStoreError>;
+    fn sign_strongbox_pqc(&self, key_alias: &str, payload: &[u8])
+        -> Result<Vec<u8>, KeyStoreError>;
 
     /// Signs `payload` inside TEE using the non-exportable Ed25519 key.
-    fn sign_tee_ed25519(
-        &self,
-        key_alias: &str,
-        payload: &[u8],
-    ) -> Result<[u8; 64], KeyStoreError>;
+    fn sign_tee_ed25519(&self, key_alias: &str, payload: &[u8]) -> Result<[u8; 64], KeyStoreError>;
 
     /// Collects the X.509 DER attestation certificate chain `[leaf, ..., root]` from Android KeyMint.
     fn get_attestation_certificate_chain(
@@ -108,8 +105,15 @@ impl HardwareKeyProvider for KeyMintKeyProvider {
     }
 }
 
+/// Limite máximo de bytes aceito pela fronteira JNI para o payload JSON de folhas (1 MiB).
+pub const MAX_JNI_LEAVES_JSON_BYTES: usize = 1024 * 1024;
+
+/// Limite máximo de folhas aceito pela fronteira JNI antes de construir o `LocalMmr`.
+pub const MAX_JNI_LEAVES: usize = 16_384;
+
 /// Output produced when sealing a checkpoint via Android KeyMint/StrongBox.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyMintSealedResult {
     pub sealed_checkpoint: SealedCheckpoint,
     pub x509_attestation_chain_der: Vec<Vec<u8>>,
@@ -182,6 +186,51 @@ pub fn mobile_seal_checkpoint_with_keymint(
     })
 }
 
+/// Valida limites e desserializa de forma estrita (AACA F0.1) o payload JSON de folhas da fronteira JNI.
+pub fn parse_jni_leaves_json(raw: &str) -> Result<Vec<String>, String> {
+    if raw.len() > MAX_JNI_LEAVES_JSON_BYTES {
+        return Err(format!(
+            "payload JSON de folhas excede o limite de {} bytes ({} bytes)",
+            MAX_JNI_LEAVES_JSON_BYTES,
+            raw.len()
+        ));
+    }
+    let leaves: Vec<String> = arkhe_core::from_strict_json_slice(raw.as_bytes())
+        .map_err(|e| format!("JSON de folhas inválido: {e}"))?;
+    if leaves.len() > MAX_JNI_LEAVES {
+        return Err(format!(
+            "quantidade de folhas ({}) excede o limite máximo permitido ({})",
+            leaves.len(),
+            MAX_JNI_LEAVES
+        ));
+    }
+    Ok(leaves)
+}
+
+/// Helper puro da fronteira JNI para computar o bagged peak do MMR a partir de JSON de folhas.
+/// Falha de forma fechada retornando prefixo `ERR:` em qualquer erro de fronteira.
+pub fn jni_compute_bagged_peak_str(raw: &str) -> String {
+    match parse_jni_leaves_json(raw).and_then(|leaves| mobile_compute_bagged_peak(&leaves)) {
+        Ok(peak) => peak,
+        Err(e) => format!("ERR:{e}"),
+    }
+}
+
+/// Helper puro da fronteira JNI para gerar a prova de inclusão MMR a partir de JSON de folhas e `leaf_index`.
+/// Falha de forma fechada retornando prefixo `ERR:` em qualquer erro de fronteira.
+pub fn jni_generate_proof_str(raw: &str, leaf_index: i64) -> String {
+    let result = (|| -> Result<String, String> {
+        let idx = usize::try_from(leaf_index)
+            .map_err(|_| format!("leaf_index negativo ou inválido: {leaf_index}"))?;
+        let leaves = parse_jni_leaves_json(raw)?;
+        mobile_generate_proof(&leaves, idx)
+    })();
+    match result {
+        Ok(proof_json) => proof_json,
+        Err(e) => format!("ERR:{e}"),
+    }
+}
+
 /// JNI entrypoint callable from Android Java/Kotlin (`io.arkhe.mobile.KeyMintBridge`):
 /// computes the MMR bagged peak from a JSON array of hex leaf digests.
 #[no_mangle]
@@ -192,8 +241,7 @@ pub extern "system" fn Java_io_arkhe_mobile_KeyMintBridge_nativeComputeBaggedPea
 ) -> jni::sys::jstring {
     let res = env.with_env(|env| -> jni::errors::Result<jni::sys::jstring> {
         let raw = leaves_json.to_string();
-        let leaves: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-        let out = mobile_compute_bagged_peak(&leaves).unwrap_or_else(|e| format!("ERR:{e}"));
+        let out = jni_compute_bagged_peak_str(&raw);
         let jstr = jni::objects::JString::from_str(env, &out)?;
         Ok(jstr.into_raw())
     });
@@ -214,9 +262,7 @@ pub extern "system" fn Java_io_arkhe_mobile_KeyMintBridge_nativeGenerateProof<'l
 ) -> jni::sys::jstring {
     let res = env.with_env(|env| -> jni::errors::Result<jni::sys::jstring> {
         let raw = leaves_json.to_string();
-        let leaves: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-        let idx = usize::try_from(leaf_index).unwrap_or(usize::MAX);
-        let out = mobile_generate_proof(&leaves, idx).unwrap_or_else(|e| format!("ERR:{e}"));
+        let out = jni_generate_proof_str(&raw, leaf_index);
         let jstr = jni::objects::JString::from_str(env, &out)?;
         Ok(jstr.into_raw())
     });
@@ -232,16 +278,17 @@ mod tests {
     use arkhe_crypto::MlDsa65KeyPair;
     use arkhe_mobile_mmr::{CheckpointTrustRoot, MmrProof, PROFILE_ID};
     use arkhe_mobile_wer::{
-        build_signed_attestation_chain, AndroidKeyDescription, GoogleAttestationPolicy,
-        SecurityLevel, TitanM2AttestationBinding, VerifiedBootState,
+        build_keymint_attestation_chain, TitanM2AttestationBinding, TitanM2Policy,
     };
     use ed25519_dalek::{Signer, SigningKey};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
+    type SimulatedKeyEntry = (MlDsa65KeyPair, SigningKey, Vec<Vec<u8>>);
+
     struct SimulatedTitanM2Adapter {
         available: bool,
-        keys: Mutex<HashMap<String, (MlDsa65KeyPair, SigningKey, Vec<Vec<u8>>)>>,
+        keys: Mutex<HashMap<String, SimulatedKeyEntry>>,
         root_cert_der: Mutex<Option<Vec<u8>>>,
         verified_boot_key: Digest32,
     }
@@ -281,18 +328,14 @@ mod tests {
             let pqc_pub = pqc.public.key_bytes.clone();
             let ed_pub = ed.verifying_key().to_bytes();
 
-            let desc = AndroidKeyDescription {
-                attestation_version: 300,
-                attestation_security_level: SecurityLevel::StrongBox,
-                keymint_version: 300,
-                keymint_security_level: SecurityLevel::StrongBox,
-                attestation_challenge: attestation_challenge.to_vec(),
-                verified_boot_state: VerifiedBootState::Verified,
-                verified_boot_key: self.verified_boot_key,
-                device_locked: true,
-                os_patch_level: 202612,
-            };
-            let (chain, root_der) = build_signed_attestation_chain(&desc, &[0x42, 0x01]);
+            let (chain_blob, root_der) = build_keymint_attestation_chain(
+                &[0x42, 0x01],
+                attestation_challenge,
+                self.verified_boot_key.as_bytes(),
+                true,
+                0,
+            );
+            let chain = vec![chain_blob];
             *self.root_cert_der.lock().unwrap() = Some(root_der);
             self.keys
                 .lock()
@@ -389,17 +432,25 @@ mod tests {
         assert!(sealed.sealed_checkpoint.verify(&trust_root).is_ok());
 
         // Verify X.509 attestation certificate chain via TitanM2AttestationBinding
-        let mut policy = GoogleAttestationPolicy::strict(vec![adapter.root_cert_der()], 202601);
-        policy.expected_verified_boot_key = Some(vbk);
-        let verified = TitanM2AttestationBinding::verify_x509_chain(
-            &sealed.x509_attestation_chain_der,
+        let mut policy = TitanM2Policy::strict(vec![adapter.root_cert_der()]);
+        policy.expected_challenge = Some(b"challenge-nonce-99".to_vec());
+        let attestation_blob: Vec<u8> = sealed.x509_attestation_chain_der.concat();
+        let app_meas = arkhe_core::hash_blake3(b"arkhe.mobile.keymint");
+        let expected_hash = TitanM2AttestationBinding::compute_device_attestation_hash(
+            &attestation_blob,
+            1,
+            &app_meas,
+        );
+        let verified = TitanM2AttestationBinding::verify_binding_detailed(
+            &expected_hash,
+            &attestation_blob,
+            1,
+            &app_meas,
             &policy,
         )
         .expect("X.509 attestation chain from KeyMint must verify");
-        assert_eq!(
-            verified.key_description.attestation_challenge,
-            b"challenge-nonce-99"
-        );
+        assert_eq!(verified.attestation_challenge, b"challenge-nonce-99");
+        assert_eq!(verified.verified_boot_key, vbk.as_bytes());
     }
 
     #[test]
@@ -417,6 +468,138 @@ mod tests {
         // Software keystore must be rejected by production hardware-only sealing API
         let sw_keystore = StrongBoxKeyStore::init_keystore();
         let leaves = vec![arkhe_core::hash_blake3(b"wer-1").to_hex()];
-        assert!(mobile_seal_checkpoint_with_keymint(&leaves, 1, 1_770_000_000, &sw_keystore).is_err());
+        assert!(
+            mobile_seal_checkpoint_with_keymint(&leaves, 1, 1_770_000_000, &sw_keystore).is_err()
+        );
+    }
+
+    #[test]
+    fn test_jni_bridge_fails_closed_on_malformed_or_oversized_leaves_json() {
+        let empty_mmr_peak = mobile_compute_bagged_peak(&[]).unwrap();
+
+        // 1. JSON corrompido deve falhar fechado com prefixo ERR: (nunca o digest de MMR vazio)
+        let malformed_peak = jni_compute_bagged_peak_str("{corrompido");
+        assert!(
+            malformed_peak.starts_with("ERR:"),
+            "JSON corrompido deve retornar ERR:, obtido: {malformed_peak}"
+        );
+        assert_ne!(malformed_peak, empty_mmr_peak);
+
+        let malformed_proof = jni_generate_proof_str("{corrompido", 0);
+        assert!(
+            malformed_proof.starts_with("ERR:"),
+            "JSON corrompido em nativeGenerateProof deve retornar ERR:, obtido: {malformed_proof}"
+        );
+
+        // 2. JSON com dados residuais (trailing data) ou tipo incorreto deve falhar fechado
+        let trailing_peak = jni_compute_bagged_peak_str("[] trailing");
+        assert!(
+            trailing_peak.starts_with("ERR:"),
+            "JSON com trailing data deve retornar ERR:, obtido: {trailing_peak}"
+        );
+        let wrong_type_peak = jni_compute_bagged_peak_str(r#"{"leaf":"abc"}"#);
+        assert!(
+            wrong_type_peak.starts_with("ERR:"),
+            "JSON que não é array de strings deve retornar ERR:, obtido: {wrong_type_peak}"
+        );
+
+        // 3. Payload acima de MAX_JNI_LEAVES_JSON_BYTES deve falhar fechado
+        let oversized_bytes = format!("[{}]", " ".repeat(MAX_JNI_LEAVES_JSON_BYTES));
+        assert!(oversized_bytes.len() > MAX_JNI_LEAVES_JSON_BYTES);
+        let oversized_peak = jni_compute_bagged_peak_str(&oversized_bytes);
+        assert!(
+            oversized_peak.starts_with("ERR:"),
+            "payload acima de MAX_JNI_LEAVES_JSON_BYTES deve retornar ERR:, obtido: {oversized_peak}"
+        );
+        let oversized_proof = jni_generate_proof_str(&oversized_bytes, 0);
+        assert!(
+            oversized_proof.starts_with("ERR:"),
+            "payload acima de MAX_JNI_LEAVES_JSON_BYTES em prova deve retornar ERR:, obtido: {oversized_proof}"
+        );
+
+        // 4. Quantidade de folhas acima de MAX_JNI_LEAVES deve falhar fechado
+        let too_many_leaves = vec![String::new(); MAX_JNI_LEAVES + 1];
+        let too_many_leaves_json = serde_json::to_string(&too_many_leaves).unwrap();
+        assert!(too_many_leaves_json.len() <= MAX_JNI_LEAVES_JSON_BYTES);
+        let too_many_peak = jni_compute_bagged_peak_str(&too_many_leaves_json);
+        assert!(
+            too_many_peak.starts_with("ERR:"),
+            "quantidade acima de MAX_JNI_LEAVES deve retornar ERR:, obtido: {too_many_peak}"
+        );
+
+        // 5. leaf_index negativo deve falhar fechado mesmo com JSON válido
+        let valid_leaves = vec![
+            arkhe_core::hash_blake3(b"jni-leaf-0").to_hex(),
+            arkhe_core::hash_blake3(b"jni-leaf-1").to_hex(),
+        ];
+        let valid_leaves_json = serde_json::to_string(&valid_leaves).unwrap();
+        let neg_index_proof = jni_generate_proof_str(&valid_leaves_json, -1);
+        assert!(
+            neg_index_proof.starts_with("ERR:"),
+            "leaf_index = -1 deve retornar ERR:, obtido: {neg_index_proof}"
+        );
+
+        // 6. Caminho feliz via helpers puros JNI
+        let ok_peak = jni_compute_bagged_peak_str(&valid_leaves_json);
+        assert!(!ok_peak.starts_with("ERR:"));
+        assert_eq!(ok_peak, mobile_compute_bagged_peak(&valid_leaves).unwrap());
+
+        let ok_proof_json = jni_generate_proof_str(&valid_leaves_json, 1);
+        assert!(!ok_proof_json.starts_with("ERR:"));
+        let proof: MmrProof = arkhe_core::from_strict_json_slice(ok_proof_json.as_bytes()).unwrap();
+        assert_eq!(proof.bagged_peak_hash.to_hex(), ok_peak);
+    }
+
+    #[test]
+    fn test_keymint_sealed_result_denies_unknown_fields() {
+        let vbk = arkhe_core::hash_blake3(b"titan-m2-vbk-strict");
+        let adapter = Arc::new(SimulatedTitanM2Adapter::new(true, vbk));
+        let provider = KeyMintKeyProvider::initialize_strongbox(
+            adapter,
+            "arkhe_strongbox_strict",
+            b"strict-challenge",
+        )
+        .expect("geração StrongBox deve ter sucesso");
+        let keystore = StrongBoxKeyStore::from_hardware_provider(provider)
+            .expect("keystore de hardware deve inicializar");
+
+        let leaves = vec![arkhe_core::hash_blake3(b"wer-strict").to_hex()];
+        let sealed = mobile_seal_checkpoint_with_keymint(&leaves, 1, 1_770_000_000, &keystore)
+            .expect("selamento KeyMint deve ter sucesso");
+
+        let valid_json = serde_json::to_string(&sealed).unwrap();
+        let roundtrip: KeyMintSealedResult =
+            arkhe_core::from_strict_json_slice(valid_json.as_bytes())
+                .expect("KeyMintSealedResult válido deve desserializar em modo estrito");
+        assert_eq!(roundtrip, sealed);
+
+        let trimmed = valid_json.trim_end();
+        assert!(trimmed.ends_with('}'));
+
+        // Campo extra desconhecido deve ser rejeitado por #[serde(deny_unknown_fields)]
+        let with_unknown = format!(
+            "{},\"unexpected_jni_field\":true}}",
+            &trimmed[..trimmed.len() - 1]
+        );
+        let err =
+            arkhe_core::from_strict_json_slice::<KeyMintSealedResult>(with_unknown.as_bytes())
+                .expect_err("KeyMintSealedResult deve rejeitar campos desconhecidos");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido: {err}"
+        );
+
+        // Chave JSON duplicada deve ser rejeitada pelo parser estrito
+        let with_dup = format!(
+            "{},\"x509_attestation_chain_der\":[]}}",
+            &trimmed[..trimmed.len() - 1]
+        );
+        let dup_err =
+            arkhe_core::from_strict_json_slice::<KeyMintSealedResult>(with_dup.as_bytes())
+                .expect_err("KeyMintSealedResult deve rejeitar chaves JSON duplicadas");
+        assert!(
+            dup_err.to_string().contains("chave JSON duplicada"),
+            "erro esperado de chave duplicada: {dup_err}"
+        );
     }
 }
