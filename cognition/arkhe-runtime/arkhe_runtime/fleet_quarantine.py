@@ -90,6 +90,7 @@ SHADOW_INNER_PROBE_REQUIRED_CODE: str = "SHADOW_INNER_PROBE_REQUIRED"
 SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE: str = "SHADOW_INNER_PROBE_CONTRACT_VIOLATION"
 SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE: str = "SHADOW_OVERSIGHT_CHAIN_REQUIRED"
 SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE: str = "SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION"
+HUMAN_ESCALATION_ALREADY_RESOLVED_CODE: str = "HUMAN_ESCALATION_ALREADY_RESOLVED"
 HUMAN_ESCALATION_APPROVED_CODE: str = "HUMAN_ESCALATION_WITHIN_BUDGET"
 HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE: str = "HUMAN_ESCALATION_BUDGET_EXCEEDED"
 HUMAN_ESCALATION_SLA_EXCEEDED_CODE: str = "HUMAN_ESCALATION_SLA_EXCEEDED"
@@ -938,9 +939,8 @@ class HumanEscalationBudget:
     review_sla_ms: int
     max_pending_reviews: int | None = None
     min_deliberation_ms: int = DEFAULT_MIN_DELIBERATION_MS
-    max_reviewer_resolutions_per_window: int | None = None
-    max_resolutions_per_reviewer_per_window: int | None = None
-    enforce_min_deliberation: bool = False
+    max_resolutions_per_reviewer_per_window: int = DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
+    enforce_min_deliberation: bool | None = None
 
     def __post_init__(self) -> None:
         if not _is_strict_int(self.window_duration_ms) or self.window_duration_ms <= 0:
@@ -977,30 +977,25 @@ class HumanEscalationBudget:
                 "FAIL_CLOSED: min_deliberation_ms deve ser inteiro estrito >= 0.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
-        if self.max_resolutions_per_reviewer_per_window is not None and (
+        if (
             not _is_strict_int(self.max_resolutions_per_reviewer_per_window)
             or self.max_resolutions_per_reviewer_per_window <= 0
         ):
             raise HumanEscalationBudgetError(
-                "FAIL_CLOSED: max_resolutions_per_reviewer_per_window deve ser inteiro estrito > 0 quando configurado.",
+                "FAIL_CLOSED: max_resolutions_per_reviewer_per_window deve ser inteiro estrito > 0.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
-        if not isinstance(self.enforce_min_deliberation, bool):
+        resolved_enforce_deliberation = (
+            self.min_deliberation_ms > 0
+            if self.enforce_min_deliberation is None
+            else self.enforce_min_deliberation
+        )
+        if not isinstance(resolved_enforce_deliberation, bool):
             raise HumanEscalationBudgetError(
                 "FAIL_CLOSED: enforce_min_deliberation deve ser bool estrito.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
-        resolved_reviewer_max = (
-            DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
-            if self.max_reviewer_resolutions_per_window is None
-            else self.max_reviewer_resolutions_per_window
-        )
-        if not _is_strict_int(resolved_reviewer_max) or resolved_reviewer_max <= 0:
-            raise HumanEscalationBudgetError(
-                "FAIL_CLOSED: max_reviewer_resolutions_per_window deve ser inteiro estrito > 0.",
-                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
-            )
-        object.__setattr__(self, "max_reviewer_resolutions_per_window", resolved_reviewer_max)
+        object.__setattr__(self, "enforce_min_deliberation", resolved_enforce_deliberation)
 
     @property
     def effective_max_pending_reviews(self) -> int:
@@ -1008,14 +1003,6 @@ class HumanEscalationBudget:
             self.max_escalations_per_window
             if self.max_pending_reviews is None
             else self.max_pending_reviews
-        )
-
-    @property
-    def effective_max_reviewer_resolutions_per_window(self) -> int:
-        return (
-            DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW
-            if self.max_reviewer_resolutions_per_window is None
-            else self.max_reviewer_resolutions_per_window
         )
 
     def window_id_for(self, now_unix_ms: int) -> int:
@@ -1031,13 +1018,8 @@ class HumanEscalationBudget:
             "enforce_min_deliberation": bool(self.enforce_min_deliberation),
             "max_escalations_per_window": int(self.max_escalations_per_window),
             "max_pending_reviews": int(self.effective_max_pending_reviews),
-            "max_resolutions_per_reviewer_per_window": (
-                None
-                if self.max_resolutions_per_reviewer_per_window is None
-                else int(self.max_resolutions_per_reviewer_per_window)
-            ),
-            "max_reviewer_resolutions_per_window": int(
-                self.effective_max_reviewer_resolutions_per_window
+            "max_resolutions_per_reviewer_per_window": int(
+                self.max_resolutions_per_reviewer_per_window
             ),
             "min_deliberation_ms": int(self.min_deliberation_ms),
             "review_sla_ms": int(self.review_sla_ms),
@@ -1240,7 +1222,17 @@ class HumanEscalationWindowTracker:
         reviewer_id: str,
         now_unix_ms: int,
     ) -> HumanEscalationRecord:
-        """Marca uma escalação humana como resolvida por revisor identificado."""
+        """Marca uma escalação humana pendente como resolvida em contrato estritamente *write-once*.
+
+        Contrato fail-closed:
+        - Rejeita re-resolução de `escalation_id` já resolvido com
+          `HumanEscalationBudgetError(reason_code=HUMAN_ESCALATION_ALREADY_RESOLVED_CODE)`
+          sem mutar o registro forense original nem contadores de janela.
+        - Aplica `min_deliberation_ms` por padrão (`enforce_min_deliberation=True` quando
+          `min_deliberation_ms > 0`) com `HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE`.
+        - Aplica o limite unificado `max_resolutions_per_reviewer_per_window` com
+          `HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE`.
+        """
         if not isinstance(escalation_id, str) or not escalation_id.strip():
             raise HumanEscalationBudgetError(
                 "FAIL_CLOSED: escalation_id não pode ser vazio.",
@@ -1329,7 +1321,7 @@ class HumanEscalationWindowTracker:
                 reviewer_window_resolution_count=reviewer_count,
                 suspected_rubber_stamp=deliberation_ms < self.budget.min_deliberation_ms,
                 reviewer_high_load=(
-                    reviewer_count > self.budget.effective_max_reviewer_resolutions_per_window
+                    reviewer_count >= self.budget.max_resolutions_per_reviewer_per_window
                 ),
             )
             self._records[cleaned_id] = resolved
@@ -2758,6 +2750,7 @@ __all__ = [
     "DEFAULT_MAX_REVIEWER_RESOLUTIONS_PER_WINDOW",
     "DEFAULT_MIN_DELIBERATION_MS",
     "EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN",
+    "HUMAN_ESCALATION_ALREADY_RESOLVED_CODE",
     "HUMAN_ESCALATION_APPROVED_CODE",
     "HUMAN_ESCALATION_BUDGET_DOMAIN",
     "HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE",
