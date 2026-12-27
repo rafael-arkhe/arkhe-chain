@@ -74,6 +74,8 @@ MANDATORY_L5_CATEGORIES: frozenset[str] = frozenset(
         "l10-quarantine",
     }
 )
+VALID_TRIPWIRE_IDS: frozenset[str] = frozenset({"TW1", "TW2", "TW3", "TW4", "TW5"})
+MANDATORY_L5_TRIPWIRES: frozenset[str] = frozenset({"TW4", "TW5"})
 L5_TRACE_LEVEL_INVALID_CODE = "L5_TRACE_LEVEL_INVALID"
 L5_AUDIT_ANCHOR_MISSING_CODE = "L5_AUDIT_ANCHOR_MISSING"
 V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
@@ -270,6 +272,7 @@ class AlertContext:
     instance: str = ""
     decision: str = ""
     tenant_id: str = ""
+    tripwire: str = ""
     firing_alerts_count: int = 1
     resolved_alerts_ignored: int = 0
     suppressed_alerts_count: int = 0
@@ -297,6 +300,8 @@ class AlertContext:
         }
         if self.decision:
             payload["decision"] = self.decision
+        if self.tripwire:
+            payload["tripwire"] = self.tripwire
         return payload
 
 
