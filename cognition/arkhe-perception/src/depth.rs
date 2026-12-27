@@ -1,10 +1,14 @@
 //! Pipeline determinístico e fail-closed de profundidade (`DepthFrame`) para nuvem de pontos 3D (`PointCloud3D`).
 
 use crate::clock::DEFAULT_MAX_SKEW_NS;
+use crate::lockfree::FixedWords;
 use crate::proprioceptive::SensorFusionError;
 use crate::vision::{StereoCalibration, DEFAULT_VISION_STALE_THRESHOLD_NS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Número de palavras `u64` para serialização lock-free de `DepthCloudSummary`.
+pub const DEPTH_CLOUD_SUMMARY_WORDS: usize = 7;
 
 /// Idade máxima padrão aceita para um quadro de profundidade (100 ms em nanossegundos).
 pub const DEFAULT_DEPTH_MAX_AGE_NS: u64 = DEFAULT_VISION_STALE_THRESHOLD_NS;
@@ -142,6 +146,96 @@ pub struct PointCloud3D {
     pub valid_pixels: usize,
     pub invalid_pixels: usize,
     pub points: Vec<Point3D>,
+}
+
+/// Resumo compacto e lock-free de uma nuvem `PointCloud3D` (30 Hz assíncrono),
+/// transportável em `AtomicSnapshotBus` sem alocações no caminho crítico de 1 kHz.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DepthCloudSummary {
+    pub frame_id: u64,
+    pub captured_at_ns: u64,
+    pub voxel_size_m: f32,
+    pub total_pixels: u32,
+    pub valid_pixels: u32,
+    pub invalid_pixels: u32,
+    pub point_count: u32,
+    pub nearest_point_m: f32,
+    pub centroid_m: [f32; 3],
+}
+
+impl PointCloud3D {
+    /// Constrói um resumo compacto e determinístico para publicação lock-free.
+    pub fn summary(&self) -> DepthCloudSummary {
+        let mut nearest_m = f64::INFINITY;
+        let mut sx = 0.0f64;
+        let mut sy = 0.0f64;
+        let mut sz = 0.0f64;
+        for pt in &self.points {
+            let x = f64::from(pt.x_m);
+            let y = f64::from(pt.y_m);
+            let z = f64::from(pt.z_m);
+            let dist = (x * x + y * y + z * z).sqrt();
+            if dist < nearest_m {
+                nearest_m = dist;
+            }
+            sx += x;
+            sy += y;
+            sz += z;
+        }
+        let centroid_m = if self.points.is_empty() {
+            [0.0; 3]
+        } else {
+            let inv = 1.0 / (self.points.len() as f64);
+            [(sx * inv) as f32, (sy * inv) as f32, (sz * inv) as f32]
+        };
+        DepthCloudSummary {
+            frame_id: self.frame_id,
+            captured_at_ns: self.captured_at_ns,
+            voxel_size_m: self.voxel_size_m,
+            total_pixels: u32::try_from(self.total_pixels).unwrap_or(u32::MAX),
+            valid_pixels: u32::try_from(self.valid_pixels).unwrap_or(u32::MAX),
+            invalid_pixels: u32::try_from(self.invalid_pixels).unwrap_or(u32::MAX),
+            point_count: u32::try_from(self.points.len()).unwrap_or(u32::MAX),
+            nearest_point_m: nearest_m as f32,
+            centroid_m,
+        }
+    }
+}
+
+impl FixedWords<DEPTH_CLOUD_SUMMARY_WORDS> for DepthCloudSummary {
+    #[inline]
+    fn to_words(&self) -> [u64; DEPTH_CLOUD_SUMMARY_WORDS] {
+        [
+            self.frame_id,
+            self.captured_at_ns,
+            u64::from(self.total_pixels) | (u64::from(self.valid_pixels) << 32),
+            u64::from(self.invalid_pixels) | (u64::from(self.point_count) << 32),
+            u64::from(self.voxel_size_m.to_bits())
+                | (u64::from(self.nearest_point_m.to_bits()) << 32),
+            u64::from(self.centroid_m[0].to_bits())
+                | (u64::from(self.centroid_m[1].to_bits()) << 32),
+            u64::from(self.centroid_m[2].to_bits()),
+        ]
+    }
+
+    #[inline]
+    fn from_words(words: &[u64; DEPTH_CLOUD_SUMMARY_WORDS]) -> Self {
+        Self {
+            frame_id: words[0],
+            captured_at_ns: words[1],
+            total_pixels: words[2] as u32,
+            valid_pixels: (words[2] >> 32) as u32,
+            invalid_pixels: words[3] as u32,
+            point_count: (words[3] >> 32) as u32,
+            voxel_size_m: f32::from_bits(words[4] as u32),
+            nearest_point_m: f32::from_bits((words[4] >> 32) as u32),
+            centroid_m: [
+                f32::from_bits(words[5] as u32),
+                f32::from_bits((words[5] >> 32) as u32),
+                f32::from_bits(words[6] as u32),
+            ],
+        }
+    }
 }
 
 type VoxelKey = (i32, i32, i32);

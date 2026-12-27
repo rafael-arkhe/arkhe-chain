@@ -3,7 +3,7 @@
 use crate::clock::{CaptureTiming, MonotonicClock, TemporalAlignmentValidator};
 use crate::lockfree::FixedWords;
 use crate::vision::VisionSnapshot;
-use arkhe_ethercat_types::{JointFeedback, DOF_COUNT};
+use arkhe_ethercat_types::{Cia402State, JointFeedback, JointId, DOF_COUNT};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -138,14 +138,123 @@ impl fmt::Display for SensorFusionError {
 
 impl std::error::Error for SensorFusionError {}
 
+/// Número de palavras `u64` para serialização lock-free de `JointEncoderVector33` (`1 + 3 * 33 = 100`).
+pub const JOINT_ENCODER_VECTOR33_WORDS: usize = 1 + 3 * JOINT_DOF_COUNT;
+
 /// Vetor determinístico de feedback dos 33 encoders articulares (`arkhe-ethercat-types`)
 /// carimbado no relógio monotônico comum.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct JointEncoderVector33 {
     /// Timestamp monotônico da captura do quadro PDO de 33 DOF (ns).
     pub captured_at_ns: u64,
     /// Telemetria articular canônica das 33 juntas do humanóide.
+    #[serde(with = "serde_joint_feedback_33")]
     pub joints: [JointFeedback; DOF_COUNT],
+}
+
+mod serde_joint_feedback_33 {
+    use super::JOINT_DOF_COUNT;
+    use arkhe_ethercat_types::{JointFeedback, JointId};
+    use serde::de::{Error as DeError, SeqAccess, Visitor};
+    use serde::ser::SerializeTuple;
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(
+        arr: &[JointFeedback; JOINT_DOF_COUNT],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut tup = serializer.serialize_tuple(JOINT_DOF_COUNT)?;
+        for val in arr {
+            tup.serialize_element(val)?;
+        }
+        tup.end()
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<[JointFeedback; JOINT_DOF_COUNT], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FeedbackArray33Visitor;
+
+        impl<'de> Visitor<'de> for FeedbackArray33Visitor {
+            type Value = [JointFeedback; JOINT_DOF_COUNT];
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "um arranjo de {JOINT_DOF_COUNT} JointFeedback")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut out = core::array::from_fn(|i| JointFeedback::initial(JointId::ALL[i]));
+                for (idx, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| DeError::invalid_length(idx, &self))?;
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_tuple(JOINT_DOF_COUNT, FeedbackArray33Visitor)
+    }
+}
+
+impl FixedWords<JOINT_ENCODER_VECTOR33_WORDS> for JointEncoderVector33 {
+    #[inline]
+    fn to_words(&self) -> [u64; JOINT_ENCODER_VECTOR33_WORDS] {
+        let mut words = [0u64; JOINT_ENCODER_VECTOR33_WORDS];
+        words[0] = self.captured_at_ns;
+        for (idx, fb) in self.joints.iter().enumerate() {
+            let base = 1 + idx * 3;
+            let meta = (fb.joint.index() as u64)
+                | (u64::from(fb.state.to_statusword()) << 8)
+                | (u64::from(fb.error_code) << 24);
+            words[base] = meta;
+            words[base + 1] = u64::from(fb.position_rad.to_bits())
+                | (u64::from(fb.velocity_rad_s.to_bits()) << 32);
+            words[base + 2] =
+                u64::from(fb.torque_nm.to_bits()) | (u64::from(fb.temperature_c.to_bits()) << 32);
+        }
+        words
+    }
+
+    #[inline]
+    fn from_words(words: &[u64; JOINT_ENCODER_VECTOR33_WORDS]) -> Self {
+        let joints = core::array::from_fn(|idx| {
+            let base = 1 + idx * 3;
+            let meta = words[base];
+            let joint_idx = (meta & 0xFF) as usize;
+            let joint = JointId::ALL
+                .get(joint_idx)
+                .copied()
+                .unwrap_or(JointId::ALL[idx]);
+            let statusword = ((meta >> 8) & 0xFFFF) as u16;
+            let error_code = ((meta >> 24) & 0xFFFF) as u16;
+            let pos_vel = words[base + 1];
+            let torque_temp = words[base + 2];
+            JointFeedback {
+                joint,
+                state: Cia402State::from_statusword(statusword),
+                position_rad: f32::from_bits(pos_vel as u32),
+                velocity_rad_s: f32::from_bits((pos_vel >> 32) as u32),
+                torque_nm: f32::from_bits(torque_temp as u32),
+                temperature_c: f32::from_bits((torque_temp >> 32) as u32),
+                error_code,
+            }
+        });
+        Self {
+            captured_at_ns: words[0],
+            joints,
+        }
+    }
 }
 
 impl JointEncoderVector33 {

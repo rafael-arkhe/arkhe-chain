@@ -26,7 +26,8 @@ pub use clock::{
     DEFAULT_MAX_SKEW_NS, MAX_CAPTURE_TO_TIMESTAMP_NS,
 };
 pub use depth::{
-    DepthFilterConfig, DepthFrame, DepthIntrinsics, Point3D, PointCloud3D, MAX_INVALID_DEPTH_RATIO,
+    DepthCloudSummary, DepthFilterConfig, DepthFrame, DepthIntrinsics, Point3D, PointCloud3D,
+    DEPTH_CLOUD_SUMMARY_WORDS, MAX_INVALID_DEPTH_RATIO,
 };
 pub use encoder::{
     EncodingError, FeatureEncoder, FeatureVector, StatisticalFeatureEncoder,
@@ -64,8 +65,8 @@ pub use proprioceptive::{
     DEFAULT_ENCODER_MAX_STALE_NS, DEFAULT_JOINT_STALE_THRESHOLD_NS, FLAG_ENCODERS_AVAILABLE,
     FLAG_ENCODERS_INVALID, FLAG_ENCODERS_STALE, FLAG_IMU_INVALID, FLAG_JOINTS_AVAILABLE,
     FLAG_JOINTS_INVALID, FLAG_JOINTS_STALE, FLAG_SKEW_REJECTED, FLAG_VISION_AVAILABLE,
-    FLAG_VISION_STALE, FUSED_STATE_WORDS, JOINT_DOF_COUNT, MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS,
-    MAX_PHYSICAL_DT_S,
+    FLAG_VISION_STALE, FUSED_STATE_WORDS, JOINT_DOF_COUNT, JOINT_ENCODER_VECTOR33_WORDS,
+    MAX_IMU_ACCEL_MPS2, MAX_IMU_GYRO_RADPS, MAX_PHYSICAL_DT_S,
 };
 use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},

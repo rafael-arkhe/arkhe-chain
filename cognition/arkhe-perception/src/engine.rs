@@ -2,10 +2,11 @@
 //! e o pipeline assíncrono de visão (`PC-3`, `PC-4`, `PC-5`, `PC-6`).
 
 use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_NS};
+use crate::depth::{DepthCloudSummary, DepthFilterConfig};
 use crate::lockfree::{AtomicSnapshotBus, McuStateRing};
 use crate::proprioceptive::{
-    fuse_proprioceptive_and_vision, FusedProprioceptiveState, ImuFrameSource, ProprioceptiveEkf,
-    RecordedImuFrameSource, FUSED_STATE_WORDS,
+    fuse_proprioceptive_and_vision, FusedProprioceptiveState, ImuFrameSource, JointEncoderVector33,
+    ProprioceptiveEkf, RecordedImuFrameSource, DEFAULT_ENCODER_MAX_STALE_NS, FUSED_STATE_WORDS,
 };
 use crate::vision::{
     camera_fault_worker_record, CameraCaptureError, CameraFaultMode, StereoCameraCaptureAdapter,
@@ -309,6 +310,10 @@ impl RealTimePacer for HybridSpinPacer {
         0
     }
 }
+const fn default_encoder_max_stale_ns() -> u64 {
+    DEFAULT_ENCODER_MAX_STALE_NS
+}
+
 /// Configuração do núcleo dual-tier de percepção.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DualTierConfig {
@@ -324,6 +329,12 @@ pub struct DualTierConfig {
     pub frame_width: u16,
     /// Altura do quadro estéreo processado pelo tier de visão.
     pub frame_height: u16,
+    /// Limite máximo de obsolescência para feedback dos 33 encoders articulares em nanossegundos.
+    #[serde(default = "default_encoder_max_stale_ns")]
+    pub encoder_max_stale_ns: u64,
+    /// Configuração de filtragem, frescor e voxelização para quadros `DepthFrame` (30 Hz assíncrono).
+    #[serde(default)]
+    pub depth_filter: DepthFilterConfig,
 }
 
 impl Default for DualTierConfig {
@@ -335,6 +346,8 @@ impl Default for DualTierConfig {
             vision_period_ms: 33,
             frame_width: 64,
             frame_height: 48,
+            encoder_max_stale_ns: DEFAULT_ENCODER_MAX_STALE_NS,
+            depth_filter: DepthFilterConfig::default(),
         }
     }
 }
@@ -344,6 +357,18 @@ impl Default for DualTierConfig {
 pub struct FusedPerceptionSnapshot {
     pub proprioceptive: FusedProprioceptiveState,
     pub vision: Option<VisionSnapshot>,
+    /// Último vetor lock-free de 33 encoders articulares publicado no tier de 1 kHz.
+    #[serde(default)]
+    pub joint_encoders: Option<JointEncoderVector33>,
+    /// Resumo compacto lock-free da última nuvem `PointCloud3D` aceita no tier assíncrono de 30 Hz.
+    #[serde(default)]
+    pub depth_cloud: Option<DepthCloudSummary>,
+    /// Indica se o resumo de profundidade está ausente ou excedeu `depth_filter.max_age_ns`.
+    #[serde(default)]
+    pub depth_stale: bool,
+    /// Total acumulado de quadros `DepthFrame` rejeitados em modo fail-closed.
+    #[serde(default)]
+    pub depth_rejections_total: u64,
     pub vision_stale: bool,
     pub skew_rejected: bool,
     pub skew_rejections_total: u64,
@@ -612,6 +637,10 @@ impl DualTierPerceptionEngine {
             skew_rejected: proprioceptive.skew_rejected(),
             proprioceptive,
             vision,
+            joint_encoders: None,
+            depth_cloud: None,
+            depth_stale: true,
+            depth_rejections_total: 0,
             skew_rejections_total: self.shared.skew_validator.rejected_count(),
             camera_fault_count: self.shared.camera_fault_count.load(Ordering::Acquire),
             mcu_packets_produced: self.shared.mcu_ring.produced_count(),
