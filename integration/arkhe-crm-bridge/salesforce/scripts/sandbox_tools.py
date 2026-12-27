@@ -12,6 +12,24 @@ import urllib.request
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
+DEFAULT_CONNECTOR_TIMEOUT_S = 10.0
+
+
+def validate_connector_timeout(timeout_seconds: float) -> float:
+    """Valida em modo fail-closed o timeout do conector contra o SLA canônico de 10s."""
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+        raise ValueError(
+            "FAIL_CLOSED: timeout_seconds deve ser número finito no intervalo "
+            f"(0, {DEFAULT_CONNECTOR_TIMEOUT_S}]"
+        )
+    value = float(timeout_seconds)
+    if not math.isfinite(value) or value <= 0.0 or value > DEFAULT_CONNECTOR_TIMEOUT_S:
+        raise ValueError(
+            "FAIL_CLOSED: timeout_seconds fora do SLA canônico "
+            f"(0 < timeout_seconds <= {DEFAULT_CONNECTOR_TIMEOUT_S}): {timeout_seconds!r}"
+        )
+    return value
+
 
 def _reject_non_finite_constant(token: str) -> NoReturn:
     """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
@@ -135,7 +153,15 @@ def strict_json_dumps(value: Any, **kwargs: Any) -> str:
 
 
 class Sandbox:
-    def __init__(self, alias, expected_sandbox=True):
+    timeout_seconds: float = DEFAULT_CONNECTOR_TIMEOUT_S
+
+    def __init__(
+        self,
+        alias,
+        expected_sandbox=True,
+        timeout_seconds: float = DEFAULT_CONNECTOR_TIMEOUT_S,
+    ):
+        self.timeout_seconds = validate_connector_timeout(timeout_seconds)
         self.sf = shutil.which("sf")
         if not self.sf:
             raise RuntimeError("Salesforce CLI (sf) is required; no command was executed")
@@ -158,7 +184,16 @@ class Sandbox:
             )
         self.org_id = rows[0]["Id"]
 
-    def request(self, method, resource, payload=None, evidence=None):
+    def request(
+        self,
+        method,
+        resource,
+        payload=None,
+        evidence=None,
+        timeout_seconds: float = DEFAULT_CONNECTOR_TIMEOUT_S,
+    ):
+        validate_connector_timeout(self.timeout_seconds)
+        validate_connector_timeout(timeout_seconds)
         data = None if payload is None else strict_json_dumps(payload).encode("utf-8")
         request = urllib.request.Request(
             self.url + "/services/data/v65.0/" + resource,

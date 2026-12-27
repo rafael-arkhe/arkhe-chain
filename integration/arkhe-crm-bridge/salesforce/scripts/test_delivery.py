@@ -136,6 +136,101 @@ class DeliveryTests(unittest.TestCase):
     def test_salesforce_scripts_enforce_f01_strict_json(self):
         test_salesforce_scripts_enforce_f01_strict_json()
 
+    def test_sandbox_and_rust_enforce_10s_sla_timeout(self):
+        """Garante SLA canônico de 10s (timeout_ms=10000) em Sandbox e deliver_write.rust."""
+        blueprint_path = (
+            SCRIPTS_DIR.parents[3] / "docs" / "architecture" / "connectors-blueprints.json"
+        )
+        blueprint = sandbox_tools.strict_json_loads(blueprint_path.read_text(encoding="utf-8"))
+        sla_timeout_s = blueprint["connectors"]["salesforce-crm-bridge"]["sla"]["timeout_ms"] / 1000
+        self.assertEqual(sandbox_tools.DEFAULT_CONNECTOR_TIMEOUT_S, sla_timeout_s)
+        self.assertEqual(sandbox_tools.DEFAULT_CONNECTOR_TIMEOUT_S, 10.0)
+
+        # 1. Rejeição fail-closed de timeouts inválidos ou acima do SLA de 10s.
+        invalid_timeouts = (0, -1.0, 10.1, 45.0, float("nan"), float("inf"), True)
+        sandbox = Sandbox.__new__(Sandbox)
+        sandbox.url = "https://fixture.invalid"
+        sandbox.token = "private-token"
+
+        for bad_timeout in invalid_timeouts:
+            with self.assertRaises(
+                ValueError, msg=f"Sandbox.__init__ deve rejeitar {bad_timeout!r}"
+            ):
+                Sandbox("qa-sandbox", timeout_seconds=bad_timeout)
+            with (
+                patch.object(sandbox_tools.urllib.request, "urlopen") as mock_urlopen,
+                self.assertRaises(ValueError, msg=f"Sandbox.request deve rejeitar {bad_timeout!r}"),
+            ):
+                sandbox.request("GET", "query?q=SELECT+Id+FROM+Lead", timeout_seconds=bad_timeout)
+            mock_urlopen.assert_not_called()
+            with (
+                patch.object(deliver_write.subprocess, "run") as mock_run,
+                self.assertRaises(ValueError, msg=f"rust() deve rejeitar {bad_timeout!r}"),
+            ):
+                deliver_write.rust(
+                    Path("/bin/true"),
+                    Path("intent.json"),
+                    Path("policy.json"),
+                    "00D000000000001AAA",
+                    timeout_seconds=bad_timeout,
+                )
+            mock_run.assert_not_called()
+
+        # 2. Sandbox.__init__ propaga timeout <= 10.0 ao subprocess.run do CLI `sf`.
+        ok_display = SimpleNamespace(
+            returncode=0,
+            stdout='{"result": {"instanceUrl": "https://fixture.invalid", "accessToken": "tok"}}',
+        )
+        with (
+            patch.object(sandbox_tools.shutil, "which", return_value="/usr/bin/sf"),
+            patch.object(sandbox_tools.subprocess, "run", return_value=ok_display) as mock_sf_run,
+            patch.object(
+                Sandbox,
+                "query",
+                return_value=[{"Id": "00D000000000001AAA", "IsSandbox": True}],
+            ),
+        ):
+            initialized = Sandbox("qa-sandbox", timeout_seconds=7.5)
+        self.assertEqual(initialized.timeout_seconds, 7.5)
+        self.assertEqual(mock_sf_run.call_args.kwargs.get("timeout"), 7.5)
+
+        # 3. Sandbox.request propaga timeout <= 10.0 ao urllib.request.urlopen (nunca 45s).
+        with patch.object(
+            sandbox_tools.urllib.request,
+            "urlopen",
+            return_value=_FakeResponse(b'{"done": true, "records": []}'),
+        ) as mock_urlopen:
+            initialized.request("GET", "query?q=SELECT+Id+FROM+Lead")
+            self.assertEqual(mock_urlopen.call_args.kwargs.get("timeout"), 7.5)
+
+            sandbox.request("GET", "query?q=SELECT+Id+FROM+Lead")
+            self.assertEqual(mock_urlopen.call_args.kwargs.get("timeout"), 10.0)
+
+            sandbox.request("GET", "query?q=SELECT+Id+FROM+Lead", timeout_seconds=3.25)
+            self.assertEqual(mock_urlopen.call_args.kwargs.get("timeout"), 3.25)
+
+        # 4. deliver_write.rust propaga timeout <= 10.0 ao subprocess.run.
+        ok_rust = subprocess.CompletedProcess(
+            args=["bridge-bin"], returncode=0, stdout='{"Event_Id__c": "evt-1"}', stderr=""
+        )
+        with patch.object(deliver_write.subprocess, "run", return_value=ok_rust) as mock_rust_run:
+            deliver_write.rust(
+                Path("/bin/true"),
+                Path("intent.json"),
+                Path("policy.json"),
+                "00D000000000001AAA",
+            )
+            self.assertEqual(mock_rust_run.call_args.kwargs.get("timeout"), 10.0)
+
+            deliver_write.rust(
+                Path("/bin/true"),
+                Path("intent.json"),
+                Path("policy.json"),
+                "00D000000000001AAA",
+                timeout_seconds=4.5,
+            )
+            self.assertEqual(mock_rust_run.call_args.kwargs.get("timeout"), 4.5)
+
 
 def _find_permissive_json_calls(script_path: Path, allowed_functions: set[str]) -> list[str]:
     """Retorna chamadas `json.loads`/`json.dumps`/`json.load`/`json.dump` fora das funções permitidas."""

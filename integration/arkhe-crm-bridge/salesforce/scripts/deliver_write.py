@@ -8,7 +8,13 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sandbox_tools import Sandbox, strict_json_dumps, strict_json_loads
+from sandbox_tools import (
+    DEFAULT_CONNECTOR_TIMEOUT_S,
+    Sandbox,
+    strict_json_dumps,
+    strict_json_loads,
+    validate_connector_timeout,
+)
 
 FIELDS = (
     "Event_Id__c",
@@ -33,7 +39,15 @@ def literal(value):
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def rust(binary, intent, policy, org, historical=False):
+def rust(
+    binary,
+    intent,
+    policy,
+    org,
+    historical=False,
+    timeout_seconds: float = DEFAULT_CONNECTOR_TIMEOUT_S,
+):
+    validate_connector_timeout(timeout_seconds)
     command = [
         str(binary),
         "prepare-write",
