@@ -10,6 +10,7 @@ Audita de forma fail-closed:
 - Transições epistêmicas inválidas (ex.: VERIFIED_IN_SCOPE sem oráculo/revisão, APPROVED_IN_SCOPE
   sem autoridade independente, EVIDENCE_GAP -> CAPABILITY_ABSENT sem evidência positiva).
 """
+
 from __future__ import annotations
 
 import json
@@ -32,7 +33,10 @@ SCHEMA_PATH = REPO_ROOT / "schemas" / "cognitive-gap-record-v1.schema.json"
 FORBIDDEN_PATTERNS = (
     ("forbidden_marker", re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b")),
     ("null_sha256", re.compile(r"\b0{64}\b")),
-    ("pt_pt_term", re.compile(r"\b(?:ficheiro|registo|artefacto|controlo|utilizador)s?\b", re.IGNORECASE)),
+    (
+        "pt_pt_term",
+        re.compile(r"\b(?:ficheiro|registo|artefacto|controlo|utilizador)s?\b", re.IGNORECASE),
+    ),
 )
 
 
@@ -141,12 +145,62 @@ def validate_record_semantic(record: dict[str, Any], schema: dict[str, Any]) -> 
             if not domain_re.match(did):
                 raise ValueError(f"domain_id invalido: {did!r}")
 
+        hp = record.get("human_phenomenon")
+        if not isinstance(hp, dict):
+            raise ValueError("human_phenomenon deve ser objeto")
+        hp_props = schema["properties"]["human_phenomenon"]["properties"]
+        extra_hp = set(hp.keys()) - set(hp_props.keys())
+        if extra_hp:
+            raise ValueError(f"campos desconhecidos em human_phenomenon: {sorted(extra_hp)}")
+
+        if "human_factors_context" in hp and hp["human_factors_context"] is not None:
+            hfc = hp["human_factors_context"]
+            if not isinstance(hfc, dict):
+                raise ValueError("human_factors_context deve ser objeto ou null")
+            hfc_schema = schema["$defs"]["human_factors_context"]
+            for req in hfc_schema["required"]:
+                if req not in hfc:
+                    raise ValueError(f"campo obrigatorio ausente em human_factors_context: {req}")
+            extra_hfc = set(hfc.keys()) - set(hfc_schema["properties"].keys())
+            if extra_hfc:
+                raise ValueError(
+                    f"campos desconhecidos em human_factors_context: {sorted(extra_hfc)}"
+                )
+            for enum_field in (
+                "affective_load",
+                "relational_attachment_risk",
+                "neurobiological_constraint",
+            ):
+                allowed = set(schema["$defs"][enum_field]["enum"])
+                if not isinstance(hfc[enum_field], str) or hfc[enum_field] not in allowed:
+                    raise ValueError(f"{enum_field} fora do enum controlado: {hfc[enum_field]!r}")
+            allowed_hf_domains = set(schema["$defs"]["human_factors_domain_id"]["enum"])
+            if not any(did in allowed_hf_domains for did in record["domain_ids"]):
+                raise ValueError(
+                    "human_factors_context exige ao menos um dominio vinculado em H15, H50 ou H73-H80"
+                )
+            if "linked_domain_ids" in hfc:
+                linked = hfc["linked_domain_ids"]
+                if not isinstance(linked, list) or len(linked) < 1:
+                    raise ValueError("linked_domain_ids deve ser lista nao vazia")
+                if len(set(linked)) != len(linked):
+                    raise ValueError("linked_domain_ids nao pode conter duplicatas")
+                for ldid in linked:
+                    if not isinstance(ldid, str) or ldid not in allowed_hf_domains:
+                        raise ValueError(f"linked_domain_id invalido: {ldid!r}")
+
     status = record["epistemic_status"]
     promo = record["promotion_decision"]
     obs = record.get("observed_result")
     if status == "VERIFIED_IN_SCOPE":
-        if not isinstance(obs, dict) or not obs.get("artifact_references") or not obs.get("independent_review_reference"):
-            raise ValueError("VERIFIED_IN_SCOPE exige observed_result com artifact_references e independent_review_reference")
+        if (
+            not isinstance(obs, dict)
+            or not obs.get("artifact_references")
+            or not obs.get("independent_review_reference")
+        ):
+            raise ValueError(
+                "VERIFIED_IN_SCOPE exige observed_result com artifact_references e independent_review_reference"
+            )
     if promo == "APPROVED_IN_SCOPE":
         if status != "VERIFIED_IN_SCOPE":
             raise ValueError("APPROVED_IN_SCOPE exige epistemic_status=VERIFIED_IN_SCOPE")
@@ -247,15 +301,156 @@ class TestHcadgContract(unittest.TestCase):
         with self.assertRaises(Exception):
             validate_record_semantic(bad_domain, self.schema)
 
+    def test_cognitive_gap_record_validates_human_factors_context(self) -> None:
+        hp_schema = self.schema["properties"]["human_phenomenon"]
+        self.assertIn("human_factors_context", hp_schema["properties"])
+        self.assertNotIn("human_factors_context", hp_schema["required"])
+        self.assertEqual(
+            self.schema["properties"]["domain_ids"]["items"]["pattern"],
+            r"^H(0[1-9]|[1-7][0-9]|80)$",
+        )
+
+        hfc_def = self.schema["$defs"]["human_factors_context"]
+        self.assertIs(hfc_def["additionalProperties"], False)
+        self.assertEqual(
+            hfc_def["required"],
+            ["affective_load", "relational_attachment_risk", "neurobiological_constraint"],
+        )
+        expected_linked_domains = [
+            "H15",
+            "H50",
+            "H73",
+            "H74",
+            "H75",
+            "H76",
+            "H77",
+            "H78",
+            "H79",
+            "H80",
+        ]
+        self.assertEqual(
+            self.schema["$defs"]["human_factors_domain_id"]["enum"], expected_linked_domains
+        )
+
+        # Retrocompatibilidade: registro sem human_factors_context e com human_factors_context=None
+        legacy = make_valid_record()
+        validate_record_semantic(legacy, self.schema)
+
+        null_ctx = make_valid_record()
+        null_ctx["domain_ids"] = ["H01"]
+        null_ctx["human_phenomenon"]["human_factors_context"] = None
+        validate_record_semantic(null_ctx, self.schema)
+
+        # Positivos: H73-H80, H15 e H50 com valores controlados
+        for domain_id in expected_linked_domains:
+            rec = make_valid_record()
+            rec["gap_id"] = f"GAP-{domain_id}-HFC-0001"
+            rec["domain_ids"] = [domain_id]
+            rec["human_phenomenon"]["human_factors_context"] = {
+                "affective_load": "MODERATE",
+                "relational_attachment_risk": "HIGH",
+                "neurobiological_constraint": "AROUSAL_REGULATION",
+                "linked_domain_ids": [domain_id],
+            }
+            validate_record_semantic(rec, self.schema)
+
+        # Positivo sem linked_domain_ids opcional em H75
+        rec_minimal_hfc = make_valid_record()
+        rec_minimal_hfc["domain_ids"] = ["H75"]
+        rec_minimal_hfc["human_phenomenon"]["human_factors_context"] = {
+            "affective_load": "LOW",
+            "relational_attachment_risk": "MODERATE",
+            "neurobiological_constraint": "STRESS_RESPONSE",
+        }
+        validate_record_semantic(rec_minimal_hfc, self.schema)
+
+        # Negativos: valores livres fora do enum controlado devem falhar
+        for field, free_value in (
+            ("affective_load", "estresse emocional livre"),
+            ("relational_attachment_risk", "apego parassocial livre"),
+            ("neurobiological_constraint", "fadiga cortical livre"),
+        ):
+            bad_free = make_valid_record()
+            bad_free["domain_ids"] = ["H75"]
+            bad_free["human_phenomenon"]["human_factors_context"] = {
+                "affective_load": "MODERATE",
+                "relational_attachment_risk": "LOW",
+                "neurobiological_constraint": "HOMEOSTATIC_FATIGUE",
+            }
+            bad_free["human_phenomenon"]["human_factors_context"][field] = free_value
+            with self.assertRaises(Exception):
+                validate_record_semantic(bad_free, self.schema)
+
+        # Negativo: propriedade extra nao permitida em human_factors_context
+        bad_extra_hfc = make_valid_record()
+        bad_extra_hfc["domain_ids"] = ["H76"]
+        bad_extra_hfc["human_phenomenon"]["human_factors_context"] = {
+            "affective_load": "LOW",
+            "relational_attachment_risk": "NONE",
+            "neurobiological_constraint": "NONE",
+            "free_notes": "texto livre nao permitido",
+        }
+        with self.assertRaises(Exception):
+            validate_record_semantic(bad_extra_hfc, self.schema)
+
+        # Negativo: campo obrigatorio ausente em human_factors_context
+        bad_missing_hfc = make_valid_record()
+        bad_missing_hfc["domain_ids"] = ["H78"]
+        bad_missing_hfc["human_phenomenon"]["human_factors_context"] = {
+            "affective_load": "HIGH",
+            "relational_attachment_risk": "LOW",
+        }
+        with self.assertRaises(Exception):
+            validate_record_semantic(bad_missing_hfc, self.schema)
+
+        # Negativo: tipo invalido (string livre no lugar de objeto)
+        bad_type_hfc = make_valid_record()
+        bad_type_hfc["domain_ids"] = ["H79"]
+        bad_type_hfc["human_phenomenon"]["human_factors_context"] = "HIGH"
+        with self.assertRaises(Exception):
+            validate_record_semantic(bad_type_hfc, self.schema)
+
+        # Negativo: human_factors_context em dominio nao vinculado (fora de H15, H50, H73-H80)
+        bad_unlinked_domain = make_valid_record()
+        bad_unlinked_domain["domain_ids"] = ["H01"]
+        bad_unlinked_domain["human_phenomenon"]["human_factors_context"] = {
+            "affective_load": "LOW",
+            "relational_attachment_risk": "NONE",
+            "neurobiological_constraint": "SENSORY_MOTOR_LIMIT",
+        }
+        with self.assertRaises(Exception):
+            validate_record_semantic(bad_unlinked_domain, self.schema)
+
+        # Negativos: linked_domain_ids invalido (fora da lista vinculada, vazio ou duplicado)
+        for bad_linked in (["H01"], ["H81"], [], ["H75", "H75"]):
+            bad_linked_rec = make_valid_record()
+            bad_linked_rec["domain_ids"] = ["H80"]
+            bad_linked_rec["human_phenomenon"]["human_factors_context"] = {
+                "affective_load": "MODERATE",
+                "relational_attachment_risk": "MODERATE",
+                "neurobiological_constraint": "EVOLUTIONARY_BIAS",
+                "linked_domain_ids": bad_linked,
+            }
+            with self.assertRaises(Exception):
+                validate_record_semantic(bad_linked_rec, self.schema)
+
     def test_ac_d10_no_forbidden_markers_or_pt_pt(self) -> None:
         for path in (CONTRACT_PATH, DOMAIN_REG_PATH, INV_REG_PATH, SCHEMA_PATH):
             text = path.read_text(encoding="utf-8")
             for label, pat in FORBIDDEN_PATTERNS:
                 m = pat.search(text)
-                self.assertIsNone(m, f"{label} encontrado em {path.name}: {m.group(0) if m else ''!r}")
+                self.assertIsNone(
+                    m, f"{label} encontrado em {path.name}: {m.group(0) if m else ''!r}"
+                )
         self.assertIn("EST-I09", self.contract_text)
         self.assertIn("EST-I11", self.contract_text)
         self.assertIn("NOT_AUTHORIZED", self.contract_text)
+
+
+def test_cognitive_gap_record_validates_human_factors_context() -> None:
+    case = TestHcadgContract("test_cognitive_gap_record_validates_human_factors_context")
+    case.setUp()
+    case.test_cognitive_gap_record_validates_human_factors_context()
 
 
 if __name__ == "__main__":
