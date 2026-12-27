@@ -11,6 +11,8 @@ Referências:
 import hashlib
 import hmac
 
+MAC_TAG_BYTES = 16
+
 
 def derive_keys(qkd_key: bytes, key_length: int = 32) -> tuple[bytes, bytes]:
     """
@@ -69,13 +71,15 @@ class GF2_128:
 
 def universal_hash_gf128(k_hash: bytes, message: bytes) -> bytes:
     """
-    Família universal de hash por avaliação polinomial em GF(2^128).
+    Família universal de hash estilo GHASH/Polyval em GF(2^128).
 
-    H_k(m) = P_m(k) onde P_m é o polinômio cujos coeficientes
-    são os blocos de 16 bytes da mensagem.
+    Processa blocos de 16 bytes (último bloco com padding ``\\x00``)
+    seguidos por um bloco final obrigatório contendo ``len(message) * 8``
+    codificado em 128 bits big-endian (NIST SP 800-38D GHASH), avaliando
+    ``h = GF2_128.mul(h ^ block_int, r)`` para cada bloco.
 
-    A probabilidade de colisão é limitada por (l-1)/2^128,
-    onde l é o número de blocos.
+    A inclusão obrigatória do bloco de comprimento garante que mensagens
+    de tamanhos distintos nunca produzam o mesmo polinômio.
     """
     r = int.from_bytes(k_hash[:16], "big")
     blocks = [message[i : i + 16] for i in range(0, len(message), 16)]
@@ -120,7 +124,7 @@ class WegmanCarterMAC:
     def sign(self, signer_id: bytes, peer_id: bytes, message: bytes) -> tuple[bytes, int] | None:
         """
         Assina com a chave compartilhada entre (signer, peer).
-        Retorna (mac, key_idx).
+        Retorna (mac, key_idx), com tag MAC de 16 bytes (128 bits) usando k_otp[:16].
         """
         key = (signer_id, peer_id)
         idx = self._sign_counter.get(key, 0)
@@ -136,7 +140,10 @@ class WegmanCarterMAC:
     def verify(
         self, signer_id: bytes, peer_id: bytes, message: bytes, mac: bytes, key_idx: int
     ) -> bool:
-        """Verifica usando a chave compartilhada entre (signer, peer)."""
+        """
+        Verifica a tag MAC de 16 bytes usando a chave compartilhada entre (signer, peer).
+        Rejeita explicitamente qualquer tag cujo tamanho seja diferente de 16 bytes.
+        """
         material = self.get_key_material(signer_id, peer_id, key_idx)
         if material is None:
             return False
