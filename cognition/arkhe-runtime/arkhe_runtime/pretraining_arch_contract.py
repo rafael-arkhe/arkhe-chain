@@ -21,6 +21,8 @@ from typing import Any
 
 from arkhe_runtime.arch_expressivity_contract import (
     ALLOWED_FRONTIER_MOE_FAMILIES,
+    ARCH_G1_INVARIANT,
+    DEFAULT_ARCHITECTURE_FAMILY,
     DISGUISED_PURE_EXPRESSIVITY_MARKERS,
     REASON_ARCH_G1_DIGEST_MISMATCH,
     REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
@@ -30,9 +32,15 @@ from arkhe_runtime.arch_expressivity_contract import (
     ArchExpressivityContractError,
     ArchExpressivityDeclaration,
     ExpressivityClass,
-    _normalize_external_capabilities,
+    has_disguised_hybrid_signals,
     validate_arch_expressivity_declaration,
     validate_architecture_family_for_scale_tier,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    compute_arch_g1_digest as _compute_canonical_arch_g1_digest,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    parse_expressivity_class as _parse_canonical_expressivity_class,
 )
 from arkhe_runtime.eval_receipt import (
     DEFAULT_MUP_NUMERIC_TOLERANCE,
@@ -336,77 +344,20 @@ def parse_expressivity_class(
     *,
     field_name: str = "expressivity_class",
 ) -> ExpressivityClass:
-    """Valida e converte `expressivity_class` para o enum `ExpressivityClass` em modo fail-closed."""
-    if isinstance(value, ExpressivityClass):
-        return value
-    if value is None or (isinstance(value, str) and not value.strip()):
+    """Valida e converte `expressivity_class` delegando à fonte única `arch_expressivity_contract`."""
+    try:
+        return _parse_canonical_expressivity_class(value)
+    except ArchExpressivityContractError as exc:
         raise PretrainingArchContractError(
-            f"Campo obrigatório '{field_name}' ausente ou vazio (ARCH-G1 fail-closed).",
-            reason=REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS,
-        )
-    if not isinstance(value, str):
-        raise PretrainingArchContractError(
-            f"Campo '{field_name}' deve ser instância de ExpressivityClass ou string canônica; "
-            f"recebido {value!r}.",
-            reason=REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS,
-        )
-    cleaned = unicodedata.normalize("NFC", value).strip()
-    lowered = cleaned.lower()
-    normalized_spaces = re.sub(r"[\s_\-]+", " ", lowered).strip()
-    if any(marker in normalized_spaces for marker in DISGUISED_PURE_EXPRESSIVITY_MARKERS):
-        raise PretrainingArchContractError(
-            f"Rótulo não-canônico/disfarçado em '{field_name}': {cleaned!r}. "
-            "Declare classe teórica canônica em ExpressivityClass (ARCH-G1).",
-            reason=REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
-        )
-    if cleaned in ALLOWED_EXPRESSIVITY_CLASS_VALUES:
-        return ExpressivityClass(cleaned)
-    raise PretrainingArchContractError(
-        f"expressivity_class inválido: {cleaned!r}. "
-        f"Permitidos: {sorted(ALLOWED_EXPRESSIVITY_CLASS_VALUES)}.",
-        reason=REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS,
-    )
+            f"Campo '{field_name}': {exc}",
+            reason=exc.reason,
+            invariant=exc.invariant or ARCH_G1_INVARIANT,
+        ) from exc
 
 
 def family_declares_external_state(architecture_family: str) -> bool:
-    """Detecta se `architecture_family` declara arquitetura híbrida com ferramentas ou memória externa."""
-    if not isinstance(architecture_family, str) or not architecture_family.strip():
-        return False
-    lowered = unicodedata.normalize("NFC", architecture_family).strip().lower()
-    normalized_spaces = re.sub(r"[\s_\-]+", " ", lowered).strip()
-    if any(marker in normalized_spaces for marker in DISGUISED_PURE_EXPRESSIVITY_MARKERS):
-        return True
-    if any(
-        phrase in lowered
-        for phrase in (
-            "external_memory",
-            "external_tools",
-            "explicit_state",
-            "tool_use",
-            "with_tools",
-            "with_memory",
-            "with_rag",
-            "hybrid_explicit",
-        )
-    ):
-        return True
-    tokens = [tok for tok in re.split(r"[\s:_\-/+.]+", lowered) if tok]
-    token_set = set(tokens)
-    if token_set & HYBRID_EXPLICIT_STATE_FAMILY_TOKENS:
-        return True
-    return bool("hybrid" in token_set and (token_set & HYBRID_EXTERNAL_QUALIFIER_TOKENS))
-
-
-def _normalize_external_capabilities_arch_g1(capabilities: Any) -> tuple[str, ...]:
-    """Normaliza, deduplica e ordena `external_capabilities` em modo fail-closed (ARCH-G1)."""
-    try:
-        return _normalize_external_capabilities(capabilities)
-    except ArchExpressivityContractError as exc:
-        raise PretrainingArchContractError(
-            str(exc),
-            reason=exc.reason,
-            invariant=exc.invariant,
-        ) from exc
+    """Detecta se `architecture_family` declara arquitetura híbrida delegando a `arch_expressivity_contract`."""
+    return has_disguised_hybrid_signals(architecture_family=architecture_family)
 
 
 def validate_expressivity_class_arch_g1(
@@ -418,72 +369,65 @@ def validate_expressivity_class_arch_g1(
     external_capabilities: Sequence[str] = (),
     architecture_family: str | None = None,
 ) -> ExpressivityClass:
-    """Enforça a regra anti-disfarce ARCH-G1 em modo fail-closed.
-
-    Se `uses_external_tools=True`, `uses_external_memory=True`,
-    `uses_explicit_state_scratchpad=True`, `external_capabilities` não vazia ou
-    `architecture_family` declarar híbrido com ferramenta/memória externa,
-    `expressivity_class` DEVE ser `ExpressivityClass.HYBRID_EXPLICIT_STATE`,
-    rejeitando fail-closed com `ARCH_G1_HYBRID_DISGUISED_AS_PURE` caso contrário.
-    """
-    ext_tools = _require_bool(uses_external_tools, "uses_external_tools")
-    ext_memory = _require_bool(uses_external_memory, "uses_external_memory")
-    ext_scratchpad = _require_bool(
-        uses_explicit_state_scratchpad,
-        "uses_explicit_state_scratchpad",
+    """Enforça a regra anti-disfarce ARCH-G1 delegando integralmente a `ArchExpressivityDeclaration`."""
+    resolved_family = (
+        DEFAULT_ARCHITECTURE_FAMILY if architecture_family is None else architecture_family
     )
-    norm_capabilities = _normalize_external_capabilities_arch_g1(external_capabilities)
-    parsed = parse_expressivity_class(expressivity_class, field_name="expressivity_class")
-    requires_hybrid = (
-        ext_tools
-        or ext_memory
-        or ext_scratchpad
-        or bool(norm_capabilities)
-        or (architecture_family is not None and family_declares_external_state(architecture_family))
+    resolved_capabilities = (
+        tuple(external_capabilities)
+        if isinstance(external_capabilities, Sequence)
+        and not isinstance(external_capabilities, (str, bytes))
+        else external_capabilities
     )
-    if requires_hybrid and parsed is not ExpressivityClass.HYBRID_EXPLICIT_STATE:
+    try:
+        expr_dict = validate_arch_expressivity_declaration(
+            ArchExpressivityDeclaration(
+                expressivity_class=expressivity_class,
+                architecture_family=resolved_family,
+                uses_external_tools=uses_external_tools,
+                uses_external_memory=uses_external_memory,
+                uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+                external_capabilities=resolved_capabilities,  # type: ignore[arg-type]
+            )
+        ).to_canonical_dict()
+    except ArchExpressivityContractError as exc:
         raise PretrainingArchContractError(
-            "ARCH-G1 fail-closed: arquitetura com ferramentas/memória/estado externo "
-            f"(uses_external_tools={ext_tools}, uses_external_memory={ext_memory}, "
-            f"uses_explicit_state_scratchpad={ext_scratchpad}, "
-            f"external_capabilities={norm_capabilities!r}, "
-            f"architecture_family={architecture_family!r}) DEVE declarar "
-            f"expressivity_class='{ExpressivityClass.HYBRID_EXPLICIT_STATE.value}'; "
-            f"recebido {parsed.value!r}.",
-            reason=REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
-        )
-    return parsed
+            str(exc),
+            reason=exc.reason,
+            invariant=exc.invariant or ARCH_G1_INVARIANT,
+        ) from exc
+    return ExpressivityClass(expr_dict["expressivity_class"])
 
 
 def compute_arch_g1_digest(
     *,
-    expressivity_class: ExpressivityClass | str,
+    expressivity_class: ExpressivityClass | str | None,
     uses_external_tools: bool = False,
     uses_external_memory: bool = False,
     uses_explicit_state_scratchpad: bool = False,
     external_capabilities: Sequence[str] = (),
     architecture_family: str | None = None,
 ) -> str:
-    """Calcula o digest SHA-256 canônico JCS (RFC 8785) da classificação ARCH-G1."""
-    parsed = validate_expressivity_class_arch_g1(
-        expressivity_class=expressivity_class,
-        uses_external_tools=uses_external_tools,
-        uses_external_memory=uses_external_memory,
-        uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
-        external_capabilities=external_capabilities,
-        architecture_family=architecture_family,
-    )
-    norm_capabilities = _normalize_external_capabilities_arch_g1(external_capabilities)
-    return sha256_jcs_canonical(
-        {
-            "expressivity_class": parsed.value,
-            "external_capabilities": list(norm_capabilities),
-            "gate": "ARCH-G1",
-            "uses_explicit_state_scratchpad": bool(uses_explicit_state_scratchpad),
-            "uses_external_memory": bool(uses_external_memory),
-            "uses_external_tools": bool(uses_external_tools),
-        }
-    )
+    """Calcula o digest SHA-256 canônico JCS (RFC 8785) da classificação ARCH-G1.
+
+    Delega integralmente a `arch_expressivity_contract.compute_arch_g1_digest`
+    (`validate_arch_expressivity_declaration(...).to_canonical_dict()`).
+    """
+    try:
+        return _compute_canonical_arch_g1_digest(
+            expressivity_class=expressivity_class,
+            architecture_family=architecture_family,
+            uses_external_tools=uses_external_tools,
+            uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=external_capabilities,
+        )
+    except ArchExpressivityContractError as exc:
+        raise PretrainingArchContractError(
+            str(exc),
+            reason=exc.reason,
+            invariant=exc.invariant or ARCH_G1_INVARIANT,
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -535,15 +479,14 @@ class ArchitectureSpec:
 
     def arch_g1_digest(self) -> str:
         """Calcula o digest SHA-256 canônico ARCH-G1 desta especificação arquitetural."""
-        family = _require_non_empty_str(self.architecture_family, "architecture_family").lower()
-        return compute_arch_g1_digest(
-            expressivity_class=self.validate(),
-            uses_external_tools=self.uses_external_tools,
-            uses_external_memory=self.uses_external_memory,
-            uses_explicit_state_scratchpad=self.uses_explicit_state_scratchpad,
-            external_capabilities=self.external_capabilities,
-            architecture_family=family,
-        )
+        try:
+            return self.expressivity_declaration().canonical_digest()
+        except ArchExpressivityContractError as exc:
+            raise PretrainingArchContractError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant or ARCH_G1_INVARIANT,
+            ) from exc
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa a especificação arquitetural em formato canônico determinístico."""
