@@ -515,7 +515,8 @@
       "positive_test_id": "AC-I29-POS",
       "negative_test_id": "AC-I29-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
     },
     {
       "invariant_id": "HCADG-I30",
@@ -526,7 +527,8 @@
       "positive_test_id": "AC-I30-POS",
       "negative_test_id": "AC-I30-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
     },
     {
       "invariant_id": "HCADG-I31",
@@ -537,7 +539,8 @@
       "positive_test_id": "AC-I31-POS",
       "negative_test_id": "AC-I31-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
     },
     {
       "invariant_id": "HCADG-I32",
@@ -548,7 +551,8 @@
       "positive_test_id": "AC-I32-POS",
       "negative_test_id": "AC-I32-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
     },
     {
       "invariant_id": "HCADG-I33",
@@ -559,7 +563,8 @@
       "positive_test_id": "AC-I33-POS",
       "negative_test_id": "AC-I33-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
     },
     {
       "invariant_id": "HCADG-I34",
@@ -570,7 +575,8 @@
       "positive_test_id": "AC-I34-POS",
       "negative_test_id": "AC-I34-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
     },
     {
       "invariant_id": "HCADG-I35",
@@ -581,7 +587,8 @@
       "positive_test_id": "AC-I35-POS",
       "negative_test_id": "AC-I35-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_group_v_falsifiability_and_hypothesis_invariants"
     },
     {
       "invariant_id": "HCADG-I36",

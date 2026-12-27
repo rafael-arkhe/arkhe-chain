@@ -101,6 +101,7 @@ GROUP_I_CONSUMER_TEST_NODE_ID = (
 )
 GROUNDING_SCOPE_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(15, 22))
 RECORD_INTEGRITY_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(22, 29))
+HYPOTHESIS_QUALITY_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(29, 36))
 EPISTEMIC_BOUNDARY_INVARIANTS = tuple(f"HCADG-I{i:02d}" for i in range(57, 64))
 GROUP_III_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::test_group_iii_grounding_and_scope_invariants"
@@ -108,6 +109,10 @@ GROUP_III_CONSUMER_TEST_NODE_ID = (
 GROUP_IV_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::"
     "test_group_iv_record_integrity_and_aaca_f01_hash_invariants"
+)
+GROUP_V_CONSUMER_TEST_NODE_ID = (
+    "scripts/tests/test_hcadg_contract.py::"
+    "test_group_v_falsifiability_and_hypothesis_invariants"
 )
 GROUP_IX_CONSUMER_TEST_NODE_ID = (
     "scripts/tests/test_hcadg_contract.py::"
@@ -1115,6 +1120,11 @@ def validate_group_iv_record_integrity(
             "HCADG-I28 violado: conflitos entre registros devem ser preservados e sinalizados, "
             "nunca eliminados silenciosamente"
         )
+
+
+def validate_group_v_hypothesis_quality(record: dict[str, Any]) -> None:
+    """Contrato fail-closed para os invariantes do Grupo V (HCADG-I29..I35)."""
+    raise NotImplementedError("validate_group_v_hypothesis_quality será implementado no commit 2")
 
 
 def validate_group_ix_epistemic_boundaries(record: dict[str, Any]) -> None:
