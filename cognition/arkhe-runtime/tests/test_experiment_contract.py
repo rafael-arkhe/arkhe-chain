@@ -8,6 +8,7 @@ import json
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import pytest
 from arkhe_runtime.eval_harness import (
@@ -65,6 +66,7 @@ from arkhe_runtime.experiment_contract import (
     invalidate_on_dependency_change,
     measure_bpe_tokenizer_fertility,
     measurement_from_eval_receipt,
+    sha256_jcs_canonical,
     sign_cognitive_prereg_contract,
     sign_measurement,
     transition_task_state,
@@ -3220,9 +3222,9 @@ def test_distributed_training_spec_fail_closed_topology_tp_vram_pipeline_and_jcs
     vram_fsdp_full = estimate_distributed_vram_gb(
         70_000_000_000, replace(ddp_70b, sharding_strategy=ShardingStrategy.FSDP_FULL_SHARD)
     )
-    assert vram_ddp > vram_z1 > vram_z2 == pytest.approx(vram_fsdp_grad) > vram_z3 == pytest.approx(
-        vram_fsdp_full
-    )
+    assert vram_ddp > vram_z1 > vram_z2 > vram_z3
+    assert vram_z2 == pytest.approx(vram_fsdp_grad)
+    assert vram_z3 == pytest.approx(vram_fsdp_full)
 
     # Migrar 70B para FSDP_FULL_SHARD (dp=16) ou ZeRO-2 + TP/PP (1F1B) cabe em 80GB e passa
     fsdp_70b = replace(ddp_70b, sharding_strategy=ShardingStrategy.FSDP_FULL_SHARD)
@@ -3395,12 +3397,7 @@ def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_shardi
     assert exc_indiv.value.reason == "batch_size_not_divisible_by_world_size"
 
     # 3. Equivalência numérica determinística: gradient_accumulation_steps=4 vs batch equivalente
-    try:
-        import torch  # type: ignore[import-not-found]
-
-        has_torch = True
-    except ImportError:
-        has_torch = False
+    has_torch = importlib.util.find_spec("torch") is not None
 
     if has_torch:
         full_batches = list(
@@ -3558,7 +3555,7 @@ def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_shardi
 
     class _NpOpt:
         def __init__(self, params: tuple[_NpParam, ...], lr: float, **_: Any) -> None:
-            self.param_groups = [{"params": list(params), "lr": float(lr)}]
+            self.param_groups: list[dict[str, Any]] = [{"params": list(params), "lr": float(lr)}]
 
         def zero_grad(self, *, set_to_none: bool = True) -> None:
             for g in self.param_groups:
@@ -3591,7 +3588,9 @@ def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_shardi
             class utils:
                 @staticmethod
                 def clip_grad_norm_(params: list[_NpParam], max_norm: float) -> float:
-                    total_sq = sum(float(np.sum(p.grad * p.grad)) for p in params if p.grad is not None)
+                    total_sq = sum(
+                        float(np.sum(p.grad * p.grad)) for p in params if p.grad is not None
+                    )
                     norm = float(np.sqrt(total_sq))
                     if norm > max_norm > 0.0:
                         scale = max_norm / (norm + 1e-12)
@@ -3721,7 +3720,9 @@ def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_shardi
     )
     assert summary_accum.gradient_accumulation_steps == 4
     assert summary_full.lr_history == summary_accum.lr_history
-    assert summary_full.loss_history == pytest.approx(summary_accum.loss_history, rel=1e-6, abs=1e-6)
+    assert summary_full.loss_history == pytest.approx(
+        summary_accum.loss_history, rel=1e-6, abs=1e-6
+    )
     assert summary_full.z_loss_history == pytest.approx(
         summary_accum.z_loss_history, rel=1e-6, abs=1e-7
     )

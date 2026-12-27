@@ -938,23 +938,23 @@ class DistributedTrainingSpec:
                 f"max_pipeline_bubble_ratio deve ser < 1.0: {self.max_pipeline_bubble_ratio!r}.",
                 reason="invalid_max_pipeline_bubble_ratio",
             )
-        n_heads = (
-            None if self.n_heads is None else _require_positive_int(self.n_heads, "n_heads")
-        )
+        n_heads = None if self.n_heads is None else _require_positive_int(self.n_heads, "n_heads")
         n_kv_heads = (
             None
             if self.n_kv_heads is None
             else _require_positive_int(self.n_kv_heads, "n_kv_heads")
         )
-        if isinstance(self.base_seed, bool) or not isinstance(self.base_seed, int) or self.base_seed < 0:
+        if (
+            isinstance(self.base_seed, bool)
+            or not isinstance(self.base_seed, int)
+            or self.base_seed < 0
+        ):
             raise PretrainingArchContractError(
                 f"Campo 'base_seed' deve ser inteiro não negativo: {self.base_seed!r}.",
                 reason="invalid_base_seed",
             )
         rank_seed_stride = _require_positive_int(self.rank_seed_stride, "rank_seed_stride")
-        deterministic = _require_bool(
-            self.deterministic_rank_seeding, "deterministic_rank_seeding"
-        )
+        deterministic = _require_bool(self.deterministic_rank_seeding, "deterministic_rank_seeding")
         return {
             "base_seed": int(self.base_seed),
             "deterministic_rank_seeding": deterministic,
@@ -1226,7 +1226,11 @@ def _validate_numeric_precision(precision: NumericPrecisionSpec) -> None:
 
 def compute_pipeline_bubble_ratio(pp_degree: int, num_microbatches: int) -> float:
     """Calcula a razão analítica de pipeline bubble `(pp - 1) / (m + pp - 1)`."""
-    raise NotImplementedError("compute_pipeline_bubble_ratio será implementado no Commit 2.")
+    pp = _require_positive_int(pp_degree, "pp_degree")
+    microbatches = _require_positive_int(num_microbatches, "num_microbatches")
+    if pp == 1:
+        return 0.0
+    return float(pp - 1) / float(microbatches + pp - 1)
 
 
 def estimate_distributed_vram_gb(
@@ -1236,7 +1240,45 @@ def estimate_distributed_vram_gb(
     compute_dtype: str = "BF16",
 ) -> float:
     """Estima o orçamento analítico de VRAM por GPU (GiB) segundo a estratégia de sharding."""
-    raise NotImplementedError("estimate_distributed_vram_gb será implementado no Commit 2.")
+    params = _require_positive_int(total_params, "total_params")
+    if not isinstance(dist, DistributedTrainingSpec):
+        raise PretrainingArchContractError(
+            "dist deve ser uma instância válida de DistributedTrainingSpec.",
+            reason=REASON_DIST_INVALID_SPEC,
+        )
+    dist_dict = dist.to_canonical_dict()
+    dtype = _require_non_empty_str(compute_dtype, "compute_dtype")
+    if dtype not in ALLOWED_COMPUTE_DTYPES:
+        raise PretrainingArchContractError(
+            f"compute_dtype deve estar em {sorted(ALLOWED_COMPUTE_DTYPES)}; recebido {dtype!r}.",
+            reason="invalid_compute_dtype",
+        )
+
+    param_bytes = 2.0 if dtype == "BF16" else 1.0
+    grad_bytes = 2.0
+    optimizer_bytes = 12.0  # FP32 master weights (4B) + estados de otimizador m/v (8B)
+
+    model_parallel = float(dist_dict["tp_degree"] * dist_dict["pp_degree"])
+    dp = float(dist_dict["dp_degree"])
+    params_per_mp_shard = float(params) / model_parallel
+
+    strategy = ShardingStrategy(dist_dict["sharding_strategy"])
+    if strategy is ShardingStrategy.DDP:
+        bytes_per_param = param_bytes + grad_bytes + optimizer_bytes
+    elif strategy is ShardingStrategy.ZERO_1:
+        bytes_per_param = param_bytes + grad_bytes + (optimizer_bytes / dp)
+    elif strategy in (ShardingStrategy.ZERO_2, ShardingStrategy.FSDP_SHARD_GRAD_OP):
+        bytes_per_param = param_bytes + ((grad_bytes + optimizer_bytes) / dp)
+    elif strategy in (ShardingStrategy.ZERO_3, ShardingStrategy.FSDP_FULL_SHARD):
+        bytes_per_param = (param_bytes + grad_bytes + optimizer_bytes) / dp
+    else:
+        raise PretrainingArchContractError(
+            f"sharding_strategy não suportada: {strategy!r}.",
+            reason="invalid_sharding_strategy",
+        )
+
+    bytes_per_gpu = params_per_mp_shard * bytes_per_param
+    return bytes_per_gpu / float(1024**3)
 
 
 def derive_rank_seed(
@@ -1247,7 +1289,19 @@ def derive_rank_seed(
     stride: int = DEFAULT_RANK_SEED_STRIDE,
 ) -> int:
     """Deriva semente determinística e única por `rank` dentro de `world_size`."""
-    raise NotImplementedError("derive_rank_seed será implementado no Commit 2.")
+    if isinstance(base_seed, bool) or not isinstance(base_seed, int) or base_seed < 0:
+        raise PretrainingArchContractError(
+            f"Campo 'base_seed' deve ser inteiro não negativo: {base_seed!r}.",
+            reason="invalid_base_seed",
+        )
+    ws = _require_positive_int(world_size, "world_size")
+    step_stride = _require_positive_int(stride, "rank_seed_stride")
+    if isinstance(rank, bool) or not isinstance(rank, int) or not (0 <= rank < ws):
+        raise PretrainingArchContractError(
+            f"rank ({rank!r}) deve estar no intervalo [0, {ws - 1}].",
+            reason="invalid_rank",
+        )
+    return int(base_seed + rank * step_stride)
 
 
 def _validate_distributed_training(
@@ -1256,7 +1310,107 @@ def _validate_distributed_training(
     dist: DistributedTrainingSpec,
 ) -> None:
     """Valida em modo fail-closed a especificação de treinamento distribuído."""
-    dist.to_canonical_dict()
+    arch_dict = arch.to_canonical_dict()
+    prec_dict = precision.to_canonical_dict()
+    dist_dict = dist.to_canonical_dict()
+
+    world_size = int(dist_dict["world_size"])
+    dp_degree = int(dist_dict["dp_degree"])
+    tp_degree = int(dist_dict["tp_degree"])
+    pp_degree = int(dist_dict["pp_degree"])
+
+    if dp_degree * tp_degree * pp_degree != world_size:
+        raise PretrainingArchContractError(
+            f"Topologia distribuída inválida: dp_degree ({dp_degree}) * tp_degree ({tp_degree}) * "
+            f"pp_degree ({pp_degree}) != world_size ({world_size}).",
+            reason=REASON_DIST_TOPOLOGY_MISMATCH,
+        )
+
+    n_heads = dist_dict["n_heads"]
+    n_kv_heads = dist_dict["n_kv_heads"]
+    if n_heads is not None and n_kv_heads is not None and n_heads % n_kv_heads != 0:
+        raise PretrainingArchContractError(
+            f"n_heads ({n_heads}) deve ser múltiplo de n_kv_heads ({n_kv_heads}) para GQA.",
+            reason=REASON_DIST_INVALID_GQA_RATIO,
+        )
+
+    if tp_degree > 1:
+        if n_heads is None or n_kv_heads is None:
+            raise PretrainingArchContractError(
+                f"Tensor parallelism (tp_degree={tp_degree}) exige declaração explícita de "
+                "n_heads e n_kv_heads.",
+                reason=REASON_DIST_TP_MISSING_HEADS,
+            )
+        if n_heads % tp_degree != 0:
+            raise PretrainingArchContractError(
+                f"n_heads ({n_heads}) deve ser divisível por tp_degree ({tp_degree}).",
+                reason=REASON_DIST_TP_HEADS_NOT_DIVISIBLE,
+            )
+        if n_kv_heads % tp_degree != 0:
+            raise PretrainingArchContractError(
+                f"n_kv_heads ({n_kv_heads}) deve ser divisível por tp_degree ({tp_degree}).",
+                reason=REASON_DIST_TP_KV_HEADS_NOT_DIVISIBLE,
+            )
+
+    schedule = PipelineSchedule(dist_dict["pipeline_schedule"])
+    num_microbatches = int(dist_dict["num_microbatches"])
+    max_bubble = float(dist_dict["max_pipeline_bubble_ratio"])
+
+    if pp_degree == 1 and schedule is not PipelineSchedule.NONE:
+        raise PretrainingArchContractError(
+            f"pipeline_schedule='{schedule.value}' não pode ser declarado com pp_degree=1.",
+            reason=REASON_DIST_PIPELINE_SCHEDULE_WITHOUT_PP,
+        )
+    if pp_degree > 1:
+        if schedule is PipelineSchedule.NONE:
+            raise PretrainingArchContractError(
+                f"Pipeline parallelism (pp_degree={pp_degree}) exige pipeline_schedule em "
+                f"('{PipelineSchedule.ONE_F_ONE_B.value}', '{PipelineSchedule.INTERLEAVED_1F1B.value}'); "
+                "recebido 'none'.",
+                reason=REASON_DIST_PP_REQUIRES_SCHEDULE,
+            )
+        bubble_ratio = compute_pipeline_bubble_ratio(pp_degree, num_microbatches)
+        if bubble_ratio > max_bubble:
+            raise PretrainingArchContractError(
+                f"Pipeline bubble ({bubble_ratio:.4f}) excede max_pipeline_bubble_ratio "
+                f"({max_bubble:.4f}) para pp_degree={pp_degree} e num_microbatches={num_microbatches}.",
+                reason=REASON_DIST_PIPELINE_BUBBLE_EXCEEDED,
+            )
+
+    if not dist_dict["deterministic_rank_seeding"]:
+        raise PretrainingArchContractError(
+            "Treinamento distribuído exige deterministic_rank_seeding=True para "
+            "reprodutibilidade auditável por rank.",
+            reason=REASON_DIST_NON_DETERMINISTIC_RANK_SEED,
+        )
+    # Garante que a derivação de seed por rank é válida nos extremos do world_size
+    derive_rank_seed(
+        int(dist_dict["base_seed"]),
+        0,
+        world_size=world_size,
+        stride=int(dist_dict["rank_seed_stride"]),
+    )
+    derive_rank_seed(
+        int(dist_dict["base_seed"]),
+        world_size - 1,
+        world_size=world_size,
+        stride=int(dist_dict["rank_seed_stride"]),
+    )
+
+    estimated_vram_gb = estimate_distributed_vram_gb(
+        int(arch_dict["total_params"]),
+        dist,
+        compute_dtype=prec_dict["compute_dtype"],
+    )
+    vram_limit_gb = float(dist_dict["vram_per_gpu_gb"])
+    if estimated_vram_gb > vram_limit_gb:
+        raise PretrainingArchContractError(
+            f"Orçamento analítico de VRAM por GPU excedido: estratégia "
+            f"'{dist_dict['sharding_strategy']}' (dp={dp_degree}, tp={tp_degree}, pp={pp_degree}) "
+            f"requer ~{estimated_vram_gb:.2f} GiB/GPU > vram_per_gpu_gb ({vram_limit_gb:.2f} GiB) "
+            f"para {arch_dict['total_params']} parâmetros. Use FSDP/ZeRO-2/ZeRO-3 ou TP/PP.",
+            reason=REASON_DIST_VRAM_BUDGET_EXCEEDED,
+        )
 
 
 def validate_arch_optimizer_contract(
