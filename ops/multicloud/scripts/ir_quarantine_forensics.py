@@ -74,6 +74,8 @@ MANDATORY_L5_CATEGORIES: frozenset[str] = frozenset(
         "l10-quarantine",
     }
 )
+VALID_TRIPWIRE_IDS: frozenset[str] = frozenset({"TW1", "TW2", "TW3", "TW4", "TW5"})
+MANDATORY_L5_TRIPWIRES: frozenset[str] = frozenset({"TW4", "TW5"})
 L5_TRACE_LEVEL_INVALID_CODE = "L5_TRACE_LEVEL_INVALID"
 L5_AUDIT_ANCHOR_MISSING_CODE = "L5_AUDIT_ANCHOR_MISSING"
 V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
@@ -193,9 +195,14 @@ def _resolve_effective_severity_level(
     alertname: str,
     severity: str,
     category: str,
+    tripwire: str = "",
 ) -> str:
     """Resolve o nível SEV efetivo com piso imutável SEV-1 para alertas TRACE L5 obrigatórios."""
-    if alertname in MANDATORY_L5_ALERTNAMES or category in MANDATORY_L5_CATEGORIES:
+    if (
+        alertname in MANDATORY_L5_ALERTNAMES
+        or category in MANDATORY_L5_CATEGORIES
+        or tripwire.strip().upper() in MANDATORY_L5_TRIPWIRES
+    ):
         return "SEV-1"
     return SEVERITY_TO_SEV_LEVEL.get(severity.strip().lower(), "SEV-1")
 
@@ -270,6 +277,7 @@ class AlertContext:
     instance: str = ""
     decision: str = ""
     tenant_id: str = ""
+    tripwire: str = ""
     firing_alerts_count: int = 1
     resolved_alerts_ignored: int = 0
     suppressed_alerts_count: int = 0
@@ -278,7 +286,11 @@ class AlertContext:
     @property
     def requires_l5(self) -> bool:
         """Indica se o alerta exige contenção obrigatória TRACE L5."""
-        return self.category in MANDATORY_L5_CATEGORIES or self.alertname in MANDATORY_L5_ALERTNAMES
+        return (
+            self.category in MANDATORY_L5_CATEGORIES
+            or self.alertname in MANDATORY_L5_ALERTNAMES
+            or self.tripwire.strip().upper() in MANDATORY_L5_TRIPWIRES
+        )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -297,6 +309,8 @@ class AlertContext:
         }
         if self.decision:
             payload["decision"] = self.decision
+        if self.tripwire:
+            payload["tripwire"] = self.tripwire
         return payload
 
 
@@ -700,9 +714,12 @@ def _requires_l5_alert_meta(alert_meta: dict[str, Any] | None) -> bool:
     """Indica se o alerta exige contenção obrigatória TRACE L5 e integridade V1/H5."""
     if not isinstance(alert_meta, dict):
         return False
+    raw_tripwire = alert_meta.get("tripwire")
+    normalized_tripwire = raw_tripwire.strip().upper() if isinstance(raw_tripwire, str) else ""
     return (
         alert_meta.get("category") in MANDATORY_L5_CATEGORIES
         or alert_meta.get("alertname") in MANDATORY_L5_ALERTNAMES
+        or normalized_tripwire in MANDATORY_L5_TRIPWIRES
     )
 
 
@@ -1387,6 +1404,23 @@ def _validate_alert_meta_dict(
             )
             return None
 
+    raw_tripwire = alert_obj.get("tripwire")
+    if raw_tripwire is not None and (
+        not isinstance(raw_tripwire, str)
+        or (raw_tripwire.strip() and raw_tripwire.strip().upper() not in VALID_TRIPWIRE_IDS)
+    ):
+        findings.append(
+            VerificationFinding(
+                code=INCIDENT_METADATA_ALERT_MISSING_CODE,
+                path=rel,
+                message=(
+                    f"Campo '{field_label}.tripwire' inválido em incident-metadata.json: "
+                    f"{raw_tripwire!r} (esperado um de {sorted(VALID_TRIPWIRE_IDS)})."
+                ),
+            )
+        )
+        return None
+
     return alert_obj
 
 
@@ -1527,10 +1561,15 @@ def _expected_playbook_ceiling_for_alerts(
         meta_alertname = str(item.get("alertname", "")).strip()
         meta_severity = str(item.get("severity", "")).strip().lower()
         meta_category = str(item.get("category", "")).strip()
+        raw_meta_tripwire = item.get("tripwire")
+        meta_tripwire = (
+            raw_meta_tripwire.strip().upper() if isinstance(raw_meta_tripwire, str) else ""
+        )
         expected_sev = _resolve_effective_severity_level(
             alertname=meta_alertname,
             severity=meta_severity,
             category=meta_category,
+            tripwire=meta_tripwire,
         )
         recorded_sev = str(item.get("severity_level", "")).strip().upper()
         if _requires_l5_alert_meta(item):
@@ -1542,7 +1581,8 @@ def _expected_playbook_ceiling_for_alerts(
                         path="incident-metadata.json",
                         message=(
                             f"Alerta obrigatório TRACE L5 ({item.get('alertname')!r}, "
-                            f"category={item.get('category')!r}) viola piso SEV-1 "
+                            f"category={item.get('category')!r}, "
+                            f"tripwire={item.get('tripwire')!r}) viola piso SEV-1 "
                             f"(severity_level={item.get('severity_level')!r})."
                         ),
                     )
@@ -2090,11 +2130,28 @@ def _parse_single_alert(
             "Payload de alerta deve conter 'alertname', 'severity' e 'category' não vazios."
         )
 
+    raw_tripwire = labels.get("tripwire")
+    if raw_tripwire is None:
+        tripwire = ""
+    elif not isinstance(raw_tripwire, str):
+        raise ValueError(
+            f"Campo 'tripwire' inválido: {raw_tripwire!r} "
+            f"(esperado um de {sorted(VALID_TRIPWIRE_IDS)})."
+        )
+    else:
+        tripwire = raw_tripwire.strip().upper()
+        if tripwire and tripwire not in VALID_TRIPWIRE_IDS:
+            raise ValueError(
+                f"Campo 'tripwire' inválido: {raw_tripwire!r} "
+                f"(esperado um de {sorted(VALID_TRIPWIRE_IDS)})."
+            )
+
     starts_at_dt = parse_utc_timestamp(str(starts_at_raw or ""))
     sev_level = _resolve_effective_severity_level(
         alertname=alertname,
         severity=severity,
         category=category,
+        tripwire=tripwire,
     )
 
     raw_ns = str(labels.get("k8s_ns_name", "")).strip()
@@ -2157,6 +2214,7 @@ def _parse_single_alert(
         instance=instance,
         decision=decision,
         tenant_id=tenant_id,
+        tripwire=tripwire,
     )
 
 
@@ -2329,7 +2387,11 @@ def _execute_kubernetes_containment(
 
 def _requires_l5_containment(alert: AlertContext) -> bool:
     """Indica se o alerta exige contenção obrigatória TRACE L5 e integridade V1/H5."""
-    return alert.category in MANDATORY_L5_CATEGORIES or alert.alertname in MANDATORY_L5_ALERTNAMES
+    return (
+        alert.category in MANDATORY_L5_CATEGORIES
+        or alert.alertname in MANDATORY_L5_ALERTNAMES
+        or alert.tripwire.strip().upper() in MANDATORY_L5_TRIPWIRES
+    )
 
 
 def _runtime_trace_level(alert: AlertContext) -> str:
@@ -2852,6 +2914,8 @@ def _build_target_containment_plan(
         "runtime_halt": runtime_halt,
         "tenant_containment": tenant_containment,
     }
+    if alert.tripwire:
+        entry["tripwire"] = alert.tripwire
     if _requires_l5_containment(alert) or (not is_tenant_scope and mode == "runtime"):
         entry["trace_level"] = _runtime_trace_level(alert)
         entry["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1

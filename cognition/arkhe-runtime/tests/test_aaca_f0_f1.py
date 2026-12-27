@@ -29,6 +29,7 @@ from arkhe_runtime.aaca import (
     InvariantType,
     ReconciliationRecord,
     RejectionCode,
+    _canonical_json_bytes,
     admit_algorithm_to_runtime,
     build_a3_algorithm_card,
     derive_epistemic_state,
@@ -768,7 +769,6 @@ def test_aaca_digests_enforce_f01_b27_nfc_jcs_and_reject_nan() -> None:
         AACA_RECONCILIATION_DOMAIN,
         GateDecision,
         SignedFinalityReceipt,
-        _canonical_json_bytes,
     )
     from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 
@@ -870,3 +870,14 @@ def test_aaca_digests_enforce_f01_b27_nfc_jcs_and_reject_nan() -> None:
     key_nfd = unicodedata.normalize("NFD", "ação")
     with pytest.raises(ExperimentContractError):
         _canonical_json_bytes({key_nfc: 1, key_nfd: 2})
+
+
+def test_aaca_canonical_bytes_rejects_nan_and_infinity() -> None:
+    """Fail-closed: _canonical_json_bytes rejeita NaN, +Infinity e -Infinity em formato JCS UTF-8 NFC."""
+    assert _canonical_json_bytes({"b": "café", "a": 1.5}) == '{"a":1.5,"b":"café"}'.encode()
+
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            _canonical_json_bytes({"metric": bad_value})
+        with pytest.raises(ValueError):
+            _canonical_json_bytes({"nested": {"values": [0.5, bad_value]}})

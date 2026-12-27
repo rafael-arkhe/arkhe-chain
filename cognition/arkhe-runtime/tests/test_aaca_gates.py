@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import random
 
+import pytest
 from arkhe_runtime.ag1_ag3_ag4_gates import (
     AacaGateStatus,
     AdversarialTestSpec,
@@ -38,6 +39,7 @@ from arkhe_runtime.ag1_ag3_ag4_gates import (
     LassoSupportInput,
     LinearLeverageInput,
     RidgeScaleInput,
+    _compute_decision_proof_hash,
     is_d_separated,
 )
 
@@ -670,12 +672,10 @@ def test_ag1_ag3_ag4_proof_hash_enforces_f01_b27_and_rejects_non_json_objects() 
     import json
     import unicodedata
 
-    import pytest
     from arkhe_runtime.ag1_ag3_ag4_gates import (
         _AACA_PROOF_DOMAIN,
         AACA_CANONICALIZATION_PROFILE,
         AACA_SCHEMA_VERSION,
-        _compute_decision_proof_hash,
     )
     from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 
@@ -798,3 +798,35 @@ def test_ag1_ag3_ag4_proof_hash_enforces_f01_b27_and_rejects_non_json_objects() 
             card_artifact_hash=card_hash,
             diagnostics={key_nfc: 1, key_nfd: 2},
         )
+
+
+def test_ag1_ag3_ag4_proof_hash_rejects_non_json_objects() -> None:
+    """Fail-closed: _compute_decision_proof_hash rejeita objetos não-JSON nativos sem coerção via default=str."""
+    from arkhe_runtime.experiment_contract import ExperimentContractError
+
+    class _OpaqueDiagnostic:
+        def __str__(self) -> str:
+            return "coerced-opaque-value"
+
+    valid_hash = _compute_decision_proof_hash(
+        gate_id=GateId.A_G1,
+        algorithm_id=AlgorithmId.A1,
+        admitted=True,
+        status=AacaGateStatus.ADMITTED,
+        epistemic_state=EpistemicState.EMPIRICALLY_VALIDATED,
+        card_artifact_hash="a" * 64,
+        diagnostics={"max_leverage": 0.25, "indices": [0, 1]},
+    )
+    assert len(valid_hash) == 64
+
+    for non_json_value in (object(), {"x", "y"}, _OpaqueDiagnostic()):
+        with pytest.raises(ExperimentContractError):
+            _compute_decision_proof_hash(
+                gate_id=GateId.A_G1,
+                algorithm_id=AlgorithmId.A1,
+                admitted=True,
+                status=AacaGateStatus.ADMITTED,
+                epistemic_state=EpistemicState.EMPIRICALLY_VALIDATED,
+                card_artifact_hash="a" * 64,
+                diagnostics={"opaque": non_json_value},
+            )
