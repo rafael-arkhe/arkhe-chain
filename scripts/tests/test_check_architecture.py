@@ -22,6 +22,7 @@ from check_architecture import (  # noqa: E402
     REQUIRED_SLO_SERVICES,
     RUST_CRATE_ROOTS,
     SLO_BUDGETS_REL_PATH,
+    _parse_yaml_scalar,
     check_adr_catalog,
     check_adr_template_geopolitical_power_section,
     check_connector_blueprints,
@@ -35,6 +36,7 @@ from check_architecture import (  # noqa: E402
     validate_slo_budgets_parity,
 )
 from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
+from strict_io import StrictInvalidUtf8Error, strict_json_loads  # noqa: E402
 
 
 def _valid_madr_body(
@@ -843,6 +845,25 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 msg=f"esvaziamento de '{heading}' deve falhar fechado, obtido: {empty_errors}",
             )
 
+    def test_parse_yaml_scalar_rejects_escaped_surrogate(self):
+        """_parse_yaml_scalar e strict_json_loads devem rejeitar surrogates UTF-16 escapados isolados (fail-closed)."""
+        for raw_surrogate in ('"\\ud800"', '"\\udc00"'):
+            with self.assertRaises(ValueError):
+                _parse_yaml_scalar(raw_surrogate)
+            with self.assertRaises(StrictInvalidUtf8Error):
+                strict_json_loads(raw_surrogate, source="<test-surrogate>")
+
+        for nested_payload in (
+            '{"\\ud800": "chave"}',
+            '{"a": [{"b": "\\udc00"}]}',
+        ):
+            with self.assertRaises(StrictInvalidUtf8Error):
+                strict_json_loads(nested_payload, source="<test-nested-surrogate>")
+
+        # Par surrogate UTF-16 válido deve continuar sendo decodificado normalmente.
+        self.assertEqual(_parse_yaml_scalar('"\\ud83d\\ude00"'), "😀")
+        self.assertEqual(strict_json_loads('"\\ud83d\\ude00"', source="<test-pair>"), "😀")
+
 
 class WorkspaceArchitectureRegistrationTests(unittest.TestCase):
     def test_fuzz_workspace_member_registered_in_architecture_json(self):
@@ -1457,6 +1478,12 @@ def test_adr_template_has_epistemic_sections():
     AdrCatalogCheckTests(
         "test_adr_template_has_epistemic_sections"
     ).test_adr_template_has_epistemic_sections()
+
+
+def test_parse_yaml_scalar_rejects_escaped_surrogate():
+    AdrCatalogCheckTests(
+        "test_parse_yaml_scalar_rejects_escaped_surrogate"
+    ).test_parse_yaml_scalar_rejects_escaped_surrogate()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():
