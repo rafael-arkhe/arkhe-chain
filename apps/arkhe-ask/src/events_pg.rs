@@ -2202,6 +2202,136 @@ impl PgProofJournal {
     }
 }
 
+/// Consulta SQL em lote para garantir a existência dos cursores de partições em `ask_kafka_cursors` via `UNNEST`.
+pub const ENSURE_TOPIC_CURSORS_BATCH_SQL: &str =
+    "INSERT INTO ask_kafka_cursors(topic, partition, next_offset) \
+     SELECT $1, p, 0 \
+     FROM UNNEST($2::int4[]) AS p \
+     ON CONFLICT (topic, partition) DO NOTHING";
+
+/// Consulta SQL em lote para ler os cursores duráveis das partições solicitadas em `ask_kafka_cursors`.
+pub const FETCH_TOPIC_CURSORS_BATCH_SQL: &str = "SELECT partition, next_offset \
+     FROM ask_kafka_cursors \
+     WHERE topic = $1 AND partition = ANY($2::int4[])";
+
+/// Contrato de execução SQL para inicialização e leitura em lote de cursores Kafka em `ask_kafka_cursors`.
+#[async_trait]
+pub trait TopicCursorBatchSqlExecutor: Send {
+    async fn execute_ensure_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<(), String>;
+
+    async fn execute_fetch_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<Vec<(i32, i64)>, String>;
+}
+
+struct PgTxTopicCursorBatchExecutor<'a>(&'a mut sqlx::PgConnection);
+
+#[async_trait]
+impl TopicCursorBatchSqlExecutor for PgTxTopicCursorBatchExecutor<'_> {
+    async fn execute_ensure_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<(), String> {
+        sqlx::query(sql)
+            .bind(topic)
+            .bind(partitions)
+            .execute(&mut *self.0)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn execute_fetch_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<Vec<(i32, i64)>, String> {
+        sqlx::query_as(sql)
+            .bind(topic)
+            .bind(partitions)
+            .fetch_all(&mut *self.0)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl PgProofJournal {
+    /// Inicializa (se ausentes) e lê em lote os cursores de `partitions` para `topic`
+    /// usando um executor SQL injetável, falhando fechado se alguma partição solicitada
+    /// estiver ausente ou possuir offset negativo.
+    pub async fn ensure_and_fetch_topic_cursors_with_executor(
+        executor: &mut dyn TopicCursorBatchSqlExecutor,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<HashMap<i32, i64>, String> {
+        if partitions.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if let Some(&invalid_partition) = partitions.iter().find(|&&p| p < 0) {
+            return Err(format!(
+                "partição Kafka inválida (negativa) em ask_kafka_cursors para tópico '{topic}': {invalid_partition}"
+            ));
+        }
+
+        executor
+            .execute_ensure_topic_cursors_batch(ENSURE_TOPIC_CURSORS_BATCH_SQL, topic, partitions)
+            .await?;
+        let rows = executor
+            .execute_fetch_topic_cursors_batch(FETCH_TOPIC_CURSORS_BATCH_SQL, topic, partitions)
+            .await?;
+
+        let mut cursors = HashMap::with_capacity(rows.len());
+        for (partition_id, next_offset) in rows {
+            if next_offset < 0 {
+                return Err(format!(
+                    "offset negativo ({next_offset}) em ask_kafka_cursors para tópico '{topic}' partição {partition_id}"
+                ));
+            }
+            cursors.insert(partition_id, next_offset);
+        }
+
+        for &partition_id in partitions {
+            if !cursors.contains_key(&partition_id) {
+                return Err(format!(
+                    "cursor ausente em ask_kafka_cursors para tópico '{topic}' partição {partition_id}"
+                ));
+            }
+        }
+
+        Ok(cursors)
+    }
+
+    /// Garante a existência e lê os cursores duráveis de todas as `partitions` de `topic`
+    /// em uma única transação `ask_kafka_cursors` baseada em `UNNEST`.
+    pub async fn ensure_and_fetch_topic_cursors(
+        &self,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<HashMap<i32, i64>, String> {
+        if partitions.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut tx = self.pool.begin_system().await?;
+        let mut executor = PgTxTopicCursorBatchExecutor(tx.conn());
+        let cursors =
+            Self::ensure_and_fetch_topic_cursors_with_executor(&mut executor, topic, partitions)
+                .await?;
+        tx.commit().await?;
+        Ok(cursors)
+    }
+}
+
 #[async_trait]
 impl crate::custody::CustodyReceiptStore for PgProofJournal {
     async fn get_receipt(
