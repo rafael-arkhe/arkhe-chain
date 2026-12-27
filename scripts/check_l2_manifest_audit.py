@@ -6,6 +6,18 @@ Define a interface canônica de manifestos de modelos L2 (classes de expressivid
 permutação e registros de benchmark negativo), preservando `ModelRegistry` passivo
 em runtime.
 
+Contrato semântico fail-closed (`ARCH-G1..G2`, alinhado a `independent_assurance.py` e
+`arch_expressivity_bench.py`):
+- `HYBRID_EXPLICIT_STATE` é bidirecional com estado externo: exige `uses_external_tools=true`
+  ou `uses_external_memory=true` (e vice-versa), sob pena de `ERR_HYBRID_CLASS_REQUIRED`.
+- `NC1` não pode declarar `claims_solves=false` nem `verdict='OUT_OF_CLASS'` em
+  `permutation_composition`, sob pena de `ERR_PERMUTATION_VERDICT_MISMATCH`.
+- Cada entrada em `negative_benchmarks` exige falha empírica observada
+  (`0.0 <= measured_accuracy < 1.0`), sob pena de `ERR_NEGATIVE_BENCHMARK_INVALID`.
+- Identificadores `case_id` (em `permutation_composition.cases`) e `benchmark_id`
+  (em `negative_benchmarks`) devem ser únicos, sob pena de
+  `ERR_PERMUTATION_BENCHMARK_INVALID` e `ERR_NEGATIVE_BENCHMARK_INVALID`.
+
 Usa apenas a biblioteca padrão do Python 3.10+.
 """
 
