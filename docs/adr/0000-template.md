@@ -26,6 +26,20 @@ Declare de forma clara, normativa e verificável a decisão adotada, especifican
 - **Alternativa A:** motivo técnico, operacional ou de segurança pelo qual foi descartada.
 - **Alternativa B:** motivo pelo qual não atende aos invariantes do sistema.
 
+## Premissas & Incertezas
+
+- **Premissas verificadas:** fatos comprovados por evidência, medição ou prova formal que sustentam esta decisão.
+- **Hipóteses não validadas e lacunas epistêmicas:** suposições ainda abertas, dependências externas incertas e limites de observabilidade conhecidos.
+
+## Tensões / Paradoxos Aceitos
+
+- **Trade-off estrutural:** registre tensões irreconciliáveis conscientemente aceitas (por exemplo, latência versus verificabilidade, isolamento fail-closed versus conveniência operacional) e explique por que o equilíbrio escolhido é preferível neste estágio.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Evidência falsificadora:** condição empírica, resultado de benchmark, violação de invariante ou incidente que refuta as premissas desta decisão.
+- **Gatilho objetivo de revisão:** métrica mensurável, limite de SLO, evento de segurança ou marco temporal que obriga a reavaliar ou substituir este ADR.
+
 ## Consequências
 
 - **Positivas:** ganhos concretos em segurança, manutenibilidade, desempenho ou auditabilidade.

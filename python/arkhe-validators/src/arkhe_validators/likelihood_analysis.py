@@ -129,7 +129,7 @@ def chi2_pvalue_1dof(ts: float) -> float:
 
 
 def norm_ppf(p: float) -> float:
-    """Quantil da normal padrão (aproximação racional de Peter Acklam), clamps HEP [-8, +8]."""
+    """Quantil da normal padrão (aproximação racional de Acklam + refinamento de Halley), clamps HEP [-8, +8]."""
     if p <= 0.0:
         return -8.0
     if p >= 1.0:
@@ -168,7 +168,7 @@ def norm_ppf(p: float) -> float:
     if p < p_low:
         q = math.sqrt(-2.0 * math.log(p))
         z = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
-            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q) + 1.0
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
         )
     elif p <= p_high:
         q = p - 0.5
@@ -176,14 +176,25 @@ def norm_ppf(p: float) -> float:
         z = (
             (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5])
             * q
-            / ((((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r) + 1.0)
+            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
         )
     else:
         q = math.sqrt(-2.0 * math.log(1.0 - p))
         z = -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
-            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q) + 1.0
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
         )
-    return max(-8.0, min(8.0, z))
+
+    if z <= -8.0:
+        return -8.0
+    if z >= 8.0:
+        return 8.0
+
+    if p <= 0.5:
+        e = 0.5 * math.erfc(-z / math.sqrt(2.0)) - p
+    else:
+        e = (1.0 - p) - 0.5 * math.erfc(z / math.sqrt(2.0))
+    u = e * math.sqrt(2.0 * math.pi) * math.exp(0.5 * z * z)
+    return max(-8.0, min(8.0, z - u / (1.0 + 0.5 * z * u)))
 
 
 def look_elsewhere_toy(events: list[Event], phi_c: float, ts_obs: float, seed: int) -> float:
