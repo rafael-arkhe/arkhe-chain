@@ -22,8 +22,8 @@ pub use actuators::{
 };
 pub use arkhe_ethercat_types::sim_to_real::{
     ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile, PhysicsEngineKind,
-    SceneDescriptor, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend,
-    SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
+    SceneDescriptor, SimClockMode, SimContractError, SimFaultReason, SimJointState,
+    SimPhysicsBackend, SimStepInput, SimStepOutput, MAX_BUS_DELAY_CYCLES, SIM_CONTROL_BUDGET_US,
 };
 #[cfg(feature = "sim-test-only")]
 pub use barrier::SimulatedFsoePlcBridge;
