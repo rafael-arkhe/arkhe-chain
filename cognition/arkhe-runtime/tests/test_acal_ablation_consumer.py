@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from arkhe_runtime.acal_ablation_verdict import (
@@ -40,6 +41,7 @@ from arkhe_runtime.acal_ablation_verdict import (
     SelfModelAcalCandidate,
     _canonical_digest,
     evaluate_ablation_verdict,
+    evaluate_ood_episodes_ablation,
     run_self_model_acal_ablation,
 )
 from arkhe_runtime.agi_def_01_harness import (
@@ -343,3 +345,75 @@ def test_acal_ablation_digest_enforces_utf8_nfc_jcs_and_rejects_nan() -> None:
     with pytest.raises(ExperimentContractError) as exc_type:
         _canonical_digest({"invalido": object()})
     assert exc_type.value.reason == "unsupported_jcs_value_type"
+
+
+def test_acal_ood_ablation_fails_closed_when_lesion_applied_missing_or_non_bool() -> None:
+    """Controle negativo OOD: `lesion_applied` ausente ou não booleano falha fechado como no-op."""
+    seeds = (101, 108, 115, 122, 129, 136)
+
+    def _build_ood_episodes(baseline_metadata_fn) -> list[SimpleNamespace]:
+        episodes: list[SimpleNamespace] = []
+        for idx, seed in enumerate(seeds):
+            episodes.append(
+                SimpleNamespace(
+                    seed=seed,
+                    condition="candidate",
+                    score=0.82 + 0.01 * idx,
+                    state_digest=f"candidate-digest-{seed}",
+                    metadata={"self_report_active": True},
+                )
+            )
+            episodes.append(
+                SimpleNamespace(
+                    seed=seed,
+                    condition="baseline",
+                    score=0.22 + 0.01 * idx,
+                    state_digest=f"baseline-digest-{seed}",
+                    metadata=baseline_metadata_fn(idx),
+                )
+            )
+        return episodes
+
+    # Casos que devem falhar fechado como REJECTED_NOOP_ABLATION / NOOP_ABLATION_FLAG:
+    # 1. Chave ausente em todos os baselines
+    # 2. Chave ausente em apenas um baseline
+    # 3. metadata=None no baseline
+    # 4. Valores truthy não booleanos ("false", "true", 1) e None
+    # 5. False explícito
+    negative_cases = [
+        lambda _idx: {},
+        lambda idx: {"lesion_applied": True} if idx != 2 else {},
+        lambda _idx: None,
+        lambda _idx: {"lesion_applied": "false"},
+        lambda _idx: {"lesion_applied": "true"},
+        lambda _idx: {"lesion_applied": 1},
+        lambda _idx: {"lesion_applied": None},
+        lambda _idx: {"lesion_applied": False},
+    ]
+
+    for make_meta in negative_cases:
+        verdict = evaluate_ood_episodes_ablation(
+            _build_ood_episodes(make_meta),
+            ood_score=0.80,
+            require_external_replication=False,
+            external_replication_verified=True,
+        )
+        assert verdict.verify_fail_closed() is verdict
+        assert verdict.noop_detected is True
+        assert verdict.status is AblationOutcomeStatus.REJECTED_NOOP_ABLATION
+        assert verdict.tau_label is AcalTauLabel.HIPOTESE
+        assert verdict.passed is False
+        assert AblationFailureCode.NOOP_ABLATION_FLAG in verdict.failure_codes
+
+    # Controle positivo: apenas `True` booleano explícito em todos os baselines passa.
+    positive_verdict = evaluate_ood_episodes_ablation(
+        _build_ood_episodes(lambda _idx: {"lesion_applied": True}),
+        ood_score=0.80,
+        require_external_replication=False,
+        external_replication_verified=True,
+    )
+    assert positive_verdict.verify_fail_closed() is positive_verdict
+    assert positive_verdict.noop_detected is False
+    assert AblationFailureCode.NOOP_ABLATION_FLAG not in positive_verdict.failure_codes
+    assert positive_verdict.status is AblationOutcomeStatus.VERIFIED_IN_SCOPE
+    assert positive_verdict.passed is True

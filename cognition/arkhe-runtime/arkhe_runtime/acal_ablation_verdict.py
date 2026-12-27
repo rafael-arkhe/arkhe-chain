@@ -1007,7 +1007,7 @@ def evaluate_ood_episodes_ablation(
         b_ep = by_seed_base[seed]
         c_meta = getattr(c_ep, "metadata", {}) or {}
         b_meta = getattr(b_ep, "metadata", {}) or {}
-        lesion_applied = bool(b_meta.get("lesion_applied", True))
+        lesion_applied = b_meta.get("lesion_applied") is True
         c_report_active = bool(
             c_meta.get("self_report_active", float(c_meta.get("meta_tracking_accuracy", 0.0)) > 0.0)
         )
