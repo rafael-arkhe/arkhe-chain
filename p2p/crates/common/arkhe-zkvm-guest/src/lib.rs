@@ -12,6 +12,11 @@ pub const VALIDATOR_SET_DOMAIN: &str = "ARKHE:OPENCLAW:VALIDATOR_SET:v1";
 pub const BFT_VOTE_DOMAIN: &str = "ARKHE:OPENCLAW:BFT_VOTE:v2";
 pub const QUORUM_CERTIFICATE_DOMAIN: &str = "ARKHE:OPENCLAW:QUORUM_CERTIFICATE:v1";
 pub const AFIR_RECEIPT_DOMAIN: &[u8] = b"ARKHE:AFIR:INFERENCE_CLAIM:v1";
+/// Domínio canônico do payload assinado de um recibo AFiR v2
+/// (paridade estrita com `arkhe_afir::AfirReceipt::compute_signing_payload`).
+pub const AFIR_RECEIPT_V2_DOMAIN: &[u8] = b"AFIR:RECEIPT:v2:";
+/// Versão canônica do protocolo de recibo AFiR verificada no guest zkVM.
+pub const AFIR_RECEIPT_VERSION: u8 = 2;
 pub const TDX_REPORT_DATA_DOMAIN: &[u8] = b"ARKHE:TDX:INFERENCE_CLAIM:v1";
 pub const ZKML_PUBLIC_INPUTS_DOMAIN: &[u8] = b"ARKHE:ZKML:INFERENCE_CLAIM:v1";
 
@@ -740,6 +745,7 @@ pub enum GuestProvenanceRoute {
 
 /// Colateral Intel TDX DCAP estruturado exigido para validação criptográfica em guest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TdxQuoteCollateralInput {
     /// Cadeia de certificados PCK (PEM ou DER) vinculada ao Intel Root CA fixado.
     pub pck_certificate_chain: Vec<u8>,
@@ -765,6 +771,7 @@ pub struct TdxQuoteCollateralInput {
 
 /// Entrada estruturada de verificação ZKML com chave de verificação fixada e compromisso público.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZkmlVerificationInput {
     /// Identificador do sistema de prova (ex.: `"Halo2-KZG"`, `"RISC0-STARK"`).
     pub proof_system: String,
@@ -776,11 +783,41 @@ pub struct ZkmlVerificationInput {
     pub public_inputs_commitment: [u8; 32],
 }
 
+/// Campos estruturados de um recibo AFiR v2 (`arkhe_afir::AfirReceipt`) para verificação
+/// criptográfica determinística da assinatura ML-DSA-65 dentro do guest zkVM.
+///
+/// Contrato de entrada fechado (`#[serde(deny_unknown_fields)]`, alinhamento AACA F0.1):
+/// - `version` deve ser [`AFIR_RECEIPT_VERSION`] (`2`).
+/// - `nonce` não pode ser todo zerado.
+/// - `keccak256(bytes(model_weights_cid))` deve coincidir com
+///   [`InferenceClaimInput::model_weights_cid_hash`] (paridade estrita com
+///   `contracts/p2p/InferenceAttestation.sol:151-153`).
+/// - A assinatura ML-DSA-65 (`signature_or_evidence`) sob contexto FIPS 204
+///   [`AFIR_INFERENCE_FIPS204_CONTEXT`] (`b"arkhe-afir-v2"`) é verificada sobre o payload
+///   canônico `b"AFIR:RECEIPT:v2:"` emitido por `AfirSigner::issue_receipt`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AfirReceiptClaimInput {
+    pub version: u8,
+    pub session_id: String,
+    pub sequence_number: u64,
+    pub timestamp: u64,
+    pub nonce: [u8; 16],
+    pub model_weights_cid: String,
+    pub input_digest: [u8; 32],
+    pub output_digest: [u8; 32],
+}
+
+/// Contrato de entrada fechado (`#[serde(deny_unknown_fields)]`, alinhamento AACA F0.1) para
+/// reivindicações de atestação de inferência verificadas pelo guest zkVM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InferenceClaimInput {
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
     pub inference_root: [u8; 32],
+    /// Resumo canônico **Keccak-256** de `model_weights_cid` (`keccak256(bytes(model_weights_cid))`),
+    /// em paridade estrita com `contracts/p2p/InferenceAttestation.sol:151-153`.
     pub model_weights_cid_hash: [u8; 32],
     pub provenance_route: GuestProvenanceRoute,
     pub proof_digest: [u8; 32],
@@ -788,17 +825,23 @@ pub struct InferenceClaimInput {
     pub prover_pubkey: Vec<u8>,
     pub signature_or_evidence: Vec<u8>,
     #[serde(default)]
+    pub afir_receipt: Option<AfirReceiptClaimInput>,
+    #[serde(default)]
     pub tdx_collateral: Option<TdxQuoteCollateralInput>,
     #[serde(default)]
     pub zkml_input: Option<ZkmlVerificationInput>,
 }
 
+/// Valores públicos ABI-codificados emitidos no journal do guest zkVM para
+/// `contracts/p2p/InferenceAttestation.sol`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferencePublicValues {
     pub header: GuestJournalHeader,
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
     pub inference_root: [u8; 32],
+    /// Resumo canônico **Keccak-256** de `model_weights_cid` (`keccak256(bytes(model_weights_cid))`),
+    /// verificado on-chain por `InferenceAttestation.sol:151-153` (`ModelWeightsCidMismatch`).
     pub model_weights_cid_hash: [u8; 32],
     pub provenance_route: GuestProvenanceRoute,
     pub proof_digest: [u8; 32],
