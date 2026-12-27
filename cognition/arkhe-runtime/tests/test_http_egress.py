@@ -15,6 +15,7 @@ from arkhe_runtime.http_egress import (
     HttpJsonTransport,
     HttpStatusError,
     HttpTransportUnavailableError,
+    fetch_bounded_json,
     post_bounded_json_object,
     validate_egress_url,
 )
@@ -102,6 +103,62 @@ def _start_test_server() -> tuple[HTTPServer, str, list[dict[str, Any]], list[st
                 self.wfile.write(body)
                 return
 
+            if self.path == "/dup-keys":
+                body = b'{"status":"admitted","status":"rejected"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/nfc-collision":
+                body = '{"caf\\u00e9":1,"cafe\\u0301":2}'.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/nan-response":
+                body = b'{"score": NaN}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/inf-response":
+                body = b'{"score": Infinity}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            routes: dict[str, bytes] = {
+                "/ok": b'{"status":"admitted","ok":true}',
+                "/dup-keys": b'{"a":1,"a":2}',
+                "/nfc-collision": '{"caf\\u00e9":1,"cafe\\u0301":2}'.encode("utf-8"),
+                "/nan": b'{"metric": NaN}',
+                "/inf": b'{"metric": Infinity}',
+                "/neg-inf": b'{"metric": -Infinity}',
+            }
+            if self.path in routes:
+                body = routes[self.path]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_response(404)
             self.end_headers()
 
@@ -126,7 +183,7 @@ def test_http_json_transport_protocol_and_roundtrip() -> None:
         )
         assert resp_dict == {"status": "admitted", "ok": True}
         assert received[0]["auth"] == "Bearer tok-abc"
-        assert received[0]["raw"] == b'{"a": 1, "b": 2}'
+        assert received[0]["raw"] == b'{"a":1,"b":2}'
 
         raw_payload = b'{"canonical":true}'
         resp_bytes = post_bounded_json_object(
@@ -186,3 +243,46 @@ def test_post_bounded_json_object_blocks_redirects_oversized_and_bad_responses()
 
     with pytest.raises(HttpTransportUnavailableError, match="FAIL_CLOSED"):
         post_bounded_json_object(f"{base_url}/ok", {"ping": True}, timeout_secs=1.0)
+
+
+def test_fetch_bounded_json_rejects_duplicate_keys_and_nan() -> None:
+    """Contrato F0.1: fetch_bounded_json rejeita chaves duplicadas, colisão NFC e NaN/Infinity."""
+    server, base_url, _, _ = _start_test_server()
+    try:
+        assert fetch_bounded_json(f"{base_url}/ok", timeout_secs=2.0) == {
+            "status": "admitted",
+            "ok": True,
+        }
+        for bad_path in ("/dup-keys", "/nfc-collision", "/nan", "/inf", "/neg-inf"):
+            with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+                fetch_bounded_json(f"{base_url}{bad_path}", timeout_secs=2.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_post_bounded_json_object_rejects_nan_request_and_duplicate_key_response() -> None:
+    """Contrato F0.1: post_bounded_json_object rejeita NaN/Inf na requisição e resposta ambígua."""
+    server, base_url, received, _ = _start_test_server()
+    try:
+        for bad_value in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+                post_bounded_json_object(
+                    f"{base_url}/ok",
+                    {"metric": bad_value},
+                    timeout_secs=2.0,
+                )
+        # Rejeição deve ocorrer antes de qualquer envio de rede.
+        assert received == []
+
+        for bad_path in ("/dup-keys", "/nfc-collision", "/nan-response", "/inf-response"):
+            with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+                post_bounded_json_object(
+                    f"{base_url}{bad_path}",
+                    {"ping": True},
+                    timeout_secs=2.0,
+                )
+    finally:
+        server.shutdown()
+        server.server_close()
+
