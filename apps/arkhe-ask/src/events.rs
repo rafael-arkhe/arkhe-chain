@@ -24,11 +24,13 @@ pub use crate::events_outbox::{
 };
 pub use crate::events_pg::{
     prefetch_partition_batches, prepare_candidates_ordered, AnchorBatchSqlExecutor,
-    AnchoredEventRow, BatchPrepareConcurrency, IndexedPreparedCandidate, PartitionFetchClient,
-    PgProofJournal, PrefetchedPartition, SealedBatchSqlExecutor, TopicCursorBatchSqlExecutor,
-    DEFAULT_BATCH_PREPARE_CONCURRENCY, ENSURE_TOPIC_CURSORS_BATCH_SQL,
+    AnchoredEventRow, BatchCandidate, BatchPrepareConcurrency, BatchPrepareSqlExecutor,
+    IndexedPreparedCandidate, OutboxBatchLookupRow, PartitionFetchClient, PgProofJournal,
+    PrefetchedPartition, PreparedBatchLookup, ProofAnchorBatchLookupRow, SealedBatchSqlExecutor,
+    TopicCursorBatchSqlExecutor, DEFAULT_BATCH_PREPARE_CONCURRENCY, ENSURE_TOPIC_CURSORS_BATCH_SQL,
     FETCH_TOPIC_CURSORS_BATCH_SQL, INSERT_CUSTODY_ANCHORS_BATCH_SQL,
     INSERT_PLAIN_ANCHORS_BATCH_SQL, MARK_EVENTS_SEALED_BATCH_SQL, MAX_BATCH_PREPARE_CONCURRENCY,
+    SELECT_OUTBOX_BATCH_SQL, SELECT_PROOF_ANCHORS_BATCH_SQL,
 };
 pub use crate::events_saga::{
     run_saga_compensation_reconciler, DlqPublisher, KafkaBus, SagaCompensationReconciler,

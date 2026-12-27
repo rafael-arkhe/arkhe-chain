@@ -4470,9 +4470,10 @@ def validate_pol_g1_bundle(
                     f"hhi_bps deve ser inteiro em [0, {POL_G1_BPS_MAX}] (obtido {hhi_bps!r})",
                 )
             else:
-                expected_hhi_bps: int | None = None
+                recomputed_max_hhi: int | None = None
                 if len(dim_hhi_by_dim) == len(POL_G1_REQUIRED_DIMENSIONS):
                     expected_hhi_bps = max(dim_hhi_by_dim.values())
+                    recomputed_max_hhi = expected_hhi_bps
                     if hhi_bps != expected_hhi_bps:
                         _add_error(
                             errors,
@@ -4485,6 +4486,7 @@ def validate_pol_g1_bundle(
                         )
                 elif dim_hhi_by_dim:
                     max_known_hhi = max(dim_hhi_by_dim.values())
+                    recomputed_max_hhi = max_known_hhi
                     if hhi_bps < max_known_hhi:
                         _add_error(
                             errors,
@@ -4495,25 +4497,19 @@ def validate_pol_g1_bundle(
                                 f"em dimensões válidas ({max_known_hhi} bps)"
                             ),
                         )
-                if "max_hhi_bps" in valid_thresholds and hhi_bps > valid_thresholds["max_hhi_bps"]:
-                    _add_error(
-                        errors,
-                        EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
-                        f"{prefix}.hhi_bps",
-                        f"hhi_bps={hhi_bps} bps excede max_hhi_bps={valid_thresholds['max_hhi_bps']} bps",
-                    )
+                effective_hhi_bps = (
+                    max(hhi_bps, recomputed_max_hhi) if recomputed_max_hhi is not None else hhi_bps
+                )
                 if (
-                    expected_hhi_bps is not None
-                    and "max_hhi_bps" in valid_thresholds
-                    and expected_hhi_bps > valid_thresholds["max_hhi_bps"]
-                    and hhi_bps <= valid_thresholds["max_hhi_bps"]
+                    "max_hhi_bps" in valid_thresholds
+                    and effective_hhi_bps > valid_thresholds["max_hhi_bps"]
                 ):
                     _add_error(
                         errors,
                         EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
                         f"{prefix}.hhi_bps",
                         (
-                            f"HHI recomputado ({expected_hhi_bps} bps) excede "
+                            f"hhi_bps={effective_hhi_bps} bps excede "
                             f"max_hhi_bps={valid_thresholds['max_hhi_bps']} bps"
                         ),
                     )

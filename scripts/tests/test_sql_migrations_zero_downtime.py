@@ -327,6 +327,10 @@ $$ LANGUAGE plpgsql;
             "apps/arkhe-custody/migrations/20261221000003_custody_unanchored_partial_index.sql",
             report.checked_files,
         )
+        self.assertIn(
+            "evidence/aaca-evidence-api/migrations/20261225000001_aaca_evidences_rls.sql",
+            report.checked_files,
+        )
         self.assertTrue(
             any(
                 rel_path.startswith("evidence/aaca-evidence-api/migrations/")

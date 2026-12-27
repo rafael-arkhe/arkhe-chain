@@ -2664,7 +2664,6 @@ def test_read_records_and_mlflow_rest_reject_duplicate_json_keys(tmp_path: Path)
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
-
     # 3. Guarda AST estática em mlops_tracking.py: toda chamada json.loads deve definir
     #    parse_constant e object_pairs_hook não nulos.
     mlops_path = Path(__file__).resolve().parents[1] / "arkhe_runtime" / "mlops_tracking.py"

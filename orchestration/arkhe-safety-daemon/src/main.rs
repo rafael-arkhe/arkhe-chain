@@ -1,3 +1,4 @@
+use arkhe_safety_core::SafetyLimits;
 use arkhe_safety_daemon::{
     active_stop::{ActiveStopConfig, JointMotionState},
     affinity::{available_cpus, pin_current_thread_to_cpu, read_system_isolcpus},
@@ -8,10 +9,11 @@ use arkhe_safety_daemon::{
         load_capabilities_from_path, send_health_probe, serve_unix_socket, CapabilitySpec,
         SafetyPlaneConfig, SafetyPlaneEngine,
     },
+    sim_bridge::SimBridgeSession,
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
 use arkhe_safety_transport::{load_required_signing_key, parse_verifying_key_hex};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{
     collections::HashMap,
@@ -20,12 +22,33 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Debug, Subcommand)]
+enum DaemonSubcommand {
+    /// Executa ponte síncrona de simulação física 33-DOF (1 kHz) via NDJSON em stdin/stdout.
+    SimBridge {
+        /// Limite máximo de torque por junta em N·m (CG-2).
+        #[arg(long, default_value_t = 60.0)]
+        max_torque_nm: f64,
+        /// Limite máximo de velocidade articular em rad/s (CG-2).
+        #[arg(long, default_value_t = 6.0)]
+        max_velocity_radps: f64,
+        /// Posição angular mínima permitida em radianos (CG-2).
+        #[arg(long, default_value_t = -2.5)]
+        min_position_rad: f64,
+        /// Posição angular máxima permitida em radianos (CG-2).
+        #[arg(long, default_value_t = 2.5)]
+        max_position_rad: f64,
+    },
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "arkhe-safety-daemon",
     about = "Dedicated out-of-process Rust safety plane daemon with CPU core isolation, BLAKE3+Ed25519 audit journal, and EtherCAT preemption"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<DaemonSubcommand>,
     /// Restricted Unix domain socket path for safety plane IPC.
     #[arg(long, default_value = "/tmp/arkhe-safety-daemon.sock")]
     socket: PathBuf,
@@ -206,6 +229,26 @@ fn default_joints() -> Vec<JointMotionState> {
 
 fn main() -> Result<(), String> {
     let args = Args::parse();
+
+    if let Some(DaemonSubcommand::SimBridge {
+        max_torque_nm,
+        max_velocity_radps,
+        min_position_rad,
+        max_position_rad,
+    }) = args.command
+    {
+        let limits = SafetyLimits::new(
+            max_torque_nm,
+            max_velocity_radps,
+            min_position_rad,
+            max_position_rad,
+        );
+        let mut session = SimBridgeSession::with_uniform_limits(limits)?;
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let _ticks = session.run_stdio_loop(stdin.lock(), stdout.lock())?;
+        return Ok(());
+    }
 
     if let Some(audit_path) = args.verify_audit_log.as_ref() {
         let vk = if let Some(hex_str) = args.verifying_key_hex.as_ref() {

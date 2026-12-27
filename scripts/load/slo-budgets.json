@@ -258,28 +258,33 @@
           "expected_status": 200
         },
         {
+          "name": "metrics",
+          "method": "GET",
+          "path": "/metrics",
+          "expected_status": 200
+        },
+        {
           "name": "submit_evidence",
           "method": "POST",
           "path": "/v1/evidences",
-          "requires_auth": true,
           "requires_signed_body": true,
-          "body_env": "AACA_EVIDENCE_BODY_FILE",
+          "body_env": "EVIDENCE_SUBMIT_BODY_FILE",
           "headers": {
-            "X-Arkhe-Tenant-ID": "slo-probe",
-            "Idempotency-Key": "slo-aaca-evidence-${VU}-${ITER}"
+            "Idempotency-Key": "slo-evidence-${VU}-${ITER}",
+            "X-Arkhe-Tenant-ID": "slo-probe"
           },
           "body_schema_example": {
             "envelope_version": "aaca.evidence.v1",
             "tenant_id": "slo-probe",
-            "idempotency_key": "slo-aaca-evidence-1-0",
-            "evidence_type": "aaca.slo.probe",
+            "idempotency_key": "slo-evidence-example-1",
+            "evidence_type": "aaca.algorithm_card.audit",
             "payload": {
-              "probe": "slo-budget"
+              "probe": "slo-budget-v1"
             },
             "payload_sha256": "0101010101010101010101010101010101010101010101010101010101010101",
             "signature": {
               "algorithm": "ED25519",
-              "key_id": "default",
+              "key_id": "key-aaca-1",
               "value": "<ed25519-signature-base64>"
             }
           },
