@@ -25,12 +25,36 @@ pub const DEFAULT_EVM_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Limite máximo (2 MiB) para o corpo de respostas JSON-RPC dos clientes EVM e Solana.
 pub const MAX_GOVERNANCE_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-#[allow(dead_code)]
 async fn read_rpc_json_bounded(
-    resp: reqwest::Response,
-    _max_bytes: usize,
+    mut resp: reqwest::Response,
+    max_bytes: usize,
 ) -> Result<Value, EvmHubError> {
-    resp.json().await.map_err(EvmHubError::Transport)
+    if let Some(content_length) = resp.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(EvmHubError::InvalidResponse(format!(
+                "corpo da resposta JSON-RPC excede o limite de {max_bytes} bytes (Content-Length: {content_length})"
+            )));
+        }
+    }
+
+    let initial_capacity = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes));
+    let mut body = Vec::with_capacity(initial_capacity);
+
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(EvmHubError::InvalidResponse(format!(
+                "corpo da resposta JSON-RPC excede o limite de {max_bytes} bytes durante leitura por chunks"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice(&body).map_err(|e| {
+        EvmHubError::InvalidResponse(format!("falha ao desserializar resposta JSON-RPC: {e}"))
+    })
 }
 
 fn build_hardened_http_client(
@@ -48,7 +72,9 @@ fn build_hardened_http_client(
         ));
     }
     Client::builder()
-        .redirect(Policy::none())
+        .redirect(Policy::custom(|attempt| {
+            attempt.error("redirecionamento HTTP bloqueado (fail-closed)")
+        }))
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .build()
@@ -258,16 +284,15 @@ impl EvmGovernanceHubClient {
             "params": params,
         });
         let req = self.http.post(&self.rpc_url).json(&payload);
-        let resp: Value = arkhe_telemetry::apply_w3c_trace_headers(
+        let http_resp = arkhe_telemetry::apply_w3c_trace_headers(
             req,
             |_, _| false,
             |req, name, value| req.header(name, value),
         )
         .send()
         .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .error_for_status()?;
+        let resp = read_rpc_json_bounded(http_resp, MAX_GOVERNANCE_RPC_RESPONSE_BYTES).await?;
 
         if let Some(err) = resp.get("error") {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
@@ -736,7 +761,8 @@ impl SolanaMmrRelayer {
             |_, _| false,
             |req, name, value| req.header(name, value),
         );
-        let resp: Value = req.send().await?.error_for_status()?.json().await?;
+        let http_resp = req.send().await?.error_for_status()?;
+        let resp = read_rpc_json_bounded(http_resp, MAX_GOVERNANCE_RPC_RESPONSE_BYTES).await?;
 
         if let Some(err) = resp.get("error") {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
