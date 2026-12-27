@@ -4541,3 +4541,94 @@ def test_patchwork_execution_receipt_closed_schema_and_strict_booleans_f02(
     )
     loaded = load_execution_receipts_file(good_wrapper_path)
     assert loaded == (valid_receipt,)
+
+
+def test_patchwork_aaca_bundle_deserializer_rejects_coerced_primitives_f02() -> None:
+    """Consumidor F0.2 fail-closed: rejeita coerções permissivas de bool/int/float em _deserialize_aaca_bundle()."""
+    from arkhe_runtime.aaca_gates import (
+        CalibrationEvidence,
+        ContainmentReceipt,
+        FormalProofArtifact,
+        GateEvidenceBundle,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        _deserialize_aaca_bundle,
+        _serialize_aaca_bundle,
+    )
+
+    digest_a = "a" * 64
+    digest_b = "b" * 64
+    dep_graph = DependencyGraph(
+        model_digest="1" * 64,
+        code_digest="2" * 64,
+        prompt_config_digest="3" * 64,
+        dataset_seed_digest="4" * 64,
+        environment_digest="5" * 64,
+        evaluator_digest="6" * 64,
+    )
+    dep_root = dep_graph.root_digest()
+    valid_bundle = GateEvidenceBundle(
+        algorithm_id="alg-f02-strict-primitives",
+        dependency_graph=dep_graph,
+        gate_evidences={},
+        calibration=CalibrationEvidence(
+            ece=0.02,
+            max_ece=0.05,
+            conformal_coverage=0.95,
+            min_conformal_coverage=0.90,
+            under_shift=False,
+            dependency_root_digest=dep_root,
+            artifact_digest=digest_a,
+        ),
+        formal_proof=FormalProofArtifact(
+            proof_id="proof-f02-001",
+            property_id="prop-f02-001",
+            assumptions=("bounded_domain",),
+            artifact_hash=digest_a,
+            verifier_tool="lean4",
+            dependency_root_digest=dep_root,
+            contains_sorry=False,
+            verified_at=1_700_000_000,
+            verifier_pubkey_hex=digest_b,
+            signature_hex="c" * 128,
+            contains_axiom=False,
+            expires_at=1_700_003_600,
+        ),
+        containment_receipt=ContainmentReceipt(
+            receipt_id="rcpt-f02-001",
+            gate_decision_digest=digest_a,
+            finality_receipt_hash=digest_b,
+            dependency_root_digest=dep_root,
+            containment_level="L3",
+            hardware_attested=True,
+            reconciled=True,
+        ),
+    )
+    valid_payload = _serialize_aaca_bundle(valid_bundle)
+
+    # Controle positivo: payload válido permanece aceito sem alteração
+    reconstructed = _deserialize_aaca_bundle(valid_payload, item_id="A1")
+    assert reconstructed == valid_bundle
+
+    # Casos negativos obrigatórios F0.2: strings para bool e bool para int/float
+    tamper_cases = (
+        ("calibration", "under_shift", "false"),
+        ("calibration", "ece", False),
+        ("calibration", "max_ece", True),
+        ("containment_receipt", "hardware_attested", "false"),
+        ("containment_receipt", "reconciled", "false"),
+        ("formal_proof", "contains_sorry", "false"),
+        ("formal_proof", "verified_at", True),
+        ("formal_proof", "expires_at", False),
+    )
+    for section, field_name, bad_value in tamper_cases:
+        tampered = {
+            **valid_payload,
+            section: {**valid_payload[section], field_name: bad_value},
+        }
+        with pytest.raises(PatchworkAuditError) as exc_info:
+            _deserialize_aaca_bundle(tampered, item_id="A1")
+        assert exc_info.value.reason == "invalid_aaca_evidence_bundle"
+
