@@ -10,10 +10,14 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = str(ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 _MULTICLOUD_SCRIPTS_DIR = str(ROOT / "ops" / "multicloud" / "scripts")
 if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
 
+from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
 from strict_io import StrictParseError, strict_json_load_object  # noqa: E402
 
 CANONICAL_REPO_NAME = "rafael-arkhe/arkhe-chain"
@@ -58,7 +62,16 @@ REQUIRED_SLO_SERVICES = (
     "arkhe-intra",
     "arkhe-custody",
     "arkhe_serving_gateway",
+    "aaca-evidence-api",
 )
+OPENAPI_SPEC_TO_SLO_SERVICE = {
+    "apps/arkhe-ask/openapi.json": "arkhe-ask",
+    "apps/arkhe-custody/openapi.json": "arkhe-custody",
+    "orchestration/arkhe-runtime/openapi.json": "arkhe-runtime",
+    "orchestration/arkhe-runtime/config/solana-swap-openapi.json": "solana-swap-gateway",
+    "integrations/arkhe-python-runtime/openapi.json": "arkhe_serving_gateway",
+    "schemas/aaca/aaca-evidence-api.openapi.v1.json": "aaca-evidence-api",
+}
 REQUIRED_SLO_PROFILES = ("smoke", "load", "stress")
 STRICT_AUTH_SLO_PROFILES = ("load", "stress")
 SLO_HEALTH_ROUTE_RE = re.compile(r"(?:^|[/_-])(?:healthz?|readyz?)(?:[/_-]|$)", re.IGNORECASE)
@@ -1392,14 +1405,16 @@ def _extract_makefile_target_recipe(makefile_text, target_name):
     return recipe_lines
 
 
-def check_slo_budgets_parity(
+def validate_slo_budgets_parity(
     root=ROOT,
     budgets_path=None,
     blueprints_path=None,
     k6_script_path=None,
     makefile_path=None,
+    openapi_specs=None,
+    spec_to_service=None,
 ):
-    """Fail closed if scripts/load/slo-budgets.json is missing or more permissive than connectors-blueprints.json."""
+    """Fail closed if scripts/load/slo-budgets.json is missing, permissive, or breaks 1:1 OpenAPI gateway parity."""
     errors = []
     root_resolved = Path(root).resolve()
     resolved_budgets = (
@@ -1560,6 +1575,62 @@ def check_slo_budgets_parity(
                             f"slo_budgets[services.{svc_name}.routes[{idx}]]",
                             errors,
                         )
+
+    # Structural 1:1 parity guard: every gateway spec in DEFAULT_OPENAPI_SPECS must map
+    # uniquely to a budgeted service in scripts/load/slo-budgets.json.
+    effective_openapi_specs = (
+        DEFAULT_OPENAPI_SPECS if openapi_specs is None else tuple(openapi_specs)
+    )
+    effective_spec_to_service = (
+        OPENAPI_SPEC_TO_SLO_SERVICE if spec_to_service is None else spec_to_service
+    )
+    if not isinstance(effective_spec_to_service, dict):
+        errors.append("slo_budgets[openapi_parity]: OPENAPI_SPEC_TO_SLO_SERVICE must be a mapping")
+        normalized_mapping = {}
+    else:
+        normalized_mapping = {
+            Path(str(spec_path)).as_posix(): svc_name
+            for spec_path, svc_name in effective_spec_to_service.items()
+        }
+
+    normalized_specs = set()
+    seen_mapped_services = {}
+    for raw_spec in effective_openapi_specs:
+        norm_spec = Path(str(raw_spec)).as_posix()
+        normalized_specs.add(norm_spec)
+        if norm_spec not in normalized_mapping:
+            errors.append(
+                f"slo_budgets[openapi_parity]: OpenAPI spec '{norm_spec}' in DEFAULT_OPENAPI_SPECS "
+                "has no canonical service mapping in OPENAPI_SPEC_TO_SLO_SERVICE"
+            )
+            continue
+        mapped_service = normalized_mapping[norm_spec]
+        if not isinstance(mapped_service, str) or not mapped_service.strip():
+            errors.append(
+                f"slo_budgets[openapi_parity]: OpenAPI spec '{norm_spec}' maps to invalid "
+                f"service name {mapped_service!r}"
+            )
+            continue
+        mapped_service = mapped_service.strip()
+        if mapped_service in seen_mapped_services:
+            errors.append(
+                f"slo_budgets[openapi_parity]: duplicate 1:1 mapping for service "
+                f"'{mapped_service}' from '{seen_mapped_services[mapped_service]}' and '{norm_spec}'"
+            )
+        else:
+            seen_mapped_services[mapped_service] = norm_spec
+        if not isinstance(services.get(mapped_service), dict):
+            errors.append(
+                f"slo_budgets[openapi_parity]: OpenAPI spec '{norm_spec}' maps to service "
+                f"'{mapped_service}', which is missing from {SLO_BUDGETS_REL_PATH}"
+            )
+
+    for stale_spec in sorted(set(normalized_mapping.keys()) - normalized_specs):
+        errors.append(
+            f"slo_budgets[openapi_parity]: stale mapping '{stale_spec}' in "
+            "OPENAPI_SPEC_TO_SLO_SERVICE is not present in DEFAULT_OPENAPI_SPECS"
+        )
+
     for svc_name in REQUIRED_SLO_SERVICES:
         svc = services.get(svc_name)
         if not isinstance(svc, dict):
@@ -1712,6 +1783,27 @@ def check_slo_budgets_parity(
             )
 
     return errors
+
+
+def check_slo_budgets_parity(
+    root=ROOT,
+    budgets_path=None,
+    blueprints_path=None,
+    k6_script_path=None,
+    makefile_path=None,
+    openapi_specs=None,
+    spec_to_service=None,
+):
+    """Backwards-compatible entry point delegating to validate_slo_budgets_parity."""
+    return validate_slo_budgets_parity(
+        root=root,
+        budgets_path=budgets_path,
+        blueprints_path=blueprints_path,
+        k6_script_path=k6_script_path,
+        makefile_path=makefile_path,
+        openapi_specs=openapi_specs,
+        spec_to_service=spec_to_service,
+    )
 
 
 def _path_within_any(rel_path, prefixes):

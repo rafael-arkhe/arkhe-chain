@@ -1172,7 +1172,6 @@ def test_deserialize_self_reference_rejects_unknown_keys() -> None:
     receipt = issue_constitutional_receipt(
         phi_c=0.85,
         declared_effect="simulate",
-        target_scope="test:episodic_closed_schema",
     )
     assert receipt.is_valid_pass is True
 
@@ -1718,3 +1717,88 @@ for field, mutated_value, expected_code in tamper_cases:
         # Também falha diretamente em deserialize_self_reference_envelope.
         with pytest.raises(SelfReferenceContinuityError, match=expected_code):
             deserialize_self_reference_envelope(tampered_sr)
+
+
+def test_asm_snapshot_cross_process_restore_verifies_stateless_constitutional_receipt_and_rejects_effect_replay(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: comprova restauração cross-processo stateless e rejeição de replay de efeito/Φ_C."""
+    import os
+    import subprocess
+    import sys
+
+    from arkhe_runtime import operational_governance
+    from arkhe_runtime.autonomous_state_management import AutonomousStateManager
+    from arkhe_runtime.episodic_memory import (
+        SelfReferenceContinuityError,
+        deserialize_self_reference_envelope,
+    )
+
+    assert not hasattr(operational_governance, "_ISSUED_CONSTITUTIONAL_RECEIPTS")
+    assert not hasattr(operational_governance, "_ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK")
+
+    asm_exporter = AutonomousStateManager(max_active_slots=3)
+    asm_exporter.retain_with_uncertainty(
+        "slot-cross-proc",
+        "digest-cross-process-state",
+        uncertainty=0.15,
+        relevance_score=0.9,
+        provenance_refs=("proc-exporter:step:0",),
+    )
+    snapshot = asm_exporter.export_snapshot(
+        instance_id="proc-exporter",
+        metadata={"phase": "cross-process-handoff"},
+    )
+    snapshot_dict = snapshot.to_dict()
+    snapshot_file = tmp_path / "asm_snapshot.json"
+    snapshot_file.write_text(json.dumps(snapshot_dict), encoding="utf-8")
+
+    # 1. Restauração em processo Python limpo (sem qualquer cache em memória compartilhado).
+    child_script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from arkhe_runtime.autonomous_state_management import AutonomousStateManager\n"
+        "from arkhe_runtime.episodic_memory import deserialize_self_reference_envelope\n"
+        "raw = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        "env = deserialize_self_reference_envelope(raw['self_reference'])\n"
+        "asm = AutonomousStateManager(max_active_slots=3)\n"
+        "restored = asm.restore_snapshot(raw, target_instance_id='proc-restorer')\n"
+        "assert restored.snapshot_digest == raw['snapshot_digest']\n"
+        "assert asm.get_slot('slot-cross-proc') is not None\n"
+        "assert env.constitutional_receipt_digest == raw['self_reference']['constitutional_receipt_digest']\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", child_script, str(snapshot_file)],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Cross-process restore failed: {proc.stderr}\n{proc.stdout}"
+
+    # 2. Replay de digest com declared_effect adulterado falha fechado com SelfReferenceContinuityError.
+    tampered_effect_dict = json.loads(snapshot_file.read_text(encoding="utf-8"))
+    tampered_effect_dict["self_reference"]["declared_effect"] = "prepare_release"
+    with pytest.raises(
+        SelfReferenceContinuityError, match="self_reference_invalid_constitutional_receipt"
+    ):
+        deserialize_self_reference_envelope(tampered_effect_dict["self_reference"])
+    asm_target = AutonomousStateManager(max_active_slots=3)
+    with pytest.raises(
+        SelfReferenceContinuityError, match="self_reference_invalid_constitutional_receipt"
+    ):
+        asm_target.restore_snapshot(tampered_effect_dict, target_instance_id="proc-tamper-effect")
+    assert asm_target.get_slot("slot-cross-proc") is None
+
+    # 3. Replay de digest com phi_c adulterado (ainda na banda Gap-1) falha fechado.
+    tampered_phi_dict = json.loads(snapshot_file.read_text(encoding="utf-8"))
+    tampered_phi_dict["self_reference"]["phi_c"] = 0.90
+    with pytest.raises(
+        SelfReferenceContinuityError, match="self_reference_invalid_constitutional_receipt"
+    ):
+        deserialize_self_reference_envelope(tampered_phi_dict["self_reference"])
+    with pytest.raises(
+        SelfReferenceContinuityError, match="self_reference_invalid_constitutional_receipt"
+    ):
+        asm_target.restore_snapshot(tampered_phi_dict, target_instance_id="proc-tamper-phi")
+    assert asm_target.get_slot("slot-cross-proc") is None

@@ -2065,7 +2065,6 @@ def test_self_reference_requires_valid_constitutional_receipt():
     valid_receipt = anchor.issue_constitutional_receipt(
         phi_c=0.85,
         declared_effect="simulate",
-        target_scope="test:valid",
     )
     assert valid_receipt.is_valid_pass is True
     gate_ok, _rm, _live, _saved = _make_gate_with_checkpoint()
@@ -2090,6 +2089,94 @@ def test_self_reference_requires_valid_constitutional_receipt():
     assert decision_ok.allowed is True
     assert decision_ok.action == "continue"
     assert decision_ok.self_reference == ok_env
+
+
+def test_self_reference_envelope_rejects_cross_effect_and_phi_c_receipt_replay():
+    """Guardrail 1: falha se L4MetacognitiveGate aceitar replay de digest entre efeitos ou Φ_C distintos."""
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+    from arkhe_runtime.operational_governance import issue_constitutional_receipt
+
+    gate, _rm, _live, _saved = _make_gate_with_checkpoint()
+    profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+
+    simulate_receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+    )
+    assert simulate_receipt.is_valid_pass is True
+
+    # 1. Controle positivo: envelope com o mesmo phi_c e declared_effect é aceito.
+    valid_env = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=("sha256:root-binding",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest=simulate_receipt.receipt_digest,
+        constitution_sha256=simulate_receipt.constitution_sha256,
+        target_scope=simulate_receipt.target_scope,
+    )
+    ok_decision = gate.evaluate_readonly(
+        profile=profile,
+        trajectory={"step": 1},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=valid_env,
+        require_self_reference=True,
+    )
+    assert ok_decision.allowed is True
+    assert ok_decision.action == "continue"
+
+    # 2. Replay entre efeitos permitidos distintos (simulate -> prepare_release) falha fechado.
+    cross_effect_env = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=("sha256:root-binding",),
+        phi_c=0.85,
+        declared_effect="prepare_release",
+        constitutional_receipt_digest=simulate_receipt.receipt_digest,
+        constitution_sha256=simulate_receipt.constitution_sha256,
+        target_scope=simulate_receipt.target_scope,
+    )
+    cross_effect_decision = gate.evaluate_readonly(
+        profile=profile,
+        trajectory={"step": 2},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=cross_effect_env,
+        require_self_reference=True,
+    )
+    assert cross_effect_decision.allowed is False
+    assert cross_effect_decision.action == "halt"
+    assert cross_effect_decision.error is not None
+    assert "self_reference_invalid_constitutional_receipt" in cross_effect_decision.error
+
+    # 3. Replay com phi_c alterado dentro da banda Gap-1 (0.85 -> 0.90) falha fechado.
+    altered_phi_env = SelfReferenceEnvelope(
+        recursion_depth=1,
+        lineage_hashes=("sha256:root-binding",),
+        phi_c=0.90,
+        declared_effect="simulate",
+        constitutional_receipt_digest=simulate_receipt.receipt_digest,
+        constitution_sha256=simulate_receipt.constitution_sha256,
+        target_scope=simulate_receipt.target_scope,
+    )
+    altered_phi_decision = gate.evaluate_readonly(
+        profile=profile,
+        trajectory={"step": 3},
+        objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+        self_reference=altered_phi_env,
+        require_self_reference=True,
+    )
+    assert altered_phi_decision.allowed is False
+    assert altered_phi_decision.action == "halt"
+    assert altered_phi_decision.error is not None
+    assert "self_reference_invalid_constitutional_receipt" in altered_phi_decision.error
 
 
 def test_orchestrator_enforces_self_reference_and_rejects_self_attested_verdict():
