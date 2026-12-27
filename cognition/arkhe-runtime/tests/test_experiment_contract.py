@@ -2991,3 +2991,90 @@ def test_arch_g1_digest_delegates_to_canonical_declaration() -> None:
             external_capabilities=("python_repl",),
         )
     assert exc_caps.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+
+def test_f1_fertility_and_shard_ingestion_rejects_permissive_json_f0_1(tmp_path: Path) -> None:
+    """Ingestão F1/Tokenizer rejeita fail-closed chave duplicada, colisão NFC/NFD e NaN/Infinity (F0.1)."""
+    repo_root = Path(__file__).resolve().parents[3]
+    script_path = (
+        repo_root / "cognition" / "arkhe-runtime" / "scripts" / "benchmark_bpe_fertility.py"
+    )
+    spec_loader = importlib.util.spec_from_file_location("benchmark_bpe_fertility", script_path)
+    assert spec_loader is not None and spec_loader.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec_loader)
+    spec_loader.loader.exec_module(bench_mod)
+
+    valid_lines = [
+        '{"sample_id": "pt-1", "domain": "pt-br", "text": "governanca verificavel em portugues"}',
+        '{"sample_id": "code-1", "domain": "code", "text": "def verificar_contrato(x): return x"}',
+        '{"sample_id": "dig-1", "domain": "digits", "text": "2026 4200"}',
+    ]
+
+    adversarial_cases = [
+        (
+            "duplicate_text_key",
+            '{"sample_id": "pt-dup", "domain": "pt-br", "text": "original", "text": "sobrescrito"}',
+            '{"text": "original", "text": "sobrescrito"}',
+            "jcs_duplicate_key",
+        ),
+        (
+            "nfc_nfd_collision",
+            (
+                '{"sample_id": "pt-nfc", "domain": "pt-br", "text": "ok", '
+                '"caf\\u00e9": 1, "cafe\\u0301": 2}'
+            ),
+            '{"text": "ok", "caf\\u00e9": 1, "cafe\\u0301": 2}',
+            "jcs_nfc_key_collision",
+        ),
+        (
+            "nan_constant",
+            '{"sample_id": "pt-nan", "domain": "pt-br", "text": "ok", "weight": NaN}',
+            '{"text": "ok", "weight": NaN}',
+            "invalid_jcs_non_finite_number",
+        ),
+        (
+            "infinity_constant",
+            '{"sample_id": "pt-inf", "domain": "pt-br", "text": "ok", "weight": Infinity}',
+            '{"text": "ok", "weight": Infinity}',
+            "invalid_jcs_non_finite_number",
+        ),
+        (
+            "neg_infinity_constant",
+            '{"sample_id": "pt-ninf", "domain": "pt-br", "text": "ok", "weight": -Infinity}',
+            '{"text": "ok", "weight": -Infinity}',
+            "invalid_jcs_non_finite_number",
+        ),
+    ]
+
+    for case_name, corpus_bad_line, shard_bad_line, expected_reason in adversarial_cases:
+        corpus_file = tmp_path / f"corpus_{case_name}.jsonl"
+        corpus_payload = ("\n".join([*valid_lines, corpus_bad_line]) + "\n").encode("utf-8")
+        corpus_file.write_bytes(corpus_payload)
+        corpus_sha = hashlib.sha256(corpus_payload).hexdigest()
+
+        with pytest.raises(ExperimentContractError) as exc_measure:
+            measure_bpe_tokenizer_fertility(
+                lambda text: text.split(),
+                corpus_file,
+                corpus_sha,
+                vocab_size=32_000,
+            )
+        assert exc_measure.value.reason == expected_reason, (
+            f"measure_bpe_tokenizer_fertility falhou em mapear {case_name}: "
+            f"{exc_measure.value.reason}"
+        )
+
+        with pytest.raises(ExperimentContractError) as exc_corpus:
+            bench_mod.load_fertility_corpus(corpus_file)
+        assert exc_corpus.value.reason == expected_reason, (
+            f"load_fertility_corpus falhou em mapear {case_name}: {exc_corpus.value.reason}"
+        )
+
+        shard_file = tmp_path / f"shard_{case_name}.jsonl"
+        shard_file.write_text(shard_bad_line + "\n", encoding="utf-8")
+        with pytest.raises(ExperimentContractError) as exc_shard:
+            bench_mod.load_f1_shard_texts([shard_file])
+        assert exc_shard.value.reason == expected_reason, (
+            f"load_f1_shard_texts falhou em mapear {case_name}: {exc_shard.value.reason}"
+        )
+

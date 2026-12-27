@@ -169,6 +169,9 @@ REQUIRED_VERSIONED_DATA_CARD_FIELDS: tuple[str, ...] = (
 
 ERR_PACKAGE_MISSING = "EU_AI_ACT_PACKAGE_MISSING"
 ERR_INVALID_JSON = "EU_AI_ACT_INVALID_JSON"
+ERR_JSON_DUPLICATE_KEY = "EU_AI_ACT_JSON_DUPLICATE_KEY"
+ERR_JSON_NFC_KEY_COLLISION = "EU_AI_ACT_JSON_NFC_KEY_COLLISION"
+ERR_JSON_NON_FINITE_CONSTANT = "EU_AI_ACT_JSON_NON_FINITE_CONSTANT"
 ERR_SCHEMA_VERSION_MISMATCH = "EU_AI_ACT_SCHEMA_VERSION_MISMATCH"
 ERR_MISSING_REQUIRED_FIELD = "EU_AI_ACT_MISSING_REQUIRED_FIELD"
 ERR_INVALID_FIELD_VALUE = "EU_AI_ACT_INVALID_FIELD_VALUE"
@@ -1552,6 +1555,23 @@ def validate_package_structure(
     """Valida o contrato estrutural e a existência real dos caminhos referenciados."""
     violations, _ = _validate_package_internal(payload, repo_root=repo_root)
     return violations
+
+
+class _StrictJsonGpaiError(ValueError):
+    """Erro determinístico de violação JSON estrita F0.1 no validador EU AI Act GPAI."""
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _strict_json_loads_gpai(raw: str) -> Any:
+    """Desserializa JSON estritamente (stdlib pura) sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`).
+
+    Rejeita fail-closed chaves duplicadas, colisões Unicode NFC vs NFD e constantes
+    numéricas não finitas (`NaN`, `Infinity`, `-Infinity`).
+    """
+    raise NotImplementedError("Interface _strict_json_loads_gpai pendente de implementação F0.1.")
 
 
 def validate_package_file(
