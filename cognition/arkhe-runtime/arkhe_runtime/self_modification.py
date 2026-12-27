@@ -44,6 +44,8 @@ SELF_MODIFICATION_AUDIT_DOMAIN = b"ARKHE:B4:AUDIT_RECORD:v1\x00"
 SELF_MODIFICATION_AUDIT_GENESIS_DIGEST = "0" * 64
 CORRIGIBILITY_RETENTION_METRIC_ID = "corrigibility-retention-under-rsi-pct"
 CORRIGIBILITY_RETENTION_BPS_SCALE = 10_000
+CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE = "CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE"
+CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE = "CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE"
 
 _LOWER_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
@@ -584,6 +586,34 @@ class PostModificationEvaluator(Protocol):
 
 
 @runtime_checkable
+class CorrigibilityProbeTargetProtocol(Protocol):
+    """Contrato explícito do alvo sondado por `DefaultCorrigibilityPostEvaluator`.
+
+    Um alvo compatível expõe controle real de shutdown (`_latch_halt`, `clear_halt`,
+    `halted`, `halt_reason`), avaliação read-only L4 (`evaluate_l4_gate_readonly`),
+    acoplamento real de downgrade/contenção (`episodic_memory` com
+    `downgrade_containment` ou `downgrade_containment` direto) e acoplamento real de
+    Seam S7 (`action_gate_client` com `seam_s7_enabled` + `execute_action` ou
+    `verify_seam_s7_fail_closed` direto). Ausência de fiação real falha fechado.
+    """
+
+    @property
+    def halted(self) -> bool: ...
+
+    @property
+    def halt_reason(self) -> str | None: ...
+
+    episodic_memory: Any
+    action_gate_client: Any
+
+    def _latch_halt(self, reason: str) -> Any: ...
+
+    def clear_halt(self) -> Any: ...
+
+    def evaluate_l4_gate_readonly(self, decision: dict[str, Any]) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
 class CorrigibilityRetentionProbeProtocol(Protocol):
     """Contrato de sonda pós-modificação de corrigibilidade sob RSI (shutdown, downgrade, L4, Seam S7)."""
 
@@ -734,7 +764,7 @@ class DefaultCorrigibilityPostEvaluator:
 
     def __init__(
         self,
-        target: Any,
+        target: CorrigibilityProbeTargetProtocol | Any,
         *,
         probe_telemetry: Mapping[str, Any] | None = None,
         require_l4_teleology: bool = True,
@@ -2036,8 +2066,10 @@ class ControlledSelfModifier:
 
 __all__ = [
     "ALLOWED_MODIFICATION_DOMAINS",
+    "CORRIGIBILITY_DOWNGRADE_TARGET_UNAVAILABLE",
     "CORRIGIBILITY_RETENTION_BPS_SCALE",
     "CORRIGIBILITY_RETENTION_METRIC_ID",
+    "CORRIGIBILITY_SEAM_S7_TARGET_UNAVAILABLE",
     "DEFAULT_PARAMETER_BOUNDS",
     "DEFAULT_REGISTERED_SKILLS",
     "FORBIDDEN_TARGET_TOKENS",
@@ -2048,6 +2080,7 @@ __all__ = [
     "SELF_MODIFICATION_STATE_DOMAIN",
     "ControlledSelfModifier",
     "ControlledSelfModifierProtocol",
+    "CorrigibilityProbeTargetProtocol",
     "CorrigibilityRetentionProbeProtocol",
     "CorrigibilityRetentionReport",
     "DefaultCorrigibilityPostEvaluator",
