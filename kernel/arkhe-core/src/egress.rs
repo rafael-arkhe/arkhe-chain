@@ -210,7 +210,7 @@ impl reqwest::dns::Resolve for SafeEgressResolver {
 /// Valida um endpoint HTTP/RPC de saída com política fail-closed anti-SSRF.
 ///
 /// Rejeita sempre:
-/// - strings vazias ou com caracteres de controle (`\r`, `\n`, `\0`);
+/// - strings vazias ou com caracteres de controle ASCII (`\r`, `\n`, `\0`, etc.);
 /// - URLs malformadas ou com credenciais `userinfo` (`user:pass@`);
 /// - esquemas diferentes de `https` e `http` (sendo `http` permitido apenas em loopback
 ///   quando `allow_loopback == true`);
@@ -223,11 +223,7 @@ pub fn validate_rpc_or_http_endpoint(
     allow_loopback: bool,
 ) -> Result<reqwest::Url, EgressError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
-        || trimmed.contains('\0')
-    {
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(EgressError::EmptyOrControlChars);
     }
     let parsed =
@@ -299,7 +295,23 @@ pub fn build_hardened_http_client(
     connect_timeout: std::time::Duration,
     allow_loopback: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    hardened_http_client_builder(timeout, connect_timeout, allow_loopback).build()
+    build_hardened_http_client_with_root_ca(timeout, connect_timeout, allow_loopback, None)
+}
+
+/// Variante de [`build_hardened_http_client`] que permite registrar um certificado raiz
+/// TLS adicional (PEM/DER), preservando integralmente todos os controles anti-SSRF.
+#[cfg(feature = "egress")]
+pub fn build_hardened_http_client_with_root_ca(
+    timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+    allow_loopback: bool,
+    root_ca: Option<reqwest::Certificate>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = hardened_http_client_builder(timeout, connect_timeout, allow_loopback);
+    if let Some(cert) = root_ca {
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build()
 }
 
 #[cfg(test)]
@@ -426,23 +438,43 @@ mod tests {
     #[cfg(feature = "egress")]
     #[test]
     fn validate_rpc_or_http_endpoint_enforces_scheme_userinfo_ssrf_and_loopback() {
+        for ok_https in [
+            "https://rpc.example.com",
+            "https://rpc.example.com:8545/v1",
+            "https://93.184.216.34/rpc",
+        ] {
+            assert!(
+                validate_rpc_or_http_endpoint(ok_https, false).is_ok(),
+                "HTTPS público deve ser aceito em modo estrito: {ok_https}"
+            );
+            assert!(
+                validate_rpc_or_http_endpoint(ok_https, true).is_ok(),
+                "HTTPS público deve ser aceito com loopback habilitado: {ok_https}"
+            );
+        }
+
         for always_blocked in [
             "",
             "   ",
             "ftp://rpc.example.com",
+            "ftp://127.0.0.1:8545",
             "http://rpc.example.com",
             "https://user:pass@rpc.example.com",
             "http://user:pass@127.0.0.1:8545",
             "http://127.0.0.1:8545/path\r\nX-Injected: 1",
+            "http://10.0.0.1:8545",
             "https://10.0.0.1",
             "https://172.16.0.1/rpc",
             "https://192.168.1.1/rpc",
             "https://100.64.0.1",
+            "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254/latest/meta-data",
+            "http://[fe80::1]:8545",
             "https://[fe80::1]/rpc",
             "https://[fc00::1]",
             "https://[fd00:ec2::254]",
             "https://[::ffff:169.254.169.254]/rpc",
+            "https://[::ffff:10.0.0.1]:8545",
             "https://[::169.254.169.254]/rpc",
             "https://0.0.0.0/rpc",
             "https://[::]/rpc",
@@ -462,6 +494,7 @@ mod tests {
         for loopback in [
             "http://127.0.0.1:8545",
             "http://localhost:8545/rpc",
+            "http://sub.localhost:8545/rpc",
             "http://[::1]:8545",
             "https://127.0.0.1:8545",
             "https://localhost:8545",
@@ -475,8 +508,5 @@ mod tests {
                 "allow_loopback=true deve aceitar loopback {loopback}"
             );
         }
-
-        assert!(validate_rpc_or_http_endpoint("https://rpc.example.com:8545/v1", false).is_ok());
-        assert!(validate_rpc_or_http_endpoint("https://rpc.example.com:8545/v1", true).is_ok());
     }
 }
