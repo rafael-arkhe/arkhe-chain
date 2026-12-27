@@ -17,12 +17,19 @@ use crate::{
     daemon::BrokerEffectExecutor,
     kms::BrokerReceiptSigner,
     providers::ProviderAdapterRegistry,
-    queue::{LeasedBrokerJob, UncertainJob},
+    queue::{LeasedBrokerJob, PersistentRiskLedger, UncertainJob},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
     temporal_guard::{
         is_med2_blocking_status, DefaultTemporalReconciliationGuard, TemporalGuardDecision,
         TemporalReconciliationGuard,
     },
+};
+
+pub use crate::queue::{
+    PersistentRiskLedger as Ap2PersistentRiskLedger,
+    RiskExposureSnapshot as Ap2RiskExposureSnapshot,
+    RiskLedgerEntryStatus as Ap2RiskLedgerEntryStatus, RiskLedgerError as Ap2RiskLedgerError,
+    RiskReservationRequest as Ap2RiskReservationRequest,
 };
 use arkhe_barrier::MediatedGrant;
 use arkhe_core::{formal_proof::PaymentExecution, Digest32};
@@ -48,6 +55,10 @@ fn default_timeout_ms() -> u64 {
     15_000
 }
 
+fn default_cumulative_window_secs() -> u64 {
+    86_400
+}
+
 /// Host-only AP2 payment channel configuration held exclusively by `arkhe-broker-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +82,12 @@ pub struct Ap2PaymentChannel {
     pub allowed_currencies: Vec<String>,
     /// Maximum single payment amount in minor units.
     pub max_amount_minor: u64,
+    /// Teto opcional de exposição acumulada por `(channel_id, currency)` na janela configurada.
+    #[serde(default)]
+    pub max_cumulative_amount_minor: Option<u64>,
+    /// Duração da janela de exposição acumulada em segundos (padrão: 86.400s / 24h).
+    #[serde(default = "default_cumulative_window_secs")]
+    pub cumulative_window_secs: u64,
     /// Per-request HTTP timeout in milliseconds.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
@@ -144,6 +161,10 @@ struct BoundPaymentChannel {
     credential_secret: String,
     allowed_currencies: Vec<String>,
     max_amount_minor: u64,
+    #[allow(dead_code)]
+    max_cumulative_amount_minor: Option<u64>,
+    #[allow(dead_code)]
+    cumulative_window_secs: u64,
     client: reqwest::Client,
 }
 
@@ -239,6 +260,8 @@ fn unix_now_ns() -> i64 {
 pub struct Ap2PaymentExecutor {
     channels: BTreeMap<String, BoundPaymentChannel>,
     receipt_signer: Arc<dyn BrokerReceiptSigner>,
+    #[allow(dead_code)]
+    risk_ledger: Option<Arc<dyn PersistentRiskLedger>>,
 }
 
 impl Ap2PaymentExecutor {
@@ -259,6 +282,8 @@ impl Ap2PaymentExecutor {
                 || ch.channel_id.trim().is_empty()
                 || ch.allowed_currencies.is_empty()
                 || ch.max_amount_minor == 0
+                || ch.cumulative_window_secs == 0
+                || ch.max_cumulative_amount_minor == Some(0)
             {
                 return Err(format!(
                     "FAIL_CLOSED: invalid AP2 payment channel configuration for network '{network}'"
@@ -286,6 +311,8 @@ impl Ap2PaymentExecutor {
                     credential_secret,
                     allowed_currencies: ch.allowed_currencies.clone(),
                     max_amount_minor: ch.max_amount_minor,
+                    max_cumulative_amount_minor: ch.max_cumulative_amount_minor,
+                    cumulative_window_secs: ch.cumulative_window_secs,
                     client,
                 },
             );
@@ -293,7 +320,14 @@ impl Ap2PaymentExecutor {
         Ok(Self {
             channels,
             receipt_signer,
+            risk_ledger: None,
         })
+    }
+
+    /// Associa o [`PersistentRiskLedger`] durável do store do broker-daemon ao executor AP2.
+    pub fn with_risk_ledger(mut self, risk_ledger: Arc<dyn PersistentRiskLedger>) -> Self {
+        self.risk_ledger = Some(risk_ledger);
+        self
     }
 
     pub fn receipt_public_key(&self) -> [u8; 32] {
