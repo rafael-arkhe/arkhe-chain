@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+import pytest
 from arkhe_runtime.attestation_bridge import (
     METACOGNITIVE_GATE_DOMAIN_TAG,
     GateTransitionAttestation,
@@ -217,11 +218,75 @@ def test_ipc_sidecar_attester_unifies_with_metacognitive_gate_submission_adapter
         thread = threading.Thread(target=_serve_once, daemon=True)
         thread.start()
 
+        # Modo IPC sem chave pública pinada (TOFU) deve falhar fechado na inicialização.
+        with pytest.raises(ValueError, match="expected_pubkey_hex"):
+            SidecarEd25519Attester(
+                chain_id=421614,
+                gate_address=gate_addr,
+                socket_path=sock_path,
+            )
+
+        with pytest.raises(ValueError, match="expected_pubkey_hex"):
+            SidecarEd25519Attester(
+                chain_id=421614,
+                gate_address=gate_addr,
+                socket_path=sock_path,
+                expected_pubkey_hex="not-hex",
+            )
+
+        # Adapter também rejeita signer sem chave pública pinada na inicialização.
+        class _UnpinnedSigner:
+            pubkey_hex: str | None = None
+
+            def sign_proposal_digest(
+                self, digest: bytes, *, proposal_payload: dict[str, Any]
+            ) -> tuple[bytes, bytes]:
+                return sidecar_sk.sign(digest), bytes.fromhex(sidecar_pk_hex)
+
+        with pytest.raises(ValueError, match="pubkey_hex"):
+            MetacognitiveGateSubmissionAdapter(
+                gate_address=gate_addr,
+                chain_id=421614,
+                signer=_UnpinnedSigner(),  # type: ignore[arg-type]
+            )
+
+        # Adapter rejeita signer que retorna chave pública divergente da pinada.
+        other_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x66] * 32))
+        other_pk = other_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+        class _DivergentPubkeySigner:
+            pubkey_hex: str = sidecar_pk_hex
+
+            def sign_proposal_digest(
+                self, digest: bytes, *, proposal_payload: dict[str, Any]
+            ) -> tuple[bytes, bytes]:
+                return other_sk.sign(digest), other_pk
+
+        divergent_adapter = MetacognitiveGateSubmissionAdapter(
+            gate_address=gate_addr,
+            chain_id=421614,
+            signer=_DivergentPubkeySigner(),  # type: ignore[arg-type]
+        )
+        divergent_proposal = divergent_adapter.build_proposal(
+            proposal_id="divergent-pk-001",
+            new_model_id="chatevm-stage2-ipc-v1",
+            new_model_address=model_addr,
+            model_hash_before="0x" + "11" * 32,
+            model_hash_after="0x" + "22" * 32,
+            delta_norm=0.05,
+            budget_ratio=0.1,
+            forgetting_estimate=0.01,
+        )
+        with pytest.raises(ValueError, match="diverge"):
+            divergent_adapter.sign_proposal(divergent_proposal)
+
         ipc_signer = SidecarEd25519Attester(
             chain_id=421614,
             gate_address=gate_addr,
             socket_path=sock_path,
+            expected_pubkey_hex=sidecar_pk_hex,
         )
+        assert ipc_signer.pubkey_hex == sidecar_pk_hex
         submitted_calls: list[tuple[str, bytes]] = []
         adapter = MetacognitiveGateSubmissionAdapter(
             gate_address=gate_addr,
@@ -231,6 +296,7 @@ def test_ipc_sidecar_attester_unifies_with_metacognitive_gate_submission_adapter
                 submitted_calls.append((target, calldata)) or {"ok": True}
             ),
         )
+        assert adapter.pubkey.hex() == sidecar_pk_hex
         projector = LifelongProjector(
             seed=42,
             ewc_lambda=12.0,

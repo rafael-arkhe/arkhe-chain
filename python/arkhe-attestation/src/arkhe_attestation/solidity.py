@@ -8,6 +8,7 @@ o calldata ABI de `MetacognitiveGate.evaluateAndRegister(Proposal,bytes,bytes)`.
 
 from __future__ import annotations
 
+import hmac
 import json
 import math
 import os
@@ -394,6 +395,31 @@ def verify_attestation_signature(
         return False
 
 
+def _parse_ed25519_pubkey_hex(
+    pubkey_hex: str,
+    *,
+    field_name: str = "expected_pubkey_hex",
+) -> bytes:
+    """Valida e decodifica uma chave pública Ed25519 hexadecimal de 32 bytes (fail-closed)."""
+    if not isinstance(pubkey_hex, str) or not pubkey_hex or pubkey_hex != pubkey_hex.strip():
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} deve ser uma string hexadecimal Ed25519 de 32 bytes"
+        )
+    normalized = pubkey_hex[2:] if pubkey_hex.lower().startswith("0x") else pubkey_hex
+    if len(normalized) != 64:
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} deve ter exatamente 32 bytes (64 chars hex), recebido {len(normalized)}"
+        )
+    try:
+        raw = bytes.fromhex(normalized)
+        Ed25519PublicKey.from_public_bytes(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} contém chave pública Ed25519 inválida"
+        ) from exc
+    return raw
+
+
 class SidecarEd25519Attester:
     """Signatário Ed25519 (socket IPC do governance-sidecar ou chave local) para `MetacognitiveGate.Proposal`."""
 
@@ -404,21 +430,46 @@ class SidecarEd25519Attester:
         gate_address: str = DEFAULT_GATE_ADDRESS,
         private_key: Ed25519PrivateKey | None = None,
         socket_path: str | os.PathLike[str] | None = None,
+        expected_pubkey_hex: str | None = None,
         timeout_secs: float = 5.0,
     ):
         if private_key is None and socket_path is None:
             raise ValueError("informe private_key ou socket_path para SidecarEd25519Attester")
+
+        if socket_path is not None:
+            if expected_pubkey_hex is None:
+                raise ValueError(
+                    "FAIL_CLOSED: expected_pubkey_hex é obrigatório quando socket_path é fornecido (TOFU proibido)"
+                )
+            expected_pubkey_bytes = _parse_ed25519_pubkey_hex(expected_pubkey_hex)
+            if private_key is not None:
+                derived_pub = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                if not hmac.compare_digest(derived_pub, expected_pubkey_bytes):
+                    raise ValueError(
+                        "FAIL_CLOSED: expected_pubkey_hex diverge da chave pública derivada de private_key"
+                    )
+        else:
+            assert private_key is not None
+            expected_pubkey_bytes = private_key.public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw
+            )
+            if expected_pubkey_hex is not None:
+                pinned = _parse_ed25519_pubkey_hex(expected_pubkey_hex)
+                if not hmac.compare_digest(expected_pubkey_bytes, pinned):
+                    raise ValueError(
+                        "FAIL_CLOSED: expected_pubkey_hex diverge da chave pública derivada de private_key"
+                    )
+
         self.chain_id = int(chain_id)
         self.gate_address = gate_address
         self._private_key = private_key
         self._socket_path = os.fspath(socket_path) if socket_path is not None else None
+        self._expected_pubkey_bytes = expected_pubkey_bytes
         self._timeout_secs = max(0.05, float(timeout_secs))
 
     @property
-    def pubkey_hex(self) -> str | None:
-        if self._private_key is None:
-            return None
-        return self._private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    def pubkey_hex(self) -> str:
+        return self._expected_pubkey_bytes.hex()
 
     def sign_proposal_digest(
         self,
