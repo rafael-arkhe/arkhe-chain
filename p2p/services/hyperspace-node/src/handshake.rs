@@ -6,7 +6,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -456,12 +456,22 @@ fn current_unix_secs() -> u64 {
         .as_secs()
 }
 
+#[derive(Clone, Copy, Debug)]
+struct IpPenaltyEntry {
+    failure_count: u64,
+    banned_until_secs: u64,
+    last_failure_secs: u64,
+    expires_at_secs: u64,
+    expiry_seq: u64,
+}
+
 #[derive(Default)]
 struct IpLimiterState {
     per_ip: HashMap<IpAddr, usize>,
     total: usize,
-    signature_failures: HashMap<IpAddr, u64>,
-    signature_failure_order: VecDeque<IpAddr>,
+    penalties: HashMap<IpAddr, IpPenaltyEntry>,
+    penalty_by_expiry: BTreeMap<(u64, u64), IpAddr>,
+    next_penalty_seq: u64,
 }
 
 /// Controlador de conexões TCP concorrentes por endereço IP, teto global e quarentena temporária.
@@ -523,10 +533,47 @@ impl IpConnectionLimiter {
         self.try_acquire_at(ip, current_unix_secs())
     }
 
+    fn prune_expired_penalties(state: &mut IpLimiterState, now_secs: u64) {
+        while let Some((&(expires_at, seq), _)) = state.penalty_by_expiry.first_key_value() {
+            if expires_at <= now_secs {
+                if let Some((_order_key, ip)) = state.penalty_by_expiry.pop_first() {
+                    if let Some(entry) = state.penalties.get(&ip) {
+                        if entry.expires_at_secs == expires_at && entry.expiry_seq == seq {
+                            state.penalties.remove(&ip);
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn ban_duration_secs(&self, failure_count: u64) -> u64 {
+        if failure_count < self.policy.failure_threshold {
+            return 0;
+        }
+        let excess = failure_count.saturating_sub(self.policy.failure_threshold);
+        let shift = excess.min(63) as u32;
+        let multiplier = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+        self.policy
+            .base_ban_secs
+            .saturating_mul(multiplier)
+            .min(self.policy.max_ban_secs)
+    }
+
     /// Tenta reservar um slot de conexão para `ip` no instante `now_secs`, falhando fechado caso
     /// o IP esteja em quarentena ou os limites de concorrência sejam atingidos.
-    pub fn try_acquire_at(&self, ip: IpAddr, _now_secs: u64) -> Option<IpConnectionGuard> {
+    pub fn try_acquire_at(&self, ip: IpAddr, now_secs: u64) -> Option<IpConnectionGuard> {
         let mut state = self.state.lock().ok()?;
+        Self::prune_expired_penalties(&mut state, now_secs);
+        if state
+            .penalties
+            .get(&ip)
+            .is_some_and(|entry| entry.banned_until_secs > now_secs)
+        {
+            return None;
+        }
         let current_ip = state.per_ip.get(&ip).copied().unwrap_or(0);
         if current_ip >= self.max_per_ip || state.total >= self.max_total {
             return None;
@@ -560,35 +607,97 @@ impl IpConnectionLimiter {
 
     /// Registra uma falha de verificação de assinatura Ed25519 ou replay de nonce para `ip`
     /// no instante `now_secs`, retornando o total acumulado de falhas na janela ativa.
-    pub fn record_signature_failure_at(&self, ip: IpAddr, _now_secs: u64) -> u64 {
+    pub fn record_signature_failure_at(&self, ip: IpAddr, now_secs: u64) -> u64 {
         let Ok(mut state) = self.state.lock() else {
             return 0;
         };
-        if let Some(count) = state.signature_failures.get_mut(&ip) {
-            *count = count.saturating_add(1);
-            return *count;
+        Self::prune_expired_penalties(&mut state, now_secs);
+
+        if let Some(existing) = state.penalties.get(&ip).copied() {
+            state
+                .penalty_by_expiry
+                .remove(&(existing.expires_at_secs, existing.expiry_seq));
+            let failure_count = existing.failure_count.saturating_add(1);
+            let ban_secs = self.ban_duration_secs(failure_count);
+            let banned_until_secs = if ban_secs > 0 {
+                existing
+                    .banned_until_secs
+                    .max(now_secs.saturating_add(ban_secs))
+            } else {
+                existing.banned_until_secs
+            };
+            let last_failure_secs = existing.last_failure_secs.max(now_secs);
+            let expires_at_secs =
+                banned_until_secs.max(last_failure_secs.saturating_add(self.policy.window_secs));
+            let expiry_seq = state.next_penalty_seq;
+            state.next_penalty_seq = state.next_penalty_seq.wrapping_add(1);
+            state.penalties.insert(
+                ip,
+                IpPenaltyEntry {
+                    failure_count,
+                    banned_until_secs,
+                    last_failure_secs,
+                    expires_at_secs,
+                    expiry_seq,
+                },
+            );
+            state
+                .penalty_by_expiry
+                .insert((expires_at_secs, expiry_seq), ip);
+            return failure_count;
         }
-        if state.signature_failures.len() >= self.policy.max_tracked_ips {
-            if let Some(oldest) = state.signature_failure_order.pop_front() {
-                state.signature_failures.remove(&oldest);
-            }
+
+        while state.penalties.len() >= self.policy.max_tracked_ips {
+            let Some((_order_key, oldest_ip)) = state.penalty_by_expiry.pop_first() else {
+                break;
+            };
+            state.penalties.remove(&oldest_ip);
         }
-        state.signature_failure_order.push_back(ip);
-        state.signature_failures.insert(ip, 1);
-        1
+
+        let failure_count = 1u64;
+        let ban_secs = self.ban_duration_secs(failure_count);
+        let banned_until_secs = if ban_secs > 0 {
+            now_secs.saturating_add(ban_secs)
+        } else {
+            0
+        };
+        let expires_at_secs =
+            banned_until_secs.max(now_secs.saturating_add(self.policy.window_secs));
+        let expiry_seq = state.next_penalty_seq;
+        state.next_penalty_seq = state.next_penalty_seq.wrapping_add(1);
+        state.penalties.insert(
+            ip,
+            IpPenaltyEntry {
+                failure_count,
+                banned_until_secs,
+                last_failure_secs: now_secs,
+                expires_at_secs,
+                expiry_seq,
+            },
+        );
+        state
+            .penalty_by_expiry
+            .insert((expires_at_secs, expiry_seq), ip);
+        failure_count
     }
 
     /// Indica se `ip` está em quarentena ativa no instante `now_secs`.
     /// Falha fechado (`true`) em caso de lock envenenado.
-    pub fn is_banned_at(&self, _ip: IpAddr, _now_secs: u64) -> bool {
-        self.state.lock().is_err()
+    pub fn is_banned_at(&self, ip: IpAddr, now_secs: u64) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return true;
+        };
+        state
+            .penalties
+            .get(&ip)
+            .is_some_and(|entry| entry.banned_until_secs > now_secs)
     }
 
     /// Retorna o total acumulado de falhas de assinatura registradas para `ip`.
     pub fn signature_failures_for_ip(&self, ip: IpAddr) -> u64 {
         self.state
             .lock()
-            .map(|s| s.signature_failures.get(&ip).copied().unwrap_or(0))
+            .map(|s| s.penalties.get(&ip).map(|e| e.failure_count).unwrap_or(0))
             .unwrap_or(0)
     }
 }
@@ -691,6 +800,90 @@ mod tests {
         assert_eq!(limiter.record_signature_failure(ip_a), 2);
         assert_eq!(limiter.signature_failures_for_ip(ip_a), 2);
         assert_eq!(limiter.signature_failures_for_ip(ip_b), 0);
+    }
+
+    #[test]
+    fn test_ip_connection_limiter_quarantine_exponential_backoff_and_ttl_recovery() {
+        let policy = IpPenaltyPolicy {
+            failure_threshold: 3,
+            base_ban_secs: 10,
+            max_ban_secs: 35,
+            window_secs: 120,
+            max_tracked_ips: 64,
+        };
+        let limiter = IpConnectionLimiter::with_penalty_policy(4, 16, policy);
+        let attacker = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+        let honest = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let t0 = 1_770_000_000;
+
+        // Falhas abaixo do limiar não acionam quarentena.
+        assert_eq!(limiter.record_signature_failure_at(attacker, t0), 1);
+        assert_eq!(limiter.record_signature_failure_at(attacker, t0 + 1), 2);
+        assert!(!limiter.is_banned_at(attacker, t0 + 1));
+        assert!(limiter.try_acquire_at(attacker, t0 + 1).is_some());
+
+        // 3ª falha atinge o limiar: quarentena base_ban_secs = 10s (até t0 + 12).
+        assert_eq!(limiter.record_signature_failure_at(attacker, t0 + 2), 3);
+        assert!(limiter.is_banned_at(attacker, t0 + 2));
+        assert!(limiter.is_banned_at(attacker, t0 + 11));
+        assert!(
+            limiter.try_acquire_at(attacker, t0 + 11).is_none(),
+            "IP em quarentena deve ser recusado em try_acquire_at"
+        );
+        // Outro IP honesto não é afetado.
+        assert!(!limiter.is_banned_at(honest, t0 + 11));
+        assert!(limiter.try_acquire_at(honest, t0 + 11).is_some());
+
+        // Ao expirar o TTL (t0 + 12), o IP recupera a capacidade de conectar.
+        assert!(!limiter.is_banned_at(attacker, t0 + 12));
+        assert!(limiter.try_acquire_at(attacker, t0 + 12).is_some());
+
+        // 4ª falha dentro da janela: backoff exponencial 10 * 2^1 = 20s (até t0 + 35).
+        assert_eq!(limiter.record_signature_failure_at(attacker, t0 + 15), 4);
+        assert!(limiter.is_banned_at(attacker, t0 + 34));
+        assert!(!limiter.is_banned_at(attacker, t0 + 35));
+
+        // 5ª falha dentro da janela: 10 * 2^2 = 40s, limitado a max_ban_secs = 35s (até t0 + 75).
+        assert_eq!(limiter.record_signature_failure_at(attacker, t0 + 40), 5);
+        assert!(limiter.is_banned_at(attacker, t0 + 74));
+        assert!(!limiter.is_banned_at(attacker, t0 + 75));
+
+        // Após expiração da janela completa (t0 + 40 + 120 = t0 + 160), a entrada é podada.
+        assert!(limiter.try_acquire_at(attacker, t0 + 160).is_some());
+        assert_eq!(limiter.signature_failures_for_ip(attacker), 0);
+    }
+
+    #[test]
+    fn test_ip_connection_limiter_bounded_eviction_and_overflow_safe_backoff() {
+        let policy = IpPenaltyPolicy {
+            failure_threshold: 1,
+            base_ban_secs: 10,
+            max_ban_secs: 60,
+            window_secs: 300,
+            max_tracked_ips: 2,
+        };
+        let limiter = IpConnectionLimiter::with_penalty_policy(2, 8, policy);
+        let ip1 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let ip3 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+        let t0 = 1_770_000_000;
+
+        limiter.record_signature_failure_at(ip1, t0);
+        limiter.record_signature_failure_at(ip2, t0 + 5);
+        // Capacidade = 2: inserir ip3 evicta deterministicamente a entrada mais antiga (ip1).
+        limiter.record_signature_failure_at(ip3, t0 + 10);
+
+        assert_eq!(limiter.signature_failures_for_ip(ip1), 0);
+        assert!(!limiter.is_banned_at(ip1, t0 + 10));
+        assert!(limiter.is_banned_at(ip2, t0 + 10));
+        assert!(limiter.is_banned_at(ip3, t0 + 10));
+
+        // Reincidência extrema (> 64 falhas) não pode causar overflow no deslocamento exponencial.
+        for step in 0..80u64 {
+            limiter.record_signature_failure_at(ip3, t0 + 10 + step);
+        }
+        assert!(limiter.is_banned_at(ip3, t0 + 10 + 79 + 59));
+        assert!(!limiter.is_banned_at(ip3, t0 + 10 + 79 + 60));
     }
 
     #[test]
