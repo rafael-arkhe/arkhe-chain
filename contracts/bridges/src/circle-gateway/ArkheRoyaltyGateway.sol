@@ -301,7 +301,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         if (workId == bytes32(0)) revert InvalidWorkId();
         if (provenanceHash == bytes32(0)) revert InvalidProvenanceHash();
 
-        _verifyCctpV2Message(cctpMessage, workId, provenanceHash, sourceDomain, sourceNonce);
+        (uint256 amount, bytes32 splitsHash) =
+            _verifyCctpV2Message(cctpMessage, workId, provenanceHash, sourceDomain, sourceNonce);
 
         bytes32 sourceAndNonce = keccak256(abi.encode(sourceDomain, sourceNonce));
         receiptId = computeReceiptId(workId, provenanceHash, sourceDomain, sourceNonce, sourceTxHash);
@@ -328,8 +329,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             receiptId: receiptId,
             workId: workId,
             provenanceHash: provenanceHash,
-            amount: 0,
-            splitsHash: bytes32(0),
+            amount: amount,
+            splitsHash: splitsHash,
             sourceTxHash: sourceTxHash,
             sourceDomain: sourceDomain,
             sourceNonce: sourceNonce,
@@ -357,7 +358,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 expectedProvenanceHash,
         uint32 expectedSourceDomain,
         bytes32 expectedSourceNonce
-    ) internal view {
+    ) internal view returns (uint256 amount, bytes32 splitsHash) {
         if (cctpMessage.length < CCTP_V2_HOOK_OFFSET + ARKHE_HOOK_DATA_LEN) {
             revert InvalidCctpMessage("message shorter than CCTP V2 BurnMessage with Arkhe hook");
         }
@@ -378,6 +379,12 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         if (uint32(bytes4(cctpMessage[CCTP_V2_HEADER_LEN:CCTP_V2_HEADER_LEN + 4])) != CCTP_V2_VERSION) {
             revert InvalidCctpMessage("unsupported CCTP BurnMessage version");
+        }
+
+        // BurnMessageV2.amount is at offset 68..100 within messageBody (216..248 overall).
+        amount = uint256(bytes32(cctpMessage[CCTP_V2_HEADER_LEN + 68:CCTP_V2_HEADER_LEN + 100]));
+        if (amount == 0) {
+            revert InvalidCctpMessage("zero amount in CCTP BurnMessage");
         }
 
         // BurnMessageV2.messageSender is at offset 100..132 within messageBody (248..280 overall).
@@ -403,6 +410,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         if (hookWorkId != expectedWorkId || hookProvenanceHash != expectedProvenanceHash) {
             revert CctpProvenanceMismatch(expectedWorkId, hookWorkId, expectedProvenanceHash, hookProvenanceHash);
         }
+
+        splitsHash = hookSplitsHash;
     }
 
     function _verifyCircleAttestation(bytes calldata cctpMessage, bytes calldata attestation) internal view {
@@ -498,8 +507,22 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         emit MessageTransmitterUpdated(previous, newTransmitter);
     }
 
-    function setDefaultFeePolicy(uint256, uint32) external {
-        revert("Not implemented");
+    function setDefaultFeePolicy(uint256 maxFee, uint32 minFinalityThreshold) external onlyRole(TREASURY_ROLE) {
+        if (maxFee > MAX_DEFAULT_CCTP_FEE) {
+            revert MaxFeeExceedsCap(maxFee, MAX_DEFAULT_CCTP_FEE);
+        }
+        if (minFinalityThreshold < MIN_CCTP_FINALITY_THRESHOLD || minFinalityThreshold > MAX_CCTP_FINALITY_THRESHOLD) {
+            revert InvalidFinalityThreshold(
+                minFinalityThreshold, MIN_CCTP_FINALITY_THRESHOLD, MAX_CCTP_FINALITY_THRESHOLD
+            );
+        }
+
+        uint256 previousMaxFee = defaultMaxFee;
+        uint32 previousMinFinalityThreshold = defaultMinFinalityThreshold;
+        defaultMaxFee = maxFee;
+        defaultMinFinalityThreshold = minFinalityThreshold;
+
+        emit TreasuryParametersUpdated(previousMaxFee, maxFee, previousMinFinalityThreshold, minFinalityThreshold);
     }
 
     function pause() external onlyRole(PAUSER_ROLE) {
