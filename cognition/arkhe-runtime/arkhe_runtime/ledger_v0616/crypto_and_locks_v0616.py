@@ -547,12 +547,27 @@ def write_all_fd(fd: int, data: bytes) -> None:
 
 
 def sync_parent_dir(path: str) -> None:
-    """Sincroniza o diretório pai em POSIX (F_FULLFSYNC em macOS APFS: BLOCKED para fase dedicada)."""
+    """Sincroniza o diretório pai em POSIX (O(1)) com contrato fail-closed de durabilidade.
+
+    Contrato operacional (G5/G9/V617-I12):
+      - Em `darwin` (macOS APFS), deve invocar `fcntl.fcntl(dfd, fcntl.F_FULLFSYNC)` quando
+        `getattr(fcntl, "F_FULLFSYNC", None) is not None`, com fallback explícito para
+        `os.fsync(dfd)` caso a constante não esteja exposta pelo runtime.
+      - Nos demais sistemas POSIX (ex.: Linux ext4/XFS), invoca `os.fsync(dfd)`.
+      - Em Windows (`os.name != "posix"`), permanece no-op documentado.
+      - Invariante de pacote (`V617-I12`): zero nós `ast.Assert` em todo `ledger_v0616/*.py`,
+        garantindo preservação integral sob `python -O`.
+    """
     if os.name != "posix":
         return
     parent = os.path.dirname(os.path.abspath(path))
     dfd = os.open(parent, os.O_RDONLY)
     try:
+        if sys.platform == "darwin":
+            fullfsync = getattr(fcntl, "F_FULLFSYNC", None)
+            if fullfsync is not None:
+                fcntl.fcntl(dfd, fullfsync)
+                return
         os.fsync(dfd)
     finally:
         os.close(dfd)
