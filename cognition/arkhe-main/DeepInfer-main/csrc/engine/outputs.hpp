@@ -2,8 +2,11 @@
 
 #include <torch/extension.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -43,30 +46,53 @@ struct RequestOutput {
     c10::optional<std::vector<float>> confidence_score = c10::nullopt;
 };
 
-class RequestOutputPool {
+template <typename OutputT = RequestOutput>
+class BasicRequestOutputPool {
 private:
-    RequestOutput *pool_{nullptr};
-    std::vector<RequestOutput *> free_;
+    OutputT *pool_{nullptr};
+    std::vector<OutputT *> free_;
+    std::vector<uint8_t> in_use_;
+    size_t live_count_{0};
+
+    static std::mutex &registry_mutex() {
+        static std::mutex m;
+        return m;
+    }
+
+    static std::vector<BasicRequestOutputPool *> &active_pools() {
+        static std::vector<BasicRequestOutputPool *> pools;
+        return pools;
+    }
 
 public:
     static constexpr size_t max_size = 10000;
 
-    RequestOutputPool() {
-        pool_ = reinterpret_cast<RequestOutput *>(aligned_alloc(alignof(RequestOutput), sizeof(RequestOutput) * max_size));
-        TORCH_CHECK(pool_ != nullptr, "RequestOutputPool: failed to allocate ", sizeof(RequestOutput) * max_size, " bytes");
+    BasicRequestOutputPool() : in_use_(max_size, 0) {
+        pool_ = reinterpret_cast<OutputT *>(aligned_alloc(alignof(OutputT), sizeof(OutputT) * max_size));
+        TORCH_CHECK(pool_ != nullptr, "RequestOutputPool: failed to allocate ", sizeof(OutputT) * max_size, " bytes");
         free_.reserve(max_size);
         for (size_t i = 0; i < max_size; ++i) {
             free_.push_back(pool_ + i);
         }
     }
 
-    ~RequestOutputPool() { std::free(pool_); }
+    BasicRequestOutputPool(const BasicRequestOutputPool &) = delete;
+    BasicRequestOutputPool &operator=(const BasicRequestOutputPool &) = delete;
+    BasicRequestOutputPool(BasicRequestOutputPool &&) = delete;
+    BasicRequestOutputPool &operator=(BasicRequestOutputPool &&) = delete;
+
+    ~BasicRequestOutputPool() { std::free(pool_); }
+
+    size_t live_count() const noexcept { return live_count_; }
+
+    OutputT *validate_live_ptr(uint64_t raw_ptr) const;
+    static OutputT *validate_live_ptr_any_pool(uint64_t raw_ptr);
 
     template <typename... Args> uint64_t allocate(Args &&...args) {
         TORCH_CHECK(!free_.empty(), "RequestOutputPool exhausted (max_size=", max_size, "); outputs are not being released");
         auto p = free_.back();
         free_.pop_back();
-        new (p) RequestOutput(std::forward<Args>(args)...);
+        new (p) OutputT(std::forward<Args>(args)...);
         return reinterpret_cast<uint64_t>(p);
     }
 
@@ -74,12 +100,14 @@ public:
         const uint64_t *ptrs = ptrs_py.data();
         int size = ptrs_py.size();
         for (int i = 0; i < size; ++i) {
-            auto p = reinterpret_cast<RequestOutput *>(ptrs[i]);
+            auto p = reinterpret_cast<OutputT *>(ptrs[i]);
             std::destroy_at(p);
             free_.push_back(p);
         }
     }
 };
+
+using RequestOutputPool = BasicRequestOutputPool<RequestOutput>;
 
 /**
  * @brief 从SchedulerOutputs构建requestOutput

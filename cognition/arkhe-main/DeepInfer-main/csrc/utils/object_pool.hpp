@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,8 +42,12 @@ public:
         }
     }
 
+    size_t live_count() const noexcept { return in_use_.size(); }
+
 private:
     std::vector<py::object> objects_;
+    std::unordered_set<const T *> in_use_;
+    std::unordered_set<const T *> freed_;
 };
 
 } // namespace deepinfer
