@@ -196,8 +196,17 @@ class AdrEpistemicResult:
     @property
     def is_complete(self) -> bool:
         if self.companion_path is not None:
-            return not self.missing_clauses and not self.empty_clauses
-        return not self.is_stub and not self.missing_clauses and not self.empty_clauses
+            return (
+                not self.missing_clauses
+                and not self.empty_clauses
+                and not self.missing_geopolitical_axes
+            )
+        return (
+            not self.is_stub
+            and not self.missing_clauses
+            and not self.empty_clauses
+            and not self.missing_geopolitical_axes
+        )
 
 
 @dataclass(frozen=True)
@@ -390,7 +399,7 @@ def evaluate_sealed_adr_companion(
 
 
 def evaluate_adr_epistemic(rel_path: str, text: str) -> AdrEpistemicResult:
-    """Avalia tamanho mínimo e presença/conteúdo das 5 cláusulas epistêmicas."""
+    """Avalia tamanho mínimo, cláusulas epistêmicas e contexto geopolítico institucional."""
     byte_size = len(text.encode("utf-8"))
     is_stub = byte_size < STUB_BYTE_THRESHOLD
     sections = _parse_markdown_sections(text)
@@ -407,17 +416,30 @@ def evaluate_adr_epistemic(rel_path: str, text: str) -> AdrEpistemicResult:
         elif not any(_has_substantive_content(body) for body in matched_bodies):
             empty_clauses.append(label)
 
+    is_institutional = has_institutional_strategic_scope(text)
+    missing_axes: tuple[str, ...] = ()
+    if is_institutional:
+        geo_bodies = _extract_geopolitical_power_bodies(text)
+        if not geo_bodies:
+            missing_clauses.append(GEOPOLITICAL_POWER_SECTION_LABEL)
+        elif not any(_has_substantive_content(body) for body in geo_bodies):
+            empty_clauses.append(GEOPOLITICAL_POWER_SECTION_LABEL)
+        else:
+            missing_axes = missing_geopolitical_axes("\n".join(geo_bodies))
+
     return AdrEpistemicResult(
         rel_path=rel_path,
         byte_size=byte_size,
         is_stub=is_stub,
         missing_clauses=tuple(missing_clauses),
         empty_clauses=tuple(empty_clauses),
+        is_institutional=is_institutional,
+        missing_geopolitical_axes=missing_axes,
     )
 
 
 def validate_adr_template(template_text: str, rel_path: str = ADR_TEMPLATE_REL_PATH) -> list[str]:
-    """Valida que o template de ADR declara todas as 5 cláusulas epistêmicas obrigatórias."""
+    """Valida que o template de ADR declara as 5 cláusulas e a seção geopolítica institucional."""
     errors: list[str] = []
     sections = _parse_markdown_sections(template_text)
     headings = [heading for heading, _ in sections]
@@ -426,6 +448,19 @@ def validate_adr_template(template_text: str, rel_path: str = ADR_TEMPLATE_REL_P
             errors.append(
                 f"adr_epistemic: template {rel_path} omite cláusula obrigatória '## {label}'"
             )
+    if has_institutional_strategic_scope(template_text):
+        geo_bodies = _extract_geopolitical_power_bodies(template_text)
+        if not geo_bodies:
+            errors.append(
+                f"adr_epistemic: template {rel_path} omite cláusula obrigatória "
+                f"'## {GEOPOLITICAL_POWER_SECTION_LABEL}'"
+            )
+        else:
+            for axis in missing_geopolitical_axes("\n".join(geo_bodies)):
+                errors.append(
+                    f"adr_epistemic: template {rel_path} omite eixo obrigatório '{axis}' em "
+                    f"'## {GEOPOLITICAL_POWER_SECTION_LABEL}'"
+                )
     return errors
 
 
@@ -546,6 +581,11 @@ def check_adr_epistemic(
             for clause in res.empty_clauses:
                 errors.append(
                     f"adr_epistemic: {rel_path} possui cláusula obrigatória vazia '## {clause}'"
+                )
+            for axis in res.missing_geopolitical_axes:
+                errors.append(
+                    f"adr_epistemic: {rel_path} omite eixo obrigatório '{axis}' em "
+                    f"'## {GEOPOLITICAL_POWER_SECTION_LABEL}'"
                 )
 
     report = AdrEpistemicReport(results=tuple(results), errors=tuple(errors))
@@ -679,8 +719,14 @@ def main(argv: list[str] | None = None) -> int:
                     "byte_size": item.byte_size,
                     "is_stub": item.is_stub,
                     "is_complete": item.is_complete,
+                    "is_institutional": item.is_institutional,
                     "missing_clauses": list(item.missing_clauses),
                     "empty_clauses": list(item.empty_clauses),
+                    **(
+                        {"missing_geopolitical_axes": list(item.missing_geopolitical_axes)}
+                        if item.missing_geopolitical_axes
+                        else {}
+                    ),
                     **({"companion_path": item.companion_path} if item.companion_path else {}),
                 }
                 for item in report.results
