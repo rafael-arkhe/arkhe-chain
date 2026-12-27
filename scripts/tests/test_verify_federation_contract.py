@@ -1090,7 +1090,7 @@ class VerifyFederationContractTests(unittest.TestCase):
     """Guarda AST F0.1, contrato JSON estrito/NFC-JCS e cobertura dos 5 espelhos federados."""
 
     def test_verify_scripts_ast_forbids_bare_json_loads(self) -> None:
-        """Guarda estrutural (AST): proíbe `json.loads`/`json.load` nu em `verify-vectors.py` e `scripts/verify_*.py`."""
+        """Guarda estrutural (AST): proíbe `json.loads`/`json.load` nu em verificadores."""
         # Anti-vacuidade: o próprio detector deve sinalizar `json.loads` / `json.load` nu ou incompleto.
         self.assertEqual(
             _find_bare_json_loads_calls("import json\nx = json.loads(raw)\n", "<synthetic>"),
@@ -1124,10 +1124,19 @@ class VerifyFederationContractTests(unittest.TestCase):
 
         verifier_files = sorted(SCRIPTS_DIR.glob("verify_*.py"))
         verify_vectors_path = REPO_ROOT / "verification" / "scripts" / "verify-vectors.py"
+        http_egress_guard_path = REPO_ROOT / "verification" / "http_egress_guard.py"
+        arkhe_preflight_path = REPO_ROOT / "verification" / "preflight" / "arkhe_preflight.py"
         self.assertTrue(verifier_files, "Nenhum script `scripts/verify_*.py` encontrado")
         self.assertTrue(verify_vectors_path.is_file(), f"Ausente: {verify_vectors_path}")
+        self.assertTrue(http_egress_guard_path.is_file(), f"Ausente: {http_egress_guard_path}")
+        self.assertTrue(arkhe_preflight_path.is_file(), f"Ausente: {arkhe_preflight_path}")
 
-        audit_targets = [*verifier_files, verify_vectors_path]
+        audit_targets = [
+            *verifier_files,
+            verify_vectors_path,
+            http_egress_guard_path,
+            arkhe_preflight_path,
+        ]
         violations: list[str] = []
         for path in audit_targets:
             rel = path.relative_to(REPO_ROOT).as_posix()
@@ -1138,7 +1147,8 @@ class VerifyFederationContractTests(unittest.TestCase):
             [],
             "Chamadas diretas a `json.loads`/`json.load` sem `object_pairs_hook` e `parse_constant` "
             "detectadas em verificadores (use `loads_strict_json` / `loads_strict_json_object` de "
-            f"`verify_federation_contract`): {violations}",
+            "`verify_federation_contract` ou `strict_json_loads` de `http_egress_guard`): "
+            f"{violations}",
         )
 
     def test_verify_scripts_ast_forbids_permissive_json_dumps(self) -> None:
@@ -1197,10 +1207,19 @@ class VerifyFederationContractTests(unittest.TestCase):
 
         verifier_files = sorted(SCRIPTS_DIR.glob("verify_*.py"))
         verify_vectors_path = REPO_ROOT / "verification" / "scripts" / "verify-vectors.py"
+        http_egress_guard_path = REPO_ROOT / "verification" / "http_egress_guard.py"
+        arkhe_preflight_path = REPO_ROOT / "verification" / "preflight" / "arkhe_preflight.py"
         self.assertTrue(verifier_files, "Nenhum script `scripts/verify_*.py` encontrado")
         self.assertTrue(verify_vectors_path.is_file(), f"Ausente: {verify_vectors_path}")
+        self.assertTrue(http_egress_guard_path.is_file(), f"Ausente: {http_egress_guard_path}")
+        self.assertTrue(arkhe_preflight_path.is_file(), f"Ausente: {arkhe_preflight_path}")
 
-        audit_targets = [*verifier_files, verify_vectors_path]
+        audit_targets = [
+            *verifier_files,
+            verify_vectors_path,
+            http_egress_guard_path,
+            arkhe_preflight_path,
+        ]
         violations: list[str] = []
         for path in audit_targets:
             rel = path.relative_to(REPO_ROOT).as_posix()
