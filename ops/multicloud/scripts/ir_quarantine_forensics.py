@@ -84,6 +84,7 @@ FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
 FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
 FORENSIC_UNKNOWN_FIELD_CODE = "FORENSIC_UNKNOWN_FIELD"
 INVALID_TRIPWIRE_CODE = "INVALID_TRIPWIRE"
+TRIPWIRE_MISMATCH_CODE = "TRIPWIRE_MISMATCH"
 NO_FIRING_ALERTS_CODE = "NO_FIRING_ALERTS"
 NO_FIRING_ALERTS_ERROR_CODE = NO_FIRING_ALERTS_CODE
 TIMELINE_CEILING_INFLATED_CODE = "TIMELINE_CEILING_INFLATED"
@@ -185,6 +186,33 @@ QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
         "trace_level",
         "audit_anchor",
         "v1_h5_integrity_check",
+    }
+)
+QUARANTINE_TARGET_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "scope",
+        "namespace",
+        "pod",
+        "instance",
+        "tenant_id",
+    }
+)
+QUARANTINE_CONTAINMENT_ACTION_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "action",
+        "tenant_id",
+        "trace_level",
+        "effective_trace_level",
+        "fail_closed",
+        "audit_anchor",
+        "target_instance",
+        "setting",
+        "cg7_loopback_only",
+        "policy_name",
+        "command",
+        "label",
+        "removed_label",
+        "quarantined_app_label",
     }
 )
 TIMELINE_ALLOWED_KEYS: frozenset[str] = frozenset(
