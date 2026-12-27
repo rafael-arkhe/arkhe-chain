@@ -183,6 +183,8 @@ pub struct OmniNodeServer {
     commit_mutex: Arc<AsyncMutex<()>>,
     config: OmniNodeConfig,
     verification_semaphore: Arc<Semaphore>,
+    #[cfg(feature = "risc0-prover")]
+    inference_proof_dispatcher: Option<Arc<crate::zk_prover::InferenceProofDispatcher>>,
 }
 
 impl OmniNodeServer {
@@ -257,7 +259,27 @@ impl OmniNodeServer {
             commit_mutex: Arc::new(AsyncMutex::new(())),
             config,
             verification_semaphore,
+            #[cfg(feature = "risc0-prover")]
+            inference_proof_dispatcher: None,
         }
+    }
+
+    /// Injeta opcionalmente o despachante assíncrono RISC Zero 3.1.0 de provas de inferência.
+    #[cfg(feature = "risc0-prover")]
+    pub fn with_inference_proof_dispatcher(
+        mut self,
+        dispatcher: Option<Arc<crate::zk_prover::InferenceProofDispatcher>>,
+    ) -> Self {
+        self.inference_proof_dispatcher = dispatcher;
+        self
+    }
+
+    /// Retorna o despachante assíncrono RISC Zero 3.1.0 de provas de inferência, se configurado.
+    #[cfg(feature = "risc0-prover")]
+    pub fn inference_proof_dispatcher(
+        &self,
+    ) -> Option<&Arc<crate::zk_prover::InferenceProofDispatcher>> {
+        self.inference_proof_dispatcher.as_ref()
     }
 
     /// Retorna o `PeerId` persistente deste `OmniNodeServer`.

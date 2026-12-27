@@ -860,6 +860,8 @@ pub struct MysticetiConsensusEngine {
     p2p_timeouts: P2pTimeouts,
     peer_pool: PeerConnectionPool,
     ip_limiter: IpConnectionLimiter,
+    #[cfg(feature = "risc0-prover")]
+    settlement_proof_dispatcher: Option<Arc<crate::zk_prover::SettlementProofDispatcher>>,
 }
 
 impl P2pHandshakeValidator for MysticetiConsensusEngine {
@@ -1181,7 +1183,27 @@ impl MysticetiConsensusEngine {
             p2p_timeouts: P2pTimeouts::default(),
             peer_pool,
             ip_limiter: IpConnectionLimiter::default(),
+            #[cfg(feature = "risc0-prover")]
+            settlement_proof_dispatcher: None,
         })
+    }
+
+    /// Injeta opcionalmente o despachante assíncrono RISC Zero 3.1.0 de provas de liquidação.
+    #[cfg(feature = "risc0-prover")]
+    pub fn with_settlement_proof_dispatcher(
+        mut self,
+        dispatcher: Option<Arc<crate::zk_prover::SettlementProofDispatcher>>,
+    ) -> Self {
+        self.settlement_proof_dispatcher = dispatcher;
+        self
+    }
+
+    /// Retorna o despachante assíncrono RISC Zero 3.1.0 de provas de liquidação, se configurado.
+    #[cfg(feature = "risc0-prover")]
+    pub fn settlement_proof_dispatcher(
+        &self,
+    ) -> Option<&Arc<crate::zk_prover::SettlementProofDispatcher>> {
+        self.settlement_proof_dispatcher.as_ref()
     }
 
     pub fn with_signing_key(

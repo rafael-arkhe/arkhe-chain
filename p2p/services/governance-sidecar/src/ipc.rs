@@ -704,6 +704,17 @@ impl SidecarServer {
         })
     }
 
+    /// Binds a Unix domain socket at `socket_path` attaching an optional bounded RISC Zero
+    /// `BftQuorumProofDispatcher` to `engine`.
+    #[cfg(feature = "risc0-prover")]
+    pub fn bind_with_bft_proof_dispatcher<P: AsRef<Path>>(
+        socket_path: P,
+        engine: GovernanceEngine,
+        dispatcher: Option<Arc<crate::zk_prover::BftQuorumProofDispatcher>>,
+    ) -> std::io::Result<Self> {
+        Self::bind(socket_path, engine.with_bft_proof_dispatcher(dispatcher))
+    }
+
     /// Configures the cadence of the background blocking `AuditLedger` verification task.
     pub fn with_verify_interval(mut self, interval: Duration) -> Self {
         self.verify_interval = interval.max(Duration::from_millis(1));
