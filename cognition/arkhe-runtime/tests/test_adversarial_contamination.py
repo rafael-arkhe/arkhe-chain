@@ -2408,4 +2408,3 @@ def test_contamination_guard_check_bundle_strict_mapping_accepts_valid_mapping()
     )
     assert overlap_report.clean is False
     assert any(s.kind == ContaminationSignalKind.SPLIT_OVERLAP for s in overlap_report.signals)
-
