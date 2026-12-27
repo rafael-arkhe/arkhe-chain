@@ -2719,8 +2719,15 @@ class EpisodicMemoryWormGraphAdapter:
         simulate_crash_stage: CrashSimulationStage | None = None,
         self_reference: SelfReferenceEnvelope | None = None,
         working_memory: CrossInstanceContinuityProtocol | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
     ) -> SnapshotAnchor:
-        """Persiste snapshot transacional atômico com WAL, guarda `SelfReferenceEnvelope` e linearização única (`SS-I9..SS-I12`)."""
+        """Persiste snapshot transacional atômico com WAL, guarda `SelfReferenceEnvelope` e linearização única (`SS-I9..SS-I12`).
+
+        Quando `working_memory` é fornecido sem `self_reference` explícito, exige `phi_c` e
+        `declared_effect` explícitos para emissão fresca de recibo constitucional (fail-closed com
+        `SelfReferenceContinuityError` se ausentes).
+        """
         with self._exclusive_storage_lock():
             active_session = self.session_id if session_id is None else str(session_id)
             if not active_session.strip():
@@ -2736,6 +2743,8 @@ class EpisodicMemoryWormGraphAdapter:
                 exported_wm_snapshot = working_memory.export_snapshot(
                     instance_id=active_session,
                     self_reference=self_reference,
+                    phi_c=phi_c,
+                    declared_effect=declared_effect,
                     max_state_depth=self._max_state_depth,
                     max_self_reference_depth=self._max_self_reference_depth,
                 )
@@ -3833,11 +3842,17 @@ class CrossInstanceContinuityProtocol(Protocol):
         *,
         instance_id: str,
         self_reference: SelfReferenceEnvelope | None = None,
+        phi_c: float | None = None,
+        declared_effect: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         max_state_depth: int | None = None,
         max_self_reference_depth: int | None = None,
     ) -> WorkingMemorySnapshot:
-        """Exporta snapshot fail-closed validado contra ciclos, `MAX_STATE_DEPTH` e `SelfReferenceEnvelope`."""
+        """Exporta snapshot fail-closed validado contra ciclos, `MAX_STATE_DEPTH` e `SelfReferenceEnvelope`.
+
+        Exige `self_reference` explícito ou ambos `phi_c` e `declared_effect` explícitos;
+        levanta `SelfReferenceContinuityError` em modo fail-closed quando ausentes.
+        """
         ...
 
     def restore_snapshot(
