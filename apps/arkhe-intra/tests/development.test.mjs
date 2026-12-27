@@ -580,6 +580,46 @@ test('GET /api/development/catalog returns ETag and 304 Not Modified while GET /
   assert.match(devPageSource, /staleTime:\s*Infinity/, 'catálogo estático em /desenvolvimento deve usar staleTime: Infinity');
   assert.match(devPageSource, /catalog\.data\?\.modules\s*\?\?\s*\[\]/, 'app/desenvolvimento/page.tsx deve ler modules de catalog.data');
   assert.doesNotMatch(devPageSource, /overview\.data\?\.modules/, 'app/desenvolvimento/page.tsx não deve ler modules de overview.data');
+  assert.doesNotMatch(
+    devPageSource,
+    /className="query-panel-error"/,
+    'app/desenvolvimento/page.tsx não deve manter bloco manual query-panel-error para catalog',
+  );
+  assert.match(
+    devPageSource,
+    /<QueryPanelState[\s\S]*?isPending=\{catalog\.isPending\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void catalog\.refetch\(\)\}/,
+    'app/desenvolvimento/page.tsx deve envolver o Mapa dos módulos em <QueryPanelState> conectado a catalog',
+  );
+  assert.match(
+    devPageSource,
+    /id="development-module"[\s\S]*?disabled=\{[^}]*!catalog\.data[^}]*\}/,
+    'app/desenvolvimento/page.tsx deve desabilitar o seletor de módulo enquanto !catalog.data',
+  );
+  assert.match(
+    devPageSource,
+    /function submitRun\(\)\s*\{[\s\S]*?!catalog\.data[\s\S]*?return;/,
+    'app/desenvolvimento/page.tsx deve bloquear submitRun() enquanto !catalog.data',
+  );
+  assert.match(
+    devPageSource,
+    /<button[\s\S]*?disabled=\{[\s\S]*?!catalog\.data[\s\S]*?\}[\s\S]*?>\s*Gerar e testar em sandbox/,
+    'app/desenvolvimento/page.tsx deve desabilitar o botão de envio enquanto !catalog.data',
+  );
+  assert.match(
+    devPageSource,
+    /filteredCatalog\.length === 0\s*\?[\s\S]*?<Empty\b/,
+    'app/desenvolvimento/page.tsx deve exibir <Empty> quando filteredCatalog.length === 0',
+  );
+  assert.doesNotMatch(
+    devPageSource,
+    /e instanceof Error\s*\?\s*e\.message/,
+    'app/desenvolvimento/page.tsx não deve usar fallback manual e instanceof Error ? e.message em operation()',
+  );
+  assert.match(
+    devPageSource,
+    /setError\(formatUiError\(e,\s*'Operação indisponível\.'\)\)/,
+    'app/desenvolvimento/page.tsx deve padronizar operation() com formatUiError',
+  );
 
   const evalPageSource = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
   assert.match(evalPageSource, /api<DevelopmentOverview>\('development'\)/, 'app/avaliacoes/page.tsx deve usar DevelopmentOverview leve no polling de 5s');
