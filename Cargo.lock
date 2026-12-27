@@ -1967,7 +1967,6 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
- "arkhe-core",
  "arkhe-governance",
  "arkhe-verify-core",
  "async-trait",
