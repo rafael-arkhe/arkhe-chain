@@ -13,9 +13,12 @@ import {
   CreditCard,
   History,
   AlertTriangle,
+  Check,
+  Link2,
 } from 'lucide-react';
 import { api, ApiError, formatUiError, readValidatedPemFile, resetFormFileInput, signLocally } from '@/lib/client';
 import {
+  buildDocumentShareUrl,
   clearLocalDraft,
   clearStaleDocumentDrafts,
   DRAFT_AUTOSAVE_DEBOUNCE_MS,
@@ -26,6 +29,7 @@ import {
   readLocalDraft,
   writeLocalDraft,
 } from '@/lib/document-drafts';
+import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import { computeRevisionDiff } from '@/lib/revision-diff.mjs';
 import type { User, Document, DraftStorageScope, LocalDocumentDraft } from '@/lib/types';
 import { stateNames } from '@/lib/types';
@@ -45,6 +49,22 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
   const [reason, setReason] = useState('');
   const [viewModeChoice, setViewModeChoice] = useState<{ key: string; mode: 'diff' | 'full' } | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const {
+    status: linkCopyStatus,
+    announcement: linkCopyAnnouncement,
+    copy: copyShareLink,
+    liveRegionProps: linkCopyLiveRegionProps,
+  } = useClipboardCopy({
+    copiedAnnouncement: 'Link do documento copiado para a área de transferência.',
+    errorAnnouncement: 'Não foi possível copiar o link do documento.',
+  });
+
+  async function handleCopyShareLink() {
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const shareUrl = buildDocumentShareUrl(origin, id, { receipt });
+    if (!shareUrl) return;
+    await copyShareLink(shareUrl);
+  }
 
   const doc = useQuery({ queryKey: ['document', id], queryFn: () => api<Document>('documents/' + id) });
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
@@ -253,6 +273,25 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
         </span>
         <span>Revisão {d.revision}</span>
         <Digest value={d.digest} />
+        <button
+          type="button"
+          className="button secondary"
+          onClick={() => void handleCopyShareLink()}
+        >
+          {linkCopyStatus === 'copied' ? (
+            <Check size={16} aria-hidden="true" />
+          ) : (
+            <Link2 size={16} aria-hidden="true" />
+          )}
+          {linkCopyStatus === 'copied'
+            ? 'Link copiado'
+            : linkCopyStatus === 'error'
+              ? 'Falha ao copiar link'
+              : 'Copiar link'}
+        </button>
+        <span className="sr-only" {...linkCopyLiveRegionProps}>
+          {linkCopyAnnouncement}
+        </span>
         <a className="button secondary" href={'/api/documents/' + id + '/export'}>
           <Download size={16} />
           Exportar evidência

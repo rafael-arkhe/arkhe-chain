@@ -585,3 +585,62 @@ test('buildDocumentShareUrl builds canonical share URLs and fails closed on inva
   assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc 123'), '');
   assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc\n123'), '');
 });
+
+test('DocumentDetail exposes Copiar link in toolbar via useClipboardCopy', () => {
+  const detailSrc = readFileSync(join(appRoot, 'components/document-detail.tsx'), 'utf8');
+
+  assert.match(
+    detailSrc,
+    /import\s*\{[^}]*\bbuildDocumentShareUrl\b[^}]*\}\s*from\s*['"]@\/lib\/document-drafts['"]/,
+    'components/document-detail.tsx must import buildDocumentShareUrl from @/lib/document-drafts',
+  );
+  assert.match(
+    detailSrc,
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@\/lib\/use-clipboard-copy['"]/,
+    'components/document-detail.tsx must import useClipboardCopy from @/lib/use-clipboard-copy',
+  );
+
+  const detailEndIdx = detailSrc.indexOf('function InlineDraftEditor(');
+  assert.notEqual(detailEndIdx, -1, 'InlineDraftEditor boundary must exist in document-detail.tsx');
+  const documentDetailSrc = detailSrc.slice(0, detailEndIdx);
+
+  assert.match(
+    documentDetailSrc,
+    /\buseClipboardCopy\s*\(/,
+    'DocumentDetail must instantiate useClipboardCopy',
+  );
+  assert.match(
+    documentDetailSrc,
+    /buildDocumentShareUrl\s*\([^)]*\)/,
+    'DocumentDetail must construct share URLs via buildDocumentShareUrl',
+  );
+  assert.match(
+    documentDetailSrc,
+    /if\s*\(!shareUrl\)\s*return;/,
+    'DocumentDetail must fail closed when buildDocumentShareUrl returns an empty string',
+  );
+  assert.equal(
+    /navigator\.clipboard/.test(documentDetailSrc),
+    false,
+    'DocumentDetail must reuse useClipboardCopy instead of calling navigator.clipboard directly',
+  );
+
+  const toolbarMatch = documentDetailSrc.match(/<div className="document-toolbar">[\s\S]*?<\/div>/);
+  assert.ok(toolbarMatch, 'DocumentDetail must render .document-toolbar');
+  const toolbarSrc = toolbarMatch[0];
+
+  assert.match(
+    toolbarSrc,
+    /<button[\s\S]*?type="button"[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+handleCopyShareLink\(\)\}[\s\S]*?Copiar link[\s\S]*?<\/button>/,
+    '.document-toolbar must expose a Copiar link button wired to handleCopyShareLink',
+  );
+  assert.ok(
+    toolbarSrc.includes('Link copiado') && toolbarSrc.includes('Falha ao copiar link'),
+    '.document-toolbar Copiar link button must display pt-BR copied and error states',
+  );
+  assert.match(
+    toolbarSrc,
+    /<span className="sr-only" \{\.\.\.linkCopyLiveRegionProps\}>/,
+    '.document-toolbar must include an accessible sr-only live region from useClipboardCopy',
+  );
+});
