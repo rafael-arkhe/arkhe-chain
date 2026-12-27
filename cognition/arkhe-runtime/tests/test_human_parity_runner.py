@@ -550,4 +550,3 @@ def test_canonical_nfc_jcs_sha256_delegates_fail_closed_to_experiment_contract()
     audit_digest = payload.pop("audit_digest")
     assert audit_digest == hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
     assert assessment.verify_audit_digest() is True
-

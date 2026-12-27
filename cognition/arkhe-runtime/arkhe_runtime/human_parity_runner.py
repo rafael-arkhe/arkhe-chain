@@ -19,7 +19,6 @@ Invariantes mecânicos:
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 import unicodedata
@@ -54,6 +53,7 @@ from arkhe_runtime.eval_harness.decomposition import (
     detect_jagged_frontier_rule_shift,
 )
 from arkhe_runtime.eval_receipt import sha256_canonical
+from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 from arkhe_runtime.hierarchy import HierarchicalPlanner
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.self_model import SelfModel
@@ -376,68 +376,20 @@ class ConfidenceIntervalBps:
     confidence_level: float = 0.95
 
 
-def _normalize_nfc(value: Any) -> Any:
-    """Normaliza recursivamente strings para Unicode NFC (`UTF-8 -> NFC`)."""
-    if isinstance(value, str):
-        return unicodedata.normalize("NFC", value)
-    if isinstance(value, Mapping):
-        return {_normalize_nfc(str(k)): _normalize_nfc(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_normalize_nfc(item) for item in value]
-    return value
-
-
-def _write_jcs_value(value: Any, parts: list[str]) -> None:
-    """Serializa valor JSON conforme RFC 8785 (JCS) com ordenação de chaves por UTF-16."""
-    if value is None or isinstance(value, (bool, int, str)):
-        parts.append(json.dumps(value, ensure_ascii=False, allow_nan=False))
-        return
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise HumanParityRunnerError(
-                "Valor numérico não finito proibido em serialização canônica JCS.",
-                reason="non_finite_jcs_value",
-                invariant=POL_G3_GATE_ID,
-            )
-        normalized_float = 0.0 if value == 0.0 else value
-        parts.append(json.dumps(normalized_float, ensure_ascii=False, allow_nan=False))
-        return
-    if isinstance(value, list):
-        parts.append("[")
-        for idx, item in enumerate(value):
-            if idx > 0:
-                parts.append(",")
-            _write_jcs_value(item, parts)
-        parts.append("]")
-        return
-    if isinstance(value, Mapping):
-        sorted_items = sorted(value.items(), key=lambda kv: str(kv[0]).encode("utf-16-be"))
-        parts.append("{")
-        for idx, (key, val) in enumerate(sorted_items):
-            if idx > 0:
-                parts.append(",")
-            parts.append(json.dumps(str(key), ensure_ascii=False, allow_nan=False))
-            parts.append(":")
-            _write_jcs_value(val, parts)
-        parts.append("}")
-        return
-    raise HumanParityRunnerError(
-        f"Tipo não suportado em serialização canônica JCS: {type(value).__name__}.",
-        reason="unsupported_jcs_type",
-        invariant=POL_G3_GATE_ID,
-    )
-
-
 def _canonical_nfc_jcs_sha256(payload: Mapping[str, Any]) -> str:
     """Calcula SHA-256 canônico F0.1 (`UTF-8 -> NFC -> JCS`) via `experiment_contract.jcs_canonical_bytes`.
 
     Rejeita fail-closed (`HumanParityRunnerError`, `invariant=POL_G3_GATE_ID`) colisões NFC de chaves,
     chaves não-string e números não finitos.
     """
-    nfc_payload = _normalize_nfc(payload)
-    parts: list[str] = []
-    _write_jcs_value(nfc_payload, parts)
-    canonical_utf8 = "".join(parts).encode("utf-8")
+    try:
+        canonical_utf8 = jcs_canonical_bytes(payload)
+    except ExperimentContractError as exc:
+        raise HumanParityRunnerError(
+            str(exc),
+            reason=exc.reason,
+            invariant=POL_G3_GATE_ID,
+        ) from exc
     return hashlib.sha256(canonical_utf8).hexdigest()
 
 
