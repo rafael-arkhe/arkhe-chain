@@ -1553,11 +1553,19 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "formal_verdict_hash",
             Value::String(verdict_envelope_hash.to_hex()),
         ),
-        GovernedPipelineError::ContainmentRejected { .. } => HttpApiError::new(
+        GovernedPipelineError::ContainmentRejected {
+            reason,
+            denial_envelope_hash,
+        } => HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
             "AUTHORIZATION_REJECTED",
             "http.error.AUTHORIZATION_REJECTED",
+        )
+        .with_field("reason", Value::String(reason))
+        .with_field(
+            "denial_envelope_hash",
+            Value::String(denial_envelope_hash.to_hex()),
         ),
         GovernedPipelineError::Storage(_) => HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1621,6 +1629,45 @@ where
     J: AsyncDispatchJournal + ?Sized,
     X: AsyncCapabilityExecutor + ?Sized,
 {
+    let op_class =
+        arkhe_core::enforcement::OperationClass::from_intent_type(&work.intent.intent_type);
+    let enforcer = runtime.gate.constitutional_enforcer();
+    if enforcer
+        .required_invariants_for(op_class)
+        .contains(&arkhe_core::ArkheInvariant::InvArkhe17)
+    {
+        let constitutional_ctx = arkhe_core::enforcement::ConstitutionalContext {
+            operation_class: op_class,
+            intent: &work.intent,
+            worker_record: work.worker_record.as_ref(),
+            policy_id: policy.policy_id.as_str(),
+            policy_digest: policy.policy_digest,
+            evidence_admitted: true,
+            policy_allowed: true,
+            emergency_stop_active: false,
+            capability_granted: true,
+            now_epoch: Some(now),
+            signals: arkhe_core::enforcement::ConstitutionalSignals {
+                within_constitutional_envelope: true,
+                ..arkhe_core::enforcement::ConstitutionalSignals::default()
+            },
+        };
+        if let Err(arkhe_core::enforcement::ConstitutionalVerdict::Denied { reason, .. }) = enforcer
+            .evaluate_invariants(
+                [arkhe_core::ArkheInvariant::InvArkhe17],
+                &constitutional_ctx,
+            )
+        {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "AUTHORIZATION_REJECTED",
+                "http.error.AUTHORIZATION_REJECTED",
+            )
+            .with_field("reason", Value::String(reason)));
+        }
+    }
+
     let outcome = runtime
         .execute_governed_agi_pipeline(
             store,
@@ -2127,16 +2174,36 @@ pub fn build_proposed_work_from_simple(
         format!("{capability}:{prompt}").as_bytes(),
     );
     let req_seed = format!("{actor}:{capability}:{prompt}:{now}");
-    let intent = WorkIntent {
+    let declared_effect = req
+        .declared_effect
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let context_cap = usize::from(req.phi_c.is_some()) + usize::from(declared_effect.is_some());
+    let mut intent = WorkIntent {
         requested_by: actor.to_string(),
         intent_type,
         target,
         parameters_digest,
-        context: vec![],
+        context: Vec::with_capacity(context_cap),
         context_refs: vec![],
         request_identity: RequestIdentity::new(req_seed.as_bytes()),
         claimed_created_at: now,
     };
+    match (req.phi_c, declared_effect) {
+        (Some(phi_c), Some(effect)) => {
+            arkhe_kernel::attach_constitutional_signals(&mut intent, phi_c, effect);
+        }
+        (Some(phi_c), None) => {
+            intent.context.push(arkhe_kernel::phi_c_signal_entry(phi_c));
+        }
+        (None, Some(effect)) => {
+            intent
+                .context
+                .push(arkhe_kernel::constitution_effect_signal_entry(effect));
+        }
+        (None, None) => {}
+    }
 
     let telemetry = req.telemetry.or_else(|| {
         Some(TelemetryInput {
@@ -2857,16 +2924,37 @@ async fn federated_work(
             context_refs.push(digest(h, locale)?);
         }
         let intent_type = arkhe_runtime_client::map_capability_to_intent_type(&payload.intent_type);
-        let intent = WorkIntent {
+        let declared_effect = payload
+            .declared_effect
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let context_cap =
+            usize::from(payload.phi_c.is_some()) + usize::from(declared_effect.is_some());
+        let mut intent = WorkIntent {
             requested_by: payload.requested_by,
             intent_type,
             target,
             parameters_digest,
-            context: Vec::new(),
+            context: Vec::with_capacity(context_cap),
             context_refs,
             request_identity,
             claimed_created_at: payload.claimed_created_at,
         };
+        match (payload.phi_c, declared_effect) {
+            (Some(phi_c), Some(effect)) => {
+                arkhe_kernel::attach_constitutional_signals(&mut intent, phi_c, effect);
+            }
+            (Some(phi_c), None) => {
+                intent.context.push(arkhe_kernel::phi_c_signal_entry(phi_c));
+            }
+            (None, Some(effect)) => {
+                intent
+                    .context
+                    .push(arkhe_kernel::constitution_effect_signal_entry(effect));
+            }
+            (None, None) => {}
+        }
         let admitted_analysis = payload.worker_record.unwrap_or_else(|| {
             let output_digest =
                 Digest32::blake3(b"AKG:FEDERATED:PROPOSAL:v1\0", payload.prompt.as_bytes());
@@ -3642,7 +3730,8 @@ mod probe_tests {
                 capabilities: Vec::new(),
             },
             EStopState::Nominal,
-        );
+        )
+        .with_constitutional_enforcer(arkhe_kernel::strict_constitutional_enforcer());
         let store = Arc::new(
             PgWormGraph::connect_lazy_unverified(
                 "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe_test",
