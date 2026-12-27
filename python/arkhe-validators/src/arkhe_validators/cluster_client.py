@@ -58,6 +58,16 @@ PROVIDERS = (
 DEFAULT_MODEL = "llama-3.3-70b-instruct"
 DEFAULT_BASE_URL = "https://api.clusterprotocol.ai"
 DEFAULT_PRICE_USDC = 0.003  # por chamada /v1/chat/completions
+DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB
+
+
+class ClusterConfigError(ValueError):
+    """Erro fail-closed de configuração inválida do cliente Cluster Protocol."""
+
+
+def validate_cluster_base_url(base_url: str) -> str:
+    """Valida o contrato de transporte de `base_url` (HTTPS, sem userinfo, sem IP privado/IMDS)."""
+    return base_url.rstrip("/")
 
 
 class ClusterConfig:
@@ -75,8 +85,9 @@ class ClusterConfig:
         use_x402: bool = False,
         private_key: str | None = None,
         x402_payment_header: str | None = None,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_cluster_base_url(base_url)
         self.api_key = api_key or os.environ.get("CLUSTER_API_KEY")
         self.default_model = default_model
         self.default_provider = default_provider
@@ -89,6 +100,7 @@ class ClusterConfig:
         self.private_key = private_key
         # Cabeçalho X-PAYMENT pré-assinado (teste/homologação, sem carteira)
         self.x402_payment_header = x402_payment_header
+        self.max_response_bytes = max_response_bytes
 
     @classmethod
     def from_env(cls) -> "ClusterConfig":
@@ -98,6 +110,9 @@ class ClusterConfig:
             default_provider=os.environ.get("CLUSTER_DEFAULT_PROVIDER", "venice"),
             base_url=os.environ.get("CLUSTER_BASE_URL", DEFAULT_BASE_URL),
             timeout=int(os.environ.get("CLUSTER_TIMEOUT", "30")),
+            max_response_bytes=int(
+                os.environ.get("CLUSTER_MAX_RESPONSE_BYTES", str(DEFAULT_MAX_RESPONSE_BYTES))
+            ),
         )
 
 

@@ -6,6 +6,9 @@ import math
 import statistics
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 import arkhe_validators
 from arkhe_validators import (
@@ -277,3 +280,167 @@ def test_likelihood_norm_ppf_parity_and_signal_gate(monkeypatch) -> None:
     assert p_zero == p_default
     assert abs(p_caca - (15.0 / (likelihood_analysis.LEE_TOYS + 1))) < 1e-12
     assert abs(p_zero - (17.0 / (likelihood_analysis.LEE_TOYS + 1))) < 1e-12
+
+
+def test_cluster_config_rejects_insecure_scheme_userinfo_and_imds_or_private_ips() -> None:
+    valid = cluster_client.ClusterConfig(base_url="https://api.clusterprotocol.ai/")
+    assert valid.base_url == "https://api.clusterprotocol.ai"
+    assert valid.max_response_bytes == cluster_client.DEFAULT_MAX_RESPONSE_BYTES
+
+    invalid_urls = (
+        "http://169.254.169.254",
+        "https://169.254.169.254",
+        "https://[fd00:ec2::254]",
+        "https://[::ffff:169.254.169.254]",
+        "https://10.0.0.1",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "http://api.clusterprotocol.ai",
+        "https://user:pass@api.clusterprotocol.ai",
+        "https://user@api.clusterprotocol.ai",
+        "https://metadata.google.internal",
+        "https://localhost",
+    )
+    for bad_url in invalid_urls:
+        with pytest.raises(cluster_client.ClusterConfigError):
+            cluster_client.ClusterConfig(base_url=bad_url)
+
+    for bad_limit in (0, -1, True):
+        with pytest.raises(cluster_client.ClusterConfigError):
+            cluster_client.ClusterConfig(max_response_bytes=bad_limit)
+
+
+def test_cluster_client_transport_hardening_trust_env_redirects_and_content_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    post_calls: list[dict[str, object]] = []
+    queued_responses: list[object] = []
+
+    class _FakeResponse:
+        def __init__(
+            self,
+            status_code: int,
+            *,
+            headers: dict[str, str] | None = None,
+            text: str = "",
+            json_body: dict[str, object] | None = None,
+            lines: list[str] | None = None,
+        ) -> None:
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.text = text
+            self._json_body = json_body
+            self._lines = lines or []
+            self.json_called = False
+
+        def json(self) -> dict[str, object]:
+            self.json_called = True
+            if self._json_body is None:
+                raise ValueError("not json")
+            return self._json_body
+
+        def iter_lines(self, decode_unicode: bool = True):
+            del decode_unicode
+            yield from self._lines
+
+        def __enter__(self) -> _FakeResponse:
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            del exc_type, exc, tb
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.trust_env = True
+            self.headers: dict[str, str] = {}
+
+        def post(self, url: str, **kwargs: object) -> object:
+            post_calls.append({"url": url, **kwargs})
+            return queued_responses.pop(0)
+
+    class _FakeRequestException(Exception):
+        pass
+
+    fake_requests = SimpleNamespace(
+        Session=_FakeSession,
+        exceptions=SimpleNamespace(RequestException=_FakeRequestException),
+    )
+    monkeypatch.setattr(cluster_client, "requests", fake_requests)
+
+    cfg = cluster_client.ClusterConfig(
+        base_url="https://api.clusterprotocol.ai",
+        api_key="test-key",
+        max_retries=1,
+        max_response_bytes=128,
+    )
+    client = cluster_client.ClusterClient(cfg)
+
+    # 1. Sessão deve desabilitar trust_env (ignora HTTP_PROXY/HTTPS_PROXY/NO_PROXY)
+    assert client.session is not None
+    assert client.session.trust_env is False
+
+    # 2. HTTP 302 bloqueado em _chat_with_api_key com allow_redirects=False
+    queued_responses.append(
+        _FakeResponse(
+            302,
+            headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+            text="Found",
+        )
+    )
+    redirect_result = client.chat_completion([{"role": "user", "content": "ping"}])
+    assert redirect_result["error"] == "HTTP_302"
+    assert post_calls[-1].get("allow_redirects") is False
+
+    # 3. HTTP 302 bloqueado em _chat_with_x402 com allow_redirects=False
+    x402_cfg = cluster_client.ClusterConfig(
+        base_url="https://api.clusterprotocol.ai",
+        use_x402=True,
+        x402_payment_header="signed-test-payment",
+        max_response_bytes=128,
+    )
+    x402_client = cluster_client.ClusterClient(x402_cfg)
+    assert x402_client.session is not None
+    assert x402_client.session.trust_env is False
+    queued_responses.append(
+        _FakeResponse(
+            302,
+            headers={"Location": "https://[fd00:ec2::254]/latest/meta-data/"},
+            text="Found",
+        )
+    )
+    x402_redirect = x402_client.chat_completion([{"role": "user", "content": "ping"}])
+    assert x402_redirect["error"] == "HTTP_302"
+    assert post_calls[-1].get("allow_redirects") is False
+
+    # 4. HTTP 302 bloqueado em stream_chunks com allow_redirects=False
+    queued_responses.append(
+        _FakeResponse(302, headers={"Location": "http://169.254.169.254/"}, text="Found")
+    )
+    with pytest.raises(cluster_client.ClusterError) as exc_info:
+        list(client.stream_chunks([{"role": "user", "content": "ping"}]))
+    assert exc_info.value.status_code == 302
+    assert post_calls[-1].get("allow_redirects") is False
+
+    # 5. Content-Length acima de max_response_bytes rejeitado antes de parsear o corpo
+    oversized = _FakeResponse(
+        200,
+        headers={"Content-Length": "256"},
+        json_body={"choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": 1}},
+    )
+    queued_responses.append(oversized)
+    oversized_result = client.chat_completion([{"role": "user", "content": "ping"}])
+    assert oversized_result["error"] == "HTTP_413"
+    assert oversized.json_called is False
+
+    # 6. Content-Length acima de max_response_bytes rejeitado em stream_chunks
+    queued_responses.append(
+        _FakeResponse(
+            200,
+            headers={"content-length": "512"},
+            lines=['data: {"choices":[{"delta":{"content":"oi"}}]}', "data: [DONE]"],
+        )
+    )
+    with pytest.raises(cluster_client.ClusterError) as stream_exc:
+        list(client.stream_chunks([{"role": "user", "content": "ping"}]))
+    assert stream_exc.value.status_code == 413
+
