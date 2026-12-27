@@ -14,12 +14,6 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 
-contract RevertingMaxGasSafetyPlane is SafetyPlaneStub {
-    function effectiveMaxGas(bytes32) public pure override returns (uint256) {
-        revert("MAX_GAS_UNAVAILABLE");
-    }
-}
-
 contract CostAccountingSeamS7Stub is ISeamS7 {
     function verifySeamS7(bytes32 proposalHash, bytes32 modelId, bytes32 messageHash, bytes32 signerKey)
         external
@@ -312,52 +306,43 @@ contract ActionGateCostAccountingTest is Test {
     function testUnsetOrRevertingMaxGasFailsClosedWithoutCallingChat() public {
         bytes memory pubkey = abi.encodePacked(signer);
         bytes32 signerKey = keccak256(abi.encode(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        uint64 epochId = gate.safetyPlane().currentPolicyEpoch().epochId;
 
-        // 1. effectiveMaxGas == 0 deve falhar fechado com REJECTED_GAS_LIMIT_UNSET sem invocar chat().
-        safetyPlane.setDefaultMaxGas(0);
-        bytes32 unsetProposal = keccak256("proposal-unset-max-gas");
-        bytes memory unsetSig = _signAction(unsetProposal, MODEL_ID, 1, PROMPT);
+        // 1. effectiveMaxGas == 0 (nao configurado) deve falhar fechado sem chamar IChatModel.chat()
+        safetyPlane.setEffectiveMaxGas(0);
+        bytes32 unsetProposal = keccak256("proposal-max-gas-unset");
+        bytes memory sigUnset = _signAction(unsetProposal, MODEL_ID, 1, PROMPT);
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         vm.recordLogs();
-        ActionGate.GateResult memory unsetRes = gate.executeAction(
-            unsetProposal,
-            MODEL_ID,
-            1,
-            PROMPT,
-            unsetSig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            gate.safetyPlane().currentPolicyEpoch().epochId
+        ActionGate.GateResult memory resUnset = gate.executeAction(
+            unsetProposal, MODEL_ID, 1, PROMPT, sigUnset, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, epochId
         );
 
-        assertFalse(unsetRes.approved, "maxGas == 0 deve ser rejeitado em modo fail-closed");
-        assertEq(unsetRes.reasonCode, ReasonCodes.REJECTED_GAS_LIMIT_UNSET);
-        assertEq(gate.lastNonce(signerKey), 0, "nonce nao deve avancar quando maxGas == 0");
+        assertFalse(resUnset.approved, "maxGas == 0 deve falhar fechado");
+        assertEq(resUnset.reasonCode, ReasonCodes.REJECTED_MAX_GAS_UNSET);
+        assertEq(resUnset.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0, "Nonce nao pode avancar quando maxGas == 0");
         (bool foundUnset,,,,,,,) = _extractReceiptAnchored(vm.getRecordedLogs());
-        assertFalse(foundUnset, "rejeicao por maxGas == 0 nao pode emitir ReceiptAnchored");
+        assertFalse(foundUnset, "maxGas == 0 nao pode emitir ReceiptAnchored");
 
-        // 2. Revert em effectiveMaxGas deve falhar fechado com REJECTED_GAS_LIMIT_UNSET sem invocar chat().
-        RevertingMaxGasSafetyPlane revertingPlane = new RevertingMaxGasSafetyPlane();
-        ActionGate revertingGate = new ActionGate(revertingPlane, verifier, registry, GATE_VERSION, POLICY_ID);
-        revertingGate.setSeamS7(new CostAccountingSeamS7Stub());
-
-        bytes32 revertProposal = keccak256("proposal-reverting-max-gas");
-        uint64 revertEpoch = revertingPlane.currentPolicyEpoch().epochId;
-        bytes32 revertDigest = revertingGate.computeMessageHash(revertProposal, MODEL_ID, 1, PROMPT, revertEpoch);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, revertDigest);
-        bytes memory revertSig = abi.encodePacked(r, s, v);
+        // 2. effectiveMaxGas revertendo deve falhar fechado sem chamar IChatModel.chat()
+        safetyPlane.setEffectiveMaxGas(1_500_000);
+        safetyPlane.setRevertEffectiveMaxGas(true);
+        bytes32 revertProposal = keccak256("proposal-max-gas-reverts");
+        bytes memory sigRevert = _signAction(revertProposal, MODEL_ID, 1, PROMPT);
 
         vm.recordLogs();
-        ActionGate.GateResult memory revertRes = revertingGate.executeAction(
-            revertProposal, MODEL_ID, 1, PROMPT, revertSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, revertEpoch
+        ActionGate.GateResult memory resRevert = gate.executeAction(
+            revertProposal, MODEL_ID, 1, PROMPT, sigRevert, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, epochId
         );
 
-        assertFalse(revertRes.approved, "revert em effectiveMaxGas deve falhar fechado");
-        assertEq(revertRes.reasonCode, ReasonCodes.REJECTED_GAS_LIMIT_UNSET);
-        assertEq(revertingGate.lastNonce(signerKey), 0, "nonce nao deve avancar quando effectiveMaxGas reverte");
+        assertFalse(resRevert.approved, "Reversao em effectiveMaxGas deve falhar fechado");
+        assertEq(resRevert.reasonCode, ReasonCodes.REJECTED_MAX_GAS_UNSET);
+        assertEq(resRevert.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0, "Nonce nao pode avancar quando effectiveMaxGas reverte");
         (bool foundRevert,,,,,,,) = _extractReceiptAnchored(vm.getRecordedLogs());
-        assertFalse(foundRevert, "rejeicao por revert em effectiveMaxGas nao pode emitir ReceiptAnchored");
+        assertFalse(foundRevert, "Reversao em effectiveMaxGas nao pode emitir ReceiptAnchored");
     }
 
     function testWindowGasBudgetRejectsHeavyModelExhaustion() public {

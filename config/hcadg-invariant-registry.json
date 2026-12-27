@@ -256,7 +256,8 @@
       "positive_test_id": "AC-I08-POS",
       "negative_test_id": "AC-I08-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I09",
@@ -267,7 +268,8 @@
       "positive_test_id": "AC-I09-POS",
       "negative_test_id": "AC-I09-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I10",
@@ -278,7 +280,8 @@
       "positive_test_id": "AC-I10-POS",
       "negative_test_id": "AC-I10-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I11",
@@ -289,7 +292,8 @@
       "positive_test_id": "AC-I11-POS",
       "negative_test_id": "AC-I11-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I12",
@@ -300,7 +304,8 @@
       "positive_test_id": "AC-I12-POS",
       "negative_test_id": "AC-I12-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I13",
@@ -311,7 +316,8 @@
       "positive_test_id": "AC-I13-POS",
       "negative_test_id": "AC-I13-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I14",
@@ -322,7 +328,8 @@
       "positive_test_id": "AC-I14-POS",
       "negative_test_id": "AC-I14-NEG",
       "owner": "AACA_REVIEW_PENDING",
-      "verification_status": "NOT_VERIFIED"
+      "verification_status": "VERIFIED_IN_SCOPE",
+      "verification_evidence": "scripts/tests/test_hcadg_contract.py::test_family_k_affective_relational_domains_and_anti_anthropomorphism_invariants"
     },
     {
       "invariant_id": "HCADG-I15",

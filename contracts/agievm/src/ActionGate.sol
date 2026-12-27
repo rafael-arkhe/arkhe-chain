@@ -1172,10 +1172,10 @@ contract ActionGate {
             digests.replyHash = bitLlmReceipt.responseSha256;
             digests.replyBytes = bitLlmReceipt.responseBytes;
         } else {
-            (bool gasResolved, uint256 maxGas) = _resolveMaxGas(req.modelId);
-            if (!gasResolved || maxGas == 0) {
+            (bool maxGasOk, uint256 maxGas) = _resolveMaxGas(req.modelId);
+            if (!maxGasOk || maxGas == 0) {
                 lastNonce[signerKey] = previousNonce;
-                return _shortCircuitGFail(ReasonCodes.REJECTED_GAS_LIMIT_UNSET, req.proposalHash);
+                return _shortCircuitGFail(ReasonCodes.REJECTED_MAX_GAS_UNSET, req.proposalHash);
             }
             (bool chatOk, IChatModel.Answer memory answer, uint256 gasUsed) =
                 _invokeChatModel(modelAddr, req.prompt, maxGas);
@@ -1884,11 +1884,11 @@ contract ActionGate {
     }
 
     function _resolveMaxGas(bytes32 modelId) internal view returns (bool ok, uint256 maxGas) {
-        try ISafetyPlaneV2(address(safetyPlane)).effectiveMaxGas(modelId) returns (uint256 resolvedGas) {
-            if (resolvedGas == 0) {
+        try ISafetyPlaneV2(address(safetyPlane)).effectiveMaxGas(modelId) returns (uint256 resolvedMaxGas) {
+            if (resolvedMaxGas == 0) {
                 return (false, 0);
             }
-            return (true, resolvedGas);
+            return (true, resolvedMaxGas);
         } catch {
             return (false, 0);
         }

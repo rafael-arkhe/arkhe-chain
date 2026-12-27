@@ -143,7 +143,7 @@
       "REJECTED_POLICY_SCOPE_MISMATCH",
       "REJECTED_STALE_POLICY_EPOCH",
       "REJECTED_GAS_LIMIT_EXCEEDED",
-      "REJECTED_GAS_LIMIT_UNSET",
+      "REJECTED_MAX_GAS_UNSET",
       "REJECTED_HTN_STEP_OUT_OF_ORDER",
       "REJECTED_HTN_PARENT_NOT_ANCHORED",
       "REJECTED_HTN_VERIFIER_UNSET",
@@ -222,11 +222,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "d01680672eed8e8199e9657b8df65daa9d197ec3bcbe242c64637b9d9458fc48",
+    "seams_sha256": "a96fa299de0a7a9909bbcdf3c194fb21392b3bd6a5814c65d17b6fd23fdad3b7",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "a1d9d18349d6cc65cb2ce1dde2daf5102331dd1f04b9cc18f75f91dde35d42d8"
+        "sha256": "3dffd69a7016d3a0f3287a964b39b5819c07ff7c33932e3b8cd711fc1703937f"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",
@@ -234,7 +234,7 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "e04afe1598f3739915d6ea7aad9bbbad3c46c92191a1737eaf5801711f651fb9"
+        "sha256": "9ea07d3c7de562860ffe128a1ee873515fec6432945bdfcafd56a34e05534dd1"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",

@@ -15,6 +15,7 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     error InvalidVetoSignature();
     error SignedVetoIrreversible(bytes32 proposalHash);
     error NonMonotonicPolicyEpoch(uint64 providedEpochId, uint64 currentEpochId);
+    error EffectiveMaxGasUnavailable();
 
     event VetoAllUpdated(bool vetoed);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed);
@@ -33,7 +34,8 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     mapping(bytes32 => ProposalHoldState) private _proposalHoldState;
     mapping(address => bool) public authorizedAttendants;
     AtomicPolicyEpoch private _currentPolicyEpoch;
-    uint256 public defaultMaxGas = 500_000;
+    uint256 public stubMaxGas = 1_500_000;
+    bool public revertEffectiveMaxGas;
     uint256 public override defaultWindowGasBudget;
     mapping(bytes32 => uint256) public lastRecordedGas;
 
@@ -393,9 +395,14 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
         return isActionAllowed(proposalHash, modelId);
     }
 
-    /// @notice Configura o limite padrão de gás do stub para testes Stage 0 (0 exercita fail-closed).
-    function setDefaultMaxGas(uint256 maxGas) external onlyDeployer {
-        defaultMaxGas = maxGas;
+    /// @notice Configura o teto efetivo de gás retornado pelo stub em testes (0 simula teto não configurado).
+    function setEffectiveMaxGas(uint256 maxGas) external onlyDeployer {
+        stubMaxGas = maxGas;
+    }
+
+    /// @notice Configura se `effectiveMaxGas` / `getEffectiveMaxGas` devem reverter em testes fail-closed.
+    function setRevertEffectiveMaxGas(bool shouldRevert) external onlyDeployer {
+        revertEffectiveMaxGas = shouldRevert;
     }
 
     /// @notice Configura o orçamento padrão de gás por janela no stub para testes Stage 0.
@@ -405,7 +412,8 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
 
     /// @inheritdoc ISafetyPlaneV2
     function effectiveMaxGas(bytes32) public view virtual override returns (uint256) {
-        return defaultMaxGas;
+        if (revertEffectiveMaxGas) revert EffectiveMaxGasUnavailable();
+        return stubMaxGas;
     }
 
     /// @inheritdoc ISafetyPlaneV2

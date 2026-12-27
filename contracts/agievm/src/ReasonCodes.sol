@@ -27,7 +27,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_POLICY_SCOPE_MISMATCH = keccak256("REJECTED_POLICY_SCOPE_MISMATCH");
     bytes32 internal constant REJECTED_STALE_POLICY_EPOCH = keccak256("REJECTED_STALE_POLICY_EPOCH");
     bytes32 internal constant REJECTED_GAS_LIMIT_EXCEEDED = keccak256("REJECTED_GAS_LIMIT_EXCEEDED");
-    bytes32 internal constant REJECTED_GAS_LIMIT_UNSET = keccak256("REJECTED_GAS_LIMIT_UNSET");
+    bytes32 internal constant REJECTED_MAX_GAS_UNSET = keccak256("REJECTED_MAX_GAS_UNSET");
 
     // Códigos de rejeição da extensão on-chain de verificação de passos HTN (Stage 1/3).
     bytes32 internal constant REJECTED_HTN_STEP_OUT_OF_ORDER = keccak256("REJECTED_HTN_STEP_OUT_OF_ORDER");
