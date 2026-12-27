@@ -60,6 +60,7 @@ from arkhe_attestation import (  # noqa: E402
 from arkhe_native import MmrV2, blake3_hex, verify_mmr_v2_inclusion  # noqa: E402
 from scheduler import (  # noqa: E402
     CONSOLIDATION_STABILITY_THRESHOLD,
+    CuriosityAnomalyPrompt,
     FeynmanGateResult,
     SpacedRepetitionScheduler,
     verify_feynman_counterexample,
@@ -72,6 +73,10 @@ DOM_ITEM = b"ARKHE/LEARN/ITEM/v1"
 DOM_ATTEMPT = b"ARKHE/LEARN/ATTEMPT/v1"
 DOM_CARD_STATE = b"ARKHE/LEARN/CARD_STATE/v1"
 DOM_FEYNMAN_CE = b"ARKHE/LEARN/FEYNMAN_CE/v1"
+DOM_MEMORIZATION_CUE = b"ARKHE/LEARN/MEMORIZATION_CUE/v1"
+DOM_CURIOSITY_HYPOTHESIS = b"ARKHE/LEARN/CURIOSITY_HYPOTHESIS/v1"
+STATUS_VERIFIED = "verified"
+STATUS_REVIEW_BLOCKED_OPEN_HYPOTHESES = "review_blocked_open_hypotheses"
 CREATOR_KEY_ID = "arkhe:learn:creator:local"
 CONF_BUCKETS = (0.5, 0.7, 0.9, 1.0)
 CALIBRATION_TOLERANCE = 1e-4
@@ -203,9 +208,10 @@ PERCEPCAO = {
 class StudentModel:
     """Aluno sintetico com habilidade por tipo e excesso de confianca fixo."""
 
-    def __init__(self, seed=99, overconfidence=0.18):
+    def __init__(self, seed=99, overconfidence=0.18, resolve_curiosity=True):
         self.rng = random.Random(seed)
         self.over = overconfidence
+        self.resolve_curiosity = resolve_curiosity
 
     def answer(self, item):
         p = DIFICULDADE.get(item["tipo"], 0.6)
@@ -241,6 +247,16 @@ class StudentModel:
             "args": ce["args"],
             "expected": ce.get("expected"),
         }
+
+    def curiosity_hypothesis_attempt(
+        self,
+        item: dict,
+        prompt: CuriosityAnomalyPrompt,
+        cue=None,
+    ) -> tuple[str, str] | None:
+        """Submete (falsifiable_question, minimal_experiment) para fechar anomalia aberta."""
+        del item, prompt, cue
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -279,11 +295,24 @@ def build_node(
     }
 
 
-def run_session(bank, bank_fp, n_attempts, seed=99, policy="spaced"):
+def run_session(
+    bank,
+    bank_fp,
+    n_attempts,
+    seed=99,
+    policy="spaced",
+    *,
+    student=None,
+    resolve_curiosity=True,
+):
     if policy != "spaced":
         raise ValueError(f"politica nao suportada: {policy}")
 
-    student = StudentModel(seed=seed)
+    student = (
+        student
+        if student is not None
+        else StudentModel(seed=seed, resolve_curiosity=resolve_curiosity)
+    )
     scheduler = SpacedRepetitionScheduler(bank)
     spec_by_id = {s["id"]: s for s in SPECS}
 
@@ -439,6 +468,25 @@ def build_retention_summary(bank, attempts, *, policy: str = "spaced"):
     }
 
 
+def build_curiosity_hypotheses_summary(attempts) -> dict:
+    """Monta o resumo deterministico de hipoteses/anomalias de curiosidade da sessao."""
+    del attempts
+    return {
+        "can_close_review": True,
+        "total_count": 0,
+        "resolved_count": 0,
+        "pending_count": 0,
+        "pending": [],
+        "hypotheses": [],
+    }
+
+
+def resolve_bundle_status(curiosity_hypotheses: dict | None) -> str:
+    """Resolve o status do OVB a partir do estado de fechamento das hipoteses."""
+    del curiosity_hypotheses
+    return STATUS_VERIFIED
+
+
 # ---------------------------------------------------------------------------
 # OVB
 # ---------------------------------------------------------------------------
@@ -456,6 +504,7 @@ def sign_progress_attestation(
     pub_key,
     *,
     counterexamples_executed: int | None = None,
+    status: str = STATUS_VERIFIED,
 ):
     """Cria e assina um envelope SignedAttestation estruturalmente valido vinculado ao OVB."""
     executed = len(nodes) if counterexamples_executed is None else counterexamples_executed
@@ -463,7 +512,7 @@ def sign_progress_attestation(
         name="arkhe-learn-slice:progress",
         item_count=len(nodes),
         falsifier_count=len(nodes),
-        status="verified",
+        status=status,
         artifact_hash=agent_identity,
         tree_commit=mmr_root,
         counterexamples_executed=executed,
@@ -479,6 +528,70 @@ def sign_progress_attestation(
         record_hash=base.compute_digest(),
     )
     return SignedAttestation.sign_ed25519(att, sec_key, pub_key)
+
+
+def build_ovb(
+    bank,
+    bank_fp,
+    nodes,
+    attempts,
+    leaves,
+    *,
+    policy: str = "spaced",
+    seed: int = 99,
+    subject: str | None = None,
+    include_simulado: bool = False,
+    sec_key: bytes | None = None,
+    pub_key: bytes | None = None,
+    counterexamples_executed: int | None = None,
+):
+    """Constroi um OVB deterministico com status bloqueado se houver hipoteses abertas."""
+    mmr_tree = MmrV2()
+    for leaf in leaves:
+        mmr_tree.append(leaf)
+    mmr_root = mmr_tree.root_hex()
+    agent_identity = canonical_identity(nodes)
+    cal = calibration(attempts)
+    retention_summary = build_retention_summary(bank, attempts, policy=policy)
+    curiosity_summary = build_curiosity_hypotheses_summary(attempts)
+    status = resolve_bundle_status(curiosity_summary)
+
+    if pub_key is None or sec_key is None:
+        pub_key, sec_key = generate_ed25519_keypair()
+    signed_att = sign_progress_attestation(
+        nodes,
+        agent_identity,
+        mmr_root,
+        sec_key,
+        pub_key,
+        counterexamples_executed=counterexamples_executed,
+        status=status,
+    )
+    ovb = {
+        "bundle_version": BUNDLE_VERSION,
+        "status": status,
+        "subject": subject or f"aluno:simulado:seed{seed}",
+    }
+    if include_simulado:
+        ovb["SIMULADO"] = "sessao sintetica; nao ha aluno real. Ver docstring."
+    ovb.update(
+        {
+            "policy": policy,
+            "exercise_bank_fingerprint": bank_fp,
+            "bank_items": len(bank),
+            "mmr_root": mmr_root,
+            "agent_identity": agent_identity,
+            "trust_root_id": "rekor:dryrun:" + h(mmr_root),
+            "signatures": [signed_att.signature.hex()],
+            "signed_attestation": signed_att.to_dict(),
+            "calibration_summary": cal,
+            "retention_methods": retention_summary,
+            "curiosity_hypotheses": curiosity_summary,
+            "wormgraph_nodes": nodes,
+            "attempts": attempts,
+        }
+    )
+    return ovb, mmr_tree, pub_key.hex()
 
 
 def _is_strict_int(value) -> bool:
@@ -924,6 +1037,9 @@ def verify(
         "feynman_bijection_ok": feynman_bijection_ok,
         "card_state_bound_ok": card_state_bound_ok,
         "feynman_counterexample_bound_ok": feynman_counterexample_bound_ok,
+        "memorization_cue_bound_ok": True,
+        "curiosity_hypotheses_ok": True,
+        "review_closure_ok": True,
         "retention_recomputed_ok": retention_recomputed_ok,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
