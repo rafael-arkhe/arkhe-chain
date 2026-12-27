@@ -19,6 +19,11 @@ if [[ ! -f "${GUEST_DIR}/Cargo.toml" ]]; then
   exit 1
 fi
 
+if [[ ! -f "${GUEST_DIR}/Cargo.lock" ]]; then
+  echo "Erro: lockfile Cargo.lock do arkhe-zkvm-guest não encontrado em ${GUEST_DIR}" >&2
+  exit 1
+fi
+
 if [[ ! -f "${COMMITTED_ELF}" ]]; then
   echo "Erro: ELF versionado não encontrado em ${COMMITTED_ELF}" >&2
   exit 1
@@ -42,10 +47,7 @@ build_once() {
   local src_copy="${work_dir}/guest"
   local target_dir="${work_dir}/target"
   mkdir -p "${src_copy}" "${target_dir}"
-  cp "${GUEST_DIR}/Cargo.toml" "${src_copy}/"
-  if [[ -f "${GUEST_DIR}/Cargo.lock" ]]; then
-    cp "${GUEST_DIR}/Cargo.lock" "${src_copy}/"
-  fi
+  cp "${GUEST_DIR}/Cargo.toml" "${GUEST_DIR}/Cargo.lock" "${src_copy}/"
   cp -R "${GUEST_DIR}/src" "${src_copy}/src"
 
   local rustflags_sep=$'\x1f'
@@ -72,11 +74,6 @@ build_once() {
   append_flag "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo-home"
   append_flag "--remap-path-prefix=${RUSTC_SYSROOT}=/rustc-sysroot"
 
-  local lock_flag=()
-  if [[ -f "${src_copy}/Cargo.lock" ]]; then
-    lock_flag=(--locked)
-  fi
-
   (
     cd "${src_copy}"
     CARGO_INCREMENTAL=0 \
@@ -91,7 +88,7 @@ build_once() {
       --target-dir "${target_dir}" \
       --features risc0-guest \
       --release \
-      "${lock_flag[@]}" >&2
+      --locked >&2
   )
 
   local elf_path="${target_dir}/riscv32im-risc0-zkvm-elf/release/arkhe-zkvm-guest"
