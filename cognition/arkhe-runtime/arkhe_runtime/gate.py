@@ -257,7 +257,7 @@ class RustAuthorityClient:
             raise AuthorityVerificationError("governance-sidecar encerrou conexão sem resposta")
         try:
             resp = strict_json_loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+        except Exception as exc:
             raise AuthorityVerificationError(
                 f"Resposta IPC malformada do governance-sidecar: {exc}"
             ) from exc

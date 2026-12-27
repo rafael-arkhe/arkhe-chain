@@ -9,7 +9,6 @@ e retornando um `ActionGateReceipt` com `chat_seed`, `model_id`, `receipt_hash`,
 
 from __future__ import annotations
 
-import json
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -1333,16 +1332,12 @@ class BitLlmGatewayAdapter:
 
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
-    """Executa chamada JSON-RPC 2.0 com serialização estrita F0.1 (`allow_nan=False`).
+    """Executa chamada JSON-RPC 2.0 com serialização canônica F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785).
 
-    Falha fechado com `ValueError` antes de qualquer requisição de rede caso `params`
-    contenha valores numéricos não finitos (`NaN`, `Infinity`, `-Infinity`).
+    Falha fechado com `ExperimentContractError`/`ValueError` antes de qualquer requisição de rede
+    caso `params` contenha valores numéricos não finitos (`NaN`, `Infinity`, `-Infinity`).
     """
-    payload = json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+    payload = jcs_canonical_bytes({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
     req = urllib.request.Request(
         rpc_url,
         data=payload,
