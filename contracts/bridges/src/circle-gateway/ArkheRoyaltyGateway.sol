@@ -7,6 +7,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// @notice Minimal Circle CCTP TokenMessenger interface for USDC burn-and-mint transfers (V1 + V2 hooks).
 interface ITokenMessenger {
@@ -246,6 +247,12 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         bytes32 splitsHash = _validateAndHashSplits(splits);
 
+        uint256 effectiveMaxFee = Math.min(defaultMaxFee, Math.mulDiv(amount, defaultMaxFeeBps, TOTAL_BPS));
+        if (amount <= effectiveMaxFee) {
+            revert FeeExceedsPrincipal(amount, effectiveMaxFee);
+        }
+        uint32 minFinalityThreshold = defaultMinFinalityThreshold;
+
         settlementId = computeSettlementId(
             block.chainid, msg.sender, workId, provenanceHash, amount, destinationDomain, mintRecipient, clientNonce
         );
@@ -267,8 +274,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             mintRecipient,
             address(usdc),
             destinationCaller,
-            defaultMaxFee,
-            defaultMinFinalityThreshold,
+            effectiveMaxFee,
+            minFinalityThreshold,
             hookData
         );
 
@@ -283,8 +290,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             destinationCaller: destinationCaller,
             clientNonce: clientNonce,
             splitsHash: splitsHash,
-            maxFee: 0,
-            minFinalityThreshold: 0,
+            maxFee: effectiveMaxFee,
+            minFinalityThreshold: minFinalityThreshold,
             timestamp: uint64(block.timestamp)
         });
 
@@ -299,8 +306,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             destinationCaller,
             clientNonce,
             splitsHash,
-            0,
-            0
+            effectiveMaxFee,
+            minFinalityThreshold
         );
     }
 
@@ -542,6 +549,17 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         defaultMinFinalityThreshold = minFinalityThreshold;
 
         emit TreasuryParametersUpdated(previousMaxFee, maxFee, previousMinFinalityThreshold, minFinalityThreshold);
+    }
+
+    function setDefaultMaxFeeBps(uint16 maxFeeBps) external onlyRole(TREASURY_ROLE) {
+        if (maxFeeBps > MAX_FEE_BPS_CAP) {
+            revert MaxFeeBpsExceedsCap(maxFeeBps, MAX_FEE_BPS_CAP);
+        }
+
+        uint16 previousMaxFeeBps = defaultMaxFeeBps;
+        defaultMaxFeeBps = maxFeeBps;
+
+        emit DefaultMaxFeeBpsUpdated(previousMaxFeeBps, maxFeeBps);
     }
 
     function pause() external onlyRole(PAUSER_ROLE) {
