@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
   ENTERPRISE_ERROR_FALLBACK,
   MAX_REPRESENTATION_CERT_PEM_BYTES,
   ONBOARDING_DRAFT_STORAGE_KEY,
@@ -18,6 +19,7 @@ import {
   isPreviewExpired,
   loadOnboardingDraft,
   readPemFileDraft,
+  resolveEnterpriseDashboardViewState,
   resolveRestoredStep,
   saveOnboardingDraft,
   validatePemChainDraft,
@@ -880,5 +882,100 @@ test('evaluateStep5CommitReadiness aceita readiness do servidor e enterprise-onb
     onboardingSource,
     /type="search"/,
     'passo 1 deve renderizar campo de busca <input type="search"> para os setores',
+  );
+});
+
+test('resolveEnterpriseDashboardViewState separa loading, error, empty e ready com fallback seguro de erro', () => {
+  // Carregamento inicial sem dados.
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: true,
+      isError: false,
+      isFetching: true,
+      data: undefined,
+    }),
+    'loading',
+  );
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: true,
+      isError: false,
+      isFetching: false,
+      data: null,
+    }),
+    'loading',
+  );
+
+  // Erro sem dados (inclusive durante refetch em curso): nunca cai em empty state.
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: false,
+      isError: true,
+      isFetching: false,
+      data: undefined,
+    }),
+    'error',
+  );
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: false,
+      isError: true,
+      isFetching: true,
+      data: undefined,
+    }),
+    'error',
+  );
+
+  // Erro com mensagem vazia ou ausente usa fallback seguro em pt-BR.
+  assert.equal(
+    ENTERPRISE_DASHBOARD_ERROR_FALLBACK,
+    'Não foi possível carregar o painel corporativo.',
+  );
+  assert.equal(
+    formatEnterpriseError(new Error(''), ENTERPRISE_DASHBOARD_ERROR_FALLBACK),
+    'Não foi possível carregar o painel corporativo.',
+  );
+  assert.equal(
+    formatEnterpriseError(new Error('   '), ENTERPRISE_DASHBOARD_ERROR_FALLBACK),
+    'Não foi possível carregar o painel corporativo.',
+  );
+  assert.equal(
+    formatEnterpriseError(undefined, ENTERPRISE_DASHBOARD_ERROR_FALLBACK),
+    'Não foi possível carregar o painel corporativo.',
+  );
+  assert.equal(
+    formatEnterpriseError(new Error('Serviço de auditoria indisponível'), ENTERPRISE_DASHBOARD_ERROR_FALLBACK),
+    'Serviço de auditoria indisponível',
+  );
+
+  // Dados presentes sem documentos -> empty state legítimo.
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      data: { documents: [] },
+    }),
+    'empty',
+  );
+
+  // Dados presentes com documentos -> ready (mesmo se refetch em background falhar).
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: false,
+      isError: false,
+      isFetching: false,
+      data: { documents: [{ id: 'doc-1' }] },
+    }),
+    'ready',
+  );
+  assert.equal(
+    resolveEnterpriseDashboardViewState({
+      isPending: false,
+      isError: true,
+      isFetching: false,
+      data: { documents: [{ id: 'doc-1' }] },
+    }),
+    'ready',
   );
 });

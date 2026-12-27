@@ -38,7 +38,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from arkhe_runtime.aaca_db_arch_contracts import (
@@ -137,6 +137,9 @@ from arkhe_runtime.arch_expressivity_bench import (
 )
 from arkhe_runtime.arch_expressivity_bench import (
     REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS as REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    SUB_NC1_TC0_CLASSES as SUB_NC1_TC0_CLASSES,
 )
 from arkhe_runtime.arch_expressivity_bench import (
     TC0_EXPRESSIVITY_CLASSES as TC0_EXPRESSIVITY_CLASSES,
@@ -4712,6 +4715,40 @@ def sign_blind_replication_attestation(
     return BlindReplicationAttestation(**{**draft.__dict__, "signature_hex": signature_hex})
 
 
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
+    raise AssurancePreconditionError(
+        f"F6: constante JSON não finita rejeitada em modo fail-closed: {token!r}",
+        reason="non_finite_json_constant",
+    )
+
+
+def _reject_duplicate_or_nfc_colliding_keys(
+    pairs: list[tuple[str, Any]],
+) -> dict[str, Any]:
+    """Rejeita fail-closed chaves JSON duplicadas ou colisões após normalização Unicode NFC (F0.1)."""
+    result: dict[str, Any] = {}
+    seen_raw_keys: set[str] = set()
+    seen_nfc_keys: set[str] = set()
+    for key, value in pairs:
+        if key in seen_raw_keys:
+            raise AssurancePreconditionError(
+                f"F6: chave JSON duplicada rejeitada em modo fail-closed: {key!r}",
+                reason="duplicate_json_key",
+            )
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc_keys:
+            raise AssurancePreconditionError(
+                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed: "
+                f"{nfc_key!r}",
+                reason="nfc_colliding_json_key",
+            )
+        seen_raw_keys.add(key)
+        seen_nfc_keys.add(nfc_key)
+        result[key] = value
+    return result
+
+
 def serialize_blind_replication_package(package: BlindReplicationPackage) -> bytes:
     """Serializa `BlindReplicationPackage` em JSON UTF-8 canônico determinístico."""
     if not isinstance(package, BlindReplicationPackage):
@@ -4719,12 +4756,19 @@ def serialize_blind_replication_package(package: BlindReplicationPackage) -> byt
             "F6: esperado BlindReplicationPackage válido para serialização.",
             reason="invalid_blind_replication_package_type",
         )
-    rendered = json.dumps(
-        package.to_canonical_dict(),
-        sort_keys=True,
-        indent=2,
-        ensure_ascii=False,
-    )
+    try:
+        rendered = json.dumps(
+            package.to_canonical_dict(),
+            sort_keys=True,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except ValueError as exc:
+        raise AssurancePreconditionError(
+            f"F6: valor numérico não finito rejeitado na serialização de BlindReplicationPackage: {exc}",
+            reason="non_finite_json_constant",
+        ) from exc
     return (rendered + "\n").encode("utf-8")
 
 
@@ -4732,7 +4776,11 @@ def deserialize_blind_replication_package(raw: bytes | str) -> BlindReplicationP
     """Desserializa `BlindReplicationPackage` a partir de JSON UTF-8 em modo fail-closed."""
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        parsed = json.loads(text)
+        parsed = json.loads(
+            text,
+            parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
         raise AssurancePreconditionError(
             f"F6: JSON inválido para BlindReplicationPackage: {exc}",
