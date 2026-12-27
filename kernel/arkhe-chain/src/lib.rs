@@ -51,8 +51,8 @@ pub use anchor::{
     double_sha256, validate_bitcoin_custody_env, AbsentBitcoinTransport, AnchorGatewayClient,
     AnchorPlan, AnchorProof, AnchorPublisher, BitcoinAnchorTransport, BitcoinBroadcastPolicy,
     BitcoinChainPolicy, HttpAnchorGatewayClient, HttpBitcoinRpc, HttpPsbtHsmSigner, PsbtSigner,
-    BTC_OP_RETURN_LEN, FORBIDDEN_BITCOIN_PRIVKEY_ENV_VARS, MAX_BITCOIN_TX_BYTES,
-    MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH, POW_LIMIT_BITS_MAINNET,
+    BITCOIN_ERR_MISSING_OR_INVALID_FEE, BTC_OP_RETURN_LEN, FORBIDDEN_BITCOIN_PRIVKEY_ENV_VARS,
+    MAX_BITCOIN_TX_BYTES, MAX_HEADER_CHAIN_DEPTH, MAX_MERKLE_BRANCH_DEPTH, POW_LIMIT_BITS_MAINNET,
 };
 pub use arkhe_p2p_guard::P2pGuardPolicy;
 pub use arkhe_verify_core::anchor_attestation::{

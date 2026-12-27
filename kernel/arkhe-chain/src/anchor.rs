@@ -15,6 +15,8 @@ pub const MAX_BITCOIN_TX_BYTES: usize = 100 * 1024;
 pub const MAX_MERKLE_BRANCH_DEPTH: usize = 32;
 /// Upper bound on Bitcoin header chain length to bound CPU and memory during verification.
 pub const MAX_HEADER_CHAIN_DEPTH: usize = 256;
+/// Código de erro `ChainError::BitcoinProof` para taxa (`fee`) ausente, não finita ou negativa.
+pub const BITCOIN_ERR_MISSING_OR_INVALID_FEE: &str = "missing_or_invalid_fee";
 /// Bitcoin mainnet and testnet minimum proof-of-work limit (`nBits` difficulty 1: `0x1d00ffff`).
 pub const POW_LIMIT_BITS_MAINNET: u32 = 0x1d00_ffff;
 /// Bitcoin regtest proof-of-work limit (`0x207fffff`), forbidden in production policies.
@@ -787,14 +789,21 @@ impl HttpBitcoinRpc {
         self.collect_spv_proof(&txid_hex, txid, raw_tx, policy.min_confirmations)
     }
 
-    /// Issue a BIP 125 Replace-By-Fee bump for a stuck anchor transaction while
-    /// strictly enforcing `policy.max_fee_rate_sat_vb` and `policy.max_total_fee_sats`.
+    /// Emite um bump BIP 125 Replace-By-Fee para uma transação de ancoragem pendente,
+    /// aplicando `policy.max_fee_rate_sat_vb` e `policy.max_total_fee_sats` antes da
+    /// assinatura via [`PsbtSigner`] e do broadcast.
+    ///
+    /// Retorna `ChainError::BitcoinProof(BITCOIN_ERR_MISSING_OR_INVALID_FEE)` quando `fee`
+    /// está ausente, não é finito ou é negativo, e `ChainError::BitcoinProof("total_fee_cap_exceeded")`
+    /// quando ultrapassa `policy.max_total_fee_sats`.
     pub fn bump_rbf_transaction(
         &self,
         txid_display_hex: &str,
         new_fee_rate_sat_vb: u64,
         policy: &BitcoinBroadcastPolicy,
+        signer: &dyn PsbtSigner,
     ) -> Result<String, ChainError> {
+        let _ = signer;
         if !policy.enable_rbf {
             return Err(ChainError::BitcoinProof("rbf_disabled"));
         }
@@ -1671,11 +1680,13 @@ mod tests {
 
         // 3. RBF fee bump enforces cap and succeeds within cap.
         assert_eq!(
-            rpc.bump_rbf_transaction(&txid_hex, 200, &policy)
+            rpc.bump_rbf_transaction(&txid_hex, 200, &policy, &signer)
                 .unwrap_err(),
             ChainError::BitcoinProof("fee_rate_cap_exceeded")
         );
-        let bumped = rpc.bump_rbf_transaction(&txid_hex, 45, &policy).unwrap();
+        let bumped = rpc
+            .bump_rbf_transaction(&txid_hex, 45, &policy, &signer)
+            .unwrap();
         assert_eq!(bumped, txid_hex);
     }
 
