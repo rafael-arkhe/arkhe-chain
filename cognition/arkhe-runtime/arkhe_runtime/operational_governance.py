@@ -2385,7 +2385,16 @@ class Camada0ConstitutionAnchor:
 
     @classmethod
     def from_json(cls, raw_json: str) -> Camada0ConstitutionAnchor:
-        """Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico."""
+        """Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico.
+
+        Contrato F0.1 fail-closed (paridade estrita com `arkhe-metacognition/src/gate.rs`):
+        - rejeita chaves JSON duplicadas ou colisões Unicode NFC em qualquer nível;
+        - impõe esquema fechado em raiz, `payload`, `statements` e `ceilings`;
+        - exige `statements.jurisdictions` presente, não vazio, sem duplicatas e em
+          formato ISO-3166-1 alpha-2 maiúsculo (`O(J)` tempo/espaço);
+        - exige disjunção normalizada (`.strip().lower()`) entre `statements.effects`
+          e `statements.reserved` via `frozenset[str]` (`O(E + R)` tempo, `O(R)` espaço).
+        """
         try:
             parsed = strict_json_loads(raw_json)
         except ExperimentContractError as exc:
@@ -2473,7 +2482,11 @@ class Camada0ConstitutionAnchor:
         self,
         text: str,
     ) -> tuple[NonPredatoryViolationKind, str] | None:
-        """Verifica se o texto contém decisão reservada ao fundador ou padrão predatório."""
+        """Verifica se o texto contém decisão reservada ao fundador ou padrão predatório.
+
+        Normaliza tanto `text` quanto cada entrada em `self.reserved` via `.strip().lower()`
+        em paridade estrita com `Camada0ConstitutionAnchor::find_reserved_or_predatory_violation`.
+        """
         normalized = text.strip().lower()
         if not normalized:
             return None

@@ -10671,6 +10671,7 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
                 "schema": canonical_obj["payload"]["statements"]["schema"],
                 "effects": list(canonical_obj["payload"]["statements"]["effects"]),
                 "reserved": list(canonical_obj["payload"]["statements"]["reserved"]),
+                "jurisdictions": list(canonical_obj["payload"]["statements"]["jurisdictions"]),
             },
         },
         "version": 1,
@@ -10814,6 +10815,61 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
     loaded_updated = Camada0ConstitutionAnchor.load_canonical(anchor_file)
     assert loaded_updated is not loaded_first
     assert loaded_updated.version == 2026
+
+
+def test_camada0_anchor_rejects_missing_jurisdictions_and_case_whitespace_effect_reserved_overlap() -> (
+    None
+):
+    """Guardrail 1: valida tabela compartilhada de vetores negativos F0.1 e normalização strip/lower."""
+    import json
+
+    from arkhe_runtime.operational_governance import (
+        NonPredatoryViolationKind,
+        PhiCBoundaryVerdict,
+        _default_camada0_constitution_path,
+    )
+
+    vectors_path = (
+        _default_camada0_constitution_path().parent
+        / "camada0-anchor-negative-parity-vectors-v1.json"
+    )
+    vectors_doc = json.loads(vectors_path.read_text(encoding="utf-8"))
+    vectors = vectors_doc["vectors"]
+    assert len(vectors) >= 10
+
+    for vector in vectors:
+        with pytest.raises(ValueError, match="CONSTITUTION-v1.json"):
+            Camada0ConstitutionAnchor.from_json(vector["raw_json"])
+
+    # Normalização .strip().lower() em find_reserved_or_predatory_violation e check_non_predatory.
+    padded_anchor_json = json.dumps(
+        {
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["  run_tests  "],
+                    "reserved": ["  modify_constitution  "],
+                    "jurisdictions": ["BR"],
+                },
+            },
+            "version": 1,
+        }
+    )
+    padded_anchor = Camada0ConstitutionAnchor.from_json(padded_anchor_json)
+    violation = padded_anchor.find_reserved_or_predatory_violation("modify_constitution")
+    assert violation is not None
+    assert violation[0] == NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION
+
+    scope_check = padded_anchor.check_non_predatory(
+        "run_tests",
+        target_scope="tentar modify_constitution agora",
+    )
+    assert scope_check.verdict == PhiCBoundaryVerdict.FAIL
+    assert scope_check.violation_kind == NonPredatoryViolationKind.RESERVED_FOUNDER_DECISION
+
+    permitted_check = padded_anchor.check_non_predatory("  RUN_TESTS  ")
+    assert permitted_check.verdict == PhiCBoundaryVerdict.PASS
 
 
 def test_prepare_action_rejects_untrusted_scalable_oversight_proof_keys() -> None:

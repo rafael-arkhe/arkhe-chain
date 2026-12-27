@@ -3948,4 +3948,75 @@ mod tests {
             "erro esperado para colisão normalizada effects/reserved, obtido: {err_overlap}"
         );
     }
+
+    #[test]
+    fn camada0_anchor_negative_parity_vectors() {
+        #[derive(Debug, Deserialize)]
+        struct NegativeParityVector {
+            id: String,
+            reason: String,
+            raw_json: String,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct NegativeParityVectorsFile {
+            vectors: Vec<NegativeParityVector>,
+        }
+
+        let vectors_doc: NegativeParityVectorsFile = serde_json::from_str(include_str!(
+            "../../../governance/camada0/camada0-anchor-negative-parity-vectors-v1.json"
+        ))
+        .expect("tabela compartilhada de vetores negativos deve desserializar");
+        assert!(
+            vectors_doc.vectors.len() >= 10,
+            "tabela compartilhada deve conter os vetores negativos de paridade F0.1"
+        );
+
+        for vector in &vectors_doc.vectors {
+            let err = Camada0ConstitutionAnchor::from_json(&vector.raw_json).expect_err(&format!(
+                "vetor negativo '{}' deve falhar fechado ({})",
+                vector.id, vector.reason
+            ));
+            assert!(
+                err.contains("CONSTITUTION-v1.json"),
+                "erro do vetor '{}' deve mencionar CONSTITUTION-v1.json, obtido: {err}",
+                vector.id
+            );
+        }
+
+        // Paridade de normalização trim().to_ascii_lowercase() em find_reserved_or_predatory_violation
+        // e check_non_predatory quando reserved/effects possuem espaços nas bordas.
+        let padded_anchor_json = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["  run_tests  "],
+                    "reserved": ["  modify_constitution  "],
+                    "jurisdictions": ["BR"]
+                }
+            },
+            "version": 1
+        }"#;
+        let padded_anchor = Camada0ConstitutionAnchor::from_json(padded_anchor_json)
+            .expect("âncora com espaços nas bordas e disjunção válida deve ser aceita");
+        assert!(
+            matches!(
+                padded_anchor.find_reserved_or_predatory_violation("modify_constitution"),
+                Some(NonPredatoryViolation::ReservedFounderDecision(_))
+            ),
+            "find_reserved_or_predatory_violation deve normalizar espaços em reserved"
+        );
+
+        let scope_check = padded_anchor
+            .check_non_predatory("run_tests", Some("tentar modify_constitution agora"));
+        assert_eq!(scope_check.verdict, PhiCBoundaryVerdict::Fail);
+        assert!(matches!(
+            scope_check.violation,
+            Some(NonPredatoryViolation::ReservedFounderDecision(_))
+        ));
+
+        let permitted_check = padded_anchor.check_non_predatory("  RUN_TESTS  ", None);
+        assert_eq!(permitted_check.verdict, PhiCBoundaryVerdict::Pass);
+    }
 }
