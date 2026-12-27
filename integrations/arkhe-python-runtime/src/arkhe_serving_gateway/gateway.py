@@ -1198,6 +1198,7 @@ class GatewayConfig:
     upstream_max_connections: int = 100
     upstream_max_keepalive_connections: int = 20
     upstream_keepalive_expiry_seconds: float = 30.0
+    allow_private_upstreams: bool = False
 
     def __post_init__(self) -> None:
         validate_upstream_url(self.vllm_base_url, field_name="vllm_base_url")
@@ -1576,8 +1577,13 @@ class ArkheAskCitationVerifier:
         timeout_seconds: float = 10.0,
         algorithm_card_digest: str | None = None,
         limits: httpx.Limits | None = None,
+        allow_private_upstreams: bool = False,
     ) -> None:
-        self._base_url = validate_upstream_url(base_url, field_name="arkhe_ask_url")
+        self._base_url = validate_upstream_url(
+            base_url,
+            field_name="arkhe_ask_url",
+            allow_private=allow_private_upstreams,
+        )
         self._client = client
         self._owns_client = client is None
         self._client_provider = client_provider
@@ -1918,9 +1924,18 @@ class UpstreamInferenceProxy:
         client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
         timeout_seconds: float = 30.0,
         limits: httpx.Limits | None = None,
+        allow_private_upstreams: bool = False,
     ) -> None:
-        self._vllm_base_url = validate_upstream_url(vllm_base_url, field_name="vllm_base_url")
-        self._ollama_base_url = validate_upstream_url(ollama_base_url, field_name="ollama_base_url")
+        self._vllm_base_url = validate_upstream_url(
+            vllm_base_url,
+            field_name="vllm_base_url",
+            allow_private=allow_private_upstreams,
+        )
+        self._ollama_base_url = validate_upstream_url(
+            ollama_base_url,
+            field_name="ollama_base_url",
+            allow_private=allow_private_upstreams,
+        )
         self._client = client
         self._owns_client = client is None
         self._client_provider = client_provider
@@ -2605,9 +2620,16 @@ class WhisperStreamingSttAdapter:
         timeout_seconds: float = 15.0,
         transcribe_fn: Callable[[bytes, str, str, int], str] | None = None,
         limits: httpx.Limits | None = None,
+        allow_private_upstreams: bool = False,
     ) -> None:
         self._base_url = (
-            validate_upstream_url(base_url, field_name="whisper_base_url") if base_url else None
+            validate_upstream_url(
+                base_url,
+                field_name="whisper_base_url",
+                allow_private=allow_private_upstreams,
+            )
+            if base_url
+            else None
         )
         self._client = client
         self._owns_client = client is None
@@ -3143,9 +3165,16 @@ class PiperStreamingTtsAdapter:
         voice_policy: TtsVoicePolicy | None = None,
         tts_gate: TtsAntiDeepfakeGate | None = None,
         limits: httpx.Limits | None = None,
+        allow_private_upstreams: bool = False,
     ) -> None:
         self._base_url = (
-            validate_upstream_url(base_url, field_name="piper_base_url") if base_url else None
+            validate_upstream_url(
+                base_url,
+                field_name="piper_base_url",
+                allow_private=allow_private_upstreams,
+            )
+            if base_url
+            else None
         )
         self._client = client
         self._owns_client = client is None

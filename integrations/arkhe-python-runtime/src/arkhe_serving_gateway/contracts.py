@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime
 from enum import Enum
 from http import HTTPStatus
@@ -51,8 +51,16 @@ _BLOCKED_METADATA_HOSTS = frozenset(
 )
 
 
-def validate_upstream_url(url: str, *, field_name: str = "upstream_url") -> str:
+def validate_upstream_url(
+    url: str,
+    *,
+    field_name: str = "upstream_url",
+    allow_private: bool = False,
+    resolve_dns: bool = False,
+    dns_resolver: Callable[[str, int], Sequence[tuple[Any, ...]]] | None = None,
+) -> str:
     """Valida URLs upstream HTTP(S) rejeitando credenciais embutidas e hosts link-local/metadados."""
+    _ = (allow_private, resolve_dns, dns_resolver)
     normalized = url.strip()
     if not normalized:
         raise ValueError(f"FAIL_CLOSED: {field_name} não pode ser vazio.")
