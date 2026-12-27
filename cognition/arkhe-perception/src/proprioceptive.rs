@@ -8,7 +8,40 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Número canônico de graus de liberdade articulares fundidos pelo EKF proprioceptivo.
-pub const JOINT_DOF_COUNT: usize = DOF_COUNT;
+pub const JOINT_DOF_COUNT: usize = 33;
+
+/// Amostra pura somente-leitura de encoder articular para fusão proprioceptiva 33-DOF,
+/// desacoplada de tipos de barramento/controle EtherCAT (`PC-4`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct JointEncoderSample {
+    /// Índice canônico da junta (`0..JOINT_DOF_COUNT`).
+    pub joint_index: u8,
+    /// Posição angular medida pelo encoder em radianos.
+    pub position_rad: f32,
+    /// Velocidade angular medida pelo encoder em rad/s.
+    pub velocity_rad_s: f32,
+    /// Torque estimado/medido na junta em N·m.
+    pub torque_nm: f32,
+    /// Temperatura medida do atuador em °C.
+    pub temperature_c: f32,
+    /// Código de falha reportado pelo encoder/drive (`0` indica nominal).
+    pub error_code: u16,
+}
+
+impl JointEncoderSample {
+    /// Constrói uma amostra nominal inicial para a junta especificada.
+    #[inline]
+    pub const fn initial(joint_index: u8) -> Self {
+        Self {
+            joint_index,
+            position_rad: 0.0,
+            velocity_rad_s: 0.0,
+            torque_nm: 0.0,
+            temperature_c: 28.0,
+            error_code: 0,
+        }
+    }
+}
 
 /// Flag indicando que há snapshot de visão válido associado.
 pub const FLAG_VISION_AVAILABLE: u64 = 1 << 0;
