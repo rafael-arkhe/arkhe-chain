@@ -626,7 +626,7 @@ pub async fn send_daemon_command(
     }
     #[cfg(unix)]
     {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixStream;
 
         let payload = encode_json_line(cmd)?;
@@ -638,7 +638,7 @@ pub async fn send_daemon_command(
                 .write_all(&payload)
                 .await
                 .map_err(|e| BridgeError::DaemonIpc(e.to_string()))?;
-            let mut reader = BufReader::new(stream);
+            let mut reader = BufReader::new(stream.take((MAX_HEARTBEAT_IPC_LINE_BYTES + 1) as u64));
             let mut line = String::new();
             let read = reader
                 .read_line(&mut line)
@@ -646,6 +646,16 @@ pub async fn send_daemon_command(
                 .map_err(|e| BridgeError::DaemonIpc(e.to_string()))?;
             if read == 0 {
                 return Err(BridgeError::DaemonIpc("empty response from daemon".into()));
+            }
+            if read > MAX_HEARTBEAT_IPC_LINE_BYTES {
+                return Err(BridgeError::DaemonIpc(format!(
+                    "ipc response exceeds max line size of {MAX_HEARTBEAT_IPC_LINE_BYTES} bytes"
+                )));
+            }
+            if !line.ends_with('\n') {
+                return Err(BridgeError::DaemonIpc(
+                    "ipc response missing trailing newline delimiter".into(),
+                ));
             }
             decode_json_line::<CanonicalSafetyResponse>(&line).map_err(BridgeError::from)
         };
