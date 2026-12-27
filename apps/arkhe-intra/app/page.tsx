@@ -200,6 +200,15 @@ export default function Home() {
             </div>
             {viewState.kind === 'loading' ? (
               <LoadingCards />
+            ) : viewState.kind === 'error' ? (
+              <QueryPanelState
+                isPending={false}
+                isError
+                error={dashboard.error}
+                errorMessage="Não foi possível carregar os documentos e diretrizes."
+                onRetry={() => void dashboard.refetch()}
+                retryDisabled={dashboard.isFetching}
+              />
             ) : data?.documents.length ? (
               <div className="document-grid">
                 {data.documents.slice(0, 3).map(document => (
@@ -315,6 +324,15 @@ export default function Home() {
                 <span className="spinner" />
                 Consultando suas tarefas…
               </p>
+            ) : viewState.kind === 'error' ? (
+              <QueryPanelState
+                isPending={false}
+                isError
+                error={dashboard.error}
+                errorMessage="Não foi possível carregar suas tarefas."
+                onRetry={() => void dashboard.refetch()}
+                retryDisabled={dashboard.isFetching}
+              />
             ) : data?.tasks.length ? (
               data.tasks.slice(0, 5).map(doc => (
                 <Link href={'/documentos/' + doc.id} className="task" key={doc.id}>

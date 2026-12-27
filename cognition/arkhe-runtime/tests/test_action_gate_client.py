@@ -3106,3 +3106,47 @@ def test_build_prompt_and_json_rpc_reject_nan_infinity_fail_closed(monkeypatch: 
     assert req_obj.data == jcs_canonical_bytes(
         {"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}
     )
+
+
+def test_json_rpc_rejects_duplicate_keys_and_nan_response_fail_closed() -> None:
+    """Teste consumidor F0.1: `_json_rpc` falha fechado via `fetch_bounded_json` em resposta ambígua."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import pytest
+    from arkhe_runtime.action_gate_client import _json_rpc
+    from arkhe_runtime.http_egress import HttpEgressError
+
+    class _RpcHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            bodies = {
+                "/dup": b'{"jsonrpc":"2.0","id":1,"result":"0x1","result":"0x2"}',
+                "/nan": b'{"jsonrpc":"2.0","id":1,"result":NaN}',
+                "/inf": b'{"jsonrpc":"2.0","id":1,"result":Infinity}',
+                "/ok": b'{"jsonrpc":"2.0","id":1,"result":"0x2a"}',
+            }
+            body = bodies.get(self.path, b'{"jsonrpc":"2.0","id":1,"error":"not_found"}')
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), _RpcHandler)
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://{host}:{port}"
+    try:
+        assert _json_rpc(f"{base_url}/ok", "eth_blockNumber", [], timeout_secs=2.0) == "0x2a"
+        for bad_path in ("/dup", "/nan", "/inf"):
+            with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+                _json_rpc(f"{base_url}{bad_path}", "eth_blockNumber", [], timeout_secs=2.0)
+    finally:
+        server.shutdown()
+        server.server_close()
