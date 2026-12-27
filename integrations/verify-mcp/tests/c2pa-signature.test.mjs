@@ -321,3 +321,94 @@ test("test_verify_c2pa_rejects_sidecar_binary_path_fail_closed", async () => {
     }),
   );
 });
+
+test("test_verify_c2pa_sidecar_env_blocks_network_without_no_proxy_wildcard", async () => {
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), "arkhe-c2pa-env-")));
+  try {
+    const verdictTemplate = makeSidecarVerdict();
+    const envInspectorBin = createMockSidecar(
+      workDir,
+      "env-inspector-sidecar.mjs",
+      `
+const expectedSink = "http://127.0.0.1:1";
+const proxyVars = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
+const envFindings = [
+  "NO_PROXY=" + String(process.env.NO_PROXY),
+  "no_proxy=" + String(process.env.no_proxy),
+  ...proxyVars.map((k) => k + "=" + String(process.env[k])),
+];
+if (process.env.NO_PROXY !== "" || process.env.no_proxy !== "") {
+  process.stderr.write("NO_PROXY wildcard or non-empty bypass detected: " + envFindings.join(","));
+  process.exit(2);
+}
+for (const key of proxyVars) {
+  if (process.env[key] !== expectedSink) {
+    process.stderr.write("Missing or invalid proxy sink for " + key + "=" + String(process.env[key]));
+    process.exit(2);
+  }
+}
+const verdict = ${JSON.stringify(verdictTemplate)};
+verdict.findings = envFindings;
+process.stdout.write(JSON.stringify(verdict));
+`,
+    );
+
+    await withSidecarEnv(envInspectorBin, async () => {
+      const res = await verifyC2paSignature(SAMPLE_SIDE_INPUT);
+      assert.equal(res.c2pa_standard_validation, "VALID");
+      assert.deepEqual(res.findings, [
+        "NO_PROXY=",
+        "no_proxy=",
+        "HTTP_PROXY=http://127.0.0.1:1",
+        "HTTPS_PROXY=http://127.0.0.1:1",
+        "ALL_PROXY=http://127.0.0.1:1",
+        "http_proxy=http://127.0.0.1:1",
+        "https_proxy=http://127.0.0.1:1",
+        "all_proxy=http://127.0.0.1:1",
+      ]);
+    });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("test_verify_c2pa_sidecar_rejects_duplicate_and_nfc_colliding_json_keys", async () => {
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), "arkhe-c2pa-strict-json-")));
+  try {
+    const baseJson = JSON.stringify(makeSidecarVerdict());
+    // 1. Chave duplicada literal com segundo valor forjado
+    const dupForgedLast = baseJson.replace(
+      '"status":"C2PA_STANDARD_VALID"',
+      '"status":"C2PA_STANDARD_VALID","status":"FORGED"',
+    );
+    // 2. Chave duplicada literal com segundo valor válido (JSON.parse aceitaria silenciosamente)
+    const dupValidLast = baseJson.replace(
+      '"status":"C2PA_STANDARD_VALID"',
+      '"status":"FORGED","status":"C2PA_STANDARD_VALID"',
+    );
+    // 3. Colisão Unicode NFC ("caf\u00e9" vs "cafe\u0301")
+    const nfcCollision = baseJson.replace(
+      '"findings":[]',
+      '"findings":[],"caf\\u00e9":"1","cafe\\u0301":"2"',
+    );
+
+    const malformedPayloads = [
+      { name: "dup-forged-last.mjs", raw: dupForgedLast, pattern: /malformed JSON.*duplicada/i },
+      { name: "dup-valid-last.mjs", raw: dupValidLast, pattern: /malformed JSON.*duplicada/i },
+      { name: "nfc-collision.mjs", raw: nfcCollision, pattern: /malformed JSON.*NFC/i },
+    ];
+
+    for (const item of malformedPayloads) {
+      const bin = createMockSidecar(
+        workDir,
+        item.name,
+        `process.stdout.write(${JSON.stringify(item.raw)});`,
+      );
+      await withSidecarEnv(bin, async () => {
+        await assert.rejects(verifyC2paSignature(SAMPLE_SIDE_INPUT), item.pattern);
+      });
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

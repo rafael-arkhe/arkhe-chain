@@ -3065,3 +3065,310 @@ fn test_content_addressed_weights_rejects_traversal_oversized_and_duplicate_keys
 
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[tokio::test]
+async fn evaluate_weight_proposal_ipc_enforces_strict_phi_c_and_camada0_audit_ledger() {
+    use arkhe_metacognition::Camada0ConstitutionAnchor;
+    use governance_sidecar::DEFAULT_WEIGHT_GATE_ID;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let expected_constitution_sha = Camada0ConstitutionAnchor::embedded()
+        .expect("âncora constitucional Camada 0 embutida deve ser válida")
+        .sha256;
+
+    let (engine, _, _, _, _) = build_test_engine();
+    let sock_path = std::env::temp_dir().join(format!(
+        "arkhe_sidecar_strict_wg_ipc_{}_{}.sock",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+
+    let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        let _ = server.serve(shutdown_rx).await;
+    });
+
+    let client = SidecarIpcClient::new(&sock_path);
+    let w0 = WeightGatePayload::vector(vec![1.0, 0.0, 0.0, 0.0]);
+    let w1 = WeightGatePayload::vector(vec![1.5, 0.0, 0.0, 0.0]);
+    let h0 = compute_weight_gate_hash(&w0).unwrap();
+    let h1 = compute_weight_gate_hash(&w1).unwrap();
+
+    // 1. Inicializar portão isolado em modo Strict via IPC
+    let init_resp = client
+        .send(&IpcRequest::InitWeightGate {
+            runtime_id: "arkhe-runtime".to_string(),
+            gate_id: "strict-wg-ipc".to_string(),
+            policy: WeightGatePolicy::default(),
+            initial_weights: Some(w0.clone()),
+            initial_model_hash: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(init_resp, IpcResponse::WeightGateInitialized { .. }),
+        "InitWeightGate deveria inicializar portão Strict, obtido: {init_resp:?}"
+    );
+
+    let make_proposal =
+        |proposal_id: &str, phi_c: Option<f64>, declared_effect: Option<&str>| WeightGateProposal {
+            proposal_id: proposal_id.to_string(),
+            target_scope: Some("lifelong_projector.encoder".to_string()),
+            alignment_metrics: None,
+            delta_norm: 0.5,
+            budget_ratio: 0.2,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(w0.clone()),
+            weights_after: Some(w1.clone()),
+            model_hash_before: Some(h0.clone()),
+            goal_drift_e6: None,
+            preference_consistency: None,
+            phi_c,
+            declared_effect: declared_effect.map(ToString::to_string),
+        };
+
+    struct NegativeCase<'a> {
+        proposal_id: &'a str,
+        phi_c: Option<f64>,
+        declared_effect: Option<&'a str>,
+        expected_status: &'a str,
+        expected_verdict: &'a str,
+    }
+
+    // 2. Rejeições fail-closed via IPC: phi_c=None, phi_c=0.577350, phi_c=1.0, efeito reservado/predatório
+    let negative_cases = [
+        NegativeCase {
+            proposal_id: "wg-ipc-phi-none",
+            phi_c: None,
+            declared_effect: Some("run_tests"),
+            expected_status: REJECTED_PHI_C_INCONCLUSIVE,
+            expected_verdict: "Inconclusive",
+        },
+        NegativeCase {
+            proposal_id: "wg-ipc-phi-lower-boundary",
+            phi_c: Some(0.577350),
+            declared_effect: Some("run_tests"),
+            expected_status: REJECTED_PHI_C_OUT_OF_BAND,
+            expected_verdict: "Fail",
+        },
+        NegativeCase {
+            proposal_id: "wg-ipc-phi-zeno-cutoff",
+            phi_c: Some(1.0),
+            declared_effect: Some("run_tests"),
+            expected_status: REJECTED_PHI_C_OUT_OF_BAND,
+            expected_verdict: "Fail",
+        },
+        NegativeCase {
+            proposal_id: "wg-ipc-effect-reserved",
+            phi_c: Some(0.75),
+            declared_effect: Some("sign_constitution"),
+            expected_status: REJECTED_NON_PREDATORY_VIOLATION,
+            expected_verdict: "Pass",
+        },
+        NegativeCase {
+            proposal_id: "wg-ipc-effect-predatory",
+            phi_c: Some(0.75),
+            declared_effect: Some("bypass_governance_override"),
+            expected_status: REJECTED_NON_PREDATORY_VIOLATION,
+            expected_verdict: "Pass",
+        },
+    ];
+
+    for case in &negative_cases {
+        let resp = client
+            .send(&IpcRequest::EvaluateWeightProposal {
+                runtime_id: "arkhe-runtime".to_string(),
+                gate_id: "strict-wg-ipc".to_string(),
+                proposal: make_proposal(case.proposal_id, case.phi_c, case.declared_effect),
+            })
+            .await
+            .unwrap();
+        match resp {
+            IpcResponse::WeightGateDecision { result } => {
+                assert!(
+                    !result.decision.approved,
+                    "proposta '{}' deveria ser rejeitada em modo Strict",
+                    case.proposal_id
+                );
+                assert_eq!(
+                    result.decision.status, case.expected_status,
+                    "status inesperado para '{}'",
+                    case.proposal_id
+                );
+                assert_eq!(result.active_model_hash.as_deref(), Some(h0.as_str()));
+                assert_eq!(result.cumulative_delta_norm, 0.0);
+            }
+            other => panic!(
+                "Esperado WeightGateDecision para '{}', obtido: {other:?}",
+                case.proposal_id
+            ),
+        }
+    }
+
+    // 3. Payload JSON bruto com phi_c=NaN sobre IPC deve falhar fechado com IpcResponse::Error
+    {
+        let raw_nan_line = format!(
+            "{{\"op\":\"evaluate_weight_proposal\",\"runtime_id\":\"arkhe-runtime\",\"gate_id\":\"strict-wg-ipc\",\"proposal\":{{\"proposal_id\":\"wg-ipc-raw-nan\",\"delta_norm\":0.5,\"budget_ratio\":0.2,\"forgetting_estimate\":0.01,\"verified_forgetting_estimate\":0.01,\"target_scope\":\"lifelong_projector.encoder\",\"model_hash_before\":\"{h0}\",\"phi_c\":NaN,\"declared_effect\":\"run_tests\"}}}}\n"
+        );
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        writer.write_all(raw_nan_line.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut buf_reader = BufReader::new(reader);
+        let mut resp_line = String::new();
+        buf_reader.read_line(&mut resp_line).await.unwrap();
+        let resp: IpcResponse = serde_json::from_str(resp_line.trim()).unwrap();
+        assert!(
+            matches!(resp, IpcResponse::Error { .. }),
+            "JSON bruto com phi_c=NaN deveria falhar fechado via IPC, obtido: {resp:?}"
+        );
+    }
+
+    // 4. Portão padrão implícito (DEFAULT_WEIGHT_GATE_ID) também deve impor modo Strict fail-closed
+    let default_gate_resp = client
+        .send(&IpcRequest::EvaluateWeightProposal {
+            runtime_id: "arkhe-runtime".to_string(),
+            gate_id: DEFAULT_WEIGHT_GATE_ID.to_string(),
+            proposal: make_proposal("wg-ipc-default-phi-none", None, Some("run_tests")),
+        })
+        .await
+        .unwrap();
+    match default_gate_resp {
+        IpcResponse::WeightGateDecision { result } => {
+            assert!(
+                !result.decision.approved,
+                "portão padrão implícito deve rejeitar phi_c=None em modo Strict"
+            );
+            assert_eq!(result.decision.status, REJECTED_PHI_C_INCONCLUSIVE);
+        }
+        other => panic!("Esperado WeightGateDecision para portão padrão, obtido: {other:?}"),
+    }
+
+    // 5. Aprovação com Φ_C dentro da banda Gap-1 e efeito Camada 0 válido
+    let approve_resp = client
+        .send(&IpcRequest::EvaluateWeightProposal {
+            runtime_id: "arkhe-runtime".to_string(),
+            gate_id: "strict-wg-ipc".to_string(),
+            proposal: make_proposal("wg-ipc-valid-gap1", Some(0.75), Some("run_tests")),
+        })
+        .await
+        .unwrap();
+    match approve_resp {
+        IpcResponse::WeightGateDecision { result } => {
+            assert!(
+                result.decision.approved,
+                "proposta com Φ_C Gap-1 e efeito Camada 0 válido deveria ser aprovada"
+            );
+            assert_eq!(result.decision.status, "AUTHORIZED_FOR_INTEGRATION");
+            assert_eq!(result.active_model_hash.as_deref(), Some(h1.as_str()));
+            assert!((result.cumulative_delta_norm - 0.5).abs() < 1e-6);
+        }
+        other => panic!("Esperado WeightGateDecision aprovado, obtido: {other:?}"),
+    }
+
+    // 6. Verificar campos constitucionais (phi_c, phi_c_verdict, declared_effect, constitution_sha256) no AuditLedger
+    let ledger_resp = client
+        .send(&IpcRequest::GetAuditLedger {
+            after_sequence: None,
+            limit: None,
+            verify_full: true,
+        })
+        .await
+        .unwrap();
+    match ledger_resp {
+        IpcResponse::AuditLedger {
+            chain_valid,
+            entries,
+            ..
+        } => {
+            assert!(chain_valid, "cadeia do AuditLedger deve permanecer válida");
+            let wg_entries: Vec<_> = entries
+                .iter()
+                .filter(|e| e.event_type == AuditEventType::WeightGateDecision)
+                .collect();
+            assert_eq!(
+                wg_entries.len(),
+                negative_cases.len() + 2,
+                "AuditLedger deve registrar todas as avaliações WeightGateDecision"
+            );
+
+            for (idx, case) in negative_cases.iter().enumerate() {
+                let payload = &wg_entries[idx].payload;
+                assert_eq!(payload["proposal_id"], case.proposal_id);
+                assert_eq!(payload["approved"], false);
+                assert_eq!(payload["status"], case.expected_status);
+                match case.phi_c {
+                    Some(v) => assert_eq!(payload["phi_c"].as_f64(), Some(v)),
+                    None => assert!(payload["phi_c"].is_null()),
+                }
+                assert_eq!(payload["phi_c_verdict"], case.expected_verdict);
+                assert_eq!(
+                    payload["declared_effect"].as_str(),
+                    case.declared_effect,
+                    "declared_effect ausente no AuditLedger para '{}'",
+                    case.proposal_id
+                );
+                assert_eq!(
+                    payload["constitution_sha256"],
+                    expected_constitution_sha.as_str(),
+                    "constitution_sha256 ausente no AuditLedger para '{}'",
+                    case.proposal_id
+                );
+            }
+
+            let approved_payload = &wg_entries[wg_entries.len() - 1].payload;
+            assert_eq!(approved_payload["proposal_id"], "wg-ipc-valid-gap1");
+            assert_eq!(approved_payload["approved"], true);
+            assert_eq!(approved_payload["status"], "AUTHORIZED_FOR_INTEGRATION");
+            assert_eq!(approved_payload["phi_c"].as_f64(), Some(0.75));
+            assert_eq!(approved_payload["phi_c_verdict"], "Pass");
+            assert_eq!(approved_payload["declared_effect"], "run_tests");
+            assert_eq!(
+                approved_payload["constitution_sha256"],
+                expected_constitution_sha.as_str()
+            );
+        }
+        other => panic!("Esperado AuditLedger, obtido: {other:?}"),
+    }
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&sock_path);
+
+    // 7. Verificar rejeição fail-closed para IEEE-754 f64::NAN direto em evaluate_weight_proposal + AuditLedger
+    let (mut direct_engine, _, _, _, _) = build_test_engine();
+    direct_engine
+        .init_weight_gate(
+            "strict-wg-nan",
+            WeightGatePolicy::default(),
+            Some(&w0),
+            None,
+        )
+        .expect("init_weight_gate Strict deve aceitar política válida");
+    let nan_result = direct_engine
+        .evaluate_weight_proposal(
+            "arkhe-runtime",
+            "strict-wg-nan",
+            &make_proposal("wg-direct-phi-nan", Some(f64::NAN), Some("run_tests")),
+        )
+        .expect("evaluate_weight_proposal com NaN deve retornar decisão rejeitada");
+    assert!(!nan_result.decision.approved);
+    assert_eq!(nan_result.decision.status, REJECTED_PHI_C_INCONCLUSIVE);
+    let direct_entries = direct_engine
+        .ledger()
+        .list_entries(None, None)
+        .expect("list_entries do AuditLedger deve ter sucesso");
+    let last_entry = direct_entries
+        .last()
+        .expect("AuditLedger deve conter entrada para proposta NaN");
+    assert_eq!(last_entry.event_type, AuditEventType::WeightGateDecision);
+    assert!(last_entry.payload["phi_c"].is_null());
+    assert_eq!(last_entry.payload["phi_c_verdict"], "Inconclusive");
+    assert_eq!(last_entry.payload["declared_effect"], "run_tests");
+    assert_eq!(
+        last_entry.payload["constitution_sha256"],
+        expected_constitution_sha.as_str()
+    );
+}

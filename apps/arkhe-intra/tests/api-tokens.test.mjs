@@ -1012,3 +1012,183 @@ test('ApiTokensPanel: unifica loading/erro/retry da lista de tokens em QueryPane
   );
 });
 
+test('test_api_tokens_panel_filters_url_sync_and_token_id_copy', async () => {
+  const {
+    DEFAULT_CALLER_TOKEN_FILTERS,
+    classifyCallerTokenStatus,
+    filterCallerTokens,
+    hasActiveCallerTokenFilters,
+    parseCallerTokenFiltersFromSearchParams,
+    serializeCallerTokenFiltersToSearchParams,
+  } = await import('../lib/api-tokens.mjs');
+
+  assert.deepEqual(DEFAULT_CALLER_TOKEN_FILTERS, { query: '', status: 'all' });
+
+  // 1. Parse fail-closed de URL: preserva ctQ/ctStatus válidos e faz fallback determinístico para 'all' em ctStatus inválido.
+  assert.deepEqual(
+    parseCallerTokenFiltersFromSearchParams('tab=tokens&ctQ=%20ci-runner%20&ctStatus=revoked'),
+    { query: 'ci-runner', status: 'revoked' },
+  );
+  assert.deepEqual(
+    parseCallerTokenFiltersFromSearchParams(new URLSearchParams('tab=tokens&ctStatus=EXPIRED')),
+    { query: '', status: 'expired' },
+  );
+  for (const invalidStatus of ['invalid', 'deleted', '__proto__', '123', '']) {
+    assert.deepEqual(
+      parseCallerTokenFiltersFromSearchParams({ ctQ: 'tok', ctStatus: invalidStatus }),
+      { query: 'tok', status: 'all' },
+      `ctStatus inválido (${invalidStatus}) deve fazer fallback determinístico para 'all'`,
+    );
+  }
+
+  // 2. Serialização na URL preserva parâmetros existentes (tab=tokens) e remove ctQ/ctStatus quando voltam ao padrão.
+  const serialized = serializeCallerTokenFiltersToSearchParams('tab=tokens&foo=bar', {
+    query: '  verify:read  ',
+    status: 'active',
+  });
+  assert.equal(serialized.get('tab'), 'tokens');
+  assert.equal(serialized.get('foo'), 'bar');
+  assert.equal(serialized.get('ctQ'), 'verify:read');
+  assert.equal(serialized.get('ctStatus'), 'active');
+
+  const cleared = serializeCallerTokenFiltersToSearchParams(serialized, {
+    query: '   ',
+    status: 'all',
+  });
+  assert.equal(cleared.get('tab'), 'tokens');
+  assert.equal(cleared.get('foo'), 'bar');
+  assert.equal(cleared.has('ctQ'), false);
+  assert.equal(cleared.has('ctStatus'), false);
+
+  const fallbackSerialized = serializeCallerTokenFiltersToSearchParams('tab=tokens', {
+    query: '',
+    status: /** @type {any} */ ('arbitrario'),
+  });
+  assert.equal(fallbackSerialized.get('tab'), 'tokens');
+  assert.equal(fallbackSerialized.has('ctStatus'), false);
+
+  assert.equal(hasActiveCallerTokenFilters({ query: '', status: 'all' }), false);
+  assert.equal(hasActiveCallerTokenFilters({ query: 'abc', status: 'all' }), true);
+  assert.equal(hasActiveCallerTokenFilters({ query: '', status: 'expired' }), true);
+
+  // 3. Classificação unívoca AACA/F0.1 e filtragem em passagem única por token_id, label, seat, scopes e status.
+  const nowSec = 1_750_000_000;
+  const nowMs = nowSec * 1000;
+  const sampleTokens = [
+    {
+      token_id: 'tok_active_001_abcdef',
+      label: 'agent-verifier-ci',
+      seat: 'prod-core-01',
+      subject: 'agent-verifier-ci',
+      scopes: ['verify:read'],
+      created_at: nowSec - 600,
+      expires_at: nowSec + 3600,
+      revoked_at: null,
+    },
+    {
+      token_id: 'tok_revoked_002_ghijkl',
+      label: 'billing-worker',
+      seat: 'staging-edge-04',
+      subject: 'billing-worker',
+      scopes: ['billing:read'],
+      created_at: nowSec - 7200,
+      expires_at: nowSec - 10, // expirado E revogado -> classificação unívoca deve ser 'revoked'
+      revoked_at: nowSec - 300,
+    },
+    {
+      token_id: 'tok_expired_003_mnopqr',
+      label: 'nightly-audit',
+      seat: 'ci-runner-02',
+      subject: 'nightly-audit',
+      scopes: ['verify:read', 'billing:read'],
+      created_at: nowSec - 7200,
+      expires_at: nowSec, // expires_at <= Math.floor(nowMs / 1000) -> 'expired'
+      revoked_at: null,
+    },
+  ];
+
+  assert.equal(classifyCallerTokenStatus(sampleTokens[0], nowMs), 'active');
+  assert.equal(classifyCallerTokenStatus(sampleTokens[1], nowMs), 'revoked');
+  assert.equal(classifyCallerTokenStatus(sampleTokens[2], nowMs), 'expired');
+
+  assert.deepEqual(
+    filterCallerTokens(sampleTokens, { query: '', status: 'active' }, nowMs).map(t => t.token_id),
+    ['tok_active_001_abcdef'],
+  );
+  assert.deepEqual(
+    filterCallerTokens(sampleTokens, { query: '', status: 'revoked' }, nowMs).map(t => t.token_id),
+    ['tok_revoked_002_ghijkl'],
+  );
+  assert.deepEqual(
+    filterCallerTokens(sampleTokens, { query: '', status: 'expired' }, nowMs).map(t => t.token_id),
+    ['tok_expired_003_mnopqr'],
+  );
+  // Status inválido em filterCallerTokens faz fallback fail-closed para 'all'.
+  assert.deepEqual(
+    filterCallerTokens(sampleTokens, { query: '', status: /** @type {any} */ ('bogus') }, nowMs).map(
+      t => t.token_id,
+    ),
+    ['tok_active_001_abcdef', 'tok_revoked_002_ghijkl', 'tok_expired_003_mnopqr'],
+  );
+  // Busca textual em token_id, label, seat e scopes (case-insensitive, trimmed).
+  assert.deepEqual(
+    filterCallerTokens(sampleTokens, { query: '  MNOPQR ', status: 'all' }, nowMs).map(t => t.token_id),
+    ['tok_expired_003_mnopqr'],
+  );
+  assert.deepEqual(
+    filterCallerTokens(sampleTokens, { query: 'PROD-CORE-01', status: 'all' }, nowMs).map(
+      t => t.token_id,
+    ),
+    ['tok_active_001_abcdef'],
+  );
+  assert.deepEqual(
+    filterCallerTokens(sampleTokens, { query: 'billing:read', status: 'all' }, nowMs).map(
+      t => t.token_id,
+    ),
+    ['tok_revoked_002_ghijkl', 'tok_expired_003_mnopqr'],
+  );
+  assert.deepEqual(
+    filterCallerTokens(sampleTokens, { query: 'inexistente', status: 'all' }, nowMs),
+    [],
+  );
+
+  // 4. Contrato consumidor em ApiTokensPanel: SearchFilterField, URL sync, Limpar filtros,
+  //    CopyButton para entry.token_id na tabela e onCopySuccess/onCopyError no CopyButton do cURL.
+  const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
+  assert.match(
+    panelSource,
+    /import\s*\{[^}]*\bSearchFilterField\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'api-tokens-panel.tsx deve importar SearchFilterField de @/components/ui',
+  );
+  assert.match(
+    panelSource,
+    /useSearchParams/,
+    'api-tokens-panel.tsx deve sincronizar filtros com a URL via useSearchParams',
+  );
+  assert.match(
+    panelSource,
+    /router\.replace\(/,
+    'api-tokens-panel.tsx deve atualizar a URL via router.replace',
+  );
+  assert.match(
+    panelSource,
+    /<SearchFilterField[\s\S]*?value=\{filters\.query\}/,
+    'api-tokens-panel.tsx deve renderizar SearchFilterField conectado a filters.query',
+  );
+  assert.match(
+    panelSource,
+    /Limpar filtros/,
+    'api-tokens-panel.tsx deve oferecer botão "Limpar filtros"',
+  );
+  assert.match(
+    panelSource,
+    /<CopyButton\s+value=\{entry\.token_id\}[\s\S]*?onCopySuccess=\{[\s\S]*?onCopyError=\{/,
+    'api-tokens-panel.tsx deve renderizar <CopyButton value={entry.token_id} com onCopySuccess e onCopyError na tabela',
+  );
+  assert.match(
+    panelSource,
+    /<CopyButton[\s\S]*?value=\{curlSnippet\}[\s\S]*?onCopySuccess=\{[\s\S]*?onCopyError=\{/,
+    'api-tokens-panel.tsx deve configurar onCopySuccess e onCopyError no <CopyButton> de Exemplo cURL',
+  );
+});
+

@@ -6,7 +6,7 @@
 //!   ou ausência/invalidez de token de autorização).
 
 use crate::actuators::JointCommand;
-use crate::mcap_export::{
+use crate::mcap_ros2::{
     build_imu_message, build_joint_states_message, build_safety_state_message, FoxgloveImuMessage,
     FoxgloveJointStatesMessage, FoxgloveQuaternion, FoxgloveTimestamp, FoxgloveVector3,
     SafetyPlaneStateMessage, TelemetrySampleBundle,
@@ -444,7 +444,7 @@ mod tests {
     use super::*;
     use crate::actuators::{ActuatorMap, JointFeedback, JointId};
     use crate::cia402::{Cia402State, OperationMode};
-    use crate::mcap_export::ProprioceptiveImuSnapshot;
+    use crate::mcap_ros2::ProprioceptiveImuSnapshot;
     use crate::ring::{reconcile_ring_cycle, TransportMode, EXPECTED_RING_WKC};
     use crate::safety_mcu::safety_limits_from_actuator_map;
     use crate::telemetry::{encode_transport_kind, RtTelemetryState, TelemetrySeqlock};

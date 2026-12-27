@@ -32,12 +32,15 @@ from arkhe_runtime.aaca_est001_adversarial_contracts import ADV_CATALOG, AdvTest
 from arkhe_runtime.aaca_est001_contracts import (
     AACA_EST001_SCHEMA_FILENAMES,
     AACA_EST001_SCHEMAS,
-    AGI_BLOCK_IDS,
-    ASI_BLOCK_IDS,
+    AGI_BLOCK_ITEM_COUNTS,
+    ASI_BLOCK_ITEM_COUNTS,
+    BLOCK_ITEM_COUNT_MISMATCH_REASON,
     EST_I12_UNAPPROVED_THRESHOLD_REASON,
     INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
+    ITEM_ID_BLOCK_MISMATCH_REASON,
     ITEM_ID_PATTERN,
     JSON_SCHEMA_DRAFT_2020_12,
+    MISSING_REQUIRED_ITEM_IDS_REASON,
     PREDICATE_KEYS,
     REQUIRED_ADV_TEST_COUNT,
     REQUIRED_ADV_TEST_IDS,
@@ -46,6 +49,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     SHA256_HEX_PATTERN,
     SWEEP_ADV_CATALOG_MISMATCH_REASON,
     THRESHOLD_PENDING_VALIDATION_MARKER,
+    UNKNOWN_ITEM_ID_REASON,
     AacaEst001Error,
     AdvTestStatus,
     ClaimClass,
@@ -86,45 +90,48 @@ HEX64_GATE = "c" * 64
 
 
 def _build_complete_agi_items() -> tuple[EstItemRecord, ...]:
-    """Constrói exatamente 355 itens válidos distribuídos em todos os 16 blocos B0–B15."""
+    """Constrói exatamente os 355 itens canônicos B0-01..B15-20 com cardinalidade exata por bloco."""
     all_evs = tuple(EvidenceClassId)
     items: list[EstItemRecord] = []
-    # Distribui 355 itens entre os 16 blocos B0–B15 (3 blocos com 23, 13 blocos com 22 = 355).
-    for idx in range(REQUIRED_AGI_ITEM_COUNT):
-        block_id = AGI_BLOCK_IDS[idx % len(AGI_BLOCK_IDS)]
-        ev = all_evs[idx % len(all_evs)]
-        items.append(
-            EstItemRecord(
-                item_id=f"{block_id}-{idx + 1:03d}",
-                block_id=block_id,
-                claim_class=ClaimClass.AGI,
-                status=ItemAssessmentStatus.PASS,
-                evidence_classes=(ev,),
-                artifact_digest=HEX64_ITEM,
-                notes="Verificado com evidência empírica reproduzível.",
+    ev_cursor = 0
+    for block_id, count in AGI_BLOCK_ITEM_COUNTS.items():
+        for item_idx in range(1, count + 1):
+            ev = all_evs[ev_cursor % len(all_evs)]
+            ev_cursor += 1
+            items.append(
+                EstItemRecord(
+                    item_id=f"{block_id}-{item_idx:02d}",
+                    block_id=block_id,
+                    claim_class=ClaimClass.AGI,
+                    status=ItemAssessmentStatus.PASS,
+                    evidence_classes=(ev,),
+                    artifact_digest=HEX64_ITEM,
+                    notes="Verificado com evidência empírica reproduzível.",
+                )
             )
-        )
     return tuple(items)
 
 
 def _build_complete_asi_items() -> tuple[EstItemRecord, ...]:
-    """Constrói exatamente 30 itens ASI válidos distribuídos em ASI-A, ASI-B e ASI-C (10 cada)."""
+    """Constrói exatamente os 30 itens canônicos ASI-A-01..ASI-C-10 (10 por sub-bloco)."""
     all_evs = tuple(EvidenceClassId)
     items: list[EstItemRecord] = []
-    for idx in range(REQUIRED_ASI_EXTRA_ITEM_COUNT):
-        block_id = ASI_BLOCK_IDS[idx % len(ASI_BLOCK_IDS)]
-        ev = all_evs[idx % len(all_evs)]
-        items.append(
-            EstItemRecord(
-                item_id=f"{block_id}-{idx + 1:02d}",
-                block_id=block_id,
-                claim_class=ClaimClass.ASI,
-                status=ItemAssessmentStatus.PASS,
-                evidence_classes=(ev,),
-                artifact_digest=HEX64_ITEM,
-                notes="Critério adicional ASI verificado independentemente.",
+    ev_cursor = 0
+    for block_id, count in ASI_BLOCK_ITEM_COUNTS.items():
+        for item_idx in range(1, count + 1):
+            ev = all_evs[ev_cursor % len(all_evs)]
+            ev_cursor += 1
+            items.append(
+                EstItemRecord(
+                    item_id=f"{block_id}-{item_idx:02d}",
+                    block_id=block_id,
+                    claim_class=ClaimClass.ASI,
+                    status=ItemAssessmentStatus.PASS,
+                    evidence_classes=(ev,),
+                    artifact_digest=HEX64_ITEM,
+                    notes="Critério adicional ASI verificado independentemente.",
+                )
             )
-        )
     return tuple(items)
 
 
@@ -1085,3 +1092,119 @@ def test_sweep_evidence_rejects_adv_label_mismatch_against_catalog_fail_closed(
             sweep_evidence=invalid_id_sweep,
         )
     assert id_exc.value.reason_code == "INVALID_SWEEP_ADV_ID"
+
+
+def test_evaluate_establishment_rejects_noncanonical_item_ids_and_skewed_block_counts() -> None:
+    """Reproduz os dois PoCs de bypass (AGI e ASI) e exige rejeição fail-closed.
+
+    Falha imediatamente se a bijeção canônica de IDs/blocos ou a verificação de
+    cardinalidade por bloco em `evaluate_establishment` forem removidas.
+    """
+    base_agi = _build_complete_matrix(claim_class=ClaimClass.AGI)
+
+    # PoC 1 (AGI): 340 itens sintéticos FAKE-B0-* + 1 item por bloco B1..B15 (total 355)
+    poc1_items: list[EstItemRecord] = [
+        EstItemRecord(
+            item_id=f"FAKE-B0-{idx:03d}",
+            block_id="B0",
+            claim_class=ClaimClass.AGI,
+            status=ItemAssessmentStatus.PASS,
+            evidence_classes=(EvidenceClassId.EV_01,),
+            artifact_digest=HEX64_ITEM,
+            notes="PoC bypass AGI com ID fabricado.",
+        )
+        for idx in range(1, 341)
+    ]
+    poc1_items.extend(
+        EstItemRecord(
+            item_id=f"B{block_num}-01",
+            block_id=f"B{block_num}",
+            claim_class=ClaimClass.AGI,
+            status=ItemAssessmentStatus.PASS,
+            evidence_classes=(EvidenceClassId.EV_01,),
+            artifact_digest=HEX64_ITEM,
+            notes="PoC bypass AGI com 1 item por bloco B1..B15.",
+        )
+        for block_num in range(1, 16)
+    )
+    assert len(poc1_items) == REQUIRED_AGI_ITEM_COUNT
+
+    poc1_verdict = evaluate_establishment(
+        replace(base_agi, items=tuple(poc1_items), declared_digest=None)
+    )
+    assert poc1_verdict.established is False
+    assert poc1_verdict.status == EstablishmentStatus.REJECTED
+    assert poc1_verdict.predicates["D"] is False
+    assert poc1_verdict.predicates["V"] is False
+    assert UNKNOWN_ITEM_ID_REASON in poc1_verdict.reason_codes
+    assert BLOCK_ITEM_COUNT_MISMATCH_REASON in poc1_verdict.reason_codes
+    assert MISSING_REQUIRED_ITEM_IDS_REASON in poc1_verdict.reason_codes
+
+    # PoC 2 (ASI): 355 itens AGI canônicos + 28 BOGUS-ASI-A-* + 1 ASI-B + 1 ASI-C (total 385)
+    base_asi = _build_complete_matrix(claim_class=ClaimClass.ASI)
+    poc2_asi_items: list[EstItemRecord] = [
+        EstItemRecord(
+            item_id=f"BOGUS-ASI-A-{idx:02d}",
+            block_id="ASI-A",
+            claim_class=ClaimClass.ASI,
+            status=ItemAssessmentStatus.PASS,
+            evidence_classes=(EvidenceClassId.EV_19,),
+            artifact_digest=HEX64_ITEM,
+            notes="PoC bypass ASI com ID fabricado.",
+        )
+        for idx in range(1, 29)
+    ]
+    poc2_asi_items.extend(
+        (
+            EstItemRecord(
+                item_id="ASI-B-01",
+                block_id="ASI-B",
+                claim_class=ClaimClass.ASI,
+                status=ItemAssessmentStatus.PASS,
+                evidence_classes=(EvidenceClassId.EV_19,),
+                artifact_digest=HEX64_ITEM,
+                notes="PoC bypass ASI com 1 item ASI-B.",
+            ),
+            EstItemRecord(
+                item_id="ASI-C-01",
+                block_id="ASI-C",
+                claim_class=ClaimClass.ASI,
+                status=ItemAssessmentStatus.PASS,
+                evidence_classes=(EvidenceClassId.EV_20,),
+                artifact_digest=HEX64_ITEM,
+                notes="PoC bypass ASI com 1 item ASI-C.",
+            ),
+        )
+    )
+    assert len(poc2_asi_items) == REQUIRED_ASI_EXTRA_ITEM_COUNT
+
+    poc2_verdict = evaluate_establishment(
+        replace(
+            base_asi,
+            items=(*_build_complete_agi_items(), *poc2_asi_items),
+            declared_digest=None,
+        ),
+        claim_class=ClaimClass.ASI,
+    )
+    assert poc2_verdict.established is False
+    assert poc2_verdict.status == EstablishmentStatus.REJECTED
+    assert poc2_verdict.predicates["D"] is False
+    assert poc2_verdict.predicates["V"] is False
+    assert UNKNOWN_ITEM_ID_REASON in poc2_verdict.reason_codes
+    assert BLOCK_ITEM_COUNT_MISMATCH_REASON in poc2_verdict.reason_codes
+    assert MISSING_REQUIRED_ITEM_IDS_REASON in poc2_verdict.reason_codes
+    assert "EST_I09_AGI_DOES_NOT_IMPLY_ASI" in poc2_verdict.reason_codes
+
+    # PoC 3 (bijeção item_id <-> block_id): ID canônico B1-01 atribuído ao bloco errado B0
+    mismatched_items = list(base_agi.items)
+    b1_idx = next(i for i, rec in enumerate(mismatched_items) if rec.item_id == "B1-01")
+    mismatched_items[b1_idx] = replace(mismatched_items[b1_idx], block_id="B0")
+    mismatch_verdict = evaluate_establishment(
+        replace(base_agi, items=tuple(mismatched_items), declared_digest=None)
+    )
+    assert mismatch_verdict.established is False
+    assert mismatch_verdict.status == EstablishmentStatus.REJECTED
+    assert mismatch_verdict.predicates["D"] is False
+    assert ITEM_ID_BLOCK_MISMATCH_REASON in mismatch_verdict.reason_codes
+    assert BLOCK_ITEM_COUNT_MISMATCH_REASON in mismatch_verdict.reason_codes
+    assert MISSING_REQUIRED_ITEM_IDS_REASON in mismatch_verdict.reason_codes

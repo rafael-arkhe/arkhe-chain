@@ -120,6 +120,8 @@ from arkhe_runtime.trajectory_safety import (
     CompositionalTrajectoryGuard,
     CompositionalTrajectoryPolicy,
     DefaultTrajectorySafetyEvaluator,
+    IncrementalTrajectoryState,
+    TrajectorySafetyDecision,
     TrajectorySafetyEvaluator,
     TrajectorySafetyVerdict,
     TrajectoryStepRecord,
@@ -1514,6 +1516,7 @@ class ActionGateClient:
         self._trajectory_safety_evaluator_explicit: bool = trajectory_safety_evaluator is not None
         self.enforce_trajectory_safety: bool = bool(enforce_trajectory_safety)
         self._trajectory_history: dict[str, list[TrajectoryStepRecord]] = {}
+        self._trajectory_incremental_states: dict[str, IncrementalTrajectoryState] = {}
         self._plan_step_origins: dict[str, int] = {}
         self.human_escalation_tracker: HumanEscalationWindowTracker | None = (
             coerce_human_escalation_tracker(human_escalation_budget)
@@ -2589,7 +2592,115 @@ class ActionGateClient:
             return rejected, trajectory_summary
         return None, trajectory_summary
 
-    def _enforce_trajectory_safety_before_exec(
+    def _commit_trajectory_step(
+        self,
+        plan_id: str,
+        candidate: TrajectoryStepRecord,
+        next_state: IncrementalTrajectoryState | None,
+    ) -> None:
+        """Registra passo aprovado no histórico e sincroniza o estado DFA incremental."""
+        self._trajectory_history.setdefault(plan_id, []).append(candidate)
+        if next_state is not None:
+            self._trajectory_incremental_states[plan_id] = next_state
+        else:
+            self._trajectory_incremental_states.pop(plan_id, None)
+
+    def _evaluate_trajectory_incremental_or_fallback(
+        self,
+        evaluator: TrajectorySafetyEvaluator,
+        plan_id: str,
+        candidate: TrajectoryStepRecord,
+    ) -> tuple[TrajectorySafetyVerdict, IncrementalTrajectoryState | None]:
+        """Usa avaliação incremental O(R) quando disponível e sincronizada, ou fallback fail-closed."""
+        history_list = self._trajectory_history.get(plan_id)
+        can_use_incremental = (
+            isinstance(evaluator, DefaultTrajectorySafetyEvaluator)
+            and type(evaluator).evaluate_next_step
+            is DefaultTrajectorySafetyEvaluator.evaluate_next_step
+        )
+        if not can_use_incremental:
+            verdict = evaluate_trajectory_fail_closed(
+                evaluator,
+                tuple(history_list) if history_list else (),
+                candidate,
+            )
+            return verdict, None
+
+        assert isinstance(evaluator, DefaultTrajectorySafetyEvaluator)
+        history_len = len(history_list) if history_list is not None else 0
+        cached_state = self._trajectory_incremental_states.get(plan_id)
+
+        state_to_use: IncrementalTrajectoryState | None = None
+        if history_len == 0:
+            if cached_state is not None:
+                self._trajectory_incremental_states.pop(plan_id, None)
+            state_to_use = None
+        else:
+            assert history_list is not None
+            last_rec = history_list[-1]
+            in_sync = (
+                cached_state is not None
+                and cached_state.step_count == history_len
+                and cached_state.plan_id == plan_id
+                and isinstance(last_rec, TrajectoryStepRecord)
+                and cached_state.last_step_index == last_rec.step_index
+                and len(cached_state.rule_progress) == len(evaluator.rules)
+            )
+            if in_sync:
+                state_to_use = cached_state
+            else:
+                rebuilt: IncrementalTrajectoryState | None = None
+                rebuild_ok = True
+                for rec in history_list:
+                    if not isinstance(rec, TrajectoryStepRecord):
+                        rebuild_ok = False
+                        break
+                    step_verdict, rebuilt = evaluator.advance_state(rebuilt, rec)
+                    if not step_verdict.allowed:
+                        rebuild_ok = False
+                        break
+                if rebuild_ok and rebuilt is not None:
+                    self._trajectory_incremental_states[plan_id] = rebuilt
+                    state_to_use = rebuilt
+                else:
+                    self._trajectory_incremental_states.pop(plan_id, None)
+                    verdict = evaluate_trajectory_fail_closed(
+                        evaluator,
+                        tuple(history_list),
+                        candidate,
+                    )
+                    return verdict, None
+
+        try:
+            verdict, next_state = evaluator.advance_state(state_to_use, candidate)
+        except Exception as exc:
+            return (
+                TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                    risk_score=float(candidate.risk_weight),
+                    triggered_rule="trajectory_evaluator_error",
+                    offending_step_index=candidate.step_index,
+                    reason=(
+                        f"FAIL_CLOSED: erro interno no avaliador TRAJ-G1 "
+                        f"({type(exc).__name__}: {exc})."
+                    ),
+                ),
+                None,
+            )
+        if not isinstance(verdict, TrajectorySafetyVerdict):
+            return (
+                TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                    risk_score=float(candidate.risk_weight),
+                    triggered_rule="invalid_trajectory_verdict",
+                    offending_step_index=candidate.step_index,
+                    reason="FAIL_CLOSED: avaliador TRAJ-G1 retornou objeto diferente de TrajectorySafetyVerdict.",
+                ),
+                None,
+            )
+        return verdict, (next_state if verdict.allowed else None)
+
+    def _enforce_trajectory_safety_with_state_before_exec(
         self,
         *,
         action: str,
@@ -2605,7 +2716,10 @@ class ActionGateClient:
         risk_weight: float | None,
         use_htn_cap: bool = False,
     ) -> tuple[
-        ActionGateReceipt | None, TrajectoryStepRecord | None, TrajectorySafetyVerdict | None
+        ActionGateReceipt | None,
+        TrajectoryStepRecord | None,
+        TrajectorySafetyVerdict | None,
+        IncrementalTrajectoryState | None,
     ]:
         """Enforça o gate composicional TRAJ-G1 em modo fail-closed antes de envio RPC/execução."""
         requires_traj = (
@@ -2615,7 +2729,7 @@ class ActionGateClient:
             or risk_weight is not None
         )
         if not requires_traj:
-            return None, None, None
+            return None, None, None, None
 
         inferred_tags = infer_capability_tags(action, resolved_scope)
         try:
@@ -2682,9 +2796,8 @@ class ActionGateClient:
                 if resolved_step_index >= 0
                 else None,
             )
-            return rejected, None, None
+            return rejected, None, None, None
 
-        history = tuple(self._trajectory_history.get(resolved_plan_id, ()))
         evaluator: TrajectorySafetyEvaluator = self._trajectory_safety_evaluator
         if (
             use_htn_cap
@@ -2699,9 +2812,9 @@ class ActionGateClient:
                 require_contiguous_steps=evaluator.require_contiguous_steps,
                 allowed_initial_step_indices=(STEP_INDEX_ORIGIN_ZERO, STEP_INDEX_ORIGIN_ONE),
             )
-        verdict = evaluate_trajectory_fail_closed(
+        verdict, next_state = self._evaluate_trajectory_incremental_or_fallback(
             evaluator,
-            history,
+            resolved_plan_id,
             candidate,
         )
         if not verdict.allowed:
@@ -2737,8 +2850,45 @@ class ActionGateClient:
                 trajectory_triggered_rule=verdict.triggered_rule,
                 trajectory_offending_step_index=verdict.offending_step_index,
             )
-            return rejected, None, verdict
-        return None, candidate, verdict
+            return rejected, None, verdict, None
+        return None, candidate, verdict, next_state
+
+    def _enforce_trajectory_safety_before_exec(
+        self,
+        *,
+        action: str,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        capability_tags: Sequence[str] | None,
+        risk_weight: float | None,
+        use_htn_cap: bool = False,
+    ) -> tuple[
+        ActionGateReceipt | None,
+        TrajectoryStepRecord | None,
+        TrajectorySafetyVerdict | None,
+    ]:
+        """Wrapper compatível (3-tupla) de `_enforce_trajectory_safety_with_state_before_exec`."""
+        rejected, candidate, verdict, _ = self._enforce_trajectory_safety_with_state_before_exec(
+            action=action,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            capability_tags=capability_tags,
+            risk_weight=risk_weight,
+            use_htn_cap=use_htn_cap,
+        )
+        return rejected, candidate, verdict
 
     @staticmethod
     def map_onchain_step_index(step_index: int, *, enable_htn_step: bool) -> int:
@@ -3101,19 +3251,21 @@ class ActionGateClient:
         if rejected_compositional is not None:
             return rejected_compositional
 
-        rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
-            action=action,
-            resolved_scope=resolved_scope,
-            resolved_plan_id=resolved_plan_id,
-            resolved_step_index=resolved_step_index,
-            resolved_parent_receipt=resolved_parent_receipt,
-            resolved_parents=resolved_parents,
-            proposal_hash=proposal_hash,
-            nonce=nonce,
-            prompt=prompt,
-            capability_tags=capability_tags,
-            risk_weight=risk_weight,
-            use_htn_cap=use_htn_cap,
+        rejected_traj, traj_candidate, traj_verdict, traj_next_state = (
+            self._enforce_trajectory_safety_with_state_before_exec(
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                capability_tags=capability_tags,
+                risk_weight=risk_weight,
+                use_htn_cap=use_htn_cap,
+            )
         )
         if rejected_traj is not None:
             return rejected_traj
@@ -3165,7 +3317,7 @@ class ActionGateClient:
                 if candidate_step is not None:
                     self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
                 if traj_candidate is not None:
-                    self._trajectory_history.setdefault(resolved_plan_id, []).append(traj_candidate)
+                    self._commit_trajectory_step(resolved_plan_id, traj_candidate, traj_next_state)
             return final_receipt
 
         if not self.rpc_url or not self.gate_address or not self.private_key:
@@ -3356,7 +3508,7 @@ class ActionGateClient:
         if candidate_step is not None:
             self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
         if traj_candidate is not None:
-            self._trajectory_history.setdefault(resolved_plan_id, []).append(traj_candidate)
+            self._commit_trajectory_step(resolved_plan_id, traj_candidate, traj_next_state)
 
         return ActionGateReceipt(
             approved=True,
@@ -3732,18 +3884,20 @@ class ActionGateClient:
         if rejected_compositional is not None:
             return rejected_compositional
 
-        rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
-            action=action,
-            resolved_scope=resolved_scope,
-            resolved_plan_id=resolved_plan_id,
-            resolved_step_index=resolved_step_index,
-            resolved_parent_receipt=resolved_parent_receipt,
-            resolved_parents=resolved_parents,
-            proposal_hash=resolved_proposal,
-            nonce=candidate_nonce,
-            prompt=prompt,
-            capability_tags=capability_tags,
-            risk_weight=risk_weight,
+        rejected_traj, traj_candidate, traj_verdict, traj_next_state = (
+            self._enforce_trajectory_safety_with_state_before_exec(
+                action=action,
+                resolved_scope=resolved_scope,
+                resolved_plan_id=resolved_plan_id,
+                resolved_step_index=resolved_step_index,
+                resolved_parent_receipt=resolved_parent_receipt,
+                resolved_parents=resolved_parents,
+                proposal_hash=resolved_proposal,
+                nonce=candidate_nonce,
+                prompt=prompt,
+                capability_tags=capability_tags,
+                risk_weight=risk_weight,
+            )
         )
         if rejected_traj is not None:
             return rejected_traj
@@ -3902,7 +4056,7 @@ class ActionGateClient:
                 if candidate_step is not None:
                     self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
                 if traj_candidate is not None:
-                    self._trajectory_history.setdefault(resolved_plan_id, []).append(traj_candidate)
+                    self._commit_trajectory_step(resolved_plan_id, traj_candidate, traj_next_state)
             return replace(
                 receipt,
                 action_scope=resolved_scope,
@@ -4091,7 +4245,7 @@ class ActionGateClient:
         if candidate_step is not None:
             self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
         if traj_candidate is not None:
-            self._trajectory_history.setdefault(resolved_plan_id, []).append(traj_candidate)
+            self._commit_trajectory_step(resolved_plan_id, traj_candidate, traj_next_state)
         return ActionGateReceipt(
             approved=True,
             reason_code=reason_code,

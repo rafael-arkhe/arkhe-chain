@@ -69,6 +69,7 @@ jobs:
           sparse-checkout: |
             docs/humanoid/architecture-spec-v1.md
             docs/humanoid/humanoid-invariants-v1.json
+            docs/humanoid/models/humanoid_33dof.urdf
             scripts/verify_spec_lock.py
           persist-credentials: false
 

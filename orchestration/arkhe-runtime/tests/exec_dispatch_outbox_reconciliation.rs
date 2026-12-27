@@ -1745,6 +1745,15 @@ async fn test_outbox_crash_mid_recovery_keeps_readyz_blocked_and_converges() {
     let mut prefix_wal = wal_lines[..4].join("\n");
     prefix_wal.push('\n');
     fs::write(&outbox_path, &prefix_wal).unwrap();
+    // Simula queda antes da ancoragem do 5º registro (Commit), sincronizando o sidecar
+    // ao prefixo de 4 registros efetivamente confirmados antes do crash.
+    let prefix_anchor = arkhe_runtime::exec_dispatch::compute_outbox_wal_tail_anchor(&prefix_wal)
+        .expect("âncora do prefixo de 4 registros deve ser válida");
+    fs::write(
+        arkhe_runtime::exec_dispatch::OutboxWalTailAnchor::sidecar_path(&outbox_path),
+        serde_json::to_vec(&prefix_anchor).unwrap(),
+    )
+    .unwrap();
 
     let expected_snapshot =
         load_outbox_file(&outbox_path).expect("prefixo válido do WAL deve recarregar");
@@ -1831,6 +1840,9 @@ async fn test_outbox_crash_mid_recovery_keeps_readyz_blocked_and_converges() {
 
     server_handle.abort();
     let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(
+        arkhe_runtime::exec_dispatch::OutboxWalTailAnchor::sidecar_path(&outbox_path),
+    );
 }
 
 #[tokio::test]
@@ -2035,4 +2047,242 @@ async fn probabilistic_filter_corruption_triggers_err_db_asi_filter_corruption_a
 
     server_handle.abort();
     let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(
+        arkhe_runtime::exec_dispatch::OutboxWalTailAnchor::sidecar_path(&outbox_path),
+    );
+}
+
+#[tokio::test]
+async fn outbox_reopen_detects_wal_tail_suppression_via_persisted_anchor() {
+    use arkhe_runtime::exec_dispatch::{
+        compute_outbox_wal_tail_anchor, OutboxWalTailAnchor, ERR_WAL_TAIL_SUPPRESSION,
+    };
+
+    let outbox_path = temp_outbox_path("db-t02-reopen-persisted-anchor");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t02-reopen-09";
+    let no_compaction = OutboxWalCompactionConfig {
+        min_obsolete_records: 64,
+    };
+
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(&outbox_path, no_compaction)
+            .expect("abertura inicial do outbox durável deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store.clone())
+        .with_provider(client.clone())
+        .with_outbox(outbox.clone());
+
+    let intent_1 = local_intent("db-t02-reopen-alice", b"req-db-t02-reopen-1");
+    let intent_2 = local_intent("db-t02-reopen-bob", b"req-db-t02-reopen-2");
+    executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve confirmar Commit");
+    executor
+        .execute(&intent_2)
+        .await
+        .expect("intent_2 deve confirmar Commit");
+    drop(executor);
+    drop(outbox);
+
+    // 1. Confirma que o sidecar de âncora foi persistido atomicamente pelo OutboxWalActor
+    //    e coincide com o digest encadeado calculado sobre o WAL íntegro.
+    assert!(
+        anchor_path.exists(),
+        "sidecar de âncora da cauda deve existir após appends duráveis"
+    );
+    let intact_wal = fs::read_to_string(&outbox_path).unwrap();
+    let expected_anchor = compute_outbox_wal_tail_anchor(&intact_wal).unwrap();
+    let persisted_anchor: OutboxWalTailAnchor =
+        serde_json::from_str(&fs::read_to_string(&anchor_path).unwrap()).unwrap();
+    assert_eq!(persisted_anchor, expected_anchor);
+    assert_eq!(persisted_anchor.expected_wal_record_count, 4);
+
+    // 2. Suprime silenciosamente a última linha do WAL (mantendo NDJSON sintaticamente válido)
+    //    e reabre via FileDurableDispatchOutbox::open esperando erro fail-closed ERR_WAL_TAIL_SUPPRESSION.
+    let lines: Vec<&str> = intact_wal
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    let mut suppressed_tail = lines[..3].join("\n");
+    suppressed_tail.push('\n');
+    fs::write(&outbox_path, &suppressed_tail).unwrap();
+
+    let reopen_err = FileDurableDispatchOutbox::open(&outbox_path)
+        .expect_err("reabertura com cauda do WAL suprimida deve falhar fechado");
+    let reopen_err_msg = reopen_err.to_string();
+    assert!(
+        reopen_err_msg.contains("FAIL_CLOSED") && reopen_err_msg.contains(ERR_WAL_TAIL_SUPPRESSION),
+        "erro esperado com FAIL_CLOSED e {ERR_WAL_TAIL_SUPPRESSION}, obtido: {reopen_err_msg}"
+    );
+
+    // 3. Restaura o WAL íntegro, força compactação e verifica que supressão pós-compactação
+    //    também é detectada na reabertura via sidecar atualizado atomicamente.
+    fs::write(&outbox_path, &intact_wal).unwrap();
+    let compacted_outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(
+            &outbox_path,
+            OutboxWalCompactionConfig {
+                min_obsolete_records: 1,
+            },
+        )
+        .expect("reabertura com WAL íntegro deve suceder"),
+    );
+    let compacted_executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(compacted_outbox.clone());
+    let intent_3 = local_intent("db-t02-reopen-carol", b"req-db-t02-reopen-3");
+    compacted_executor
+        .execute(&intent_3)
+        .await
+        .expect("intent_3 deve confirmar Commit e acionar compactação atômica");
+    drop(compacted_executor);
+    drop(compacted_outbox);
+
+    let compacted_wal = fs::read_to_string(&outbox_path).unwrap();
+    let compacted_lines: Vec<&str> = compacted_wal
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        compacted_lines.len(),
+        3,
+        "WAL compactado deve conter exatamente 3 entradas vivas"
+    );
+    let mut suppressed_compacted = compacted_lines[..2].join("\n");
+    suppressed_compacted.push('\n');
+    fs::write(&outbox_path, &suppressed_compacted).unwrap();
+
+    let post_compact_err = FileDurableDispatchOutbox::open(&outbox_path)
+        .expect_err("supressão da cauda após compactação deve falhar fechado na reabertura");
+    assert!(
+        post_compact_err.to_string().contains("FAIL_CLOSED")
+            && post_compact_err
+                .to_string()
+                .contains(ERR_WAL_TAIL_SUPPRESSION),
+        "erro pós-compactação deve citar FAIL_CLOSED e {ERR_WAL_TAIL_SUPPRESSION}, obtido: {post_compact_err}"
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
+}
+
+#[tokio::test]
+async fn outbox_lookup_uses_checksummed_bloom_filter_with_authoritative_fallback() {
+    use arkhe_runtime::exec_dispatch::{
+        FilterLookupOutcome, OutboxWalTailAnchor, ERR_DB_ASI_FILTER_CORRUPTION,
+    };
+
+    let outbox_path = temp_outbox_path("db-t14b-actor-bloom-lookup");
+    let anchor_path = OutboxWalTailAnchor::sidecar_path(&outbox_path);
+    let token = "host-provider-secret-token-db-t14b-actor-10";
+    let outbox = Arc::new(
+        FileDurableDispatchOutbox::open_with_compaction(
+            &outbox_path,
+            OutboxWalCompactionConfig {
+                min_obsolete_records: 2,
+            },
+        )
+        .expect("abertura do outbox com filtro Bloom deve suceder"),
+    );
+    let behavior = Arc::new(Mutex::new(ProviderBehavior::Accept));
+    let (addr, _calls, server_handle) = spawn_mock_provider(token, behavior, outbox.clone()).await;
+
+    let store = Arc::new(InMemoryEvidenceStore::default());
+    let client = build_http_client(addr, token, 2);
+    let executor = ExecAdapterCapabilityExecutor::default_with_store(store)
+        .with_provider(client)
+        .with_outbox(outbox.clone());
+
+    let intent_1 = local_intent("db-t14b-actor-alice", b"req-db-t14b-actor-1");
+    let key_1 = deterministic_idempotency_key(&intent_1);
+    executor
+        .execute(&intent_1)
+        .await
+        .expect("intent_1 deve ser persistido e indexado no ChecksummedBloomFilter");
+
+    // 1. Caminho íntegro: consulta diagnóstica passa pelo ChecksummedBloomFilter no OutboxWalActor.
+    let hit = outbox
+        .lookup_entry_with_filter_diagnostics(&key_1)
+        .await
+        .expect("consulta diagnóstica íntegra deve suceder");
+    assert!(
+        matches!(hit, FilterLookupOutcome::AuthoritativeHit(ref entry) if entry.idempotency_key == key_1 && entry.state == EffectLedgerState::Commit),
+        "esperado AuthoritativeHit para chave persistida, obtido: {hit:?}"
+    );
+
+    let absent = outbox
+        .lookup_entry_with_filter_diagnostics("non-existent-key-actor-db-t14b")
+        .await
+        .expect("consulta diagnóstica de chave ausente deve suceder");
+    assert!(
+        matches!(
+            absent,
+            FilterLookupOutcome::ConfirmedAbsent | FilterLookupOutcome::FalsePositiveCleared
+        ),
+        "chave ausente nunca pode produzir hit fantasma, obtido: {absent:?}"
+    );
+
+    // 2. Injeta corrupção de 1 bit no ChecksummedBloomFilter do OutboxWalActor sem recomputar checksum.
+    let _flipped_bit = outbox
+        .inject_bloom_filter_bit_corruption(&key_1)
+        .await
+        .expect("injeção de corrupção no filtro Bloom do actor deve suceder");
+
+    // 3. Consulta diagnóstica detecta ERR_DB_ASI_FILTER_CORRUPTION e executa fallback autoritativo.
+    let corrupted_outcome = outbox
+        .lookup_entry_with_filter_diagnostics(&key_1)
+        .await
+        .expect("consulta diagnóstica com corrupção deve retornar outcome de fallback");
+    match corrupted_outcome {
+        FilterLookupOutcome::CorruptionDetectedFallback {
+            error,
+            authoritative_value,
+        } => {
+            assert_eq!(error.code, ERR_DB_ASI_FILTER_CORRUPTION);
+            let recovered = authoritative_value
+                .expect("fallback autoritativo deve recuperar entrada existente do outbox");
+            assert_eq!(recovered.idempotency_key, key_1);
+            assert_eq!(recovered.state, EffectLedgerState::Commit);
+        }
+        other => panic!(
+            "esperado FilterLookupOutcome::CorruptionDetectedFallback com ERR_DB_ASI_FILTER_CORRUPTION, obtido: {other:?}"
+        ),
+    }
+
+    // 4. Caminho padrão get_entry() também executa fallback autoritativo sem falso negativo silencioso.
+    let entry_via_get = outbox
+        .get_entry(&key_1)
+        .await
+        .expect("get_entry deve suceder via fallback autoritativo")
+        .expect("get_entry nunca pode produzir falso negativo silencioso sob corrupção do filtro");
+    assert_eq!(entry_via_get.idempotency_key, key_1);
+    assert_eq!(entry_via_get.state, EffectLedgerState::Commit);
+
+    // 5. Compactação atômica (obsolete_records == 2) reconstrói o ChecksummedBloomFilter limpo.
+    let intent_2 = local_intent("db-t14b-actor-bob", b"req-db-t14b-actor-2");
+    executor
+        .execute(&intent_2)
+        .await
+        .expect("intent_2 deve acionar compactação e reconstruir o filtro Bloom");
+    let healed = outbox
+        .lookup_entry_with_filter_diagnostics(&key_1)
+        .await
+        .expect("consulta após compactação deve suceder");
+    assert!(
+        matches!(healed, FilterLookupOutcome::AuthoritativeHit(ref entry) if entry.idempotency_key == key_1),
+        "após compact_atomic o ChecksummedBloomFilter deve estar reconstruído e íntegro, obtido: {healed:?}"
+    );
+
+    server_handle.abort();
+    let _ = fs::remove_file(&outbox_path);
+    let _ = fs::remove_file(&anchor_path);
 }
