@@ -44,20 +44,20 @@
       "feynman_passed": true,
       "consolidated": true
     },
-    "node_id": "9a4140ced5fec825c7f96d80df037f5ade7cc3308483b2f36b2de489a16461fa"
+    "node_id": "ec71a9f2f67d036deb6e0e84adb21fca84074127539deb24ff51f4af5fc62bbd"
   },
   "proof": {
     "profile": "AKG-MMR-v2",
     "leaf_index": 7,
     "total_leaves": 80,
     "hashes": [
-      "fd63145031f5e4227f763437ac357a7e5b98696870f0be6b3da4e255cdeb79ef",
-      "0ef4798c1e32910e10dbb004c87ddbb70199295feade5f967b4220e53b666eb4",
-      "c0cac6ef600d68b0d9ff1338e7c53ab6444cf48ece9445d60d9cfab8184df75a",
-      "f0dd558dcb9ffca20b90325a3f38c3083cee5633fec66784cc1785f42c94ae52",
-      "de065a1d980e87ed56500093bad81ab0228362e38a1c1c5b30d2b1a129717216",
-      "92123266b09f89b1785fbedbea638606a5c1c779412220817e7be4b793953c89",
-      "ce9abafdeb7b2e593219a8cc6d0fda2e6db1b9b0b6329a33c1a92b280995fa82"
+      "1f502287401661ab7f36c7439519842c984e3cd8471f38cf7463d17dc3ebca7d",
+      "65daae4c60e5fa507734f57bc0b6266826a81c75c5e86d420ccc5ca9ae12bd58",
+      "1ad93d613c09a04a17b484c8cea57617db6776089da88cbca4231c820ecc98ee",
+      "b14f1237cf13dff4c12d3cfc3c9e419bb5b21d3cc25857ae5521140ca9b6afad",
+      "4058347b34bdf56cd46aa0e16cdf498c62e561435aa052fc50385a5e9c64551f",
+      "d95fa7bc63ba3b3c0458abf861ce55139b696b88ae6171b01b352e4f0ce49a1a",
+      "2b75a469687b5b34bf35cd144ffe717c34b276ca8911abf0f69609eed8862eda"
     ],
     "directions": [
       "left",
@@ -69,6 +69,6 @@
       "bag_peak_1"
     ]
   },
-  "mmr_root": "8e83f273ebbc41b458dc7ddc9b80e6d33693381f1e53bb434ae6a3b559c54499",
+  "mmr_root": "b9491b79363ec3b23eb4796dae6b2696c1c660037d80d764f529ff2e0107d5f5",
   "verifica": true
 }

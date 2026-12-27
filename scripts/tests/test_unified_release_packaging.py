@@ -18,12 +18,19 @@ Guardrail "Se eu deletar isto, qual teste falha?":
 - Se `scripts/unified_release_packaging.py --check` for removido de
   `tools/scripts/guardrail_preflight.py::PREFLIGHT_STEPS`,
   `test_guardrail_preflight_runs_unified_release_manifest_check` falha imediatamente.
+- Se o parser JSON estrito (`object_pairs_hook` contra chaves duplicadas e `parse_constant` contra
+  `NaN`/`Infinity`) ou a dica de remediação de `[RELEASE_MANIFEST_SHA256_MISMATCH]` forem removidos
+  de `scripts/unified_release_packaging.py`,
+  `test_check_rejects_duplicate_json_keys_and_non_finite_constants_and_emits_remediation_hint`
+  falha imediatamente.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import re
 import subprocess
@@ -393,6 +400,102 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
             step_cmd,
             [sys.executable, UNIFIED_RELEASE_PACKAGING_SCRIPT_REL, "--check"],
         )
+
+    def test_check_rejects_duplicate_json_keys_and_non_finite_constants_and_emits_remediation_hint(
+        self,
+    ) -> None:
+        """Falha se o parser JSON estrito ou a dica de remediação forem removidos de `--check`."""
+        unified = _import_module("unified_release_packaging", UNIFIED_RELEASE_PACKAGING_SCRIPT_REL)
+        expected_remediation_cmd = "python3 scripts/unified_release_packaging.py --generate --check"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            base_manifest = tmp_path / "valid-release-manifest.json"
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                gen_rc = unified.main(["--generate", "--manifest", str(base_manifest)])
+            self.assertEqual(gen_rc, 0)
+            valid_raw = base_manifest.read_text(encoding="utf-8")
+
+            # 1. Chave JSON duplicada em manifesto válido deve falhar fechado (sem sobrescrita silenciosa).
+            version_line = '  "version": '
+            self.assertIn(version_line, valid_raw)
+            dup_lines: list[str] = []
+            duplicated = False
+            for line in valid_raw.splitlines():
+                dup_lines.append(line)
+                if not duplicated and line.startswith(version_line):
+                    dup_lines.append(line)
+                    duplicated = True
+            self.assertTrue(duplicated)
+            dup_manifest = tmp_path / "duplicate-key-manifest.json"
+            dup_manifest.write_text("\n".join(dup_lines) + "\n", encoding="utf-8")
+
+            dup_stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(dup_stderr),
+            ):
+                dup_rc = unified.main(["--check", "--manifest", str(dup_manifest)])
+            self.assertEqual(
+                dup_rc, 1, msg="Manifesto com chave JSON duplicada deve ser rejeitado."
+            )
+            dup_err_text = dup_stderr.getvalue()
+            self.assertIn("FAIL_CLOSED", dup_err_text)
+            self.assertIn("duplicada", dup_err_text.lower())
+
+            # 2. Constantes JSON não finitas (NaN, Infinity, -Infinity) devem falhar fechado.
+            for constant in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(non_finite_constant=constant):
+                    bad_raw = re.sub(
+                        r'"artifact_count":\s*\d+',
+                        f'"artifact_count": {constant}',
+                        valid_raw,
+                        count=1,
+                    )
+                    self.assertIn(f'"artifact_count": {constant}', bad_raw)
+                    non_finite_manifest = tmp_path / f"non-finite-{constant}.json"
+                    non_finite_manifest.write_text(bad_raw, encoding="utf-8")
+
+                    nf_stderr = io.StringIO()
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(nf_stderr),
+                    ):
+                        nf_rc = unified.main(["--check", "--manifest", str(non_finite_manifest)])
+                    self.assertEqual(
+                        nf_rc,
+                        1,
+                        msg=f"Manifesto com constante não finita {constant} deve ser rejeitado.",
+                    )
+                    nf_err_text = nf_stderr.getvalue()
+                    self.assertIn("FAIL_CLOSED", nf_err_text)
+                    self.assertIn(constant, nf_err_text)
+
+            # 3. Divergência SHA-256 deve emitir [RELEASE_MANIFEST_SHA256_MISMATCH] e dica acionável.
+            corrupted_obj = json.loads(valid_raw)
+            original_sha = corrupted_obj["interfaces"][0]["artifacts"][0]["sha256"]
+            corrupted_obj["interfaces"][0]["artifacts"][0]["sha256"] = (
+                "f" if original_sha[0] != "f" else "e"
+            ) + original_sha[1:]
+            mismatch_manifest = tmp_path / "mismatch-manifest.json"
+            mismatch_manifest.write_text(
+                json.dumps(corrupted_obj, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            mismatch_stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(mismatch_stderr),
+            ):
+                mismatch_rc = unified.main(["--check", "--manifest", str(mismatch_manifest)])
+            self.assertEqual(mismatch_rc, 1)
+            mismatch_err_text = mismatch_stderr.getvalue()
+            self.assertIn(f"[{ERR_RELEASE_MANIFEST_SHA256_MISMATCH}]", mismatch_err_text)
+            self.assertIn(expected_remediation_cmd, mismatch_err_text)
 
 
 if __name__ == "__main__":

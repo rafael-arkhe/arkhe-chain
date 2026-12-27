@@ -32,6 +32,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from release_governance_contract import (  # noqa: E402
     DEFAULT_ROOT,
+    ERR_RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH,
+    ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
     LINUX_PACKAGING_BUILD_REL,
     RELEASE_MANIFEST_REL,
     RELEASE_MANIFEST_REPOSITORY,
@@ -43,6 +45,33 @@ from release_governance_contract import (  # noqa: E402
     compute_manifest_content_sha256,
     verify_release_manifest_checksums,
 )
+
+REMEDIATION_COMMAND = "python3 scripts/unified_release_packaging.py --generate --check"
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Constrói objeto JSON em O(N) tempo/espaço rejeitando chaves duplicadas."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada detectada: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    """Rejeita constantes JSON não finitas (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"FAIL_CLOSED: constante JSON não finita proibida: {constant!r}")
+
+
+def _loads_strict_json(raw_text: str) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (sem chaves duplicadas ou NaN/Infinity)."""
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
+
 
 INTERFACE_SPECS: tuple[dict[str, Any], ...] = (
     {
@@ -366,7 +395,7 @@ def _smoke_api_http_grpc(root: Path) -> ReleaseSmokeStatus:
     )
     checked: list[str] = []
     for rel in openapi_specs:
-        payload = json.loads((root / rel).read_text(encoding="utf-8"))
+        payload = _loads_strict_json((root / rel).read_text(encoding="utf-8"))
         version = str(payload.get("openapi", ""))
         paths = payload.get("paths")
         if not version.startswith("3.") or not isinstance(paths, dict) or not paths:
@@ -399,7 +428,9 @@ def _smoke_mcp_server(root: Path) -> ReleaseSmokeStatus:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Falha no smoke test do MCP Server: {proc.stderr or proc.stdout}")
-    verify_pkg = json.loads((root / "integrations/verify-mcp/package.json").read_text("utf-8"))
+    verify_pkg = _loads_strict_json(
+        (root / "integrations/verify-mcp/package.json").read_text("utf-8")
+    )
     if not verify_pkg.get("name"):
         raise RuntimeError("integrations/verify-mcp/package.json sem nome de pacote.")
     return ReleaseSmokeStatus(
@@ -437,7 +468,7 @@ def _smoke_sdks(root: Path) -> ReleaseSmokeStatus:
         tomllib.loads((root / rel).read_text(encoding="utf-8"))
         checked.append(rel)
 
-    pkg = json.loads((root / "packages/i18n-kit/package.json").read_text(encoding="utf-8"))
+    pkg = _loads_strict_json((root / "packages/i18n-kit/package.json").read_text(encoding="utf-8"))
     if not pkg.get("name"):
         raise RuntimeError("packages/i18n-kit/package.json inválido.")
     checked.append("packages/i18n-kit/package.json")
@@ -590,7 +621,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest = build_release_manifest(root=repo_root)
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(
-            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -609,13 +640,29 @@ def main(argv: list[str] | None = None) -> int:
         if not manifest_path.is_file():
             print(f"FAIL_CLOSED: manifesto ausente: {manifest_path}", file=sys.stderr)
             return 1
-        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+        try:
+            loaded = _loads_strict_json(manifest_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            detail = str(exc)
+            if not detail.startswith("FAIL_CLOSED:"):
+                detail = f"FAIL_CLOSED: JSON inválido em {manifest_path}: {detail}"
+            print(detail, file=sys.stderr)
+            return 1
         verification = verify_release_manifest_checksums(
             loaded, root=repo_root, require_smoke_pass=True
         )
         if not verification.ok:
             for err in verification.errors:
                 print(err, file=sys.stderr)
+            if (
+                ERR_RELEASE_MANIFEST_SHA256_MISMATCH in verification.error_codes
+                or ERR_RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH in verification.error_codes
+            ):
+                print(
+                    f"Dica de remediação: execute `{REMEDIATION_COMMAND}` "
+                    f"para ressincronizar {RELEASE_MANIFEST_REL}.",
+                    file=sys.stderr,
+                )
             return 1
         print(
             f"PASS: manifesto único verificado ({len(verification.checked_families)} famílias, "

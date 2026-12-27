@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "58797287a140b19eabdd30c28bc8e0d2f54e2c1a9430bafbb8aa8ca1c00aec2a"
+    "manifest_content_sha256": "5407c33439481c3119acc60ad7a74369a930db762987724956227557cd7d5787"
   },
   "interfaces": [
     {
@@ -250,8 +250,8 @@
           "id": "runtime-openapi",
           "path": "orchestration/arkhe-runtime/openapi.json",
           "kind": "openapi-spec",
-          "sha256": "14e6a67f1aa9557f782734f2b4babceb08ad5d5de7ae068102f503ec7d460df9",
-          "size_bytes": 33365
+          "sha256": "32fc9744f3b515b3209c5bd96759aab7dba0738a18efd55c4c3197d0e8860728",
+          "size_bytes": 33852
         },
         {
           "id": "arkhe-ask-openapi",
@@ -271,15 +271,15 @@
           "id": "python-runtime-openapi",
           "path": "integrations/arkhe-python-runtime/openapi.json",
           "kind": "openapi-spec",
-          "sha256": "4743c584727bf3edc770c0833ebf4b6d33beae17b7be2b0e9f8270b806357ef3",
-          "size_bytes": 38123
+          "sha256": "886607fb6d1bbe634d010b08c2c8d217ee0d6490ef05889157c5de06ce1292de",
+          "size_bytes": 38396
         },
         {
           "id": "federation-grpc-proto",
           "path": "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
           "kind": "protobuf-grpc-contract",
-          "sha256": "da277adea818939bbd30512bc6cd78a7df3b0adb8ec82eb8b7c387c1d6ad7e41",
-          "size_bytes": 14410
+          "sha256": "35e6bf42c1d61591369532db5e761262cd9ec474a5bc38ecc920f3b7156bf810",
+          "size_bytes": 14480
         }
       ],
       "smoke_test": {
@@ -375,8 +375,8 @@
           "id": "cognition-rust-sdk",
           "path": "cognition/arkhe-cognition-sdk/Cargo.toml",
           "kind": "rust-sdk",
-          "sha256": "b0b68392e58b5c03a8d0e87d8725462ed5740e763fd71cac5b1a16c52f4d4b9e",
-          "size_bytes": 334
+          "sha256": "c3e57a2e0d4b547ded6e7152829c2046eb67fda06798e155b1094f647054d41b",
+          "size_bytes": 400
         },
         {
           "id": "runtime-client-rust-sdk",
