@@ -698,6 +698,9 @@ pub enum OutboxWalFaultPoint {
     /// Falha determinística imediatamente após o `rename` atômico do WAL compactado,
     /// antes de confirmar o término da compactação ao chamador.
     CompactionAfterRename,
+    /// Falha determinística após `file.sync_data()` de um append no WAL e
+    /// imediatamente antes de persistir atomicamente o sidecar de âncora da cauda.
+    AfterAppendSyncBeforeAnchorPersist,
 }
 
 /// Hook determinístico de falha para testes de crash/recovery e compactação do WAL
@@ -1277,6 +1280,25 @@ impl OutboxWalActor {
         Ok(self.file.as_mut().expect("descritor WAL inicializado"))
     }
 
+    fn rollback_wal_append(
+        &mut self,
+        pre_append_len: u64,
+        path_display: &str,
+    ) -> Result<(), DispatchOutboxError> {
+        let file = self.ensure_append_file()?;
+        file.set_len(pre_append_len).map_err(|e| {
+            DispatchOutboxError::Storage(format!(
+                "falha ao truncar WAL do outbox para offset anterior {pre_append_len} ({path_display}): {e}"
+            ))
+        })?;
+        file.sync_data().map_err(|e| {
+            DispatchOutboxError::Storage(format!(
+                "falha ao sincronizar (fdatasync) rollback do WAL do outbox ({path_display}): {e}"
+            ))
+        })?;
+        Ok(())
+    }
+
     fn append_record(&mut self, entry: &DispatchOutboxEntry) -> Result<(), DispatchOutboxError> {
         let record = OutboxWalRecord::UpsertEntry {
             schema_version: OUTBOX_WAL_SCHEMA_VERSION,
@@ -1288,24 +1310,45 @@ impl OutboxWalActor {
         encoded.push(b'\n');
 
         let path_display = self.path.display().to_string();
-        let file = self.ensure_append_file()?;
-        file.write_all(&encoded).map_err(|e| {
-            DispatchOutboxError::Storage(format!(
-                "falha ao anexar registro WAL do outbox ({path_display}): {e}"
-            ))
-        })?;
-        file.sync_data().map_err(|e| {
-            DispatchOutboxError::Storage(format!(
-                "falha ao sincronizar (fdatasync) WAL do outbox ({path_display}): {e}"
-            ))
-        })?;
+        let pre_append_len = {
+            let file = self.ensure_append_file()?;
+            let len = file
+                .metadata()
+                .map_err(|e| {
+                    DispatchOutboxError::Storage(format!(
+                        "falha ao consultar tamanho atual do WAL do outbox ({path_display}): {e}"
+                    ))
+                })?
+                .len();
+            if let Err(e) = file.write_all(&encoded) {
+                let _ = file.set_len(len).and_then(|()| file.sync_data());
+                return Err(DispatchOutboxError::Storage(format!(
+                    "falha ao anexar registro WAL do outbox ({path_display}): {e}"
+                )));
+            }
+            if let Err(e) = file.sync_data() {
+                let _ = file.set_len(len).and_then(|()| file.sync_data());
+                return Err(DispatchOutboxError::Storage(format!(
+                    "falha ao sincronizar (fdatasync) WAL do outbox ({path_display}): {e}"
+                )));
+            }
+            len
+        };
 
         // Atualização incremental O(L) do digest encadeado da cauda sem reler o WAL inteiro.
-        let trimmed_line = std::str::from_utf8(&encoded[..encoded.len() - 1]).map_err(|e| {
-            DispatchOutboxError::Storage(format!(
-                "falha ao decodificar UTF-8 do registro WAL serializado: {e}"
-            ))
-        })?;
+        let trimmed_line = match std::str::from_utf8(&encoded[..encoded.len() - 1]) {
+            Ok(line) => line,
+            Err(e) => {
+                if let Err(rollback_err) = self.rollback_wal_append(pre_append_len, &path_display) {
+                    return Err(DispatchOutboxError::Storage(format!(
+                        "FAIL_CLOSED: falha ao decodificar UTF-8 do registro WAL serializado: {e}; falha adicional no rollback do WAL ({rollback_err})"
+                    )));
+                }
+                return Err(DispatchOutboxError::Storage(format!(
+                    "falha ao decodificar UTF-8 do registro WAL serializado: {e}"
+                )));
+            }
+        };
         let next_digest = chain_wal_record_digest(self.tail_chain_digest, trimmed_line);
         let anchor = OutboxWalTailAnchor {
             expected_wal_record_count: self.wal_record_count + 1,
@@ -1314,7 +1357,20 @@ impl OutboxWalActor {
             tail_chain_digest: next_digest.to_hex(),
         };
         let anchor_path = OutboxWalTailAnchor::sidecar_path(&self.path);
-        persist_outbox_wal_tail_anchor_atomic(&anchor_path, &anchor)?;
+        let persist_result = invoke_wal_fault_hook(
+            self.fault_hook.as_ref(),
+            OutboxWalFaultPoint::AfterAppendSyncBeforeAnchorPersist,
+        )
+        .and_then(|()| persist_outbox_wal_tail_anchor_atomic(&anchor_path, &anchor));
+
+        if let Err(err) = persist_result {
+            if let Err(rollback_err) = self.rollback_wal_append(pre_append_len, &path_display) {
+                return Err(DispatchOutboxError::Storage(format!(
+                    "FAIL_CLOSED: {err}; falha adicional ao reverter cauda do WAL ({rollback_err})"
+                )));
+            }
+            return Err(err);
+        }
         self.tail_chain_digest = next_digest;
         Ok(())
     }
@@ -1524,10 +1580,16 @@ impl FileDurableDispatchOutbox {
     /// validação fail-closed de [`DurabilityProfile`] e hook determinístico opcional
     /// para injeção de falha em recovery e compactação.
     ///
-    /// Quando o arquivo sidecar de âncora da cauda ([`OutboxWalTailAnchor::sidecar_path`])
-    /// existir em disco, a abertura valida a continuidade da cauda do WAL via
-    /// [`verify_outbox_wal_tail_continuity`] e falha fechado com
-    /// [`ERR_WAL_TAIL_SUPPRESSION`] caso detecte supressão silenciosa ou adulteração.
+    /// Política fail-closed de âncora da cauda (`DB-T02`):
+    /// - Se `loaded.format == OutboxStorageFormat::AppendOnlyWal && loaded.wal_record_count > 0`,
+    ///   a ausência do sidecar [`OutboxWalTailAnchor::sidecar_path`] **DEVE** falhar fechado com
+    ///   [`DispatchOutboxError::Storage`] contendo `FAIL_CLOSED` e [`ERR_WAL_TAIL_SUPPRESSION`].
+    /// - Sempre que o sidecar existir em disco, a abertura valida a continuidade da cauda do WAL
+    ///   via [`verify_outbox_wal_tail_continuity`] e falha fechado com [`ERR_WAL_TAIL_SUPPRESSION`]
+    ///   em caso de supressão silenciosa ou adulteração.
+    /// - Arquivos inexistentes/vazios (`OutboxStorageFormat::Empty`) ou snapshots legados
+    ///   (`OutboxStorageFormat::LegacyJsonSnapshot`) sem sidecar continuam permitidos até o
+    ///   upgrade atômico que gera o WAL e o sidecar.
     pub fn open_with_compaction_profile_and_fault_hook(
         path: impl AsRef<Path>,
         compaction_config: OutboxWalCompactionConfig,
@@ -1540,9 +1602,25 @@ impl FileDurableDispatchOutbox {
         let path = path.as_ref().to_path_buf();
         let loaded = load_outbox_file_with_fault_hook(&path, fault_hook.as_ref())?;
         let anchor_path = OutboxWalTailAnchor::sidecar_path(&path);
-        if anchor_path.exists() {
-            let anchor = load_outbox_wal_tail_anchor(&anchor_path)?;
-            verify_outbox_wal_tail_continuity(&path, &anchor)?;
+        match (
+            loaded.format,
+            loaded.wal_record_count > 0,
+            anchor_path.exists(),
+        ) {
+            (OutboxStorageFormat::AppendOnlyWal, true, false) => {
+                return Err(DispatchOutboxError::Storage(format!(
+                    "FAIL_CLOSED: {ERR_WAL_TAIL_SUPPRESSION}: sidecar de âncora da cauda '{}' ausente para WAL append-only não vazio '{}' ({} registros)",
+                    anchor_path.display(),
+                    path.display(),
+                    loaded.wal_record_count
+                )));
+            }
+            (_, _, true) => {
+                let anchor = load_outbox_wal_tail_anchor(&anchor_path)?;
+                verify_outbox_wal_tail_continuity(&path, &anchor)?;
+            }
+            (OutboxStorageFormat::Empty | OutboxStorageFormat::LegacyJsonSnapshot, _, false)
+            | (OutboxStorageFormat::AppendOnlyWal, false, false) => {}
         }
         invoke_wal_fault_hook(
             fault_hook.as_ref(),
