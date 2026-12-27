@@ -99,6 +99,10 @@ pub enum MandateError {
     WindowTooLong { maximum: i64, requested: i64 },
     /// `issued_at > expires_at`.
     MalformedWindow,
+    /// Constituição sem nenhuma jurisdição declarada não autoriza operação.
+    EmptyJurisdictions,
+    /// Código de jurisdição inválido (esperado ISO-3166-1 alpha-2 em maiúsculas).
+    InvalidJurisdiction(String),
 }
 
 impl Constitution {
