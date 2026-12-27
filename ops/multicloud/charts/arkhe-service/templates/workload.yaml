@@ -14,6 +14,11 @@ template:
       {{- end }}
   spec:
     serviceAccountName: {{ $name }}
+    {{- $gracePeriod := int (required "terminationGracePeriodSeconds is required and must be >= 15" .Values.terminationGracePeriodSeconds) -}}
+    {{- if lt $gracePeriod 15 }}
+    {{- fail (printf "terminationGracePeriodSeconds must be >= 15 (got %d)" $gracePeriod) }}
+    {{- end }}
+    terminationGracePeriodSeconds: {{ $gracePeriod }}
     {{- if and .Values.gpu .Values.gpu.enabled }}
     {{- if lt (int .Values.gpu.count) 1 }}
     {{- fail "gpu.count must be >= 1 when gpu.enabled=true" }}
@@ -92,6 +97,17 @@ template:
           initialDelaySeconds: 15
           periodSeconds: 15
         {{- end }}
+        {{- $preStopSleep := int (required "preStopSleepSeconds is required and must be >= 1" .Values.preStopSleepSeconds) -}}
+        {{- if lt $preStopSleep 1 }}
+        {{- fail (printf "preStopSleepSeconds must be >= 1 (got %d)" $preStopSleep) }}
+        {{- end }}
+        {{- if ge $preStopSleep $gracePeriod }}
+        {{- fail (printf "preStopSleepSeconds (%d) must be strictly less than terminationGracePeriodSeconds (%d)" $preStopSleep $gracePeriod) }}
+        {{- end }}
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: {{ $preStopSleep }}
         resources:
           {{- if and .Values.gpu .Values.gpu.enabled }}
           {{- $resources := deepCopy .Values.resources }}
