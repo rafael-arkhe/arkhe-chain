@@ -18,7 +18,7 @@ use arkhe_safety_core::{
 use arkhe_safety_mcu::ProceedToken;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use thiserror::Error;
 
 /// Idade máxima permitida para comandos entrantes de tópicos ROS 2 (10 ms em nanossegundos).
@@ -209,6 +209,7 @@ pub struct FailClosedRos2Bridge {
     nonce_ttl_ms: u64,
     max_active_nonces: usize,
     consumed_nonces: HashSet<u64>,
+    nonce_expiry_queue: VecDeque<(u64, u64)>,
     published_frames_count: u64,
     accepted_commands_count: u64,
     rejected_commands_count: u64,
@@ -225,6 +226,7 @@ impl FailClosedRos2Bridge {
             nonce_ttl_ms: DEFAULT_ROS2_NONCE_TTL_MS,
             max_active_nonces: MAX_ACTIVE_ROS2_NONCES,
             consumed_nonces: HashSet::new(),
+            nonce_expiry_queue: VecDeque::new(),
             published_frames_count: 0,
             accepted_commands_count: 0,
             rejected_commands_count: 0,
@@ -295,6 +297,19 @@ impl FailClosedRos2Bridge {
     ) -> Result<AuthorizedCommand, BridgeRejectReason> {
         self.rejected_commands_count = self.rejected_commands_count.saturating_add(1);
         Err(reason)
+    }
+
+    /// Poda pela frente da fila FIFO todos os nonces expirados (`expires_at_ms <= now_ms`)
+    /// em tempo `O(1)` amortizado, assumindo TTL uniforme na ponte.
+    fn prune_expired_nonces(&mut self, now_ms: u64) {
+        while let Some(&(expires_at_ms, nonce)) = self.nonce_expiry_queue.front() {
+            if expires_at_ms <= now_ms {
+                self.nonce_expiry_queue.pop_front();
+                self.consumed_nonces.remove(&nonce);
+            } else {
+                break;
+            }
+        }
     }
 }
 
@@ -427,15 +442,33 @@ impl Ros2BridgeBoundary for FailClosedRos2Bridge {
             });
         }
 
+        let uniform_expires_at_ms = now_ms.saturating_add(self.nonce_ttl_ms);
+        if token.expires_at_ms > uniform_expires_at_ms {
+            return self.reject(BridgeRejectReason::AuthorizationTokenTtlExceeded {
+                now_ms,
+                expires_at_ms: token.expires_at_ms,
+                max_ttl_ms: self.nonce_ttl_ms,
+            });
+        }
+
         let sig = Signature::from_bytes(&token.signature);
         let msg = token.signing_message();
         if self.governance_verifying_key.verify(&msg, &sig).is_err() {
             return self.reject(BridgeRejectReason::InvalidAuthorizationToken);
         }
 
+        self.prune_expired_nonces(now_ms);
+
         if self.consumed_nonces.contains(&token.nonce) {
             return self
                 .reject(BridgeRejectReason::ReplayedAuthorizationNonce { nonce: token.nonce });
+        }
+
+        if self.consumed_nonces.len() >= self.max_active_nonces {
+            return self.reject(BridgeRejectReason::NonceCacheSaturated {
+                active: self.consumed_nonces.len(),
+                max_entries: self.max_active_nonces,
+            });
         }
 
         let mut mcu_req = [JointActuationCommand::default(); DOF_COUNT];
@@ -471,7 +504,10 @@ impl Ros2BridgeBoundary for FailClosedRos2Bridge {
             return self.reject(BridgeRejectReason::SafetyPlaneDeEnergized);
         }
 
-        self.consumed_nonces.insert(token.nonce);
+        let inserted = self.consumed_nonces.insert(token.nonce);
+        debug_assert!(inserted, "nonce verificado como ausente antes da inserção");
+        self.nonce_expiry_queue
+            .push_back((uniform_expires_at_ms, token.nonce));
         self.accepted_commands_count = self.accepted_commands_count.saturating_add(1);
 
         Ok(AuthorizedCommand {
