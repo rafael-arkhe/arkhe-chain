@@ -33,15 +33,17 @@ struct ipc_mem_handle_info {
 
 std::optional<torch::Tensor> import_ipc_tensor(py::bytes data) {
     ipc_mem_handle_info info;
-    void *ptr;
+    void *ptr = nullptr;
     {
         const char *buffer = PYBIND11_BYTES_AS_STRING(data.ptr());
         py::ssize_t size = PYBIND11_BYTES_SIZE(data.ptr());
         TORCH_CHECK_EQ((size_t)size, sizeof(info));
         memcpy((void *)&info, buffer, sizeof(info));
+        TORCH_CHECK_GT(info.nbytes, 0) << "import_ipc_tensor requires positive nbytes, got " << info.nbytes;
     }
     cudaError_t result = cudaIpcOpenMemHandle(&ptr, info.handle, cudaIpcMemLazyEnablePeerAccess);
     if (result == cudaSuccess) {
+        TORCH_CHECK(ptr != nullptr && info.nbytes > 0, "import_ipc_tensor opened invalid handle: ptr=", ptr, ", nbytes=", info.nbytes);
         LOG_INFO("opened CUDA memory IPC handle of size {} at {}", info.nbytes, ptr);
         return {
             make_from_blob(ptr, {info.nbytes}, direct_cuda_close_ipc_handle, at::TensorOptions().device(torch::kCUDA).dtype(torch::kByte))};
@@ -52,6 +54,8 @@ std::optional<torch::Tensor> import_ipc_tensor(py::bytes data) {
 }
 
 py::bytes export_ipc_tensor(size_t ptr, ssize_t nbytes) {
+    TORCH_CHECK(
+        ptr != 0 && nbytes > 0, "export_ipc_tensor requires non-null ptr and positive nbytes, got ptr=", (void *)ptr, ", nbytes=", nbytes);
     ipc_mem_handle_info info = {.nbytes = nbytes};
     cudaError_t result = cudaIpcGetMemHandle(&info.handle, (void *)ptr);
     if (result == cudaSuccess) {
@@ -75,9 +79,11 @@ static void direct_cuda_free(void *ptr) {
 }
 
 std::optional<torch::Tensor> alloc_tensor(ssize_t size) {
+    TORCH_CHECK_GT(size, 0) << "alloc_tensor requires positive size, got " << size;
     void *ptr = NULL;
-    CUresult result = cuMemAlloc((CUdeviceptr *)&ptr, round_up_page_size(size));
+    CUresult result = cuMemAlloc((CUdeviceptr *)&ptr, round_up_page_size(static_cast<size_t>(size)));
     if (result == CUDA_SUCCESS) {
+        TORCH_CHECK(ptr != nullptr, "cuMemAlloc returned null pointer for size ", size);
         LOG_INFO("cuMemAlloc: allocated CUDA memory of size {} at {}", size, ptr);
         return {make_from_blob(ptr, {size}, direct_cuda_free, at::TensorOptions().device(torch::kCUDA).dtype(torch::kByte))};
     } else {
