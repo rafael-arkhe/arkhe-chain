@@ -76,8 +76,9 @@ fn canonical_urdf_and_mjcf_match_ethercat_map_and_safety_mcu_limits() {
         mjcf_on_disk, mjcf_xml,
         "docs/humanoid/models/humanoid_33dof.mjcf divergiu da serialização canônica determinística"
     );
-    let parsed_mjcf = KinematicModel33Dof::parse_and_validate_mjcf(&mjcf_on_disk, &map, &mcu_limits)
-        .expect("MJCF derivado 33-DOF deve passar validação fail-closed");
+    let parsed_mjcf =
+        KinematicModel33Dof::parse_and_validate_mjcf(&mjcf_on_disk, &map, &mcu_limits)
+            .expect("MJCF derivado 33-DOF deve passar validação fail-closed");
     assert_eq!(parsed_mjcf.joints.len(), DOF_COUNT);
 
     // 3. Verificar vínculo com docs/humanoid/spec.lock.json.
