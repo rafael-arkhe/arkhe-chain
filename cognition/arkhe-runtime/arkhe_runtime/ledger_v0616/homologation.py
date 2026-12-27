@@ -151,6 +151,16 @@ REQUIRED_CLOSING_EVIDENCE_FIELDS: tuple[str, ...] = (
     "summary",
 )
 
+# Códigos de erro fail-closed do carregador JSON de AdversarialCoverageReport (Rank 2:
+# validação restrita ao carregador JSON em homologation.py; não protege chamadas diretas
+# ao construtor AdversarialCoverageReport(...)).
+ADVERSARIAL_REPORT_COUNT_MISMATCH = "ADVERSARIAL_REPORT_COUNT_MISMATCH"
+ADVERSARIAL_REPORT_IDS_MISMATCH = "ADVERSARIAL_REPORT_IDS_MISMATCH"
+ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH = "ADVERSARIAL_REPORT_PRIORITY_COUNT_MISMATCH"
+ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH = "ADVERSARIAL_REPORT_COVERAGE_RATIO_MISMATCH"
+ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID = "ADVERSARIAL_REPORT_EPISTEMIC_BOUNDARY_INVALID"
+ADVERSARIAL_REPORT_SHA256_MISMATCH = "ADVERSARIAL_REPORT_SHA256_MISMATCH"
+
 
 # ---------------------------------------------------------------------------
 # Enums fechados (disciplina epistêmica estrita)
