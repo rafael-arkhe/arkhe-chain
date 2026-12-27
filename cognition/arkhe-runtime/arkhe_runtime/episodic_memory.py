@@ -2834,7 +2834,7 @@ class EpisodicMemoryWormGraphAdapter:
                         os.fsync(wal_handle.fileno())
                     raise PersistenceContinuityError("FAIL_CLOSED:SIMULATED_CRASH:torn_wal_frame")
 
-                # Etapa 1: grava e sincroniza frame WAL delimitado por digest SHA-256.
+                # Etapa 1: grava e sincroniza frame WAL delimitado por digest SHA-256 em JCS/NFC.
                 wal_frame_bytes = _encode_jcs_bytes(wal_frame, context="wal_frame") + b"\n"
                 with wal_path.open("ab") as wal_handle:
                     wal_handle.write(wal_frame_bytes)
@@ -2850,7 +2850,7 @@ class EpisodicMemoryWormGraphAdapter:
                 self._persist_vault_and_keys()
                 self._persist_replayed_tokens()
 
-                # Etapa 2: escreve commit.anchor.tmp + fsync (TM-05, TM-13).
+                # Etapa 2: escreve commit.anchor.tmp + fsync (TM-05, TM-13) em JCS/NFC.
                 anchor_dict = {
                     k: v
                     for k, v in asdict(anchor).items()
@@ -3421,7 +3421,7 @@ class EpisodicMemoryWormGraphAdapter:
             )
         except SelfReferenceContinuityError:
             raise
-        except (UnicodeDecodeError, ExperimentContractError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, ExperimentContractError) as exc:
             raise PersistenceContinuityError(f"FAIL_CLOSED:PII_PAYLOAD_F01_REJECTED:{exc}") from exc
         if not isinstance(decoded, dict):
             raise PersistenceContinuityError(
