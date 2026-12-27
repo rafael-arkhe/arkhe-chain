@@ -10671,12 +10671,14 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
                 "schema": canonical_obj["payload"]["statements"]["schema"],
                 "effects": list(canonical_obj["payload"]["statements"]["effects"]),
                 "reserved": list(canonical_obj["payload"]["statements"]["reserved"]),
+                "jurisdictions": ["BR"],
             },
         },
         "version": 1,
     }
     minimal_anchor = Camada0ConstitutionAnchor.from_json(json.dumps(minimal_obj))
     assert minimal_anchor.version == 1
+    assert minimal_anchor.jurisdictions == ("BR",)
 
     # Vetores negativos F0.1 em paridade estrita com RawCamada0ConstitutionFile (gate.rs:368-414).
     malformed_cases = [
