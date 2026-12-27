@@ -122,15 +122,32 @@ def vectors():
     }
 
 
+def loads_strict_json(raw: str) -> dict:
+    return json.loads(raw)
+
+
+def dumps_strict_json(payload: dict) -> str:
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def verify_fixture_file(path: Path) -> dict:
+    actual = vectors()
+    assert loads_strict_json(Path(path).read_text(encoding="utf-8")) == actual, (
+        "reference vector mismatch"
+    )
+    return actual
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--write", action="store_true")
+    parser.add_argument("--fixture", type=Path, default=ROOT / "fixtures" / "protocol-v3.json")
     args = parser.parse_args()
-    path = ROOT / "fixtures" / "protocol-v3.json"
-    actual = vectors()
+    path = args.fixture
     if args.write:
+        actual = vectors()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(actual, indent=2) + "\n", encoding="utf-8")
+        path.write_text(dumps_strict_json(actual), encoding="utf-8")
     else:
-        assert json.loads(path.read_text(encoding="utf-8")) == actual, "reference vector mismatch"
+        verify_fixture_file(path)
     print("PASS: independent Python ABI, Keccak and eight MMR reference vectors")
