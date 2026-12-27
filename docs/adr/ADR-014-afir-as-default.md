@@ -57,6 +57,15 @@ Adotar o perfil **AFiR (ML-DSA-65, FIPS 204)** como mecanismo padrão de proveni
 - **Efeitos de segunda ordem:** incentiva agregação em lote e ancoragem MMR em L3 para amortizar o tamanho das assinaturas.
 - **Gatilho objetivo de revisão:** degradação do overhead de verificação acima de 5 ms p99 ou falha de conformidade FIPS 204.
 
+## Contexto Geopolítico, Histórico e de Sistemas de Poder
+
+| Dimensão | Exposição e Atores / Jurisdições | Mecanismo de Falha ou Captura | Mitigação Arquitetural / Limite Assumido |
+| --- | --- | --- | --- |
+| **Jurisdição e Conflito de Leis** | Padronização pós-quântica aberta (NIST FIPS 204 / IETF SPICE) versus regimes nacionais de criptografia controlada ou mandatos locais (eIDAS, ICP-Brasil). | Restrições regulatórias à aceitação jurídica de assinaturas fora de esquemas estatais locais. | Uso de padrão aberto internacional (`ML-DSA-65`) desacoplado de provedores fechados, permitindo pontes jurisdicionais em camadas superiores. |
+| **Adversários Estatais e Captura Institucional** | Atores estatais com poder de coerção sobre fabricantes de silício/TEE (Intel, AMD) ou capacidade de ataque *harvest now, forge later*. | Backdoors ou revogação unilateral de serviços de atestação remota de fabricantes de hardware, além de quebra futura de criptografia clássica. | Perfil estritamente *TEE-free* com segurança pós-quântica (`ML-DSA-65`), eliminando a dependência de autoridade de atestação de fabricante. |
+| **Sanções, Controles de Exportação e Cadeia de Suprimentos** | Controles de exportação de semicondutores avançados e módulos TEE/HSM (EAR/BIS) que restringem acesso a hardware confidencial em regiões sancionadas ou emergentes. | Bloqueio geográfico de hardware capaz de gerar ou verificar atestações proprietárias. | Execução em software padrão verificável em dispositivos móveis comuns (~0,785 ms/fragmento), sem dependência de silício proprietário. |
+| **Dinâmica Macro-Histórica e Assimetria de Poder** | Concentração oligopolista de silício confidencial e poder computacional ZKML em poucos polos geopolíticos e corporativos. | Exclusão de nós móveis e operadores do Sul Global da verificação independente de inferência. | Baixo custo computacional e assinaturas compactas (3309 bytes), reduzindo a barreira material para auditoria independente. |
+
 ## Validação e Testes Consumidores
 
 - `python3 scripts/check_adr_epistemic.py`
