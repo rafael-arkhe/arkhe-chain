@@ -155,7 +155,10 @@ def test_human_escalation_budget_rejects_non_int_and_invalid_bounds_inv_arkhe_02
         review_sla_ms=10_000,
         min_deliberation_ms=3_000,
         max_resolutions_per_reviewer_per_window=2,
+        enforce_min_deliberation=True,
     )
+    assert base_budget.to_dict()["enforce_min_deliberation"] is False
+    assert guarded_budget.to_dict()["enforce_min_deliberation"] is True
     assert guarded_budget.to_dict()["min_deliberation_ms"] == 3_000
     assert guarded_budget.to_dict()["max_resolutions_per_reviewer_per_window"] == 2
     assert guarded_budget.canonical_digest() != base_budget.canonical_digest()
@@ -971,6 +974,7 @@ def test_quarantine_controller_blocks_rubber_stamp_and_reviewer_fatigue(
         max_pending_reviews=5,
         min_deliberation_ms=3_000,
         max_resolutions_per_reviewer_per_window=2,
+        enforce_min_deliberation=True,
     )
     tracker = HumanEscalationWindowTracker(budget)
     controller = _make_l10_controller(tmp_path, tracker)
@@ -1047,3 +1051,118 @@ def test_quarantine_controller_blocks_rubber_stamp_and_reviewer_fatigue(
     )
     assert resolved_4.is_resolved is True
     assert controller.ood_hold_state is OodHoldState.NOMINAL
+
+
+def test_escalation_record_exposes_deliberation_ms_and_reviewer_load(tmp_path: Path) -> None:
+    """Teste consumidor POL-G3: resolve_escalation() expõe deliberation_ms, carga por revisor e flags sem bloquear."""
+    # Validação fail-closed (INV-ARKHE-02) dos limiares inteiros de telemetria.
+    with pytest.raises(HumanEscalationBudgetError) as exc_neg:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+            min_deliberation_ms=-1,
+        )
+    assert exc_neg.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_float:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+            min_deliberation_ms=500.0,  # type: ignore[arg-type]
+        )
+    assert exc_float.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    with pytest.raises(HumanEscalationBudgetError) as exc_rev_zero:
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+            max_reviewer_resolutions_per_window=0,
+        )
+    assert exc_rev_zero.value.reason_code == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    budget = HumanEscalationBudget(
+        window_duration_ms=60_000,
+        max_escalations_per_window=10,
+        review_sla_ms=10_000,
+        min_deliberation_ms=1_000,
+        max_reviewer_resolutions_per_window=2,
+    )
+    tracker = HumanEscalationWindowTracker(budget)
+    controller = _make_l10_controller(tmp_path, tracker)
+
+    # 1. Resolução instantânea (0 ms): não bloqueia em emergência, mas sinaliza suspected_rubber_stamp.
+    controller.record_human_escalation("esc-fast", scope="fleet:act", now_unix_ms=60_000)
+    pending = tracker.pending_escalations()
+    assert len(pending) == 1
+    assert pending[0].deliberation_ms is None
+    assert pending[0].reviewer_window_resolution_count is None
+    assert pending[0].suspected_rubber_stamp is False
+    assert pending[0].reviewer_high_load is False
+
+    rec_fast = controller.resolve_human_escalation(
+        "esc-fast",
+        reviewer_id="rev-alpha",
+        now_unix_ms=60_000,
+    )
+    assert rec_fast.is_resolved is True
+    assert rec_fast.deliberation_ms == 0
+    assert rec_fast.reviewer_window_resolution_count == 1
+    assert rec_fast.suspected_rubber_stamp is True
+    assert rec_fast.reviewer_high_load is False
+
+    # 2. Resolução deliberada no limiar exato (1_000 ms) pelo mesmo revisor na mesma janela.
+    controller.record_human_escalation("esc-delib", scope="fleet:act", now_unix_ms=61_000)
+    rec_delib = controller.resolve_human_escalation(
+        "esc-delib",
+        reviewer_id="rev-alpha",
+        now_unix_ms=62_000,
+    )
+    assert rec_delib.deliberation_ms == 1_000
+    assert rec_delib.reviewer_window_resolution_count == 2
+    assert rec_delib.suspected_rubber_stamp is False
+    assert rec_delib.reviewer_high_load is False
+
+    # 3. Terceira resolução do mesmo revisor na janela excede max_reviewer_resolutions_per_window (3 > 2).
+    controller.record_human_escalation("esc-load", scope="fleet:act", now_unix_ms=63_000)
+    rec_load = controller.resolve_human_escalation(
+        "esc-load",
+        reviewer_id="rev-alpha",
+        now_unix_ms=65_500,
+    )
+    assert rec_load.deliberation_ms == 2_500
+    assert rec_load.reviewer_window_resolution_count == 3
+    assert rec_load.suspected_rubber_stamp is False
+    assert rec_load.reviewer_high_load is True
+
+    # 4. Revisor distinto na mesma janela mantém contagem isolada (1 <= 2).
+    controller.record_human_escalation("esc-other-rev", scope="fleet:act", now_unix_ms=66_000)
+    rec_other = controller.resolve_human_escalation(
+        "esc-other-rev",
+        reviewer_id="rev-beta",
+        now_unix_ms=67_200,
+    )
+    assert rec_other.deliberation_ms == 1_200
+    assert rec_other.reviewer_window_resolution_count == 1
+    assert rec_other.suspected_rubber_stamp is False
+    assert rec_other.reviewer_high_load is False
+
+    # 5. Avanço para próxima janela (120_000 -> window_id=2) reinicia contagem por revisor.
+    controller.record_human_escalation("esc-next-win", scope="fleet:act", now_unix_ms=120_000)
+    rec_next_win = controller.resolve_human_escalation(
+        "esc-next-win",
+        reviewer_id="rev-alpha",
+        now_unix_ms=120_400,
+    )
+    assert rec_next_win.deliberation_ms == 400
+    assert rec_next_win.reviewer_window_resolution_count == 1
+    assert rec_next_win.suspected_rubber_stamp is True
+    assert rec_next_win.reviewer_high_load is False
+
+    # 6. Registros resolvidos ficam disponíveis para consumo posterior por POL-G3.
+    resolved_records = tracker.resolved_escalations()
+    assert len(resolved_records) == 5
+    assert sum(1 for r in resolved_records if r.suspected_rubber_stamp) == 2
+    assert sum(1 for r in resolved_records if r.reviewer_high_load) == 1
