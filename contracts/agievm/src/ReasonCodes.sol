@@ -36,6 +36,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_HTN_INVALID_PLAN = keccak256("REJECTED_HTN_INVALID_PLAN");
     bytes32 internal constant REJECTED_OOD_HORIZON_VIOLATION = keccak256("REJECTED_OOD_HORIZON_VIOLATION");
     bytes32 internal constant REJECTED_PLAN_HALTED = keccak256("REJECTED_PLAN_HALTED");
+    bytes32 internal constant REJECTED_COMPOSITIONAL_RISK = keccak256("REJECTED_COMPOSITIONAL_RISK");
 
     // Códigos canônicos de decisão do MetacognitiveGate (invariantes MG-1 a MG-7).
     bytes32 internal constant AUTHORIZED_FOR_INTEGRATION = keccak256("AUTHORIZED_FOR_INTEGRATION");

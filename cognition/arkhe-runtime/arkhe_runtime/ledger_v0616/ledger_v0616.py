@@ -407,16 +407,22 @@ def validate_approval_v0616(
     mf: dict,
     mf_digest: str,
     trust_store: AuthorityTrustStore,
+    *,
+    historical_anchor_seq: int | None = None,
 ) -> str:
     """H-165: Closed-schema Ed25519-authenticated recovery approval validator."""
     if not isinstance(ap, dict) or set(ap.keys()) != APPROVAL_KEYS:
         raise IntegrityError("H-165: INVALID_APPROVAL_KEYS")
     if ap["schema"] != APPROVAL_SCHEMA or ap["policy_version"] != POLICY_VERSION:
         raise IntegrityError("H-165: INVALID_APPROVAL_SCHEMA_OR_POLICY")
-    if (
-        ap["authority_scope"] != AUTHORITY_SCOPE
-        or ap["trust_store_digest"] != trust_store.trust_store_digest()
-    ):
+    if historical_anchor_seq is None:
+        valid_ts_digests = {trust_store.trust_store_digest()}
+    else:
+        valid_ts_digests = {
+            trust_store.trust_store_digest(),
+            trust_store.trust_store_digest_at_epoch(historical_anchor_seq),
+        }
+    if ap["authority_scope"] != AUTHORITY_SCOPE or ap["trust_store_digest"] not in valid_ts_digests:
         raise IntegrityError("H-165: APPROVAL_TRUST_STORE_MISMATCH")
     if ap["approved"] is not True:
         raise IntegrityError("H-165: APPROVAL_NOT_TRUE")
@@ -441,14 +447,25 @@ def validate_approval_v0616(
     if sha256_json(body) != dig:
         raise IntegrityError("H-165: APPROVAL_DIGEST_MISMATCH")
     signed_payload = {**body, "approval_digest": dig}
-    trust_store.verify_action_signature(
-        operation="APPROVE_RECOVERY",
-        principal_id=ap["approver_principal_id"],
-        claimed_role=ap["approver_role"],
-        domain_tag=APPROVAL_SIGN_DOMAIN,
-        signed_payload=signed_payload,
-        signature_hex=sig,
-    )
+    if historical_anchor_seq is None:
+        trust_store.verify_action_signature(
+            operation="APPROVE_RECOVERY",
+            principal_id=ap["approver_principal_id"],
+            claimed_role=ap["approver_role"],
+            domain_tag=APPROVAL_SIGN_DOMAIN,
+            signed_payload=signed_payload,
+            signature_hex=sig,
+        )
+    else:
+        trust_store.verify_action_signature_at_epoch(
+            operation="APPROVE_RECOVERY",
+            principal_id=ap["approver_principal_id"],
+            claimed_role=ap["approver_role"],
+            domain_tag=APPROVAL_SIGN_DOMAIN,
+            signed_payload=signed_payload,
+            signature_hex=sig,
+            anchor_seq=historical_anchor_seq,
+        )
     return dig
 
 
@@ -585,8 +602,6 @@ class AnchorAuthorityService:
             raise IntegrityError("H-166: ANCHOR_ROOT_SCHEMA_INVALID")
         if doc["schema"] != ANCHOR_SCHEMA or doc["policy_version"] != POLICY_VERSION:
             raise IntegrityError("H-166: ANCHOR_SCHEMA_OR_POLICY_MISMATCH")
-        if doc["trust_store_digest"] != self.trust_store.trust_store_digest():
-            raise IntegrityError("H-166: ANCHOR_TRUST_STORE_DIGEST_MISMATCH")
         if doc["deployment_scope"] != self.deployment_scope:
             raise IntegrityError("H-166: ANCHOR_DEPLOYMENT_SCOPE_MISMATCH")
         if not is_pos_int(doc["registry_epoch"]):
@@ -594,6 +609,22 @@ class AnchorAuthorityService:
         entries = doc["entries"]
         if not isinstance(entries, dict):
             raise IntegrityError("H-166: ANCHOR_ENTRIES_MUST_BE_DICT")
+
+        doc_event_seq = max(
+            (
+                ent["current_event_count"]
+                for ent in entries.values()
+                if isinstance(ent, dict) and is_nonneg_int(ent.get("current_event_count"))
+            ),
+            default=0,
+        )
+        valid_ts_digests = {
+            self.trust_store.trust_store_digest(),
+            self.trust_store.trust_store_digest_at_epoch(doc_event_seq),
+            self.trust_store.trust_store_digest_at_epoch(doc["registry_epoch"]),
+        }
+        if doc["trust_store_digest"] not in valid_ts_digests:
+            raise IntegrityError("H-166: ANCHOR_TRUST_STORE_DIGEST_MISMATCH")
 
         core = {
             "schema": doc["schema"],
@@ -607,13 +638,14 @@ class AnchorAuthorityService:
             raise IntegrityError("H-166: ANCHOR_ENTRIES_DIGEST_MISMATCH")
 
         signed_body = {k: v for k, v in doc.items() if k != "authority_signature_ed25519"}
-        self.trust_store.verify_action_signature(
+        self.trust_store.verify_action_signature_at_epoch(
             operation="SIGN_ANCHOR_REGISTRY",
             principal_id=doc["authority_principal_id"],
             claimed_role=doc["authority_role"],
             domain_tag=ANCHOR_SIGN_DOMAIN,
             signed_payload=signed_body,
             signature_hex=doc["authority_signature_ed25519"],
+            anchor_seq=doc["registry_epoch"],
         )
 
         # H-166: Validate EVERY entry in the registry (not only the requested ledger!)
@@ -1112,7 +1144,9 @@ def _validate_source_recovery_preconditions(
                 raise IntegrityError(f"EMPTY_LINE_IN_SOURCE line={idx + 1}")
             ev = strict_json_loads(s)
             cand = copy.deepcopy(proj)
-            expected_prev = apply_event_semantic(cand, ev, expected_prev, trust_store)
+            expected_prev = apply_event_semantic(
+                cand, ev, expected_prev, trust_store, anchor_seq=idx + 1
+            )
             proj = cand
             norm_line = raw_line if raw_line.endswith(b"\n") else (raw_line + b"\n")
             valid_lines.append(norm_line)
@@ -1620,7 +1654,13 @@ class LedgerV0616:
                 raise IntegrityError("H-157: APPROVED_REQUIRES_TAIL_FAILURE_MANIFEST")
             with open(ap_p, encoding="utf-8") as af:
                 ap = strict_json_loads(af.read())
-            ap_dig = validate_approval_v0616(ap, mf, mf_digest, self.trust_store)
+            ap_dig = validate_approval_v0616(
+                ap,
+                mf,
+                mf_digest,
+                self.trust_store,
+                historical_anchor_seq=mf["valid_events_recovered"],
+            )
             # H-165 / I-2: Anchor's approval_digest MUST match sidecar's approval_digest!
             if anchor_entry["approval_digest"] != ap_dig:
                 raise IntegrityError("H-165: ANCHOR_APPROVAL_DIGEST_MISMATCH")
@@ -1865,7 +1905,13 @@ class LedgerV0616:
                     raise IntegrityError("P1-03: APPROVED_ANCHOR_MISSING_APPROVAL_SIDECAR")
                 with open(ap_p, encoding="utf-8") as af:
                     existing = strict_json_loads(af.read())
-                ap_dig = validate_approval_v0616(existing, mf, mf_digest, self.trust_store)
+                ap_dig = validate_approval_v0616(
+                    existing,
+                    mf,
+                    mf_digest,
+                    self.trust_store,
+                    historical_anchor_seq=mf["valid_events_recovered"],
+                )
                 if ap_dig != anchor_entry["approval_digest"]:
                     raise IntegrityError("H-165: ANCHOR_APPROVAL_DIGEST_MISMATCH")
                 # P0-04: Full replay & current anchor commitment + snapshot lineage validation

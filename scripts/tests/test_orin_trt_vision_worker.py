@@ -18,12 +18,10 @@ except ModuleNotFoundError:
     np = None  # type: ignore[assignment]
 
 WORKER_PATH = Path(__file__).resolve().parents[1] / "orin_trt_vision_worker.py"
-worker: Any = None
-if np is not None:
-    SPEC = importlib.util.spec_from_file_location("orin_trt_vision_worker", WORKER_PATH)
-    assert SPEC is not None and SPEC.loader is not None
-    worker = importlib.util.module_from_spec(SPEC)
-    SPEC.loader.exec_module(worker)
+SPEC = importlib.util.spec_from_file_location("orin_trt_vision_worker", WORKER_PATH)
+assert SPEC is not None and SPEC.loader is not None
+worker: Any = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(worker)
 
 
 class FakeDevicePtr(int):
@@ -94,6 +92,144 @@ class FakeTrtContext:
 
     def execute_async_v3(self, stream_handle: int) -> None:
         self.execute_calls += 1
+
+
+class TestShmProtocolStdlib(unittest.TestCase):
+    """Testes de contrato do protocolo binário SHM/IPC (`ARKV`/`ARKQ`/`ARKR`) em Python stdlib sem `numpy`."""
+
+    def test_shm_header_roundtrip_without_numpy(self) -> None:
+        width, height = 16, 8
+        frame_len = width * height
+        slot_stride = worker.SHM_HEADER_STRUCT.size + frame_len * 2
+        self.assertEqual(worker.SHM_HEADER_BYTES, 64)
+        left_bytes = bytes([42] * frame_len)
+        right_bytes = bytes([84] * frame_len)
+
+        with tempfile.TemporaryFile() as tmp:
+            tmp.truncate(slot_stride * 2)
+            mm = mmap.mmap(
+                tmp.fileno(), slot_stride * 2, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE
+            )
+            try:
+                slot_idx = 1
+                base = slot_idx * slot_stride
+                worker.SHM_HEADER_STRUCT.pack_into(
+                    mm,
+                    base,
+                    worker.SHM_MAGIC,
+                    worker.SHM_PROTOCOL_VERSION,
+                    2,
+                    slot_stride,
+                    77,
+                    width,
+                    height,
+                    520.0,
+                    0.12,
+                    frame_len,
+                    frame_len,
+                    slot_idx,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                mm[base + 64 : base + 64 + frame_len] = left_bytes
+                mm[base + 64 + frame_len : base + 64 + 2 * frame_len] = right_bytes
+
+                meta, left_view, right_view = worker.read_shm_slot_bytes(mm, slot_idx, slot_stride)
+                try:
+                    self.assertEqual(meta["frame_id"], 77)
+                    self.assertEqual(meta["width"], width)
+                    self.assertEqual(meta["height"], height)
+                    self.assertAlmostEqual(meta["focal_px"], 520.0, places=3)
+                    self.assertAlmostEqual(meta["baseline_m"], 0.12, places=4)
+                    self.assertEqual(meta["slot_index"], slot_idx)
+                    self.assertEqual(len(left_view), frame_len)
+                    self.assertEqual(len(right_view), frame_len)
+                    self.assertEqual(left_view[0], 42)
+                    self.assertEqual(right_view[0], 84)
+                finally:
+                    left_view.release()
+                    right_view.release()
+
+                # Cabeçalho corrompido (assinatura mágica inválida) deve falhar fechado.
+                mm[base : base + 4] = b"BAD!"
+                with self.assertRaises(ValueError):
+                    worker.unpack_shm_header(mm, base)
+            finally:
+                mm.close()
+
+    def test_ipc_request_arkq_roundtrip_and_invalid_magic(self) -> None:
+        raw = worker.pack_ipc_req(slot_index=1, frame_id=987654321)
+        self.assertEqual(len(raw), 16)
+        self.assertEqual(raw[:4], b"ARKQ")
+        self.assertEqual(worker.unpack_ipc_req(raw), (1, 987654321))
+
+        with self.assertRaises(ValueError):
+            worker.unpack_ipc_req(b"NOPE" + raw[4:])
+
+    def test_ipc_response_arkr_and_obstacle_layout_without_numpy(self) -> None:
+        hdr = worker.pack_ipc_resp_header(
+            status=0, hw_accel=1, obstacle_count=1, inference_ns=12_345_678
+        )
+        obs = worker.IPC_OBSTACLE_STRUCT.pack(2, 0.88, 2.5, -0.1, 0.5, 1.2)
+        self.assertEqual(len(hdr), 24)
+        self.assertEqual(len(obs), 24)
+        self.assertEqual(worker.unpack_ipc_resp_header(hdr), (0, 1, 1, 12_345_678))
+        magic, status, hw, count, ns = struct.unpack("<4sIIIQ", hdr)
+        self.assertEqual((magic, status, hw, count, ns), (b"ARKR", 0, 1, 1, 12_345_678))
+
+        with self.assertRaises(ValueError):
+            worker.unpack_ipc_resp_header(b"BADR" + hdr[4:])
+
+    def test_shm_header_rejects_invalid_magic_and_dimensions_fail_closed(self) -> None:
+        buf = bytearray(worker.SHM_HEADER_BYTES + 64)
+        worker.SHM_HEADER_STRUCT.pack_into(
+            buf,
+            0,
+            b"BAD!",
+            worker.SHM_PROTOCOL_VERSION,
+            2,
+            len(buf),
+            1,
+            4,
+            4,
+            520.0,
+            0.12,
+            16,
+            16,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        with self.assertRaises(ValueError):
+            worker.read_shm_slot_bytes(memoryview(buf), 0, len(buf))
+
+        # Magic válido, mas dimensões inconsistentes (left_len < width * height).
+        worker.SHM_HEADER_STRUCT.pack_into(
+            buf,
+            0,
+            worker.SHM_MAGIC,
+            worker.SHM_PROTOCOL_VERSION,
+            2,
+            len(buf),
+            2,
+            8,
+            8,
+            520.0,
+            0.12,
+            4,
+            4,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        with self.assertRaises(ValueError):
+            worker.read_shm_slot_bytes(memoryview(buf), 0, len(buf))
 
 
 @unittest.skipIf(np is None, "optional hardware dependency 'numpy' not installed")

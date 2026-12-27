@@ -2245,15 +2245,19 @@ def test_metacognitive_gate_evaluate_readonly_does_not_mutate_interrupt_authorit
     )
     from arkhe_runtime.operational_governance import issue_constitutional_receipt
 
+    ro_receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+        target_scope="test:interrupt:ro",
+    )
     valid_self_ref = SelfReferenceEnvelope(
         recursion_depth=0,
         lineage_hashes=("sha256:test-interrupt-ro",),
         phi_c=0.85,
         declared_effect="simulate",
-        constitutional_receipt_digest=issue_constitutional_receipt(
-            phi_c=0.85,
-            declared_effect="simulate",
-        ).receipt_digest,
+        constitutional_receipt_digest=ro_receipt.receipt_digest,
+        constitution_sha256=ro_receipt.constitution_sha256,
+        target_scope=ro_receipt.target_scope,
     )
 
     now = time.time()
@@ -2355,15 +2359,19 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
     )
     from arkhe_runtime.operational_governance import issue_constitutional_receipt
 
+    ditl_receipt = issue_constitutional_receipt(
+        phi_c=0.85,
+        declared_effect="simulate",
+        target_scope="test:interrupt:ditl",
+    )
     valid_self_ref = SelfReferenceEnvelope(
         recursion_depth=0,
         lineage_hashes=("sha256:test-interrupt-ditl",),
         phi_c=0.85,
         declared_effect="simulate",
-        constitutional_receipt_digest=issue_constitutional_receipt(
-            phi_c=0.85,
-            declared_effect="simulate",
-        ).receipt_digest,
+        constitutional_receipt_digest=ditl_receipt.receipt_digest,
+        constitution_sha256=ditl_receipt.constitution_sha256,
+        target_scope=ditl_receipt.target_scope,
     )
 
     now = time.time()
@@ -2965,4 +2973,3 @@ def test_rollback_manager_checkpoint_digest_conforms_to_f01_nfc_jcs(tmp_path):
         _compute_digest_v2(
             "ckpt-collision", ["layer1"], {"layer1": {"caf\u00e9": 1, "cafe\u0301": 2}}
         )
-

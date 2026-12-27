@@ -262,6 +262,7 @@ dependencies = [
  "rand 0.8.8",
  "risc0-zkvm",
  "serde",
+ "sha3",
  "thiserror",
 ]
 
