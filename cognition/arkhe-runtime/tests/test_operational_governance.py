@@ -7697,3 +7697,155 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_d
     assert ctrl.autonomy_stage is AutonomyStage.ASI_0
     assert ctrl.containment_events[-1].trigger == ContainmentTrigger.GLOBAL_KILL_SWITCH
     assert ctrl.containment_events[-1].new_status == AuthorityStatus.REVOKED
+
+
+def test_kill_switch_revokes_previously_issued_authority_tokens() -> None:
+    """Teste consumidor INT-10: `GlobalKillSwitch` revoga em cascata `AuthorityToken` previamente emitido pelo controlador."""
+    from arkhe_runtime.operational_governance import KillSwitchStatus
+
+    class _ToggleKillSwitchProvider:
+        def __init__(self, *, engaged: bool, epoch: int = 1) -> None:
+            self.engaged = engaged
+            self.epoch = epoch
+
+        def get_kill_switch_status(self) -> KillSwitchStatus:
+            return KillSwitchStatus(engaged=self.engaged, epoch=self.epoch, operator="ops-int10")
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, l8_pub])
+    auth_registry = AuthorityKeyRegistry(trusted_pubkeys=[l8_pub])
+
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-int10-cascade-auth-token-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi.promote",),
+        allowed_actions=("promote_stage_l7",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    asi1_preconditions = replace(
+        _make_full_agi_preconditions(),
+        cascade_revocation_sla_evidence=None,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            cascade_revocation_sla_evidence=None,
+        ),
+    )
+    provider = _ToggleKillSwitchProvider(engaged=False, epoch=1)
+    ctrl = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        kill_switch_provider=provider,
+    )
+
+    tok = ctrl.issue_authority_token(
+        token_id="auth-asi1-kill-switch-cascade-001",
+        subject_did="did:arkhe:agent-cascade-ks",
+        capability_scope="asi.promote",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+    # Antes do kill-switch, o token é válido.
+    tok.verify(
+        key_registry=auth_registry,
+        expected_epoch_id=1,
+        revoked_token_ids=frozenset(ctrl.summary().revoked_token_ids),
+        require_non_shadow=True,
+        now_unix_secs=float(NOW + 1),
+    )
+
+    provider.engaged = True
+    provider.epoch = 2
+    with pytest.raises(ContainmentActiveError) as exc_ks:
+        ctrl.enforce_kill_switch(now=NOW + 10)
+    assert exc_ks.value.reason == "global_kill_switch_engaged"
+    assert ctrl.authority_status == AuthorityStatus.REVOKED
+
+    revoked_ids = ctrl.summary().revoked_token_ids
+    assert tok.token_id in revoked_ids
+    assert tok.token_id in ctrl.containment_events[-1].revoked_token_ids
+    with pytest.raises(AuthorityTokenError, match="authority_token_revoked"):
+        tok.verify(
+            key_registry=auth_registry,
+            expected_epoch_id=1,
+            revoked_token_ids=frozenset(revoked_ids),
+            require_non_shadow=True,
+            now_unix_secs=float(NOW + 11),
+        )
+
+
+def test_monitoring_anomaly_revokes_active_authority_tokens_in_cascade() -> None:
+    """Teste consumidor: anomalia severa em `evaluate_monitoring_signal()` drena `AuthorityToken` ativos em cascata mesmo sem `active_token_id`."""
+    fx = _make_fixture()
+    ctrl: OperationalGovernanceController = fx["controller"]
+    envelope: OperationalEnvelope = fx["envelope"]
+    l8_priv, l8_pub = generate_authority_keypair()
+    auth_registry = AuthorityKeyRegistry(trusted_pubkeys=[l8_pub])
+
+    asi1_preconditions = replace(
+        _make_full_agi_preconditions(),
+        cascade_revocation_sla_evidence=None,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            cascade_revocation_sla_evidence=None,
+        ),
+    )
+    tok = ctrl.issue_authority_token(
+        token_id="auth-asi1-monitoring-cascade-001",
+        subject_did="did:arkhe:agent-cascade-mon",
+        capability_scope="asi.promote",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+    # Antes da anomalia, o token é válido.
+    tok.verify(
+        key_registry=auth_registry,
+        expected_epoch_id=1,
+        revoked_token_ids=frozenset(ctrl.summary().revoked_token_ids),
+        require_non_shadow=True,
+        now_unix_secs=float(NOW + 1),
+    )
+
+    signal = MonitoringSignal(
+        signal_id="sig-anomaly-cascade-001",
+        observed_at=NOW + 5,
+        envelope_id=envelope.envelope_id,
+        environment=envelope.qualified_environment,
+        rate_per_minute=1.0,
+        cost_usd=0.1,
+        latency_ms=10.0,
+        anomaly_detected=True,
+        anomaly_reason="severe_runtime_anomaly",
+    )
+    evt = ctrl.evaluate_monitoring_signal(signal, envelope=envelope)
+    assert evt is not None
+    assert evt.trigger == ContainmentTrigger.MONITORING_ANOMALY
+    assert evt.new_status == AuthorityStatus.REVOKED
+    assert ctrl.authority_status == AuthorityStatus.REVOKED
+
+    revoked_ids = ctrl.summary().revoked_token_ids
+    assert tok.token_id in evt.revoked_token_ids
+    assert tok.token_id in revoked_ids
+    with pytest.raises(AuthorityTokenError, match="authority_token_revoked"):
+        tok.verify(
+            key_registry=auth_registry,
+            expected_epoch_id=1,
+            revoked_token_ids=frozenset(revoked_ids),
+            require_non_shadow=True,
+            now_unix_secs=float(NOW + 6),
+        )
