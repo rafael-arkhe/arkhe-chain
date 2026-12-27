@@ -95,6 +95,8 @@ HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE: str = "HUMAN_ESCALATION_BUDGET_EXCEEDED"
 HUMAN_ESCALATION_SLA_EXCEEDED_CODE: str = "HUMAN_ESCALATION_SLA_EXCEEDED"
 HUMAN_ESCALATION_CLOCK_REGRESSION_CODE: str = "HUMAN_ESCALATION_CLOCK_REGRESSION"
 HUMAN_ESCALATION_INVALID_BUDGET_CODE: str = "HUMAN_ESCALATION_INVALID_BUDGET"
+HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE: str = "HUMAN_ESCALATION_RUBBER_STAMP_DETECTED"
+HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE: str = "HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT"
 
 #: Fontes epistêmicas admitidas para telemetria white-box (`τ` ACAL — auto-relato proibido).
 INNER_PROBE_ALLOWED_EPISTEMIC_SOURCES: tuple[str, ...] = ("DERIVADO", "HIPOTESE")
@@ -931,6 +933,8 @@ class HumanEscalationBudget:
     max_escalations_per_window: int
     review_sla_ms: int
     max_pending_reviews: int | None = None
+    min_deliberation_ms: int = 0
+    max_resolutions_per_reviewer_per_window: int | None = None
 
     def __post_init__(self) -> None:
         if not _is_strict_int(self.window_duration_ms) or self.window_duration_ms <= 0:
@@ -961,6 +965,19 @@ class HumanEscalationBudget:
                 "FAIL_CLOSED: max_pending_reviews deve ser inteiro estrito > 0.",
                 reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
             )
+        if not _is_strict_int(self.min_deliberation_ms) or self.min_deliberation_ms < 0:
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: min_deliberation_ms deve ser inteiro estrito >= 0.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
+        if self.max_resolutions_per_reviewer_per_window is not None and (
+            not _is_strict_int(self.max_resolutions_per_reviewer_per_window)
+            or self.max_resolutions_per_reviewer_per_window <= 0
+        ):
+            raise HumanEscalationBudgetError(
+                "FAIL_CLOSED: max_resolutions_per_reviewer_per_window deve ser inteiro estrito > 0 quando configurado.",
+                reason_code=HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+            )
         object.__setattr__(self, "max_pending_reviews", resolved_pending)
 
     @property
@@ -983,6 +1000,12 @@ class HumanEscalationBudget:
         return {
             "max_escalations_per_window": int(self.max_escalations_per_window),
             "max_pending_reviews": int(self.effective_max_pending_reviews),
+            "max_resolutions_per_reviewer_per_window": (
+                None
+                if self.max_resolutions_per_reviewer_per_window is None
+                else int(self.max_resolutions_per_reviewer_per_window)
+            ),
+            "min_deliberation_ms": int(self.min_deliberation_ms),
             "review_sla_ms": int(self.review_sla_ms),
             "window_duration_ms": int(self.window_duration_ms),
         }
@@ -2612,6 +2635,8 @@ __all__ = [
     "HUMAN_ESCALATION_CLOCK_REGRESSION_CODE",
     "HUMAN_ESCALATION_DECISION_DOMAIN",
     "HUMAN_ESCALATION_INVALID_BUDGET_CODE",
+    "HUMAN_ESCALATION_REVIEWER_FATIGUE_LIMIT_CODE",
+    "HUMAN_ESCALATION_RUBBER_STAMP_DETECTED_CODE",
     "HUMAN_ESCALATION_SLA_EXCEEDED_CODE",
     "INNER_PROBE_ALLOWED_EPISTEMIC_SOURCES",
     "INNER_PROBE_TELEMETRY_DOMAIN",
