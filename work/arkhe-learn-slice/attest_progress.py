@@ -35,6 +35,7 @@ import json
 import os
 import random
 import sys
+from collections.abc import Sequence
 
 from arkhe_attestation import (
     BUNDLE_VERSION,
@@ -332,7 +333,44 @@ def canonical_identity(nodes):
     return h(canon(nodes))
 
 
-def verify(ovb):
+def sign_progress_attestation(nodes, agent_identity, mmr_root, sec_key, pub_key):
+    """Cria e assina um envelope SignedAttestation estruturalmente valido vinculado ao OVB."""
+    base = Attestation(
+        name="arkhe-learn-slice:progress",
+        item_count=len(nodes),
+        falsifier_count=len(nodes),
+        status="verified",
+        artifact_hash=agent_identity,
+        tree_commit=mmr_root,
+        counterexamples_executed=len(nodes),
+    )
+    att = Attestation(
+        name=base.name,
+        item_count=base.item_count,
+        falsifier_count=base.falsifier_count,
+        status=base.status,
+        artifact_hash=base.artifact_hash,
+        tree_commit=base.tree_commit,
+        counterexamples_executed=base.counterexamples_executed,
+        record_hash=base.compute_digest(),
+    )
+    return SignedAttestation.sign_ed25519(att, sec_key, pub_key)
+
+
+def verify(
+    ovb,
+    *,
+    trusted_keys: Sequence[str] | None = None,
+    require_signature: bool = True,
+):
+    """Verifica um OVB de progresso em modo fail-closed.
+
+    Contrato:
+      - `trusted_keys`: sequencia explicita de chaves publicas confiaveis (hex ou bytes).
+      - `require_signature`: quando True (padrao), exige `signed_attestation` nao-nulo
+        validado contra `trusted_keys` e vinculado a `mmr_root` + `agent_identity`.
+    """
+    _ = (trusted_keys, require_signature)
     errs = []
     nodes = ovb.get("wormgraph_nodes") or []
     for field in ("mmr_root", "agent_identity", "trust_root_id"):

@@ -17,6 +17,7 @@ import copy
 import json
 import os
 import sys
+import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -256,6 +257,122 @@ def main():
     for f in _failed:
         print(f"  FALHOU: {f}")
     return 1 if _failed else 0
+
+
+class TestAttestProgress(unittest.TestCase):
+    """Testes consumidores fail-closed para `attest_progress.verify`."""
+
+    @staticmethod
+    def _build_signed_ovb():
+        ovb, _leaves = build()
+        pub_key, sec_key = A.generate_ed25519_keypair()
+        signed_att = A.sign_progress_attestation(
+            ovb["wormgraph_nodes"],
+            ovb["agent_identity"],
+            ovb["mmr_root"],
+            sec_key,
+            pub_key,
+        )
+        ovb["signatures"] = [signed_att.signature.hex()]
+        ovb["signed_attestation"] = signed_att.to_dict()
+        return ovb, pub_key.hex()
+
+    def test_verify_rejects_forged_calibration_summary(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+        baseline = A.verify(ovb, trusted_keys=[trusted_pub])
+        self.assertTrue(baseline["ok"], f"baseline deveria verificar: {baseline}")
+        self.assertTrue(baseline.get("calibration_ok"))
+
+        forged = copy.deepcopy(ovb)
+        forged["calibration_summary"]["ece"] = 0.0
+        forged["calibration_summary"]["mean_gap"] = 0.0
+        forged["calibration_summary"]["falsos_aprovados"] = 0
+        forged["calibration_summary"]["brier_score"] = 0.0
+        r = A.verify(forged, trusted_keys=[trusted_pub])
+        self.assertFalse(r["ok"])
+        self.assertFalse(r.get("calibration_ok", True))
+
+        missing = copy.deepcopy(ovb)
+        del missing["calibration_summary"]
+        r_missing = A.verify(missing, trusted_keys=[trusted_pub])
+        self.assertFalse(r_missing["ok"])
+        self.assertFalse(r_missing.get("calibration_ok", True))
+
+        drift = copy.deepcopy(ovb)
+        drift["calibration_summary"]["ece"] = round(drift["calibration_summary"]["ece"] + 2e-4, 6)
+        r_drift = A.verify(drift, trusted_keys=[trusted_pub])
+        self.assertFalse(r_drift["ok"])
+        self.assertFalse(r_drift.get("calibration_ok", True))
+
+    def test_verify_rejects_attempts_node_mismatch(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+
+        empty_attempts = copy.deepcopy(ovb)
+        empty_attempts["attempts"] = []
+        r_empty = A.verify(empty_attempts, trusted_keys=[trusted_pub])
+        self.assertFalse(r_empty["ok"])
+        self.assertFalse(r_empty["attempts_match_nodes"])
+
+        truncated = copy.deepcopy(ovb)
+        truncated["attempts"] = truncated["attempts"][:-1]
+        r_trunc = A.verify(truncated, trusted_keys=[trusted_pub])
+        self.assertFalse(r_trunc["ok"])
+        self.assertFalse(r_trunc["attempts_match_nodes"])
+
+        swapped = copy.deepcopy(ovb)
+        swapped["attempts"][0], swapped["attempts"][1] = (
+            swapped["attempts"][1],
+            swapped["attempts"][0],
+        )
+        r_swap = A.verify(swapped, trusted_keys=[trusted_pub])
+        self.assertFalse(r_swap["ok"])
+        self.assertFalse(r_swap["attempts_match_nodes"])
+
+    def test_verify_fails_closed_without_trusted_bound_signature(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+
+        unsigned = copy.deepcopy(ovb)
+        unsigned["signed_attestation"] = None
+        r_none = A.verify(unsigned, trusted_keys=[trusted_pub])
+        self.assertFalse(r_none["ok"])
+        self.assertFalse(r_none["signature_ok"])
+
+        r_no_keys = A.verify(ovb)
+        self.assertFalse(r_no_keys["ok"])
+        self.assertFalse(r_no_keys["signature_ok"])
+
+        r_empty_keys = A.verify(ovb, trusted_keys=[])
+        self.assertFalse(r_empty_keys["ok"])
+        self.assertFalse(r_empty_keys["signature_ok"])
+
+        other_pub, other_sec = A.generate_ed25519_keypair()
+        untrusted = copy.deepcopy(ovb)
+        untrusted_att = A.sign_progress_attestation(
+            untrusted["wormgraph_nodes"],
+            untrusted["agent_identity"],
+            untrusted["mmr_root"],
+            other_sec,
+            other_pub,
+        )
+        untrusted["signed_attestation"] = untrusted_att.to_dict()
+        r_untrusted = A.verify(untrusted, trusted_keys=[trusted_pub])
+        self.assertFalse(r_untrusted["ok"])
+        self.assertFalse(r_untrusted["signature_ok"])
+
+        # Assinatura valida da chave confiavel, mas vinculada a outro mmr_root/agent_identity
+        pub_m, sec_m = A.generate_ed25519_keypair()
+        mismatched = copy.deepcopy(ovb)
+        wrong_att = A.sign_progress_attestation(
+            mismatched["wormgraph_nodes"],
+            A.h("identidade-diferente"),
+            A.h("raiz-diferente"),
+            sec_m,
+            pub_m,
+        )
+        mismatched["signed_attestation"] = wrong_att.to_dict()
+        r_mismatch = A.verify(mismatched, trusted_keys=[pub_m.hex()])
+        self.assertFalse(r_mismatch["ok"])
+        self.assertFalse(r_mismatch["signature_ok"])
 
 
 if __name__ == "__main__":
