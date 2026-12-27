@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 import socket
+import unicodedata
 from collections.abc import Iterable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -40,6 +41,57 @@ _IPV4_LITERAL_CHARS = frozenset("0123456789abcdefABCDEFxX.")
 
 class EgressBlockedError(ValueError):
     """Erro fail-closed levantado quando um destino ou resposta HTTP viola a política de egresso."""
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves JSON duplicadas (exatas ou após normalização NFC) sob AACA/F0.1."""
+    seen: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in seen or nfc_key in seen_nfc:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada (AACA/F0.1): {key!r}")
+        seen[key] = value
+        seen_nfc.add(nfc_key)
+    return seen
+
+
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    """Rejeita constantes numéricas não-finitas (`NaN`, `Infinity`, `-Infinity`) sob AACA/F0.1."""
+    raise ValueError(f"FAIL_CLOSED: constante JSON não-finita proibida (AACA/F0.1): {constant!r}")
+
+
+def strict_json_loads(raw: str | bytes | bytearray) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1, apenas stdlib).
+
+    Exige UTF-8 válido, rejeita chaves duplicadas (inclusive colisões pós-NFC)
+    e rejeita constantes não-finitas (`NaN`, `Infinity`, `-Infinity`).
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = bytes(raw).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: payload JSON com UTF-8 inválido proibido (AACA/F0.1)"
+            ) from exc
+    elif isinstance(raw, str):
+        try:
+            raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: payload JSON com UTF-8 inválido proibido (AACA/F0.1)"
+            ) from exc
+        text = raw
+    else:
+        raise ValueError(
+            f"FAIL_CLOSED: entrada JSON estrita deve ser str ou bytes, recebido {type(raw).__name__}"
+        )
+
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
 
 
 def _normalize_allowlist_entry(entry: str) -> str:

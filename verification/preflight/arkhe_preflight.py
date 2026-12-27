@@ -36,6 +36,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -160,6 +161,35 @@ def _is_hex64(v):
 
 def _h_ascii(s: str) -> str:
     return hashlib.sha256(s.encode("ascii")).hexdigest()
+
+
+def _normalize_nfc(obj):
+    """Normaliza recursivamente strings e chaves para UTF-8/NFC e rejeita floats não-finitos (AACA/F0.1)."""
+    if isinstance(obj, str):
+        return unicodedata.normalize("NFC", obj)
+    if isinstance(obj, bool) or obj is None or isinstance(obj, int):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(
+                f"FAIL_CLOSED: float não-finito proibido em canonicalização AACA/F0.1: {obj!r}"
+            )
+        return obj
+    if isinstance(obj, dict):
+        normalized = {}
+        for key, value in obj.items():
+            norm_key = unicodedata.normalize("NFC", key) if isinstance(key, str) else key
+            if norm_key in normalized:
+                raise ValueError(
+                    f"FAIL_CLOSED: colisão de chave após normalização NFC (AACA/F0.1): {key!r}"
+                )
+            normalized[norm_key] = _normalize_nfc(value)
+        return normalized
+    if isinstance(obj, list):
+        return [_normalize_nfc(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_normalize_nfc(item) for item in obj)
+    return obj
 
 
 def canonical_bytes(obj) -> bytes:

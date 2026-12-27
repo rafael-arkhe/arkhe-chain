@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -367,3 +368,96 @@ def test_check_solana_anchor_marks_i5_fail_on_blocked_ssrf_url() -> None:
     assert len(i5_checks) == 1
     assert i5_checks[0].result == arkhe_preflight.FAIL
     assert "FAIL_CLOSED" in i5_checks[0].detail
+
+
+@pytest.mark.parametrize("constant_literal", ["NaN", "Infinity", "-Infinity"])
+def test_parse_and_validate_rejects_non_finite_constants(constant_literal: str) -> None:
+    """parse_and_validate deve registrar falha PARSE para NaN, Infinity e -Infinity (AACA/F0.1)."""
+    payload = (
+        '{"schema_version":"1.1","generated_at":"2026-10-11T00:00:00Z",'
+        f'"similarity":{{"clap_cosine":{constant_literal}}}}}'
+    ).encode()
+
+    result = arkhe_preflight.PreflightResult()
+    raw, ledger = arkhe_preflight.parse_and_validate(payload, result)
+
+    assert raw is None
+    assert ledger is None
+    parse_checks = [c for c in result.checks if c.id == "PARSE"]
+    assert len(parse_checks) == 1
+    assert parse_checks[0].result == arkhe_preflight.FAIL
+    assert constant_literal in parse_checks[0].detail
+
+
+@pytest.mark.parametrize(
+    "bad_obj",
+    [
+        {"score": float("nan")},
+        {"score": float("inf")},
+        {"score": float("-inf")},
+        {"nested": [1, {"value": float("nan")}]},
+    ],
+)
+def test_canonical_sha256_rejects_non_finite_floats(bad_obj: dict[str, object]) -> None:
+    """canonical_sha256 deve rejeitar float('nan')/float('inf')/-inf com ValueError (AACA/F0.1)."""
+    with pytest.raises(ValueError):
+        arkhe_preflight.canonical_sha256(bad_obj)
+
+
+def test_canonical_sha256_normalizes_nfc_vs_nfd_identically() -> None:
+    """canonical_sha256 deve produzir digest idêntico para strings e chaves NFC vs NFD (AACA/F0.1)."""
+    sample = "café ação coração"
+    nfc_str = unicodedata.normalize("NFC", sample)
+    nfd_str = unicodedata.normalize("NFD", sample)
+    assert nfc_str != nfd_str
+
+    obj_nfc = {nfc_str: {"title": nfc_str, "tags": [nfc_str]}}
+    obj_nfd = {nfd_str: {"title": nfd_str, "tags": [nfd_str]}}
+
+    assert arkhe_preflight.canonical_sha256(obj_nfc) == arkhe_preflight.canonical_sha256(obj_nfd)
+
+
+@pytest.mark.parametrize(
+    "malicious_body",
+    [
+        b'{"jsonrpc":"2.0","id":1,"result":{"slot":1},"result":{"slot":999}}',
+        b'{"jsonrpc":"2.0","id":1,"result":{"slot":NaN}}',
+        b'{"jsonrpc":"2.0","id":1,"result":{"slot":Infinity}}',
+        (
+            '{"jsonrpc":"2.0","id":1,'
+            f'"{unicodedata.normalize("NFC", "café")}":1,'
+            f'"{unicodedata.normalize("NFD", "café")}":2}}'
+        ).encode(),
+    ],
+)
+def test_guarded_post_json_fails_closed_on_duplicate_keys_or_non_finite(
+    malicious_body: bytes,
+) -> None:
+    """guarded_post_json deve falhar fechado em JSON-RPC com chave duplicada ou NaN/Infinity."""
+
+    def _fake_request(method: str, url: str, **kwargs: object) -> _FakeResponse:
+        return _FakeResponse(status_code=200, chunks=[malicious_body])
+
+    fake_session = SimpleNamespace(request=_fake_request)
+    with pytest.raises(egress.EgressBlockedError):
+        egress.guarded_post_json(
+            "https://api.mainnet-beta.solana.com",
+            {"jsonrpc": "2.0", "id": 1, "method": "getTransaction"},
+            session=fake_session,
+        )
+
+
+def test_load_preflight_version_rejects_duplicate_keys_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """load_preflight_version deve rejeitar version.json com chave duplicada e usar fallback seguro."""
+    fake_script = tmp_path / "arkhe_preflight.py"
+    fake_script.write_text("# stub\n", encoding="utf-8")
+    (tmp_path / "version.json").write_text(
+        '{"version":"99","version":"100"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(arkhe_preflight, "__file__", str(fake_script))
+
+    assert arkhe_preflight.load_preflight_version() == arkhe_preflight.DEFAULT_PREFLIGHT_VERSION
