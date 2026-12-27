@@ -50,6 +50,7 @@ from arkhe_runtime.ledger_v0616 import (
     PRINCIPAL_REVOKED_REUSE_FORBIDDEN,
     RESTRICTED_PROMOTION_STATUSES,
     TRUST_STORE_SEALED_ERROR,
+    WITNESS_REQUIRED_FOR_NCA001_CONTROLLED,
     AdjudicationError,
     AnchorAuthorityService,
     AntiRollbackPolicy,
@@ -1413,6 +1414,7 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
         signers=signers,
         trust_store=ts,
         monotonic_witness=witness,
+        deployment_profile=NCA_001_CONTROLLED_PROFILE,
     )
     assert isinstance(adapter, NCA001AdapterProtocol)
 
@@ -1420,6 +1422,7 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
     assert cycle_res["no_mocks_verified"] is True
     assert cycle_res["deployment_profile"] == NCA_001_CONTROLLED_PROFILE
     assert cycle_res["deployment_scope"] == ANCHOR_DEPLOYMENT_SCOPE
+    assert witness.read_min_epoch() > 1
     assert cycle_res["anti_rollback_policy"] == AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED.value
     assert cycle_res["witness_checkpoint"] is not None
     assert cycle_res["witness_checkpoint"]["witness_min_epoch"] == witness.read_min_epoch()
@@ -1509,6 +1512,64 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
                     output_dir=nca_ws,
                     requested_promotion=restricted,
                 )
+
+
+def test_nca001_controlled_cycle_rejects_missing_witness(tmp_path: Path) -> None:
+    """Guardrail Mecânico 1: recusa fail-closed sem testemunha ou com testemunha removida em NCA_001_CONTROLLED."""
+    signers, ts = _make_real_pki()
+
+    # 1. Construtor padrão (NCA_001_CONTROLLED) rejeita ausência de testemunha fail-closed com WITNESS_REQUIRED_FOR_NCA001_CONTROLLED.
+    missing_ws = str(tmp_path / "missing_witness")
+    with pytest.raises(IntegrityError, match=WITNESS_REQUIRED_FOR_NCA001_CONTROLLED):
+        NCA001LedgerAdapter(missing_ws, signers=signers, trust_store=ts)
+    assert not os.path.exists(os.path.join(missing_ws, "nca001_anchor_registry.json"))
+
+    # 2. Defesa em profundidade: se a testemunha for removida/adulterada pós-construção em NCA_001_CONTROLLED,
+    # run_controlled_cycle() e aprovação de G2=PASS ou G7=PASS em emit_signed_gate_report() falham fechado.
+    tampered_ws = str(tmp_path / "tampered_controlled")
+    tampered_witness = _FileMonotonicEpochWitness(str(tmp_path / "tampered_witness.json"))
+    tampered_adapter = NCA001LedgerAdapter(
+        tampered_ws,
+        signers=signers,
+        trust_store=ts,
+        monotonic_witness=tampered_witness,
+    )
+    tampered_adapter.monotonic_witness = None
+    with pytest.raises(IntegrityError, match=WITNESS_REQUIRED_FOR_NCA001_CONTROLLED):
+        tampered_adapter.run_controlled_cycle("cycle-no-witness")
+    assert not os.path.exists(tampered_adapter.anchor_path)
+    assert not os.path.exists(os.path.join(tampered_ws, "nca001_cycle-no-witness.jsonl"))
+
+    base_gates = {g: NCA001GateStatus.FAIL for g in NCA001_GATE_IDS}
+    all_pass_h = {c: True for c in H173_H184_CHECK_IDS}
+    for gate_key in ("G2", "G7"):
+        attempt_gates = dict(base_gates, **{gate_key: NCA001GateStatus.PASS})
+        with pytest.raises(IntegrityError, match=WITNESS_REQUIRED_FOR_NCA001_CONTROLLED):
+            tampered_adapter.emit_signed_gate_report(
+                gates=attempt_gates,
+                h173_h184_results=all_pass_h,
+                fault_injection_outcomes={},
+                platform_matrix={},
+                gate_details={g: "teste" for g in NCA001_GATE_IDS},
+                signer=signers["m4_gate"],
+                output_dir=str(tmp_path / f"report_reject_{gate_key}"),
+            )
+
+    # 3. Com testemunha monotônica válida (perfil NCA_001_CONTROLLED), o ciclo controlado executa e avança a época.
+    controlled_ws = str(tmp_path / "controlled_ok")
+    controlled_witness = _FileMonotonicEpochWitness(str(tmp_path / "controlled_witness.json"))
+    controlled_adapter = NCA001LedgerAdapter(
+        controlled_ws,
+        signers=signers,
+        trust_store=ts,
+        monotonic_witness=controlled_witness,
+    )
+    assert controlled_adapter.deployment_profile == NCA_001_CONTROLLED_PROFILE
+    assert controlled_adapter.anchor_service.deployment_scope == ANCHOR_DEPLOYMENT_SCOPE
+    res = controlled_adapter.run_controlled_cycle("cycle-valid")
+    assert res["writable_audit"]["verified"] is True
+    assert res["deployment_profile"] == NCA_001_CONTROLLED_PROFILE
+    assert controlled_witness.read_min_epoch() > 1
 
 
 def test_trust_store_rejects_silent_reactivation_of_revoked_principal(tmp_path: Path) -> None:
@@ -1828,7 +1889,11 @@ def test_nca001_adapter_fails_closed_without_monotonic_witness_in_controlled_pro
         gates=all_pass_gates,
         h173_h184_results=all_pass_h,
         fault_injection_outcomes=fault_outcomes,
-        platform_matrix={"posix": "EXECUTED_PASS", "windows": "EXECUTED_PASS"},
+        platform_matrix={
+            "posix": "EXECUTED_PASS",
+            "windows": "EXECUTED_PASS",
+            "nfs_negative": "PASS",
+        },
         gate_details=gate_details,
         signer=signers["m4_gate"],
         output_dir=local_ws,
@@ -1849,7 +1914,11 @@ def test_nca001_adapter_fails_closed_without_monotonic_witness_in_controlled_pro
                 gates=all_pass_gates,
                 h173_h184_results=all_pass_h,
                 fault_injection_outcomes=fault_outcomes,
-                platform_matrix={"posix": "EXECUTED_PASS", "windows": "EXECUTED_PASS"},
+                platform_matrix={
+                    "posix": "EXECUTED_PASS",
+                    "windows": "EXECUTED_PASS",
+                    "nfs_negative": "PASS",
+                },
                 gate_details=gate_details,
                 signer=signers["m4_gate"],
                 output_dir=local_ws,
@@ -1925,6 +1994,7 @@ def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:
         signers=signers,
         trust_store=ts,
         monotonic_witness=witness,
+        deployment_profile=NCA_001_CONTROLLED_PROFILE,
     )
     cycle_res = adapter.run_controlled_cycle("v0617run01")
 
