@@ -2,11 +2,13 @@
 //! e o pipeline assíncrono de visão (`PC-3`, `PC-4`, `PC-5`, `PC-6`).
 
 use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_NS};
-use crate::depth::{DepthCloudSummary, DepthFilterConfig};
+use crate::depth::{DepthCloudSummary, DepthFilterConfig, DepthFrame, DEPTH_CLOUD_SUMMARY_WORDS};
 use crate::lockfree::{AtomicSnapshotBus, McuStateRing};
 use crate::proprioceptive::{
     fuse_proprioceptive_and_vision, FusedProprioceptiveState, ImuFrameSource, JointEncoderVector33,
-    ProprioceptiveEkf, RecordedImuFrameSource, DEFAULT_ENCODER_MAX_STALE_NS, FUSED_STATE_WORDS,
+    ProprioceptiveEkf, RecordedImuFrameSource, SensorFusionError, DEFAULT_ENCODER_MAX_STALE_NS,
+    FLAG_ENCODERS_INVALID, FLAG_ENCODERS_STALE, FLAG_JOINTS_AVAILABLE, FUSED_STATE_WORDS,
+    JOINT_ENCODER_VECTOR33_WORDS,
 };
 use crate::vision::{
     camera_fault_worker_record, CameraCaptureError, CameraFaultMode, StereoCameraCaptureAdapter,
@@ -482,12 +484,16 @@ struct SharedBusState {
     clock: MonotonicClock,
     skew_validator: TemporalAlignmentValidator,
     vision_bus: AtomicSnapshotBus<VISION_SNAPSHOT_WORDS>,
+    encoder_bus: AtomicSnapshotBus<JOINT_ENCODER_VECTOR33_WORDS>,
+    depth_bus: AtomicSnapshotBus<DEPTH_CLOUD_SUMMARY_WORDS>,
     fused_bus: AtomicSnapshotBus<FUSED_STATE_WORDS>,
     mcu_ring: McuStateRing<MCU_RING_CAPACITY, FUSED_STATE_WORDS>,
     running: AtomicBool,
     fault_mode: AtomicU8,
     fault_delay_ms: AtomicU64,
     camera_fault_count: AtomicU64,
+    depth_rejections_total: AtomicU64,
+    depth_filter: DepthFilterConfig,
     /// Exclusivo do worker de visão e consumidores fora do caminho crítico de 1 kHz.
     vision_fault_records: Mutex<Vec<WorkerExecutionRecord>>,
 }
@@ -582,12 +588,16 @@ impl DualTierPerceptionEngine {
             clock: MonotonicClock::new(),
             skew_validator: TemporalAlignmentValidator::new(config.max_skew_ns),
             vision_bus: AtomicSnapshotBus::new(),
+            encoder_bus: AtomicSnapshotBus::new(),
+            depth_bus: AtomicSnapshotBus::new(),
             fused_bus: AtomicSnapshotBus::new(),
             mcu_ring: McuStateRing::new(),
             running: AtomicBool::new(true),
             fault_mode: AtomicU8::new(mode_code),
             fault_delay_ms: AtomicU64::new(delay_ms),
             camera_fault_count: AtomicU64::new(0),
+            depth_rejections_total: AtomicU64::new(0),
+            depth_filter: config.depth_filter,
             vision_fault_records: Mutex::new(Vec::new()),
         });
         let started_at_ns = shared.clock.now_ns();
@@ -615,6 +625,40 @@ impl DualTierPerceptionEngine {
         }
     }
 
+    /// Retorna o instante atual no relógio monotônico interno do motor (ns).
+    #[inline]
+    pub fn now_ns(&self) -> u64 {
+        self.shared.clock.now_ns()
+    }
+
+    /// Publica de forma wait-free um vetor de 33 encoders articulares para fusão no loop de 1 kHz.
+    #[inline]
+    pub fn publish_joint_encoders(&self, encoders: &JointEncoderVector33) -> u64 {
+        self.shared.encoder_bus.publish(encoders)
+    }
+
+    /// Processa um quadro `DepthFrame` no tier assíncrono de 30 Hz em modo fail-closed
+    /// (sem nunca bloquear o loop proprioceptivo de 1 kHz) e publica seu `DepthCloudSummary` lock-free.
+    pub fn ingest_depth_frame(
+        &self,
+        frame: &DepthFrame,
+    ) -> Result<DepthCloudSummary, SensorFusionError> {
+        let now_ns = self.shared.clock.now_ns();
+        match frame.to_point_cloud(now_ns, &self.shared.depth_filter) {
+            Ok(cloud) => {
+                let summary = cloud.summary();
+                self.shared.depth_bus.publish(&summary);
+                Ok(summary)
+            }
+            Err(err) => {
+                self.shared
+                    .depth_rejections_total
+                    .fetch_add(1, Ordering::Release);
+                Err(err)
+            }
+        }
+    }
+
     /// Altera o modo de injeção de falha da câmera em tempo de execução sem bloquear nenhum tier.
     pub fn set_camera_fault(&self, fault: CameraFaultMode) {
         let (code, delay_ms) = encode_fault_mode(fault);
@@ -632,15 +676,32 @@ impl DualTierPerceptionEngine {
             .vision_bus
             .latest::<VisionSnapshot>()
             .map(|(_, snap)| snap);
+        let joint_encoders = self
+            .shared
+            .encoder_bus
+            .latest::<JointEncoderVector33>()
+            .map(|(_, enc)| enc);
+        let depth_cloud = self
+            .shared
+            .depth_bus
+            .latest::<DepthCloudSummary>()
+            .map(|(_, summary)| summary);
+        let now_ns = self.shared.clock.now_ns();
+        let depth_stale = match depth_cloud {
+            Some(summary) => {
+                now_ns.saturating_sub(summary.captured_at_ns) > self.shared.depth_filter.max_age_ns
+            }
+            None => true,
+        };
         Some(FusedPerceptionSnapshot {
             vision_stale: proprioceptive.vision_stale(),
             skew_rejected: proprioceptive.skew_rejected(),
             proprioceptive,
             vision,
-            joint_encoders: None,
-            depth_cloud: None,
-            depth_stale: true,
-            depth_rejections_total: 0,
+            joint_encoders,
+            depth_cloud,
+            depth_stale,
+            depth_rejections_total: self.shared.depth_rejections_total.load(Ordering::Acquire),
             skew_rejections_total: self.shared.skew_validator.rejected_count(),
             camera_fault_count: self.shared.camera_fault_count.load(Ordering::Acquire),
             mcu_packets_produced: self.shared.mcu_ring.produced_count(),
@@ -798,12 +859,44 @@ fn run_proprioceptive_loop(
         };
         prev_imu_ns = Some(imu.timing.captured_at_ns);
 
-        // Executa EKF 6-estados em pilha sem alocação.
-        let ekf_state = ekf.step(&imu, dt_s);
-
-        // Leitura lock-free não bloqueante do último snapshot de visão.
+        // Leitura lock-free não bloqueante dos 33 encoders (1 kHz, O(33) = O(1), zero heap)
+        // e do último snapshot de visão assíncrona.
+        let latest_encoders = shared
+            .encoder_bus
+            .latest::<JointEncoderVector33>()
+            .map(|(_, enc)| enc);
         let latest_vision = shared.vision_bus.latest::<VisionSnapshot>().map(|(_, s)| s);
         let now_ns = shared.clock.now_ns();
+
+        // Executa EKF 6-estados IMU + 33-DOF articulares em pilha sem alocação.
+        let ekf_state = match latest_encoders.as_ref() {
+            Some(encoders) => match ekf.step_with_encoders(
+                &imu,
+                encoders,
+                dt_s,
+                now_ns,
+                config.encoder_max_stale_ns,
+            ) {
+                Ok(state) => state,
+                Err(err) => {
+                    let mut fallback = ekf.step(&imu, dt_s);
+                    fallback.joint_flags &= !FLAG_JOINTS_AVAILABLE;
+                    match err {
+                        SensorFusionError::StaleEncoderFeedback { .. }
+                        | SensorFusionError::EncoderClockSkew { .. }
+                        | SensorFusionError::StaleFrame { .. }
+                        | SensorFusionError::FutureSkewExceeded { .. } => {
+                            fallback.joint_flags |= FLAG_ENCODERS_STALE;
+                        }
+                        _ => {
+                            fallback.joint_flags |= FLAG_ENCODERS_INVALID;
+                        }
+                    }
+                    fallback
+                }
+            },
+            None => ekf.step(&imu, dt_s),
+        };
 
         let fused = fuse_proprioceptive_and_vision(
             &imu,

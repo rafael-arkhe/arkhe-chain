@@ -2,7 +2,7 @@
 
 use crate::clock::DEFAULT_MAX_SKEW_NS;
 use crate::lockfree::FixedWords;
-use crate::proprioceptive::SensorFusionError;
+use crate::proprioceptive::{SensorFusionError, SensorModality, MAX_DEPTH_CLOUD_POINTS};
 use crate::vision::{StereoCalibration, DEFAULT_VISION_STALE_THRESHOLD_NS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -327,6 +327,14 @@ impl DepthFrame {
                 (y / voxel_size).floor() as i32,
                 (z / voxel_size).floor() as i32,
             );
+            if voxels.len() >= MAX_DEPTH_CLOUD_POINTS && !voxels.contains_key(&key) {
+                return Err(SensorFusionError::InvalidDimensions {
+                    modality: SensorModality::DepthCloud,
+                    reason: format!(
+                        "nuvem voxelizada excede teto rígido MAX_DEPTH_CLOUD_POINTS ({MAX_DEPTH_CLOUD_POINTS})"
+                    ),
+                });
+            }
             let acc = voxels.entry(key).or_default();
             acc.sx += x;
             acc.sy += y;
@@ -473,5 +481,57 @@ mod tests {
             .points
             .iter()
             .all(|p| p.z_m >= cfg.z_min_m && p.z_m <= cfg.z_max_m));
+
+        // 6. Resumo lock-free DepthCloudSummary deve preservar round-trip em FixedWords.
+        let summary = cloud_a.summary();
+        assert_eq!(summary.frame_id, valid_frame.frame_id);
+        assert_eq!(summary.point_count as usize, cloud_a.points.len());
+        assert!(summary.nearest_point_m.is_finite() && summary.nearest_point_m > 0.0);
+        let roundtrip = DepthCloudSummary::from_words(&summary.to_words());
+        assert_eq!(roundtrip, summary);
+    }
+
+    #[test]
+    fn depth_pointcloud_enforces_max_depth_cloud_points_cap_fail_closed() {
+        let cfg = DepthFilterConfig {
+            z_min_m: 0.20,
+            z_max_m: 20.0,
+            voxel_size_m: 0.001,
+            max_age_ns: 100_000_000,
+            max_skew_ns: 5_000_000,
+            max_invalid_ratio: 0.50,
+        };
+        let now_ns = 1_000_000_000u64;
+        // 257 * 256 = 65_792 pixels > MAX_DEPTH_CLOUD_POINTS (65_536) com profundidades distintas -> > 65_536 voxels.
+        let width: u16 = 257;
+        let height: u16 = 256;
+        let total = usize::from(width) * usize::from(height);
+        let mut depth_m = Vec::with_capacity(total);
+        for i in 0..total {
+            depth_m.push(1.0 + (i as f32) * 0.0002);
+        }
+        let oversized = DepthFrame {
+            frame_id: 99,
+            width,
+            height,
+            captured_at_ns: now_ns - 1_000_000,
+            intrinsics: DepthIntrinsics {
+                fx: 500.0,
+                fy: 500.0,
+                cx: 128.0,
+                cy: 128.0,
+            },
+            depth_m,
+        };
+        let err = oversized
+            .to_point_cloud(now_ns, &cfg)
+            .expect_err("nuvem acima de MAX_DEPTH_CLOUD_POINTS deve falhar fechado");
+        assert!(matches!(
+            err,
+            SensorFusionError::InvalidDimensions {
+                modality: SensorModality::DepthCloud,
+                ..
+            }
+        ));
     }
 }
