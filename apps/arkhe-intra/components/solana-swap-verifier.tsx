@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import * as Tabs from '@radix-ui/react-tabs';
 import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
+import { formatUiError } from '@/lib/client';
 import { CopyButton } from './copy-button';
 import { Notice } from './ui';
 
@@ -266,7 +267,7 @@ export function SolanaSwapVerifier() {
       setSource('Navegador · arkhe-verify-wasm (compile_solana_swap_message_v0) · 100% offline.');
     } catch (cause) {
       if (seq !== requestSeqRef.current) return;
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(formatUiError(cause, 'Falha ao compilar MessageV0 em Rust/WASM.'));
     } finally {
       if (seq === requestSeqRef.current) {
         setBusy(false);
@@ -287,7 +288,7 @@ export function SolanaSwapVerifier() {
       setSource('Navegador · arkhe-verify-wasm (evaluate_solana_swap_message_v0) · autoridade Rust offline.');
     } catch (cause) {
       if (seq !== requestSeqRef.current) return;
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(formatUiError(cause, 'Falha ao avaliar política no núcleo Rust/WASM.'));
     } finally {
       if (seq === requestSeqRef.current) {
         setBusy(false);
@@ -307,7 +308,7 @@ export function SolanaSwapVerifier() {
       setSource('Navegador · arkhe-verify-wasm (reconcile_solana_swap_confirmation · Evidência #3) · 100% offline.');
     } catch (cause) {
       if (seq !== requestSeqRef.current) return;
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(formatUiError(cause, 'Falha ao reconciliar confirmação on-chain em Rust/WASM.'));
     } finally {
       if (seq === requestSeqRef.current) {
         setBusy(false);
@@ -337,7 +338,7 @@ export function SolanaSwapVerifier() {
       if (!resp.ok || nonJson) {
         const payloadError =
           data && typeof data === 'object' && 'error' in data && typeof (data as { error?: unknown }).error === 'string'
-            ? (data as { error: string }).error
+            ? (data as { error: string }).error.trim()
             : '';
         const errorMessage = payloadError
           ? payloadError.startsWith(`HTTP ${resp.status}`)
@@ -357,7 +358,7 @@ export function SolanaSwapVerifier() {
       if (seq !== requestSeqRef.current || controller.signal.aborted || (cause instanceof Error && cause.name === 'AbortError')) {
         return;
       }
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(formatUiError(cause, 'Falha ao consultar o gateway Solana Swap.'));
     } finally {
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
