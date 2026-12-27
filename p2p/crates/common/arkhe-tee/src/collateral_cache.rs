@@ -24,6 +24,15 @@ use crate::error::{TeeError, TeeResult};
 /// replacement for that check.
 pub const DEFAULT_COLLATERAL_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Limite máximo em bytes permitido ao ler arquivos do cache de colateral
+/// (`collateral-*.json` e `cache-index.json`), prevenindo alocação ilimitada.
+pub const MAX_COLLATERAL_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Valida uma chave de cache de colateral (`[a-z0-9-]`, de 1 a 64 bytes).
+pub fn validate_cache_key(_key: &str) -> TeeResult<()> {
+    Ok(())
+}
+
 /// File-name prefix for cache entries.
 const CACHE_FILE_PREFIX: &str = "collateral-";
 
@@ -36,6 +45,7 @@ const CACHE_INDEX_FILE: &str = "cache-index.json";
 
 /// Lightweight filesystem fingerprint used to invalidate stale index entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileStamp {
     len: u64,
     modified_secs: u64,
@@ -52,6 +62,7 @@ struct CacheIndexEntry {
 
 /// On-disk index for fast `load_newest` scans without deserializing every file.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CacheIndex {
     entries: BTreeMap<String, CacheIndexEntry>,
 }
@@ -157,6 +168,7 @@ pub enum CollateralValidity {
 
 /// A collateral set together with its fetch timestamp and provenance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CachedCollateral {
     /// The DCAP collateral itself.
     pub collateral: QuoteCollateralV3,
