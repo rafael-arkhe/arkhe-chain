@@ -560,6 +560,15 @@ def _reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant rejected: {token}")
 
 
+def _loads_strict_json(raw_json: str) -> Any:
+    """Decodifica JSON em modo estrito, rejeitando chaves duplicadas e constantes não-finitas."""
+    return json.loads(
+        raw_json,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite_constant,
+    )
+
+
 def verify_receipt_json_text(raw_json: str) -> dict[str, Any]:
     """Analisa JSON bruto (rejeitando chaves duplicadas, constantes não-finitas e surrogates isolados) e verifica o recibo V1/H5 em modo fail-closed."""
     try:
@@ -729,6 +738,24 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
         for non_finite in (float("nan"), float("inf"), float("-inf")):
             with self.assertRaises(ValueError):
                 canonical_json_bytes({"x": non_finite})
+
+    def test_loads_strict_json_contract(self) -> None:
+        self.assertEqual(
+            _loads_strict_json('{"a": 1, "b": [true, "ok"]}'), {"a": 1, "b": [True, "ok"]}
+        )
+
+        with self.assertRaises(ValueError) as dup_ctx:
+            _loads_strict_json('{"a": 1, "a": 2}')
+        self.assertIn("duplicada", str(dup_ctx.exception))
+
+        with self.assertRaises(ValueError) as nested_dup_ctx:
+            _loads_strict_json('{"outer": {"k": 1, "k": 2}}')
+        self.assertIn("duplicada", str(nested_dup_ctx.exception))
+
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.assertRaises(ValueError) as nf_ctx:
+                _loads_strict_json(f'{{"x": {token}}}')
+            self.assertIn(f"non-finite JSON constant rejected: {token}", str(nf_ctx.exception))
 
     def test_rejects_lone_utf16_surrogates_fail_closed(self) -> None:
         import contextlib
