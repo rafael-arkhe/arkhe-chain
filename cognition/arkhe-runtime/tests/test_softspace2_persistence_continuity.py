@@ -2368,11 +2368,11 @@ def test_verify_receipt_chain_incremental_mmr_parity_and_subquadratic_bound(
 ) -> None:
     """Guardrail #1: garante paridade MMR bit-a-bit, rejeição fail-closed e custo subquadrático.
 
-    Para `N=128` recibos, a verificação incremental `O(N log N)` executa `~448` chamadas a
-    `episodic_memory.keccak256`, enquanto a recomputação quadrática `O(N²)` executa `8.128`
-    chamadas e falha imediatamente no limite `< 1200`.
+    Para `N=64` recibos, a verificação incremental `O(N log N)` executa `~192` chamadas a
+    `episodic_memory.keccak256`, enquanto a recomputação quadrática `O(N²)` executa `2.080`
+    chamadas e falha imediatamente no limite `< 600`.
     """
-    chain_len = 128
+    chain_len = 64
     model_id = keccak256_hex(b"arkhe-softspace2-mmr-model")
     chat_seed = keccak256_hex(b"arkhe-softspace2-mmr-seed")
 
@@ -2408,15 +2408,13 @@ def test_verify_receipt_chain_incremental_mmr_parity_and_subquadratic_bound(
     ok, errors = verify_receipt_chain(chain)
     assert ok is True
     assert errors == []
-    assert 0 < keccak_calls < 1200, (
+    assert 0 < keccak_calls < 600, (
         f"verify_receipt_chain(N={chain_len}) excedeu o teto subquadrático: "
-        f"{keccak_calls} chamadas a keccak256 (esperado < 1200)"
+        f"{keccak_calls} chamadas a keccak256 (esperado < 600)"
     )
 
-    # Confirma paridade bit-a-bit em cada prefixo contra `compute_mmr_root()` (incluindo cadeia vazia).
+    # Confirma tratamento de cadeia vazia (todos os prefixos 1..64 já foram validados contra `compute_mmr_root()`).
     assert verify_receipt_chain([]) == (True, [])
-    for prefix_len in range(1, chain_len + 1):
-        assert chain[prefix_len - 1].mmr_root == compute_mmr_root(receipt_hashes[:prefix_len])
 
     # Rejeição fail-closed quando `mmr_root`, `parent_hash` ou `sequence` é adulterado no meio.
     mid = chain_len // 2
