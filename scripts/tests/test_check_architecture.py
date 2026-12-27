@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
     ADR_CATALOG_REL_PATH,
+    ADR_DECISION_SCHEMA_REL_PATH,
     ADR_TEMPLATE_REL_PATH,
     CONNECTOR_BLUEPRINTS_REL_PATH,
     OPENAPI_SPEC_TO_SLO_SERVICE,
@@ -151,6 +152,160 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     for err in bad_errors
                 ),
                 msg=f"expected missing validation section error, got: {bad_errors}",
+            )
+
+    def test_adr_frontmatter_rejects_missing_decision_schema_fields(self):
+        """ADRs >= ADR-032 devem validar frontmatter YAML fechado contra schemas/adr-decision-record.v1.schema.json."""
+        schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
+        self.assertTrue(schema_src.is_file(), msg=f"missing schema {ADR_DECISION_SCHEMA_REL_PATH}")
+        schema_obj = json.loads(schema_src.read_text(encoding="utf-8"))
+        self.assertIs(schema_obj.get("additionalProperties"), False)
+        self.assertEqual(
+            set(schema_obj.get("required", [])),
+            {
+                "reversibility",
+                "confidence_p",
+                "premortem_failure_modes",
+                "second_order_effects",
+                "steelman_alternative",
+                "revisit_trigger",
+            },
+        )
+
+        valid_frontmatter = (
+            "---\n"
+            "reversibility: partially_reversible\n"
+            "confidence_p: 0.8\n"
+            "premortem_failure_modes:\n"
+            '  - "Deriva silenciosa de schema sem erro em CI"\n'
+            "second_order_effects:\n"
+            '  - "Aumento do tempo de autoria de ADR compensado por revisões mais rápidas"\n'
+            'steelman_alternative: "Validar apenas seções Markdown livres reduz atrito inicial"\n'
+            'revisit_trigger: "Revisar após 10 ADRs publicados caso taxa de falso positivo > 5%"\n'
+            "---\n\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).write_text(
+                schema_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+
+            # 0. ADR-031 sem frontmatter permanece isento (retrocompatibilidade) e ADR-032 completo passa.
+            adr31 = "docs/adr/ADR-031-legado.md"
+            adr32 = "docs/adr/ADR-032-decisao-estruturada.md"
+            (root / adr31).parent.mkdir(parents=True, exist_ok=True)
+            (root / adr31).write_text(_valid_madr_body("ADR-031 — Legado"), encoding="utf-8")
+            (root / adr32).write_text(
+                valid_frontmatter + _valid_madr_body("ADR-032 — Decisão Estruturada"),
+                encoding="utf-8",
+            )
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-031` | Legado | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-031-legado.md](ADR-031-legado.md) |",
+                    "| `ADR-032` | Decisão Estruturada | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-decisao-estruturada.md](ADR-032-decisao-estruturada.md) |",
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
+
+            # 1. ADR-032 sem frontmatter YAML deve falhar fechado.
+            (root / adr32).write_text(
+                _valid_madr_body("ADR-032 — Sem Frontmatter"), encoding="utf-8"
+            )
+            missing_fm_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    adr32 in err and "missing mandatory YAML frontmatter" in err
+                    for err in missing_fm_errors
+                ),
+                msg=f"expected missing frontmatter error, got: {missing_fm_errors}",
+            )
+
+            # 2. ADR-032 com campos obrigatórios ausentes no frontmatter deve falhar fechado.
+            partial_frontmatter = "---\nreversibility: reversible\nconfidence_p: 0.7\n---\n\n"
+            (root / adr32).write_text(
+                partial_frontmatter + _valid_madr_body("ADR-032 — Incompleto"),
+                encoding="utf-8",
+            )
+            missing_field_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            for field in (
+                "premortem_failure_modes",
+                "second_order_effects",
+                "steelman_alternative",
+                "revisit_trigger",
+            ):
+                self.assertTrue(
+                    any(
+                        adr32 in err and f"missing required field '{field}'" in err
+                        for err in missing_field_errors
+                    ),
+                    msg=f"expected missing required field '{field}' error, got: {missing_field_errors}",
+                )
+
+            # 3. Propriedade extra não declarada viola additionalProperties: false.
+            extra_prop_frontmatter = valid_frontmatter.replace(
+                "---\n\n",
+                'unexpected_extra_key: "proibido"\n---\n\n',
+            )
+            (root / adr32).write_text(
+                extra_prop_frontmatter + _valid_madr_body("ADR-032 — Extra"),
+                encoding="utf-8",
+            )
+            extra_prop_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    adr32 in err and "additional property 'unexpected_extra_key'" in err
+                    for err in extra_prop_errors
+                ),
+                msg=f"expected additionalProperties error, got: {extra_prop_errors}",
+            )
+
+            # 4. Valores fora do domínio (enum, intervalo [0,1] e lista vazia) devem falhar fechado.
+            invalid_values_frontmatter = (
+                "---\n"
+                "reversibility: talvez\n"
+                "confidence_p: 1.5\n"
+                "premortem_failure_modes: []\n"
+                "second_order_effects:\n"
+                '  - "   "\n'
+                'steelman_alternative: "Alternativa válida"\n'
+                'revisit_trigger: "Gatilho válido"\n'
+                "---\n\n"
+            )
+            (root / adr32).write_text(
+                invalid_values_frontmatter + _valid_madr_body("ADR-032 — Inválido"),
+                encoding="utf-8",
+            )
+            invalid_val_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any("$.reversibility" in err for err in invalid_val_errors),
+                msg=f"expected reversibility enum error, got: {invalid_val_errors}",
+            )
+            self.assertTrue(
+                any(
+                    "$.confidence_p" in err and "exceeds maximum" in err
+                    for err in invalid_val_errors
+                ),
+                msg=f"expected confidence_p maximum error, got: {invalid_val_errors}",
+            )
+            self.assertTrue(
+                any(
+                    "$.premortem_failure_modes" in err and "at least 1 item" in err
+                    for err in invalid_val_errors
+                ),
+                msg=f"expected premortem_failure_modes minItems error, got: {invalid_val_errors}",
+            )
+            self.assertTrue(
+                any("$.second_order_effects[0]" in err for err in invalid_val_errors),
+                msg=f"expected whitespace-only second_order_effects item error, got: {invalid_val_errors}",
             )
 
 
@@ -674,6 +829,12 @@ def test_adr_catalog_rejects_unindexed_or_duplicate_id():
     AdrCatalogCheckTests(
         "test_adr_catalog_rejects_unindexed_or_duplicate_id"
     ).test_adr_catalog_rejects_unindexed_or_duplicate_id()
+
+
+def test_adr_frontmatter_rejects_missing_decision_schema_fields():
+    AdrCatalogCheckTests(
+        "test_adr_frontmatter_rejects_missing_decision_schema_fields"
+    ).test_adr_frontmatter_rejects_missing_decision_schema_fields()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():
