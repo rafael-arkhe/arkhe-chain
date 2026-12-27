@@ -509,7 +509,7 @@ export function buildBillingViewQuery(
 
 export function sanitizeExternalHttpUrl(url: string | null | undefined): string | null {
   const trimmed = typeof url === 'string' ? url.trim() : '';
-  if (!trimmed) return null;
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
 
   let parsed: URL;
   try {

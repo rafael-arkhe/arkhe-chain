@@ -738,6 +738,10 @@ test('sanitizeExternalHttpUrl rejects non-http(s) schemes and navigateToCheckout
     sanitizeExternalHttpUrl('http://127.0.0.1:4242/checkout'),
     'http://127.0.0.1:4242/checkout',
   );
+  assert.equal(
+    sanitizeExternalHttpUrl('  HTTP://127.0.0.1:4242/checkout?session=1  '),
+    'http://127.0.0.1:4242/checkout?session=1',
+  );
 
   for (const badUrl of [
     null,
@@ -749,12 +753,14 @@ test('sanitizeExternalHttpUrl rejects non-http(s) schemes and navigateToCheckout
     '//evil.example/checkout',
     'javascript:alert(1)',
     'JAVASCRIPT:alert(1)',
+    'java\tscript:alert(1)',
     '  javascript:alert(document.domain)  ',
     'data:text/html,<script>alert(1)</script>',
     'vbscript:msgbox(1)',
     'file:///etc/passwd',
     'ftp://billing.stripe.com/invoice.pdf',
     'blob:https://billing.stripe.com/123',
+    'https://checkout.stripe.com/c/pay/cs_test\r\nSet-Cookie:x=1',
   ]) {
     assert.equal(
       sanitizeExternalHttpUrl(badUrl),

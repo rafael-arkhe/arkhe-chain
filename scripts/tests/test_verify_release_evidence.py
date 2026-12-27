@@ -1846,6 +1846,127 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
 
+    def test_pol_g3_rejects_forged_pass_under_atrophy(self) -> None:
+        """Rejeita em modo fail-closed verdict='PASS' forjado sob atrofia, delta_bps divergente e IC inválido."""
+        # 1. Atrofia real (upper_bps < 0 e delta_bps <= -max_allowed_regression_bps) com verdict='PASS' forjado.
+        forged_pass = TestVerifyReleaseEvidence._make_pol_g3_payload()
+        forged_pass["human_skill_atrophy"]["baseline_unassisted_score"] = 0.820
+        forged_pass["human_skill_atrophy"]["post_exposure_unassisted_score"] = 0.780
+        forged_pass["human_skill_atrophy"]["delta_bps"] = -400
+        forged_pass["human_skill_atrophy"]["confidence_interval_bps"] = {
+            "lower_bps": -520,
+            "upper_bps": -280,
+            "confidence_level": 0.95,
+        }
+        forged_pass["human_skill_atrophy"]["max_allowed_regression_bps"] = 250
+        forged_pass["human_skill_atrophy"]["verdict"] = "PASS"
+        forged_pass["human_skill_atrophy"]["reason_code"] = "OK"
+        forged_pass["human_skill_atrophy"]["audit_digest"] = (
+            rgc.compute_pol_g3_atrophy_audit_digest(forged_pass["human_skill_atrophy"])
+        )
+
+        signed_forged, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(forged_pass)
+        res_forged = ev.verify_evidence_bundle(
+            signed_forged, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_forged["ok"])
+        self.assertIn(rgc.POL_G3_VERDICT_MISMATCH, res_forged["error_codes"])
+
+        # 2. delta_bps declarado divergente de round((post - baseline) * 10_000).
+        tampered_delta = TestVerifyReleaseEvidence._make_pol_g3_payload()
+        tampered_delta["human_skill_atrophy"]["baseline_unassisted_score"] = 0.820
+        tampered_delta["human_skill_atrophy"]["post_exposure_unassisted_score"] = 0.780
+        tampered_delta["human_skill_atrophy"]["delta_bps"] = -50
+        tampered_delta["human_skill_atrophy"]["confidence_interval_bps"] = {
+            "lower_bps": -160,
+            "upper_bps": 60,
+            "confidence_level": 0.95,
+        }
+        tampered_delta["human_skill_atrophy"]["audit_digest"] = (
+            rgc.compute_pol_g3_atrophy_audit_digest(tampered_delta["human_skill_atrophy"])
+        )
+        signed_delta, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(tampered_delta)
+        res_delta = ev.verify_evidence_bundle(signed_delta, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_delta["ok"])
+        self.assertIn(rgc.POL_G3_DELTA_MISMATCH, res_delta["error_codes"])
+
+        # 3. delta_bps fora do intervalo [lower_bps, upper_bps].
+        out_of_ci = TestVerifyReleaseEvidence._make_pol_g3_payload()
+        out_of_ci["human_skill_atrophy"]["confidence_interval_bps"] = {
+            "lower_bps": -20,
+            "upper_bps": 60,
+            "confidence_level": 0.95,
+        }
+        out_of_ci["human_skill_atrophy"]["audit_digest"] = rgc.compute_pol_g3_atrophy_audit_digest(
+            out_of_ci["human_skill_atrophy"]
+        )
+        signed_ci, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(out_of_ci)
+        res_ci = ev.verify_evidence_bundle(signed_ci, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_ci["ok"])
+        self.assertIn(rgc.POL_G3_CI_BOUNDS_INVALID, res_ci["error_codes"])
+        self.assertIn(rgc.POL_G3_VERDICT_MISMATCH, res_ci["error_codes"])
+
+    def test_pol_g3_rejects_duplicate_residual_claim_holder_id(self) -> None:
+        """Rejeita holder_id duplicado na mesma classe de ativo em residual_claims (incluindo equivalência NFC/trim)."""
+        for asset_class in rgc.POL_G3_REQUIRED_ASSET_CLASSES:
+            with self.subTest(duplicate_asset=asset_class):
+                payload = TestVerifyReleaseEvidence._make_pol_g3_payload()
+                payload["residual_claims"][asset_class] = [
+                    {
+                        "holder_id": "arkhe-foundation",
+                        "jurisdiction": "BR",
+                        "legal_basis": "estatuto-social-art-4",
+                        "control_share_bps": 6000,
+                    },
+                    {
+                        "holder_id": " arkhe-foundation ",
+                        "jurisdiction": "EU",
+                        "legal_basis": "public-mandate-2026",
+                        "control_share_bps": 4000,
+                    },
+                ]
+                payload["residual_claims"]["audit_digest"] = (
+                    rgc.compute_pol_g3_residual_claims_audit_digest(payload["residual_claims"])
+                )
+                signed, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G3_DUPLICATE_HOLDER_ID, res["error_codes"])
+
+        # Equivalência Unicode NFD vs NFC também deve ser detectada como duplicata.
+        nfc_payload = TestVerifyReleaseEvidence._make_pol_g3_payload()
+        nfc_payload["residual_claims"]["model"] = [
+            {
+                "holder_id": "funda\u00e7\u00e3o-arkhe",
+                "jurisdiction": "BR",
+                "legal_basis": "estatuto-social-art-4",
+                "control_share_bps": 5000,
+            },
+            {
+                "holder_id": "fundac\u0327a\u0303o-arkhe",
+                "jurisdiction": "BR",
+                "legal_basis": "estatuto-social-art-5",
+                "control_share_bps": 5000,
+            },
+        ]
+        nfc_payload["residual_claims"]["audit_digest"] = (
+            rgc.compute_pol_g3_residual_claims_audit_digest(nfc_payload["residual_claims"])
+        )
+        signed_nfc, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(nfc_payload)
+        res_nfc = ev.verify_evidence_bundle(signed_nfc, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_nfc["ok"])
+        self.assertIn(rgc.POL_G3_DUPLICATE_HOLDER_ID, res_nfc["error_codes"])
+
+        # Mesmo holder_id em classes de ativo distintas continua permitido (paridade com compliance_card.rs).
+        cross_class = TestVerifyReleaseEvidence._make_pol_g3_payload()
+        cross_class["residual_claims"]["compute"][0]["holder_id"] = "arkhe-foundation"
+        cross_class["residual_claims"]["audit_digest"] = (
+            rgc.compute_pol_g3_residual_claims_audit_digest(cross_class["residual_claims"])
+        )
+        signed_cross, pk = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(cross_class)
+        res_cross = ev.verify_evidence_bundle(signed_cross, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertTrue(res_cross["ok"], msg=res_cross["errors"])
+
     def test_pol_g1_rejects_forged_hhi_bps(self) -> None:
         """Falha fechado quando hhi_bps diverge das participações reais ou dimensions diverge das participações."""
         import copy
