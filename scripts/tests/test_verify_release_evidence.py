@@ -1846,6 +1846,70 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
 
+    def test_pol_g1_rejects_forged_hhi_bps(self) -> None:
+        import copy
+
+        # 1. hhi_bps adulterado abaixo do valor recomputado a partir de participant_shares_bps
+        # deve falhar fechado com POL_G1_HHI_MISMATCH mesmo estando abaixo de max_hhi_bps.
+        forged_payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        forged_payload["segments"][0]["hhi_bps"] = 1000
+        forged_signed, pubkey_hex = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(forged_payload)
+        res = ev.verify_evidence_bundle(
+            forged_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn(rgc.POL_G1_HHI_MISMATCH, res["error_codes"])
+
+        # 2. Concentração real acima do limiar mascarada por hhi_bps forjado deve emitir
+        # tanto POL_G1_HHI_MISMATCH quanto EVIDENCE_POL_G1_THRESHOLD_EXCEEDED.
+        masked_payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        masked_payload["segments"][0]["participant_shares_bps"]["compute_control_bps"] = [
+            8000,
+            2000,
+        ]
+        masked_payload["segments"][0]["hhi_bps"] = 2000
+        masked_signed, pubkey_hex = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(masked_payload)
+        res_masked = ev.verify_evidence_bundle(
+            masked_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_masked["ok"])
+        self.assertIn(rgc.POL_G1_HHI_MISMATCH, res_masked["error_codes"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_THRESHOLD_EXCEEDED, res_masked["error_codes"])
+
+    def test_pol_g1_rejects_incomplete_participant_shares_sum(self) -> None:
+        import copy
+
+        # Soma das participações < 10_000 bps (incompleta) deve falhar fechado com POL_G1_SHARES_SUM_INVALID.
+        incomplete_payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        incomplete_payload["segments"][0]["participant_shares_bps"]["market_share_bps"] = [
+            1200,
+            2200,
+            2200,
+        ]
+        incomplete_signed, pubkey_hex = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(
+            incomplete_payload
+        )
+        res_incomplete = ev.verify_evidence_bundle(
+            incomplete_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_incomplete["ok"])
+        self.assertIn(rgc.POL_G1_SHARES_SUM_INVALID, res_incomplete["error_codes"])
+
+        # Soma das participações > 10_000 bps também deve emitir POL_G1_SHARES_SUM_INVALID.
+        overflow_payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
+        overflow_payload["segments"][0]["participant_shares_bps"]["compute_control_bps"] = [
+            6000,
+            4001,
+        ]
+        overflow_signed, pubkey_hex = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(
+            overflow_payload
+        )
+        res_overflow = ev.verify_evidence_bundle(
+            overflow_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_overflow["ok"])
+        self.assertIn(rgc.POL_G1_SHARES_SUM_INVALID, res_overflow["error_codes"])
+
 
 def _make_pol_g2_legacy_payload(**overrides: object) -> dict:
     """Constrói payload legado do PR #2088 (`arkhe-evidence-political-economy-regime/v1`) para teste negativo."""
