@@ -23,7 +23,6 @@ canonicalizadores:
 from __future__ import annotations
 
 import hmac
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import replace
@@ -39,6 +38,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     ASI_BLOCK_IDS,
     EST001_VERDICT_HASH_DOMAIN,
     EST_I12_UNAPPROVED_THRESHOLD_REASON,
+    INVALID_GOVERNANCE_JSON_F01_REASON,
     PREDICATE_KEYS,
     REQUIRED_ADV_TEST_COUNT,
     REQUIRED_ADV_TEST_IDS,
@@ -67,6 +67,7 @@ from arkhe_runtime.aaca_est001_contracts import (
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     sha256_jcs_canonical,
+    strict_json_loads,
 )
 
 _SHA256_RE = re.compile(SHA256_HEX_PATTERN)
@@ -850,6 +851,18 @@ def ingest_governance_establishment_snapshot(
     return replace(matrix, declared_digest=matrix_digest)
 
 
+def _load_strict_governance_json(path: Path) -> Any:
+    """Desserializa um snapshot JSON sob disciplina estrita F0.1 em modo fail-closed."""
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        return strict_json_loads(raw_text)
+    except (ExperimentContractError, UnicodeDecodeError) as exc:
+        raise AacaEst001Error(
+            f"JSON inválido sob disciplina F0.1 em {path.name}: {exc}",
+            reason_code=INVALID_GOVERNANCE_JSON_F01_REASON,
+        ) from exc
+
+
 def load_governance_establishment_snapshot(
     establishment_dir: Path | str,
     *,
@@ -869,9 +882,9 @@ def load_governance_establishment_snapshot(
                 reason_code="MISSING_GOVERNANCE_SNAPSHOT_FILE",
             )
 
-    block0_assessments = json.loads(block0_path.read_text(encoding="utf-8"))
-    claim_contract = json.loads(contract_path.read_text(encoding="utf-8"))
-    sweep_evidence = json.loads(sweep_path.read_text(encoding="utf-8"))
+    block0_assessments = _load_strict_governance_json(block0_path)
+    claim_contract = _load_strict_governance_json(contract_path)
+    sweep_evidence = _load_strict_governance_json(sweep_path)
     return ingest_governance_establishment_snapshot(
         block0_assessments,
         claim_contract=claim_contract,
