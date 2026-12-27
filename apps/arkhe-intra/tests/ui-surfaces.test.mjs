@@ -5279,13 +5279,31 @@ test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_e
     'unauthenticated',
     'erro com status 401 deve resolver unauthenticated',
   );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(401, 'Expirada'),
+      data: { id: 'cached-user', name: 'Ana', role: 'owner' },
+    }),
+    'unauthenticated',
+    'ApiError(401) deve prevalecer sobre cache anterior',
+  );
   for (const operationalError of [
     new ApiError(500, 'Erro interno do servidor'),
     new ApiError(502, 'Bad Gateway'),
     new ApiError(503, 'Serviço indisponível'),
+    new ApiError(504, 'Gateway Timeout'),
     new ApiError(429, 'Muitas requisições'),
+    new ApiError(403, 'Sem permissão'),
     new TypeError('Failed to fetch'),
+    { status: '401', message: 'string status' },
+    null,
   ]) {
+    const label =
+      operationalError && typeof operationalError === 'object' && 'message' in operationalError
+        ? String(operationalError.message)
+        : String(operationalError);
     assert.equal(
       resolveSessionBootstrapState({
         isPending: false,
@@ -5294,7 +5312,7 @@ test('shell bootstrap state distinguishes 401 unauthenticated from 5xx session_e
         data: undefined,
       }),
       'session_error',
-      `erro operacional/rede (${operationalError.message}) deve resolver session_error`,
+      `erro operacional/rede (${label}) deve resolver session_error`,
     );
   }
   assert.equal(
