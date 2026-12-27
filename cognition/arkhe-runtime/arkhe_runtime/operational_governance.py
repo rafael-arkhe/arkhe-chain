@@ -8422,6 +8422,21 @@ class OperationalGovernanceController:
         antes de avaliar qualquer promoção de estágio ou o estado `self._authority_status`;
         caso o `GlobalKillSwitch` esteja engajado ou inacessível, a autoridade entra em
         `AuthorityStatus.REVOKED` com downgrade determinístico para `AutonomyStage.ASI_0`.
+
+        Contrato de vinculação de época e digests de transição (`AuthorityToken` não-shadow):
+        - Quando `self._kill_switch_provider is not None`, `self._last_kill_switch_epoch` é a
+          época autoritativa: se `authority_expected_epoch_id is None`, impõe
+          `effective_expected_epoch_id = self._last_kill_switch_epoch`; se
+          `authority_expected_epoch_id` explícito divergir de `self._last_kill_switch_epoch`,
+          rejeita fail-closed com `AuthorityTokenError("authority_token_epoch_mismatch: ...")`.
+        - Após obter `AgiToAsiTransitionDecision` de `evaluate_stage_transition()` (e
+          `evaluate_authority_token_emission()`), todos os digests de transição do
+          `non_shadow_authority_token` (`transition_preconditions_digest`,
+          `go_no_go_snapshot_digest`, `aaca_receipt_ref_digest`, `constitution_sha256`,
+          `cascade_revocation_sla_digest` e `asi3_supervised_rsi_evidence_digest`) devem
+          coincidir em tempo constante (`hmac.compare_digest`) com os da decisão atual;
+          qualquer divergência rejeita fail-closed com
+          `AuthorityTokenError("authority_token_transition_digest_mismatch: ...")`.
         """
         decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         self.enforce_kill_switch(now=decided_at)
@@ -8701,7 +8716,14 @@ class OperationalGovernanceController:
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
-        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow."""
+        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow.
+
+        Contrato de vinculação de época (`GlobalKillSwitch`):
+        - Após `self.enforce_kill_switch(...)`, quando `self._kill_switch_provider is not None`,
+          `self._last_kill_switch_epoch` é a época autoritativa e `epoch_id` deve ser inteiro
+          estrito igual a `self._last_kill_switch_epoch`; qualquer divergência rejeita
+          fail-closed com `AuthorityTokenError("authority_token_epoch_mismatch: ...")`.
+        """
         self.enforce_kill_switch(
             now=int(issued_at_unix_secs)
             if isinstance(issued_at_unix_secs, (int, float))
