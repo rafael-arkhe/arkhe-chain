@@ -6,6 +6,7 @@ Modos:
   - run:     exige GPU NVIDIA disponivel, VRAM minima do manifesto e modelo com SHA-256 exato;
              emite pacote de evidencias com MANIFEST.sha256 e capability_demonstrated=false.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -54,6 +55,30 @@ ALLOWED_EPISTEMIC_LIMITS_KEYS = frozenset(
     )
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+TOOLCHAIN_TOOLS = ("triton", "nvcc", "ncu", "nsys")
+NSIGHT_SUMMARY_SCHEMA = "arkhe-nsight-summary/v1"
+ALLOWED_NSIGHT_PROFILERS = frozenset(("nsys", "ncu", "nsys+ncu"))
+REQUIRED_NSIGHT_SUMMARY_KEYS = (
+    "schema",
+    "profiler",
+    "tool_version",
+    "report_sha256",
+    "kernel_count",
+    "total_gpu_time_ms",
+)
+ALLOWED_NSIGHT_SUMMARY_KEYS = frozenset(
+    (
+        *REQUIRED_NSIGHT_SUMMARY_KEYS,
+        "nvtx_ranges",
+        "top_kernels",
+        "achieved_occupancy_pct",
+        "sm_efficiency_pct",
+        "dram_throughput_pct",
+        "collected_at_utc",
+        "notes",
+    )
+)
+ALLOWED_NSIGHT_KERNEL_KEYS = frozenset(("name", "duration_ms"))
 
 
 class ValidationError(RuntimeError):
@@ -115,7 +140,11 @@ def load_strict_manifest(path: Path) -> dict[str, Any]:
     if data["authority"] is not False:
         raise ValidationError("manifesto deve declarar authority=false")
     expected_sha = data["expected_weights_sha256"]
-    if not isinstance(expected_sha, str) or not SHA256_RE.match(expected_sha) or expected_sha == "0" * 64:
+    if (
+        not isinstance(expected_sha, str)
+        or not SHA256_RE.match(expected_sha)
+        or expected_sha == "0" * 64
+    ):
         raise ValidationError("expected_weights_sha256 invalido ou nulo")
     min_vram = data["min_gpu_vram_mb"]
     if not isinstance(min_vram, int) or isinstance(min_vram, bool) or min_vram <= 0:
@@ -162,7 +191,11 @@ def probe_gpu() -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError) as exc:
         return {"available": False, "gpus": [], "reason": str(exc)}
     if proc.returncode != 0:
-        return {"available": False, "gpus": [], "reason": proc.stderr.strip() or f"exit={proc.returncode}"}
+        return {
+            "available": False,
+            "gpus": [],
+            "reason": proc.stderr.strip() or f"exit={proc.returncode}",
+        }
     gpus: list[dict[str, Any]] = []
     for line in proc.stdout.splitlines():
         parts = [p.strip() for p in line.split(",")]
@@ -180,12 +213,48 @@ def probe_gpu() -> dict[str, Any]:
                 "compute_cap": parts[3],
             }
         )
-    return {"available": bool(gpus), "gpus": gpus, "reason": "ok" if gpus else "nenhuma GPU listada"}
+    return {
+        "available": bool(gpus),
+        "gpus": gpus,
+        "reason": "ok" if gpus else "nenhuma GPU listada",
+    }
 
 
 def detect_python_packages() -> dict[str, bool]:
-    pkgs = ("torch", "jax", "llama_cpp", "transformers", "vllm")
+    pkgs = ("torch", "jax", "llama_cpp", "transformers", "vllm", "triton")
     return {name: importlib.util.find_spec(name) is not None for name in pkgs}
+
+
+def default_toolchain_report() -> dict[str, dict[str, Any]]:
+    return {
+        tool: {
+            "available": False,
+            "path": None,
+            "version": None,
+            "reason": "sonda nao executada",
+        }
+        for tool in TOOLCHAIN_TOOLS
+    }
+
+
+def probe_toolchain() -> dict[str, dict[str, Any]]:
+    """Sonda o toolchain CUDA/Triton/Nsight no host (contrato base)."""
+    return default_toolchain_report()
+
+
+def default_nsight_summary_report() -> dict[str, Any]:
+    return {
+        "provided": False,
+        "validated": False,
+        "schema": None,
+        "profiler": None,
+        "sha256": None,
+    }
+
+
+def load_strict_nsight_summary(path: Path) -> dict[str, Any]:
+    """Carrega e valida de forma fail-closed um JSON externo de resumo Nsight."""
+    raise ValidationError(f"validador de resumo Nsight ainda nao implementado: {path}")
 
 
 def collect_environment(output_dir: Path) -> dict[str, Any]:
@@ -210,6 +279,7 @@ def collect_environment(output_dir: Path) -> dict[str, Any]:
         "disk_total_bytes": disk.total,
         "gpu": probe_gpu(),
         "optional_runtimes": detect_python_packages(),
+        "toolchain": probe_toolchain(),
     }
 
 
@@ -219,7 +289,9 @@ def verify_benchmark_files(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         target = REPO_ROOT / rel
         if not target.is_file():
             raise ValidationError(f"benchmark listado no manifesto nao encontrado: {rel}")
-        line_count = sum(1 for line in target.read_text(encoding="utf-8").splitlines() if line.strip())
+        line_count = sum(
+            1 for line in target.read_text(encoding="utf-8").splitlines() if line.strip()
+        )
         results.append(
             {
                 "path": rel,
@@ -240,7 +312,13 @@ def write_manifest_sha256(output_dir: Path, names: list[str]) -> Path:
     return manifest_file
 
 
-def execute(mode: str, output_dir: Path, manifest_path: Path | None, model_path: Path | None) -> int:
+def execute(
+    mode: str,
+    output_dir: Path,
+    manifest_path: Path | None,
+    model_path: Path | None,
+    nsight_summary_path: Path | None = None,
+) -> int:
     if mode not in ALLOWED_MODES:
         raise ValidationError(f"modo invalido: {mode!r} (permitidos: {ALLOWED_MODES})")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -249,6 +327,22 @@ def execute(mode: str, output_dir: Path, manifest_path: Path | None, model_path:
     env = collect_environment(output_dir)
     write_strict_json(output_dir / "environment.json", env)
     emitted = ["environment.json"]
+
+    nsight_report = default_nsight_summary_report()
+    if nsight_summary_path is not None:
+        nsight_data = load_strict_nsight_summary(nsight_summary_path)
+        nsight_report = {
+            "provided": True,
+            "validated": True,
+            "schema": nsight_data["schema"],
+            "profiler": nsight_data["profiler"],
+            "tool_version": nsight_data["tool_version"],
+            "report_sha256": nsight_data["report_sha256"],
+            "kernel_count": nsight_data["kernel_count"],
+            "total_gpu_time_ms": nsight_data["total_gpu_time_ms"],
+            "nvtx_ranges": nsight_data.get("nvtx_ranges", []),
+            "sha256": sha256_file(nsight_summary_path),
+        }
 
     summary: dict[str, Any] = {
         "schema": "arkhe-gpu-run-summary/v1",
@@ -260,6 +354,14 @@ def execute(mode: str, output_dir: Path, manifest_path: Path | None, model_path:
         "gpu_available": env["gpu"]["available"],
         "model_verified": False,
         "benchmarks": [],
+        "toolchain": {
+            tool: {
+                "available": info["available"],
+                "version": info["version"],
+            }
+            for tool, info in env["toolchain"].items()
+        },
+        "nsight_summary": nsight_report,
     }
 
     if mode in ("dry-run", "run"):
@@ -312,13 +414,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--model", type=Path, default=None)
+    parser.add_argument("--nsight-summary", type=Path, default=None)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        return execute(args.mode, args.output_dir.resolve(), args.manifest, args.model)
+        return execute(
+            args.mode,
+            args.output_dir.resolve(),
+            args.manifest,
+            args.model,
+            args.nsight_summary,
+        )
     except ValidationError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
