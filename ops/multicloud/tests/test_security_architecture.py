@@ -1247,9 +1247,11 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
     manifest = strict_json_loads(raw_manifest, source=stride.SECURITY_BOUNDARIES_MANIFEST_REL_PATH)
     assert isinstance(manifest, dict)
     assert manifest.get("schema_version") == "1.0"
+    assert set(manifest.keys()) == set(stride.ALLOWED_MANIFEST_ROOT_KEYS)
 
     enums = manifest.get("enums")
     assert isinstance(enums, dict)
+    assert set(enums.keys()) == set(stride.ALLOWED_MANIFEST_ENUM_KEYS)
     assert enums.get("ring") == [f"ring-{i}" for i in range(7)]
     assert enums.get("repo") == ["arkhe-chain", "quadratic-agi"]
     assert enums.get("surface") == list(stride.REQUIRED_THREAT_MODELS)
@@ -1262,6 +1264,32 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         "manifest_file",
     ]
 
+    boundaries_list = manifest.get("boundaries")
+    assert isinstance(boundaries_list, list) and boundaries_list
+    boundary_ids = {entry["id"] for entry in boundaries_list if isinstance(entry, dict)}
+    for expected_id in (
+        "SB-075",
+        "SB-076",
+        "SB-077",
+        "SB-078",
+        "SB-079",
+        "SB-080",
+        "SB-081",
+        "SB-082",
+        "SB-083",
+        "SB-084",
+        "SB-085",
+        "SB-086",
+        "SB-087",
+        "SB-088",
+    ):
+        assert expected_id in boundary_ids, (
+            f"Manifesto deve conter a fronteira Ring 0–6 obrigatória `{expected_id}`."
+        )
+    for entry in boundaries_list:
+        assert isinstance(entry, dict)
+        assert set(entry.keys()) == set(stride.ALLOWED_MANIFEST_BOUNDARY_KEYS)
+
     expected_new_local_by_doc: dict[str, tuple[str, ...]] = {
         "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
             "verification/crates/photonic-h5-verifier/src/main.rs::verify_bundle_json_text",
@@ -1269,6 +1297,12 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "integration/arkhe-ethercat-types/src/ipc.rs::decode_json_line",
             "cognition/arkhe-runtime/arkhe_runtime/inner_probing.py::DeterministicInnerProbeEvaluator",
             "ops/multicloud/scripts/strict_io.py::strict_json_loads",
+            "cognition/arkhe-metacognition/src/gate.rs::ConstitutionalEnforcementMode",
+            "cognition/arkhe-runtime/arkhe_runtime/gate.py::ConstitutionalEnforcementMode",
+            "cognition/arkhe-cognition-sdk/src/model_provider.rs::VerifiedModelPinConfig",
+            "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py::ModelArtifactManifest",
+            "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::UnixSocketKillSwitchProvider",
+            "kernel/arkhe-kernel/src/broker_sqlite.rs::GlobalKillSwitchState",
             "cognition/arkhe-runtime/arkhe_runtime/jinja_ssti_guard.py::validate_jinja_template",
             "evidence/arkhe-evidential-daemon/src/server.rs::read_bounded_ipc_line",
             "integration/arkhe-ethercat-bus/src/daemon.rs::read_bounded_ipc_line",
@@ -1277,6 +1311,7 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "governance/arkhe-governance/src/authority_snapshot.rs::GovernanceAuthoritySnapshot",
             "kernel/arkhe-core/src/workload_identity.rs::SessionIdentityBinding",
             "orchestration/arkhe-runtime/src/emergent_aggregator.rs::resume_chain_state",
+            "ops/merge_gate/readonly_actiongate.py::evaluate_merge_gate",
             "kernel/arkhe-core/src/egress.rs::validate_rpc_or_http_endpoint",
             "orchestration/arkhe-lease-distributor/src/lib.rs::MAX_LEASE_HTTP_RESPONSE_BYTES",
         ),
@@ -1364,6 +1399,33 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         (
             "placeholder_symbol",
             raw_manifest.replace('"symbol": "verify_bundle_json_text"', '"symbol": "TODO"', 1),
+            stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+        ),
+        (
+            "unknown_root_key",
+            raw_manifest.replace(
+                '"schema_version": "1.0",',
+                '"schema_version": "1.0",\n  "extra_root_field": true,',
+                1,
+            ),
+            stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+        ),
+        (
+            "unknown_enum_key",
+            raw_manifest.replace(
+                '"enums": {',
+                '"enums": {\n    "extra_enum": ["x"],',
+                1,
+            ),
+            stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+        ),
+        (
+            "unknown_boundary_entry_key",
+            raw_manifest.replace(
+                '"id": "SB-001",',
+                '"id": "SB-001",\n      "extra_boundary_field": "forged",',
+                1,
+            ),
             stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
         ),
     ]

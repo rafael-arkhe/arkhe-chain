@@ -756,9 +756,125 @@ def test_boundary_modules_forbid_bare_json_loads_and_dumps_f01() -> None:
     )
 
 
+def test_aaca_digests_enforce_f01_b27_nfc_jcs_and_reject_nan() -> None:
+    """Teste consumidor negativo (F0.1 B27): digests AACA exigem NFC -> JCS -> SHA-256 e rejeitam NaN."""
+    import hashlib
+    import json
+    import unicodedata
+
+    from arkhe_runtime.aaca import (
+        AACA_CANONICALIZATION_PROFILE,
+        AACA_FINALITY_RECEIPT_DOMAIN,
+        AACA_GATE_DECISION_DOMAIN,
+        AACA_RECONCILIATION_DOMAIN,
+        GateDecision,
+        SignedFinalityReceipt,
+    )
+    from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
+
+    assert AACA_CANONICALIZATION_PROFILE == "AACA-F0.1-B27-NFC-JCS-SHA256"
+
+    reason_nfc = unicodedata.normalize("NFC", "decisão-canônica-A3")
+    reason_nfd = unicodedata.normalize("NFD", "decisão-canônica-A3")
+    assert reason_nfc != reason_nfd
+
+    # 1. GateDecision: paridade NFC == NFD, igualdade exata com jcs_canonical_bytes e divergência do legado ASCII
+    decision_nfc = GateDecision(
+        approved=True,
+        gate=GateId.A_G2,
+        algorithm_id=AlgorithmId.A3,
+        epistemic_state=EpistemicState.FORMALLY_VERIFIED,
+        card_digest=_hex64("a"),
+        reason=reason_nfc,
+        decided_at=NOW,
+    )
+    decision_nfd = replace(decision_nfc, reason=reason_nfd)
+
+    expected_decision_digest = hashlib.sha256(
+        AACA_GATE_DECISION_DOMAIN + jcs_canonical_bytes(decision_nfc.to_canonical_dict())
+    ).hexdigest()
+    legacy_decision_digest = hashlib.sha256(
+        AACA_GATE_DECISION_DOMAIN
+        + json.dumps(
+            decision_nfc.to_canonical_dict(),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    assert decision_nfc.decision_digest_sha256() == expected_decision_digest
+    assert decision_nfd.decision_digest_sha256() == expected_decision_digest
+    assert decision_nfc.decision_digest_sha256() != legacy_decision_digest
+
+    # 2. SignedFinalityReceipt: paridade NFC == NFD e JCS estrito
+    verifier_nfc = unicodedata.normalize("NFC", "verificador-atenção-v1")
+    verifier_nfd = unicodedata.normalize("NFD", "verificador-atenção-v1")
+    receipt_nfc = SignedFinalityReceipt(
+        receipt_id="rcpt-aaca-001",
+        algorithm_id=AlgorithmId.A3,
+        gate=GateId.A_G2,
+        card_digest=_hex64("a"),
+        gate_decision_digest=expected_decision_digest,
+        epistemic_state=EpistemicState.FORMALLY_VERIFIED,
+        operation_id="op-001",
+        prepare_id="prep-001",
+        idempotency_key="idem-001",
+        envelope_digest=_hex64("b"),
+        effect_ledger_state="COMMITTED",
+        effect_ledger_receipt_digest=_hex64("c"),
+        verifier_id=verifier_nfc,
+        signed_at=NOW,
+        signature_hex=_hex64("d") + _hex64("e"),
+    )
+    receipt_nfd = replace(receipt_nfc, verifier_id=verifier_nfd)
+    receipt_payload = dict(receipt_nfc.canonical_signing_payload())
+    receipt_payload["signature_hex"] = receipt_nfc.signature_hex
+    expected_receipt_digest = hashlib.sha256(
+        AACA_FINALITY_RECEIPT_DOMAIN + jcs_canonical_bytes(receipt_payload)
+    ).hexdigest()
+
+    assert receipt_nfc.receipt_digest_sha256() == expected_receipt_digest
+    assert receipt_nfd.receipt_digest_sha256() == expected_receipt_digest
+
+    # 3. ReconciliationRecord: paridade NFC == NFD e JCS estrito
+    failure_nfc = unicodedata.normalize("NFC", "falha-calibração-produção")
+    failure_nfd = unicodedata.normalize("NFD", "falha-calibração-produção")
+    record_nfc = ReconciliationRecord(
+        reconciliation_id="rec-aaca-001",
+        algorithm_id=AlgorithmId.A3,
+        gate=GateId.A_G2,
+        operation_id="op-001",
+        effect_ledger_state="FAILED",
+        finality_receipt_digest=expected_receipt_digest,
+        failure_reason=failure_nfc,
+        recorded_at=NOW,
+    )
+    record_nfd = replace(record_nfc, failure_reason=failure_nfd)
+    expected_record_digest = hashlib.sha256(
+        AACA_RECONCILIATION_DOMAIN + jcs_canonical_bytes(record_nfc.to_canonical_dict())
+    ).hexdigest()
+
+    assert record_nfc.record_digest_sha256() == expected_record_digest
+    assert record_nfd.record_digest_sha256() == expected_record_digest
+
+    # 4. Fail-closed: rejeita NaN, Infinity, -Infinity, objetos não-JSON e colisão de chaves pós-NFC
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ExperimentContractError):
+            _canonical_json_bytes({"metric": non_finite})
+
+    with pytest.raises(ExperimentContractError):
+        _canonical_json_bytes({"opaque": object()})
+
+    key_nfc = unicodedata.normalize("NFC", "ação")
+    key_nfd = unicodedata.normalize("NFD", "ação")
+    with pytest.raises(ExperimentContractError):
+        _canonical_json_bytes({key_nfc: 1, key_nfd: 2})
+
+
 def test_aaca_canonical_bytes_rejects_nan_and_infinity() -> None:
-    """Fail-closed: _canonical_json_bytes rejeita NaN, +Infinity e -Infinity preservando formato ASCII."""
-    assert _canonical_json_bytes({"b": "café", "a": 1.5}) == b'{"a":1.5,"b":"caf\\u00e9"}'
+    """Fail-closed: _canonical_json_bytes rejeita NaN, +Infinity e -Infinity em formato JCS UTF-8 NFC."""
+    assert _canonical_json_bytes({"b": "café", "a": 1.5}) == '{"a":1.5,"b":"café"}'.encode()
 
     for bad_value in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError):

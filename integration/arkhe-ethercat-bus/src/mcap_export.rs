@@ -17,7 +17,7 @@ use std::io::Write;
 use thiserror::Error;
 
 /// Bytes mágicos oficiais da especificação MCAP v0 (`\x89MCAP0\r\n`).
-pub const MCAP_MAGIC: [u8; 8] = [0x89, b'M', b'C', b'A', b'P', 0x30, b'\r', b'\n'];
+pub use crate::telemetry::MCAP_MAGIC;
 /// Perfil MCAP padrão para mensagens JSON com schemas JSON Schema no Foxglove Studio.
 pub const MCAP_PROFILE: &str = "";
 /// Identificador da biblioteca gravadora gravado no registro `Header` MCAP v0.
@@ -158,10 +158,17 @@ pub const PROPRIOCEPTIVE_SCHEMA_JSON: &str = r#"{
     "vision_obstacle_count",
     "nearest_obstacle_distance_m",
     "flags",
+    "joint_feedback_timestamp_ns",
+    "joint_valid_mask",
+    "joint_positions_rad",
+    "joint_velocities_rad_s",
     "vision_available",
     "vision_stale",
     "skew_rejected",
-    "imu_invalid"
+    "imu_invalid",
+    "joints_available",
+    "joints_stale",
+    "joints_invalid"
   ],
   "properties": {
     "sequence": { "type": "integer", "minimum": 0 },
@@ -181,10 +188,27 @@ pub const PROPRIOCEPTIVE_SCHEMA_JSON: &str = r#"{
     "vision_obstacle_count": { "type": "integer", "minimum": 0 },
     "nearest_obstacle_distance_m": { "type": ["number", "null"] },
     "flags": { "type": "integer", "minimum": 0 },
+    "joint_feedback_timestamp_ns": { "type": "integer", "minimum": 0 },
+    "joint_valid_mask": { "type": "integer", "minimum": 0 },
+    "joint_positions_rad": {
+      "type": "array",
+      "minItems": 33,
+      "maxItems": 33,
+      "items": { "type": "number" }
+    },
+    "joint_velocities_rad_s": {
+      "type": "array",
+      "minItems": 33,
+      "maxItems": 33,
+      "items": { "type": "number" }
+    },
     "vision_available": { "type": "boolean" },
     "vision_stale": { "type": "boolean" },
     "skew_rejected": { "type": "boolean" },
-    "imu_invalid": { "type": "boolean" }
+    "imu_invalid": { "type": "boolean" },
+    "joints_available": { "type": "boolean" },
+    "joints_stale": { "type": "boolean" },
+    "joints_invalid": { "type": "boolean" }
   }
 }"#;
 
@@ -313,6 +337,21 @@ pub enum McapExportError {
     },
 }
 
+mod serde_dof33_f32 {
+    use super::DOF_COUNT;
+    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(arr: &[f32; DOF_COUNT], s: S) -> Result<S::Ok, S::Error> {
+        arr.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; DOF_COUNT], D::Error> {
+        let vec = Vec::<f32>::deserialize(d)?;
+        vec.try_into()
+            .map_err(|v: Vec<f32>| de::Error::invalid_length(v.len(), &"exatamente 33 elementos"))
+    }
+}
+
 /// Representação JSON estrita de [`FusedProprioceptiveState`] para gravação MCAP/Foxglove.
 ///
 /// Quando não há obstáculo visível (`nearest_obstacle_distance_m == f64::INFINITY`),
@@ -337,10 +376,19 @@ pub struct ProprioceptiveTelemetryRecord {
     pub vision_obstacle_count: u32,
     pub nearest_obstacle_distance_m: Option<f64>,
     pub flags: u64,
+    pub joint_feedback_timestamp_ns: u64,
+    pub joint_valid_mask: u64,
+    #[serde(with = "serde_dof33_f32")]
+    pub joint_positions_rad: [f32; DOF_COUNT],
+    #[serde(with = "serde_dof33_f32")]
+    pub joint_velocities_rad_s: [f32; DOF_COUNT],
     pub vision_available: bool,
     pub vision_stale: bool,
     pub skew_rejected: bool,
     pub imu_invalid: bool,
+    pub joints_available: bool,
+    pub joints_stale: bool,
+    pub joints_invalid: bool,
 }
 
 impl ProprioceptiveTelemetryRecord {
@@ -361,6 +409,16 @@ impl ProprioceptiveTelemetryRecord {
             if !value.is_finite() {
                 return Err(McapExportError::NonFiniteTelemetry { field });
             }
+        }
+        if state.joint_positions_rad.iter().any(|v| !v.is_finite()) {
+            return Err(McapExportError::NonFiniteTelemetry {
+                field: "joint_positions_rad",
+            });
+        }
+        if state.joint_velocities_rad_s.iter().any(|v| !v.is_finite()) {
+            return Err(McapExportError::NonFiniteTelemetry {
+                field: "joint_velocities_rad_s",
+            });
         }
         let nearest_obstacle_distance_m = if state.nearest_obstacle_distance_m.is_finite() {
             Some(state.nearest_obstacle_distance_m)
@@ -392,10 +450,17 @@ impl ProprioceptiveTelemetryRecord {
             vision_obstacle_count: state.vision_obstacle_count,
             nearest_obstacle_distance_m,
             flags: state.flags,
+            joint_feedback_timestamp_ns: state.joint_feedback_timestamp_ns,
+            joint_valid_mask: state.joint_valid_mask,
+            joint_positions_rad: state.joint_positions_rad,
+            joint_velocities_rad_s: state.joint_velocities_rad_s,
             vision_available: state.vision_available(),
             vision_stale: state.vision_stale(),
             skew_rejected: state.skew_rejected(),
             imu_invalid: state.imu_invalid(),
+            joints_available: state.joints_available(),
+            joints_stale: state.joints_stale(),
+            joints_invalid: state.joints_invalid(),
         })
     }
 
@@ -419,6 +484,10 @@ impl ProprioceptiveTelemetryRecord {
             vision_obstacle_count: self.vision_obstacle_count,
             nearest_obstacle_distance_m: self.nearest_obstacle_distance_m.unwrap_or(f64::INFINITY),
             flags: self.flags,
+            joint_feedback_timestamp_ns: self.joint_feedback_timestamp_ns,
+            joint_valid_mask: self.joint_valid_mask,
+            joint_positions_rad: self.joint_positions_rad,
+            joint_velocities_rad_s: self.joint_velocities_rad_s,
         }
     }
 }
@@ -1524,6 +1593,7 @@ mod tests {
             vision_obstacle_count: 2,
             nearest_obstacle_distance_m: 1.45,
             flags: FLAG_VISION_AVAILABLE,
+            ..FusedProprioceptiveState::default()
         };
         let proprio_no_obstacle = FusedProprioceptiveState {
             sequence: 102,

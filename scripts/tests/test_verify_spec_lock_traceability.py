@@ -342,6 +342,112 @@ class VerifySpecLockTraceabilityTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("FAIL_CLOSED", proc.stderr)
 
+    def test_canonical_spec_lock_and_33dof_urdf_pass_verify_spec_lock_cli(self) -> None:
+        lock_path = REPO_ROOT / "docs" / "humanoid" / "spec.lock.json"
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--spec-lock", str(lock_path)],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"verify_spec_lock.py --spec-lock falhou contra HEAD: stderr={proc.stderr!r}, stdout={proc.stdout!r}",
+        )
+        self.assertIn("OK:", proc.stdout)
+
+    def test_fails_closed_when_33dof_urdf_parity_is_tampered_or_removed(self) -> None:
+        canonical_urdf = (REPO_ROOT / "docs" / "humanoid" / "humanoid-33dof.urdf").read_text(
+            encoding="utf-8"
+        )
+        canonical_lock = json.loads(
+            (REPO_ROOT / "docs" / "humanoid" / "spec.lock.json").read_text(encoding="utf-8")
+        )
+        base_manifest = _load_canonical_manifest()
+
+        # 1. Remoção do arquivo URDF deve falhar fechado via --spec-lock.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            manifest_path = tmp_dir / "docs" / "humanoid" / "humanoid-invariants-v1.json"
+            spec_path = tmp_dir / "docs" / "humanoid" / "architecture-spec-v1.md"
+            lock_path = tmp_dir / "docs" / "humanoid" / "spec.lock.json"
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(json.dumps(base_manifest, indent=2) + "\n", encoding="utf-8")
+            shutil.copy2(SPEC_PATH, spec_path)
+            lock_path.write_text(json.dumps(canonical_lock, indent=2) + "\n", encoding="utf-8")
+
+            proc = _run_verify_cli(
+                manifest_path,
+                spec_path,
+                tmp_dir,
+                extra_args=["--spec-lock", str(lock_path)],
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+
+        # 2. Divergência de SHA-256 no URDF deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            urdf_path = Path(tmp) / "humanoid-33dof.urdf"
+            urdf_path.write_text(canonical_urdf + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_spec_lock.verify_kinematic_urdf_33dof(
+                    urdf_path,
+                    expected_sha256=canonical_lock["kinematic_model_sha256"],
+                    repo_root=REPO_ROOT,
+                )
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+            self.assertIn("SHA-256", str(ctx.exception))
+
+        # 3. Adulterações estruturais/físicas sem checagem de SHA devem falhar fechado.
+        mutations = [
+            (
+                "dof_count_32",
+                canonical_urdf.replace(
+                    '  <joint name="right_ankle_roll"',
+                    '  <ignored_joint name="right_ankle_roll"',
+                    1,
+                ).replace("</joint>\n</robot>", "</ignored_joint>\n</robot>", 1),
+            ),
+            (
+                "joint_name_divergent",
+                canonical_urdf.replace('name="neck_pitch"', 'name="neck_pitch_tampered"', 1),
+            ),
+            (
+                "mass_zero",
+                canonical_urdf.replace('mass value="4.000000"', 'mass value="0.000000"', 1),
+            ),
+            (
+                "mass_nan",
+                canonical_urdf.replace('mass value="4.000000"', 'mass value="NaN"', 1),
+            ),
+            (
+                "inertia_negative",
+                canonical_urdf.replace('izz="0.03533333"', 'izz="-0.01000000"', 1),
+            ),
+            (
+                "torque_non_positive",
+                canonical_urdf.replace('effort="120.000000"', 'effort="0.000000"', 1),
+            ),
+            (
+                "collision_missing",
+                canonical_urdf.replace("<collision>", "<visual>", 1).replace(
+                    "</collision>", "</visual>", 1
+                ),
+            ),
+        ]
+        for label, mutated_xml in mutations:
+            self.assertNotEqual(mutated_xml, canonical_urdf, f"mutação {label} não alterou o URDF")
+            with tempfile.TemporaryDirectory() as tmp:
+                urdf_path = Path(tmp) / f"{label}.urdf"
+                urdf_path.write_text(mutated_xml, encoding="utf-8")
+                with self.assertRaises(
+                    RuntimeError, msg=f"mutação {label} deveria falhar fechado"
+                ) as ctx:
+                    verify_spec_lock.verify_kinematic_urdf_33dof(urdf_path, repo_root=REPO_ROOT)
+                self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
