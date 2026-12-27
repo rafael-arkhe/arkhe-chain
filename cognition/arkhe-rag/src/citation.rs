@@ -110,6 +110,12 @@ pub enum CitationError {
         entailment_score: f64,
         contradiction_score: f64,
     },
+    /// Claim ou evidência rejeitada em modo fail-closed por conter caractere
+    /// invisível de controle (`Cf`, bidi overrides, Unicode Tags) ou mistura
+    /// intra-token de scripts confusáveis (ex.: Latim + Cirílico/Grego).
+    SuspiciousUnicodeObfuscation {
+        codepoint: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
