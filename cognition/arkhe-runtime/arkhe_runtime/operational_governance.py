@@ -5035,10 +5035,11 @@ class OperationalActionRequest:
     domain_scores: Mapping[str, float] | None = None
     shifted_domain_scores: Mapping[str, float] | None = None
     autonomy_stage: AutonomyStage | str | None = None
-    current_autonomy_stage: AutonomyStage | str | None = None
     requested_c2_level: int = 0
     transition_gate_preconditions: TransitionGatePreconditions | None = None
     non_shadow_authority_token: bool = False
+    human_escalation_budget: Any | None = None
+    escalation_now_unix_ms: int | None = None
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
