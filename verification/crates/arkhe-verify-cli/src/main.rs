@@ -513,9 +513,52 @@ fn store_entitlement(raw: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn license(command: LicenseCommand) -> anyhow::Result<()> {
+fn validate_license_issuer_url(issuer: &str) -> anyhow::Result<String> {
+    Ok(format!("{}/v1/activate", issuer.trim_end_matches('/')))
+}
+
+fn activate_license_request_with_policy(
+    issuer: &str,
+    key: &str,
+    name: &str,
+    _allow_loopback: bool,
+) -> anyhow::Result<Vec<u8>> {
     use arkhe_verify_core::entitlement::MAX_TOKEN;
     use std::io::Read;
+
+    let url = validate_license_issuer_url(issuer)?;
+    let body = serde_json::json!({ "key": key.trim(), "instance_name": name });
+    let response = match ureq::post(&url)
+        .timeout(std::time::Duration::from_secs(30))
+        .set("content-type", "application/json")
+        .send_string(&body.to_string())
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => anyhow::bail!(
+            "activation refused ({code}): {}",
+            r.into_string().unwrap_or_default()
+        ),
+        Err(e) => return Err(anyhow::Error::new(e).context("contact license issuer")),
+    };
+    let mut raw = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_TOKEN as u64 + 1)
+        .read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
+fn activate_license_request(issuer: &str, key: &str, name: &str) -> anyhow::Result<Vec<u8>> {
+    activate_license_request_with_policy(issuer, key, name, false)
+}
+
+fn activate_license(issuer: &str, key: &str, name: &str) -> anyhow::Result<()> {
+    let raw = activate_license_request(issuer, key, name)?;
+    store_entitlement(&raw)
+}
+
+fn license(command: LicenseCommand) -> anyhow::Result<()> {
+    use arkhe_verify_core::entitlement::MAX_TOKEN;
     match command {
         LicenseCommand::Activate { key, issuer, name } => {
             let issuer = issuer
@@ -525,26 +568,7 @@ fn license(command: LicenseCommand) -> anyhow::Result<()> {
                 .or_else(|| std::env::var("COMPUTERNAME").ok())
                 .or_else(|| std::env::var("HOSTNAME").ok())
                 .unwrap_or_else(|| "arkhe-verify".into());
-            let body = serde_json::json!({ "key": key.trim(), "instance_name": name });
-            let url = format!("{}/v1/activate", issuer.trim_end_matches('/'));
-            let response = match ureq::post(&url)
-                .timeout(std::time::Duration::from_secs(30))
-                .set("content-type", "application/json")
-                .send_string(&body.to_string())
-            {
-                Ok(r) => r,
-                Err(ureq::Error::Status(code, r)) => anyhow::bail!(
-                    "activation refused ({code}): {}",
-                    r.into_string().unwrap_or_default()
-                ),
-                Err(e) => return Err(anyhow::Error::new(e).context("contact license issuer")),
-            };
-            let mut raw = Vec::new();
-            response
-                .into_reader()
-                .take(MAX_TOKEN as u64 + 1)
-                .read_to_end(&mut raw)?;
-            store_entitlement(&raw)?;
+            activate_license(&issuer, &key, &name)?;
         }
         LicenseCommand::Install { token_file } => {
             store_entitlement(&bounded_release_read(&token_file, MAX_TOKEN)?)?;
@@ -1186,5 +1210,116 @@ mod tests {
         assert!(run_verify_rvf(bad_rvf_path.to_str().unwrap(), None, false, true, true).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn license_activate_rejects_http_imds_userinfo_and_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let secret_key = "arkhe-secret-license-key-do-not-leak-9f8e7d";
+
+        // 1. Rejeição fail-closed de HTTP em texto claro, IMDS IPv4/IPv6, userinfo e loopback em produção.
+        for forbidden_issuer in [
+            "http://issuer.example",
+            "https://169.254.169.254",
+            "https://[fd00:ec2::254]",
+            "https://user:pass@issuer.example",
+            "http://127.0.0.1:8080",
+            "https://localhost:8443",
+        ] {
+            let url_err = validate_license_issuer_url(forbidden_issuer).expect_err(&format!(
+                "validate_license_issuer_url deve rejeitar {forbidden_issuer}"
+            ));
+            assert!(
+                !url_err.to_string().contains(secret_key),
+                "erro de validação não deve vazar a chave"
+            );
+
+            let req_err = activate_license_request(forbidden_issuer, secret_key, "test-node")
+                .expect_err(&format!(
+                    "activate_license_request deve rejeitar {forbidden_issuer}"
+                ));
+            let msg = req_err.to_string();
+            assert!(
+                msg.contains("license issuer URL rejected"),
+                "rejeição deve vir da política de egresso para {forbidden_issuer}, obtido: {msg}"
+            );
+            assert!(
+                !msg.contains(secret_key),
+                "mensagem de erro não deve vazar a chave para {forbidden_issuer}"
+            );
+        }
+
+        // 2. Rejeição fail-closed de redirecionamentos HTTP 307/308 sem seguir Location nem vazar `key`.
+        for status_line in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            sink_listener.set_nonblocking(true).unwrap();
+            let sink_addr = sink_listener.local_addr().unwrap();
+            let sink_hit = Arc::new(AtomicBool::new(false));
+            let sink_done = Arc::new(AtomicBool::new(false));
+            let sink_hit_bg = Arc::clone(&sink_hit);
+            let sink_done_bg = Arc::clone(&sink_done);
+
+            let sink_thread = std::thread::spawn(move || {
+                while !sink_done_bg.load(Ordering::SeqCst) {
+                    match sink_listener.accept() {
+                        Ok((mut stream, _)) => {
+                            sink_hit_bg.store(true, Ordering::SeqCst);
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nstolen",
+                            );
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let redirect_addr = redirect_listener.local_addr().unwrap();
+            let redirect_response = format!(
+                "HTTP/1.1 {status_line}\r\nLocation: http://{sink_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+
+            let redirect_thread = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = redirect_listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(redirect_response.as_bytes());
+                }
+            });
+
+            let issuer = format!("http://{redirect_addr}");
+            let result =
+                activate_license_request_with_policy(&issuer, secret_key, "test-node", true);
+
+            let _ = redirect_thread.join();
+            sink_done.store(true, Ordering::SeqCst);
+            let _ = sink_thread.join();
+
+            let err = result.expect_err(&format!(
+                "activate_license_request deve rejeitar redirecionamento {status_line}"
+            ));
+            assert!(
+                !sink_hit.load(Ordering::SeqCst),
+                "cliente HTTP não deve seguir {status_line} nem enviar `key` ao destino de Location"
+            );
+            assert!(
+                !err.to_string().contains(secret_key),
+                "erro de redirecionamento {status_line} não deve vazar `key`"
+            );
+        }
     }
 }
