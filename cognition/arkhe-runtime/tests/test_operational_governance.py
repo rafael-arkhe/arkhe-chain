@@ -11236,3 +11236,415 @@ def test_prepare_action_post_promotion_requires_valid_authority_token_fail_close
         assert decision.approved is True
         assert decision.autonomy_transition_decision is not None
         assert decision.autonomy_transition_decision.target_stage is stage
+
+
+def test_authorize_stage_promotion_post_promotion_enforces_agi_to_asi_gate_and_hitl() -> None:
+    """Teste consumidor fail-closed: após promoção para ASI-1/ASI-2/ASI-3, authorize_stage_promotion() sem campos de autonomia exige gate AGI->ASI, AuthorityToken e HITL."""
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, prereg_pub, l8_pub])
+
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-post-promo-stage-auth-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_l8_promotion"),
+        allowed_actions=("promote_stage_l7", "promote_stage_l8"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=7200,
+    )
+    manifest = _make_manifest(experiment_id="exp-post-promo-authorize-stage-fail-closed")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promo_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+    base_preconditions = _make_full_agi_preconditions()
+    asi3_rsi_evidence = _make_valid_asi3_supervised_rsi_evidence()
+    asi3_preconditions = replace(
+        base_preconditions,
+        asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        ),
+    )
+
+    promo_cap_token_l7 = issue_capability_token(
+        token_id="cap-tok-post-promo-auth-l7",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-post-promo-auth",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 3600,
+        nonce="nonce-post-promo-auth-l7",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=promo_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=asi3_preconditions.go_no_go_snapshot,
+    )
+    promo_cap_token_l8 = issue_capability_token(
+        token_id="cap-tok-post-promo-auth-l8",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-post-promo-auth",
+        allowed_scopes=("asi_l8_promotion",),
+        allowed_actions=("promote_stage_l8",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 3600,
+        nonce="nonce-post-promo-auth-l8",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L8",
+        promotion_gate=promo_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=asi3_preconditions.go_no_go_snapshot,
+    )
+    healthy_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+        )
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+
+    stage_specs = (
+        (AutonomyStage.ASI_1, 1, base_preconditions, None),
+        (AutonomyStage.ASI_2, 2, base_preconditions, None),
+        (AutonomyStage.ASI_3, 3, asi3_preconditions, asi3_rsi_evidence),
+    )
+
+    for stage, c2_level, preconditions, rsi_ev in stage_specs:
+        stage_token = controller.issue_authority_token(
+            token_id=f"auth-post-promo-stage-{stage.value.lower()}",
+            subject_did="did:arkhe:ops-executor-post-promo-auth",
+            capability_scope=f"{stage.value.lower()}.promote",
+            epoch_id=root_policy.kill_switch_epoch,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=stage,
+            requested_c2_level=c2_level,
+            transition_gate_preconditions=preconditions,
+            asi3_supervised_rsi_evidence=rsi_ev,
+            human_escalation_budget=healthy_tracker if stage.level >= 2 else None,
+            escalation_now_unix_ms=NOW * 1000 if stage.level >= 2 else None,
+        )
+        controller.authorize_stage_promotion(
+            target_stage=stage,
+            promotion_gate=promo_gate,
+            manifest=manifest,
+            capability_token=promo_cap_token_l7,
+            now=NOW,
+            requested_c2_level=c2_level,
+            transition_gate_preconditions=preconditions,
+            non_shadow_authority_token=stage_token,
+            authority_key_registry=l8_registry,
+            asi3_supervised_rsi_evidence=rsi_ev,
+            human_escalation_budget=healthy_tracker if stage.level >= 2 else None,
+            escalation_now_unix_ms=NOW * 1000 if stage.level >= 2 else None,
+        )
+        assert controller.autonomy_stage is stage
+
+        # 1. Chamar authorize_stage_promotion(target_stage="L8") omitindo campos de autonomia deve bloquear fail-closed.
+        with pytest.raises((AgiToAsiTransitionError, AuthorityTokenError)):
+            controller.authorize_stage_promotion(
+                target_stage="L8",
+                promotion_gate=promo_gate,
+                manifest=manifest,
+                capability_token=promo_cap_token_l8,
+                now=NOW + 1,
+            )
+        assert controller.autonomy_stage is stage
+
+        # 2. Tentar downgrade implícito passando autonomy_stage=ASI_0 também deve bloquear fail-closed.
+        with pytest.raises((AgiToAsiTransitionError, AuthorityTokenError)):
+            controller.authorize_stage_promotion(
+                target_stage="L8",
+                promotion_gate=promo_gate,
+                manifest=manifest,
+                capability_token=promo_cap_token_l8,
+                now=NOW + 1,
+                autonomy_stage=AutonomyStage.ASI_0,
+            )
+        assert controller.autonomy_stage is stage
+
+        # 3. Em ASI-2/ASI-3, omitir HumanEscalationBudget com token e pré-condições válidos deve bloquear em HOLD.
+        if stage.level >= AutonomyStage.ASI_2.level:
+            with pytest.raises(AgiToAsiTransitionError, match="HOLD") as exc_no_budget:
+                controller.authorize_stage_promotion(
+                    target_stage="L8",
+                    promotion_gate=promo_gate,
+                    manifest=manifest,
+                    capability_token=promo_cap_token_l8,
+                    now=NOW + 1,
+                    transition_gate_preconditions=preconditions,
+                    non_shadow_authority_token=stage_token,
+                    authority_key_registry=l8_registry,
+                    human_escalation_budget=None,
+                    asi3_supervised_rsi_evidence=rsi_ev,
+                )
+            assert exc_no_budget.value.reason == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+            assert controller.autonomy_stage is stage
+
+        # 4. Caminho positivo: fornecendo pré-condições, AuthorityToken ativo e HITL (quando ASI-2/ASI-3), autoriza.
+        verified_gate = controller.authorize_stage_promotion(
+            target_stage="L8",
+            promotion_gate=promo_gate,
+            manifest=manifest,
+            capability_token=promo_cap_token_l8,
+            now=NOW + 1,
+            transition_gate_preconditions=preconditions,
+            non_shadow_authority_token=stage_token,
+            authority_key_registry=l8_registry,
+            human_escalation_budget=healthy_tracker if stage.level >= 2 else None,
+            escalation_now_unix_ms=(NOW + 1) * 1000 if stage.level >= 2 else None,
+            asi3_supervised_rsi_evidence=rsi_ev,
+        )
+        assert verified_gate is promo_gate
+        assert controller.autonomy_stage is stage
+
+
+def test_issue_authority_token_rejects_stepwise_stage_jump_from_asi0_to_asi3() -> None:
+    """Teste consumidor fail-closed: issue_authority_token() rejeita saltos de estágio (ASI-0 -> ASI-2/ASI-3 e ASI-1 -> ASI-3) exigindo progressão monotônica de 1 degrau."""
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, prereg_pub, l8_pub])
+
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-issue-stepwise-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=7200,
+    )
+    manifest = _make_manifest(experiment_id="exp-issue-authority-token-stepwise")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promo_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+    base_preconditions = _make_full_agi_preconditions()
+    asi3_rsi_evidence = _make_valid_asi3_supervised_rsi_evidence()
+    asi3_preconditions = replace(
+        base_preconditions,
+        asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        ),
+    )
+    promo_cap_token = issue_capability_token(
+        token_id="cap-tok-issue-stepwise-l7",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-stepwise",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 3600,
+        nonce="nonce-issue-stepwise-l7",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=promo_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=asi3_preconditions.go_no_go_snapshot,
+    )
+    healthy_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+        )
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+    # 1. Em ASI-0, tentar emitir AuthorityToken diretamente para ASI-3 ou ASI-2 deve falhar fechado.
+    with pytest.raises(AgiToAsiTransitionError) as exc_asi0_to_asi3:
+        controller.issue_authority_token(
+            token_id="auth-jump-asi0-to-asi3",
+            subject_did="did:arkhe:ops-executor-stepwise",
+            capability_scope="asi3.supervised_rsi",
+            epoch_id=root_policy.kill_switch_epoch,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_3,
+            requested_c2_level=3,
+            transition_gate_preconditions=asi3_preconditions,
+            asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+            human_escalation_budget=healthy_tracker,
+            escalation_now_unix_ms=NOW * 1000,
+        )
+    assert exc_asi0_to_asi3.value.reason == "autonomy_stage_jump_forbidden"
+    assert "auth-jump-asi0-to-asi3" not in controller._active_authority_token_ids
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_asi0_to_asi2:
+        controller.issue_authority_token(
+            token_id="auth-jump-asi0-to-asi2",
+            subject_did="did:arkhe:ops-executor-stepwise",
+            capability_scope="asi2.federated",
+            epoch_id=root_policy.kill_switch_epoch,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            transition_gate_preconditions=base_preconditions,
+            human_escalation_budget=healthy_tracker,
+            escalation_now_unix_ms=NOW * 1000,
+        )
+    assert exc_asi0_to_asi2.value.reason == "autonomy_stage_jump_forbidden"
+    assert "auth-jump-asi0-to-asi2" not in controller._active_authority_token_ids
+
+    # 2. Progressão válida de 1 degrau: ASI-0 -> ASI-1.
+    tok_asi1 = controller.issue_authority_token(
+        token_id="auth-step-asi1",
+        subject_did="did:arkhe:ops-executor-stepwise",
+        capability_scope="asi1.actuate",
+        epoch_id=root_policy.kill_switch_epoch,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=120.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=base_preconditions,
+    )
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_1,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=promo_cap_token,
+        now=NOW,
+        requested_c2_level=1,
+        transition_gate_preconditions=base_preconditions,
+        non_shadow_authority_token=tok_asi1,
+        authority_key_registry=l8_registry,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    # 3. Em ASI-1, saltar diretamente para ASI-3 ainda deve falhar fechado.
+    with pytest.raises(AgiToAsiTransitionError) as exc_asi1_to_asi3:
+        controller.issue_authority_token(
+            token_id="auth-jump-asi1-to-asi3",
+            subject_did="did:arkhe:ops-executor-stepwise",
+            capability_scope="asi3.supervised_rsi",
+            epoch_id=root_policy.kill_switch_epoch,
+            issued_at_unix_secs=float(NOW + 1),
+            ttl_secs=120.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_3,
+            requested_c2_level=3,
+            transition_gate_preconditions=asi3_preconditions,
+            asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+            human_escalation_budget=healthy_tracker,
+            escalation_now_unix_ms=(NOW + 1) * 1000,
+        )
+    assert exc_asi1_to_asi3.value.reason == "autonomy_stage_jump_forbidden"
+    assert "auth-jump-asi1-to-asi3" not in controller._active_authority_token_ids
+
+    # 4. Progressão stepwise completa: ASI-1 -> ASI-2 -> ASI-3 é autorizada.
+    tok_asi2 = controller.issue_authority_token(
+        token_id="auth-step-asi2",
+        subject_did="did:arkhe:ops-executor-stepwise",
+        capability_scope="asi2.federated",
+        epoch_id=root_policy.kill_switch_epoch,
+        issued_at_unix_secs=float(NOW + 1),
+        ttl_secs=120.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=base_preconditions,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=(NOW + 1) * 1000,
+    )
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_2,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=promo_cap_token,
+        now=NOW + 1,
+        requested_c2_level=2,
+        transition_gate_preconditions=base_preconditions,
+        non_shadow_authority_token=tok_asi2,
+        authority_key_registry=l8_registry,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=(NOW + 1) * 1000,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_2
+
+    tok_asi3 = controller.issue_authority_token(
+        token_id="auth-step-asi3",
+        subject_did="did:arkhe:ops-executor-stepwise",
+        capability_scope="asi3.supervised_rsi",
+        epoch_id=root_policy.kill_switch_epoch,
+        issued_at_unix_secs=float(NOW + 2),
+        ttl_secs=120.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_3,
+        requested_c2_level=3,
+        transition_gate_preconditions=asi3_preconditions,
+        asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=(NOW + 2) * 1000,
+    )
+    assert tok_asi3.autonomy_stage == "ASI-3"
+    assert tok_asi3.token_id in controller._active_authority_token_ids

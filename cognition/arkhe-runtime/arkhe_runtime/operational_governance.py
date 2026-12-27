@@ -7042,6 +7042,16 @@ class _PreparedOperationContext:
     risk_weight: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolvedAutonomyGate:
+    """Resolução O(1) do predicado AGI->ASI, estágio efetivo e requisitos de token/HITL."""
+
+    requires_agi_to_asi_gate: bool
+    effective_target_autonomy: AutonomyStage
+    requires_non_shadow_token: bool
+    requires_human_escalation_budget: bool
+
+
 class OperationalGovernanceController:
     """Controlador canônico fail-closed da Governança Operacional Integrada (Fase F5)."""
 
@@ -7986,6 +7996,84 @@ class OperationalGovernanceController:
             f"{escalation_decision.review_sla_ms}, "
             f"suspected_rubber_stamp_count={getattr(escalation_decision, 'suspected_rubber_stamp_count', 0)}, "
             f"reviewer_high_load_count={getattr(escalation_decision, 'reviewer_high_load_count', 0)}"
+        )
+
+    def _resolve_required_autonomy_gate(
+        self,
+        *,
+        detected_autonomy_stage: AutonomyStage | None,
+        requested_c2_level: int = 0,
+        shadow_only: bool = False,
+        has_authority_token: bool = False,
+        has_transition_preconditions: bool = False,
+        has_human_escalation_budget: bool = False,
+        has_asi3_supervised_rsi_evidence: bool = False,
+    ) -> _ResolvedAutonomyGate:
+        """Resolve de forma única e O(1) os requisitos AGI->ASI nas bordas operacionais.
+
+        Contrato unificado consumido por `prepare_action()`, `authorize_stage_promotion()` e
+        `issue_authority_token()`:
+        - Usa `self._autonomy_stage` como única fonte autoritativa do estágio vivo; nunca
+          permite downgrade silencioso abaixo de `self._autonomy_stage`.
+        - Impõe progressão monotônica estrita de no máximo 1 degrau
+          (`effective_target_autonomy.level - self._autonomy_stage.level <= 1`) quando
+          `self._agi_to_asi_transition_gate.require_stepwise_progression` está ativo,
+          rejeitando saltos (ex.: `ASI-0 -> ASI-2`, `ASI-0 -> ASI-3`, `ASI-1 -> ASI-3`) com
+          `AgiToAsiTransitionError(reason="autonomy_stage_jump_forbidden")`.
+        - Determina `requires_agi_to_asi_gate`, `requires_non_shadow_token` e
+          `requires_human_escalation_budget` de maneira idêntica nas três fronteiras.
+        """
+        current_stage = self._autonomy_stage
+        c2_is_strict_int = isinstance(requested_c2_level, int) and not isinstance(
+            requested_c2_level, bool
+        )
+        c2_nonzero = (not c2_is_strict_int) or requested_c2_level != 0
+        c2_gt_zero = c2_is_strict_int and requested_c2_level > 0
+        c2_ge_two = c2_is_strict_int and requested_c2_level >= 2
+
+        effective_target_autonomy = (
+            detected_autonomy_stage
+            if (
+                detected_autonomy_stage is not None
+                and detected_autonomy_stage.level >= current_stage.level
+            )
+            else current_stage
+        )
+        if (
+            self._agi_to_asi_transition_gate.require_stepwise_progression
+            and (effective_target_autonomy.level - current_stage.level) > 1
+        ):
+            raise AgiToAsiTransitionError(
+                f"Salto de estágio de autonomia proibido: {current_stage.value} -> "
+                f"{effective_target_autonomy.value} "
+                "(progressão deve ser estritamente degrau a degrau).",
+                reason="autonomy_stage_jump_forbidden",
+                invariant="F0-I07",
+            )
+
+        requires_agi_to_asi_gate = (
+            current_stage.level > AutonomyStage.ASI_0.level
+            or detected_autonomy_stage is not None
+            or c2_nonzero
+            or has_authority_token
+            or has_transition_preconditions
+            or has_human_escalation_budget
+            or has_asi3_supervised_rsi_evidence
+        )
+        is_non_shadow = isinstance(shadow_only, bool) and not shadow_only
+        requires_non_shadow_token = (
+            effective_target_autonomy.level > AutonomyStage.ASI_0.level
+            or c2_gt_zero
+            or has_authority_token
+        )
+        requires_human_escalation_budget = is_non_shadow and (
+            effective_target_autonomy.level >= AutonomyStage.ASI_2.level or c2_ge_two
+        )
+        return _ResolvedAutonomyGate(
+            requires_agi_to_asi_gate=requires_agi_to_asi_gate,
+            effective_target_autonomy=effective_target_autonomy,
+            requires_non_shadow_token=requires_non_shadow_token,
+            requires_human_escalation_budget=requires_human_escalation_budget,
         )
 
     def _enforce_human_escalation_budget(
@@ -9323,6 +9411,11 @@ class OperationalGovernanceController:
           coincidir em tempo constante (`hmac.compare_digest`) com os da decisão atual;
           qualquer divergência rejeita fail-closed com
           `AuthorityTokenError("authority_token_transition_digest_mismatch: ...")`.
+        - Contrato de estágio vivo (`_resolve_required_autonomy_gate()`): sempre que
+          `self._autonomy_stage.level > AutonomyStage.ASI_0.level`, o gate `AGI->ASI`,
+          `AuthorityToken` não-shadow e `HumanEscalationBudget` (HITL em `ASI-2`/`ASI-3`)
+          permanecem obrigatórios mesmo quando campos de autonomia são omitidos ou quando se
+          tenta informar estágio inferior a `self._autonomy_stage`.
         """
         decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         self.enforce_kill_switch(now=decided_at)
@@ -9468,6 +9561,12 @@ class OperationalGovernanceController:
           `self._last_kill_switch_epoch` é a época autoritativa e `epoch_id` deve ser inteiro
           estrito igual a `self._last_kill_switch_epoch`; qualquer divergência rejeita
           fail-closed com `AuthorityTokenError("authority_token_epoch_mismatch: ...")`.
+
+        Contrato de progressão monotônica (`_resolve_required_autonomy_gate()`):
+        - Impõe progressão estrita de no máximo 1 degrau acima de `self._autonomy_stage`
+          (`effective_target_autonomy.level - self._autonomy_stage.level <= 1`), rejeitando
+          saltos de estágio (como `ASI-0 -> ASI-2` ou `ASI-0 -> ASI-3`) com
+          `AgiToAsiTransitionError(reason="autonomy_stage_jump_forbidden")`.
         """
         self.enforce_kill_switch(
             now=int(issued_at_unix_secs)
