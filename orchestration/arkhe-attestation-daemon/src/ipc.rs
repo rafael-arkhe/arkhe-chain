@@ -20,7 +20,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
     task::JoinSet,
@@ -1036,6 +1036,43 @@ fn validate_policy_version_digest(
     Ok(active_digest)
 }
 
+/// Resultado da leitura limitada de uma linha IPC delimitada por `\n`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    /// Fluxo encerrado sem bytes recebidos (EOF imediato).
+    Eof,
+    /// Fluxo excedeu `max_bytes` (ou atingiu `max_bytes + 1` bytes sem `\n`).
+    TooLarge,
+    /// Linha UTF-8 válida dentro do limite `max_bytes`.
+    Line(String),
+}
+
+/// Lê uma única linha IPC delimitada por `\n` limitando estritamente a leitura a `max_bytes + 1`
+/// bytes via [`AsyncReadExt::take`] para impedir esgotamento de memória ou bloqueio indefinido
+/// quando o par envia um fluxo sem `\n`.
+pub(crate) async fn read_bounded_ipc_line<R: AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut limited = BufReader::new(reader.take(limit));
+    let mut buf = Vec::new();
+    limited.read_until(b'\n', &mut buf).await?;
+    if buf.is_empty() {
+        return Ok(BoundedLine::Eof);
+    }
+    if buf.len() > max_bytes {
+        return Ok(BoundedLine::TooLarge);
+    }
+    let line = String::from_utf8(buf).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("FAIL_CLOSED: linha IPC contém UTF-8 inválido: {err}"),
+        )
+    })?;
+    Ok(BoundedLine::Line(line))
+}
+
 async fn handle_connection(
     stream: UnixStream,
     service: Arc<IsolatedAttestationService>,
@@ -1336,5 +1373,36 @@ mod tests {
         let _ = tx.send(());
         server.await.unwrap().unwrap();
         assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_ipc_line_enforces_eof_limit_and_utf8() {
+        assert_eq!(
+            read_bounded_ipc_line(&b""[..], 16).await.unwrap(),
+            BoundedLine::Eof
+        );
+        assert_eq!(
+            read_bounded_ipc_line(&b"{\"ok\":true}\n"[..], 16)
+                .await
+                .unwrap(),
+            BoundedLine::Line("{\"ok\":true}\n".to_string())
+        );
+        assert_eq!(
+            read_bounded_ipc_line(&b"0123456789abcdef"[..], 16)
+                .await
+                .unwrap(),
+            BoundedLine::Line("0123456789abcdef".to_string())
+        );
+        assert_eq!(
+            read_bounded_ipc_line(&b"0123456789abcdefg"[..], 16)
+                .await
+                .unwrap(),
+            BoundedLine::TooLarge
+        );
+
+        let invalid_utf8 = read_bounded_ipc_line(&[0xffu8, 0xfe, b'\n'][..], 16)
+            .await
+            .unwrap_err();
+        assert_eq!(invalid_utf8.kind(), std::io::ErrorKind::InvalidData);
     }
 }
