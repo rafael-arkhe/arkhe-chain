@@ -41,6 +41,8 @@ def build():
         tree.append(leaf)
     root = tree.root_hex()
     ident = A.canonical_identity(nodes)
+    pub_key, sec_key = A.generate_ed25519_keypair()
+    signed_att = A.sign_progress_attestation(nodes, ident, root, sec_key, pub_key)
     ovb = {
         "bundle_version": A.BUNDLE_VERSION,
         "subject": "aluno:simulado:seed99",
@@ -49,26 +51,29 @@ def build():
         "mmr_root": root,
         "agent_identity": ident,
         "trust_root_id": "rekor:dryrun:" + A.h(root),
-        "signatures": [A.h(f"selfsig|{ident}")],
+        "signatures": [signed_att.signature.hex()],
+        "signed_attestation": signed_att.to_dict(),
         "calibration_summary": A.calibration(attempts),
         "wormgraph_nodes": nodes,
         "attempts": attempts,
     }
-    return ovb, leaves
+    return ovb, leaves, pub_key.hex()
 
 
 def main():
-    ovb, leaves = build()
+    ovb, leaves, trusted_pub = build()
     root_hex = ovb["mmr_root"]
 
     print("baseline")
-    r = A.verify(ovb)
+    r = A.verify(ovb, trusted_keys=[trusted_pub])
     check("bundle intacto verifica", r["ok"], f"{r['nodes_verified']} tentativas")
     check("identidade confere", r["identity_ok"])
     check("mmr_root confere", r["mmr_root_ok"])
     check("node_id recomputa", r["node_ids_recomputed_ok"])
     check("cadeia de pais intacta", r["parent_chain_ok"])
     check("compromissos de resposta conferem", r["answer_commitments_ok"])
+    check("calibracao recomputada confere", r["calibration_ok"])
+    check("assinatura confiavel vinculada confere", r["signature_ok"])
     check(
         "calibracao foi medida, nao zerada",
         ovb["calibration_summary"]["samples"] > 0,
@@ -93,7 +98,7 @@ def main():
         nd["content"],
     )["node_id"]
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check(
         "  o compromisso denuncia",
@@ -108,7 +113,7 @@ def main():
             nd["verdict"] = "Allow"
             nd["reject_reason"] = None
             break
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  node_id nao recomputa", not r["node_ids_recomputed_ok"])
 
@@ -116,7 +121,7 @@ def main():
     t = copy.deepcopy(ovb)
     t["wormgraph_nodes"] = [nd for nd in t["wormgraph_nodes"] if nd["verdict"] == "Allow"]
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  cadeia de pais quebra", not r["parent_chain_ok"])
 
@@ -125,20 +130,20 @@ def main():
     n = t["wormgraph_nodes"]
     n[2], n[9] = n[9], n[2]
     t["agent_identity"] = A.canonical_identity(n)
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
 
     print("\nviolacao 5: forjar o trust_root como a chave do criador")
     t = copy.deepcopy(ovb)
     t["trust_root_id"] = A.CREATOR_KEY_ID
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA (INV-CONSCIOUSNESS-04)", not r["ok"])
     check("  erro nomeia o invariante", any("CONSCIOUSNESS-04" in e for e in r.get("errors", [])))
 
     print("\nviolacao 6: mexer no array `attempts` sem tocar nos nos")
     t = copy.deepcopy(ovb)
     t["attempts"][3]["confianca"] = 0.5
-    r = A.verify(t)
+    r = A.verify(t, trusted_keys=[trusted_pub])
     check("verificacao FALHA", not r["ok"])
     check("  attempts deixa de bater com os nos", not r["attempts_match_nodes"])
 
@@ -227,22 +232,31 @@ def main():
             x["content"],
         )["node_id"]
         prev = x["node_id"]
-    for a in t["attempts"]:
+    for a, x in zip(t["attempts"], t["wormgraph_nodes"]):
         if a["k"] == target:
             a["resposta"] = c["resposta"]
             a["answer_commit"] = commit
             a["acertou"] = True
             a["verdict"] = "Allow"
             a["reject_reason"] = None
+        a["node_id"] = x["node_id"]
     new_tree = MmrV2()
     for x in t["wormgraph_nodes"]:
         new_tree.append(x["node_id"].encode("utf-8"))
     t["mmr_root"] = new_tree.root_hex()
     t["agent_identity"] = A.canonical_identity(t["wormgraph_nodes"])
     t["trust_root_id"] = "rekor:dryrun:" + A.h(t["mmr_root"])
+    t["calibration_summary"] = A.calibration(t["attempts"])
     t["signatures"] = [A.h(f"selfsig|{t['agent_identity']}")]
-    r = A.verify(t)
-    check("a forja completa PASSA offline", r["ok"], "esperado: DryRun nao tem ancora externa")
+    r_signed = A.verify(t, trusted_keys=[trusted_pub])
+    check("a forja completa FALHA com assinatura obrigatoria", not r_signed["ok"])
+    t["signed_attestation"] = None
+    r = A.verify(t, require_signature=False)
+    check(
+        "a forja completa PASSA offline sem assinatura",
+        r["ok"],
+        "esperado: DryRun sem assinatura nao tem ancora externa",
+    )
     check(
         "mas a identidade mudou, e e isso que denuncia",
         t["agent_identity"] != ovb["agent_identity"],
@@ -251,6 +265,11 @@ def main():
     print("     CONSISTENCIA INTERNA. Pra credencial valer pra terceiro, o")
     print("     agent_identity tem de ser publicado num log de transparencia")
     print("     no fim da sessao, por quem nao e o aluno.")
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAttestProgress)
+    unit_result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not unit_result.wasSuccessful():
+        _failed.append("TestAttestProgress")
 
     print()
     print(f"{len(_passed)} passaram, {len(_failed)} falharam")
@@ -264,18 +283,8 @@ class TestAttestProgress(unittest.TestCase):
 
     @staticmethod
     def _build_signed_ovb():
-        ovb, _leaves = build()
-        pub_key, sec_key = A.generate_ed25519_keypair()
-        signed_att = A.sign_progress_attestation(
-            ovb["wormgraph_nodes"],
-            ovb["agent_identity"],
-            ovb["mmr_root"],
-            sec_key,
-            pub_key,
-        )
-        ovb["signatures"] = [signed_att.signature.hex()]
-        ovb["signed_attestation"] = signed_att.to_dict()
-        return ovb, pub_key.hex()
+        ovb, _leaves, trusted_pub = build()
+        return ovb, trusted_pub
 
     def test_verify_rejects_forged_calibration_summary(self):
         ovb, trusted_pub = self._build_signed_ovb()
