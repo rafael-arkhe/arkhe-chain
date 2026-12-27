@@ -809,6 +809,7 @@ dependencies = [
  "arkhe-verify-core",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

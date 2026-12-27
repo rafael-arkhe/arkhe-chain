@@ -7,12 +7,15 @@
 //! - não libera efeitos (`GENOMIC_EVAL_RELEASES_EFFECT = false`);
 //! - não utiliza ponto flutuante bruto em vereditos ou recibos.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 
 use arkhe_core::canonical::encode_value;
 use arkhe_core::review::{ReviewDecision, ReviewReason, ReviewVerdict};
 use arkhe_core::Digest32;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 /// Constantes explícitas da fronteira selada do módulo `genomic_eval`.
 pub const GENOMIC_EVAL_HOLDS_KEYS: bool = false;
@@ -205,9 +208,139 @@ pub enum F01DuplicateKeyKind {
     NfcCollision,
 }
 
+struct StrictF01JsonKeyGuard<'a>(&'a mut Option<F01DuplicateKeyKind>);
+
+impl<'de> DeserializeSeed<'de> for StrictF01JsonKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictF01JsonKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("valor JSON F0.1 válido sem chaves duplicadas ou colisões NFC")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_byte_buf<E>(self, _v: Vec<u8>) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(StrictF01JsonKeyGuard(self.0))?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen_raw = HashSet::new();
+        let mut seen_nfc = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen_raw.insert(key.clone()) {
+                *self.0 = Some(F01DuplicateKeyKind::Exact);
+                return Err(de::Error::custom("chave JSON duplicada (violação F0.1)"));
+            }
+            let nfc_key: String = key.nfc().collect();
+            if !seen_nfc.insert(nfc_key) {
+                *self.0 = Some(F01DuplicateKeyKind::NfcCollision);
+                return Err(de::Error::custom(
+                    "colisão de chaves JSON após normalização Unicode NFC (violação F0.1)",
+                ));
+            }
+            map.next_value_seed(StrictF01JsonKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
 /// Valida um payload JSON em bytes sob a invariante estrita F0.1 (sem chaves duplicadas
 /// exatas ou colisões após normalização Unicode NFC em qualquer nível de aninhamento).
-pub fn scan_strict_f01_json_slice(_input: &[u8]) -> Result<(), &'static str> {
+pub fn scan_strict_f01_json_slice(input: &[u8]) -> Result<(), &'static str> {
+    let text = std::str::from_utf8(input)
+        .map_err(|_| "payload JSON de entrada não é UTF-8 válido (violação F0.1)")?;
+    let mut duplicate = None;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let scan = StrictF01JsonKeyGuard(&mut duplicate).deserialize(&mut deserializer);
+    if let Some(kind) = duplicate {
+        let reason = match kind {
+            F01DuplicateKeyKind::Exact => {
+                "chave JSON duplicada no payload de entrada (violação F0.1)"
+            }
+            F01DuplicateKeyKind::NfcCollision => {
+                "colisão de chaves JSON após normalização Unicode NFC no payload de entrada (violação F0.1)"
+            }
+        };
+        return Err(reason);
+    }
+    scan.map_err(|_| "JSON de entrada malformado na varredura estrita F0.1")?;
+    deserializer
+        .end()
+        .map_err(|_| "bytes excedentes após o valor JSON raiz (violação F0.1)")?;
     Ok(())
 }
 
@@ -247,6 +380,14 @@ pub fn evaluate_genomic_bridge_json_with_policy(
             GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
             GenomicEvalBridgeErrorCode::EmptyInput,
             "entrada stdin vazia",
+        );
+    }
+
+    if let Err(reason) = scan_strict_f01_json_slice(input) {
+        return GenomicEvalBridgeResponse::failure(
+            GENOMIC_EVAL_BRIDGE_EXIT_INVALID_INPUT,
+            GenomicEvalBridgeErrorCode::InvalidJson,
+            reason,
         );
     }
 
