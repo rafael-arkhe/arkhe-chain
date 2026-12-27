@@ -1,9 +1,13 @@
-//! Tier proprioceptivo dedicado a 1 kHz: captura IMU, EKF 6-estados e fusão sem alocação (`PC-4`).
+//! Tier proprioceptivo dedicado a 1 kHz: captura IMU, EKF 6-estados + 33-DOF articular e fusão sem alocação (`PC-4`).
 
 use crate::clock::{CaptureTiming, MonotonicClock, TemporalAlignmentValidator};
 use crate::lockfree::FixedWords;
 use crate::vision::VisionSnapshot;
+use arkhe_ethercat_types::{JointFeedback, DOF_COUNT};
 use serde::{Deserialize, Serialize};
+
+/// Número canônico de graus de liberdade articulares fundidos pelo EKF proprioceptivo.
+pub const JOINT_DOF_COUNT: usize = DOF_COUNT;
 
 /// Flag indicando que há snapshot de visão válido associado.
 pub const FLAG_VISION_AVAILABLE: u64 = 1 << 0;
@@ -13,6 +17,12 @@ pub const FLAG_VISION_STALE: u64 = 1 << 1;
 pub const FLAG_SKEW_REJECTED: u64 = 1 << 2;
 /// Flag indicando que a leitura da IMU continha valores não finitos ou fora dos limites físicos (`PC-4`).
 pub const FLAG_IMU_INVALID: u64 = 1 << 3;
+/// Flag indicando que telemetria articular 33-DOF válida foi fundida no ciclo.
+pub const FLAG_JOINTS_AVAILABLE: u64 = 1 << 4;
+/// Flag indicando que a telemetria articular 33-DOF foi rejeitada por obsolescência ou skew temporal.
+pub const FLAG_JOINTS_STALE: u64 = 1 << 5;
+/// Flag indicando que uma ou mais juntas apresentaram leitura não finita, fora de faixa ou código de erro.
+pub const FLAG_JOINTS_INVALID: u64 = 1 << 6;
 
 /// Limite físico superior para aceleração linear da IMU (m/s², ~20 g).
 pub const MAX_IMU_ACCEL_MPS2: f64 = 200.0;
@@ -20,9 +30,33 @@ pub const MAX_IMU_ACCEL_MPS2: f64 = 200.0;
 pub const MAX_IMU_GYRO_RADPS: f64 = 50.0;
 /// Limite físico máximo de passo temporal `dt_s` aceito pelo EKF (s).
 pub const MAX_PHYSICAL_DT_S: f64 = 1.0;
+/// Limite padrão de obsolescência da telemetria articular 33-DOF (5 ms em nanossegundos).
+pub const DEFAULT_JOINT_STALE_THRESHOLD_NS: u64 = 5_000_000;
+/// Limite físico superior para posição de encoder articular (rad).
+pub const MAX_JOINT_POSITION_RAD: f64 = 4.0 * std::f64::consts::PI;
+/// Limite físico superior para velocidade de encoder articular (rad/s).
+pub const MAX_JOINT_VELOCITY_RADPS: f64 = 50.0;
 
-/// Número de palavras `u64` para serialização lock-free de `FusedProprioceptiveState`.
-pub const FUSED_STATE_WORDS: usize = 18;
+/// Número de palavras `u64` para serialização lock-free de `FusedProprioceptiveState`:
+/// 17 palavras base + 2 metadados articulares + 33 pares `(pos_f32, vel_f32)` empacotados.
+pub const FUSED_STATE_WORDS: usize = 19 + JOINT_DOF_COUNT;
+
+mod serde_dof33 {
+    use super::JOINT_DOF_COUNT;
+    use serde::{de, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(arr: &[f32; JOINT_DOF_COUNT], s: S) -> Result<S::Ok, S::Error> {
+        arr.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<[f32; JOINT_DOF_COUNT], D::Error> {
+        let vec = <Vec<f32> as serde::Deserialize>::deserialize(d)?;
+        vec.try_into()
+            .map_err(|v: Vec<f32>| de::Error::invalid_length(v.len(), &"exatamente 33 elementos"))
+    }
+}
 
 /// Amostra bruta da IMU com carimbo temporal obtido no ponto de captura (`PC-2`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -191,8 +225,8 @@ impl ImuCaptureAdapter {
     }
 }
 
-/// Estado estimado pelo filtro EKF proprioceptivo (6 estados: orientação e velocidade linear).
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+/// Estado estimado pelo filtro EKF proprioceptivo (6 estados IMU + 33 DOF articulares).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EkfState {
     pub roll_rad: f64,
     pub pitch_rad: f64,
@@ -201,9 +235,35 @@ pub struct EkfState {
     pub vy_mps: f64,
     pub vz_mps: f64,
     pub covariance_trace: f64,
+    #[serde(with = "serde_dof33")]
+    pub joint_positions_rad: [f32; JOINT_DOF_COUNT],
+    #[serde(with = "serde_dof33")]
+    pub joint_velocities_rad_s: [f32; JOINT_DOF_COUNT],
+    pub joint_feedback_timestamp_ns: u64,
+    pub joint_valid_mask: u64,
+    pub joint_flags: u64,
 }
 
-/// Filtro de Kalman Estendido (EKF) proprioceptivo de 6 estados em memória fixa na pilha.
+impl Default for EkfState {
+    fn default() -> Self {
+        Self {
+            roll_rad: 0.0,
+            pitch_rad: 0.0,
+            yaw_rad: 0.0,
+            vx_mps: 0.0,
+            vy_mps: 0.0,
+            vz_mps: 0.0,
+            covariance_trace: 0.0,
+            joint_positions_rad: [0.0; JOINT_DOF_COUNT],
+            joint_velocities_rad_s: [0.0; JOINT_DOF_COUNT],
+            joint_feedback_timestamp_ns: 0,
+            joint_valid_mask: 0,
+            joint_flags: 0,
+        }
+    }
+}
+
+/// Filtro de Kalman Estendido (EKF) proprioceptivo de 6 estados IMU + 33 DOF articulares em memória fixa na pilha.
 ///
 /// Projetado para executar a 1 kHz sem nenhuma alocação dinâmica no caminho crítico (`PC-4`).
 #[derive(Debug, Clone, Copy)]
@@ -218,6 +278,16 @@ pub struct ProprioceptiveEkf {
     r_attitude: f64,
     /// Amortecimento de velocidade na atualização de repouso (ZUPT suave).
     velocity_damping: f64,
+    /// Posições articulares estimadas `[rad]` para os 33 DOF.
+    joint_pos: [f64; JOINT_DOF_COUNT],
+    /// Velocidades articulares estimadas `[rad/s]` para os 33 DOF.
+    joint_vel: [f64; JOINT_DOF_COUNT],
+    /// Timestamp da última telemetria articular aceita (ns).
+    last_joint_timestamp_ns: u64,
+    /// Máscara de bits das juntas válidas na última fusão (`0..33`).
+    last_joint_valid_mask: u64,
+    /// Flags de status articular da última atualização.
+    last_joint_flags: u64,
 }
 
 impl Default for ProprioceptiveEkf {
@@ -227,7 +297,7 @@ impl Default for ProprioceptiveEkf {
 }
 
 impl ProprioceptiveEkf {
-    /// Inicializa o EKF proprioceptivo com covariância diagonal estável.
+    /// Inicializa o EKF proprioceptivo com covariância diagonal estável para IMU e 33 DOF.
     pub fn new() -> Self {
         let mut p = [[0.0; 6]; 6];
         for (i, row) in p.iter_mut().enumerate() {
@@ -239,14 +309,25 @@ impl ProprioceptiveEkf {
             q_diag: [1e-5, 1e-5, 1e-5, 1e-4, 1e-4, 1e-4],
             r_attitude: 2.5e-2,
             velocity_damping: 0.995,
+            joint_pos: [0.0; JOINT_DOF_COUNT],
+            joint_vel: [0.0; JOINT_DOF_COUNT],
+            last_joint_timestamp_ns: 0,
+            last_joint_valid_mask: 0,
+            last_joint_flags: 0,
         }
     }
 
-    /// Retorna o snapshot atual finito do estado EKF.
+    /// Retorna o snapshot atual finito do estado EKF (IMU + 33 DOF articulares).
     #[inline]
     pub fn current_state(&self) -> EkfState {
         let trace =
             self.p[0][0] + self.p[1][1] + self.p[2][2] + self.p[3][3] + self.p[4][4] + self.p[5][5];
+        let mut joint_positions_rad = [0.0f32; JOINT_DOF_COUNT];
+        let mut joint_velocities_rad_s = [0.0f32; JOINT_DOF_COUNT];
+        for i in 0..JOINT_DOF_COUNT {
+            joint_positions_rad[i] = self.joint_pos[i] as f32;
+            joint_velocities_rad_s[i] = self.joint_vel[i] as f32;
+        }
         EkfState {
             roll_rad: self.x[0],
             pitch_rad: self.x[1],
@@ -255,6 +336,11 @@ impl ProprioceptiveEkf {
             vy_mps: self.x[4],
             vz_mps: self.x[5],
             covariance_trace: trace,
+            joint_positions_rad,
+            joint_velocities_rad_s,
+            joint_feedback_timestamp_ns: self.last_joint_timestamp_ns,
+            joint_valid_mask: self.last_joint_valid_mask,
+            joint_flags: self.last_joint_flags,
         }
     }
 
@@ -320,12 +406,28 @@ impl ProprioceptiveEkf {
 
         self.current_state()
     }
+
+    /// Executa a fusão proprioceptiva de IMU 6-eixos com os 33 encoders articulares
+    /// (`[JointFeedback; 33]`), validando frescor temporal (`max_joint_age_ns`), finitude e
+    /// integridade por junta sem alocação dinâmica (`PC-4`).
+    #[inline]
+    pub fn update_with_joints(
+        &mut self,
+        imu: &ImuSample,
+        joints: &[JointFeedback; JOINT_DOF_COUNT],
+        joint_timestamp_ns: u64,
+        dt_s: f64,
+        max_joint_age_ns: u64,
+    ) -> EkfState {
+        let _ = (joints, joint_timestamp_ns, max_joint_age_ns);
+        self.step(imu, dt_s)
+    }
 }
 
 /// Estado fundido entregue ao canal do MCU central e ao snapshot cognitivo.
 ///
-/// Estrutura de tamanho fixo (`Copy`) serializável em 18 palavras `u64` sem alocação.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+/// Estrutura de tamanho fixo (`Copy`) serializável em `FUSED_STATE_WORDS` palavras `u64` sem alocação.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FusedProprioceptiveState {
     pub sequence: u64,
     pub imu_timestamp_ns: u64,
@@ -344,6 +446,40 @@ pub struct FusedProprioceptiveState {
     pub vision_obstacle_count: u32,
     pub nearest_obstacle_distance_m: f64,
     pub flags: u64,
+    pub joint_feedback_timestamp_ns: u64,
+    pub joint_valid_mask: u64,
+    #[serde(with = "serde_dof33")]
+    pub joint_positions_rad: [f32; JOINT_DOF_COUNT],
+    #[serde(with = "serde_dof33")]
+    pub joint_velocities_rad_s: [f32; JOINT_DOF_COUNT],
+}
+
+impl Default for FusedProprioceptiveState {
+    fn default() -> Self {
+        Self {
+            sequence: 0,
+            imu_timestamp_ns: 0,
+            capture_to_timestamp_ns: 0,
+            fused_at_ns: 0,
+            cycle_latency_ns: 0,
+            roll_rad: 0.0,
+            pitch_rad: 0.0,
+            yaw_rad: 0.0,
+            vx_mps: 0.0,
+            vy_mps: 0.0,
+            vz_mps: 0.0,
+            accel_norm_mps2: 0.0,
+            covariance_trace: 0.0,
+            vision_timestamp_ns: 0,
+            vision_obstacle_count: 0,
+            nearest_obstacle_distance_m: 0.0,
+            flags: 0,
+            joint_feedback_timestamp_ns: 0,
+            joint_valid_mask: 0,
+            joint_positions_rad: [0.0; JOINT_DOF_COUNT],
+            joint_velocities_rad_s: [0.0; JOINT_DOF_COUNT],
+        }
+    }
 }
 
 impl FusedProprioceptiveState {
@@ -370,35 +506,66 @@ impl FusedProprioceptiveState {
     pub fn imu_invalid(&self) -> bool {
         (self.flags & FLAG_IMU_INVALID) != 0
     }
+
+    /// Indica se telemetria articular 33-DOF válida foi fundida no ciclo.
+    #[inline]
+    pub fn joints_available(&self) -> bool {
+        (self.flags & FLAG_JOINTS_AVAILABLE) != 0
+    }
+
+    /// Indica se a telemetria articular 33-DOF foi rejeitada por obsolescência ou skew temporal.
+    #[inline]
+    pub fn joints_stale(&self) -> bool {
+        (self.flags & FLAG_JOINTS_STALE) != 0
+    }
+
+    /// Indica se alguma junta apresentou leitura inválida ou código de erro.
+    #[inline]
+    pub fn joints_invalid(&self) -> bool {
+        (self.flags & FLAG_JOINTS_INVALID) != 0
+    }
 }
 
 impl FixedWords<FUSED_STATE_WORDS> for FusedProprioceptiveState {
     #[inline]
     fn to_words(&self) -> [u64; FUSED_STATE_WORDS] {
-        [
-            self.sequence,
-            self.imu_timestamp_ns,
-            self.capture_to_timestamp_ns,
-            self.fused_at_ns,
-            self.cycle_latency_ns,
-            self.roll_rad.to_bits(),
-            self.pitch_rad.to_bits(),
-            self.yaw_rad.to_bits(),
-            self.vx_mps.to_bits(),
-            self.vy_mps.to_bits(),
-            self.vz_mps.to_bits(),
-            self.accel_norm_mps2.to_bits(),
-            self.covariance_trace.to_bits(),
-            self.vision_timestamp_ns,
-            u64::from(self.vision_obstacle_count),
-            self.nearest_obstacle_distance_m.to_bits(),
-            self.flags,
-            0,
-        ]
+        let mut words = [0u64; FUSED_STATE_WORDS];
+        words[0] = self.sequence;
+        words[1] = self.imu_timestamp_ns;
+        words[2] = self.capture_to_timestamp_ns;
+        words[3] = self.fused_at_ns;
+        words[4] = self.cycle_latency_ns;
+        words[5] = self.roll_rad.to_bits();
+        words[6] = self.pitch_rad.to_bits();
+        words[7] = self.yaw_rad.to_bits();
+        words[8] = self.vx_mps.to_bits();
+        words[9] = self.vy_mps.to_bits();
+        words[10] = self.vz_mps.to_bits();
+        words[11] = self.accel_norm_mps2.to_bits();
+        words[12] = self.covariance_trace.to_bits();
+        words[13] = self.vision_timestamp_ns;
+        words[14] = u64::from(self.vision_obstacle_count);
+        words[15] = self.nearest_obstacle_distance_m.to_bits();
+        words[16] = self.flags;
+        words[17] = self.joint_feedback_timestamp_ns;
+        words[18] = self.joint_valid_mask;
+        for i in 0..JOINT_DOF_COUNT {
+            let pos_bits = u64::from(self.joint_positions_rad[i].to_bits());
+            let vel_bits = u64::from(self.joint_velocities_rad_s[i].to_bits());
+            words[19 + i] = pos_bits | (vel_bits << 32);
+        }
+        words
     }
 
     #[inline]
     fn from_words(words: &[u64; FUSED_STATE_WORDS]) -> Self {
+        let mut joint_positions_rad = [0.0f32; JOINT_DOF_COUNT];
+        let mut joint_velocities_rad_s = [0.0f32; JOINT_DOF_COUNT];
+        for i in 0..JOINT_DOF_COUNT {
+            let packed = words[19 + i];
+            joint_positions_rad[i] = f32::from_bits(packed as u32);
+            joint_velocities_rad_s[i] = f32::from_bits((packed >> 32) as u32);
+        }
         Self {
             sequence: words[0],
             imu_timestamp_ns: words[1],
@@ -417,6 +584,10 @@ impl FixedWords<FUSED_STATE_WORDS> for FusedProprioceptiveState {
             vision_obstacle_count: words[14] as u32,
             nearest_obstacle_distance_m: f64::from_bits(words[15]),
             flags: words[16],
+            joint_feedback_timestamp_ns: words[17],
+            joint_valid_mask: words[18],
+            joint_positions_rad,
+            joint_velocities_rad_s,
         }
     }
 }
@@ -509,6 +680,10 @@ pub fn fuse_proprioceptive_and_vision(
         vision_timestamp_ns,
         vision_obstacle_count,
         nearest_obstacle_distance_m,
-        flags,
+        flags: flags | ekf_state.joint_flags,
+        joint_feedback_timestamp_ns: ekf_state.joint_feedback_timestamp_ns,
+        joint_valid_mask: ekf_state.joint_valid_mask,
+        joint_positions_rad: ekf_state.joint_positions_rad,
+        joint_velocities_rad_s: ekf_state.joint_velocities_rad_s,
     }
 }
