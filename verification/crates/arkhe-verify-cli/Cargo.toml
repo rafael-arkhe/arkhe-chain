@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-arkhe-core = { path = "../../../kernel/arkhe-core", features = ["egress"] }
+arkhe-core = { path = "../../../kernel/arkhe-core", features = ["egress-ureq"] }
 arkhe-governance = { path = "../../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../arkhe-verify-core" }
 clap.workspace = true
@@ -18,4 +18,4 @@ ed25519-dalek.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-ureq = "2.12"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
