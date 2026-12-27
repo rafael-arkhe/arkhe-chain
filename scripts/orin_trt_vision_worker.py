@@ -18,6 +18,7 @@ import math
 import mmap
 import os
 import re
+import stat
 import struct
 import sys
 import time
@@ -181,44 +182,106 @@ def unpack_shm_header(
     offset: int = 0,
 ) -> dict[str, Any]:
     """Lê e valida o cabeçalho binário fixo `ARKV` (64 bytes) sem depender de `numpy`."""
-    (
-        magic,
-        version,
-        slot_count,
-        stride,
-        frame_id,
-        width,
-        height,
-        focal_px,
-        baseline_m,
-        left_len,
-        right_len,
-        header_slot,
-        flags,
-        _r0,
-        _r1,
-        _r2,
-    ) = SHM_HEADER_STRUCT.unpack_from(mm, offset)
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError(f"Deslocamento inválido para cabeçalho shm: {offset!r}")
+    view = memoryview(mm)
+    try:
+        if offset + SHM_HEADER_BYTES > len(view):
+            raise ValueError(
+                f"Buffer shm insuficiente para cabeçalho em offset={offset} (len={len(view)})"
+            )
+        (
+            magic,
+            version,
+            slot_count,
+            stride,
+            frame_id,
+            width,
+            height,
+            focal_px,
+            baseline_m,
+            left_len,
+            right_len,
+            header_slot,
+            flags,
+            _r0,
+            _r1,
+            _r2,
+        ) = SHM_HEADER_STRUCT.unpack_from(view, offset)
+    finally:
+        view.release()
 
     if magic != SHM_MAGIC or version != SHM_PROTOCOL_VERSION:
         raise ValueError(f"Cabeçalho binário shm inválido (magic={magic!r}, version={version})")
     expected_len = int(width) * int(height)
     if expected_len == 0 or left_len < expected_len or right_len < expected_len:
         raise ValueError("Dimensões do quadro estéreo incompatíveis com cabeçalho shm")
+    focal_px_f = float(focal_px)
+    baseline_m_f = float(baseline_m)
+    if not math.isfinite(focal_px_f) or focal_px_f <= 0.0:
+        raise ValueError(f"Calibração focal_px inválida no cabeçalho shm: {focal_px_f!r}")
+    if not math.isfinite(baseline_m_f) or baseline_m_f <= 0.0:
+        raise ValueError(f"Calibração baseline_m inválida no cabeçalho shm: {baseline_m_f!r}")
+    slot_count_i = int(slot_count)
+    stride_i = int(stride)
+    header_slot_i = int(header_slot)
+    if slot_count_i <= 0:
+        raise ValueError(f"slot_count inválido no cabeçalho shm: {slot_count_i}")
+    if header_slot_i >= slot_count_i:
+        raise ValueError(
+            f"slot_index do cabeçalho shm fora dos limites: {header_slot_i} >= {slot_count_i}"
+        )
+    required_slot_bytes = SHM_HEADER_BYTES + expected_len * 2
+    if stride_i < required_slot_bytes:
+        raise ValueError(
+            f"slot_stride do cabeçalho shm insuficiente: {stride_i} < {required_slot_bytes}"
+        )
 
     return {
         "frame_id": frame_id,
         "width": int(width),
         "height": int(height),
-        "focal_px": float(focal_px),
-        "baseline_m": float(baseline_m),
-        "slot_count": int(slot_count),
-        "slot_stride": int(stride),
-        "slot_index": int(header_slot),
+        "focal_px": focal_px_f,
+        "baseline_m": baseline_m_f,
+        "slot_count": slot_count_i,
+        "slot_stride": stride_i,
+        "slot_index": header_slot_i,
         "flags": int(flags),
         "left_len": int(left_len),
         "right_len": int(right_len),
     }
+
+
+def _validate_shm_slot_layout(
+    view: memoryview,
+    slot_index: int,
+    slot_stride: int,
+) -> tuple[dict[str, Any], int, int, int]:
+    """Valida limites do slot, cabeçalho `ARKV` e deslocamentos dos planos estéreo em `O(1)`."""
+    offset = validate_shm_slot_bounds(slot_index, slot_stride, len(view))
+    meta = unpack_shm_header(view, offset)
+    validate_shm_slot_bounds(
+        slot_index,
+        slot_stride,
+        len(view),
+        slot_count=meta["slot_count"],
+    )
+    if meta["slot_index"] != slot_index:
+        raise ValueError(
+            f"Divergência de slot_index entre requisição ({slot_index}) "
+            f"e cabeçalho shm ({meta['slot_index']})"
+        )
+    if meta["slot_stride"] != slot_stride:
+        raise ValueError(
+            f"Divergência de slot_stride entre worker ({slot_stride}) "
+            f"e cabeçalho shm ({meta['slot_stride']})"
+        )
+    expected_len = meta["width"] * meta["height"]
+    left_off = offset + SHM_HEADER_BYTES
+    right_off = left_off + expected_len
+    if right_off + expected_len > offset + slot_stride or right_off + expected_len > len(view):
+        raise ValueError("Buffer shm truncado para o quadro estéreo declarado")
+    return meta, left_off, right_off, expected_len
 
 
 def read_shm_slot_bytes(
@@ -227,15 +290,11 @@ def read_shm_slot_bytes(
     slot_stride: int,
 ) -> tuple[dict[str, Any], memoryview, memoryview]:
     """Lê cabeçalho `ARKV` (64 bytes) e retorna fatias `memoryview` zero-copy em Python stdlib."""
-    offset = slot_index * slot_stride
-    meta = unpack_shm_header(mm, offset)
-    expected_len = meta["width"] * meta["height"]
-    left_off = offset + SHM_HEADER_BYTES
-    right_off = left_off + expected_len
     view = memoryview(mm)
     try:
-        if right_off + expected_len > len(view):
-            raise ValueError("Buffer shm truncado para o quadro estéreo declarado")
+        meta, left_off, right_off, expected_len = _validate_shm_slot_layout(
+            view, slot_index, slot_stride
+        )
         left_view = view[left_off : left_off + expected_len]
         right_view = view[right_off : right_off + expected_len]
     finally:
@@ -268,12 +327,32 @@ def _load_trt_and_cuda(engine_path: Path) -> tuple[Any, Any, Any]:
     return (trt, cuda), (engine, context), stream
 
 
-def open_shm_mapping(shm_name: str, shm_size: int) -> tuple[int, mmap.mmap]:
-    """Abre e mapeia em modo leitura zero-copy o segmento POSIX `/dev/shm/<nome>`."""
-    trimmed = shm_name.lstrip("/")
-    shm_path = Path("/dev/shm") / trimmed
-    fd = os.open(str(shm_path), os.O_RDONLY)
+def open_shm_mapping(
+    shm_name: str,
+    shm_size: int,
+    *,
+    shm_dir: Path = DEFAULT_SHM_DIR,
+) -> tuple[int, mmap.mmap]:
+    """Abre e mapeia em modo leitura zero-copy o segmento POSIX `/dev/shm/<nome>` (fail-closed)."""
+    if isinstance(shm_size, bool) or not isinstance(shm_size, int) or shm_size < SHM_HEADER_BYTES:
+        raise ValueError(
+            f"Tamanho de segmento shm inválido: {shm_size!r} (mínimo {SHM_HEADER_BYTES} bytes)"
+        )
+    trimmed = validate_shm_name(shm_name)
+    shm_path = shm_dir / trimmed
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(str(shm_path), open_flags)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Segmento shm não é arquivo regular: {trimmed}")
+        if st.st_size < shm_size:
+            raise ValueError(f"Segmento shm truncado: {st.st_size} < {shm_size}")
         mm = mmap.mmap(fd, shm_size, mmap.MAP_SHARED, mmap.PROT_READ)
     except Exception:
         os.close(fd)
@@ -288,14 +367,16 @@ def read_shm_slot(
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
     """Lê cabeçalho binário fixo (64 bytes) e cria visões NumPy zero-copy dos planos estéreo."""
     numpy_mod = _require_numpy()
-    offset = slot_index * slot_stride
-    meta = unpack_shm_header(mm, offset)
+    view = memoryview(mm)
+    try:
+        meta, left_off, right_off, expected_len = _validate_shm_slot_layout(
+            view, slot_index, slot_stride
+        )
+    finally:
+        view.release()
+
     width = meta["width"]
     height = meta["height"]
-    expected_len = width * height
-
-    left_off = offset + SHM_HEADER_BYTES
-    right_off = left_off + expected_len
     left = numpy_mod.frombuffer(
         mm, dtype=numpy_mod.uint8, count=expected_len, offset=left_off
     ).reshape((height, width))
