@@ -2275,3 +2275,83 @@ test('buildEnterpriseMetricCards maps KPI widgets to deterministic coreUrl deep-
   );
   assert.equal(extra.length, 3);
 });
+
+test('EnterpriseDashboard renders clickable KPI drill-down links and CopyButton for recent record digests', () => {
+  const dashboardSrc = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  const dashboardSection = dashboardSrc.slice(
+    dashboardSrc.indexOf('export function EnterpriseDashboard'),
+  );
+
+  // 1. Delete-first: o card KPI <section> estático e o <code> cru sem ação de cópia devem ter sido removidos.
+  assert.doesNotMatch(
+    dashboardSection,
+    /<section[^>]*className="ent-panel ent-metric"/,
+    'EnterpriseDashboard não pode manter <section className="ent-panel ent-metric"> estático',
+  );
+  assert.equal(
+    dashboardSection.includes('<code>{doc.digest.slice(0, 20)}…</code>'),
+    false,
+    'EnterpriseDashboard não pode manter <code>{doc.digest.slice(0, 20)}…</code> cru sem CopyButton',
+  );
+
+  // 2. Cards KPI clicáveis derivados de buildEnterpriseMetricCards com href e aria-label descritivo.
+  assert.match(
+    dashboardSrc,
+    /import\s*\{[^}]*\bbuildEnterpriseMetricCards\b[^}]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+    'enterprise-dashboard.tsx deve importar buildEnterpriseMetricCards de @/lib/onboarding-draft',
+  );
+  assert.match(
+    dashboardSection,
+    /const\s+metricCards\s*=\s*buildEnterpriseMetricCards\(\s*persona\.widgets\s*,\s*value\?\.counts\s*,\s*coreUrl\s*\)/,
+    'EnterpriseDashboard deve derivar metricCards via buildEnterpriseMetricCards(persona.widgets, value?.counts, coreUrl)',
+  );
+  assert.match(
+    dashboardSection,
+    /<a\s+key=\{card\.key\}\s+className="ent-panel ent-metric"\s+href=\{card\.href\}\s+aria-label=\{card\.ariaLabel\}\s*>/,
+    'EnterpriseDashboard deve renderizar <a className="ent-panel ent-metric" href={card.href} aria-label={card.ariaLabel}> para cada KPI',
+  );
+
+  // 3. Registros recentes: exibição truncada acompanhada de CopyButton fail-closed copiando fullDigest (doc.digest completo).
+  const recordsSection = dashboardSection.slice(
+    dashboardSection.indexOf('className="ent-records"'),
+    dashboardSection.indexOf('<aside>'),
+  );
+  assert.match(
+    recordsSection,
+    /const\s+fullDigest\s*=\s*typeof\s+doc\.digest\s*===\s*'string'\s*\?\s*doc\.digest\.trim\(\)\s*:\s*''/,
+    'Registros recentes deve normalizar doc.digest completo em fullDigest',
+  );
+  assert.match(
+    recordsSection,
+    /<code\s+title=\{fullDigest\s*\|\|\s*undefined\}>\{truncatedDigest\}<\/code>/,
+    'Registros recentes deve renderizar o digest truncado em <code>',
+  );
+  assert.match(
+    recordsSection,
+    /<CopyButton[\s\S]*?value=\{fullDigest\}[\s\S]*?ariaLabel=\{`Copiar digest completo de \$\{doc\.title\}`\}[\s\S]*?disabled=\{!fullDigest\}[\s\S]*?onCopyError=\{/,
+    'Registros recentes deve renderizar CopyButton fail-closed copiando fullDigest completo',
+  );
+
+  // 4. CSS de acessibilidade: :hover e :focus-visible em a.ent-metric e .ent-record-copy usando apenas tokens @arkhe/tokens.
+  const a11yCss = readFileSync(join(root, 'app/enterprise-a11y.css'), 'utf8');
+  assert.match(
+    a11yCss,
+    /a\.ent-metric:hover\s*\{[^}]*var\(--arkhe-primary\)/s,
+    'enterprise-a11y.css deve estilizar a.ent-metric:hover com var(--arkhe-primary)',
+  );
+  assert.match(
+    a11yCss,
+    /a\.ent-metric:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--arkhe-primary\)/s,
+    'enterprise-a11y.css deve estilizar a.ent-metric:focus-visible com outline acessível',
+  );
+  assert.match(
+    a11yCss,
+    /\.ent-record-copy:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--arkhe-primary\)/s,
+    'enterprise-a11y.css deve estilizar .ent-record-copy:focus-visible com outline acessível',
+  );
+  assert.equal(
+    /#[0-9a-fA-F]{3,8}\b/.test(a11yCss),
+    false,
+    'enterprise-a11y.css não pode conter cores hex cruas',
+  );
+});
