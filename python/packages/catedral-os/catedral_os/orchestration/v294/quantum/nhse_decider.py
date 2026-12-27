@@ -39,10 +39,17 @@ from catedral_os.orchestration.v294.quantum.nhse_engine import NHSEngine
 logger = logging.getLogger(__name__)
 
 
-class NHSE_DQN(nn.Module):
+_BaseModule = nn.Module if TORCH_AVAILABLE else object
+
+
+class NHSE_DQN(_BaseModule):  # type: ignore[misc,valid-type]
     """Rede Q com gate de atenção sobre o estado NHSE."""
 
     def __init__(self, state_dim: int = 6, hidden_dim: int = 64, output_dim: int = 4):
+        if not TORCH_AVAILABLE:
+            raise RuntimeError(
+                "torch é obrigatório para instanciar NHSE_DQN; instale o extra opcional de PyTorch."
+            )
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
@@ -73,12 +80,27 @@ class NHSEDecider:
         epsilon: float = 0.1,
         update_target_every: int = 100,
         seed: int | None = None,
+        device: str | None = None,
     ):
-        self.nhse = nhse_engine or NHSEngine()
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if not TORCH_AVAILABLE:
+            raise RuntimeError(
+                "torch é obrigatório para instanciar NHSEDecider; instale o extra opcional de PyTorch."
+            )
+        if action_dim < 1:
+            raise ValueError("action_dim deve ser >= 1")
+        if state_dim < 1:
+            raise ValueError("state_dim deve ser >= 1")
 
-        self.q_net = NHSE_DQN(state_dim, 64, action_dim).to(self.device)
-        self.target_net = NHSE_DQN(state_dim, 64, action_dim).to(self.device)
+        self.nhse = nhse_engine or NHSEngine()
+        self.state_dim = int(state_dim)
+        self.action_dim = int(action_dim)
+        if device is None:
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            self.device = torch.device(device)
+
+        self.q_net = NHSE_DQN(self.state_dim, 64, self.action_dim).to(self.device)
+        self.target_net = NHSE_DQN(self.state_dim, 64, self.action_dim).to(self.device)
         self.target_net.load_state_dict(self.q_net.state_dict())
         self.target_net.eval()
 
