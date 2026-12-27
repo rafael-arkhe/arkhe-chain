@@ -143,6 +143,13 @@ pub enum FederationError {
     SeamS7PublicationFailed { reason: String },
     #[error("FAIL_CLOSED: Seam S7 cascade revocation failed: {reason}")]
     SeamS7RevocationFailed { reason: String },
+    #[error("FAIL_CLOSED: Seam S7 compensating revocation failed for token {token_id} after {stage} rejection ({original_error}): {compensation_error}")]
+    SeamS7CompensationFailed {
+        stage: &'static str,
+        token_id: String,
+        original_error: String,
+        compensation_error: String,
+    },
     #[error("FAIL_CLOSED: Seam S7 cascade revocation SLA exceeded (elapsed_ms={elapsed_ms}, sla_ms={sla_ms}, revoked={revoked_count}/{total_tokens}): {reason}")]
     SeamS7RevocationSlaExceeded {
         elapsed_ms: u64,
@@ -869,6 +876,7 @@ impl FederationError {
             Self::ReceiptVerificationFailed(_) => "RECEIPT_VERIFICATION_FAILED",
             Self::SeamS7PublicationFailed { .. } => "SEAM_S7_PUBLICATION_FAILED",
             Self::SeamS7RevocationFailed { .. } => "SEAM_S7_REVOCATION_FAILED",
+            Self::SeamS7CompensationFailed { .. } => "SEAM_S7_COMPENSATION_FAILED",
             Self::SeamS7RevocationSlaExceeded { .. } => "SEAM_S7_REVOCATION_SLA_EXCEEDED",
             Self::FleetOodReportFailed { .. } => "FLEET_OOD_REPORT_FAILED",
         }
