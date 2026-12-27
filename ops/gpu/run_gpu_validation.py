@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -237,9 +239,101 @@ def default_toolchain_report() -> dict[str, dict[str, Any]]:
     }
 
 
+def parse_tool_version(tool: str, stdout: str, stderr: str = "") -> str | None:
+    """Extrai a versao da saida CLI de nvcc, ncu ou nsys."""
+    combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+    if not combined:
+        return None
+    if tool == "nvcc":
+        match = re.search(r"\bV([0-9]+(?:\.[0-9]+)+)\b", combined)
+        if match:
+            return match.group(1)
+        match = re.search(r"release\s+([0-9]+(?:\.[0-9]+)*)", combined, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    elif tool == "ncu":
+        match = re.search(r"Version\s+([0-9][^\s)]*)", combined, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    elif tool == "nsys":
+        match = re.search(r"version\s+([0-9][^\s)]*)", combined, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    for line in combined.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _probe_python_tool(package_name: str) -> dict[str, Any]:
+    spec = importlib.util.find_spec(package_name)
+    if spec is None:
+        return {
+            "available": False,
+            "path": None,
+            "version": None,
+            "reason": f"modulo {package_name} nao encontrado",
+        }
+    try:
+        version = importlib.metadata.version(package_name)
+    except importlib.metadata.PackageNotFoundError:
+        version = None
+    return {
+        "available": True,
+        "path": spec.origin,
+        "version": version,
+        "reason": "ok",
+    }
+
+
+def _probe_cli_tool(tool: str) -> dict[str, Any]:
+    binary = shutil.which(tool)
+    if not binary:
+        return {
+            "available": False,
+            "path": None,
+            "version": None,
+            "reason": f"{tool} nao encontrado",
+        }
+    try:
+        proc = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "available": False,
+            "path": binary,
+            "version": None,
+            "reason": str(exc),
+        }
+    if proc.returncode != 0:
+        return {
+            "available": False,
+            "path": binary,
+            "version": None,
+            "reason": proc.stderr.strip() or f"exit={proc.returncode}",
+        }
+    return {
+        "available": True,
+        "path": binary,
+        "version": parse_tool_version(tool, proc.stdout, proc.stderr),
+        "reason": "ok",
+    }
+
+
 def probe_toolchain() -> dict[str, dict[str, Any]]:
-    """Sonda o toolchain CUDA/Triton/Nsight no host (contrato base)."""
-    return default_toolchain_report()
+    """Sonda o toolchain CUDA/Triton/Nsight no host (triton, nvcc, ncu e nsys)."""
+    return {
+        "triton": _probe_python_tool("triton"),
+        "nvcc": _probe_cli_tool("nvcc"),
+        "ncu": _probe_cli_tool("ncu"),
+        "nsys": _probe_cli_tool("nsys"),
+    }
 
 
 def default_nsight_summary_report() -> dict[str, Any]:
@@ -252,9 +346,90 @@ def default_nsight_summary_report() -> dict[str, Any]:
     }
 
 
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
 def load_strict_nsight_summary(path: Path) -> dict[str, Any]:
     """Carrega e valida de forma fail-closed um JSON externo de resumo Nsight."""
-    raise ValidationError(f"validador de resumo Nsight ainda nao implementado: {path}")
+    if not path.is_file():
+        raise ValidationError(f"resumo Nsight nao encontrado: {path}")
+    raw = path.read_text(encoding="utf-8")
+    data = parse_strict_json(raw)
+    if not isinstance(data, dict):
+        raise ValidationError("resumo Nsight deve ser um objeto JSON")
+    unknown = sorted(set(data) - ALLOWED_NSIGHT_SUMMARY_KEYS)
+    if unknown:
+        raise ValidationError(f"campos desconhecidos no resumo Nsight: {unknown}")
+    missing = [k for k in REQUIRED_NSIGHT_SUMMARY_KEYS if k not in data]
+    if missing:
+        raise ValidationError(f"campos obrigatorios ausentes no resumo Nsight: {missing}")
+    if data["schema"] != NSIGHT_SUMMARY_SCHEMA:
+        raise ValidationError(f"schema de resumo Nsight nao suportado: {data['schema']!r}")
+    if data["profiler"] not in ALLOWED_NSIGHT_PROFILERS:
+        raise ValidationError(
+            f"profiler Nsight invalido: {data['profiler']!r} (permitidos: {sorted(ALLOWED_NSIGHT_PROFILERS)})"
+        )
+    tool_version = data["tool_version"]
+    if not isinstance(tool_version, str) or not tool_version.strip():
+        raise ValidationError("tool_version do resumo Nsight deve ser string nao vazia")
+    report_sha = data["report_sha256"]
+    if not isinstance(report_sha, str) or not SHA256_RE.match(report_sha) or report_sha == "0" * 64:
+        raise ValidationError("report_sha256 do resumo Nsight invalido ou nulo")
+    kernel_count = data["kernel_count"]
+    if not isinstance(kernel_count, int) or isinstance(kernel_count, bool) or kernel_count < 0:
+        raise ValidationError("kernel_count do resumo Nsight deve ser inteiro nao negativo")
+    total_gpu_time_ms = data["total_gpu_time_ms"]
+    if not _is_finite_number(total_gpu_time_ms) or float(total_gpu_time_ms) < 0.0:
+        raise ValidationError("total_gpu_time_ms do resumo Nsight deve ser numero finito >= 0")
+
+    if "nvtx_ranges" in data:
+        nvtx_ranges = data["nvtx_ranges"]
+        if not isinstance(nvtx_ranges, list) or any(
+            not isinstance(item, str) or not item.strip() for item in nvtx_ranges
+        ):
+            raise ValidationError(
+                "nvtx_ranges do resumo Nsight deve ser lista de strings nao vazias"
+            )
+
+    if "top_kernels" in data:
+        top_kernels = data["top_kernels"]
+        if not isinstance(top_kernels, list):
+            raise ValidationError("top_kernels do resumo Nsight deve ser uma lista")
+        for idx, kernel in enumerate(top_kernels):
+            if not isinstance(kernel, dict):
+                raise ValidationError(f"top_kernels[{idx}] deve ser um objeto JSON")
+            unknown_kernel = sorted(set(kernel) - ALLOWED_NSIGHT_KERNEL_KEYS)
+            if unknown_kernel:
+                raise ValidationError(
+                    f"campos desconhecidos em top_kernels[{idx}]: {unknown_kernel}"
+                )
+            k_name = kernel.get("name")
+            k_dur = kernel.get("duration_ms")
+            if not isinstance(k_name, str) or not k_name.strip():
+                raise ValidationError(f"top_kernels[{idx}].name deve ser string nao vazia")
+            if not _is_finite_number(k_dur) or float(k_dur) < 0.0:
+                raise ValidationError(f"top_kernels[{idx}].duration_ms deve ser numero finito >= 0")
+
+    for pct_key in ("achieved_occupancy_pct", "sm_efficiency_pct", "dram_throughput_pct"):
+        if pct_key in data:
+            pct_val = data[pct_key]
+            if not _is_finite_number(pct_val) or not (0.0 <= float(pct_val) <= 100.0):
+                raise ValidationError(f"{pct_key} do resumo Nsight deve estar entre 0 e 100")
+
+    if "collected_at_utc" in data:
+        collected = data["collected_at_utc"]
+        if not isinstance(collected, str) or not collected.strip():
+            raise ValidationError("collected_at_utc do resumo Nsight deve ser string nao vazia")
+
+    if "notes" in data and not isinstance(data["notes"], str):
+        raise ValidationError("notes do resumo Nsight deve ser string")
+
+    return data
 
 
 def collect_environment(output_dir: Path) -> dict[str, Any]:
