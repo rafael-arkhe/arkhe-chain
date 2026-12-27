@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -324,40 +326,58 @@ POL_G2_REQUIRED_DIMENSIONS: tuple[str, ...] = (
     "wages",
     "concentration",
 )
-EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES"
-EVIDENCE_POL_G2_REGIME_INVALID = "EVIDENCE_POL_G2_REGIME_INVALID"
-POL_G2_REGIME_CLASSIFICATION_MISMATCH = "POL_G2_REGIME_CLASSIFICATION_MISMATCH"
-# Limiares determinísticos replicados de `political_economy_observatory._classify_economic_regime_pol_g2`
-# para uso exclusivo do verificador offline (sem importar `cognition/arkhe-runtime`).
 POL_G2_INDETERMINATE_UNCERTAINTY_BPS = 2500
 POL_G2_CONCENTRATION_SHOCK_THRESHOLD = 0.65
 POL_G2_ADOPTION_ACTIVE_THRESHOLD = 0.25
 POL_G2_DISPLACEMENT_DELTA_THRESHOLD = -0.05
+POL_G2_DIFFUSION_MIN_DELTA = 0.0
+EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES"
+EVIDENCE_POL_G2_REGIME_INVALID = "EVIDENCE_POL_G2_REGIME_INVALID"
+POL_G2_REGIME_CLASSIFICATION_MISMATCH = "POL_G2_REGIME_CLASSIFICATION_MISMATCH"
 
 
-def classify_pol_g2_economic_regime(
-    *,
-    adoption: float,
-    employment: float,
-    wages: float,
-    concentration: float,
-    uncertainty_bps: int,
-) -> str:
-    """Classifica deterministicamente o regime econômico POL-G2 para o verificador offline.
+def classify_pol_g2_regime(dimensions: Mapping[str, float], uncertainty_bps: int) -> str:
+    """Classifica deterministicamente o regime econômico POL-G2 a partir das 4 dimensões e incerteza."""
+    if (
+        isinstance(uncertainty_bps, bool)
+        or not isinstance(uncertainty_bps, int)
+        or uncertainty_bps < 0
+        or uncertainty_bps > POL_G1_BPS_MAX
+    ):
+        raise ValueError(
+            f"uncertainty_bps deve ser inteiro em [0, {POL_G1_BPS_MAX}] (recebido {uncertainty_bps!r})"
+        )
+    if not isinstance(dimensions, Mapping):
+        raise ValueError("dimensions deve ser um mapeamento com as 4 dimensões POL-G2")
 
-    Replica os limiares canônicos de `political_economy_observatory._classify_economic_regime_pol_g2`
-    para preservar o isolamento de empacotamento entre `scripts/` e `cognition/arkhe-runtime`.
-    """
+    parsed: dict[str, float] = {}
+    for dim_name in POL_G2_REQUIRED_DIMENSIONS:
+        if dim_name not in dimensions:
+            raise ValueError(f"Dimensão POL-G2 obrigatória ausente: {dim_name!r}")
+        raw_val = dimensions[dim_name]
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            raise ValueError(
+                f"Dimensão POL-G2 {dim_name!r} deve ser numérica finita (recebido {raw_val!r})"
+            )
+        val = float(raw_val)
+        if not math.isfinite(val):
+            raise ValueError(f"Dimensão POL-G2 {dim_name!r} deve ser finita (recebido {raw_val!r})")
+        parsed[dim_name] = val
+
     if uncertainty_bps >= POL_G2_INDETERMINATE_UNCERTAINTY_BPS:
         return "INDETERMINATE"
-    if concentration >= POL_G2_CONCENTRATION_SHOCK_THRESHOLD:
+    if parsed["concentration"] >= POL_G2_CONCENTRATION_SHOCK_THRESHOLD:
         return "CONCENTRATION_SHOCK"
-    if adoption >= POL_G2_ADOPTION_ACTIVE_THRESHOLD and (
-        employment <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
-        or wages <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
+    if parsed["adoption"] >= POL_G2_ADOPTION_ACTIVE_THRESHOLD and (
+        parsed["employment"] <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
+        or parsed["wages"] <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
     ):
         return "DISPLACEMENT_TRANSITION"
-    if adoption >= POL_G2_ADOPTION_ACTIVE_THRESHOLD and employment >= 0.0 and wages >= 0.0:
+    if (
+        parsed["adoption"] >= POL_G2_ADOPTION_ACTIVE_THRESHOLD
+        and parsed["employment"] >= POL_G2_DIFFUSION_MIN_DELTA
+        and parsed["wages"] >= POL_G2_DIFFUSION_MIN_DELTA
+    ):
         return "DIFFUSION_AUGMENTATION"
     return "BASELINE_STABLE"
 

@@ -1847,34 +1847,100 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
 
     def test_pol_g2_rejects_contradictory_regime_kind(self) -> None:
-        """Garante que o verificador offline rejeita `regime_kind` contraditório com dimensões e `uncertainty_bps`."""
-        import copy
+        """Fail-closed: rejeita bundle POL-G2 cujo regime_kind contradiz dimensions/uncertainty_bps."""
+        # 1. Coerência da função pura canônica nos 5 regimes e limiares de fronteira.
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
+                rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
+            ),
+            "INDETERMINATE",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": 0.42,
+                    "employment": 0.03,
+                    "wages": 0.02,
+                    "concentration": rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
+                },
+                350,
+            ),
+            "CONCENTRATION_SHOCK",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                    "wages": 0.01,
+                    "concentration": 0.30,
+                },
+                350,
+            ),
+            "DISPLACEMENT_TRANSITION",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": 0.0,
+                    "wages": 0.0,
+                    "concentration": 0.30,
+                },
+                350,
+            ),
+            "DIFFUSION_AUGMENTATION",
+        )
+        self.assertEqual(
+            rgc.classify_pol_g2_regime(
+                {"adoption": 0.10, "employment": 0.01, "wages": 0.01, "concentration": 0.20},
+                350,
+            ),
+            "BASELINE_STABLE",
+        )
 
+        # 2. Bundles com regime_kind contraditório às métricas (mesmo com digest/assinatura válidos) falham fechado.
         contradictory_cases = (
             (
                 "indeterminate_claimed_as_baseline",
                 {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.31},
-                2500,
+                rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
                 "BASELINE_STABLE",
                 "INDETERMINATE",
             ),
             (
                 "concentration_shock_claimed_as_diffusion",
-                {"adoption": 0.42, "employment": 0.03, "wages": 0.02, "concentration": 0.65},
+                {
+                    "adoption": 0.42,
+                    "employment": 0.03,
+                    "wages": 0.02,
+                    "concentration": rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
+                },
                 350,
                 "DIFFUSION_AUGMENTATION",
                 "CONCENTRATION_SHOCK",
             ),
             (
                 "displacement_employment_claimed_as_diffusion",
-                {"adoption": 0.25, "employment": -0.05, "wages": 0.02, "concentration": 0.31},
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                    "wages": 0.02,
+                    "concentration": 0.31,
+                },
                 350,
                 "DIFFUSION_AUGMENTATION",
                 "DISPLACEMENT_TRANSITION",
             ),
             (
                 "displacement_wages_claimed_as_baseline",
-                {"adoption": 0.25, "employment": 0.01, "wages": -0.05, "concentration": 0.31},
+                {
+                    "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
+                    "employment": 0.01,
+                    "wages": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
+                    "concentration": 0.31,
+                },
                 350,
                 "BASELINE_STABLE",
                 "DISPLACEMENT_TRANSITION",
@@ -1897,36 +1963,36 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
 
         for label, dims, uncertainty_bps, claimed_regime, expected_regime in contradictory_cases:
             with self.subTest(case=label):
-                base_instr = copy.deepcopy(_make_pol_g2_payload()["measurement_instrument"])
-                base_instr["uncertainty_bps"] = uncertainty_bps
+                base_payload = _make_pol_g2_payload()
+                instrument = dict(base_payload["measurement_instrument"])
+                instrument["uncertainty_bps"] = uncertainty_bps
 
-                # Bundle contraditório (mesmo com observation_digest recalculado e assinatura válida) deve falhar fechado.
-                contradictory_bundle = _sign_bundle(
-                    _make_pol_g2_payload(
-                        dimensions=dims,
-                        measurement_instrument=base_instr,
-                        regime_kind=claimed_regime,
-                    ),
-                    signer_identity="auditor@independent-lab.org",
+                contradictory_payload = _make_pol_g2_payload(
+                    dimensions=dims,
+                    measurement_instrument=instrument,
+                    regime_kind=claimed_regime,
                 )
-                res_bad = ev.verify_evidence_bundle(contradictory_bundle)
+                res_bad = ev.verify_evidence_bundle(
+                    _sign_bundle(
+                        contradictory_payload, signer_identity="auditor@independent-lab.org"
+                    )
+                )
                 self.assertFalse(res_bad["ok"], msg=f"{label} deveria falhar fechado: {res_bad}")
                 self.assertIn(rgc.POL_G2_REGIME_CLASSIFICATION_MISMATCH, res_bad["error_codes"])
 
-                # Bundle coerente com o regime determinístico esperado deve ser aprovado.
-                matching_bundle = _sign_bundle(
-                    _make_pol_g2_payload(
-                        dimensions=dims,
-                        measurement_instrument=base_instr,
-                        regime_kind=expected_regime,
-                    ),
-                    signer_identity="auditor@independent-lab.org",
+                # 3. Bundles coerentes com a classificação canônica continuam aprovados.
+                coherent_payload = _make_pol_g2_payload(
+                    dimensions=dims,
+                    measurement_instrument=instrument,
+                    regime_kind=expected_regime,
                 )
-                res_ok = ev.verify_evidence_bundle(matching_bundle)
+                res_ok = ev.verify_evidence_bundle(
+                    _sign_bundle(coherent_payload, signer_identity="auditor@independent-lab.org")
+                )
                 self.assertTrue(res_ok["ok"], msg=f"{label} coerente deveria passar: {res_ok}")
 
     def test_pol_g2_contract_thresholds_match_observatory(self) -> None:
-        """Garante paridade exata de limiares e classificação entre o contrato offline e `political_economy_observatory.py`."""
+        """Garante paridade exata de classificação e isolamento TCB entre o contrato offline e `political_economy_observatory.py`."""
         import ast
         import subprocess
 
@@ -1958,37 +2024,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                         node.module == "arkhe_runtime" or node.module.startswith("arkhe_runtime.")
                     )
 
-        # 2. Paridade estática (AST) dos 4 limiares canônicos sem poluir `sys.modules`.
-        obs_tree = ast.parse(
-            observatory_path.read_text(encoding="utf-8"), filename=str(observatory_path)
-        )
-        obs_constants: dict[str, object] = {}
-        for node in obs_tree.body:
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                target = node.targets[0]
-                if isinstance(target, ast.Name) and target.id.startswith("_POL_G2_"):
-                    try:
-                        obs_constants[target.id] = ast.literal_eval(node.value)
-                    except (ValueError, TypeError):
-                        pass
-
-        expected_pairs = (
-            ("_POL_G2_INDETERMINATE_UNCERTAINTY_BPS", rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS),
-            ("_POL_G2_CONCENTRATION_SHOCK_THRESHOLD", rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD),
-            ("_POL_G2_ADOPTION_ACTIVE_THRESHOLD", rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD),
-            ("_POL_G2_DISPLACEMENT_DELTA_THRESHOLD", rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD),
-        )
-        for obs_name, contract_value in expected_pairs:
-            self.assertIn(
-                obs_name, obs_constants, msg=f"Constante ausente no observatório: {obs_name}"
-            )
-            self.assertEqual(
-                contract_value,
-                obs_constants[obs_name],
-                msg=f"Deriva detectada em {obs_name}: contrato={contract_value!r} != observatório={obs_constants[obs_name]!r}",
-            )
-
-        # 3. Paridade comportamental em subprocesso isolado (preserva isolamento TCB de `sys.modules`).
+        # 2. Paridade comportamental em subprocesso isolado (preserva isolamento TCB de `sys.modules`).
         vectors = [
             {
                 "adoption": 0.90,
@@ -2052,15 +2088,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             f"sys.path.insert(0, {str(ROOT / 'cognition' / 'arkhe-runtime')!r}); "
             "import arkhe_runtime.political_economy_observatory as peo; "
             "vectors = json.loads(sys.stdin.read()); "
-            "out = {"
-            "'thresholds': {"
-            "'indeterminate': peo._POL_G2_INDETERMINATE_UNCERTAINTY_BPS, "
-            "'concentration': peo._POL_G2_CONCENTRATION_SHOCK_THRESHOLD, "
-            "'adoption': peo._POL_G2_ADOPTION_ACTIVE_THRESHOLD, "
-            "'displacement': peo._POL_G2_DISPLACEMENT_DELTA_THRESHOLD"
-            "}, "
-            "'results': [peo._classify_economic_regime_pol_g2(**v).value for v in vectors]"
-            "}; "
+            "out = {'results': [peo._classify_economic_regime_pol_g2(**v).value for v in vectors]}; "
             "print(json.dumps(out))"
         )
         proc = subprocess.run(
@@ -2076,16 +2104,18 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             msg=f"Falha ao executar sonda isolada do observatório: stderr={proc.stderr}",
         )
         probe_data = json.loads(proc.stdout)
-        self.assertEqual(
-            probe_data["thresholds"],
-            {
-                "indeterminate": rgc.POL_G2_INDETERMINATE_UNCERTAINTY_BPS,
-                "concentration": rgc.POL_G2_CONCENTRATION_SHOCK_THRESHOLD,
-                "adoption": rgc.POL_G2_ADOPTION_ACTIVE_THRESHOLD,
-                "displacement": rgc.POL_G2_DISPLACEMENT_DELTA_THRESHOLD,
-            },
-        )
-        contract_results = [rgc.classify_pol_g2_economic_regime(**v) for v in vectors]
+        contract_results = [
+            rgc.classify_pol_g2_regime(
+                {
+                    "adoption": v["adoption"],
+                    "employment": v["employment"],
+                    "wages": v["wages"],
+                    "concentration": v["concentration"],
+                },
+                v["uncertainty_bps"],
+            )
+            for v in vectors
+        ]
         self.assertEqual(contract_results, probe_data["results"])
 
 

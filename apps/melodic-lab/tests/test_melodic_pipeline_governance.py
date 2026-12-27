@@ -1004,3 +1004,154 @@ def test_strict_f01_json_blocks_nan_and_duplicate_keys_in_progress_and_acrcloud(
         res = pipeline.acrcloud_identify(sample_wav, cache=None)
         assert res.status == "error"
         assert resp_holder["resp"].closed is True
+
+
+def _load_melodic_script(module_name: str, filename: str):
+    if str(MELODIC_LAB_DIR) not in sys.path:
+        sys.path.insert(0, str(MELODIC_LAB_DIR))
+    script_path = MELODIC_LAB_DIR / filename
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_preflight_check_and_audit_report_enforce_f01_strict_json_and_reject_bool_as_int(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falha se canonical NFC/JCS, parser F0.1 estrito ou guarda contra bool forem removidos."""
+    pipeline = _load_pipeline_module()
+    preflight = _load_melodic_script("preflight_check", "preflight_check.py")
+    auditor = _load_melodic_script("audit_report", "audit_report.py")
+
+    # 0. Contrato público F0.1/F0.2 exportado em arkhe_melodic_pipeline e remoção de canonicalize()
+    assert callable(pipeline.loads_strict_json)
+    assert pipeline.is_strict_int(0) is True
+    assert pipeline.is_strict_int(42) is True
+    assert pipeline.is_strict_int(True) is False
+    assert pipeline.is_strict_int(False) is False
+    assert pipeline.is_strict_int(1.0) is False
+    assert pipeline.is_strict_int("1") is False
+
+    assert pipeline.is_strict_finite_number(0) is True
+    assert pipeline.is_strict_finite_number(0.75) is True
+    assert pipeline.is_strict_finite_number(True) is False
+    assert pipeline.is_strict_finite_number(False) is False
+    assert pipeline.is_strict_finite_number(float("nan")) is False
+    assert pipeline.is_strict_finite_number(float("inf")) is False
+    assert pipeline.is_strict_finite_number(float("-inf")) is False
+    assert pipeline.is_strict_finite_number("0.5") is False
+
+    assert not hasattr(preflight, "canonicalize")
+
+    base_report = pipeline.loads_strict_json(
+        (MELODIC_LAB_DIR / "arkhe_report.json").read_text(encoding="utf-8")
+    )
+
+    def _with_recomputed_hash(report: dict) -> dict:
+        cloned = json.loads(json.dumps(report))
+        body = {k: v for k, v in cloned.items() if k not in ("anchor", "c2pa", "report_hash")}
+        cloned["report_hash"] = hashlib.sha256(pipeline.canonical(body).encode("utf-8")).hexdigest()
+        return cloned
+
+    def _run_preflight(report_path: Path) -> int:
+        monkeypatch.setattr(sys, "argv", ["preflight_check.py", str(report_path)])
+        return preflight.main()
+
+    # Baseline válido deve retornar 0 em ambos os consumidores.
+    valid_path = tmp_path / "valid_report.json"
+    valid_path.write_text(
+        json.dumps(_with_recomputed_hash(base_report), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert _run_preflight(valid_path) == 0
+    assert auditor.audit(str(valid_path)) == 0
+
+    # (a) Paridade estrita de report_hash em payload NFD vs arkhe_melodic_pipeline.canonical().
+    nfd_title = unicodedata.normalize("NFD", "extração_café")
+    nfc_title = unicodedata.normalize("NFC", "extração_café")
+    assert nfd_title != nfc_title
+    nfd_report = json.loads(json.dumps(base_report))
+    nfd_report["target_a"]["title"] = nfd_title
+    nfd_body = {k: v for k, v in nfd_report.items() if k not in ("anchor", "c2pa", "report_hash")}
+    nfd_report["report_hash"] = hashlib.sha256(
+        pipeline.canonical(nfd_body).encode("utf-8")
+    ).hexdigest()
+    nfd_path = tmp_path / "nfd_report.json"
+    nfd_path.write_text(json.dumps(nfd_report, ensure_ascii=False), encoding="utf-8")
+    assert _run_preflight(nfd_path) == 0
+    assert auditor.audit(str(nfd_path)) == 0
+
+    # (b) Rejeição fail-closed de NaN/Infinity/-Infinity e UTF-8 inválido em ambos.
+    base_valid_text = valid_path.read_text(encoding="utf-8")
+    for idx, non_finite_literal in enumerate(("NaN", "Infinity", "-Infinity")):
+        bad_nf_path = tmp_path / f"non_finite_{idx}.json"
+        bad_nf_text = base_valid_text.replace('"score": 1.0', f'"score": {non_finite_literal}', 1)
+        assert non_finite_literal in bad_nf_text
+        bad_nf_path.write_text(bad_nf_text, encoding="utf-8")
+        assert _run_preflight(bad_nf_path) != 0
+        assert auditor.audit(str(bad_nf_path)) != 0
+
+    bad_utf8_path = tmp_path / "invalid_utf8.json"
+    bad_utf8_path.write_bytes(b"\xff\xfe{}")
+    assert _run_preflight(bad_utf8_path) != 0
+    assert auditor.audit(str(bad_utf8_path)) != 0
+
+    # (c) Rejeição fail-closed de chaves duplicadas e colisão pós-NFC em ambos.
+    dup_key_path = tmp_path / "dup_key.json"
+    dup_key_text = base_valid_text.replace('"score": 1.0', '"score": 0.25, "score": 1.0', 1)
+    dup_key_path.write_text(dup_key_text, encoding="utf-8")
+    assert _run_preflight(dup_key_path) != 0
+    assert auditor.audit(str(dup_key_path)) != 0
+
+    nfc_key = unicodedata.normalize("NFC", "título")
+    nfd_key = unicodedata.normalize("NFD", "título")
+    assert nfc_key != nfd_key
+    nfc_collision_path = tmp_path / "nfc_collision.json"
+    nfc_collision_text = base_valid_text.replace(
+        '"schema_version": "1.0"',
+        f'"{nfc_key}": "a", "{nfd_key}": "b", "schema_version": "1.0"',
+        1,
+    )
+    nfc_collision_path.write_text(nfc_collision_text, encoding="utf-8")
+    assert _run_preflight(nfc_collision_path) != 0
+    assert auditor.audit(str(nfc_collision_path)) != 0
+
+    # (d) Rejeição de bool em campos inteiros/numéricos de MMR e score, além de peak_index OOB.
+    bool_mmr_mutations = [
+        ("leaf_index_false", lambda r: r["anchor"].__setitem__("leaf_index", False)),
+        ("leaf_count_true", lambda r: r["anchor"].__setitem__("leaf_count", True)),
+        ("peak_index_false", lambda r: r["anchor"].__setitem__("peak_index", False)),
+        ("peak_height_false", lambda r: r["anchor"]["peaks"][0].__setitem__("height", False)),
+        (
+            "all_bools",
+            lambda r: (
+                r["anchor"].__setitem__("leaf_index", False),
+                r["anchor"].__setitem__("leaf_count", True),
+                r["anchor"].__setitem__("peak_index", False),
+                r["anchor"]["peaks"][0].__setitem__("height", False),
+            ),
+        ),
+        (
+            "peak_index_oob",
+            lambda r: r["anchor"].__setitem__("peak_index", len(r["anchor"]["peaks"])),
+        ),
+    ]
+    for name, mutate in bool_mmr_mutations:
+        mutated = _with_recomputed_hash(base_report)
+        mutate(mutated)
+        mut_path = tmp_path / f"mmr_{name}.json"
+        mut_path.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
+        assert auditor.audit(str(mut_path)) != 0, f"audit_report aceitou mutação inválida: {name}"
+
+    for bool_score in (True, False):
+        mutated = json.loads(json.dumps(base_report))
+        mutated["similarity"]["melodic"]["similarity"]["score"] = bool_score
+        mutated = _with_recomputed_hash(mutated)
+        score_path = tmp_path / f"bool_score_{bool_score}.json"
+        score_path.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
+        assert _run_preflight(score_path) != 0, (
+            f"preflight_check aceitou similarity.score={bool_score!r}"
+        )
