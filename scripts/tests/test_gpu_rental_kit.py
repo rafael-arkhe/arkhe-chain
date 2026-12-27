@@ -1057,6 +1057,253 @@ class TestGpuRentalKit(unittest.TestCase):
         self.assertIn("cuda-nsight-compute-12-4", dockerfile)
         self.assertIn("cuda-nsight-systems-12-4", dockerfile)
 
+    def test_probe_gpu_topology_parses_nvlink_pcie_rdma_and_degrades_honestly(self) -> None:
+        nvlink_rdma_topo = (
+            "\tGPU0\tGPU1\tGPU2\tGPU3\tNIC0\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID\n"
+            "GPU0\t X \tNV12\tNV12\tNV12\tPIX\t0-31\t0\t\tN/A\n"
+            "GPU1\tNV12\t X \tNV12\tNV12\tPIX\t0-31\t0\t\tN/A\n"
+            "GPU2\tNV12\tNV12\t X \tNV12\tNODE\t32-63\t1\t\tN/A\n"
+            "GPU3\tNV12\tNV12\tNV12\t X \tNODE\t32-63\t1\t\tN/A\n"
+            "NIC0\tPIX\tPIX\tNODE\tNODE\t X \n\n"
+            "Legend:\n\n"
+            "  X    = Self\n"
+            "  NV#  = Connection traversing a bonded set of # NVLinks\n"
+        )
+        parsed_nvlink = runner.parse_nvidia_smi_topo(nvlink_rdma_topo)
+        self.assertTrue(parsed_nvlink["available"])
+        self.assertEqual(parsed_nvlink["gpu_count"], 4)
+        self.assertEqual(parsed_nvlink["interconnect_class"], "NVLink")
+        self.assertTrue(parsed_nvlink["interconnects"]["nvlink"])
+        self.assertFalse(parsed_nvlink["interconnects"]["nvswitch"])
+        self.assertFalse(parsed_nvlink["interconnects"]["pcie"])
+        self.assertTrue(parsed_nvlink["interconnects"]["rdma_ib"])
+        self.assertEqual(parsed_nvlink["nvlink_links"], 6)
+        self.assertEqual(parsed_nvlink["pcie_links"], 0)
+        self.assertEqual(parsed_nvlink["rdma_devices"], ["NIC0"])
+        self.assertEqual(parsed_nvlink["gpu_pair_links"]["GPU0-GPU1"], "NV12")
+
+        nvswitch_topo = (
+            "\tGPU0\tGPU1\tIB0\n"
+            "GPU0\t X \tNVSwitch\tPIX\n"
+            "GPU1\tNVSwitch\t X \tPIX\n"
+            "IB0\tPIX\tPIX\t X \n"
+        )
+        parsed_nvswitch = runner.parse_nvidia_smi_topo(nvswitch_topo)
+        self.assertTrue(parsed_nvswitch["available"])
+        self.assertEqual(parsed_nvswitch["interconnect_class"], "NVSwitch")
+        self.assertTrue(parsed_nvswitch["interconnects"]["nvswitch"])
+        self.assertTrue(parsed_nvswitch["interconnects"]["nvlink"])
+        self.assertTrue(parsed_nvswitch["interconnects"]["rdma_ib"])
+        self.assertEqual(parsed_nvswitch["rdma_devices"], ["IB0"])
+
+        pcie_topo = "\tGPU0\tGPU1\tCPU Affinity\nGPU0\t X \tPHB\t0-15\nGPU1\tPHB\t X \t0-15\n"
+        parsed_pcie = runner.parse_nvidia_smi_topo(pcie_topo)
+        self.assertTrue(parsed_pcie["available"])
+        self.assertEqual(parsed_pcie["interconnect_class"], "PCIe")
+        self.assertTrue(parsed_pcie["interconnects"]["pcie"])
+        self.assertFalse(parsed_pcie["interconnects"]["nvlink"])
+        self.assertFalse(parsed_pcie["interconnects"]["rdma_ib"])
+        self.assertEqual(parsed_pcie["pcie_links"], 1)
+
+        # Degradacao honesta quando nvidia-smi nao esta disponivel
+        with mock.patch.object(runner.shutil, "which", return_value=None):
+            degraded = runner.probe_gpu_topology()
+        self.assertFalse(degraded["available"])
+        self.assertEqual(degraded["gpu_count"], 0)
+        self.assertEqual(degraded["interconnect_class"], "NONE")
+        self.assertIn("nvidia-smi", degraded["reason"])
+
+        # Integracao em collect_environment() com nvidia-smi topo -m mockado
+        fake_topo_proc = subprocess.CompletedProcess(
+            args=["/usr/bin/nvidia-smi", "topo", "-m"],
+            returncode=0,
+            stdout=nvlink_rdma_topo,
+            stderr="",
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                runner.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None,
+            ),
+            mock.patch.object(
+                runner, "probe_gpu", return_value={"available": True, "gpus": [], "reason": "ok"}
+            ),
+            mock.patch.object(runner.subprocess, "run", return_value=fake_topo_proc),
+        ):
+            env = runner.collect_environment(Path(tmp))
+        self.assertIn("gpu_topology", env)
+        self.assertTrue(env["gpu_topology"]["available"])
+        self.assertEqual(env["gpu_topology"]["interconnect_class"], "NVLink")
+        self.assertEqual(env["gpu_topology"]["rdma_devices"], ["NIC0"])
+
+    def test_nccl_collective_contract_rejects_invalid_and_permissive_inputs(self) -> None:
+        valid_report = {
+            "schema": "arkhe-nccl-collective/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "world_size": 4,
+            "collectives": {
+                "all_reduce": {
+                    "busbw_gb_s": 148.2,
+                    "algbw_gb_s": 98.8,
+                    "latency_ms": 1.35,
+                    "max_rank_ms": 1.44,
+                    "median_rank_ms": 1.20,
+                    "message_bytes": 134217728,
+                    "iterations": 50,
+                },
+                "all_gather": {
+                    "busbw_gb_s": 132.5,
+                    "algbw_gb_s": 176.7,
+                    "latency_ms": 1.52,
+                    "max_rank_ms": 1.68,
+                    "median_rank_ms": 1.40,
+                    "message_bytes": 134217728,
+                    "iterations": 50,
+                },
+            },
+            "overlap_ratio": 0.72,
+            "anti_deadlock": {
+                "torch_nccl_async_error_handling": True,
+                "nccl_timeout_sec": 600,
+                "shm_size": "2gb",
+            },
+        }
+        validated = runner.validate_nccl_collective_report(
+            valid_report,
+            min_overlap_ratio=0.5,
+            max_straggler_ratio=1.5,
+        )
+        self.assertEqual(validated["schema"], "arkhe-nccl-collective/v1")
+
+        # (a) Rejeita falta de all_reduce ou all_gather
+        for missing_op in ("all_reduce", "all_gather"):
+            broken = json.loads(json.dumps(valid_report))
+            del broken["collectives"][missing_op]
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.validate_nccl_collective_report(broken)
+            self.assertIn(missing_op, str(ctx.exception))
+
+        # (b) Rejeita straggler_ratio acima do teto (1.80 > 1.50)
+        high_straggler = json.loads(json.dumps(valid_report))
+        high_straggler["collectives"]["all_reduce"]["max_rank_ms"] = 2.16
+        high_straggler["collectives"]["all_reduce"]["median_rank_ms"] = 1.20
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.validate_nccl_collective_report(high_straggler, max_straggler_ratio=1.5)
+        self.assertIn("straggler_ratio", str(ctx.exception))
+
+        # (c) Rejeita overlap_ratio fora de [0, 1] ou abaixo do piso configuravel
+        for bad_overlap in (-0.01, 1.05, float("nan"), True):
+            broken = json.loads(json.dumps(valid_report))
+            broken["overlap_ratio"] = bad_overlap
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_nccl_collective_report(broken)
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.validate_nccl_collective_report(valid_report, min_overlap_ratio=0.8)
+        self.assertIn("overlap_ratio", str(ctx.exception))
+
+        # (d) Rejeita guardas anti-deadlock ausentes/desabilitadas ou timeout invalido
+        bad_async = json.loads(json.dumps(valid_report))
+        bad_async["anti_deadlock"]["torch_nccl_async_error_handling"] = False
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.validate_nccl_collective_report(bad_async)
+        self.assertIn("torch_nccl_async_error_handling", str(ctx.exception))
+
+        for bad_timeout in (0, -10, 1801, float("inf"), True):
+            bad_to = json.loads(json.dumps(valid_report))
+            bad_to["anti_deadlock"]["nccl_timeout_sec"] = bad_timeout
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_nccl_collective_report(bad_to)
+
+        # Rejeita world_size < 2 e metricas <= 0
+        bad_ws = json.loads(json.dumps(valid_report))
+        bad_ws["world_size"] = 1
+        with self.assertRaises(runner.ValidationError):
+            runner.validate_nccl_collective_report(bad_ws)
+
+        for metric_key in ("busbw_gb_s", "algbw_gb_s", "latency_ms"):
+            bad_metric = json.loads(json.dumps(valid_report))
+            bad_metric["collectives"]["all_gather"][metric_key] = 0.0
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_nccl_collective_report(bad_metric)
+
+        # (e) Rejeita JSON permissivo (chave duplicada / NaN) via load_strict_nccl_collective
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            raw_valid = json.dumps(valid_report)
+
+            dup_path = tmp_path / "nccl_dup.json"
+            dup_path.write_text(
+                raw_valid.replace('"world_size": 4,', '"world_size": 4, "world_size": 8,', 1),
+                encoding="utf-8",
+            )
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_nccl_collective(dup_path)
+            self.assertIn("duplicada", str(ctx.exception))
+
+            nan_path = tmp_path / "nccl_nan.json"
+            nan_path.write_text(
+                raw_valid.replace('"overlap_ratio": 0.72', '"overlap_ratio": NaN', 1),
+                encoding="utf-8",
+            )
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_nccl_collective(nan_path)
+            self.assertIn("nao finito", str(ctx.exception))
+
+    def test_nccl_collective_report_accepted_in_probe_summary(self) -> None:
+        valid_report = {
+            "schema": "arkhe-nccl-collective/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "world_size": 8,
+            "collectives": {
+                "all_reduce": {
+                    "busbw_gb_s": 210.0,
+                    "algbw_gb_s": 120.0,
+                    "latency_ms": 0.95,
+                    "max_rank_ms": 1.05,
+                    "median_rank_ms": 0.95,
+                },
+                "all_gather": {
+                    "busbw_gb_s": 195.0,
+                    "algbw_gb_s": 222.8,
+                    "latency_ms": 1.02,
+                    "max_rank_ms": 1.12,
+                    "median_rank_ms": 1.00,
+                },
+            },
+            "overlap_ratio": 0.65,
+            "anti_deadlock": {
+                "torch_nccl_async_error_handling": True,
+                "nccl_timeout_sec": 300,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            nccl_file = tmp_path / "nccl-collective.json"
+            nccl_file.write_text(json.dumps(valid_report), encoding="utf-8")
+            out = tmp_path / "probe-nccl"
+            rc = runner.execute("probe", out, None, None, nccl_collective_path=nccl_file)
+            self.assertEqual(rc, 0)
+            summary = json.loads((out / "run-summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["nccl_collective"]["provided"])
+            self.assertTrue(summary["nccl_collective"]["validated"])
+            self.assertEqual(summary["nccl_collective"]["schema"], "arkhe-nccl-collective/v1")
+            self.assertEqual(summary["nccl_collective"]["world_size"], 8)
+            self.assertEqual(
+                summary["nccl_collective"]["sha256"],
+                hashlib.sha256(nccl_file.read_bytes()).hexdigest(),
+            )
+
+    def test_docker_compose_gpu_enforces_shm_size_and_nccl_async_error_handling(self) -> None:
+        compose = (REPO_ROOT / "ops" / "gpu" / "docker-compose.gpu.yml").read_text(encoding="utf-8")
+        self.assertIn("shm_size: ${ARKHE_SHM_SIZE:-2gb}", compose)
+        self.assertIn('TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"', compose)
+
 
 if __name__ == "__main__":
     unittest.main()

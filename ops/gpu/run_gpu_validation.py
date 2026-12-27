@@ -211,6 +211,62 @@ REQUIRED_AUTOTUNE_CONFIG_KEYS = frozenset(
         "num_warps",
     )
 )
+NCCL_COLLECTIVE_SCHEMA = "arkhe-nccl-collective/v1"
+REQUIRED_NCCL_COLLECTIVES = ("all_reduce", "all_gather")
+ALLOWED_NCCL_COLLECTIVES = frozenset(
+    (*REQUIRED_NCCL_COLLECTIVES, "reduce_scatter", "all_to_all", "broadcast")
+)
+DEFAULT_MIN_OVERLAP_RATIO = 0.0
+DEFAULT_MAX_STRAGGLER_RATIO = 1.5
+MAX_NCCL_TIMEOUT_SEC = 1800.0
+REQUIRED_NCCL_COLLECTIVE_KEYS = (
+    "schema",
+    "authority",
+    "capability_demonstrated",
+    "agi_established",
+    "world_size",
+    "collectives",
+    "overlap_ratio",
+    "anti_deadlock",
+)
+ALLOWED_NCCL_COLLECTIVE_KEYS = frozenset(
+    (
+        *REQUIRED_NCCL_COLLECTIVE_KEYS,
+        "collected_at_utc",
+        "topology",
+        "nccl_version",
+        "backend",
+        "notes",
+    )
+)
+REQUIRED_NCCL_OP_KEYS = (
+    "busbw_gb_s",
+    "algbw_gb_s",
+    "latency_ms",
+    "max_rank_ms",
+    "median_rank_ms",
+)
+ALLOWED_NCCL_OP_KEYS = frozenset(
+    (
+        *REQUIRED_NCCL_OP_KEYS,
+        "message_bytes",
+        "iterations",
+        "straggler_ratio",
+        "dtype",
+    )
+)
+REQUIRED_NCCL_ANTI_DEADLOCK_KEYS = (
+    "torch_nccl_async_error_handling",
+    "nccl_timeout_sec",
+)
+ALLOWED_NCCL_ANTI_DEADLOCK_KEYS = frozenset(
+    (
+        *REQUIRED_NCCL_ANTI_DEADLOCK_KEYS,
+        "nccl_blocking_wait",
+        "shm_size",
+    )
+)
+PCIE_TOPO_TOKENS = frozenset(("PIX", "PXB", "PHB", "NODE", "SYS"))
 
 
 class ValidationError(RuntimeError):
@@ -444,6 +500,36 @@ def probe_gpu() -> dict[str, Any]:
         "gpus": gpus,
         "reason": "ok" if gpus else "nenhuma GPU listada",
     }
+
+
+def parse_nvidia_smi_topo(stdout: str) -> dict[str, Any]:
+    """Faz parsing deterministico de `nvidia-smi topo -m` classificando NVLink/NVSwitch, PCIe e RDMA/IB."""
+    raise NotImplementedError("parse_nvidia_smi_topo ainda nao implementado")
+
+
+def probe_gpu_topology() -> dict[str, Any]:
+    """Executa `nvidia-smi topo -m` com degradacao honesta quando sem GPU."""
+    raise NotImplementedError("probe_gpu_topology ainda nao implementado")
+
+
+def validate_nccl_collective_report(
+    report: dict[str, Any],
+    *,
+    min_overlap_ratio: float = DEFAULT_MIN_OVERLAP_RATIO,
+    max_straggler_ratio: float = DEFAULT_MAX_STRAGGLER_RATIO,
+) -> dict[str, Any]:
+    """Valida de forma fail-closed um relatorio no contrato arkhe-nccl-collective/v1."""
+    raise NotImplementedError("validate_nccl_collective_report ainda nao implementado")
+
+
+def load_strict_nccl_collective(
+    path: Path,
+    *,
+    min_overlap_ratio: float = DEFAULT_MIN_OVERLAP_RATIO,
+    max_straggler_ratio: float = DEFAULT_MAX_STRAGGLER_RATIO,
+) -> dict[str, Any]:
+    """Carrega e valida de forma fail-closed um JSON no contrato arkhe-nccl-collective/v1."""
+    raise NotImplementedError("load_strict_nccl_collective ainda nao implementado")
 
 
 def detect_python_packages() -> dict[str, bool]:
