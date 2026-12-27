@@ -2517,7 +2517,7 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                 "max_allowed_regression_bps": 250,
                 "verdict": "PASS",
                 "reason_code": "OK",
-                "audit_digest": VALID_SHA256,
+                "audit_digest": "",
             },
             "residual_claims": {
                 "model": [
@@ -2551,7 +2551,7 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                     }
                 ],
                 "total_control_share_bps": 10000,
-                "audit_digest": VALID_ATTESTATION_DIGEST,
+                "audit_digest": "",
             },
             "executed_at_utc": "2026-12-24T12:00:00Z",
             "trusted_base_manifest": {
@@ -2571,6 +2571,12 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                 "tau_classification": "DERIVADO",
             },
         }
+        payload["human_skill_atrophy"]["audit_digest"] = rgc.compute_pol_g3_atrophy_audit_digest(
+            payload["human_skill_atrophy"]
+        )
+        payload["residual_claims"]["audit_digest"] = (
+            rgc.compute_pol_g3_residual_claims_audit_digest(payload["residual_claims"])
+        )
         payload.update(overrides)
         return payload
 
@@ -2672,6 +2678,124 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         res_self = ev.verify_evidence_bundle(self_signed, trusted_pubkeys={"acme-kms-key-01": pk})
         self.assertFalse(res_self["ok"])
         self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self["error_codes"])
+
+    def test_pol_g3_rejects_forged_pass_under_atrophy(self) -> None:
+        """Rejeita PASS forjado sob atrofia real, delta_bps adulterado e IC inconsistente."""
+        # 1. Atrofia estatisticamente significativa (delta=-650 bps, IC [-820, -480], max_reg=250)
+        #    com verdict='PASS' forjado e digest recomputado para tentar burlar o verificador.
+        forged_pass = self._make_pol_g3_payload()
+        atrophy = forged_pass["human_skill_atrophy"]
+        atrophy["baseline_unassisted_score"] = 0.845
+        atrophy["post_exposure_unassisted_score"] = 0.780
+        atrophy["delta_bps"] = -650
+        atrophy["confidence_interval_bps"] = {
+            "lower_bps": -820,
+            "upper_bps": -480,
+            "confidence_level": 0.95,
+        }
+        atrophy["max_allowed_regression_bps"] = 250
+        atrophy["verdict"] = "PASS"
+        atrophy["reason_code"] = "OK"
+        atrophy["audit_digest"] = rgc.compute_pol_g3_atrophy_audit_digest(atrophy)
+
+        signed_forged, pk = self._sign_pol_g1_ed25519(forged_pass)
+        res_forged = ev.verify_evidence_bundle(
+            signed_forged, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_forged["ok"])
+        self.assertIn(rgc.POL_G3_VERDICT_MISMATCH, res_forged["error_codes"])
+
+        # 2. delta_bps adulterado em relação a (post - baseline) * 10_000 (ROUND_HALF_UP).
+        tampered_delta = self._make_pol_g3_payload()
+        tampered_atrophy = tampered_delta["human_skill_atrophy"]
+        tampered_atrophy["delta_bps"] = -10  # esperado: -50 bps (0.815 - 0.820)
+        tampered_atrophy["audit_digest"] = rgc.compute_pol_g3_atrophy_audit_digest(tampered_atrophy)
+
+        signed_delta, pk = self._sign_pol_g1_ed25519(tampered_delta)
+        res_delta = ev.verify_evidence_bundle(signed_delta, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_delta["ok"])
+        self.assertIn(rgc.POL_G3_DELTA_MISMATCH, res_delta["error_codes"])
+
+        # 3. Intervalo de confiança não contém delta_bps (lower_bps <= delta_bps <= upper_bps violado).
+        bad_ci = self._make_pol_g3_payload()
+        bad_ci_atrophy = bad_ci["human_skill_atrophy"]
+        bad_ci_atrophy["confidence_interval_bps"] = {
+            "lower_bps": 10,
+            "upper_bps": 120,
+            "confidence_level": 0.95,
+        }
+        bad_ci_atrophy["audit_digest"] = rgc.compute_pol_g3_atrophy_audit_digest(bad_ci_atrophy)
+
+        signed_ci, pk = self._sign_pol_g1_ed25519(bad_ci)
+        res_ci = ev.verify_evidence_bundle(signed_ci, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_ci["ok"])
+        self.assertIn(rgc.POL_G3_CI_BOUNDS_INVALID, res_ci["error_codes"])
+
+    def test_pol_g3_rejects_mismatched_audit_digests(self) -> None:
+        """Rejeita audit_digest divergente em human_skill_atrophy e residual_claims."""
+        # 1. human_skill_atrophy.audit_digest não corresponde ao SHA-256 canônico UTF-8 -> NFC -> JCS.
+        bad_atrophy_digest = self._make_pol_g3_payload()
+        bad_atrophy_digest["human_skill_atrophy"]["audit_digest"] = VALID_SHA256
+        signed_atrophy, pk = self._sign_pol_g1_ed25519(bad_atrophy_digest)
+        res_atrophy = ev.verify_evidence_bundle(
+            signed_atrophy, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_atrophy["ok"])
+        self.assertIn(rgc.POL_G3_AUDIT_DIGEST_MISMATCH, res_atrophy["error_codes"])
+
+        # 2. residual_claims.audit_digest não corresponde ao SHA-256 canônico (compliance_card.rs).
+        bad_residual_digest = self._make_pol_g3_payload()
+        bad_residual_digest["residual_claims"]["audit_digest"] = VALID_ATTESTATION_DIGEST
+        signed_residual, pk = self._sign_pol_g1_ed25519(bad_residual_digest)
+        res_residual = ev.verify_evidence_bundle(
+            signed_residual, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_residual["ok"])
+        self.assertIn(rgc.POL_G3_AUDIT_DIGEST_MISMATCH, res_residual["error_codes"])
+
+    def test_pol_g3_rejects_duplicate_residual_claim_holder_id(self) -> None:
+        """Rejeita holder_id duplicado dentro da mesma classe de ativo em residual_claims."""
+        for asset_class in rgc.POL_G3_REQUIRED_ASSET_CLASSES:
+            with self.subTest(duplicate_holder_asset=asset_class):
+                payload = self._make_pol_g3_payload()
+                payload["residual_claims"][asset_class] = [
+                    {
+                        "holder_id": "arkhe-foundation",
+                        "jurisdiction": "BR",
+                        "legal_basis": "estatuto-social-art-4",
+                        "control_share_bps": 6000,
+                    },
+                    {
+                        "holder_id": " arkhe-foundation ",
+                        "jurisdiction": "EU",
+                        "legal_basis": "public-mandate-2026",
+                        "control_share_bps": 4000,
+                    },
+                ]
+                payload["residual_claims"]["audit_digest"] = (
+                    rgc.compute_pol_g3_residual_claims_audit_digest(payload["residual_claims"])
+                )
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.POL_G3_DUPLICATE_HOLDER_ID, res["error_codes"])
+
+        # Mesmo holder_id em classes de ativo distintas (model e compute) permanece válido.
+        cross_class = self._make_pol_g3_payload()
+        cross_class["residual_claims"]["compute"] = [
+            {
+                "holder_id": "arkhe-foundation",
+                "jurisdiction": "BR",
+                "legal_basis": "contrato-infra-2026",
+                "control_share_bps": 10000,
+            }
+        ]
+        cross_class["residual_claims"]["audit_digest"] = (
+            rgc.compute_pol_g3_residual_claims_audit_digest(cross_class["residual_claims"])
+        )
+        signed_cross, pk = self._sign_pol_g1_ed25519(cross_class)
+        res_cross = ev.verify_evidence_bundle(signed_cross, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertTrue(res_cross["ok"], msg=res_cross["errors"])
 
     def test_pol_g3_bundle_validates_against_draft202012_schema(self) -> None:
         """Valida bundle POL-G3 completo contra Draft 2020-12 resolvendo ./trusted-base-manifest.v1.schema.json."""
