@@ -84,6 +84,13 @@ def test_real_connector_blueprints_catalog_passes_validator() -> None:
     slo_budgets = _load_real_slo_budgets()
     assert slo_budgets["connectors"]["agievm"]["timeout_ms"] == 5000
     assert slo_budgets["connectors"]["juno"]["timeout_ms"] == 10000
+    assert "aaca-evidence-api" in slo_budgets["services"]
+    evidence_slo = slo_budgets["services"]["aaca-evidence-api"]
+    assert evidence_slo["blueprint_ref"] == "mcp"
+    assert evidence_slo["p95_ms"] == 150
+    assert evidence_slo["p99_ms"] == 300
+    assert evidence_slo["timeout_ms"] == 5000
+    assert evidence_slo["max_error_rate"] == 0.01
 
     # Garante que o CLI real não reporta nenhum erro de connector_blueprints ou slo_budgets.
     proc = _run_check_architecture()
@@ -357,6 +364,8 @@ def test_connector_blueprints_and_slo_budgets_reject_duplicate_nfc_nan_and_unkno
     slo_unknown["connectors"]["juno"]["unexpected_slo_conn"] = 1
     slo_unknown["services"]["arkhe-ask"]["unexpected_slo_svc"] = 1
     slo_unknown["services"]["arkhe-ask"]["routes"][0]["unexpected_slo_route"] = 1
+    slo_unknown["services"]["aaca-evidence-api"]["unexpected_evidence_svc"] = 1
+    slo_unknown["services"]["aaca-evidence-api"]["routes"][-1]["unexpected_evidence_route"] = 1
     slo_unknown["profiles"]["load"]["unexpected_slo_profile"] = 1
     slo_unknown["profiles"]["load"]["stages"][0]["unexpected_slo_stage"] = 1
     slo_unknown_path = tmp_path / "slo-unknown.json"
@@ -369,6 +378,8 @@ def test_connector_blueprints_and_slo_budgets_reject_duplicate_nfc_nan_and_unkno
         "unexpected_slo_conn",
         "unexpected_slo_svc",
         "unexpected_slo_route",
+        "unexpected_evidence_svc",
+        "unexpected_evidence_route",
         "unexpected_slo_profile",
         "unexpected_slo_stage",
     ):
@@ -376,6 +387,22 @@ def test_connector_blueprints_and_slo_budgets_reject_duplicate_nfc_nan_and_unkno
             key,
             slo_unknown_errors,
         )
+
+    # 7. Relaxar p95_ms/p99_ms de aaca-evidence-api acima do blueprint mcp deve falhar fechado.
+    slo_relaxed_evidence = copy.deepcopy(_load_real_slo_budgets())
+    slo_relaxed_evidence["services"]["aaca-evidence-api"]["p95_ms"] = 151
+    slo_relaxed_evidence["services"]["aaca-evidence-api"]["p99_ms"] = 301
+    slo_relaxed_path = tmp_path / "slo-relaxed-evidence.json"
+    slo_relaxed_path.write_text(json.dumps(slo_relaxed_evidence), encoding="utf-8")
+    slo_relaxed_errors = check_architecture.check_slo_budgets_parity(
+        ROOT, budgets_path=slo_relaxed_path
+    )
+    assert any(
+        "services.aaca-evidence-api" in err and "p95_ms=151" in err for err in slo_relaxed_errors
+    ), slo_relaxed_errors
+    assert any(
+        "services.aaca-evidence-api" in err and "p99_ms=301" in err for err in slo_relaxed_errors
+    ), slo_relaxed_errors
 
 
 def test_check_architecture_has_no_permissive_json_loads() -> None:
