@@ -1,8 +1,0 @@
-[package]
-name = "arkhe-catedral-v152"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Núcleo canônico Rust dos invariantes espectrais (I157–I160) e entropia construtiva (I167) do Catedral OS v152 com identidade exata O(n) e validação de domínio fail-closed."
-
-[dependencies]
