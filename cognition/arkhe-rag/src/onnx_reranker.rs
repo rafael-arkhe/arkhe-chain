@@ -1056,6 +1056,28 @@ mod tests {
             ("東京 テスト", "東京 テスト 検索 モデル"),
             ("λ", "λ"),
             ("αβ", "αβγ"),
+            // Planos suplementares Unicode (> 0xFFFF): CJK Ext B, Deseret, Mathematical Alphanumeric
+            ("\u{20000}", "\u{20000}"),
+            ("\u{20000}\u{20001}", "\u{20000}\u{20001}"),
+            ("\u{20000}\u{20001}", "\u{20000}\u{20002}"),
+            (
+                "\u{20000}\u{20001}\u{20002}\u{20003}",
+                "\u{20000}\u{20001}\u{20002}\u{20003} \u{20004}\u{20005}\u{20006}",
+            ),
+            (
+                "\u{20000}\u{20001}\u{20002}\u{20000}\u{20001}\u{20002}",
+                "\u{20000}\u{20001}\u{20002}\u{20003}",
+            ),
+            (
+                "\u{10400}\u{10401}\u{10402}\u{10403}",
+                "\u{10428}\u{10429}\u{1042A}\u{1042B}",
+            ),
+            (
+                "café \u{1D400}\u{1D401}\u{1D402}\u{1D403} \u{20000}\u{20001}\u{20002}",
+                "café \u{1D400}\u{1D401}\u{1D402}\u{1D403} auditoria \u{20000}\u{20001}\u{20002}",
+            ),
+            // Anti-colisão de 16 bits: mesmos 16 bits inferiores ('a','b','c' vs U+20061..U+20063)
+            ("abc", "\u{20061}\u{20062}\u{20063}"),
             // Tokens repetidos na query e no documento
             ("pagar pagar recibo", "pagar recibo pagar recibo auditoria"),
             // Consultas e documentos longos (> 16 tokens para exercitar prefix_hit)
@@ -1087,6 +1109,34 @@ mod tests {
                     actual_wrapper[idx]
                 );
             }
+        }
+
+        // Paridade direta de trigramas incluindo fronteira de 21 bits (char::MAX = U+10FFFF) e emojis.
+        let direct_trigram_cases: &[(&str, &str)] = &[
+            (
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}\u{10FFFC}",
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}\u{10FFFB}",
+            ),
+            (
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}",
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}",
+            ),
+            ("\u{FFFF}\u{FFFE}\u{FFFD}", "\u{10FFFF}\u{10FFFE}\u{10FFFD}"),
+            ("🚀🔥✨🌟", "🚀🔥✨🎯"),
+            ("🚀🔥✨🚀🔥✨", "🚀🔥✨🌟"),
+            ("🚀", "🚀"),
+            ("🚀🔥", "🚀🔥"),
+            ("🚀🔥", "🚀✨"),
+        ];
+
+        for &(a, b) in direct_trigram_cases {
+            let expected = reference_char_trigram_similarity(a, b);
+            let q_trigrams = CharTrigrams::from_normalized(a);
+            let actual = char_trigram_jaccard_prepared(&q_trigrams, b);
+            assert!(
+                (expected - actual).abs() <= 1e-6,
+                "divergência em char_trigram_jaccard_prepared para a={a:?}, b={b:?}: esperado={expected}, obtido={actual}"
+            );
         }
     }
 }
