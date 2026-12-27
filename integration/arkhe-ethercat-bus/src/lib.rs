@@ -7,10 +7,9 @@ pub use arkhe_ethercat_types::{actuators, barrier, cia402, ipc, sdo, telemetry};
 
 pub mod daemon;
 pub mod master;
-pub mod mcap_export;
-pub mod mcap_foxglove;
 pub mod mcap_ros2;
 pub mod ring;
+#[cfg(feature = "ros2-signed-commands")]
 pub mod ros2_bridge;
 pub mod safety_mcu;
 pub mod sim_harness;
@@ -43,33 +42,13 @@ pub use ipc::{
     PreemptionSummary, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use master::{EtherCatMaster, MasterError};
-pub use mcap_export::{
-    build_imu_message, build_joint_states_message, build_safety_state_message, crc32_ieee,
-    decode_mcap_v0, DecodedMcapChannel, DecodedMcapMessage, DecodedMcapRecording,
-    DecodedMcapSchema, FoxgloveImuMessage, FoxgloveJointStatesMessage, FoxgloveQuaternion,
-    FoxgloveTimestamp, FoxgloveVector3, McapExportError, McapFinalizeSummary,
-    McapTelemetryRecorder, ProprioceptiveImuSnapshot, SafetyPlaneStateMessage,
-    SafetyPlaneTelemetryState, TelemetryRecorder, TelemetrySampleBundle, SCHEMA_ARKHE_SAFETY_STATE,
-    SCHEMA_FOXGLOVE_IMU, SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU, TOPIC_JOINT_STATES,
-    TOPIC_SAFETY_STATE,
-};
-pub use mcap_foxglove::{
-    canonical_foxglove_schemas, read_mcap_recording, validate_bus_telemetry_snapshot,
-    DecodedMcapMessage as FoxgloveDecodedMcapMessage, FoxgloveSchemaSpec, McapChannelRecord,
-    McapExportError as FoxgloveMcapExportError, McapHeaderInfo, McapRecording, McapSchemaRecord,
-    McapStatisticsRecord, McapTelemetryWriter, ProprioceptiveTelemetryRecord, RecordingStats,
-    SafetyJointLimitSnapshot, SafetyPlane33DofSnapshot,
-    TelemetryRecorder as OfflineTelemetryRecorder, BUS_TELEMETRY_SCHEMA_JSON,
-    CHANNEL_ID_BUS_TELEMETRY, CHANNEL_ID_PROPRIOCEPTIVE, CHANNEL_ID_SAFETY_PLANE,
-    FOXGLOVE_MESSAGE_ENCODING_JSON, FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA, MCAP_LIBRARY,
-    MCAP_PROFILE, PROPRIOCEPTIVE_SCHEMA_JSON, SAFETY_PLANE_SCHEMA_JSON, SCHEMA_ID_BUS_TELEMETRY,
-    SCHEMA_ID_PROPRIOCEPTIVE, SCHEMA_ID_SAFETY_PLANE, SCHEMA_NAME_BUS_TELEMETRY,
-    SCHEMA_NAME_PROPRIOCEPTIVE, SCHEMA_NAME_SAFETY_PLANE, TOPIC_BUS_TELEMETRY,
-    TOPIC_PROPRIOCEPTIVE_STATE, TOPIC_SAFETY_PLANE_33DOF,
-};
 pub use mcap_ros2::{
-    read_telemetry_frame_from_seqlock, BoundedReadOnlyRos2Bridge, InMemoryRos2ReadOnlySink,
-    McapEpisodeReader, McapEpisodeWriter,
+    build_imu_message, build_joint_states_message, build_safety_state_message, crc32_ieee,
+    read_telemetry_frame_from_seqlock, validate_bus_snapshot_for_export, BoundedReadOnlyRos2Bridge,
+    FoxgloveImuMessage, FoxgloveJointStatesMessage, FoxgloveQuaternion, FoxgloveTimestamp,
+    FoxgloveVector3, InMemoryRos2ReadOnlySink, McapEpisodeReader, McapEpisodeWriter,
+    ProprioceptiveImuSnapshot, SafetyPlaneStateMessage, SafetyPlaneTelemetryState,
+    TelemetrySampleBundle,
 };
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use ring::InMemoryRedundantRing;
@@ -83,6 +62,7 @@ pub use ring::{
     DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
     LOWER_RING_WKC, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
+#[cfg(feature = "ros2-signed-commands")]
 pub use ros2_bridge::{
     compute_ros2_command_intent_digest, AuthorizedCommand, BridgeRejectReason,
     FailClosedRos2Bridge, IncomingRos2Command, Ros2BridgeBoundary, Ros2PublishedFrame,

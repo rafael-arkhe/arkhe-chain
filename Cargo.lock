@@ -928,7 +928,6 @@ dependencies = [
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-mcu-audit-adapter",
- "arkhe-perception",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
  "arkhe-wormgraph",
