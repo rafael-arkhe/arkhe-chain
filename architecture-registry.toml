@@ -139,6 +139,14 @@ license = "Apache-2.0 OR MIT"
 layer = "kernel"
 description = "Protocolo IPC JSON delimitado por nova linha canônico do plano de segurança (comandos de contenção unificados, deny_unknown_fields, rejeição de chaves JSON duplicadas com ProtocolError::DuplicateJsonKey e recibos encadeados BLAKE3+Ed25519)"
 
+[reserved_crates.usf-contracts]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "kernel/usf-contracts"
+min_rev = "98f2aba7a330dcfa2840afe14afd9eb51716c68f"
+license = "Apache-2.0 OR MIT"
+layer = "kernel"
+description = "Contratos normativos F1 da Universal Systems Foundry (USF-CANON-1, UCC-D/UCC-P/UCC-E, ArtifactDescriptor, identidade, máquina de estados e grafo de dependências) com serde(deny_unknown_fields)"
+
 [reserved_crates.arkhe-governance]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "governance/arkhe-governance"
