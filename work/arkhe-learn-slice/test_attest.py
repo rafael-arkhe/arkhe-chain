@@ -14,16 +14,95 @@ Cobre o que uma credencial de aluno precisa resistir:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
 import sys
+import types
+import unittest
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = Path(HERE).resolve().parents[1]
 CURRICULUM_PATH = REPO_ROOT / "docs" / "learning" / "AI-CURRICULUM-SDE.md"
-sys.path.insert(0, HERE)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+
+def _install_pure_python_test_doubles() -> bool:
+    """Injeta dubles deterministas apenas nos testes quando `arkhe_native` esta ausente."""
+    has_real_blake3 = False
+    try:
+        import arkhe_native  # noqa: F401
+
+        has_real_blake3 = True
+    except ModuleNotFoundError:
+        try:
+            import blake3
+
+            def _hash_hex(data: bytes) -> str:
+                return blake3.blake3(data).hexdigest()
+
+            has_real_blake3 = True
+        except ModuleNotFoundError:
+
+            def _hash_hex(data: bytes) -> str:
+                return hashlib.sha256(data).hexdigest()
+
+        class _StubMmrV2:
+            def __init__(self) -> None:
+                self._leaves: list[bytes] = []
+
+            def append(self, leaf: bytes) -> None:
+                self._leaves.append(bytes(leaf))
+
+            def root_hex(self) -> str:
+                return _hash_hex(b"|".join(self._leaves))
+
+            def inclusion_proof(self, idx: int) -> dict:
+                raise NotImplementedError("inclusion_proof requer arkhe_native compilado")
+
+        def _stub_verify_mmr_v2_inclusion(*_args, **_kwargs) -> bool:
+            raise NotImplementedError("verify_mmr_v2_inclusion requer arkhe_native compilado")
+
+        native_mod = types.ModuleType("arkhe_native")
+        native_mod.MmrV2 = _StubMmrV2
+        native_mod.blake3_hex = _hash_hex
+        native_mod.verify_mmr_v2_inclusion = _stub_verify_mmr_v2_inclusion
+        sys.modules["arkhe_native"] = native_mod
+
+    try:
+        import arkhe_attestation  # noqa: F401
+    except ModuleNotFoundError:
+        att_mod = types.ModuleType("arkhe_attestation")
+        att_mod.BUNDLE_VERSION = 1
+
+        class _StubAttestation:
+            def __init__(self, **_kwargs) -> None:
+                pass
+
+        class _StubSignedAttestation:
+            @classmethod
+            def from_dict(cls, _data: dict):
+                raise ValueError("signed_attestation requer arkhe_attestation")
+
+        def _stub_evaluate_signed(*_args, **_kwargs):
+            return types.SimpleNamespace(allowed=False)
+
+        def _stub_generate_ed25519_keypair():
+            raise NotImplementedError("generate_ed25519_keypair requer arkhe_attestation")
+
+        att_mod.Attestation = _StubAttestation
+        att_mod.SignedAttestation = _StubSignedAttestation
+        att_mod.evaluate_signed = _stub_evaluate_signed
+        att_mod.generate_ed25519_keypair = _stub_generate_ed25519_keypair
+        sys.modules["arkhe_attestation"] = att_mod
+
+    return has_real_blake3
+
+
+HAS_REAL_BLAKE3 = _install_pure_python_test_doubles()
 
 _ATTEST_IMPORT_ERROR: ImportError | None = None
 try:
@@ -191,6 +270,8 @@ def main():
     check("node_id recomputa", r["node_ids_recomputed_ok"])
     check("cadeia de pais intacta", r["parent_chain_ok"])
     check("compromissos de resposta conferem", r["answer_commitments_ok"])
+    check("bijecao attempts <-> wormgraph_nodes confere", r["attempts_bijection_ok"])
+    check("calibration_summary recomputado confere", r["calibration_recomputed_ok"])
     check(
         "calibracao foi medida, nao zerada",
         ovb["calibration_summary"]["samples"] > 0,
@@ -349,13 +430,15 @@ def main():
             x["content"],
         )["node_id"]
         prev = x["node_id"]
-    for a in t["attempts"]:
+    for a, x in zip(t["attempts"], t["wormgraph_nodes"]):
         if a["k"] == target:
             a["resposta"] = c["resposta"]
             a["answer_commit"] = commit
             a["acertou"] = True
             a["verdict"] = "Allow"
             a["reject_reason"] = None
+        a["node_id"] = x["node_id"]
+    t["calibration_summary"] = A.calibration(t["attempts"])
     new_tree = MmrV2()
     for x in t["wormgraph_nodes"]:
         new_tree.append(x["node_id"].encode("utf-8"))
@@ -386,6 +469,100 @@ def main():
     for f in _failed:
         print(f"  FALHOU: {f}")
     return 1 if _failed else 0
+
+
+class TestAttestProgress(unittest.TestCase):
+    """Testes estruturais de verify() independentes de arkhe_native."""
+
+    def test_verify_accepts_intact_bundle(self):
+        ovb, _ = build()
+        report = A.verify(ovb)
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["calibration_recomputed_ok"])
+        self.assertTrue(report["attempts_bijection_ok"])
+        self.assertTrue(report["attempts_match_nodes"])
+
+    def test_verify_rejects_forged_calibration_summary(self):
+        ovb, _ = build()
+
+        forged = copy.deepcopy(ovb)
+        forged["calibration_summary"] = {
+            "samples": len(forged["wormgraph_nodes"]),
+            "ece": 0.0,
+            "brier_score": 0.0,
+            "falsos_aprovados": 0,
+            "falsos_rejeitados": 0,
+        }
+        report = A.verify(forged)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["calibration_recomputed_ok"])
+
+        missing = copy.deepcopy(ovb)
+        missing["calibration_summary"] = None
+        report_missing = A.verify(missing)
+        self.assertFalse(report_missing["ok"])
+        self.assertFalse(report_missing["calibration_recomputed_ok"])
+
+        tweaked = copy.deepcopy(ovb)
+        tweaked["calibration_summary"]["ece"] = 0.0
+        report_tweaked = A.verify(tweaked)
+        self.assertFalse(report_tweaked["ok"])
+        self.assertFalse(report_tweaked["calibration_recomputed_ok"])
+
+    def test_verify_rejects_attempts_node_mismatch(self):
+        ovb, _ = build()
+
+        empty_attempts = copy.deepcopy(ovb)
+        empty_attempts["attempts"] = []
+        report_empty = A.verify(empty_attempts)
+        self.assertFalse(report_empty["ok"])
+        self.assertFalse(report_empty["attempts_bijection_ok"])
+        self.assertFalse(report_empty["attempts_match_nodes"])
+
+        truncated = copy.deepcopy(ovb)
+        truncated["attempts"] = truncated["attempts"][:-1]
+        report_trunc = A.verify(truncated)
+        self.assertFalse(report_trunc["ok"])
+        self.assertFalse(report_trunc["attempts_bijection_ok"])
+
+        wrong_node_id = copy.deepcopy(ovb)
+        wrong_node_id["attempts"][0]["node_id"] = A.h("node-id-forjado")
+        report_node_id = A.verify(wrong_node_id)
+        self.assertFalse(report_node_id["ok"])
+        self.assertFalse(report_node_id["attempts_bijection_ok"])
+
+        forged_verdict = copy.deepcopy(ovb)
+        target = next(i for i, a in enumerate(forged_verdict["attempts"]) if not a["acertou"])
+        forged_verdict["attempts"][target]["acertou"] = True
+        forged_verdict["attempts"][target]["verdict"] = "Allow"
+        forged_verdict["attempts"][target]["reject_reason"] = None
+        report_verdict = A.verify(forged_verdict)
+        self.assertFalse(report_verdict["ok"])
+        self.assertFalse(report_verdict["attempts_bijection_ok"])
+
+        recomputed_attempt_only = copy.deepcopy(ovb)
+        att = recomputed_attempt_only["attempts"][0]
+        att["confianca"] = 0.5 if att["confianca"] != 0.5 else 1.0
+        att["answer_commit"] = A.h(
+            A.DOM_ATTEMPT, att["nonce"], att["resposta"], f"{att['confianca']:.2f}"
+        )
+        report_recomp = A.verify(recomputed_attempt_only)
+        self.assertFalse(report_recomp["ok"])
+        self.assertFalse(report_recomp["attempts_bijection_ok"])
+
+    def test_verify_preserves_ovb_json_without_signed_attestation(self):
+        ovb_path = os.path.join(HERE, "progress", "ovb.json")
+        with open(ovb_path, encoding="utf-8") as fh:
+            ovb = json.load(fh)
+        self.assertIsNone(ovb.get("signed_attestation"))
+        report = A.verify(ovb)
+        self.assertTrue(report["signature_ok"])
+        self.assertTrue(report["calibration_recomputed_ok"])
+        if HAS_REAL_BLAKE3:
+            self.assertTrue(report["attempts_bijection_ok"])
+
+    def test_curriculum_rubric_passes(self):
+        test_curriculum_rubric()
 
 
 if __name__ == "__main__":

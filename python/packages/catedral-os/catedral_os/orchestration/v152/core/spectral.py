@@ -29,17 +29,31 @@ def godel_threshold(n: int) -> float:
     return min(1.0, 1.0 / math.log2(n))
 
 
+def _validate_spectrum(spectrum: list[float]) -> None:
+    """Valida finitude e não-negatividade de todos os elementos do espectro."""
+    for idx, x in enumerate(spectrum):
+        if not math.isfinite(x) or x < 0.0:
+            raise ValueError(
+                f"Elemento inválido no espectro no índice {idx}: {x!r} "
+                "(esperado valor finito e >= 0.0)"
+            )
+
+
 def compute_phi_irr(spectrum: list[float]) -> float:
-    """Renyi-2 do espectro normalizado, limitado pelo universal (I157)."""
+    """Rényi-2 do espectro normalizado, limitado pelo universal (I157).
+
+    Requer todos os elementos finitos e >= 0.0 (lança ``ValueError`` caso contrário).
+    """
+    _validate_spectrum(spectrum)
     n = len(spectrum)
     if n <= 2:
         return 0.0
     total = sum(spectrum)
-    if total <= 0.0:
+    if not math.isfinite(total) or total <= 0.0:
         return 0.0
     p = [x / total for x in spectrum]
     sum_sq = sum(x * x for x in p)
-    renyi_2 = -math.log2(sum_sq)
+    renyi_2 = max(0.0, -math.log2(sum_sq))
     return min(renyi_2, irreducible_coherence(n))
 
 
@@ -52,33 +66,38 @@ def is_godel_threshold_reached(spectrum: list[float]) -> bool:
 
 
 def compute_anti_flatness(phi: list[float], alpha: float = 1.5, max_samples: int = 100) -> float:
-    """I159: anti-flatness A_alpha do espectro.
+    """I159: anti-flatness A_alpha exata do espectro em O(n).
 
-    Calculada sobre pares (i < j) do espectro normalizado:
-      A = sum_i,j p_i p_j (p_i^(a-1) - p_j^(a-1))^2
-    Com extrapolacao se max_samples < n (I160 usa amostragem).
+    Usa a identidade algébrica exata sobre o espectro normalizado (sum p_i = 1):
+      A_alpha = sum_{i < j} p_i p_j (p_i^(a-1) - p_j^(a-1))^2
+              = (sum_i p_i * q_i^2) - (sum_i p_i * q_i)^2
+    onde q_i = p_i^(alpha - 1) se p_i > 1e-12, senão 0.0.
+
+    Requer todos os elementos de ``phi`` finitos e >= 0.0 e ``alpha`` finito
+    (lança ``ValueError`` caso contrário).
+    O parâmetro ``max_samples`` é mantido apenas como legado por compatibilidade
+    de assinatura e não trunca o espectro.
     """
+    _validate_spectrum(phi)
+    if not math.isfinite(alpha):
+        raise ValueError(f"Parâmetro alpha inválido: {alpha!r} (esperado valor finito)")
+    _ = max_samples
     n = len(phi)
     if n < 2:
         return 0.0
     total = sum(phi)
-    if total <= 0.0:
+    if not math.isfinite(total) or total <= 0.0:
         return 0.0
-    p = [x / total for x in phi]
-    sample = min(n, max_samples)
-    if sample < 2:
-        return 0.0
-    p_pow = [pi ** (alpha - 1.0) if pi > 1e-12 else 0.0 for pi in p]
-
-    acc = 0.0
-    for i in range(sample):
-        pi, ppi = p[i], p_pow[i]
-        for j in range(i + 1, sample):
-            d = ppi - p_pow[j]
-            acc += pi * p[j] * d * d
-    if sample < n:
-        acc *= n / sample
-    return acc
+    exp = alpha - 1.0
+    s1 = 0.0
+    s2 = 0.0
+    for x in phi:
+        pi = x / total
+        p_pow_i = pi**exp if pi > 1e-12 else 0.0
+        s1 += pi * p_pow_i * p_pow_i
+        s2 += pi * p_pow_i
+    val = s1 - s2 * s2
+    return max(0.0, val) if math.isfinite(val) else 0.0
 
 
 def handover_level(idx: int) -> int:
