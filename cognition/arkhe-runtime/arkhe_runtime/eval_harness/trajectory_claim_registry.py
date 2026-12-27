@@ -21,6 +21,7 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from arkhe_runtime.experiment_contract import ExperimentContractError, strict_json_loads
 from arkhe_runtime.unicode_adversarial import normalize_adversarial_unicode
 
 if TYPE_CHECKING:
@@ -634,7 +635,9 @@ def load_trajectory_claim_registry(
     target = path if path is not None else DEFAULT_TRAJECTORY_CLAIMS_PATH
     if not target.is_file():
         raise FileNotFoundError(f"Dataset do Claim Registry não encontrado: {target}")
-    payload = json.loads(target.read_text(encoding="utf-8"))
+    payload = strict_json_loads(target.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping):
+        raise ValueError("Dataset do Claim Registry deve ser um objeto JSON válido.")
     if payload.get("schema_version") != "arkhe-trajectory-claim-registry/v1":
         raise ValueError(
             f"schema_version inesperado no Claim Registry: {payload.get('schema_version')!r}"
@@ -991,12 +994,29 @@ def parse_and_validate_judge_payload(
     """
     if isinstance(raw_output, str):
         try:
-            parsed = json.loads(raw_output)
-        except json.JSONDecodeError as exc:
+            parsed = strict_json_loads(raw_output)
+        except (json.JSONDecodeError, ExperimentContractError) as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                return _fail_closed_record(
+                    case,
+                    reason=f"judge_json_parse_error:{exc.msg}",
+                    evidence=("judge_output:invalid_json",),
+                )
+            if exc.reason == "invalid_json_syntax":
+                detail = (
+                    exc.__cause__.msg
+                    if isinstance(exc.__cause__, json.JSONDecodeError)
+                    else exc.reason
+                )
+                return _fail_closed_record(
+                    case,
+                    reason=f"judge_json_parse_error:{detail}",
+                    evidence=("judge_output:invalid_json",),
+                )
             return _fail_closed_record(
                 case,
-                reason=f"judge_json_parse_error:{exc.msg}",
-                evidence=("judge_output:invalid_json",),
+                reason=f"judge_json_strict_error:{exc.reason}",
+                evidence=(f"judge_output:strict_json:{exc.reason}",),
             )
     elif isinstance(raw_output, Mapping):
         parsed = dict(raw_output)
