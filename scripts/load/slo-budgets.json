@@ -242,6 +242,55 @@
           "expected_status": 200
         }
       ]
+    },
+    "aaca-evidence-api": {
+      "blueprint_ref": "mcp",
+      "default_base_url": "http://127.0.0.1:8091",
+      "p95_ms": 150,
+      "p99_ms": 300,
+      "timeout_ms": 5000,
+      "max_error_rate": 0.01,
+      "routes": [
+        {
+          "name": "readyz",
+          "method": "GET",
+          "path": "/readyz",
+          "expected_status": 200
+        },
+        {
+          "name": "metrics",
+          "method": "GET",
+          "path": "/metrics",
+          "expected_status": 200
+        },
+        {
+          "name": "submit_evidence",
+          "method": "POST",
+          "path": "/v1/evidences",
+          "requires_signed_body": true,
+          "body_env": "EVIDENCE_SUBMIT_BODY_FILE",
+          "headers": {
+            "Idempotency-Key": "slo-evidence-${VU}-${ITER}",
+            "X-Arkhe-Tenant-ID": "slo-probe"
+          },
+          "body_schema_example": {
+            "envelope_version": "aaca.evidence.v1",
+            "tenant_id": "slo-probe",
+            "idempotency_key": "slo-evidence-example-1",
+            "evidence_type": "aaca.algorithm_card.audit",
+            "payload": {
+              "probe": "slo-budget-v1"
+            },
+            "payload_sha256": "0101010101010101010101010101010101010101010101010101010101010101",
+            "signature": {
+              "algorithm": "ED25519",
+              "key_id": "key-aaca-1",
+              "value": "<ed25519-signature-base64>"
+            }
+          },
+          "expected_status": 201
+        }
+      ]
     }
   },
   "profiles": {
