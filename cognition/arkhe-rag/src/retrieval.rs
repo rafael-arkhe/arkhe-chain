@@ -2290,6 +2290,26 @@ impl Bm25Index {
         hits.truncate(k);
         hits
     }
+
+    /// Busca BM25 filtrada por predicado sobre o identificador do documento,
+    /// retornando até `k` pares `(doc_id, score)` em ordem determinística
+    /// (`score` decrescente, `doc_id` crescente em empates).
+    pub fn search_filtered<F: FnMut(&str) -> bool>(
+        &self,
+        query: &str,
+        k: usize,
+        mut predicate: F,
+    ) -> Vec<(String, f64)> {
+        if k == 0 || self.average_length == 0.0 {
+            return Vec::new();
+        }
+        self.search(query, self.doc_count())
+            .into_iter()
+            .filter(|hit| predicate(&hit.id))
+            .take(k)
+            .map(|hit| (hit.id, hit.score))
+            .collect()
+    }
 }
 
 #[cfg(test)]
