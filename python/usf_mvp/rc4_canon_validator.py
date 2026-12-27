@@ -159,6 +159,9 @@ class MessageSpec:
     oneofs: tuple[str, ...]
     fields_by_number: dict[int, FieldSpec]
     fields_by_name: dict[str, FieldSpec]
+    ordered_fields: tuple[FieldSpec, ...] = ()
+    field_names: frozenset[str] = frozenset()
+    oneof_members: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -215,11 +218,23 @@ class Rc4NormativeProfile:
                 )
                 by_num[spec.number] = spec
                 by_name[spec.name] = spec
+            ordered_fields = tuple(by_num[num] for num in sorted(by_num))
+            oneofs = tuple(m["oneofs"])
+            oneof_members = tuple(
+                (
+                    oneof_name,
+                    tuple(fspec.name for fspec in ordered_fields if fspec.oneof == oneof_name),
+                )
+                for oneof_name in oneofs
+            )
             self.messages[str(m["name"])] = MessageSpec(
                 name=str(m["name"]),
-                oneofs=tuple(m["oneofs"]),
+                oneofs=oneofs,
                 fields_by_number=by_num,
                 fields_by_name=by_name,
+                ordered_fields=ordered_fields,
+                field_names=frozenset(by_name),
+                oneof_members=oneof_members,
             )
 
     def is_enum(self, type_name: str) -> bool:
@@ -230,6 +245,7 @@ class Rc4NormativeProfile:
 
 
 def load_rc4_normative_profile(schema_dir: Path | None = None) -> Rc4NormativeProfile:
+    """Carrega o perfil normativo RC4 com contrato de cache por `(resolved_path, st_mtime_ns, st_size)`."""
     base = schema_dir or default_rc4_schema_dir()
     profile_path = base / "usf_canon_v1_rc4_normative_profile.json"
     raw = json.loads(profile_path.read_text(encoding="utf-8"))
