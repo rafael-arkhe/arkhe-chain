@@ -19,14 +19,15 @@ pub const MAX_CUSTODY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Limite máximo de bytes lido em corpos de erro HTTP retornados pelo serviço `arkhe-custody`.
 pub const MAX_CUSTODY_ERROR_BODY_BYTES: usize = 16 * 1024;
 
-async fn read_bounded_body(
+/// Lê o corpo de uma resposta HTTP assíncrona impondo limite estrito de bytes (fail-closed).
+pub(crate) async fn read_bounded_body(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
             return Err(format!(
-                "custody response body exceeds maximum allowed size of {max_bytes} bytes (content-length: {len})"
+                "HTTP response body exceeds maximum allowed size of {max_bytes} bytes (content-length: {len})"
             ));
         }
     }
@@ -34,11 +35,11 @@ async fn read_bounded_body(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("failed to read custody response body: {e}"))?
+        .map_err(|e| format!("failed to read HTTP response body: {e}"))?
     {
         if body.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!(
-                "custody response body exceeds maximum allowed size of {max_bytes} bytes"
+                "HTTP response body exceeds maximum allowed size of {max_bytes} bytes"
             ));
         }
         body.extend_from_slice(&chunk);
