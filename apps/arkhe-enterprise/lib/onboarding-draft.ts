@@ -100,6 +100,15 @@ function sanitizeDraft(raw: unknown): OnboardingDraft | null {
   };
 }
 
+export const PREVIEW_HASH_COPY_ERROR_FALLBACK =
+  'Não foi possível copiar o SHA-256 para a área de transferência.';
+
+export function resolvePreviewHashCopyValue(hash?: string | null): string {
+  if (typeof hash !== 'string') return '';
+  const trimmed = hash.trim();
+  return trimmed.length > 0 ? trimmed : '';
+}
+
 export function isPreviewExpired(
   preview: Pick<Preview, 'expiresAt'> | null | undefined,
   now: number = Date.now(),

@@ -19,6 +19,7 @@ import {
   persistProfilePreference,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
+  resolvePreviewHashCopyValue,
   validateCertificatePemFile,
   validatePemChainDraft,
   validatePrivateKeyPemFile,
@@ -1621,4 +1622,88 @@ test('EnterpriseDashboard conecta resolveEnterpriseDashboardViewState, trava ret
     errorBranchIdx !== -1 && emptyBranchIdx > errorBranchIdx && firstRecordCopyIdx > emptyBranchIdx,
     'Em isError, o ramo de erro deve preceder e isolar o ramo viewState === "empty" ("O primeiro registro começa aqui")',
   );
+});
+
+test('EnterpriseOnboarding expõe CopyButton fail-closed para previewHash na Etapa 5 e no perfil confirmado', async () => {
+  // 1. Contrato determinístico fail-closed do helper resolvePreviewHashCopyValue.
+  assert.equal(resolvePreviewHashCopyValue(undefined), '');
+  assert.equal(resolvePreviewHashCopyValue(null), '');
+  assert.equal(resolvePreviewHashCopyValue(''), '');
+  assert.equal(resolvePreviewHashCopyValue('   \t\n  '), '');
+  assert.equal(resolvePreviewHashCopyValue(/** @type {any} */ (12345)), '');
+  const sampleHash = 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0';
+  assert.equal(resolvePreviewHashCopyValue(sampleHash), sampleHash);
+  assert.equal(resolvePreviewHashCopyValue(`  ${sampleHash}\n`), sampleHash);
+
+  // 2. Contrato de consumidor em components/enterprise-onboarding.tsx.
+  const onboardingSrc = readFileSync(join(root, 'components/enterprise-onboarding.tsx'), 'utf8');
+
+  assert.match(
+    onboardingSrc,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]@intra\/components\/copy-button['"]/,
+    'enterprise-onboarding.tsx deve importar CopyButton de @intra/components/copy-button',
+  );
+  assert.match(
+    onboardingSrc,
+    /import\s*\{[^}]*\bresolvePreviewHashCopyValue\b[^}]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+    'enterprise-onboarding.tsx deve importar resolvePreviewHashCopyValue de @/lib/onboarding-draft',
+  );
+  assert.equal(
+    onboardingSrc.includes('navigator.clipboard'),
+    false,
+    'EnterpriseOnboarding deve delegar cópia ao CopyButton sem acessar navigator.clipboard diretamente',
+  );
+  assert.match(
+    onboardingSrc,
+    /const\s+previewHashValue\s*=\s*resolvePreviewHashCopyValue\(/,
+    'EnterpriseOnboarding deve derivar previewHashValue via resolvePreviewHashCopyValue(...)',
+  );
+
+  const copyButtons = onboardingSrc.match(/<CopyButton\b[\s\S]*?\/>/g) ?? [];
+  assert.equal(
+    copyButtons.length,
+    2,
+    'EnterpriseOnboarding deve expor exatamente 2 CopyButtons (perfil confirmado e Etapa 5)',
+  );
+
+  // Ponto 1: visão de perfil imutável confirmado (SHA-256 DO PREVIEW CONFIRMADO).
+  assert.match(
+    onboardingSrc,
+    /<div className="ent-section-title">\s*<p className="ent-label">SHA-256 DO PREVIEW CONFIRMADO<\/p>\s*<CopyButton[\s\S]*?value=\{previewHashValue\}[\s\S]*?label="Copiar SHA-256"[\s\S]*?copiedLabel="SHA-256 copiado"[\s\S]*?failedLabel="Falha ao copiar"[\s\S]*?ariaLabel="[^"]+"[\s\S]*?copiedAnnouncement="[^"]+"[\s\S]*?failedAnnouncement="[^"]+"[\s\S]*?className="ent-button secondary"[\s\S]*?disabled=\{!previewHashValue \|\| busy\}[\s\S]*?onCopySuccess=\{[\s\S]*?setCopyError\([\s\S]*?onCopyError=\{[\s\S]*?formatEnterpriseError\([\s\S]*?\/>\s*<\/div>/,
+    'Perfil confirmado deve envolver SHA-256 DO PREVIEW CONFIRMADO e CopyButton fail-closed em .ent-section-title',
+  );
+
+  // Ponto 2: Etapa 5 (CÓDIGO DE VERIFICAÇÃO DA PRÉ-VISUALIZAÇÃO (SHA-256)).
+  assert.match(
+    onboardingSrc,
+    /<div className="ent-section-title">\s*<p className="ent-label">CÓDIGO DE VERIFICAÇÃO DA PRÉ-VISUALIZAÇÃO \(SHA-256\)<\/p>\s*<CopyButton[\s\S]*?value=\{previewHashValue\}[\s\S]*?label="Copiar SHA-256"[\s\S]*?copiedLabel="SHA-256 copiado"[\s\S]*?failedLabel="Falha ao copiar"[\s\S]*?ariaLabel="[^"]+"[\s\S]*?copiedAnnouncement="[^"]+"[\s\S]*?failedAnnouncement="[^"]+"[\s\S]*?className="ent-button secondary"[\s\S]*?disabled=\{!previewHashValue \|\| busy\}[\s\S]*?onCopySuccess=\{[\s\S]*?setCopyError\([\s\S]*?onCopyError=\{[\s\S]*?formatEnterpriseError\([\s\S]*?\/>\s*<\/div>/,
+    'Etapa 5 deve envolver CÓDIGO DE VERIFICAÇÃO DA PRÉ-VISUALIZAÇÃO (SHA-256) e CopyButton fail-closed em .ent-section-title',
+  );
+
+  // Estado copyError anunciado em <p className="ent-alert" role="alert"> em ambas as visões.
+  const copyErrorAlerts =
+    onboardingSrc.match(/\{copyError\s*\?\s*<p className="ent-alert" role="alert">\{copyError\}<\/p>\s*:\s*null\}/g) ?? [];
+  assert.equal(
+    copyErrorAlerts.length,
+    2,
+    'EnterpriseOnboarding deve renderizar copyError em <p className="ent-alert" role="alert"> no perfil confirmado e na Etapa 5',
+  );
+
+  // 3. Verificação funcional do mecanismo subjacente copyTextToClipboard com previewHash.
+  const { copyTextToClipboard } = await import('../../arkhe-intra/lib/client.ts');
+  let written = null;
+  const okCopy = await copyTextToClipboard(resolvePreviewHashCopyValue(`  ${sampleHash}  `), {
+    writeText: async text => {
+      written = text;
+    },
+  });
+  assert.equal(okCopy.ok, true);
+  assert.equal(written, sampleHash);
+
+  const failedCopy = await copyTextToClipboard(sampleHash, {
+    writeText: async () => {
+      throw new Error('ClipboardPermissionDenied');
+    },
+  });
+  assert.equal(failedCopy.ok, false);
 });
