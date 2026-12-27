@@ -24,10 +24,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def classify_blind_accuracy(right: int, n: int) -> dict[str, object]:
-    """Classifica a acurácia do teste cego em relação ao IC 95% em torno de 0,5.
+    """Classifica a acurácia do teste cego usando IC 95% bilateral em torno de 0,5.
 
-    Contrato inicial (stub pré-correção): mantém o critério unilateral
-    `acc <= hi` até o commit de implementação bilateral (`lo <= acc <= hi`).
+    Impede que inversão sistemática (`acc < lo`) seja reportada como
+    indistinguível do chute.
     """
     if n <= 0:
         raise ValueError(f"n deve ser positivo, recebido {n}")
@@ -39,7 +39,14 @@ def classify_blind_accuracy(right: int, n: int) -> dict[str, object]:
     half = 1.96 * math.sqrt(0.25 / n)
     lo, hi = 0.5 - half, 0.5 + half
 
-    if acc <= hi:
+    if acc < lo:
+        verdict = "inversao_sistematica"
+        lines = [
+            "VEREDITO: inversao sistematica abaixo do chute (acc < lo). As pilhas",
+            "estao sendo separadas com rotulos invertidos ou sinal sistematicamente",
+            "trocado; isto NAO significa indistinguibilidade.",
+        ]
+    elif acc <= hi:
         verdict = "indistinguivel_do_chute"
         lines = [
             "VEREDITO: indistinguivel do chute. A especificacao sobrevive",
