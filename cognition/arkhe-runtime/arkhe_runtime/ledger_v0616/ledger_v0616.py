@@ -25,7 +25,6 @@ plus carried-over H-143, H-156, H-160, and frozen invariants I-1..I-5):
 """
 
 import copy
-import json
 import os
 import uuid
 
@@ -67,6 +66,7 @@ from .crypto_and_locks_v0616 import (
     sha256_bytes,
     sha256_file,
     sha256_json,
+    strict_json_loads,
     unlink_and_sync,
     validate_identifier,
     write_append_fsync,
@@ -575,9 +575,9 @@ class AnchorAuthorityService:
         assert_safe_path_no_symlinks(self.registry_path, self.allowed_root, "anchor_registry_path")
         try:
             with open(self.registry_path, encoding="utf-8") as f:
-                doc = json.load(f)
-        except json.JSONDecodeError as exc:
-            raise IntegrityError("H-166: ANCHOR_CORRUPT_JSON") from exc
+                doc = strict_json_loads(f.read())
+        except IntegrityError as exc:
+            raise IntegrityError(f"H-166: ANCHOR_CORRUPT_JSON ({exc})") from exc
 
         if not isinstance(doc, dict) or set(doc.keys()) != ANCHOR_ROOT_KEYS:
             raise IntegrityError("H-166: ANCHOR_ROOT_SCHEMA_INVALID")
@@ -1104,7 +1104,7 @@ def quarantine_and_recover_segment(
 
         if os.path.exists(op_journal_p):
             with open(op_journal_p, encoding="utf-8") as jf:
-                jdoc = json.load(jf)
+                jdoc = strict_json_loads(jf.read())
             if (
                 not isinstance(jdoc, dict)
                 or jdoc.get("schema") != RECOVERY_OP_SCHEMA
@@ -1178,7 +1178,7 @@ def quarantine_and_recover_segment(
                 s = raw_line.decode("utf-8").strip()
                 if not s:
                     raise IntegrityError(f"EMPTY_LINE_IN_SOURCE line={idx + 1}")
-                ev = json.loads(s)
+                ev = strict_json_loads(s)
                 cand = copy.deepcopy(proj)
                 expected_prev = apply_event_semantic(
                     cand, ev, expected_prev, anchor_service.trust_store
@@ -1360,7 +1360,7 @@ class LedgerV0616:
             if not mf["tail_integrity_failed"]:
                 raise IntegrityError("H-157: APPROVED_REQUIRES_TAIL_FAILURE_MANIFEST")
             with open(ap_p, encoding="utf-8") as af:
-                ap = json.load(af)
+                ap = strict_json_loads(af.read())
             ap_dig = validate_approval_v0616(ap, mf, mf_digest, self.trust_store)
             # H-165 / I-2: Anchor's approval_digest MUST match sidecar's approval_digest!
             if anchor_entry["approval_digest"] != ap_dig:
@@ -1404,7 +1404,7 @@ class LedgerV0616:
     ) -> tuple[dict, str]:
         assert_safe_path_no_symlinks(mf_path, self.allowed_root, "manifest_sidecar")
         with open(mf_path, encoding="utf-8") as f:
-            mf = json.load(f)
+            mf = strict_json_loads(f.read())
         mf_digest = validate_manifest_v0616(mf, self.persist_path, self.allowed_root)
         if (
             anchor_entry["manifest_sha256"] != mf_digest
@@ -1419,18 +1419,125 @@ class LedgerV0616:
             raise IntegrityError("H-138: ANCHOR_MANIFEST_BINDING_MISMATCH")
         return mf, mf_digest
 
-    def verify_ledger_integrity(self) -> dict:
-        """Public read-only audit verifying full gate, snapshot derivation, and head commitment."""
+    def _verify_integrity_read_only_unlocked(self) -> dict:
+        """
+        P1-06: Auditoria somente-leitura para todos os 6 estados válidos de âncora
+        (`REGISTERED_CLEAN`, `CLEAN_VERIFIED`, `APPROVED`, `PENDING`, `RESERVED`,
+        `QUARANTINED_SUPERSEDED`) sem exigir prontidão de escrita.
+        """
+        assert_safe_path_no_symlinks(self.persist_path, self.allowed_root, "persist_path")
+
+        if os.path.lexists(recovery_op_journal_path(self.persist_path)):
+            raise IntegrityError("H-168: INCOMPLETE_RECOVERY_OP_JOURNAL_FAIL_CLOSED")
+        if os.path.lexists(approval_op_journal_path(self.persist_path)):
+            raise IntegrityError("H-168: INCOMPLETE_APPROVAL_OP_JOURNAL_FAIL_CLOSED")
+        if os.path.lexists(tx_intent_journal_path(self.persist_path)):
+            raise IntegrityError("H-168: UNCOMMITTED_TX_INTENT_NEEDS_RECONCILE")
+
+        anchor_entry = self.anchor_service.get_entry(self.persist_path)
+        if anchor_entry is None:
+            raise IntegrityError("H-145: ANCHOR_ENTRY_MISSING_FOR_LEDGER")
+        st = anchor_entry["status"]
+
+        if st in {"REGISTERED_CLEAN", "CLEAN_VERIFIED", "APPROVED"}:
+            ent, proj, raw_bytes = self._verify_writable_and_replay_unlocked()
+            return {
+                "verified": True,
+                "ledger_id": ent["ledger_id"],
+                "anchor_status": ent["status"],
+                "writable": True,
+                "event_count": len(proj.events),
+                "head_digest": proj.head_digest(),
+                "file_sha256": sha256_bytes(raw_bytes),
+            }
+
+        mk_p = pending_marker_path(self.persist_path)
+        mf_p = manifest_sidecar_path(self.persist_path)
+        ap_p = approval_record_path(self.persist_path)
+        mk_ex, mf_ex, ap_ex = os.path.lexists(mk_p), os.path.lexists(mf_p), os.path.lexists(ap_p)
+
+        if st == "RESERVED":
+            if mk_ex or mf_ex or ap_ex:
+                raise IntegrityError("H-157: UNEXPECTED_SIDECAR_ON_RESERVED")
+            if os.path.lexists(self.persist_path) and os.path.getsize(self.persist_path) > 0:
+                raise IntegrityError("I-1: RESERVED_LEDGER_FILE_NON_EMPTY")
+            return {
+                "verified": True,
+                "ledger_id": anchor_entry["ledger_id"],
+                "anchor_status": "RESERVED",
+                "writable": False,
+                "event_count": 0,
+                "head_digest": "GENESIS",
+                "file_sha256": None,
+            }
+
+        if st == "QUARANTINED_SUPERSEDED":
+            return {
+                "verified": True,
+                "ledger_id": anchor_entry["ledger_id"],
+                "anchor_status": "QUARANTINED_SUPERSEDED",
+                "writable": False,
+                "event_count": anchor_entry["current_event_count"],
+                "head_digest": anchor_entry["current_head_digest"],
+                "file_sha256": anchor_entry["current_file_sha256"],
+            }
+
+        if st == "PENDING":
+            if not mk_ex or not mf_ex or ap_ex:
+                raise IntegrityError("H-157: PENDING_SIDECAR_INCONSISTENT")
+            mf, mf_digest = self._load_and_check_manifest_against_anchor(mf_p, anchor_entry)
+            if not mf["tail_integrity_failed"]:
+                raise IntegrityError("H-157: PENDING_REQUIRES_TAIL_FAILURE_MANIFEST")
+            assert_safe_path_no_symlinks(mk_p, self.allowed_root, "pending_marker")
+            with open(mk_p, "rb") as mkf:
+                if mkf.read().decode("utf-8", errors="strict").strip() != mf_digest:
+                    raise IntegrityError("H-130: MARKER_MANIFEST_HASH_MISMATCH")
+            if not os.path.isfile(self.persist_path):
+                raise IntegrityError("LEDGER_FILE_MISSING")
+            proj, raw_bytes = replay_v0616(self.persist_path, self.trust_store)
+            actual_sha = sha256_bytes(raw_bytes)
+            actual_head = proj.head_digest()
+            actual_count = len(proj.events)
+            if (
+                actual_sha != anchor_entry["current_file_sha256"]
+                or actual_head != anchor_entry["current_head_digest"]
+                or actual_count != anchor_entry["current_event_count"]
+            ):
+                raise IntegrityError("H-167: UNAUTHORIZED_EXTERNAL_LEDGER_MUTATION_OR_ROLLBACK")
+            return {
+                "verified": True,
+                "ledger_id": anchor_entry["ledger_id"],
+                "anchor_status": "PENDING",
+                "writable": False,
+                "event_count": actual_count,
+                "head_digest": actual_head,
+                "file_sha256": actual_sha,
+            }
+
+        raise IntegrityError(f"I-1: UNKNOWN_ANCHOR_STATE ({st})")
+
+    def verify_integrity_read_only(self) -> dict:
+        """P1-06: Auditoria somente-leitura para todos os estados válidos sem exigir escrita."""
+        with KernelFileLock(self.lock_path, self.lock_timeout_sec):
+            return self._verify_integrity_read_only_unlocked()
+
+    def verify_writable_state(self) -> dict:
+        """P1-06: Verificação estrita de prontidão de escrita (isolada para caminho de mutação)."""
         with KernelFileLock(self.lock_path, self.lock_timeout_sec):
             ent, proj, raw_bytes = self._verify_writable_and_replay_unlocked()
             return {
                 "verified": True,
                 "ledger_id": ent["ledger_id"],
                 "anchor_status": ent["status"],
+                "writable": True,
                 "event_count": len(proj.events),
                 "head_digest": proj.head_digest(),
                 "file_sha256": sha256_bytes(raw_bytes),
             }
+
+    def verify_ledger_integrity(self) -> dict:
+        """Fachada compatível delegando para `verify_writable_state()`."""
+        return self.verify_writable_state()
 
     # -----------------------------------------------------------------------
     # Phased Resumable Recovery Approval (P1-03, H-165, H-168)
@@ -1498,7 +1605,7 @@ class LedgerV0616:
                 if not os.path.isfile(ap_p):
                     raise IntegrityError("P1-03: APPROVED_ANCHOR_MISSING_APPROVAL_SIDECAR")
                 with open(ap_p, encoding="utf-8") as af:
-                    existing = json.load(af)
+                    existing = strict_json_loads(af.read())
                 ap_dig = validate_approval_v0616(existing, mf, mf_digest, self.trust_store)
                 if ap_dig != anchor_entry["approval_digest"]:
                     raise IntegrityError("H-165: ANCHOR_APPROVAL_DIGEST_MISMATCH")
@@ -1538,10 +1645,10 @@ class LedgerV0616:
                 if not os.path.isfile(ap_op_p):
                     raise IntegrityError("H-157: PENDING_ORPHAN_APPROVAL_SIDECAR_WITHOUT_JOURNAL")
                 with open(ap_p, encoding="utf-8") as af:
-                    approval = json.load(af)
+                    approval = strict_json_loads(af.read())
                 ap_dig = validate_approval_v0616(approval, mf, mf_digest, self.trust_store)
                 with open(ap_op_p, encoding="utf-8") as jf:
-                    jdoc = json.load(jf)
+                    jdoc = strict_json_loads(jf.read())
                 if (
                     not isinstance(jdoc, dict)
                     or jdoc.get("schema") != APPROVAL_OP_SCHEMA
@@ -1553,7 +1660,7 @@ class LedgerV0616:
             else:
                 if os.path.exists(ap_op_p):
                     with open(ap_op_p, encoding="utf-8") as jf:
-                        jdoc = json.load(jf)
+                        jdoc = strict_json_loads(jf.read())
                     if (
                         not isinstance(jdoc, dict)
                         or jdoc.get("schema") != APPROVAL_OP_SCHEMA
@@ -1663,7 +1770,7 @@ class LedgerV0616:
             if not os.path.exists(tx_p):
                 return {"status": "NO_IN_FLIGHT_TX"}
             with open(tx_p, encoding="utf-8") as tf:
-                intent = json.load(tf)
+                intent = strict_json_loads(tf.read())
             if not isinstance(intent, dict) or intent.get("schema") != TX_INTENT_SCHEMA:
                 raise IntegrityError("CORRUPT_TX_INTENT_JOURNAL")
 

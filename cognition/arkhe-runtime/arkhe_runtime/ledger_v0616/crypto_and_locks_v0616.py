@@ -15,14 +15,18 @@ Provides:
     deadlocks from crashed processes).
 """
 
+import ctypes
+import ctypes.util
 import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 import uuid
 from collections.abc import Iterable
+from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -70,6 +74,42 @@ def canonical_json(obj) -> str:
     return json.dumps(
         obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise IntegrityError(f"DUPLICATE_JSON_KEY_REJECTED ({key!r})")
+        out[key] = value
+    return out
+
+
+def _reject_non_json_constant(token: str) -> Any:
+    raise IntegrityError(f"NON_JSON_CONSTANT_REJECTED ({token!r})")
+
+
+def strict_json_loads(raw: str | bytes | bytearray) -> Any:
+    """Desserialização JSON estrita (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise IntegrityError("INVALID_JSON_UTF8") from exc
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise IntegrityError(f"INVALID_JSON_INPUT_TYPE ({type(raw).__name__})")
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_non_json_constant,
+        )
+    except IntegrityError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise IntegrityError(f"INVALID_JSON_SYNTAX ({exc})") from exc
 
 
 def canonical_bytes(obj) -> bytes:
@@ -326,8 +366,12 @@ def write_atomic_exclusive_link(path: str, data: bytes) -> None:
     """
     Crash-atomic exclusive creation: writes temp file -> fsync -> os.link(tmp, path)
     -> unlink(tmp) -> sync_parent_dir. Never overwrites an existing target.
+    Rejeita symlinks no alvo e em diretórios ancestrais (fail-closed).
     """
-    parent = os.path.dirname(os.path.abspath(path))
+    norm_path = assert_safe_path_no_symlinks(
+        os.path.abspath(path), label="write_atomic_exclusive_link"
+    )
+    parent = os.path.dirname(norm_path)
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".arkhe-excl-", suffix=".tmp", dir=parent)
     try:
@@ -336,19 +380,27 @@ def write_atomic_exclusive_link(path: str, data: bytes) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.link(tmp_path, path)
+        if os.path.islink(norm_path):
+            raise IntegrityError(
+                f"SYMLINK_COMPONENT_REJECTED (write_atomic_exclusive_link: {norm_path})"
+            )
+        os.link(tmp_path, norm_path)
     finally:
         if os.path.exists(tmp_path):
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-    sync_parent_dir(path)
+    sync_parent_dir(norm_path)
 
 
 def write_atomic_replace(path: str, data: bytes) -> None:
-    """Crash-atomic replacement: temp file -> fsync -> os.replace -> sync_parent_dir."""
-    parent = os.path.dirname(os.path.abspath(path))
+    """Crash-atomic replacement: temp file -> fsync -> os.replace -> sync_parent_dir.
+
+    Rejeita symlinks no alvo e em diretórios ancestrais (fail-closed).
+    """
+    norm_path = assert_safe_path_no_symlinks(os.path.abspath(path), label="write_atomic_replace")
+    parent = os.path.dirname(norm_path)
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".arkhe-rep-", suffix=".tmp", dir=parent)
     replaced = False
@@ -358,9 +410,11 @@ def write_atomic_replace(path: str, data: bytes) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(tmp_path, path)
+        if os.path.islink(norm_path):
+            raise IntegrityError(f"SYMLINK_COMPONENT_REJECTED (write_atomic_replace: {norm_path})")
+        os.replace(tmp_path, norm_path)
         replaced = True
-        sync_parent_dir(path)
+        sync_parent_dir(norm_path)
     finally:
         if not replaced and os.path.exists(tmp_path):
             try:
@@ -431,12 +485,72 @@ else:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+_NFS_SUPER_MAGIC = 0x6969
+
+
+def _detect_filesystem_type(path: str) -> str | None:
+    """Detecta o tipo de filesystem POSIX via `statfs` (Linux) e `/proc/mounts`."""
+    if os.name != "posix":
+        return None
+    probe = os.path.abspath(path)
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if not os.path.exists(probe):
+        return None
+
+    if sys.platform.startswith("linux"):
+        try:
+            libc_name = ctypes.util.find_library("c") or "libc.so.6"
+            libc = ctypes.CDLL(libc_name, use_errno=True)
+            buf = ctypes.create_string_buffer(256)
+            if libc.statfs(os.fsencode(probe), buf) == 0:
+                f_type = ctypes.c_long.from_buffer(buf).value
+                if f_type == _NFS_SUPER_MAGIC:
+                    return "nfs"
+        except OSError:
+            pass
+
+        try:
+            real_probe = os.path.realpath(probe)
+            best_mount = ""
+            best_fs: str | None = None
+            with open("/proc/mounts", encoding="utf-8") as mf:
+                for line in mf:
+                    parts = line.split()
+                    if len(parts) < 3:
+                        continue
+                    mnt = parts[1].replace("\\040", " ")
+                    fs_type = parts[2]
+                    if (
+                        real_probe == mnt
+                        or mnt == "/"
+                        or real_probe.startswith(mnt.rstrip("/") + "/")
+                    ) and len(mnt) >= len(best_mount):
+                        best_mount = mnt
+                        best_fs = fs_type
+            return best_fs
+        except OSError:
+            return None
+    return None
+
+
+def assert_not_nfs_filesystem(path: str) -> None:
+    """Falha fechado quando o lockfile reside em filesystem NFS."""
+    fs_type = _detect_filesystem_type(path)
+    if fs_type is not None and fs_type.lower().startswith("nfs"):
+        raise IntegrityError(f"NFS_UNSUPPORTED_FAIL_CLOSED ({path}: fs_type={fs_type})")
+
+
 class KernelFileLock:
     """
     OS-kernel-managed file lock on a persistent `.lock` file.
     - Never unlinks `.lock`, eliminating the stat()->unlink() TOCTOU race.
     - Kernel automatically releases the lock if the holding OS process crashes.
-    - Verifies no symlinks and (st_dev, st_ino) stability after locking.
+    - Verifies no symlinks, rejects NFS filesystems fail-closed, and checks
+      (st_dev, st_ino) stability after locking.
     - Byte [0, 1) is reserved exclusively for kernel locking; diagnostic owner
       metadata is written at offset >= 16 only while holding the lock.
     """
@@ -452,6 +566,7 @@ class KernelFileLock:
         assert_safe_path_no_symlinks(os.path.abspath(self.lock_path), label="lock_path")
         parent = os.path.dirname(os.path.abspath(self.lock_path))
         os.makedirs(parent, exist_ok=True)
+        assert_not_nfs_filesystem(parent)
         deadline = time.monotonic() + max(0.0, self.timeout_sec)
 
         while True:
