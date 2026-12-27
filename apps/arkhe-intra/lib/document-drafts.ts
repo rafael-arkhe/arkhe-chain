@@ -131,9 +131,9 @@ export function buildDocumentShareUrl(
   origin: string | null | undefined,
   documentId: string | null | undefined,
   options?: { readonly receipt?: boolean },
-): string {
+): string | null {
   if (typeof origin !== 'string' || typeof documentId !== 'string') {
-    return '';
+    return null;
   }
 
   const trimmedOrigin = origin.trim();
@@ -145,14 +145,14 @@ export function buildDocumentShareUrl(
     trimmedId === '..' ||
     UNSAFE_DOCUMENT_ID_PATTERN.test(trimmedId)
   ) {
-    return '';
+    return null;
   }
 
   let parsed: URL;
   try {
     parsed = new URL(trimmedOrigin);
   } catch {
-    return '';
+    return null;
   }
 
   if (
@@ -165,7 +165,7 @@ export function buildDocumentShareUrl(
     parsed.search ||
     parsed.hash
   ) {
-    return '';
+    return null;
   }
 
   const basePath = options?.receipt ? '/recibos/' : '/documentos/';

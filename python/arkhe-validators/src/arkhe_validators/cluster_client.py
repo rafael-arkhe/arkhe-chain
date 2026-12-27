@@ -25,11 +25,13 @@ Endpoint de referência:
 """
 
 import base64
+import ipaddress
 import json
 import logging
 import os
 import re
 import time
+import urllib.parse
 from collections.abc import Generator
 from typing import Any
 
@@ -58,6 +60,93 @@ PROVIDERS = (
 DEFAULT_MODEL = "llama-3.3-70b-instruct"
 DEFAULT_BASE_URL = "https://api.clusterprotocol.ai"
 DEFAULT_PRICE_USDC = 0.003  # por chamada /v1/chat/completions
+DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB
+
+_BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+        "instance-data",
+    }
+)
+_BLOCKED_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+
+
+class ClusterConfigError(ValueError):
+    """Erro fail-closed de configuração inválida do cliente Cluster Protocol."""
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Retorna True para IPs de IMDS, privados, loopback, link-local ou não globais (O(1))."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        if _is_disallowed_ip(ip.ipv4_mapped):
+            return True
+    return (
+        ip in _BLOCKED_METADATA_IPS
+        or not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_cluster_base_url(base_url: str) -> str:
+    """
+    Valida o contrato de transporte de `base_url` em O(1) tempo/espaço:
+    exige `https://`, sem userinfo (`@`), e rejeita IPs literais privados/IMDS.
+
+    Risco residual explícito: não protege contra DNS rebinding.
+    """
+    if not isinstance(base_url, str) or not base_url or any(ch.isspace() for ch in base_url):
+        raise ClusterConfigError("FAIL_CLOSED: base_url deve ser uma URL HTTPS não vazia.")
+
+    parsed = urllib.parse.urlsplit(base_url)
+    if parsed.scheme.lower() != "https":
+        raise ClusterConfigError(
+            f"FAIL_CLOSED: base_url deve usar esquema https://, recebido {parsed.scheme!r}."
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ClusterConfigError("FAIL_CLOSED: base_url não pode conter credenciais/userinfo (@).")
+    if parsed.query or parsed.fragment:
+        raise ClusterConfigError("FAIL_CLOSED: base_url não pode conter query ou fragmento.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ClusterConfigError(f"FAIL_CLOSED: porta inválida em base_url: {exc}") from exc
+
+    hostname = parsed.hostname
+    if not hostname:
+        raise ClusterConfigError("FAIL_CLOSED: base_url deve especificar um host válido.")
+
+    host_norm = hostname.rstrip(".").lower()
+    if host_norm in _BLOCKED_METADATA_HOSTS:
+        raise ClusterConfigError(
+            f"FAIL_CLOSED: host bloqueado pela política de transporte ({host_norm!r})."
+        )
+
+    host_ip_str = host_norm.split("%", 1)[0]
+    try:
+        literal_ip = ipaddress.ip_address(host_ip_str)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None and _is_disallowed_ip(literal_ip):
+        raise ClusterConfigError(
+            f"FAIL_CLOSED: IP literal privado/IMDS bloqueado em base_url ({literal_ip})."
+        )
+
+    return base_url.rstrip("/")
 
 
 class ClusterConfig:
@@ -75,8 +164,9 @@ class ClusterConfig:
         use_x402: bool = False,
         private_key: str | None = None,
         x402_payment_header: str | None = None,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_cluster_base_url(base_url)
         self.api_key = api_key or os.environ.get("CLUSTER_API_KEY")
         self.default_model = default_model
         self.default_provider = default_provider
@@ -89,6 +179,15 @@ class ClusterConfig:
         self.private_key = private_key
         # Cabeçalho X-PAYMENT pré-assinado (teste/homologação, sem carteira)
         self.x402_payment_header = x402_payment_header
+        if (
+            isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or max_response_bytes <= 0
+        ):
+            raise ClusterConfigError(
+                "FAIL_CLOSED: max_response_bytes deve ser um inteiro positivo."
+            )
+        self.max_response_bytes = max_response_bytes
 
     @classmethod
     def from_env(cls) -> "ClusterConfig":
@@ -98,6 +197,9 @@ class ClusterConfig:
             default_provider=os.environ.get("CLUSTER_DEFAULT_PROVIDER", "venice"),
             base_url=os.environ.get("CLUSTER_BASE_URL", DEFAULT_BASE_URL),
             timeout=int(os.environ.get("CLUSTER_TIMEOUT", "30")),
+            max_response_bytes=int(
+                os.environ.get("CLUSTER_MAX_RESPONSE_BYTES", str(DEFAULT_MAX_RESPONSE_BYTES))
+            ),
         )
 
 
@@ -118,6 +220,8 @@ class ClusterClient:
     def __init__(self, config: ClusterConfig | None = None) -> None:
         self.config = config or ClusterConfig.from_env()
         self.session = requests.Session() if requests is not None else None
+        if self.session is not None:
+            self.session.trust_env = False
         self._cost_accumulator = {"requests": 0, "tokens": 0}
 
         if self.config.api_key and self.session is not None:
@@ -258,6 +362,43 @@ class ClusterClient:
             payload["provider"] = provider
         return payload
 
+    def _validate_content_length(self, response: Any) -> None:
+        """
+        Rejeita em O(1) respostas cujo cabeçalho `Content-Length` exceda `max_response_bytes`.
+
+        Risco residual explícito: não cobre respostas `Transfer-Encoding: chunked` sem
+        cabeçalho `Content-Length`.
+        """
+        headers = getattr(response, "headers", None) or {}
+        raw_length = headers.get("Content-Length")
+        if raw_length is None:
+            raw_length = headers.get("content-length")
+        if raw_length is None:
+            return
+        length_str = str(raw_length).strip()
+        if not length_str:
+            return
+        try:
+            content_length = int(length_str)
+        except ValueError as exc:
+            raise ClusterError(502, f"Cabeçalho Content-Length inválido: {raw_length!r}") from exc
+        if content_length < 0:
+            raise ClusterError(502, f"Cabeçalho Content-Length negativo: {content_length}")
+        if content_length > self.config.max_response_bytes:
+            raise ClusterError(
+                413,
+                f"Content-Length ({content_length} bytes) excede o teto configurado de "
+                f"{self.config.max_response_bytes} bytes.",
+            )
+
+    @staticmethod
+    def _reject_redirect(response: Any) -> None:
+        if 300 <= response.status_code <= 399:
+            raise ClusterError(
+                response.status_code,
+                "Redirecionamento HTTP bloqueado pela política de transporte.",
+            )
+
     def _chat_with_api_key(self, payload: dict[str, Any], url: str, stream: bool) -> dict[str, Any]:
         """Chamada com API Key (Bearer); retries com backoff exponencial."""
         last_error: str | None = None
@@ -267,12 +408,16 @@ class ClusterClient:
                     url,
                     json=payload,
                     timeout=self.config.timeout,
+                    allow_redirects=False,
                 )
             except requests.exceptions.RequestException as exc:
                 last_error = f"network: {exc}"
                 logger.warning(f"Tentativa {attempt + 1} falhou: {exc}")
                 self._sleep_backoff(attempt)
                 continue
+
+            self._reject_redirect(response)
+            self._validate_content_length(response)
 
             if response.status_code == 200:
                 return self._parse_json(response)
@@ -300,8 +445,14 @@ class ClusterClient:
         """
         headers = {"Content-Type": "application/json"}
         response = self.session.post(
-            url, json=payload, headers=headers, timeout=self.config.timeout
+            url,
+            json=payload,
+            headers=headers,
+            timeout=self.config.timeout,
+            allow_redirects=False,
         )
+        self._reject_redirect(response)
+        self._validate_content_length(response)
 
         if response.status_code == 402:
             payment_info = None
@@ -316,8 +467,14 @@ class ClusterClient:
             if signed is not None:
                 headers["X-PAYMENT"] = signed
                 retry = self.session.post(
-                    url, json=payload, headers=headers, timeout=self.config.timeout
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=self.config.timeout,
+                    allow_redirects=False,
                 )
+                self._reject_redirect(retry)
+                self._validate_content_length(retry)
                 if retry.status_code == 200:
                     return self._parse_json(retry)
                 return {"error": f"HTTP_{retry.status_code}", "details": retry.text[:400]}
@@ -378,7 +535,10 @@ class ClusterClient:
             timeout=self.config.timeout,
             stream=True,
             headers=self.session.headers,
+            allow_redirects=False,
         ) as response:
+            self._reject_redirect(response)
+            self._validate_content_length(response)
             if response.status_code != 200:
                 raise ClusterError(response.status_code, response.text[:400])
             for line in response.iter_lines(decode_unicode=True):

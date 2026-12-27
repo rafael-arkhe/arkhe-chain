@@ -547,6 +547,10 @@ test('buildDocumentShareUrl builds canonical share URLs and fails closed on inva
     'http://127.0.0.1:3003/documentos/doc-123',
   );
   assert.equal(
+    buildDocumentShareUrl('https://intra.arkhe.org/', '  doc-456  '),
+    'https://intra.arkhe.org/documentos/doc-456',
+  );
+  assert.equal(
     buildDocumentShareUrl('https://intra.arkhe.local/', '  550e8400-e29b-41d4-a716-446655440000  '),
     'https://intra.arkhe.local/documentos/550e8400-e29b-41d4-a716-446655440000',
   );
@@ -556,91 +560,107 @@ test('buildDocumentShareUrl builds canonical share URLs and fails closed on inva
   );
 
   // Fail-closed on missing, malformed, or unsafe origins
-  assert.equal(buildDocumentShareUrl('', 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl('   ', 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl(null, 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl(undefined, 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl('null', 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl('not-a-url', 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl('javascript:alert(1)', 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl('data:text/html,<h1>x</h1>', 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl('ftp://intra.arkhe.local', 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl('https://intra.arkhe.local/subpath', 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl('https://intra.arkhe.local?x=1', 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl('https://intra.arkhe.local#frag', 'doc-123'), '');
-  assert.equal(buildDocumentShareUrl('https://user:pass@intra.arkhe.local', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('   ', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl(null, 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl(undefined, 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('null', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('not-a-url', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('javascript:alert(1)', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('file:///etc/passwd', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('data:text/html,<h1>x</h1>', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('ftp://intra.arkhe.local', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('https://intra.arkhe.local/subpath', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('https://intra.arkhe.local?x=1', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('https://intra.arkhe.local#frag', 'doc-123'), null);
+  assert.equal(buildDocumentShareUrl('https://user:pass@intra.arkhe.local', 'doc-123'), null);
 
   // Fail-closed on missing or unsafe documentIds
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', ''), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '   '), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', null), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', undefined), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '.'), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '..'), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '../secret'), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc/123'), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc\\123'), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc?x=1'), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc#top'), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc 123'), '');
-  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc\n123'), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', ''), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '   '), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', null), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', undefined), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '.'), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '..'), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '../secret'), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc/123'), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc\\123'), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc?x=1'), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc#top'), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc 123'), null);
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc\n123'), null);
 });
 
-test('DocumentDetail exposes Copiar link in toolbar via useClipboardCopy', () => {
+test('DocumentDetail exposes Copiar link in toolbar and CopyButton for archived cycle digests', () => {
   const detailSrc = readFileSync(join(appRoot, 'components/document-detail.tsx'), 'utf8');
+  const editorIdx = detailSrc.indexOf('function InlineDraftEditor(');
+  assert.notEqual(editorIdx, -1, 'InlineDraftEditor must exist in components/document-detail.tsx');
+  const detailBody = detailSrc.slice(0, editorIdx);
 
+  // 1. Imports & hook wiring
   assert.match(
-    detailSrc,
+    detailBody,
     /import\s*\{[^}]*\bbuildDocumentShareUrl\b[^}]*\}\s*from\s*['"]@\/lib\/document-drafts['"]/,
-    'components/document-detail.tsx must import buildDocumentShareUrl from @/lib/document-drafts',
+    'DocumentDetail must import buildDocumentShareUrl from @/lib/document-drafts',
   );
   assert.match(
-    detailSrc,
+    detailBody,
     /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@\/lib\/use-clipboard-copy['"]/,
-    'components/document-detail.tsx must import useClipboardCopy from @/lib/use-clipboard-copy',
+    'DocumentDetail must import useClipboardCopy from @/lib/use-clipboard-copy',
   );
-
-  const detailEndIdx = detailSrc.indexOf('function InlineDraftEditor(');
-  assert.notEqual(detailEndIdx, -1, 'InlineDraftEditor boundary must exist in document-detail.tsx');
-  const documentDetailSrc = detailSrc.slice(0, detailEndIdx);
-
   assert.match(
-    documentDetailSrc,
+    detailBody,
+    /import\s*\{[^}]*\bCopyButton\b[^}]*\}\s*from\s*['"]\.\/ui['"]/,
+    'DocumentDetail must import CopyButton from ./ui',
+  );
+  assert.match(
+    detailBody,
     /\buseClipboardCopy\s*\(/,
-    'DocumentDetail must instantiate useClipboardCopy',
+    'DocumentDetail must instantiate useClipboardCopy for toolbar link copy',
   );
   assert.match(
-    documentDetailSrc,
-    /buildDocumentShareUrl\s*\([^)]*\)/,
-    'DocumentDetail must construct share URLs via buildDocumentShareUrl',
+    detailBody,
+    /buildDocumentShareUrl\s*\(\s*origin\s*,\s*id\s*,\s*\{\s*receipt\s*\}\s*\)/,
+    'DocumentDetail must build the shareable document or receipt URL via buildDocumentShareUrl(origin, id, { receipt })',
   );
   assert.match(
-    documentDetailSrc,
+    detailBody,
     /if\s*\(!shareUrl\)\s*return;/,
-    'DocumentDetail must fail closed when buildDocumentShareUrl returns an empty string',
+    'DocumentDetail must fail closed when buildDocumentShareUrl returns null',
   );
   assert.equal(
-    /navigator\.clipboard/.test(documentDetailSrc),
+    /navigator\.clipboard/.test(detailBody),
     false,
     'DocumentDetail must reuse useClipboardCopy instead of calling navigator.clipboard directly',
   );
 
-  const toolbarMatch = documentDetailSrc.match(/<div className="document-toolbar">[\s\S]*?<\/div>/);
-  assert.ok(toolbarMatch, 'DocumentDetail must render .document-toolbar');
-  const toolbarSrc = toolbarMatch[0];
-
+  // 2. .document-toolbar Copiar link button + accessible live region
   assert.match(
-    toolbarSrc,
-    /<button[\s\S]*?type="button"[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+handleCopyShareLink\(\)\}[\s\S]*?Copiar link[\s\S]*?<\/button>/,
-    '.document-toolbar must expose a Copiar link button wired to handleCopyShareLink',
+    detailBody,
+    /<div className="document-toolbar">[\s\S]*?Copiar link[\s\S]*?role="status"[\s\S]*?aria-live="polite"[\s\S]*?<\/div>/,
+    'DocumentDetail .document-toolbar must render Copiar link button with role="status" aria-live="polite" feedback',
   );
   assert.ok(
-    toolbarSrc.includes('Link copiado') && toolbarSrc.includes('Falha ao copiar link'),
+    detailBody.includes('Link copiado') && detailBody.includes('Falha ao copiar link'),
     '.document-toolbar Copiar link button must display pt-BR copied and error states',
   );
+
+  // 3. Memoized archivedCyclesDescending (no inline [...history].reverse() in JSX)
   assert.match(
-    toolbarSrc,
-    /<span className="sr-only" \{\.\.\.linkCopyLiveRegionProps\}>/,
-    '.document-toolbar must include an accessible sr-only live region from useClipboardCopy',
+    detailBody,
+    /const\s+archivedCyclesDescending\s*=\s*useMemo\(\s*\(\)\s*=>\s*\[\.\.\.history\]\.reverse\(\)\s*,\s*\[history\]\s*\)/,
+    'DocumentDetail must memoize archivedCyclesDescending with useMemo(() => [...history].reverse(), [history])',
+  );
+  assert.equal(
+    /\{\[\.\.\.history\]\.reverse\(\)\.map\(/.test(detailBody),
+    false,
+    'DocumentDetail must remove inline [...history].reverse().map(...) from archived cycles list',
+  );
+
+  // 4. Archived cycles CopyButton copying full cycle.digest
+  assert.match(
+    detailBody,
+    /<ul className="archived-cycle-list">[\s\S]*?archivedCyclesDescending\.map\(cycle =>[\s\S]*?\{cycle\.digest\.slice\(0,\s*10\)\}…[\s\S]*?<CopyButton[\s\S]*?value=\{cycle\.digest\}/,
+    'DocumentDetail archived cycles must render truncated digest with CopyButton copying full cycle.digest',
   );
 });

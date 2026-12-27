@@ -333,8 +333,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </button>
         ) : null}
         <span className="banner-secondary">
-          Rekor {dashboard.data?.rekorConfigured ? 'configurado' : 'não configurado'} · Sem
-          atestação de tenant
+          {bannerState.rekorText} · Sem atestação de tenant
         </span>
       </div>
       <div className="workspace">
