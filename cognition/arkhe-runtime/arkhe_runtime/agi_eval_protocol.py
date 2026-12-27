@@ -5391,6 +5391,36 @@ def evaluate_agi_battery(
     return verdict
 
 
+def _loads_ood_prereg_json_strict(raw_text: str, *, path: Path) -> Any:
+    """Desserializa pré-registro OOD sob disciplina F0.1 mapeando erro para OodPreregistrationError."""
+    try:
+        return strict_json_loads(raw_text)
+    except ExperimentContractError as exc:
+        raise OodPreregistrationError(
+            f"JSON inválido sob disciplina F0.1 no arquivo de pré-registro OOD '{path}' "
+            f"({exc.reason}): {exc}",
+            reason=OOD_PREREG_INVALID_FILE_REASON,
+        ) from exc
+
+
+def _loads_suite_jsonl_record_strict(
+    raw_line: str,
+    *,
+    path: Path,
+    line_no: int,
+    reason: str,
+) -> Any:
+    """Desserializa linha JSONL de suíte sob disciplina F0.1 mapeando erro para AgiEvalProtocolError."""
+    try:
+        return strict_json_loads(raw_line)
+    except ExperimentContractError as exc:
+        raise AgiEvalProtocolError(
+            f"Linha JSONL inválida sob disciplina F0.1 ({path}:{line_no}) [{exc.reason}]: {exc}",
+            reason=reason,
+            invariant="F0-I03",
+        ) from exc
+
+
 def _assert_no_forecast_in_ood_prereg_payload(
     payload: Any, *, path: str = "preregistration"
 ) -> None:
@@ -5468,13 +5498,7 @@ def load_ood_preregistration_file(
             reason=OOD_PREREG_INVALID_FILE_REASON,
         ) from exc
 
-    try:
-        parsed = strict_json_loads(raw_text)
-    except ExperimentContractError as exc:
-        raise OodPreregistrationError(
-            f"JSON inválido sob disciplina F0.1 no arquivo de pré-registro OOD '{path}': {exc}",
-            reason=OOD_PREREG_INVALID_FILE_REASON,
-        ) from exc
+    parsed = _loads_ood_prereg_json_strict(raw_text, path=path)
 
     if not isinstance(parsed, Mapping):
         raise OodPreregistrationError(
@@ -5484,7 +5508,7 @@ def load_ood_preregistration_file(
 
     _assert_no_forecast_in_ood_prereg_payload(parsed)
 
-    unknown_fields = sorted(set(parsed.keys()) - OOD_PREREG_ALLOWED_FIELDS)
+    unknown_fields = sorted(key for key in parsed if key not in OOD_PREREG_ALLOWED_FIELDS)
     if unknown_fields:
         raise OodPreregistrationError(
             "Campos desconhecidos proibidos no arquivo de pré-registro OOD (esquema fechado): "
@@ -6766,14 +6790,12 @@ def filter_suite_cases_by_domain(
             stripped = raw_line.strip()
             if not stripped:
                 continue
-            try:
-                parsed = strict_json_loads(stripped)
-            except ExperimentContractError as exc:
-                raise AgiEvalProtocolError(
-                    f"Linha JSONL inválida ({suite_path}:{line_no}): {exc}",
-                    reason="invalid_suite_jsonl",
-                    invariant="F0-I03",
-                ) from exc
+            parsed = _loads_suite_jsonl_record_strict(
+                stripped,
+                path=suite_path,
+                line_no=line_no,
+                reason="invalid_suite_jsonl",
+            )
             if not isinstance(parsed, dict):
                 raise AgiEvalProtocolError(
                     f"Caso JSONL deve ser objeto JSON ({suite_path}:{line_no}).",
@@ -7707,14 +7729,12 @@ def load_asm_benchmark_suite(suite_path: str | Path) -> tuple[dict[str, Any], ..
         stripped = raw_line.strip()
         if not stripped:
             continue
-        try:
-            parsed = strict_json_loads(stripped)
-        except ExperimentContractError as exc:
-            raise AgiEvalProtocolError(
-                f"Linha {line_no} de {path} inválida sob disciplina F0.1: {exc}",
-                reason="invalid_asm_suite_record",
-                invariant="F0-I03",
-            ) from exc
+        parsed = _loads_suite_jsonl_record_strict(
+            stripped,
+            path=path,
+            line_no=line_no,
+            reason="invalid_asm_suite_record",
+        )
         if not isinstance(parsed, dict):
             raise AgiEvalProtocolError(
                 f"Linha {line_no} de {path} não é um objeto JSON válido.",
@@ -8497,6 +8517,7 @@ __all__ = [
     "FORECAST_MARKER_VALUES",
     "GENERALIZATION_GATE_REASONS",
     "INFERENCE_LAYER_MODULES",
+    "OOD_PREREG_ALLOWED_FIELDS",
     "OOD_PREREG_ALLOWED_TAU_LABELS",
     "OOD_PREREG_DOMAIN_MISMATCH_REASON",
     "OOD_PREREG_EXPERIMENT_MISMATCH_REASON",
@@ -8587,7 +8608,6 @@ __all__ = [
     "JaggedFrontierReport",
     "LongHorizonMetric",
     "NegativeBoundaryCase",
-    "OOD_PREREG_ALLOWED_FIELDS",
     "OOD_PREREG_OPTIONAL_FIELDS",
     "OOD_PREREG_REQUIRED_FIELDS",
     "OodEvaluationRunResult",

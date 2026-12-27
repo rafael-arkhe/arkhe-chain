@@ -33,7 +33,10 @@ RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
 RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 METRIC_SCALE_E6 = 1_000_000
 VALID_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
-EVALUATOR_KEY_FILE_ALLOWED_KEYS: frozenset[str] = frozenset({"trusted_pubkeys", "revoked_pubkeys"})
+EVALUATOR_KEY_FILE_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {"trusted_pubkeys", "revoked_pubkeys", "schema_version"}
+)
+EVALUATOR_KEY_FILE_ALLOWED_KEYS: frozenset[str] = EVALUATOR_KEY_FILE_ALLOWED_FIELDS
 
 REASON_EXACT_DIGEST_MISMATCH = "exact_digest_mismatch"
 REASON_INVALID_EXACT_DIGEST = "invalid_exact_digest"
@@ -479,6 +482,23 @@ def sha256_canonical(payload: Any) -> str:
     return sha256_jcs_canonical(normalized)
 
 
+def _loads_evaluator_key_file_strict(raw_text: str, *, key_file_path: Path) -> Any:
+    """Desserializa arquivo de chaves do avaliador sob disciplina F0.1 (fail-closed)."""
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        strict_json_loads,
+    )
+
+    try:
+        return strict_json_loads(raw_text)
+    except ExperimentContractError as exc:
+        raise EvaluationReceiptError(
+            f"Arquivo de chaves do avaliador '{key_file_path}' viola JSON estrito F0.1 "
+            f"({exc.reason}): {exc}",
+            reason="invalid_key_file",
+        ) from exc
+
+
 def generate_evaluator_keypair() -> tuple[str, str]:
     """Gera par de chaves Ed25519 (private_hex, public_hex) para o avaliador isolado."""
     priv = Ed25519PrivateKey.generate()
@@ -598,26 +618,25 @@ class EvaluatorKeyRegistry:
         """Recarrega chaves confiáveis e revogadas do arquivo JSON configurado sob disciplina F0.1."""
         if self._key_file_path is None:
             return
-        from arkhe_runtime.experiment_contract import ExperimentContractError, strict_json_loads
-
         try:
-            raw = strict_json_loads(self._key_file_path.read_text(encoding="utf-8"))
-        except (ExperimentContractError, OSError, UnicodeError) as exc:
+            raw_text = self._key_file_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
             raise EvaluationReceiptError(
-                f"Arquivo de chaves do avaliador inválido sob disciplina F0.1: {exc}",
+                f"Falha ao ler arquivo de chaves do avaliador '{self._key_file_path}': {exc}",
                 reason="invalid_key_file",
             ) from exc
+        raw = _loads_evaluator_key_file_strict(raw_text, key_file_path=self._key_file_path)
         if not isinstance(raw, Mapping):
             raise EvaluationReceiptError(
                 "Arquivo de chaves do avaliador deve ser objeto JSON.",
                 reason="invalid_key_file",
             )
-        unknown_keys = sorted(set(raw.keys()) - EVALUATOR_KEY_FILE_ALLOWED_KEYS)
-        if unknown_keys:
+        unknown_fields = sorted(key for key in raw if key not in EVALUATOR_KEY_FILE_ALLOWED_FIELDS)
+        if unknown_fields:
             raise EvaluationReceiptError(
-                "Campos desconhecidos proibidos no arquivo de chaves do avaliador "
-                f"(esquema fechado): {', '.join(unknown_keys)}.",
-                reason="invalid_key_file",
+                "Campos desconhecidos proibidos no arquivo de chaves do avaliador: "
+                f"{', '.join(unknown_fields)}.",
+                reason="invalid_key_file_schema",
             )
         raw_revoked = raw.get("revoked_pubkeys", [])
         raw_trusted = raw.get("trusted_pubkeys", [])

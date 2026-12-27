@@ -118,6 +118,22 @@ class LongitudinalSoakError(ValueError):
         self.gate_status = gate_status
 
 
+def _loads_soak_json_strict(
+    raw_text: str,
+    *,
+    context: str,
+    reason: str,
+) -> Any:
+    """Desserializa artefato JSON do soak longitudinal sob disciplina F0.1 (fail-closed)."""
+    try:
+        return strict_json_loads(raw_text)
+    except ExperimentContractError as exc:
+        raise LongitudinalSoakError(
+            f"{context} viola JSON estrito F0.1 ({exc.reason}): {exc}",
+            reason=reason,
+        ) from exc
+
+
 def _require_strict_int(
     value: Any,
     field_name: str,
@@ -1544,12 +1560,17 @@ class LongitudinalSoakRunner:
 
         if manifest_file.exists():
             try:
-                raw_json = strict_json_loads(manifest_file.read_text(encoding="utf-8"))
-            except (ExperimentContractError, OSError, UnicodeError) as exc:
+                raw_text = manifest_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
                 raise LongitudinalSoakError(
                     f"Falha ao ler SoakManifestState em {manifest_file}: {exc}",
                     reason="corrupt_soak_manifest_json",
                 ) from exc
+            raw_json = _loads_soak_json_strict(
+                raw_text,
+                context=f"SoakManifestState em {manifest_file}",
+                reason="corrupt_soak_manifest_json",
+            )
             prior_state = SoakManifestState.from_json_dict(raw_json)
             prior_state.verify(key_registry=key_registry)
             if (
@@ -1670,12 +1691,17 @@ def _load_or_create_cli_keypair(key_file: Path) -> tuple[str, str]:
     """Carrega ou gera par Ed25519 persistente do avaliador para invocações sequenciais do CLI."""
     if key_file.is_file():
         try:
-            parsed = strict_json_loads(key_file.read_text(encoding="utf-8"))
-        except (ExperimentContractError, OSError, UnicodeError) as exc:
+            raw_text = key_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
             raise LongitudinalSoakError(
-                f"Falha ao ler arquivo de chaves CLI em {key_file} sob disciplina F0.1: {exc}",
-                reason="invalid_cli_keypair_json",
+                f"Falha ao ler arquivo de chaves CLI '{key_file}': {exc}",
+                reason="corrupt_cli_keypair_json",
             ) from exc
+        parsed = _loads_soak_json_strict(
+            raw_text,
+            context=f"Arquivo de chaves CLI '{key_file}'",
+            reason="corrupt_cli_keypair_json",
+        )
         if not isinstance(parsed, Mapping):
             raise LongitudinalSoakError(
                 f"Arquivo de chaves CLI em {key_file} deve conter objeto JSON na raiz.",

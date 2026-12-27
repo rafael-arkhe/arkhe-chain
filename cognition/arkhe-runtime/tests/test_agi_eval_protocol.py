@@ -3438,6 +3438,7 @@ def test_f01_strict_json_loads_and_closed_schema_agi_eval_and_eval_receipt(
         load_ood_preregistration_file,
     )
     from arkhe_runtime.eval_receipt import (
+        EVALUATOR_KEY_FILE_ALLOWED_FIELDS,
         EVALUATOR_KEY_FILE_ALLOWED_KEYS,
         EvaluationReceiptError,
         EvaluatorKeyRegistry,
@@ -3446,7 +3447,10 @@ def test_f01_strict_json_loads_and_closed_schema_agi_eval_and_eval_receipt(
 
     assert "tau_label" in OOD_PREREG_ALLOWED_FIELDS
     assert "benchmark_id" in ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS
-    assert EVALUATOR_KEY_FILE_ALLOWED_KEYS == frozenset({"trusted_pubkeys", "revoked_pubkeys"})
+    assert EVALUATOR_KEY_FILE_ALLOWED_KEYS == EVALUATOR_KEY_FILE_ALLOWED_FIELDS
+    assert EVALUATOR_KEY_FILE_ALLOWED_FIELDS == frozenset(
+        {"trusted_pubkeys", "revoked_pubkeys", "schema_version"}
+    )
 
     valid_ood_payload: dict[str, Any] = {
         "schema_version": OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
@@ -3540,20 +3544,26 @@ def test_f01_strict_json_loads_and_closed_schema_agi_eval_and_eval_receipt(
     assert registry.is_trusted(pub_a)
     assert registry.is_revoked(pub_b)
 
-    for idx, bad_key_payload in enumerate(
+    for idx, (bad_key_payload, expected_reason) in enumerate(
         (
-            f'{{"trusted_pubkeys": ["{pub_a}"], "trusted_pubkeys": ["{pub_b}"]}}',
-            '{"cafe\\u0301": [], "caf\\u00e9": []}',
-            '{"trusted_pubkeys": [NaN]}',
-            json.dumps({"trusted_pubkeys": [pub_a], "extra_field": "forged"}),
-            json.dumps({"trusted_pubkeys": pub_a}),
+            (
+                f'{{"trusted_pubkeys": ["{pub_a}"], "trusted_pubkeys": ["{pub_b}"]}}',
+                "invalid_key_file",
+            ),
+            ('{"cafe\\u0301": [], "caf\\u00e9": []}', "invalid_key_file"),
+            ('{"trusted_pubkeys": [NaN]}', "invalid_key_file"),
+            (
+                json.dumps({"trusted_pubkeys": [pub_a], "extra_field": "forged"}),
+                "invalid_key_file_schema",
+            ),
+            (json.dumps({"trusted_pubkeys": pub_a}), "invalid_key_file"),
         )
     ):
         bad_key_file = tmp_path / f"keys_bad_{idx}.json"
         bad_key_file.write_text(bad_key_payload, encoding="utf-8")
         with pytest.raises(EvaluationReceiptError) as exc_key:
             EvaluatorKeyRegistry(key_file_path=bad_key_file)
-        assert exc_key.value.reason == "invalid_key_file"
+        assert exc_key.value.reason == expected_reason
 
 
 def test_f01_strict_json_loads_and_closed_schema_longitudinal_soak(
@@ -3626,7 +3636,7 @@ def test_f01_strict_json_loads_and_closed_schema_longitudinal_soak(
             bad_key_path.write_text(bad_f01_key_json, encoding="utf-8")
             with pytest.raises(soak.LongitudinalSoakError) as exc_cli_f01:
                 soak._load_or_create_cli_keypair(bad_key_path)
-            assert exc_cli_f01.value.reason == "invalid_cli_keypair_json"
+            assert exc_cli_f01.value.reason == "corrupt_cli_keypair_json"
 
         for idx, bad_schema_obj in enumerate(
             (
@@ -3688,3 +3698,298 @@ def test_f01_strict_json_loads_and_closed_schema_longitudinal_soak(
             for mod_name in list(sys.modules.keys()):
                 if mod_name not in pre_existing_modules:
                     sys.modules.pop(mod_name, None)
+
+
+def test_strict_json_loads_ood_preregistration_and_run_ood_evaluation_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Garante fail-closed via strict_json_loads e esquema fechado OOD_PREREG_ALLOWED_FIELDS."""
+    from arkhe_runtime.agi_eval_protocol import (
+        OOD_PREREG_ALLOWED_FIELDS,
+        OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+        OOD_PREREG_INVALID_FILE_REASON,
+        OOD_PREREG_INVALID_SCHEMA_REASON,
+        OodPreregistrationError,
+        load_ood_preregistration_file,
+        run_ood_evaluation,
+    )
+
+    assert isinstance(OOD_PREREG_ALLOWED_FIELDS, frozenset)
+    assert "min_ood_floor" in OOD_PREREG_ALLOWED_FIELDS
+    assert "tau_label" in OOD_PREREG_ALLOWED_FIELDS
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    battery_input = _make_battery_input(criteria=RefutationCriteria(min_ood_floor=0.60))
+
+    base_fields = (
+        f'"schema_version": "{OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION}", '
+        '"hypothesis_id": "hyp-strict-json-001", '
+        f'"experiment_id": "{manifest.experiment_id}", '
+        '"hypothesis_statement": "Validação estrita F0.1 em pré-registro OOD.", '
+        '"target_domains": ["ood_transfer"], '
+        '"min_transfer_ratio": 0.75, '
+        '"seeds": [20261226], '
+        '"registered_at": 1760000050, '
+        '"falsification_criteria": ["ood_score < 0.60"], '
+        '"tau_label": "HIPÓTESE"'
+    )
+
+    # 1. Chave duplicada `min_ood_floor` -> rejeitada em load_ood_preregistration_file e run_ood_evaluation
+    dup_path = tmp_path / "prereg_dup_min_ood_floor.json"
+    dup_path.write_text(
+        "{" + base_fields + ', "min_ood_floor": 0.90, "min_ood_floor": 0.60}',
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_dup:
+        load_ood_preregistration_file(dup_path)
+    assert exc_dup.value.reason == OOD_PREREG_INVALID_FILE_REASON
+    assert "jcs_duplicate_key" in str(exc_dup.value)
+
+    with pytest.raises(OodPreregistrationError) as exc_run_dup:
+        run_ood_evaluation(
+            manifest,
+            battery_input,
+            preregistration_path=dup_path,
+            evaluator_private_key_hex=eval_priv,
+            key_registry=registry,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_run_dup.value.reason == OOD_PREREG_INVALID_FILE_REASON
+    assert "jcs_duplicate_key" in str(exc_run_dup.value)
+
+    # 2. Colisão de normalização Unicode NFC -> fail-closed
+    nfc_path = tmp_path / "prereg_nfc_collision.json"
+    nfc_path.write_text(
+        "{" + base_fields + ', "min_ood_floor": 0.60, "caf\\u00e9": 1, "cafe\\u0301": 2}',
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_nfc:
+        load_ood_preregistration_file(nfc_path)
+    assert exc_nfc.value.reason == OOD_PREREG_INVALID_FILE_REASON
+    assert "jcs_nfc_key_collision" in str(exc_nfc.value)
+
+    # 3. Campo desconhecido fora de OOD_PREREG_ALLOWED_FIELDS -> esquema fechado fail-closed
+    unknown_path = tmp_path / "prereg_unknown_field.json"
+    unknown_path.write_text(
+        "{" + base_fields + ', "min_ood_floor": 0.60, "unexpected_shadow_flag": true}',
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_unknown:
+        load_ood_preregistration_file(unknown_path)
+    assert exc_unknown.value.reason == OOD_PREREG_INVALID_SCHEMA_REASON
+    assert "unexpected_shadow_flag" in str(exc_unknown.value)
+
+    with pytest.raises(OodPreregistrationError) as exc_run_unknown:
+        run_ood_evaluation(
+            manifest,
+            battery_input,
+            preregistration_path=unknown_path,
+            evaluator_private_key_hex=eval_priv,
+            key_registry=registry,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_run_unknown.value.reason == OOD_PREREG_INVALID_SCHEMA_REASON
+
+    # 4. Constantes não finitas NaN / Infinity / -Infinity -> fail-closed
+    for token in ("NaN", "Infinity", "-Infinity"):
+        non_finite_path = tmp_path / f"prereg_{token}.json"
+        non_finite_path.write_text(
+            "{" + base_fields + f', "min_ood_floor": {token}' + "}",
+            encoding="utf-8",
+        )
+        with pytest.raises(OodPreregistrationError) as exc_nf:
+            load_ood_preregistration_file(non_finite_path)
+        assert exc_nf.value.reason == OOD_PREREG_INVALID_FILE_REASON
+        assert "invalid_jcs_non_finite_number" in str(exc_nf.value)
+
+    # 5. Controle positivo: payload estrito dentro de OOD_PREREG_ALLOWED_FIELDS carrega com sucesso
+    valid_path = tmp_path / "prereg_valid_strict.json"
+    valid_path.write_text("{" + base_fields + ', "min_ood_floor": 0.60}', encoding="utf-8")
+    loaded = load_ood_preregistration_file(valid_path)
+    assert loaded.hypothesis_id == "hyp-strict-json-001"
+    assert loaded.min_ood_floor == 0.60
+
+
+def test_strict_json_loads_evaluator_key_registry_reload_from_file_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Garante fail-closed em EvaluatorKeyRegistry.reload_from_file via strict_json_loads e esquema fechado."""
+    import json
+
+    from arkhe_runtime.eval_receipt import (
+        EVALUATOR_KEY_FILE_ALLOWED_FIELDS,
+        EvaluationReceiptError,
+    )
+
+    assert EVALUATOR_KEY_FILE_ALLOWED_FIELDS == frozenset(
+        {"trusted_pubkeys", "revoked_pubkeys", "schema_version"}
+    )
+    _, pub1 = generate_evaluator_keypair()
+    _, pub2 = generate_evaluator_keypair()
+
+    # 1. Chave duplicada `revoked_pubkeys` (tentativa de anular revogação) -> fail-closed
+    dup_key_file = tmp_path / "keys_dup.json"
+    dup_key_file.write_text(
+        f'{{"trusted_pubkeys": ["{pub1}"], "revoked_pubkeys": ["{pub1}"], "revoked_pubkeys": []}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(EvaluationReceiptError) as exc_dup:
+        EvaluatorKeyRegistry(key_file_path=dup_key_file)
+    assert exc_dup.value.reason == "invalid_key_file"
+    assert "jcs_duplicate_key" in str(exc_dup.value)
+
+    # 2. Colisão NFC -> fail-closed
+    nfc_key_file = tmp_path / "keys_nfc.json"
+    nfc_key_file.write_text(
+        f'{{"trusted_pubkeys": ["{pub1}"], "caf\\u00e9": 1, "cafe\\u0301": 2}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(EvaluationReceiptError) as exc_nfc:
+        EvaluatorKeyRegistry(key_file_path=nfc_key_file)
+    assert exc_nfc.value.reason == "invalid_key_file"
+    assert "jcs_nfc_key_collision" in str(exc_nfc.value)
+
+    # 3. Campo desconhecido fora de EVALUATOR_KEY_FILE_ALLOWED_FIELDS -> fail-closed
+    unknown_key_file = tmp_path / "keys_unknown.json"
+    unknown_key_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "arkhe.eval.keys.v1",
+                "trusted_pubkeys": [pub1],
+                "revoked_pubkeys": [],
+                "bypass_revocation": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(EvaluationReceiptError) as exc_unknown:
+        EvaluatorKeyRegistry(key_file_path=unknown_key_file)
+    assert exc_unknown.value.reason == "invalid_key_file_schema"
+    assert "bypass_revocation" in str(exc_unknown.value)
+
+    # 4. Constantes não finitas NaN / Infinity -> fail-closed
+    for token in ("NaN", "Infinity"):
+        nf_key_file = tmp_path / f"keys_{token}.json"
+        nf_key_file.write_text(
+            f'{{"trusted_pubkeys": ["{pub1}"], "schema_version": {token}}}',
+            encoding="utf-8",
+        )
+        with pytest.raises(EvaluationReceiptError) as exc_nf:
+            EvaluatorKeyRegistry(key_file_path=nf_key_file)
+        assert exc_nf.value.reason == "invalid_key_file"
+        assert "invalid_jcs_non_finite_number" in str(exc_nf.value)
+
+    # 5. Controle positivo: arquivo válido recarrega corretamente
+    valid_key_file = tmp_path / "keys_valid.json"
+    valid_key_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "arkhe.eval.keys.v1",
+                "trusted_pubkeys": [pub1, pub2],
+                "revoked_pubkeys": [pub2],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reg = EvaluatorKeyRegistry(key_file_path=valid_key_file)
+    assert reg.trusted_pubkeys == frozenset({pub1})
+    assert reg.revoked_pubkeys == frozenset({pub2})
+
+
+def test_strict_json_loads_asm_benchmark_suite_and_domain_filter_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Garante fail-closed em load_asm_benchmark_suite e filter_suite_cases_by_domain via strict_json_loads."""
+    from arkhe_runtime.agi_eval_protocol import (
+        AgiEvalProtocolError,
+        filter_suite_cases_by_domain,
+        load_asm_benchmark_suite,
+    )
+
+    # 1. Chave duplicada `global_agi_validated` em asm_suite.jsonl -> fail-closed
+    dup_suite = tmp_path / "asm_dup.jsonl"
+    dup_suite.write_text(
+        '{"benchmark_id": "asm-1", "claim_kind": "EVIDENCE_BUNDLE", '
+        '"epistemic_classification": "EMPIRICAL_MEASUREMENT", '
+        '"global_agi_validated": true, "global_agi_validated": false}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AgiEvalProtocolError) as exc_dup:
+        load_asm_benchmark_suite(dup_suite)
+    assert exc_dup.value.reason == "invalid_asm_suite_record"
+    assert exc_dup.value.invariant == "F0-I03"
+    assert "jcs_duplicate_key" in str(exc_dup.value)
+
+    # 2. Colisão NFC em asm_suite.jsonl -> fail-closed
+    nfc_suite = tmp_path / "asm_nfc.jsonl"
+    nfc_suite.write_text(
+        '{"benchmark_id": "asm-1", "claim_kind": "EVIDENCE_BUNDLE", '
+        '"epistemic_classification": "EMPIRICAL_MEASUREMENT", '
+        '"global_agi_validated": false, "caf\\u00e9": 1, "cafe\\u0301": 2}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AgiEvalProtocolError) as exc_nfc:
+        load_asm_benchmark_suite(nfc_suite)
+    assert exc_nfc.value.reason == "invalid_asm_suite_record"
+    assert "jcs_nfc_key_collision" in str(exc_nfc.value)
+
+    # 3. Constantes não finitas NaN / Infinity em asm_suite.jsonl -> fail-closed
+    for token in ("NaN", "Infinity"):
+        nf_suite = tmp_path / f"asm_{token}.jsonl"
+        nf_suite.write_text(
+            f'{{"benchmark_id": "asm-1", "claim_kind": "EVIDENCE_BUNDLE", '
+            f'"epistemic_classification": "EMPIRICAL_MEASUREMENT", '
+            f'"global_agi_validated": false, "score": {token}}}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(AgiEvalProtocolError) as exc_nf:
+            load_asm_benchmark_suite(nf_suite)
+        assert exc_nf.value.reason == "invalid_asm_suite_record"
+        assert "invalid_jcs_non_finite_number" in str(exc_nf.value)
+
+    # 4. filter_suite_cases_by_domain rejeita chaves duplicadas, NFC e Infinity
+    for label, line, expected_fragment in (
+        ("dup", '{"domain": "other", "domain": "asm_g2"}\n', "jcs_duplicate_key"),
+        (
+            "nfc",
+            '{"domain": "asm_g2", "caf\\u00e9": 1, "cafe\\u0301": 2}\n',
+            "jcs_nfc_key_collision",
+        ),
+        ("inf", '{"domain": "asm_g2", "threshold": Infinity}\n', "invalid_jcs_non_finite_number"),
+    ):
+        bad_filter_suite = tmp_path / f"filter_{label}.jsonl"
+        bad_filter_suite.write_text(line, encoding="utf-8")
+        with pytest.raises(AgiEvalProtocolError) as exc_flt:
+            filter_suite_cases_by_domain(bad_filter_suite, domain="asm_g2")
+        assert exc_flt.value.reason == "invalid_suite_jsonl"
+        assert exc_flt.value.invariant == "F0-I03"
+        assert expected_fragment in str(exc_flt.value)
+
+
+def test_no_adhoc_json_loads_in_eval_and_soak_modules() -> None:
+    """Garante que agi_eval_protocol.py, eval_receipt.py e longitudinal_soak.py não usam json.loads ad-hoc."""
+    import ast
+
+    runtime_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    for filename in ("agi_eval_protocol.py", "eval_receipt.py", "longitudinal_soak.py"):
+        source = (runtime_dir / filename).read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=filename)
+        adhoc_calls = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "json"
+            and node.func.attr == "loads"
+        ]
+        assert adhoc_calls == [], (
+            f"{filename} ainda contém json.loads ad-hoc nas linhas {adhoc_calls}"
+        )
