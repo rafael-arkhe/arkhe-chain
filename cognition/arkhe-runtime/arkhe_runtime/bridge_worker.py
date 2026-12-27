@@ -16,6 +16,7 @@ try:
 except ImportError:  # pragma: no cover - non-Unix fallback
     resource = None  # type: ignore[assignment]
 
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes, strict_json_loads
 from arkhe_runtime.metacognition.rollback import _compute_live_digest
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.self_model import SelfModel
@@ -503,14 +504,15 @@ def main() -> int:
         sys.stderr.write("empty request\n")
         return 2
     try:
-        payload = json.loads(raw)
+        payload = strict_json_loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("request must be a JSON object")
         response = handle_request(payload)
+        encoded = jcs_canonical_bytes(response).decode("utf-8")
     except Exception as exc:
         sys.stderr.write(f"bridge_worker error: {exc}\n")
         return 1
-    sys.stdout.write(json.dumps(response, sort_keys=True))
+    sys.stdout.write(encoded)
     sys.stdout.flush()
     return 0
 

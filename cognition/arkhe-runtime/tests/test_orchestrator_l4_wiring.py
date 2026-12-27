@@ -4890,6 +4890,7 @@ def test_bridge_worker_main_rejects_duplicate_keys_and_nan_stdin(monkeypatch) ->
 
     runtime_dir = str(Path(__file__).resolve().parents[1])
     env = dict(os.environ)
+    env["ARKHE_BRIDGE_CPU_LIMIT_SECS"] = "10"
     existing_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = (
         f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir

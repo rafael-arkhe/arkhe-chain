@@ -17,13 +17,14 @@ Centraliza a política de egress HTTP com cinco controles obrigatórios:
 from __future__ import annotations
 
 import ipaddress
-import json
 import math
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from typing import Any, Protocol, runtime_checkable
+
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes, strict_json_loads
 
 DEFAULT_HTTP_TIMEOUT_SECS: float = 15.0
 DEFAULT_MAX_RESPONSE_BYTES: int = 2_097_152
@@ -242,7 +243,12 @@ def fetch_bounded_json(
         max_bytes=max_bytes,
         allow_loopback_http=allow_loopback_http,
     )
-    return json.loads(raw.decode("utf-8"))
+    try:
+        return strict_json_loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        raise HttpEgressError(
+            f"FAIL_CLOSED: resposta JSON inválida sob disciplina F0.1: {exc}"
+        ) from exc
 
 
 def post_bounded_json_object(
@@ -265,7 +271,12 @@ def post_bounded_json_object(
     if isinstance(payload, bytes):
         data = payload
     elif isinstance(payload, Mapping):
-        data = json.dumps(payload, sort_keys=True).encode("utf-8")
+        try:
+            data = jcs_canonical_bytes(payload)
+        except (ValueError, TypeError) as exc:
+            raise HttpEgressError(
+                f"FAIL_CLOSED: payload JSON inválido sob disciplina F0.1: {exc}"
+            ) from exc
     else:
         raise HttpEgressError("FAIL_CLOSED: payload JSON deve ser bytes ou Mapping")
 
@@ -315,8 +326,8 @@ def post_bounded_json_object(
         raise HttpStatusError(status, detail, url=validated_url)
 
     try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = strict_json_loads(raw.decode("utf-8"))
+    except ValueError as exc:
         raise HttpEgressError(
             f"FAIL_CLOSED: resposta JSON inválida de {validated_url}: {exc}"
         ) from exc
