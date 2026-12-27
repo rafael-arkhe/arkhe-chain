@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import contextlib
 import importlib
@@ -11,16 +12,17 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 
 from catedral_os.orchestration.v294.orchestrator import CatedralOSv294
-from catedral_os.orchestration.v294.quantum import nhse_decider
-from catedral_os.orchestration.v294.quantum.nhse_decider import NHSEDecider
-from catedral_os.orchestration.v294.quantum.nhse_engine import NHSEngine
+from catedral_os.orchestration.v294.quantum import NHSE_DQN, NHSEDecider, NHSEngine
+from catedral_os.orchestration.v294.quantum import nhse_decider as nhse_decider_mod
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+NHSE_DECIDER_PATH = Path(nhse_decider_mod.__file__).resolve()
 
 
 def _reload_nhse_decider_without_torch(monkeypatch: pytest.MonkeyPatch):
@@ -37,12 +39,12 @@ def _reload_nhse_decider_without_torch(monkeypatch: pytest.MonkeyPatch):
         if mod_name == "torch" or mod_name.startswith("torch."):
             monkeypatch.delitem(sys.modules, mod_name, raising=False)
 
-    reloaded = importlib.reload(nhse_decider)
+    reloaded = importlib.reload(nhse_decider_mod)
     return reloaded
 
 
 def test_nhse_decider_import_without_torch_and_action_dim_contract(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Valida import sem torch, falha fechada por padrão, fallback explícito e contrato action_dim."""
     # 1. Importação isolada em subprocesso sem torch deve ter sucesso e falhar fechado ao instanciar.
@@ -54,12 +56,14 @@ def test_nhse_decider_import_without_torch_and_action_dim_contract(
         else str(PACKAGE_ROOT)
     )
     script = (
-        "import sys\n"
+        "import inspect, sys\n"
         "sys.modules['torch'] = None\n"
         "sys.modules['torch.nn'] = None\n"
         "from catedral_os.orchestration.v294.quantum import NHSE_DQN, NHSEDecider\n"
         "from catedral_os.orchestration.v294.quantum import nhse_decider\n"
         "assert nhse_decider.TORCH_AVAILABLE is False\n"
+        "sig = inspect.signature(NHSEDecider.__init__)\n"
+        "assert 'device' in sig.parameters and sig.parameters['device'].default is None\n"
         "for cls in (NHSE_DQN, NHSEDecider):\n"
         "    try:\n"
         "        cls()\n"
@@ -78,7 +82,7 @@ def test_nhse_decider_import_without_torch_and_action_dim_contract(
     assert proc.returncode == 0, f"Falha ao importar sem torch:\n{proc.stderr}\n{proc.stdout}"
 
     # 2. Contrato estático: sem construtores legados FloatTensor/LongTensor e com torch.as_tensor/inference_mode.
-    source = inspect.getsource(nhse_decider)
+    source = inspect.getsource(nhse_decider_mod)
     assert "FloatTensor" not in source
     assert "LongTensor" not in source
     assert "torch.as_tensor" in source
@@ -152,30 +156,30 @@ def test_nhse_decider_import_without_torch_and_action_dim_contract(
         assert os_v294.summary()["backend"] == "numpy_fallback"
     finally:
         monkeypatch.undo()
-        importlib.reload(nhse_decider)
+        importlib.reload(nhse_decider_mod)
 
 
 def test_nhse_decider_validates_hyperparameters_and_state_shape(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Valida rejeição de dimensões e hiperparâmetros inválidos."""
-    monkeypatch.setattr(nhse_decider, "TORCH_AVAILABLE", False)
+    monkeypatch.setattr(nhse_decider_mod, "TORCH_AVAILABLE", False)
 
     with pytest.raises(ValueError, match="state_dim"):
-        nhse_decider.NHSEDecider(state_dim=0, allow_numpy_fallback=True)
+        nhse_decider_mod.NHSEDecider(state_dim=0, allow_numpy_fallback=True)
     with pytest.raises(ValueError, match="action_dim"):
-        nhse_decider.NHSEDecider(action_dim=0, allow_numpy_fallback=True)
+        nhse_decider_mod.NHSEDecider(action_dim=0, allow_numpy_fallback=True)
     with pytest.raises(ValueError, match="epsilon"):
-        nhse_decider.NHSEDecider(epsilon=1.5, allow_numpy_fallback=True)
+        nhse_decider_mod.NHSEDecider(epsilon=1.5, allow_numpy_fallback=True)
 
-    decider = nhse_decider.NHSEDecider(state_dim=6, action_dim=3, allow_numpy_fallback=True)
+    decider = nhse_decider_mod.NHSEDecider(state_dim=6, action_dim=3, allow_numpy_fallback=True)
     with pytest.raises(ValueError, match="Estado deve ter formato"):
         decider.act(np.zeros(4, dtype=np.float32))
 
 
-def _build_fake_torch() -> tuple[types.ModuleType, types.ModuleType, dict[str, object]]:
+def _build_fake_torch() -> tuple[types.ModuleType, types.ModuleType, dict[str, Any]]:
     """Constrói um módulo torch minimalista em NumPy para validar o caminho PyTorch sem dependência pesada."""
-    records: dict[str, object] = {
+    records: dict[str, Any] = {
         "devices": [],
         "manual_seeds": [],
         "zero_grad_calls": [],
@@ -248,6 +252,9 @@ def _build_fake_torch() -> tuple[types.ModuleType, types.ModuleType, dict[str, o
         def load_state_dict(self, state):
             self._state_version = state["version"]
 
+        def forward(self, x: _FakeTensor) -> _FakeTensor:
+            raise NotImplementedError
+
         def __call__(self, x: _FakeTensor) -> _FakeTensor:
             return self.forward(x)
 
@@ -291,7 +298,7 @@ def _build_fake_torch() -> tuple[types.ModuleType, types.ModuleType, dict[str, o
         def step(self) -> None:
             records["step_calls"] = int(records["step_calls"]) + 1
 
-    fake_nn = types.ModuleType("torch.nn")
+    fake_nn: Any = types.ModuleType("torch.nn")
     fake_nn.Module = _FakeModule
     fake_nn.Linear = _FakeLinear
     fake_nn.ReLU = _FakeReLU
@@ -301,9 +308,10 @@ def _build_fake_torch() -> tuple[types.ModuleType, types.ModuleType, dict[str, o
         clip_grad_norm_=lambda params, max_norm: records["clip_grad_calls"].append(max_norm)
     )
 
-    fake_torch = types.ModuleType("torch")
+    fake_torch: Any = types.ModuleType("torch")
     fake_torch.nn = fake_nn
     fake_torch.float32 = np.float32
+    fake_torch.int64 = np.int64
     fake_torch.long = np.int64
     fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
     fake_torch.optim = types.SimpleNamespace(Adam=_FakeAdam)
@@ -322,10 +330,10 @@ def _build_fake_torch() -> tuple[types.ModuleType, types.ModuleType, dict[str, o
     return fake_torch, fake_nn, records
 
 
-def test_nhse_decider_torch_path_contract(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_nhse_decider_torch_path_contract(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Valida o caminho PyTorch: device explícito, seed, action_dim, Double DQN e backend='torch'."""
-    if nhse_decider.TORCH_AVAILABLE:
-        decider = nhse_decider.NHSEDecider(
+    if nhse_decider_mod.TORCH_AVAILABLE:
+        decider = nhse_decider_mod.NHSEDecider(
             nhse_engine=NHSEngine(N=6, kappa=0.5, seed=11),
             state_dim=6,
             action_dim=5,
@@ -357,7 +365,7 @@ def test_nhse_decider_torch_path_contract(monkeypatch: pytest.MonkeyPatch, tmp_p
     fake_torch, fake_nn, records = _build_fake_torch()
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "torch.nn", fake_nn)
-    mod = importlib.reload(nhse_decider)
+    mod = importlib.reload(nhse_decider_mod)
     try:
         assert mod.TORCH_AVAILABLE is True
         decider = mod.NHSEDecider(
@@ -407,63 +415,106 @@ def test_nhse_decider_torch_path_contract(monkeypatch: pytest.MonkeyPatch, tmp_p
         assert entry["backend"] == "torch"
     finally:
         monkeypatch.undo()
-        importlib.reload(nhse_decider)
+        importlib.reload(nhse_decider_mod)
 
 
-@pytest.mark.skipif(not nhse_decider.TORCH_AVAILABLE, reason="torch não instalado neste ambiente")
+def test_nhse_decider_no_legacy_tensor_constructors() -> None:
+    """Garante remoção dos construtores legados FloatTensor/LongTensor."""
+    source = NHSE_DECIDER_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    legacy_attrs = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr in {"FloatTensor", "LongTensor"}
+    }
+    assert not legacy_attrs, f"Construtores legados encontrados: {legacy_attrs}"
+
+
+@pytest.mark.skipif(
+    not nhse_decider_mod.TORCH_AVAILABLE,
+    reason="torch não instalado neste ambiente",
+)
 def test_nhse_decider_eval_train_inference_mode_and_learn() -> None:
-    """Verifica alternância eval()/inference_mode() em act() e train() em learn()."""
+    """Verifica alternância eval()+inference_mode() em act() e train() em learn()."""
     import torch
 
     decider = NHSEDecider(
+        nhse_engine=NHSEngine(N=6, seed=7),
         state_dim=6,
         action_dim=5,
         batch_size=4,
-        device="cpu",
         seed=7,
+        device="cpu",
     )
-    observed_act_modes: list[tuple[bool, bool]] = []
+
+    observed_modes: list[tuple[bool, bool]] = []
 
     def _capture_mode(module: torch.nn.Module, _inputs: tuple[object, ...]) -> None:
-        observed_act_modes.append((module.training, torch.is_inference_mode_enabled()))
+        observed_modes.append((module.training, torch.is_inference_mode_enabled()))
 
     hook = decider.q_net.register_forward_pre_hook(_capture_mode)
     try:
-        state = np.linspace(0.1, 0.6, 6, dtype=np.float32)
+        state = np.array([0.9, 0.5, 0.8, 1.2, 0.7, 0.4], dtype=np.float32)
         action = decider.act(state, epsilon=0.0)
         assert 0 <= action < 5
-        assert observed_act_modes == [(False, True)]
         assert decider.q_net.training is False
+        assert observed_modes[-1] == (False, True)
+
+        for idx in range(6):
+            next_state = state + 0.01 * (idx + 1)
+            decider.remember(state, idx % 5, 0.5 + 0.1 * idx, next_state, idx == 5)
+
+        loss = decider.learn()
+        assert np.isfinite(loss) and loss >= 0.0
+        assert decider.q_net.training is True
+        assert decider.target_net.training is False
+        assert observed_modes[-1] == (True, False)
+
+        # Nova inferência deve restaurar eval() + inference_mode().
+        action_after = decider.act(state, epsilon=0.0)
+        assert 0 <= action_after < 5
+        assert decider.q_net.training is False
+        assert observed_modes[-1] == (False, True)
     finally:
         hook.remove()
 
-    for i in range(6):
-        s = np.full(6, float(i) * 0.1, dtype=np.float32)
-        ns = np.full(6, float(i + 1) * 0.1, dtype=np.float32)
-        decider.remember(s, i % 5, reward=0.5 + 0.1 * i, next_state=ns, done=(i == 5))
 
-    loss = decider.learn()
-    assert np.isfinite(loss)
-    assert loss >= 0.0
-    assert decider.q_net.training is True
-    assert decider.target_net.training is False
-
-    # Novo act() deve retornar para eval() sob inference_mode().
-    action_after = decider.act(np.ones(6, dtype=np.float32), epsilon=0.0)
-    assert 0 <= action_after < 5
-    assert decider.q_net.training is False
-
-
-@pytest.mark.skipif(not nhse_decider.TORCH_AVAILABLE, reason="torch não instalado neste ambiente")
+@pytest.mark.skipif(
+    not nhse_decider_mod.TORCH_AVAILABLE,
+    reason="torch não instalado neste ambiente",
+)
 def test_nhse_decider_deterministic_seed_initialization() -> None:
-    """Verifica que seed produz inicialização idêntica de pesos sem depender do RNG global."""
+    """Mesma seed deve produzir pesos iniciais, ações e perda idênticos sem depender do RNG global."""
     import torch
 
-    decider_a = NHSEDecider(state_dim=6, action_dim=5, device="cpu", seed=42)
-    # Perturba o RNG global do PyTorch entre as duas instanciações.
-    _ = torch.randn(256)
-    decider_b = NHSEDecider(state_dim=6, action_dim=5, device="cpu", seed=42)
-    decider_c = NHSEDecider(state_dim=6, action_dim=5, device="cpu", seed=99)
+    decider_a = NHSEDecider(
+        nhse_engine=NHSEngine(N=6, seed=99),
+        state_dim=6,
+        action_dim=5,
+        batch_size=4,
+        seed=42,
+        device="cpu",
+    )
+
+    # Perturba o gerador global do PyTorch entre as instanciações.
+    _ = torch.randn(512)
+
+    decider_b = NHSEDecider(
+        nhse_engine=NHSEngine(N=6, seed=99),
+        state_dim=6,
+        action_dim=5,
+        batch_size=4,
+        seed=42,
+        device="cpu",
+    )
+    decider_c = NHSEDecider(
+        nhse_engine=NHSEngine(N=6, seed=99),
+        state_dim=6,
+        action_dim=5,
+        batch_size=4,
+        seed=99,
+        device="cpu",
+    )
 
     for (name_a, param_a), (name_b, param_b) in zip(
         decider_a.q_net.named_parameters(),
@@ -483,5 +534,27 @@ def test_nhse_decider_deterministic_seed_initialization() -> None:
     )
     assert any_diff, "Seeds diferentes deveriam produzir pesos iniciais distintos"
 
-    probe = np.array([0.2, 0.4, 0.6, 0.8, 1.0, 0.3], dtype=np.float32)
-    assert decider_a.act(probe, epsilon=0.0) == decider_b.act(probe, epsilon=0.0)
+    state = np.array([0.95, 0.5, 0.8, 1.5, 0.9, 0.3], dtype=np.float32)
+    assert decider_a.act(state, epsilon=0.0) == decider_b.act(state, epsilon=0.0)
+
+    for idx in range(6):
+        next_state = state + 0.02 * (idx + 1)
+        decider_a.remember(state, idx % 5, 1.0 + 0.1 * idx, next_state, False)
+        decider_b.remember(state, idx % 5, 1.0 + 0.1 * idx, next_state, False)
+
+    loss_a = decider_a.learn()
+    loss_b = decider_b.learn()
+    assert loss_a == pytest.approx(loss_b, rel=0.0, abs=1e-7)
+
+
+@pytest.mark.skipif(
+    not nhse_decider_mod.TORCH_AVAILABLE,
+    reason="torch não instalado neste ambiente",
+)
+def test_nhse_decider_rejects_invalid_dims() -> None:
+    """action_dim < 1 e state_dim < 1 devem falhar imediatamente com ValueError."""
+    with pytest.raises(ValueError, match="action_dim"):
+        NHSEDecider(action_dim=0, device="cpu")
+    with pytest.raises(ValueError, match="state_dim"):
+        NHSEDecider(state_dim=0, device="cpu")
+    assert isinstance(NHSE_DQN(6, 16, 3), object)
