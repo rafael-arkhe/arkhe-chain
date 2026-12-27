@@ -28,28 +28,12 @@ from jsonschema import Draft202012Validator, ValidationError
 from arkhe_runtime.aaca_db_arch_adversarial_contracts import DbArchEngineProtocol
 from arkhe_runtime.aaca_db_arch_contracts import (
     AACA_DB_ARCH_VERSION,
+    DB_ASI_INVARIANT_REASON_CODES,
     DB_ASI_INVARIANT_TITLES,
     DB_ASI_VERDICT_HASH_DOMAIN,
     EXPECTED_PROTOCOL_IDS,
     F3_CAPABLE_MECHANISMS,
     F_COVERED_BY_PROFILE,
-    REASON_DB_ASI_I01_ORDERED_INDEX_INTEGRITY_FAILED,
-    REASON_DB_ASI_I02_LSM_VISIBILITY_INTEGRITY_FAILED,
-    REASON_DB_ASI_I03_WAL_DURABILITY_FAILED,
-    REASON_DB_ASI_I04_LP_COMMIT_SEQ_IDENTITY_FAILED,
-    REASON_DB_ASI_I05_INDEX_TABLE_EQUIVALENCE_FAILED,
-    REASON_DB_ASI_I06_CACHE_COHERENCE_FAILED,
-    REASON_DB_ASI_I07_ACID_CONTRACT_FAILED,
-    REASON_DB_ASI_I08_ISOLATION_CORRECTNESS_FAILED,
-    REASON_DB_ASI_I09_LOCK_SAFETY_FAILED,
-    REASON_DB_ASI_I10_QUERY_SEMANTIC_INTEGRITY_FAILED,
-    REASON_DB_ASI_I11_REPLICATION_CONSISTENCY_FAILED,
-    REASON_DB_ASI_I12_PARTITION_OWNERSHIP_FAILED,
-    REASON_DB_ASI_I13_CLOSED_SCHEMA_FAILED,
-    REASON_DB_ASI_I14_MATURITY_VECTOR_INFLATION_DETECTED,
-    REASON_DB_ASI_I15_CONSUMER_GATE_UNCOUPLED,
-    REASON_DB_ASI_I15_RECLAMATION_SAFETY_FAILED,
-    REASON_DB_ASI_I15_TM_DB_19_WALL_CLOCK_VIOLATION,
     RECLAIM_LOGICAL_UNIT,
     REQUIRED_DB_ASI_INVARIANT_COUNT,
     AacaDbArchError,
@@ -186,7 +170,7 @@ def validate_durability_recoverability(
 
 
 # =============================================================================
-# Autoridade Monotônica de Sequência de Commit (`DB-ASI-I04`, `DB-ASI-I08`, `DB-ASI-I11`, `DB-ASI-I12`)
+# Autoridade Monotônica de Sequência de Commit (`DB-ASI-I03..I07`)
 # =============================================================================
 
 
@@ -385,7 +369,7 @@ class CommitSequenceAuthority:
 
 
 # =============================================================================
-# Marca d'Água Lógica Monotônica (`DB-ASI-I15`)
+# Marca d'Água Lógica Monotônica (`DB-ASI-I08`, `DB-ASI-I09`, `DB-ASI-I10`)
 # =============================================================================
 
 
@@ -1500,17 +1484,33 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
         def _attested(inv_id: DbAsiInvariantId) -> bool:
             return bundle.invariant_attestations.get(inv_id) is True
 
-        # DB-ASI-I01: Ordered Index Integrity
-        results[DbAsiInvariantId.DB_ASI_I01] = _attested(DbAsiInvariantId.DB_ASI_I01)
-        if not results[DbAsiInvariantId.DB_ASI_I01]:
-            reason_codes.append(REASON_DB_ASI_I01_ORDERED_INDEX_INTEGRITY_FAILED)
+        def _record_invariant(inv_id: DbAsiInvariantId, passed: bool) -> None:
+            ok = passed and _attested(inv_id)
+            results[inv_id] = ok
+            if not ok:
+                reason_codes.append(DB_ASI_INVARIANT_REASON_CODES[inv_id])
 
-        # DB-ASI-I02: LSM Visibility Integrity
-        results[DbAsiInvariantId.DB_ASI_I02] = _attested(DbAsiInvariantId.DB_ASI_I02)
-        if not results[DbAsiInvariantId.DB_ASI_I02]:
-            reason_codes.append(REASON_DB_ASI_I02_LSM_VISIBILITY_INTEGRITY_FAILED)
+        receipts = bundle.commit_receipts
+        wm = bundle.safe_reclaim_watermark
 
-        # DB-ASI-I03: WAL Durability (lei de durabilidade e bloqueio de WAL_fsync_local em F3)
+        # DB-ASI-I01 (Ordered Index Integrity): recibos presentes com tx_id únicos e não vazios
+        ordered_index_ok = (
+            bool(receipts)
+            and all(isinstance(rec.tx_id, str) and bool(rec.tx_id.strip()) for rec in receipts)
+            and len({rec.tx_id for rec in receipts}) == len(receipts)
+        )
+        _record_invariant(DbAsiInvariantId.DB_ASI_I01, ordered_index_ok)
+
+        # DB-ASI-I02 (LSM Visibility Integrity): snapshots ativos com identificadores únicos e MonotonicSeq
+        lsm_visibility_ok = all(
+            isinstance(entry.snapshot_id, str)
+            and bool(entry.snapshot_id.strip())
+            and isinstance(entry.seq, MonotonicSeq)
+            for entry in wm.active_snapshots
+        ) and len({entry.snapshot_id for entry in wm.active_snapshots}) == len(wm.active_snapshots)
+        _record_invariant(DbAsiInvariantId.DB_ASI_I02, lsm_visibility_ok)
+
+        # DB-ASI-I03 (WAL Durability): validate_durability_recoverability + proibição de WAL_fsync_local em F3
         durability_ok = False
         f3_local_fsync_blocked_ok = True
         try:
@@ -1526,75 +1526,45 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
         except AacaDbArchError as exc:
             reason_codes.append(exc.reason_code)
 
-        results[DbAsiInvariantId.DB_ASI_I03] = (
-            durability_ok and f3_local_fsync_blocked_ok and _attested(DbAsiInvariantId.DB_ASI_I03)
+        wal_receipts_coherent = bool(receipts) and all(
+            rec.durability_profile == bundle.durability_profile and bool(rec.durability_mechanisms)
+            for rec in receipts
         )
-        if not results[DbAsiInvariantId.DB_ASI_I03]:
-            reason_codes.append(REASON_DB_ASI_I03_WAL_DURABILITY_FAILED)
+        _record_invariant(
+            DbAsiInvariantId.DB_ASI_I03,
+            durability_ok and f3_local_fsync_blocked_ok and wal_receipts_coherent,
+        )
 
-        # DB-ASI-I04: Snapshot Consistency (commit_seq ≡ LP_commit_seq)
-        receipts = bundle.commit_receipts
+        # DB-ASI-I04 (Snapshot Consistency): commit_seq ≡ lp_commit_seq + monotonicidade estrita
         lp_identity_ok = bool(receipts) and all(
             rec.monotonic_seq == rec.lp_commit_seq for rec in receipts
         )
-        results[DbAsiInvariantId.DB_ASI_I04] = lp_identity_ok and _attested(
-            DbAsiInvariantId.DB_ASI_I04
-        )
-        if not results[DbAsiInvariantId.DB_ASI_I04]:
-            reason_codes.append(REASON_DB_ASI_I04_LP_COMMIT_SEQ_IDENTITY_FAILED)
-
-        # DB-ASI-I05: Index–Table Equivalence
-        results[DbAsiInvariantId.DB_ASI_I05] = _attested(DbAsiInvariantId.DB_ASI_I05)
-        if not results[DbAsiInvariantId.DB_ASI_I05]:
-            reason_codes.append(REASON_DB_ASI_I05_INDEX_TABLE_EQUIVALENCE_FAILED)
-
-        # DB-ASI-I06: Cache Coherence
-        results[DbAsiInvariantId.DB_ASI_I06] = _attested(DbAsiInvariantId.DB_ASI_I06)
-        if not results[DbAsiInvariantId.DB_ASI_I06]:
-            reason_codes.append(REASON_DB_ASI_I06_CACHE_COHERENCE_FAILED)
-
-        # DB-ASI-I07: ACID Contract
-        results[DbAsiInvariantId.DB_ASI_I07] = _attested(DbAsiInvariantId.DB_ASI_I07)
-        if not results[DbAsiInvariantId.DB_ASI_I07]:
-            reason_codes.append(REASON_DB_ASI_I07_ACID_CONTRACT_FAILED)
-
-        # DB-ASI-I08: Isolation Correctness (SERIALIZABLE em control_ctx)
-        serializable_ok = bundle.isolation_level == IsolationLevel.SERIALIZABLE and all(
-            rec.isolation_level == IsolationLevel.SERIALIZABLE for rec in receipts
-        )
-        results[DbAsiInvariantId.DB_ASI_I08] = serializable_ok and _attested(
-            DbAsiInvariantId.DB_ASI_I08
-        )
-        if not results[DbAsiInvariantId.DB_ASI_I08]:
-            reason_codes.append(REASON_DB_ASI_I08_ISOLATION_CORRECTNESS_FAILED)
-
-        # DB-ASI-I09: Lock Safety
-        results[DbAsiInvariantId.DB_ASI_I09] = _attested(DbAsiInvariantId.DB_ASI_I09)
-        if not results[DbAsiInvariantId.DB_ASI_I09]:
-            reason_codes.append(REASON_DB_ASI_I09_LOCK_SAFETY_FAILED)
-
-        # DB-ASI-I10: Query Semantic Integrity
-        results[DbAsiInvariantId.DB_ASI_I10] = _attested(DbAsiInvariantId.DB_ASI_I10)
-        if not results[DbAsiInvariantId.DB_ASI_I10]:
-            reason_codes.append(REASON_DB_ASI_I10_QUERY_SEMANTIC_INTEGRITY_FAILED)
-
-        # DB-ASI-I11: Replication Consistency (monotonicidade de commit_seq e integridade JCS)
         monotonic_ok = bool(receipts)
-        fencing_ok = bool(receipts)
         prev_seq: MonotonicSeq | None = None
-        prev_fencing: int | None = None
         for rec in receipts:
             if prev_seq is not None and rec.monotonic_seq <= prev_seq:
                 monotonic_ok = False
                 reason_codes.append("ERR_STALE_COMMIT_SEQ")
             prev_seq = rec.monotonic_seq
-            if rec.fencing_token < 1 or (
-                prev_fencing is not None and rec.fencing_token < prev_fencing
-            ):
-                fencing_ok = False
-                reason_codes.append("ERR_STALE_COMMIT_SEQ")
-            prev_fencing = rec.fencing_token
+        _record_invariant(DbAsiInvariantId.DB_ASI_I04, lp_identity_ok and monotonic_ok)
 
+        # DB-ASI-I05 (Index–Table Equivalence): fingerprints de idempotência SHA-256 válidos em todos os recibos
+        index_table_ok = bool(receipts) and all(
+            isinstance(rec.idempotency_fingerprint, str) and len(rec.idempotency_fingerprint) == 64
+            for rec in receipts
+        )
+        _record_invariant(DbAsiInvariantId.DB_ASI_I05, index_table_ok)
+
+        # DB-ASI-I06 (Cache Coherence): identificação coerente de sistema e bundle sem metadados vazios
+        cache_coherence_ok = (
+            isinstance(bundle.system_id, str)
+            and bool(bundle.system_id.strip())
+            and isinstance(bundle.bundle_id, str)
+            and bool(bundle.bundle_id.strip())
+        )
+        _record_invariant(DbAsiInvariantId.DB_ASI_I06, cache_coherence_ok)
+
+        # DB-ASI-I07 (ACID Contract): schema fechado Draft 2020-12 + reconciliação O0-I15/O0 × DB-ASI + JCS canônico
         jcs_ok = True
         for rec in receipts:
             expected_rec_digest = compute_db_arch_jcs_digest(rec.to_canonical_payload())
@@ -1606,19 +1576,6 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
             jcs_ok = False
             reason_codes.append("BUNDLE_DECLARED_DIGEST_MISMATCH")
 
-        results[DbAsiInvariantId.DB_ASI_I11] = (
-            monotonic_ok and jcs_ok and _attested(DbAsiInvariantId.DB_ASI_I11)
-        )
-        if not results[DbAsiInvariantId.DB_ASI_I11]:
-            reason_codes.append(REASON_DB_ASI_I11_REPLICATION_CONSISTENCY_FAILED)
-
-        # DB-ASI-I12: Partition Ownership (propriedade de partição, fencing_token e reconciliação O0-I15)
-        partition_ok = bool(receipts) and all(
-            rec.partition_id == bundle.partition_id for rec in receipts
-        )
-        if not partition_ok and receipts:
-            reason_codes.append("ERR_WRONG_PARTITION")
-
         o0_ok, _expected_fp, o0_reasons = reconcile_o0_with_db_asi(
             bundle.o0_reconciliations,
             bundle.o0_i15_payload_pr,
@@ -1626,14 +1583,6 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
         if not o0_ok:
             reason_codes.extend(o0_reasons)
 
-        results[DbAsiInvariantId.DB_ASI_I12] = (
-            partition_ok and fencing_ok and o0_ok and _attested(DbAsiInvariantId.DB_ASI_I12)
-        )
-        if not results[DbAsiInvariantId.DB_ASI_I12]:
-            reason_codes.append(REASON_DB_ASI_I12_PARTITION_OWNERSHIP_FAILED)
-
-        # DB-ASI-I13: Recovery Correctness (conformidade fechada Draft 2020-12)
-        wm = bundle.safe_reclaim_watermark
         schema_ok = True
         try:
             for rec in receipts:
@@ -1644,44 +1593,68 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
             schema_ok = False
             reason_codes.append("CLOSED_SCHEMA_VALIDATION_FAILED")
 
-        results[DbAsiInvariantId.DB_ASI_I13] = schema_ok and _attested(DbAsiInvariantId.DB_ASI_I13)
-        if not results[DbAsiInvariantId.DB_ASI_I13]:
-            reason_codes.append(REASON_DB_ASI_I13_CLOSED_SCHEMA_FAILED)
+        _record_invariant(DbAsiInvariantId.DB_ASI_I07, jcs_ok and o0_ok and schema_ok)
 
-        # DB-ASI-I14: Probabilistic Filter Safety (preservando veracidade monotônica de DbAsiMaturityVector)
-        mv: DbAsiMaturityVector = bundle.maturity_vector
-        min_axis = min(
-            mv.durability_recoverability,
-            mv.serializable_authority,
-            mv.monotonic_reclaim,
-            mv.partition_isolation,
-            mv.o0_reconciliation,
-            mv.acir_audit_anchoring,
+        # DB-ASI-I08 (Isolation Correctness): IsolationLevel.SERIALIZABLE obrigatório em control_ctx
+        serializable_ok = bundle.isolation_level == IsolationLevel.SERIALIZABLE and all(
+            rec.isolation_level == IsolationLevel.SERIALIZABLE for rec in receipts
         )
-        preliminary_satisfied = sum(1 for ok in results.values() if ok)
-        maturity_truthful = (
-            mv.overall_maturity <= min_axis
-            and mv.invariants_verified_count <= REQUIRED_DB_ASI_INVARIANT_COUNT
-            and (
-                mv.invariants_verified_count <= preliminary_satisfied + 2
-                if preliminary_satisfied < 13
-                else True
-            )
-        )
-        results[DbAsiInvariantId.DB_ASI_I14] = maturity_truthful and _attested(
-            DbAsiInvariantId.DB_ASI_I14
-        )
-        if not results[DbAsiInvariantId.DB_ASI_I14]:
-            reason_codes.append(REASON_DB_ASI_I14_MATURITY_VECTOR_INFLATION_DETECTED)
+        _record_invariant(DbAsiInvariantId.DB_ASI_I08, serializable_ok)
 
-        # DB-ASI-I15: Reclamation Safety (safe_reclaim_seq, ACIR, TM-DB-19 e acoplamento consumidor)
+        # DB-ASI-I09 (Lock Safety): fencing_token positivo válido em todos os recibos
+        lock_safety_ok = bool(receipts) and all(rec.fencing_token >= 1 for rec in receipts)
+        _record_invariant(DbAsiInvariantId.DB_ASI_I09, lock_safety_ok)
+
+        # DB-ASI-I10 (Query Semantic Integrity): payload O0-I15 não vazio e canonicalizável via JCS
+        query_semantic_ok = False
+        if isinstance(bundle.o0_i15_payload_pr, Mapping) and bool(bundle.o0_i15_payload_pr):
+            try:
+                compute_db_arch_jcs_digest(bundle.o0_i15_payload_pr)
+                query_semantic_ok = True
+            except AacaDbArchError:
+                query_semantic_ok = False
+        _record_invariant(DbAsiInvariantId.DB_ASI_I10, query_semantic_ok)
+
+        # DB-ASI-I11 (Replication Consistency): fencing_token monotônico e replication_ack_seq válido
+        fencing_ok = bool(receipts)
+        prev_fencing: int | None = None
+        for rec in receipts:
+            if rec.fencing_token < 1 or (
+                prev_fencing is not None and rec.fencing_token < prev_fencing
+            ):
+                fencing_ok = False
+                reason_codes.append("ERR_STALE_COMMIT_SEQ")
+            prev_fencing = rec.fencing_token
+        _record_invariant(
+            DbAsiInvariantId.DB_ASI_I11,
+            fencing_ok and isinstance(wm.replication_ack_seq, MonotonicSeq),
+        )
+
+        # DB-ASI-I12 (Partition Ownership): partition_id único e consistente em bundle e recibos
+        partition_ok = (
+            bool(receipts)
+            and isinstance(bundle.partition_id, str)
+            and bool(bundle.partition_id.strip())
+            and all(rec.partition_id == bundle.partition_id for rec in receipts)
+        )
+        if not partition_ok and receipts:
+            reason_codes.append("ERR_WRONG_PARTITION")
+        _record_invariant(DbAsiInvariantId.DB_ASI_I12, partition_ok)
+
+        # DB-ASI-I14 (Probabilistic Filter Safety): âncoras ACIR monotônicas íntegras nos recibos
+        filter_safety_ok = bool(receipts) and all(
+            isinstance(rec.acir_anchor_seq, MonotonicSeq) for rec in receipts
+        )
+        _record_invariant(DbAsiInvariantId.DB_ASI_I14, filter_safety_ok)
+
+        # DB-ASI-I15 (Reclamation Safety): TM-DB-19 (wall-clock rejeitado), recomputação exata de safe_reclaim_seq e piso <= acir_anchor_seq
         tm_db_19_ok = (
             not bundle.wall_clock_comparison_attempted
             and wm.wall_clock_rejected is True
             and wm.reclaim_unit == RECLAIM_LOGICAL_UNIT
         )
         if not tm_db_19_ok:
-            reason_codes.append(REASON_DB_ASI_I15_TM_DB_19_WALL_CLOCK_VIOLATION)
+            reason_codes.append("ERR_TM_DB_19_WALL_CLOCK_PROHIBITED")
 
         reclaim_exact_ok = False
         try:
@@ -1696,19 +1669,35 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
             reason_codes.append(exc.reason_code)
 
         acir_bound_ok = wm.safe_reclaim_seq <= wm.acir_anchor_seq
-        consumer_coupled_ok = bundle.consumer_gate_coupled is True
-        if not consumer_coupled_ok:
-            reason_codes.append(REASON_DB_ASI_I15_CONSUMER_GATE_UNCOUPLED)
-
-        results[DbAsiInvariantId.DB_ASI_I15] = (
-            tm_db_19_ok
-            and reclaim_exact_ok
-            and acir_bound_ok
-            and consumer_coupled_ok
-            and _attested(DbAsiInvariantId.DB_ASI_I15)
+        _record_invariant(
+            DbAsiInvariantId.DB_ASI_I15,
+            tm_db_19_ok and reclaim_exact_ok and acir_bound_ok,
         )
-        if not results[DbAsiInvariantId.DB_ASI_I15]:
-            reason_codes.append(REASON_DB_ASI_I15_RECLAMATION_SAFETY_FAILED)
+
+        # DB-ASI-I13 (Recovery Correctness): acoplamento fail-closed consumer_gate_coupled + maturity_vector verídico
+        mv: DbAsiMaturityVector = bundle.maturity_vector
+        min_axis = min(
+            mv.durability_recoverability,
+            mv.serializable_authority,
+            mv.monotonic_reclaim,
+            mv.partition_isolation,
+            mv.o0_reconciliation,
+            mv.acir_audit_anchoring,
+        )
+        preliminary_satisfied = sum(1 for ok in results.values() if ok)
+        maturity_truthful = (
+            mv.overall_maturity <= min_axis
+            and mv.invariants_verified_count <= REQUIRED_DB_ASI_INVARIANT_COUNT
+            and (
+                mv.invariants_verified_count <= preliminary_satisfied + 1
+                if preliminary_satisfied < REQUIRED_DB_ASI_INVARIANT_COUNT - 1
+                else True
+            )
+        )
+        _record_invariant(
+            DbAsiInvariantId.DB_ASI_I13,
+            bundle.consumer_gate_coupled is True and maturity_truthful,
+        )
 
         satisfied = tuple(inv for inv in DbAsiInvariantId if results[inv])
         violated = tuple(inv for inv in DbAsiInvariantId if not results[inv])
@@ -1722,7 +1711,7 @@ class AacaDbArchEngine(DbAsiEngineProtocol, DbArchEngineProtocol):
                 "ERR_PROHIBITED_LOCAL_FSYNC_IN_F3",
                 "ERR_STALE_COMMIT_SEQ",
                 "ERR_WRONG_PARTITION",
-                REASON_DB_ASI_I15_TM_DB_19_WALL_CLOCK_VIOLATION,
+                "ERR_TM_DB_19_WALL_CLOCK_PROHIBITED",
                 "COMMIT_RECEIPT_DIGEST_MISMATCH",
                 "BUNDLE_DECLARED_DIGEST_MISMATCH",
             )
@@ -1784,6 +1773,7 @@ def evaluate_db_asi_architecture(bundle: DbAsiAssessmentBundle) -> DbAsiEnforcem
 
 
 __all__ = [
+    "DB_ASI_INVARIANT_REASON_CODES",
     "DB_ASI_INVARIANT_TITLES",
     "EXPECTED_PROTOCOL_IDS",
     "AacaDbArchEngine",
