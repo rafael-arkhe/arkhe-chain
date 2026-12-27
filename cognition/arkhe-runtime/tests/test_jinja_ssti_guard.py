@@ -221,3 +221,61 @@ def test_guard_fails_closed_on_deferred_pr2_extensions(tmp_path: Path, filename:
     with pytest.raises(JinjaSstiGuardError) as exc_info:
         validate_template_or_prompt_file(artifact, relative_to=tmp_path)
     assert exc_info.value.reason == "unsupported_artifact_extension"
+
+
+_DYNAMIC_SSTI_POC_VECTORS: tuple[tuple[str, str], ...] = (
+    ("pipe_join", "{{ ''[['__', 'class', '__']|join] }}"),
+    ("string_mult", "{{ ''['_' * 2 ~ 'class' ~ '_' * 2] }}"),
+    ("string_mod", "{{ ''['%sclass%s' % ('__', '__')] }}"),
+    ("pipe_replace", "{{ ''['XXclassXX'|replace('X', '_')] }}"),
+    (
+        "set_concat",
+        "{% set u = '_' %}{% set c = u ~ u ~ 'class' ~ u ~ u %}{{ ''[c] }}",
+    ),
+    (
+        "subclasses_rce_chain",
+        "{% set u = '_' %}{% set c = u ~ u ~ 'class' ~ u ~ u %}"
+        "{% set m = u ~ u ~ 'mro' ~ u ~ u %}{% set s = u ~ u ~ 'subclasses' ~ u ~ u %}"
+        "{{ ''[c][m][1][s]() }}",
+    ),
+)
+
+_DYNAMIC_SSTI_REASONS: frozenset[str] = frozenset(
+    {
+        "jinja_ssti_dynamic_subscript_forbidden",
+        "jinja_ssti_forbidden_operator",
+        "jinja_ssti_forbidden_call",
+        "jinja_ssti_forbidden_filter",
+        "jinja_ssti_dunder_traversal",
+    }
+)
+
+
+@pytest.mark.parametrize(("vector_name", "payload"), _DYNAMIC_SSTI_POC_VECTORS)
+def test_jinja_ssti_guard_rejects_dynamic_dunder_synthesis_and_rce_chains(
+    tmp_path: Path,
+    vector_name: str,
+    payload: str,
+) -> None:
+    """Teste negativo consumidor: bloqueia os 6 vetores PoC de síntese dinâmica de dunder e cadeia RCE."""
+    with pytest.raises(JinjaSstiGuardError) as exc_jinja:
+        validate_jinja_template(payload, source_name=f"{vector_name}.jinja")
+    assert exc_jinja.value.reason in _DYNAMIC_SSTI_REASONS
+
+    with pytest.raises(JinjaSstiGuardError) as exc_prompt:
+        validate_prompt_artifact(
+            f"---\nname: {vector_name}\n---\n{payload}\n",
+            source_name=f"{vector_name}.prompt",
+        )
+    assert exc_prompt.value.reason in _DYNAMIC_SSTI_REASONS
+
+    poc_file = tmp_path / f"{vector_name}.jinja"
+    poc_file.write_text(payload, encoding="utf-8")
+    with pytest.raises(ModelArtifactManifestError) as exc_harness:
+        HarnessArtifactBlock.from_validated_prompt_artifacts(
+            [poc_file],
+            skills_digest_sha256=HEX_1,
+            tool_policy_sha256=HEX_2,
+            relative_to=tmp_path,
+        )
+    assert exc_harness.value.reason in _DYNAMIC_SSTI_REASONS

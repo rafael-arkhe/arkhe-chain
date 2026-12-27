@@ -30,6 +30,9 @@ ANCHOR_DEPLOYMENT_SCOPE = "LOCAL_SIGNED_ANCHOR_FILE_NOT_REMOTE_IMMUTABLE_SERVICE
 ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY = "LOCAL_DEV_ONLY_NO_EXTERNAL_WITNESS"
 NCA_001_CONTROLLED_PROFILE = "NCA_001_CONTROLLED"
 
+DEFAULT_MAX_JSON_BYTES: int = 1_048_576  # 1 MiB (AACA-F0.1 MAX_PAYLOAD_BYTES)
+DEFAULT_MAX_JSON_DEPTH: int = 32  # Raiz = nível 1 (AACA-F0.1 MAX_JSON_DEPTH)
+
 EVENT_SIGN_DOMAIN = "AACA-LEDGER-EVENT-v0.6.16"
 ANCHOR_SIGN_DOMAIN = "AACA-ANCHOR-REGISTRY-v0.6.16"
 APPROVAL_SIGN_DOMAIN = "AACA-RECOVERY-APPROVAL-v0.6.16"
@@ -523,6 +526,19 @@ class NCA001SignedGateReport:
         if not isinstance(self.promotion_status, EpistemicPromotionStatus):
             raise IntegrityError(f"INVALID_PROMOTION_STATUS ({self.promotion_status!r})")
 
+        if self.platform_matrix and self.gates["G3"] is NCA001GateStatus.PASS:
+            if (
+                self.platform_matrix.get("posix") != "EXECUTED_PASS"
+                or self.platform_matrix.get("windows") != "EXECUTED_PASS"
+                or self.platform_matrix.get("nfs_negative") != "PASS"
+            ):
+                raise IntegrityError(
+                    "G3_CANNOT_PASS_WITHOUT_BOTH_PLATFORMS_AND_NFS_NEGATIVE "
+                    f"(posix={self.platform_matrix.get('posix')!r}, "
+                    f"windows={self.platform_matrix.get('windows')!r}, "
+                    f"nfs_negative={self.platform_matrix.get('nfs_negative')!r})"
+                )
+
         if self.promotion_status in RESTRICTED_PROMOTION_STATUSES and not self.can_promote():
             failing_gates = [
                 g for g in sorted(NCA001_GATE_IDS) if self.gates[g] is not NCA001GateStatus.PASS
@@ -725,9 +741,14 @@ def classify_quarantined_superseded_variant_v0617(
 
 @runtime_checkable
 class StrictJsonLoaderProtocol(Protocol):
-    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas e NaN/Infinity)."""
+    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas, NaN/Infinity e limites anti-DoS)."""
 
-    def __call__(self, raw: str | bytes | bytearray) -> Any: ...
+    def __call__(
+        self,
+        raw: str | bytes | bytearray,
+        max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+        max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    ) -> Any: ...
 
 
 @runtime_checkable
@@ -736,7 +757,12 @@ class SerializationContractProtocol(Protocol):
 
     def canonical_json(self, obj: Any) -> str: ...
 
-    def strict_json_loads(self, raw: str | bytes | bytearray) -> Any: ...
+    def strict_json_loads(
+        self,
+        raw: str | bytes | bytearray,
+        max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+        max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+    ) -> Any: ...
 
 
 @runtime_checkable
@@ -857,6 +883,13 @@ class LedgerV0616Protocol(Protocol):
     def verify_ledger_integrity(self) -> dict[str, Any]:
         """Fachada compatível delegando para `verify_writable_state()`."""
         ...
+
+
+@runtime_checkable
+class FilesystemTypeDetectorProtocol(Protocol):
+    """Contrato de detector injetável do tipo de filesystem POSIX (sem monkeypatch)."""
+
+    def __call__(self, path: str) -> str | None: ...
 
 
 @runtime_checkable
@@ -1081,6 +1114,7 @@ __all__ = [
     "FaultInjectedError",
     "FaultInjectionOutcome",
     "FaultRecoveryStatus",
+    "FilesystemTypeDetectorProtocol",
     "FsTypeDetector",
     "H173_H184_CHECK_IDS",
     "IntegrityError",

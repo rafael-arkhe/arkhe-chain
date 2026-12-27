@@ -2681,7 +2681,7 @@ class AutonomousStateManager:
             receipt = issue_constitutional_receipt(
                 phi_c=0.85,
                 declared_effect="prepare_evidence_bundle",
-                target_scope=f"asm:{clean_instance}",
+                target_scope=None,
             )
             root_env = envelope_cls(
                 recursion_depth=0,
