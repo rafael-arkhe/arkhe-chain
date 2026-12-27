@@ -122,10 +122,13 @@ QUARANTINE_BLOCKED_SOURCE_STATUSES = frozenset(
     }
 )
 
-# Códigos de falha fail-closed (P0-01 / P0-04 / G1 / G3 / NCA-001)
+# Códigos de falha fail-closed (P0-01 / P0-04 / G1 / G3 / NCA-001 / V617-I13)
 SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR = "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR"
 APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH"
 WITNESS_REQUIRED_FOR_NCA001_CONTROLLED = "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED"
+WITNESS_DIRECTORY_NOT_DISJOINT = "WITNESS_DIRECTORY_NOT_DISJOINT"
+CLI_EVIDENCE_EXECUTION_REQUIRED = "CLI_EVIDENCE_EXECUTION_REQUIRED"
+REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT: int = 16
 PRINCIPAL_REVOKED_REUSE_FORBIDDEN = "PRINCIPAL_REVOKED_REUSE_FORBIDDEN"
 PRINCIPAL_ALREADY_REGISTERED = "PRINCIPAL_ALREADY_REGISTERED"
 PRINCIPAL_ALREADY_REVOKED = "PRINCIPAL_ALREADY_REVOKED"
@@ -156,8 +159,7 @@ MACOS_APFS_FULLFSYNC_STATUS = "BLOCKED"
 MATRIX_J1_J12_VALIDATION_STATUS = "BLOCKED"
 
 # Limites anti-DoS fail-closed de desserialização JSON estrita (K1–K24) e teto de segmento
-DEFAULT_MAX_JSON_BYTES: int = 1_048_576
-DEFAULT_MAX_JSON_DEPTH: int = 32
+# (DEFAULT_MAX_JSON_BYTES e DEFAULT_MAX_JSON_DEPTH declarados uma única vez no topo do módulo)
 JSON_DOS_LIMIT_EXCEEDED: str = "JSON_DOS_LIMIT_EXCEEDED"
 MAX_EVENTS_PER_SEGMENT: int = 1_000
 SEGMENT_EVENT_LIMIT_EXCEEDED: str = "SEGMENT_EVENT_LIMIT_EXCEEDED"
@@ -770,6 +772,26 @@ def classify_quarantined_superseded_variant_v0617(
     return "RECOVERED_ORIGIN"
 
 
+def assert_disjoint_directories(
+    dir_a: str,
+    dir_b: str,
+    label_a: str = "dir_a",
+    label_b: str = "dir_b",
+) -> None:
+    """Contrato fail-closed de disjunção lógica de caminhos (V617-I13: DIRECTORY_PATH_DISJOINTNESS).
+
+    Garante em O(L) (via `os.path.realpath` + `os.path.commonpath`) que `dir_a` e `dir_b`
+    não coincidem nem possuem relação ancestral/descendente entre si, impedindo que
+    `nca001_monotonic_witness.json` fique dentro ou sob a mesma árvore de
+    `nca001_anchor_registry.json`. Levanta `IntegrityError(WITNESS_DIRECTORY_NOT_DISJOINT)`
+    em caso de sobreposição ou caminho inválido.
+
+    Nota de escopo (V617-I13): esta verificação comprova apenas `DIRECTORY_PATH_DISJOINTNESS`;
+    não reivindica independência de volume (`st_dev`) nem de domínio físico de falha.
+    """
+    raise NotImplementedError("assert_disjoint_directories será implementado no commit seguinte")
+
+
 # ---------------------------------------------------------------------------
 # Protocolos públicos de consumo
 # ---------------------------------------------------------------------------
@@ -1237,6 +1259,7 @@ __all__ = [
     "BLOCKED_NETWORK_FILESYSTEM_PREFIXES",
     "BLOCKED_NETWORK_FILESYSTEM_TYPES",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
+    "CLI_EVIDENCE_EXECUTION_REQUIRED",
     "EVENT_ALLOWED_KEYS_BY_KIND",
     "EVENT_COMMON_KEYS",
     "EVENT_SIGN_DOMAIN",
@@ -1285,6 +1308,7 @@ __all__ = [
     "RECOVERY_OP_PHASES",
     "RECOVERY_OP_PHASE_ORDER",
     "RECOVERY_OP_SCHEMA",
+    "REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT",
     "RESTRICTED_PROMOTION_STATUSES",
     "RETENTION_ENUM",
     "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
@@ -1296,7 +1320,9 @@ __all__ = [
     "TX_INTENT_SCHEMA",
     "V0617ManifestVerificationResult",
     "VALID_ROLES",
+    "WITNESS_DIRECTORY_NOT_DISJOINT",
     "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED",
+    "assert_disjoint_directories",
     "classify_quarantined_superseded_variant_v0617",
     "validate_approval_op_v0617",
     "validate_recovery_op_v0617",
