@@ -605,6 +605,12 @@ contract ModelRegistry is IModelVersionPromotionTarget {
 
     /// @notice Vincula imutavelmente o compromisso de expressividade arquitetural (`archExpressivityDigest`)
     ///         a um `modelId` registrado (modo append-only, rejeitando `bytes32(0)` e sobrescritas).
+    /// @dev Máquina de estados append-only para `(expressivityClass, archExpressivityDigest)`:
+    ///      - `(UNSPECIFIED, 0) -> (UNSPECIFIED, D)` via `bindModelArchExpressivityDigest(modelId, D)`;
+    ///      - `(UNSPECIFIED, D) -> (C, D)` (transição única para o mesmo digest `D`, com `C != UNSPECIFIED`)
+    ///        via `bindModelExpressivity`, `promoteWithExpressivity` ou `registerModelVersionWithExpressivity`;
+    ///      - Qualquer divergência de digest (`existingDigest != archExpressivityDigest`) ou tentativa de
+    ///        alterar `existingClass != UNSPECIFIED` reverte fail-closed com `ModelExpressivityAlreadyBound(modelId)`.
     /// @inheritdoc IModelVersionPromotionTarget
     function bindModelArchExpressivityDigest(bytes32 modelId, bytes32 archExpressivityDigest)
         external
@@ -1248,6 +1254,13 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         }
     }
 
+    /// @dev Aplica a máquina de estados append-only para `(expressivityClass, archExpressivityDigest)`:
+    ///      - `(UNSPECIFIED, 0) -> (C, D)` com `C != UNSPECIFIED` e `D != bytes32(0)`;
+    ///      - `(UNSPECIFIED, D) -> (C, D)` (transição única preservando o mesmo digest `D` previamente vinculado
+    ///        por `bindModelArchExpressivityDigest(modelId, D)`, sem sobrescrever `_modelArchExpressivityDigests[modelId]`);
+    ///      - `(C, D)` é imutável: qualquer divergência de digest (`existingDigest != archExpressivityDigest`) ou
+    ///        tentativa de alterar `existingClass != UNSPECIFIED` reverte fail-closed com
+    ///        `ModelExpressivityAlreadyBound(modelId)` (exceto rechamada idêntica com `allowIdempotent == true`).
     function _bindModelExpressivity(
         bytes32 modelId,
         ExpressivityClass expressivityClass,
