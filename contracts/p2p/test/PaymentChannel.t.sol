@@ -180,8 +180,14 @@ contract PaymentChannelTest is ZkTestHelper {
         vm.expectRevert(PaymentChannel.ChallengePeriodOutOfBounds.selector);
         channelContract.updateChallengePeriod(minPeriod - 1);
 
+        vm.expectRevert(PaymentChannel.ChallengePeriodOutOfBounds.selector);
+        new PaymentChannel(verifier, settlementVKey, governance, maxPeriod + 1);
+
         channelContract.updateChallengePeriod(maxPeriod);
         require(channelContract.challengePeriod() == maxPeriod, "challengePeriod should accept MAX_CHALLENGE_PERIOD");
+
+        channelContract.updateChallengePeriod(minPeriod);
+        require(channelContract.challengePeriod() == minPeriod, "challengePeriod should accept MIN_CHALLENGE_PERIOD");
         vm.stopPrank();
     }
 

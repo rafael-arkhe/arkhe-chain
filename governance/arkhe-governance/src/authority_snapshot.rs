@@ -12,7 +12,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::mandate::{mandate_within_constitution, Ceilings, Constitution, Mandate, MandateError};
+use crate::mandate::{
+    mandate_within_constitution, validate_jurisdictions, Ceilings, Constitution, Mandate,
+    MandateError,
+};
 use crate::policy_bundle::{PolicyBundleError, SignaturePolicy, SignedPolicyBundle, TrustStore};
 use crate::PolicyBinding;
 
@@ -105,6 +108,8 @@ pub struct GovernanceAuthoritySnapshot {
     pub reserved_decisions: Vec<String>,
     /// Tetos financeiros efetivos (nunca superiores aos da `Constitution`).
     pub ceilings: Ceilings,
+    /// Conjunto canônico de jurisdições ISO-3166-1 alpha-2 autorizadas pela `Constitution`.
+    pub jurisdictions: Vec<String>,
     /// Época monotônica persistida do `GlobalKillSwitch` no instante da emissão.
     pub kill_switch_epoch: u64,
     /// Estado do `GlobalKillSwitch` no instante da emissão.
@@ -135,6 +140,7 @@ impl CanonicalEncode for GovernanceAuthoritySnapshot {
             "allowed_effects": self.allowed_effects,
             "reserved_decisions": self.reserved_decisions,
             "ceilings": self.ceilings,
+            "jurisdictions": self.jurisdictions,
             "kill_switch_epoch": self.kill_switch_epoch,
             "kill_switch_engaged": self.kill_switch_engaged,
             "issuer": self.issuer,
@@ -154,6 +160,7 @@ pub fn compute_authority_policy_digest(
     allowed_effects: &[String],
     reserved_decisions: &[String],
     ceilings: &Ceilings,
+    jurisdictions: &[String],
     kill_switch_epoch: u64,
     kill_switch_engaged: bool,
     session_identity: Option<&SessionIdentityBinding>,
@@ -162,12 +169,16 @@ pub fn compute_authority_policy_digest(
     sorted_effects.sort();
     let mut sorted_reserved = reserved_decisions.to_vec();
     sorted_reserved.sort();
+    let mut sorted_jurisdictions = jurisdictions.to_vec();
+    sorted_jurisdictions.sort();
+    sorted_jurisdictions.dedup();
     let payload = json!({
         "constitution_digest": constitution_digest,
         "mandate_digest": mandate_digest,
         "allowed_effects": sorted_effects,
         "reserved_decisions": sorted_reserved,
         "ceilings": ceilings,
+        "jurisdictions": sorted_jurisdictions,
         "kill_switch_epoch": kill_switch_epoch,
         "kill_switch_engaged": kill_switch_engaged,
         "session_identity": session_identity,
@@ -270,12 +281,17 @@ impl GovernanceAuthoritySnapshot {
             return Err(AuthoritySnapshotError::MalformedWindow);
         }
 
+        let mut jurisdictions = constitution.jurisdictions;
+        jurisdictions.sort();
+        jurisdictions.dedup();
+
         let policy_digest = compute_authority_policy_digest(
             &constitution_digest,
             &mandate_digest,
             &mandate.effects,
             &constitution.reserved,
             &mandate.ceilings,
+            &jurisdictions,
             ks_status.epoch,
             ks_status.engaged,
             session_identity.as_ref(),
@@ -291,6 +307,7 @@ impl GovernanceAuthoritySnapshot {
             allowed_effects: mandate.effects,
             reserved_decisions: constitution.reserved,
             ceilings: mandate.ceilings,
+            jurisdictions,
             kill_switch_epoch: ks_status.epoch,
             kill_switch_engaged: ks_status.engaged,
             issuer: issuer.to_owned(),
@@ -339,6 +356,8 @@ impl GovernanceAuthoritySnapshot {
                 ));
             }
         }
+        validate_jurisdictions(&self.jurisdictions)
+            .map_err(AuthoritySnapshotError::MandateContainment)?;
         if self.issued_at >= self.expires_at {
             return Err(AuthoritySnapshotError::MalformedWindow);
         }
@@ -359,6 +378,7 @@ impl GovernanceAuthoritySnapshot {
             &self.allowed_effects,
             &self.reserved_decisions,
             &self.ceilings,
+            &self.jurisdictions,
             self.kill_switch_epoch,
             self.kill_switch_engaged,
             self.session_identity.as_ref(),
