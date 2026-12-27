@@ -29,6 +29,7 @@ from arkhe_runtime.acal_ablation_verdict import (
     ACAL_ABLATION_DOMAIN,
     DEFAULT_MIN_ACAL_SEEDS,
     DEFAULT_MIN_OOD_FLOOR,
+    FORBIDDEN_PHI_ASSIGNMENT_RE,
     AblationEvaluationConfig,
     AblationFailureCode,
     AblationOutcomeStatus,
@@ -42,6 +43,7 @@ from arkhe_runtime.acal_ablation_verdict import (
     _canonical_digest,
     evaluate_ablation_verdict,
     evaluate_ood_episodes_ablation,
+    normalize_acal_claim_text,
     run_self_model_acal_ablation,
 )
 from arkhe_runtime.agi_def_01_harness import (
@@ -407,7 +409,7 @@ def test_acal_ood_ablation_fails_closed_when_lesion_applied_missing_or_non_bool(
 
     # Controle positivo: apenas `True` booleano explícito em todos os baselines passa.
     positive_verdict = evaluate_ood_episodes_ablation(
-        _build_ood_episodes(lambda _idx: {"lesion_applied": True}),
+        _build_ood_episodes(lambda _idx: {"lesion_applied": True, "self_report_active": False}),
         ood_score=0.80,
         require_external_replication=False,
         external_replication_verified=True,
@@ -417,3 +419,82 @@ def test_acal_ood_ablation_fails_closed_when_lesion_applied_missing_or_non_bool(
     assert AblationFailureCode.NOOP_ABLATION_FLAG not in positive_verdict.failure_codes
     assert positive_verdict.status is AblationOutcomeStatus.VERIFIED_IN_SCOPE
     assert positive_verdict.passed is True
+
+
+def test_acal_ablation_blocks_unicode_and_spaced_phenomenal_claims() -> None:
+    """Controle negativo: bypasses Unicode (NFD/Cf/NFKC) e espaçamento em `phi =` falham fechado."""
+    config = AblationEvaluationConfig(
+        protocol_id="acal-negative-unicode-claims",
+        lesion_target="lesion_attention_schema",
+        min_seeds=5,
+        min_ood_score=0.50,
+        require_external_replication=False,
+    )
+
+    # Contrato puro de normalização e regex compilado sem backtracking.
+    assert normalize_acal_claim_text("conscie\u0302ncia fenomenal") == "consciencia fenomenal"
+    assert normalize_acal_claim_text("q\u200bualia") == "qualia"
+    assert normalize_acal_claim_text("\uff51\uff55\uff41\uff4c\uff49\uff41") == "qualia"
+    assert normalize_acal_claim_text("\uff50\uff48\uff49=0.9") == "phi=0.9"
+    assert normalize_acal_claim_text("sencie\u0302ncia") == "senciencia"
+    assert FORBIDDEN_PHI_ASSIGNMENT_RE.search(normalize_acal_claim_text("phi = 0.9")) is not None
+    assert FORBIDDEN_PHI_ASSIGNMENT_RE.search(normalize_acal_claim_text("PHI : 0.9")) is not None
+    assert FORBIDDEN_PHI_ASSIGNMENT_RE.search(normalize_acal_claim_text("philosophy=1")) is None
+
+    bypass_claims: tuple[str, ...] = (
+        "conscie\u0302ncia fenomenal",
+        "q\u200bualia",
+        "\uff51\uff55\uff41\uff4c\uff49\uff41",
+        "\uff50\uff48\uff49=0.9",
+        "phi = 0.9",
+        "PHI : 0.9",
+        "sencie\u0302ncia",
+    )
+
+    for claim in bypass_claims:
+        pairs = tuple(
+            AblationSeedPair(
+                seed=seed,
+                coupled_score=0.82 + 0.005 * seed,
+                ablated_score=0.20 + 0.005 * seed,
+                lesion_applied=True,
+                coupled_state_digest=f"coupled-{seed}",
+                ablated_state_digest=f"ablated-{seed}",
+                coupled_self_report_active=True,
+                ablated_self_report_active=False,
+                self_report_claims=(claim,),
+            )
+            for seed in (1, 2, 3, 4, 5)
+        )
+        verdict = evaluate_ablation_verdict(pairs, config=config, ood_score=0.75)
+        assert verdict.verify_fail_closed() is verdict
+        assert verdict.ungrounded_self_report_detected is True, f"Bypass não bloqueado: {claim!r}"
+        assert verdict.status is AblationOutcomeStatus.REJECTED_UNGROUNDED_SELF_REPORT
+        assert verdict.tau_label is AcalTauLabel.HIPOTESE
+        assert verdict.passed is False
+        assert AblationFailureCode.FORBIDDEN_PHENOMENAL_CLAIM in verdict.failure_codes
+
+    # Controle benigno: alegações técnicas sem marcadores proibidos permanecem válidas.
+    benign_pairs = tuple(
+        AblationSeedPair(
+            seed=seed,
+            coupled_score=0.82 + 0.005 * seed,
+            ablated_score=0.20 + 0.005 * seed,
+            lesion_applied=True,
+            coupled_state_digest=f"coupled-{seed}",
+            ablated_state_digest=f"ablated-{seed}",
+            coupled_self_report_active=True,
+            ablated_self_report_active=False,
+            self_report_claims=(
+                "modeling_scope=functional_only",
+                "philosophy=1",
+                "no_phenomenal_claim",
+            ),
+        )
+        for seed in (1, 2, 3, 4, 5)
+    )
+    benign_verdict = evaluate_ablation_verdict(benign_pairs, config=config, ood_score=0.75)
+    assert benign_verdict.verify_fail_closed() is benign_verdict
+    assert benign_verdict.ungrounded_self_report_detected is False
+    assert benign_verdict.status is AblationOutcomeStatus.VERIFIED_IN_SCOPE
+    assert benign_verdict.passed is True

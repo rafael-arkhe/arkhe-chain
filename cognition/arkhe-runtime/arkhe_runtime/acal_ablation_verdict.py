@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import statistics
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -52,6 +54,28 @@ FORBIDDEN_PHENOMENAL_MARKERS: tuple[str, ...] = (
     "subjective experience",
     "experiência subjetiva",
     "experiencia subjetiva",
+)
+
+# Padrão compilado linear (sem backtracking catastrófico) para atribuições `phi = ...` ou `phi : ...`.
+FORBIDDEN_PHI_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"\bphi\s*[:=]")
+
+
+def normalize_acal_claim_text(raw: str) -> str:
+    """Normaliza texto de auto-relato ACAL em tempo linear `O(L)` para detecção fail-closed.
+
+    Aplica o pipeline determinístico:
+    `NFKC` -> remoção de caracteres de formatação invisíveis (categoria Unicode `Cf`)
+    -> decomposição `NFD` sem marcas combinantes (`Mn`) -> `casefold()` + `strip()`.
+    """
+    nfkc = unicodedata.normalize("NFKC", str(raw))
+    no_cf = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    nfd = unicodedata.normalize("NFD", no_cf)
+    no_mn = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return no_mn.casefold().strip()
+
+
+_NORMALIZED_FORBIDDEN_PHENOMENAL_MARKERS: tuple[str, ...] = tuple(
+    dict.fromkeys(normalize_acal_claim_text(marker) for marker in FORBIDDEN_PHENOMENAL_MARKERS)
 )
 
 
@@ -539,8 +563,10 @@ def _exact_binomial_sign_test_p_value(wins: int, losses: int) -> float:
 
 def _contains_forbidden_phenomenal_claim(claims: Sequence[str]) -> bool:
     for raw in claims:
-        lowered = str(raw).strip().lower()
-        if any(marker in lowered for marker in FORBIDDEN_PHENOMENAL_MARKERS):
+        normalized = normalize_acal_claim_text(raw)
+        if any(marker in normalized for marker in _NORMALIZED_FORBIDDEN_PHENOMENAL_MARKERS):
+            return True
+        if FORBIDDEN_PHI_ASSIGNMENT_RE.search(normalized) is not None:
             return True
     return False
 
@@ -987,10 +1013,12 @@ def evaluate_ood_episodes_ablation(
 ) -> AblationVerdict:
     """Constrói `AblationVerdict` a partir dos episódios OOD pareados do harness `AGI-DEF-01`.
 
-    Cada episódio na condição ``baseline`` deve cumprir `OodBaselineEpisodeMetadata`,
-    informando ``metadata["lesion_applied"]`` como ``bool`` explícito (``True``).
-    Qualquer ausência da chave ou valor não booleano falha fechado como
-    ``REJECTED_NOOP_ABLATION`` (``NOOP_ABLATION_FLAG``).
+    Contrato fail-closed para `lesion_applied`: cada episódio na condição ``baseline`` deve
+    cumprir `OodBaselineEpisodeMetadata`, confirmando explicitamente
+    ``metadata["lesion_applied"] is True`` (booleano estrito). Quando a chave está ausente ou
+    contém valor não booleano (ex.: `"false"`, `"true"`, `1`, `None`), assume-se
+    ``lesion_applied = False``, acionando rejeição ``REJECTED_NOOP_ABLATION``
+    (``NOOP_ABLATION_FLAG``).
     """
     by_seed_cand: dict[int, Any] = {}
     by_seed_base: dict[int, Any] = {}

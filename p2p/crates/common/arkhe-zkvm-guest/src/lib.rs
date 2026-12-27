@@ -255,6 +255,7 @@ fn abi_word_bool(b: bool) -> [u8; 32] {
 /// - palavra 0: `bytes32 workload_id`
 /// - palavra 1: `uint64 abi_version` (big-endian nos últimos 8 bytes, com 24 bytes superiores zerados)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuestJournalHeader {
     pub workload_id: [u8; 32],
     pub abi_version: u64,
@@ -308,6 +309,7 @@ impl GuestJournalHeader {
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettlementVoucher {
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
@@ -319,6 +321,7 @@ pub struct SettlementVoucher {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettlementBatchInput {
     pub chain_id: u64,
     pub verifying_contract: [u8; 20],
@@ -330,6 +333,7 @@ pub struct SettlementBatchInput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SettlementPublicValues {
     pub header: GuestJournalHeader,
     pub chain_id: u64,
@@ -521,6 +525,7 @@ pub fn verify_mldsa65_settlement_batch(
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuestValidatorSet {
     pub chain_id: String,
     pub epoch: u64,
@@ -566,6 +571,7 @@ struct VoteSigningPayload<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuestQuorumCertificate {
     pub chain_id: String,
     pub epoch: u64,
@@ -589,6 +595,7 @@ struct QuorumCertificateHashPayload<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BftQuorumInput {
     pub evm_chain_id: u64,
     pub governance_contract: [u8; 20],
@@ -599,6 +606,7 @@ pub struct BftQuorumInput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BftQuorumPublicValues {
     pub header: GuestJournalHeader,
     pub chain_id: u64,
@@ -813,6 +821,7 @@ pub fn verify_openclaw_bft_quorum(
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[repr(u8)]
 pub enum GuestProvenanceRoute {
     AfirDefault = 0,
@@ -912,6 +921,7 @@ pub struct InferenceClaimInput {
 /// Valores públicos ABI-codificados emitidos no journal do guest zkVM para
 /// `contracts/p2p/InferenceAttestation.sol`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InferencePublicValues {
     pub header: GuestJournalHeader,
     pub chain_id: u64,
@@ -1372,6 +1382,7 @@ fn verify_zkml_claim(input: &InferenceClaimInput) -> Result<(), GuestError> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum GuestRequest {
     SettlementBatch(SettlementBatchInput),
