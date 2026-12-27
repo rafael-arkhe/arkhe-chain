@@ -167,4 +167,97 @@ mod tests {
 
         let _ = fs::remove_dir_all(key_path.parent().unwrap());
     }
+
+    #[test]
+    fn key_custody_rejects_symlink_exec_bits_and_oversized_file() {
+        // 1. Symlink apontando para arquivo de chave válido 0600 deve ser rejeitado (O_NOFOLLOW).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let target_path = temp_key_path("symlink-target");
+            fs::write(&target_path, hex::encode([0x24u8; 32])).unwrap();
+            fs::set_permissions(&target_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let link_path = target_path.parent().unwrap().join("key.symlink");
+            symlink(&target_path, &link_path).unwrap();
+
+            let err = verify_key_file_permissions(&link_path, "symlink-test")
+                .expect_err("symlink deveria ser rejeitado por verify_key_file_permissions");
+            assert!(
+                err.contains("symlink") || err.contains("O_NOFOLLOW"),
+                "erro inesperado para symlink em verify_key_file_permissions: {err}"
+            );
+
+            let err = load_ed25519_signing_key_file(&link_path, "symlink-ed")
+                .expect_err("symlink deveria ser rejeitado por load_ed25519_signing_key_file");
+            assert!(
+                err.contains("symlink") || err.contains("O_NOFOLLOW"),
+                "erro inesperado para symlink em load_ed25519_signing_key_file: {err}"
+            );
+
+            let _ = fs::remove_dir_all(target_path.parent().unwrap());
+        }
+
+        // 2. Arquivo com bit de execução do proprietário (0700) deve ser rejeitado (máscara 0o177).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let exec_path = temp_key_path("exec-bit");
+            fs::write(&exec_path, hex::encode([0x55u8; 32])).unwrap();
+            fs::set_permissions(&exec_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let err = verify_key_file_permissions(&exec_path, "exec-test")
+                .expect_err("arquivo 0700 deveria ser rejeitado");
+            assert!(
+                err.contains("permissivas"),
+                "erro inesperado para arquivo 0700: {err}"
+            );
+
+            let err = load_ed25519_signing_key_file(&exec_path, "exec-ed")
+                .expect_err("arquivo 0700 deveria ser rejeitado no carregamento");
+            assert!(
+                err.contains("permissivas"),
+                "erro inesperado para arquivo 0700 no carregamento: {err}"
+            );
+
+            let _ = fs::remove_dir_all(exec_path.parent().unwrap());
+        }
+
+        // 3. Arquivo 0600 acima do teto de 64 KiB deve ser rejeitado antes da leitura irrestrita.
+        let oversized_path = temp_key_path("oversized");
+        let oversized_payload = vec![b'a'; 64 * 1024 + 2];
+        fs::write(&oversized_path, &oversized_payload).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&oversized_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let err = verify_key_file_permissions(&oversized_path, "oversized-perm")
+            .expect_err("arquivo > 64 KiB deveria ser rejeitado por verify_key_file_permissions");
+        assert!(
+            err.contains("excede") || err.contains("teto"),
+            "erro inesperado para arquivo > 64 KiB em verify_key_file_permissions: {err}"
+        );
+
+        let err = load_ed25519_signing_key_file(&oversized_path, "oversized-ed")
+            .expect_err("arquivo > 64 KiB deveria ser rejeitado por load_ed25519_signing_key_file");
+        assert!(
+            err.contains("excede") || err.contains("teto"),
+            "erro inesperado para arquivo > 64 KiB em load_ed25519_signing_key_file: {err}"
+        );
+
+        let err = match load_mldsa65_keypair_file(&oversized_path, "oversized-pqc") {
+            Err(err) => err,
+            Ok(_) => panic!("arquivo > 64 KiB deveria ser rejeitado por load_mldsa65_keypair_file"),
+        };
+        assert!(
+            err.contains("excede") || err.contains("teto"),
+            "erro inesperado para arquivo > 64 KiB em load_mldsa65_keypair_file: {err}"
+        );
+
+        let _ = fs::remove_dir_all(oversized_path.parent().unwrap());
+    }
 }
