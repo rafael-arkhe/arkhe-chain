@@ -23,6 +23,7 @@ pub const KIND_EVAL_RESULT: &str = "eval-result";
 
 /// Contrato tipado para admissão de manifesto de pré-registro (`KIND_PREREG_MANIFEST`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreregManifestReceipt {
     pub subject: Digest32,
     pub payload_digest: Digest32,
@@ -48,6 +49,7 @@ impl PreregManifestReceipt {
 /// Exige estruturalmente o `prereg_manifest_hash` do manifesto de pré-registro ancestral,
 /// impedindo a construção de um recibo de avaliação desvinculado de pré-registro.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvalResultReceipt {
     pub prereg_manifest_hash: Digest32,
     pub subject: Digest32,
@@ -79,6 +81,7 @@ impl EvalResultReceipt {
 
 /// Critérios de filtro para consulta de recibos episódicos ancorados.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpisodicReceiptQuery {
     pub goal: Option<String>,
     pub anchor_state: Option<String>,
@@ -112,6 +115,7 @@ impl Default for EpisodicReceiptQuery {
 
 /// Metadados episódicos associados a um envelope de recibo no `WormGraph`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpisodicReceiptMetadata {
     pub goal: Option<String>,
     pub anchor_state: Option<String>,
@@ -124,6 +128,7 @@ pub struct EpisodicReceiptMetadata {
 
 /// Vínculo de ancoragem on-chain associado a um checkpoint MMR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OnChainAnchorRef {
     pub mmr_leaf_count: u64,
     pub mmr_root: Digest32,
@@ -137,6 +142,7 @@ pub struct OnChainAnchorRef {
 
 /// Recibo episódico retornado pela API de leitura do `arkhe-wormgraph`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnchoredReceiptRecord {
     pub record_hash: String,
     pub kind: String,
@@ -185,6 +191,7 @@ const OOD_RECOVERY_EDGE_DOMAIN: &[u8] = b"AKG:WORMGRAPH:OOD_RECOVERY_EDGE:v1\0";
 /// cadeia causal explícita e verificável:
 /// `ood_fault_hash -> recovery_decision_hash -> verified_state_hash`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OodRecoveryEdge {
     /// `record_hash` do envelope de anomalia OOD (`OodFault`) já admitido no `WormGraph`.
     pub ood_fault_hash: Digest32,
@@ -245,6 +252,7 @@ impl OodRecoveryEdge {
 
 /// Critérios de filtro para consulta verificável de cadeias de recuperação OOD.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OodRecoveryQuery {
     pub ood_fault_hash: Option<Digest32>,
     pub recovery_decision_hash: Option<Digest32>,
@@ -271,6 +279,7 @@ impl Default for OodRecoveryQuery {
 /// Registro verificável de uma cadeia de recuperação OOD persistida na `BoundedEpisodeWindow`
 /// e validada contra os envelopes imutáveis do `WormGraph`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedOodRecoveryRecord {
     pub edge: OodRecoveryEdge,
     pub edge_digest: Digest32,
@@ -413,6 +422,7 @@ impl std::error::Error for EpisodicPreregError {}
 
 /// Manifesto de pré-registro assinado (Ed25519) ancorado como nó ancestral no `WormGraph`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedPreregManifest {
     /// Digest criptográfico do manifesto de pré-registro (hipóteses, sementes e protocolo).
     pub manifest_digest: Digest32,
@@ -515,6 +525,7 @@ impl SignedPreregManifest {
 /// Registro episódico de resultado de avaliação com vínculo criptográfico obrigatório
 /// a um nó ancestral de pré-registro assinado (`prereg_manifest_hash`) de timestamp anterior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpisodicEvalRecord {
     /// Hash (`record_hash` no `WormGraph`) do nó ancestral de pré-registro assinado.
     pub prereg_manifest_hash: Digest32,
@@ -569,6 +580,7 @@ pub const DEFAULT_EPISODE_WINDOW_MAX_PAGE_SIZE: usize = 64;
 
 /// Configuração fail-closed do envelope operacional da `BoundedEpisodeWindow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoundedEpisodeWindowConfig {
     /// Número máximo de episódios retidos na janela antes da evicção FIFO determinística.
     pub max_entries: usize,
@@ -623,6 +635,7 @@ impl Default for BoundedEpisodeWindowConfig {
 
 /// Cursor determinístico por sequência (keyset) para paginação reversa na `BoundedEpisodeWindow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpisodePageCursor {
     /// Retorna somente episódios com sequência estritamente menor que `before_sequence`.
     pub before_sequence: u64,
@@ -630,6 +643,7 @@ pub struct EpisodePageCursor {
 
 /// Telemetria do envelope operacional atual da `BoundedEpisodeWindow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpisodeWindowStats {
     pub len: usize,
     pub max_entries: usize,
@@ -642,6 +656,7 @@ pub struct EpisodeWindowStats {
 
 /// Página retornada por consultas paginadas sobre a janela episódica limitada.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpisodeWindowPage {
     pub items: Vec<AnchoredReceiptRecord>,
     pub next_cursor: Option<EpisodePageCursor>,

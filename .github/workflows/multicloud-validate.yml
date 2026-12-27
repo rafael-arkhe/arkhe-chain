@@ -31,6 +31,7 @@ on:
       - 'integration/arkhe-ritual/migrations/**'
       - 'kernel/arkhe-core/**'
       - 'kernel/arkhe-safety-core/**'
+      - 'orchestration/arkhe-telemetry/**'
       - 'p2p/crates/common/arkhe-tee/**'
       - 'packaging/core/deploy/cloud/**'
       - 'packaging/core/deploy/cloud/migrations/**'
@@ -71,7 +72,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
         env: { POSTGRES_PASSWORD: arkhe-ci-test-only }
         ports: ['5432:5432']
         options: >-

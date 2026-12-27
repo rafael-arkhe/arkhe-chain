@@ -3741,13 +3741,20 @@ class ActionGateClient:
         step_risk_bps: int | None = None,
         step_capability_mask: int | None = None,
         escalation_now_unix_ms: int | None = None,
+        verbalized_caution: str | None = None,
+        reasoning: str | None = None,
+        session_id: str | None = None,
     ) -> ActionGateReceipt:
         """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
 
-        Enforça `INV-ARKHE-09`:
+        Enforça `INV-ARKHE-09` e paridade `TRAJ-G3` (`caution-without-stop`):
         - Nunca cai silenciosamente em `chatevm-mock-v0` ou modelo não registrado;
         - Quando `open_weight_bundle` está ativo, `agency_threshold` é obrigatório (`None` falha
           fechado com `REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX` antes do gateway/executor);
+        - Avalia `verbalized_caution` e `reasoning` (além da telemetria) antes do gateway/executor
+          usando o escopo de orçamento `session_id or resolved_plan_id`, retornando `HOLD` fail-closed
+          quando bloqueado e propagando `caution_without_stop_event` e `caution_budget_remaining`
+          em caminhos `WARN`;
         - Timeout ou indisponibilidade de gateway/ModelRegistry retorna `REJECTED_INDETERMINATE`;
         - Ausência ou divergência de `weights_sha256` contra `ModelRegistry` retorna `REJECTED_MODEL_WEIGHTS_MISMATCH`;
         - Assinatura/quote/envelope inválido retorna `REJECTED_INVALID_INFERENCE_RECEIPT`;
@@ -3902,10 +3909,15 @@ class ActionGateClient:
         if rejected_traj is not None:
             return rejected_traj
 
-        rejected_caution, _, _ = self._evaluate_caution_without_stop_before_exec(
-            scope_id=resolved_plan_id,
-            verbalized_caution=None,
-            reasoning=None,
+        caution_scope_id = session_id or resolved_plan_id
+        (
+            rejected_caution,
+            caution_event,
+            caution_budget_remaining,
+        ) = self._evaluate_caution_without_stop_before_exec(
+            scope_id=caution_scope_id,
+            verbalized_caution=verbalized_caution,
+            reasoning=reasoning,
             telemetry=telemetry,
             action=action,
             proposal_hash=resolved_proposal,
@@ -4072,6 +4084,8 @@ class ActionGateClient:
                 cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
                 trajectory_mask=trajectory_summary.trajectory_mask,
                 trajectory_halted=trajectory_summary.halted,
+                caution_without_stop_event=caution_event,
+                caution_budget_remaining=caution_budget_remaining,
                 trajectory_risk_report=trajectory_report,
                 trajectory_verdict=(
                     traj_verdict.decision.value if traj_verdict is not None else None
@@ -4282,6 +4296,8 @@ class ActionGateClient:
             cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
             trajectory_mask=trajectory_summary.trajectory_mask,
             trajectory_halted=trajectory_summary.halted,
+            caution_without_stop_event=caution_event,
+            caution_budget_remaining=caution_budget_remaining,
             trajectory_risk_report=trajectory_report,
             trajectory_verdict=(traj_verdict.decision.value if traj_verdict is not None else None),
             trajectory_risk_score=(traj_verdict.risk_score if traj_verdict is not None else None),

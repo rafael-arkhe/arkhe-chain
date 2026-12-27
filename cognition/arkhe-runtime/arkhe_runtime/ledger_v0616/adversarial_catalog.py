@@ -9,11 +9,12 @@ cobertura real (sem `unittest.mock` e sem `assert` em código de produção).
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from .adversarial_catalog_specs import _DOMAIN_RANGES, _EXPLICIT_CASE_SPECS
 from .contracts import POLICY_VERSION, IntegrityError
 from .crypto_and_locks_v0616 import is_hex64, is_nonneg_int, sha256_json
 
@@ -52,9 +53,32 @@ COMPLEMENTARY_BOUNDARY_IDS: tuple[str, ...] = (
     "T-105",
 )
 
-SUITE_I_IMPLEMENTED_IDS: tuple[str, ...] = tuple(
-    sorted(set(PRIORITY_SUITE_I_IDS) | set(COMPLEMENTARY_BOUNDARY_IDS))
+SUITE_I_DOMAIN_IDS: dict[str, tuple[str, ...]] = {
+    "CRYPTO_IDENTITY_TRUST_STORE": tuple(f"T-{idx:03d}" for idx in range(1, 16)),
+    "STRICT_JSON_SCHEMA_DOS": tuple(f"T-{idx:03d}" for idx in range(16, 31)),
+    "PATH_PROVENANCE_KERNEL_LOCKS": tuple(f"T-{idx:03d}" for idx in range(31, 46)),
+    "DOMAIN_SEMANTICS_M4_ADJUDICATION": tuple(f"T-{idx:03d}" for idx in range(46, 61)),
+    "ANCHOR_ANTI_ROLLBACK_WITNESS": tuple(f"T-{idx:03d}" for idx in range(61, 76)),
+    "QUARANTINE_RECOVERY_JOURNALS": tuple(f"T-{idx:03d}" for idx in range(76, 96)),
+    "NCA001_ATTESTATION_MANIFEST_GATES": tuple(f"T-{idx:03d}" for idx in range(96, 116)),
+}
+
+SUITE_I_CORE_BATCH_IDS: tuple[str, ...] = tuple(
+    sorted(
+        set(SUITE_I_DOMAIN_IDS["CRYPTO_IDENTITY_TRUST_STORE"])
+        | set(SUITE_I_DOMAIN_IDS["STRICT_JSON_SCHEMA_DOS"])
+        | set(SUITE_I_DOMAIN_IDS["PATH_PROVENANCE_KERNEL_LOCKS"])
+        | set(SUITE_I_DOMAIN_IDS["DOMAIN_SEMANTICS_M4_ADJUDICATION"])
+        | set(PRIORITY_SUITE_I_IDS)
+        | set(COMPLEMENTARY_BOUNDARY_IDS)
+    )
 )
+
+SUITE_I_EXT_BATCH_IDS: tuple[str, ...] = tuple(
+    tid for tid in ADVERSARIAL_CATALOG_IDS if tid not in set(SUITE_I_CORE_BATCH_IDS)
+)
+
+SUITE_I_IMPLEMENTED_IDS: tuple[str, ...] = ADVERSARIAL_CATALOG_IDS
 
 ADVERSARIAL_DEFAULT_EPISTEMIC_BOUNDARY = (
     "LEDGER_V0617_CHECKLIST_I_CATALOG_T001_T115 | "
@@ -279,104 +303,6 @@ class AdversarialCoverageReport:
 # Definição canônica do catálogo completo T-001..T-115 (estado inicial NOT_STARTED)
 # ---------------------------------------------------------------------------
 
-_DOMAIN_RANGES: tuple[tuple[int, int, str, str], ...] = (
-    (1, 15, "CRYPTO_IDENTITY_TRUST_STORE", "Ed25519 por principal e imutabilidade do trust store"),
-    (16, 30, "STRICT_JSON_SCHEMA_DOS", "JSON estrito F0.1, limites anti-DoS e schema fechado"),
-    (31, 45, "PATH_PROVENANCE_KERNEL_LOCKS", "Anti-symlink, allowed_root e travas de kernel"),
-    (46, 60, "DOMAIN_SEMANTICS_M4_ADJUDICATION", "Semântica de domínio, adjudicação e recibos M4"),
-    (61, 75, "ANCHOR_ANTI_ROLLBACK_WITNESS", "AnchorAuthorityService, anti-rollback e testemunha"),
-    (76, 95, "QUARANTINE_RECOVERY_JOURNALS", "Quarentena, recuperação de cauda e journals"),
-    (
-        96,
-        115,
-        "NCA001_ATTESTATION_MANIFEST_GATES",
-        "Adaptador NCA-001, atestação, manifesto e gates",
-    ),
-)
-
-_EXPLICIT_CASE_SPECS: dict[str, tuple[str, str]] = {
-    "T-001": (
-        "Rejeição fail-closed de assinatura Ed25519 forjada ou principal não registrado (rogue)",
-        "I-5: verificação Ed25519 somente por chaves públicas registradas",
-    ),
-    "T-005": (
-        "Replay histórico com revogação por época (revoked_at_anchor_seq)",
-        "I-5: fronteira temporal de revogação no AuthorityTrustStore",
-    ),
-    "T-010": (
-        "Bloqueio de reativação/sobrescrita de principal revogado e mutação de trust store selado",
-        "I-5 / G1: PRINCIPAL_REVOKED_REUSE_FORBIDDEN e TRUST_STORE_SEALED_IMMUTABLE",
-    ),
-    "T-018": (
-        "Rejeição fail-closed de UTF-8 inválido e tipo de entrada inválido em strict_json_loads",
-        "F0.1: desserialização JSON estrita sem coerção silenciosa",
-    ),
-    "T-023": (
-        "Rejeição fail-closed de chaves JSON duplicadas e constantes NaN/Infinity",
-        "F0.1 / K1-K24: DUPLICATE_JSON_KEY_REJECTED e NON_JSON_CONSTANT_REJECTED",
-    ),
-    "T-024": (
-        "Rejeição fail-closed de excesso de profundidade e tamanho máximo JSON anti-DoS",
-        "F0.1 / K1-K24: JSON_DOS_LIMIT_EXCEEDED (DEFAULT_MAX_JSON_DEPTH/BYTES)",
-    ),
-    "T-030": (
-        "Rejeição fail-closed de chave extra fora do schema fechado de eventos e policy_version",
-        "Contrato B: EVENT_ALLOWED_KEYS_BY_KIND e POLICY_VERSION",
-    ),
-    "T-031": (
-        "Rejeição fail-closed de symlink em destino ou ancestral e fuga de allowed_root",
-        "H-160 / H-169: SYMLINK_COMPONENT_REJECTED e PATH_OUTSIDE_ALLOWED_ROOT",
-    ),
-    "T-035": (
-        "Contenção real de KernelFileLock e bloqueio fail-closed de NFS/SMB/CIFS",
-        "H-143 / G3: LOCK_BUSY e NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED",
-    ),
-    "T-050": (
-        "Bloqueio fail-closed de M4 com CONTRADICT ativo, digest adulterado ou papel indevido",
-        "Contrato C / M4: compute_m4_pass e AdjudicationError",
-    ),
-    "T-054": (
-        "Bloqueio fail-closed de ciclo em dependências e fechamento indevido de investigação",
-        "Contrato B: aciclicidade de DEPENDENCY_REGISTERED e integridade de investigações",
-    ),
-    "T-063": (
-        "Detecção de rollback de âncora abaixo da testemunha e obrigatoriedade em NCA_001_CONTROLLED",
-        "G2 / G10: ANCHOR_ROLLBACK_DETECTED e WITNESS_REQUIRED_FOR_NCA001_CONTROLLED",
-    ),
-    "T-068": (
-        "Veredito contratual TESTED_FAIL/NOT_APPROVED em modo LOCAL_DEV_ONLY sem testemunha",
-        "G2 / G10: NCA001AntiRollbackGateResult sem promoção indevida",
-    ),
-    "T-072": (
-        "Detecção fail-closed de adulteração do anchor_registry.json e entries_digest",
-        "H-166: integridade Ed25519 e entries_digest no AnchorAuthorityService",
-    ),
-    "T-073": (
-        "Limite de eventos por segmento e rejeição de truncamento/substituição abaixo da âncora",
-        "P0-01: SEGMENT_EVENT_LIMIT_EXCEEDED e SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
-    ),
-    "T-080": (
-        "Validação de schema fechado de journals e rejeição de variantes híbridas QUARANTINED_SUPERSEDED",
-        "P1-02 / P1-03 / P1-05 / P1-07: schemas fechados de journals e quarentena",
-    ),
-    "T-092": (
-        "Quarentena e recuperação de cauda corrompida com bloqueio de escrita enquanto PENDING",
-        "H-168 / I-4: quarantine_and_recover_segment e portão PENDING fail-closed",
-    ),
-    "T-095": (
-        "Rejeição de aprovação por principal revogado/rogue e divergência no ramo APPROVED",
-        "P0-04 / H-165: APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH e assinatura Ed25519",
-    ),
-    "T-105": (
-        "Matriz de travas G3=PARTIAL explícito sem Windows assinado e rejeição de atestação inválida",
-        "G3: evaluate_platform_lock_matrix e verify_platform_attestation",
-    ),
-    "T-114": (
-        "Verificação fail-closed de MANIFEST.sha256 e bloqueio epistêmico de promoção prematura",
-        "G8: verify_v0617_sha256_manifest e NCA001SignedGateReport",
-    ),
-}
-
 _PRIORITY_SET: frozenset[str] = frozenset(PRIORITY_SUITE_I_IDS)
 
 
@@ -550,6 +476,32 @@ def evaluate_adversarial_coverage(
     )
 
 
+def validate_scenario_dispatch_table(
+    runners: Mapping[str, Callable[..., AdversarialExecutionResult]],
+    *,
+    expected_ids: Iterable[str] | None = None,
+) -> tuple[str, ...]:
+    """Valida em tempo `O(N)` um mapa de despacho `O(1)` (`dict[str, Callable]`) por `test_id`."""
+    if not isinstance(runners, Mapping):
+        raise IntegrityError("ADVERSARIAL_DISPATCH_TABLE_MUST_BE_MAPPING")
+    validated_keys: list[str] = []
+    for test_id, fn in runners.items():
+        valid_id = _validate_test_id(test_id)
+        if not callable(fn):
+            raise IntegrityError(f"ADVERSARIAL_DISPATCH_ENTRY_NOT_CALLABLE ({valid_id})")
+        validated_keys.append(valid_id)
+    sorted_keys = tuple(sorted(validated_keys))
+    if expected_ids is not None:
+        expected_tuple = tuple(sorted(_validate_test_id(tid) for tid in expected_ids))
+        if sorted_keys != expected_tuple:
+            missing = sorted(set(expected_tuple) - set(sorted_keys))
+            extra = sorted(set(sorted_keys) - set(expected_tuple))
+            raise IntegrityError(
+                f"ADVERSARIAL_DISPATCH_TABLE_MISMATCH (missing={missing}, extra={extra})"
+            )
+    return sorted_keys
+
+
 __all__ = [
     "ADVERSARIAL_CATALOG",
     "ADVERSARIAL_CATALOG_IDS",
@@ -558,6 +510,9 @@ __all__ = [
     "ADVERSARIAL_DEFAULT_EPISTEMIC_BOUNDARY",
     "COMPLEMENTARY_BOUNDARY_IDS",
     "PRIORITY_SUITE_I_IDS",
+    "SUITE_I_CORE_BATCH_IDS",
+    "SUITE_I_DOMAIN_IDS",
+    "SUITE_I_EXT_BATCH_IDS",
     "SUITE_I_IMPLEMENTED_IDS",
     "AdversarialCoverageReport",
     "AdversarialExecutionResult",
@@ -566,4 +521,5 @@ __all__ = [
     "build_adversarial_catalog",
     "evaluate_adversarial_coverage",
     "get_adversarial_test_case",
+    "validate_scenario_dispatch_table",
 ]

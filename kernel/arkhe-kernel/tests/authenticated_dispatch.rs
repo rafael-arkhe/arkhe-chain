@@ -2,8 +2,6 @@
 
 #[path = "support/agi_test_gate.rs"]
 mod agi_test_gate;
-#[path = "support/safety_test_client.rs"]
-mod safety_test_client;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::*,
@@ -22,7 +20,6 @@ use arkhe_verify_core::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
-use safety_test_client::NominalTestSafetyClient;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -136,6 +133,9 @@ fn fixture_at_with_nonce(target: u8, now: i64, nonce: &[u8]) -> Fixture {
             hash: worker.digest(),
         },
     ];
+    intent
+        .context
+        .extend(agi_test_gate::nominal_inv_arkhe_17_context());
     let signed = Intent {
         principal_id: "operator".into(),
         audience: ctx.audience.clone(),
@@ -299,7 +299,7 @@ fn broker(
 ) -> CapabilityBroker<AuthenticatedResolver<Allow>, SqliteDispatchJournal, Effect> {
     let verifier_vk = attestation_signing_key().verifying_key();
     CapabilityBroker::new(
-        ContainmentGate::with_capability_gate(
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
             AuthenticatedResolver::new(Allow, f.ctx.clone()),
             arkhe_gate::Gate {
                 capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -309,10 +309,8 @@ fn broker(
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
-        .with_attestation_verifying_key(verifier_vk)
-        .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
+        ))
+        .with_attestation_verifying_key(verifier_vk),
         SqliteDispatchJournal::open(path).unwrap(),
         Effect {
             calls,
@@ -415,7 +413,7 @@ fn panic_after_external_effect_cannot_redispatch() {
     let calls = Arc::new(AtomicUsize::new(0));
     let verifier_vk = attestation_signing_key().verifying_key();
     let mut b = CapabilityBroker::new(
-        ContainmentGate::with_capability_gate(
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
             AuthenticatedResolver::new(Allow, f.ctx.clone()),
             arkhe_gate::Gate {
                 capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -425,10 +423,8 @@ fn panic_after_external_effect_cannot_redispatch() {
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
-        .with_attestation_verifying_key(verifier_vk)
-        .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
+        ))
+        .with_attestation_verifying_key(verifier_vk),
         SqliteDispatchJournal::open(&path).unwrap(),
         Effect {
             calls: calls.clone(),
@@ -589,7 +585,7 @@ fn process_crash_child() {
     let marker = path.with_extension("effect");
     let verifier_vk = attestation_signing_key().verifying_key();
     let mut broker = CapabilityBroker::new(
-        ContainmentGate::with_capability_gate(
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
             AuthenticatedResolver::new(Allow, f.ctx.clone()),
             arkhe_gate::Gate {
                 capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -599,10 +595,8 @@ fn process_crash_child() {
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
-        .with_attestation_verifying_key(verifier_vk)
-        .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
+        ))
+        .with_attestation_verifying_key(verifier_vk),
         SqliteDispatchJournal::open(&path).unwrap(),
         Abort(marker),
     )

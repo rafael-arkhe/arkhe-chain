@@ -21,7 +21,7 @@ pub use actuators::{
 pub use arkhe_ethercat_types::sim_to_real::{
     ContainmentGateHook, ContainmentVetoVerdict, DeterministicSimClock, DomainPerturbationProfile,
     DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
-    PhysicsBackend33Dof, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
+    PassThroughContainmentGate, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
     SimClockMode, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
     SimStepOutput, SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock, CONTROL_BUDGET_P99_NS,
     DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, MAX_BUS_DELAY_CYCLES,
@@ -69,8 +69,9 @@ pub use ring::{
 #[cfg(feature = "ros2-signed-commands")]
 pub use ros2_bridge::{
     compute_ros2_command_intent_digest, AuthorizedCommand, BridgeRejectReason,
-    FailClosedRos2Bridge, IncomingRos2Command, Ros2BridgeBoundary, Ros2PublishedFrame,
-    Ros2TelemetryPayload, Ros2TfTransform, Ros2Topic, MAX_ROS2_COMMAND_AGE_NS,
+    FailClosedRos2Bridge, IncomingRos2Command, Ros2BridgeBoundary, Ros2BridgeConfig,
+    Ros2PublishedFrame, Ros2TelemetryPayload, Ros2TfTransform, Ros2Topic,
+    DEFAULT_ROS2_NONCE_TTL_MS, MAX_ACTIVE_ROS2_NONCES, MAX_ROS2_COMMAND_AGE_NS,
     ROS2_COMMAND_INTENT_DOMAIN, TOPIC_TF,
 };
 pub use safety_mcu::{
@@ -82,16 +83,16 @@ pub use sdo::{
 };
 pub use sim_to_real::{
     Deterministic33DofBackend, MujocoCpuBaselineBackend, MujocoMjcfBackend, SimRunSummary,
-    SimToRealHarness as ContainmentSimToRealHarness, SimToRealSuiteHarness as SimToRealHarness,
+    SimToRealHarness,
 };
 pub use telemetry::{
     BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter, McapChannelSchema,
-    McapReplayError, McapReplaySummary, NonBlockingBusMailbox, ReadOnlyRos2Bridge,
+    McapReadPolicy, McapReplayError, McapReplaySummary, NonBlockingBusMailbox, ReadOnlyRos2Bridge,
     RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError, Ros2BridgeMetrics,
     Ros2PublishedMessage, Ros2ReadOnlySink, RtTelemetryState, TelemetrySeqlock,
     DEFAULT_FOXGLOVE_SCHEMA_NAME, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EVIDENCE_RING_CAPACITY,
-    MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC, MCAP_MESSAGE_ENCODING_JSON,
-    MCAP_PROFILE_ROBOTICS, MCAP_SCHEMA_ENCODING_JSONSCHEMA, NOMINAL_CYCLE_PERIOD_US,
-    SCHEMA_ARKHE_SAFETY_STATE, SCHEMA_FOXGLOVE_IMU, SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU,
-    TOPIC_JOINT_STATES, TOPIC_SAFETY_STATE,
+    MAX_JITTER_BUDGET_NS, MAX_MCAP_FILE_BYTES, MAX_TRANSPORT_KIND_BYTES, MCAP_MAGIC,
+    MCAP_MESSAGE_ENCODING_JSON, MCAP_PROFILE_ROBOTICS, MCAP_SCHEMA_ENCODING_JSONSCHEMA,
+    NOMINAL_CYCLE_PERIOD_US, SCHEMA_ARKHE_SAFETY_STATE, SCHEMA_FOXGLOVE_IMU,
+    SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU, TOPIC_JOINT_STATES, TOPIC_SAFETY_STATE,
 };

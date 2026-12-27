@@ -10,6 +10,7 @@ Toda variante de `ChainError` é fail-closed. O texto estável começa com `FAIL
 | --- | --- |
 | `MempoolEmpty` | Selagem sem nenhuma transação na fila |
 | `MempoolFull` | Fila atingiu 1000 |
+| `SenderMempoolQuotaExceeded` | Remetente atingiu a cota máxima de 64 transações pendentes na mempool |
 | `EmptyValidators` | Conjunto de validadores vazio |
 | `NotProposer` | Identidade fora do conjunto |
 | `BadProposerKey` | Chave do proponente ilegível |
@@ -22,6 +23,7 @@ Toda variante de `ChainError` é fail-closed. O texto estável começa com `FAIL
 | `Attest` | Atestado ou execução rejeitado pelo registro de atestados; os motivos estão em [atestados.md](atestados.md) |
 | `BadNonce` | Nonce não é o próximo esperado |
 | `SelfTransfer` | Envio para a mesma conta |
+| `ZeroTransfer` | Transferência com valor zero |
 | `InsufficientBalance` | Débito maior que o saldo |
 | `Overflow` | Soma não cabe em `u64` |
 | `Mmr` | A fronteira não aceita a folha |

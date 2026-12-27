@@ -47,6 +47,24 @@ Adotar estratégia *expand-and-contract* para migrar `chunks` para tabela partic
 - **Particionamento por lista (`LIST`) com criação dinâmica de partição por tenant:** rejeitada por exigir DDL em runtime e privilégios elevados incompatíveis com `ADR-023` (`NOSUPERUSER NOBYPASSRLS`).
 - **Recriação bloqueante da tabela `chunks` sem `lock_timeout`:** rejeitada por violar o contrato zero-downtime auditado por `scripts/check_sql_migrations_zero_downtime.py`.
 
+## Premissas & Incertezas
+
+- **Premissas verificadas:** 16 partições HASH (`MODULUS 16`) com `FORCE ROW LEVEL SECURITY` em cada partição filha preservam o isolamento multi-tenant exigido por `arkhe-sql-migrate rls-audit`, e `SET LOCAL` dentro da transação evita vazamento de `hnsw.ef_search` entre conexões do pool.
+- **Incertezas declaradas:** a distribuição de dados entre tenants pode apresentar assimetria (*skew*) concentrada em poucas partições HASH em cenários com um único tenant muito dominante, exigindo monitoramento de recall e latência por partição em produção.
+
+## Tensões / Paradoxos Aceitos
+
+- **Isolamento multi-tenant com `FORCE RLS` e particionamento fixo vs. simplicidade operacional de DDL:** aceitamos o custo de auditar e manter 16 partições filhas com índices HNSW locais e políticas RLS explícitas para ganhar *partition pruning* determinístico sem exigir privilégios elevados de DDL em runtime (`ADR-023`).
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** falha no `rls-audit` em qualquer partição filha, degradação de recall filtrado abaixo da meta mesmo com tuning de `ARKHE_ASK_PGVECTOR_EF_SEARCH`, ou contenção severa em uma partição HASH dominante sob carga real multi-tenant.
+- **Gatilho de revisão:** crescimento do volume de `chunks` que exija re-particionamento além de `MODULUS 16`, atualização maior da extensão `pgvector` que altere o comportamento de `iterative_scan`, ou revisão semestral em `2027-06-30`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Storage SQL, Busca Vetorial & `arkhe-ask` (`apps/arkhe-ask` e `storage/sql`), com revisão semestral.
+
 ## Consequências
 
 - **Positivas:** partition pruning determinístico em consultas por `tenant_id`, índices HNSW menores por partição com `WITH (m = 16, ef_construction = 128)`, `hnsw.ef_search` configurável em modo *fail-closed* sem vazamento entre conexões do pool e eliminação de índices/colunas redundantes na outbox.

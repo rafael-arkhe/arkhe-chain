@@ -2,7 +2,6 @@
 
 import datetime
 import hashlib
-import json
 import math
 import os
 import re
@@ -19,7 +18,7 @@ if _MULTICLOUD_SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _MULTICLOUD_SCRIPTS_DIR)
 
 from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
-from strict_io import StrictParseError, strict_json_load_object  # noqa: E402
+from strict_io import StrictParseError, strict_json_load_object, strict_json_loads  # noqa: E402
 
 CANONICAL_REPO_NAME = "rafael-arkhe/arkhe-chain"
 REGISTRY_REL_PATH = "architecture-registry.toml"
@@ -177,6 +176,7 @@ REQUIRED_CONNECTOR_FAIL_CLOSED_MODES = {
 }
 FAIL_CLOSED_MODE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 ASCII_DIAGRAM_TOKENS = ("-->", "->", "┌", "+---")
 ADR_CATALOG_REL_PATH = "docs/adr/README.md"
 ADR_TEMPLATE_REL_PATH = "docs/adr/0000-template.md"
@@ -203,6 +203,29 @@ PRIORITY_GEOPOLITICAL_ADRS = (
 )
 ADR_DECISION_SCHEMA_REL_PATH = "schemas/adr-decision-record.v1.schema.json"
 ADR_FRONTMATTER_MIN_NUM = 32
+ADR_MIN_SUBSTANTIVE_CHARS = 10
+ADR_SUBSTANTIVE_FRONTMATTER_FIELDS = (
+    "premortem_failure_modes",
+    "second_order_effects",
+    "steelman_alternative",
+    "revisit_trigger",
+)
+PLACEHOLDER_DECISION_VALUES = frozenset(
+    {
+        "tbd",
+        "todo",
+        "n/a",
+        "na",
+        "pendente",
+        "a definir",
+        "nenhum",
+        "nenhuma",
+        "-",
+        "--",
+        "---",
+        "—",
+    }
+)
 ADR_FILENAME_RE = re.compile(r"^ADR-(\d+)(?:-.+)?\.md$")
 ADR_SCOPED_ID_RE = re.compile(r"^`?([A-Z][A-Z0-9]*)-(\d+)`?$")
 ADR_MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)$")
@@ -529,8 +552,8 @@ def _parse_yaml_scalar(raw):
         if len(val) < 2 or not val.endswith('"'):
             raise ValueError(f"unterminated double-quoted string: {val!r}")
         try:
-            decoded = json.loads(val)
-        except json.JSONDecodeError as exc:
+            decoded = strict_json_loads(val, source="<adr-yaml-scalar>")
+        except StrictParseError as exc:
             raise ValueError(f"invalid double-quoted string {val!r}: {exc}") from exc
         if not isinstance(decoded, str):
             raise ValueError(f"expected string literal, got {val!r}")
@@ -788,6 +811,45 @@ def validate_against_json_schema(instance, schema, path="$"):
     return errors
 
 
+def _normalize_decision_text(value):
+    """Collapse whitespace and lowercase an ADR decision text value."""
+    return " ".join(value.split()).lower()
+
+
+def _is_placeholder_decision_value(value):
+    """Return True when a decision text value is an explicit placeholder token."""
+    normalized = _normalize_decision_text(value)
+    return (
+        normalized in PLACEHOLDER_DECISION_VALUES
+        or normalized.rstrip(".") in PLACEHOLDER_DECISION_VALUES
+    )
+
+
+def _extract_substantive_section_text(body):
+    """Extract non-placeholder substantive text outside HTML comments from an ADR section body."""
+    cleaned = HTML_COMMENT_RE.sub("", body)
+    substantive_parts = []
+    for line in cleaned.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        part = stripped.strip(" -*>\t`")
+        if not part:
+            continue
+        if _is_placeholder_decision_value(part):
+            continue
+        substantive_parts.append(part)
+    joined = " ".join(substantive_parts)
+    if _is_placeholder_decision_value(joined):
+        return ""
+    return joined
+
+
+def _has_substantive_section_content(body):
+    """Return True when an ADR section body has at least ADR_MIN_SUBSTANTIVE_CHARS non-placeholder chars."""
+    return len(_extract_substantive_section_text(body)) >= ADR_MIN_SUBSTANTIVE_CHARS
+
+
 def _validate_adr_frontmatter(rel_path, text, schema):
     """Validate structured YAML frontmatter on an ADR against the closed decision schema."""
     frontmatter_raw, _body, extract_err = extract_adr_frontmatter(text)
@@ -802,7 +864,34 @@ def _validate_adr_frontmatter(rel_path, text, schema):
     if parse_err is not None:
         return [f"adr_catalog: {rel_path} invalid YAML frontmatter: {parse_err}"]
     violations = validate_against_json_schema(parsed, schema)
-    return [f"adr_catalog: {rel_path} frontmatter schema violation: {err}" for err in violations]
+    errors = [f"adr_catalog: {rel_path} frontmatter schema violation: {err}" for err in violations]
+    if isinstance(parsed, dict):
+        for field in ADR_SUBSTANTIVE_FRONTMATTER_FIELDS:
+            if field not in parsed:
+                continue
+            raw_val = parsed[field]
+            entries = []
+            if isinstance(raw_val, str):
+                entries.append((f"$.{field}", raw_val))
+            elif isinstance(raw_val, list):
+                for idx, item in enumerate(raw_val):
+                    if isinstance(item, str):
+                        entries.append((f"$.{field}[{idx}]", item))
+            for field_path, text_val in entries:
+                if _is_placeholder_decision_value(text_val):
+                    errors.append(
+                        f"adr_catalog: {rel_path} frontmatter placeholder value not allowed "
+                        f"at {field_path}: {text_val!r}"
+                    )
+                elif (
+                    len(text_val) >= ADR_MIN_SUBSTANTIVE_CHARS
+                    and len(_normalize_decision_text(text_val)) < ADR_MIN_SUBSTANTIVE_CHARS
+                ):
+                    errors.append(
+                        f"adr_catalog: {rel_path} frontmatter value at {field_path} "
+                        f"must contain at least {ADR_MIN_SUBSTANTIVE_CHARS} non-whitespace characters"
+                    )
+    return errors
 
 
 def _validate_new_adr_document(rel_path, text, adr_num=None):
@@ -811,14 +900,18 @@ def _validate_new_adr_document(rel_path, text, adr_num=None):
     frontmatter_raw, body_text, extract_err = extract_adr_frontmatter(text)
     status_token = None
     reversibility_token = None
-    headings = []
+    sections = []
     in_fence = False
     for raw_line in body_text.splitlines():
         stripped = raw_line.strip()
         if stripped.startswith("```"):
             in_fence = not in_fence
+            if sections:
+                sections[-1][1].append(raw_line)
             continue
         if in_fence:
+            if sections:
+                sections[-1][1].append(raw_line)
             continue
         if status_token is None:
             status_match = ADR_STATUS_LINE_RE.match(raw_line)
@@ -830,7 +923,11 @@ def _validate_new_adr_document(rel_path, text, adr_num=None):
                 reversibility_token = _normalize_adr_reversibility_token(rev_match.group(1))
         heading_match = MARKDOWN_HEADING_RE.match(raw_line)
         if heading_match and len(heading_match.group(1)) == 2:
-            headings.append(heading_match.group(2).strip().lower())
+            heading_text = heading_match.group(2).strip().lower()
+            sections.append((heading_text, []))
+            continue
+        if sections:
+            sections[-1][1].append(raw_line)
 
     if status_token is None:
         errors.append(f"adr_catalog: {rel_path} missing mandatory 'Status:' header")
@@ -863,18 +960,42 @@ def _validate_new_adr_document(rel_path, text, adr_num=None):
                     f"(expected one of {sorted(allowed_headers)})"
                 )
 
+    section_bodies = [(heading, "\n".join(body_lines)) for heading, body_lines in sections]
+    enforce_substantive_sections = adr_num is not None and adr_num >= ADR_FRONTMATTER_MIN_NUM
+
     for label, keywords in REQUIRED_ADR_SECTION_MATCHERS:
-        if not any(any(kw in heading for kw in keywords) for heading in headings):
+        matched_bodies = [
+            body for heading, body in section_bodies if any(kw in heading for kw in keywords)
+        ]
+        if not matched_bodies:
             errors.append(f"adr_catalog: {rel_path} missing mandatory section '## {label}'")
+        elif enforce_substantive_sections and not any(
+            _has_substantive_section_content(body) for body in matched_bodies
+        ):
+            errors.append(
+                f"adr_catalog: {rel_path} section '## {label}' must contain at least "
+                f"{ADR_MIN_SUBSTANTIVE_CHARS} non-placeholder characters"
+            )
 
     requires_geopolitical = (
         adr_num is not None and adr_num >= STRATEGIC_ADR_MIN_NUM
     ) or _has_institutional_strategic_scope(text)
-    if requires_geopolitical and not _has_geopolitical_power_section(headings):
-        errors.append(
-            f"adr_catalog: {rel_path} missing mandatory strategic section "
-            f"'## {GEOPOLITICAL_POWER_SECTION_LABEL}'"
-        )
+    if requires_geopolitical:
+        geo_bodies = [
+            body for heading, body in section_bodies if _has_geopolitical_power_section([heading])
+        ]
+        if not geo_bodies:
+            errors.append(
+                f"adr_catalog: {rel_path} missing mandatory strategic section "
+                f"'## {GEOPOLITICAL_POWER_SECTION_LABEL}'"
+            )
+        elif enforce_substantive_sections and not any(
+            _has_substantive_section_content(body) for body in geo_bodies
+        ):
+            errors.append(
+                f"adr_catalog: {rel_path} section '## {GEOPOLITICAL_POWER_SECTION_LABEL}' "
+                f"must contain at least {ADR_MIN_SUBSTANTIVE_CHARS} non-placeholder characters"
+            )
     return errors
 
 

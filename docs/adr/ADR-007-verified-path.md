@@ -42,6 +42,30 @@ de estado, cada um com policy própria.
 Não se fixa NRAS, PPCIE ou uma plataforma específica por menção num anexo;
 qualquer perfil TEE exige fontes, threat model, trust material e fixtures próprias.
 
+## Alternativas Rejeitadas
+
+- **Promover fixtures sintéticas ou flags relaxados (`require_tee=false`, `require_icp_brasil=false`) a `VERIFIED`:** rejeitada por fabricar falsa confiança e confundir validação local de PoC com evidência real de identidade legal e runtime atestado.
+- **Tratar `VERIFIED` como autorização automática de ação financeira ou jurídica:** rejeitada por violar a separação entre verificação criptográfica, aceitação por policy e autorização (`authorization_granted` permanece `false`).
+- **Fixar precocemente uma plataforma TEE específica (NRAS, PPCIE) sem threat model e trust material próprios:** rejeitada por criar dependência não fundamentada em menções exploratórias.
+
+## Premissas & Incertezas
+
+- **Premissas verificadas:** o verificador atual distingue `REJECT` de `ACCEPT_WITH_LIMITATIONS`, recusa eixos obrigatórios em `NOT_CHECKED` e nunca emite `VERIFIED` de produção para fixtures sintéticas.
+- **Incertezas declaradas:** não há ainda provedor de pagamentos identificado, integração operacional com ICP-Brasil, plataforma TEE escolhida nem quórum real de witnesses para ancoragem em produção.
+
+## Tensões / Paradoxos Aceitos
+
+- **Honestidade epistêmica *fail-closed* vs. velocidade de demonstração comercial:** aceitamos que nenhum fluxo atual alcance `VERIFIED` de produção até que todos os eixos obrigatórios tenham adaptadores e evidências reais, bloqueando qualquer atalho com booleans fictícios.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** ocorrência de qualquer caso em que fixtures sintéticas, chaves de teste ou eixos `NOT_CHECKED` obrigatórios produzam `VERIFIED` ou `authorization_granted = true`.
+- **Gatilho de revisão:** qualificação do primeiro adaptador real de ICP-Brasil (`ADR-010`), seleção formal de plataforma TEE com threat model próprio, ou revisão semestral em `2027-06-30`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Segurança KYA & Verificação de Identidade (`integration/arkhe-kya`), com revisão semestral.
+
 ## Evidência e próximos gates
 
 Testes não são teoremas de segurança. O que existe é evidência funcional local

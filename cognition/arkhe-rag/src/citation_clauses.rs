@@ -3,6 +3,7 @@
 //! (AKG-CITE-0001 / AKG-CITE-0002).
 
 use std::collections::{HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 use super::{
     canonicalize_citation_text, classify_word_entity, fold_citation_char,
@@ -10,37 +11,23 @@ use super::{
     EntityKind, Evidence, Token, CAPITALIZED_STOPWORDS, NEGATION_TOKENS, STOPWORDS_LOWER,
 };
 
-#[inline]
-fn fold_latin_diacritic_char(ch: char) -> char {
-    match ch {
-        'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-        'é' | 'è' | 'ê' | 'ë' => 'e',
-        'í' | 'ì' | 'î' | 'ï' => 'i',
-        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-        'ú' | 'ù' | 'û' | 'ü' => 'u',
-        'ç' => 'c',
-        'ñ' => 'n',
-        'ý' | 'ÿ' => 'y',
-        other => other,
-    }
-}
-
-/// Canonicaliza um token léxico em passagem única O(N) para comparação de negação,
-/// antônimos, stopwords e cláusulas: remove invisíveis e marcas combinantes
-/// (`U+0300..=U+036F`), dobra fullwidth e homóglifos cirílicos/gregos, converte
-/// para minúsculas e dobra diacríticos latinos básicos para ASCII.
+/// Canonicaliza um token léxico em passagem linear O(N) para comparação de negação,
+/// antônimos, stopwords e cláusulas: aplica NFKD, remove invisíveis e marcas
+/// combinantes (`Mn`), recompõe via NFKC, dobra fullwidth e homóglifos UTS #39
+/// cirílicos/gregos e converte para minúsculas.
 pub(super) fn canonicalize_lexical_token(input: &str) -> String {
     if input.is_ascii() {
         return input.to_ascii_lowercase();
     }
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if is_invisible_citation_char(ch) || ('\u{0300}'..='\u{036f}').contains(&ch) {
-            continue;
-        }
-        let folded = fold_citation_char(ch);
+    for ch in input
+        .nfkd()
+        .filter(|&c| !is_invisible_citation_char(c) && !crate::is_combining_mark(c))
+        .nfkc()
+    {
+        let folded = crate::fold_confusable_char(fold_citation_char(ch));
         for lower in folded.to_lowercase() {
-            out.push(fold_latin_diacritic_char(lower));
+            out.push(lower);
         }
     }
     out

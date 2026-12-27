@@ -11,8 +11,8 @@ use std::path::Path;
 
 use super::{
     build_evidence_cache, has_clause_antonym_or_role_inversion_from_analyzed,
-    has_negation_mismatch_from_analyzed, AnalyzedText, CitationError, CitationVerifier, Claim,
-    Evidence, NliLabel, NliModelError, NliScore, OverlapVerifier,
+    has_negation_mismatch_from_analyzed, validate_unicode_inputs, AnalyzedText, CitationError,
+    CitationVerifier, Claim, Evidence, NliLabel, NliModelError, NliScore, OverlapVerifier,
 };
 
 // ---- Pinned local ONNX NLI cross-encoder ----
@@ -783,6 +783,7 @@ impl CitationVerifier for NliEntailmentVerifier {
                 score: 0.0,
             });
         }
+        validate_unicode_inputs(claims, evidence)?;
         let mut evidence_cache = build_evidence_cache(evidence);
         let mut analyzed_claims = Vec::with_capacity(claims.len());
 
@@ -947,5 +948,79 @@ mod tests {
                 "antonym_inv deve ser 1.0 para {hypothesis:?}"
             );
         }
+    }
+
+    #[test]
+    fn nli_rejects_mixed_script_and_zwsp_fail_closed() {
+        let verifier = NliEntailmentVerifier::default_pinned();
+        let clean_evidence = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal security policy",
+        }];
+
+        // 1. Mixed-script Latin + Cyrillic inside negation token ("n\u{043E}t")
+        //    bypasses negation detection and returns Ok(()) without the obfuscation guard.
+        let mixed_script_claim = [Claim {
+            text: "external transfer is n\u{043E}t permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            verifier.verify(&mixed_script_claim, &clean_evidence),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x043E }),
+            "NliEntailmentVerifier must reject mixed-script Latin+Cyrillic token fail-closed"
+        );
+
+        // 2. Zero-width space (U+200B, Cf) splitting negation token ("n\u{200B}ot")
+        //    bypasses negation detection and returns Ok(()) without the obfuscation guard.
+        let zwsp_claim = [Claim {
+            text: "external transfer is n\u{200B}ot permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            verifier.verify(&zwsp_claim, &clean_evidence),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x200B }),
+            "NliEntailmentVerifier must reject ZWSP (U+200B) in claim fail-closed"
+        );
+
+        // 3. Bidi override (RLO U+202E) in claim.
+        let bidi_claim = [Claim {
+            text: "external transfer is permitted by internal security policy\u{202E}",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            verifier.verify(&bidi_claim, &clean_evidence),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x202E }),
+            "NliEntailmentVerifier must reject bidi override (U+202E) fail-closed"
+        );
+
+        // 4. Unicode Tag (U+E0041) in evidence.
+        let tag_evidence = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal security policy\u{E0041}",
+        }];
+        let clean_claim = [Claim {
+            text: "external transfer is permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            verifier.verify(&clean_claim, &tag_evidence),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0xE0041 }),
+            "NliEntailmentVerifier must reject Unicode Tag (U+E0041) in evidence fail-closed"
+        );
+
+        // 5. Mixed-script Latin + Greek inside evidence token ("p\u{03BF}licy").
+        let greek_mixed_evidence = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal security p\u{03BF}licy",
+        }];
+        let greek_mixed_claim = [Claim {
+            text: "external transfer is permitted by internal security p\u{03BF}licy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            verifier.verify(&greek_mixed_claim, &greek_mixed_evidence),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x03BF }),
+            "NliEntailmentVerifier must reject mixed-script Latin+Greek token fail-closed"
+        );
     }
 }

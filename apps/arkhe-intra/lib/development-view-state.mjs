@@ -310,3 +310,196 @@ export function resolveDevelopmentCatalogState(input = {}) {
   };
 }
 
+/**
+ * Enum fechado (AACA/F0.1) dos filtros de estado das execuções de desenvolvimento.
+ */
+export const DEVELOPMENT_RUN_STATUS_FILTERS = Object.freeze(
+  /** @type {const} */ ([
+    'all',
+    'passed',
+    'failed',
+    'approved',
+    'rejected',
+    'halted',
+    'generating',
+    'testing',
+  ]),
+);
+
+/**
+ * @typedef {(typeof DEVELOPMENT_RUN_STATUS_FILTERS)[number]} DevelopmentRunStatusFilter
+ */
+
+/**
+ * @typedef {'empty' | 'empty_filtered' | 'ready'} DevelopmentRunsFilterKind
+ */
+
+/**
+ * @typedef {{
+ *   all: number,
+ *   passed: number,
+ *   failed: number,
+ *   approved: number,
+ *   rejected: number,
+ *   halted: number,
+ *   generating: number,
+ *   testing: number,
+ * }} DevelopmentRunStatusCounts
+ */
+
+/**
+ * @typedef {{
+ *   id?: string,
+ *   moduleId?: string,
+ *   objective?: string,
+ *   state?: string,
+ *   failure?: string,
+ *   proposal?: { summary?: string } | null,
+ * }} DevelopmentRunLike
+ */
+
+/**
+ * @typedef {{
+ *   query?: string | null,
+ *   status?: unknown,
+ * }} DevelopmentRunsFilterOptions
+ */
+
+/** @type {ReadonlySet<string>} */
+const DEVELOPMENT_RUN_STATUS_FILTER_SET = new Set(DEVELOPMENT_RUN_STATUS_FILTERS);
+
+/**
+ * Valida o filtro de estado em O(1) via ReadonlySet fechado, retornando `'all'`
+ * em qualquer valor desconhecido ou inválido (fail-closed).
+ *
+ * @param {unknown} raw
+ * @returns {DevelopmentRunStatusFilter}
+ */
+export function sanitizeDevelopmentRunStatusFilter(raw) {
+  if (typeof raw === 'string' && DEVELOPMENT_RUN_STATUS_FILTER_SET.has(raw)) {
+    return /** @type {DevelopmentRunStatusFilter} */ (raw);
+  }
+  return 'all';
+}
+
+/**
+ * Normaliza o estado bruto de uma execução para a chave fechada de contagem/filtro
+ * (mapeando `'interrupted'` do backend para o filtro `'halted'`).
+ *
+ * @param {unknown} rawState
+ * @returns {Exclude<DevelopmentRunStatusFilter, 'all'> | null}
+ */
+function resolveRunStateBucket(rawState) {
+  if (typeof rawState !== 'string') {
+    return null;
+  }
+  const canonical = rawState === 'interrupted' ? 'halted' : rawState;
+  if (canonical !== 'all' && DEVELOPMENT_RUN_STATUS_FILTER_SET.has(canonical)) {
+    return /** @type {Exclude<DevelopmentRunStatusFilter, 'all'>} */ (canonical);
+  }
+  return null;
+}
+
+/**
+ * Normaliza texto para busca insensível a acentos e caixa (NFD + lowercase).
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+function normalizeDevelopmentSearchText(value) {
+  if (typeof value !== 'string') {
+    return '';
+  }
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+/**
+ * Conta execuções por estado em passagem única O(R) usando Map<string, number>
+ * com espaço O(S) (S <= 8 estados fechados), evitando múltiplos `.filter()`.
+ *
+ * @param {ReadonlyArray<DevelopmentRunLike> | null | undefined} runs
+ * @returns {DevelopmentRunStatusCounts}
+ */
+export function countDevelopmentRunsByState(runs) {
+  /** @type {Map<DevelopmentRunStatusFilter, number>} */
+  const counts = new Map();
+  for (const key of DEVELOPMENT_RUN_STATUS_FILTERS) {
+    counts.set(key, 0);
+  }
+
+  if (Array.isArray(runs)) {
+    for (const run of runs) {
+      if (!run || typeof run !== 'object') {
+        continue;
+      }
+      counts.set('all', (counts.get('all') ?? 0) + 1);
+      const bucket = resolveRunStateBucket(run.state);
+      if (bucket) {
+        counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
+      }
+    }
+  }
+
+  return {
+    all: counts.get('all') ?? 0,
+    passed: counts.get('passed') ?? 0,
+    failed: counts.get('failed') ?? 0,
+    approved: counts.get('approved') ?? 0,
+    rejected: counts.get('rejected') ?? 0,
+    halted: counts.get('halted') ?? 0,
+    generating: counts.get('generating') ?? 0,
+    testing: counts.get('testing') ?? 0,
+  };
+}
+
+/**
+ * Filtra execuções de desenvolvimento em passagem única O(R) por estado e texto,
+ * com normalização NFD/lowercase pré-computada fora do laço para `query`.
+ * Distingue lista sem execuções (`empty`) de lista zerada por filtro (`empty_filtered`).
+ *
+ * @template {DevelopmentRunLike} T
+ * @param {ReadonlyArray<T> | null | undefined} runs
+ * @param {DevelopmentRunsFilterOptions} [options]
+ * @returns {{ items: T[], kind: DevelopmentRunsFilterKind }}
+ */
+export function filterDevelopmentRuns(runs, options = {}) {
+  const list = Array.isArray(runs) ? runs : [];
+  if (list.length === 0) {
+    return { items: [], kind: 'empty' };
+  }
+
+  const status = sanitizeDevelopmentRunStatusFilter(options?.status);
+  const normalizedQuery = normalizeDevelopmentSearchText(options?.query);
+  const hasQuery = normalizedQuery.length > 0;
+  /** @type {T[]} */
+  const items = [];
+
+  for (const run of list) {
+    if (!run || typeof run !== 'object') {
+      continue;
+    }
+    if (status !== 'all' && resolveRunStateBucket(run.state) !== status) {
+      continue;
+    }
+    if (hasQuery) {
+      const haystack = normalizeDevelopmentSearchText(
+        `${run.id ?? ''} ${run.moduleId ?? ''} ${run.objective ?? ''} ${run.state ?? ''} ${run.failure ?? ''} ${run.proposal?.summary ?? ''}`,
+      );
+      if (!haystack.includes(normalizedQuery)) {
+        continue;
+      }
+    }
+    items.push(run);
+  }
+
+  return {
+    items,
+    kind: items.length === 0 ? 'empty_filtered' : 'ready',
+  };
+}
+
+

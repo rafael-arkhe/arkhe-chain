@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   MAX_BILLING_ALERT_THRESHOLDS,
   aggregateMonthlySeries,
+  buildAlertValidationLookup,
   buildBillingViewQuery,
   buildStripePath,
   computeQuotaBarSegments,
@@ -21,6 +22,7 @@ import {
   toAlertRowDrafts,
   validateAlertRowDrafts,
 } from '../lib/billing-view.ts';
+import { formatUiError } from '../lib/client.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -941,5 +943,105 @@ test('billing UI surface contracts: billingStateQuery inline retry and no duplic
     page,
     /<QueryPanelState(?:(?!<QueryPanelState\b)[\s\S])*?onRetry=\{\(\)\s*=>\s*void\s+alertsQuery\.refetch\(\)\}(?:(?!<QueryPanelState\b)[\s\S])*?retryDisabled=\{alertsQuery\.isFetching\}/,
     'alerts QueryPanelState panel must pass retryDisabled={alertsQuery.isFetching}',
+  );
+});
+
+test('buildAlertValidationLookup pré-indexa índices inválidos e percentuais duplicados em Set<number> O(1)', () => {
+  const emptyLookup = buildAlertValidationLookup(
+    validateAlertRowDrafts([{ thresholdPercent: 50 }, { thresholdPercent: 80 }]),
+  );
+  assert.ok(emptyLookup.invalidRowIndexSet instanceof Set);
+  assert.ok(emptyLookup.duplicateThresholdSet instanceof Set);
+  assert.equal(emptyLookup.invalidRowIndexSet.size, 0);
+  assert.equal(emptyLookup.duplicateThresholdSet.size, 0);
+
+  const mixedValidation = validateAlertRowDrafts([
+    { thresholdPercent: 80 },
+    { thresholdPercent: 0 },
+    { thresholdPercent: 80 },
+    { thresholdPercent: 105 },
+    { thresholdPercent: 50 },
+    { thresholdPercent: 50 },
+  ]);
+  const lookup = buildAlertValidationLookup(mixedValidation);
+  assert.equal(lookup.invalidRowIndexSet.has(1), true);
+  assert.equal(lookup.invalidRowIndexSet.has(3), true);
+  assert.equal(lookup.invalidRowIndexSet.has(0), false);
+  assert.equal(lookup.duplicateThresholdSet.has(80), true);
+  assert.equal(lookup.duplicateThresholdSet.has(50), true);
+  assert.equal(lookup.duplicateThresholdSet.has(95), false);
+});
+
+test('billing UI surface contracts: formatUiError nos fluxos de cobrança e lookup O(1) de alertas via Set', () => {
+  // Garantia executável de fail-closed em Error("   ")
+  assert.equal(
+    formatUiError(new Error('   '), 'Não foi possível salvar os alertas.'),
+    'Não foi possível salvar os alertas.',
+  );
+
+  const page = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  assert.match(
+    page,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/faturamento/page.tsx deve importar formatUiError de @/lib/client',
+  );
+  assert.match(
+    page,
+    /import\s*\{[^}]*\bbuildAlertValidationLookup\b[^}]*\}\s*from\s*['"]@\/lib\/billing-view['"]/,
+    'app/faturamento/page.tsx deve importar buildAlertValidationLookup de @/lib/billing-view',
+  );
+
+  // Nenhum ternário cru err instanceof Error ? err.message deve permanecer em /faturamento
+  assert.equal(
+    /err\s+instanceof\s+Error\s*\?\s*err\.message/.test(page),
+    false,
+    'app/faturamento/page.tsx não deve usar ternário cru err instanceof Error ? err.message',
+  );
+
+  // Os 4 fluxos críticos devem normalizar erros via formatUiError
+  assert.match(
+    page,
+    /setReconcileError\(\s*formatUiError\(\s*err\s*,\s*'Não foi possível reconciliar o consumo com o Stripe\. Tente novamente\.'\s*,?\s*\)\s*,?\s*\)/,
+    'handleReconcileNow deve normalizar erro via formatUiError',
+  );
+  assert.match(
+    page,
+    /setCheckoutError\(\s*formatUiError\(\s*err\s*,\s*'Não foi possível iniciar o Stripe Checkout\.'\s*,?\s*\)\s*,?\s*\)/,
+    'handleStartCheckout deve normalizar erro via formatUiError',
+  );
+  assert.match(
+    page,
+    /setPortalError\(\s*formatUiError\(\s*err\s*,\s*'Não foi possível abrir o portal Stripe\.'\s*,?\s*\)\s*,?\s*\)/,
+    'handleOpenPortal deve normalizar erro via formatUiError',
+  );
+  assert.match(
+    page,
+    /text:\s*formatUiError\(\s*err\s*,\s*'Não foi possível salvar os alertas\.'\s*,?\s*\)/,
+    'handleSaveAlerts deve normalizar erro via formatUiError',
+  );
+
+  // Lookup O(1) via AlertValidationLookup / Set<number> sem .includes() quadrático em alertRows.map
+  assert.ok(
+    page.includes('buildAlertValidationLookup(alertValidation)'),
+    'app/faturamento/page.tsx deve construir alertValidationLookup via buildAlertValidationLookup(alertValidation)',
+  );
+  assert.ok(
+    page.includes('invalidRowIndexSet.has(index)'),
+    'alertRows.map deve consultar invalidRowIndexSet.has(index) em O(1)',
+  );
+  assert.ok(
+    page.includes('duplicateThresholdSet.has(Number(row.thresholdPercent))'),
+    'alertRows.map deve consultar duplicateThresholdSet.has(Number(row.thresholdPercent)) em O(1)',
+  );
+  assert.equal(
+    page.includes('alertValidation.invalidIndices.includes('),
+    false,
+    'alertRows.map não deve chamar alertValidation.invalidIndices.includes(...) em O(A²)',
+  );
+  assert.equal(
+    page.includes('alertValidation.duplicatePercents.includes('),
+    false,
+    'alertRows.map não deve chamar alertValidation.duplicatePercents.includes(...) em O(A²)',
   );
 });

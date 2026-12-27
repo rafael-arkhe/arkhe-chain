@@ -145,6 +145,8 @@ fn signed_intent(gateway_key: &SigningKey) -> WorkIntent {
         signer_public_key: vec![],
         signature: vec![],
         logical_clock: None,
+        phi_c: None,
+        declared_effect: None,
     };
     sign_work_intent(&mut intent, gateway_key);
     intent

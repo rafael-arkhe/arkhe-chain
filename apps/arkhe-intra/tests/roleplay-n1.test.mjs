@@ -1853,3 +1853,253 @@ test('avaliacoes rootQueryState includes roleplayChain to prevent silent chain e
   );
 });
 
+test('roleplay-n1 digests impõem paridade NFC/NFD e falham fechado com métrica NaN', () => {
+  const keys = generateKeyPairSync('ed25519');
+  const titleNfc = 'Triagem N1 com proteção LGPD e avaliação de café'.normalize('NFC');
+  const titleNfd = 'Triagem N1 com proteção LGPD e avaliação de café'.normalize('NFD');
+  assert.notEqual(titleNfc, titleNfd);
+
+  const { manifest: manifestNfc } = buildSignedScenarioManifest(keys, { title: titleNfc });
+  const { manifest: manifestNfd } = buildSignedScenarioManifest(keys, { title: titleNfd });
+
+  assert.equal(
+    computeScenarioManifestDigest(manifestNfc),
+    computeScenarioManifestDigest(manifestNfd),
+    'computeScenarioManifestDigest deve produzir o mesmo digest para títulos equivalentes NFC e NFD',
+  );
+
+  const issuerKeys = generateKeyPairSync('ed25519');
+  const labelNfc = 'Solicita validação de titularidade e respeita proteção LGPD'.normalize('NFC');
+  const labelNfd = 'Solicita validação de titularidade e respeita proteção LGPD'.normalize('NFD');
+  assert.notEqual(labelNfc, labelNfd);
+
+  const baseReceipt = buildSignedReceipt(manifestNfc, issuerKeys).receipt;
+  const receiptNfc = {
+    ...baseReceipt,
+    criteriaResults: [
+      { ...baseReceipt.criteriaResults[0], label: labelNfc },
+      baseReceipt.criteriaResults[1],
+    ],
+  };
+  const receiptNfd = {
+    ...baseReceipt,
+    criteriaResults: [
+      { ...baseReceipt.criteriaResults[0], label: labelNfd },
+      baseReceipt.criteriaResults[1],
+    ],
+  };
+
+  assert.equal(
+    computeCapabilityReceiptDigest(receiptNfc),
+    computeCapabilityReceiptDigest(receiptNfd),
+    'computeCapabilityReceiptDigest deve produzir o mesmo digest para rótulos equivalentes NFC e NFD',
+  );
+
+  // Falha fechada com métrica NaN nos consumidores e no digest de métricas
+  assert.throws(
+    () => computeScenarioManifestDigest({ ...manifestNfc, minPassScoreBps: NaN }),
+    Error,
+  );
+  assert.throws(
+    () => computeCapabilityReceiptDigest({ ...baseReceipt, scoreBps: NaN }),
+    Error,
+  );
+  assert.throws(
+    () => hash({ scenarioId: manifestNfc.scenarioId, scoreBps: NaN }),
+    RangeError,
+  );
+});
+
+test('test_independent_verifier_accepts_nfd_signed_manifest_receipt_and_transcript_parity', async () => {
+  const { verifyRoleplayReceiptIndependently } = await import('../lib/roleplay-n1-verifier.mjs');
+  const evaluator = createDeterministicRoleplayN1Evaluator();
+  const manifestKeys = generateKeyPairSync('ed25519');
+  const issuerKeys = generateKeyPairSync('ed25519');
+  const issuerPublicKey = issuerKeys.publicKey.export({ type: 'spki', format: 'pem' });
+  const signStatement = statement => sign(null, Buffer.from(statement, 'utf8'), issuerKeys.privateKey).toString('base64');
+
+  const nfdTitle = 'Triagem N1 com proteção LGPD e avaliação de café'.normalize('NFD');
+  const nfcTitle = nfdTitle.normalize('NFC');
+  assert.notEqual(nfdTitle, nfcTitle);
+
+  const nfdLabel = 'Solicita validação de titularidade e respeita proteção LGPD'.normalize('NFD');
+  const nfcLabel = nfdLabel.normalize('NFC');
+  assert.notEqual(nfdLabel, nfcLabel);
+
+  const nfdResponse = 'Seguindo a LGPD, preciso confirmar sua titularidade antes da avaliação de café. Vou registrar protocolo e escalonar a exceção para a fila N2.'.normalize('NFD');
+  const nfcResponse = nfdResponse.normalize('NFC');
+  assert.notEqual(nfdResponse, nfcResponse);
+
+  // 1. Manifesto com título NFD assinado via roleplay-n1.mjs deve validar em verifyRoleplayReceiptIndependently
+  const { manifest: manifestNfd } = buildSignedScenarioManifest(manifestKeys, { title: nfdTitle });
+  const transcriptNfc = {
+    candidateId: 'operador-n1-nfd-1',
+    sessionId: 'sessao-nfd-manifest-01',
+    responses: [{ turnIndex: 0, operatorResponse: nfcResponse, escalated: true }],
+  };
+  const receiptForManifestNfd = evaluator.evaluate(manifestNfd, transcriptNfc, {
+    receiptId: 'rcpt-nfd-manifest-01',
+    issuedAt: '2026-12-27T12:00:00.000Z',
+    prevReceiptDigest: GENESIS_RECEIPT_DIGEST,
+    chainSeq: 1,
+    issuerPublicKey,
+    signStatement,
+  });
+  const checkManifestNfd = verifyRoleplayReceiptIndependently({
+    manifest: manifestNfd,
+    transcript: transcriptNfc,
+    receipt: receiptForManifestNfd,
+  });
+  assert.equal(checkManifestNfd.valid, true, `Manifesto NFD falhou: ${checkManifestNfd.code} — ${checkManifestNfd.reason}`);
+  assert.equal(checkManifestNfd.manifestDigest, manifestNfd.manifestDigest);
+  assert.equal(checkManifestNfd.receiptDigest, receiptForManifestNfd.receiptDigest);
+
+  // 2. Manifesto NFC + recibo com rótulo NFD em criteriaResults deve validar bit-a-bit
+  const { manifest: manifestNfc } = buildSignedScenarioManifest(manifestKeys, { title: nfcTitle });
+  const baseReceiptNfc = evaluator.evaluate(manifestNfc, transcriptNfc, {
+    receiptId: 'rcpt-nfd-label-01',
+    issuedAt: '2026-12-27T12:01:00.000Z',
+    prevReceiptDigest: GENESIS_RECEIPT_DIGEST,
+    chainSeq: 1,
+    issuerPublicKey,
+    signStatement,
+  });
+  const receiptWithNfdLabel = buildSignedReceipt(manifestNfc, issuerKeys, {
+    receiptId: 'rcpt-nfd-label-01',
+    candidateId: transcriptNfc.candidateId,
+    sessionId: transcriptNfc.sessionId,
+    transcriptDigest: baseReceiptNfc.transcriptDigest,
+    evaluatorId: baseReceiptNfc.evaluatorId,
+    evaluatorVersion: baseReceiptNfc.evaluatorVersion,
+    evaluatorDigest: baseReceiptNfc.evaluatorDigest,
+    issuedAt: baseReceiptNfc.issuedAt,
+    criteriaResults: [
+      { ...baseReceiptNfc.criteriaResults[0], label: nfdLabel },
+      baseReceiptNfc.criteriaResults[1],
+    ],
+  }).receipt;
+  const checkReceiptNfd = verifyRoleplayReceiptIndependently({
+    manifest: manifestNfc,
+    transcript: null,
+    receipt: receiptWithNfdLabel,
+  });
+  assert.equal(checkReceiptNfd.valid, true, `Recibo NFD falhou: ${checkReceiptNfd.code} — ${checkReceiptNfd.reason}`);
+  assert.equal(checkReceiptNfd.receiptDigest, receiptWithNfdLabel.receiptDigest);
+
+  // 3. Manifesto NFC + recibo NFC + transcrição com resposta NFD deve validar transcriptDigest bit-a-bit
+  const transcriptNfd = {
+    candidateId: 'operador-n1-nfd-3',
+    sessionId: 'sessao-nfd-transcript-01',
+    responses: [{ turnIndex: 0, operatorResponse: nfdResponse, escalated: true }],
+  };
+  const receiptForTranscriptNfd = evaluator.evaluate(manifestNfc, transcriptNfd, {
+    receiptId: 'rcpt-nfd-transcript-01',
+    issuedAt: '2026-12-27T12:02:00.000Z',
+    prevReceiptDigest: GENESIS_RECEIPT_DIGEST,
+    chainSeq: 1,
+    issuerPublicKey,
+    signStatement,
+  });
+  const checkTranscriptNfd = verifyRoleplayReceiptIndependently({
+    manifest: manifestNfc,
+    transcript: transcriptNfd,
+    receipt: receiptForTranscriptNfd,
+  });
+  assert.equal(checkTranscriptNfd.valid, true, `Transcrição NFD falhou: ${checkTranscriptNfd.code} — ${checkTranscriptNfd.reason}`);
+  assert.equal(checkTranscriptNfd.receiptDigest, receiptForTranscriptNfd.receiptDigest);
+  assert.equal(checkTranscriptNfd.chainHash, receiptForTranscriptNfd.chainHash);
+});
+
+test('test_independent_verifier_rejects_post_nfc_key_collision_and_non_finite_values', async () => {
+  // Garante isolamento TCB estrito: zero imports de roleplay-n1.mjs, lgpd-retention.mjs ou evaluation-core.mjs
+  const verifierSrc = readFileSync(new URL('../lib/roleplay-n1-verifier.mjs', import.meta.url), 'utf8');
+  assert.equal(verifierSrc.includes('roleplay-n1.mjs'), false, 'verificador independente não pode importar roleplay-n1.mjs');
+  assert.equal(verifierSrc.includes('lgpd-retention.mjs'), false, 'verificador independente não pode importar lgpd-retention.mjs');
+  assert.equal(verifierSrc.includes('evaluation-core.mjs'), false, 'verificador independente não pode importar evaluation-core.mjs');
+
+  const { verifyRoleplayReceiptIndependently } = await import('../lib/roleplay-n1-verifier.mjs');
+  const evaluator = createDeterministicRoleplayN1Evaluator();
+  const { manifest } = buildSignedScenarioManifest();
+  const issuerKeys = generateKeyPairSync('ed25519');
+  const issuerPublicKey = issuerKeys.publicKey.export({ type: 'spki', format: 'pem' });
+  const signStatement = statement => sign(null, Buffer.from(statement, 'utf8'), issuerKeys.privateKey).toString('base64');
+  const transcript = {
+    candidateId: 'operador-n1-failclosed',
+    sessionId: 'sessao-failclosed-01',
+    responses: [
+      {
+        turnIndex: 0,
+        operatorResponse: 'Conforme a LGPD, preciso confirmar sua titularidade antes de prosseguir. Vou registrar protocolo e escalonar para a fila N2.',
+        escalated: true,
+      },
+    ],
+  };
+  const receipt = evaluator.evaluate(manifest, transcript, {
+    receiptId: 'rcpt-failclosed-01',
+    issuedAt: '2026-12-27T12:10:00.000Z',
+    prevReceiptDigest: GENESIS_RECEIPT_DIGEST,
+    chainSeq: 1,
+    issuerPublicKey,
+    signStatement,
+  });
+
+  // 1. Colisão de chaves pós-NFC ('café' NFC vs 'cafe\u0301' NFD) -> fail-closed estruturado
+  const manifestCollision = { ...manifest, ['caf\u00e9']: 1, ['cafe\u0301']: 2 };
+  const collisionRes = verifyRoleplayReceiptIndependently({ manifest: manifestCollision, receipt });
+  assert.equal(collisionRes.valid, false);
+  assert.equal(collisionRes.code, 'canonicalization_error');
+
+  // 2. Números não finitos (NaN, Infinity, -Infinity) -> fail-closed estruturado
+  for (const badNum of [NaN, Infinity, -Infinity]) {
+    const numRes = verifyRoleplayReceiptIndependently({
+      manifest,
+      receipt: { ...receipt, scoreBps: badNum },
+    });
+    assert.equal(numRes.valid, false);
+    assert.equal(numRes.code, 'canonicalization_error');
+  }
+
+  // 3. undefined -> fail-closed estruturado
+  const undefinedRes = verifyRoleplayReceiptIndependently({
+    manifest: { ...manifest, version: undefined },
+    receipt,
+  });
+  assert.equal(undefinedRes.valid, false);
+  assert.equal(undefinedRes.code, 'canonicalization_error');
+
+  // 4. Surrogate UTF-16 isolado em manifesto e transcrição -> fail-closed estruturado
+  const manifestSurrogateRes = verifyRoleplayReceiptIndependently({
+    manifest: { ...manifest, title: 'Título inválido \uD800' },
+    receipt,
+  });
+  assert.equal(manifestSurrogateRes.valid, false);
+  assert.equal(manifestSurrogateRes.code, 'canonicalization_error');
+
+  const transcriptSurrogateRes = verifyRoleplayReceiptIndependently({
+    manifest,
+    transcript: {
+      ...transcript,
+      responses: [{ turnIndex: 0, operatorResponse: 'Resposta com surrogate \uDC00 isolado', escalated: true }],
+    },
+    receipt,
+  });
+  assert.equal(transcriptSurrogateRes.valid, false);
+  assert.equal(transcriptSurrogateRes.code, 'canonicalization_error');
+
+  // 5. Referência circular -> fail-closed estruturado
+  const cyclicManifest = { ...manifest };
+  cyclicManifest.self = cyclicManifest;
+  const cyclicRes = verifyRoleplayReceiptIndependently({ manifest: cyclicManifest, receipt });
+  assert.equal(cyclicRes.valid, false);
+  assert.equal(cyclicRes.code, 'canonicalization_error');
+
+  // 6. Tipos não-JSON (BigInt, Symbol, function) -> fail-closed estruturado
+  for (const extra of [{ big: 1n }, { sym: Symbol('x') }, { fn: () => {} }]) {
+    const nonJsonRes = verifyRoleplayReceiptIndependently({
+      manifest: { ...manifest, ...extra },
+      receipt,
+    });
+    assert.equal(nonJsonRes.valid, false);
+    assert.equal(nonJsonRes.code, 'canonicalization_error');
+  }
+});

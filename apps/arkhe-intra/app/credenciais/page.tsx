@@ -38,6 +38,7 @@ import {
   buildInviteRegistrationLink,
   formatUiError,
   resolveCredentialsTab,
+  resolveGovernanceAccessState,
   signLocally,
   type CredentialsTab,
 } from '@/lib/client';
@@ -129,11 +130,12 @@ function CredentialsContent() {
     queryKey: ['credential-me'],
     queryFn: () => api<CurrentCredential>('credentials/me'),
   });
-  const owner = user.data?.role === 'owner';
+  const accessState = resolveGovernanceAccessState(user);
+  const owner = accessState === 'ready';
   const overview = useQuery({
     queryKey: ['credentials'],
     queryFn: () => api<Overview>('credentials'),
-    enabled: owner,
+    enabled: accessState === 'ready',
   });
   const [invite, setInvite] = useState<Invitation | null>(null),
     [sessionInviteTokens, setSessionInviteTokens] = useState<Record<string, string>>({}),
@@ -327,7 +329,31 @@ function CredentialsContent() {
 
           <AccountSecurityPanel />
 
-          {owner ? (
+          {accessState === 'loading' ? (
+            <LoadingCards />
+          ) : accessState === 'session_error' ? (
+            <QueryPanelState
+              isPending={false}
+              isError
+              error={user.error}
+              errorMessage="Não foi possível verificar suas permissões de governança."
+              onRetry={() => void user.refetch()}
+              retryDisabled={user.isFetching}
+            />
+          ) : accessState === 'forbidden' ? (
+            <section className="panel credential-help">
+              <ShieldCheck size={28} />
+              <h2>Seu papel acompanha sua identidade.</h2>
+              <p>
+                Sua senha abre a sessão. Sua chave Ed25519 assina as transições permitidas pelo seu
+                papel. Novos convites e ativações são responsabilidade da governança.
+              </p>
+              <Notice>
+                A chave privada não pode ser recuperada pelo Arkhe. Mantenha uma cópia segura e não
+                compartilhe o arquivo com outras pessoas.
+              </Notice>
+            </section>
+          ) : (
             <>
               <section className="panel equipe-callout">
                 <div className="equipe-callout-copy">
@@ -819,19 +845,6 @@ function CredentialsContent() {
                 ) : null}
               </section>
             </>
-          ) : (
-            <section className="panel credential-help">
-              <ShieldCheck size={28} />
-              <h2>Seu papel acompanha sua identidade.</h2>
-              <p>
-                Sua senha abre a sessão. Sua chave Ed25519 assina as transições permitidas pelo seu
-                papel. Novos convites e ativações são responsabilidade da governança.
-              </p>
-              <Notice>
-                A chave privada não pode ser recuperada pelo Arkhe. Mantenha uma cópia segura e não
-                compartilhe o arquivo com outras pessoas.
-              </Notice>
-            </section>
           )}
         </Tabs.Content>
       </Tabs.Root>

@@ -14,12 +14,15 @@ import hashlib
 import json
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, NoReturn
 
 SCHEMA_VERSION = "agi-n1-abi-v1"
 ABI_BREAKING_SCHEMA_VERSION = "arkhe-abi-breaking-v1"
 BREAKING_OVERRIDE_LABEL = "contract-breaking-approved"
+SUBPROCESS_TIMEOUT_SECS = 30
 SOURCE_REPO = "rafael-arkhe/arkhe-chain"
 SOLC_VERSION = "0.8.28"
 EVM_VERSION = "cancun"
@@ -60,21 +63,74 @@ CONTRACTS: tuple[tuple[str, Path, str, str], ...] = (
 )
 
 
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não-finita proibida pela disciplina AACA/F0.1: {token}"
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves JSON duplicadas (incluindo colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        try:
+            key.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: chave JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+            ) from exc
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida pela disciplina AACA/F0.1: {key!r}"
+            )
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def _loads_strict_json(raw_text: str) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1)."""
+    if not isinstance(raw_text, str):
+        raise ValueError(
+            f"FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str, obtido {type(raw_text).__name__}"
+        )
+    try:
+        raw_text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
+        ) from exc
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
 def inspect_abi(workspace_root: Path, contract_ref: str) -> list[dict]:
     """Executa `forge inspect <contrato> abi --json` no workspace Foundry apropriado."""
-    result = subprocess.run(
-        ["forge", "inspect", contract_ref, "abi", "--json"],
-        cwd=workspace_root,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return json.loads(result.stdout)
+    try:
+        result = subprocess.run(
+            ["forge", "inspect", contract_ref, "abi", "--json"],
+            cwd=workspace_root,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"FAIL_CLOSED: timeout ({SUBPROCESS_TIMEOUT_SECS}s) ao executar forge inspect para {contract_ref}"
+        ) from exc
+    return _loads_strict_json(result.stdout)
 
 
 def canonical_abi_bytes(abi: list[dict]) -> bytes:
     """Serializa a ABI de forma canônica minificada para cálculo determinístico de SHA-256."""
-    return json.dumps(abi, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return json.dumps(abi, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -239,7 +295,7 @@ def diff_abi_compatibility(
 
 def _extract_abi_entries(raw_json: str, source_label: str) -> list[dict]:
     """Extrai a lista `abi` de um arquivo JSON versionado (ou lista ABI direta)."""
-    parsed = json.loads(raw_json)
+    parsed = _loads_strict_json(raw_json)
     if isinstance(parsed, dict) and isinstance(parsed.get("abi"), list):
         return parsed["abi"]
     if isinstance(parsed, list):
@@ -248,12 +304,16 @@ def _extract_abi_entries(raw_json: str, source_label: str) -> list[dict]:
 
 
 def _resolve_git_repo_root(start_dir: Path) -> Path | None:
-    proc = subprocess.run(
-        ["git", "-C", str(start_dir), "rev-parse", "--show-toplevel"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(start_dir), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT_SECS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if proc.returncode != 0:
         return None
     root = proc.stdout.strip()
@@ -289,12 +349,37 @@ def check_breaking_against_ref(
             "breaking_changes": [diff.to_dict()],
         }
 
-    verify_proc = subprocess.run(
-        ["git", "-C", str(resolved_repo_root), "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        verify_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(resolved_repo_root),
+                "rev-parse",
+                "--verify",
+                f"{base_ref}^{{commit}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT_SECS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        diff = AbiBreakingDiff(
+            code="ABI_INVALID_BASE_REF",
+            contract="*",
+            kind="contract",
+            signature=base_ref,
+            detail=f"timeout ou falha ao resolver base_ref '{base_ref}' no git: {exc}",
+        )
+        return 1, {
+            "schema_version": ABI_BREAKING_SCHEMA_VERSION,
+            "status": "breaking_rejected",
+            "base_ref": base_ref,
+            "allow_breaking": allow_breaking,
+            "contracts_checked": 0,
+            "breaking_changes": [diff.to_dict()],
+        }
     if verify_proc.returncode != 0:
         diff = AbiBreakingDiff(
             code="ABI_INVALID_BASE_REF",
@@ -331,21 +416,39 @@ def check_breaking_against_ref(
             "breaking_changes": [diff.to_dict()],
         }
 
-    ls_proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(resolved_repo_root),
-            "ls-tree",
-            "--name-only",
-            base_ref,
-            "--",
-            f"{abi_rel_dir}/",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        ls_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(resolved_repo_root),
+                "ls-tree",
+                "--name-only",
+                base_ref,
+                "--",
+                f"{abi_rel_dir}/",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT_SECS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        diff = AbiBreakingDiff(
+            code="ABI_INVALID_BASE_REF",
+            contract="*",
+            kind="contract",
+            signature=base_ref,
+            detail=f"timeout ou falha ao listar ABIs em {base_ref}:{abi_rel_dir}: {exc}",
+        )
+        return 1, {
+            "schema_version": ABI_BREAKING_SCHEMA_VERSION,
+            "status": "breaking_rejected",
+            "base_ref": base_ref,
+            "allow_breaking": allow_breaking,
+            "contracts_checked": 0,
+            "breaking_changes": [diff.to_dict()],
+        }
     if ls_proc.returncode != 0:
         diff = AbiBreakingDiff(
             code="ABI_INVALID_BASE_REF",
@@ -371,19 +474,35 @@ def check_breaking_against_ref(
 
     all_diffs: list[AbiBreakingDiff] = []
     contracts_checked = 0
+    hard_failure = False
 
     for rel_path in sorted(base_paths):
         filename = Path(rel_path).name
         contract_name = Path(filename).stem
         contracts_checked += 1
 
-        show_proc = subprocess.run(
-            ["git", "-C", str(resolved_repo_root), "show", f"{base_ref}:{rel_path}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            show_proc = subprocess.run(
+                ["git", "-C", str(resolved_repo_root), "show", f"{base_ref}:{rel_path}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT_SECS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            hard_failure = True
+            all_diffs.append(
+                AbiBreakingDiff(
+                    code="ABI_INVALID_BASE_REF",
+                    contract=contract_name,
+                    kind="contract",
+                    signature=rel_path,
+                    detail=f"timeout ou falha ao ler {base_ref}:{rel_path}: {exc}",
+                )
+            )
+            continue
         if show_proc.returncode != 0:
+            hard_failure = True
             all_diffs.append(
                 AbiBreakingDiff(
                     code="ABI_INVALID_BASE_REF",
@@ -408,8 +527,21 @@ def check_breaking_against_ref(
             )
             continue
 
-        base_abi = _extract_abi_entries(show_proc.stdout, f"{base_ref}:{rel_path}")
-        head_abi = _extract_abi_entries(head_file.read_text(encoding="utf-8"), str(head_file))
+        try:
+            base_abi = _extract_abi_entries(show_proc.stdout, f"{base_ref}:{rel_path}")
+            head_abi = _extract_abi_entries(head_file.read_text(encoding="utf-8"), str(head_file))
+        except (json.JSONDecodeError, ValueError) as exc:
+            hard_failure = True
+            all_diffs.append(
+                AbiBreakingDiff(
+                    code="ABI_INVALID_JSON",
+                    contract=contract_name,
+                    kind="contract",
+                    signature=filename,
+                    detail=f"ABI JSON inválido em {rel_path}: {exc}",
+                )
+            )
+            continue
         all_diffs.extend(diff_abi_compatibility(contract_name, base_abi, head_abi))
 
     all_diffs.sort(key=lambda item: (item.contract, item.kind, item.signature, item.code))
@@ -417,7 +549,7 @@ def check_breaking_against_ref(
     if not all_diffs:
         status = "ok"
         rc = 0
-    elif allow_breaking:
+    elif allow_breaking and not hard_failure:
         status = "breaking_allowed"
         rc = 0
     else:
@@ -450,7 +582,7 @@ def render_contract_payload(
         "abi_sha256": abi_sha256,
         "abi": abi,
     }
-    rendered = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    rendered = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     return rendered, abi_sha256
 
 
@@ -531,7 +663,9 @@ def render_all() -> tuple[dict[Path, str], dict[str, dict[str, str]]]:
         "evm_version": EVM_VERSION,
         "contracts": manifest_contracts,
     }
-    outputs[ABI_DIR / "manifest.json"] = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    outputs[ABI_DIR / "manifest.json"] = (
+        json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    )
     return outputs, manifest_contracts
 
 
@@ -565,7 +699,7 @@ def main(argv: list[str] | None = None) -> int:
             args.check_breaking,
             allow_breaking=args.allow_breaking,
         )
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
         if rc != 0:
             print(
                 f"Falha no gate de compatibilidade ABI AGI-N1 contra {args.check_breaking} "
@@ -616,7 +750,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.check_breaking,
                 allow_breaking=args.allow_breaking,
             )
-            print(json.dumps(report, indent=2, sort_keys=True))
+            print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
             return rc
         return 0
 

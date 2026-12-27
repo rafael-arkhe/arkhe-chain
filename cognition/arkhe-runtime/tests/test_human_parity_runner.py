@@ -515,3 +515,38 @@ def test_runner_consumes_canonical_versioned_human_baseline_and_rule_shift_vecto
             parity_boundary=boundary,
         )
     assert exc_missing_vec.value.reason == "missing_rule_shift_frontier_vector"
+
+
+def test_canonical_nfc_jcs_sha256_delegates_fail_closed_to_experiment_contract() -> None:
+    """Consumidor F0.1: exige delegação fail-closed a `jcs_canonical_bytes` e paridade de `audit_digest`."""
+    import hashlib
+
+    import arkhe_runtime.human_parity_runner as runner_mod
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+
+    assert not hasattr(runner_mod, "_normalize_nfc")
+    assert not hasattr(runner_mod, "_write_jcs_value")
+
+    for bad_payload, expected_reason in (
+        ({"caf\u00e9": 1, "cafe\u0301": 2}, "jcs_nfc_key_collision"),
+        ({123: "abc"}, "invalid_jcs_object_key"),
+        ({"x": float("nan")}, "invalid_jcs_non_finite_number"),
+    ):
+        with pytest.raises(HumanParityRunnerError) as exc_info:
+            runner_mod._canonical_nfc_jcs_sha256(bad_payload)  # type: ignore[arg-type]
+        assert exc_info.value.reason == expected_reason
+        assert exc_info.value.invariant == runner_mod.POL_G3_GATE_ID
+
+    assessment = runner_mod.assess_human_skill_atrophy(
+        task_domain="racioci\u0301nio_lo\u0301gico",
+        cohort_size=28,
+        exposure_window_days=45,
+        baseline_unassisted_score=0.81,
+        post_exposure_unassisted_score=0.825,
+        ci_lower_bps=10,
+        ci_upper_bps=290,
+    )
+    payload = assessment.to_evidence_dict()
+    audit_digest = payload.pop("audit_digest")
+    assert audit_digest == hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
+    assert assessment.verify_audit_digest() is True
