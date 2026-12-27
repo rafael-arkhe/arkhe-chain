@@ -375,10 +375,14 @@ impl OutboxWorkerDriver for PgKafkaOutboxDriver {
         bus: &Self::Session,
     ) -> Result<OutboxTickMetrics, OutboxCycleError> {
         let res: Result<OutboxTickMetrics, OutboxCycleError> = async {
-            self.journal
+            let batch_outcome = self
+                .journal
                 .relay_batch(bus.as_ref(), self.max_batch_size)
                 .await
                 .map_err(OutboxCycleError::transient)?;
+            if let Some(first_failure) = batch_outcome.publish_errors.first() {
+                return Err(OutboxCycleError::transient(first_failure.error.clone()));
+            }
             self.journal
                 .consume_once_batch(bus, self.max_batch_size)
                 .await

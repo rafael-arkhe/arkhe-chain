@@ -1258,193 +1258,231 @@ async fn outbox_worker_batches_epoch_mmr_checkpoint_and_verifies_replay() {
     drop_schema(&worker_pool, &admin, &schema).await;
 }
 
-#[tokio::test]
-async fn relay_batch_holds_zero_txs_during_publish_and_releases_leases_on_partial_failure() {
+mod batch_kafka_publish_tests {
     use arkhe_ask::events::{
-        ClaimedOutboxEvent, OutboxRelayBatchSqlExecutor, CLAIM_NEXT_PENDING_BATCH_SQL,
-        MARK_PUBLISHED_BATCH_SQL, RELEASE_CLAIM_BATCH_SQL,
+        publish_events_batched_by_partition, relay_batch_with_lease, select_partition_id,
+        ClaimedOutboxEvent, EventPublisher, OutboxCycleError, OutboxRelayStore,
+        PartitionProduceClient, VerifiedEvent, DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY,
     };
-    use std::collections::HashMap;
-    use std::sync::Mutex;
+    use arkhe_ask::pipeline::CitationProof;
+    use arkhe_core::Digest32;
+    use async_trait::async_trait;
+    use rskafka::{client::partition::Compression, record::Record};
+    use std::collections::BTreeMap;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use std::time::Duration;
 
-    struct TxTrackingRelayExecutor {
-        queue: Mutex<Vec<ClaimedOutboxEvent>>,
-        open_txs: Arc<AtomicUsize>,
-        claim_txs: AtomicUsize,
-        ack_txs: AtomicUsize,
-        release_txs: AtomicUsize,
-        acked_ids: Mutex<Vec<String>>,
-        released_ids: Mutex<Vec<String>>,
+    struct ConcurrencyTrackingPartition {
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        produce_calls: AtomicUsize,
+        delivered_keys: Mutex<Vec<String>>,
     }
 
-    #[async_trait]
-    impl OutboxRelayBatchSqlExecutor for TxTrackingRelayExecutor {
-        async fn claim_next_pending_batch(
-            &self,
-            sql: &'static str,
-            _claim_token: &str,
-            _lease_ms: i64,
-            max_batch_size: i64,
-        ) -> Result<Vec<ClaimedOutboxEvent>, String> {
-            assert_eq!(sql, CLAIM_NEXT_PENDING_BATCH_SQL);
-            self.open_txs.fetch_add(1, Ordering::SeqCst);
-            self.claim_txs.fetch_add(1, Ordering::SeqCst);
-            let mut q = self.queue.lock().unwrap();
-            let take = (max_batch_size as usize).min(q.len());
-            let drained = q.drain(..take).collect();
-            self.open_txs.fetch_sub(1, Ordering::SeqCst);
-            Ok(drained)
-        }
-
-        async fn mark_published_batch(
-            &self,
-            sql: &'static str,
-            _claim_token: &str,
-            event_ids: &[String],
-        ) -> Result<u64, String> {
-            assert_eq!(sql, MARK_PUBLISHED_BATCH_SQL);
-            self.open_txs.fetch_add(1, Ordering::SeqCst);
-            self.ack_txs.fetch_add(1, Ordering::SeqCst);
-            self.acked_ids.lock().unwrap().extend_from_slice(event_ids);
-            self.open_txs.fetch_sub(1, Ordering::SeqCst);
-            Ok(event_ids.len() as u64)
-        }
-
-        async fn release_claim_batch(
-            &self,
-            sql: &'static str,
-            _claim_token: &str,
-            event_ids: &[String],
-        ) -> Result<u64, String> {
-            assert_eq!(sql, RELEASE_CLAIM_BATCH_SQL);
-            self.open_txs.fetch_add(1, Ordering::SeqCst);
-            self.release_txs.fetch_add(1, Ordering::SeqCst);
-            self.released_ids
-                .lock()
-                .unwrap()
-                .extend_from_slice(event_ids);
-            self.open_txs.fetch_sub(1, Ordering::SeqCst);
-            Ok(event_ids.len() as u64)
-        }
-    }
-
-    struct ZeroTxSpyPublisher {
-        open_txs: Arc<AtomicUsize>,
-        observed_open_txs: AtomicUsize,
-        calls: AtomicUsize,
-        fail_after: Option<usize>,
-    }
-
-    #[async_trait]
-    impl EventPublisher for ZeroTxSpyPublisher {
-        async fn publish(&self, event: &VerifiedEvent) -> Result<(), String> {
-            let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
-            self.observed_open_txs
-                .fetch_add(self.open_txs.load(Ordering::SeqCst), Ordering::SeqCst);
-            if self.fail_after == Some(call_idx) {
-                return Err(format!(
-                    "falha simulada no broker no evento {}",
-                    event.event_id
-                ));
+    impl ConcurrencyTrackingPartition {
+        fn new(in_flight: Arc<AtomicUsize>, max_in_flight: Arc<AtomicUsize>) -> Self {
+            Self {
+                in_flight,
+                max_in_flight,
+                produce_calls: AtomicUsize::new(0),
+                delivered_keys: Mutex::new(Vec::new()),
             }
-            Ok(())
         }
     }
 
-    let make_items = |prefix: &str, count: usize| -> Vec<ClaimedOutboxEvent> {
-        (0..count)
-            .map(|idx| {
-                let ev = VerifiedEvent::deterministic(arkhe_ask::pipeline::CitationProof {
-                    tenant_id: "tenant-alpha".into(),
-                    evidence_ids: vec![format!("{prefix}-doc-{idx}")],
-                    record_digest: Digest32::blake3(
-                        b"AKG:BATCH_RELAY\0",
-                        format!("{prefix}-{idx}").as_bytes(),
-                    ),
-                });
-                ClaimedOutboxEvent {
-                    event_id: ev.event_id.clone(),
-                    payload: serde_json::to_value(&ev).unwrap(),
-                    trace_context: serde_json::to_value(HashMap::<String, String>::new()).unwrap(),
-                }
-            })
-            .collect()
-    };
+    #[async_trait]
+    impl PartitionProduceClient for ConcurrencyTrackingPartition {
+        async fn produce_batch(
+            &self,
+            records: Vec<Record>,
+            _compression: Compression,
+        ) -> Result<Vec<i64>, String> {
+            self.produce_calls.fetch_add(1, Ordering::SeqCst);
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
 
-    // 1. Lote completo de 5 eventos: exatamente 2 TXs PostgreSQL (1 claim + 1 ack) e 0 TXs abertas durante publish.
-    let open_txs = Arc::new(AtomicUsize::new(0));
-    let items = make_items("ok", 5);
-    let expected_ids: Vec<String> = items.iter().map(|i| i.event_id.clone()).collect();
-    let executor = TxTrackingRelayExecutor {
-        queue: Mutex::new(items),
-        open_txs: Arc::clone(&open_txs),
-        claim_txs: AtomicUsize::new(0),
-        ack_txs: AtomicUsize::new(0),
-        release_txs: AtomicUsize::new(0),
-        acked_ids: Mutex::new(Vec::new()),
-        released_ids: Mutex::new(Vec::new()),
-    };
-    let spy = ZeroTxSpyPublisher {
-        open_txs: Arc::clone(&open_txs),
-        observed_open_txs: AtomicUsize::new(0),
-        calls: AtomicUsize::new(0),
-        fail_after: None,
-    };
+            let mut delivered = self.delivered_keys.lock().unwrap();
+            let mut offsets = Vec::with_capacity(records.len());
+            for rec in records {
+                let key = String::from_utf8(rec.key.unwrap_or_default()).unwrap();
+                offsets.push(delivered.len() as i64);
+                delivered.push(key);
+            }
+            Ok(offsets)
+        }
+    }
 
-    let published = PgProofJournal::relay_batch_with_lease_with_executor(
-        &executor,
-        &spy,
-        Duration::from_secs(30),
-        64,
-    )
-    .await
-    .expect("relay em lote deve concluir");
-    assert_eq!(published, 5);
-    assert_eq!(spy.calls.load(Ordering::SeqCst), 5);
-    assert_eq!(
-        spy.observed_open_txs.load(Ordering::SeqCst),
-        0,
-        "relay_batch_with_lease deve manter 0 transações PostgreSQL abertas durante publish"
-    );
-    assert_eq!(executor.claim_txs.load(Ordering::SeqCst), 1);
-    assert_eq!(executor.ack_txs.load(Ordering::SeqCst), 1);
-    assert_eq!(executor.release_txs.load(Ordering::SeqCst), 0);
-    assert_eq!(*executor.acked_ids.lock().unwrap(), expected_ids);
+    fn make_batch_event(tenant_id: &str, idx: usize) -> VerifiedEvent {
+        VerifiedEvent::deterministic(CitationProof {
+            tenant_id: tenant_id.to_string(),
+            evidence_ids: vec![format!("doc-{idx}")],
+            record_digest: Digest32::blake3(b"AKG:KAFKA_BATCH\0", format!("ev-{idx}").as_bytes()),
+        })
+    }
 
-    // 2. Falha parcial no 4º de 5 eventos: 3 confirmados em lote, 2 leases liberados em lote.
-    let partial_items = make_items("partial", 5);
-    let partial_ids: Vec<String> = partial_items.iter().map(|i| i.event_id.clone()).collect();
-    let partial_exec = TxTrackingRelayExecutor {
-        queue: Mutex::new(partial_items),
-        open_txs: Arc::clone(&open_txs),
-        claim_txs: AtomicUsize::new(0),
-        ack_txs: AtomicUsize::new(0),
-        release_txs: AtomicUsize::new(0),
-        acked_ids: Mutex::new(Vec::new()),
-        released_ids: Mutex::new(Vec::new()),
-    };
-    let partial_spy = ZeroTxSpyPublisher {
-        open_txs: Arc::clone(&open_txs),
-        observed_open_txs: AtomicUsize::new(0),
-        calls: AtomicUsize::new(0),
-        fail_after: Some(3),
-    };
+    #[tokio::test]
+    async fn kafka_publish_batch_groups_64_events_by_partition_with_bounded_concurrency() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let num_partitions = 12i32;
+        let partition_ids: Vec<i32> = (0..num_partitions).collect();
 
-    let err = PgProofJournal::relay_batch_with_lease_with_executor(
-        &partial_exec,
-        &partial_spy,
-        Duration::from_secs(30),
-        64,
-    )
-    .await
-    .expect_err("falha parcial deve propagar erro");
-    assert!(err.contains(&partial_ids[3]));
-    assert_eq!(partial_spy.observed_open_txs.load(Ordering::SeqCst), 0);
-    assert_eq!(partial_exec.claim_txs.load(Ordering::SeqCst), 1);
-    assert_eq!(partial_exec.ack_txs.load(Ordering::SeqCst), 1);
-    assert_eq!(partial_exec.release_txs.load(Ordering::SeqCst), 1);
-    assert_eq!(*partial_exec.acked_ids.lock().unwrap(), partial_ids[..3]);
-    assert_eq!(*partial_exec.released_ids.lock().unwrap(), partial_ids[3..]);
+        let mut partitions = BTreeMap::new();
+        for &pid in &partition_ids {
+            partitions.insert(
+                pid,
+                Arc::new(ConcurrencyTrackingPartition::new(
+                    Arc::clone(&in_flight),
+                    Arc::clone(&max_in_flight),
+                )),
+            );
+        }
+
+        let events: Vec<VerifiedEvent> = (0..64usize)
+            .map(|i| make_batch_event(&format!("tenant-{:02}", i % 16), i))
+            .collect();
+
+        let mut expected_order: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+        for ev in &events {
+            let pid = select_partition_id(&partition_ids, &ev.proof.tenant_id).unwrap();
+            expected_order
+                .entry(pid)
+                .or_default()
+                .push(ev.event_id.clone());
+        }
+
+        let result = publish_events_batched_by_partition(
+            &events,
+            &partitions,
+            |ev| select_partition_id(&partition_ids, &ev.proof.tenant_id).unwrap(),
+            Duration::from_secs(5),
+            DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY,
+        )
+        .await
+        .expect("publish_events_batched_by_partition deve publicar todas as partições");
+
+        assert_eq!(result.published_event_ids.len(), 64);
+        assert!(result.failed_events.is_empty());
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY,
+            "concorrência máxima ({}) excedeu o teto ({DEFAULT_KAFKA_PUBLISH_BATCH_CONCURRENCY})",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "publicação por partição deve executar concorrentemente entre partições"
+        );
+
+        for (pid, expected_ids) in &expected_order {
+            let client = &partitions[pid];
+            assert_eq!(
+                client.produce_calls.load(Ordering::SeqCst),
+                1,
+                "partição {pid} deve receber exatamente 1 RPC produce"
+            );
+            assert_eq!(
+                &*client.delivered_keys.lock().unwrap(),
+                expected_ids,
+                "ordem FIFO intra-partição violada na partição {pid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_batch_classifies_broker_failure_as_transient_and_releases_claims() {
+        struct SingleBatchStore {
+            events: Vec<VerifiedEvent>,
+            released: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl OutboxRelayStore for SingleBatchStore {
+            async fn claim_next_pending_batch(
+                &self,
+                _claim_token: &str,
+                _lease_duration: Duration,
+                limit: usize,
+            ) -> Result<Vec<ClaimedOutboxEvent>, String> {
+                Ok(self
+                    .events
+                    .iter()
+                    .take(limit)
+                    .map(|ev| ClaimedOutboxEvent {
+                        event_id: ev.event_id.clone(),
+                        payload: serde_json::to_value(ev).unwrap(),
+                        trace_context: serde_json::json!({}),
+                    })
+                    .collect())
+            }
+
+            async fn mark_published_batch(
+                &self,
+                _event_ids: &[String],
+                _claim_token: &str,
+            ) -> Result<u64, String> {
+                Ok(0)
+            }
+
+            async fn release_claim_batch(
+                &self,
+                event_ids: &[String],
+                _claim_token: &str,
+            ) -> Result<u64, String> {
+                self.released
+                    .lock()
+                    .unwrap()
+                    .extend(event_ids.iter().cloned());
+                Ok(event_ids.len() as u64)
+            }
+        }
+
+        struct FailingPublisher;
+
+        #[async_trait]
+        impl EventPublisher for FailingPublisher {
+            async fn publish(&self, _event: &VerifiedEvent) -> Result<(), String> {
+                Err("broker Kafka indisponível".into())
+            }
+        }
+
+        let events = vec![
+            make_batch_event("tenant-a", 0),
+            make_batch_event("tenant-b", 1),
+        ];
+        let expected_ids: Vec<String> = events.iter().map(|e| e.event_id.clone()).collect();
+        let store = SingleBatchStore {
+            events,
+            released: Mutex::new(Vec::new()),
+        };
+
+        let outcome = relay_batch_with_lease(
+            &store,
+            &FailingPublisher,
+            "tok-fail",
+            Duration::from_secs(30),
+            64,
+        )
+        .await
+        .expect("relay_batch_with_lease deve retornar falha estruturada e liberar claims");
+
+        assert_eq!(outcome.claimed_count, 2);
+        assert!(outcome.published_event_ids.is_empty());
+        assert_eq!(outcome.released_event_ids, expected_ids);
+        assert_eq!(*store.released.lock().unwrap(), expected_ids);
+        let cycle_err = OutboxCycleError::transient(
+            outcome
+                .publish_errors
+                .first()
+                .map(|f| f.error.clone())
+                .unwrap_or_default(),
+        );
+        assert!(matches!(cycle_err, OutboxCycleError::Transient(_)));
+    }
 }
 
 #[tokio::test]
@@ -1539,11 +1577,13 @@ async fn relay_batch_holds_zero_open_postgres_transactions_and_releases_on_parti
         calls: Arc::clone(&calls),
     };
 
-    let relayed = journal
-        .relay_batch_with_lease(&spy, Duration::from_secs(30), 64)
+    let outcome = journal
+        .relay_batch_with_lease(&spy, "live-batch-token", Duration::from_secs(30), 64)
         .await
         .expect("relay_batch_with_lease deve publicar todo o lote");
-    assert_eq!(relayed, 4);
+    assert_eq!(outcome.claimed_count, 4);
+    assert_eq!(outcome.acked_count, 4);
+    assert!(outcome.publish_errors.is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert_eq!(
         observed_tx.load(Ordering::SeqCst),

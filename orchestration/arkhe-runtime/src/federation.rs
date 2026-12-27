@@ -244,6 +244,32 @@ fn compute_nearest_rank_percentile_ms(sorted_samples: &[u64], percentile: usize)
     sorted_samples[idx]
 }
 
+/// Estado unificado e indivisível da cadeia de auditoria correlacionada (`logical_clock` + `last_audit_hash`).
+#[derive(Debug, Clone, Copy, Default)]
+struct AuditChainState {
+    logical_clock: u64,
+    last_audit_hash: [u8; 32],
+}
+
+impl AuditChainState {
+    /// Calcula o próximo candidato `(logical_clock, prev_hash)` sem mutar o estado.
+    /// Falha fechado em overflow (`u64::MAX`) para impedir wrap-around silencioso.
+    fn next_candidate(&self) -> Result<(u64, [u8; 32]), FederationError> {
+        let next_clock = self.logical_clock.checked_add(1).ok_or_else(|| {
+            FederationError::AuditSinkFailed(
+                "FAIL_CLOSED: correlated audit logical_clock overflow (u64::MAX)".into(),
+            )
+        })?;
+        Ok((next_clock, self.last_audit_hash))
+    }
+
+    /// Confirma o avanço atômico de `(logical_clock, last_audit_hash)` somente após persistência bem-sucedida.
+    fn commit(&mut self, clock: u64, digest: [u8; 32]) {
+        self.logical_clock = clock;
+        self.last_audit_hash = digest;
+    }
+}
+
 /// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
     config: FederationConfig,
@@ -257,8 +283,8 @@ pub struct FederationCoordinator {
     effect_profile: EffectProfile,
     quarantine_ledger: Arc<dyn QuarantineLedgerStore>,
     quarantine_controller: Arc<crate::fleet_quarantine::QuarantineController>,
-    logical_clock: AtomicU64,
-    last_audit_hash: Mutex<[u8; 32]>,
+    audit_chain: tokio::sync::Mutex<AuditChainState>,
+    effect_clock_gate: tokio::sync::Mutex<u64>,
     client_registry: Arc<dyn HubClientRegistry>,
     health_tracker: Arc<dyn HubHealthTracker>,
     hedge_delay: Duration,
@@ -414,8 +440,8 @@ impl FederationCoordinator {
             effect_profile: EffectProfile::default(),
             quarantine_ledger,
             quarantine_controller,
-            logical_clock: AtomicU64::new(0),
-            last_audit_hash: Mutex::new([0u8; 32]),
+            audit_chain: tokio::sync::Mutex::new(AuditChainState::default()),
+            effect_clock_gate: tokio::sync::Mutex::new(0),
             client_registry,
             health_tracker,
             hedge_delay,
@@ -1754,12 +1780,11 @@ impl FederationCoordinator {
                 .with_fleet_ood_reporter(reporter)
                 .with_fleet_ood_policy_id(fleet_ood.policy_id);
         }
-        coordinator
-            .logical_clock
-            .store(last_clock, Ordering::Release);
-        if let Ok(mut guard) = coordinator.last_audit_hash.lock() {
-            *guard = last_hash;
-        }
+        coordinator.audit_chain = tokio::sync::Mutex::new(AuditChainState {
+            logical_clock: last_clock,
+            last_audit_hash: last_hash,
+        });
+        coordinator.effect_clock_gate = tokio::sync::Mutex::new(last_clock);
         Ok(Arc::new(coordinator))
     }
 
@@ -1827,10 +1852,6 @@ impl FederationCoordinator {
         Ok(Some((local_addr, handle)))
     }
 
-    fn next_logical_clock(&self) -> u64 {
-        self.logical_clock.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
     async fn emit_correlated_audit(
         &self,
         correlation_id: &str,
@@ -1839,16 +1860,14 @@ impl FederationCoordinator {
         error_code: &str,
         detail: &str,
     ) -> Result<(u64, CorrelatedAuditRecord), FederationError> {
-        let clock = self.next_logical_clock();
         let payload_digest = Digest32::blake3(
             b"AKG:FEDERATION:AUDIT-PAYLOAD:v1\0",
             format!("{stage}:{error_code}:{detail}").as_bytes(),
         )
         .0;
-        let prev_hash = *self
-            .last_audit_hash
-            .lock()
-            .map_err(|_| FederationError::AuditSinkFailed("audit hash lock poisoned".into()))?;
+
+        let mut chain = self.audit_chain.lock().await;
+        let (clock, prev_hash) = chain.next_candidate()?;
 
         let mut record = CorrelatedAuditRecord {
             protocol_version: PROTOCOL_VERSION.into(),
@@ -1872,9 +1891,7 @@ impl FederationCoordinator {
             .append_record(record.clone())
             .await
             .map_err(FederationError::AuditSinkFailed)?;
-        if let Ok(mut guard) = self.last_audit_hash.lock() {
-            *guard = digest;
-        }
+        chain.commit(clock, digest);
         Ok((clock, record))
     }
 
@@ -2964,23 +2981,50 @@ impl FederationCoordinator {
         };
 
         // Layer 4.5: Fail-closed EmergentEffectAggregator check BEFORE Layer 5 execution dispatch.
-        let effect_clock = self.next_logical_clock();
-        let effect_vector = EffectVector {
-            instance_id: self.config.instance_id.clone(),
-            region_id: self.config.region_id.clone(),
-            correlation_id: correlation_id.clone(),
-            logical_clock: effect_clock,
-            intent_digest: intent_digest.to_vec(),
-            risk_cost_e6: self.effect_profile.risk_cost_e6,
-            resource_delta_e6: self.effect_profile.resource_delta_e6,
-            blast_radius_bps: self.effect_profile.blast_radius_bps,
-            effect_domain: intent.intent_type.clone(),
+        let eval_result = {
+            let mut effect_clock_guard = self.effect_clock_gate.lock().await;
+            let effect_clock = match effect_clock_guard.checked_add(1) {
+                Some(clock) => clock,
+                None => {
+                    drop(effect_clock_guard);
+                    let err = FederationError::EmergentInvariantViolated {
+                        reason: "FAIL_CLOSED: emergent effect logical_clock overflow (u64::MAX)"
+                            .into(),
+                    };
+                    self.record_block(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "emergent_aggregation",
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+            let effect_vector = EffectVector {
+                instance_id: self.config.instance_id.clone(),
+                region_id: self.config.region_id.clone(),
+                correlation_id: correlation_id.clone(),
+                logical_clock: effect_clock,
+                intent_digest: intent_digest.to_vec(),
+                risk_cost_e6: self.effect_profile.risk_cost_e6,
+                resource_delta_e6: self.effect_profile.resource_delta_e6,
+                blast_radius_bps: self.effect_profile.blast_radius_bps,
+                effect_domain: intent.intent_type.clone(),
+            };
+            let res = self
+                .emergent_aggregator
+                .evaluate_and_reserve(effect_vector)
+                .await;
+            if matches!(&res, Ok(ev) if ev.allowed) {
+                *effect_clock_guard = effect_clock;
+            }
+            res
         };
-        match self
-            .emergent_aggregator
-            .evaluate_and_reserve(effect_vector)
-            .await
-        {
+        match eval_result {
             Ok(ev) if ev.allowed => {}
             Ok(ev) => {
                 let err = FederationError::EmergentInvariantViolated { reason: ev.reason };
@@ -4359,6 +4403,43 @@ mod tests {
                 })
             ),
             "CrossValidationAttestation com WorkloadIdentityBinding adulterado pós-assinatura deve falhar"
+        );
+    }
+
+    #[test]
+    fn audit_chain_state_advances_monotonically_and_rejects_u64_max_overflow() {
+        let mut state = AuditChainState::default();
+        let (c1, prev1) = state
+            .next_candidate()
+            .expect("estado inicial deve produzir clock 1");
+        assert_eq!(c1, 1);
+        assert_eq!(prev1, [0u8; 32]);
+
+        // Sem commit, o estado não avança (simula erro de I/O no sink).
+        let (c1_retry, prev1_retry) = state
+            .next_candidate()
+            .expect("sem commit o candidato deve permanecer idêntico");
+        assert_eq!((c1_retry, prev1_retry), (1, [0u8; 32]));
+
+        let digest1 = [0xAA; 32];
+        state.commit(c1, digest1);
+        let (c2, prev2) = state
+            .next_candidate()
+            .expect("após commit o próximo candidato deve encadear digest1");
+        assert_eq!(c2, 2);
+        assert_eq!(prev2, digest1);
+
+        // Overflow em u64::MAX deve falhar fechado.
+        let overflow_state = AuditChainState {
+            logical_clock: u64::MAX,
+            last_audit_hash: [0xFF; 32],
+        };
+        let err = overflow_state
+            .next_candidate()
+            .expect_err("u64::MAX deve falhar fechado em next_candidate");
+        assert!(
+            matches!(err, FederationError::AuditSinkFailed(ref msg) if msg.contains("overflow")),
+            "esperado FederationError::AuditSinkFailed com overflow, obtido: {err:?}"
         );
     }
 }
