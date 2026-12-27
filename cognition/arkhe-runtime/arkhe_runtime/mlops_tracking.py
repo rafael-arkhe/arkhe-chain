@@ -1099,7 +1099,7 @@ class MlflowOrLocalTracker:
             if not stripped:
                 continue
             try:
-                entry = json.loads(stripped, parse_constant=_reject_non_finite_json_constant)
+                entry = _loads_strict_json(stripped)
             except (json.JSONDecodeError, ValueError) as exc:
                 raise MlopsTrackingError(
                     f"Linha {line_number} do ledger local contém JSON inválido: {exc}",
@@ -1522,11 +1522,7 @@ class MlflowHttpTracker:
         try:
             status, raw_bytes = fetch_bounded_bytes(req, timeout_secs=self.timeout_seconds)
             raw = raw_bytes.decode("utf-8")
-            data = (
-                json.loads(raw, parse_constant=_reject_non_finite_json_constant)
-                if raw.strip()
-                else {}
-            )
+            data = _loads_strict_json(raw) if raw.strip() else {}
             return status, data
         except urllib.error.HTTPError as exc:
             try:
@@ -1537,15 +1533,12 @@ class MlflowHttpTracker:
                 ) from egress_exc
             if exc.code == 404:
                 try:
-                    return 404, json.loads(
-                        err_body,
-                        parse_constant=_reject_non_finite_json_constant,
-                    )
+                    return 404, _loads_strict_json(err_body)
                 except json.JSONDecodeError:
                     return 404, {"error_code": "RESOURCE_DOES_NOT_EXIST", "message": err_body}
                 except ValueError as val_exc:
                     raise MlflowTrackingError(
-                        f"Resposta HTTP 404 do MLflow contém constante JSON não finita em {method} {path}: {val_exc}"
+                        f"Resposta HTTP 404 do MLflow contém JSON estrito inválido em {method} {path}: {val_exc}"
                     ) from val_exc
             raise MlflowTrackingError(
                 f"Servidor MLflow retornou HTTP {exc.code} em {method} {path}: {err_body}"

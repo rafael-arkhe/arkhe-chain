@@ -2444,10 +2444,7 @@ class RedisJobQueue:
                             "redis_idempotency_race",
                             "Falha transitória ao resolver chave de idempotência no Redis.",
                         )
-                    existing_meta = json.loads(
-                        existing_raw,
-                        parse_constant=_reject_non_finite_json_constant,
-                    )
+                    existing_meta = _loads_strict_json(existing_raw)
                     if not isinstance(existing_meta, dict):
                         raise QueueUnavailableError(
                             "redis_idempotency_corrupted",
@@ -2524,7 +2521,7 @@ class RedisJobQueue:
             ) from exc
         if raw is None:
             return None
-        parsed = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+        parsed = _loads_strict_json(raw)
         if isinstance(parsed, dict):
             parsed.pop("traceparent", None)
             parsed.pop("tracestate", None)
@@ -5900,7 +5897,7 @@ def create_serving_gateway_app(
             return Response(status_code=304, headers=cache_headers)
         return JSONResponse(
             status_code=200,
-            content=json.loads(payload_bytes, parse_constant=_reject_non_finite_json_constant),
+            content=_loads_strict_json(payload_bytes),
             headers=cache_headers,
         )
 
