@@ -950,12 +950,18 @@ def adapt_legacy_negative_boundary_cases_to_report(
                 f"ARCH-G2: evidence_digest adulterado em negative_boundary_cases[{idx}].",
                 reason=REASON_ARCH_G2_DIGEST_MISMATCH,
             )
+        if obs > exp_upper:
+            raise ArchExpressivityBenchError(
+                f"ARCH-G2: observed_accuracy={obs} excede expected_upper_bound={exp_upper} "
+                f"em negative_boundary_cases[{idx}]; fronteira negativa contraditória.",
+                reason=REASON_ARCH_G2_INVALID_REPORT,
+            )
         adapted.append(
             NegativeBoundaryCase(
                 problem_class=f"{clean_family}:{clean_id}",
                 theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
                 observed_accuracy=obs,
-                max_expected_accuracy=max(obs, exp_upper),
+                max_expected_accuracy=exp_upper,
                 confirmed_failure=True,
             )
         )

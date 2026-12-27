@@ -8765,6 +8765,142 @@ def test_arch_g2_single_canonical_source_of_truth_and_f2_deprecation_adapter():
     assert exc_empty.value.reason == REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY
 
 
+def test_adapt_f2_verdict_rejects_legacy_negative_case_exceeding_upper_bound() -> None:
+    """Teste consumidor obrigatório (ARCH-G2): adapt_f2_battery_verdict_to_arch_g2 e PretrainingPromotionGate rejeitam caso legado com observed_accuracy > expected_upper_bound."""
+    from arkhe_runtime.arch_expressivity_bench import (
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0,
+        REASON_ARCH_G2_INVALID_REPORT,
+        ArchExpressivityBenchError,
+        NegativeBoundaryBenchmarkReport,
+        adapt_f2_battery_verdict_to_arch_g2,
+    )
+    from arkhe_runtime.arch_expressivity_bench import (
+        NegativeBoundaryCase as CanonicalNegativeBoundaryCase,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    contradictory_legacy_case = build_negative_boundary_case(
+        case_id="neg-boundary-contradictory-v1",
+        task_family="s5_permutation_composition",
+        failure_mode="Caso legado contraditório: acurácia observada excede o limite superior",
+        observed_accuracy=0.99,
+        expected_upper_bound=0.10,
+    )
+    f2_contradictory = replace(
+        fx["f2_verdict"],
+        negative_boundary_cases=(contradictory_legacy_case,),
+    )
+
+    # 1. Adaptador F2 deve falhar fechado sem inflar max_expected_accuracy para observed_accuracy
+    with pytest.raises(ArchExpressivityBenchError) as exc_contradiction:
+        adapt_f2_battery_verdict_to_arch_g2(f2_contradictory, emit_warning=False)
+    assert exc_contradiction.value.reason == REASON_ARCH_G2_INVALID_REPORT
+
+    # 2. Consumidor PretrainingPromotionGate.evaluate() também rejeita relatório com obs > max_expected_accuracy
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g2-contradiction",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g2-contradiction-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-arch-g2-contradiction",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.40,
+        confidence_interval=(1.32, 1.48),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    valid_boundary_case = build_negative_boundary_case(
+        case_id="neg-boundary-valid-equal-v1",
+        task_family="s5_permutation_composition",
+        failure_mode="Fronteira negativa válida no teto esperado",
+        observed_accuracy=0.10,
+        expected_upper_bound=0.10,
+    )
+    f2_valid = replace(
+        fx["f2_verdict"],
+        negative_boundary_cases=(valid_boundary_case,),
+    )
+    canonical_valid = adapt_f2_battery_verdict_to_arch_g2(f2_valid, emit_warning=False)
+    assert canonical_valid.negative_boundary_report is not None
+    assert canonical_valid.negative_boundary_report.cases[0].max_expected_accuracy == 0.10
+
+    contradictory_case = CanonicalNegativeBoundaryCase(
+        problem_class="s5_permutation_composition:neg-boundary-contradictory-v1",
+        theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+        observed_accuracy=0.99,
+        max_expected_accuracy=0.10,
+        confirmed_failure=True,
+    )
+    draft_contradictory_report = NegativeBoundaryBenchmarkReport(
+        cases=(contradictory_case,),
+        report_digest="0" * 64,
+    )
+    contradictory_report = NegativeBoundaryBenchmarkReport(
+        cases=(contradictory_case,),
+        report_digest=draft_contradictory_report.compute_digest(),
+    )
+
+    bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=f2_valid.measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class=EXPRESSIVITY_CLASS_TC0,
+        permutation_composition_status=canonical_valid.permutation_composition_status,
+        permutation_composition_digest=canonical_valid.permutation_composition_digest,
+        negative_boundary_digest=contradictory_report.report_digest,
+        generalization_hypothesis_digest=_hex64("a"),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=_hex64("e"),
+        versioned_data_card_digest=_hex64("f"),
+        global_agi_validated=False,
+    )
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    decision = gate.evaluate(
+        bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=f2_valid,
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=canonical_valid.permutation_composition_report,
+        negative_boundary_report=contradictory_report,
+        now=NOW,
+    )
+    assert decision.eligible is False
+    assert REASON_ARCH_G2_INVALID_REPORT in decision.reasons
+
+
 def test_finetuning_promotion_gate_enforces_gen_and_gpai_data_gates_fail_closed() -> None:
     """Teste consumidor obrigatório: evaluate_finetuning()/assert_finetuning_eligible() exigem GEN-G1..G3 e DATA-G1..G3 fail-closed."""
     from arkhe_runtime.experiment_contract import (
