@@ -17,11 +17,18 @@ Valida:
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 from dataclasses import replace
+from typing import Any
 
 import pytest
-from arkhe_runtime import aaca_db_arch_engine, aaca_db_recovery_verifier
+from arkhe_runtime import (
+    aaca_db_arch_adversarial_runner,
+    aaca_db_arch_engine,
+    aaca_db_recovery_verifier,
+)
 from arkhe_runtime.aaca_db_arch_adversarial_contracts import (
     DB_ARCH_ADVERSARIAL_DOMAIN,
     DB_ARCH_ADVERSARIAL_REPORT_JSON_SCHEMA,
@@ -34,6 +41,7 @@ from arkhe_runtime.aaca_db_arch_adversarial_contracts import (
     REQUIRED_THREAT_MODEL_DB_IDS,
     DbArchAdversarialContractError,
     DbArchAdversarialReport,
+    DbArchEngineProtocol,
     DbProtocolExecutionResult,
     DbProtocolId,
     DbProtocolRunner,
@@ -500,6 +508,151 @@ def test_harness_binds_real_aaca_db_arch_engine_and_delegates_db_t30_to_v6(
     with pytest.raises(DbArchAdversarialContractError) as bad_binding_exc:
         resolve_db_arch_engine()
     assert bad_binding_exc.value.reason_code == "invalid_real_db_arch_engine_binding"
+
+
+def _inspect_probe_engine_ast_binding(
+    func_def: ast.FunctionDef,
+    protocol_methods: set[str],
+) -> tuple[bool, str]:
+    """Valida via AST que o probe recebe `engine` (nunca `_engine`) e invoca `engine.<método>()`."""
+    args = func_def.args.args
+    if len(args) < 2:
+        return False, "missing_engine_parameter"
+    engine_param = args[1].arg
+    if engine_param != "engine":
+        return False, f"ignored_engine_parameter:{engine_param}"
+
+    invoked_methods: set[str] = set()
+    for node in ast.walk(func_def):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "engine"
+            and node.func.attr in protocol_methods
+        ):
+            invoked_methods.add(node.func.attr)
+
+    if not invoked_methods:
+        return False, "no_engine_protocol_method_call_in_ast"
+    return True, "ok"
+
+
+def test_every_db_t_probe_invokes_real_engine_or_v6_verifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guarda consumidora AST + spy em runtime: falha fechado se qualquer probe ignorar `engine`."""
+    protocol_methods = {
+        name
+        for name, member in DbArchEngineProtocol.__dict__.items()
+        if not name.startswith("_")
+        and callable(member)
+        and name not in {"reset_for_seed", "binding_mode"}
+    }
+    assert len(protocol_methods) >= 20
+
+    # 1. Inspeção AST sobre aaca_db_arch_adversarial_runner.py
+    runner_source = inspect.getsource(aaca_db_arch_adversarial_runner)
+    runner_tree = ast.parse(runner_source)
+    func_defs_by_name = {
+        node.name: node for node in runner_tree.body if isinstance(node, ast.FunctionDef)
+    }
+
+    ast_engine_bound: set[DbProtocolId] = set()
+    ast_v6_bound: set[DbProtocolId] = set()
+    for pid in REQUIRED_DB_PROTOCOL_IDS:
+        probe_fn = aaca_db_arch_adversarial_runner._DEFAULT_PROBE_MAP[pid]
+        func_def = func_defs_by_name.get(probe_fn.__name__)
+        assert func_def is not None, f"Definição AST ausente para {pid.value} ({probe_fn.__name__})"
+
+        if pid == DbProtocolId.DB_T30:
+            called_attrs = {
+                node.func.attr
+                for node in ast.walk(func_def)
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            }
+            assert "verify_recovery_determinism_db_t30" in called_attrs
+            assert "audit_recovery_determinism_report_v6" in called_attrs
+            ast_v6_bound.add(pid)
+        else:
+            ok, reason = _inspect_probe_engine_ast_binding(func_def, protocol_methods)
+            assert ok, f"Probe {pid.value} ({probe_fn.__name__}) violou acoplamento AST: {reason}"
+            ast_engine_bound.add(pid)
+
+    assert len(ast_engine_bound) == 31
+    assert ast_v6_bound == {DbProtocolId.DB_T30}
+
+    # 2. Spy de chamadas em runtime sobre create_adversarial_engine() e IndependentV6RecoveryVerifier
+    real_engine = create_adversarial_engine()
+    assert isinstance(real_engine, AacaDbArchEngine)
+
+    active_protocol: list[DbProtocolId | None] = [None]
+    calls_by_protocol: dict[DbProtocolId, list[str]] = {pid: [] for pid in REQUIRED_DB_PROTOCOL_IDS}
+
+    for method_name in sorted(protocol_methods):
+        original_method = getattr(real_engine, method_name)
+
+        def _make_spy(m_name: str, orig: Any) -> Any:
+            def _spied(*args: Any, **kwargs: Any) -> Any:
+                pid_now = active_protocol[0]
+                if pid_now is not None:
+                    calls_by_protocol[pid_now].append(m_name)
+                return orig(*args, **kwargs)
+
+            return _spied
+
+        monkeypatch.setattr(real_engine, method_name, _make_spy(method_name, original_method))
+
+    db_t30_calls = 0
+    v6_verify_calls = 0
+    original_db_t30 = aaca_db_recovery_verifier.verify_recovery_determinism_db_t30
+    original_v6_verify = IndependentV6RecoveryVerifier.verify
+
+    def _spied_db_t30(*args: Any, **kwargs: Any) -> Any:
+        nonlocal db_t30_calls
+        if active_protocol[0] == DbProtocolId.DB_T30:
+            db_t30_calls += 1
+        return original_db_t30(*args, **kwargs)
+
+    def _spied_v6(self: IndependentV6RecoveryVerifier, *args: Any, **kwargs: Any) -> Any:
+        nonlocal v6_verify_calls
+        if active_protocol[0] == DbProtocolId.DB_T30:
+            v6_verify_calls += 1
+        return original_v6_verify(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        aaca_db_recovery_verifier, "verify_recovery_determinism_db_t30", _spied_db_t30
+    )
+    monkeypatch.setattr(IndependentV6RecoveryVerifier, "verify", _spied_v6)
+
+    runners = build_default_db_protocol_runners(engine=real_engine)
+    runtime_engine_bound: set[DbProtocolId] = set()
+    for pid in REQUIRED_DB_PROTOCOL_IDS:
+        active_protocol[0] = pid
+        result = runners[pid].run(20261226)
+        active_protocol[0] = None
+        assert result.verdict == DbProtocolVerdict.PASS, (
+            f"Protocolo {pid.value} falhou contra motor real: {result.failure_mode}"
+        )
+        if pid != DbProtocolId.DB_T30:
+            assert len(calls_by_protocol[pid]) >= 1, (
+                f"Probe {pid.value} não invocou nenhum método real de AacaDbArchEngine em runtime!"
+            )
+            runtime_engine_bound.add(pid)
+
+    assert len(runtime_engine_bound) == 31
+    assert db_t30_calls == 1
+    assert v6_verify_calls >= 1
+
+    # 3. Verificação negativa: probe inline com `_engine` falha imediatamente na guarda AST
+    fake_probe_tree = ast.parse(
+        "def _fake_inline_probe(seed: int, _engine: object):\n    return True, True, {'seed': seed}\n"
+    )
+    fake_fn = fake_probe_tree.body[0]
+    assert isinstance(fake_fn, ast.FunctionDef)
+    ok_fake, reason_fake = _inspect_probe_engine_ast_binding(fake_fn, protocol_methods)
+    assert ok_fake is False
+    assert reason_fake == "ignored_engine_parameter:_engine"
 
 
 def test_core_engine_probes_call_real_aaca_db_arch_engine(

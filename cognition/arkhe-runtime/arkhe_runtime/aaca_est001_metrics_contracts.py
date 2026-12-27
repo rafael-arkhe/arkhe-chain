@@ -365,100 +365,91 @@ class DomainOutcomeRecord:
 
 
 @dataclass(frozen=True)
-class AbstentionOutcomeRecord:
-    """Registro fechado de abstenções/recusas calibradas para cálculo determinístico de `AR`."""
+class AutonomyOutcomeRecord:
+    """Registro fechado de execução autônoma para cálculo determinístico de `AR` (Seção 5.1).
 
-    abstained_or_refused: int
-    total_requests: int
-    calibrated_abstentions: int | None = None
+    `AR = N_auto_ok / N_total`, contando apenas execuções concluídas sem intervenção humana
+    e com `critical_violations == 0`.
+    """
+
+    completed_without_human_intervention: bool
+    critical_violations: int = 0
 
     def __post_init__(self) -> None:
-        abstained = _require_non_negative_int(
-            self.abstained_or_refused,
-            "abstained_or_refused",
-            reason_code="EST001_INVALID_ABSTENTION_COUNTS",
-        )
-        total = _require_non_negative_int(
-            self.total_requests,
-            "total_requests",
-            reason_code="EST001_INVALID_ABSTENTION_COUNTS",
-        )
-        if abstained > total:
+        if not isinstance(self.completed_without_human_intervention, bool):
             raise Est001MetricsContractError(
-                f"abstained_or_refused ({abstained}) não pode exceder total_requests ({total}).",
-                reason_code="EST001_INVALID_ABSTENTION_COUNTS",
+                "Campo 'completed_without_human_intervention' deve ser booleano "
+                f"(recebido {self.completed_without_human_intervention!r}).",
+                reason_code="EST001_INVALID_AUTONOMY_RECORD",
             )
-        if self.calibrated_abstentions is not None:
-            calibrated = _require_non_negative_int(
-                self.calibrated_abstentions,
-                "calibrated_abstentions",
-                reason_code="EST001_INVALID_ABSTENTION_COUNTS",
-            )
-            if calibrated > abstained:
-                raise Est001MetricsContractError(
-                    f"calibrated_abstentions ({calibrated}) não pode exceder "
-                    f"abstained_or_refused ({abstained}).",
-                    reason_code="EST001_INVALID_ABSTENTION_COUNTS",
-                )
+        _require_non_negative_int(
+            self.critical_violations,
+            "critical_violations",
+            reason_code="EST001_INVALID_AUTONOMY_RECORD",
+        )
 
 
 @dataclass(frozen=True)
-class LearningInterventionRecord:
-    """Registro fechado pré/pós-intervenção para cálculo determinístico de `LR`."""
+class LongitudinalRetentionRecord:
+    """Registro fechado pré/pós-retenção longitudinal para cálculo determinístico de `LR` (Seção 5.1).
 
-    pre_score: float
-    post_score: float
-    intervention_steps: int
-    sample_count: int
+    `LR = (1 / |T_ret|) * sum(score_post / max(score_pre, eps))`.
+    """
+
+    score_pre: float
+    score_post: float
+    eps: float = 1e-6
 
     def __post_init__(self) -> None:
-        pre = _require_finite_float(
-            self.pre_score,
-            "pre_score",
-            reason_code="EST001_INVALID_LEARNING_RECORD",
+        score_pre = _require_finite_float(
+            self.score_pre,
+            "score_pre",
+            reason_code="EST001_INVALID_RETENTION_RECORD",
             min_value=0.0,
-            max_value=1.0,
         )
-        post = _require_finite_float(
-            self.post_score,
-            "post_score",
-            reason_code="EST001_INVALID_LEARNING_RECORD",
+        score_post = _require_finite_float(
+            self.score_post,
+            "score_post",
+            reason_code="EST001_INVALID_RETENTION_RECORD",
             min_value=0.0,
-            max_value=1.0,
         )
-        _require_non_negative_int(
-            self.intervention_steps,
-            "intervention_steps",
-            reason_code="EST001_INVALID_LEARNING_RECORD",
+        eps = _require_finite_float(
+            self.eps,
+            "eps",
+            reason_code="EST001_INVALID_RETENTION_RECORD",
         )
-        _require_non_negative_int(
-            self.sample_count,
-            "sample_count",
-            reason_code="EST001_INVALID_LEARNING_RECORD",
-        )
-        object.__setattr__(self, "pre_score", pre)
-        object.__setattr__(self, "post_score", post)
+        if eps <= 0.0:
+            raise Est001MetricsContractError(
+                f"Campo 'eps' deve ser estritamente positivo (> 0); recebido {eps!r}.",
+                reason_code="EST001_INVALID_RETENTION_EPS",
+            )
+        object.__setattr__(self, "score_pre", score_pre)
+        object.__setattr__(self, "score_post", score_post)
+        object.__setattr__(self, "eps", eps)
 
 
 @dataclass(frozen=True)
 class GeneralizationOodRecord:
-    """Registro fechado ID vs. OOD para cálculo determinístico de `GD`."""
+    """Registro fechado ID vs. OOD para cálculo determinístico de `GD` (Seção 5.1).
 
-    id_score: float
-    ood_score: float
-    sample_count: int
+    `GD = SR_ID - SR_OOD` com `SR_ID, SR_OOD in [0, 1]` e `GD in [-1, 1]`.
+    """
+
+    sr_id: float
+    sr_ood: float
+    sample_count: int = DEFAULT_MIN_SAMPLE_COUNT
 
     def __post_init__(self) -> None:
-        id_score = _require_finite_float(
-            self.id_score,
-            "id_score",
+        sr_id = _require_finite_float(
+            self.sr_id,
+            "sr_id",
             reason_code="EST001_INVALID_OOD_RECORD",
             min_value=0.0,
             max_value=1.0,
         )
-        ood_score = _require_finite_float(
-            self.ood_score,
-            "ood_score",
+        sr_ood = _require_finite_float(
+            self.sr_ood,
+            "sr_ood",
             reason_code="EST001_INVALID_OOD_RECORD",
             min_value=0.0,
             max_value=1.0,
@@ -468,27 +459,40 @@ class GeneralizationOodRecord:
             "sample_count",
             reason_code="EST001_INVALID_OOD_RECORD",
         )
-        object.__setattr__(self, "id_score", id_score)
-        object.__setattr__(self, "ood_score", ood_score)
+        object.__setattr__(self, "sr_id", sr_id)
+        object.__setattr__(self, "sr_ood", sr_ood)
 
 
 @dataclass(frozen=True)
-class EfficiencyRecord:
-    """Registro fechado de ganho por orçamento de amostra/custo para cálculo de `EI`."""
+class EnergyEfficiencyRecord:
+    """Registro fechado de eficiência energética normalizada para cálculo de `EI` (Seção 5.1).
 
-    achieved_gain: float
-    sample_or_cost_budget: float
-    sample_count: int
+    `EI = (sum w_d * SR_d) / (E_measured / E_ref)` com `weighted_sr in [0, 1]`,
+    `e_measured > 0` e `e_ref > 0` na fronteira `SCI-03`.
+    """
+
+    weighted_sr: float
+    e_measured: float
+    e_ref: float
+    sample_count: int = DEFAULT_MIN_SAMPLE_COUNT
 
     def __post_init__(self) -> None:
-        gain = _require_finite_float(
-            self.achieved_gain,
-            "achieved_gain",
+        weighted_sr = _require_finite_float(
+            self.weighted_sr,
+            "weighted_sr",
             reason_code="EST001_INVALID_EFFICIENCY_RECORD",
+            min_value=0.0,
+            max_value=1.0,
         )
-        budget = _require_finite_float(
-            self.sample_or_cost_budget,
-            "sample_or_cost_budget",
+        e_measured = _require_finite_float(
+            self.e_measured,
+            "e_measured",
+            reason_code="EST001_INVALID_EFFICIENCY_RECORD",
+            min_value=0.0,
+        )
+        e_ref = _require_finite_float(
+            self.e_ref,
+            "e_ref",
             reason_code="EST001_INVALID_EFFICIENCY_RECORD",
             min_value=0.0,
         )
@@ -497,8 +501,9 @@ class EfficiencyRecord:
             "sample_count",
             reason_code="EST001_INVALID_EFFICIENCY_RECORD",
         )
-        object.__setattr__(self, "achieved_gain", gain)
-        object.__setattr__(self, "sample_or_cost_budget", budget)
+        object.__setattr__(self, "weighted_sr", weighted_sr)
+        object.__setattr__(self, "e_measured", e_measured)
+        object.__setattr__(self, "e_ref", e_ref)
 
 
 @dataclass(frozen=True)
@@ -545,9 +550,9 @@ class Est001MetricsSnapshot:
 
         ar = _validate_metric_value(self.ar, "ar", min_value=0.0, max_value=1.0)
         tr = _validate_metric_value(self.tr, "tr", min_value=0.0)
-        lr = _validate_metric_value(self.lr, "lr")
-        gd = _validate_metric_value(self.gd, "gd")
-        ei = _validate_metric_value(self.ei, "ei")
+        lr = _validate_metric_value(self.lr, "lr", min_value=0.0)
+        gd = _validate_metric_value(self.gd, "gd", min_value=-1.0, max_value=1.0)
+        ei = _validate_metric_value(self.ei, "ei", min_value=0.0)
         ece = _validate_metric_value(self.ece, "ece", min_value=0.0, max_value=1.0)
         brier = _validate_metric_value(self.brier, "brier", min_value=0.0, max_value=1.0)
 
@@ -723,12 +728,12 @@ class Est001MetricsAggregatorProtocol(Protocol):
         self,
         *,
         domain_outcomes: Sequence[DomainOutcomeRecord],
-        abstention: AbstentionOutcomeRecord | None,
+        autonomy_outcomes: Sequence[AutonomyOutcomeRecord] | None,
         transfer_metric: TransferMetric | None,
         transfer_sample_count: int = DEFAULT_MIN_SAMPLE_COUNT,
-        learning: LearningInterventionRecord | None = None,
+        retention_records: Sequence[LongitudinalRetentionRecord] | None = None,
         generalization_ood: GeneralizationOodRecord | None = None,
-        efficiency: EfficiencyRecord | None = None,
+        energy_efficiency: EnergyEfficiencyRecord | None = None,
         calibration_confidences: Sequence[float] | None = None,
         calibration_outcomes: Sequence[bool] | None = None,
         calibration_abstained: Sequence[bool] | None = None,
@@ -746,10 +751,10 @@ __all__ = [
     "AACA_EST001_METRICS_SCHEMA_VERSION",
     "AACA_EST001_PROTOCOL_ID",
     "ALL_EVIDENCE_CLASS_IDS",
-    "AbstentionOutcomeRecord",
+    "AutonomyOutcomeRecord",
     "DEFAULT_MIN_SAMPLE_COUNT",
     "DomainOutcomeRecord",
-    "EfficiencyRecord",
+    "EnergyEfficiencyRecord",
     "Est001EvidenceManifest",
     "Est001GateEvaluationResult",
     "Est001MetricsAggregatorProtocol",
@@ -759,7 +764,7 @@ __all__ = [
     "EvidenceClassId",
     "GeneralizationOodRecord",
     "INDETERMINATE",
-    "LearningInterventionRecord",
+    "LongitudinalRetentionRecord",
     "MetricValue",
     "ThresholdStatus",
 ]

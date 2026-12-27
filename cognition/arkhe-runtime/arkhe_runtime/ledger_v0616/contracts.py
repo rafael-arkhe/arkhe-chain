@@ -8,16 +8,24 @@ concreta conforme o guardrail de interface em commit anterior.
 
 from __future__ import annotations
 
+import os
+import re
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
 
 # ---------------------------------------------------------------------------
-# Constantes de política, escopo e schemas canônicos (v0.6.16)
+# Constantes de política, escopo e schemas canônicos (v0.6.16 / v0.6.17)
 # ---------------------------------------------------------------------------
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 POLICY_VERSION = "ocrh-policy-v0.6.16"
 AUTHORITY_SCOPE = "ED25519_PER_PRINCIPAL_LOCAL_TRUST_STORE_NOT_EXTERNAL_PKI_OR_HSM"
 ANCHOR_DEPLOYMENT_SCOPE = "LOCAL_SIGNED_ANCHOR_FILE_NOT_REMOTE_IMMUTABLE_SERVICE"
+ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY = "LOCAL_DEV_ONLY_NO_EXTERNAL_WITNESS"
+NCA_001_CONTROLLED_PROFILE = "NCA_001_CONTROLLED"
 
 EVENT_SIGN_DOMAIN = "AACA-LEDGER-EVENT-v0.6.16"
 ANCHOR_SIGN_DOMAIN = "AACA-ANCHOR-REGISTRY-v0.6.16"
@@ -66,6 +74,155 @@ ANCHOR_STATUSES = frozenset(
 )
 BRANCH_B_RESUMABLE_APPROVAL_PHASES = frozenset({"JOURNAL_RECORDED", "APPROVAL_PUBLISHED"})
 
+# ---------------------------------------------------------------------------
+# Matriz fechada de pré-condições de recuperação (P0-01) e pós-condições
+# do ramo APPROVED em resume_from_recovery() (P0-04)
+# ---------------------------------------------------------------------------
+
+QUARANTINE_ALLOWED_SOURCE_STATUSES = frozenset(
+    {
+        "REGISTERED_CLEAN",
+        "CLEAN_VERIFIED",
+        "APPROVED",
+    }
+)
+QUARANTINE_BLOCKED_SOURCE_STATUSES = frozenset(
+    {
+        "RESERVED",
+        "PENDING",
+        "QUARANTINED_SUPERSEDED",
+    }
+)
+
+# Códigos de falha fail-closed (P0-01 / P0-04)
+SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR = "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR"
+APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH"
+
+
+@dataclass(frozen=True)
+class SourceRecoveryPreconditionResult:
+    """Resultado imutável da validação fail-closed de pré-condições de origem (P0-01).
+
+    Matriz fechada de pré-condições de `quarantine_and_recover_segment()` (P0-01),
+    validada integralmente ANTES da criação de `.recovery_op.json` ou da cópia de quarentena:
+      1. Status de origem no anchor:
+         - Permitidos para nova operação: `REGISTERED_CLEAN`, `CLEAN_VERIFIED`, `APPROVED`.
+         - Bloqueados explicitamente: `RESERVED`, `PENDING`, `QUARANTINED_SUPERSEDED`
+           (exceto retomada idempotente de crash com `.recovery_op.json` existente em
+           `phase == "ANCHOR_COMMITTED"` e entrada recuperada vinculada ao mesmo `recovery_op_id`).
+      2. Compromisso de conteúdo contra `src_entry["current_file_sha256"]`,
+         `src_entry["current_head_digest"]` e `src_entry["current_event_count"]`:
+         - Se `actual_file_sha256 == current_file_sha256`: exige replay completo sem erro de cauda
+           (`tail_integrity_failed is False`), `valid_prefix_event_count == current_event_count`
+           e `valid_prefix_head_digest == current_head_digest` (`recovery_mode="CLEAN_VERIFIED"`).
+         - Se `actual_file_sha256 != current_file_sha256`: exige falha de integridade de cauda
+           (`tail_integrity_failed is True`) com prefixo válido recuperável preservando
+           integralmente os `current_event_count` eventos já ancorados (contagem >= ancorada,
+           bytes de prefixo ancorado com SHA-256 == `current_file_sha256` e digest do evento
+           `current_event_count` igual a `current_head_digest`). Qualquer substituição total,
+           mutação não ancorada sem cauda corrompida ou truncamento abaixo do compromisso ancorado
+           falha de forma fechada com `IntegrityError(SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR)`.
+
+    Pós-condições do ramo `APPROVED` em `resume_from_recovery()` (P0-04), exigidas ANTES de
+    qualquer remoção de `.pending_recovery` ou `.approval_op.json` e do retorno
+    `IDEMPOTENT_RESUME_COMPLETED`:
+      - Replay completo de `self.persist_path` contra o trust store.
+      - Derivação do prefixo de snapshot: `actual_event_count >= snapshot_event_count`,
+        `sha256(prefix[:snapshot_event_count]) == mf["recovered_sha256"] == anchor["snapshot_recovered_sha256"]`
+        e `head_at_snapshot == anchor["snapshot_head_digest"] == mf["last_valid_event_digest"]`.
+      - Compromisso corrente integral do anchor:
+        `actual_file_sha256 == anchor["current_file_sha256"]`,
+        `actual_head == anchor["current_head_digest"]` e
+        `actual_event_count == anchor["current_event_count"]`.
+      - Qualquer divergência levanta `IntegrityError(APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH)`
+        preservando os sidecars em disco intactos.
+    """
+
+    source_status: str
+    actual_file_sha256: str
+    anchored_file_sha256: str
+    anchored_head_digest: str
+    anchored_event_count: int
+    valid_prefix_event_count: int
+    valid_prefix_head_digest: str
+    tail_integrity_failed: bool
+    recovery_mode: Literal["CLEAN_VERIFIED", "CORRUPT_TAIL_PREFIX_PRESERVED"]
+    resumed_after_anchor_commit: bool = False
+
+
+TX_INTENT_KEYS = frozenset(
+    {
+        "schema",
+        "prev_head_digest",
+        "prev_event_count",
+        "prev_file_sha256",
+        "new_head_digest",
+        "new_event_count",
+        "new_file_sha256",
+        "signed_event",
+    }
+)
+
+RECOVERY_OP_KEYS = frozenset(
+    {
+        "schema",
+        "recovery_op_id",
+        "source_ledger_id",
+        "recovered_ledger_id",
+        "original_path",
+        "original_sha256",
+        "quarantine_path",
+        "recovered_path",
+        "original_retention_policy",
+        "phase",
+    }
+)
+
+RECOVERY_OP_PHASE_ORDER: tuple[str, ...] = (
+    "STARTED",
+    "QUARANTINE_PUBLISHED",
+    "RECOVERED_PUBLISHED",
+    "MANIFEST_PUBLISHED",
+    "PENDING_PUBLISHED",
+    "ANCHOR_COMMITTED",
+)
+
+RECOVERY_OP_PHASES = frozenset(RECOVERY_OP_PHASE_ORDER)
+
+APPROVAL_OP_KEYS = frozenset(
+    {
+        "schema",
+        "manifest_sha256",
+        "approval_digest",
+        "phase",
+    }
+)
+
+APPROVAL_OP_PHASES = frozenset(
+    {
+        "JOURNAL_RECORDED",
+        "APPROVAL_PUBLISHED",
+        "ANCHOR_APPROVED",
+    }
+)
+
+QUARANTINED_SUPERSEDED_RECOVERY_FIELDS: tuple[str, ...] = (
+    "recovery_op_id",
+    "manifest_sha256",
+    "snapshot_recovered_sha256",
+    "snapshot_head_digest",
+    "snapshot_event_count",
+    "expected_original_path",
+    "expected_quarantine_path",
+)
+
+QUARANTINED_SUPERSEDED_VARIANTS = frozenset(
+    {
+        "REGISTERED_CLEAN_ORIGIN",
+        "RECOVERED_ORIGIN",
+    }
+)
+
 FAULT_RECOVERY_OUTCOMES: frozenset[str] = frozenset({"CONSISTENT", "FAIL_CLOSED"})
 NCA001_GATE_IDS: frozenset[str] = frozenset({"G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8"})
 NCA001_GATE_VERDICTS: frozenset[str] = frozenset({"PASS", "FAIL"})
@@ -74,7 +231,6 @@ NCA001_DEFAULT_EPISTEMIC_BOUNDARY = (
     "LEDGER_V0617_PHASE1_ADVERSARIAL_ONLY | NCA001_DRAFT_NOT_PREREGISTERED | "
     "G7_FAIL_PENDING_NCA001_INTEGRATION | AGI_NOT_DEMONSTRATED"
 )
-
 EVENT_COMMON_KEYS: frozenset[str] = frozenset(
     {
         "event_id",
@@ -148,6 +304,154 @@ class FaultInjectedError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
+# Validadores de schema fechado para journals e variantes QUARANTINED_SUPERSEDED (v0.6.17)
+# ---------------------------------------------------------------------------
+
+
+def _is_nonneg_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_pos_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _is_hex64(val: object) -> bool:
+    return isinstance(val, str) and bool(_HEX64_RE.match(val))
+
+
+def _is_safe_id(val: object) -> bool:
+    return isinstance(val, str) and bool(_SAFE_ID_RE.match(val))
+
+
+def _is_abs_path_str(val: object) -> bool:
+    return isinstance(val, str) and bool(val) and "\x00" not in val and os.path.isabs(val)
+
+
+def _check_head_vs_count(head: object, count: object, label: str, prefix: str) -> None:
+    if not _is_nonneg_int(count):
+        raise IntegrityError(f"{prefix}: INVALID_COUNT_INT ({label})")
+    if count == 0:
+        if head != "GENESIS":
+            raise IntegrityError(f"{prefix}: ZERO_COUNT_REQUIRES_GENESIS ({label})")
+    elif not _is_hex64(head):
+        raise IntegrityError(f"{prefix}: NONZERO_COUNT_REQUIRES_HEX64_HEAD ({label})")
+
+
+def validate_tx_intent_v0617(intent: object) -> dict[str, Any]:
+    """P1-02: Valida `.tx_intent.json` em schema fechado com tipos, contagens e hex64."""
+    prefix = "TX_INTENT_CORRUPT_FAIL_CLOSED (CORRUPT_TX_INTENT_JOURNAL)"
+    if not isinstance(intent, dict) or set(intent.keys()) != TX_INTENT_KEYS:
+        raise IntegrityError(f"{prefix}: INVALID_TX_INTENT_KEYS")
+    if intent["schema"] != TX_INTENT_SCHEMA:
+        raise IntegrityError(f"{prefix}: INVALID_TX_INTENT_SCHEMA")
+
+    prev_cnt = intent["prev_event_count"]
+    new_cnt = intent["new_event_count"]
+    _check_head_vs_count(intent["prev_head_digest"], prev_cnt, "tx_intent.prev", prefix)
+    if not _is_pos_int(new_cnt) or new_cnt != prev_cnt + 1:
+        raise IntegrityError(f"{prefix}: INVALID_EVENT_COUNT_TRANSITION")
+    if not _is_hex64(intent["new_head_digest"]):
+        raise IntegrityError(f"{prefix}: INVALID_NEW_HEAD_DIGEST")
+    if not _is_hex64(intent["prev_file_sha256"]) or not _is_hex64(intent["new_file_sha256"]):
+        raise IntegrityError(f"{prefix}: INVALID_FILE_SHA256")
+
+    ev = intent["signed_event"]
+    if not isinstance(ev, dict):
+        raise IntegrityError(f"{prefix}: SIGNED_EVENT_MUST_BE_DICT")
+    if ev.get("event_digest") != intent["new_head_digest"]:
+        raise IntegrityError(f"{prefix}: SIGNED_EVENT_DIGEST_MISMATCH")
+    if ev.get("previous_event_digest") != intent["prev_head_digest"]:
+        raise IntegrityError(f"{prefix}: SIGNED_EVENT_PREV_HEAD_MISMATCH")
+    return intent
+
+
+def validate_recovery_op_v0617(jdoc: object) -> dict[str, Any]:
+    """P1-03: Valida `.recovery_op.json` em schema fechado, identificadores, paths e fase."""
+    if not isinstance(jdoc, dict) or set(jdoc.keys()) != RECOVERY_OP_KEYS:
+        raise IntegrityError("RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_RECOVERY_OP_KEYS")
+    if jdoc["schema"] != RECOVERY_OP_SCHEMA:
+        raise IntegrityError("RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_RECOVERY_OP_SCHEMA")
+    for id_field in ("recovery_op_id", "source_ledger_id", "recovered_ledger_id"):
+        if not _is_safe_id(jdoc[id_field]):
+            raise IntegrityError(f"RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_{id_field.upper()}")
+    if not _is_hex64(jdoc["original_sha256"]):
+        raise IntegrityError("RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_ORIGINAL_SHA256")
+    for path_field in ("original_path", "quarantine_path", "recovered_path"):
+        if not _is_abs_path_str(jdoc[path_field]):
+            raise IntegrityError(f"RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_{path_field.upper()}")
+    if jdoc["original_retention_policy"] not in RETENTION_ENUM:
+        raise IntegrityError("RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_RETENTION_POLICY")
+    if jdoc["phase"] not in RECOVERY_OP_PHASES:
+        raise IntegrityError(f"RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_PHASE ({jdoc['phase']!r})")
+    return jdoc
+
+
+def validate_approval_op_v0617(jdoc: object) -> dict[str, Any]:
+    """P1-07: Valida `.approval_op.json` em schema fechado, digests hex64 e fase."""
+    if not isinstance(jdoc, dict) or set(jdoc.keys()) != APPROVAL_OP_KEYS:
+        raise IntegrityError("P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED (INVALID_APPROVAL_OP_KEYS)")
+    if jdoc["schema"] != APPROVAL_OP_SCHEMA:
+        raise IntegrityError("P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED (INVALID_APPROVAL_OP_SCHEMA)")
+    if not _is_hex64(jdoc["manifest_sha256"]) or not _is_hex64(jdoc["approval_digest"]):
+        raise IntegrityError("P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED (INVALID_HEX64_DIGEST)")
+    if jdoc["phase"] not in APPROVAL_OP_PHASES:
+        raise IntegrityError(
+            f"P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED (INVALID_PHASE: {jdoc['phase']!r})"
+        )
+    return jdoc
+
+
+def classify_quarantined_superseded_variant_v0617(
+    entry: dict[str, Any], ledger_key: str = "<entry>"
+) -> str:
+    """P1-05: Impõe variantes fechadas para `QUARANTINED_SUPERSEDED`.
+
+    Variantes admitidas:
+      1. `REGISTERED_CLEAN_ORIGIN`: todos os 7 campos de recuperação são `None` e
+         `approval_digest` é `None`.
+      2. `RECOVERED_ORIGIN` (derivado de `CLEAN_VERIFIED` ou `APPROVED`): todos os 7 campos
+         de recuperação são não-nulos e estritamente válidos (`current_event_count >=
+         snapshot_event_count`), e `approval_digest` é `None` (`CLEAN_VERIFIED`) ou `hex64`
+         (`APPROVED`).
+
+    Qualquer combinação híbrida falha fechado com `IntegrityError`.
+    """
+    rec_values = [entry[field] for field in QUARANTINED_SUPERSEDED_RECOVERY_FIELDS]
+    all_null = all(v is None for v in rec_values)
+    all_present = all(v is not None for v in rec_values)
+    if not all_null and not all_present:
+        raise IntegrityError(f"P1-05: HYBRID_QUARANTINED_SUPERSEDED_FIELDS ({ledger_key})")
+
+    ap_dig = entry["approval_digest"]
+    if all_null:
+        if ap_dig is not None:
+            raise IntegrityError(
+                f"P1-05: FORBIDDEN_APPROVAL_DIGEST_ON_CLEAN_ORIGIN_QUARANTINED ({ledger_key})"
+            )
+        return "REGISTERED_CLEAN_ORIGIN"
+
+    if not _is_safe_id(entry["recovery_op_id"]):
+        raise IntegrityError(f"P1-05: INVALID_RECOVERY_OP_ID_ON_QUARANTINED ({ledger_key})")
+    if not _is_hex64(entry["manifest_sha256"]) or not _is_hex64(entry["snapshot_recovered_sha256"]):
+        raise IntegrityError(f"P1-05: INVALID_RECOVERY_HASHES_ON_QUARANTINED ({ledger_key})")
+    _check_head_vs_count(
+        entry["snapshot_head_digest"],
+        entry["snapshot_event_count"],
+        f"{ledger_key}.snapshot",
+        "P1-05",
+    )
+    if entry["current_event_count"] < entry["snapshot_event_count"]:
+        raise IntegrityError(f"P1-05: CURRENT_COUNT_BELOW_SNAPSHOT_ON_QUARANTINED ({ledger_key})")
+    for path_key in ("expected_original_path", "expected_quarantine_path"):
+        if not _is_abs_path_str(entry[path_key]):
+            raise IntegrityError(f"P1-05: INVALID_EXPECTED_PATH_ON_QUARANTINED ({path_key})")
+    if ap_dig is not None and not _is_hex64(ap_dig):
+        raise IntegrityError(f"P1-05: INVALID_APPROVAL_DIGEST_ON_QUARANTINED ({ledger_key})")
+    return "RECOVERED_ORIGIN"
+
+
+# ---------------------------------------------------------------------------
 # Protocolos públicos de consumo
 # ---------------------------------------------------------------------------
 
@@ -205,17 +509,49 @@ class AuthorityTrustStoreProtocol(Protocol):
     ) -> None: ...
 
 
+class AntiRollbackPolicy(str, Enum):
+    """Política anti-rollback aplicada ao serviço de registro de âncoras."""
+
+    EXTERNAL_WITNESS_REQUIRED = "EXTERNAL_WITNESS_REQUIRED"
+    LOCAL_DEV_ONLY_RESTRICTED = "LOCAL_DEV_ONLY_RESTRICTED"
+
+
+@runtime_checkable
+class MonotonicEpochWitnessProtocol(Protocol):
+    """Contrato de testemunha monotônica externa anti-rollback para `registry_epoch`."""
+
+    def read_min_epoch(self) -> int: ...
+
+    def advance_epoch(self, new_epoch: int, registry_digest: str) -> None: ...
+
+
 @runtime_checkable
 class AnchorAuthorityServiceProtocol(Protocol):
     """Contrato do serviço de registro de âncoras assinado em Ed25519."""
 
-    allowed_root: str
+    allowed_root: str | None
     trust_store: Any
     lock_timeout_sec: float
+    monotonic_witness: MonotonicEpochWitnessProtocol | None
+    anti_rollback_policy: AntiRollbackPolicy
+    deployment_scope: str
 
     def initialize_empty_registry(self) -> dict[str, Any]: ...
 
     def get_entry(self, ledger_path: str) -> dict[str, Any] | None: ...
+
+    def commit_head_advance(
+        self,
+        ledger_path: str,
+        expected_prev_head: str,
+        expected_prev_count: int,
+        expected_prev_file_sha: str,
+        new_event: dict[str, Any],
+        new_file_sha256: str,
+    ) -> dict[str, Any]:
+        """Avança o head de forma monotônica exigindo verificação independente de `new_event`,
+        recálculo de `event_digest`, assinatura Ed25519 e validação de `new_file_sha256`."""
+        ...
 
 
 @runtime_checkable
@@ -416,15 +752,20 @@ class NCA001GateReport:
 
 __all__ = [
     "ANCHOR_DEPLOYMENT_SCOPE",
+    "ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY",
     "ANCHOR_SCHEMA",
     "ANCHOR_SIGN_DOMAIN",
     "ANCHOR_STATUSES",
+    "APPROVAL_OP_KEYS",
+    "APPROVAL_OP_PHASES",
     "APPROVAL_OP_SCHEMA",
     "APPROVAL_SCHEMA",
     "APPROVAL_SIGN_DOMAIN",
+    "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH",
     "AUTHORITY_SCOPE",
     "AdjudicationError",
     "AnchorAuthorityServiceProtocol",
+    "AntiRollbackPolicy",
     "AuthorityTrustStoreProtocol",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
     "EVENT_ALLOWED_KEYS_BY_KIND",
@@ -436,18 +777,34 @@ __all__ = [
     "IntegrityError",
     "LedgerV0616Protocol",
     "MANIFEST_SCHEMA",
+    "MonotonicEpochWitnessProtocol",
     "NCA001GateReport",
     "NCA001_DEFAULT_EPISTEMIC_BOUNDARY",
     "NCA001_GATE_IDS",
     "NCA001_GATE_REPORT_SCHEMA",
     "NCA001_GATE_VERDICTS",
+    "NCA_001_CONTROLLED_PROFILE",
     "OPERATION_ROLES",
     "POLICY_VERSION",
     "PrincipalSignerProtocol",
+    "QUARANTINE_ALLOWED_SOURCE_STATUSES",
+    "QUARANTINE_BLOCKED_SOURCE_STATUSES",
+    "QUARANTINED_SUPERSEDED_RECOVERY_FIELDS",
+    "QUARANTINED_SUPERSEDED_VARIANTS",
+    "RECOVERY_OP_KEYS",
+    "RECOVERY_OP_PHASES",
+    "RECOVERY_OP_PHASE_ORDER",
     "RECOVERY_OP_SCHEMA",
     "RETENTION_ENUM",
+    "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
     "SerializationContractProtocol",
+    "SourceRecoveryPreconditionResult",
     "StrictJsonLoaderProtocol",
+    "TX_INTENT_KEYS",
     "TX_INTENT_SCHEMA",
     "VALID_ROLES",
+    "classify_quarantined_superseded_variant_v0617",
+    "validate_approval_op_v0617",
+    "validate_recovery_op_v0617",
+    "validate_tx_intent_v0617",
 ]

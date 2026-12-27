@@ -36,6 +36,7 @@ VALID_OUTCOMES = frozenset({"pass", "fail", "inconclusive"})
 EVALUATOR_KEY_FILE_ALLOWED_FIELDS: frozenset[str] = frozenset(
     {"trusted_pubkeys", "revoked_pubkeys", "schema_version"}
 )
+EVALUATOR_KEY_FILE_ALLOWED_KEYS: frozenset[str] = EVALUATOR_KEY_FILE_ALLOWED_FIELDS
 
 REASON_EXACT_DIGEST_MISMATCH = "exact_digest_mismatch"
 REASON_INVALID_EXACT_DIGEST = "invalid_exact_digest"
@@ -619,7 +620,7 @@ class EvaluatorKeyRegistry:
             return
         try:
             raw_text = self._key_file_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+        except (OSError, UnicodeError) as exc:
             raise EvaluationReceiptError(
                 f"Falha ao ler arquivo de chaves do avaliador '{self._key_file_path}': {exc}",
                 reason="invalid_key_file",
@@ -637,8 +638,15 @@ class EvaluatorKeyRegistry:
                 f"{', '.join(unknown_fields)}.",
                 reason="invalid_key_file_schema",
             )
-        revoked = {self._normalize_pubkey(pk) for pk in raw.get("revoked_pubkeys", ())}
-        trusted = {self._normalize_pubkey(pk) for pk in raw.get("trusted_pubkeys", ())} - revoked
+        raw_revoked = raw.get("revoked_pubkeys", [])
+        raw_trusted = raw.get("trusted_pubkeys", [])
+        if not isinstance(raw_revoked, list) or not isinstance(raw_trusted, list):
+            raise EvaluationReceiptError(
+                "Campos 'trusted_pubkeys' e 'revoked_pubkeys' devem ser listas JSON.",
+                reason="invalid_key_file",
+            )
+        revoked = {self._normalize_pubkey(pk) for pk in raw_revoked}
+        trusted = {self._normalize_pubkey(pk) for pk in raw_trusted} - revoked
         self._revoked = revoked
         self._trusted = trusted
 

@@ -502,7 +502,7 @@ fn zkagent_packager_with_mmr_appends_leaf_and_validates_bounds() {
 
 #[test]
 fn zkagent_rejects_invalid_magic_oversized_and_malformed_envelopes() {
-    let (_package, policy, verifier) = build_valid_fixture();
+    let (package, policy, verifier) = build_valid_fixture();
 
     assert_eq!(
         verifier.verify_bytes(b"INVALID_HEADER{}", &policy),
@@ -513,6 +513,32 @@ fn zkagent_rejects_invalid_magic_oversized_and_malformed_envelopes() {
     bad_json.extend_from_slice(b"{not-valid-json");
     assert!(matches!(
         verifier.verify_bytes(&bad_json, &policy),
+        Err(ZkAgentError::MalformedEnvelope { .. })
+    ));
+
+    // Campos desconhecidos aninhados em `afir_mmr.afir_receipt` e
+    // `afir_mmr.mmr_inclusion_proof` devem ser rejeitados fail-closed (F0.1).
+    let mut extra_afir_json = serde_json::to_value(&package).expect("serializar ZkAgentPackage");
+    extra_afir_json["afir_mmr"]["afir_receipt"]
+        .as_object_mut()
+        .expect("objeto afir_receipt")
+        .insert("campo_extra_afir_f01".to_string(), serde_json::json!(true));
+    let mut extra_afir_wire = ZKAGENT_MAGIC.to_vec();
+    extra_afir_wire.extend_from_slice(&serde_json::to_vec(&extra_afir_json).expect("json bytes"));
+    assert!(matches!(
+        verifier.verify_bytes(&extra_afir_wire, &policy),
+        Err(ZkAgentError::MalformedEnvelope { .. })
+    ));
+
+    let mut extra_mmr_json = serde_json::to_value(&package).expect("serializar ZkAgentPackage");
+    extra_mmr_json["afir_mmr"]["mmr_inclusion_proof"]
+        .as_object_mut()
+        .expect("objeto mmr_inclusion_proof")
+        .insert("campo_extra_mmr_f01".to_string(), serde_json::json!(true));
+    let mut extra_mmr_wire = ZKAGENT_MAGIC.to_vec();
+    extra_mmr_wire.extend_from_slice(&serde_json::to_vec(&extra_mmr_json).expect("json bytes"));
+    assert!(matches!(
+        verifier.verify_bytes(&extra_mmr_wire, &policy),
         Err(ZkAgentError::MalformedEnvelope { .. })
     ));
 

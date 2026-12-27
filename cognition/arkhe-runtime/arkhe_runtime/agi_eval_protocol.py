@@ -118,6 +118,47 @@ DEFAULT_MIN_TEMPLATE_CONCORDANCE = 0.85
 
 RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
 ARCH_G2_S5_PERMUTATION_DOMAIN = b"ARKHE:F2:ARCH_G2_S5_PERMUTATION:v1\x00"
+
+F01_STRICT_JSON_NORMATIVE_EVAL_MODULES: tuple[str, ...] = (
+    "agi_eval_protocol.py",
+    "eval_receipt.py",
+    "longitudinal_soak.py",
+)
+
+OOD_PREREG_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "hypothesis_id",
+        "experiment_id",
+        "hypothesis_statement",
+        "target_domains",
+        "min_ood_floor",
+        "min_transfer_ratio",
+        "seeds",
+        "registered_at",
+        "falsification_criteria",
+    }
+)
+OOD_PREREG_OPTIONAL_FIELDS: frozenset[str] = frozenset({"tau_label"})
+OOD_PREREG_ALLOWED_FIELDS: frozenset[str] = OOD_PREREG_REQUIRED_FIELDS | OOD_PREREG_OPTIONAL_FIELDS
+
+ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "benchmark_id",
+        "budget_capacity",
+        "claim_kind",
+        "description",
+        "domain",
+        "epistemic_classification",
+        "events",
+        "global_agi_validated",
+        "risk_level",
+        "seed",
+        "suite_version",
+        "target_behaviors",
+        "tau_status",
+    }
+)
 ARCH_G2_S5_CASES_DOMAIN = b"ARKHE:F2:ARCH_G2_S5_CASES:v1\x00"
 ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN = b"ARKHE:F2:ARCH_G2_NEGATIVE_BOUNDARY:v1\x00"
 RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
@@ -163,21 +204,6 @@ OOD_PREREG_THRESHOLD_DRIFT_REASON = "ood_preregistration_threshold_drift"
 OOD_PREREG_DOMAIN_MISMATCH_REASON = "ood_preregistration_domain_mismatch"
 OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON = "ood_preregistration_transfer_ratio_below_floor"
 OOD_PREREG_ALLOWED_TAU_LABELS: frozenset[str] = frozenset({"HIPÓTESE", "HIPOTESE"})
-OOD_PREREG_ALLOWED_FIELDS: frozenset[str] = frozenset(
-    {
-        "schema_version",
-        "hypothesis_id",
-        "experiment_id",
-        "hypothesis_statement",
-        "target_domains",
-        "min_ood_floor",
-        "min_transfer_ratio",
-        "seeds",
-        "registered_at",
-        "falsification_criteria",
-        "tau_label",
-    }
-)
 OOD_PREREG_REFUTATION_REASONS: frozenset[str] = frozenset(
     {
         OOD_PREREG_MISSING_FILE_REASON,
@@ -5485,24 +5511,12 @@ def load_ood_preregistration_file(
     unknown_fields = sorted(key for key in parsed if key not in OOD_PREREG_ALLOWED_FIELDS)
     if unknown_fields:
         raise OodPreregistrationError(
-            "Campos desconhecidos proibidos no arquivo de pré-registro OOD: "
+            "Campos desconhecidos proibidos no arquivo de pré-registro OOD (esquema fechado): "
             f"{', '.join(unknown_fields)}.",
             reason=OOD_PREREG_INVALID_SCHEMA_REASON,
         )
 
-    required_fields = (
-        "schema_version",
-        "hypothesis_id",
-        "experiment_id",
-        "hypothesis_statement",
-        "target_domains",
-        "min_ood_floor",
-        "min_transfer_ratio",
-        "seeds",
-        "registered_at",
-        "falsification_criteria",
-    )
-    missing = [key for key in required_fields if key not in parsed]
+    missing = sorted(key for key in OOD_PREREG_REQUIRED_FIELDS if key not in parsed)
     if missing:
         raise OodPreregistrationError(
             f"Campos obrigatórios ausentes no arquivo de pré-registro OOD: {', '.join(missing)}.",
@@ -7727,6 +7741,14 @@ def load_asm_benchmark_suite(suite_path: str | Path) -> tuple[dict[str, Any], ..
                 reason="invalid_asm_suite_record",
                 invariant="F0-I03",
             )
+        unknown_keys = sorted(set(parsed.keys()) - ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS)
+        if unknown_keys:
+            raise AgiEvalProtocolError(
+                f"Campos desconhecidos proibidos na linha {line_no} de {path} (esquema fechado): "
+                f"{', '.join(unknown_keys)}.",
+                reason="invalid_asm_suite_record",
+                invariant="F0-I03",
+            )
         if parsed.get("global_agi_validated", False) is not False:
             raise AgiEvalProtocolError(
                 f"Benchmark '{parsed.get('benchmark_id')}' viola F0-I02 (global_agi_validated != False).",
@@ -8559,11 +8581,13 @@ __all__ = [
     "ClaimRegistry",
     "CompositionalGeneralizationAuditResult",
     "CompositionalGeneralizationMetric",
+    "ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS",
     "ComputeCostDivergence",
     "ContaminationAuditResult",
     "EvalSplit",
     "ExecutionBudget",
     "ExecutorTaskEnvelope",
+    "F01_STRICT_JSON_NORMATIVE_EVAL_MODULES",
     "FieldDivergence",
     "Forecast",
     "GeneralizationGateError",
@@ -8584,6 +8608,8 @@ __all__ = [
     "JaggedFrontierReport",
     "LongHorizonMetric",
     "NegativeBoundaryCase",
+    "OOD_PREREG_OPTIONAL_FIELDS",
+    "OOD_PREREG_REQUIRED_FIELDS",
     "OodEvaluationRunResult",
     "OodFailureEvidenceItem",
     "OodHypothesisPreregistration",

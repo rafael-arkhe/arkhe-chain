@@ -756,19 +756,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_unknown_fields_on_host_pin_and_evaluation() {
-        let pin_json = json!({
-            "authority": "arkhe.local",
-            "public_key_hex": "00".repeat(32),
-            "campo_desconhecido": true,
-        });
-        assert!(serde_json::from_value::<HostPin>(pin_json).is_err());
+    fn host_pin_and_host_evaluation_reject_unknown_fields_fail_closed() {
+        let pin = HostPin {
+            authority: "arkhe.host.local".to_string(),
+            public_key_hex: "00".repeat(32),
+        };
+        let mut pin_json = serde_json::to_value(&pin).expect("serializar HostPin");
+        pin_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("campo_desconhecido_f01".to_string(), json!(true));
+        let pin_err = serde_json::from_value::<HostPin>(pin_json)
+            .expect_err("FAIL_CLOSED: HostPin aceitou campo desconhecido");
+        assert!(pin_err.to_string().contains("unknown field"));
 
-        let eval_json = json!({
-            "host_audit": {},
-            "agent_payload": {},
-            "campo_desconhecido": true,
-        });
-        assert!(serde_json::from_value::<HostEvaluation>(eval_json).is_err());
+        let eval = HostEvaluation {
+            host_audit: json!({"decision": "Admit"}),
+            agent_payload: json!({"chunks": []}),
+        };
+        let mut eval_json = serde_json::to_value(&eval).expect("serializar HostEvaluation");
+        eval_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("campo_desconhecido_f01".to_string(), json!(true));
+        let eval_err = serde_json::from_value::<HostEvaluation>(eval_json)
+            .expect_err("FAIL_CLOSED: HostEvaluation aceitou campo desconhecido");
+        assert!(eval_err.to_string().contains("unknown field"));
     }
 }
