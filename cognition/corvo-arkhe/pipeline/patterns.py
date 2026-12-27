@@ -684,8 +684,7 @@ REASONING_MOVES = {
         "reconstroi o argumento alheio antes de responder",
     ),
     "refuse_certainty": (
-        r"\bn[aã]o sei\b|\bn[aã]o tenho certeza\b|\bn[aã]o manjo\b|"
-        r"\bn[aã]o domino\b|\bchuto\b",
+        r"\b(?:n[aã]o|num) (?:sei|tenho certeza|manjo|domino)\b|\bchuto\b",
         "declara ignorancia em vez de inventar",
     ),
 }
