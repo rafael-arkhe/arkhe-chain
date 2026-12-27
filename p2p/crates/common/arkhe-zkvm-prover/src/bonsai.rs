@@ -512,6 +512,7 @@ pub(crate) async fn prove_via_bonsai(
     let connect_timeout = BONSAI_CONNECT_TIMEOUT.min(request_timeout);
 
     let builder = Client::builder()
+        .no_proxy()
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .redirect(Policy::none());

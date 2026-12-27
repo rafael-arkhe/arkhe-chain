@@ -463,102 +463,128 @@ def test_platform_j_collector_all_four_real_filesystems_promote_g9_and_verify_ed
 
 
 def test_cli_emits_verified_manifest_and_exits_nonzero_on_overlay(tmp_path: Path) -> None:
-    """CLI emite JSON determinístico + ``MANIFEST.sha256`` e retorna código != 0 em ``overlay``."""
-    work_native = tmp_path / "work_native"
-    work_native.mkdir()
-    _, native_promotable, _ = classify_g9_filesystem(
-        detect_native_filesystem_type(str(work_native))
-    )
-
-    out_native = tmp_path / "out_native"
-    rc_native = bp_mod.main(
+    """CLI emite JSON determinístico + ``MANIFEST.sha256`` via detecção nativa; casos injetados usam a API Python."""
+    work_all = tmp_path / "work_all"
+    out_all = tmp_path / "out_all"
+    rc_all = bp_mod.main(
         [
             "--mode",
             "all",
             "--work-dir",
-            str(work_native),
+            str(work_all),
             "--output-dir",
-            str(out_native),
+            str(out_all),
             "--commit-sha",
             _COMMIT_SHA,
             "--sign-ephemeral",
         ]
     )
-    manifest_native = verify_v0617_sha256_manifest(str(out_native))
-    assert "benchmarks_k1_k24_report.json" in manifest_native.verified_files
-    assert "platform_j1_j12_probe.json" in manifest_native.verified_files
-    bench_doc = strict_json_loads((out_native / "benchmarks_k1_k24_report.json").read_text("utf-8"))
+    native_fs = detect_native_filesystem_type(
+        str(work_all / "platform_j1_j12" / "platform_j_probe")
+    )
+    _, expected_promotable, _ = classify_g9_filesystem(native_fs)
+    assert rc_all == (0 if expected_promotable else 1)
+
+    manifest_all = verify_v0617_sha256_manifest(str(out_all))
+    assert "benchmarks_k1_k24_report.json" in manifest_all.verified_files
+    assert "platform_j1_j12_probe.json" in manifest_all.verified_files
+    bench_doc = strict_json_loads((out_all / "benchmarks_k1_k24_report.json").read_text("utf-8"))
     assert bench_doc["all_passed"] is True
     assert len(bench_doc["cases"]) == 24
-    probe_doc = strict_json_loads((out_native / "platform_j1_j12_probe.json").read_text("utf-8"))
+    probe_doc = strict_json_loads((out_all / "platform_j1_j12_probe.json").read_text("utf-8"))
     assert "fs_override_used" not in probe_doc
-    if native_promotable:
-        assert rc_native == 0
-        assert probe_doc["g9_promotable"] is True
-        assert probe_doc["signed_attestation"]["passed"] is True
-    else:
-        assert rc_native == 1
-        assert probe_doc["g9_promotable"] is False
-        assert probe_doc["signed_attestation"]["passed"] is False
+    assert probe_doc["g9_promotable"] is expected_promotable
+    assert probe_doc["signed_attestation"]["passed"] is expected_promotable
 
-    out_overlay = tmp_path / "out_overlay"
-    rc_overlay = bp_mod.main(
-        [
-            "--mode",
-            "platform-j",
-            "--work-dir",
-            str(tmp_path / "work_overlay"),
-            "--output-dir",
-            str(out_overlay),
-            "--commit-sha",
-            _COMMIT_SHA,
-            "--fs-type-override",
-            "overlay",
-            "--sign-ephemeral",
-        ]
+    signer, ts = _make_attestation_signer_and_trust_store()
+    probe_ext4 = collect_native_platform_j_evidence(
+        str(tmp_path / "api_ext4"),
+        commit_sha=_COMMIT_SHA,
+        verifier_id="arkhe-api-k1-k24-j1-j12",
+        signer=signer,
+        trust_store=ts,
+        fs_type_detector=lambda _p: "ext4",
     )
-    assert rc_overlay == 1
-    probe_ov = strict_json_loads((out_overlay / "platform_j1_j12_probe.json").read_text("utf-8"))
-    assert probe_ov["g9_promotable"] is False
-    assert probe_ov["effective_state"] == "BLOCKED"
-    assert probe_ov["signed_attestation"]["passed"] is False
-    assert probe_ov["fs_override_used"] is True
-    assert G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION in probe_ov["blocking_reasons"]
+    assert probe_ext4.g9_promotable is True
+    assert probe_ext4.signed_attestation is not None
+    assert probe_ext4.signed_attestation.passed is True
+
+    probe_ov = collect_native_platform_j_evidence(
+        str(tmp_path / "api_overlay"),
+        commit_sha=_COMMIT_SHA,
+        verifier_id="arkhe-api-k1-k24-j1-j12",
+        signer=signer,
+        trust_store=ts,
+        fs_type_detector=lambda _p: "overlay",
+    )
+    assert probe_ov.g9_promotable is False
+    assert probe_ov.effective_state is ChecklistItemState.BLOCKED
+    assert probe_ov.signed_attestation is not None
+    assert probe_ov.signed_attestation.passed is False
+
+
+def test_cli_rejects_fs_type_override_argument(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI rejeita fail-closed a flag removida ``--fs-type-override`` com código de erro do argparse."""
+    out_dir = tmp_path / "out_rejected"
+    with pytest.raises(SystemExit) as exc_info:
+        bp_mod.main(
+            [
+                "--mode",
+                "platform-j",
+                "--work-dir",
+                str(tmp_path / "work_rejected"),
+                "--output-dir",
+                str(out_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--fs-type-override",
+                "ext4",
+                "--sign-ephemeral",
+            ]
+        )
+    assert exc_info.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "--fs-type-override" in stderr
+    assert not (out_dir / "platform_j1_j12_probe.json").exists()
 
 
 def test_cli_fs_type_override_cannot_forge_g9_promotable_or_signed_attestation(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Guardrail #1: ``--fs-type-override`` não pode forjar ``g9_promotable=True`` nem atestação positiva."""
+    """Guardrail #1: ``--fs-type-override`` e ``fs_override_used=True`` não podem forjar ``g9_promotable=True``."""
     for forbidden_fs in ("ext4", "xfs", "apfs", "ntfs", "EXT4", "btrfs", ""):
         with pytest.raises(IntegrityError, match=G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION):
             validate_cli_fs_type_override(forbidden_fs)
 
         out_dir = tmp_path / f"forged_{forbidden_fs or 'empty'}"
-        rc = bp_mod.main(
-            [
-                "--mode",
-                "platform-j",
-                "--work-dir",
-                str(tmp_path / f"work_{forbidden_fs or 'empty'}"),
-                "--output-dir",
-                str(out_dir),
-                "--commit-sha",
-                _COMMIT_SHA,
-                "--fs-type-override",
-                forbidden_fs,
-                "--sign-ephemeral",
-            ]
-        )
+        with pytest.raises(SystemExit) as exc_info:
+            bp_mod.main(
+                [
+                    "--mode",
+                    "platform-j",
+                    "--work-dir",
+                    str(tmp_path / f"work_{forbidden_fs or 'empty'}"),
+                    "--output-dir",
+                    str(out_dir),
+                    "--commit-sha",
+                    _COMMIT_SHA,
+                    "--fs-type-override",
+                    forbidden_fs,
+                    "--sign-ephemeral",
+                ]
+            )
+        assert exc_info.value.code == 2
         captured = capsys.readouterr()
-        assert rc != 0
-        assert G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION in captured.err
+        assert "--fs-type-override" in captured.err
         assert not (out_dir / "platform_j1_j12_probe.json").exists()
         assert not (out_dir / "MANIFEST.sha256").exists()
 
     # Contrato PlatformNativeProbeResult também bloqueia promoção quando fs_override_used=True
-    signer, _ = _make_attestation_signer_and_trust_store()
+    signer, ts = _make_attestation_signer_and_trust_store()
     all_j_pass = tuple(
         PlatformCheckJResult(
             check_id=cid,
@@ -600,30 +626,23 @@ def test_cli_fs_type_override_cannot_forge_g9_promotable_or_signed_attestation(
     assert built_override.signed_attestation.passed is False
     assert G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION in built_override.blocking_reasons
 
-    # Testes negativos permitidos (filesystems bloqueados) sempre falham fechado com rc != 0
-    for blocked_fs in ("tmpfs", "ramfs", "nfs", "smb", "cifs"):
-        out_neg = tmp_path / f"neg_{blocked_fs}"
-        rc_neg = bp_mod.main(
-            [
-                "--mode",
-                "platform-j",
-                "--work-dir",
-                str(tmp_path / f"work_neg_{blocked_fs}"),
-                "--output-dir",
-                str(out_neg),
-                "--commit-sha",
-                _COMMIT_SHA,
-                "--fs-type-override",
-                blocked_fs,
-                "--sign-ephemeral",
-            ]
+    # Defesa em profundidade: collect_native_platform_j_evidence(..., fs_override_used=True) falha fechado
+    for override_fs in ("ext4", "overlay", "tmpfs", "ramfs", "nfs", "smb", "cifs"):
+        probe_neg = collect_native_platform_j_evidence(
+            str(tmp_path / f"work_neg_{override_fs}"),
+            commit_sha=_COMMIT_SHA,
+            verifier_id="verificador-j-override",
+            signer=signer,
+            trust_store=ts,
+            fs_type_detector=lambda _p, _fs=override_fs: _fs,
+            fs_override_used=True,
         )
-        assert rc_neg != 0
-        probe_neg = strict_json_loads((out_neg / "platform_j1_j12_probe.json").read_text("utf-8"))
-        assert probe_neg["g9_promotable"] is False
-        assert probe_neg["effective_state"] == "BLOCKED"
-        assert probe_neg["signed_attestation"]["passed"] is False
-        assert probe_neg["fs_override_used"] is True
+        assert probe_neg.g9_promotable is False
+        assert probe_neg.effective_state is ChecklistItemState.BLOCKED
+        assert probe_neg.signed_attestation is not None
+        assert probe_neg.signed_attestation.passed is False
+        assert probe_neg.fs_override_used is True
+        assert G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION in probe_neg.blocking_reasons
 
 
 def test_production_modules_contain_zero_assert_statements_for_python_dash_o() -> None:

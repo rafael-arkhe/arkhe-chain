@@ -3152,9 +3152,10 @@ test('govtech error normalization, paginated empty state, GovConfirm button type
   assert.deepEqual(grouped.rejected.map(c => c.id), ['case-rej-1']);
   assert.deepEqual(Object.keys(grouped), [...GOV_QUEUE_STAGES]);
 
-  // 2. Consumidores: normalização fail-closed via formatUiError em govtech-app.tsx e govtech-operations.tsx
+  // 2. Consumidores: normalização fail-closed via formatUiError em govtech-app.tsx, govtech-operations.tsx e govtech-forms.tsx
   const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
   const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  const formsSrc = readFileSync(resolve(root, 'components/govtech-forms.tsx'), 'utf8');
 
   assert.doesNotMatch(
     appSrc,
@@ -3171,10 +3172,57 @@ test('govtech error normalization, paginated empty state, GovConfirm button type
     /\b(?:e|err)\s+instanceof\s+Error\s*\?\s*(?:e|err)\.message/,
     'govtech-operations.tsx não deve usar padrão cru `err instanceof Error ? err.message`',
   );
+  assert.doesNotMatch(
+    formsSrc,
+    /\b(?:e|err)\s+instanceof\s+Error\s*\?\s*(?:e|err)\.message/,
+    'govtech-forms.tsx não deve usar padrão cru `err instanceof Error ? err.message`',
+  );
   assert.match(
     operationsSrc,
     /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
     'govtech-operations.tsx deve importar formatUiError de @intra/lib/client',
+  );
+  assert.match(
+    formsSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'govtech-forms.tsx deve importar formatUiError de @intra/lib/client',
+  );
+  assert.match(
+    formsSrc,
+    /formatUiError\(\s*err\s*,\s*'Dados inválidos\.'\s*\)/,
+    'send() em govtech-forms.tsx deve normalizar erro com formatUiError',
+  );
+  assert.match(
+    formsSrc,
+    /formatUiError\(\s*err\s*,\s*'Falha ao ler fonte\.'\s*\)/,
+    'onSourceFileChange() em govtech-forms.tsx deve normalizar erro com formatUiError',
+  );
+  assert.match(
+    formsSrc,
+    /formatUiError\(\s*err\s*,\s*'Valor inválido\.'\s*\)/,
+    'onPolicySubmit() em govtech-forms.tsx deve normalizar erro com formatUiError',
+  );
+  assert.match(
+    formsSrc,
+    /formatUiError\(\s*err\s*,\s*'Chave inválida\.'\s*\)/,
+    'onKeyFileChange() em govtech-forms.tsx deve normalizar erro com formatUiError',
+  );
+  const policyStart = formsSrc.indexOf('export function GovPolicy');
+  const reviewStart = formsSrc.indexOf('export function GovReview');
+  assert.ok(
+    policyStart !== -1 && reviewStart > policyStart,
+    'GovPolicy e GovReview devem existir na ordem esperada em components/govtech-forms.tsx',
+  );
+  const govPolicySrc = formsSrc.slice(policyStart, reviewStart);
+  assert.match(
+    govPolicySrc,
+    /<p\s+role="alert"\s+className="gov-message error">\{error\}<\/p>/,
+    'GovPolicy em govtech-forms.tsx deve renderizar alerta com className="gov-message error"',
+  );
+  assert.doesNotMatch(
+    govPolicySrc,
+    /<p\s+role="alert">\{error\}<\/p>/,
+    'GovPolicy em govtech-forms.tsx não deve renderizar <p role="alert"> sem className="gov-message error"',
   );
   assert.match(
     appSrc,

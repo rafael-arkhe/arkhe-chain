@@ -223,6 +223,7 @@ fn build_revocation_http_client(
 ) -> Result<reqwest::Client, CustodyError> {
     let connect_timeout = DEFAULT_REVOCATION_CONNECT_TIMEOUT.min(timeout);
     reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .timeout(timeout)

@@ -17,7 +17,10 @@ use crate::{
     daemon::BrokerEffectExecutor,
     kms::BrokerReceiptSigner,
     providers::ProviderAdapterRegistry,
-    queue::{LeasedBrokerJob, PersistentRiskLedger, RiskReservationRequest, UncertainJob},
+    queue::{
+        InMemoryBrokerDispatchStore, LeasedBrokerJob, PersistentRiskLedger, RiskReservationRequest,
+        UncertainJob,
+    },
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
     temporal_guard::{
         is_med2_blocking_status, DefaultTemporalReconciliationGuard, TemporalGuardDecision,
@@ -26,7 +29,7 @@ use crate::{
 };
 
 pub use crate::queue::{
-    PersistentRiskLedger as Ap2PersistentRiskLedger,
+    DrawdownResetAudit, PersistentRiskLedger as Ap2PersistentRiskLedger,
     RiskExposureSnapshot as Ap2RiskExposureSnapshot,
     RiskLedgerEntryStatus as Ap2RiskLedgerEntryStatus, RiskLedgerError as Ap2RiskLedgerError,
     RiskReservationRequest as Ap2RiskReservationRequest,
@@ -41,9 +44,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -137,264 +140,6 @@ impl ChannelRiskLimits {
     }
 }
 
-/// Reserva pré-envio de orçamento de risco vinculada a uma operação AP2.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RiskBudgetReservation {
-    pub operation_id: Digest32,
-    pub currency: String,
-    pub amount_minor: u64,
-    pub reserved_at_unix: i64,
-}
-
-/// Registro auditado de reset explícito do circuit-breaker de drawdown.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DrawdownResetAudit {
-    pub channel_id: String,
-    pub currency: String,
-    pub operator_id: String,
-    pub reason: String,
-    pub reset_at_unix: i64,
-    pub previous_drawdown_minor: u64,
-}
-
-#[derive(Debug, Clone)]
-struct WindowLedgerEntry {
-    operation_id: Digest32,
-    amount_minor: u64,
-    timestamp_unix: i64,
-}
-
-#[derive(Debug, Default)]
-struct CurrencyRiskState {
-    window_entries: VecDeque<WindowLedgerEntry>,
-    cumulative_drawdown_minor: u64,
-    halted: bool,
-    halt_reason: Option<String>,
-    reset_audits: Vec<DrawdownResetAudit>,
-}
-
-/// Avaliador composto de orçamento de risco acumulado fail-closed por canal/moeda.
-///
-/// Controla teto por transação, teto acumulado em janela deslizante, limite de
-/// velocidade (`max_tx_per_window`) e circuit-breaker de drawdown acumulado com
-/// reserva pré-envio e liberação em erro pré-liquidação.
-#[derive(Debug)]
-pub struct ChannelRiskBudget {
-    channel_id: String,
-    limits: ChannelRiskLimits,
-    per_currency: Mutex<BTreeMap<String, CurrencyRiskState>>,
-}
-
-impl ChannelRiskBudget {
-    pub fn new(channel_id: String, limits: ChannelRiskLimits) -> Self {
-        Self {
-            channel_id,
-            limits,
-            per_currency: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    pub fn limits(&self) -> ChannelRiskLimits {
-        self.limits
-    }
-
-    /// Avalia teto por transação, circuit-breaker de drawdown, limite de velocidade e
-    /// teto acumulado na janela deslizante, reservando o orçamento antes do envio HTTP.
-    pub fn check_and_reserve(
-        &self,
-        operation_id: Digest32,
-        currency: &str,
-        amount_minor: u64,
-        now_unix: i64,
-    ) -> Result<RiskBudgetReservation, String> {
-        if amount_minor == 0 || amount_minor > self.limits.max_amount_minor {
-            return Err(format!(
-                "FAIL_CLOSED: payment amount {} outside channel ceiling {}",
-                amount_minor, self.limits.max_amount_minor
-            ));
-        }
-
-        let currency_key = currency.trim().to_ascii_uppercase();
-        let mut guard = self
-            .per_currency
-            .lock()
-            .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
-        let state = guard.entry(currency_key.clone()).or_default();
-
-        if state.halted {
-            let reason = state
-                .halt_reason
-                .as_deref()
-                .unwrap_or("drawdown circuit-breaker active");
-            return Err(format!(
-                "FAIL_CLOSED: drawdown circuit-breaker halted channel '{}' currency '{}': {}",
-                self.channel_id, currency_key, reason
-            ));
-        }
-
-        let projected_drawdown = state.cumulative_drawdown_minor.saturating_add(amount_minor);
-        if projected_drawdown > self.limits.drawdown_halt_threshold_minor {
-            let reason = format!(
-                "projected drawdown {} exceeds drawdown_halt_threshold_minor {}",
-                projected_drawdown, self.limits.drawdown_halt_threshold_minor
-            );
-            state.halted = true;
-            state.halt_reason = Some(reason.clone());
-            return Err(format!(
-                "FAIL_CLOSED: drawdown circuit-breaker halted channel '{}' currency '{}': {}",
-                self.channel_id, currency_key, reason
-            ));
-        }
-
-        let window_secs = i64::try_from(self.limits.window_secs).unwrap_or(i64::MAX);
-        while let Some(front) = state.window_entries.front() {
-            if now_unix >= front.timestamp_unix
-                && now_unix.saturating_sub(front.timestamp_unix) >= window_secs
-            {
-                state.window_entries.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        let window_tx_count = state.window_entries.len();
-        if window_tx_count >= self.limits.max_tx_per_window as usize {
-            return Err(format!(
-                "FAIL_CLOSED: cumulative spend/velocity ceiling exceeded on channel '{}' currency '{}': tx_count={} >= max_tx_per_window={}",
-                self.channel_id, currency_key, window_tx_count, self.limits.max_tx_per_window
-            ));
-        }
-
-        let window_spent_minor: u64 = state
-            .window_entries
-            .iter()
-            .fold(0u64, |acc, entry| acc.saturating_add(entry.amount_minor));
-        let projected_window_spent = window_spent_minor.saturating_add(amount_minor);
-        if projected_window_spent > self.limits.window_max_amount_minor {
-            return Err(format!(
-                "FAIL_CLOSED: cumulative spend/velocity ceiling exceeded on channel '{}' currency '{}': projected_window_minor={} > window_max_amount_minor={}",
-                self.channel_id,
-                currency_key,
-                projected_window_spent,
-                self.limits.window_max_amount_minor
-            ));
-        }
-
-        state.window_entries.push_back(WindowLedgerEntry {
-            operation_id,
-            amount_minor,
-            timestamp_unix: now_unix,
-        });
-        state.cumulative_drawdown_minor = projected_drawdown;
-
-        Ok(RiskBudgetReservation {
-            operation_id,
-            currency: currency_key,
-            amount_minor,
-            reserved_at_unix: now_unix,
-        })
-    }
-
-    /// Confirma a liquidação da reserva e aciona quarentena fail-closed caso o drawdown
-    /// acumulado tenha atingido `drawdown_halt_threshold_minor`.
-    pub fn commit(&self, reservation: &RiskBudgetReservation) -> Result<(), String> {
-        let mut guard = self
-            .per_currency
-            .lock()
-            .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
-        if let Some(state) = guard.get_mut(&reservation.currency) {
-            if state.cumulative_drawdown_minor >= self.limits.drawdown_halt_threshold_minor {
-                state.halted = true;
-                state.halt_reason = Some(format!(
-                    "cumulative drawdown {} reached drawdown_halt_threshold_minor {}",
-                    state.cumulative_drawdown_minor, self.limits.drawdown_halt_threshold_minor
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Libera uma reserva pré-envio quando ocorre falha pré-liquidação (erro de transporte,
-    /// redirect bloqueado ou rejeição HTTP pelo trilho).
-    pub fn release(&self, reservation: &RiskBudgetReservation) {
-        let Ok(mut guard) = self.per_currency.lock() else {
-            return;
-        };
-        if let Some(state) = guard.get_mut(&reservation.currency) {
-            if let Some(pos) = state
-                .window_entries
-                .iter()
-                .rposition(|e| e.operation_id == reservation.operation_id)
-            {
-                state.window_entries.remove(pos);
-                state.cumulative_drawdown_minor = state
-                    .cumulative_drawdown_minor
-                    .saturating_sub(reservation.amount_minor);
-            }
-        }
-    }
-
-    /// Indica se o par `(canal, moeda)` está em quarentena fail-closed pelo circuit-breaker.
-    pub fn is_halted(&self, currency: &str) -> Result<bool, String> {
-        let currency_key = currency.trim().to_ascii_uppercase();
-        let guard = self
-            .per_currency
-            .lock()
-            .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
-        Ok(guard.get(&currency_key).is_some_and(|s| s.halted))
-    }
-
-    /// Executa reset explícito e auditado da quarentena de drawdown para `(canal, moeda)`.
-    pub fn reset_drawdown_quarantine(
-        &self,
-        currency: &str,
-        operator_id: &str,
-        reason: &str,
-        now_unix: i64,
-    ) -> Result<DrawdownResetAudit, String> {
-        let operator = operator_id.trim();
-        let reason_trimmed = reason.trim();
-        if operator.is_empty() || reason_trimmed.is_empty() {
-            return Err(
-                "FAIL_CLOSED: drawdown quarantine reset requires non-empty operator_id and reason"
-                    .into(),
-            );
-        }
-        let currency_key = currency.trim().to_ascii_uppercase();
-        let mut guard = self
-            .per_currency
-            .lock()
-            .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
-        let state = guard.entry(currency_key.clone()).or_default();
-        let audit = DrawdownResetAudit {
-            channel_id: self.channel_id.clone(),
-            currency: currency_key,
-            operator_id: operator.to_owned(),
-            reason: reason_trimmed.to_owned(),
-            reset_at_unix: now_unix,
-            previous_drawdown_minor: state.cumulative_drawdown_minor,
-        };
-        state.halted = false;
-        state.halt_reason = None;
-        state.cumulative_drawdown_minor = 0;
-        state.reset_audits.push(audit.clone());
-        Ok(audit)
-    }
-
-    /// Retorna o histórico auditado de resets explícitos de drawdown para `(canal, moeda)`.
-    pub fn reset_audits(&self, currency: &str) -> Result<Vec<DrawdownResetAudit>, String> {
-        let currency_key = currency.trim().to_ascii_uppercase();
-        let guard = self
-            .per_currency
-            .lock()
-            .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
-        Ok(guard
-            .get(&currency_key)
-            .map(|s| s.reset_audits.clone())
-            .unwrap_or_default())
-    }
-}
-
 /// Map of payment `network` name -> host-configured [`Ap2PaymentChannel`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -464,7 +209,7 @@ struct BoundPaymentChannel {
     allowed_currencies: Vec<String>,
     max_cumulative_amount_minor: Option<u64>,
     cumulative_window_secs: u64,
-    risk_budget: ChannelRiskBudget,
+    risk_limits: ChannelRiskLimits,
     client: reqwest::Client,
 }
 
@@ -556,11 +301,12 @@ fn unix_now_ns() -> i64 {
 }
 
 /// Isolated AP2 payment executor and settlement-rail idempotency prober backed by
-/// [`BrokerReceiptSigner`] (KMS/HSM custody).
+/// [`BrokerReceiptSigner`] (KMS/HSM custody) and [`PersistentRiskLedger`].
 pub struct Ap2PaymentExecutor {
     channels: BTreeMap<String, BoundPaymentChannel>,
     receipt_signer: Arc<dyn BrokerReceiptSigner>,
-    risk_ledger: Option<Arc<dyn PersistentRiskLedger>>,
+    risk_ledger: Arc<dyn PersistentRiskLedger>,
+    external_risk_ledger: bool,
 }
 
 impl Ap2PaymentExecutor {
@@ -618,7 +364,7 @@ impl Ap2PaymentExecutor {
                     allowed_currencies: ch.allowed_currencies.clone(),
                     max_cumulative_amount_minor: ch.max_cumulative_amount_minor,
                     cumulative_window_secs: ch.cumulative_window_secs,
-                    risk_budget: ChannelRiskBudget::new(ch.channel_id.clone(), risk_limits),
+                    risk_limits,
                     client,
                 },
             );
@@ -626,13 +372,15 @@ impl Ap2PaymentExecutor {
         Ok(Self {
             channels,
             receipt_signer,
-            risk_ledger: None,
+            risk_ledger: Arc::new(InMemoryBrokerDispatchStore::default()),
+            external_risk_ledger: false,
         })
     }
 
     /// Associa o [`PersistentRiskLedger`] durável do store do broker-daemon ao executor AP2.
     pub fn with_risk_ledger(mut self, risk_ledger: Arc<dyn PersistentRiskLedger>) -> Self {
-        self.risk_ledger = Some(risk_ledger);
+        self.risk_ledger = risk_ledger;
+        self.external_risk_ledger = true;
         self
     }
 
@@ -644,18 +392,27 @@ impl Ap2PaymentExecutor {
         self.channels.len()
     }
 
-    /// Indica se o canal/moeda está em quarentena fail-closed por drawdown acumulado.
-    pub fn is_channel_halted(&self, network: &str, currency: &str) -> Result<bool, String> {
+    /// Indica se o canal/moeda está em quarentena fail-closed por drawdown acumulado no [`PersistentRiskLedger`].
+    pub async fn is_channel_halted(
+        &self,
+        tenant_id: &str,
+        network: &str,
+        currency: &str,
+    ) -> Result<bool, String> {
         let channel = self
             .channels
             .get(network)
             .ok_or_else(|| format!("FAIL_CLOSED: unconfigured payment network '{network}'"))?;
-        channel.risk_budget.is_halted(currency)
+        self.risk_ledger
+            .is_drawdown_halted(tenant_id, &channel.channel_id, currency)
+            .await
+            .map_err(|e| e.to_string())
     }
 
-    /// Executa reset explícito e auditado da quarentena de drawdown para um canal/moeda.
-    pub fn reset_channel_drawdown_quarantine(
+    /// Executa reset explícito e auditado da quarentena de drawdown para um canal/moeda no [`PersistentRiskLedger`].
+    pub async fn reset_channel_drawdown_quarantine(
         &self,
+        tenant_id: &str,
         network: &str,
         currency: &str,
         operator_id: &str,
@@ -666,14 +423,24 @@ impl Ap2PaymentExecutor {
             .get(network)
             .ok_or_else(|| format!("FAIL_CLOSED: unconfigured payment network '{network}'"))?;
         let now_unix = unix_now_ns() / 1_000_000_000;
-        channel
-            .risk_budget
-            .reset_drawdown_quarantine(currency, operator_id, reason, now_unix)
+        self.risk_ledger
+            .reset_drawdown_halt(&DrawdownResetAudit {
+                tenant_id: tenant_id.to_owned(),
+                channel_id: channel.channel_id.clone(),
+                currency: currency.to_owned(),
+                operator_id: operator_id.to_owned(),
+                reason: reason.to_owned(),
+                reset_at_unix: now_unix,
+                previous_drawdown_minor: 0,
+            })
+            .await
+            .map_err(|e| e.to_string())
     }
 
-    /// Retorna o histórico auditado de resets explícitos de drawdown para um canal/moeda.
-    pub fn drawdown_reset_audits(
+    /// Retorna o histórico auditado de resets explícitos de drawdown para um canal/moeda no [`PersistentRiskLedger`].
+    pub async fn drawdown_reset_audits(
         &self,
+        tenant_id: &str,
         network: &str,
         currency: &str,
     ) -> Result<Vec<DrawdownResetAudit>, String> {
@@ -681,7 +448,10 @@ impl Ap2PaymentExecutor {
             .channels
             .get(network)
             .ok_or_else(|| format!("FAIL_CLOSED: unconfigured payment network '{network}'"))?;
-        channel.risk_budget.reset_audits(currency)
+        self.risk_ledger
+            .drawdown_reset_audits(tenant_id, &channel.channel_id, currency)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     fn extract_payment_execution(payload: &serde_json::Value) -> Result<PaymentExecution, String> {
@@ -893,45 +663,57 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             }
         }
 
-        // Reserva exposição acumulada no store durável antes de acionar o trilho externo.
-        if channel.max_cumulative_amount_minor.is_some() && self.risk_ledger.is_none() {
+        if execution.amount_minor == 0
+            || execution.amount_minor > channel.risk_limits.max_amount_minor
+        {
             return Err(format!(
-                "FAIL_CLOSED: canal AP2 '{}' exige PersistentRiskLedger para aplicar teto acumulado",
-                channel.channel_id
+                "FAIL_CLOSED: payment amount {} outside channel ceiling {}",
+                execution.amount_minor, channel.risk_limits.max_amount_minor
             ));
         }
 
-        // Substitui a checagem isolada de teto por transação pelo avaliador composto
-        // de orçamento de risco (teto por tx, janela deslizante, velocidade e drawdown)
-        // com reserva pré-envio antes de qualquer POST ao trilho de liquidação.
-        let reservation = channel.risk_budget.check_and_reserve(
-            job.operation_id,
-            &execution.currency,
-            execution.amount_minor,
-            now_unix,
-        )?;
-
-        if let Some(risk_ledger) = &self.risk_ledger {
-            let max_cumulative_amount_minor =
-                channel.max_cumulative_amount_minor.unwrap_or(u64::MAX);
-            if let Err(e) = risk_ledger
-                .reserve_exposure(&RiskReservationRequest {
-                    tenant_id: job.tenant_id.clone(),
-                    requested_by: job.requested_by.clone(),
-                    channel_id: channel.channel_id.clone(),
-                    currency: execution.currency.clone(),
-                    operation_id: job.operation_id,
-                    amount_minor: execution.amount_minor,
-                    max_cumulative_amount_minor,
-                    window_seconds: channel.cumulative_window_secs,
-                    now_unix,
-                })
-                .await
-            {
-                channel.risk_budget.release(&reservation);
-                return Err(e.to_string());
+        // Unifica todo o orçamento de risco AP2 (teto acumulado, velocidade e drawdown/halt)
+        // sob o `PersistentRiskLedger` durável sem fallback silencioso ilimitado.
+        let (max_cumulative_amount_minor, window_seconds) = if self.external_risk_ledger {
+            let configured_cap = channel.max_cumulative_amount_minor.ok_or_else(|| {
+                format!(
+                    "FAIL_CLOSED: canal AP2 '{}' exige max_cumulative_amount_minor explícito com PersistentRiskLedger",
+                    channel.channel_id
+                )
+            })?;
+            (
+                configured_cap.min(channel.risk_limits.window_max_amount_minor),
+                channel.cumulative_window_secs,
+            )
+        } else {
+            if channel.max_cumulative_amount_minor.is_some() {
+                return Err(format!(
+                    "FAIL_CLOSED: canal AP2 '{}' exige PersistentRiskLedger para aplicar teto acumulado",
+                    channel.channel_id
+                ));
             }
-        }
+            (
+                channel.risk_limits.window_max_amount_minor,
+                channel.risk_limits.window_secs,
+            )
+        };
+
+        self.risk_ledger
+            .reserve_exposure(&RiskReservationRequest {
+                tenant_id: job.tenant_id.clone(),
+                requested_by: job.requested_by.clone(),
+                channel_id: channel.channel_id.clone(),
+                currency: execution.currency.clone(),
+                operation_id: job.operation_id,
+                amount_minor: execution.amount_minor,
+                max_cumulative_amount_minor,
+                max_tx_per_window: channel.risk_limits.max_tx_per_window,
+                max_drawdown_minor: channel.risk_limits.drawdown_halt_threshold_minor,
+                window_seconds,
+                now_unix,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
 
         let op_hex = job.operation_id.to_hex();
         let rail_req = SettlementRailRequest {
@@ -962,20 +744,62 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
         {
             Ok(resp) => resp,
             Err(e) => {
-                channel.risk_budget.release(&reservation);
+                // Regra econômica fail-closed: erro de transporte/timeout pós-envio NÃO libera
+                // imediatamente a reserva no PersistentRiskLedger; permanece RESERVED até o
+                // ReconcilerWorker confirmar ProviderQueryOutcome::ConfirmedNotExecuted.
                 return Err(format!("settlement rail transport error: {e}"));
             }
         };
         let status = resp.status();
         if status.is_redirection() {
-            channel.risk_budget.release(&reservation);
+            let reason = format!("settlement_rail_redirect_http_{}", status.as_u16());
+            if let Err(rel_err) = self
+                .risk_ledger
+                .release_exposure(
+                    &job.tenant_id,
+                    &channel.channel_id,
+                    &execution.currency,
+                    job.operation_id,
+                    &reason,
+                )
+                .await
+            {
+                tracing::warn!(
+                    channel_id = %channel.channel_id,
+                    operation_id = %op_hex,
+                    error = %rel_err,
+                    "falha ao liberar reserva AP2 após redirect HTTP 3xx"
+                );
+            }
             return Err(format!(
                 "FAIL_CLOSED: settlement rail redirect HTTP {} rejected",
                 status.as_u16()
             ));
         }
+        if status.is_client_error() {
+            let reason = format!("settlement_rail_client_error_http_{}", status.as_u16());
+            if let Err(rel_err) = self
+                .risk_ledger
+                .release_exposure(
+                    &job.tenant_id,
+                    &channel.channel_id,
+                    &execution.currency,
+                    job.operation_id,
+                    &reason,
+                )
+                .await
+            {
+                tracing::warn!(
+                    channel_id = %channel.channel_id,
+                    operation_id = %op_hex,
+                    error = %rel_err,
+                    "falha ao liberar reserva AP2 após rejeição HTTP 4xx"
+                );
+            }
+            return Err(format!("settlement rail rejected payment: HTTP {status}"));
+        }
         if !status.is_success() {
-            channel.risk_budget.release(&reservation);
+            // HTTP 5xx (ou outro status ambíguo pós-envio): mantém RESERVED até reconciliação.
             return Err(format!("settlement rail rejected payment: HTTP {status}"));
         }
         let resp_bytes = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "settlement rail")
@@ -987,19 +811,16 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             return Err("settlement rail returned empty rail_receipt_id".into());
         }
 
-        if let Some(risk_ledger) = &self.risk_ledger {
-            risk_ledger
-                .settle_exposure(
-                    &job.tenant_id,
-                    &channel.channel_id,
-                    &execution.currency,
-                    job.operation_id,
-                    &parsed.rail_receipt_id,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        channel.risk_budget.commit(&reservation)?;
+        self.risk_ledger
+            .settle_exposure(
+                &job.tenant_id,
+                &channel.channel_id,
+                &execution.currency,
+                job.operation_id,
+                &parsed.rail_receipt_id,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
 
         self.sign_payment_receipt(
             channel,

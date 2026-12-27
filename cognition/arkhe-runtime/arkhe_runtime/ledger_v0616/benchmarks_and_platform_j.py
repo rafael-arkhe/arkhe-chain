@@ -76,7 +76,6 @@ from .homologation import (
     PlatformNativeProbeResult,
     classify_g9_filesystem,
     evaluate_homologation_matrix,
-    validate_cli_fs_type_override,
 )
 from .ledger_v0616 import AnchorAuthorityService, LedgerV0616, register_new_ledger
 from .nca001_adapter import (
@@ -1264,28 +1263,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Identificador do verificador responsável pela execução.",
     )
     parser.add_argument(
-        "--fs-type-override",
-        default=None,
-        help=(
-            "Sobrescrita opcional restrita a filesystems bloqueados "
-            "(overlay, tmpfs, ramfs, nfs, smb, cifs) para testes negativos fail-closed; "
-            "proibida para promoção G9."
-        ),
-    )
-    parser.add_argument(
         "--sign-ephemeral",
         action="store_true",
         help="Gera chave Ed25519 efêmera local para assinar SignedPlatformAttestation.",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
-
-    override_fs: str | None = None
-    if args.fs_type_override is not None:
-        try:
-            override_fs = validate_cli_fs_type_override(args.fs_type_override)
-        except IntegrityError as exc:
-            print(f"ERRO fail-closed: {exc}", file=sys.stderr)
-            return 2
 
     out_dir = os.path.abspath(args.output_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -1321,38 +1303,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 roles=[signer.role],
                 active=True,
             )
-        fs_detector: FsTypeDetector | None = (
-            (lambda _p, _fs=override_fs: _fs) if override_fs is not None else None
-        )
         probe_result = collect_native_platform_j_evidence(
             os.path.join(work_dir, "platform_j1_j12"),
             commit_sha=args.commit_sha,
             verifier_id=args.verifier_id,
             signer=signer,
             trust_store=ts,
-            fs_type_detector=fs_detector,
-            fs_override_used=(override_fs is not None),
         )
-        if override_fs is not None and (
-            probe_result.g9_promotable
-            or probe_result.effective_state is ChecklistItemState.TESTED_PASS
-            or (
-                probe_result.signed_attestation is not None
-                and probe_result.signed_attestation.passed
-            )
-        ):
-            raise IntegrityError(
-                f"{G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION} (fs={override_fs!r})"
-            )
         write_atomic_replace(
             os.path.join(out_dir, "platform_j1_j12_probe.json"),
             canonical_bytes(probe_result.to_dict()),
         )
-        if not probe_result.g9_promotable or override_fs is not None:
+        if not probe_result.g9_promotable:
             exit_code = 1
-
-    if override_fs is not None and exit_code == 0:
-        exit_code = 1
 
     write_v0617_sha256_manifest(out_dir)
     return exit_code

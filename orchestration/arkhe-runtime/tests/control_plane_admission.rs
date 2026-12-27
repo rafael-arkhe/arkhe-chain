@@ -360,3 +360,147 @@ async fn control_plane_rejects_unsigned_rolled_back_or_unreviewed_requests() {
         .is_err());
     assert!(queue.list_jobs().is_empty());
 }
+
+#[tokio::test]
+async fn control_plane_enforces_trust_registry_v2_revocation_epoch_and_snapshot_ttl() {
+    use arkhe_governance::policy_bundle::{PolicyBundleError, SignaturePolicy};
+    use arkhe_runtime::{
+        control_plane::{
+            load_trust_store_from_json, load_trust_store_from_json_with_options, ControlPlaneError,
+        },
+        policy::TrustStoreLoadOptions,
+    };
+
+    let signer = SigningKey::from_bytes(&[42u8; 32]);
+    let pubkey_hex = hex::encode(signer.verifying_key().to_bytes());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let prod_opts = TrustStoreLoadOptions::production(now)
+        .with_min_revocation_epoch(2)
+        .with_snapshot_ttl_seconds(300);
+
+    // 0. Modo produção sem snapshot_ttl_seconds > 0 falha fechado.
+    let flat_json = json!({ "gov-key-1": pubkey_hex }).to_string();
+    assert!(
+        load_trust_store_from_json_with_options(&flat_json, TrustStoreLoadOptions::production(now))
+            .is_err(),
+        "modo produção deve rejeitar TrustStore sem snapshot_ttl_seconds > 0"
+    );
+
+    // (a) Snapshot com revocation_epoch = 1 (< min_revocation_epoch = 2) é rejeitado fail-closed.
+    let stale_epoch_json = json!({
+        "keys": { "gov-key-1": pubkey_hex },
+        "revocation_epoch": 1,
+        "min_revocation_epoch": 2,
+        "snapshot_ttl_seconds": 300,
+        "snapshot_fetched_at": now - 10
+    })
+    .to_string();
+    assert!(
+        load_trust_store_from_json_with_options(&stale_epoch_json, prod_opts).is_err(),
+        "loader em modo produção deve rejeitar revocation_epoch = 1 < min_revocation_epoch = 2"
+    );
+    let stale_store = load_trust_store_from_json(&stale_epoch_json)
+        .expect("compat loader parses Trust Registry v2 payload");
+    let (req_a, evidence_a) = build_fixture(&signer, true, 2, true);
+    let queue_a = Arc::new(InMemoryBrokerDispatchEnqueue::default());
+    let admission_a = ControlPlaneAdmission {
+        tenant_id: "tenant-prod".into(),
+        trust_store: stale_store,
+        min_policy_version: 2,
+        evidence: evidence_a,
+        queue: queue_a.clone(),
+        telemetry_verifying_key: Some(signer.verifying_key()),
+    };
+    let err_a = admission_a
+        .admit_protected_work(&req_a, now)
+        .await
+        .expect_err("snapshot com revocation_epoch = 1 deve ser rejeitado na admissão");
+    assert!(
+        matches!(
+            err_a,
+            ControlPlaneError::PolicyBundle(PolicyBundleError::StaleRevocationEpoch)
+        ),
+        "erro inesperado para revocation_epoch obsoleto: {err_a:?}"
+    );
+    assert!(queue_a.list_jobs().is_empty());
+
+    // (b) Snapshot expirado além do TTL (300s) é rejeitado fail-closed.
+    let expired_json = json!({
+        "keys": { "gov-key-1": pubkey_hex },
+        "revocation_epoch": 2,
+        "min_revocation_epoch": 2,
+        "snapshot_ttl_seconds": 300,
+        "snapshot_fetched_at": now - 301
+    })
+    .to_string();
+    assert!(
+        load_trust_store_from_json_with_options(&expired_json, prod_opts).is_err(),
+        "loader em modo produção deve rejeitar snapshot expirado além do TTL"
+    );
+    let expired_store = load_trust_store_from_json(&expired_json)
+        .expect("compat loader parses expired Trust Registry v2 payload");
+    let (req_b, evidence_b) = build_fixture(&signer, true, 2, true);
+    let queue_b = Arc::new(InMemoryBrokerDispatchEnqueue::default());
+    let admission_b = ControlPlaneAdmission {
+        tenant_id: "tenant-prod".into(),
+        trust_store: expired_store,
+        min_policy_version: 2,
+        evidence: evidence_b,
+        queue: queue_b.clone(),
+        telemetry_verifying_key: Some(signer.verifying_key()),
+    };
+    let err_b = admission_b
+        .admit_protected_work(&req_b, now)
+        .await
+        .expect_err("snapshot expirado além do TTL deve ser rejeitado na admissão");
+    assert!(
+        matches!(
+            err_b,
+            ControlPlaneError::PolicyBundle(PolicyBundleError::SnapshotExpired)
+        ),
+        "erro inesperado para snapshot expirado: {err_b:?}"
+    );
+    assert!(queue_b.list_jobs().is_empty());
+
+    // (c) Snapshot fresco na época >= 2 é aceito em produção e passa pela validação de política do control plane.
+    let fresh_json = json!({
+        "keys": { "gov-key-1": pubkey_hex },
+        "revocation_epoch": 2,
+        "min_revocation_epoch": 2,
+        "snapshot_ttl_seconds": 300,
+        "snapshot_fetched_at": now - 10
+    })
+    .to_string();
+    let fresh_store = load_trust_store_from_json_with_options(&fresh_json, prod_opts)
+        .expect("snapshot fresco na época 2 deve carregar em modo produção");
+    let (req_c, evidence_c) = build_fixture(&signer, true, 2, true);
+    req_c
+        .policy_bundle
+        .verify(&fresh_store, 2, SignaturePolicy::Required, now)
+        .expect("SignedPolicyBundle deve verificar com TrustStore fresco na época >= 2");
+    let queue_c = Arc::new(InMemoryBrokerDispatchEnqueue::default());
+    let admission_c = ControlPlaneAdmission {
+        tenant_id: "tenant-prod".into(),
+        trust_store: fresh_store,
+        min_policy_version: 2,
+        evidence: evidence_c,
+        queue: queue_c,
+        telemetry_verifying_key: Some(signer.verifying_key()),
+    };
+    match admission_c.admit_protected_work(&req_c, now).await {
+        Ok(enqueued) => assert_eq!(enqueued.state, "READY"),
+        Err(ControlPlaneError::PolicyBundle(err)) => {
+            panic!("snapshot fresco na época >= 2 não pode falhar em PolicyBundle: {err:?}")
+        }
+        Err(ControlPlaneError::PolicyConfig(err)) => {
+            panic!("snapshot fresco na época >= 2 não pode falhar em PolicyConfig: {err:?}")
+        }
+        // Quando o daemon de segurança externo não está acoplado no teste unitário, a etapa 1
+        // (TrustStore + SignedPolicyBundle) foi aprovada e o gate avançou para o plano de segurança.
+        Err(ControlPlaneError::AuthorizationRejected(_)) => {}
+        Err(other) => panic!("erro inesperado após validação do TrustStore: {other:?}"),
+    }
+}
