@@ -2247,8 +2247,44 @@ class Camada0ConstitutionAnchor:
         )
 
 
-CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v1\x00"
+CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v2\x00"
 _CONSTITUTIONAL_RECEIPT_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CONSTITUTION_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _canonical_phi_c_value(phi_c: Any) -> float | str | None:
+    if phi_c is None:
+        return None
+    if isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
+        return repr(phi_c)
+    value = float(phi_c)
+    if math.isfinite(value):
+        return 0.0 if value == 0.0 else value
+    return str(value)
+
+
+def compute_constitutional_receipt_digest(
+    *,
+    constitution_policy_id: str,
+    constitution_sha256: str,
+    phi_c: float | None,
+    phi_c_verdict: PhiCBoundaryVerdict,
+    declared_effect: str,
+    non_predatory_verdict: PhiCBoundaryVerdict,
+    target_scope: str | None = None,
+) -> str:
+    """Computa deterministicamente o digest SHA-256 canônico do recibo constitucional."""
+    normalized_effect = declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
+    payload = {
+        "constitution_policy_id": constitution_policy_id,
+        "constitution_sha256": constitution_sha256,
+        "declared_effect": normalized_effect,
+        "non_predatory_verdict": non_predatory_verdict.value,
+        "phi_c": _canonical_phi_c_value(phi_c),
+        "phi_c_verdict": phi_c_verdict.value,
+        "target_scope": target_scope,
+    }
+    return f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
 
 
 @dataclass(frozen=True)
@@ -2262,6 +2298,7 @@ class ConstitutionalReceipt:
     declared_effect: str
     target_scope: str | None
     receipt_digest: str
+    phi_c: float | None = None
 
     @property
     def is_valid_pass(self) -> bool:
@@ -2269,21 +2306,9 @@ class ConstitutionalReceipt:
         return (
             self.phi_c_verdict is PhiCBoundaryVerdict.PASS
             and self.non_predatory_verdict is PhiCBoundaryVerdict.PASS
-            and bool(self.constitution_sha256)
+            and bool(_CONSTITUTION_SHA256_RE.match(self.constitution_sha256))
             and bool(_CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(self.receipt_digest))
         )
-
-
-def _canonical_phi_c_for_receipt(phi_c: Any) -> float | str | None:
-    """Normaliza `Φ_C` de forma determinística para o payload canônico do recibo constitucional."""
-    if phi_c is None:
-        return None
-    if isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
-        return repr(phi_c)
-    value = float(phi_c)
-    if math.isfinite(value):
-        return 0.0 if value == 0.0 else value
-    return str(value)
 
 
 def issue_constitutional_receipt(
@@ -2296,10 +2321,10 @@ def issue_constitutional_receipt(
 ) -> ConstitutionalReceipt:
     """Emite recibo constitucional canônico vinculando `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
 
-    O digest vincula deterministicamente o valor canônico de `phi_c`, o `declared_effect`
-    normalizado, o `target_scope`, o hash da constituição (`constitution_sha256`) e os
-    veredictos discretos, permitindo verificação stateless e reproduzível entre processos
-    distintos via `verify_constitutional_receipt_digest`.
+    O digest resultante vincula deterministicamente `constitution_policy_id`,
+    `constitution_sha256`, `phi_c`, `phi_c_verdict`, `declared_effect`,
+    `non_predatory_verdict` e `target_scope`, permitindo verificação stateless
+    entre processos pelo `MetacognitiveGate` e por adaptadores de persistência.
     """
     phi_verdict = evaluate_phi_c_boundary(phi_c)
     if anchor is not None:
@@ -2319,16 +2344,22 @@ def issue_constitutional_receipt(
             non_predatory = resolved_anchor.check_non_predatory(declared_effect, target_scope)
 
     normalized_effect = declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
-    payload = {
-        "constitution_policy_id": non_predatory.constitution_policy_id,
-        "constitution_sha256": non_predatory.constitution_sha256,
-        "declared_effect": normalized_effect,
-        "non_predatory_verdict": non_predatory.verdict.value,
-        "phi_c": _canonical_phi_c_for_receipt(phi_c),
-        "phi_c_verdict": phi_verdict.value,
-        "target_scope": target_scope,
-    }
-    digest = f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
+    digest = compute_constitutional_receipt_digest(
+        constitution_policy_id=non_predatory.constitution_policy_id,
+        constitution_sha256=non_predatory.constitution_sha256,
+        phi_c=phi_c,
+        phi_c_verdict=phi_verdict,
+        declared_effect=normalized_effect,
+        non_predatory_verdict=non_predatory.verdict,
+        target_scope=target_scope,
+    )
+    finite_phi_c = (
+        float(phi_c)
+        if not isinstance(phi_c, bool)
+        and isinstance(phi_c, (int, float))
+        and math.isfinite(float(phi_c))
+        else None
+    )
     return ConstitutionalReceipt(
         phi_c_verdict=phi_verdict,
         non_predatory_verdict=non_predatory.verdict,
@@ -2337,6 +2368,7 @@ def issue_constitutional_receipt(
         declared_effect=normalized_effect,
         target_scope=target_scope,
         receipt_digest=digest,
+        phi_c=finite_phi_c,
     )
 
 
@@ -2345,31 +2377,52 @@ def verify_constitutional_receipt_digest(
     *,
     phi_c: float | None,
     declared_effect: str,
+    constitution_sha256: str,
     target_scope: str | None = None,
     anchor: Camada0ConstitutionAnchor | None = None,
     constitution_path: Path | None = None,
 ) -> bool:
-    """Valida em modo stateless e fail-closed se o digest corresponde a um recibo constitucional PASS.
-
-    Recomputa deterministicamente o recibo a partir de `phi_c`, `declared_effect`,
-    `target_scope` opcional e da âncora canônica `Camada0ConstitutionAnchor`
-    (`governance/camada0/CONSTITUTION-v1.json`), rejeitando qualquer divergência
-    de `phi_c`, efeito declarado, escopo, constituição ou veredicto não-PASS.
-    """
+    """Valida em modo stateless e fail-closed a correspondência exata do recibo constitucional PASS."""
     if not isinstance(receipt_digest, str) or not _CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(
         receipt_digest
     ):
         return False
-    expected = issue_constitutional_receipt(
-        phi_c=phi_c,
-        declared_effect=declared_effect,
-        target_scope=target_scope,
-        anchor=anchor,
-        constitution_path=constitution_path,
-    )
-    if not expected.is_valid_pass:
+    if not isinstance(constitution_sha256, str) or not _CONSTITUTION_SHA256_RE.match(
+        constitution_sha256
+    ):
         return False
-    return hmac.compare_digest(receipt_digest, expected.receipt_digest)
+    if not isinstance(declared_effect, str) or not declared_effect.strip():
+        return False
+    if target_scope is not None and (not isinstance(target_scope, str) or not target_scope.strip()):
+        return False
+    if evaluate_phi_c_boundary(phi_c) is not PhiCBoundaryVerdict.PASS:
+        return False
+
+    if anchor is not None:
+        resolved_anchor = anchor
+    else:
+        try:
+            resolved_anchor = Camada0ConstitutionAnchor.load_canonical(constitution_path)
+        except ValueError:
+            return False
+
+    if not hmac.compare_digest(constitution_sha256, resolved_anchor.sha256):
+        return False
+
+    non_predatory = resolved_anchor.check_non_predatory(declared_effect, target_scope)
+    if non_predatory.verdict is not PhiCBoundaryVerdict.PASS:
+        return False
+
+    expected_digest = compute_constitutional_receipt_digest(
+        constitution_policy_id=resolved_anchor.policy_id,
+        constitution_sha256=resolved_anchor.sha256,
+        phi_c=phi_c,
+        phi_c_verdict=PhiCBoundaryVerdict.PASS,
+        declared_effect=declared_effect,
+        non_predatory_verdict=PhiCBoundaryVerdict.PASS,
+        target_scope=target_scope,
+    )
+    return hmac.compare_digest(receipt_digest, expected_digest)
 
 
 @dataclass(frozen=True)
@@ -8550,6 +8603,21 @@ class OperationalGovernanceController:
         antes de avaliar qualquer promoção de estágio ou o estado `self._authority_status`;
         caso o `GlobalKillSwitch` esteja engajado ou inacessível, a autoridade entra em
         `AuthorityStatus.REVOKED` com downgrade determinístico para `AutonomyStage.ASI_0`.
+
+        Contrato de vinculação de época e digests de transição (`AuthorityToken` não-shadow):
+        - Quando `self._kill_switch_provider is not None`, `self._last_kill_switch_epoch` é a
+          época autoritativa: se `authority_expected_epoch_id is None`, impõe
+          `effective_expected_epoch_id = self._last_kill_switch_epoch`; se
+          `authority_expected_epoch_id` explícito divergir de `self._last_kill_switch_epoch`,
+          rejeita fail-closed com `AuthorityTokenError("authority_token_epoch_mismatch: ...")`.
+        - Após obter `AgiToAsiTransitionDecision` de `evaluate_stage_transition()` (e
+          `evaluate_authority_token_emission()`), todos os digests de transição do
+          `non_shadow_authority_token` (`transition_preconditions_digest`,
+          `go_no_go_snapshot_digest`, `aaca_receipt_ref_digest`, `constitution_sha256`,
+          `cascade_revocation_sla_digest` e `asi3_supervised_rsi_evidence_digest`) devem
+          coincidir em tempo constante (`hmac.compare_digest`) com os da decisão atual;
+          qualquer divergência rejeita fail-closed com
+          `AuthorityTokenError("authority_token_transition_digest_mismatch: ...")`.
         """
         decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         self.enforce_kill_switch(now=decided_at)
@@ -8625,7 +8693,28 @@ class OperationalGovernanceController:
                         revoked_pubkeys=self._key_registry.revoked_pubkeys,
                     )
                 )
-                if authority_expected_epoch_id is None:
+                if isinstance(non_shadow_authority_token.token_id, str) and (
+                    non_shadow_authority_token.token_id in self._revoked_token_ids
+                    or non_shadow_authority_token.token_id in self._revoked_authority_token_ids
+                ):
+                    raise AuthorityTokenError(
+                        f"authority_token_revoked: token "
+                        f"'{non_shadow_authority_token.token_id}' is revoked."
+                    )
+                if self._kill_switch_provider is not None:
+                    if authority_expected_epoch_id is not None and (
+                        isinstance(authority_expected_epoch_id, bool)
+                        or not isinstance(authority_expected_epoch_id, int)
+                        or authority_expected_epoch_id != self._last_kill_switch_epoch
+                    ):
+                        raise AuthorityTokenError(
+                            f"authority_token_epoch_mismatch: "
+                            f"authority_expected_epoch_id={authority_expected_epoch_id!r} "
+                            f"diverge da época autoritativa do GlobalKillSwitch "
+                            f"(expected={self._last_kill_switch_epoch})."
+                        )
+                    effective_expected_epoch_id: Any = self._last_kill_switch_epoch
+                elif authority_expected_epoch_id is None:
                     effective_expected_epoch_id = self._last_kill_switch_epoch
                 else:
                     if (
@@ -8648,7 +8737,9 @@ class OperationalGovernanceController:
                 non_shadow_authority_token.verify(
                     key_registry=effective_authority_registry,
                     expected_epoch_id=effective_expected_epoch_id,
-                    revoked_token_ids=frozenset(self._revoked_token_ids),
+                    revoked_token_ids=frozenset(
+                        self._revoked_token_ids | self._revoked_authority_token_ids
+                    ),
                     required_scope=authority_required_scope,
                     now_unix_secs=float(decided_at),
                     require_non_shadow=True,
@@ -8836,7 +8927,14 @@ class OperationalGovernanceController:
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
-        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `REVOKED`."""
+        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `REVOKED`.
+
+        Contrato de vinculação de época (`GlobalKillSwitch`):
+        - Após `self.enforce_kill_switch(...)`, quando `self._kill_switch_provider is not None`,
+          `self._last_kill_switch_epoch` é a época autoritativa e `epoch_id` deve ser inteiro
+          estrito igual a `self._last_kill_switch_epoch`; qualquer divergência rejeita
+          fail-closed com `AuthorityTokenError("authority_token_epoch_mismatch: ...")`.
+        """
         self.enforce_kill_switch(
             now=int(issued_at_unix_secs)
             if isinstance(issued_at_unix_secs, (int, float))
@@ -8858,15 +8956,26 @@ class OperationalGovernanceController:
             AuthorityTokenError,
         )
 
-        if isinstance(epoch_id, bool) or not isinstance(epoch_id, int) or epoch_id < 0:
-            raise AuthorityTokenError(
-                "authority_token_invalid: epoch_id deve ser inteiro não-negativo estrito."
-            )
-        if epoch_id < self._last_kill_switch_epoch:
-            raise AuthorityTokenError(
-                f"authority_token_epoch_mismatch: epoch_id={epoch_id} é inferior à época "
-                f"autoritativa do GlobalKillSwitch ({self._last_kill_switch_epoch})."
-            )
+        if self._kill_switch_provider is not None:
+            if (
+                isinstance(epoch_id, bool)
+                or not isinstance(epoch_id, int)
+                or epoch_id != self._last_kill_switch_epoch
+            ):
+                raise AuthorityTokenError(
+                    f"authority_token_epoch_mismatch: epoch_id={epoch_id!r} diverge da época "
+                    f"autoritativa do GlobalKillSwitch (expected={self._last_kill_switch_epoch})."
+                )
+        else:
+            if isinstance(epoch_id, bool) or not isinstance(epoch_id, int) or epoch_id < 0:
+                raise AuthorityTokenError(
+                    "authority_token_invalid: epoch_id deve ser inteiro não-negativo estrito."
+                )
+            if epoch_id < self._last_kill_switch_epoch:
+                raise AuthorityTokenError(
+                    f"authority_token_epoch_mismatch: epoch_id={epoch_id} é inferior à época "
+                    f"autoritativa do GlobalKillSwitch ({self._last_kill_switch_epoch})."
+                )
 
         if (
             isinstance(shadow_only, bool)
