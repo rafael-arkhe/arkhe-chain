@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -862,7 +863,21 @@ def _github_request_json(
     method: str = "GET",
     payload: dict[str, Any] | None = None,
     timeout_seconds: int = 20,
+    max_retries: int = 3,
+    backoff_base_seconds: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Any:
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError(f"max_retries deve ser inteiro >= 0 (recebido: {max_retries!r}).")
+    if (
+        isinstance(backoff_base_seconds, bool)
+        or not isinstance(backoff_base_seconds, (int, float))
+        or backoff_base_seconds < 0
+    ):
+        raise ValueError(
+            f"backoff_base_seconds deve ser número >= 0 (recebido: {backoff_base_seconds!r})."
+        )
+    _ = sleep_fn
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "arkhe-pr-queue-bottlenecks/1.0",
@@ -916,8 +931,15 @@ def collect_github_queue(
     timeout_seconds: int = 20,
     merged_window_hours: int = RECENT_MERGED_WINDOW_HOURS,
     now: datetime | None = None,
+    max_job_fetches: int = 50,
 ) -> list[dict[str, Any]]:
     """Coleta PRs abertos, arquivos alterados, jobs de CI e PRs recém-mergeados via GitHub REST API."""
+    if (
+        isinstance(max_job_fetches, bool)
+        or not isinstance(max_job_fetches, int)
+        or max_job_fetches < 0
+    ):
+        raise ValueError(f"max_job_fetches deve ser inteiro >= 0 (recebido: {max_job_fetches!r}).")
     base = api_base.rstrip("/")
     now_utc = (now or datetime.now(UTC)).astimezone(UTC)
     collected: list[dict[str, Any]] = []
