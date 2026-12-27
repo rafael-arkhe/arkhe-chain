@@ -194,14 +194,42 @@ struct BlockManagerMutexAcquire {
         if (state_manager) {
             state_manager->lock();
         }
-        block_manager->lock();
+        try {
+            TORCH_CHECK(block_manager != nullptr, "block_manager must not be null");
+            block_manager->lock();
+        } catch (...) {
+            if (state_manager) {
+                const int ret = state_manager->unlock_nothrow();
+                if (ret != 0) {
+                    std::fprintf(
+                        stderr,
+                        "BlockManagerMutexAcquire rollback failed to unlock state_manager: %s\n",
+                        strerror(ret));
+                }
+            }
+            throw;
+        }
     }
     BlockManagerMutexAcquire(const BlockManagerMutexAcquire &) = delete;
     BlockManagerMutexAcquire(BlockManagerMutexAcquire &&) = delete;
-    ~BlockManagerMutexAcquire() {
-        block_manager->unlock();
+    ~BlockManagerMutexAcquire() noexcept {
+        if (block_manager) {
+            const int ret = block_manager->unlock_nothrow();
+            if (ret != 0) {
+                std::fprintf(
+                    stderr,
+                    "BlockManagerMutexAcquire destructor failed to unlock block_manager: %s\n",
+                    strerror(ret));
+            }
+        }
         if (state_manager) {
-            state_manager->unlock();
+            const int ret = state_manager->unlock_nothrow();
+            if (ret != 0) {
+                std::fprintf(
+                    stderr,
+                    "BlockManagerMutexAcquire destructor failed to unlock state_manager: %s\n",
+                    strerror(ret));
+            }
         }
     }
 
