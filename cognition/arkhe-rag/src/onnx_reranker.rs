@@ -478,12 +478,23 @@ fn extract_batch_scores(
     Ok(scores)
 }
 
+/// Máscara dos 42 bits inferiores (2 caracteres de 21 bits) para deslocamento incremental do trigrama.
+const TRIGRAM_SHIFT_MASK: u64 = (1u64 << 42) - 1;
+
+#[inline]
+fn pack_trigram(c0: char, c1: char, c2: char) -> u64 {
+    // Cada valor escalar Unicode (`char`) cabe em 21 bits (0..=0x10FFFF < 2^21),
+    // portanto 3 caracteres cabem sem colisões nos 63 bits inferiores de `u64`.
+    (u64::from(u32::from(c0)) << 42) | (u64::from(u32::from(c1)) << 21) | u64::from(u32::from(c2))
+}
+
 /// Trigramas de caracteres pré-computados sem alocações de `String` no heap.
 enum CharTrigrams {
     Empty,
     Short1(char),
     Short2([char; 2]),
-    Grams(HashSet<[char; 3]>),
+    /// Trigramas empacotados em 21 bits por `char` (`u64`), ordenados e sem duplicatas.
+    Grams(Vec<u64>),
 }
 
 impl CharTrigrams {
@@ -498,13 +509,15 @@ impl CharTrigrams {
         let Some(c2) = chars.next() else {
             return Self::Short2([c0, c1]);
         };
-        let mut grams = HashSet::with_capacity(s.len().saturating_sub(2));
-        let mut window = [c0, c1, c2];
-        grams.insert(window);
+        let mut grams = Vec::with_capacity(s.len().saturating_sub(2));
+        let mut key = pack_trigram(c0, c1, c2);
+        grams.push(key);
         for ch in chars {
-            window = [window[1], window[2], ch];
-            grams.insert(window);
+            key = ((key & TRIGRAM_SHIFT_MASK) << 21) | u64::from(u32::from(ch));
+            grams.push(key);
         }
+        grams.sort_unstable();
+        grams.dedup();
         Self::Grams(grams)
     }
 }
@@ -672,18 +685,31 @@ fn char_trigram_jaccard_prepared(q_trigrams: &CharTrigrams, doc_norm: &str) -> f
         return 0.0;
     };
 
-    let mut d_grams: HashSet<[char; 3]> = HashSet::with_capacity(doc_norm.len().saturating_sub(2));
-    let mut inter = 0usize;
-    let mut window = [c0, c1, c2];
-    if d_grams.insert(window) && q_grams.contains(&window) {
-        inter += 1;
-    }
+    let mut d_grams = Vec::with_capacity(doc_norm.len().saturating_sub(2));
+    let mut key = pack_trigram(c0, c1, c2);
+    d_grams.push(key);
     for ch in chars {
-        window = [window[1], window[2], ch];
-        if d_grams.insert(window) && q_grams.contains(&window) {
-            inter += 1;
+        key = ((key & TRIGRAM_SHIFT_MASK) << 21) | u64::from(u32::from(ch));
+        d_grams.push(key);
+    }
+    d_grams.sort_unstable();
+    d_grams.dedup();
+
+    let mut inter = 0usize;
+    let mut qi = 0usize;
+    let mut di = 0usize;
+    while qi < q_grams.len() && di < d_grams.len() {
+        match q_grams[qi].cmp(&d_grams[di]) {
+            std::cmp::Ordering::Less => qi += 1,
+            std::cmp::Ordering::Greater => di += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                qi += 1;
+                di += 1;
+            }
         }
     }
+
     let union = q_grams.len() + d_grams.len() - inter;
     inter as f32 / union as f32
 }
@@ -1056,6 +1082,28 @@ mod tests {
             ("東京 テスト", "東京 テスト 検索 モデル"),
             ("λ", "λ"),
             ("αβ", "αβγ"),
+            // Planos suplementares Unicode (> 0xFFFF): CJK Ext B, Deseret, Mathematical Alphanumeric
+            ("\u{20000}", "\u{20000}"),
+            ("\u{20000}\u{20001}", "\u{20000}\u{20001}"),
+            ("\u{20000}\u{20001}", "\u{20000}\u{20002}"),
+            (
+                "\u{20000}\u{20001}\u{20002}\u{20003}",
+                "\u{20000}\u{20001}\u{20002}\u{20003} \u{20004}\u{20005}\u{20006}",
+            ),
+            (
+                "\u{20000}\u{20001}\u{20002}\u{20000}\u{20001}\u{20002}",
+                "\u{20000}\u{20001}\u{20002}\u{20003}",
+            ),
+            (
+                "\u{10400}\u{10401}\u{10402}\u{10403}",
+                "\u{10428}\u{10429}\u{1042A}\u{1042B}",
+            ),
+            (
+                "café \u{1D400}\u{1D401}\u{1D402}\u{1D403} \u{20000}\u{20001}\u{20002}",
+                "café \u{1D400}\u{1D401}\u{1D402}\u{1D403} auditoria \u{20000}\u{20001}\u{20002}",
+            ),
+            // Anti-colisão de 16 bits: mesmos 16 bits inferiores ('a','b','c' vs U+20061..U+20063)
+            ("abc", "\u{20061}\u{20062}\u{20063}"),
             // Tokens repetidos na query e no documento
             ("pagar pagar recibo", "pagar recibo pagar recibo auditoria"),
             // Consultas e documentos longos (> 16 tokens para exercitar prefix_hit)
@@ -1087,6 +1135,34 @@ mod tests {
                     actual_wrapper[idx]
                 );
             }
+        }
+
+        // Paridade direta de trigramas incluindo fronteira de 21 bits (char::MAX = U+10FFFF) e emojis.
+        let direct_trigram_cases: &[(&str, &str)] = &[
+            (
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}\u{10FFFC}",
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}\u{10FFFB}",
+            ),
+            (
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}",
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}",
+            ),
+            ("\u{FFFF}\u{FFFE}\u{FFFD}", "\u{10FFFF}\u{10FFFE}\u{10FFFD}"),
+            ("🚀🔥✨🌟", "🚀🔥✨🎯"),
+            ("🚀🔥✨🚀🔥✨", "🚀🔥✨🌟"),
+            ("🚀", "🚀"),
+            ("🚀🔥", "🚀🔥"),
+            ("🚀🔥", "🚀✨"),
+        ];
+
+        for &(a, b) in direct_trigram_cases {
+            let expected = reference_char_trigram_similarity(a, b);
+            let q_trigrams = CharTrigrams::from_normalized(a);
+            let actual = char_trigram_jaccard_prepared(&q_trigrams, b);
+            assert!(
+                (expected - actual).abs() <= 1e-6,
+                "divergência em char_trigram_jaccard_prepared para a={a:?}, b={b:?}: esperado={expected}, obtido={actual}"
+            );
         }
     }
 }
