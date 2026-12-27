@@ -25,12 +25,14 @@ pub const MAX_SOURCE_BYTES: usize = 1_048_576;
 pub const MAX_REPRESENTATION_BYTES: usize = 1_048_576;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostPin {
     pub authority: String,
     pub public_key_hex: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostEvaluation {
     pub host_audit: Value,
     pub agent_payload: Value,
@@ -747,4 +749,38 @@ pub fn decide(data: &Value) -> Value {
         "snapshot": snapshot,
         "delivery": delivery,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_pin_and_host_evaluation_reject_unknown_fields_fail_closed() {
+        let pin = HostPin {
+            authority: "arkhe.host.local".to_string(),
+            public_key_hex: "00".repeat(32),
+        };
+        let mut pin_json = serde_json::to_value(&pin).expect("serializar HostPin");
+        pin_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("campo_desconhecido_f01".to_string(), json!(true));
+        let pin_err = serde_json::from_value::<HostPin>(pin_json)
+            .expect_err("FAIL_CLOSED: HostPin aceitou campo desconhecido");
+        assert!(pin_err.to_string().contains("unknown field"));
+
+        let eval = HostEvaluation {
+            host_audit: json!({"decision": "Admit"}),
+            agent_payload: json!({"chunks": []}),
+        };
+        let mut eval_json = serde_json::to_value(&eval).expect("serializar HostEvaluation");
+        eval_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("campo_desconhecido_f01".to_string(), json!(true));
+        let eval_err = serde_json::from_value::<HostEvaluation>(eval_json)
+            .expect_err("FAIL_CLOSED: HostEvaluation aceitou campo desconhecido");
+        assert!(eval_err.to_string().contains("unknown field"));
+    }
 }

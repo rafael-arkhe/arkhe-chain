@@ -62,6 +62,7 @@ from arkhe_runtime.experiment_contract import (
 )
 from arkhe_runtime.independent_assurance import (
     REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
+    REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
     REASON_GENERALIZATION_GATE_REJECTED,
     REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH,
     REASON_INVALID_NEURAL_ALGORITHM_ID,
@@ -2631,6 +2632,11 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             assert exc_tok.value.reason == "tokenizer_digest_mismatch"
 
             # 3c. Promoção válida com bundle assinado e evidência OOD F6 aprovada -> promovido e resolvido
+            from arkhe_runtime.arch_expressivity_bench import PermutationCompositionSuite
+
+            ft_perm_report = PermutationCompositionSuite(
+                seed=20260401, instances_per_length=4
+            ).evaluate(lambda _seq: (0, 1, 2, 3, 4))
             ft_gen_report = GeneralizationGateReport(
                 gen_g1_hypothesis_preregistered=True,
                 gen_g2_grokking_verified=True,
@@ -2648,6 +2654,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 ),
                 algorithm_card=aaca_card,
                 gate_evidence_bundle=aaca_gate_bundle,
+                permutation_composition_report=ft_perm_report,
                 negative_benchmark_report=_make_valid_negative_benchmark_report(),
                 generalization_gate_report=ft_gen_report,
                 expected_dvc_manifest_sha256=dvc_manifest_sha256,
@@ -5874,6 +5881,126 @@ def test_promote_finetuned_adapter_rejects_missing_or_invalid_gen_and_gpai_data_
     assert promoted.global_agi_validated is False
 
 
+def test_promote_blocks_hybrid_and_nc1_without_permutation_status() -> None:
+    """Teste de integração ARCH-G2: PretrainingModelRegistry.promote() bloqueia fail-closed HYBRID_EXPLICIT_STATE e NC1 sem permutation_composition_status."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-arch-g2-status",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-arch-g2-01",
+        seed=20260421,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+
+    valid_card, valid_gate_bundle, valid_state, valid_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 20
+        )
+    )
+
+    for idx, (expr_class, uses_tools, model_suffix) in enumerate(
+        (
+            (ExpressivityClass.HYBRID_EXPLICIT_STATE, True, "hybrid"),
+            (ExpressivityClass.NC1, False, "nc1"),
+        )
+    ):
+        model_id = f"arkhe-arch-g2-{model_suffix}-no-status-1b"
+        manifest = sign_model_artifact_manifest(
+            replace(
+                artifact_1b.manifest,
+                model_id=model_id,
+                architecture=replace(
+                    artifact_1b.manifest.architecture,
+                    expressivity_class=expr_class.value,
+                    uses_external_tools=uses_tools,
+                    uses_external_memory=False,
+                ),
+                expressivity_class=expr_class,
+                provenance=None,
+            ),
+            private_key_hex=priv_hex,
+            signer_id="arkhe-pretrain-arch-g2-01",
+            signed_at=FIXED_NOW + 1 + idx,
+        )
+        registry.pin(
+            manifest,
+            actor_id="arch-g2-pinner-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            now=FIXED_NOW + 5 + idx,
+        )
+        aibom = _make_valid_aibom_document(model_id, artifact_1b.weights_sha256)
+        neg_bench_report = _make_valid_negative_benchmark_report(
+            benchmark_id=f"neg-bench-{model_suffix}-arch-g2-v1",
+            expressivity_class=expr_class,
+            measured_accuracy=0.98,
+            claims_permutation_composition=True,
+            has_explicit_external_state=uses_tools,
+        )
+        base_bundle = _make_valid_promotion_bundle(
+            artifact_1b.weights_sha256,
+            shard_report_digest=artifact_1b.manifest.shard_report_digest,
+            mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+            algorithm_card=valid_card,
+            derived_epistemic_state=valid_state,
+            epistemic_derivation_digest=valid_deriv_digest,
+            expressivity_class=expr_class,
+            uses_external_tools=uses_tools,
+            uses_external_memory=False,
+        )
+
+        # Sem permutation_composition_status (None ou vazio) -> promote() deve bloquear fail-closed
+        for missing_status in (None, ""):
+            bundle_missing_status = replace(
+                base_bundle,
+                permutation_composition_status=missing_status,
+            )
+            with pytest.raises(ModelRegistryLifecycleError) as exc_missing:
+                registry.promote(
+                    model_id,
+                    promotion_bundle=bundle_missing_status,
+                    actor_id="arch-g2-promoter-01",
+                    weights_bytes=artifact_1b.weights_bytes,
+                    aibom_document=aibom,
+                    algorithm_card=valid_card,
+                    gate_evidence_bundle=valid_gate_bundle,
+                    negative_benchmark_report=neg_bench_report,
+                    now=FIXED_NOW + 10 + idx,
+                )
+            assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in exc_missing.value.reasons
+            assert registry.active_model_id != model_id
+
+        # Controle positivo: declarando IN_CLASS explicitamente -> promoção aprovada
+        valid_bundle_in_class = replace(
+            base_bundle,
+            permutation_composition_status="IN_CLASS",
+        )
+        promo = registry.promote(
+            model_id,
+            promotion_bundle=valid_bundle_in_class,
+            actor_id="arch-g2-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=neg_bench_report,
+            now=FIXED_NOW + 20 + idx,
+        )
+        assert promo.model_id == model_id
+        assert promo.expressivity_class == expr_class.value
+        assert promo.global_agi_validated is False
+
+
 def test_promote_with_finetuning_bundle_rejects_missing_data_g1_g3_and_gen_g1_without_f1_manifest(
     tmp_path: pytest.TempPathFactory,
 ) -> None:
@@ -5883,6 +6010,7 @@ def test_promote_with_finetuning_bundle_rejects_missing_data_g1_g3_and_gen_g1_wi
     from pathlib import Path
 
     from arkhe_runtime.aaca_gates import AacaGateId, derive_epistemic_state
+    from arkhe_runtime.arch_expressivity_bench import PermutationCompositionSuite
     from arkhe_runtime.experiment_contract import FineTuningMethod, GeneralizationGateReport
     from arkhe_runtime.finetuning_pipeline import (
         FineTuningJobSpec,
@@ -6110,7 +6238,9 @@ def test_promote_with_finetuning_bundle_rejects_missing_data_g1_g3_and_gen_g1_wi
         )
     assert exc_gen_false.value.reason == REASON_GENERALIZATION_GATE_REJECTED
 
-    # 6. Controle positivo: bundle assinado com DATA-G1..G3 e GEN-G1..G3 completos -> promovido
+    # 6. Controle positivo: bundle assinado com DATA-G1..G3, GEN-G1..G3 e ARCH-G2 completos -> promovido
+    s5_suite = PermutationCompositionSuite(seed=20260421, instances_per_length=4)
+    perm_report = s5_suite.evaluate(lambda _seq: (0, 1, 2, 3, 4))
     promo = registry.promote(
         result.manifest.model_id,
         promotion_bundle=result.promotion_bundle,
@@ -6119,6 +6249,7 @@ def test_promote_with_finetuning_bundle_rejects_missing_data_g1_g3_and_gen_g1_wi
         aibom_document=aibom,
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        permutation_composition_report=perm_report,
         negative_benchmark_report=neg_bench,
         generalization_gate_report=passing_gen_report,
         expected_dvc_manifest_sha256=dvc_manifest_sha256,
@@ -6130,3 +6261,231 @@ def test_promote_with_finetuning_bundle_rejects_missing_data_g1_g3_and_gen_g1_wi
     assert promo.generalization_hypothesis_digest == DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST
     assert promo.generalization_gate_passed is True
     assert promo.global_agi_validated is False
+
+
+def test_finetuning_promotion_requires_explicit_permutation_status_and_digest(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """Teste consumidor obrigatório (ARCH-G2): promote() com FineTuningPromotionBundle rejeita ausência de status/digest de permutação sem reusar neg_bench_digest."""
+    import hashlib
+    from pathlib import Path
+
+    from arkhe_runtime.arch_expressivity_bench import (
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        PermutationCompositionSuite,
+    )
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningJobSpec,
+        FineTuningMethod,
+        OodF6EvaluationEvidence,
+        RayFineTuningPipeline,
+        sign_finetuning_promotion_bundle,
+    )
+    from arkhe_runtime.mlops_tracking import MlflowOrLocalTracker
+    from arkhe_runtime.ray_executor import RayExecutorAdapter
+
+    repo_root = Path(__file__).resolve().parents[2]
+    dvc_config_path = repo_root / ".dvc" / "config"
+    f1_corpus_path = (
+        repo_root / "cognition" / "benchmarks" / "v2" / "ptbr_tech_code_fertility.jsonl"
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-ft-arch-g2-base",
+        model_version="2.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-ft-perm-signer",
+        seed=20260412,
+        signed_at=FIXED_NOW,
+    )
+    base_1b = ladder.target_1b_artifact
+
+    f1_corpus_sha256 = hashlib.sha256(f1_corpus_path.read_bytes()).hexdigest()
+    tracker = MlflowOrLocalTracker(Path(str(tmp_path)) / "ft_arch_g2_ledger.jsonl")
+
+    with RayExecutorAdapter(allow_local_fallback=True, ray_module=None) as ray_exec:
+        pipeline = RayFineTuningPipeline(
+            ray_executor=ray_exec,
+            tracker=tracker,
+            dvc_config_path=dvc_config_path,
+        )
+        dvc_manifest_sha256 = pipeline.compute_f1_dvc_manifest_sha256(
+            {f1_corpus_path.relative_to(repo_root).as_posix(): f1_corpus_sha256}
+        )
+
+        spec = FineTuningJobSpec(
+            job_id="ft-arch-g2-explicit-perm-001",
+            method=FineTuningMethod.QLORA,
+            base_model_id=base_1b.manifest.model_id,
+            target_model_id="arkhe-w3-ft-arch-g2-explicit-1b",
+            target_model_version="2.0.0-qlora",
+            base_weights_sha256=base_1b.weights_sha256,
+            f1_dataset_manifest_blake3=f1_corpus_sha256,
+            f1_experiment_hash=F1_EXPERIMENT_HASH,
+            dvc_manifest_sha256=dvc_manifest_sha256,
+            commit_sha="a" * 40,
+            experiment_name="arkhe-ray-finetuning-arch-g2",
+            tokenizer_digest=TOKENIZER_DIGEST,
+            learning_rate=2e-4,
+            num_epochs=2,
+            batch_size=4,
+            lora_r=8,
+            lora_alpha=16,
+            num_shards=2,
+            min_ood_f6_score=0.75,
+        )
+
+        approved_ood = OodF6EvaluationEvidence(
+            f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+            f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            f6_decision_digest="f" * 64,
+            ood_score=0.86,
+            retention_score=0.97,
+            ece=0.03,
+            external_replication_count=1,
+            eval_contamination_rate_pct=0.0,
+            s5_permutation_verdict=evaluate_s5_permutation_composition(
+                lambda _chain: (0, 1, 2, 3, 4),
+                seed=20260412,
+                chain_lengths=(4, 8),
+                cases_per_length=2,
+                out_of_class_declared=True,
+            ),
+            out_of_class_declared=True,
+            negative_boundary_cases=(
+                build_negative_boundary_case(
+                    case_id="neg-boundary-ft-explicit-v1",
+                    task_family="parity_length_extrapolation",
+                    failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
+                    observed_accuracy=0.51,
+                    expected_upper_bound=0.55,
+                ),
+            ),
+            global_agi_validated=False,
+        )
+
+        aaca_card = _make_valid_neural_algorithm_card("A22")
+        aaca_gate_bundle = _make_valid_aaca_gate_evidence_bundle(priv_hex, algorithm_id="A22")
+        aaca_derivation = derive_epistemic_state(
+            aaca_gate_bundle,
+            key_registry=key_registry,
+            now=FIXED_NOW + 10,
+            required_gates=(AacaGateId.A_G8,),
+        )
+
+        result = pipeline.run(
+            spec,
+            base_manifest=base_1b.manifest,
+            ood_evidence=approved_ood,
+            signing_private_key_hex=priv_hex,
+            signer_id="arkhe-ft-perm-signer",
+            recorded_at=FIXED_NOW + 10,
+            algorithm_card=aaca_card,
+            epistemic_derivation=aaca_derivation,
+            generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+            generalization_gate_passed=True,
+            training_data_provenance_digest=DEFAULT_TRAINING_DATA_PROVENANCE_DIGEST,
+            versioned_data_card_digest=DEFAULT_VERSIONED_DATA_CARD_DIGEST,
+        )
+
+    registry.pin(
+        result.manifest,
+        actor_id="ft-arch-g2-pinner",
+        weights_bytes=result.weights_bytes,
+        now=FIXED_NOW + 15,
+    )
+
+    aibom = _make_valid_aibom_document(result.manifest.model_id, result.weights_sha256)
+    neg_bench = _make_valid_negative_benchmark_report()
+    ft_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+    )
+
+    # 1. Sem permutation_composition_report e sem status/digest explícitos no bundle ->
+    #    DEVE falhar em modo fail-closed (proibido reusar neg_bench_digest ou classification).
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_both:
+        registry.promote(
+            result.manifest.model_id,
+            promotion_bundle=result.promotion_bundle,
+            actor_id="ft-arch-g2-promoter",
+            weights_bytes=result.weights_bytes,
+            aibom_document=aibom,
+            algorithm_card=aaca_card,
+            gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=neg_bench,
+            generalization_gate_report=ft_gen_report,
+            expected_dvc_manifest_sha256=dvc_manifest_sha256,
+            now=FIXED_NOW + 20,
+        )
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in exc_missing_both.value.reasons
+    assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in exc_missing_both.value.reasons
+
+    # 2. Apenas status explícito no bundle, mas sem permutation_composition_digest e sem report ->
+    #    DEVE falhar fail-closed (não pode cair em fallback para neg_bench_digest).
+    status_only_bundle = sign_finetuning_promotion_bundle(
+        replace(
+            result.promotion_bundle,
+            permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
+            permutation_composition_digest=None,
+            signature_hex=None,
+            signer_public_key_hex=None,
+            bundle_digest=None,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="arkhe-ft-perm-signer",
+        signed_at=FIXED_NOW + 21,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_digest:
+        registry.promote(
+            result.manifest.model_id,
+            promotion_bundle=status_only_bundle,
+            actor_id="ft-arch-g2-promoter",
+            weights_bytes=result.weights_bytes,
+            aibom_document=aibom,
+            algorithm_card=aaca_card,
+            gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=neg_bench,
+            generalization_gate_report=ft_gen_report,
+            expected_dvc_manifest_sha256=dvc_manifest_sha256,
+            now=FIXED_NOW + 22,
+        )
+    assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in exc_missing_digest.value.reasons
+
+    # 3. Controle positivo: fornecendo PermutationCompositionReport explícito -> promovido
+    s5_suite = PermutationCompositionSuite(seed=20260412, instances_per_length=4)
+    perm_report = s5_suite.evaluate(lambda _seq: (0, 1, 2, 3, 4))
+    assert perm_report.declared_status == PERMUTATION_STATUS_OUT_OF_CLASS
+    assert perm_report.report_digest != neg_bench.compute_report_digest()
+
+    promoted = registry.promote(
+        result.manifest.model_id,
+        promotion_bundle=result.promotion_bundle,
+        actor_id="ft-arch-g2-promoter",
+        weights_bytes=result.weights_bytes,
+        aibom_document=aibom,
+        algorithm_card=aaca_card,
+        gate_evidence_bundle=aaca_gate_bundle,
+        permutation_composition_report=perm_report,
+        negative_benchmark_report=neg_bench,
+        generalization_gate_report=ft_gen_report,
+        expected_dvc_manifest_sha256=dvc_manifest_sha256,
+        now=FIXED_NOW + 25,
+    )
+    assert promoted.model_id == result.manifest.model_id
+    assert promoted.global_agi_validated is False

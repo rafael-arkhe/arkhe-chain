@@ -1207,6 +1207,8 @@ def validate_constitutional_manifest(
     registry: dict,
     manifest_override: Path | None = None,
     parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    known_repo_roots: dict[str, Path] | None = None,
+    ancestry_checker=None,
 ) -> list[str]:
     """Valida integridade do manifesto constitucional, locales/ARCHITECTURE.md e pinos Cargo de arkhe-core."""
     errors: list[str] = []
@@ -1356,7 +1358,7 @@ def validate_constitutional_manifest(
                         f"esperado {cm.get('architecture_spec_sha256')}, obtido {actual_arch_sha}"
                     )
 
-    # 4. Validação dos pinos Cargo de arkhe-core.
+    # 4. Validação dos pinos Cargo de arkhe-core (fail-closed por ancestralidade Git).
     allowed_revs = {min_core_rev}
     extra_allowed = cm.get("allowed_arkhe_core_revs")
     if isinstance(extra_allowed, list):
@@ -1366,6 +1368,46 @@ def validate_constitutional_manifest(
         repo_legacy = legacy_by_repo.get(repo_name)
         if isinstance(repo_legacy, list):
             allowed_revs.update(str(r) for r in repo_legacy)
+
+    canonical_repo = cm.get("canonical_repo", "")
+    canonical_repo_root: Path | None = None
+    if isinstance(canonical_repo, str) and canonical_repo.strip():
+        if isinstance(known_repo_roots, dict):
+            candidate = known_repo_roots.get(canonical_repo)
+            if candidate is not None and (candidate / ".git").exists():
+                canonical_repo_root = candidate
+        if (
+            canonical_repo_root is None
+            and repo_name == canonical_repo
+            and (repo_root / ".git").exists()
+        ):
+            canonical_repo_root = repo_root
+
+    def _default_is_ancestor(ancestor_rev: str, descendant_rev: str) -> bool:
+        if canonical_repo_root is None:
+            return False
+        if not isinstance(ancestor_rev, str) or not GIT_REV_RE.match(ancestor_rev):
+            return False
+        if not isinstance(descendant_rev, str) or not GIT_REV_RE.match(descendant_rev):
+            return False
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(canonical_repo_root),
+                "merge-base",
+                "--is-ancestor",
+                ancestor_rev,
+                descendant_rev,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    is_ancestor = ancestry_checker if ancestry_checker is not None else _default_is_ancestor
+    checked_ancestry: dict[tuple[str, str], bool] = {}
 
     if parsed_manifests is None:
         parsed_manifests, _ = scan_cargo_manifests_strict(repo_root)
@@ -1393,10 +1435,14 @@ def validate_constitutional_manifest(
                     f"{rel_path}: dependência arkhe-core deve fixar 'rev' Git completo de 40 hex (obtido: {rev!r})"
                 )
             elif rev not in allowed_revs:
-                errors.append(
-                    f"{rel_path}: pino obsoleto ou divergente de arkhe-core (rev={rev}); "
-                    f"esperado mínimo/canônico {min_core_rev}"
-                )
+                pair = (min_core_rev, rev)
+                if pair not in checked_ancestry:
+                    checked_ancestry[pair] = is_ancestor(min_core_rev, rev) is True
+                if not checked_ancestry[pair]:
+                    errors.append(
+                        f"{rel_path}: pino obsoleto ou divergente de arkhe-core (rev={rev}); "
+                        f"esperado mínimo/canônico {min_core_rev}"
+                    )
 
     return errors
 
@@ -2272,6 +2318,8 @@ def validate_repository(
             registry,
             manifest_override=manifest_override,
             parsed_manifests=parsed_manifests,
+            known_repo_roots=known_repo_roots,
+            ancestry_checker=ancestry_checker,
         )
     )
 

@@ -310,10 +310,11 @@ const STRIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STRIPE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn is_loopback_host(host: &str) -> bool {
-    let bare = host
+    let normalized = host.trim_end_matches('.');
+    let bare = normalized
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
+        .unwrap_or(normalized);
     if bare.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -398,14 +399,11 @@ impl HttpStripeClient {
         cfg.validate()?;
         let parsed = Self::validate_api_base_url(&cfg.api_base_url)?;
         let allow_loopback = parsed.host_str().is_some_and(is_loopback_host);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(STRIPE_CONNECT_TIMEOUT)
-            .timeout(STRIPE_REQUEST_TIMEOUT)
-            .dns_resolver(std::sync::Arc::new(
-                arkhe_core::egress::SafeEgressResolver::new(allow_loopback),
-            ))
-            .build()?;
+        let http = arkhe_core::egress::build_hardened_http_client(
+            STRIPE_REQUEST_TIMEOUT,
+            STRIPE_CONNECT_TIMEOUT,
+            allow_loopback,
+        )?;
         Ok(Self {
             http,
             read_timeout: Duration::from_secs(5),

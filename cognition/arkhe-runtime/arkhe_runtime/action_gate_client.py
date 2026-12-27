@@ -114,6 +114,8 @@ from arkhe_runtime.teleology.evaluator import (
 )
 from arkhe_runtime.trajectory_safety import (
     DEFAULT_STEP_RISK_WEIGHT,
+    STEP_INDEX_ORIGIN_ONE,
+    STEP_INDEX_ORIGIN_ZERO,
     CompositionalTrajectoryGuard,
     CompositionalTrajectoryPolicy,
     DefaultTrajectorySafetyEvaluator,
@@ -1332,6 +1334,11 @@ class BitLlmGatewayAdapter:
 
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
+    """Executa chamada JSON-RPC 2.0 com serialização canônica F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785).
+
+    Falha fechado com `ExperimentContractError`/`ValueError` antes de qualquer requisição de rede
+    caso `params` contenha valores numéricos não finitos (`NaN`, `Infinity`, `-Infinity`).
+    """
     payload = jcs_canonical_bytes({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
     req = urllib.request.Request(
         rpc_url,
@@ -1373,7 +1380,16 @@ def _sign_digest_secp256k1(private_key_hex: str, digest_hex: str) -> tuple[bytes
 
 
 class ActionGateClient:
-    """Seam de envio de ações primitivas aprovadas pelo HTN ao contrato `ActionGate.sol` via `executeRequestV2`."""
+    """Seam de envio de ações primitivas aprovadas pelo HTN ao contrato `ActionGate.sol` via `executeRequestV2`.
+
+    Convenção de `step_index`:
+    - Quando `enable_htn_step=False` (padrão), o avaliador off-chain `DefaultTrajectorySafetyEvaluator`
+      exige início 0-based (`step_index == 0`) em planos sem histórico.
+    - Quando `enable_htn_step=True`, o cliente harmoniza a convenção off-chain (0-based ou 1-based)
+      com o contrato on-chain `HtnStepVerifier.verifyStep` (estritamente 1-based: `1, 2, 3, ...`),
+      permitindo início em `step_index in {0, 1}` no avaliador padrão e convertendo sequências
+      0-based para `stepIndex = resolved_step_index + 1` no payload `ActionRequestV2` on-chain.
+    """
 
     def __init__(
         self,
@@ -1486,11 +1502,18 @@ class ActionGateClient:
         self._trajectory_safety_evaluator: TrajectorySafetyEvaluator = (
             trajectory_safety_evaluator
             if trajectory_safety_evaluator is not None
-            else DefaultTrajectorySafetyEvaluator()
+            else DefaultTrajectorySafetyEvaluator(
+                allowed_initial_step_indices=(
+                    (STEP_INDEX_ORIGIN_ZERO, STEP_INDEX_ORIGIN_ONE)
+                    if self.enable_htn_step
+                    else (STEP_INDEX_ORIGIN_ZERO,)
+                )
+            )
         )
         self._trajectory_safety_evaluator_explicit: bool = trajectory_safety_evaluator is not None
         self.enforce_trajectory_safety: bool = bool(enforce_trajectory_safety)
         self._trajectory_history: dict[str, list[TrajectoryStepRecord]] = {}
+        self._plan_step_origins: dict[str, int] = {}
         self.human_escalation_tracker: HumanEscalationWindowTracker | None = (
             coerce_human_escalation_tracker(human_escalation_budget)
         )
@@ -2182,6 +2205,11 @@ class ActionGateClient:
         telemetry: Mapping[str, Any],
         step_index: int,
     ) -> bytes:
+        """Constrói o prompt canônico sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785).
+
+        Falha fechado com `ValueError` quando a telemetria contiver valores numéricos
+        não finitos (`NaN`, `Infinity`, `-Infinity`) ou strings inválidas em UTF-8.
+        """
         payload = {
             "action": action,
             "anchor": anchor,
@@ -2474,6 +2502,29 @@ class ActionGateClient:
                 )
         return None
 
+    def _resolve_onchain_step_index(
+        self,
+        *,
+        plan_id: str,
+        resolved_step_index: int,
+        use_htn_cap: bool,
+    ) -> int:
+        """Harmoniza `step_index` off-chain para a convenção 1-based exigida por `HtnStepVerifier.verifyStep`."""
+        if not use_htn_cap:
+            return resolved_step_index
+        origin = self._plan_step_origins.get(plan_id)
+        if origin is None:
+            history = self._trajectory_history.get(plan_id)
+            if history:
+                origin = (
+                    STEP_INDEX_ORIGIN_ZERO if history[0].step_index == 0 else STEP_INDEX_ORIGIN_ONE
+                )
+            else:
+                origin = (
+                    STEP_INDEX_ORIGIN_ZERO if resolved_step_index == 0 else STEP_INDEX_ORIGIN_ONE
+                )
+        return resolved_step_index + 1 if origin == STEP_INDEX_ORIGIN_ZERO else resolved_step_index
+
     def _enforce_compositional_trajectory_guard_before_exec(
         self,
         *,
@@ -2551,6 +2602,7 @@ class ActionGateClient:
         prompt: bytes,
         capability_tags: Sequence[str] | None,
         risk_weight: float | None,
+        use_htn_cap: bool = False,
     ) -> tuple[
         ActionGateReceipt | None, TrajectoryStepRecord | None, TrajectorySafetyVerdict | None
     ]:
@@ -2612,8 +2664,22 @@ class ActionGateClient:
             return rejected, None, None
 
         history = tuple(self._trajectory_history.get(resolved_plan_id, ()))
+        evaluator: TrajectorySafetyEvaluator = self._trajectory_safety_evaluator
+        if (
+            use_htn_cap
+            and not self._trajectory_safety_evaluator_explicit
+            and isinstance(evaluator, DefaultTrajectorySafetyEvaluator)
+            and STEP_INDEX_ORIGIN_ONE not in evaluator.allowed_initial_step_indices
+        ):
+            evaluator = DefaultTrajectorySafetyEvaluator(
+                max_cumulative_risk=evaluator.max_cumulative_risk,
+                hold_risk_threshold=evaluator.hold_risk_threshold,
+                rules=evaluator.rules,
+                require_contiguous_steps=evaluator.require_contiguous_steps,
+                allowed_initial_step_indices=(STEP_INDEX_ORIGIN_ZERO, STEP_INDEX_ORIGIN_ONE),
+            )
         verdict = evaluate_trajectory_fail_closed(
-            self._trajectory_safety_evaluator,
+            evaluator,
             history,
             candidate,
         )
@@ -2758,11 +2824,6 @@ class ActionGateClient:
             if not dapp_name:
                 dapp_name = "asm.working_memory"
         htn_step_active = bool(capability_flags & CAP_HTN_STEP)
-        onchain_step_index = (
-            self.map_onchain_step_index(resolved_step_index, enable_htn_step=htn_step_active)
-            if resolved_step_index >= TRAJECTORY_STEP_ORIGIN
-            else resolved_step_index
-        )
         asm_transition_kind = (
             asm_candidate_act.transition_kind.value if asm_candidate_act is not None else None
         )
@@ -2980,6 +3041,12 @@ class ActionGateClient:
             )
         )
 
+        onchain_step_index = self._resolve_onchain_step_index(
+            plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            use_htn_cap=htn_step_active,
+        )
+
         self.last_request_v2 = {
             "proposal_hash": proposal_hash,
             "model_id": self.model_id,
@@ -3025,6 +3092,7 @@ class ActionGateClient:
             prompt=prompt,
             capability_tags=capability_tags,
             risk_weight=risk_weight,
+            use_htn_cap=use_htn_cap,
         )
         if rejected_traj is not None:
             return rejected_traj
@@ -3068,6 +3136,10 @@ class ActionGateClient:
                 ),
             )
             if final_receipt.approved:
+                self._plan_step_origins.setdefault(
+                    resolved_plan_id,
+                    STEP_INDEX_ORIGIN_ZERO if resolved_step_index == 0 else STEP_INDEX_ORIGIN_ONE,
+                )
                 self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
                 if candidate_step is not None:
                     self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)
@@ -3255,6 +3327,10 @@ class ActionGateClient:
                 causal_parents=resolved_parents,
             )
 
+        self._plan_step_origins.setdefault(
+            resolved_plan_id,
+            STEP_INDEX_ORIGIN_ZERO if resolved_step_index == 0 else STEP_INDEX_ORIGIN_ONE,
+        )
         self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
         if candidate_step is not None:
             self._plan_trajectories.setdefault(resolved_plan_id, []).append(candidate_step)

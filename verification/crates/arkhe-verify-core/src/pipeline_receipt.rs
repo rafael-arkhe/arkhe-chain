@@ -23,6 +23,7 @@ pub const EXECUTION_RECEIPT_ENVELOPE_DOMAIN: &[u8] = b"AKG:RUNTIME:RECEIPT:v1\0"
 
 /// Bundle of causally linked envelopes persisted during a governed AGI run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgiPipelineReceiptBundle {
     pub intent_digest: Digest32,
     pub policy_digest: Digest32,
@@ -35,6 +36,7 @@ pub struct AgiPipelineReceiptBundle {
 
 /// Deterministic verification report returned by [`verify_agi_pipeline_receipt`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedAgiPipelineReceipt {
     pub intent_digest: Digest32,
     pub policy_digest: Digest32,
@@ -193,5 +195,29 @@ mod tests {
         let mut broken_chain = sample_bundle();
         broken_chain.execution_receipt.causal_parents.clear();
         assert!(verify_agi_pipeline_receipt(&broken_chain).is_err());
+    }
+
+    #[test]
+    fn pipeline_receipt_structs_reject_unknown_fields_fail_closed() {
+        let bundle = sample_bundle();
+        let verified = verify_agi_pipeline_receipt(&bundle).expect("valid chain");
+
+        let mut bundle_json = serde_json::to_value(&bundle).expect("serializar bundle");
+        bundle_json.as_object_mut().expect("objeto JSON").insert(
+            "campo_desconhecido_f01".to_string(),
+            serde_json::json!(true),
+        );
+        let bundle_err = serde_json::from_value::<AgiPipelineReceiptBundle>(bundle_json)
+            .expect_err("FAIL_CLOSED: AgiPipelineReceiptBundle aceitou campo desconhecido");
+        assert!(bundle_err.to_string().contains("unknown field"));
+
+        let mut verified_json = serde_json::to_value(&verified).expect("serializar verified");
+        verified_json.as_object_mut().expect("objeto JSON").insert(
+            "campo_desconhecido_f01".to_string(),
+            serde_json::json!(true),
+        );
+        let verified_err = serde_json::from_value::<VerifiedAgiPipelineReceipt>(verified_json)
+            .expect_err("FAIL_CLOSED: VerifiedAgiPipelineReceipt aceitou campo desconhecido");
+        assert!(verified_err.to_string().contains("unknown field"));
     }
 }
