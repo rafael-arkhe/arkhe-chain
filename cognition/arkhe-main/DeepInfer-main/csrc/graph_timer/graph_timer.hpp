@@ -12,6 +12,9 @@ namespace py = pybind11;
 
 namespace deepinfer::graph_timer {
 
+class BorrowedEventView;
+class OwnedEventHandle;
+
 /**
  * Validate that a raw integer handle is non-zero before casting to a typed CUDA/platform handle.
  * Fails closed via TORCH_CHECK on null (0) handles.
@@ -23,6 +26,12 @@ inline T checked_handle(int64_t raw, const char *name) {
 }
 
 class EventRecordNodeHandle;
+
+#ifndef WITH_NPU
+struct EventDeleter {
+    void operator()(void *raw_event) const noexcept;
+};
+#endif
 
 class GraphHandle {
 public:
@@ -42,38 +51,14 @@ private:
 #endif
 };
 
-class EventHandle {
+class BorrowedEventView {
 public:
-    explicit EventHandle();
-
-    EventHandle(const EventHandle &) = default;
-    EventHandle &operator=(const EventHandle &) = default;
-#ifndef WITH_NPU
-    EventHandle(EventHandle &&other) noexcept
-        : raw_event_(std::exchange(other.raw_event_, 0)), owner_(std::move(other.owner_)) {}
-
-    EventHandle &operator=(EventHandle &&other) noexcept {
-        if (this != &other) {
-            raw_event_ = std::exchange(other.raw_event_, 0);
-            owner_ = std::move(other.owner_);
-        }
-        return *this;
-    }
-
-    /** Allocate a fresh event with RAII ownership (destroyed via cudaEventDestroy when last copy drops). */
-    static EventHandle owned();
-
-    /** Wrap an already created non-null event without taking ownership (no deleter). */
-    static EventHandle borrowed(int64_t raw_event);
-
-    int64_t raw_event() const noexcept { return raw_event_; }
-
-    bool is_owned() const noexcept { return static_cast<bool>(owner_); }
-#else
-    EventHandle(EventHandle &&) noexcept = default;
-    EventHandle &operator=(EventHandle &&) noexcept = default;
-#endif
-    ~EventHandle() = default;
+    BorrowedEventView() noexcept = default;
+    BorrowedEventView(const BorrowedEventView &) noexcept = default;
+    BorrowedEventView &operator=(const BorrowedEventView &) noexcept = default;
+    BorrowedEventView(BorrowedEventView &&) noexcept = default;
+    BorrowedEventView &operator=(BorrowedEventView &&) noexcept = default;
+    ~BorrowedEventView() = default;
 
     /**
      * Record onto a stream (e.g. cudaEventRecordWithFlags).
@@ -89,20 +74,69 @@ public:
 
     bool query() const;
 
-    float elapsed_time(const EventHandle &end_event) const;
+    float elapsed_time(const BorrowedEventView &end_event) const;
 
-    bool operator==(const EventHandle &other) const;
+    bool operator==(const BorrowedEventView &other) const;
+
+    bool operator==(const OwnedEventHandle &other) const;
 
     std::size_t hash() const;
 
 private:
     friend class EventRecordNodeHandle;
+    friend class OwnedEventHandle;
 
 #ifndef WITH_NPU
-    EventHandle(int64_t raw_event, std::shared_ptr<void> owner);
+    /** Wrap an already created event, without taking ownership. */
+    explicit BorrowedEventView(int64_t raw_event);
 
     int64_t raw_event_{0};
-    std::shared_ptr<void> owner_;
+#endif
+};
+
+class OwnedEventHandle {
+public:
+    explicit OwnedEventHandle();
+
+    OwnedEventHandle(const OwnedEventHandle &) = delete;
+    OwnedEventHandle &operator=(const OwnedEventHandle &) = delete;
+    OwnedEventHandle(OwnedEventHandle &&) noexcept = default;
+    OwnedEventHandle &operator=(OwnedEventHandle &&) noexcept = default;
+    ~OwnedEventHandle() = default;
+
+    /**
+     * Record onto a stream (e.g. cudaEventRecordWithFlags).
+     *
+     * @param stream           raw stream handle to record onto
+     * @param capture_external whether to set the capture-external flag, needed
+     *                         when recording inside a graph capture so the
+     *                         record becomes an event-record graph node
+     */
+    void record(int64_t stream, bool capture_external) const;
+
+    void synchronize() const;
+
+    bool query() const;
+
+    float elapsed_time(const OwnedEventHandle &end_event) const;
+
+    /** Return a non-owning view of this event; fails closed if moved-from/null. */
+    BorrowedEventView view() const;
+
+    bool operator==(const OwnedEventHandle &other) const;
+
+    bool operator==(const BorrowedEventView &other) const;
+
+    std::size_t hash() const;
+
+private:
+    friend class BorrowedEventView;
+    friend class EventRecordNodeHandle;
+
+#ifndef WITH_NPU
+    int64_t raw_event_address() const noexcept;
+
+    std::unique_ptr<void, EventDeleter> event_{nullptr};
 #endif
 };
 
@@ -130,9 +164,9 @@ public:
 #endif
     ~EventRecordNodeHandle() = default;
 
-    EventHandle get_event() const;
+    BorrowedEventView get_event() const;
 
-    void set_event(const EventHandle &event);
+    void set_event(const OwnedEventHandle &event);
 
     const py::object &graph_owner() const noexcept { return graph_owner_; }
 
