@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -666,6 +667,49 @@ class ConnectorBlueprintsGuardTests(unittest.TestCase):
             )
 
 
+class PrTemplateHygieneTests(unittest.TestCase):
+    def test_pr_template_includes_reversibility_and_antibias_checks(self):
+        """Garante que .github/PULL_REQUEST_TEMPLATE.md mantém o bloco de reversibilidade e anti-viés."""
+        template_path = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+        self.assertTrue(
+            template_path.is_file(),
+            msg="Template obrigatório de PR ausente em .github/PULL_REQUEST_TEMPLATE.md",
+        )
+        content = template_path.read_text(encoding="utf-8")
+        heading = "## Checagem Decisória (Reversibilidade & Anti-Viés)"
+        self.assertIn(
+            heading,
+            content,
+            msg=f"Seção obrigatória '{heading}' ausente em .github/PULL_REQUEST_TEMPLATE.md",
+        )
+
+        section_tail = content.split(heading, 1)[1]
+        next_heading = re.search(r"^##\s+", section_tail, flags=re.MULTILINE)
+        section_body = section_tail[: next_heading.start()] if next_heading else section_tail
+        checkbox_lines = [
+            line.strip() for line in section_body.splitlines() if line.strip().startswith("- [ ]")
+        ]
+        self.assertGreaterEqual(
+            len(checkbox_lines),
+            3,
+            msg=f"Seção '{heading}' deve conter ao menos 3 itens de checklist (`- [ ]`), encontrado: {checkbox_lines}",
+        )
+
+        required_markers = (
+            ("Classificação de porta", "2-way", "1-way"),
+            ("Steelman", "anti-viés de confirmação"),
+            ("Pre-mortem", "2ª ordem", "rollback"),
+        )
+        for markers in required_markers:
+            self.assertTrue(
+                any(all(marker in line for marker in markers) for line in checkbox_lines),
+                msg=(
+                    f"Seção '{heading}' deve incluir item de checklist com marcadores {markers}; "
+                    f"itens encontrados: {checkbox_lines}"
+                ),
+            )
+
+
 def test_adr_catalog_check():
     AdrCatalogCheckTests("test_adr_catalog_check").test_adr_catalog_check()
 
@@ -710,6 +754,12 @@ def test_every_openapi_gateway_has_slo_budget_entry():
     SloBudgetsParityTests(
         "test_every_openapi_gateway_has_slo_budget_entry"
     ).test_every_openapi_gateway_has_slo_budget_entry()
+
+
+def test_pr_template_includes_reversibility_and_antibias_checks():
+    PrTemplateHygieneTests(
+        "test_pr_template_includes_reversibility_and_antibias_checks"
+    ).test_pr_template_includes_reversibility_and_antibias_checks()
 
 
 if __name__ == "__main__":
