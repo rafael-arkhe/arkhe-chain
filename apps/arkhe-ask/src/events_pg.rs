@@ -1167,31 +1167,75 @@ impl PgProofJournal {
     /// única transação curta com `FOR UPDATE SKIP LOCKED`, preservando ordem FIFO.
     pub async fn claim_next_pending_batch(
         &self,
-        _claim_token: &str,
-        _lease_duration: Duration,
-        _limit: usize,
+        claim_token: &str,
+        lease_duration: Duration,
+        limit: usize,
     ) -> Result<Vec<ClaimedOutboxEvent>, String> {
-        Err("claim_next_pending_batch ainda não implementado".into())
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lease_ms = lease_duration.as_millis().clamp(1, i64::MAX as u128) as i64;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut tx = self.pool.begin_relay().await?;
+        let rows: Vec<(String, serde_json::Value, serde_json::Value)> =
+            sqlx::query_as(CLAIM_OUTBOX_BATCH_SQL)
+                .bind(claim_token)
+                .bind(lease_ms)
+                .bind(limit_i64)
+                .fetch_all(tx.conn())
+                .await
+                .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|(event_id, payload, trace_context)| ClaimedOutboxEvent {
+                event_id,
+                payload,
+                trace_context,
+            })
+            .collect())
     }
 
     /// Marca em lote (`ANY($1)`) os eventos confirmados pelo broker em uma única transação,
     /// verificando `claim_token` e `published_at IS NULL`.
     pub async fn mark_published_batch(
         &self,
-        _event_ids: &[String],
-        _claim_token: &str,
+        event_ids: &[String],
+        claim_token: &str,
     ) -> Result<u64, String> {
-        Err("mark_published_batch ainda não implementado".into())
+        if event_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin_relay().await?;
+        let res = sqlx::query(MARK_OUTBOX_PUBLISHED_BATCH_SQL)
+            .bind(event_ids)
+            .bind(claim_token)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
     }
 
     /// Libera em lote (`ANY($1)`) apenas o lease dos eventos que falharam no broker,
     /// verificando `claim_token` e `published_at IS NULL`.
     pub async fn release_claim_batch(
         &self,
-        _event_ids: &[String],
-        _claim_token: &str,
+        event_ids: &[String],
+        claim_token: &str,
     ) -> Result<u64, String> {
-        Err("release_claim_batch ainda não implementado".into())
+        if event_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin_relay().await?;
+        let res = sqlx::query(RELEASE_OUTBOX_CLAIM_BATCH_SQL)
+            .bind(event_ids)
+            .bind(claim_token)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
     }
 
     /// Executa um ciclo de relay em lote com lease padrão (`DEFAULT_OUTBOX_LEASE_DURATION`).
