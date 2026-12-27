@@ -861,5 +861,24 @@ export function resolveShellStatusBannerState({
   };
 }
 
+export type HomeDashboardState = 'loading' | 'error' | 'ready';
+
+export interface HomeDashboardStateInput {
+  readonly isPending: boolean;
+  readonly isError: boolean;
+  readonly error?: unknown;
+  readonly data?: unknown;
+}
+
+export function resolveHomeDashboardState(query: HomeDashboardStateInput): HomeDashboardState {
+  if (query.isError || Boolean(query.error)) {
+    return 'error';
+  }
+  if (Boolean(query.data)) {
+    return 'ready';
+  }
+  return 'loading';
+}
+
 
 
