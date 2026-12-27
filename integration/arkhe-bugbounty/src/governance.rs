@@ -111,9 +111,7 @@ pub struct GovernanceTrustRegistry {
     pub version: u16,
     pub registry_id: String,
     pub threshold: u16,
-    #[serde(default)]
     pub revocation_epoch: u64,
-    #[serde(default)]
     pub snapshot_ttl_seconds: u64,
     pub keys: Vec<TrustedGovernanceKey>,
 }
@@ -126,7 +124,9 @@ impl GovernanceTrustRegistry {
         Digest32::blake3(
             b"AKG:TRIAGE:GOVERNANCE-REGISTRY:v1\0",
             &encode_value(&serde_json::json!({
-                "version":self.version,"registry_id":self.registry_id,"threshold":self.threshold,"keys":keys
+                "version":self.version,"registry_id":self.registry_id,"threshold":self.threshold,
+                "revocation_epoch":self.revocation_epoch,"snapshot_ttl_seconds":self.snapshot_ttl_seconds,
+                "keys":keys
             })),
         )
     }
@@ -135,11 +135,12 @@ impl GovernanceTrustRegistry {
             || self.registry_id.trim().is_empty()
             || self.registry_id.len() > 128
             || self.threshold < 2
+            || self.snapshot_ttl_seconds == 0
             || usize::from(self.threshold) > self.keys.len()
             || self.keys.len() > 32
         {
             return Err(
-                "registry requires at least two distinct governance keys and a valid quorum".into(),
+                "registry requires at least two distinct governance keys, positive snapshot TTL and a valid quorum".into(),
             );
         }
         for (i, key) in self.keys.iter().enumerate() {

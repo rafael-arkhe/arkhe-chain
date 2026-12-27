@@ -30,7 +30,12 @@ independente e substituir o resolver verificado. As aprovações do perfil vincu
 o digest do registro: para usar o registro alterado, recolha novas aprovações.
 O digest local do candidato vazio não substitui esse procedimento.
 
-Expiração é conferida em cada autorização; revogação depende de recarga. Não há
-TTL de snapshot nem `revocation_epoch` implementados. O operador ainda precisa
-definir a latência máxima aceitável, a frequência de recarga e o comportamento
-quando a atualização falha antes de autorizar uso em produção.
+Expiração é conferida em cada autorização; o registro declara `revocation_epoch`
+monotônico e `snapshot_ttl_seconds` (TTL de frescor do snapshot em segundos),
+enquanto os campos de independência organizacional (`org_id`, `custody_model`)
+permanecem adiados. O verificador de `arkhe-governance` rejeita em modo
+fail-closed qualquer snapshot com `revocation_epoch` inferior ao piso exigido
+(`StaleRevocationEpoch`) ou fora da janela `snapshot_ttl_seconds`
+(`SnapshotExpired`). O operador ainda precisa definir a frequência de recarga
+menor que `snapshot_ttl_seconds` e o comportamento quando a atualização falha
+antes de autorizar uso em produção.

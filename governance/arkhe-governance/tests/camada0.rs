@@ -19,6 +19,7 @@ const CONSTITUTION: &str = include_str!("../../camada0/CONSTITUTION-v1.json");
 const MANDATE_ENGINEERING: &str = include_str!("../../camada0/MANDATE-engineering-v1.json");
 const MANDATE_EVIDENCE: &str = include_str!("../../camada0/MANDATE-evidence-v1.json");
 const TRUST_STORE: &str = include_str!("../../camada0/DEV-TRUST-STORE.json");
+const TRUST_REGISTRY: &str = include_str!("../../trust-registry/public-keys.json");
 
 /// Inside every window of the committed files.
 const NOW: i64 = 1_795_200_000;
@@ -361,4 +362,75 @@ fn the_constitution_digest_the_mandates_cite_is_the_committed_one() {
         let (mandate, _) = mandate(source);
         assert_eq!(mandate.constitution_digest, digest);
     }
+}
+
+#[test]
+fn stale_revocation_epoch_or_expired_trust_snapshot_is_rejected() {
+    let registry_doc: Value =
+        serde_json::from_str(TRUST_REGISTRY).expect("committed trust registry parses");
+    let revocation_epoch = registry_doc["revocation_epoch"]
+        .as_u64()
+        .expect("trust registry must declare monotonic revocation_epoch");
+    let snapshot_ttl_seconds = registry_doc["snapshot_ttl_seconds"]
+        .as_u64()
+        .expect("trust registry must declare snapshot_ttl_seconds");
+    assert!(revocation_epoch >= 1);
+    assert!(snapshot_ttl_seconds > 0);
+    assert!(
+        registry_doc.get("org_id").is_none() && registry_doc.get("custody_model").is_none(),
+        "org_id and custody_model remain deferred in this step"
+    );
+
+    let constitution = bundle(CONSTITUTION);
+    let fresh_store = trust_store()
+        .with_revocation_epoch(revocation_epoch)
+        .with_snapshot_ttl(NOW - 60, snapshot_ttl_seconds);
+    assert!(constitution
+        .verify_with_revocation_epoch(
+            &fresh_store,
+            1,
+            revocation_epoch,
+            SignaturePolicy::Required,
+            NOW,
+        )
+        .is_ok());
+
+    // Rollback ou snapshot com revocation_epoch abaixo do piso monotônico exigido: rejeitado.
+    assert_eq!(
+        constitution.verify_with_revocation_epoch(
+            &fresh_store,
+            1,
+            revocation_epoch + 1,
+            SignaturePolicy::Required,
+            NOW,
+        ),
+        Err(PolicyBundleError::StaleRevocationEpoch)
+    );
+    let store_with_higher_floor = fresh_store
+        .clone()
+        .with_min_revocation_epoch(revocation_epoch + 1);
+    assert_eq!(
+        constitution.verify(&store_with_higher_floor, 1, SignaturePolicy::Required, NOW),
+        Err(PolicyBundleError::StaleRevocationEpoch)
+    );
+
+    // Snapshot expirado (exatamente no limite do TTL e além dele): rejeitado fail-closed.
+    let expired_at = NOW - i64::try_from(snapshot_ttl_seconds).expect("ttl fits i64");
+    let expired_store = trust_store()
+        .with_revocation_epoch(revocation_epoch)
+        .with_snapshot_ttl(expired_at, snapshot_ttl_seconds);
+    assert_eq!(
+        constitution.verify_with_revocation_epoch(
+            &expired_store,
+            1,
+            revocation_epoch,
+            SignaturePolicy::Required,
+            NOW,
+        ),
+        Err(PolicyBundleError::SnapshotExpired)
+    );
+    assert_eq!(
+        constitution.verify(&expired_store, 1, SignaturePolicy::Required, NOW + 1),
+        Err(PolicyBundleError::SnapshotExpired)
+    );
 }
