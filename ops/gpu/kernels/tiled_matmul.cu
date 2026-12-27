@@ -54,8 +54,12 @@ __global__ void tiled_matmul_kernel(const float* __restrict__ A,
     const int a_col = t * TILE + tx;
     const int b_row = t * TILE + ty;
 
-    As[ty][tx] = (row < M && a_col < K) ? A[row * K + a_col] : 0.0f;
-    Bs[ty][tx] = (b_row < K && col < N) ? B[b_row * N + col] : 0.0f;
+    const size_t a_idx =
+        static_cast<size_t>(row) * static_cast<size_t>(K) + static_cast<size_t>(a_col);
+    const size_t b_idx =
+        static_cast<size_t>(b_row) * static_cast<size_t>(N) + static_cast<size_t>(col);
+    As[ty][tx] = (row < M && a_col < K) ? A[a_idx] : 0.0f;
+    Bs[ty][tx] = (b_row < K && col < N) ? B[b_idx] : 0.0f;
 
     __syncthreads();
 
@@ -68,7 +72,9 @@ __global__ void tiled_matmul_kernel(const float* __restrict__ A,
   }
 
   if (row < M && col < N) {
-    C[row * N + col] = acc;
+    const size_t c_idx =
+        static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(col);
+    C[c_idx] = acc;
   }
 }
 
