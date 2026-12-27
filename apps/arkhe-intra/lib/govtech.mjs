@@ -127,6 +127,10 @@ export function govEventIntegrity(connection = db()) {
   init(connection);
   return checkGovEventsIntegrity(connection);
 }
+export function govRead(user, id) {
+  init();
+  return read(user, id);
+}
 export function govState(user, { caseLimit = GOV_STATE_CASE_LIMIT, journalLimit = GOV_STATE_JOURNAL_LIMIT, beforeRowid = null } = {}) {
   const parsedCaseLimit = parsePositiveIntOption(caseLimit, 'caseLimit', GOV_STATE_CASE_LIMIT);
   fail(parsedCaseLimit !== null, 400, 'Parâmetro caseLimit inválido.');
