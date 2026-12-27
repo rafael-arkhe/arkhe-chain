@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildDocumentListQuery,
+  buildDocumentShareUrl,
   buildGlobalSearchHref,
   clearLocalDraft,
   clearStaleDocumentDrafts,
@@ -538,4 +539,49 @@ test('Shell global search syncs with /documentos ?q= query string and ui-store r
     /aria-label="Limpar pesquisa"[\s\S]*?onClick=\{[\s\S]*?pathname === ['"]\/documentos['"][\s\S]*?router\.push\(/,
     'components/shell.tsx Limpar pesquisa button must clear ?q in the URL when already on /documentos',
   );
+});
+
+test('buildDocumentShareUrl builds canonical share URLs and fails closed on invalid inputs', () => {
+  assert.equal(
+    buildDocumentShareUrl('http://127.0.0.1:3003', 'doc-123'),
+    'http://127.0.0.1:3003/documentos/doc-123',
+  );
+  assert.equal(
+    buildDocumentShareUrl('https://intra.arkhe.local/', '  550e8400-e29b-41d4-a716-446655440000  '),
+    'https://intra.arkhe.local/documentos/550e8400-e29b-41d4-a716-446655440000',
+  );
+  assert.equal(
+    buildDocumentShareUrl('https://intra.arkhe.local:8443', 'doc-123', { receipt: true }),
+    'https://intra.arkhe.local:8443/recibos/doc-123',
+  );
+
+  // Fail-closed on missing, malformed, or unsafe origins
+  assert.equal(buildDocumentShareUrl('', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('   ', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl(null, 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl(undefined, 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('null', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('not-a-url', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('javascript:alert(1)', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('data:text/html,<h1>x</h1>', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('ftp://intra.arkhe.local', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('https://intra.arkhe.local/subpath', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('https://intra.arkhe.local?x=1', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('https://intra.arkhe.local#frag', 'doc-123'), '');
+  assert.equal(buildDocumentShareUrl('https://user:pass@intra.arkhe.local', 'doc-123'), '');
+
+  // Fail-closed on missing or unsafe documentIds
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', ''), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '   '), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', null), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', undefined), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '.'), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '..'), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', '../secret'), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc/123'), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc\\123'), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc?x=1'), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc#top'), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc 123'), '');
+  assert.equal(buildDocumentShareUrl('http://127.0.0.1:3003', 'doc\n123'), '');
 });

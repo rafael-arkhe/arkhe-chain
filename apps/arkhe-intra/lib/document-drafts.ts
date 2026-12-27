@@ -125,6 +125,53 @@ export function buildGlobalSearchHref(query: string): string {
   return serialized ? `/documentos?${serialized}` : '/documentos';
 }
 
+const UNSAFE_DOCUMENT_ID_PATTERN = /[/?#\\\s\u0000-\u001F\u007F]/;
+
+export function buildDocumentShareUrl(
+  origin: string | null | undefined,
+  documentId: string | null | undefined,
+  options?: { readonly receipt?: boolean },
+): string {
+  if (typeof origin !== 'string' || typeof documentId !== 'string') {
+    return '';
+  }
+
+  const trimmedOrigin = origin.trim();
+  const trimmedId = documentId.trim();
+  if (
+    !trimmedOrigin ||
+    !trimmedId ||
+    trimmedId === '.' ||
+    trimmedId === '..' ||
+    UNSAFE_DOCUMENT_ID_PATTERN.test(trimmedId)
+  ) {
+    return '';
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmedOrigin);
+  } catch {
+    return '';
+  }
+
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    !parsed.origin ||
+    parsed.origin === 'null' ||
+    parsed.username ||
+    parsed.password ||
+    parsed.pathname !== '/' ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return '';
+  }
+
+  const basePath = options?.receipt ? '/recibos/' : '/documentos/';
+  return `${parsed.origin}${basePath}${encodeURIComponent(trimmedId)}`;
+}
+
 export function hasActiveDocumentListFilters(state: Partial<DocumentListQueryState>): boolean {
   const q = typeof state.q === 'string' ? state.q.trim() : '';
   const normalizedState = normalizeStateFilter(state.state);
