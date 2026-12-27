@@ -548,8 +548,10 @@ def _exact_binomial_sign_test_p_value(wins: int, losses: int) -> float:
 
 def _contains_forbidden_phenomenal_claim(claims: Sequence[str]) -> bool:
     for raw in claims:
-        lowered = str(raw).strip().lower()
-        if any(marker in lowered for marker in FORBIDDEN_PHENOMENAL_MARKERS):
+        normalized = normalize_acal_claim_text(raw)
+        if any(marker in normalized for marker in _NORMALIZED_FORBIDDEN_PHENOMENAL_MARKERS):
+            return True
+        if FORBIDDEN_PHI_ASSIGNMENT_RE.search(normalized) is not None:
             return True
     return False
 
@@ -1016,7 +1018,7 @@ def evaluate_ood_episodes_ablation(
         b_ep = by_seed_base[seed]
         c_meta = getattr(c_ep, "metadata", {}) or {}
         b_meta = getattr(b_ep, "metadata", {}) or {}
-        lesion_applied = bool(b_meta.get("lesion_applied", True))
+        lesion_applied = b_meta.get("lesion_applied") is True
         c_report_active = bool(
             c_meta.get("self_report_active", float(c_meta.get("meta_tracking_accuracy", 0.0)) > 0.0)
         )
