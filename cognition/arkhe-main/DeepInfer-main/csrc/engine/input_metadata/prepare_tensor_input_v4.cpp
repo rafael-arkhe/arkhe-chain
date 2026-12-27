@@ -1,10 +1,36 @@
 #include "prepare_tensor_input.hpp"
 
 static void check_compress_ratios(const std::vector<int> &compress_ratios, int32_t block_size) {
+    TORCH_CHECK(block_size > 0, "FAIL_CLOSED: block_size must be positive, got ", block_size);
     for (int n : compress_ratios) {
-        TORCH_CHECK_GT(n, 0) << "compress ratio must be positive";
-        TORCH_CHECK_EQ(block_size % n, 0) << "block size doesn't divide by compress ratio (block_size=" << block_size << ", ratio=" << n
-                                          << ")";
+        TORCH_CHECK(n > 0, "FAIL_CLOSED: compress ratio must be positive, got ", n);
+        TORCH_CHECK(block_size % n == 0, "FAIL_CLOSED: block size doesn't divide by compress ratio (block_size=", block_size,
+            ", ratio=", n, ")");
+        TORCH_CHECK(block_size / n > 0, "FAIL_CLOSED: compressed_block_size must be positive (block_size=", block_size, ", ratio=", n, ")");
+    }
+}
+
+static void validate_v4_sequence(const SequenceMetadata *p_seq, const char *ctx, bool require_seq_data, bool require_compressed_seq_data) {
+    TORCH_CHECK(p_seq != nullptr, "FAIL_CLOSED: ", ctx, ": seq_metadata_list contains nullptr");
+    TORCH_CHECK(p_seq->seqlen_q >= 0, "FAIL_CLOSED: ", ctx, ": seqlen_q must be >= 0, got ", p_seq->seqlen_q);
+    TORCH_CHECK(p_seq->seqlen_k >= p_seq->seqlen_q, "FAIL_CLOSED: ", ctx, ": seqlen_k (", p_seq->seqlen_k, ") must be >= seqlen_q (",
+        p_seq->seqlen_q, ")");
+    TORCH_CHECK(p_seq->state_id >= 0, "FAIL_CLOSED: ", ctx, ": state_id must be >= 0, got ", p_seq->state_id);
+    if (require_seq_data) {
+        TORCH_CHECK(p_seq->seq_data != nullptr, "FAIL_CLOSED: ", ctx, ": seq->seq_data is nullptr");
+    }
+    if (require_compressed_seq_data) {
+        TORCH_CHECK(p_seq->compressed_seq_data != nullptr, "FAIL_CLOSED: ", ctx, ": seq->compressed_seq_data is nullptr");
+    }
+}
+
+static void validate_v4_args(const PrepareArgs &args, const char *ctx) {
+    TORCH_CHECK(args.block_size > 0, "FAIL_CLOSED: ", ctx, ": block_size must be > 0, got ", args.block_size);
+    TORCH_CHECK(args.swa_block_size > 0, "FAIL_CLOSED: ", ctx, ": swa_block_size must be > 0, got ", args.swa_block_size);
+    TORCH_CHECK(args.window_size >= 0, "FAIL_CLOSED: ", ctx, ": window_size must be >= 0, got ", args.window_size);
+    const bool need_compressed = args.max_ngram_size > 0;
+    for (const auto *p_seq : args.seq_metadata_list) {
+        validate_v4_sequence(p_seq, ctx, /*require_seq_data=*/true, /*require_compressed_seq_data=*/need_compressed);
     }
 }
 
@@ -30,23 +56,32 @@ static void update_common_v4(const PrepareArgs &args, const std::vector<int> &co
     int32_t swa_block_size = args.swa_block_size;
     bool is_prompt = args.is_prompt;
 
+    TORCH_CHECK(block_size > 0, "FAIL_CLOSED: update_common_v4 requires block_size > 0, got ", block_size);
+    TORCH_CHECK(swa_block_size > 0, "FAIL_CLOSED: update_common_v4 requires swa_block_size > 0, got ", swa_block_size);
+
     int32_t n_seq = seq_metadata_list.size();
-    int total_q = 0;
+    int32_t total_q = 0;
     for (auto p_seq : seq_metadata_list) {
-        total_q += p_seq->seqlen_q;
+        validate_v4_sequence(p_seq, "update_common_v4", /*require_seq_data=*/false, /*require_compressed_seq_data=*/false);
+        total_q = checked_add_i32(total_q, p_seq->seqlen_q, "update_common_v4::total_q");
     }
 
     py::dict positions_c = get_or_create_dict(result, has_out, "positions_c");
     py::dict slot_mapping_store_ca = get_or_create_dict(result, has_out, "slot_mapping_store_ca");
     for (int n : compress_ratios) {
-        auto compressed_block_size = block_size / n;
+        TORCH_CHECK(n > 0 && block_size % n == 0, "FAIL_CLOSED: update_common_v4 invalid compress ratio ", n,
+            " for block_size=", block_size);
+        const int32_t compressed_block_size = block_size / n;
+        TORCH_CHECK(compressed_block_size > 0, "FAIL_CLOSED: update_common_v4 requires compressed_block_size > 0, got ",
+            compressed_block_size);
 
         py::str name = std::to_string(n);
 
         if (is_prompt) {
             int32_t n_cq = 0;
             for (auto p_seq : seq_metadata_list)
-                n_cq += std::max(1, p_seq->seqlen_k / n - (p_seq->seqlen_k - p_seq->seqlen_q) / n);
+                n_cq = checked_add_i32(n_cq, std::max(1, p_seq->seqlen_k / n - (p_seq->seqlen_k - p_seq->seqlen_q) / n),
+                    "update_common_v4::n_cq");
 
             auto pos = get_or_create_tensor(positions_c, has_out, name, {n_cq}, torch::kInt32);
             auto slot_st = get_or_create_tensor(slot_mapping_store_ca, has_out, name, {n_cq}, torch::kInt32);
@@ -57,7 +92,8 @@ static void update_common_v4(const PrepareArgs &args, const std::vector<int> &co
             for (auto p_seq : seq_metadata_list) {
                 for (int32_t j = (p_seq->seqlen_k - p_seq->seqlen_q) / n; j < p_seq->seqlen_k / n; ++j, ++i_cq) {
                     p_pos[i_cq] = j * n;
-                    p_slot_st[i_cq] = (p_seq->block_table[j / compressed_block_size] * compressed_block_size) + (j % compressed_block_size);
+                    const int32_t block_id = checked_block_table_at(p_seq->block_table, j / compressed_block_size);
+                    p_slot_st[i_cq] = (block_id * compressed_block_size) + (j % compressed_block_size);
                 }
                 // pad to at least 1 element for each sequence
                 if (p_seq->seqlen_k / n - (p_seq->seqlen_k - p_seq->seqlen_q) / n == 0) {
@@ -82,8 +118,8 @@ static void update_common_v4(const PrepareArgs &args, const std::vector<int> &co
                     if ((orig_pos + 1) % n == 0) {
                         // 产生一个新的 compressed token
                         p_pos[i_q] = compressed_idx * n;
-                        p_slot_st[i_q] = (p_seq->block_table[compressed_idx / compressed_block_size] * compressed_block_size) +
-                                         (compressed_idx % compressed_block_size);
+                        const int32_t block_id = checked_block_table_at(p_seq->block_table, compressed_idx / compressed_block_size);
+                        p_slot_st[i_q] = (block_id * compressed_block_size) + (compressed_idx % compressed_block_size);
                     } else {
                         // pad: 不产生新 compressed token
                         p_pos[i_q] = 0;
@@ -207,6 +243,8 @@ static void fill_yoco_truncation_metadata(const PrepareArgs &args, py::dict &res
     const int32_t keep_tokens = args.yoco_prefill_keep_tokens;
     const int32_t n_seq = seq_metadata_list.size();
     const bool compact = args.yoco_prefill_truncation_mode == YocoPrefillTruncationMode::COMPACT;
+    TORCH_CHECK(swa_block_size > 0, "FAIL_CLOSED: fill_yoco_truncation_metadata requires swa_block_size > 0, got ", swa_block_size);
+    TORCH_CHECK(window_size >= 0, "FAIL_CLOSED: fill_yoco_truncation_metadata requires window_size >= 0, got ", window_size);
 
     // ---- 每请求 CPU 标量：clip_prefix / keep_len / compact varlen 边界 ----
     std::vector<int32_t> clip_prefixes(n_seq);
@@ -216,6 +254,7 @@ static void fill_yoco_truncation_metadata(const PrepareArgs &args, py::dict &res
     p_cu_c[0] = 0;
     for (int i_seq = 0, full_base = 0; i_seq < n_seq; ++i_seq) {
         auto p_seq = seq_metadata_list[i_seq];
+        validate_v4_sequence(p_seq, "fill_yoco_truncation_metadata", /*require_seq_data=*/true, /*require_compressed_seq_data=*/false);
         int32_t q_len = p_seq->seqlen_q;
         int32_t q_start = p_seq->seqlen_k - q_len;
         int32_t data_len = p_seq->seq_data->get_len();
@@ -391,6 +430,7 @@ static BlockLoadPlan make_swa_block_load_plan(const PrepareArgs &args) {
 }
 
 py::dict prepare_prompt_v4(const PrepareArgs &args) {
+    validate_v4_args(args, "prepare_prompt_v4");
     const std::vector<int> compress_ratios = args.sorted_merged_compress_ratios();
     check_compress_ratios(compress_ratios, args.block_size);
 
@@ -564,6 +604,7 @@ py::dict prepare_prompt_v4(const PrepareArgs &args) {
 }
 
 py::dict prepare_decode_v4(const PrepareArgs &args) {
+    validate_v4_args(args, "prepare_decode_v4");
     const std::vector<int> compress_ratios = args.sorted_merged_compress_ratios();
     TORCH_CHECK_GT(compress_ratios.size(), size_t(0)) << "dense_compress_ratios and sparse_compress_ratios are both empty";
     check_compress_ratios(compress_ratios, args.block_size);
