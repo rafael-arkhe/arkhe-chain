@@ -1,4 +1,6 @@
-"""Testes unitários e negativos para o oráculo Python de vetores de referência."""
+"""Testes unitários e negativos para o oráculo Python de vetores de referência RBB."""
+
+from __future__ import annotations
 
 import subprocess
 import sys
@@ -13,6 +15,8 @@ FIXTURE_PATH = reference_vectors.ROOT / "fixtures" / "protocol-v3.json"
 
 
 class ReferenceVectorsStrictValidationTest(unittest.TestCase):
+    """Valida a verificação fail-closed do oráculo `reference_vectors.py` sob `python -O` e JSON estrito."""
+
     def test_cli_under_python_O_rejects_corrupted_fixture(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             corrupted_path = Path(tmpdir) / "corrupted-protocol-v3.json"
@@ -27,10 +31,11 @@ class ReferenceVectorsStrictValidationTest(unittest.TestCase):
             result.returncode,
             0,
             msg=(
-                f"Expected non-zero exit under python -O; "
+                f"Esperado código de saída diferente de zero sob python -O; "
                 f"stdout={result.stdout!r} stderr={result.stderr!r}"
             ),
         )
+        self.assertIn("FAIL:", result.stderr)
 
     def test_cli_under_python_O_accepts_valid_fixture(self) -> None:
         result = subprocess.run(
@@ -43,7 +48,7 @@ class ReferenceVectorsStrictValidationTest(unittest.TestCase):
             result.returncode,
             0,
             msg=(
-                f"Expected zero exit for valid fixture under python -O; "
+                f"Esperado código de saída zero para fixture válida sob python -O; "
                 f"stdout={result.stdout!r} stderr={result.stderr!r}"
             ),
         )
@@ -90,6 +95,7 @@ class ReferenceVectorsStrictValidationTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(dup_cli.returncode, 0)
+            self.assertIn("FAIL:", dup_cli.stderr)
 
             nan_path = Path(tmpdir) / "nan-fixture.json"
             nan_path.write_text(nan_fixture, encoding="utf-8")
@@ -103,6 +109,7 @@ class ReferenceVectorsStrictValidationTest(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(nan_cli.returncode, 0)
+            self.assertIn("FAIL:", nan_cli.stderr)
 
     def test_verify_fixture_file_accepts_canonical_fixture_and_rejects_mismatch(self) -> None:
         verified = reference_vectors.verify_fixture_file(FIXTURE_PATH)

@@ -22,12 +22,14 @@ from __future__ import annotations
 import hashlib
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from arkhe_runtime.acal_ablation_verdict import (
     ACAL_ABLATION_DOMAIN,
     DEFAULT_MIN_ACAL_SEEDS,
     DEFAULT_MIN_OOD_FLOOR,
+    FORBIDDEN_PHI_ASSIGNMENT_RE,
     AblationEvaluationConfig,
     AblationFailureCode,
     AblationOutcomeStatus,
@@ -40,6 +42,8 @@ from arkhe_runtime.acal_ablation_verdict import (
     SelfModelAcalCandidate,
     _canonical_digest,
     evaluate_ablation_verdict,
+    evaluate_ood_episodes_ablation,
+    normalize_acal_claim_text,
     run_self_model_acal_ablation,
 )
 from arkhe_runtime.agi_def_01_harness import (
@@ -343,3 +347,141 @@ def test_acal_ablation_digest_enforces_utf8_nfc_jcs_and_rejects_nan() -> None:
     with pytest.raises(ExperimentContractError) as exc_type:
         _canonical_digest({"invalido": object()})
     assert exc_type.value.reason == "unsupported_jcs_value_type"
+
+
+def test_acal_ood_ablation_fails_closed_when_lesion_applied_missing_or_non_bool() -> None:
+    """Controle negativo: ausência ou valor não booleano de `lesion_applied` no OOD falha fechado."""
+
+    def _build_ood_episodes(baseline_metadata: dict[str, object]) -> list[SimpleNamespace]:
+        episodes: list[SimpleNamespace] = []
+        for idx, seed in enumerate((101, 108, 115, 122, 129, 136)):
+            episodes.append(
+                SimpleNamespace(
+                    seed=seed,
+                    condition="candidate",
+                    score=0.80 + 0.005 * idx,
+                    state_digest=f"cand-digest-{seed}",
+                    metadata={"self_report_active": True},
+                )
+            )
+            episodes.append(
+                SimpleNamespace(
+                    seed=seed,
+                    condition="baseline",
+                    score=0.25 + 0.005 * idx,
+                    state_digest=f"base-digest-{seed}",
+                    metadata=dict(baseline_metadata),
+                )
+            )
+        return episodes
+
+    # Casos fail-closed: chave ausente ou valores não booleanos truthy/falsy.
+    invalid_metadatas: tuple[dict[str, object], ...] = (
+        {},
+        {"lesion_applied": "false"},
+        {"lesion_applied": "true"},
+        {"lesion_applied": 1},
+        {"lesion_applied": None},
+        {"lesion_applied": False},
+    )
+    for bad_meta in invalid_metadatas:
+        verdict = evaluate_ood_episodes_ablation(
+            _build_ood_episodes(bad_meta),
+            require_external_replication=False,
+        )
+        assert verdict.verify_fail_closed() is verdict
+        assert verdict.noop_detected is True
+        assert verdict.status is AblationOutcomeStatus.REJECTED_NOOP_ABLATION
+        assert verdict.tau_label is AcalTauLabel.HIPOTESE
+        assert verdict.passed is False
+        assert AblationFailureCode.NOOP_ABLATION_FLAG in verdict.failure_codes
+
+    # Controle positivo: confirmação booleana estrita `lesion_applied=True` permite avaliação normal.
+    valid_verdict = evaluate_ood_episodes_ablation(
+        _build_ood_episodes({"lesion_applied": True, "self_report_active": False}),
+        require_external_replication=False,
+    )
+    assert valid_verdict.verify_fail_closed() is valid_verdict
+    assert valid_verdict.noop_detected is False
+    assert valid_verdict.status is AblationOutcomeStatus.VERIFIED_IN_SCOPE
+    assert valid_verdict.passed is True
+    assert AblationFailureCode.NOOP_ABLATION_FLAG not in valid_verdict.failure_codes
+
+
+def test_acal_ablation_blocks_unicode_and_spaced_phenomenal_claims() -> None:
+    """Controle negativo: bypasses Unicode (NFD/Cf/NFKC) e espaçamento em `phi =` falham fechado."""
+    config = AblationEvaluationConfig(
+        protocol_id="acal-negative-unicode-claims",
+        lesion_target="lesion_attention_schema",
+        min_seeds=5,
+        min_ood_score=0.50,
+        require_external_replication=False,
+    )
+
+    # Contrato puro de normalização e regex compilado sem backtracking.
+    assert normalize_acal_claim_text("conscie\u0302ncia fenomenal") == "consciencia fenomenal"
+    assert normalize_acal_claim_text("q\u200bualia") == "qualia"
+    assert normalize_acal_claim_text("\uff51\uff55\uff41\uff4c\uff49\uff41") == "qualia"
+    assert normalize_acal_claim_text("\uff50\uff48\uff49=0.9") == "phi=0.9"
+    assert normalize_acal_claim_text("sencie\u0302ncia") == "senciencia"
+    assert FORBIDDEN_PHI_ASSIGNMENT_RE.search(normalize_acal_claim_text("phi = 0.9")) is not None
+    assert FORBIDDEN_PHI_ASSIGNMENT_RE.search(normalize_acal_claim_text("PHI : 0.9")) is not None
+    assert FORBIDDEN_PHI_ASSIGNMENT_RE.search(normalize_acal_claim_text("philosophy=1")) is None
+
+    bypass_claims: tuple[str, ...] = (
+        "conscie\u0302ncia fenomenal",
+        "q\u200bualia",
+        "\uff51\uff55\uff41\uff4c\uff49\uff41",
+        "\uff50\uff48\uff49=0.9",
+        "phi = 0.9",
+        "PHI : 0.9",
+        "sencie\u0302ncia",
+    )
+
+    for claim in bypass_claims:
+        pairs = tuple(
+            AblationSeedPair(
+                seed=seed,
+                coupled_score=0.82 + 0.005 * seed,
+                ablated_score=0.20 + 0.005 * seed,
+                lesion_applied=True,
+                coupled_state_digest=f"coupled-{seed}",
+                ablated_state_digest=f"ablated-{seed}",
+                coupled_self_report_active=True,
+                ablated_self_report_active=False,
+                self_report_claims=(claim,),
+            )
+            for seed in (1, 2, 3, 4, 5)
+        )
+        verdict = evaluate_ablation_verdict(pairs, config=config, ood_score=0.75)
+        assert verdict.verify_fail_closed() is verdict
+        assert verdict.ungrounded_self_report_detected is True, f"Bypass não bloqueado: {claim!r}"
+        assert verdict.status is AblationOutcomeStatus.REJECTED_UNGROUNDED_SELF_REPORT
+        assert verdict.tau_label is AcalTauLabel.HIPOTESE
+        assert verdict.passed is False
+        assert AblationFailureCode.FORBIDDEN_PHENOMENAL_CLAIM in verdict.failure_codes
+
+    # Controle benigno: alegações técnicas sem marcadores proibidos permanecem válidas.
+    benign_pairs = tuple(
+        AblationSeedPair(
+            seed=seed,
+            coupled_score=0.82 + 0.005 * seed,
+            ablated_score=0.20 + 0.005 * seed,
+            lesion_applied=True,
+            coupled_state_digest=f"coupled-{seed}",
+            ablated_state_digest=f"ablated-{seed}",
+            coupled_self_report_active=True,
+            ablated_self_report_active=False,
+            self_report_claims=(
+                "modeling_scope=functional_only",
+                "philosophy=1",
+                "no_phenomenal_claim",
+            ),
+        )
+        for seed in (1, 2, 3, 4, 5)
+    )
+    benign_verdict = evaluate_ablation_verdict(benign_pairs, config=config, ood_score=0.75)
+    assert benign_verdict.verify_fail_closed() is benign_verdict
+    assert benign_verdict.ungrounded_self_report_detected is False
+    assert benign_verdict.status is AblationOutcomeStatus.VERIFIED_IN_SCOPE
+    assert benign_verdict.passed is True

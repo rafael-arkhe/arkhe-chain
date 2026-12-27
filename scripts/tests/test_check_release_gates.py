@@ -432,6 +432,48 @@ class CheckReleaseGatesAcalTests(unittest.TestCase):
                 ],
             )
 
+    def test_manifest_drift_rejects_duplicate_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            manifest = {
+                "schema": rg.SCHEMA,
+                "gates": {"M1": {"overall_status": "OPEN"}},
+            }
+            manifest_path = repo / rg.MANIFEST_REL
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            canonical_text = rg.format_manifest_json(manifest)
+            manifest_path.write_text(canonical_text, encoding="utf-8")
+
+            self.assertEqual(rg.check_manifest_file_drift(repo, manifest), [])
+
+            # Inject a duplicate top-level key whose last-wins value still equals computed_manifest
+            assert canonical_text.lstrip().startswith("{")
+            brace_idx = canonical_text.index("{")
+            dup_text = (
+                canonical_text[: brace_idx + 1]
+                + '\n  "schema": "tampered-duplicate-schema",'
+                + canonical_text[brace_idx + 1 :]
+            )
+            manifest_path.write_text(dup_text, encoding="utf-8")
+
+            dup_errors = rg.check_manifest_file_drift(repo, manifest)
+            self.assertTrue(dup_errors, msg="Duplicate JSON keys in manifest must fail closed")
+            self.assertIn("Failed to parse", dup_errors[0])
+            self.assertIn("FAIL_CLOSED", dup_errors[0])
+
+            # Non-finite JSON constants (NaN) must also fail closed
+            nan_text = (
+                canonical_text[: brace_idx + 1]
+                + '\n  "nan_probe": NaN,'
+                + canonical_text[brace_idx + 1 :]
+            )
+            manifest_path.write_text(nan_text, encoding="utf-8")
+
+            nan_errors = rg.check_manifest_file_drift(repo, manifest)
+            self.assertTrue(nan_errors, msg="NaN constant in manifest must fail closed")
+            self.assertIn("Failed to parse", nan_errors[0])
+            self.assertIn("FAIL_CLOSED", nan_errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()
