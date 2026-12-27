@@ -49,7 +49,6 @@ from arkhe_runtime.episodic_memory import (
     TripwireEvent,
     _build_tripwire_event,
     _IncrementalMmrAccumulator,
-    compute_mmr_root,
     decode_receipt_anchored_log,
     evaluate_caution_without_stop,
     keccak256,
@@ -4803,9 +4802,7 @@ class LocalActionGateSimulator:
             + _encode_bytes32(SCHEME_ECDSA_SECP256K1_HEX)
         )
         parent_hash = self._latest_receipt_hash
-        self._leaves.append(receipt_hash)
-        sequence = len(self._leaves)
-        mmr_root = compute_mmr_root(self._leaves)
+        sequence, mmr_root = self._append_mmr_leaf(receipt_hash)
         self._latest_receipt_hash = receipt_hash
 
         data_bytes = (
@@ -4942,9 +4939,7 @@ class LocalActionGateSimulator:
             + _encode_bytes32(reply_hash)
         )
         parent_hash = self._latest_receipt_hash
-        self._leaves.append(receipt_hash)
-        sequence = len(self._leaves)
-        mmr_root = compute_mmr_root(self._leaves)
+        sequence, mmr_root = self._append_mmr_leaf(receipt_hash)
         self._latest_receipt_hash = receipt_hash
 
         data_bytes = (
