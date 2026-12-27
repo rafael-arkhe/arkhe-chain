@@ -1,4 +1,5 @@
 """Offline stdlib verifier for the Arkhe AGI external-audit handoff package."""
+
 from __future__ import annotations
 
 import hashlib
@@ -15,7 +16,10 @@ SPEC_REL = "docs/specs/AACA-EST-001-CANONICAL.md"
 FORBIDDEN_PATTERNS = (
     ("forbidden_marker", re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b")),
     ("null_sha256", re.compile(r"\b0{64}\b")),
-    ("pt_pt_term", re.compile(r"\b(?:ficheiro|registo|artefacto|controlo|utilizador)s?\b", re.IGNORECASE)),
+    (
+        "pt_pt_term",
+        re.compile(r"\b(?:ficheiro|registo|artefacto|controlo|utilizador)s?\b", re.IGNORECASE),
+    ),
 )
 
 # Regras declarativas de checagem cruzada de contagens (total_marker_occurrences, lines_with_marker)
@@ -111,15 +115,24 @@ def main() -> int:
     spec_line_count = sum(1 for line in spec_lines if "THRESHOLD_PENDING_VALIDATION" in line)
     spec_occ_count = sum(line.count("THRESHOLD_PENDING_VALIDATION") for line in spec_lines)
 
-    matrix = json.loads((HERE / "threshold-matrix.json").read_text(encoding="utf-8"))
+    try:
+        matrix = _strict_json_loads((HERE / "threshold-matrix.json").read_text(encoding="utf-8"))
+    except ValueError as exc:
+        fail(f"threshold-matrix.json invalido sob parsing JSON estrito F0.1: {exc}")
+    if not isinstance(matrix, dict):
+        fail("threshold-matrix.json deve conter um objeto JSON na raiz")
     if matrix.get("authority") is not False:
         fail("threshold-matrix.json deve declarar authority=false")
     if matrix.get("canonical_spec_sha256") != sha256_file(spec_path):
         fail("canonical_spec_sha256 desatualizado em threshold-matrix.json")
     if matrix.get("lines_with_marker") != spec_line_count:
-        fail(f"lines_with_marker divergente: matriz={matrix.get('lines_with_marker')} spec={spec_line_count}")
+        fail(
+            f"lines_with_marker divergente: matriz={matrix.get('lines_with_marker')} spec={spec_line_count}"
+        )
     if matrix.get("total_marker_occurrences") != spec_occ_count:
-        fail(f"total_marker_occurrences divergente: matriz={matrix.get('total_marker_occurrences')} spec={spec_occ_count}")
+        fail(
+            f"total_marker_occurrences divergente: matriz={matrix.get('total_marker_occurrences')} spec={spec_occ_count}"
+        )
     if len(matrix.get("entries", [])) != spec_occ_count:
         fail("numero de entradas em threshold-matrix.json divergente de total_marker_occurrences")
     if matrix.get("pending_count", 0) > 0 and matrix.get("est_i12_blocks_promotion") is not True:
@@ -127,6 +140,37 @@ def main() -> int:
     for entry in matrix["entries"]:
         if entry.get("human_approval") == "PENDING" and entry.get("approved_value") is not None:
             fail(f"valor fabricado detectado para item pendente #{entry.get('index')}")
+
+    # Cross-check narrative counts in README.md, B0-DOSSIER.md, and THRESHOLD-RESOLUTION-MATRIX.md
+    doc_texts_cache: dict[str, str] = {}
+    for doc_name, pattern, mode in DOC_COUNT_CROSS_CHECK_RULES:
+        if doc_name not in doc_texts_cache:
+            doc_texts_cache[doc_name] = (HERE / doc_name).read_text(encoding="utf-8")
+        doc_match = pattern.search(doc_texts_cache[doc_name])
+        if doc_match is None:
+            fail(f"contagem de limiares ausente ou malformada em {doc_name}")
+        if mode == "occurrences_and_lines":
+            doc_occ = int(doc_match.group(1))
+            doc_lines = int(doc_match.group(2))
+            if doc_occ != spec_occ_count or doc_lines != spec_line_count:
+                fail(
+                    f"contagem divergente em {doc_name}: documento={doc_occ}/{doc_lines}, "
+                    f"threshold-matrix.json={spec_occ_count}/{spec_line_count}"
+                )
+        elif mode == "lines_only":
+            doc_lines = int(doc_match.group(1))
+            if doc_lines != spec_line_count:
+                fail(
+                    f"lines_with_marker divergente em {doc_name}: documento={doc_lines}, "
+                    f"threshold-matrix.json={spec_line_count}"
+                )
+        elif mode == "occurrences_only":
+            doc_occ = int(doc_match.group(1))
+            if doc_occ != spec_occ_count:
+                fail(
+                    f"total_marker_occurrences divergente em {doc_name}: documento={doc_occ}, "
+                    f"threshold-matrix.json={spec_occ_count}"
+                )
 
     # Verify B0-01..B0-20 completeness
     b0_text = (HERE / "B0-DOSSIER.md").read_text(encoding="utf-8")
@@ -143,7 +187,13 @@ def main() -> int:
             fail(f"portao ausente em AUDITOR-REPORT-TEMPLATE.md: {token}")
 
     # Check forbidden markers across markdown/json artifacts
-    for name in ("README.md", "B0-DOSSIER.md", "THRESHOLD-RESOLUTION-MATRIX.md", "AUDITOR-REPORT-TEMPLATE.md", "threshold-matrix.json"):
+    for name in (
+        "README.md",
+        "B0-DOSSIER.md",
+        "THRESHOLD-RESOLUTION-MATRIX.md",
+        "AUDITOR-REPORT-TEMPLATE.md",
+        "threshold-matrix.json",
+    ):
         txt = (HERE / name).read_text(encoding="utf-8")
         for label, pat in FORBIDDEN_PATTERNS:
             m = pat.search(txt)
