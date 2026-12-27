@@ -2896,6 +2896,50 @@ impl FederationCoordinator {
             }
         };
 
+        let op_class =
+            arkhe_core::enforcement::OperationClass::from_intent_type(&core_intent.intent_type);
+        let enforcer = gate.constitutional_enforcer();
+        if enforcer
+            .required_invariants_for(op_class)
+            .contains(&arkhe_core::ArkheInvariant::InvArkhe17)
+        {
+            let constitutional_ctx = arkhe_core::enforcement::ConstitutionalContext {
+                operation_class: op_class,
+                intent: &core_intent,
+                worker_record: Some(&worker_record),
+                policy_id: policy.policy_id.as_str(),
+                policy_digest: policy.policy_digest,
+                evidence_admitted: true,
+                policy_allowed: true,
+                emergency_stop_active: false,
+                capability_granted: true,
+                now_epoch: Some(now_unix),
+                signals: arkhe_core::enforcement::ConstitutionalSignals {
+                    within_constitutional_envelope: true,
+                    ..arkhe_core::enforcement::ConstitutionalSignals::default()
+                },
+            };
+            if let Err(arkhe_core::enforcement::ConstitutionalVerdict::Denied { reason, .. }) =
+                enforcer.evaluate_invariants(
+                    [arkhe_core::ArkheInvariant::InvArkhe17],
+                    &constitutional_ctx,
+                )
+            {
+                let err = FederationError::ContainmentRejected(reason);
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    intent_digest,
+                    policy.policy_digest,
+                    "containment",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+        }
+
         let authorization_ref = match gate.authorize_with_metrics(
             &core_intent,
             Some(&worker_record),
@@ -3769,16 +3813,39 @@ fn proto_to_core_intent(msg: &ProtoWorkIntent) -> Result<CoreWorkIntent, String>
     for r in &msg.context_refs {
         context_refs.push(to_digest32(r, "context_refs")?);
     }
-    Ok(CoreWorkIntent {
+    let declared_effect = msg
+        .declared_effect
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let context_cap = usize::from(msg.phi_c.is_some()) + usize::from(declared_effect.is_some());
+    let mut core_intent = CoreWorkIntent {
         requested_by: msg.requested_by.clone(),
         intent_type: parse_intent_type(&msg.intent_type)?,
         target: to_digest32(&msg.target_digest, "target_digest")?,
         parameters_digest: to_digest32(&msg.parameters_digest, "parameters_digest")?,
-        context: vec![],
+        context: Vec::with_capacity(context_cap),
         context_refs,
         request_identity: RequestIdentity(to_digest32(&msg.request_identity, "request_identity")?),
         claimed_created_at: msg.claimed_created_at,
-    })
+    };
+    match (msg.phi_c, declared_effect) {
+        (Some(phi_c), Some(effect)) => {
+            arkhe_kernel::attach_constitutional_signals(&mut core_intent, phi_c, effect);
+        }
+        (Some(phi_c), None) => {
+            core_intent
+                .context
+                .push(arkhe_kernel::phi_c_signal_entry(phi_c));
+        }
+        (None, Some(effect)) => {
+            core_intent
+                .context
+                .push(arkhe_kernel::constitution_effect_signal_entry(effect));
+        }
+        (None, None) => {}
+    }
+    Ok(core_intent)
 }
 
 fn clock_to_claim(clock: Option<&LogicalClock>) -> Option<LogicalClockClaim> {
@@ -3829,6 +3896,8 @@ fn build_verify_bundle(
             signer_public_key: intent.signer_public_key.clone(),
             signature: intent.signature.clone(),
             logical_clock: clock_to_claim(intent.logical_clock.as_ref()),
+            phi_c: intent.phi_c,
+            declared_effect: intent.declared_effect.clone(),
         },
         proposal: CognitiveProposalClaim {
             protocol_version: proposal.protocol_version.clone(),

@@ -401,6 +401,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         capability_gate,
         EStopState::Nominal,
     )
+    .with_constitutional_enforcer(arkhe_kernel::strict_constitutional_enforcer())
     .with_agi_gate_binding(AgiGateBinding::from_env_strict())
     .with_capability_checker(Arc::clone(&capability_checker));
     if let Some(vk) = telemetry_verifying_key {
@@ -498,6 +499,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cognition_capability_gate,
                     EStopState::Nominal,
                 )
+                .with_constitutional_enforcer(arkhe_kernel::strict_constitutional_enforcer())
                 .with_agi_gate_binding(AgiGateBinding::from_env_strict())
                 .with_capability_checker(Arc::clone(&capability_checker));
                 if let Some(vk) = telemetry_verifying_key {
