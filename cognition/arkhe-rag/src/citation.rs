@@ -714,12 +714,10 @@ pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
 ///   papéis suportadas por `source` (incluindo reordenação benigna de cláusulas
 ///   ou subconjunto fiel de cláusulas).
 pub fn has_scoped_negation_or_role_inversion(claim: &str, source: &str) -> bool {
-    if has_negation_mismatch(claim, source) {
-        return true;
-    }
     let claim_clauses = extract_clauses(claim);
     let source_clauses = extract_clauses(source);
-    has_clause_antonym_or_role_inversion(&claim_clauses, &source_clauses)
+    has_negation_mismatch_clauses(&claim_clauses, &source_clauses)
+        || has_clause_antonym_or_role_inversion(&claim_clauses, &source_clauses)
 }
 
 fn keyword_set(text: &str) -> HashSet<String> {
@@ -758,11 +756,16 @@ impl CitationVerifier for OverlapVerifier {
                 score: 0.0,
             });
         }
+        let mut evidence_by_id: HashMap<&str, &Evidence<'_>> =
+            HashMap::with_capacity(evidence.len());
+        for chunk in evidence {
+            evidence_by_id.entry(chunk.id).or_insert(chunk);
+        }
         for claim in claims {
             // 1. Resolve the cited chunk.
-            let chunk = evidence
-                .iter()
-                .find(|e| e.id == claim.evidence_id)
+            let chunk = evidence_by_id
+                .get(claim.evidence_id)
+                .copied()
                 .ok_or_else(|| CitationError::UnknownEvidence(claim.evidence_id.to_string()))?;
 
             // 2. Entity exactness — case-sensitive, no normalization.
