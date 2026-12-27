@@ -17,7 +17,7 @@ import re
 import secrets
 import time
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -412,6 +412,67 @@ def deserialize_self_reference_envelope(
             f"FAIL_CLOSED:SELF_REFERENCE_ENVELOPE_VIOLATION:{exc}"
         ) from exc
     return envelope
+
+
+SELF_REFERENCE_CROSS_INSTANCE_CYCLE_CODE = "FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE"
+SELF_REFERENCE_DEPTH_REGRESSION_CODE = "FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION"
+SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE = "FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN"
+
+
+def extract_lineage_instance_ids(lineage_hashes: Iterable[str]) -> frozenset[str]:
+    """Extrai conjunto normalizado de chaves de linhagem e prefixos `instance_id` (`O(L)`).
+
+    Para cada entrada `entry` em `lineage_hashes` (`L <= MAX_SELF_REFERENCE_DEPTH + 1`):
+    - inclui a entrada normalizada (`entry.strip()`);
+    - quando `":" in entry`, inclui também o prefixo anterior ao primeiro `":"`
+      (`entry.split(":", 1)[0].strip()`), cobrindo entradas no formato
+      `instance_id:state_fingerprint` emitidas por `AutonomousStateManager.export_snapshot`.
+
+    Complexidade: Tempo `O(L)` (melhor/médio/pior caso), Espaço `O(L)` (no máximo `2L` chaves),
+    viabilizando checagem de ciclo cross-instância em `O(1)` esperado via `frozenset[str]`.
+    """
+    normalized: set[str] = set()
+    for raw_entry in lineage_hashes:
+        entry = str(raw_entry).strip()
+        if not entry:
+            continue
+        normalized.add(entry)
+        if ":" in entry:
+            prefix = entry.split(":", 1)[0].strip()
+            if prefix:
+                normalized.add(prefix)
+    return frozenset(normalized)
+
+
+def validate_monotonic_self_reference_transition(
+    previous: SelfReferenceEnvelope | None,
+    candidate: SelfReferenceEnvelope,
+    *,
+    context: str = "self_reference_transition",
+) -> None:
+    """Valida transição monotônica de `SelfReferenceEnvelope` em modo fail-closed (`O(L)`).
+
+    Quando `previous` está estabelecido:
+    - Exige `candidate.recursion_depth >= previous.recursion_depth` (`O(1)` fast-path); caso
+      contrário lança `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_DEPTH_REGRESSION:...")`.
+    - Exige preservação exata do prefixo `previous.lineage_hashes` em `candidate.lineage_hashes`
+      (`candidate.lineage_hashes[:len(previous.lineage_hashes)] == previous.lineage_hashes`, `O(L)`);
+      caso contrário lança
+      `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN:...")`.
+    """
+    if previous is None:
+        return
+    if candidate.recursion_depth < previous.recursion_depth:
+        raise SelfReferenceContinuityError(
+            f"{SELF_REFERENCE_DEPTH_REGRESSION_CODE}:"
+            f"{context}:candidate={candidate.recursion_depth}<previous={previous.recursion_depth}"
+        )
+    prev_lineage = tuple(previous.lineage_hashes)
+    cand_lineage = tuple(candidate.lineage_hashes)
+    if prev_lineage and cand_lineage[: len(prev_lineage)] != prev_lineage:
+        raise SelfReferenceContinuityError(
+            f"{SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN_CODE}:{context}:lineage_prefix_mismatch"
+        )
 
 
 RETRACTION_PAYLOAD_DOMAIN = b"AKG-WORMGRAPH-RETRACTION-v1:"
