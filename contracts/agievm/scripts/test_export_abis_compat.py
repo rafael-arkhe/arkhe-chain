@@ -254,6 +254,21 @@ def test_check_breaking_against_git_ref_and_override() -> None:
         assert report_bad["breaking_changes"][0]["code"] == "ABI_INVALID_BASE_REF", report_bad
 
 
+def test_seams_manifest_matches_solidity_sources() -> None:
+    """Valida em modo fail-closed que `manifest['seams']` reflete exatamente as fontes Solidity sem exigir `forge`."""
+    manifest_path = AGIEVM_ABI_DIR / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "seams" in manifest, f"seção `seams` ausente em {manifest_path}"
+
+    expected_seams = agievm_export.build_seams_manifest()
+    actual_seams = manifest["seams"]
+    assert actual_seams == expected_seams, (
+        "drift detectado em contracts/agievm/abi/manifest.json (`seams`): "
+        f"manifest seams_sha256={actual_seams.get('seams_sha256')} != "
+        f"solidity seams_sha256={expected_seams.get('seams_sha256')}"
+    )
+
+
 class ExportAbisCompatTest(unittest.TestCase):
     def test_removed_action_gate_signature_fails_gate(self) -> None:
         test_removed_action_gate_signature_fails_gate()
@@ -266,6 +281,9 @@ class ExportAbisCompatTest(unittest.TestCase):
 
     def test_check_breaking_against_git_ref_and_override(self) -> None:
         test_check_breaking_against_git_ref_and_override()
+
+    def test_seams_manifest_matches_solidity_sources(self) -> None:
+        test_seams_manifest_matches_solidity_sources()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,436 @@
+//! Protocolo determinístico de passo físico (1 kHz) para simulação HIL em malha fechada
+//! acoplada diretamente ao [`SafetyPlane33Dof`] de `arkhe-safety-core`.
+//!
+//! Cada linha JSON recebida em `stdin` representa um [`SimTickRequest`] com os 33 graus de
+//! liberdade canônicos (`0..33`), e cada linha emitida em `stdout` é um [`SimTickResponse`]
+//! contendo os comandos limitados pré-PWM (`CG-2`), o estágio do watchdog hierárquico
+//! (`CG-4`) e o estado fail-closed de E-stop físico (`CG-5`).
+
+use arkhe_safety_core::{
+    canonical_joint_actuator_id, ClampedJointCommand, HardwareEStopState, JointActuationCommand,
+    SafetyLimits, SafetyPlane33Dof, SafetyRejection, WatchdogStage, CANONICAL_JOINT_ACTUATOR_IDS,
+    DOF_COUNT, REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP, REJECTED_INVALID_JOINT_INDEX,
+    REJECTED_NON_FINITE_COMMAND,
+};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, Write};
+
+/// Código de rejeição quando o frame de simulação não contém exatamente 33 juntas.
+pub const REJECTED_INVALID_JOINT_COUNT: &str = "REJECTED_INVALID_JOINT_COUNT";
+
+/// Código de rejeição quando um `joint_index` aparece duplicado no mesmo frame.
+pub const REJECTED_DUPLICATE_JOINT_INDEX: &str = "REJECTED_DUPLICATE_JOINT_INDEX";
+
+/// Código de rejeição quando a linha JSON recebida é malformada.
+pub const REJECTED_MALFORMED_FRAME: &str = "REJECTED_MALFORMED_FRAME";
+
+/// Comando individual de junta enviado pelo simulador físico para um tick de 1 kHz.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimJointCommand {
+    pub joint_index: u8,
+    pub torque_nm: f64,
+    pub velocity_radps: f64,
+    pub position_rad: f64,
+}
+
+/// Quadro de entrada de um passo físico de 33 DOF enviado pelo runner MuJoCo ao daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimTickRequest {
+    pub tick: u64,
+    pub sim_time_ms: f64,
+    pub elapsed_since_heartbeat_ms: u64,
+    #[serde(default)]
+    pub hardware_estop: bool,
+    #[serde(default)]
+    pub operator_reset: bool,
+    pub commands: Vec<SimJointCommand>,
+}
+
+/// Comando de junta após aplicação dos limites imutáveis do `SafetyPlane33Dof`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimClampedJoint {
+    pub joint_index: u8,
+    pub joint_id: String,
+    pub torque_nm: f64,
+    pub velocity_radps: f64,
+    pub position_rad: f64,
+    pub was_clamped: bool,
+}
+
+/// Resposta determinística de um passo físico emitida pelo `arkhe-safety-daemon`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimTickResponse {
+    pub tick: u64,
+    pub ok: bool,
+    pub watchdog_stage: String,
+    pub estop_active: bool,
+    pub de_energized_latched: bool,
+    pub clamped_count: usize,
+    pub rejection_code: Option<String>,
+    pub applied_commands: Vec<SimClampedJoint>,
+}
+
+/// Sessão de ponte HIL em malha fechada acoplada ao [`SafetyPlane33Dof`].
+#[derive(Debug, Clone)]
+pub struct SimBridgeSession {
+    plane: SafetyPlane33Dof,
+}
+
+impl SimBridgeSession {
+    /// Cria uma sessão de simulação com limites explícitos por junta.
+    pub fn new(joint_limits: [SafetyLimits; DOF_COUNT]) -> Result<Self, String> {
+        for (idx, lim) in joint_limits.iter().enumerate() {
+            validate_limits(idx, *lim)?;
+        }
+        Ok(Self {
+            plane: SafetyPlane33Dof::new(joint_limits),
+        })
+    }
+
+    /// Cria uma sessão de simulação com limites uniformes nos 33 DOF.
+    pub fn with_uniform_limits(limits: SafetyLimits) -> Result<Self, String> {
+        validate_limits(0, limits)?;
+        Ok(Self {
+            plane: SafetyPlane33Dof::with_uniform_limits(limits),
+        })
+    }
+
+    /// Acesso somente leitura ao plano de segurança de 33 DOF.
+    pub fn plane(&self) -> &SafetyPlane33Dof {
+        &self.plane
+    }
+
+    /// Processa um único passo físico de 1 kHz de forma determinística e fail-closed.
+    pub fn process_tick(&mut self, req: &SimTickRequest) -> SimTickResponse {
+        if req.operator_reset && !req.hardware_estop {
+            self.plane
+                .core_mut()
+                .release_hardware_estop_by_physical_key();
+        }
+        if req.hardware_estop {
+            self.plane.core_mut().trip_hardware_estop();
+        }
+
+        if req.commands.len() != DOF_COUNT {
+            return self.fail_closed_response(req.tick, REJECTED_INVALID_JOINT_COUNT);
+        }
+
+        let mut ordered = [JointActuationCommand::default(); DOF_COUNT];
+        let mut seen = [false; DOF_COUNT];
+        for cmd in &req.commands {
+            let idx = cmd.joint_index as usize;
+            if idx >= DOF_COUNT {
+                return self.fail_closed_response(req.tick, REJECTED_INVALID_JOINT_INDEX);
+            }
+            if seen[idx] {
+                return self.fail_closed_response(req.tick, REJECTED_DUPLICATE_JOINT_INDEX);
+            }
+            seen[idx] = true;
+            ordered[idx] = JointActuationCommand {
+                joint_index: cmd.joint_index,
+                torque_nm: cmd.torque_nm,
+                velocity_radps: cmd.velocity_radps,
+                position_rad: cmd.position_rad,
+            };
+        }
+
+        let mut out = [ClampedJointCommand::default(); DOF_COUNT];
+        match self
+            .plane
+            .clamp_all_joints(&ordered, req.elapsed_since_heartbeat_ms, &mut out)
+        {
+            Ok(clamped_count) => {
+                let stage = self.plane.core().stage();
+                let estop_active = self.plane.core().estop_state() == HardwareEStopState::Tripped;
+                let de_energized_latched = self.plane.core().is_de_energized_latched();
+                let applied_commands = out
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| SimClampedJoint {
+                        joint_index: i as u8,
+                        joint_id: canonical_joint_actuator_id(i as u8)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        torque_nm: item.torque_nm,
+                        velocity_radps: item.velocity_radps,
+                        position_rad: item.position_rad,
+                        was_clamped: item.was_clamped,
+                    })
+                    .collect();
+                SimTickResponse {
+                    tick: req.tick,
+                    ok: true,
+                    watchdog_stage: stage.as_str().to_string(),
+                    estop_active,
+                    de_energized_latched,
+                    clamped_count,
+                    rejection_code: None,
+                    applied_commands,
+                }
+            }
+            Err(rejection) => {
+                let code = match rejection {
+                    SafetyRejection::HardwareEStopActive => REJECTED_HARDWARE_ESTOP,
+                    SafetyRejection::NonFiniteCommand => REJECTED_NON_FINITE_COMMAND,
+                    SafetyRejection::InvalidJointIndex => REJECTED_INVALID_JOINT_INDEX,
+                    SafetyRejection::RejectedAuthorityViolation => REJECTED_AUTHORITY_VIOLATION,
+                };
+                self.fail_closed_response(req.tick, code)
+            }
+        }
+    }
+
+    /// Executa o loop síncrono NDJSON (1 linha por tick de 1 kHz) em `stdin`/`stdout`.
+    pub fn run_stdio_loop<R: BufRead, W: Write>(
+        &mut self,
+        mut reader: R,
+        mut writer: W,
+    ) -> Result<u64, String> {
+        let mut line = String::new();
+        let mut processed_ticks = 0u64;
+
+        loop {
+            line.clear();
+            let bytes = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("falha ao ler quadro SimTickRequest de stdin: {e}"))?;
+            if bytes == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let resp = match serde_json::from_str::<SimTickRequest>(trimmed) {
+                Ok(req) => self.process_tick(&req),
+                Err(_) => self.fail_closed_response(processed_ticks, REJECTED_MALFORMED_FRAME),
+            };
+            let encoded = serde_json::to_string(&resp)
+                .map_err(|e| format!("falha ao serializar SimTickResponse: {e}"))?;
+            writeln!(writer, "{encoded}")
+                .map_err(|e| format!("falha ao escrever SimTickResponse em stdout: {e}"))?;
+            writer
+                .flush()
+                .map_err(|e| format!("falha ao sincronizar stdout do sim-bridge: {e}"))?;
+            processed_ticks = processed_ticks.saturating_add(1);
+        }
+
+        Ok(processed_ticks)
+    }
+
+    fn fail_closed_response(&self, tick: u64, rejection_code: &str) -> SimTickResponse {
+        let estop_active = self.plane.core().estop_state() == HardwareEStopState::Tripped;
+        let de_energized_latched = self.plane.core().is_de_energized_latched();
+        let stage = if estop_active || de_energized_latched {
+            WatchdogStage::DeEnergized
+        } else {
+            self.plane.core().stage()
+        };
+        let applied_commands = CANONICAL_JOINT_ACTUATOR_IDS
+            .iter()
+            .enumerate()
+            .map(|(i, id)| SimClampedJoint {
+                joint_index: i as u8,
+                joint_id: (*id).to_string(),
+                torque_nm: 0.0,
+                velocity_radps: 0.0,
+                position_rad: 0.0,
+                was_clamped: true,
+            })
+            .collect();
+
+        SimTickResponse {
+            tick,
+            ok: false,
+            watchdog_stage: stage.as_str().to_string(),
+            estop_active,
+            de_energized_latched,
+            clamped_count: DOF_COUNT,
+            rejection_code: Some(rejection_code.to_string()),
+            applied_commands,
+        }
+    }
+}
+
+fn validate_limits(joint_idx: usize, lim: SafetyLimits) -> Result<(), String> {
+    if !lim.max_torque_nm().is_finite() || lim.max_torque_nm() <= 0.0 {
+        return Err(format!(
+            "limite max_torque_nm inválido na junta {joint_idx}: deve ser finito e > 0"
+        ));
+    }
+    if !lim.max_velocity_radps().is_finite() || lim.max_velocity_radps() <= 0.0 {
+        return Err(format!(
+            "limite max_velocity_radps inválido na junta {joint_idx}: deve ser finito e > 0"
+        ));
+    }
+    if !lim.min_position_rad().is_finite()
+        || !lim.max_position_rad().is_finite()
+        || lim.min_position_rad() > lim.max_position_rad()
+    {
+        return Err(format!(
+            "limites de posição inválidos na junta {joint_idx}: min_position_rad <= max_position_rad"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn make_uniform_request(
+        tick: u64,
+        elapsed_since_heartbeat_ms: u64,
+        torque_nm: f64,
+        hardware_estop: bool,
+    ) -> SimTickRequest {
+        let commands = (0..DOF_COUNT)
+            .map(|i| SimJointCommand {
+                joint_index: i as u8,
+                torque_nm,
+                velocity_radps: 1.0,
+                position_rad: 0.2,
+            })
+            .collect();
+        SimTickRequest {
+            tick,
+            sim_time_ms: tick as f64,
+            elapsed_since_heartbeat_ms,
+            hardware_estop,
+            operator_reset: false,
+            commands,
+        }
+    }
+
+    #[test]
+    fn clamps_excessive_torques_across_all_33_dofs() {
+        let mut session =
+            SimBridgeSession::with_uniform_limits(SafetyLimits::new(60.0, 6.0, -2.5, 2.5))
+                .expect("sessão válida");
+        let req = make_uniform_request(1, 0, 250.0, false);
+        let resp = session.process_tick(&req);
+
+        assert!(resp.ok);
+        assert_eq!(resp.watchdog_stage, "NOMINAL");
+        assert!(!resp.estop_active);
+        assert_eq!(resp.clamped_count, DOF_COUNT);
+        assert_eq!(resp.applied_commands.len(), DOF_COUNT);
+        assert_eq!(resp.applied_commands[0].joint_id, "torso_yaw");
+        assert_eq!(resp.applied_commands[32].joint_id, "right_ankle_roll");
+        for joint in &resp.applied_commands {
+            assert_eq!(joint.torque_nm, 60.0);
+            assert!(joint.was_clamped);
+        }
+    }
+
+    #[test]
+    fn watchdog_escalates_on_heartbeat_latency_and_latches_de_energized() {
+        let mut session =
+            SimBridgeSession::with_uniform_limits(SafetyLimits::new(60.0, 6.0, -2.5, 2.5))
+                .expect("sessão válida");
+
+        let r_active = session.process_tick(&make_uniform_request(10, 10, 100.0, false));
+        assert!(r_active.ok);
+        assert_eq!(r_active.watchdog_stage, "ACTIVE_STOP");
+        assert_eq!(r_active.applied_commands[0].torque_nm, 30.0);
+
+        let r_falling = session.process_tick(&make_uniform_request(500, 500, 100.0, false));
+        assert!(r_falling.ok);
+        assert_eq!(r_falling.watchdog_stage, "GUIDED_FALLING");
+        assert_eq!(r_falling.applied_commands[0].torque_nm, 15.0);
+
+        let r_de = session.process_tick(&make_uniform_request(2000, 2000, 100.0, false));
+        assert!(r_de.ok);
+        assert_eq!(r_de.watchdog_stage, "DE_ENERGIZED");
+        assert!(r_de.de_energized_latched);
+        for joint in &r_de.applied_commands {
+            assert_eq!(joint.torque_nm, 0.0);
+        }
+
+        // Permanece travado em DE_ENERGIZED mesmo se heartbeat retornar sem reset físico.
+        let r_after = session.process_tick(&make_uniform_request(2001, 0, 20.0, false));
+        assert_eq!(r_after.watchdog_stage, "DE_ENERGIZED");
+        assert!(r_after.de_energized_latched);
+        assert_eq!(r_after.applied_commands[0].torque_nm, 0.0);
+    }
+
+    #[test]
+    fn hardware_estop_rejects_fail_closed_and_zeroes_all_actuators() {
+        let mut session =
+            SimBridgeSession::with_uniform_limits(SafetyLimits::new(60.0, 6.0, -2.5, 2.5))
+                .expect("sessão válida");
+        let resp = session.process_tick(&make_uniform_request(5, 0, 40.0, true));
+
+        assert!(!resp.ok);
+        assert!(resp.estop_active);
+        assert!(resp.de_energized_latched);
+        assert_eq!(resp.watchdog_stage, "DE_ENERGIZED");
+        assert_eq!(
+            resp.rejection_code.as_deref(),
+            Some(REJECTED_HARDWARE_ESTOP)
+        );
+        assert!(resp.applied_commands.iter().all(|c| c.torque_nm == 0.0));
+    }
+
+    #[test]
+    fn rejects_invalid_joint_count_and_non_finite_values_fail_closed() {
+        let mut session =
+            SimBridgeSession::with_uniform_limits(SafetyLimits::new(60.0, 6.0, -2.5, 2.5))
+                .expect("sessão válida");
+
+        let mut short_req = make_uniform_request(1, 0, 10.0, false);
+        short_req.commands.pop();
+        let short_resp = session.process_tick(&short_req);
+        assert!(!short_resp.ok);
+        assert_eq!(
+            short_resp.rejection_code.as_deref(),
+            Some(REJECTED_INVALID_JOINT_COUNT)
+        );
+        assert!(short_resp
+            .applied_commands
+            .iter()
+            .all(|c| c.torque_nm == 0.0));
+
+        let mut nan_req = make_uniform_request(2, 0, 10.0, false);
+        nan_req.commands[7].torque_nm = f64::NAN;
+        let nan_resp = session.process_tick(&nan_req);
+        assert!(!nan_resp.ok);
+        assert_eq!(
+            nan_resp.rejection_code.as_deref(),
+            Some(REJECTED_NON_FINITE_COMMAND)
+        );
+        assert!(nan_resp.applied_commands.iter().all(|c| c.torque_nm == 0.0));
+    }
+
+    #[test]
+    fn stdio_loop_round_trips_ndjson_frames() {
+        let mut session =
+            SimBridgeSession::with_uniform_limits(SafetyLimits::new(50.0, 6.0, -2.5, 2.5))
+                .expect("sessão válida");
+        let req1 = serde_json::to_string(&make_uniform_request(0, 0, 120.0, false)).unwrap();
+        let req2 = serde_json::to_string(&make_uniform_request(1, 0, 20.0, true)).unwrap();
+        let input = format!("{req1}\n{req2}\n");
+
+        let mut output = Vec::new();
+        let ticks = session
+            .run_stdio_loop(Cursor::new(input.as_bytes()), &mut output)
+            .expect("loop stdio deve concluir sem erro");
+        assert_eq!(ticks, 2);
+
+        let lines: Vec<&str> = std::str::from_utf8(&output).unwrap().lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let r1: SimTickResponse = serde_json::from_str(lines[0]).unwrap();
+        assert!(r1.ok);
+        assert_eq!(r1.applied_commands[0].torque_nm, 50.0);
+
+        let r2: SimTickResponse = serde_json::from_str(lines[1]).unwrap();
+        assert!(!r2.ok);
+        assert!(r2.estop_active);
+        assert_eq!(r2.applied_commands[0].torque_nm, 0.0);
+    }
+}

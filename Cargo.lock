@@ -1696,6 +1696,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
+ "arkhe-ethercat-types",
  "arkhe-metacognition",
  "arkhe-perception-posix",
  "llguidance",
@@ -2664,6 +2665,7 @@ dependencies = [
  "getrandom 0.2.17",
  "risc0-zkvm",
  "serde",
+ "sha3",
  "thiserror 2.0.21",
 ]
 

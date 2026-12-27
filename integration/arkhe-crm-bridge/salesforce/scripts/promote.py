@@ -2,12 +2,11 @@
 
 import argparse
 import hashlib
-import json
 import os
 import subprocess
 from pathlib import Path
 
-from sandbox_tools import Sandbox
+from sandbox_tools import Sandbox, strict_json_dumps, strict_json_loads
 from validation_report import assess
 
 
@@ -45,10 +44,12 @@ def main():
             text=True,
         )
         try:
-            body = json.loads(result.stdout)
-        except json.JSONDecodeError:
+            body = strict_json_loads(result.stdout)
+        except ValueError:
             raise SystemExit(f"No JSON for {name}; operation unconfirmed")
-        (evidence / (name + ".json")).write_text(json.dumps(body, indent=2), encoding="utf-8")
+        (evidence / (name + ".json")).write_text(
+            strict_json_dumps(body, indent=2), encoding="utf-8"
+        )
         if result.returncode != 0:
             raise SystemExit(f"{name} did not complete successfully; inspect restricted evidence")
         return body
@@ -76,7 +77,7 @@ def main():
     )
     decision = assess(report, root)
     (evidence / "coverage-assessment.json").write_text(
-        json.dumps(decision, indent=2), encoding="utf-8"
+        strict_json_dumps(decision, indent=2), encoding="utf-8"
     )
     if not decision["passed"] or before != digest(root):
         raise SystemExit("Validation/coverage incomplete or source changed; no promotion")
@@ -107,7 +108,7 @@ def main():
             "Deployment not confirmed; use sf project deploy report, do not assume failure or retry blindly"
         )
     (evidence / "release.json").write_text(
-        json.dumps(
+        strict_json_dumps(
             {
                 "commit": os.environ.get("GITHUB_SHA"),
                 "source_sha256": before,

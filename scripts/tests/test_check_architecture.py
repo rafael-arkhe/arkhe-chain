@@ -391,6 +391,24 @@ class SloBudgetsParityTests(unittest.TestCase):
             tmp_root = Path(tmp)
             base_budgets = json.loads((ROOT / SLO_BUDGETS_REL_PATH).read_text(encoding="utf-8"))
 
+            # 0. Contrato positivo de aaca-evidence-api: rotas GET /readyz, GET /metrics e POST /v1/evidences assinada.
+            evidence_svc = base_budgets["services"]["aaca-evidence-api"]
+            self.assertEqual(evidence_svc["blueprint_ref"], "mcp")
+            evidence_routes = {(r["method"], r["path"]): r for r in evidence_svc["routes"]}
+            self.assertIn(("GET", "/readyz"), evidence_routes)
+            self.assertIn(("GET", "/metrics"), evidence_routes)
+            self.assertIn(("POST", "/v1/evidences"), evidence_routes)
+            submit_route = evidence_routes[("POST", "/v1/evidences")]
+            self.assertIs(submit_route.get("requires_signed_body"), True)
+            self.assertEqual(submit_route.get("body_env"), "EVIDENCE_SUBMIT_BODY_FILE")
+            self.assertEqual(submit_route.get("expected_status"), 201)
+            self.assertEqual(
+                submit_route.get("headers"),
+                {
+                    "Idempotency-Key": "slo-evidence-${VU}-${ITER}",
+                    "X-Arkhe-Tenant-ID": "slo-probe",
+                },
+            )
             # 1. Ausência de arkhe-custody, arkhe_serving_gateway ou aaca-evidence-api deve falhar fechado.
             for svc_name in ("arkhe-custody", "arkhe_serving_gateway", "aaca-evidence-api"):
                 mutated_budgets = json.loads(json.dumps(base_budgets))
@@ -402,6 +420,46 @@ class SloBudgetsParityTests(unittest.TestCase):
                     any(f"missing required service '{svc_name}'" in err for err in errors),
                     msg=f"expected missing service error for {svc_name}, got: {errors}",
                 )
+
+            # 1b. Remover POST /v1/evidences de aaca-evidence-api (deixando apenas /readyz e /metrics) deve falhar fechado.
+            evidence_probes_only = json.loads(json.dumps(base_budgets))
+            evidence_probes_only["services"]["aaca-evidence-api"]["routes"] = [
+                r
+                for r in evidence_probes_only["services"]["aaca-evidence-api"]["routes"]
+                if not (r.get("method") == "POST" and r.get("path") == "/v1/evidences")
+            ]
+            evidence_probes_only_path = tmp_root / "evidence-probes-only.json"
+            evidence_probes_only_path.write_text(json.dumps(evidence_probes_only), encoding="utf-8")
+            evidence_probe_errors = check_slo_budgets_parity(
+                ROOT, budgets_path=evidence_probes_only_path
+            )
+            self.assertTrue(
+                any(
+                    "services.aaca-evidence-api" in err and "non-health" in err
+                    for err in evidence_probe_errors
+                ),
+                msg=f"expected non-health route error for aaca-evidence-api, got: {evidence_probe_errors}",
+            )
+
+            # 1c. Remover body_env de rota requires_signed_body=true em aaca-evidence-api deve falhar fechado.
+            evidence_missing_body_env = json.loads(json.dumps(base_budgets))
+            for route in evidence_missing_body_env["services"]["aaca-evidence-api"]["routes"]:
+                if route.get("path") == "/v1/evidences":
+                    route.pop("body_env", None)
+            evidence_missing_body_env_path = tmp_root / "evidence-missing-body-env.json"
+            evidence_missing_body_env_path.write_text(
+                json.dumps(evidence_missing_body_env), encoding="utf-8"
+            )
+            evidence_body_env_errors = check_slo_budgets_parity(
+                ROOT, budgets_path=evidence_missing_body_env_path
+            )
+            self.assertTrue(
+                any(
+                    "services.aaca-evidence-api" in err and "body_env" in err
+                    for err in evidence_body_env_errors
+                ),
+                msg=f"expected body_env error for aaca-evidence-api, got: {evidence_body_env_errors}",
+            )
 
             # 2. Serviço com apenas rotas de health/ready (sem rota funcional) deve falhar fechado.
             health_only = json.loads(json.dumps(base_budgets))

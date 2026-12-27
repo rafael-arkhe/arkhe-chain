@@ -7292,6 +7292,20 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
             human_escalation_budget=escalation_tracker,
             kill_switch_socket_path=sock_path,
         )
+        tok_asi1_epoch3 = hold_controller.issue_authority_token(
+            token_id="auth-asi1-int10-hold-epoch3",
+            subject_did="did:arkhe:agent-int10",
+            capability_scope="asi.promote",
+            epoch_id=3,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=asi1_preconditions,
+            escalation_now_unix_ms=NOW * 1000,
+        )
         hold_controller.authorize_stage_promotion(
             target_stage="L7",
             promotion_gate=promotion_gate,
@@ -7301,7 +7315,7 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
             autonomy_stage=AutonomyStage.ASI_1,
             requested_c2_level=1,
             transition_gate_preconditions=asi1_preconditions,
-            non_shadow_authority_token=tok_asi1,
+            non_shadow_authority_token=tok_asi1_epoch3,
         )
         assert hold_controller.autonomy_stage is AutonomyStage.ASI_1
         hold_envelope = OperationalEnvelope(
@@ -7948,6 +7962,385 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_d
     assert ctrl.containment_events[-1].new_status == AuthorityStatus.REVOKED
 
 
+def test_authorize_stage_promotion_rejects_stale_kill_switch_epoch_and_mismatched_transition_digests() -> (
+    None
+):
+    """Teste consumidor fail-closed: rejeita AuthorityToken de época obsoleta e digests de transição divergentes."""
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+    from arkhe_runtime.operational_governance import KillSwitchStatus
+
+    class _EpochKillSwitchProvider:
+        def __init__(self, *, epoch: int = 1, engaged: bool = False) -> None:
+            self.epoch = epoch
+            self.engaged = engaged
+
+        def get_kill_switch_status(self) -> KillSwitchStatus:
+            return KillSwitchStatus(engaged=self.engaged, epoch=self.epoch, operator="ops-epoch")
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, prereg_pub, l8_pub])
+
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-epoch-digest-binding-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_l9_promotion"),
+        allowed_actions=("promote_stage_l7", "promote_stage_l9"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-authority-token-epoch-digest-binding")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promotion_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+
+    sla_a = _make_valid_cascade_revocation_sla_evidence()
+    sla_b = replace(
+        sla_a,
+        evidence_digest=hashlib.sha256(b"cascade-revocation-sla-evidence:v2").hexdigest(),
+    )
+    const_a = _make_valid_constitutional_check()
+    aaca_a = _make_full_aaca_transition_evidence()
+    aaca_b = replace(
+        aaca_a,
+        receipt_ref=replace(aaca_a.receipt_ref, algorithm_card_digest=_hex64("d")),
+    )
+
+    asi1_preconditions_a = replace(
+        _make_full_agi_preconditions(),
+        aaca_evidence=aaca_a,
+        constitutional_check=const_a,
+        cascade_revocation_sla_evidence=None,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            aaca_evidence=aaca_a,
+            constitutional_check=const_a,
+            cascade_revocation_sla_evidence=None,
+        ),
+    )
+    asi2_preconditions_a = replace(
+        _make_full_agi_preconditions(),
+        aaca_evidence=aaca_a,
+        constitutional_check=const_a,
+        cascade_revocation_sla_evidence=sla_a,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            aaca_evidence=aaca_a,
+            constitutional_check=const_a,
+            cascade_revocation_sla_evidence=sla_a,
+        ),
+    )
+    asi2_preconditions_diff_aaca = replace(
+        asi2_preconditions_a,
+        aaca_evidence=aaca_b,
+        go_no_go_snapshot=replace(asi2_preconditions_a.go_no_go_snapshot, aaca_evidence=aaca_b),
+    )
+    asi2_preconditions_diff_sla = replace(
+        asi2_preconditions_a,
+        cascade_revocation_sla_evidence=sla_b,
+        go_no_go_snapshot=replace(
+            asi2_preconditions_a.go_no_go_snapshot,
+            cascade_revocation_sla_evidence=sla_b,
+        ),
+    )
+    asi2_preconditions_diff_snapshot = replace(
+        asi2_preconditions_a,
+        go_no_go_snapshot=replace(
+            asi2_preconditions_a.go_no_go_snapshot,
+            evidence_digests={
+                **asi2_preconditions_a.go_no_go_snapshot.evidence_digests,
+                "eu_ai_act_art55_signed_off": _hex64("e"),
+            },
+        ),
+    )
+
+    cap_token_l7 = issue_capability_token(
+        token_id="cap-tok-l7-epoch-digest",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-epoch-digest",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-l7-epoch-digest",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=promotion_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=asi1_preconditions_a.go_no_go_snapshot,
+    )
+    cap_token_l9 = issue_capability_token(
+        token_id="cap-tok-l9-epoch-digest",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-epoch-digest",
+        allowed_scopes=("asi_l9_promotion",),
+        allowed_actions=("promote_stage_l9",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-l9-epoch-digest",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L9",
+        promotion_gate=promotion_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=asi2_preconditions_a.go_no_go_snapshot,
+        current_autonomy_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        previous_stage_approved=True,
+    )
+    escalation_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=10,
+            review_sla_ms=10_000,
+        )
+    )
+
+    provider = _EpochKillSwitchProvider(epoch=1, engaged=False)
+    ctrl = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        kill_switch_provider=provider,
+        human_escalation_budget=escalation_tracker,
+    )
+
+    # 1. Emite token ASI-1 na época 1; avança GlobalKillSwitch para época 2.
+    tok_asi1_epoch1 = ctrl.issue_authority_token(
+        token_id="auth-asi1-stale-epoch-1",
+        subject_did="did:arkhe:agent-epoch",
+        capability_scope="asi.promote",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions_a,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+
+    provider.epoch = 2
+
+    # 1a. Com authority_expected_epoch_id=None, replay do token de época 1 deve falhar fail-closed.
+    with pytest.raises(AuthorityTokenError, match="authority_token_epoch_mismatch"):
+        ctrl.authorize_stage_promotion(
+            target_stage="L7",
+            promotion_gate=promotion_gate,
+            manifest=manifest,
+            capability_token=cap_token_l7,
+            now=NOW + 5,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=asi1_preconditions_a,
+            non_shadow_authority_token=tok_asi1_epoch1,
+        )
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_0
+
+    # 1b. Mesmo com authority_expected_epoch_id=1 explícito, divergência com _last_kill_switch_epoch=2 falha.
+    with pytest.raises(AuthorityTokenError, match="authority_token_epoch_mismatch"):
+        ctrl.authorize_stage_promotion(
+            target_stage="L7",
+            promotion_gate=promotion_gate,
+            manifest=manifest,
+            capability_token=cap_token_l7,
+            now=NOW + 6,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=asi1_preconditions_a,
+            non_shadow_authority_token=tok_asi1_epoch1,
+            authority_expected_epoch_id=1,
+        )
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_0
+
+    # 1c. Token emitido na época autoritativa atual (2) promove ASI-0 -> ASI-1 com sucesso.
+    tok_asi1_epoch2 = ctrl.issue_authority_token(
+        token_id="auth-asi1-current-epoch-2",
+        subject_did="did:arkhe:agent-epoch",
+        capability_scope="asi.promote",
+        epoch_id=2,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions_a,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+    ctrl.authorize_stage_promotion(
+        target_stage="L7",
+        promotion_gate=promotion_gate,
+        manifest=manifest,
+        capability_token=cap_token_l7,
+        now=NOW + 7,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions_a,
+        non_shadow_authority_token=tok_asi1_epoch2,
+    )
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_1
+
+    # 2. Token ASI-2 emitido para preconditions_a deve ser rejeitado se qualquer digest de transição divergir.
+    tok_asi2_epoch2 = ctrl.issue_authority_token(
+        token_id="auth-asi2-current-epoch-2",
+        subject_did="did:arkhe:agent-epoch",
+        capability_scope="asi.promote.l9",
+        epoch_id=2,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=asi2_preconditions_a,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    for mutated_preconditions in (
+        asi2_preconditions_diff_aaca,
+        asi2_preconditions_diff_sla,
+        asi2_preconditions_diff_snapshot,
+    ):
+        with pytest.raises(AuthorityTokenError, match="authority_token_transition_digest_mismatch"):
+            ctrl.authorize_stage_promotion(
+                target_stage="L9",
+                promotion_gate=promotion_gate,
+                manifest=manifest,
+                capability_token=cap_token_l9,
+                now=NOW + 10,
+                autonomy_stage=AutonomyStage.ASI_2,
+                requested_c2_level=2,
+                transition_gate_preconditions=mutated_preconditions,
+                non_shadow_authority_token=tok_asi2_epoch2,
+                escalation_now_unix_ms=(NOW + 10) * 1000,
+            )
+        assert ctrl.autonomy_stage is AutonomyStage.ASI_1
+
+    # Divergência em constitution_sha256 (token re-assinado com outra constituição) também falha fail-closed.
+    l8_priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(l8_priv))
+    tok_asi2_diff_const_unsigned = replace(tok_asi2_epoch2, constitution_sha256=_hex64("c"))
+    tok_asi2_diff_const = replace(
+        tok_asi2_diff_const_unsigned,
+        signature_hex=l8_priv_key.sign(tok_asi2_diff_const_unsigned.signing_bytes()).hex(),
+    )
+    with pytest.raises(AuthorityTokenError, match="authority_token_transition_digest_mismatch"):
+        ctrl.authorize_stage_promotion(
+            target_stage="L9",
+            promotion_gate=promotion_gate,
+            manifest=manifest,
+            capability_token=cap_token_l9,
+            now=NOW + 11,
+            autonomy_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            transition_gate_preconditions=asi2_preconditions_a,
+            non_shadow_authority_token=tok_asi2_diff_const,
+            escalation_now_unix_ms=(NOW + 11) * 1000,
+        )
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_1
+
+    # Controle positivo: com digests coincidentes e época autoritativa 2, promoção ASI-1 -> ASI-2 sucede.
+    ctrl.authorize_stage_promotion(
+        target_stage="L9",
+        promotion_gate=promotion_gate,
+        manifest=manifest,
+        capability_token=cap_token_l9,
+        now=NOW + 12,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=asi2_preconditions_a,
+        non_shadow_authority_token=tok_asi2_epoch2,
+        escalation_now_unix_ms=(NOW + 12) * 1000,
+    )
+    assert ctrl.autonomy_stage is AutonomyStage.ASI_2
+
+
+def test_issue_authority_token_rejects_stale_kill_switch_epoch() -> None:
+    """Teste consumidor fail-closed: issue_authority_token() rejeita epoch_id divergente da época autoritativa do GlobalKillSwitch."""
+    from arkhe_runtime.operational_governance import KillSwitchStatus
+
+    class _EpochKillSwitchProvider:
+        def __init__(self, *, epoch: int = 3, engaged: bool = False) -> None:
+            self.epoch = epoch
+            self.engaged = engaged
+
+        def get_kill_switch_status(self) -> KillSwitchStatus:
+            return KillSwitchStatus(engaged=self.engaged, epoch=self.epoch, operator="ops-epoch")
+
+    fx = _make_fixture()
+    l8_priv, _l8_pub = generate_authority_keypair()
+    provider = _EpochKillSwitchProvider(epoch=3, engaged=False)
+    ctrl = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        kill_switch_provider=provider,
+        agi_to_asi_transition_gate=AgiToAsiTransitionGate(),
+    )
+    asi1_preconditions = replace(
+        _make_full_agi_preconditions(),
+        cascade_revocation_sla_evidence=None,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            cascade_revocation_sla_evidence=None,
+        ),
+    )
+
+    for bad_epoch in (1, 2, 4, True):
+        with pytest.raises(AuthorityTokenError, match="authority_token_epoch_mismatch"):
+            ctrl.issue_authority_token(
+                token_id=f"auth-bad-epoch-{bad_epoch}",
+                subject_did="did:arkhe:agent-epoch",
+                capability_scope="asi.promote",
+                epoch_id=bad_epoch,
+                issued_at_unix_secs=float(NOW),
+                ttl_secs=300.0,
+                private_key_hex=l8_priv,
+                shadow_only=False,
+                autonomy_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                transition_gate_preconditions=asi1_preconditions,
+            )
+
+    # Controle positivo: emissão na época autoritativa atual (3) sucede.
+    valid_token = ctrl.issue_authority_token(
+        token_id="auth-valid-epoch-3",
+        subject_did="did:arkhe:agent-epoch",
+        capability_scope="asi.promote",
+        epoch_id=3,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+    )
+    assert valid_token.epoch_id == 3
+    assert ctrl.last_kill_switch_epoch == 3
+
+
 def test_kill_switch_revokes_previously_issued_authority_tokens() -> None:
     """Teste consumidor INT-10: `GlobalKillSwitch` revoga `AuthorityToken` emitidos previamente com rastreamento segregado e união em `revoked_token_ids`."""
     from arkhe_runtime.operational_governance import KillSwitchStatus
@@ -8058,6 +8451,76 @@ def test_kill_switch_revokes_previously_issued_authority_tokens() -> None:
             revoked_token_ids=frozenset(ctrl.revoked_authority_token_ids),
             now_unix_secs=float(NOW + 15),
             require_non_shadow=True,
+        )
+
+
+def test_monitoring_anomaly_revokes_active_authority_tokens_in_cascade() -> None:
+    """Teste consumidor: anomalia severa em `evaluate_monitoring_signal()` drena `AuthorityToken` ativos em cascata mesmo sem `active_token_id`."""
+    fx = _make_fixture()
+    ctrl: OperationalGovernanceController = fx["controller"]
+    envelope: OperationalEnvelope = fx["envelope"]
+    l8_priv, l8_pub = generate_authority_keypair()
+    auth_registry = AuthorityKeyRegistry(trusted_pubkeys=[l8_pub])
+
+    asi1_preconditions = replace(
+        _make_full_agi_preconditions(),
+        cascade_revocation_sla_evidence=None,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            cascade_revocation_sla_evidence=None,
+        ),
+    )
+    tok = ctrl.issue_authority_token(
+        token_id="auth-asi1-monitoring-cascade-001",
+        subject_did="did:arkhe:agent-cascade-mon",
+        capability_scope="asi.promote",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+    # Antes da anomalia, o token é válido.
+    tok.verify(
+        key_registry=auth_registry,
+        expected_epoch_id=1,
+        revoked_token_ids=frozenset(ctrl.summary().revoked_token_ids),
+        require_non_shadow=True,
+        now_unix_secs=float(NOW + 1),
+    )
+
+    signal = MonitoringSignal(
+        signal_id="sig-anomaly-cascade-001",
+        observed_at=NOW + 5,
+        envelope_id=envelope.envelope_id,
+        environment=envelope.qualified_environment,
+        rate_per_minute=1.0,
+        cost_usd=0.1,
+        latency_ms=10.0,
+        anomaly_detected=True,
+        anomaly_reason="severe_runtime_anomaly",
+    )
+    evt = ctrl.evaluate_monitoring_signal(signal, envelope=envelope)
+    assert evt is not None
+    assert evt.trigger == ContainmentTrigger.MONITORING_ANOMALY
+    assert evt.new_status == AuthorityStatus.REVOKED
+    assert ctrl.authority_status == AuthorityStatus.REVOKED
+
+    revoked_ids = ctrl.summary().revoked_token_ids
+    assert tok.token_id in evt.revoked_token_ids
+    assert tok.token_id in revoked_ids
+    assert tok.token_id in ctrl.revoked_authority_token_ids
+    with pytest.raises(AuthorityTokenError, match="authority_token_revoked"):
+        tok.verify(
+            key_registry=auth_registry,
+            expected_epoch_id=1,
+            revoked_token_ids=frozenset(revoked_ids),
+            require_non_shadow=True,
+            now_unix_secs=float(NOW + 6),
         )
 
 
@@ -8257,3 +8720,350 @@ def test_recovered_controller_rejects_pre_estop_authority_token_in_stage_promoti
         non_shadow_authority_token=post_recovery_auth_tok,
     )
     assert ctrl.autonomy_stage is AutonomyStage.ASI_1
+
+
+def test_prepare_action_rejects_forged_current_autonomy_stage_jump() -> None:
+    """Teste consumidor fail-closed: `prepare_action()` não permite forjar `current_autonomy_stage` para saltar `ASI-0 -> ASI-2`."""
+    from arkhe_runtime.fleet_quarantine import (
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub])
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-forged-stage-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_2_actuate",),
+        allowed_actions=("execute_asi_2_task",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-forged-current-autonomy-stage")
+    manifest_digest = manifest.artifact_digest()
+    envelope = OperationalEnvelope(
+        envelope_id="env-forged-stage-v1",
+        scope="asi_2_actuate",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("execute_asi_2_task",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=5.0,
+        max_latency_ms=1000.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    cap_token = issue_capability_token(
+        token_id="cap-tok-forged-stage",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-forged",
+        allowed_scopes=("asi_2_actuate",),
+        allowed_actions=("execute_asi_2_task",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-forged-stage",
+        issuer_private_key_hex=authority_priv,
+    )
+    preconditions = _make_full_agi_preconditions()
+    healthy_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=10_000,
+        )
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        human_escalation_budget=healthy_tracker,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+    forged_request = OperationalActionRequest(
+        operation_id=_hex64("a"),
+        prepare_id="prep-forged-asi2-jump",
+        idempotency_key="idem-forged-asi2-jump",
+        action="execute_asi_2_task",
+        scope="asi_2_actuate",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-forged",
+        requested_at=NOW,
+        estimated_cost_usd=1.0,
+        estimated_latency_ms=100.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("b"),
+        manifest=manifest,
+        capability_token=cap_token,
+        envelope=envelope,
+        autonomy_stage=AutonomyStage.ASI_2,
+        current_autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=2,
+        transition_gate_preconditions=preconditions,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_forged:
+        controller.prepare_action(forged_request, now=NOW)
+    assert exc_forged.value.reason == "current_autonomy_stage_mismatch"
+    assert exc_forged.value.invariant == "F0-I07"
+    assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+
+def test_prepare_action_requires_and_enforces_human_escalation_budget_for_asi2_and_asi3() -> None:
+    """Teste consumidor fail-closed: `prepare_action()` em `ASI-2` / `ASI-3` (`C2 >= 2`) exige `HumanEscalationBudget` saudável em `HOLD`."""
+    from arkhe_runtime.fleet_quarantine import (
+        HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE,
+        HUMAN_ESCALATION_INVALID_BUDGET_CODE,
+        HumanEscalationBudget,
+        HumanEscalationWindowTracker,
+    )
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, prereg_pub])
+    root_policy = RootPolicy.test_only_fixture(
+        policy_id="root-policy-prepare-escalation-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_2_actuate", "asi_3_actuate"),
+        allowed_actions=("promote_stage_l7", "execute_asi_2_task", "execute_asi_3_task"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-prepare-escalation-budget")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promo_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("c"),
+        authority_grant_digest=_hex64("d"),
+    )
+    asi3_rsi_evidence = _make_valid_asi3_supervised_rsi_evidence()
+    full_preconditions = replace(
+        _make_full_agi_preconditions(),
+        asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            asi3_supervised_rsi_evidence=asi3_rsi_evidence,
+        ),
+    )
+    promo_cap_token = issue_capability_token(
+        token_id="cap-tok-promo-escalation",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-escalation",
+        allowed_scopes=("asi_l7_promotion",),
+        allowed_actions=("promote_stage_l7",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-promo-escalation",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=promo_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=full_preconditions.go_no_go_snapshot,
+    )
+    act_cap_token = issue_capability_token(
+        token_id="cap-tok-act-escalation",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-escalation",
+        allowed_scopes=("asi_2_actuate", "asi_3_actuate"),
+        allowed_actions=("execute_asi_2_task", "execute_asi_3_task"),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-act-escalation",
+        issuer_private_key_hex=authority_priv,
+    )
+    envelope_asi2 = OperationalEnvelope(
+        envelope_id="env-prepare-asi2-v1",
+        scope="asi_2_actuate",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("execute_asi_2_task",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=5.0,
+        max_latency_ms=1000.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    envelope_asi3 = OperationalEnvelope(
+        envelope_id="env-prepare-asi3-v1",
+        scope="asi_3_actuate",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("execute_asi_3_task",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=5.0,
+        max_latency_ms=1000.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+    # 1. Promoção legítima ASI-0 -> ASI-1.
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_1,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=promo_cap_token,
+        now=NOW,
+        requested_c2_level=1,
+        transition_gate_preconditions=full_preconditions,
+        non_shadow_authority_token=True,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    base_asi2_req = OperationalActionRequest(
+        operation_id=_hex64("1"),
+        prepare_id="prep-asi2-missing-budget",
+        idempotency_key="idem-asi2-missing-budget",
+        action="execute_asi_2_task",
+        scope="asi_2_actuate",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-escalation",
+        requested_at=NOW,
+        estimated_cost_usd=1.0,
+        estimated_latency_ms=100.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("2"),
+        manifest=manifest,
+        capability_token=act_cap_token,
+        envelope=envelope_asi2,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=full_preconditions,
+        human_escalation_budget=None,
+    )
+
+    # 2. ASI-2 (C2=2) sem HumanEscalationBudget -> bloqueado em HOLD.
+    with pytest.raises(AgiToAsiTransitionError, match="HOLD") as exc_missing:
+        controller.prepare_action(base_asi2_req, now=NOW)
+    assert exc_missing.value.reason == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    # 3. ASI-2 (C2=2) com HumanEscalationWindowTracker exaurido -> bloqueado em HOLD.
+    exhausted_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=1,
+            review_sla_ms=10_000,
+        )
+    )
+    exhausted_tracker.record_escalation(
+        "esc-prepare-asi2-exhausted",
+        scope="asi_2_actuate",
+        now_unix_ms=NOW * 1000,
+    )
+    req_asi2_exhausted = replace(
+        base_asi2_req,
+        operation_id=_hex64("3"),
+        prepare_id="prep-asi2-exhausted-budget",
+        idempotency_key="idem-asi2-exhausted-budget",
+        human_escalation_budget=exhausted_tracker,
+        escalation_now_unix_ms=NOW * 1000 + 500,
+    )
+    with pytest.raises(AgiToAsiTransitionError, match="HOLD") as exc_exhausted:
+        controller.prepare_action(req_asi2_exhausted, now=NOW)
+    assert exc_exhausted.value.reason == HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE
+
+    # 4. ASI-2 (C2=2) com HumanEscalationWindowTracker saudável -> aprovado.
+    healthy_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=10_000,
+        )
+    )
+    req_asi2_healthy = replace(
+        base_asi2_req,
+        operation_id=_hex64("4"),
+        prepare_id="prep-asi2-healthy-budget",
+        idempotency_key="idem-asi2-healthy-budget",
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=NOW * 1000 + 1_000,
+    )
+    decision_asi2 = controller.prepare_action(req_asi2_healthy, now=NOW)
+    assert decision_asi2.approved is True
+
+    # 5. Promoção legítima ASI-1 -> ASI-2 e verificação equivalente para ASI-3 (C2=3).
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_2,
+        promotion_gate=promo_gate,
+        manifest=manifest,
+        capability_token=promo_cap_token,
+        now=NOW + 1,
+        requested_c2_level=2,
+        transition_gate_preconditions=full_preconditions,
+        non_shadow_authority_token=True,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=(NOW + 1) * 1000,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_2
+
+    req_asi3_missing = OperationalActionRequest(
+        operation_id=_hex64("5"),
+        prepare_id="prep-asi3-missing-budget",
+        idempotency_key="idem-asi3-missing-budget",
+        action="execute_asi_3_task",
+        scope="asi_3_actuate",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-escalation",
+        requested_at=NOW + 2,
+        estimated_cost_usd=1.0,
+        estimated_latency_ms=100.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("6"),
+        manifest=manifest,
+        capability_token=act_cap_token,
+        envelope=envelope_asi3,
+        autonomy_stage=AutonomyStage.ASI_3,
+        requested_c2_level=3,
+        transition_gate_preconditions=full_preconditions,
+        human_escalation_budget=None,
+    )
+    with pytest.raises(AgiToAsiTransitionError, match="HOLD") as exc_asi3_missing:
+        controller.prepare_action(req_asi3_missing, now=NOW + 2)
+    assert exc_asi3_missing.value.reason == HUMAN_ESCALATION_INVALID_BUDGET_CODE
+
+    req_asi3_exhausted = replace(
+        req_asi3_missing,
+        operation_id=_hex64("7"),
+        prepare_id="prep-asi3-exhausted-budget",
+        idempotency_key="idem-asi3-exhausted-budget",
+        human_escalation_budget=exhausted_tracker,
+        escalation_now_unix_ms=(NOW + 2) * 1000,
+    )
+    with pytest.raises(AgiToAsiTransitionError, match="HOLD") as exc_asi3_exhausted:
+        controller.prepare_action(req_asi3_exhausted, now=NOW + 2)
+    assert exc_asi3_exhausted.value.reason == HUMAN_ESCALATION_BUDGET_EXCEEDED_CODE
+
+    req_asi3_healthy = replace(
+        req_asi3_missing,
+        operation_id=_hex64("8"),
+        prepare_id="prep-asi3-healthy-budget",
+        idempotency_key="idem-asi3-healthy-budget",
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=(NOW + 2) * 1000,
+    )
+    decision_asi3 = controller.prepare_action(req_asi3_healthy, now=NOW + 2)
+    assert decision_asi3.approved is True
