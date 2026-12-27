@@ -1149,3 +1149,107 @@ def test_deserialize_self_reference_rejects_unknown_keys() -> None:
         SelfReferenceContinuityError, match="FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS"
     ):
         deserialize_self_reference_envelope({**valid_payload, "non_predatory_verdict": "pass"})
+
+
+def test_episodic_json_loads_and_dumps_reject_non_finite_constants_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Rejeita `NaN`, `Infinity` e `-Infinity` em `_loads_json_bounded` e nos `json.dumps`."""
+    from arkhe_runtime.episodic_memory import (
+        _default_json_rpc,
+        _loads_json_bounded,
+    )
+
+    # 1. `_loads_json_bounded` deve rejeitar constantes não finitas via `parse_constant`.
+    for token in ("NaN", "Infinity", "-Infinity"):
+        with pytest.raises(json.JSONDecodeError, match="constante JSON não finita proibida"):
+            _loads_json_bounded(f'{{"metric": {token}}}', context="unit_test")
+
+    # 2. `_default_json_rpc` deve rejeitar valores não finitos via `allow_nan=False` antes da chamada HTTP.
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="Out of range float values are not JSON compliant"):
+            _default_json_rpc("http://127.0.0.1:1", "eth_getLogs", [{"value": bad_value}])
+
+    # 3. Persistência (`_atomic_write_json` e `store_subject_pii_payload`) rejeita não finitos via `allow_nan=False`.
+    storage_dir = tmp_path / "wormgraph_nan_guard"
+    replay_secret = b"arkhe-softspace2-nan-guard-32b!!"
+    _, memory, receipt_hashes = _seed_anchored_receipts(count=2)
+    wg = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-nan-guard",
+        replay_secret=replay_secret,
+    )
+    anchor_1 = wg.commit_atomic_snapshot(timestamp_unix=1_000)
+
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="Out of range float values are not JSON compliant"):
+            wg._atomic_write_json("probe.json", {"bad": bad_value})
+        with pytest.raises(ValueError, match="Out of range float values are not JSON compliant"):
+            wg.store_subject_pii_payload(
+                receipt_hash=receipt_hashes[0],
+                subject_id="titular-nan-test",
+                pii_payload={"score": bad_value},
+                timestamp_unix=1_050,
+            )
+
+    # 4. `read_subject_pii_payload` rejeita JSON decifrado com constante não finita (fail-closed).
+    wg.store_subject_pii_payload(
+        receipt_hash=receipt_hashes[0],
+        subject_id="titular-nan-decrypt",
+        pii_payload={"nome": "Valido"},
+        timestamp_unix=1_060,
+    )
+    anchor_2 = wg.commit_atomic_snapshot(timestamp_unix=1_070)
+    assert anchor_2.anchor_seq == anchor_1.anchor_seq + 1
+    subject_hash = wg._hash_subject_id("titular-nan-decrypt")
+    dek = bytes(wg._subject_keys[subject_hash])
+    aesgcm = wg._get_aesgcm_cls()(dek)
+    nonce = b"\x01" * 12
+    aad = f"{receipt_hashes[0]}|{subject_hash}".encode()
+    tampered_ct = aesgcm.encrypt(nonce, b'{"score":NaN}', aad)
+    wg._pii_envelopes[receipt_hashes[0]]["nonce_hex"] = nonce.hex()
+    wg._pii_envelopes[receipt_hashes[0]]["ciphertext_hex"] = tampered_ct.hex()
+    with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:PII_PAYLOAD_INVALID_JSON"):
+        wg.read_subject_pii_payload(
+            receipt_hash=receipt_hashes[0],
+            subject_id="titular-nan-decrypt",
+        )
+
+    # 5. `recover_from_crash` rejeita constantes não finitas em `commit.anchor`, `wal.log` e `anchor_history.log`.
+    anchor_path = storage_dir / "commit.anchor"
+    original_anchor_text = anchor_path.read_text(encoding="utf-8")
+    anchor_path.write_text('{"anchor_seq": NaN}', encoding="utf-8")
+    with pytest.raises(
+        PersistenceContinuityError, match="FAIL_CLOSED:POISONED_SNAPSHOT:INVALID_JSON"
+    ):
+        wg.recover_from_crash()
+    anchor_path.write_text(original_anchor_text, encoding="utf-8")
+
+    wal_path = storage_dir / "wal.log"
+    original_wal_text = wal_path.read_text(encoding="utf-8")
+    wal_path.write_text('{"wal_seq": Infinity}\n', encoding="utf-8")
+    with pytest.raises(
+        PersistenceContinuityError, match="FAIL_CLOSED:WAL_CORRUPTION:COMMITTED_FRAME_TORN"
+    ):
+        wg.recover_from_crash()
+    wal_path.write_text(original_wal_text, encoding="utf-8")
+
+    history_path = storage_dir / "anchor_history.log"
+    original_history_text = history_path.read_text(encoding="utf-8")
+    history_path.write_text('{"anchor_seq": -Infinity}\n', encoding="utf-8")
+    with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:HISTORY_CORRUPTION"):
+        wg.recover_from_crash()
+    history_path.write_text(original_history_text, encoding="utf-8")
+
+    # 6. `_load_vault_and_keys` rejeita constantes não finitas em `pii_vault.json`.
+    vault_path = storage_dir / "pii_vault.json"
+    original_vault_text = vault_path.read_text(encoding="utf-8")
+    vault_path.write_text('{"k": NaN}', encoding="utf-8")
+    with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:VAULT_CORRUPTION"):
+        wg.recover_from_crash()
+    vault_path.write_text(original_vault_text, encoding="utf-8")
+
+    # Recovery permanece saudável após restaurar os arquivos válidos.
+    assert wg.recover_from_crash() == anchor_2

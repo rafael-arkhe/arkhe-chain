@@ -513,4 +513,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Executar testes Python de scripts
-        run: python3 -m unittest discover -s scripts/tests -v
+        run: |
+          python3 -m unittest discover -s scripts/tests -p "test_*release_*.py" -v
+          python3 -c 'import fnmatch, pathlib, sys, unittest; d = pathlib.Path("scripts/tests").resolve(); sys.path.insert(0, str(d)); loader = unittest.TestLoader(); suite = unittest.TestSuite(loader.loadTestsFromName(p.stem) for p in sorted(d.glob("test_*.py")) if not fnmatch.fnmatch(p.name, "test_*release_*.py")); sys.exit(0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1)'
