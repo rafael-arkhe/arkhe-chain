@@ -69,11 +69,13 @@ public:
 
     BasicRequestOutputPool() : in_use_(max_size, 0) {
         pool_ = reinterpret_cast<OutputT *>(aligned_alloc(alignof(OutputT), sizeof(OutputT) * max_size));
-        TORCH_CHECK(pool_ != nullptr, "RequestOutputPool: failed to allocate ", sizeof(OutputT) * max_size, " bytes");
+        TORCH_CHECK(pool_ != nullptr, "FAIL_CLOSED: RequestOutputPool: failed to allocate ", sizeof(OutputT) * max_size, " bytes");
         free_.reserve(max_size);
         for (size_t i = 0; i < max_size; ++i) {
             free_.push_back(pool_ + i);
         }
+        std::lock_guard<std::mutex> lock(registry_mutex());
+        active_pools().push_back(this);
     }
 
     BasicRequestOutputPool(const BasicRequestOutputPool &) = delete;
@@ -81,26 +83,99 @@ public:
     BasicRequestOutputPool(BasicRequestOutputPool &&) = delete;
     BasicRequestOutputPool &operator=(BasicRequestOutputPool &&) = delete;
 
-    ~BasicRequestOutputPool() { std::free(pool_); }
+    ~BasicRequestOutputPool() {
+        {
+            std::lock_guard<std::mutex> lock(registry_mutex());
+            auto &pools = active_pools();
+            pools.erase(std::remove(pools.begin(), pools.end(), this), pools.end());
+        }
+        if (pool_ != nullptr) {
+            for (size_t i = 0; i < max_size; ++i) {
+                if (in_use_[i] != 0) {
+                    in_use_[i] = 0;
+                    std::destroy_at(pool_ + i);
+                }
+            }
+            live_count_ = 0;
+            std::free(pool_);
+            pool_ = nullptr;
+        }
+    }
 
     size_t live_count() const noexcept { return live_count_; }
 
-    OutputT *validate_live_ptr(uint64_t raw_ptr) const;
-    static OutputT *validate_live_ptr_any_pool(uint64_t raw_ptr);
+    OutputT *validate_live_ptr(uint64_t raw_ptr) const {
+        TORCH_CHECK(raw_ptr != 0, "FAIL_CLOSED: RequestOutput pointer must not be null");
+        TORCH_CHECK(pool_ != nullptr, "FAIL_CLOSED: RequestOutputPool storage is null");
+        const uintptr_t base = reinterpret_cast<uintptr_t>(pool_);
+        const uintptr_t end = base + max_size * sizeof(OutputT);
+        const uintptr_t addr = static_cast<uintptr_t>(raw_ptr);
+        TORCH_CHECK(addr >= base && addr < end, "FAIL_CLOSED: RequestOutput pointer out of pool bounds: ptr=", raw_ptr);
+        const uintptr_t offset = addr - base;
+        TORCH_CHECK(offset % sizeof(OutputT) == 0, "FAIL_CLOSED: misaligned RequestOutput pointer: offset=", offset,
+            ", sizeof(OutputT)=", sizeof(OutputT));
+        const size_t idx = static_cast<size_t>(offset / sizeof(OutputT));
+        TORCH_CHECK(in_use_[idx] == 1, "FAIL_CLOSED: RequestOutput pointer is not live (double-free or use-after-free): slot=", idx);
+        return pool_ + idx;
+    }
+
+    static OutputT *validate_live_ptr_any_pool(uint64_t raw_ptr) {
+        TORCH_CHECK(raw_ptr != 0, "FAIL_CLOSED: RequestOutput pointer must not be null");
+        const uintptr_t addr = static_cast<uintptr_t>(raw_ptr);
+        std::lock_guard<std::mutex> lock(registry_mutex());
+        for (BasicRequestOutputPool *pool : active_pools()) {
+            if (pool == nullptr || pool->pool_ == nullptr) {
+                continue;
+            }
+            const uintptr_t base = reinterpret_cast<uintptr_t>(pool->pool_);
+            const uintptr_t end = base + max_size * sizeof(OutputT);
+            if (addr >= base && addr < end) {
+                return pool->validate_live_ptr(raw_ptr);
+            }
+        }
+        TORCH_CHECK(false, "FAIL_CLOSED: RequestOutput pointer does not belong to any active RequestOutputPool: ptr=", raw_ptr);
+        return nullptr;
+    }
 
     template <typename... Args> uint64_t allocate(Args &&...args) {
-        TORCH_CHECK(!free_.empty(), "RequestOutputPool exhausted (max_size=", max_size, "); outputs are not being released");
-        auto p = free_.back();
+        TORCH_CHECK(!free_.empty(), "FAIL_CLOSED: RequestOutputPool exhausted (max_size=", max_size, "); outputs are not being released");
+        OutputT *p = free_.back();
         free_.pop_back();
-        new (p) OutputT(std::forward<Args>(args)...);
+        const size_t idx = static_cast<size_t>(p - pool_);
+        TORCH_CHECK(idx < max_size && in_use_[idx] == 0, "FAIL_CLOSED: RequestOutputPool slot already in use: slot=", idx);
+        try {
+            new (p) OutputT(std::forward<Args>(args)...);
+        } catch (...) {
+            free_.push_back(p);
+            throw;
+        }
+        in_use_[idx] = 1;
+        ++live_count_;
         return reinterpret_cast<uint64_t>(p);
     }
 
-    void release(py::array_t<uint64_t> ptrs_py) {
-        const uint64_t *ptrs = ptrs_py.data();
-        int size = ptrs_py.size();
-        for (int i = 0; i < size; ++i) {
-            auto p = reinterpret_cast<OutputT *>(ptrs[i]);
+    void release(const py::array_t<uint64_t, py::array::c_style> &ptrs_py) {
+        const auto ptrs = validate_1d_c_contiguous_array<uint64_t>(ptrs_py, "ptrs_py");
+        for (size_t i = 0; i < ptrs.size(); ++i) {
+            OutputT *p = nullptr;
+            try {
+                p = validate_live_ptr(ptrs[i]);
+            } catch (...) {
+                for (size_t j = 0; j < i; ++j) {
+                    const size_t prev_idx = static_cast<size_t>(reinterpret_cast<OutputT *>(ptrs[j]) - pool_);
+                    in_use_[prev_idx] = 1;
+                }
+                throw;
+            }
+            const size_t idx = static_cast<size_t>(p - pool_);
+            // Mark slot as pending release so duplicates in the same batch fail validate_live_ptr.
+            in_use_[idx] = 2;
+        }
+        for (size_t i = 0; i < ptrs.size(); ++i) {
+            auto *p = reinterpret_cast<OutputT *>(ptrs[i]);
+            const size_t idx = static_cast<size_t>(p - pool_);
+            in_use_[idx] = 0;
+            --live_count_;
             std::destroy_at(p);
             free_.push_back(p);
         }
@@ -126,10 +201,14 @@ inline py::array_t<uint64_t> build_request_outputs(SchedulerOutputs &scheduler_o
     const c10::optional<torch::Tensor> &accepted_token_ids_, const c10::optional<torch::Tensor> &accepted_token_logprobs_,
     const c10::optional<torch::Tensor> &accepted_top_logprobs_, const c10::optional<torch::Tensor> &accepted_top_token_ids_,
     const c10::optional<torch::Tensor> &accepted_sum_smaller_probs_, const c10::optional<torch::Tensor> &accepted_token_last_logprobs_,
-    const py::array_t<int> &pushed_tokens_before_finish_py, c10::optional<std::vector<c10::optional<PromptLogprobs>>> &prompt_logprobs,
-    RequestOutputPool *request_output_pool, const c10::optional<torch::Tensor> &first_token_positions_ = c10::nullopt) {
-    const int *pushed_tokens_before_finish = pushed_tokens_before_finish_py.data();
-    int pushed_tokens_before_finish_size = pushed_tokens_before_finish_py.size();
+    const py::array_t<int, py::array::c_style> &pushed_tokens_before_finish_py,
+    c10::optional<std::vector<c10::optional<PromptLogprobs>>> &prompt_logprobs, RequestOutputPool *request_output_pool,
+    const c10::optional<torch::Tensor> &first_token_positions_ = c10::nullopt) {
+    const auto pushed_tokens_span =
+        validate_1d_c_contiguous_array<int>(pushed_tokens_before_finish_py, "pushed_tokens_before_finish");
+    const int *pushed_tokens_before_finish = pushed_tokens_span.data();
+    const int pushed_tokens_before_finish_size = static_cast<int>(pushed_tokens_span.size());
+    TORCH_CHECK(request_output_pool != nullptr, "FAIL_CLOSED: request_output_pool must not be null");
     py::gil_scoped_release release;
 
     // Validate all CPU tensors fail-closed (defined, CPU, contiguous, dtype, and expected bounds).
@@ -226,8 +305,8 @@ inline py::array_t<uint64_t> build_request_outputs(SchedulerOutputs &scheduler_o
         }
     }
 
-    static std::vector<uint64_t> request_outputs(RequestOutputPool::max_size);
-    request_outputs.clear();
+    std::vector<uint64_t> request_outputs;
+    request_outputs.reserve(static_cast<size_t>(num_real_seqs) + scheduler_outputs.ignored_seqs.size());
 
     /// Clamp prompt logprobs to the same -9999.0 floor as token/top logprobs below.
     /// NOTE: -inf (out-of-vocab image tokens, top-p/force-topk pruned positions) becomes -9999.0.
@@ -358,5 +437,5 @@ inline py::array_t<uint64_t> build_request_outputs(SchedulerOutputs &scheduler_o
     }
 
     py::gil_scoped_acquire acquire;
-    return py::array_t<uint64_t>(request_outputs.size(), request_outputs.data());
+    return make_owned_py_array(std::move(request_outputs));
 }

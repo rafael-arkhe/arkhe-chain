@@ -877,9 +877,8 @@ struct Scheduler {
         torch::Tensor &output_token_ids,   // 还未forward过，但已经确定要接受的token
         py::object so_status_obj) {
         double ts = get_timestamp_ms();
-        // NOTE：返回的 numpy array 借用这块存储（空 capsule），调用方必须在下一次 process_outputs 前消费完。
-        static std::vector<double> first_token_latencies(max_num_seqs);
-        static std::vector<int> pushed_tokens_before_finish(max_num_seqs); // 对结束前被push的token计数
+        std::vector<double> first_token_latencies;
+        std::vector<int> pushed_tokens_before_finish; // 对结束前被push的token计数
 
         bool so_status_bool = !so_status_obj.is_none();
         py::list so_status = so_status_bool ? so_status_obj.cast<py::list>() : py::list();
@@ -895,11 +894,13 @@ struct Scheduler {
         TORCH_CHECK(num_output_tokens >= 0 && static_cast<size_t>(num_output_tokens) <= scheduler_outputs.scheduled_seqs.size(),
             "FAIL_CLOSED: num_output_tokens=", num_output_tokens, " exceeds scheduled_seqs.size()=", scheduler_outputs.scheduled_seqs.size());
 
-        first_token_latencies.clear();
-        pushed_tokens_before_finish.clear();
+        first_token_latencies.reserve(static_cast<size_t>(num_output_tokens));
+        pushed_tokens_before_finish.reserve(static_cast<size_t>(num_output_tokens));
 
-        static std::vector<int> accepted_token_ids_vec(nextn);
-        static std::vector<int> token_ids(1 + nextn);
+        std::vector<int> accepted_token_ids_vec;
+        accepted_token_ids_vec.reserve(static_cast<size_t>(nextn));
+        std::vector<int> token_ids;
+        token_ids.reserve(static_cast<size_t>(1 + nextn));
 
         for (ssize_t i = 0; i < num_output_tokens; i++) {
             auto &seq = *scheduler_outputs.scheduled_seqs[i];
@@ -1037,8 +1038,7 @@ struct Scheduler {
                 "不应该有seqlen_q=0的请求，也不应该有seq._is_split=True", num_output_tokens, scheduler_outputs.scheduled_seqs.size()));
 
         return py::make_tuple(
-            py::array(py::buffer_info(first_token_latencies.data(), first_token_latencies.size(), true), py::capsule([]() {})),
-            py::array(py::buffer_info(pushed_tokens_before_finish.data(), pushed_tokens_before_finish.size(), true), py::capsule([]() {})));
+            make_owned_py_array(std::move(first_token_latencies)), make_owned_py_array(std::move(pushed_tokens_before_finish)));
     }
 
     void _check_stop(Sequence &seq) {
@@ -1285,12 +1285,14 @@ inline void process_MTPInfo(
 
 inline py::tuple clone_and_zero_states_and_blocks(torch::Tensor &states, torch::Tensor &blocks, py::array_t<int> &clone_states,
     py::array_t<int> &clone_blocks, py::array_t<int> &zero_states) {
-
-    // NOTE：返回的 numpy array 借用这块存储（空 capsule），调用方必须在下一次调用前消费完。
-    static std::vector<int> to_release(states.size(0)), to_release2(blocks.size(0));
-
-    to_release.clear();
-    to_release2.clear();
+    std::vector<int> to_release;
+    std::vector<int> to_release2;
+    if (clone_states.shape()[0] > 0) {
+        to_release.reserve(static_cast<size_t>(clone_states.shape()[0]));
+    }
+    if (clone_blocks.shape()[0] > 0) {
+        to_release2.reserve(static_cast<size_t>(clone_blocks.shape()[0]));
+    }
 
     auto stream = deepinfer::cuda::utils::get_current_stream();
 
@@ -1341,8 +1343,7 @@ inline py::tuple clone_and_zero_states_and_blocks(torch::Tensor &states, torch::
         }
     }
 
-    return py::make_tuple(py::array(py::buffer_info(to_release.data(), to_release.size(), true), py::capsule([]() {})),
-        py::array(py::buffer_info(to_release2.data(), to_release2.size(), true), py::capsule([]() {})));
+    return py::make_tuple(make_owned_py_array(std::move(to_release)), make_owned_py_array(std::move(to_release2)));
 }
 
 inline std::tuple<int, int, int, int64_t> get_finished_seqs_info(const SchedulerOutputs &scheduler_outputs) {
