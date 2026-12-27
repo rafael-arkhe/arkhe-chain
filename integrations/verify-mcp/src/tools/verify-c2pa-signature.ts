@@ -1,10 +1,11 @@
-import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
+import { execFile, type ExecFileException } from "node:child_process";
+import { access, constants, lstat, realpath } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import { loadVerifier } from "../utils/wasm.js";
 
 const MAX_ASSET_BASE64_LEN = 16 * 1024 * 1024;
-export const SIDECAR_TIMEOUT_MS = 30_000;
+export const SIDECAR_TIMEOUT_MS = 5_000;
 const SIDECAR_MAX_STDOUT_BYTES = 2 * 1024 * 1024;
 
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
@@ -52,34 +53,106 @@ export const VerifyC2paSignatureInput = z.object({
   vectorId: z.string().min(1).max(128).optional(),
 }).strict();
 
-function invokeC2paSidecar(
+async function validateSidecarBinaryPath(rawPath: string): Promise<string> {
+  if (!rawPath || rawPath.trim() !== rawPath || rawPath.includes("\0")) {
+    throw new Error("ARKHE_C2PA_SIDECAR_BIN must be a valid non-empty absolute path");
+  }
+  if (!isAbsolute(rawPath) || resolve(rawPath) !== rawPath) {
+    throw new Error("ARKHE_C2PA_SIDECAR_BIN must be a normalized absolute path without traversal segments");
+  }
+  let stat;
+  try {
+    stat = await lstat(rawPath);
+  } catch {
+    throw new Error("ARKHE_C2PA_SIDECAR_BIN does not exist or cannot be inspected");
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error("ARKHE_C2PA_SIDECAR_BIN must point to an existing regular file without symlinks");
+  }
+  let canonicalPath: string;
+  try {
+    canonicalPath = await realpath(rawPath);
+  } catch {
+    throw new Error("ARKHE_C2PA_SIDECAR_BIN could not be resolved to a canonical path");
+  }
+  if (canonicalPath !== rawPath) {
+    throw new Error("ARKHE_C2PA_SIDECAR_BIN path must not contain symlinks");
+  }
+  try {
+    await access(canonicalPath, constants.X_OK);
+  } catch {
+    throw new Error("ARKHE_C2PA_SIDECAR_BIN is not executable");
+  }
+  return canonicalPath;
+}
+
+function parseSidecarVerdict(stdout: string): SidecarVerdict {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    throw new Error("C2PA sidecar returned malformed JSON");
+  }
+  return SidecarVerdictSchema.parse(parsed);
+}
+
+async function invokeC2paSidecar(
   sidecarPath: string,
   payload: Record<string, unknown>,
-) {
+): Promise<SidecarVerdict> {
   const env: Record<string, string | undefined> = {
     PATH: process.env.PATH,
     HTTP_PROXY: "http://127.0.0.1:1",
     HTTPS_PROXY: "http://127.0.0.1:1",
     NO_PROXY: "*",
   };
-  try {
-    const stdout = execFileSync(resolve(sidecarPath), [], {
-      input: JSON.stringify(payload),
-      maxBuffer: SIDECAR_MAX_STDOUT_BYTES,
-      timeout: SIDECAR_TIMEOUT_MS,
-      windowsHide: true,
-      encoding: "utf8",
-      env,
-    });
-    return JSON.parse(stdout);
-  } catch (error: unknown) {
-    const execErr = error as { status?: number; stdout?: string; stderr?: string; message?: string };
-    // Sidecar exits with code 1 when it emits a structured INVALID/UNTRUSTED JSON verdict.
-    if (execErr.status === 1 && typeof execErr.stdout === "string" && execErr.stdout.trim().startsWith("{")) {
-      return JSON.parse(execErr.stdout);
+
+  return await new Promise<SidecarVerdict>((resolvePromise, rejectPromise) => {
+    const child = execFile(
+      sidecarPath,
+      [],
+      {
+        maxBuffer: SIDECAR_MAX_STDOUT_BYTES,
+        timeout: SIDECAR_TIMEOUT_MS,
+        windowsHide: true,
+        encoding: "utf8",
+        env,
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          try {
+            resolvePromise(parseSidecarVerdict(stdout));
+          } catch (parseErr) {
+            rejectPromise(parseErr);
+          }
+          return;
+        }
+
+        const execErr: ExecFileException = error;
+        // Sidecar exits with code 1 when it emits a structured INVALID/UNTRUSTED JSON verdict.
+        if (execErr.code === 1 && !execErr.killed && typeof stdout === "string" && stdout.trim().startsWith("{")) {
+          try {
+            resolvePromise(parseSidecarVerdict(stdout));
+          } catch (parseErr) {
+            rejectPromise(parseErr);
+          }
+          return;
+        }
+        if (execErr.killed || execErr.signal === "SIGTERM") {
+          rejectPromise(new Error(`C2PA sidecar execution timed out after ${SIDECAR_TIMEOUT_MS}ms`));
+          return;
+        }
+        rejectPromise(
+          new Error(`C2PA sidecar execution failed: ${stderr?.trim() || execErr.message || "unknown error"}`),
+        );
+      },
+    );
+
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(JSON.stringify(payload));
     }
-    throw new Error(`C2PA sidecar execution failed: ${execErr.stderr?.trim() || execErr.message || "unknown error"}`);
-  }
+  });
 }
 
 /** Verify a C2PA claim signature (legacy Ed25519 v1 or standard COSE_Sign1 + X.509 profile). */
@@ -116,8 +189,9 @@ export async function verifyC2paSignature(input: unknown) {
   if (!sidecarBin) {
     throw new Error("Standard C2PA validation requires ARKHE_C2PA_SIDECAR_BIN");
   }
+  const validatedSidecarBin = await validateSidecarBinaryPath(sidecarBin);
 
-  const sidecarVerdict = invokeC2paSidecar(sidecarBin, {
+  const sidecarVerdict = await invokeC2paSidecar(validatedSidecarBin, {
     schema: 1,
     asset_base64: args.assetBase64,
     mime_type: args.assetMimeType,
