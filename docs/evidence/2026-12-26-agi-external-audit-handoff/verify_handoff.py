@@ -6,6 +6,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
@@ -16,6 +17,55 @@ FORBIDDEN_PATTERNS = (
     ("null_sha256", re.compile(r"\b0{64}\b")),
     ("pt_pt_term", re.compile(r"\b(?:ficheiro|registo|artefacto|controlo|utilizador)s?\b", re.IGNORECASE)),
 )
+
+# Regras declarativas de checagem cruzada de contagens (total_marker_occurrences, lines_with_marker)
+# entre `threshold-matrix.json` e os documentos narrativos do pacote de handoff.
+DOC_COUNT_CROSS_CHECK_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "README.md",
+        re.compile(r"\*\*(\d+)\*\*\s+ocorr[eê]ncias\s+\(`(\d+)`\s+linhas\)"),
+        "occurrences_and_lines",
+    ),
+    (
+        "B0-DOSSIER.md",
+        re.compile(r"`(\d+)`\s+ocorr[eê]ncias\s+\(`(\d+)`\s+linhas\)"),
+        "occurrences_and_lines",
+    ),
+    (
+        "THRESHOLD-RESOLUTION-MATRIX.md",
+        re.compile(r"-\s+\*\*Linhas com marcador:\*\*\s+\*\*(\d+)\*\*"),
+        "lines_only",
+    ),
+    (
+        "THRESHOLD-RESOLUTION-MATRIX.md",
+        re.compile(r"-\s+\*\*Total de ocorr[eê]ncias:\*\*\s+\*\*(\d+)\*\*"),
+        "occurrences_only",
+    ),
+)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Constrói objeto JSON em O(1) amortizado por chave rejeitando duplicatas (F0.1)."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"chave JSON duplicada detectada (F0.1): {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    """Rejeita constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) conforme F0.1."""
+    raise ValueError(f"constante JSON não-finita proibida (F0.1): {token!r}")
+
+
+def _strict_json_loads(raw: str) -> Any:
+    """Parser JSON estrito 100% stdlib (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
 
 
 def sha256_file(path: Path) -> str:
