@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let registry:GovernanceTrustRegistry=serde_json::from_slice(&std::fs::read(registry_path)?)?;
             let raw=hex::decode(&args[pin_index])?;
             let pinned=Digest32(raw.try_into().map_err(|_|"expected a 32-byte independently pinned registry digest")?);
-            let policy=VerifiedTriagePolicy::verify(signed,&registry,pinned)?;
+            let policy=VerifiedTriagePolicy::verify(signed,&registry,pinned,0)?;
             let binding=policy.binding();
             println!("{}",serde_json::to_string_pretty(&serde_json::json!({"status":"QUORUM_VERIFIED_AGAINST_SUPPLIED_PIN","policy_id":binding.policy_id,"version":binding.version,"profile_digest":binding.policy_digest.to_hex(),"classification_policy_digest":policy.classification_policy().digest().to_hex()}))?);
         }
@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let signed=SignedTriagePolicyProfile {profile,registry_digest:registry.digest(),approvals:vec![]};
             println!("{}",serde_json::to_string_pretty(&serde_json::json!({"status":"BYTES_ONLY_NOT_APPROVAL","key_id":args[3],"profile_digest":signed.profile.digest().to_hex(),"registry_digest":signed.registry_digest.to_hex(),"signing_bytes_hex":hex::encode(signed.signing_bytes(&args[3]))}))?);
         }
-        _=>return Err("usage: triage_policy prepare <classification-policy.json> <caller> <module> <valid-seconds> | verify <signed-profile.json> <registry.json> <independent-registry-digest-hex> | verify-files <profile.json> <profile.sig> <registry.json> <independent-registry-digest-hex> | registry-digest <registry.json>".into())
+        _=>return Err("usage: triage_policy prepare <classification-policy.json> <caller> <module> <valid-seconds> | verify [--min-revocation-epoch <u64>] <signed-profile.json> <registry.json> <independent-registry-digest-hex> | verify-files [--min-revocation-epoch <u64>] <profile.json> <profile.sig> <registry.json> <independent-registry-digest-hex> | registry-digest <registry.json>".into())
     }
     Ok(())
 }

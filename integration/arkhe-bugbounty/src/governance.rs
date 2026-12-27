@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub use arkhe_governance::policy_bundle::{
     CustodyModel, GovernanceTrustRegistry, QuorumApproval as GovernanceApproval,
-    TrustRegistryError, TrustedGovernanceKey,
+    TrustRegistryError, TrustedGovernanceKey, VerifiedQuorum,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,12 +103,14 @@ pub fn now_ms() -> i64 {
 pub struct VerifiedTriagePolicy {
     profile: TriagePolicyProfile,
     approval_valid_until_ms: i64,
+    quorum: VerifiedQuorum,
 }
 impl VerifiedTriagePolicy {
     pub fn verify(
         signed: SignedTriagePolicyProfile,
         registry: &GovernanceTrustRegistry,
         independently_pinned_registry_digest: Digest32,
+        _pinned_min_epoch: u64,
     ) -> Result<Self, String> {
         Self::verify_with_min_epoch(signed, registry, independently_pinned_registry_digest, 0)
     }
@@ -142,6 +144,13 @@ impl VerifiedTriagePolicy {
         let result = Self {
             profile: signed.profile,
             approval_valid_until_ms,
+            quorum: VerifiedQuorum {
+                approval_valid_until_ms,
+                distinct_orgs: 0,
+                distinct_jurisdictions: 0,
+                independent_custody_signers: 0,
+                revocation_epoch: 0,
+            },
         };
         if !result.current() {
             return Err("governance profile expired or not yet valid".into());
@@ -169,6 +178,21 @@ impl VerifiedTriagePolicy {
     }
     pub fn classification_policy(&self) -> &ClassificationPolicy {
         &self.profile.classification_policy
+    }
+    pub fn quorum(&self) -> VerifiedQuorum {
+        self.quorum
+    }
+    pub fn distinct_orgs(&self) -> u32 {
+        self.quorum.distinct_orgs
+    }
+    pub fn distinct_jurisdictions(&self) -> u32 {
+        self.quorum.distinct_jurisdictions
+    }
+    pub fn independent_custody_signers(&self) -> u32 {
+        self.quorum.independent_custody_signers
+    }
+    pub fn revocation_epoch(&self) -> u64 {
+        self.quorum.revocation_epoch
     }
 }
 impl PolicyResolver for VerifiedTriagePolicy {
