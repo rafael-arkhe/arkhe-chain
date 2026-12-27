@@ -661,6 +661,19 @@ def audit_stride_threat_model(
 
     findings: list[Finding] = list(manifest_findings)
 
+    unknown_root_keys = sorted(set(payload.keys()) - ALLOWED_STRIDE_ROOT_KEYS)
+    if unknown_root_keys:
+        findings.append(
+            Finding(
+                code=STRIDE_UNKNOWN_FIELD,
+                path=rel_doc,
+                message=(
+                    "Chaves desconhecidas na raiz do bloco stride-threat-model "
+                    f"(schema fechado F0.1): {unknown_root_keys}."
+                ),
+            )
+        )
+
     if payload.get("schema_version") != SCHEMA_VERSION:
         findings.append(
             Finding(
@@ -758,6 +771,19 @@ def audit_stride_threat_model(
                     )
                 )
             seen_ids.add(threat_label)
+
+        unknown_threat_keys = sorted(set(threat.keys()) - ALLOWED_STRIDE_THREAT_KEYS)
+        if unknown_threat_keys:
+            findings.append(
+                Finding(
+                    code=STRIDE_UNKNOWN_FIELD,
+                    path=rel_doc,
+                    message=(
+                        f"{threat_label}: chaves desconhecidas no objeto de ameaça "
+                        f"(schema fechado F0.1): {unknown_threat_keys}."
+                    ),
+                )
+            )
 
         category = threat.get("stride_category")
         if not isinstance(category, str) or category not in valid_categories:

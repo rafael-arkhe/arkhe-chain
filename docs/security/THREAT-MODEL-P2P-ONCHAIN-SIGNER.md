@@ -92,8 +92,10 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
     "quadratic-agi/packages/agievm-client/tests/test_rpc_resilience.py::test_failover_recovers_on_transient_503_and_does_not_retry_rejected_reason",
     "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::WorkloadAttestedReceipt",
     "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::verify_workload_receipt",
+    "quadratic-agi/packages/agi-core/src/agi_core/release_manifest.py::verify_local_release_manifest",
     "quadratic-agi/packages/agi-core/tests/test_receipt_kernel_workload_id.py::test_rejects_receipt_without_workload_id_and_enforces_tcb_isolation",
-    "quadratic-agi/packages/agi-core/tests/test_receipt_kernel_workload_id.py::test_workload_id_pin_and_cryptographic_edge_cases"
+    "quadratic-agi/packages/agi-core/tests/test_receipt_kernel_workload_id.py::test_workload_id_pin_and_cryptographic_edge_cases",
+    "quadratic-agi/tests/test_artifact_guard_consumer.py::test_local_release_manifest_sha256_and_sdk_cli_mcp_smoke_checks"
   ],
   "threats": [
     {
@@ -132,6 +134,7 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
       "entry_point": "Forjamento de atestação externa de nível 4 (ExternalLevel4Attestation em cognition/arkhe-runtime), admissão de peers Sybil/snapshot adulterado e roteamento AFiR sem chaves confiáveis ou replay em p2p/services/omninode",
       "mitigation_ref": [
         "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py::ExternalLevel4Attestation",
+        "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/crypto_and_locks_v0616.py::AuthorityTrustStore",
         "p2p/services/omninode/src/admission.rs::ReputationStakeAdmissionPolicy",
         "p2p/services/omninode/src/admission.rs::AdmissionSnapshotFile",
         "p2p/services/omninode/src/main.rs::OMNINODE_TRUSTED_AFIR_KEYS_HEX",
@@ -140,6 +143,7 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
       ],
       "verification_test": [
         "cognition/arkhe-runtime/tests/test_agi_eval_protocol.py::test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_all_36_items",
+        "cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial.py::test_h174_trust_store_digest_drift_and_post_revocation_audit_fail_closed",
         "p2p/services/omninode/tests/lifecycle_guard.rs::omninode_admission_prevalidates_snapshot_and_rejects_future_timestamp",
         "p2p/services/omninode/tests/wal_recovery.rs::omninode_binary_admits_snapshot_peer_and_rejects_untrusted_peer",
         "p2p/services/omninode/src/server.rs::parse_trusted_afir_keys_hex_rejects_malformed_entries_fail_closed",
@@ -214,6 +218,7 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
         "orchestration/arkhe-attestation-daemon/src/verifier.rs::IsolatedAttestationService",
         "p2p/crates/l4-governance/arkhe-governance-journal/src/lib.rs::verify_and_record_slh_dsa_contingency_atomic",
         "p2p/services/l4-governance-gateway/src/service.rs::with_slh_dsa_trust_policy",
+        "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/nca001_adapter.py::verify_v0617_sha256_manifest",
         "kernel/arkhe-chain/src/audit_bundle.rs",
         "kernel/arkhe-chain/src/replay_log.rs"
       ],
@@ -226,6 +231,7 @@ Este threat model consolida a superfície distribuída P2P, consenso e liquidaç
         "orchestration/arkhe-attestation-daemon/tests/ipc_strict_schema.rs::rejects_unknown_fields_in_attestation_ipc_command",
         "p2p/crates/l4-governance/arkhe-governance-journal/src/lib.rs::test_slh_dsa_contingency_journal_blocks_replay_across_restarts",
         "p2p/services/l4-governance-gateway/tests/gateway_integration.rs",
+        "cognition/arkhe-runtime/tests/test_ledger_v0617_adversarial_and_nca001_gates.py::test_verify_v0617_manifest_rejects_parent_traversal_and_symlinks",
         "kernel/arkhe-chain/tests/audit_bundle.rs",
         "kernel/arkhe-chain/tests/replay_log.rs"
       ],
