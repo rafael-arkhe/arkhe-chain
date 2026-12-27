@@ -383,6 +383,43 @@ impl AuthorizationDecision {
     }
 }
 
+/// Capacidade máxima padrão de `ExecutionHandle`s `SINGLE_USE` retidos no conjunto anti-replay.
+pub const DEFAULT_MAX_PHOTONIC_CONSUMED_HANDLES: usize = 65_536;
+
+/// Capacidade máxima padrão de `nonce`s `SINGLE_USE` retidos no conjunto anti-replay.
+pub const DEFAULT_MAX_PHOTONIC_CONSUMED_NONCES: usize = 65_536;
+
+/// Capacidade máxima padrão de registros de evidência fotônica `V1`/`H5` retidos em memória.
+pub const DEFAULT_MAX_PHOTONIC_EVIDENCE_RECORDS: usize = 16_384;
+
+/// Capacidade máxima padrão de escalonamentos fotônicos Ring 6 retidos em memória.
+pub const DEFAULT_MAX_PHOTONIC_RING6_ESCALATIONS: usize = 4_096;
+
+/// Limites estritos (fail-closed) de capacidade de memória (`O(C + K)`) para os conjuntos
+/// anti-replay e filas de evidência/Ring 6 fotônicos do [`ContainmentGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhotonicCapacityLimits {
+    /// Capacidade máxima de `consumed_photonic_handles`.
+    pub max_consumed_handles: usize,
+    /// Capacidade máxima de `consumed_photonic_nonces`.
+    pub max_consumed_nonces: usize,
+    /// Capacidade máxima de `photonic_evidence_records`.
+    pub max_evidence_records: usize,
+    /// Capacidade máxima de `ring6_photonic_escalations`.
+    pub max_ring6_escalations: usize,
+}
+
+impl Default for PhotonicCapacityLimits {
+    fn default() -> Self {
+        Self {
+            max_consumed_handles: DEFAULT_MAX_PHOTONIC_CONSUMED_HANDLES,
+            max_consumed_nonces: DEFAULT_MAX_PHOTONIC_CONSUMED_NONCES,
+            max_evidence_records: DEFAULT_MAX_PHOTONIC_EVIDENCE_RECORDS,
+            max_ring6_escalations: DEFAULT_MAX_PHOTONIC_RING6_ESCALATIONS,
+        }
+    }
+}
+
 /// Guarda RAII fail-closed para reserva atômica pré-commit `SINGLE_USE` (`PHOT-I4`/`PHOT-G4`).
 ///
 /// Mantém `(handle_id, nonce)` reservados em `consumed_photonic_handles` / `consumed_photonic_nonces`
@@ -491,6 +528,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     consumed_photonic_handles: Arc<Mutex<HashSet<String>>>,
     consumed_photonic_nonces: Arc<Mutex<HashSet<String>>>,
     ring6_photonic_escalations: Arc<Mutex<Vec<PhotonicRing6Escalation>>>,
+    photonic_capacity_limits: PhotonicCapacityLimits,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -561,6 +599,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             consumed_photonic_handles: Arc::new(Mutex::new(HashSet::new())),
             consumed_photonic_nonces: Arc::new(Mutex::new(HashSet::new())),
             ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
+            photonic_capacity_limits: PhotonicCapacityLimits::default(),
         }
     }
 
@@ -714,6 +753,18 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     pub fn with_photonic_evidence_signer(mut self, signer: ed25519_dalek::SigningKey) -> Self {
         self.photonic_evidence_signer = Some(Arc::new(signer));
         self
+    }
+
+    /// Configura os limites estritos (fail-closed) de capacidade de memória para conjuntos
+    /// anti-replay e filas de evidência/Ring 6 fotônicos.
+    pub fn with_photonic_capacity_limits(mut self, limits: PhotonicCapacityLimits) -> Self {
+        self.photonic_capacity_limits = limits;
+        self
+    }
+
+    /// Retorna os limites fail-closed de capacidade configurados para o estado fotônico.
+    pub fn photonic_capacity_limits(&self) -> PhotonicCapacityLimits {
+        self.photonic_capacity_limits
     }
 
     /// Retorna a chave pública Ed25519 configurada para assinar evidências fotônicas `V1`/`H5`,
@@ -1712,6 +1763,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             consumed_photonic_handles: Arc::new(Mutex::new(HashSet::new())),
             consumed_photonic_nonces: Arc::new(Mutex::new(HashSet::new())),
             ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
+            photonic_capacity_limits: PhotonicCapacityLimits::default(),
         }
     }
 
@@ -1754,6 +1806,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             consumed_photonic_handles: Arc::new(Mutex::new(HashSet::new())),
             consumed_photonic_nonces: Arc::new(Mutex::new(HashSet::new())),
             ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
+            photonic_capacity_limits: PhotonicCapacityLimits::default(),
         }
     }
 
