@@ -1,13 +1,89 @@
 """Sandbox-only authenticated tooling. Tokens remain in memory, never evidence."""
 
 import json
+import math
 import shutil
 import subprocess
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
+from typing import Any
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"Constante JSON não-finita proibida: {token!r}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Float JSON não-finito proibido: {token!r}")
+    return value
+
+
+def _normalize_utf8_nfc(value: str) -> str:
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"String UTF-8 inválida proibida em JSON estrito: {exc}") from exc
+    return unicodedata.normalize("NFC", value)
+
+
+def _normalize_nfc_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _normalize_utf8_nfc(value)
+    if isinstance(value, list):
+        return [_normalize_nfc_value(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _normalize_nfc_value(v) for k, v in value.items()}
+    return value
+
+
+def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for raw_key, raw_value in pairs:
+        key = _normalize_utf8_nfc(raw_key)
+        if key in result:
+            raise ValueError(f"Chave JSON duplicada ou colisão NFC proibida: {key!r}")
+        result[key] = raw_value
+    return result
+
+
+def strict_json_loads(raw: str | bytes | bytearray) -> Any:
+    """Desserializa JSON em modo estrito: UTF-8 válido, NFC, sem chaves duplicadas e sem NaN/Infinity."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Entrada JSON com UTF-8 inválido proibida: {exc}") from exc
+    elif isinstance(raw, str):
+        try:
+            raw.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"Entrada JSON com UTF-8 inválido proibida: {exc}") from exc
+        text = raw
+    else:
+        raise ValueError(
+            f"Entrada JSON estrita deve ser str ou bytes, recebido {type(raw).__name__}"
+        )
+    parsed = json.loads(
+        text,
+        parse_constant=_reject_non_finite_constant,
+        parse_float=_parse_finite_float,
+        object_pairs_hook=_strict_object_pairs_hook,
+    )
+    return _normalize_nfc_value(parsed)
+
+
+def strict_json_dumps(value: Any, **kwargs: Any) -> str:
+    """Serializa JSON em modo estrito com allow_nan=False."""
+    if kwargs.get("allow_nan") is True:
+        raise ValueError("allow_nan=True é proibido em strict_json_dumps")
+    kwargs["allow_nan"] = False
+    return json.dumps(value, **kwargs)
 
 
 class Sandbox:
