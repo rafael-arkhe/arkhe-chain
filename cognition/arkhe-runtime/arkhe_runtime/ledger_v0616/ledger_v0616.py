@@ -3154,6 +3154,7 @@ class LedgerV0616:
                     line_bytes,
                     inject_partial_write=(fault_at == "DURING_APPEND_PARTIAL_WRITE"),
                     inject_fsync_error=(fault_at == "DURING_APPEND_FSYNC_ERROR"),
+                    allowed_root=self.allowed_root,
                 )
                 _maybe_fault(fault_at, "AFTER_EVENT_APPENDED")
 

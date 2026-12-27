@@ -69,6 +69,7 @@ SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _JSON_DEPTH_TOKEN_RE = re.compile(r'\\.|["{}\[\]]', re.DOTALL)
 _O_BIN = getattr(os, "O_BINARY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+UNSUPPORTED_NETWORK_FS_TYPES: tuple[str, ...] = ("nfs", "cifs", "smb", "smbfs")
 
 
 def is_nonneg_int(v) -> bool:
@@ -546,6 +547,10 @@ def write_all_fd(fd: int, data: bytes) -> None:
         sent += n
 
 
+if os.name != "nt":
+    import fcntl
+
+
 def sync_parent_dir(path: str) -> None:
     """Sincroniza o diretório pai em POSIX (O(1)) com contrato fail-closed de durabilidade.
 
@@ -639,11 +644,25 @@ def write_append_fsync(
     data: bytes,
     inject_partial_write: bool = False,
     inject_fsync_error: bool = False,
+    allowed_root: str | None = None,
 ) -> None:
-    """Anexa bytes com fsync rejeitando symlinks no alvo e ancestrais (assert + O_NOFOLLOW)."""
+    """Anexa bytes de forma durável com `fsync` e rejeição fail-closed de symlinks.
+
+    Contrato de erro esperado:
+      - Levanta `IntegrityError` (`SYMLINK_COMPONENT_REJECTED`,
+        `PATH_OUTSIDE_ALLOWED_ROOT` ou `INVALID_PATH_STRING`) quando `path`
+        (ou qualquer diretório ancestral) for symlink, escapar de `allowed_root`
+        ou falhar com `ELOOP` via `os.O_NOFOLLOW`.
+      - Levanta `FaultInjectedError` apenas quando `inject_partial_write` ou
+        `inject_fsync_error` estiverem explicitamente habilitados em teste.
+    """
     if not isinstance(path, str) or not path or "\x00" in path:
         raise IntegrityError("INVALID_PATH_STRING (write_append_fsync)")
-    norm_path = assert_safe_path_no_symlinks(os.path.abspath(path), label="write_append_fsync")
+    norm_path = assert_safe_path_no_symlinks(
+        os.path.abspath(path),
+        allowed_root=allowed_root,
+        label="write_append_fsync",
+    )
     created = not os.path.lexists(norm_path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_BIN | _O_NOFOLLOW
     try:
@@ -695,7 +714,6 @@ if os.name == "nt":
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 else:
-    import fcntl
 
     def _os_try_lock(fd: int) -> bool:
         try:
@@ -739,7 +757,7 @@ def _detect_filesystem_type(path: str) -> str | None:
             libc = ctypes.CDLL(libc_name, use_errno=True)
             buf = ctypes.create_string_buffer(256)
             if libc.statfs(os.fsencode(probe), buf) == 0:
-                f_type = ctypes.c_long.from_buffer(buf).value & 0xFFFFFFFF
+                f_type = ctypes.c_ulong.from_buffer(buf).value & 0xFFFFFFFF
                 if f_type in _BLOCKED_STATFS_MAGIC_TO_FS:
                     return _BLOCKED_STATFS_MAGIC_TO_FS[f_type]
         except OSError:
@@ -769,27 +787,37 @@ def _detect_filesystem_type(path: str) -> str | None:
     return None
 
 
-def assert_not_nfs_filesystem(
+def assert_local_durable_filesystem(
     path: str,
     fs_type_detector: Callable[[str], str | None] | None = None,
 ) -> None:
-    """Falha fechado quando o lockfile reside em filesystem de rede bloqueado (NFS/SMB/CIFS)."""
+    """Falha fechado (`NOT_ESTABLISHED`) quando o caminho reside em filesystem de rede bloqueado (NFS/SMB/CIFS)."""
     detector = fs_type_detector if fs_type_detector is not None else _detect_filesystem_type
     fs_type = detector(path)
     if not isinstance(fs_type, str):
         return
     fs_norm = fs_type.strip().lower()
-    if fs_norm in BLOCKED_NETWORK_FILESYSTEM_TYPES or any(
-        fs_norm.startswith(prefix) for prefix in BLOCKED_NETWORK_FILESYSTEM_PREFIXES
+    if (
+        fs_norm in BLOCKED_NETWORK_FILESYSTEM_TYPES
+        or fs_norm.startswith(UNSUPPORTED_NETWORK_FS_TYPES)
+        or any(fs_norm.startswith(prefix) for prefix in BLOCKED_NETWORK_FILESYSTEM_PREFIXES)
     ):
         if fs_norm.startswith("nfs"):
             raise IntegrityError(
                 f"{NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED}: "
-                f"{NFS_UNSUPPORTED_FAIL_CLOSED} ({path}: fs_type={fs_type})"
+                f"{NFS_UNSUPPORTED_FAIL_CLOSED} "
+                f"(NETWORK_FS_UNSUPPORTED_FAIL_CLOSED; {path}: fs_type={fs_type}; "
+                f"status=NOT_ESTABLISHED)"
             )
         raise IntegrityError(
-            f"{NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED} ({path}: fs_type={fs_type})"
+            f"{NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED} "
+            f"(NETWORK_FS_UNSUPPORTED_FAIL_CLOSED; {path}: fs_type={fs_type}; "
+            f"status=NOT_ESTABLISHED)"
         )
+
+
+# Alias temporário de compatibilidade interna para chamadores legados.
+assert_not_nfs_filesystem = assert_local_durable_filesystem
 
 
 class KernelFileLock:
@@ -797,8 +825,8 @@ class KernelFileLock:
     OS-kernel-managed file lock on a persistent `.lock` file.
     - Never unlinks `.lock`, eliminating the stat()->unlink() TOCTOU race.
     - Kernel automatically releases the lock if the holding OS process crashes.
-    - Verifies no symlinks, rejects NFS filesystems fail-closed, and checks
-      (st_dev, st_ino) stability after locking.
+    - Verifies no symlinks, rejects NFS and SMB/CIFS filesystems fail-closed,
+      and checks (st_dev, st_ino) stability after locking.
     - Byte [0, 1) is reserved exclusively for kernel locking; diagnostic owner
       metadata is written at offset >= 16 only while holding the lock.
     """
@@ -822,7 +850,7 @@ class KernelFileLock:
         assert_safe_path_no_symlinks(os.path.abspath(self.lock_path), label="lock_path")
         parent = os.path.dirname(os.path.abspath(self.lock_path))
         os.makedirs(parent, exist_ok=True)
-        assert_not_nfs_filesystem(parent, fs_type_detector=self._fs_type_detector)
+        assert_local_durable_filesystem(parent, fs_type_detector=self._fs_type_detector)
         deadline = time.monotonic() + max(0.0, self.timeout_sec)
 
         while True:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import errno
 import inspect
 import json
 import math
@@ -899,11 +900,16 @@ def run_h173_to_h184_battery(
         signers["operator"],
     )
     nfs_ok = True
-    for fs_name in ("nfs", "nfs4"):
+    for fs_name in ("nfs", "nfs4", "cifs", "smb", "smb2", "smb3", "smbfs"):
+        expected_err = (
+            "NFS_UNSUPPORTED_FAIL_CLOSED"
+            if fs_name.startswith("nfs")
+            else "NETWORK_FS_UNSUPPORTED_FAIL_CLOSED"
+        )
         with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
             if not _expect_err(
-                lambda: cl_mod.assert_not_nfs_filesystem(work_dir),
-                substr="NFS_UNSUPPORTED_FAIL_CLOSED",
+                lambda: cl_mod.assert_local_durable_filesystem(work_dir),
+                substr=expected_err,
             ):
                 nfs_ok = False
     results["H-182"] = (
@@ -1144,6 +1150,47 @@ def test_write_append_fsync_rejects_symlink_and_preserves_victim_file(tmp_path: 
                 write_append_fsync(str(direct_symlink), b'{"injected":"toctou"}\n')
         assert victim.read_bytes() == victim_payload
 
+    # 5. Escape de allowed_root e tradução explícita de ELOOP via os.open + O_NOFOLLOW
+    allowed_root = tmp_path / "allowed_root"
+    allowed_root.mkdir()
+    with pytest.raises(IntegrityError, match="PATH_OUTSIDE_ALLOWED_ROOT"):
+        write_append_fsync(str(victim), b"forged\n", allowed_root=str(allowed_root))
+    assert victim.read_bytes() == victim_payload
+
+    real_target = allowed_root / "toctou.jsonl"
+    observed_flags: list[int] = []
+
+    def _fake_open_eloop(path: str, flags: int, mode: int = 0o777) -> int:
+        observed_flags.append(flags)
+        raise OSError(errno.ELOOP, "Too many levels of symbolic links", path)
+
+    with mock.patch.object(cl_mod.os, "open", side_effect=_fake_open_eloop):
+        with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+            write_append_fsync(str(real_target), b"forged\n", allowed_root=str(allowed_root))
+    assert len(observed_flags) == 1
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if o_nofollow:
+        assert observed_flags[0] & o_nofollow
+
+    # 6. Consumidor real LedgerV0616: substituir o arquivo do ledger por symlink bloqueia append e preserva vítima
+    signers, ts = _make_real_pki()
+    ws = tmp_path / "ledger_ws"
+    ws.mkdir()
+    anc_p = ws / "anchor.json"
+    anc = AnchorAuthorityService(
+        str(anc_p), ts, authority_signer=signers["anchor"], allowed_root=str(ws)
+    )
+    anc.initialize_empty_registry()
+    led_p = ws / "ledger.jsonl"
+    register_new_ledger(str(led_p), anc, ledger_id="led-symlink-guard")
+    led = LedgerV0616(str(led_p), anc)
+    led.transition("c1", "H-SYM", "CREATE", "INIT", signer=signers["orchestrator"])
+    os.unlink(led_p)
+    os.symlink(victim, led_p)
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        led.transition("c2", "H-SYM2", "CREATE", "INIT", signer=signers["orchestrator"])
+    assert victim.read_bytes() == victim_payload
+
 
 def test_kernel_file_lock_rejects_smb_cifs_mount_fail_closed(tmp_path: Path) -> None:
     """Guardrail 1: KernelFileLock e assert_not_nfs_filesystem rejeitam SMB/CIFS e NFS em modo fail-closed."""
@@ -1153,9 +1200,13 @@ def test_kernel_file_lock_rejects_smb_cifs_mount_fail_closed(tmp_path: Path) -> 
         with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
             with pytest.raises(IntegrityError, match=NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED):
                 cl_mod.assert_not_nfs_filesystem(str(tmp_path))
-            with pytest.raises(IntegrityError, match=NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED):
+            with pytest.raises(IntegrityError) as exc_info:
                 with KernelFileLock(str(lock_path), timeout_sec=0.05):
                     pass
+            msg = str(exc_info.value)
+            assert NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED in msg
+            assert "NETWORK_FS_UNSUPPORTED_FAIL_CLOSED" in msg
+            assert "NOT_ESTABLISHED" in msg
 
     for fs_name in ("nfs", "nfs4"):
         with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
@@ -1164,7 +1215,14 @@ def test_kernel_file_lock_rejects_smb_cifs_mount_fail_closed(tmp_path: Path) -> 
                     pass
             msg = str(exc_info.value)
             assert NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED in msg
+            assert "NETWORK_FS_UNSUPPORTED_FAIL_CLOSED" in msg
             assert NFS_UNSUPPORTED_FAIL_CLOSED in msg
+            assert "NOT_ESTABLISHED" in msg
+
+    # Filesystem local durável (ext4/xfs) deve adquirir trava normalmente
+    with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value="ext4"):
+        with KernelFileLock(str(lock_path), timeout_sec=0.5) as lk:
+            assert lk.token is not None
 
 
 def test_windows_posix_matrix_rejects_unsigned_attestation_and_forbids_unittest_mock(
@@ -1530,6 +1588,48 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
                     output_dir=nca_ws,
                     requested_promotion=restricted,
                 )
+
+
+def test_sync_parent_dir_invokes_f_fullfsync_on_darwin(tmp_path: Path) -> None:
+    """Guardrail Mecânico 1 (G9/J): `sync_parent_dir` invoca `fcntl.F_FULLFSYNC` em macOS e `os.fsync` em Linux."""
+    target = tmp_path / "durable_file.jsonl"
+    fake_fullfsync_cmd = 51
+
+    # 1. Em macOS (darwin) com F_FULLFSYNC disponível: chama fcntl.fcntl(fd, F_FULLFSYNC) e não os.fsync
+    fcntl_calls: list[tuple[int, int]] = []
+    fsync_calls: list[int] = []
+    with (
+        mock.patch.object(cl_mod.sys, "platform", "darwin"),
+        mock.patch.object(cl_mod.fcntl, "F_FULLFSYNC", fake_fullfsync_cmd, create=True),
+        mock.patch.object(
+            cl_mod.fcntl,
+            "fcntl",
+            side_effect=lambda fd, cmd: fcntl_calls.append((fd, cmd)) or 0,
+        ),
+        mock.patch.object(cl_mod.os, "fsync", side_effect=lambda fd: fsync_calls.append(fd)),
+    ):
+        cl_mod.sync_parent_dir(str(target))
+
+    assert len(fcntl_calls) == 1
+    assert fcntl_calls[0][1] == fake_fullfsync_cmd
+    assert fsync_calls == []
+
+    # 2. Em Linux: mantém os.fsync(fd) e não invoca fcntl.fcntl
+    fcntl_calls_linux: list[tuple[int, int]] = []
+    fsync_calls_linux: list[int] = []
+    with (
+        mock.patch.object(cl_mod.sys, "platform", "linux"),
+        mock.patch.object(
+            cl_mod.fcntl,
+            "fcntl",
+            side_effect=lambda fd, cmd: fcntl_calls_linux.append((fd, cmd)) or 0,
+        ),
+        mock.patch.object(cl_mod.os, "fsync", side_effect=lambda fd: fsync_calls_linux.append(fd)),
+    ):
+        cl_mod.sync_parent_dir(str(target))
+
+    assert len(fsync_calls_linux) == 1
+    assert fcntl_calls_linux == []
 
 
 def test_verify_v0617_manifest_rejects_parent_traversal_and_symlinks(tmp_path: Path) -> None:
@@ -2239,7 +2339,11 @@ def test_nca001_adapter_rejects_snapshot_rollback_against_monotonic_witness(
             gates={g: NCA001GateStatus.PASS for g in NCA001_GATE_IDS},
             h173_h184_results={c: True for c in H173_H184_CHECK_IDS},
             fault_injection_outcomes={"tx:AFTER_APPEND": FaultRecoveryStatus.CONSISTENT},
-            platform_matrix={"posix": "EXECUTED_PASS", "windows": "EXECUTED_PASS"},
+            platform_matrix={
+                "posix": "EXECUTED_PASS",
+                "windows": "EXECUTED_PASS",
+                "nfs_negative": "PASS",
+            },
             gate_details={g: "PASS" for g in NCA001_GATE_IDS},
             signer=signers["m4_gate"],
             output_dir=nca_ws,
