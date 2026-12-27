@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -61,6 +62,36 @@ CANONICAL_JOINT_IDS: tuple[str, ...] = (
     "right_ankle_roll",
 )
 DOF_COUNT = len(CANONICAL_JOINT_IDS)
+
+MAX_IPC_LINE_BYTES = 65_536
+MAX_IPC_STDERR_BYTES = 16_384
+DEFAULT_IPC_STEP_TIMEOUT_S = 5.0
+
+
+def parse_strict_json_object(raw: str) -> dict[str, Any]:
+    """Decodifica objeto JSON em modo estrito F0.1 (sem chaves duplicadas nem NaN/Infinity)."""
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"chave JSON duplicada rejeitada (F0.1): {key!r}")
+            obj[key] = value
+        return obj
+
+    def _reject_non_finite_constant(token: str) -> Any:
+        raise ValueError(f"constante JSON não finita rejeitada (F0.1): {token!r}")
+
+    parsed = json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite_constant,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"resposta JSON deve ser um objeto (dict), recebido {type(parsed).__name__}"
+        )
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -180,9 +211,13 @@ class SafetyDaemonBridge:
         self,
         daemon_bin: Path,
         limits: SafetyLimitsConfig | None = None,
+        step_timeout_s: float = DEFAULT_IPC_STEP_TIMEOUT_S,
     ) -> None:
+        if not math.isfinite(step_timeout_s) or step_timeout_s <= 0.0:
+            raise ValueError("step_timeout_s deve ser finito e > 0.0")
         self._daemon_bin = daemon_bin
         self._limits = limits or SafetyLimitsConfig()
+        self._step_timeout_s = float(step_timeout_s)
         self._proc: subprocess.Popen[str] | None = None
 
     def __enter__(self) -> SafetyDaemonBridge:
