@@ -39,6 +39,7 @@ AUTHORITY_TOKEN_STAGE_INSUFFICIENT_CODE = "authority_token_stage_insufficient"
 AUTHORITY_TOKEN_C2_MISMATCH_CODE = "authority_token_c2_mismatch"
 AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE = "authority_token_cascade_sla_digest_missing"
 AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISSING_CODE = "authority_token_asi3_rsi_digest_missing"
+AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISMATCH_CODE = "authority_token_asi3_rsi_digest_mismatch"
 
 _DITL_APPROVAL_ALLOWED_FIELDS: frozenset[str] = frozenset(
     {
@@ -169,7 +170,7 @@ def _require_cascade_sla_digest(
     return value
 
 
-def _require_asi3_rsi_evidence_digest(
+def _require_asi3_supervised_rsi_digest(
     value: Any,
     *,
     token_id: str,
@@ -893,7 +894,7 @@ class AuthorityToken:
                     token_id=token_id,
                     required=False,
                 )
-            asi3_supervised_rsi_evidence_digest = _require_asi3_rsi_evidence_digest(
+            asi3_supervised_rsi_evidence_digest = _require_asi3_supervised_rsi_digest(
                 transition_decision.asi3_supervised_rsi_evidence_digest,
                 token_id=token_id,
                 required=bound_stage_level >= 3 or bound_requested_c2_level >= 3,
@@ -970,6 +971,7 @@ class AuthorityToken:
         required_min_autonomy_stage: Any | None = None,
         required_min_c2_level: int | None = None,
         max_c2_level: int | None = None,
+        expected_asi3_supervised_rsi_evidence_digest: str | None = None,
     ) -> None:
         if not isinstance(self.token_id, str) or not self.token_id.strip():
             raise AuthorityTokenError("authority_token_invalid: token_id must be non-empty.")
@@ -1103,7 +1105,7 @@ class AuthorityToken:
                 token_id=self.token_id,
                 required=token_stage_level >= 2,
             )
-            _require_asi3_rsi_evidence_digest(
+            _require_asi3_supervised_rsi_digest(
                 self.asi3_supervised_rsi_evidence_digest,
                 token_id=self.token_id,
                 required=token_stage_level >= 3 or token_c2_level >= 3,
@@ -1129,7 +1131,7 @@ class AuthorityToken:
                 token_c2_level is not None and token_c2_level >= 3
             )
             if requires_asi3_digest or self.asi3_supervised_rsi_evidence_digest is not None:
-                _require_asi3_rsi_evidence_digest(
+                _require_asi3_supervised_rsi_digest(
                     self.asi3_supervised_rsi_evidence_digest,
                     token_id=self.token_id,
                     required=requires_asi3_digest,
@@ -1159,7 +1161,7 @@ class AuthorityToken:
                     required=True,
                 )
             if req_stage_level >= 3:
-                _require_asi3_rsi_evidence_digest(
+                _require_asi3_supervised_rsi_digest(
                     self.asi3_supervised_rsi_evidence_digest,
                     token_id=self.token_id,
                     required=True,
@@ -1181,6 +1183,12 @@ class AuthorityToken:
                     f"{AUTHORITY_TOKEN_C2_MISMATCH_CODE}: token '{self.token_id}' possui "
                     f"requested_c2_level={token_c2_level}, exigido >= {required_min_c2_level}."
                 )
+            if required_min_c2_level >= 3:
+                _require_asi3_supervised_rsi_digest(
+                    self.asi3_supervised_rsi_evidence_digest,
+                    token_id=self.token_id,
+                    required=True,
+                )
 
         if max_c2_level is not None:
             if not _is_strict_non_neg_int(max_c2_level):
@@ -1197,6 +1205,30 @@ class AuthorityToken:
                 raise AuthorityTokenError(
                     f"{AUTHORITY_TOKEN_C2_MISMATCH_CODE}: token '{self.token_id}' possui "
                     f"requested_c2_level={token_c2_level}, excede max_c2_level={max_c2_level}."
+                )
+
+        if expected_asi3_supervised_rsi_evidence_digest is not None:
+            if (
+                not isinstance(expected_asi3_supervised_rsi_evidence_digest, str)
+                or not _is_hex_len(expected_asi3_supervised_rsi_evidence_digest, 64)
+                or expected_asi3_supervised_rsi_evidence_digest == "0" * 64
+            ):
+                raise AuthorityTokenError(
+                    "authority_token_invalid: expected_asi3_supervised_rsi_evidence_digest deve "
+                    "ser digest SHA-256 hex não-nulo (64 chars minúsculos)."
+                )
+            token_asi3_digest = _require_asi3_supervised_rsi_digest(
+                self.asi3_supervised_rsi_evidence_digest,
+                token_id=self.token_id,
+                required=True,
+            )
+            if token_asi3_digest is None or not hmac.compare_digest(
+                token_asi3_digest, expected_asi3_supervised_rsi_evidence_digest
+            ):
+                raise AuthorityTokenError(
+                    f"{AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISMATCH_CODE}: token '{self.token_id}' "
+                    f"possui asi3_supervised_rsi_evidence_digest='{token_asi3_digest}', "
+                    f"esperado='{expected_asi3_supervised_rsi_evidence_digest}'."
                 )
 
 
