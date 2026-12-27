@@ -256,6 +256,128 @@ pub(super) fn validate_unicode_inputs(
 
 // ---- Tokenizer (hand-rolled) ----
 
+/// Identifica caracteres invisíveis, zero-width, controles bidirecionais, fillers,
+/// Unicode Tags e seletores de variação que devem ser removidos antes da tokenização.
+#[inline]
+fn is_invisible_citation_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// Dobra formas ASCII de largura completa (`U+FF01..=U+FF5E` -> `0x21..=0x7E`),
+/// espaço ideográfico (`U+3000` -> `' '`) e homóglifos confusáveis cirílicos/gregos
+/// (subconjunto UTS #39) via tabela estática `match` em O(1), preservando caixa e
+/// diacríticos latinos.
+#[inline]
+fn fold_citation_char(ch: char) -> char {
+    match ch {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+        '\u{3000}' => ' ',
+        // Cirílico maiúsculo -> Latino ASCII maiúsculo
+        '\u{0410}' => 'A',              // А
+        '\u{0412}' => 'B',              // В
+        '\u{0421}' => 'C',              // С
+        '\u{0415}' => 'E',              // Е
+        '\u{041D}' => 'H',              // Н
+        '\u{0406}' | '\u{04C0}' => 'I', // І, Ӏ
+        '\u{0408}' => 'J',              // Ј
+        '\u{041A}' => 'K',              // К
+        '\u{041C}' => 'M',              // М
+        '\u{041E}' => 'O',              // О
+        '\u{0420}' => 'P',              // Р
+        '\u{051A}' => 'Q',              // Ԛ
+        '\u{0405}' => 'S',              // Ѕ
+        '\u{0422}' => 'T',              // Т
+        '\u{051C}' => 'W',              // Ԝ
+        '\u{0425}' => 'X',              // Х
+        '\u{04AE}' => 'Y',              // Ү
+        // Cirílico minúsculo -> Latino ASCII minúsculo
+        '\u{0430}' => 'a', // а
+        '\u{0441}' => 'c', // с
+        '\u{0501}' => 'd', // ԁ
+        '\u{0435}' => 'e', // е
+        '\u{04BB}' => 'h', // һ
+        '\u{0456}' => 'i', // і
+        '\u{0458}' => 'j', // ј
+        '\u{043A}' => 'k', // к
+        '\u{04CF}' => 'l', // ӏ
+        '\u{043E}' => 'o', // о
+        '\u{0440}' => 'p', // р
+        '\u{051B}' => 'q', // ԛ
+        '\u{0455}' => 's', // ѕ
+        '\u{0475}' => 'v', // ѵ
+        '\u{051D}' => 'w', // ԝ
+        '\u{0445}' => 'x', // х
+        '\u{0443}' => 'y', // у
+        // Grego maiúsculo -> Latino ASCII maiúsculo
+        '\u{0391}' => 'A', // Α
+        '\u{0392}' => 'B', // Β
+        '\u{03F9}' => 'C', // Ϲ
+        '\u{0395}' => 'E', // Ε
+        '\u{0397}' => 'H', // Η
+        '\u{0399}' => 'I', // Ι
+        '\u{039A}' => 'K', // Κ
+        '\u{039C}' => 'M', // Μ
+        '\u{039D}' => 'N', // Ν
+        '\u{039F}' => 'O', // Ο
+        '\u{03A1}' => 'P', // Ρ
+        '\u{03A4}' => 'T', // Τ
+        '\u{03A5}' => 'Y', // Υ
+        '\u{03A7}' => 'X', // Χ
+        '\u{0396}' => 'Z', // Ζ
+        // Grego minúsculo -> Latino ASCII minúsculo
+        '\u{03B1}' => 'a', // α
+        '\u{03F2}' => 'c', // ϲ
+        '\u{03B5}' => 'e', // ε
+        '\u{03B9}' => 'i', // ι
+        '\u{03BA}' => 'k', // κ
+        '\u{03BF}' => 'o', // ο
+        '\u{03C1}' => 'p', // ρ
+        '\u{03C4}' => 't', // τ
+        '\u{03C5}' => 'u', // υ
+        '\u{03BD}' => 'v', // ν
+        '\u{03C7}' => 'x', // χ
+        other => other,
+    }
+}
+
+/// Normaliza texto de citação em passagem única O(N) antes da tokenização:
+/// remove caracteres invisíveis/zero-width/bidi/fillers/tags/seletores de variação
+/// e dobra formas ASCII de largura completa (`U+FF01..=U+FF5E`) e homóglifos
+/// confusáveis cirílicos/gregos (subconjunto UTS #39), preservando caixa e
+/// diacríticos latinos para exatidão literal de entidades.
+pub(crate) fn canonicalize_citation_text(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_invisible_citation_char(ch) {
+            continue;
+        }
+        out.push(fold_citation_char(ch));
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Word(String),
@@ -263,7 +385,7 @@ enum Token {
     Punct(char),
 }
 
-fn tokenize(input: &str) -> Vec<Token> {
+fn tokenize_canonical(input: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut iter = input.char_indices().peekable();
     while let Some((start, ch)) = iter.next() {
@@ -307,6 +429,11 @@ fn tokenize(input: &str) -> Vec<Token> {
         }
     }
     tokens
+}
+
+fn tokenize(input: &str) -> Vec<Token> {
+    let canonical = canonicalize_citation_text(input);
+    tokenize_canonical(&canonical)
 }
 
 // ---- Entity extraction ----
@@ -527,7 +654,7 @@ pub fn evidence_from_chunk<'a>(id: &'a str, text: &'a str) -> Evidence<'a> {
 #[cfg(test)]
 mod tests {
     use super::citation_clauses::{
-        extract_clauses, fold_latin_diacritics, has_clause_antonym_or_role_inversion,
+        canonicalize_lexical_token, extract_clauses, has_clause_antonym_or_role_inversion,
         has_negation_mismatch_clauses,
     };
     use super::*;
@@ -801,7 +928,7 @@ mod tests {
             let p_folded: HashSet<String> = tokenize(premise)
                 .into_iter()
                 .filter_map(|t| match t {
-                    Token::Word(w) => Some(fold_latin_diacritics(&w)),
+                    Token::Word(w) => Some(canonicalize_lexical_token(&w)),
                     _ => None,
                 })
                 .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
@@ -809,7 +936,7 @@ mod tests {
             let h_folded: HashSet<String> = tokenize(hypothesis)
                 .into_iter()
                 .filter_map(|t| match t {
-                    Token::Word(w) => Some(fold_latin_diacritics(&w)),
+                    Token::Word(w) => Some(canonicalize_lexical_token(&w)),
                     _ => None,
                 })
                 .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
@@ -936,6 +1063,40 @@ mod tests {
             overlap.verify(&claims, &evidence),
             Err(CitationError::UnknownEvidence(ref id)) if id == "ev-missing"
         ));
+    }
+
+    #[test]
+    fn test_canonicalize_citation_text_strips_invisibles_and_folds_confusables() {
+        assert_eq!(canonicalize_citation_text("n\u{200B}ot"), "not");
+        assert_eq!(canonicalize_citation_text("n\u{043E}t"), "not");
+        assert_eq!(canonicalize_citation_text("p\u{0435}rmitted"), "permitted");
+        assert_eq!(
+            canonicalize_citation_text("\u{FF4E}\u{FF4F}\u{FF54}"),
+            "not"
+        );
+        // Controles bidi, fillers (U+3164, U+2800), BOM, tags e seletores de variação.
+        let heavily_obfuscated =
+            "\u{FEFF}n\u{200D}\u{202E}\u{2060}\u{3164}\u{2800}\u{FE0F}\u{E0001}\u{E0100}ot";
+        let canonical = canonicalize_citation_text(heavily_obfuscated);
+        assert_eq!(canonical, "not");
+        // Idempotência: f(f(x)) == f(x).
+        assert_eq!(canonicalize_citation_text(&canonical), canonical);
+        // Homóglifos cirílicos e gregos (incluindo palochka 'ӏ' e grego 'α/ε/ι/ο/ρ/υ/ν').
+        assert_eq!(
+            canonicalize_citation_text("\u{0430}\u{04CF}\u{04CF}\u{043E}w\u{0435}d"),
+            "allowed"
+        );
+        assert_eq!(
+            canonicalize_citation_text("n\u{03B5}\u{03BD}\u{03B5}r"),
+            "never"
+        );
+        assert_eq!(
+            canonicalize_citation_text("\u{03C1}\u{03B5}rm\u{03B9}tted"),
+            "permitted"
+        );
+        assert_eq!(canonicalize_citation_text("isn\u{FF07}t"), "isn't");
+        // Preserva caixa e diacríticos latinos para exatidão literal de entidades.
+        assert_eq!(canonicalize_citation_text("São Paulo"), "São Paulo");
     }
 
     #[test]
