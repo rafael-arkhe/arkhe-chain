@@ -11,6 +11,7 @@ import {
   MAX_REPRESENTATION_KEY_PEM_BYTES,
   PROFILE_PREFERENCE_STORAGE_KEY,
   buildDocumentsDeepLink,
+  buildEnterpriseMetricCards,
   buildExecutiveFocusRows,
   buildFinanceFocusRows,
   buildProfilesSearchHref,
@@ -2210,4 +2211,67 @@ test('PersonaFocus gera deep-links ?state=/?dept= e agrega documentos em passage
     /href:\s*`\$\{coreUrl\}\/documentos`/,
     'enterprise-persona-focus.tsx não deve manter links estáticos `${coreUrl}/documentos` sem deep-link ?state=/?dept=',
   );
+});
+
+test('buildEnterpriseMetricCards maps KPI widgets to deterministic coreUrl deep-links', () => {
+  const widgets = ['Pendências de revisão', 'Publicados verificáveis', 'Total de registros'];
+  const counts = { pending: 4, published: 12, documents: 19 };
+
+  const cards = buildEnterpriseMetricCards(widgets, counts, 'https://core.arkhe.br///');
+  assert.equal(cards.length, 3);
+  assert.deepEqual(cards, [
+    {
+      key: 'pending',
+      label: 'Pendências de revisão',
+      value: 4,
+      displayValue: '4',
+      href: 'https://core.arkhe.br/documentos?state=submitted',
+      ariaLabel: 'Pendências de revisão: 4. Abrir documentos pendentes de revisão',
+    },
+    {
+      key: 'published',
+      label: 'Publicados verificáveis',
+      value: 12,
+      displayValue: '12',
+      href: 'https://core.arkhe.br/documentos?state=published',
+      ariaLabel: 'Publicados verificáveis: 12. Abrir documentos publicados',
+    },
+    {
+      key: 'documents',
+      label: 'Total de registros',
+      value: 19,
+      displayValue: '19',
+      href: 'https://core.arkhe.br/documentos',
+      ariaLabel: 'Total de registros: 19. Abrir biblioteca completa de documentos',
+    },
+  ]);
+
+  // Fail-closed: coreUrl vazio, relativo ou esquema inválido cai em DEFAULT_ENTERPRISE_CORE_URL.
+  for (const invalidCoreUrl of ['', '   ', '///', '/documentos', 'javascript:alert(1)', null, undefined]) {
+    const fallbackCards = buildEnterpriseMetricCards(widgets, { pending: 0, published: null, documents: Number.NaN }, invalidCoreUrl);
+    assert.equal(fallbackCards[0].href, `${DEFAULT_ENTERPRISE_CORE_URL}/documentos?state=submitted`);
+    assert.equal(fallbackCards[0].value, 0);
+    assert.equal(fallbackCards[0].displayValue, '0');
+    assert.equal(fallbackCards[1].href, `${DEFAULT_ENTERPRISE_CORE_URL}/documentos?state=published`);
+    assert.equal(fallbackCards[1].value, null);
+    assert.equal(fallbackCards[1].displayValue, '—');
+    assert.equal(fallbackCards[2].href, `${DEFAULT_ENTERPRISE_CORE_URL}/documentos`);
+    assert.equal(fallbackCards[2].value, null);
+    assert.equal(fallbackCards[2].displayValue, '—');
+    assert.match(fallbackCards[1].ariaLabel, /indisponível/i);
+  }
+
+  // Complexidade O(1): limita a 3 cards mesmo com lista excedente e retorna [] quando vazio.
+  assert.deepEqual(buildEnterpriseMetricCards([], counts, 'https://core.arkhe.br'), []);
+  assert.deepEqual(buildEnterpriseMetricCards(null, counts, 'https://core.arkhe.br'), []);
+  const single = buildEnterpriseMetricCards(['Pendências técnicas'], counts, 'https://core.arkhe.br');
+  assert.equal(single.length, 1);
+  assert.equal(single[0].href, 'https://core.arkhe.br/documentos?state=submitted');
+
+  const extra = buildEnterpriseMetricCards(
+    [...widgets, 'Extra 4', 'Extra 5'],
+    counts,
+    'https://core.arkhe.br',
+  );
+  assert.equal(extra.length, 3);
 });
