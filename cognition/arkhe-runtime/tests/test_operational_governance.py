@@ -10550,7 +10550,7 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
     assert minimal_anchor.version == 1
 
     # Vetores negativos F0.1 em paridade estrita com RawCamada0ConstitutionFile (gate.rs:368-414).
-    malformed_cases: list[tuple[str, Any]] = [
+    malformed_cases = [
         # ceilings.{currency, per_action_minor, daily_minor}
         (
             "ceilings_currency_int",
@@ -10665,4 +10665,3 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
     loaded_updated = Camada0ConstitutionAnchor.load_canonical(anchor_file)
     assert loaded_updated is not loaded_first
     assert loaded_updated.version == 2026
-
