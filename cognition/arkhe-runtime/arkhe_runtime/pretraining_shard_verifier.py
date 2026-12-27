@@ -54,6 +54,7 @@ from arkhe_runtime.experiment_contract import (
     _normalize_contamination_tokens,
     _require_non_empty_str,
     _require_strict_pos_int,
+    strict_json_loads,
     validate_pretraining_data_contract,
 )
 
@@ -61,6 +62,43 @@ _MERSENNE_PRIME = (1 << 61) - 1
 _TEXT_CARRIER_KEYS = frozenset({"text", "content", "body", "document"})
 _TEXT_WRAPPER_METADATA_KEYS = _TEXT_CARRIER_KEYS | frozenset({"id", "doc_id", "source", "lang"})
 MIN_SHORT_EVAL_TOKENS = 3
+_STRICT_JSON_F0_REASONS = frozenset(
+    {
+        "jcs_duplicate_key",
+        "jcs_nfc_key_collision",
+        "invalid_jcs_non_finite_number",
+        "invalid_jcs_utf8_string",
+    }
+)
+
+
+def _format_strict_json_reason(base_reason: str, exc: ExperimentContractError) -> str:
+    """Preserva o código de razão específico F0.1 quando presente na falha de `strict_json_loads`."""
+    if exc.reason in _STRICT_JSON_F0_REASONS:
+        return f"{base_reason}:{exc.reason}"
+    return base_reason
+
+
+def _strict_json_loads_with_context(
+    raw: str,
+    *,
+    context: str,
+    base_reason: str,
+) -> Any:
+    """Decodifica JSON sob disciplina F0.1 propagando `ExperimentContractError` (`F0-I03`) com razão mapeada."""
+    try:
+        return strict_json_loads(raw)
+    except ExperimentContractError as exc:
+        raise ExperimentContractError(
+            f"{context}: {exc}",
+            reason=_format_strict_json_reason(base_reason, exc),
+            invariant="F0-I03",
+        ) from exc
+
+
+def _format_manifest_strict_json_violation(path: Path, exc: ExperimentContractError) -> str:
+    """Formata violação de manifesto JSON estrito F0.1 preservando `<reason>`."""
+    return f"{path}:invalid_manifest_format:{exc.reason}"
 
 
 def sha256_file(path: Path) -> str:
