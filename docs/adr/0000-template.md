@@ -28,17 +28,21 @@ Declare de forma clara, normativa e verificável a decisão adotada, especifican
 
 ## Premissas & Incertezas
 
-- **Premissas verificadas:** fatos comprovados por evidência, medição ou prova formal que sustentam esta decisão.
-- **Hipóteses não validadas e lacunas epistêmicas:** suposições ainda abertas, dependências externas incertas e limites de observabilidade conhecidos.
+- **Premissas verificadas:** fatos, benchmarks ou contratos já comprovados sobre os quais esta decisão se apoia.
+- **Incertezas declaradas:** hipóteses não verificadas, lacunas de evidência empírica ou dependências externas cuja variação pode alterar a decisão.
 
 ## Tensões / Paradoxos Aceitos
 
-- **Trade-off estrutural:** registre tensões irreconciliáveis conscientemente aceitas (por exemplo, latência versus verificabilidade, isolamento fail-closed versus conveniência operacional) e explique por que o equilíbrio escolhido é preferível neste estágio.
+- **Trade-off principal:** declare explicitamente qual propriedade é priorizada sobre qual outra (por exemplo, segurança *fail-closed* vs. latência ou conveniência operacional) e por que essa tensão é aceita conscientemente.
 
 ## Critério de Falsificação / Gatilho de Revisão
 
-- **Evidência falsificadora:** condição empírica, resultado de benchmark, violação de invariante ou incidente que refuta as premissas desta decisão.
-- **Gatilho objetivo de revisão:** métrica mensurável, limite de SLO, evento de segurança ou marco temporal que obriga a reavaliar ou substituir este ADR.
+- **Critério de falsificação:** condição empírica, falha de invariante ou evidência que invalida a hipótese central desta decisão.
+- **Gatilho de revisão:** métrica mensurável, limite de SLO, evento de segurança ou marco temporal (`AAAA-MM-DD`) que obriga a reavaliar ou substituir este ADR.
+
+## Responsável pela Revisão
+
+- **Papel / Equipe responsável:** indique o papel ou grupo responsável pela reavaliação periódica (por exemplo, `Arquitetura Core & Segurança`) e a cadência mínima de revisão (por exemplo, `semestral` ou `por marco de release`).
 
 ## Consequências
 
