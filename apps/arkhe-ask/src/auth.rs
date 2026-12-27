@@ -18,6 +18,19 @@ use std::{
 /// Limite máximo de bytes aceito para o documento JSON de descoberta OIDC do Keycloak (`64 KiB`).
 pub const MAX_OIDC_DISCOVERY_BODY_BYTES: usize = 64 * 1024;
 
+fn apply_w3c_trace_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |builder, name| {
+            builder
+                .try_clone()
+                .and_then(|cloned| cloned.build().ok())
+                .is_some_and(|built| built.headers().contains_key(name))
+        },
+        |builder, name, value| builder.header(name, value),
+    )
+}
+
 #[derive(Clone)]
 pub struct Tenant(pub String);
 
@@ -58,8 +71,7 @@ impl KeycloakAuth {
         // o cliente interno do `axum-keycloak-auth`, mitigando DNS rebinding e redirects.
         let egress = crate::build_egress_client(Duration::from_secs(10), allow_loopback, None)?;
         let discovery_url = format!("{issuer}/.well-known/openid-configuration");
-        let discovery_resp = egress
-            .get(&discovery_url)
+        let discovery_resp = apply_w3c_trace_headers(egress.get(&discovery_url))
             .send()
             .await
             .map_err(|e| format!("falha na descoberta OIDC segura do Keycloak: {e}"))?;
@@ -72,15 +84,16 @@ impl KeycloakAuth {
                 discovery_resp.status()
             ));
         }
-        let discovery_json: serde_json::Value = discovery_resp
-            .json()
-            .await
+        let discovery_bytes =
+            crate::custody_client::read_bounded_body(discovery_resp, MAX_OIDC_DISCOVERY_BODY_BYTES)
+                .await
+                .map_err(|e| format!("resposta de descoberta OIDC do Keycloak rejeitada: {e}"))?;
+        let discovery_json: serde_json::Value = serde_json::from_slice(&discovery_bytes)
             .map_err(|e| format!("JSON inválido na descoberta OIDC do Keycloak: {e}"))?;
         if let Some(jwks_uri) = discovery_json.get("jwks_uri").and_then(|v| v.as_str()) {
             crate::validate_outbound_url(jwks_uri, allow_loopback)
                 .map_err(|e| format!("jwks_uri do Keycloak rejeitada: {e}"))?;
-            let jwks_resp = egress
-                .get(jwks_uri)
+            let jwks_resp = apply_w3c_trace_headers(egress.get(jwks_uri))
                 .send()
                 .await
                 .map_err(|e| format!("falha ao validar jwks_uri do Keycloak: {e}"))?;
