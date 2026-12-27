@@ -645,7 +645,8 @@ class AuthorityToken:
       `transition_preconditions_digest`, `go_no_go_snapshot_digest`,
       `aaca_receipt_ref_digest`, `constitution_sha256`, `phi_c_verdict` (`'Pass'`),
       `autonomy_stage` (`ASI-0..ASI-3`), `requested_c2_level` (inteiro estrito),
-      `cascade_revocation_sla_digest` (obrigatório para estágio `>= ASI-2`) e
+      `cascade_revocation_sla_digest` (obrigatório para estágio `>= ASI-2` ou
+      `requested_c2_level >= 2`) e
       `asi3_supervised_rsi_evidence_digest` (obrigatório para estágio `ASI-3` ou
       `requested_c2_level >= 3`), verificados em modo fail-closed por
       `verify(require_non_shadow=True)`.
@@ -737,6 +738,18 @@ class AuthorityToken:
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> AuthorityToken:
+        """Assina `AuthorityToken` Ed25519 sob disciplina canônica F0.1 (UTF-8 -> NFC -> JCS).
+
+        Contrato fail-closed:
+        - Para emissão não-shadow em estágio `>= ASI-2` ou `requested_c2_level >= 2`, exige
+          `HumanEscalationBudget` validado via `validate_for_high_autonomy()`
+          (`enforcement_mode='ENFORCE'`, `min_deliberation_ms > 0` e
+          `max_resolutions_per_reviewer_per_window > 0`) antes de `evaluate()`, falhando em
+          `AuthorityTokenError("authority_token_hold:...")` quando inválido ou em HOLD;
+        - Para emissão não-shadow com `autonomy_stage >= ASI-2` ou `requested_c2_level >= 2`,
+          exige `cascade_revocation_sla_digest` não-nulo (SHA-256 hex 64 chars) em paridade
+          com `AgiToAsiTransitionGate`.
+        """
         if not isinstance(shadow_only, bool):
             raise AuthorityTokenError(
                 "authority_token_invalid: shadow_only deve ser booleano estrito."
@@ -979,6 +992,16 @@ class AuthorityToken:
         expected_cascade_revocation_sla_digest: str | None = None,
         expected_asi3_supervised_rsi_evidence_digest: str | None = None,
     ) -> None:
+        """Verifica assinatura Ed25519, registro de chaves, época, TTL, escopo e vínculos de transição.
+
+        Contrato fail-closed:
+        - Em tokens não-shadow (`require_non_shadow=True` ou `not self.shadow_only`), exige
+          `cascade_revocation_sla_digest` válido sempre que `autonomy_stage >= ASI-2` ou
+          `requested_c2_level >= 2`;
+        - Quando o chamador exige `required_min_autonomy_stage >= ASI-2` ou
+          `required_min_c2_level >= 2`, exige `cascade_revocation_sla_digest` válido mesmo
+          para tokens shadow.
+        """
         if not isinstance(self.token_id, str) or not self.token_id.strip():
             raise AuthorityTokenError("authority_token_invalid: token_id must be non-empty.")
         if not isinstance(self.subject_did, str) or not self.subject_did.strip():
