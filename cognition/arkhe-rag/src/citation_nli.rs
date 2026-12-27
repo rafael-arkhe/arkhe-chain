@@ -812,3 +812,77 @@ impl CitationVerifier for NliEntailmentVerifier {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::citation::{
+        has_negation_mismatch, has_scoped_negation_or_role_inversion, keyword_overlap,
+    };
+
+    #[test]
+    fn test_cross_encoder_features_exact_parity() {
+        let cases = [
+            (
+                "Alice is not authorized, while Bob is authorized.",
+                "Alice is authorized, while Bob is not authorized.",
+            ),
+            (
+                "Alice authorized Bob to access the vault.",
+                "Bob authorized Alice to access the vault.",
+            ),
+            (
+                "Alice is allowed, while Bob is prohibited.",
+                "Bob is allowed, while Alice is prohibited.",
+            ),
+            (
+                "transferencia externa exige aprovacao humana",
+                "transferencia externa exige aprovacao humana",
+            ),
+            (
+                "transferencia externa exige aprovacao humana",
+                "transferencia externa exige aprovacao humana adicional",
+            ),
+            ("the a an", "the a an"),
+            ("", ""),
+            (
+                "Sydney is the capital of New South Wales.",
+                "Melbourne is the capital of New South Wales.",
+            ),
+        ];
+
+        for (premise, hypothesis) in cases {
+            let actual = cross_encoder_features(premise, hypothesis);
+            let p_words = keyword_set(premise);
+            let h_words = keyword_set(hypothesis);
+            let expected_overlap = keyword_overlap(hypothesis, premise) as f32;
+            let expected_coverage = if h_words.is_empty() {
+                0.0
+            } else {
+                h_words.intersection(&p_words).count() as f32 / h_words.len() as f32
+            };
+            let expected_novel = if h_words.is_empty() {
+                1.0
+            } else {
+                h_words.difference(&p_words).count() as f32 / h_words.len() as f32
+            };
+            let expected_neg: f32 = if has_negation_mismatch(hypothesis, premise) {
+                1.0
+            } else {
+                0.0
+            };
+            let expected_scoped: f32 = if has_scoped_negation_or_role_inversion(hypothesis, premise)
+            {
+                1.0
+            } else {
+                0.0
+            };
+
+            assert_eq!(actual[0].to_bits(), expected_overlap.to_bits());
+            assert_eq!(actual[1].to_bits(), expected_coverage.to_bits());
+            assert_eq!(actual[2].to_bits(), expected_neg.to_bits());
+            assert_eq!(actual[4].to_bits(), expected_novel.to_bits());
+            assert_eq!(actual[7].to_bits(), expected_scoped.to_bits());
+        }
+    }
+}

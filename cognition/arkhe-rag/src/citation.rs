@@ -646,18 +646,14 @@ fn has_clause_role_inversion(claim_clause: &Clause, source_clause: &Clause) -> b
     false
 }
 
-/// Compara polaridade de negação na janela local de tokens/entidades de cada
-/// cláusula de `claim` frente à cláusula correspondente em `evidence`.
-pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
-    let claim_clauses = extract_clauses(claim);
-    let evidence_clauses = extract_clauses(evidence);
+fn has_negation_mismatch_clauses(claim_clauses: &[Clause], evidence_clauses: &[Clause]) -> bool {
     if claim_clauses.is_empty() && evidence_clauses.is_empty() {
         return false;
     }
 
     let mut matched_any = false;
-    for claim_clause in &claim_clauses {
-        if let Some(source_clause) = best_matching_clause(claim_clause, &evidence_clauses) {
+    for claim_clause in claim_clauses {
+        if let Some(source_clause) = best_matching_clause(claim_clause, evidence_clauses) {
             matched_any = true;
             if claim_clause.negation_count != source_clause.negation_count {
                 return true;
@@ -681,6 +677,30 @@ pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
     false
 }
 
+fn has_clause_antonym_or_role_inversion(
+    claim_clauses: &[Clause],
+    source_clauses: &[Clause],
+) -> bool {
+    for claim_clause in claim_clauses {
+        if let Some(source_clause) = best_matching_clause(claim_clause, source_clauses) {
+            if has_antonym_inversion_sets(&source_clause.content_words, &claim_clause.content_words)
+                || has_clause_role_inversion(claim_clause, source_clause)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compara polaridade de negação na janela local de tokens/entidades de cada
+/// cláusula de `claim` frente à cláusula correspondente em `evidence`.
+pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
+    let claim_clauses = extract_clauses(claim);
+    let evidence_clauses = extract_clauses(evidence);
+    has_negation_mismatch_clauses(&claim_clauses, &evidence_clauses)
+}
+
 /// Verifica se `claim` apresenta inversão de escopo de negação por cláusula/entidade
 /// ou inversão de papéis sujeito-predicado em relação a `source`.
 ///
@@ -699,16 +719,7 @@ pub fn has_scoped_negation_or_role_inversion(claim: &str, source: &str) -> bool 
     }
     let claim_clauses = extract_clauses(claim);
     let source_clauses = extract_clauses(source);
-    for claim_clause in &claim_clauses {
-        if let Some(source_clause) = best_matching_clause(claim_clause, &source_clauses) {
-            if has_antonym_inversion_sets(&source_clause.content_words, &claim_clause.content_words)
-                || has_clause_role_inversion(claim_clause, source_clause)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    has_clause_antonym_or_role_inversion(&claim_clauses, &source_clauses)
 }
 
 fn keyword_set(text: &str) -> HashSet<String> {
@@ -722,15 +733,19 @@ fn keyword_set(text: &str) -> HashSet<String> {
         .collect()
 }
 
-pub fn keyword_overlap(a: &str, b: &str) -> f64 {
-    let sa = keyword_set(a);
-    let sb = keyword_set(b);
-    let union = sa.union(&sb).count();
+fn keyword_overlap_sets(sa: &HashSet<String>, sb: &HashSet<String>) -> f64 {
+    let inter = sa.intersection(sb).count();
+    let union = sa.len() + sb.len() - inter;
     if union == 0 {
         return 0.0;
     }
-    let inter = sa.intersection(&sb).count();
     inter as f64 / union as f64
+}
+
+pub fn keyword_overlap(a: &str, b: &str) -> f64 {
+    let sa = keyword_set(a);
+    let sb = keyword_set(b);
+    keyword_overlap_sets(&sa, &sb)
 }
 
 // ---- Verifier (fast negation-aware lexical pre-filter) ----
@@ -1016,6 +1031,121 @@ mod tests {
         assert!(!has_scoped_negation_or_role_inversion(
             "Bob and Alice are authorized.",
             "Alice and Bob are authorized.",
+        ));
+    }
+
+    #[test]
+    fn test_clause_helpers_and_local_verifier_parity() {
+        let pairs = [
+            (
+                "Alice is not authorized, while Bob is authorized.",
+                "Alice is authorized, while Bob is not authorized.",
+            ),
+            (
+                "Alice authorized Bob to access the vault.",
+                "Bob authorized Alice to access the vault.",
+            ),
+            (
+                "Alice is allowed, while Bob is prohibited.",
+                "Bob is allowed, while Alice is prohibited.",
+            ),
+            (
+                "Alice is not authorized, while Bob is authorized.",
+                "Bob is authorized, while Alice is not authorized.",
+            ),
+            ("the a an", "the a an"),
+            ("", ""),
+            (
+                "transferencia externa exige aprovacao humana",
+                "transferencia externa exige aprovacao humana",
+            ),
+            (
+                "transferencia externa exige aprovacao humana",
+                "transferencia externa exige aprovacao humana adicional",
+            ),
+        ];
+
+        for (source, claim) in pairs {
+            let claim_clauses = extract_clauses(claim);
+            let source_clauses = extract_clauses(source);
+            let neg_by_clauses = has_negation_mismatch_clauses(&claim_clauses, &source_clauses);
+            assert_eq!(neg_by_clauses, has_negation_mismatch(claim, source));
+
+            let scoped_by_clauses = neg_by_clauses
+                || has_clause_antonym_or_role_inversion(&claim_clauses, &source_clauses);
+            assert_eq!(
+                scoped_by_clauses,
+                has_scoped_negation_or_role_inversion(claim, source)
+            );
+
+            let h_words = keyword_set(claim);
+            let p_words = keyword_set(source);
+            assert_eq!(
+                keyword_overlap_sets(&h_words, &p_words).to_bits(),
+                keyword_overlap(claim, source).to_bits()
+            );
+        }
+
+        // Paridade do OverlapVerifier em lote multi-evidência, preservando a primeira
+        // ocorrência em caso de IDs duplicados e rejeição determinística de UnknownEvidence.
+        let overlap = OverlapVerifier::default();
+        let duplicate_evidence = [
+            Evidence {
+                id: "dup",
+                text: "Sydney is the capital of New South Wales.",
+            },
+            Evidence {
+                id: "dup",
+                text: "Melbourne is in Victoria.",
+            },
+        ];
+        let claim_first = [Claim {
+            text: "Sydney is a city in New South Wales",
+            evidence_id: "dup",
+        }];
+        assert!(overlap.verify(&claim_first, &duplicate_evidence).is_ok());
+
+        let claim_second_only = [Claim {
+            text: "Melbourne is in Victoria",
+            evidence_id: "dup",
+        }];
+        assert!(matches!(
+            overlap.verify(&claim_second_only, &duplicate_evidence),
+            Err(CitationError::EntityNotInEvidence { ref entity, .. }) if entity == "Melbourne"
+        ));
+
+        let evidence_owned: Vec<(String, String)> = (0..64)
+            .map(|i| {
+                (
+                    format!("ev-{i:03}"),
+                    format!("Policy P{i:03} requires AuditToken{i:03} in Region{i:03}."),
+                )
+            })
+            .collect();
+        let evidence: Vec<Evidence<'_>> = evidence_owned
+            .iter()
+            .map(|(id, text)| Evidence {
+                id: id.as_str(),
+                text: text.as_str(),
+            })
+            .collect();
+        let mut claims: Vec<Claim<'_>> = evidence
+            .iter()
+            .rev()
+            .map(|chunk| Claim {
+                text: chunk.text,
+                evidence_id: chunk.id,
+            })
+            .collect();
+        assert!(overlap.verify(&claims, &evidence).is_ok());
+
+        claims.push(Claim {
+            text: "Policy P000 requires AuditToken000 in Region000.",
+            evidence_id: "ev-missing",
+        });
+        assert!(matches!(
+            overlap.verify(&claims, &evidence),
+            Err(CitationError::UnknownEvidence(ref id)) if id == "ev-missing"
         ));
     }
 }
