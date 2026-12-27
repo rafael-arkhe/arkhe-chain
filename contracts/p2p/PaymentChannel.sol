@@ -47,6 +47,8 @@ contract PaymentChannel {
 
     /// @dev Minimum dispute window exceeding worst-case off-chain zkVM proving latency + L1 inclusion.
     uint256 public constant MIN_CHALLENGE_PERIOD = 1 hours;
+    /// @dev Teto máximo da janela de disputa para impedir bloqueio excessivo de fundos.
+    uint256 public constant MAX_CHALLENGE_PERIOD = 7 days;
 
     IZkVerifier public immutable verifier;
     address public immutable governance;
