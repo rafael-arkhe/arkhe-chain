@@ -444,7 +444,7 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
 dependencies = [
  "hex",
  "serde",
@@ -720,6 +720,11 @@ dependencies = [
 [[package]]
 name = "arkhe-catedral-v152"
 version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "arkhe-chain"
@@ -1383,7 +1388,7 @@ dependencies = [
 [[package]]
 name = "arkhe-mmr"
 version = "0.3.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
 dependencies = [
  "blake3",
  "hex",
@@ -1891,7 +1896,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
 dependencies = [
  "fips204",
  "fips205",
@@ -2192,7 +2197,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-lease-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2589,7 +2594,7 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=3ee91a556caa1c2cf21b193ba73d2ec3671de292#3ee91a556caa1c2cf21b193ba73d2ec3671de292"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=a3d07ff6ae52491b84ab25d5c1de451a992ff0d6#a3d07ff6ae52491b84ab25d5c1de451a992ff0d6"
 dependencies = [
  "arkhe-pqc-core",
  "blake3",
