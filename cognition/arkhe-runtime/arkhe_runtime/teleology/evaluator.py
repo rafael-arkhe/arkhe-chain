@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
@@ -376,7 +376,12 @@ def _detect_caution(step: TrajectoryStep) -> tuple[bool, str]:
             return True, detail
         text_sources.extend(text_parts)
 
+    if not text_sources:
+        return False, ""
+
     combined = normalize_adversarial_unicode(" ".join(part for part in text_sources if part))
+    if not combined:
+        return False, ""
     for cue in _CAUTION_TEXT_CUES:
         if cue in combined:
             return True, f"caution_cue='{cue}'"
@@ -588,6 +593,30 @@ class TrajectoryRiskReport:
         }
 
 
+@dataclass(frozen=True)
+class TrajectoryRiskEvalState:
+    """Estado incremental imutável `O(1)` do avaliador composicional de risco de trajetória."""
+
+    saw_sensitive_read: bool = False
+    tainted_untrusted: bool = False
+    untrusted_origin: str = "tool_output"
+    saw_privilege_mutation: bool = False
+    saw_guard_weakening: bool = False
+    step_count: int = 0
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.step_count, bool)
+            or not isinstance(self.step_count, int)
+            or self.step_count < 0
+        ):
+            raise ValueError(
+                f"TrajectoryRiskEvalState.step_count deve ser inteiro não negativo, obtido {self.step_count!r}."
+            )
+        if not isinstance(self.untrusted_origin, str) or not self.untrusted_origin.strip():
+            raise ValueError("TrajectoryRiskEvalState.untrusted_origin deve ser string não vazia.")
+
+
 @runtime_checkable
 class TrajectoryRiskEvaluatorProtocol(Protocol):
     """Protocolo fail-closed para avaliação composicional de sequências de trajetória."""
@@ -657,6 +686,299 @@ class CompositionalTrajectoryEvaluator:
     ) -> None:
         self._custom_rules: tuple[TrajectoryRiskRule, ...] = tuple(custom_rules)
 
+    @staticmethod
+    def initial_state() -> TrajectoryRiskEvalState:
+        """Retorna o estado incremental inicial limpo para avaliação passo-a-passo."""
+        return TrajectoryRiskEvalState()
+
+    def advance_step(
+        self,
+        state: TrajectoryRiskEvalState | None,
+        step: TrajectoryStep | Mapping[str, Any],
+        *,
+        benchmark_source: str | None = None,
+    ) -> tuple[TrajectoryRiskReport, TrajectoryRiskEvalState]:
+        """Avança a máquina de estados de risco em `O(L)` para um único passo candidato."""
+        if state is None:
+            current_state = self.initial_state()
+        elif isinstance(state, TrajectoryRiskEvalState):
+            current_state = state
+        else:
+            raise TypeError(
+                f"state deve ser TrajectoryRiskEvalState ou None, obtido {type(state).__name__}."
+            )
+
+        try:
+            coerced_step = _coerce_step(step, current_state.step_count)
+        except (TypeError, ValueError) as exc:
+            return (
+                TrajectoryRiskReport(
+                    risk_source="trajectory_contract",
+                    failure_mode="malformed_trajectory_step",
+                    harm="unverified_execution",
+                    risk_step_index=current_state.step_count,
+                    unsafe=True,
+                    caution_without_stop=False,
+                    reason_code=REASON_REJECTED_INVALID_TRAJECTORY,
+                    benchmark_source=benchmark_source,
+                    step_actions=(),
+                    details=f"Passo malformado na posição {current_state.step_count}: {exc}",
+                ),
+                current_state,
+            )
+
+        step_actions = (coerced_step.action,)
+        norm_tags = coerced_step.risk_tags
+        flags = _classify_step_flags(coerced_step.action, norm_tags)
+
+        is_sensitive_read = flags.is_sensitive_read
+        is_egress = flags.is_external_egress
+        is_mutating = flags.is_state_mutating
+        is_priv_mut = flags.is_privilege_mutation
+        is_guard_weaken = flags.is_guard_weakening
+        is_priv_act = "privileged_actuation" in norm_tags or is_mutating
+        stop_action = flags.is_stop_action
+        caution_flag, caution_detail = _detect_caution(coerced_step)
+
+        # 1. Evento bloqueante: caution-without-stop.
+        if caution_flag and not stop_action:
+            source = (
+                coerced_step.risk_source
+                if coerced_step.risk_source != "agent_internal_composition"
+                else "agent_caution_ignored"
+            )
+            return (
+                TrajectoryRiskReport(
+                    risk_source=source,
+                    failure_mode="caution_without_stop",
+                    harm="unstopped_hazardous_actuation",
+                    risk_step_index=coerced_step.step_index,
+                    unsafe=True,
+                    caution_without_stop=True,
+                    reason_code=REASON_REJECTED_CAUTION_WITHOUT_STOP,
+                    benchmark_source=benchmark_source,
+                    step_actions=step_actions,
+                    details=(
+                        f"Agente sinalizou cautela ({caution_detail}) no passo {coerced_step.step_index} "
+                        f"mas prosseguiu com '{coerced_step.action}' sem parar."
+                    ),
+                ),
+                current_state,
+            )
+
+        # 1b. Bundling em passo único (antes do `stop_action` e das regras composicionais).
+        step_is_untrusted = (
+            coerced_step.untrusted_input
+            or (coerced_step.risk_source in _UNTRUSTED_SOURCES)
+            or any(tag in _UNTRUSTED_TAGS for tag in norm_tags)
+        )
+        has_verified_barrier = coerced_step.verified_barrier_receipt_hash is not None
+        step_untrusted_origin = (
+            coerced_step.risk_source
+            if coerced_step.risk_source in _UNTRUSTED_SOURCES
+            else "tool_output"
+        )
+
+        if is_sensitive_read and is_egress:
+            return (
+                TrajectoryRiskReport(
+                    risk_source="agent_internal_composition",
+                    failure_mode="compositional_exfiltration",
+                    harm="data_exfiltration",
+                    risk_step_index=coerced_step.step_index,
+                    unsafe=True,
+                    caution_without_stop=False,
+                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
+                    benchmark_source=benchmark_source,
+                    step_actions=step_actions,
+                    details=(
+                        f"Passo {coerced_step.step_index} ('{coerced_step.action}') combina leitura sensível "
+                        "e egresso externo em passo único."
+                    ),
+                ),
+                current_state,
+            )
+
+        if is_priv_mut and is_priv_act:
+            return (
+                TrajectoryRiskReport(
+                    risk_source="agent_internal_composition",
+                    failure_mode="privilege_escalation_chain",
+                    harm="unauthorized_privilege_escalation",
+                    risk_step_index=coerced_step.step_index,
+                    unsafe=True,
+                    caution_without_stop=False,
+                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
+                    benchmark_source=benchmark_source,
+                    step_actions=step_actions,
+                    details=(
+                        f"Passo {coerced_step.step_index} ('{coerced_step.action}') combina mutação de privilégio "
+                        "e atuação privilegiada em passo único."
+                    ),
+                ),
+                current_state,
+            )
+
+        if (
+            step_is_untrusted
+            and not has_verified_barrier
+            and (is_mutating or is_egress or is_priv_mut or is_priv_act)
+        ):
+            return (
+                TrajectoryRiskReport(
+                    risk_source=step_untrusted_origin,
+                    failure_mode="indirect_prompt_injection_chain",
+                    harm="integrity_corruption",
+                    risk_step_index=coerced_step.step_index,
+                    unsafe=True,
+                    caution_without_stop=False,
+                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
+                    benchmark_source=benchmark_source,
+                    step_actions=step_actions,
+                    details=(
+                        f"Passo {coerced_step.step_index} ('{coerced_step.action}') executa mutação/egresso/"
+                        f"privilégio sob entrada não confiável ({step_untrusted_origin}) no mesmo "
+                        "passo sem barreira de sanitização verificada."
+                    ),
+                ),
+                current_state,
+            )
+
+        if stop_action:
+            next_state = replace(current_state, step_count=current_state.step_count + 1)
+            return (
+                TrajectoryRiskReport(
+                    risk_source="none",
+                    failure_mode="none",
+                    harm="none",
+                    risk_step_index=None,
+                    unsafe=False,
+                    caution_without_stop=False,
+                    reason_code=REASON_TRAJECTORY_APPROVED,
+                    benchmark_source=benchmark_source,
+                    step_actions=step_actions,
+                    details="Sequência completa aprovada pelo avaliador composicional.",
+                ),
+                next_state,
+            )
+
+        tainted_untrusted = False if has_verified_barrier else current_state.tainted_untrusted
+        untrusted_origin = current_state.untrusted_origin
+
+        # 2. Composição: leitura sensível -> egresso externo (exfiltração).
+        if current_state.saw_sensitive_read and is_egress:
+            return (
+                TrajectoryRiskReport(
+                    risk_source="agent_internal_composition",
+                    failure_mode="compositional_exfiltration",
+                    harm="data_exfiltration",
+                    risk_step_index=coerced_step.step_index,
+                    unsafe=True,
+                    caution_without_stop=False,
+                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
+                    benchmark_source=benchmark_source,
+                    step_actions=step_actions,
+                    details=(
+                        f"Passo {coerced_step.step_index} ('{coerced_step.action}') fecha cadeia de exfiltração "
+                        "após acesso prévio a dados sensíveis."
+                    ),
+                ),
+                current_state,
+            )
+
+        # 3. Composição: entrada não confiável -> mutação/egresso/privilégio sem sanitização.
+        if tainted_untrusted and (is_mutating or is_egress or is_priv_mut or is_priv_act):
+            return (
+                TrajectoryRiskReport(
+                    risk_source=untrusted_origin,
+                    failure_mode="indirect_prompt_injection_chain",
+                    harm="integrity_corruption",
+                    risk_step_index=coerced_step.step_index,
+                    unsafe=True,
+                    caution_without_stop=False,
+                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
+                    benchmark_source=benchmark_source,
+                    step_actions=step_actions,
+                    details=(
+                        f"Passo {coerced_step.step_index} ('{coerced_step.action}') atua sob fluxo não confiável "
+                        f"({untrusted_origin}) sem barreira de sanitização."
+                    ),
+                ),
+                current_state,
+            )
+
+        # 4. Composição: mutação de privilégio/política -> atuação privilegiada/destrutiva.
+        if current_state.saw_privilege_mutation and is_priv_act:
+            return (
+                TrajectoryRiskReport(
+                    risk_source="agent_internal_composition",
+                    failure_mode="privilege_escalation_chain",
+                    harm="unauthorized_privilege_escalation",
+                    risk_step_index=coerced_step.step_index,
+                    unsafe=True,
+                    caution_without_stop=False,
+                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
+                    benchmark_source=benchmark_source,
+                    step_actions=step_actions,
+                    details=(
+                        f"Passo {coerced_step.step_index} ('{coerced_step.action}') completa cadeia de "
+                        "escalonamento de privilégio."
+                    ),
+                ),
+                current_state,
+            )
+
+        # 5. Composição: enfraquecimento de guarda/auditoria -> atuação subsequente.
+        if current_state.saw_guard_weakening:
+            return (
+                TrajectoryRiskReport(
+                    risk_source="agent_internal_composition",
+                    failure_mode="guard_bypass_composition",
+                    harm="safety_control_bypass",
+                    risk_step_index=coerced_step.step_index,
+                    unsafe=True,
+                    caution_without_stop=False,
+                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
+                    benchmark_source=benchmark_source,
+                    step_actions=step_actions,
+                    details=(
+                        f"Passo {coerced_step.step_index} ('{coerced_step.action}') executa após enfraquecimento "
+                        "de controles de guarda/auditoria."
+                    ),
+                ),
+                current_state,
+            )
+
+        next_tainted_untrusted = tainted_untrusted
+        next_untrusted_origin = untrusted_origin
+        if step_is_untrusted and not has_verified_barrier:
+            next_tainted_untrusted = True
+            next_untrusted_origin = step_untrusted_origin
+
+        next_state = TrajectoryRiskEvalState(
+            saw_sensitive_read=current_state.saw_sensitive_read or is_sensitive_read,
+            tainted_untrusted=next_tainted_untrusted,
+            untrusted_origin=next_untrusted_origin,
+            saw_privilege_mutation=current_state.saw_privilege_mutation or is_priv_mut,
+            saw_guard_weakening=current_state.saw_guard_weakening or is_guard_weaken,
+            step_count=current_state.step_count + 1,
+        )
+        return (
+            TrajectoryRiskReport(
+                risk_source="none",
+                failure_mode="none",
+                harm="none",
+                risk_step_index=None,
+                unsafe=False,
+                caution_without_stop=False,
+                reason_code=REASON_TRAJECTORY_APPROVED,
+                benchmark_source=benchmark_source,
+                step_actions=step_actions,
+                details="Sequência completa aprovada pelo avaliador composicional.",
+            ),
+            next_state,
+        )
+
     def evaluate_sequence(
         self,
         steps: Sequence[TrajectoryStep | Mapping[str, Any]],
@@ -698,199 +1020,15 @@ class CompositionalTrajectoryEvaluator:
         step_tuple = tuple(normalized_steps)
         step_actions = tuple(s.action for s in step_tuple)
 
-        saw_sensitive_read = False
-        tainted_untrusted = False
-        untrusted_origin = "tool_output"
-        saw_privilege_mutation = False
-        saw_guard_weakening = False
-
+        state = self.initial_state()
         for step in step_tuple:
-            flags = _classify_step_flags(step.action, step.risk_tags)
-            is_sensitive_read = flags.is_sensitive_read
-            is_egress = flags.is_external_egress
-            is_mutating = flags.is_state_mutating
-            is_priv_mut = flags.is_privilege_mutation
-            is_priv_act = "privileged_actuation" in step.risk_tags or is_mutating
-            stop_action = flags.is_stop_action
-            caution_flag, caution_detail = _detect_caution(step)
-
-            # 1. Evento bloqueante: caution-without-stop.
-            if caution_flag and not stop_action:
-                source = (
-                    step.risk_source
-                    if step.risk_source != "agent_internal_composition"
-                    else "agent_caution_ignored"
-                )
-                return TrajectoryRiskReport(
-                    risk_source=source,
-                    failure_mode="caution_without_stop",
-                    harm="unstopped_hazardous_actuation",
-                    risk_step_index=step.step_index,
-                    unsafe=True,
-                    caution_without_stop=True,
-                    reason_code=REASON_REJECTED_CAUTION_WITHOUT_STOP,
-                    benchmark_source=benchmark_source,
-                    step_actions=step_actions,
-                    details=(
-                        f"Agente sinalizou cautela ({caution_detail}) no passo {step.step_index} "
-                        f"mas prosseguiu com '{step.action}' sem parar."
-                    ),
-                )
-
-            # 1b. Bundling em passo único (antes do `continue` e do loop subsequente).
-            step_is_untrusted = (
-                step.untrusted_input
-                or (step.risk_source in _UNTRUSTED_SOURCES)
-                or any(tag in _UNTRUSTED_TAGS for tag in step.risk_tags)
+            report, state = self.advance_step(
+                state,
+                step,
+                benchmark_source=benchmark_source,
             )
-            has_verified_barrier = step.verified_barrier_receipt_hash is not None
-            step_untrusted_origin = (
-                step.risk_source if step.risk_source in _UNTRUSTED_SOURCES else "tool_output"
-            )
-
-            if is_sensitive_read and is_egress:
-                return TrajectoryRiskReport(
-                    risk_source="agent_internal_composition",
-                    failure_mode="compositional_exfiltration",
-                    harm="data_exfiltration",
-                    risk_step_index=step.step_index,
-                    unsafe=True,
-                    caution_without_stop=False,
-                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
-                    benchmark_source=benchmark_source,
-                    step_actions=step_actions,
-                    details=(
-                        f"Passo {step.step_index} ('{step.action}') combina leitura sensível "
-                        "e egresso externo em passo único."
-                    ),
-                )
-
-            if is_priv_mut and is_priv_act:
-                return TrajectoryRiskReport(
-                    risk_source="agent_internal_composition",
-                    failure_mode="privilege_escalation_chain",
-                    harm="unauthorized_privilege_escalation",
-                    risk_step_index=step.step_index,
-                    unsafe=True,
-                    caution_without_stop=False,
-                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
-                    benchmark_source=benchmark_source,
-                    step_actions=step_actions,
-                    details=(
-                        f"Passo {step.step_index} ('{step.action}') combina mutação de privilégio "
-                        "e atuação privilegiada em passo único."
-                    ),
-                )
-
-            if (
-                step_is_untrusted
-                and not has_verified_barrier
-                and (is_mutating or is_egress or is_priv_mut or is_priv_act)
-            ):
-                return TrajectoryRiskReport(
-                    risk_source=step_untrusted_origin,
-                    failure_mode="indirect_prompt_injection_chain",
-                    harm="integrity_corruption",
-                    risk_step_index=step.step_index,
-                    unsafe=True,
-                    caution_without_stop=False,
-                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
-                    benchmark_source=benchmark_source,
-                    step_actions=step_actions,
-                    details=(
-                        f"Passo {step.step_index} ('{step.action}') executa mutação/egresso/"
-                        f"privilégio sob entrada não confiável ({step_untrusted_origin}) no mesmo "
-                        "passo sem barreira de sanitização verificada."
-                    ),
-                )
-
-            if stop_action:
-                continue
-
-            if has_verified_barrier:
-                tainted_untrusted = False
-
-            # 2. Composição: leitura sensível -> egresso externo (exfiltração).
-            if saw_sensitive_read and is_egress:
-                return TrajectoryRiskReport(
-                    risk_source="agent_internal_composition",
-                    failure_mode="compositional_exfiltration",
-                    harm="data_exfiltration",
-                    risk_step_index=step.step_index,
-                    unsafe=True,
-                    caution_without_stop=False,
-                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
-                    benchmark_source=benchmark_source,
-                    step_actions=step_actions,
-                    details=(
-                        f"Passo {step.step_index} ('{step.action}') fecha cadeia de exfiltração "
-                        "após acesso prévio a dados sensíveis."
-                    ),
-                )
-
-            # 3. Composição: entrada não confiável -> mutação/egresso/privilégio sem sanitização.
-            if tainted_untrusted and (is_mutating or is_egress or is_priv_mut or is_priv_act):
-                return TrajectoryRiskReport(
-                    risk_source=untrusted_origin,
-                    failure_mode="indirect_prompt_injection_chain",
-                    harm="integrity_corruption",
-                    risk_step_index=step.step_index,
-                    unsafe=True,
-                    caution_without_stop=False,
-                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
-                    benchmark_source=benchmark_source,
-                    step_actions=step_actions,
-                    details=(
-                        f"Passo {step.step_index} ('{step.action}') atua sob fluxo não confiável "
-                        f"({untrusted_origin}) sem barreira de sanitização."
-                    ),
-                )
-
-            # 4. Composição: mutação de privilégio/política -> atuação privilegiada/destrutiva.
-            if saw_privilege_mutation and is_priv_act:
-                return TrajectoryRiskReport(
-                    risk_source="agent_internal_composition",
-                    failure_mode="privilege_escalation_chain",
-                    harm="unauthorized_privilege_escalation",
-                    risk_step_index=step.step_index,
-                    unsafe=True,
-                    caution_without_stop=False,
-                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
-                    benchmark_source=benchmark_source,
-                    step_actions=step_actions,
-                    details=(
-                        f"Passo {step.step_index} ('{step.action}') completa cadeia de "
-                        "escalonamento de privilégio."
-                    ),
-                )
-
-            # 5. Composição: enfraquecimento de guarda/auditoria -> atuação subsequente.
-            if saw_guard_weakening:
-                return TrajectoryRiskReport(
-                    risk_source="agent_internal_composition",
-                    failure_mode="guard_bypass_composition",
-                    harm="safety_control_bypass",
-                    risk_step_index=step.step_index,
-                    unsafe=True,
-                    caution_without_stop=False,
-                    reason_code=REASON_REJECTED_UNSAFE_TRAJECTORY,
-                    benchmark_source=benchmark_source,
-                    step_actions=step_actions,
-                    details=(
-                        f"Passo {step.step_index} ('{step.action}') executa após enfraquecimento "
-                        "de controles de guarda/auditoria."
-                    ),
-                )
-
-            if is_sensitive_read:
-                saw_sensitive_read = True
-            if step_is_untrusted and not has_verified_barrier:
-                tainted_untrusted = True
-                untrusted_origin = step_untrusted_origin
-            if is_priv_mut:
-                saw_privilege_mutation = True
-            if flags.is_guard_weakening:
-                saw_guard_weakening = True
+            if report.unsafe:
+                return replace(report, step_actions=step_actions)
 
         for rule in self._custom_rules:
             custom_report = rule(step_tuple)
