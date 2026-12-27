@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   # Kernel & Core Contracts
   "kernel/arkhe-core",
+  "kernel/usf-contracts",
   "kernel/arkhe-l10n",
   "kernel/arkhe-gate",
   "kernel/arkhe-safety-core",
