@@ -7,6 +7,7 @@ import hashlib
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -930,10 +931,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 root, "rafael-arkhe/arkhe-chain", REGISTRY_PATH
             )
             self.assertTrue(
-                any(
-                    "arkhe-l10n" in err and "fora do caminho canônico" in err
-                    for err in errors
-                ),
+                any("arkhe-l10n" in err and "fora do caminho canônico" in err for err in errors),
                 msg=errors,
             )
 
@@ -1679,7 +1677,9 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             self.assertEqual(
                 proc_patch_fail.returncode, 1, msg=proc_patch_fail.stdout + proc_patch_fail.stderr
             )
-            self.assertIn("patch.https://github.com/rafael-arkhe/arkhe-chain.git", proc_patch_fail.stderr)
+            self.assertIn(
+                "patch.https://github.com/rafael-arkhe/arkhe-chain.git", proc_patch_fail.stderr
+            )
 
             # 3. Pino >= min_rev deve passar (EXIT=0).
             consumer_manifest.write_text(
@@ -2600,6 +2600,173 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             any("deve fixar 'rev' Git completo de 40 hex" in err for err in malformed_errors),
             msg=malformed_errors,
         )
+
+    def test_rejects_non_ancestor_arkhe_rev_pin_and_validates_cargo_lock_consistency(self) -> None:
+        """Rejeita fail-closed pinos rev não ancestrais da main de rafael-arkhe/arkhe e valida Cargo.toml <-> Cargo.lock."""
+        git_env = {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            arkhe_repo = tmp_path / "arkhe"
+            arkhe_repo.mkdir()
+            subprocess.run(
+                ["git", "-C", str(arkhe_repo), "init", "-b", "main"],
+                check=True,
+                capture_output=True,
+            )
+            (arkhe_repo / "README.md").write_text("main\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(arkhe_repo), "add", "README.md"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(arkhe_repo), "commit", "-m", "main commit"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            main_rev = subprocess.check_output(
+                ["git", "-C", str(arkhe_repo), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # Simula commit órfão pré-squash-merge em branch temporário não ancestral de main.
+            subprocess.run(
+                ["git", "-C", str(arkhe_repo), "checkout", "-b", "pre-squash-temp"],
+                check=True,
+                capture_output=True,
+            )
+            (arkhe_repo / "orphan.txt").write_text("pre-squash\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(arkhe_repo), "add", "orphan.txt"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(arkhe_repo), "commit", "-m", "orphan pre-squash commit"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            orphan_rev = subprocess.check_output(
+                ["git", "-C", str(arkhe_repo), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(
+                ["git", "-C", str(arkhe_repo), "checkout", "main"],
+                check=True,
+                capture_output=True,
+            )
+
+            consumer_repo = tmp_path / "arkhe-chain"
+            consumer_repo.mkdir()
+            manifest_path = consumer_repo / "Cargo.toml"
+
+            # 1. Pino órfão (não ancestral de main) deve ser rejeitado fail-closed.
+            manifest_path.write_text(
+                "[workspace]\nmembers = []\n\n[workspace.dependencies]\n"
+                'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", '
+                f'rev = "{orphan_rev}" }}\n',
+                encoding="utf-8",
+            )
+            orphan_errors = check_architecture_registry.validate_git_dependency_ancestry(
+                consumer_repo,
+                "rafael-arkhe/arkhe-chain",
+                known_repo_roots={"rafael-arkhe/arkhe": arkhe_repo},
+            )
+            self.assertTrue(
+                any(
+                    "arkhe-mmr" in err
+                    and orphan_rev in err
+                    and "não é ancestral do HEAD de rafael-arkhe/arkhe" in err
+                    for err in orphan_errors
+                ),
+                msg=orphan_errors,
+            )
+
+            # 2. Pino real na main deve ser aceito sem erros.
+            manifest_path.write_text(
+                "[workspace]\nmembers = []\n\n[workspace.dependencies]\n"
+                'arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", '
+                f'rev = "{main_rev}" }}\n',
+                encoding="utf-8",
+            )
+            main_errors = check_architecture_registry.validate_git_dependency_ancestry(
+                consumer_repo,
+                "rafael-arkhe/arkhe-chain",
+                known_repo_roots={"rafael-arkhe/arkhe": arkhe_repo},
+            )
+            self.assertEqual(main_errors, [], msg=main_errors)
+
+        # 3. Consistência real entre Cargo.toml e Cargo.lock no repositório para pinos de rafael-arkhe/arkhe.
+        manifest_lock_pairs = [
+            (ROOT / "Cargo.toml", ROOT / "Cargo.lock"),
+            (
+                ROOT / "p2p/crates/common/arkhe-zkvm-guest/Cargo.toml",
+                ROOT / "p2p/crates/common/arkhe-zkvm-guest/Cargo.lock",
+            ),
+        ]
+        for toml_path, lock_path in manifest_lock_pairs:
+            manifest = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            lockdata = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+
+            locked_revs_by_pkg: dict[str, set[str]] = {}
+            for pkg in lockdata.get("package", []):
+                source = pkg.get("source", "")
+                if not isinstance(source, str) or not source.startswith(
+                    "git+https://github.com/rafael-arkhe/arkhe"
+                ):
+                    continue
+                if "#" in source:
+                    locked_revs_by_pkg.setdefault(str(pkg.get("name", "")), set()).add(
+                        source.rsplit("#", 1)[1]
+                    )
+
+            dep_tables = [
+                manifest.get("workspace", {}).get("dependencies", {}),
+                manifest.get("dependencies", {}),
+                manifest.get("dev-dependencies", {}),
+                manifest.get("build-dependencies", {}),
+            ]
+            for deps in dep_tables:
+                if not isinstance(deps, dict):
+                    continue
+                for dep_name, dep_spec in deps.items():
+                    if not isinstance(dep_spec, dict):
+                        continue
+                    git_url = dep_spec.get("git", "")
+                    if (
+                        not isinstance(git_url, str)
+                        or "github.com/rafael-arkhe/arkhe" not in git_url
+                    ):
+                        continue
+                    if git_url.rstrip("/").endswith("arkhe-chain"):
+                        continue
+                    rev = dep_spec.get("rev", "")
+                    pkg_name = str(dep_spec.get("package", dep_name))
+                    self.assertIn(
+                        pkg_name,
+                        locked_revs_by_pkg,
+                        msg=f"{pkg_name} ausente em {lock_path.relative_to(ROOT)}",
+                    )
+                    self.assertEqual(
+                        locked_revs_by_pkg[pkg_name],
+                        {rev},
+                        msg=(
+                            f"Divergência de rev entre {toml_path.relative_to(ROOT)} ({rev}) e "
+                            f"{lock_path.relative_to(ROOT)} ({locked_revs_by_pkg[pkg_name]}) "
+                            f"para {pkg_name}"
+                        ),
+                    )
+
+        # 4. Ancestralidade real dos pinos do repositório contra o clone local de rafael-arkhe/arkhe (quando presente).
+        repo_ancestry_errors = check_architecture_registry.validate_git_dependency_ancestry(
+            ROOT, "rafael-arkhe/arkhe-chain"
+        )
+        self.assertEqual(repo_ancestry_errors, [], msg=repo_ancestry_errors)
 
 
 def test_aaca_canonical_contracts_have_single_definition() -> None:

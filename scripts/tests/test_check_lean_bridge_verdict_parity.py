@@ -158,6 +158,40 @@ class CheckLeanBridgeVerdictParityTests(unittest.TestCase):
                     f"{label}: esperado erro FAIL_CLOSED em check_bridge_pins, obtido: {errors}",
                 )
 
+    def test_check_bridge_pins_fails_closed_on_rev_divergence(self) -> None:
+        """Garante falha fechada quando Cargo.toml e canonical-agi-kernel.json divergem em rev."""
+        cargo_rev = "1" * 40
+        manifest_rev = "2" * 40
+        cargo_toml_content = (
+            "[workspace.dependencies]\n"
+            f'arkhe-agi-lean-bridge = {{ git = "https://github.com/rafael-arkhe/arkhe", rev = "{cargo_rev}", features = ["serde"] }}\n'
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            (tmp_root / "Cargo.toml").write_text(cargo_toml_content, encoding="utf-8")
+            canonical_json = tmp_root / "formal/lean-llm-agi/canonical-agi-kernel.json"
+            canonical_json.parent.mkdir(parents=True, exist_ok=True)
+            canonical_json.write_text(
+                f'{{"canonical_rev": "{manifest_rev}"}}\n',
+                encoding="utf-8",
+            )
+
+            errors = parity.check_bridge_pins(tmp_root)
+            self.assertTrue(
+                any(
+                    "divergência de revisão" in err and cargo_rev in err and manifest_rev in err
+                    for err in errors
+                ),
+                f"esperava erro de divergência de revisão entre Cargo.toml e manifesto, obtido: {errors}",
+            )
+
+            canonical_json.write_text(
+                f'{{"canonical_rev": "{cargo_rev}"}}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(parity.check_bridge_pins(tmp_root), [])
+
     def test_check_bridge_pins_rejects_duplicate_keys_nfc_collisions_and_nan(self) -> None:
         cargo_toml_src = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
         canonical_json_src = (
