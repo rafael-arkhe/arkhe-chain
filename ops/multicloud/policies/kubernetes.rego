@@ -4,7 +4,8 @@ import rego.v1
 
 # Políticas declarativas OPA/Rego (Conftest) para manifestos Kubernetes e templates Helm renderizados.
 # Cobrem execução não-root (runAsNonRoot), filesystem raiz somente leitura (readOnlyRootFilesystem),
-# redução de privilégios, perfil seccomp (seccompProfile) e pinagem imutável de imagens por digest @sha256:.
+# redução de privilégios, perfil seccomp (seccompProfile), pinagem imutável de imagens por digest @sha256:,
+# limites em emptyDir e drenagem graciosa (terminationGracePeriodSeconds + lifecycle.preStop) em Deployment/Rollout.
 
 workload_kinds := {
 	"Deployment",
@@ -212,4 +213,67 @@ deny contains msg if {
 	some entry in container_with_pod_spec
 	not container_has_valid_seccomp_profile(entry.container, entry.pod_spec)
 	msg := sprintf("%s/%s container %q deve definir securityContext.seccompProfile.type como RuntimeDefault ou Localhost", [input.kind, input.metadata.name, entry.container.name])
+}
+
+# --- 8. Drenagem graciosa em Deployment e Rollout ---
+
+is_graceful_drain_workload if {
+	input.kind in {"Deployment", "Rollout"}
+}
+
+sidecar_container_names := {"arkhe-health-agent", "pgbouncer"}
+
+drain_pod_spec := object.get(object.get(object.get(input, "spec", {}), "template", {}), "spec", {})
+
+service_containers contains container if {
+	is_graceful_drain_workload
+	some container in object.get(drain_pod_spec, "containers", [])
+	not container.name in sidecar_container_names
+}
+
+pod_has_valid_termination_grace_period(spec) if {
+	grace := object.get(spec, "terminationGracePeriodSeconds", 0)
+	is_number(grace)
+	grace >= 15
+}
+
+container_has_valid_prestop(container) if {
+	pre_stop := object.get(object.get(container, "lifecycle", {}), "preStop", {})
+	is_object(pre_stop)
+	sleep_cfg := object.get(pre_stop, "sleep", {})
+	is_object(sleep_cfg)
+	seconds := object.get(sleep_cfg, "seconds", 0)
+	is_number(seconds)
+	seconds >= 1
+}
+
+container_has_valid_prestop(container) if {
+	pre_stop := object.get(object.get(container, "lifecycle", {}), "preStop", {})
+	is_object(pre_stop)
+	exec_cfg := object.get(pre_stop, "exec", {})
+	is_object(exec_cfg)
+	cmd := object.get(exec_cfg, "command", [])
+	is_array(cmd)
+	count(cmd) > 0
+}
+
+container_has_valid_prestop(container) if {
+	pre_stop := object.get(object.get(container, "lifecycle", {}), "preStop", {})
+	is_object(pre_stop)
+	http_get := object.get(pre_stop, "httpGet", {})
+	is_object(http_get)
+	count(http_get) > 0
+}
+
+deny contains msg if {
+	is_graceful_drain_workload
+	not pod_has_valid_termination_grace_period(drain_pod_spec)
+	msg := sprintf("%s/%s deve definir spec.template.spec.terminationGracePeriodSeconds >= 15 para drenagem graciosa", [input.kind, input.metadata.name])
+}
+
+deny contains msg if {
+	is_graceful_drain_workload
+	some container in service_containers
+	not container_has_valid_prestop(container)
+	msg := sprintf("%s/%s container %q deve definir lifecycle.preStop (ex.: sleep.seconds >= 1) para drenagem graciosa", [input.kind, input.metadata.name, container.name])
 }

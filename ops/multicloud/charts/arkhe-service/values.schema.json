@@ -9,6 +9,14 @@
       "minLength": 1,
       "pattern": "^[1-9][0-9]*(Ki|Mi|Gi|Ti|k|M|G|T)?$"
     },
+    "terminationGracePeriodSeconds": {
+      "type": "integer",
+      "minimum": 15
+    },
+    "preStopSleepSeconds": {
+      "type": "integer",
+      "minimum": 1
+    },
     "healthSidecar": {
       "type": "object",
       "additionalProperties": false,
