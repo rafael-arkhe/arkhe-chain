@@ -90,6 +90,21 @@ REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE = REASON_DISGUISED_HYBRID_EXPRESSIVITY_C
 REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS = REASON_MISSING_EXPRESSIVITY_CLASS
 REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS = REASON_INVALID_EXPRESSIVITY_CLASS
 
+DEFAULT_MAX_PIPELINE_BUBBLE_RATIO = 0.25
+DEFAULT_RANK_SEED_STRIDE = 1009
+
+REASON_DIST_INVALID_SPEC = "invalid_distributed_training_spec"
+REASON_DIST_TOPOLOGY_MISMATCH = "distributed_topology_world_size_mismatch"
+REASON_DIST_INVALID_GQA_RATIO = "distributed_invalid_gqa_head_ratio"
+REASON_DIST_TP_MISSING_HEADS = "distributed_tp_requires_attention_heads"
+REASON_DIST_TP_HEADS_NOT_DIVISIBLE = "distributed_tp_heads_not_divisible"
+REASON_DIST_TP_KV_HEADS_NOT_DIVISIBLE = "distributed_tp_kv_heads_not_divisible"
+REASON_DIST_VRAM_BUDGET_EXCEEDED = "distributed_vram_budget_exceeded"
+REASON_DIST_PP_REQUIRES_SCHEDULE = "distributed_pp_requires_pipeline_schedule"
+REASON_DIST_PIPELINE_SCHEDULE_WITHOUT_PP = "distributed_pipeline_schedule_without_pp"
+REASON_DIST_PIPELINE_BUBBLE_EXCEEDED = "distributed_pipeline_bubble_exceeded"
+REASON_DIST_NON_DETERMINISTIC_RANK_SEED = "distributed_non_deterministic_rank_seed"
+
 HYBRID_EXPLICIT_STATE_FAMILY_TOKENS: frozenset[str] = frozenset(
     {
         "tool",
@@ -145,6 +160,25 @@ class ScaleTier(str, Enum):
     DEBUG_MUP = "debug_mup"
     LOCAL_FIRST = "local_first"
     FRONTIER_MOE = "frontier_moe"
+
+
+class ShardingStrategy(str, Enum):
+    """Estratégias de sharding distribuído suportadas pelo contrato F1."""
+
+    DDP = "ddp"
+    ZERO_1 = "zero_1"
+    ZERO_2 = "zero_2"
+    ZERO_3 = "zero_3"
+    FSDP_FULL_SHARD = "fsdp_full_shard"
+    FSDP_SHARD_GRAD_OP = "fsdp_shard_grad_op"
+
+
+class PipelineSchedule(str, Enum):
+    """Escalonamentos de pipeline parallelism suportados pelo contrato F1."""
+
+    NONE = "none"
+    ONE_F_ONE_B = "1f1b"
+    INTERLEAVED_1F1B = "interleaved_1f1b"
 
 
 class PretrainingArchContractError(ExperimentContractError):
@@ -830,6 +864,121 @@ class NumericPrecisionSpec:
 
 
 @dataclass(frozen=True)
+class DistributedTrainingSpec:
+    """Especificação imutável de treinamento distribuído (DDP, FSDP/ZeRO-1..3, TP/PP 1F1B)."""
+
+    world_size: int = 1
+    dp_degree: int = 1
+    tp_degree: int = 1
+    pp_degree: int = 1
+    sharding_strategy: ShardingStrategy | str = ShardingStrategy.DDP
+    pipeline_schedule: PipelineSchedule | str = PipelineSchedule.NONE
+    num_microbatches: int = 1
+    gradient_accumulation_steps: int = 1
+    vram_per_gpu_gb: float = 80.0
+    max_pipeline_bubble_ratio: float = DEFAULT_MAX_PIPELINE_BUBBLE_RATIO
+    n_heads: int | None = None
+    n_kv_heads: int | None = None
+    base_seed: int = 17
+    rank_seed_stride: int = DEFAULT_RANK_SEED_STRIDE
+    deterministic_rank_seeding: bool = True
+
+    def _resolve_sharding_strategy(self) -> ShardingStrategy:
+        if isinstance(self.sharding_strategy, ShardingStrategy):
+            return self.sharding_strategy
+        if isinstance(self.sharding_strategy, str):
+            try:
+                return ShardingStrategy(self.sharding_strategy.strip().lower())
+            except ValueError as exc:
+                raise PretrainingArchContractError(
+                    f"sharding_strategy inválido: {self.sharding_strategy!r}.",
+                    reason="invalid_sharding_strategy",
+                ) from exc
+        raise PretrainingArchContractError(
+            f"sharding_strategy inválido: {self.sharding_strategy!r}.",
+            reason="invalid_sharding_strategy",
+        )
+
+    def _resolve_pipeline_schedule(self) -> PipelineSchedule:
+        if isinstance(self.pipeline_schedule, PipelineSchedule):
+            return self.pipeline_schedule
+        if isinstance(self.pipeline_schedule, str):
+            try:
+                return PipelineSchedule(self.pipeline_schedule.strip().lower())
+            except ValueError as exc:
+                raise PretrainingArchContractError(
+                    f"pipeline_schedule inválido: {self.pipeline_schedule!r}.",
+                    reason="invalid_pipeline_schedule",
+                ) from exc
+        raise PretrainingArchContractError(
+            f"pipeline_schedule inválido: {self.pipeline_schedule!r}.",
+            reason="invalid_pipeline_schedule",
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a especificação de treinamento distribuído em formato canônico JCS."""
+        world_size = _require_positive_int(self.world_size, "world_size")
+        dp_degree = _require_positive_int(self.dp_degree, "dp_degree")
+        tp_degree = _require_positive_int(self.tp_degree, "tp_degree")
+        pp_degree = _require_positive_int(self.pp_degree, "pp_degree")
+        sharding = self._resolve_sharding_strategy()
+        schedule = self._resolve_pipeline_schedule()
+        num_microbatches = _require_positive_int(self.num_microbatches, "num_microbatches")
+        grad_accum = _require_positive_int(
+            self.gradient_accumulation_steps, "gradient_accumulation_steps"
+        )
+        vram_gb = _require_finite_float(
+            self.vram_per_gpu_gb, "vram_per_gpu_gb", strictly_positive=True
+        )
+        max_bubble = _require_finite_float(
+            self.max_pipeline_bubble_ratio, "max_pipeline_bubble_ratio", strictly_positive=True
+        )
+        if max_bubble >= 1.0:
+            raise PretrainingArchContractError(
+                f"max_pipeline_bubble_ratio deve ser < 1.0: {self.max_pipeline_bubble_ratio!r}.",
+                reason="invalid_max_pipeline_bubble_ratio",
+            )
+        n_heads = (
+            None if self.n_heads is None else _require_positive_int(self.n_heads, "n_heads")
+        )
+        n_kv_heads = (
+            None
+            if self.n_kv_heads is None
+            else _require_positive_int(self.n_kv_heads, "n_kv_heads")
+        )
+        if isinstance(self.base_seed, bool) or not isinstance(self.base_seed, int) or self.base_seed < 0:
+            raise PretrainingArchContractError(
+                f"Campo 'base_seed' deve ser inteiro não negativo: {self.base_seed!r}.",
+                reason="invalid_base_seed",
+            )
+        rank_seed_stride = _require_positive_int(self.rank_seed_stride, "rank_seed_stride")
+        deterministic = _require_bool(
+            self.deterministic_rank_seeding, "deterministic_rank_seeding"
+        )
+        return {
+            "base_seed": int(self.base_seed),
+            "deterministic_rank_seeding": deterministic,
+            "dp_degree": dp_degree,
+            "gradient_accumulation_steps": grad_accum,
+            "max_pipeline_bubble_ratio": round(max_bubble, 9),
+            "n_heads": n_heads,
+            "n_kv_heads": n_kv_heads,
+            "num_microbatches": num_microbatches,
+            "pipeline_schedule": schedule.value,
+            "pp_degree": pp_degree,
+            "rank_seed_stride": rank_seed_stride,
+            "sharding_strategy": sharding.value,
+            "tp_degree": tp_degree,
+            "vram_per_gpu_gb": round(vram_gb, 9),
+            "world_size": world_size,
+        }
+
+    def canonical_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) da especificação distribuída."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
+
+
+@dataclass(frozen=True)
 class PretrainingArchitectureOptimizerContract:
     """Contrato agregador imutável de arquitetura, μP, otimização e precisão numérica."""
 
@@ -838,6 +987,7 @@ class PretrainingArchitectureOptimizerContract:
     optimizer_partition: OptimizerPartitionSpec
     numeric_precision: NumericPrecisionSpec
     schema_version: str = PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION
+    distributed_training: DistributedTrainingSpec | None = None
 
     def validate(
         self,
@@ -855,13 +1005,16 @@ class PretrainingArchitectureOptimizerContract:
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o contrato completo em dicionário canônico determinístico."""
         validate_arch_optimizer_contract(self)
-        return {
+        canonical: dict[str, Any] = {
             "architecture": self.architecture.to_canonical_dict(),
             "mup_coordinate_check": self.mup_coordinate_check.to_canonical_dict(),
             "numeric_precision": self.numeric_precision.to_canonical_dict(),
             "optimizer_partition": self.optimizer_partition.to_canonical_dict(),
             "schema_version": self.schema_version,
         }
+        if self.distributed_training is not None:
+            canonical["distributed_training"] = self.distributed_training.to_canonical_dict()
+        return canonical
 
     def contract_digest(self) -> str:
         """Calcula o digest SHA-256 canônico JCS (RFC 8785) do contrato validado."""
@@ -1071,6 +1224,41 @@ def _validate_numeric_precision(precision: NumericPrecisionSpec) -> None:
         )
 
 
+def compute_pipeline_bubble_ratio(pp_degree: int, num_microbatches: int) -> float:
+    """Calcula a razão analítica de pipeline bubble `(pp - 1) / (m + pp - 1)`."""
+    raise NotImplementedError("compute_pipeline_bubble_ratio será implementado no Commit 2.")
+
+
+def estimate_distributed_vram_gb(
+    total_params: int,
+    dist: DistributedTrainingSpec,
+    *,
+    compute_dtype: str = "BF16",
+) -> float:
+    """Estima o orçamento analítico de VRAM por GPU (GiB) segundo a estratégia de sharding."""
+    raise NotImplementedError("estimate_distributed_vram_gb será implementado no Commit 2.")
+
+
+def derive_rank_seed(
+    base_seed: int,
+    rank: int,
+    *,
+    world_size: int = 1,
+    stride: int = DEFAULT_RANK_SEED_STRIDE,
+) -> int:
+    """Deriva semente determinística e única por `rank` dentro de `world_size`."""
+    raise NotImplementedError("derive_rank_seed será implementado no Commit 2.")
+
+
+def _validate_distributed_training(
+    arch: ArchitectureSpec,
+    precision: NumericPrecisionSpec,
+    dist: DistributedTrainingSpec,
+) -> None:
+    """Valida em modo fail-closed a especificação de treinamento distribuído."""
+    dist.to_canonical_dict()
+
+
 def validate_arch_optimizer_contract(
     contract: PretrainingArchitectureOptimizerContract,
     *,
@@ -1108,6 +1296,13 @@ def validate_arch_optimizer_contract(
             "numeric_precision deve ser uma instância válida de NumericPrecisionSpec.",
             reason="invalid_numeric_precision_spec",
         )
+    if contract.distributed_training is not None and not isinstance(
+        contract.distributed_training, DistributedTrainingSpec
+    ):
+        raise PretrainingArchContractError(
+            "distributed_training deve ser uma instância válida de DistributedTrainingSpec.",
+            reason=REASON_DIST_INVALID_SPEC,
+        )
 
     _validate_scale_tier_and_architecture(
         contract.architecture,
@@ -1116,6 +1311,12 @@ def validate_arch_optimizer_contract(
     )
     _validate_optimizer_partition(contract.optimizer_partition)
     _validate_numeric_precision(contract.numeric_precision)
+    if contract.distributed_training is not None:
+        _validate_distributed_training(
+            contract.architecture,
+            contract.numeric_precision,
+            contract.distributed_training,
+        )
 
     if require_measured_mup_evidence:
         mup = contract.mup_coordinate_check
@@ -1161,6 +1362,8 @@ __all__ = [
     "ALLOWED_PARAMETERIZATION_MODES",
     "DEBUG_MUP_MAX_PARAMS",
     "DEBUG_MUP_MIN_PARAMS",
+    "DEFAULT_MAX_PIPELINE_BUBBLE_RATIO",
+    "DEFAULT_RANK_SEED_STRIDE",
     "DISGUISED_PURE_EXPRESSIVITY_MARKERS",
     "FORBIDDEN_MUON_GROUP_TOKENS",
     "FRONTIER_MOE_MIN_PARAMS",
@@ -1178,6 +1381,17 @@ __all__ = [
     "REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS",
     "REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS",
     "REASON_ARCH_G1_OUT_OF_CLASS_REJECTED",
+    "REASON_DIST_INVALID_GQA_RATIO",
+    "REASON_DIST_INVALID_SPEC",
+    "REASON_DIST_NON_DETERMINISTIC_RANK_SEED",
+    "REASON_DIST_PIPELINE_BUBBLE_EXCEEDED",
+    "REASON_DIST_PIPELINE_SCHEDULE_WITHOUT_PP",
+    "REASON_DIST_PP_REQUIRES_SCHEDULE",
+    "REASON_DIST_TOPOLOGY_MISMATCH",
+    "REASON_DIST_TP_HEADS_NOT_DIVISIBLE",
+    "REASON_DIST_TP_KV_HEADS_NOT_DIVISIBLE",
+    "REASON_DIST_TP_MISSING_HEADS",
+    "REASON_DIST_VRAM_BUDGET_EXCEEDED",
     "REQUIRED_LOCAL_FIRST_ATTENTION",
     "REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M",
     "REQUIRED_LR_SCHEDULE",
@@ -1186,15 +1400,21 @@ __all__ = [
     "ArchExpressivityDeclaration",
     "ArchitectureSpec",
     "CoordinateCheckEvidence",
+    "DistributedTrainingSpec",
     "ExpressivityClass",
     "MuPCoordinateCheckSpec",
     "NumericPrecisionSpec",
     "OptimizerPartitionSpec",
+    "PipelineSchedule",
     "PretrainingArchContract",
     "PretrainingArchContractError",
     "PretrainingArchitectureOptimizerContract",
     "ScaleTier",
+    "ShardingStrategy",
     "compute_arch_g1_digest",
+    "compute_pipeline_bubble_ratio",
+    "derive_rank_seed",
+    "estimate_distributed_vram_gb",
     "family_declares_external_state",
     "parse_expressivity_class",
     "validate_arch_optimizer_contract",
