@@ -1,18 +1,22 @@
-"""Construtor da bateria v2 para GPU no Ocioso (fecha AUD-02, AUD-04 e AUD-05; preserva v1).
+"""Construtor canônico da bateria v2 para GPU no Ocioso (fonte única em ops/gpu/).
 
-Diferencas em relacao a v1 (ops/gpu/build_ocioso_agi_battery.py):
+Consolida em uma única fonte sob ops/gpu/:
   - AUD-02: embute literalmente ops/gpu/copresence_oracle.py + eval/fixtures/actiongate_l2_copresence_v1.json
-            (zero logica duplicada; SHA-256 de ambos registrado no output).
+            (zero lógica duplicada; SHA-256 de ambos registrado no output).
   - AUD-04: distingue explicitamente top_label_brier de multiclass_brier (one-hot completo).
   - AUD-05: emite per_seed_records[] com config, metrics e seed_sha256 individual por seed.
-  - AUD-01/03/06/07: registra explicitamente todas as limitacoes no proprio JSON de saida.
+  - AUD-01/03/06/07: registra explicitamente todas as limitações no próprio JSON de saída.
+  - Roofline: caracteriza GEMM vs GEMV, largura de banda D2D com warmup e VRAM segura,
+              intensidade operacional (FLOPs/byte), ridge_point_flops_per_byte e classificação Roofline.
 """
+
 from __future__ import annotations
 
 import argparse
 import base64
 import hashlib
 import json
+import math
 import subprocess
 import sys
 import zlib
@@ -24,6 +28,159 @@ ORACLE_PATH = REPO_ROOT / "ops" / "gpu" / "copresence_oracle.py"
 FIXTURES_PATH = REPO_ROOT / "eval" / "fixtures" / "actiongate_l2_copresence_v1.json"
 MAX_OCIOSO_CMD_LEN = 8000
 DEFAULT_IMAGE = "pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime"
+
+ROOFLINE_SCHEMA_VERSION = "arkhe-gpu-roofline/v1"
+ROOFLINE_STATUSES = frozenset({"measured", "skipped"})
+ROOFLINE_CLASSIFICATIONS = frozenset({"compute_bound", "memory_bound"})
+ROOFLINE_MAX_VRAM_FRACTION = 0.5
+ROOFLINE_D2D_WARMUP_ITERS = 3
+ROOFLINE_D2D_MEASURE_ITERS = 10
+ROOFLINE_D2D_CANDIDATE_SIZES_GIB = (1, 4, 8)
+ROOFLINE_REQUIRED_KERNELS = ("gemm", "gemv")
+ROOFLINE_KERNEL_REQUIRED_KEYS = frozenset(
+    {
+        "shape",
+        "dtype",
+        "flops",
+        "bytes",
+        "operational_intensity_flops_per_byte",
+        "achieved_tflops",
+        "achieved_bandwidth_gbps",
+        "attainable_tflops",
+        "classification",
+    }
+)
+
+
+def classify_roofline(
+    operational_intensity_flops_per_byte: float, ridge_point_flops_per_byte: float
+) -> str:
+    """Classifica um kernel como compute_bound ou memory_bound segundo o modelo Roofline."""
+    if not (
+        math.isfinite(operational_intensity_flops_per_byte)
+        and operational_intensity_flops_per_byte > 0.0
+    ):
+        raise ValueError(
+            f"intensidade operacional invalida: {operational_intensity_flops_per_byte!r}"
+        )
+    if not (math.isfinite(ridge_point_flops_per_byte) and ridge_point_flops_per_byte > 0.0):
+        raise ValueError(f"ridge_point_flops_per_byte invalido: {ridge_point_flops_per_byte!r}")
+    return (
+        "compute_bound"
+        if operational_intensity_flops_per_byte >= ridge_point_flops_per_byte
+        else "memory_bound"
+    )
+
+
+def _require_positive_finite(name: str, value: Any) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0.0
+    ):
+        raise ValueError(f"campo roofline {name!r} deve ser numero finito > 0, recebido: {value!r}")
+    return float(value)
+
+
+def validate_roofline_payload(roofline: dict[str, Any]) -> None:
+    """Valida em modo fail-closed o bloco roofline emitido por arkhe-ocioso-agi-battery/v2."""
+    if not isinstance(roofline, dict):
+        raise ValueError("bloco roofline ausente ou invalido")
+    if roofline.get("schema_version") != ROOFLINE_SCHEMA_VERSION:
+        raise ValueError(
+            f"roofline.schema_version divergente: esperado={ROOFLINE_SCHEMA_VERSION!r}, "
+            f"obtido={roofline.get('schema_version')!r}"
+        )
+    status = roofline.get("status")
+    if status not in ROOFLINE_STATUSES:
+        raise ValueError(f"roofline.status invalido: {status!r}")
+
+    if status == "skipped":
+        reason = roofline.get("skip_reason")
+        if not isinstance(reason, str) or not reason:
+            raise ValueError("roofline.skip_reason obrigatorio quando status='skipped'")
+        if roofline.get("ridge_point_flops_per_byte") is not None:
+            raise ValueError(
+                "roofline.ridge_point_flops_per_byte deve ser None quando status='skipped'"
+            )
+        return
+
+    vram_safety = roofline.get("vram_safety")
+    if not isinstance(vram_safety, dict):
+        raise ValueError("roofline.vram_safety obrigatorio quando status='measured'")
+    warmup_iters = vram_safety.get("warmup_iters")
+    measure_iters = vram_safety.get("measure_iters")
+    if not isinstance(warmup_iters, int) or isinstance(warmup_iters, bool) or warmup_iters < 1:
+        raise ValueError(
+            f"roofline.vram_safety.warmup_iters deve ser inteiro >= 1: {warmup_iters!r}"
+        )
+    if not isinstance(measure_iters, int) or isinstance(measure_iters, bool) or measure_iters < 1:
+        raise ValueError(
+            f"roofline.vram_safety.measure_iters deve ser inteiro >= 1: {measure_iters!r}"
+        )
+    free_before = vram_safety.get("free_bytes_before")
+    total_bytes = vram_safety.get("total_bytes")
+    if not isinstance(free_before, int) or isinstance(free_before, bool) or free_before <= 0:
+        raise ValueError(f"roofline.vram_safety.free_bytes_before invalido: {free_before!r}")
+    if (
+        not isinstance(total_bytes, int)
+        or isinstance(total_bytes, bool)
+        or total_bytes < free_before
+    ):
+        raise ValueError(f"roofline.vram_safety.total_bytes invalido: {total_bytes!r}")
+
+    d2d = roofline.get("d2d_bandwidth_gbps")
+    if not isinstance(d2d, dict) or not d2d:
+        raise ValueError("roofline.d2d_bandwidth_gbps deve conter ao menos uma medicao")
+    for label, gbps in d2d.items():
+        _require_positive_finite(f"d2d_bandwidth_gbps[{label!r}]", gbps)
+
+    peak_bw = _require_positive_finite("peak_bandwidth_gbps", roofline.get("peak_bandwidth_gbps"))
+    peak_compute = _require_positive_finite(
+        "peak_compute_tflops", roofline.get("peak_compute_tflops")
+    )
+    ridge_point = _require_positive_finite(
+        "ridge_point_flops_per_byte", roofline.get("ridge_point_flops_per_byte")
+    )
+
+    expected_ridge = (peak_compute * 1e3) / peak_bw
+    if abs(ridge_point - expected_ridge) > max(0.05, expected_ridge * 0.02):
+        raise ValueError(
+            f"roofline.ridge_point_flops_per_byte inconsistente: obtido={ridge_point}, esperado~={expected_ridge:.4f}"
+        )
+
+    kernels = roofline.get("kernels")
+    if not isinstance(kernels, dict):
+        raise ValueError("roofline.kernels obrigatorio quando status='measured'")
+    for kernel_name in ROOFLINE_REQUIRED_KERNELS:
+        entry = kernels.get(kernel_name)
+        if not isinstance(entry, dict):
+            raise ValueError(f"roofline.kernels.{kernel_name} ausente")
+        missing = ROOFLINE_KERNEL_REQUIRED_KEYS - set(entry.keys())
+        if missing:
+            raise ValueError(
+                f"roofline.kernels.{kernel_name} sem chaves obrigatorias: {sorted(missing)}"
+            )
+        oi = _require_positive_finite(
+            f"kernels.{kernel_name}.operational_intensity_flops_per_byte",
+            entry["operational_intensity_flops_per_byte"],
+        )
+        _require_positive_finite(f"kernels.{kernel_name}.flops", entry["flops"])
+        _require_positive_finite(f"kernels.{kernel_name}.bytes", entry["bytes"])
+        _require_positive_finite(f"kernels.{kernel_name}.achieved_tflops", entry["achieved_tflops"])
+        _require_positive_finite(
+            f"kernels.{kernel_name}.achieved_bandwidth_gbps", entry["achieved_bandwidth_gbps"]
+        )
+        _require_positive_finite(
+            f"kernels.{kernel_name}.attainable_tflops", entry["attainable_tflops"]
+        )
+        expected_cls = classify_roofline(oi, ridge_point)
+        if entry["classification"] != expected_cls:
+            raise ValueError(
+                f"roofline.kernels.{kernel_name}.classification divergente: "
+                f"obtido={entry['classification']!r}, esperado={expected_cls!r}"
+            )
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -127,6 +284,16 @@ result = {{
     "hcadg_copresence_t01_t10": {{"passed": passed, "total": len(bundle["fixtures"]), "fp": fp, "fn": fn}},
     "torch_available": False,
     "cuda_available": False,
+    "roofline": {{
+        "schema_version": "{ROOFLINE_SCHEMA_VERSION}",
+        "status": "skipped",
+        "skip_reason": "torch_not_installed",
+        "ridge_point_flops_per_byte": None,
+        "peak_compute_tflops": None,
+        "peak_bandwidth_gbps": None,
+        "d2d_bandwidth_gbps": {{}},
+        "kernels": {{}},
+    }},
 }}
 
 try:
@@ -287,8 +454,14 @@ def build_command() -> str:
 
 def run_local(output_dir: Path | None = None) -> dict[str, Any]:
     src = render_v2_source()
-    proc = subprocess.run([sys.executable, "-c", src], capture_output=True, text=True, timeout=180, check=True)
-    raw = proc.stdout.split("ARKHE_BATTERY_V2_JSON_BEGIN", 1)[1].split("ARKHE_BATTERY_V2_JSON_END", 1)[0].strip()
+    proc = subprocess.run(
+        [sys.executable, "-c", src], capture_output=True, text=True, timeout=180, check=True
+    )
+    raw = (
+        proc.stdout.split("ARKHE_BATTERY_V2_JSON_BEGIN", 1)[1]
+        .split("ARKHE_BATTERY_V2_JSON_END", 1)[0]
+        .strip()
+    )
     data = parse_strict_json(raw)
     expected_sha = data.pop("payload_sha256")
     canon = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -296,14 +469,20 @@ def run_local(output_dir: Path | None = None) -> dict[str, Any]:
     if actual_sha != expected_sha:
         raise ValueError(f"payload_sha256 divergente: esperado={expected_sha}, obtido={actual_sha}")
     data["payload_sha256"] = expected_sha
+    validate_roofline_payload(data.get("roofline"))
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "metrics-v2.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        (output_dir / "metrics-v2.json").write_text(
+            json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
         if "multiseed_eval" in data:
-            jsonl = "\n".join(
-                json.dumps(r, sort_keys=True, allow_nan=False)
-                for r in data["multiseed_eval"]["per_seed_records"]
-            ) + "\n"
+            jsonl = (
+                "\n".join(
+                    json.dumps(r, sort_keys=True, allow_nan=False)
+                    for r in data["multiseed_eval"]["per_seed_records"]
+                )
+                + "\n"
+            )
             (output_dir / "per_seed.jsonl").write_text(jsonl, encoding="utf-8")
     return data
 
