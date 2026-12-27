@@ -2,6 +2,7 @@ import { execFile, type ExecFileException } from "node:child_process";
 import { access, constants, lstat, realpath } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
+import { buildSidecarOfflineEnv, parseStrictJsonF01 } from "../utils/strict-json.js";
 import { loadVerifier } from "../utils/wasm.js";
 
 const MAX_ASSET_BASE64_LEN = 16 * 1024 * 1024;
@@ -86,12 +87,21 @@ async function validateSidecarBinaryPath(rawPath: string): Promise<string> {
   return canonicalPath;
 }
 
+function parseStrictJsonObject(rawText: string, contextLabel: string): Record<string, unknown> {
+  const parsed = parseStrictJsonF01(rawText, contextLabel);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Expected JSON object in ${contextLabel}`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
 function parseSidecarVerdict(stdout: string): SidecarVerdict {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(stdout);
-  } catch {
-    throw new Error("C2PA sidecar returned malformed JSON");
+    parsed = parseStrictJsonF01(stdout, "c2pa_sidecar_verdict");
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "malformed JSON";
+    throw new Error(`C2PA sidecar returned malformed JSON: ${detail}`);
   }
   return SidecarVerdictSchema.parse(parsed);
 }
@@ -100,12 +110,7 @@ async function invokeC2paSidecar(
   sidecarPath: string,
   payload: Record<string, unknown>,
 ): Promise<SidecarVerdict> {
-  const env: Record<string, string | undefined> = {
-    PATH: process.env.PATH,
-    HTTP_PROXY: "http://127.0.0.1:1",
-    HTTPS_PROXY: "http://127.0.0.1:1",
-    NO_PROXY: "*",
-  };
+  const env = buildSidecarOfflineEnv(process.env.PATH);
 
   return await new Promise<SidecarVerdict>((resolvePromise, rejectPromise) => {
     const child = execFile(
@@ -171,7 +176,10 @@ export async function verifyC2paSignature(input: unknown) {
       throw new Error("Both envelopeJson and trustRootsJson are required for local-only Ed25519 verification");
     }
     const wasm = await loadVerifier();
-    localResult = JSON.parse(wasm.verify_c2pa_claim_signature(args.envelopeJson, args.trustRootsJson));
+    localResult = parseStrictJsonObject(
+      wasm.verify_c2pa_claim_signature(args.envelopeJson, args.trustRootsJson),
+      "wasm.verify_c2pa_claim_signature",
+    );
   }
 
   if (!hasStandard) {
@@ -229,7 +237,10 @@ export async function verifyC2paStandardSignature(input: unknown) {
     throw new Error("Both envelopeJson and trustRootsJson are required for standard C2PA signature verification");
   }
   const wasm = await loadVerifier();
-  const result = JSON.parse(wasm.verify_c2pa_standard_signature(args.envelopeJson, args.trustRootsJson));
+  const result = parseStrictJsonObject(
+    wasm.verify_c2pa_standard_signature(args.envelopeJson, args.trustRootsJson),
+    "wasm.verify_c2pa_standard_signature",
+  );
   return {
     ...result,
     authority: false,
