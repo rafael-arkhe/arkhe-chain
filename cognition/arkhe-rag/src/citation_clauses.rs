@@ -3,39 +3,35 @@
 //! (AKG-CITE-0001 / AKG-CITE-0002).
 
 use std::collections::{HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 use super::{
     classify_word_entity, has_antonym_inversion_sets, tokenize, Entity, EntityKind, Evidence,
     Token, CAPITALIZED_STOPWORDS, NEGATION_TOKENS, STOPWORDS_LOWER,
 };
 
-fn fold_latin_diacritics_lower(lower: &str) -> String {
+/// Normaliza token em minúsculas via NFKD -> remoção de marcas combinantes ->
+/// NFKC -> folding UTS #39 de homóglifos confusáveis, substituindo o folding
+/// parcial anterior restrito a acentos latinos básicos.
+fn fold_unicode_token_lower(lower: &str) -> String {
     if lower.is_ascii() {
         return lower.to_string();
     }
     let mut out = String::with_capacity(lower.len());
-    for ch in lower.chars() {
-        if ('\u{0300}'..='\u{036f}').contains(&ch) {
-            continue;
+    for ch in lower
+        .nfkd()
+        .filter(|&c| !crate::is_combining_mark(c))
+        .nfkc()
+    {
+        for lc in crate::fold_confusable_char(ch).to_lowercase() {
+            out.push(lc);
         }
-        let folded = match ch {
-            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            'ñ' => 'n',
-            'ý' | 'ÿ' => 'y',
-            other => other,
-        };
-        out.push(folded);
     }
     out
 }
 
 pub(super) fn fold_latin_diacritics(input: &str) -> String {
-    fold_latin_diacritics_lower(&input.to_lowercase())
+    fold_unicode_token_lower(&input.to_lowercase())
 }
 
 const CLAUSE_BREAK_CONJUNCTIONS: &[&str] = &[
@@ -173,7 +169,7 @@ impl AnalyzedText {
                         entities.push(entity);
                     }
                     let lower = w.to_lowercase();
-                    let folded = fold_latin_diacritics_lower(&lower);
+                    let folded = fold_unicode_token_lower(&lower);
                     if !STOPWORDS_LOWER.contains(&lower.as_str()) {
                         keywords.insert(lower);
                     }
@@ -191,7 +187,7 @@ impl AnalyzedText {
                                 entities.push(entity);
                             }
                             let suffix_lower = suffix.to_lowercase();
-                            let suffix_folded = fold_latin_diacritics_lower(&suffix_lower);
+                            let suffix_folded = fold_unicode_token_lower(&suffix_lower);
                             if !STOPWORDS_LOWER.contains(&suffix_lower.as_str()) {
                                 keywords.insert(suffix_lower);
                             }

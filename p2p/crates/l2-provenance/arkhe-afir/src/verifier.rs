@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// Política de proteção contra replay para verificação de recibos AFiR.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayPolicy {
     /// Número máximo de nonces ativos mantidos por `session_id`.
     pub max_nonces_per_session: usize,
@@ -22,6 +23,7 @@ pub type AfirReplayPolicy = ReplayPolicy;
 
 /// Instantâneo serializável do estado do guarda de replay AFiR para sincronização em cluster.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AfirReplaySnapshot {
     pub sessions: HashMap<String, Vec<[u8; 16]>>,
 }
@@ -712,5 +714,50 @@ mod tests {
             ),
             Err(VerificationError::InvalidReplayPolicy)
         ));
+    }
+
+    #[test]
+    fn afir_replay_policy_and_snapshot_reject_unknown_fields() {
+        // 1. ReplayPolicy rejeita campo desconhecido
+        let mut policy_val =
+            serde_json::to_value(ReplayPolicy::default()).expect("serializar ReplayPolicy");
+        policy_val
+            .as_object_mut()
+            .expect("objeto ReplayPolicy")
+            .insert("unexpected_policy_field".into(), serde_json::json!(true));
+        let policy_err = serde_json::from_value::<ReplayPolicy>(policy_val)
+            .expect_err("ReplayPolicy deve rejeitar campo desconhecido");
+        assert!(policy_err.to_string().contains("unknown field"));
+
+        // 2. AfirReplaySnapshot rejeita campo desconhecido
+        let mut snapshot_val = serde_json::to_value(AfirReplaySnapshot::default())
+            .expect("serializar AfirReplaySnapshot");
+        snapshot_val
+            .as_object_mut()
+            .expect("objeto AfirReplaySnapshot")
+            .insert("unexpected_snapshot_field".into(), serde_json::json!(123));
+        let snapshot_err = serde_json::from_value::<AfirReplaySnapshot>(snapshot_val)
+            .expect_err("AfirReplaySnapshot deve rejeitar campo desconhecido");
+        assert!(snapshot_err.to_string().contains("unknown field"));
+
+        // 3. afir_retrieval::Receipt rejeita campo desconhecido
+        let retrieval_receipt = crate::afir_retrieval::Receipt {
+            policy_id: [0x11; 16],
+            source_fp: [0x22; 32],
+            request_hash: [0x33; 32],
+            response_hash: [0x44; 32],
+            http_status: 200,
+            session_nonce: [0x55; 16],
+            timestamp: TEST_TIMESTAMP,
+        };
+        let mut receipt_val =
+            serde_json::to_value(retrieval_receipt).expect("serializar afir_retrieval::Receipt");
+        receipt_val
+            .as_object_mut()
+            .expect("objeto afir_retrieval::Receipt")
+            .insert("unexpected_receipt_field".into(), serde_json::json!("x"));
+        let receipt_err = serde_json::from_value::<crate::afir_retrieval::Receipt>(receipt_val)
+            .expect_err("afir_retrieval::Receipt deve rejeitar campo desconhecido");
+        assert!(receipt_err.to_string().contains("unknown field"));
     }
 }

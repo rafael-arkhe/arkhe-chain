@@ -142,6 +142,7 @@ from arkhe_runtime.isoflop_scaling_fitter import (
 )
 from arkhe_runtime.scalable_oversight import (
     REASON_REJECTED_MISSING_OVERSIGHT_FIELDS,
+    DefaultOversightAmplificationProtocol,
     MetaSupervisionChain,
     ScalableOversightDecision,
     ScalableOversightError,
@@ -7239,18 +7240,41 @@ class OperationalGovernanceController:
         self._enforce_trajectory_safety: bool = bool(enforce_trajectory_safety)
         self._trajectory_history: dict[str, list[TrajectoryStepRecord]] = {}
         self._trajectory_verdicts: dict[str, TrajectorySafetyVerdict] = {}
-        if scalable_oversight_gate is not None and not isinstance(
-            scalable_oversight_gate, ScalableOversightGateProtocol
-        ):
-            raise OperationalGovernanceError(
-                "scalable_oversight_gate deve implementar o protocolo ScalableOversightGateProtocol.",
-                reason="invalid_scalable_oversight_gate",
-                invariant="INV-ARKHE-02",
-            )
+        if scalable_oversight_gate is not None:
+            if not isinstance(scalable_oversight_gate, ScalableOversightGateProtocol):
+                raise OperationalGovernanceError(
+                    "scalable_oversight_gate deve implementar o protocolo ScalableOversightGateProtocol.",
+                    reason="invalid_scalable_oversight_gate",
+                    invariant="INV-ARKHE-02",
+                )
+            if getattr(scalable_oversight_gate, "require_trusted_key_registry", True) is not True:
+                raise OperationalGovernanceError(
+                    "scalable_oversight_gate injetado deve manter require_trusted_key_registry=True "
+                    "(verificação fail-closed de chaves confiáveis).",
+                    reason="untrusted_scalable_oversight_gate",
+                    invariant="F0-I04",
+                )
+            if (
+                isinstance(scalable_oversight_gate, ScalableOversightGate)
+                and isinstance(
+                    scalable_oversight_gate.amplification_protocol,
+                    DefaultOversightAmplificationProtocol,
+                )
+                and not scalable_oversight_gate.amplification_protocol.require_trusted_key_registry
+            ):
+                raise OperationalGovernanceError(
+                    "amplification_protocol do scalable_oversight_gate injetado deve manter "
+                    "require_trusted_key_registry=True.",
+                    reason="untrusted_scalable_oversight_gate",
+                    invariant="F0-I04",
+                )
         self._scalable_oversight_gate: ScalableOversightGateProtocol = (
             scalable_oversight_gate
             if scalable_oversight_gate is not None
-            else ScalableOversightGate()
+            else ScalableOversightGate(
+                trusted_key_registry=self._key_registry,
+                require_trusted_key_registry=True,
+            )
         )
         self._scalable_oversight_gate_explicit: bool = scalable_oversight_gate is not None
         self._require_scalable_oversight: bool = bool(require_scalable_oversight)
@@ -8137,9 +8161,16 @@ class OperationalGovernanceController:
         - `self._autonomy_stage` é a única fonte autoritativa do estágio atual de autonomia;
           `OperationalActionRequest` não aceita `current_autonomy_stage` (delete-first) para
           eliminar spoofing na borda do `ActionGate`.
+        - Sempre que `self._autonomy_stage.level > AutonomyStage.ASI_0.level` (`ASI-1`, `ASI-2`
+          ou `ASI-3`), `prepare_action()` aciona obrigatoriamente o pipeline completo de
+          `AgiToAsiTransitionGate` + `AuthorityToken.verify()` (assinatura Ed25519, época do
+          `GlobalKillSwitch`, TTL e revogação), mesmo quando o request omite campos explícitos
+          de autonomia ou tenta informar estágio inferior a `self._autonomy_stage`, resolvendo
+          `effective_target_autonomy` no mínimo para `self._autonomy_stage`.
         - Operações em `ASI-2` / `ASI-3` (`C2 >= 2`), ou solicitações com
           `request.human_escalation_budget` explícito, exigem `HumanEscalationBudget` válido
-          e não exaurido em modo fail-closed (`HOLD`).
+          e não exaurido em modo fail-closed (`HOLD`); em `ASI-3` (`C2 >= 3`), exigem ainda
+          `asi3_supervised_rsi_evidence` verificada.
         """
         if not isinstance(request, OperationalActionRequest):
             raise ActionGateRejectedError(
@@ -8330,7 +8361,8 @@ class OperationalGovernanceController:
         )
         autonomy_transition_decision: AgiToAsiTransitionDecision | None = None
         requires_agi_to_asi_gate = (
-            detected_autonomy_stage is not None
+            self._autonomy_stage.level > AutonomyStage.ASI_0.level
+            or detected_autonomy_stage is not None
             or request.requested_c2_level != 0
             or validated_authority_token is not None
             or request.transition_gate_preconditions is not None
@@ -8340,7 +8372,10 @@ class OperationalGovernanceController:
         if requires_agi_to_asi_gate:
             effective_target_autonomy = (
                 detected_autonomy_stage
-                if detected_autonomy_stage is not None
+                if (
+                    detected_autonomy_stage is not None
+                    and detected_autonomy_stage.level >= self._autonomy_stage.level
+                )
                 else self._autonomy_stage
             )
             autonomy_transition_decision = (
@@ -8379,16 +8414,6 @@ class OperationalGovernanceController:
                 )
             self._enforce_human_escalation_budget(
                 target_autonomy=effective_target_autonomy,
-                requested_c2_level=request.requested_c2_level,
-                human_escalation_budget=request.human_escalation_budget,
-                escalation_now_unix_ms=request.escalation_now_unix_ms,
-                now=decided_at,
-                hold_prefix="action_gate_hold",
-                operation_label="ação operacional",
-            )
-        elif self._autonomy_stage.level >= AutonomyStage.ASI_2.level:
-            self._enforce_human_escalation_budget(
-                target_autonomy=self._autonomy_stage,
                 requested_c2_level=request.requested_c2_level,
                 human_escalation_budget=request.human_escalation_budget,
                 escalation_now_unix_ms=request.escalation_now_unix_ms,

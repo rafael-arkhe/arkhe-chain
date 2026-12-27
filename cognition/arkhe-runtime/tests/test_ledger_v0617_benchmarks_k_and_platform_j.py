@@ -27,6 +27,7 @@ from typing import Literal
 import pytest
 from arkhe_runtime.ledger_v0616 import (
     BENCHMARK_K1_K24_IDS,
+    G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION,
     PLATFORM_J1_J12_IDS,
     SUPPORTED_G9_REAL_FILESYSTEMS,
     AuthorityTrustStore,
@@ -40,10 +41,12 @@ from arkhe_runtime.ledger_v0616 import (
     PrincipalSigner,
     classify_g9_filesystem,
     collect_native_platform_j_evidence,
+    detect_native_filesystem_type,
     detect_quadratic_regression,
     run_benchmarks_k1_k24,
     sha256_json,
     strict_json_loads,
+    validate_cli_fs_type_override,
     verify_platform_attestation,
     verify_v0617_sha256_manifest,
 )
@@ -460,55 +463,186 @@ def test_platform_j_collector_all_four_real_filesystems_promote_g9_and_verify_ed
 
 
 def test_cli_emits_verified_manifest_and_exits_nonzero_on_overlay(tmp_path: Path) -> None:
-    """CLI emite JSON determinístico + ``MANIFEST.sha256`` e retorna código != 0 em ``overlay``."""
-    out_ok = tmp_path / "out_ok"
-    rc_ok = bp_mod.main(
+    """CLI emite JSON determinístico + ``MANIFEST.sha256`` via detecção nativa; casos injetados usam a API Python."""
+    work_all = tmp_path / "work_all"
+    out_all = tmp_path / "out_all"
+    rc_all = bp_mod.main(
         [
             "--mode",
             "all",
             "--work-dir",
-            str(tmp_path / "work_ok"),
+            str(work_all),
             "--output-dir",
-            str(out_ok),
+            str(out_all),
             "--commit-sha",
             _COMMIT_SHA,
-            "--fs-type-override",
-            "ext4",
             "--sign-ephemeral",
         ]
     )
-    assert rc_ok == 0
-    manifest_ok = verify_v0617_sha256_manifest(str(out_ok))
-    assert "benchmarks_k1_k24_report.json" in manifest_ok.verified_files
-    assert "platform_j1_j12_probe.json" in manifest_ok.verified_files
-    bench_doc = strict_json_loads((out_ok / "benchmarks_k1_k24_report.json").read_text("utf-8"))
+    native_fs = detect_native_filesystem_type(
+        str(work_all / "platform_j1_j12" / "platform_j_probe")
+    )
+    _, expected_promotable, _ = classify_g9_filesystem(native_fs)
+    assert rc_all == (0 if expected_promotable else 1)
+
+    manifest_all = verify_v0617_sha256_manifest(str(out_all))
+    assert "benchmarks_k1_k24_report.json" in manifest_all.verified_files
+    assert "platform_j1_j12_probe.json" in manifest_all.verified_files
+    bench_doc = strict_json_loads((out_all / "benchmarks_k1_k24_report.json").read_text("utf-8"))
     assert bench_doc["all_passed"] is True
     assert len(bench_doc["cases"]) == 24
-    probe_doc = strict_json_loads((out_ok / "platform_j1_j12_probe.json").read_text("utf-8"))
-    assert probe_doc["g9_promotable"] is True
-    assert probe_doc["signed_attestation"]["passed"] is True
+    probe_doc = strict_json_loads((out_all / "platform_j1_j12_probe.json").read_text("utf-8"))
+    assert "fs_override_used" not in probe_doc
+    assert probe_doc["g9_promotable"] is expected_promotable
+    assert probe_doc["signed_attestation"]["passed"] is expected_promotable
 
-    out_overlay = tmp_path / "out_overlay"
-    rc_overlay = bp_mod.main(
-        [
-            "--mode",
-            "platform-j",
-            "--work-dir",
-            str(tmp_path / "work_overlay"),
-            "--output-dir",
-            str(out_overlay),
-            "--commit-sha",
-            _COMMIT_SHA,
-            "--fs-type-override",
-            "overlay",
-            "--sign-ephemeral",
-        ]
+    signer, ts = _make_attestation_signer_and_trust_store()
+    probe_ext4 = collect_native_platform_j_evidence(
+        str(tmp_path / "api_ext4"),
+        commit_sha=_COMMIT_SHA,
+        verifier_id="arkhe-api-k1-k24-j1-j12",
+        signer=signer,
+        trust_store=ts,
+        fs_type_detector=lambda _p: "ext4",
     )
-    assert rc_overlay == 1
-    probe_ov = strict_json_loads((out_overlay / "platform_j1_j12_probe.json").read_text("utf-8"))
-    assert probe_ov["g9_promotable"] is False
-    assert probe_ov["effective_state"] == "BLOCKED"
-    assert probe_ov["signed_attestation"]["passed"] is False
+    assert probe_ext4.g9_promotable is True
+    assert probe_ext4.signed_attestation is not None
+    assert probe_ext4.signed_attestation.passed is True
+
+    probe_ov = collect_native_platform_j_evidence(
+        str(tmp_path / "api_overlay"),
+        commit_sha=_COMMIT_SHA,
+        verifier_id="arkhe-api-k1-k24-j1-j12",
+        signer=signer,
+        trust_store=ts,
+        fs_type_detector=lambda _p: "overlay",
+    )
+    assert probe_ov.g9_promotable is False
+    assert probe_ov.effective_state is ChecklistItemState.BLOCKED
+    assert probe_ov.signed_attestation is not None
+    assert probe_ov.signed_attestation.passed is False
+
+
+def test_cli_rejects_fs_type_override_argument(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI rejeita fail-closed a flag removida ``--fs-type-override`` com código de erro do argparse."""
+    out_dir = tmp_path / "out_rejected"
+    with pytest.raises(SystemExit) as exc_info:
+        bp_mod.main(
+            [
+                "--mode",
+                "platform-j",
+                "--work-dir",
+                str(tmp_path / "work_rejected"),
+                "--output-dir",
+                str(out_dir),
+                "--commit-sha",
+                _COMMIT_SHA,
+                "--fs-type-override",
+                "ext4",
+                "--sign-ephemeral",
+            ]
+        )
+    assert exc_info.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "--fs-type-override" in stderr
+    assert not (out_dir / "platform_j1_j12_probe.json").exists()
+
+
+def test_cli_fs_type_override_cannot_forge_g9_promotable_or_signed_attestation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Guardrail #1: ``--fs-type-override`` e ``fs_override_used=True`` não podem forjar ``g9_promotable=True``."""
+    for forbidden_fs in ("ext4", "xfs", "apfs", "ntfs", "EXT4", "btrfs", ""):
+        with pytest.raises(IntegrityError, match=G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION):
+            validate_cli_fs_type_override(forbidden_fs)
+
+        out_dir = tmp_path / f"forged_{forbidden_fs or 'empty'}"
+        with pytest.raises(SystemExit) as exc_info:
+            bp_mod.main(
+                [
+                    "--mode",
+                    "platform-j",
+                    "--work-dir",
+                    str(tmp_path / f"work_{forbidden_fs or 'empty'}"),
+                    "--output-dir",
+                    str(out_dir),
+                    "--commit-sha",
+                    _COMMIT_SHA,
+                    "--fs-type-override",
+                    forbidden_fs,
+                    "--sign-ephemeral",
+                ]
+            )
+        assert exc_info.value.code == 2
+        captured = capsys.readouterr()
+        assert "--fs-type-override" in captured.err
+        assert not (out_dir / "platform_j1_j12_probe.json").exists()
+        assert not (out_dir / "MANIFEST.sha256").exists()
+
+    # Contrato PlatformNativeProbeResult também bloqueia promoção quando fs_override_used=True
+    signer, ts = _make_attestation_signer_and_trust_store()
+    all_j_pass = tuple(
+        PlatformCheckJResult(
+            check_id=cid,
+            title=f"Item {cid}",
+            state=ChecklistItemState.TESTED_PASS,
+            detail="ok",
+        )
+        for cid in PLATFORM_J1_J12_IDS
+    )
+    with pytest.raises(IntegrityError, match=G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION):
+        PlatformNativeProbeResult(
+            os_name="posix",
+            platform_info="Linux-test",
+            detected_filesystem="ext4",
+            target_platform_id="linux_ext4",
+            g9_promotable=True,
+            effective_state=ChecklistItemState.TESTED_PASS,
+            j1_j12_results=all_j_pass,
+            commit_sha=_COMMIT_SHA,
+            verifier_id="verificador-j",
+            probe_sha256="a" * 64,
+            fs_override_used=True,
+        )
+
+    built_override = PlatformNativeProbeResult.build(
+        os_name="posix",
+        platform_info="Linux-test",
+        detected_filesystem="ext4",
+        j1_j12_results=all_j_pass,
+        commit_sha=_COMMIT_SHA,
+        verifier_id="verificador-j",
+        signer=signer,
+        fs_override_used=True,
+    )
+    assert built_override.fs_override_used is True
+    assert built_override.g9_promotable is False
+    assert built_override.effective_state is ChecklistItemState.BLOCKED
+    assert built_override.signed_attestation is not None
+    assert built_override.signed_attestation.passed is False
+    assert G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION in built_override.blocking_reasons
+
+    # Defesa em profundidade: collect_native_platform_j_evidence(..., fs_override_used=True) falha fechado
+    for override_fs in ("ext4", "overlay", "tmpfs", "ramfs", "nfs", "smb", "cifs"):
+        probe_neg = collect_native_platform_j_evidence(
+            str(tmp_path / f"work_neg_{override_fs}"),
+            commit_sha=_COMMIT_SHA,
+            verifier_id="verificador-j-override",
+            signer=signer,
+            trust_store=ts,
+            fs_type_detector=lambda _p, _fs=override_fs: _fs,
+            fs_override_used=True,
+        )
+        assert probe_neg.g9_promotable is False
+        assert probe_neg.effective_state is ChecklistItemState.BLOCKED
+        assert probe_neg.signed_attestation is not None
+        assert probe_neg.signed_attestation.passed is False
+        assert probe_neg.fs_override_used is True
+        assert G9_CLI_FS_OVERRIDE_FORBIDDEN_FOR_PROMOTION in probe_neg.blocking_reasons
 
 
 def test_production_modules_contain_zero_assert_statements_for_python_dash_o() -> None:

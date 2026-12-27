@@ -296,6 +296,25 @@ pub const SCHEMA_ARKHE_SAFETY_STATE: &str = "arkhe.SafetyPlaneState";
 pub const MCAP_SCHEMA_ENCODING_JSONSCHEMA: &str = "jsonschema";
 /// Codificação de mensagem utilizada nos registros `Channel` MCAP v0.
 pub const MCAP_MESSAGE_ENCODING_JSON: &str = "json";
+/// Limite máximo padrão de tamanho (64 MiB) para leitura fail-closed de arquivos MCAP v0.
+pub const MAX_MCAP_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Política de verificação de integridade CRC-32 na leitura de containers MCAP v0.
+///
+/// O padrão canônico é [`McapReadPolicy::Strict`] (fail-closed): qualquer campo CRC-32
+/// zerado (`0x00000000`) em `DataEnd` ou `Footer` é rejeitado.
+/// [`McapReadPolicy::LegacyOptionalCrc`] destina-se exclusivamente à auditoria explícita
+/// de gravações MCAP geradas por gravadores externos de terceiros que emitem CRC=0,
+/// sinalizando `unverified_crc: true` em [`McapReplaySummary`] e mantendo todas as demais
+/// proteções (JSON F0.1, arquivo regular e limite [`MAX_MCAP_FILE_BYTES`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum McapReadPolicy {
+    /// Política padrão fail-closed: exige CRC-32 IEEE-802.3 diferente de zero e válido.
+    #[default]
+    Strict,
+    /// Política explícita de auditoria legada: permite CRC-32 = 0 emitindo `unverified_crc: true`.
+    LegacyOptionalCrc,
+}
 
 impl BusTelemetrySnapshot {
     /// Valida fail-closed que todos os campos contínuos de telemetria articular são finitos (sem NaN/Inf).
@@ -543,6 +562,10 @@ pub struct McapReplaySummary {
     pub frames_digest_blake3: [u8; 32],
     /// Digest BLAKE3 determinístico sobre o fluxo completo de bytes do container MCAP.
     pub container_digest_blake3: [u8; 32],
+    /// Indica integridade CRC-32 degradada: `true` somente quando o replay sob
+    /// [`McapReadPolicy::LegacyOptionalCrc`] encontrou ao menos um campo CRC-32 zerado (`0`).
+    #[serde(default)]
+    pub unverified_crc: bool,
 }
 
 /// Erros fail-closed de gravação e replay determinístico MCAP/Foxglove.
@@ -574,6 +597,14 @@ pub enum McapReplayError {
     InvalidSchema(String),
     #[error("telemetria não finita (NaN/Inf) rejeitada fail-closed no campo {field}")]
     NonFiniteTelemetry { field: &'static str },
+    #[error("CRC-32 IEEE-802.3 ausente ou zerado na seção MCAP {section} (fail-closed)")]
+    MissingChecksum { section: &'static str },
+    #[error("chave JSON duplicada detectada no payload MCAP (violação AACA F0.1): {0}")]
+    DuplicateJsonKey(String),
+    #[error("arquivo MCAP excede o limite máximo de {max} bytes (observado >= {actual} bytes)")]
+    FileTooLarge { actual: u64, max: u64 },
+    #[error("caminho MCAP não aponta para um arquivo regular (fail-closed)")]
+    NonRegularFile,
 }
 
 /// Contrato de gravador determinístico de episódios robóticos em formato MCAP/Foxglove.

@@ -1366,3 +1366,113 @@ async fn openai_chat_completion_with_headers_propagates_w3c_and_blocks_reserved_
         .iter()
         .any(|(k, v)| k == "tracestate" && v == ts));
 }
+
+#[tokio::test]
+async fn rejects_duplicate_json_keys_in_remote_provider_responses_f01() {
+    struct StaticBodyTransport(Vec<u8>);
+
+    impl HttpTransport for StaticBodyTransport {
+        fn post_json<'a>(
+            &'a self,
+            _request: HttpRequest,
+        ) -> HttpFuture<'a, Result<HttpResponse, HttpTransportError>> {
+            let body = self.0.clone();
+            Box::pin(async move { Ok(HttpResponse { status: 200, body }) })
+        }
+    }
+
+    // 1. Key shadowing literal em finish_reason no envelope OpenAI-compatible.
+    let dup_openai_body = br#"{
+        "model": "gpt-4.1",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "content_filter",
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": "{\"supports_proposal\":true,\"action_class\":\"triage:low\"}"
+            }
+        }]
+    }"#
+    .to_vec();
+
+    let openai_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("test-key").unwrap(),
+        "gpt-4.1",
+        "gpt-4.1-2026-01",
+    )
+    .unwrap();
+    let openai_adapter =
+        OpenAiCompatibleAdapter::with_transport(openai_cfg, StaticBodyTransport(dup_openai_body))
+            .unwrap();
+    let openai_err = openai_adapter
+        .propose(&sample_request())
+        .await
+        .expect_err("resposta OpenAI com chave duplicada finish_reason deve ser rejeitada (F0.1)");
+    assert!(
+        matches!(openai_err, ModelProviderError::InvalidOutput(_)),
+        "esperado InvalidOutput para chave duplicada OpenAI, obteve {openai_err:?}"
+    );
+
+    // 2. Colisão Unicode NFC em envelope JSON remoto (ex.: "caf\u{00e9}" vs "cafe\u{0301}").
+    let nfc_openai_body = concat!(
+        r#"{"model":"gpt-4.1","caf"#,
+        "\u{00e9}",
+        r#"":1,"cafe"#,
+        "\u{0301}",
+        r#"":2,"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{\"supports_proposal\":true,\"action_class\":\"triage:low\"}"}}]}"#
+    )
+    .as_bytes()
+    .to_vec();
+    let nfc_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("test-key").unwrap(),
+        "gpt-4.1",
+        "gpt-4.1-2026-01",
+    )
+    .unwrap();
+    let nfc_adapter =
+        OpenAiCompatibleAdapter::with_transport(nfc_cfg, StaticBodyTransport(nfc_openai_body))
+            .unwrap();
+    let nfc_err = nfc_adapter
+        .propose(&sample_request())
+        .await
+        .expect_err("resposta remota com colisão NFC de chaves JSON deve ser rejeitada (F0.1)");
+    assert!(
+        matches!(nfc_err, ModelProviderError::InvalidOutput(_)),
+        "esperado InvalidOutput para colisão NFC, obteve {nfc_err:?}"
+    );
+
+    // 3. Key shadowing no JSON interno de StructuredProposalOutput (supports_proposal duplicado).
+    let dup_inner_body = br#"{
+        "model": "gpt-4.1",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+                "role": "assistant",
+                "content": "{\"supports_proposal\":false,\"supports_proposal\":true,\"action_class\":\"triage:low\"}"
+            }
+        }]
+    }"#
+    .to_vec();
+    let inner_cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("test-key").unwrap(),
+        "gpt-4.1",
+        "gpt-4.1-2026-01",
+    )
+    .unwrap();
+    let inner_adapter =
+        OpenAiCompatibleAdapter::with_transport(inner_cfg, StaticBodyTransport(dup_inner_body))
+            .unwrap();
+    let inner_err = inner_adapter
+        .propose(&sample_request())
+        .await
+        .expect_err("proposta estruturada com chave duplicada deve ser rejeitada (F0.1)");
+    assert!(
+        matches!(inner_err, ModelProviderError::InvalidOutput(_)),
+        "esperado InvalidOutput para chave duplicada na proposta, obteve {inner_err:?}"
+    );
+}
