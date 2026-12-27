@@ -4876,3 +4876,71 @@ def test_orchestrator_decide_rejects_lgpd_tombstoned_belief_premise(tmp_path):
         required_verified_beliefs=("fact-estavel",),
     )
     assert decision_after["belief_state_snapshot"].snapshot_digest == snap_after.snapshot_digest
+
+
+def test_bridge_worker_main_rejects_duplicate_keys_and_nan_stdin(monkeypatch) -> None:
+    """Falha fechada sob F0.1 no IPC `bridge_worker.main()` para chaves duplicadas e `NaN`."""
+    import io
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime import bridge_worker
+
+    runtime_dir = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
+    )
+
+    malicious_inputs = (
+        '{"op":"propose","op":"snapshot_layers","telemetry":{"cpu_usage":35.0,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}',
+        '{"op":"snapshot_layers","telemetry":{"cpu_usage":NaN,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}',
+        '{"op":"propose","op":"snapshot_layers","telemetry":{"cpu_usage":Infinity}}',
+    )
+    for raw_stdin in malicious_inputs:
+        proc = subprocess.run(
+            [sys.executable, "-m", "arkhe_runtime.bridge_worker"],
+            input=raw_stdin,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert "bridge_worker error:" in proc.stderr
+
+    # Garante também que nenhum handler é despachado quando o stdin viola F0.1
+    # e que uma resposta com NaN falha fechado na serialização de saída.
+    dispatched: list[dict] = []
+
+    def _spy_handle_request(payload: dict) -> dict:
+        dispatched.append(payload)
+        return {"score": float("nan")}
+
+    monkeypatch.setattr(bridge_worker, "handle_request", _spy_handle_request)
+    monkeypatch.setattr(bridge_worker, "_apply_cpu_limit", lambda: None)
+
+    stderr_dup = io.StringIO()
+    stdout_dup = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"op":"propose","op":"snapshot_layers"}'))
+    monkeypatch.setattr(sys, "stdout", stdout_dup)
+    monkeypatch.setattr(sys, "stderr", stderr_dup)
+    assert bridge_worker.main() == 1
+    assert dispatched == []
+    assert stdout_dup.getvalue() == ""
+    assert "bridge_worker error:" in stderr_dup.getvalue()
+
+    stderr_nan_out = io.StringIO()
+    stdout_nan_out = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"op":"propose"}'))
+    monkeypatch.setattr(sys, "stdout", stdout_nan_out)
+    monkeypatch.setattr(sys, "stderr", stderr_nan_out)
+    assert bridge_worker.main() == 1
+    assert len(dispatched) == 1
+    assert stdout_nan_out.getvalue() == ""
+    assert "bridge_worker error:" in stderr_nan_out.getvalue()

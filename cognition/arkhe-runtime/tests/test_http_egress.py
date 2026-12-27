@@ -15,6 +15,7 @@ from arkhe_runtime.http_egress import (
     HttpJsonTransport,
     HttpStatusError,
     HttpTransportUnavailableError,
+    fetch_bounded_json,
     post_bounded_json_object,
     validate_egress_url,
 )
@@ -27,6 +28,37 @@ def _start_test_server() -> tuple[HTTPServer, str, list[dict[str, Any]], list[st
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/rpc-dup-and-nan":
+                body = b'{"jsonrpc":"2.0","id":1,"result":"0x00","result":"0x01","gas":NaN}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/rpc-dup-only":
+                body = b'{"jsonrpc":"2.0","id":1,"result":"0x00","result":"0x01"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/rpc-nan-only":
+                body = b'{"jsonrpc":"2.0","id":1,"result":"0x01","gas":NaN}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            self.send_response(404)
+            self.end_headers()
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
@@ -102,6 +134,24 @@ def _start_test_server() -> tuple[HTTPServer, str, list[dict[str, Any]], list[st
                 self.wfile.write(body)
                 return
 
+            if self.path == "/dup-key-and-nan-response":
+                body = b'{"ok":false,"ok":true,"score":NaN}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/dup-key-response":
+                body = b'{"ok":false,"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             self.send_response(404)
             self.end_headers()
 
@@ -126,7 +176,7 @@ def test_http_json_transport_protocol_and_roundtrip() -> None:
         )
         assert resp_dict == {"status": "admitted", "ok": True}
         assert received[0]["auth"] == "Bearer tok-abc"
-        assert received[0]["raw"] == b'{"a": 1, "b": 2}'
+        assert received[0]["raw"] == b'{"a":1,"b":2}'
 
         raw_payload = b'{"canonical":true}'
         resp_bytes = post_bounded_json_object(
@@ -186,3 +236,32 @@ def test_post_bounded_json_object_blocks_redirects_oversized_and_bad_responses()
 
     with pytest.raises(HttpTransportUnavailableError, match="FAIL_CLOSED"):
         post_bounded_json_object(f"{base_url}/ok", {"ping": True}, timeout_secs=1.0)
+
+
+def test_fetch_bounded_json_rejects_duplicate_keys_and_nan() -> None:
+    """Falha fechada sob F0.1 ao receber chave duplicada ou NaN em `fetch_bounded_json`."""
+    server, base_url, _, _ = _start_test_server()
+    try:
+        for path in ("/rpc-dup-and-nan", "/rpc-dup-only", "/rpc-nan-only"):
+            with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+                fetch_bounded_json(f"{base_url}{path}", timeout_secs=2.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_post_bounded_json_object_rejects_nan_request_and_duplicate_key_response() -> None:
+    """Falha fechada sob F0.1 para payload com NaN/Infinity e resposta com chave duplicada/NaN."""
+    server, base_url, received, _ = _start_test_server()
+    try:
+        for bad_payload in ({"val": float("nan")}, {"val": float("inf")}, {"val": float("-inf")}):
+            with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+                post_bounded_json_object(f"{base_url}/ok", bad_payload, timeout_secs=2.0)
+        assert received == []
+
+        for path in ("/dup-key-and-nan-response", "/dup-key-response"):
+            with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+                post_bounded_json_object(f"{base_url}{path}", {"ping": True}, timeout_secs=2.0)
+    finally:
+        server.shutdown()
+        server.server_close()
