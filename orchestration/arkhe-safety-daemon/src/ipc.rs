@@ -27,12 +27,12 @@ use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use opentelemetry::KeyValue;
+use opentelemetry::{metrics::Counter, KeyValue};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -406,6 +406,34 @@ struct SafetyPlaneInner {
     external_heartbeat_enforced: bool,
     external_heartbeat_last_height: u64,
     external_heartbeat_deadline_ns: Option<u64>,
+}
+
+/// Contador OpenTelemetry estático para ticks monotônicos do watchdog (`safety.watchdog.ticks`).
+static WATCHDOG_TICKS_COUNTER: OnceLock<Counter<u64>> = OnceLock::new();
+
+/// Contador OpenTelemetry estático para comandos IPC avaliados pelo plano de segurança (`safety.commands`).
+static SAFETY_COMMANDS_COUNTER: OnceLock<Counter<u64>> = OnceLock::new();
+
+/// Retorna o contador estático `safety.watchdog.ticks` em acesso amortizado `O(1)`.
+#[allow(dead_code)]
+fn watchdog_ticks_counter() -> &'static Counter<u64> {
+    WATCHDOG_TICKS_COUNTER.get_or_init(|| {
+        arkhe_telemetry::meter("arkhe-safety-daemon")
+            .u64_counter("safety.watchdog.ticks")
+            .with_description("Total monotonic watchdog ticks evaluated by arkhe-safety-daemon")
+            .build()
+    })
+}
+
+/// Retorna o contador estático `safety.commands` em acesso amortizado `O(1)`.
+#[allow(dead_code)]
+fn safety_commands_counter() -> &'static Counter<u64> {
+    SAFETY_COMMANDS_COUNTER.get_or_init(|| {
+        arkhe_telemetry::meter("arkhe-safety-daemon")
+            .u64_counter("safety.commands")
+            .with_description("Total safety-plane IPC commands evaluated")
+            .build()
+    })
 }
 
 /// Lock-minimal, zero-blocking-disk-I/O unified safety plane engine.
