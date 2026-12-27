@@ -323,6 +323,151 @@ def test_ipc_sidecar_attester_unifies_with_metacognitive_gate_submission_adapter
     assert submitted_calls[0][0] == gate_addr
 
 
+def _run_ipc_sidecar_raw_response(
+    raw_response: bytes,
+    *,
+    expected_pubkey_hex: str,
+    digest: bytes | None = None,
+) -> tuple[bytes, bytes]:
+    gate_addr = "0x5FC8d32690cc91D4c39d9d3abcBD16989F875707"
+    target_digest = digest if digest is not None else keccak256(b"ipc-hardening-test-digest")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        sock_path = os.path.join(tmpdir, "sidecar.sock")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(sock_path)
+        server.listen(1)
+
+        def _serve_once() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(65536)
+                try:
+                    conn.sendall(raw_response)
+                except BrokenPipeError:
+                    pass
+            server.close()
+
+        thread = threading.Thread(target=_serve_once, daemon=True)
+        thread.start()
+        try:
+            attester = SidecarEd25519Attester(
+                chain_id=421614,
+                gate_address=gate_addr,
+                socket_path=sock_path,
+                expected_pubkey_hex=expected_pubkey_hex,
+            )
+            return attester.sign_proposal_digest(
+                target_digest,
+                proposal_payload={"proposal_id": "0x" + "11" * 32},
+            )
+        finally:
+            thread.join(timeout=5.0)
+
+
+def test_ipc_sidecar_attester_fail_closed_on_divergent_pubkey_bad_sig_and_f01_violations() -> None:
+    """Rejeita fail-closed pubkey divergente, assinatura inválida, resposta excedente e JSON não-F0.1."""
+    from arkhe_runtime.attestation_bridge import MAX_IPC_RESPONSE_BYTES
+
+    pinned_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x55] * 32))
+    pinned_pk_hex = pinned_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    rogue_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x77] * 32))
+    rogue_pk_hex = rogue_sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    digest = keccak256(b"ipc-hardening-test-digest")
+
+    # 1. Sidecar retorna chave pública divergente (mesmo com assinatura válida da chave atacante).
+    rogue_sig_hex = rogue_sk.sign(digest).hex()
+    rogue_resp = (
+        json.dumps(
+            {
+                "status": "signed",
+                "signature_hex": rogue_sig_hex,
+                "signer_pubkey_hex": rogue_pk_hex,
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+    with pytest.raises(ValueError, match="diverge"):
+        _run_ipc_sidecar_raw_response(rogue_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest)
+
+    # 2. Sidecar retorna chave pinada correta mas assinatura Ed25519 forjada/corrompida.
+    valid_sig = bytearray(pinned_sk.sign(digest))
+    valid_sig[0] ^= 0xFF
+    bad_sig_resp = (
+        json.dumps(
+            {
+                "status": "signed",
+                "signature_hex": bytes(valid_sig).hex(),
+                "signer_pubkey_hex": pinned_pk_hex,
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+    with pytest.raises(RuntimeError, match="falhou na verificação criptográfica"):
+        _run_ipc_sidecar_raw_response(
+            bad_sig_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+    # 3. F0.1: chaves JSON duplicadas (key smuggling).
+    valid_sig_hex = pinned_sk.sign(digest).hex()
+    dup_key_resp = (
+        f'{{"status":"signed","status":"signed","signature_hex":"{valid_sig_hex}","signer_pubkey_hex":"{pinned_pk_hex}"}}\n'
+    ).encode()
+    with pytest.raises(RuntimeError, match="duplicada"):
+        _run_ipc_sidecar_raw_response(
+            dup_key_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+    # 4. F0.1: constante numérica não finita (NaN/Infinity).
+    nan_resp = (
+        f'{{"status":"signed","signature_hex":"{valid_sig_hex}","signer_pubkey_hex":"{pinned_pk_hex}","score":NaN}}\n'
+    ).encode()
+    with pytest.raises(RuntimeError, match="não finita"):
+        _run_ipc_sidecar_raw_response(nan_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest)
+
+    # 5. F0.1: payload JSON não-objeto e campos não-string.
+    with pytest.raises(RuntimeError, match="objeto JSON"):
+        _run_ipc_sidecar_raw_response(
+            b'["signed"]\n', expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+    non_str_resp = (
+        json.dumps(
+            {
+                "status": "signed",
+                "signature_hex": 12345,
+                "signer_pubkey_hex": pinned_pk_hex,
+            }
+        ).encode("utf-8")
+        + b"\n"
+    )
+    with pytest.raises(RuntimeError, match="como strings"):
+        _run_ipc_sidecar_raw_response(
+            non_str_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+    # 6. Resposta sem terminador de linha / vazia.
+    unterminated_resp = json.dumps(
+        {
+            "status": "signed",
+            "signature_hex": valid_sig_hex,
+            "signer_pubkey_hex": pinned_pk_hex,
+        }
+    ).encode("utf-8")
+    with pytest.raises(RuntimeError, match="sem terminador de linha"):
+        _run_ipc_sidecar_raw_response(
+            unterminated_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+    # 7. Resposta acima do limite máximo de bytes (proteção contra DoS/OOM).
+    oversized_resp = (
+        b'{"status":"signed","pad":"' + (b"a" * (MAX_IPC_RESPONSE_BYTES + 64)) + b'"}\n'
+    )
+    with pytest.raises(RuntimeError, match="excedeu o limite máximo"):
+        _run_ipc_sidecar_raw_response(
+            oversized_resp, expected_pubkey_hex=pinned_pk_hex, digest=digest
+        )
+
+
 def test_lifelong_projector_never_attests_or_submits_when_decision_rejected() -> None:
     """Quando decision.approved é False, NÃO solicita atestação nem submete on-chain."""
     sidecar_sk = Ed25519PrivateKey.from_private_bytes(bytes([0x24] * 32))
