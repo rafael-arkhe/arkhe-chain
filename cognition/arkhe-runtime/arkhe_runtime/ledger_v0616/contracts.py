@@ -8,6 +8,7 @@ concreta conforme o guardrail de interface em commit anterior.
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
 # ---------------------------------------------------------------------------
@@ -17,6 +18,8 @@ from typing import Any, Protocol, runtime_checkable
 POLICY_VERSION = "ocrh-policy-v0.6.16"
 AUTHORITY_SCOPE = "ED25519_PER_PRINCIPAL_LOCAL_TRUST_STORE_NOT_EXTERNAL_PKI_OR_HSM"
 ANCHOR_DEPLOYMENT_SCOPE = "LOCAL_SIGNED_ANCHOR_FILE_NOT_REMOTE_IMMUTABLE_SERVICE"
+ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY = "LOCAL_DEV_ONLY_NO_EXTERNAL_WITNESS"
+NCA_001_CONTROLLED_PROFILE = "NCA_001_CONTROLLED"
 
 EVENT_SIGN_DOMAIN = "AACA-LEDGER-EVENT-v0.6.16"
 ANCHOR_SIGN_DOMAIN = "AACA-ANCHOR-REGISTRY-v0.6.16"
@@ -125,17 +128,49 @@ class AuthorityTrustStoreProtocol(Protocol):
     ) -> None: ...
 
 
+class AntiRollbackPolicy(str, Enum):
+    """Política anti-rollback aplicada ao serviço de registro de âncoras."""
+
+    EXTERNAL_WITNESS_REQUIRED = "EXTERNAL_WITNESS_REQUIRED"
+    LOCAL_DEV_ONLY_RESTRICTED = "LOCAL_DEV_ONLY_RESTRICTED"
+
+
+@runtime_checkable
+class MonotonicEpochWitnessProtocol(Protocol):
+    """Contrato de testemunha monotônica externa anti-rollback para `registry_epoch`."""
+
+    def read_min_epoch(self) -> int: ...
+
+    def advance_epoch(self, new_epoch: int, registry_digest: str) -> None: ...
+
+
 @runtime_checkable
 class AnchorAuthorityServiceProtocol(Protocol):
     """Contrato do serviço de registro de âncoras assinado em Ed25519."""
 
-    allowed_root: str
+    allowed_root: str | None
     trust_store: Any
     lock_timeout_sec: float
+    monotonic_witness: MonotonicEpochWitnessProtocol | None
+    anti_rollback_policy: AntiRollbackPolicy
+    deployment_scope: str
 
     def initialize_empty_registry(self) -> dict[str, Any]: ...
 
     def get_entry(self, ledger_path: str) -> dict[str, Any] | None: ...
+
+    def commit_head_advance(
+        self,
+        ledger_path: str,
+        expected_prev_head: str,
+        expected_prev_count: int,
+        expected_prev_file_sha: str,
+        new_event: dict[str, Any],
+        new_file_sha256: str,
+    ) -> dict[str, Any]:
+        """Avança o head de forma monotônica exigindo verificação independente de `new_event`,
+        recálculo de `event_digest`, assinatura Ed25519 e validação de `new_file_sha256`."""
+        ...
 
 
 @runtime_checkable
@@ -172,6 +207,7 @@ class LedgerV0616Protocol(Protocol):
 
 __all__ = [
     "ANCHOR_DEPLOYMENT_SCOPE",
+    "ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY",
     "ANCHOR_SCHEMA",
     "ANCHOR_SIGN_DOMAIN",
     "ANCHOR_STATUSES",
@@ -181,6 +217,7 @@ __all__ = [
     "AUTHORITY_SCOPE",
     "AdjudicationError",
     "AnchorAuthorityServiceProtocol",
+    "AntiRollbackPolicy",
     "AuthorityTrustStoreProtocol",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
     "EVENT_SIGN_DOMAIN",
@@ -188,6 +225,8 @@ __all__ = [
     "IntegrityError",
     "LedgerV0616Protocol",
     "MANIFEST_SCHEMA",
+    "MonotonicEpochWitnessProtocol",
+    "NCA_001_CONTROLLED_PROFILE",
     "OPERATION_ROLES",
     "POLICY_VERSION",
     "PrincipalSignerProtocol",
