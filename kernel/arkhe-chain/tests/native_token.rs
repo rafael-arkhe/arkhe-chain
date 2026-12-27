@@ -189,7 +189,10 @@ fn overflow_and_self_transfer_leave_balances_unchanged() {
         Err(ChainError::SelfTransfer)
     );
     assert_eq!(balances, before);
-    assert_eq!(apply_transfer(&mut balances, "bob", "alice", 0), Ok(()));
+    assert_eq!(
+        apply_transfer(&mut balances, "bob", "alice", 0),
+        Err(ChainError::ZeroTransfer)
+    );
     assert_eq!(balances, before);
     assert_eq!(
         apply_transfer(&mut balances, "missing", "alice", 1),
@@ -222,12 +225,21 @@ fn replayed_nonce_does_not_move_value_twice() {
 }
 
 #[test]
-fn zero_value_appends_the_mmr_without_moving_balances() {
+fn zero_value_transfer_is_rejected_without_touching_mmr_or_balances() {
     let node = common::node();
     let tx = common::transfer(0, GENESIS_ACCOUNT, "bob", 0);
+    assert_eq!(node.ingest(tx).unwrap_err(), ChainError::ZeroTransfer);
+    assert_eq!(node.mempool_len().unwrap(), 0);
+    assert_eq!(node.mmr_count().unwrap(), 0);
+    assert_eq!(node.height().unwrap(), 0);
+    assert_eq!(node.balance(GENESIS_ACCOUNT).unwrap(), GENESIS_SUPPLY);
+    assert_eq!(node.balance("bob").unwrap(), 0);
+    assert_eq!(node.supply().unwrap(), GENESIS_SUPPLY);
+
+    let valid = common::transfer(0, GENESIS_ACCOUNT, "bob", 1);
     let mut frontier = Frontier::default();
-    let index = frontier.append(&tx.record()).unwrap();
-    node.ingest(tx).unwrap();
+    let index = frontier.append(&valid.record()).unwrap();
+    node.ingest(valid).unwrap();
     node.propose_and_seal_block(TS).unwrap();
     assert_eq!(index, 0);
     assert_eq!(node.mmr_count().unwrap(), 1);
@@ -236,8 +248,8 @@ fn zero_value_appends_the_mmr_without_moving_balances() {
         node.header_at(1).unwrap().state_root,
         node.mmr_root().unwrap()
     );
-    assert_eq!(node.balance(GENESIS_ACCOUNT).unwrap(), GENESIS_SUPPLY);
-    assert_eq!(node.balance("bob").unwrap(), 0);
+    assert_eq!(node.balance(GENESIS_ACCOUNT).unwrap(), GENESIS_SUPPLY - 1);
+    assert_eq!(node.balance("bob").unwrap(), 1);
     assert_eq!(node.supply().unwrap(), GENESIS_SUPPLY);
 }
 
@@ -879,16 +891,22 @@ fn a_precommit_for_another_chain_is_refused() {
 }
 
 #[test]
-fn a_zero_value_transfer_keeps_balances_and_appends_a_leaf() {
+fn a_zero_value_transfer_is_rejected_and_does_not_append_a_leaf() {
     let node = common::node();
-    node.ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 0))
-        .unwrap();
-    node.propose_and_seal_block(TS).unwrap();
+    assert_eq!(
+        node.ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 0))
+            .unwrap_err(),
+        ChainError::ZeroTransfer
+    );
+    assert_eq!(
+        node.propose_and_seal_block(TS).unwrap_err(),
+        ChainError::MempoolEmpty
+    );
     assert_eq!(node.balance("bob").unwrap(), 0);
     assert_eq!(node.balance(GENESIS_ACCOUNT).unwrap(), GENESIS_SUPPLY);
     assert_eq!(node.supply().unwrap(), GENESIS_SUPPLY);
-    assert_eq!(node.mmr_count().unwrap(), 1);
-    assert_eq!(node.height().unwrap(), 1);
+    assert_eq!(node.mmr_count().unwrap(), 0);
+    assert_eq!(node.height().unwrap(), 0);
     assert_eq!(node.mempool_len().unwrap(), 0);
 }
 

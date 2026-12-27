@@ -141,6 +141,8 @@ use libp2p::identity::ed25519;
 
 const MAX_TX_PER_BLOCK: usize = 250;
 const MEMPOOL_CAPACITY: usize = 1000;
+/// Cota máxima de transações pendentes por remetente na mempool.
+pub const MAX_MEMPOOL_PER_SENDER: usize = 64;
 const DEFAULT_ROUND_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy)]
@@ -514,11 +516,16 @@ impl ArkheNode {
             return Err(ChainError::EmergencyHalt);
         }
         let mut trial = inner.state.clone();
+        let mut sender_queued = 0usize;
         for queued in inner
             .mempool
             .iter()
             .filter(|queued| queued.sender == tx.sender)
         {
+            sender_queued += 1;
+            if sender_queued >= MAX_MEMPOOL_PER_SENDER {
+                return Err(ChainError::SenderMempoolQuotaExceeded);
+            }
             trial.apply_tx(queued)?;
         }
         trial.apply_tx(&tx)?;
