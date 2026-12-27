@@ -24,7 +24,13 @@ import {
   type BillingState,
   type User,
 } from '@/lib/types';
-import { LoadingCards, Notice, QueryPanelState } from '@/components/ui';
+import {
+  CopyButton,
+  LoadingCards,
+  Notice,
+  QueryPanelState,
+  SearchFilterField,
+} from '@/components/ui';
 import {
   MAX_BILLING_ALERT_THRESHOLDS,
   aggregateMonthlySeries,
@@ -35,6 +41,7 @@ import {
   createAlertRowDraft,
   filterInvoices,
   formatInvoicesCsv,
+  hasActiveInvoiceFilters,
   navigateToCheckoutUrl,
   openExternalPortalUrl,
   parseBillingViewQuery,
@@ -542,6 +549,11 @@ function FaturamentoPageContent() {
       }),
     [invoices, invoiceStatusFilter, invoiceSearchQuery],
   );
+
+  const invoiceFiltersActive = hasActiveInvoiceFilters({
+    status: invoiceStatusFilter,
+    query: invoiceSearchQuery,
+  });
 
   const replaceBillingUrl = useCallback(
     (nextState: {
@@ -1374,32 +1386,27 @@ function FaturamentoPageContent() {
                       ))}
                     </select>
                   </div>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <label
-                      htmlFor="billing-invoice-search"
-                      className="billing-cycle-range"
+                  <SearchFilterField
+                    id="billing-invoice-search"
+                    name="billingInvoiceSearch"
+                    className="api-tokens-search"
+                    ariaLabel="Buscar fatura por ID ou período"
+                    placeholder="ID ou período (ex.: 2026-03)"
+                    clearLabel="Limpar busca"
+                    value={invoiceSearchQuery}
+                    onChange={setInvoiceSearchQuery}
+                    searchIconSize={16}
+                    clearIconSize={15}
+                  />
+                  {invoiceFiltersActive ? (
+                    <button
+                      type="button"
+                      className="billing-retry-btn"
+                      onClick={handleClearInvoiceFilters}
                     >
-                      Buscar
-                    </label>
-                    <input
-                      id="billing-invoice-search"
-                      type="search"
-                      aria-label="Buscar fatura por ID ou período"
-                      placeholder="ID ou período (ex.: 2026-03)"
-                      value={invoiceSearchQuery}
-                      onChange={e => setInvoiceSearchQuery(e.target.value)}
-                      style={{
-                        minHeight: 34,
-                        minWidth: 200,
-                        padding: '0 10px',
-                        border: '1px solid var(--arkhe-input-border)',
-                        borderRadius: 'var(--radius-lg, 8px)',
-                        background: 'var(--arkhe-surface-lowest)',
-                        color: 'var(--arkhe-on-surface)',
-                        fontSize: 13,
-                      }}
-                    />
-                  </div>
+                      Limpar filtros
+                    </button>
+                  ) : null}
                 </div>
                 <div className="billing-header-actions">
                   <span
@@ -1463,7 +1470,20 @@ function FaturamentoPageContent() {
                         const safeHostedInvoiceUrl = sanitizeExternalHttpUrl(inv.hostedInvoiceUrl);
                         return (
                           <tr key={inv.id}>
-                            <td className="billing-mono">{inv.id}</td>
+                            <td className="billing-mono">
+                              <div className="nonce-id-cell">
+                                <span>{inv.id}</span>
+                                <CopyButton
+                                  value={inv.id}
+                                  ariaLabel={`Copiar ID da fatura ${inv.id}`}
+                                  title={`Copiar ID da fatura ${inv.id}`}
+                                  copiedAnnouncement={`ID da fatura ${inv.id} copiado para a área de transferência.`}
+                                  failedAnnouncement={`Não foi possível copiar o ID da fatura ${inv.id}.`}
+                                  className="nonce-copy-btn"
+                                  iconSize={14}
+                                />
+                              </div>
+                            </td>
                             <td>{formatPeriodLabel(inv.period)}</td>
                             <td>
                               <span className={`billing-pill ${badge.tone}`}>{badge.label}</span>

@@ -482,10 +482,14 @@ fn extract_batch_scores(
     Ok(scores)
 }
 
-/// Empacota 3 escalares Unicode (`<= 0x10FFFF`, 21 bits cada) em um `u64` bijetivo de 63 bits.
+/// Máscara dos 42 bits inferiores (2 caracteres de 21 bits) para deslocamento incremental do trigrama.
+const TRIGRAM_SHIFT_MASK: u64 = (1u64 << 42) - 1;
+
 #[inline]
 fn pack_trigram(c0: char, c1: char, c2: char) -> u64 {
-    ((c0 as u64) << 42) | ((c1 as u64) << 21) | (c2 as u64)
+    // Cada valor escalar Unicode (`char`) cabe em 21 bits (0..=0x10FFFF < 2^21),
+    // portanto 3 caracteres cabem sem colisões nos 63 bits inferiores de `u64`.
+    (u64::from(u32::from(c0)) << 42) | (u64::from(u32::from(c1)) << 21) | u64::from(u32::from(c2))
 }
 
 /// Trigramas de caracteres pré-computados em `Vec<u64>` ordenado sem tabelas hash.
@@ -493,6 +497,7 @@ enum CharTrigrams {
     Empty,
     Short1(char),
     Short2([char; 2]),
+    /// Trigramas empacotados em 21 bits por `char` (`u64`), ordenados e sem duplicatas.
     Grams(Vec<u64>),
 }
 
@@ -509,13 +514,11 @@ impl CharTrigrams {
             return Self::Short2([c0, c1]);
         };
         let mut grams = Vec::with_capacity(s.len().saturating_sub(2));
-        let (mut w0, mut w1, mut w2) = (c0, c1, c2);
-        grams.push(pack_trigram(w0, w1, w2));
+        let mut key = pack_trigram(c0, c1, c2);
+        grams.push(key);
         for ch in chars {
-            w0 = w1;
-            w1 = w2;
-            w2 = ch;
-            grams.push(pack_trigram(w0, w1, w2));
+            key = ((key & TRIGRAM_SHIFT_MASK) << 21) | u64::from(u32::from(ch));
+            grams.push(key);
         }
         grams.sort_unstable();
         grams.dedup();
@@ -786,13 +789,11 @@ fn char_trigram_jaccard_prepared(
     };
 
     doc_trigrams.clear();
-    let (mut w0, mut w1, mut w2) = (c0, c1, c2);
-    doc_trigrams.push(pack_trigram(w0, w1, w2));
+    let mut key = pack_trigram(c0, c1, c2);
+    doc_trigrams.push(key);
     for ch in chars {
-        w0 = w1;
-        w1 = w2;
-        w2 = ch;
-        doc_trigrams.push(pack_trigram(w0, w1, w2));
+        key = ((key & TRIGRAM_SHIFT_MASK) << 21) | u64::from(u32::from(ch));
+        doc_trigrams.push(key);
     }
     doc_trigrams.sort_unstable();
     doc_trigrams.dedup();
@@ -811,6 +812,7 @@ fn char_trigram_jaccard_prepared(
             }
         }
     }
+
     let union = q_grams.len() + doc_trigrams.len() - inter;
     inter as f32 / union as f32
 }
@@ -1186,13 +1188,35 @@ mod tests {
             // Sigma final grego (mapeamento sensível ao contexto em str::to_lowercase)
             ("ΟΣ", "ος"),
             ("ΛΟΓΟΣ", "λογος auditoria"),
-            // Caracteres suplementares Unicode (> U+FFFF): U+1F600 e alfanuméricos do plano suplementar
-            ("aprovação \u{1F600} pagamento", "Aprovação \u{1F600} de pagamento válido"),
+            // Planos suplementares Unicode (> 0xFFFF): U+1F600, CJK Ext B, Deseret, Mathematical Alphanumeric
+            (
+                "aprovação \u{1F600} pagamento",
+                "Aprovação \u{1F600} de pagamento válido",
+            ),
             ("\u{1F600}", "\u{1F600}"),
             ("𝐀𝐁𝐂 𠀀𠀁𠀂", "𝐀𝐁𝐂 𠀀𠀁𠀂 𝐀𝐁𝐂 auditoria"),
             ("𐐀𐐁𐐂", "𐐨𐐩𐐪 𐐀𐐁𐐂"),
-            ("𠀀", "𠀀"),
-            ("𠀀𠀁", "𠀀𠀁"),
+            ("\u{20000}", "\u{20000}"),
+            ("\u{20000}\u{20001}", "\u{20000}\u{20001}"),
+            ("\u{20000}\u{20001}", "\u{20000}\u{20002}"),
+            (
+                "\u{20000}\u{20001}\u{20002}\u{20003}",
+                "\u{20000}\u{20001}\u{20002}\u{20003} \u{20004}\u{20005}\u{20006}",
+            ),
+            (
+                "\u{20000}\u{20001}\u{20002}\u{20000}\u{20001}\u{20002}",
+                "\u{20000}\u{20001}\u{20002}\u{20003}",
+            ),
+            (
+                "\u{10400}\u{10401}\u{10402}\u{10403}",
+                "\u{10428}\u{10429}\u{1042A}\u{1042B}",
+            ),
+            (
+                "café \u{1D400}\u{1D401}\u{1D402}\u{1D403} \u{20000}\u{20001}\u{20002}",
+                "café \u{1D400}\u{1D401}\u{1D402}\u{1D403} auditoria \u{20000}\u{20001}\u{20002}",
+            ),
+            // Anti-colisão de 16 bits: mesmos 16 bits inferiores ('a','b','c' vs U+20061..U+20063)
+            ("abc", "\u{20061}\u{20062}\u{20063}"),
             // Tokens repetidos na query e no documento
             ("pagar pagar recibo", "pagar recibo pagar recibo auditoria"),
             ("a b a b", "a b c a b"),
@@ -1235,8 +1259,8 @@ mod tests {
             }
         }
 
-        // Validação direta de empacotamento Unicode suplementar (incluindo U+1F600) em CharTrigrams
-        let trigram_cases: &[(&str, &str)] = &[
+        // Paridade direta de trigramas incluindo fronteira de 21 bits (char::MAX = U+10FFFF) e emojis.
+        let direct_trigram_cases: &[(&str, &str)] = &[
             ("\u{1F600}", "\u{1F600}"),
             ("\u{1F600}a", "\u{1F600}a"),
             ("\u{1F600}a", "\u{1F600}b"),
@@ -1244,9 +1268,24 @@ mod tests {
             ("a\u{1F600}bc\u{1F600}d", "x\u{1F600}bc\u{1F600}y"),
             ("\u{1F600}\u{1F601}\u{1F602}", "\u{1F600}\u{1F601}\u{1F603}"),
             ("\u{10FFFF}a\u{1F600}", "\u{10FFFF}a\u{1F600}b"),
+            (
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}\u{10FFFC}",
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}\u{10FFFB}",
+            ),
+            (
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}",
+                "\u{10FFFF}\u{10FFFE}\u{10FFFD}",
+            ),
+            ("\u{FFFF}\u{FFFE}\u{FFFD}", "\u{10FFFF}\u{10FFFE}\u{10FFFD}"),
+            ("🚀🔥✨🌟", "🚀🔥✨🎯"),
+            ("🚀🔥✨🚀🔥✨", "🚀🔥✨🌟"),
+            ("🚀", "🚀"),
+            ("🚀🔥", "🚀🔥"),
+            ("🚀🔥", "🚀✨"),
         ];
+
         let mut doc_trigrams = Vec::new();
-        for &(a, b) in trigram_cases {
+        for &(a, b) in direct_trigram_cases {
             let expected = reference_char_trigram_similarity(a, b);
             let q_trigrams = CharTrigrams::from_normalized(a);
             let actual = char_trigram_jaccard_prepared(&q_trigrams, b, &mut doc_trigrams);
