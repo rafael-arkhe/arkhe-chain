@@ -1248,11 +1248,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Identificador do verificador responsável pela execução.",
     )
     parser.add_argument(
-        "--fs-type-override",
-        default=None,
-        help="Sobrescrita opcional do tipo de filesystem para testes negativos reproduzíveis.",
-    )
-    parser.add_argument(
         "--sign-ephemeral",
         action="store_true",
         help="Gera chave Ed25519 efêmera local para assinar SignedPlatformAttestation.",
@@ -1293,18 +1288,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 roles=[signer.role],
                 active=True,
             )
-        fs_detector: FsTypeDetector | None = (
-            (lambda _p, _fs=args.fs_type_override: _fs)
-            if args.fs_type_override is not None
-            else None
-        )
         probe_result = collect_native_platform_j_evidence(
             os.path.join(work_dir, "platform_j1_j12"),
             commit_sha=args.commit_sha,
             verifier_id=args.verifier_id,
             signer=signer,
             trust_store=ts,
-            fs_type_detector=fs_detector,
         )
         write_atomic_replace(
             os.path.join(out_dir, "platform_j1_j12_probe.json"),

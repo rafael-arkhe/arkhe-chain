@@ -19,20 +19,23 @@ from deepinfer.shared_memory import (
     SharedMemory,
     SharedTorchMemoryPool,
 )
+from deepinfer.ve.schema import free_multi_modal_pool_handles
 
 
 class _RecordingPlatform:
     """Plataforma fake para testar pin/unpin de host memory sem GPU."""
 
-    def __init__(self, fail_on_pin: bool = False) -> None:
+    def __init__(self, fail_on_pin: bool = False, pin_return: bool | None = None) -> None:
         self.fail_on_pin = fail_on_pin
+        self.pin_return = pin_return
         self.pinned_ptrs: list[int] = []
         self.unpinned_ptrs: list[int] = []
 
-    def pin_host_memory(self, tensor: torch.Tensor) -> None:
+    def pin_host_memory(self, tensor: torch.Tensor) -> bool | None:
         if self.fail_on_pin:
             raise RuntimeError("simulated pin_host_memory failure")
         self.pinned_ptrs.append(tensor.data_ptr())
+        return self.pin_return
 
     def unpin_host_memory(self, ptr: int) -> None:
         self.unpinned_ptrs.append(ptr)
@@ -78,28 +81,39 @@ def test_pool_rejects_oversized_alloc_and_stale_handle_aba(monkeypatch: pytest.M
         assert h1.generation >= 1
         t1 = pool.get_tensor(h1, (16,), dtype=torch.float32)
         t1.fill_(1.0)
-        pool.free(h1)
+        free_multi_modal_pool_handles(
+            {"handle": {"images_raw": (h1, (16,), torch.float32)}},
+            pool=pool,
+        )
 
         h2 = pool.alloc(64, timeout_s=0.5)
         assert h2.block_id == h1.block_id
         assert h2.offset == h1.offset
         assert h2.nbytes == h1.nbytes
-        assert h2.generation != h1.generation
+        assert h2.generation > h1.generation
 
         t2 = pool.get_tensor(h2, (16,), dtype=torch.float32)
         t2.fill_(2.0)
 
-        # Handle antigo (h1) deve ser rejeitado por generation mismatch em leitura e em free().
+        # Handle antigo (h1) deve ser rejeitado por generation mismatch em leitura, free() e schema helper.
         with pytest.raises(ValueError, match="generation mismatch"):
             pool.get_buffer_slice(h1)
         with pytest.raises(ValueError, match="generation mismatch"):
             pool.get_tensor(h1, (16,), dtype=torch.float32)
         with pytest.raises(ValueError, match="generation mismatch"):
             pool.free(h1)
+        with pytest.raises(ValueError, match="generation mismatch"):
+            free_multi_modal_pool_handles(
+                {"handle": {"images_raw": (h1, (16,), torch.float32)}},
+                pool=pool,
+            )
 
         # Bloco vivo h2 permanece íntegro e pode ser liberado normalmente.
         assert torch.all(pool.get_tensor(h2, (16,), dtype=torch.float32) == 2.0)
-        pool.free(h2)
+        free_multi_modal_pool_handles(
+            {"handle": {"images_raw": (h2, (16,), torch.float32)}},
+            pool=pool,
+        )
         pool.free(h_barrier)
 
         # 3. Cenário ABA com exact-fit (bloco 0 inteiro): handle forjado/antigo também é rejeitado.
@@ -111,7 +125,7 @@ def test_pool_rejects_oversized_alloc_and_stale_handle_aba(monkeypatch: pytest.M
             h_full_1.offset,
             h_full_1.nbytes,
         )
-        assert h_full_2.generation != h_full_1.generation
+        assert h_full_2.generation > h_full_1.generation
 
         forged_default_gen = BlockHandle(h_full_2.block_id, h_full_2.offset, h_full_2.nbytes)
         with pytest.raises(ValueError, match="generation mismatch"):
@@ -135,6 +149,8 @@ def test_pool_alloc_timeout_fail_closed_and_concurrent_wakeup(monkeypatch: pytes
             pool.alloc(64, timeout_s=-0.1)
         with pytest.raises(ValueError, match="timeout_s"):
             pool.alloc(64, timeout_s=float("nan"))
+        with pytest.raises(ValueError, match="timeout_s"):
+            pool.alloc(64, timeout_s=float("inf"))
 
         h_all = pool.alloc(128, timeout_s=0.5)
 
@@ -188,6 +204,22 @@ def test_validate_handle_acquires_pool_lock(monkeypatch: pytest.MonkeyPatch) -> 
         pool.free(h)
     finally:
         pool.close()
+
+
+@pytest.mark.ci
+@pytest.mark.ci_npu
+def test_block_handle_rejects_invalid_fields() -> None:
+    """BlockHandle valida invariantes de block_id, offset, nbytes e generation."""
+    with pytest.raises(ValueError, match="block_id"):
+        BlockHandle(block_id=-1, offset=0, nbytes=64, generation=1)
+    with pytest.raises(ValueError, match="offset"):
+        BlockHandle(block_id=0, offset=-1, nbytes=64, generation=1)
+    with pytest.raises(ValueError, match="nbytes"):
+        BlockHandle(block_id=0, offset=0, nbytes=0, generation=1)
+    with pytest.raises(ValueError, match="generation"):
+        BlockHandle(block_id=0, offset=0, nbytes=64, generation=-1)
+    with pytest.raises(ValueError, match="generation"):
+        BlockHandle(block_id=0, offset=0, nbytes=64, generation=True)  # type: ignore[arg-type]
 
 
 @pytest.mark.ci
@@ -278,6 +310,13 @@ def test_pool_is_pinned_guard_on_pin_failure_and_double_close(monkeypatch: pytes
     # Nenhum unpin indevido e nenhum arquivo vazado em /dev/shm.
     assert failing_platform.unpinned_ptrs == []
     assert set(os.listdir(SHM_DIR)) == before_entries
+
+    unpinned_platform = _RecordingPlatform(fail_on_pin=False, pin_return=False)
+    monkeypatch.setattr(shm_mod, "PLATFORM", unpinned_platform)
+    unpinned_pool = SharedTorchMemoryPool(total_bytes=256, max_blocks=8, align=64)
+    assert unpinned_pool._is_pinned is False
+    unpinned_pool.close()
+    assert unpinned_platform.unpinned_ptrs == []
 
     ok_platform = _RecordingPlatform(fail_on_pin=False)
     monkeypatch.setattr(shm_mod, "PLATFORM", ok_platform)

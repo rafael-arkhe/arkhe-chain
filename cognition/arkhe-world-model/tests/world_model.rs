@@ -839,3 +839,125 @@ fn epistemic_state_derives_from_calibration_and_proof_artifacts_only() {
             .map(|p| p.params_digest)
     );
 }
+
+#[test]
+fn rejects_unknown_fields_in_causal_and_simulation_scenarios() {
+    // 1. CausalScenario com campo extra desconhecido na raiz.
+    let causal_root_unknown = serde_json::json!({
+        "graph": {
+            "nodes": ["x", "y"],
+            "edges": [{"from": "x", "to": "y", "weight_bps": 10_000}]
+        },
+        "initial_values_bps": {"x": 10_000},
+        "interventions": [{"variable": "x", "value_bps": 20_000}],
+        "target_variable": "y",
+        "unexpected_root_field": true
+    });
+    let err_root: serde_json::Error = serde_json::from_value::<CausalScenario>(causal_root_unknown)
+        .expect_err("CausalScenario deve rejeitar campo desconhecido na raiz");
+    assert!(
+        err_root.to_string().contains("unknown field"),
+        "erro esperado de campo desconhecido, obteve: {err_root}"
+    );
+
+    // 2. CausalScenario com campo extra desconhecido em `graph` e em `graph.edges`.
+    let causal_graph_unknown = serde_json::json!({
+        "graph": {
+            "nodes": ["x", "y"],
+            "edges": [{"from": "x", "to": "y", "weight_bps": 10_000}],
+            "unexpected_graph_field": "injected"
+        },
+        "initial_values_bps": {"x": 10_000},
+        "interventions": [],
+        "target_variable": "y"
+    });
+    let err_graph: serde_json::Error =
+        serde_json::from_value::<CausalScenario>(causal_graph_unknown)
+            .expect_err("CausalGraph deve rejeitar campo desconhecido");
+    assert!(
+        err_graph.to_string().contains("unknown field"),
+        "erro esperado de campo desconhecido em graph, obteve: {err_graph}"
+    );
+
+    let causal_edge_unknown = serde_json::json!({
+        "graph": {
+            "nodes": ["x", "y"],
+            "edges": [{"from": "x", "to": "y", "weight_bps": 10_000, "extra_edge": 1}]
+        },
+        "initial_values_bps": {"x": 10_000},
+        "interventions": [],
+        "target_variable": "y"
+    });
+    assert!(
+        serde_json::from_value::<CausalScenario>(causal_edge_unknown).is_err(),
+        "CausalEdge deve rejeitar campo desconhecido"
+    );
+
+    // 3. CausalScenario com campo extra desconhecido em `interventions`.
+    let causal_intervention_unknown = serde_json::json!({
+        "graph": {
+            "nodes": ["x", "y"],
+            "edges": [{"from": "x", "to": "y", "weight_bps": 10_000}]
+        },
+        "initial_values_bps": {"x": 10_000},
+        "interventions": [{"variable": "x", "value_bps": 20_000, "extra_iv": 42}],
+        "target_variable": "y"
+    });
+    let err_iv: serde_json::Error =
+        serde_json::from_value::<CausalScenario>(causal_intervention_unknown)
+            .expect_err("Intervention deve rejeitar campo desconhecido");
+    assert!(
+        err_iv.to_string().contains("unknown field"),
+        "erro esperado de campo desconhecido em interventions, obteve: {err_iv}"
+    );
+
+    // 4. SimulationScenario com campo extra desconhecido na raiz e em `interventions`.
+    let valid_sim = SimulationScenario {
+        scenario_id: "sim-deny-unknown".into(),
+        candidate_evidence_ref: Digest32::ZERO,
+        initial_state: BTreeMap::from([("replicas".into(), StateValue::Int(3))]),
+        invariants: vec![CausalInvariant::MinInt {
+            key: "replicas".into(),
+            min: 1,
+        }],
+        interventions: vec![StateIntervention {
+            intervention_id: "iv-1".into(),
+            preconditions: vec![StateCondition::AtLeast {
+                key: "replicas".into(),
+                min: 2,
+            }],
+            effects: vec![StateEffect::AddInt {
+                key: "replicas".into(),
+                delta: -1,
+            }],
+            claimed_outcome: BTreeMap::from([("replicas".into(), StateValue::Int(2))]),
+        }],
+    };
+    let mut sim_root_unknown =
+        serde_json::to_value(&valid_sim).expect("serializar SimulationScenario válido");
+    sim_root_unknown
+        .as_object_mut()
+        .expect("objeto raiz esperado")
+        .insert("unexpected_sim_root".into(), serde_json::json!(123));
+    let err_sim_root: serde_json::Error =
+        serde_json::from_value::<SimulationScenario>(sim_root_unknown)
+            .expect_err("SimulationScenario deve rejeitar campo desconhecido na raiz");
+    assert!(
+        err_sim_root.to_string().contains("unknown field"),
+        "erro esperado de campo desconhecido na raiz de SimulationScenario, obteve: {err_sim_root}"
+    );
+
+    let mut sim_iv_unknown =
+        serde_json::to_value(&valid_sim).expect("serializar SimulationScenario válido");
+    sim_iv_unknown["interventions"][0]
+        .as_object_mut()
+        .expect("objeto de intervenção esperado")
+        .insert("unexpected_iv_field".into(), serde_json::json!("bad"));
+    let err_sim_iv: serde_json::Error =
+        serde_json::from_value::<SimulationScenario>(sim_iv_unknown)
+            .expect_err("StateIntervention deve rejeitar campo desconhecido");
+    assert!(
+        err_sim_iv.to_string().contains("unknown field"),
+        "erro esperado de campo desconhecido em StateIntervention, obteve: {err_sim_iv}"
+    );
+}

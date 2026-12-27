@@ -185,6 +185,16 @@ class BlockHandle:
     nbytes: int
     generation: int = 0
 
+    def __post_init__(self) -> None:
+        if isinstance(self.block_id, bool) or self.block_id < 0:
+            raise ValueError("block_id must be >= 0")
+        if isinstance(self.offset, bool) or self.offset < 0:
+            raise ValueError("offset must be >= 0")
+        if isinstance(self.nbytes, bool) or self.nbytes <= 0:
+            raise ValueError("nbytes must be > 0")
+        if isinstance(self.generation, bool) or self.generation < 0:
+            raise ValueError("generation must be >= 0")
+
 
 def _shared_array(n: int, dtype: torch.dtype, fill: int) -> np.ndarray:
     """返回一个 numpy 视图，其底层是 share_memory_() 过的 torch storage（ndarray.base 持有 tensor）。"""
@@ -227,22 +237,24 @@ class SharedTorchMemoryPool:
         # ========== 真正的大块共享内存 ==========
         # SharedMemory via os.open(/dev/shm) + mmap com mode=0o600 e unlink controlado pelo criador;
         # depois pin em host pinned memory para acelerar H2D (GPU: cudaHostRegister; NPU: aclrtHostRegisterV2).
-        self._is_pinned = False
+        self._is_pinned: bool = False
         self._closed = False
         self._buffer_shm = SharedMemory(create=True, size=self.total_bytes, mode=DEFAULT_SHM_MODE)
         self.buffer: torch.Tensor | None = None
         try:
             assert self._buffer_shm.buf is not None
             self.buffer = torch.from_numpy(np.frombuffer(self._buffer_shm.buf, dtype=np.uint8))
-            PLATFORM.pin_host_memory(self.buffer)
-            self._is_pinned = True
+            pin_result = PLATFORM.pin_host_memory(self.buffer)
+            self._is_pinned = True if pin_result is None else bool(pin_result)
         except BaseException:
             self.buffer = None
             self._is_pinned = False
             self._buffer_shm.close()
             self._buffer_shm.unlink()
             raise
-        logger.info(f"已分配: is_shared={self.buffer.is_shared()}, is_pinned={self.buffer.is_pinned()}")
+        logger.info(
+            f"Pool alocado: is_shared={self.buffer.is_shared()}, is_pinned={self.buffer.is_pinned()}, tracked_pinned={self._is_pinned}"
+        )
 
         # ========== 元数据：全部共享 ==========
         self.starts = _shared_array(self.max_blocks, torch.int64, 0)
@@ -292,20 +304,21 @@ class SharedTorchMemoryPool:
 
     def alloc(self, nbytes: int, timeout_s: float | None = DEFAULT_ALLOC_TIMEOUT_S) -> BlockHandle:
         """
-        Aloca `nbytes` (alinhado) e retorna o `BlockHandle` correspondente, falhando de forma fechada se exceder `timeout_s`.
+        Aloca `nbytes` (alinhado) e retorna um `BlockHandle` com contador monotônico `generation`,
+        falhando de forma fechada se exceder `timeout_s`.
         """
         if self._closed or self.buffer is None:
             raise RuntimeError("SharedTorchMemoryPool is closed")
         if nbytes <= 0:
             raise ValueError("nbytes must be > 0")
-        if timeout_s is not None and (isinstance(timeout_s, bool) or math.isnan(timeout_s) or timeout_s < 0):
+        if timeout_s is not None and (isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s < 0):
             raise ValueError("timeout_s must be >= 0 or None")
 
         need = self._align_up(int(nbytes))
         if need > self.total_bytes:
             raise MemoryError(f"Requested allocation ({need} bytes aligned from {nbytes}) exceeds pool capacity ({self.total_bytes} bytes)")
 
-        deadline = None if (timeout_s is None or math.isinf(timeout_s)) else time.monotonic() + float(timeout_s)
+        deadline = None if timeout_s is None else (time.monotonic() + float(timeout_s))
 
         while True:
             with self.lock:
@@ -329,7 +342,8 @@ class SharedTorchMemoryPool:
                             self.nexts[cur] = self.NULL
                             self.states[cur] = self.STATE_ALLOC
                             self.generations[cur] += 1
-                            return BlockHandle(cur, cur_start, need, int(self.generations[cur]))
+                            gen = int(self.generations[cur])
+                            return BlockHandle(cur, cur_start, need, generation=gen)
 
                         # 情况2：切一块出来，需要一个新的 alloc 元数据节点
                         alloc_id = self._pop_meta_node()
@@ -338,13 +352,14 @@ class SharedTorchMemoryPool:
                         self.nexts[alloc_id] = self.NULL
                         self.states[alloc_id] = self.STATE_ALLOC
                         self.generations[alloc_id] += 1
+                        gen = int(self.generations[alloc_id])
 
                         # 原 free node 向后缩
                         self.starts[cur] = cur_start + need
                         self.sizes[cur] = cur_size - need
                         self.states[cur] = self.STATE_FREE
 
-                        return BlockHandle(alloc_id, cur_start, need, int(self.generations[alloc_id]))
+                        return BlockHandle(alloc_id, cur_start, need, generation=gen)
 
                     prev = cur
                     cur = int(self.nexts[cur])
@@ -352,16 +367,17 @@ class SharedTorchMemoryPool:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError(f"Timed out after {timeout_s}s waiting to allocate {need} bytes from shared memory pool")
-                logger.warning(f"共享内存池不足 {need} bytes，等待释放")
-                time.sleep(min(0.01, remaining))
+                    raise TimeoutError(f"Timed out after {timeout_s}s waiting to allocate {need} bytes from SharedTorchMemoryPool")
+                sleep_s = min(0.01, remaining)
             else:
-                logger.warning(f"共享内存池不足 {need} bytes，等待释放")
-                time.sleep(0.01)
+                sleep_s = 0.01
+
+            logger.warning(f"Memória compartilhada insuficiente para {need} bytes; aguardando liberação")
+            time.sleep(sleep_s)
 
     def free(self, handle: BlockHandle) -> None:
         """
-        释放一块内存，并尝试与相邻空闲块合并。
+        Libera um bloco validado (estado, offset, nbytes e generation) e tenta mesclar com vizinhos livres.
         """
         starts, sizes, nexts, states = self.starts, self.sizes, self.nexts, self.states
 
@@ -445,7 +461,7 @@ class SharedTorchMemoryPool:
         timeout_s: float | None = DEFAULT_ALLOC_TIMEOUT_S,
     ) -> tuple[BlockHandle, torch.Tensor]:
         """
-        按 shape + dtype 分配，并直接返回 Tensor 视图。
+        Aloca por shape + dtype e retorna diretamente a visão Tensor.
         """
         shape = tuple(int(x) for x in shape)
         handle = self.alloc(math.prod(shape) * dtype.itemsize, timeout_s=timeout_s)
@@ -460,9 +476,9 @@ class SharedTorchMemoryPool:
             raise RuntimeError("SharedTorchMemoryPool is closed")
         idx = int(handle.block_id)
         if idx < 0 or idx >= self.max_blocks:
-            raise ValueError("invalid block_id")
+            raise ValueError("invalid handle.block_id")
         if self.states[idx] != self.STATE_ALLOC:
-            raise ValueError("handle is not currently allocated")
+            raise ValueError(f"block {idx} is not allocated or already freed")
         if int(self.generations[idx]) != handle.generation:
             raise ValueError("stale handle: generation mismatch")
         if int(self.starts[idx]) != handle.offset:
