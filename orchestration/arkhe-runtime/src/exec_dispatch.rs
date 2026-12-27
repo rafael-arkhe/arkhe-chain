@@ -3050,3 +3050,241 @@ impl ChecksummedBloomFilter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hex64(fill: char) -> String {
+        std::iter::repeat_n(fill, 64).collect()
+    }
+
+    fn sample_request(idempotency_key: &str) -> ExternalProviderRequest {
+        ExternalProviderRequest {
+            intent_digest: sample_hex64('a'),
+            operation_id: idempotency_key.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+            requested_by: "agent:test-smuggling".to_owned(),
+            intent_type: "external_http_dispatch".to_owned(),
+            target: "https://provider.example.invalid/dispatch".to_owned(),
+            parameters_digest: sample_hex64('b'),
+            analysis_digest: sample_hex64('c'),
+            source_digest: sample_hex64('d'),
+            output_digest: sample_hex64('e'),
+            invariant_id: "no_direct_identifier".to_owned(),
+            module_id: "exec_dispatch_test".to_owned(),
+        }
+    }
+
+    fn sample_receipt() -> ExternalProviderReceipt {
+        ExternalProviderReceipt {
+            provider_id: "provider-test".to_owned(),
+            receipt_id: "rcpt-f01-001".to_owned(),
+            status: Some("committed".to_owned()),
+            raw: json!({ "provider_extra_nested": "allowed_inside_raw" }),
+        }
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(prefix: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&path).expect("diretório temporário deve ser criado");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Garante que todas as 5 estruturas persistidas do outbox/WAL rejeitam campos JSON
+    /// desconhecidos em modo fail-closed (proteção anti-smuggling F0.1).
+    #[tokio::test]
+    async fn outbox_rejects_unknown_fields_in_wal_and_anchor_sidecar() {
+        let dir = TempTestDir::new("arkhe-exec-dispatch-f01");
+        let wal_path = dir.path().join("dispatch-outbox.wal");
+        let anchor_path = OutboxWalTailAnchor::sidecar_path(&wal_path);
+
+        let idempotency_key = sample_hex64('1');
+        let request = sample_request(&idempotency_key);
+        let receipt = sample_receipt();
+
+        {
+            let outbox = FileDurableDispatchOutbox::open(&wal_path)
+                .expect("abertura inicial do outbox deve suceder");
+            let outcome = outbox
+                .begin_execute(&idempotency_key, &request)
+                .await
+                .expect("transição Prepare -> Execute deve suceder");
+            assert!(matches!(outcome, OutboxReserveOutcome::ExecuteAcquired(_)));
+            outbox
+                .mark_committed(&idempotency_key, &receipt)
+                .await
+                .expect("transição Execute -> Commit deve suceder");
+        }
+
+        // Controle positivo: WAL e sidecar intactos (incluindo campos arbitrários dentro de `raw`)
+        // continuam sendo carregados normalmente.
+        FileDurableDispatchOutbox::open(&wal_path)
+            .expect("WAL e sidecar íntegros devem abrir sem erro");
+
+        let original_wal =
+            fs::read_to_string(&wal_path).expect("arquivo WAL deve ser legível em UTF-8");
+        let original_anchor =
+            fs::read_to_string(&anchor_path).expect("sidecar .anchor.json deve ser legível");
+        let wal_lines: Vec<&str> = original_wal
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert!(
+            wal_lines.len() >= 2,
+            "WAL deve conter ao menos os registros de Execute e Commit"
+        );
+        let commit_line = *wal_lines.last().expect("linha de Commit deve existir");
+
+        // 1. OutboxWalRecord: campo desconhecido no topo do registro WAL.
+        let mut smuggled_record: Value =
+            serde_json::from_str(commit_line).expect("linha WAL deve ser JSON válido");
+        smuggled_record
+            .as_object_mut()
+            .expect("registro WAL deve ser objeto JSON")
+            .insert("smuggled_wal_field".to_owned(), json!(true));
+        let err = serde_json::from_value::<OutboxWalRecord>(smuggled_record.clone())
+            .expect_err("OutboxWalRecord deve rejeitar campo desconhecido");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em OutboxWalRecord, recebido: {err}"
+        );
+        let mutated_wal = format!(
+            "{}\n{}\n",
+            wal_lines[..wal_lines.len() - 1].join("\n"),
+            serde_json::to_string(&smuggled_record).expect("serialização deve suceder")
+        );
+        let load_err = load_outbox_entries_from_str(&mutated_wal).expect_err(
+            "load_outbox_entries_from_str deve rejeitar OutboxWalRecord com campo desconhecido",
+        );
+        assert!(
+            load_err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido no WAL, recebido: {load_err}"
+        );
+
+        // 2. DispatchOutboxEntry: campo desconhecido dentro de `entry`.
+        let mut smuggled_entry_record: Value =
+            serde_json::from_str(commit_line).expect("linha WAL deve ser JSON válido");
+        smuggled_entry_record["entry"]
+            .as_object_mut()
+            .expect("entry deve ser objeto JSON")
+            .insert("smuggled_entry_field".to_owned(), json!("injected"));
+        let err =
+            serde_json::from_value::<DispatchOutboxEntry>(smuggled_entry_record["entry"].clone())
+                .expect_err("DispatchOutboxEntry deve rejeitar campo desconhecido");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em DispatchOutboxEntry, recebido: {err}"
+        );
+        let mutated_wal_entry = format!(
+            "{}\n{}\n",
+            wal_lines[..wal_lines.len() - 1].join("\n"),
+            serde_json::to_string(&smuggled_entry_record).expect("serialização deve suceder")
+        );
+        let load_err = load_outbox_entries_from_str(&mutated_wal_entry).expect_err(
+            "load_outbox_entries_from_str deve rejeitar DispatchOutboxEntry com campo desconhecido",
+        );
+        assert!(
+            load_err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em entry no WAL, recebido: {load_err}"
+        );
+
+        // 3. ExternalProviderRequest: campo desconhecido dentro de `entry.request`.
+        let mut smuggled_req_record: Value =
+            serde_json::from_str(commit_line).expect("linha WAL deve ser JSON válido");
+        smuggled_req_record["entry"]["request"]
+            .as_object_mut()
+            .expect("request deve ser objeto JSON")
+            .insert("smuggled_request_field".to_owned(), json!(42));
+        let err = serde_json::from_value::<ExternalProviderRequest>(
+            smuggled_req_record["entry"]["request"].clone(),
+        )
+        .expect_err("ExternalProviderRequest deve rejeitar campo desconhecido");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em ExternalProviderRequest, recebido: {err}"
+        );
+        let mutated_wal_req = format!(
+            "{}\n{}\n",
+            wal_lines[..wal_lines.len() - 1].join("\n"),
+            serde_json::to_string(&smuggled_req_record).expect("serialização deve suceder")
+        );
+        let load_err = load_outbox_entries_from_str(&mutated_wal_req).expect_err(
+            "load_outbox_entries_from_str deve rejeitar ExternalProviderRequest com campo desconhecido",
+        );
+        assert!(
+            load_err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em request no WAL, recebido: {load_err}"
+        );
+
+        // 4. ExternalProviderReceipt: campo desconhecido dentro de `entry.receipt`.
+        let mut smuggled_rcpt_record: Value =
+            serde_json::from_str(commit_line).expect("linha WAL deve ser JSON válido");
+        smuggled_rcpt_record["entry"]["receipt"]
+            .as_object_mut()
+            .expect("receipt deve ser objeto JSON")
+            .insert("smuggled_receipt_field".to_owned(), json!("forged"));
+        let err = serde_json::from_value::<ExternalProviderReceipt>(
+            smuggled_rcpt_record["entry"]["receipt"].clone(),
+        )
+        .expect_err("ExternalProviderReceipt deve rejeitar campo desconhecido");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em ExternalProviderReceipt, recebido: {err}"
+        );
+        let mutated_wal_rcpt = format!(
+            "{}\n{}\n",
+            wal_lines[..wal_lines.len() - 1].join("\n"),
+            serde_json::to_string(&smuggled_rcpt_record).expect("serialização deve suceder")
+        );
+        let load_err = load_outbox_entries_from_str(&mutated_wal_rcpt).expect_err(
+            "load_outbox_entries_from_str deve rejeitar ExternalProviderReceipt com campo desconhecido",
+        );
+        assert!(
+            load_err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em receipt no WAL, recebido: {load_err}"
+        );
+
+        // 5. OutboxWalTailAnchor: campo desconhecido no sidecar `.anchor.json` em disco.
+        let mut smuggled_anchor: Value =
+            serde_json::from_str(&original_anchor).expect("sidecar anchor deve ser JSON válido");
+        smuggled_anchor
+            .as_object_mut()
+            .expect("anchor deve ser objeto JSON")
+            .insert("smuggled_anchor_field".to_owned(), json!("bypass"));
+        fs::write(
+            &anchor_path,
+            serde_json::to_vec_pretty(&smuggled_anchor).expect("serialização deve suceder"),
+        )
+        .expect("gravação do sidecar adulterado deve suceder");
+
+        let open_err = match FileDurableDispatchOutbox::open(&wal_path) {
+            Ok(_) => panic!(
+                "FileDurableDispatchOutbox::open deve rejeitar sidecar .anchor.json com campo desconhecido"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            open_err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido no sidecar .anchor.json, recebido: {open_err}"
+        );
+    }
+}

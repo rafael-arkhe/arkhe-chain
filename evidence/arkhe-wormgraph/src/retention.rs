@@ -379,4 +379,36 @@ mod tests {
         assert!(wm.is_reclaimable(5, 42));
         assert!(wm.is_reclaimable(4, u64::MAX));
     }
+
+    #[test]
+    fn safe_reclaim_watermark_rejects_unknown_json_fields() {
+        // Controle positivo: round-trip JSON canônico sucede para ambas as structs.
+        let pos = LogicalCommitPosition::new(3, 77).unwrap();
+        let pos_json = serde_json::to_string(&pos).unwrap();
+        let parsed_pos: LogicalCommitPosition = serde_json::from_str(&pos_json).unwrap();
+        assert_eq!(parsed_pos, pos);
+
+        let wm = SafeReclaimWatermark::new(3, 77).unwrap();
+        let wm_json = serde_json::to_string(&wm).unwrap();
+        let parsed_wm: SafeReclaimWatermark = serde_json::from_str(&wm_json).unwrap();
+        assert_eq!(parsed_wm, wm);
+
+        // Smuggling F0.1: campo desconhecido em LogicalCommitPosition deve falhar fechado.
+        let smuggled_pos = r#"{"protocol_epoch":3,"commit_seq":77,"wall_clock_unix":1700000000}"#;
+        let pos_err = serde_json::from_str::<LogicalCommitPosition>(smuggled_pos)
+            .expect_err("LogicalCommitPosition deve rejeitar campo JSON desconhecido");
+        assert!(
+            pos_err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em LogicalCommitPosition, recebido: {pos_err}"
+        );
+
+        // Smuggling F0.1: campo desconhecido em SafeReclaimWatermark deve falhar fechado.
+        let smuggled_wm = r#"{"protocol_epoch":3,"commit_seq":77,"bypass_retention":true}"#;
+        let wm_err = serde_json::from_str::<SafeReclaimWatermark>(smuggled_wm)
+            .expect_err("SafeReclaimWatermark deve rejeitar campo JSON desconhecido");
+        assert!(
+            wm_err.to_string().contains("unknown field"),
+            "erro esperado de campo desconhecido em SafeReclaimWatermark, recebido: {wm_err}"
+        );
+    }
 }
