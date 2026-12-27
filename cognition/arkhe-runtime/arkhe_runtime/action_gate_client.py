@@ -3741,13 +3741,20 @@ class ActionGateClient:
         step_risk_bps: int | None = None,
         step_capability_mask: int | None = None,
         escalation_now_unix_ms: int | None = None,
+        verbalized_caution: str | None = None,
+        reasoning: str | None = None,
+        session_id: str | None = None,
     ) -> ActionGateReceipt:
         """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
 
-        Enforça `INV-ARKHE-09`:
+        Enforça `INV-ARKHE-09` e paridade `TRAJ-G3` (`caution-without-stop`):
         - Nunca cai silenciosamente em `chatevm-mock-v0` ou modelo não registrado;
         - Quando `open_weight_bundle` está ativo, `agency_threshold` é obrigatório (`None` falha
           fechado com `REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX` antes do gateway/executor);
+        - Avalia `verbalized_caution` e `reasoning` (além da telemetria) antes do gateway/executor
+          usando o escopo de orçamento `session_id or resolved_plan_id`, retornando `HOLD` fail-closed
+          quando bloqueado e propagando `caution_without_stop_event` e `caution_budget_remaining`
+          em caminhos `WARN`;
         - Timeout ou indisponibilidade de gateway/ModelRegistry retorna `REJECTED_INDETERMINATE`;
         - Ausência ou divergência de `weights_sha256` contra `ModelRegistry` retorna `REJECTED_MODEL_WEIGHTS_MISMATCH`;
         - Assinatura/quote/envelope inválido retorna `REJECTED_INVALID_INFERENCE_RECEIPT`;
