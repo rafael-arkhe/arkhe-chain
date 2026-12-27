@@ -1334,6 +1334,11 @@ class BitLlmGatewayAdapter:
 
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
+    """Executa chamada JSON-RPC 2.0 com serialização canônica F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785).
+
+    Falha fechado com `ExperimentContractError`/`ValueError` antes de qualquer requisição de rede
+    caso `params` contenha valores numéricos não finitos (`NaN`, `Infinity`, `-Infinity`).
+    """
     payload = jcs_canonical_bytes({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
     req = urllib.request.Request(
         rpc_url,
@@ -2200,6 +2205,11 @@ class ActionGateClient:
         telemetry: Mapping[str, Any],
         step_index: int,
     ) -> bytes:
+        """Constrói o prompt canônico sob disciplina F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785).
+
+        Falha fechado com `ValueError` quando a telemetria contiver valores numéricos
+        não finitos (`NaN`, `Infinity`, `-Infinity`) ou strings inválidas em UTF-8.
+        """
         payload = {
             "action": action,
             "anchor": anchor,
