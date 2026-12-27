@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_ENTERPRISE_CORE_URL,
   MAX_ICP_PEM_BYTES,
   MAX_REPRESENTATION_CERT_PEM_BYTES,
   MAX_REPRESENTATION_KEY_PEM_BYTES,
@@ -13,12 +14,14 @@ import {
   describeEvidenceVerdict,
   executeRepresentationFlow,
   filterEnterpriseProfiles,
+  formatEnterpriseError,
   formatEvidenceJson,
   formatProfileStatusNote,
   mergeIntermediateFiles,
   mergeIntermediatePems,
   parseProfilesSearchQuery,
   persistProfilePreference,
+  resolveEnterpriseCoreUrl,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
   resolvePreviewHashCopyValue,
@@ -27,7 +30,7 @@ import {
   validatePrivateKeyPemFile,
   validateRepresentationPemInputs,
 } from '../lib/onboarding-draft.ts';
-import { ApiError, resolveSessionBootstrapState } from '../../arkhe-intra/lib/client.ts';
+import { ApiError, formatUiError, resolveSessionBootstrapState } from '../../arkhe-intra/lib/client.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(root, '../..');
@@ -1927,5 +1930,136 @@ test('enterprise context renders session_error with retry instead of login CTA o
     entErrorMatch[1],
     /<main>\s*<div\s+className="enterprise-error"\s+role="alert"/,
     'ramo enterpriseQuery.isError deve envolver .enterprise-error em landmark <main>',
+  );
+});
+
+test('EnterpriseProvider e EvidenceDialog normalizam erros via formatUiError/formatEnterpriseError sem .error.message cru', () => {
+  // 1. Contrato unitário: Error('   ') e entradas inválidas retornam fallback pt-BR.
+  const portalFallback = 'Não foi possível abrir o portal corporativo.';
+  const evidenceFallback = 'Não foi possível verificar as evidências.';
+  assert.equal(formatUiError(new Error('   '), portalFallback), portalFallback);
+  assert.equal(formatUiError(new Error(''), portalFallback), portalFallback);
+  assert.equal(formatUiError(undefined, portalFallback), portalFallback);
+  assert.equal(formatUiError(new Error('  Serviço indisponível  '), portalFallback), 'Serviço indisponível');
+  assert.equal(formatEnterpriseError(new Error('   '), evidenceFallback), evidenceFallback);
+  assert.equal(formatEnterpriseError(null, evidenceFallback), evidenceFallback);
+  assert.equal(
+    formatEnterpriseError(new Error('  Falha criptográfica  '), evidenceFallback),
+    'Falha criptográfica',
+  );
+
+  // 2. Contrato de consumidor em EnterpriseProvider (enterprise-context.tsx).
+  const ctxSrc = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
+  assert.equal(
+    ctxSrc.includes('enterpriseQuery.error.message'),
+    false,
+    'enterprise-context.tsx não pode renderizar enterpriseQuery.error.message cru',
+  );
+  assert.equal(
+    ctxSrc.includes('mutation.error.message'),
+    false,
+    'enterprise-context.tsx não pode renderizar mutation.error.message cru',
+  );
+  assert.equal(
+    /err instanceof Error && err\.message\.trim\(\)/.test(ctxSrc),
+    false,
+    'savePreferences em enterprise-context.tsx não deve duplicar checagem manual de Error.message',
+  );
+  assert.match(
+    ctxSrc,
+    /formatUiError\(\s*enterpriseQuery\.error\s*,/,
+    'enterprise-context.tsx deve formatar enterpriseQuery.error via formatUiError',
+  );
+  assert.match(
+    ctxSrc,
+    /formatUiError\(\s*mutation\.error\s*,/,
+    'enterprise-context.tsx deve formatar mutation.error via formatUiError',
+  );
+  assert.match(
+    ctxSrc,
+    /formatUiError\(\s*err\s*,/,
+    'savePreferences em enterprise-context.tsx deve formatar err via formatUiError',
+  );
+
+  // 3. Contrato de consumidor em EvidenceDialog (enterprise-dashboard.tsx).
+  const dashboardSrc = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  const dialogSection = dashboardSrc.slice(
+    dashboardSrc.indexOf('function EvidenceDialog'),
+    dashboardSrc.indexOf('export function EnterpriseDashboard'),
+  );
+  assert.equal(
+    /query\.error\??\.message/.test(dialogSection),
+    false,
+    'EvidenceDialog não pode renderizar query.error?.message cru',
+  );
+  assert.match(
+    dialogSection,
+    /formatEnterpriseError\(\s*query\.error\s*,\s*'Não foi possível verificar as evidências\.'\s*,?\s*\)/,
+    'EvidenceDialog deve formatar query.error via formatEnterpriseError com fallback pt-BR',
+  );
+});
+
+test('EnterpriseDashboard e EnterpriseOnboarding usam coreUrl normalizado sem interpolar urls.core cru', () => {
+  // 1. Contrato unitário de resolveEnterpriseCoreUrl.
+  assert.equal(DEFAULT_ENTERPRISE_CORE_URL, 'http://127.0.0.1:3003');
+  assert.equal(resolveEnterpriseCoreUrl({ core: 'https://core.arkhe.br' }), 'https://core.arkhe.br');
+  assert.equal(resolveEnterpriseCoreUrl({ core: 'https://core.arkhe.br/' }), 'https://core.arkhe.br');
+  assert.equal(
+    resolveEnterpriseCoreUrl({ core: '  https://core.arkhe.br///  ' }),
+    'https://core.arkhe.br',
+  );
+  assert.equal(resolveEnterpriseCoreUrl({ core: '' }), DEFAULT_ENTERPRISE_CORE_URL);
+  assert.equal(resolveEnterpriseCoreUrl({ core: '   ' }), DEFAULT_ENTERPRISE_CORE_URL);
+  assert.equal(resolveEnterpriseCoreUrl({ core: '///' }), DEFAULT_ENTERPRISE_CORE_URL);
+  assert.equal(resolveEnterpriseCoreUrl({ core: null }), DEFAULT_ENTERPRISE_CORE_URL);
+  assert.equal(resolveEnterpriseCoreUrl({}), DEFAULT_ENTERPRISE_CORE_URL);
+  assert.equal(resolveEnterpriseCoreUrl(undefined), DEFAULT_ENTERPRISE_CORE_URL);
+
+  // 2. EnterpriseDashboard não interpola ${urls.core} cru e normaliza via resolveEnterpriseCoreUrl.
+  const dashboardSrc = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.match(
+    dashboardSrc,
+    /const\s+coreUrl\s*=\s*resolveEnterpriseCoreUrl\(\s*urls\s*\)/,
+    'EnterpriseDashboard deve derivar coreUrl via resolveEnterpriseCoreUrl(urls)',
+  );
+  assert.equal(
+    dashboardSrc.includes('${urls.core}'),
+    false,
+    'EnterpriseDashboard não pode interpolar ${urls.core} cru em links',
+  );
+  for (const suffix of [
+    '/documentos/novo',
+    '/documentos',
+    '/verificar',
+    '/juridico',
+    '/auditoria',
+    '/desenvolvimento',
+    '/credenciais',
+  ]) {
+    assert.ok(
+      dashboardSrc.includes(`\${coreUrl}${suffix}`),
+      `EnterpriseDashboard deve usar \${coreUrl}${suffix} normalizado`,
+    );
+  }
+
+  // 3. EnterpriseOnboarding normaliza coreUrl via resolveEnterpriseCoreUrl.
+  const onboardingSrc = readFileSync(join(root, 'components/enterprise-onboarding.tsx'), 'utf8');
+  assert.equal(
+    onboardingSrc.includes('resolveSurfaceUrls().core'),
+    false,
+    'EnterpriseOnboarding não pode usar resolveSurfaceUrls().core sem fallback',
+  );
+  assert.match(
+    onboardingSrc,
+    /const\s+coreUrl\s*=\s*resolveEnterpriseCoreUrl\(\s*resolveSurfaceUrls\(\)\s*\)/,
+    'EnterpriseOnboarding deve derivar coreUrl via resolveEnterpriseCoreUrl(resolveSurfaceUrls())',
+  );
+
+  // 4. EnterpriseProvider também normaliza coreUrl via resolveEnterpriseCoreUrl.
+  const ctxSrc = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
+  assert.match(
+    ctxSrc,
+    /const\s+coreUrl\s*=\s*resolveEnterpriseCoreUrl\(\s*urls\s*\)/,
+    'EnterpriseProvider deve derivar coreUrl via resolveEnterpriseCoreUrl(urls)',
   );
 });

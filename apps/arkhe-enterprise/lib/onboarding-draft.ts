@@ -851,6 +851,32 @@ export function formatRepresentationError(failure: unknown): string {
   return formatEnterpriseError(failure, REPRESENTATION_ERROR_FALLBACK);
 }
 
+export const DEFAULT_ENTERPRISE_CORE_URL = 'http://127.0.0.1:3003';
+
+export type EnterpriseSurfaceUrlsLike = {
+  core?: string | null;
+};
+
+export function resolveEnterpriseCoreUrl(
+  urls?: EnterpriseSurfaceUrlsLike | null,
+): string {
+  const raw = typeof urls?.core === 'string' ? urls.core.trim().replace(/\/+$/, '') : '';
+  return raw.length > 0 ? raw : DEFAULT_ENTERPRISE_CORE_URL;
+}
+
+export function indexById<T extends { id: string }>(
+  items: readonly T[] | null | undefined,
+): Map<string, T> {
+  const index = new Map<string, T>();
+  if (!items) return index;
+  for (const item of items) {
+    if (!index.has(item.id)) {
+      index.set(item.id, item);
+    }
+  }
+  return index;
+}
+
 export const REPRESENTATION_KEY_EMPTY_ERROR =
   'O arquivo de chave PEM está vazio. Selecione uma chave válida de até 2 KiB.';
 export const REPRESENTATION_KEY_MAX_BYTES_ERROR = 'Selecione uma chave PEM de até 2 KiB.';
