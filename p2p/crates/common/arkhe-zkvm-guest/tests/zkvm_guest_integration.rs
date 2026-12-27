@@ -1,17 +1,18 @@
 use arkhe_pqc_core::{generate_ml_dsa_65_keypair, MlDsa65PrivateKey};
 use arkhe_zkvm_guest::{
-    afir_claim_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
-    compute_vote_signing_digest, execute_guest_request, hash_blake3, settlement_canonical_payload,
-    tdx_report_data_commitment, verify_inference_claim, verify_mldsa65_settlement_batch,
-    verify_openclaw_bft_quorum, zkml_public_inputs_commitment, BftQuorumInput, GuestBftVote,
-    GuestError, GuestJournalHeader, GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest,
-    GuestValidatorSet, InferenceClaimInput, SettlementBatchInput, SettlementVoucher,
+    afir_receipt_v2_signing_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
+    compute_vote_signing_digest, execute_guest_request, hash_blake3, hash_keccak256,
+    settlement_canonical_payload, tdx_report_data_commitment, verify_inference_claim,
+    verify_mldsa65_settlement_batch, verify_openclaw_bft_quorum, zkml_public_inputs_commitment,
+    AfirReceiptClaimInput, BftQuorumInput, GuestBftVote, GuestError, GuestJournalHeader,
+    GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest, GuestValidatorSet,
+    InferenceClaimInput, InferencePublicValues, SettlementBatchInput, SettlementVoucher,
     TdxQuoteCollateralInput, ZkmlVerificationInput, AFIR_INFERENCE_FIPS204_CONTEXT,
-    BFT_QUORUM_WORKLOAD_DOMAIN, BFT_QUORUM_WORKLOAD_ID, INFERENCE_CLAIM_WORKLOAD_DOMAIN,
-    INFERENCE_CLAIM_WORKLOAD_ID, SETTLEMENT_FIPS204_CONTEXT, SETTLEMENT_WORKLOAD_DOMAIN,
-    SETTLEMENT_WORKLOAD_ID, TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256, TDX_DCAP_MIN_QUOTE_LEN,
-    TDX_DCAP_MRTD_OFFSET, TDX_DCAP_QUOTE_VERSION_4, TDX_DCAP_REPORT_DATA_OFFSET,
-    TDX_DCAP_TEE_TYPE_TDX, ZKVM_JOURNAL_ABI_VERSION,
+    AFIR_RECEIPT_VERSION, BFT_QUORUM_WORKLOAD_DOMAIN, BFT_QUORUM_WORKLOAD_ID,
+    INFERENCE_CLAIM_WORKLOAD_DOMAIN, INFERENCE_CLAIM_WORKLOAD_ID, SETTLEMENT_FIPS204_CONTEXT,
+    SETTLEMENT_WORKLOAD_DOMAIN, SETTLEMENT_WORKLOAD_ID, TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256,
+    TDX_DCAP_MIN_QUOTE_LEN, TDX_DCAP_MRTD_OFFSET, TDX_DCAP_QUOTE_VERSION_4,
+    TDX_DCAP_REPORT_DATA_OFFSET, TDX_DCAP_TEE_TYPE_TDX, ZKVM_JOURNAL_ABI_VERSION,
 };
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
 use std::collections::BTreeMap;
@@ -281,14 +282,27 @@ fn test_guest_verifies_afir_inference_claim() {
     let chain_id = 31337u64;
     let contract = [0x77u8; 20];
     let root = hash_blake3(b"spice-inference-root");
-    let cid_hash = hash_blake3(b"bafk2-llama3-weights");
-    let proof_digest = hash_blake3(b"afir-receipt-body");
+    let cid = "bafk2-llama3-weights";
+    let cid_hash = hash_keccak256(cid.as_bytes());
+    let pk_bytes = pk.to_bytes().to_vec();
 
-    let payload = afir_claim_payload(chain_id, &contract, &root, &cid_hash, &proof_digest);
+    let receipt = AfirReceiptClaimInput {
+        version: AFIR_RECEIPT_VERSION,
+        session_id: "sess-guest-afir-v2".into(),
+        sequence_number: 1,
+        timestamp: 1_770_000_000,
+        nonce: [0x44u8; 16],
+        model_weights_cid: cid.into(),
+        input_digest: hash_blake3(b"prompt"),
+        output_digest: hash_blake3(b"completion"),
+    };
+    let payload =
+        afir_receipt_v2_signing_payload(&receipt, &root, &pk_bytes).expect("signing payload");
     let sig = sk
         .sign(&payload, AFIR_INFERENCE_FIPS204_CONTEXT)
         .unwrap()
         .to_vec();
+    let proof_digest = hash_blake3(&sig);
 
     let afir = InferenceClaimInput {
         chain_id,
@@ -298,8 +312,9 @@ fn test_guest_verifies_afir_inference_claim() {
         provenance_route: GuestProvenanceRoute::AfirDefault,
         proof_digest,
         measurement_digest: [0u8; 32],
-        prover_pubkey: pk.to_bytes().to_vec(),
+        prover_pubkey: pk_bytes,
         signature_or_evidence: sig,
+        afir_receipt: Some(receipt),
         tdx_collateral: None,
         zkml_input: None,
     };
@@ -315,12 +330,33 @@ fn test_guest_verifies_afir_inference_claim() {
         INFERENCE_CLAIM_WORKLOAD_ID,
         hash_blake3(INFERENCE_CLAIM_WORKLOAD_DOMAIN)
     );
+    assert_eq!(afir_pv.model_weights_cid_hash, cid_hash);
     let afir_abi = afir_pv.abi_encode();
     assert_eq!(afir_abi.len(), 320);
     assert_eq!(
         GuestJournalHeader::abi_decode_prefix(&afir_abi).unwrap(),
         afir_pv.header
     );
+    assert_eq!(
+        InferencePublicValues::abi_decode(&afir_abi).unwrap(),
+        afir_pv
+    );
+
+    // Rejeição fail-closed quando model_weights_cid_hash usa BLAKE3 em vez de Keccak-256
+    let mut blake3_cid_afir = afir.clone();
+    blake3_cid_afir.model_weights_cid_hash = hash_blake3(cid.as_bytes());
+    assert!(matches!(
+        verify_inference_claim(&blake3_cid_afir),
+        Err(GuestError::InvalidInferenceClaim(_))
+    ));
+
+    // Rejeição fail-closed quando afir_receipt está ausente
+    let mut missing_receipt = afir.clone();
+    missing_receipt.afir_receipt = None;
+    assert!(matches!(
+        verify_inference_claim(&missing_receipt),
+        Err(GuestError::InvalidInferenceClaim(_))
+    ));
 
     // Rejeição fail-closed de assinatura AFiR com contexto FIPS 204 vazio (&[])
     let mut empty_ctx_afir = afir.clone();
@@ -328,6 +364,7 @@ fn test_guest_verifies_afir_inference_claim() {
         .sign_deterministic_legacy_empty_context(&payload)
         .unwrap()
         .to_vec();
+    empty_ctx_afir.proof_digest = hash_blake3(&empty_ctx_afir.signature_or_evidence);
     assert!(matches!(
         verify_inference_claim(&empty_ctx_afir),
         Err(GuestError::InvalidInferenceClaim(_))
@@ -339,6 +376,7 @@ fn test_guest_verifies_afir_inference_claim() {
         .sign(&payload, SETTLEMENT_FIPS204_CONTEXT)
         .unwrap()
         .to_vec();
+    wrong_ctx_afir.proof_digest = hash_blake3(&wrong_ctx_afir.signature_or_evidence);
     assert!(matches!(
         verify_inference_claim(&wrong_ctx_afir),
         Err(GuestError::InvalidInferenceClaim(_))
@@ -394,6 +432,7 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
         measurement_digest: hash_blake3(b"tdx-mrtd"),
         prover_pubkey: b"tdx-enclave-key".to_vec(),
         signature_or_evidence: payload.clone(),
+        afir_receipt: None,
         tdx_collateral: None,
         zkml_input: None,
     };
@@ -412,6 +451,7 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
         measurement_digest: [0u8; 32],
         prover_pubkey: b"zkml-prover".to_vec(),
         signature_or_evidence: payload,
+        afir_receipt: None,
         tdx_collateral: None,
         zkml_input: None,
     };
@@ -436,6 +476,7 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
         measurement_digest: hash_blake3(&mrtd),
         prover_pubkey: b"tdx-enclave-key".to_vec(),
         signature_or_evidence: valid_shape_quote,
+        afir_receipt: None,
         tdx_collateral: Some(make_fresh_tdx_collateral()),
         zkml_input: None,
     };
@@ -516,6 +557,7 @@ fn verify_rejects_forged_tee_and_zkml_evidence() {
         measurement_digest: [0u8; 32],
         prover_pubkey: b"zkml-prover".to_vec(),
         signature_or_evidence: zkml_proof,
+        afir_receipt: None,
         tdx_collateral: None,
         zkml_input: Some(ZkmlVerificationInput {
             proof_system: "Halo2-KZG".into(),

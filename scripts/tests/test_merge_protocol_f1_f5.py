@@ -4,10 +4,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 try:
     from jsonschema import Draft202012Validator, ValidationError
@@ -597,6 +599,7 @@ class TestMergeProtocolF1F5(unittest.TestCase):
                 f"manifesto sem {missing_field} deveria falhar na validacao de schema",
             )
             res = ag.evaluate_merge_gate(**ctx)
+            self.assertEqual(res["decision"], "BLOCKED")
             self.assertFalse(res["eligible_for_human_merge"], f"deveria bloquear manifesto sem {missing_field}")
             self.assertIn("AG-03", res["failed_gates"])
 
@@ -606,8 +609,19 @@ class TestMergeProtocolF1F5(unittest.TestCase):
         self._recompute_digests(ctx_extra_m)
         self.assertTrue(ag.validate_merge_readiness_manifest(ctx_extra_m["manifest"]))
         res_extra_m = ag.evaluate_merge_gate(**ctx_extra_m)
+        self.assertEqual(res_extra_m["decision"], "BLOCKED")
         self.assertFalse(res_extra_m["eligible_for_human_merge"])
         self.assertIn("AG-03", res_extra_m["failed_gates"])
+
+        # manifest com changed_files vazio (viola minItems: 1)
+        ctx_empty_files = make_valid_context()
+        ctx_empty_files["manifest"]["changed_files"] = []
+        self._recompute_digests(ctx_empty_files)
+        self.assertTrue(ag.validate_merge_readiness_manifest(ctx_empty_files["manifest"]))
+        res_empty_files = ag.evaluate_merge_gate(**ctx_empty_files)
+        self.assertEqual(res_empty_files["decision"], "BLOCKED")
+        self.assertFalse(res_empty_files["eligible_for_human_merge"])
+        self.assertIn("AG-03", res_empty_files["failed_gates"])
 
         # (b) invariant_matrix com entries: [] (viola minItems: 1)
         ctx_empty_im = make_valid_context()
@@ -615,6 +629,7 @@ class TestMergeProtocolF1F5(unittest.TestCase):
         self._recompute_digests(ctx_empty_im)
         self.assertTrue(ag.validate_invariant_impact_matrix(ctx_empty_im["invariant_matrix"]))
         res_empty_im = ag.evaluate_merge_gate(**ctx_empty_im)
+        self.assertEqual(res_empty_im["decision"], "BLOCKED")
         self.assertFalse(res_empty_im["eligible_for_human_merge"])
         self.assertIn("AG-04", res_empty_im["failed_gates"])
 
@@ -624,8 +639,76 @@ class TestMergeProtocolF1F5(unittest.TestCase):
         self._recompute_digests(ctx_extra_im)
         self.assertTrue(ag.validate_invariant_impact_matrix(ctx_extra_im["invariant_matrix"]))
         res_extra_im = ag.evaluate_merge_gate(**ctx_extra_im)
+        self.assertEqual(res_extra_im["decision"], "BLOCKED")
         self.assertFalse(res_extra_im["eligible_for_human_merge"])
         self.assertIn("AG-04", res_extra_im["failed_gates"])
+
+    def test_validate_merge_readiness_manifest_negative_cases(self) -> None:
+        valid = make_valid_context()["manifest"]
+        self.assertEqual(ag.validate_merge_readiness_manifest(valid), [])
+
+        bad_missing_required = {k: v for k, v in valid.items() if k != "test_report_refs"}
+        self.assertTrue(ag.validate_merge_readiness_manifest(bad_missing_required))
+
+        bad_extra = dict(valid, extra_key="forbidden")
+        self.assertTrue(ag.validate_merge_readiness_manifest(bad_extra))
+
+        bad_slsa_bool = dict(valid, provenance=dict(valid["provenance"], slsa_level=True))
+        self.assertTrue(ag.validate_merge_readiness_manifest(bad_slsa_bool))
+
+        bad_slsa_range = dict(valid, provenance=dict(valid["provenance"], slsa_level=5))
+        self.assertTrue(ag.validate_merge_readiness_manifest(bad_slsa_range))
+
+        bad_strategy = dict(valid, recovery_plan=dict(valid["recovery_plan"], strategy="IGNORE"))
+        self.assertTrue(ag.validate_merge_readiness_manifest(bad_strategy))
+
+        self.assertTrue(ag.validate_merge_readiness_manifest("not-a-dict"))  # type: ignore[arg-type]
+
+    def test_validate_invariant_impact_matrix_negative_cases(self) -> None:
+        valid = make_valid_context()["invariant_matrix"]
+        self.assertEqual(ag.validate_invariant_impact_matrix(valid), [])
+
+        bad_empty_entries = dict(valid, entries=[])
+        self.assertTrue(ag.validate_invariant_impact_matrix(bad_empty_entries))
+
+        bad_entry_extra = dict(valid, entries=[dict(valid["entries"][0], extra_field=1)])
+        self.assertTrue(ag.validate_invariant_impact_matrix(bad_entry_extra))
+
+        bad_entry_enum = dict(valid, entries=[dict(valid["entries"][0], applicability="BYPASS")])
+        self.assertTrue(ag.validate_invariant_impact_matrix(bad_entry_enum))
+
+        bad_sha = dict(valid, candidate_sha="invalid-sha")
+        self.assertTrue(ag.validate_invariant_impact_matrix(bad_sha))
+
+        self.assertTrue(ag.validate_invariant_impact_matrix(["not-a-dict"]))  # type: ignore[arg-type]
+
+    def test_load_merge_protocol_schema_rejects_duplicate_keys_and_non_standard_constants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            dup_schema = (
+                '{"$schema":"https://json-schema.org/draft/2020-12/schema",'
+                '"type":"object","properties":{},"required":[],"required":[]}'
+            )
+            nan_schema = (
+                '{"$schema":"https://json-schema.org/draft/2020-12/schema",'
+                '"type":"object","properties":{"x":{"minimum":NaN}},"required":[]}'
+            )
+            (tmp_dir / ag.SCHEMA_FILES["manifest"]).write_text(dup_schema, encoding="utf-8")
+            (tmp_dir / ag.SCHEMA_FILES["invariant_matrix"]).write_text(nan_schema, encoding="utf-8")
+
+            ag._load_merge_protocol_schema.cache_clear()
+            ag._merge_protocol_validator.cache_clear()
+            try:
+                with mock.patch.object(ag, "SCHEMA_DIR", tmp_dir):
+                    with self.assertRaises(ValueError):
+                        ag._load_merge_protocol_schema("manifest")
+                    with self.assertRaises(ValueError):
+                        ag._load_merge_protocol_schema("invariant_matrix")
+                    self.assertTrue(ag.validate_merge_readiness_manifest(make_valid_context()["manifest"]))
+                    self.assertTrue(ag.validate_invariant_impact_matrix(make_valid_context()["invariant_matrix"]))
+            finally:
+                ag._load_merge_protocol_schema.cache_clear()
+                ag._merge_protocol_validator.cache_clear()
 
     def test_canonical_sha256_enforces_f01_b27_nfc_jcs_invariance(self) -> None:
         import hashlib
@@ -657,8 +740,6 @@ class TestMergeProtocolF1F5(unittest.TestCase):
             ag.canonical_sha256({"e\u0301": 1, "\u00e9": 2}, "digest")
 
     def test_stdlib_fallback_enforces_all_schemas_without_jsonschema(self) -> None:
-        from unittest import mock
-
         with (
             mock.patch.object(ag, "Draft202012Validator", None),
             mock.patch.object(ag, "FormatChecker", None),
@@ -669,6 +750,7 @@ class TestMergeProtocolF1F5(unittest.TestCase):
             self.assertEqual(ag.validate_invariant_impact_matrix(valid_ctx["invariant_matrix"]), [])
             self.assertEqual(ag.validate_authorization_record(valid_ctx["authorization"]), [])
             res_ok = ag.evaluate_merge_gate(**valid_ctx)
+            self.assertEqual(res_ok["decision"], "ELIGIBLE_PENDING_EXECUTION")
             self.assertTrue(res_ok["eligible_for_human_merge"])
 
             # Manifest sem limitations falha no fallback stdlib
@@ -676,14 +758,24 @@ class TestMergeProtocolF1F5(unittest.TestCase):
             del bad_m["manifest"]["limitations"]
             self._recompute_digests(bad_m)
             res_m = ag.evaluate_merge_gate(**bad_m)
+            self.assertEqual(res_m["decision"], "BLOCKED")
             self.assertFalse(res_m["eligible_for_human_merge"])
             self.assertIn("AG-03", res_m["failed_gates"])
+
+            # Manifest com slsa_level bool falha no fallback stdlib
+            bad_slsa = make_valid_context()
+            bad_slsa["manifest"]["provenance"]["slsa_level"] = True
+            self._recompute_digests(bad_slsa)
+            res_slsa = ag.evaluate_merge_gate(**bad_slsa)
+            self.assertEqual(res_slsa["decision"], "BLOCKED")
+            self.assertIn("AG-03", res_slsa["failed_gates"])
 
             # Invariant matrix com entries: [] falha no fallback stdlib
             bad_im = make_valid_context()
             bad_im["invariant_matrix"]["entries"] = []
             self._recompute_digests(bad_im)
             res_im = ag.evaluate_merge_gate(**bad_im)
+            self.assertEqual(res_im["decision"], "BLOCKED")
             self.assertFalse(res_im["eligible_for_human_merge"])
             self.assertIn("AG-04", res_im["failed_gates"])
 
@@ -692,6 +784,7 @@ class TestMergeProtocolF1F5(unittest.TestCase):
             bad_nested["manifest"]["provenance"]["forged_flag"] = True
             self._recompute_digests(bad_nested)
             res_nested = ag.evaluate_merge_gate(**bad_nested)
+            self.assertEqual(res_nested["decision"], "BLOCKED")
             self.assertFalse(res_nested["eligible_for_human_merge"])
             self.assertIn("AG-03", res_nested["failed_gates"])
 

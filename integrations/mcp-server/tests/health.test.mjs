@@ -8,12 +8,17 @@ import {
   createMcpServer,
   createRuntimeContainmentClient,
 } from "../src/index.js";
+import * as containmentContract from "../src/containment-contract.js";
 import {
   ALLOWED_AUTHORITY_MODES,
+  ALLOWED_MCP_ARGUMENT_KEYS,
+  ALLOWED_MCP_PARAMS_KEYS,
+  ALLOWED_MCP_TOP_LEVEL_KEYS,
   CONTAINMENT_GATE_TIMEOUT,
   ContainmentMediationError,
   DEFAULT_CONTAINMENT_TIMEOUT_MS,
   MCP_AUTHORITY_MODE,
+  assertContainmentDecision,
   parseStrictJsonF01,
 } from "../src/containment-contract.js";
 
@@ -383,6 +388,365 @@ test("test_authorize_aborts_fail_closed_on_containment_gate_timeout", async () =
   } finally {
     await stopServer(mcpServer);
     await stopServer(hungRuntime);
+  }
+});
+
+test("test_mcp_f01_strict_json_closed_schema_and_contradictory_decision", async () => {
+  // 1. Contrato fechado: allowlist de authority e conjuntos de chaves fechadas congelados,
+  //    sem denylist aberta FORBIDDEN_UNMEDIATED_AUTHORITIES.
+  assert.ok(Object.isFrozen(ALLOWED_AUTHORITY_MODES));
+  assert.deepEqual(ALLOWED_AUTHORITY_MODES, ["containment_gate"]);
+  assert.equal(Object.hasOwn(containmentContract, "FORBIDDEN_UNMEDIATED_AUTHORITIES"), false);
+
+  assert.ok(Object.isFrozen(ALLOWED_MCP_TOP_LEVEL_KEYS));
+  assert.ok(Object.isFrozen(ALLOWED_MCP_PARAMS_KEYS));
+  assert.ok(Object.isFrozen(ALLOWED_MCP_ARGUMENT_KEYS));
+  assert.ok(ALLOWED_MCP_TOP_LEVEL_KEYS.includes("jsonrpc"));
+  assert.ok(ALLOWED_MCP_TOP_LEVEL_KEYS.includes("params"));
+  assert.ok(ALLOWED_MCP_PARAMS_KEYS.includes("name"));
+  assert.ok(ALLOWED_MCP_PARAMS_KEYS.includes("arguments"));
+  assert.ok(ALLOWED_MCP_ARGUMENT_KEYS.includes("tenant_id"));
+  assert.ok(ALLOWED_MCP_ARGUMENT_KEYS.includes("capability"));
+  assert.ok(ALLOWED_MCP_ARGUMENT_KEYS.includes("prompt"));
+
+  // 2. Parser JSON estrito F0.1: rejeita duplicatas literais, colisões Unicode NFC,
+  //    constantes não-finitas e surrogates desemparelhados.
+  assert.deepEqual(parseStrictJsonF01('{"a": 1, "b": [true, false, null, "ok"]}'), {
+    a: 1,
+    b: [true, false, null, "ok"],
+  });
+  for (const badJson of [
+    '{"a": 1, "a": 2}',
+    '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+    '{"x": NaN}',
+    '{"x": Infinity}',
+    '{"x": -Infinity}',
+    '{"x": "\\uD800"}',
+    '{"x": 1e400}',
+    '{"a": 1} trailing',
+  ]) {
+    assert.throws(
+      () => parseStrictJsonF01(badJson, "unit"),
+      (err) =>
+        err instanceof ContainmentMediationError &&
+        err.code === "INVALID_MCP_REQUEST" &&
+        err.status === 400,
+      `esperada rejeição F0.1 para: ${badJson}`,
+    );
+  }
+
+  // 3. Rejeição de decisões contraditórias em assertContainmentDecision (sem disjunção permissiva).
+  for (const contradictory of [
+    { admitted: true, decision: "Deny" },
+    { admitted: false, decision: "Allow" },
+    { admitted: true, allowed: false },
+    { allowed: true, decision: "Deny" },
+    { decision: "Allow", status: "hold" },
+    { admitted: true, status: "denied" },
+    { admitted: true, authority: "none" },
+    { admitted: true, authority: "admin" },
+    { admitted: true, raw: { admitted: false, decision: "Deny" } },
+    {},
+  ]) {
+    assert.throws(
+      () => assertContainmentDecision(contradictory),
+      (err) =>
+        err instanceof ContainmentMediationError &&
+        err.code === "CONTAINMENT_GATE_DENIED" &&
+        err.status === 403,
+      `esperada rejeição de decisão contraditória: ${JSON.stringify(contradictory)}`,
+    );
+  }
+
+  // Idempotência sem aninhamento decision.raw.raw.
+  const firstNormalized = assertContainmentDecision({
+    admitted: true,
+    decision: "Allow",
+    operation_id: "op-idempotent-1",
+    receipt_digest: "c".repeat(64),
+  });
+  assert.equal(firstNormalized.raw.raw, undefined);
+  const secondNormalized = assertContainmentDecision(firstNormalized);
+  assert.equal(secondNormalized.raw.raw, undefined);
+  assert.deepEqual(secondNormalized.raw, firstNormalized.raw);
+
+  // 4. Consumidor HTTP real (POST /mcp -> ContainmentGate mock):
+  const delegationKey = "arkhe-test-delegation-secret-key-32b";
+  let upstreamCalls = 0;
+  let upstreamMode = "valid";
+
+  const runtimeMock = http.createServer((req, res) => {
+    upstreamCalls++;
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/v1/work/simple");
+
+    if (upstreamMode === "contradictory") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ admitted: true, decision: "Deny", reason: "conflicting_verdict" }));
+      return;
+    }
+    if (upstreamMode === "duplicate_json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"admitted": false, "admitted": true, "decision": "Allow"}');
+      return;
+    }
+
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        admitted: true,
+        decision: "Allow",
+        operation_id: "op-f01-001",
+        receipt_digest: "b".repeat(64),
+      }),
+    );
+  });
+  const runtimeUrl = await startServer(runtimeMock);
+  const mcpServer = createMcpServer({ runtimeUrl, delegationKey });
+  const mcpUrl = await startServer(mcpServer);
+
+  try {
+    // 4a. JSON com chave duplicada literal em POST /mcp -> HTTP 400 sem chamar runtime.
+    const resDupLiteral = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: '{"jsonrpc":"2.0","id":10,"method":"tools/call","method":"tools/call","params":{"name":"arkhe_submit_work","arguments":{"tenant_id":"tenant-prod","capability":"publish","prompt":"dup"}}}',
+    });
+    assert.equal(resDupLiteral.status, 400);
+    assert.equal((await resDupLiteral.json()).error.code, "INVALID_MCP_REQUEST");
+    assert.equal(upstreamCalls, 0);
+
+    // 4b. JSON com colisão de chave NFC em POST /mcp -> HTTP 400 sem chamar runtime.
+    const resDupNfc = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"arkhe_submit_work","arguments":{"tenant_id":"tenant-prod","capability":"publish","prompt":"nfc","caf\\u00e9":1,"cafe\\u0301":2}}}',
+    });
+    assert.equal(resDupNfc.status, 400);
+    assert.equal((await resDupNfc.json()).error.code, "INVALID_MCP_REQUEST");
+    assert.equal(upstreamCalls, 0);
+
+    // 4c. Chave desconhecida em payload (top-level) -> HTTP 400 sem chamar runtime.
+    const resUnknownTop = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        unexpected_top_key: true,
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "chave desconhecida top-level",
+          },
+        },
+      }),
+    });
+    assert.equal(resUnknownTop.status, 400);
+    assert.equal((await resUnknownTop.json()).error.code, "INVALID_MCP_REQUEST");
+    assert.equal(upstreamCalls, 0);
+
+    // 4d. Chave desconhecida em params -> HTTP 400 sem chamar runtime.
+    const resUnknownParams = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 13,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          unexpected_params_key: "x",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "chave desconhecida params",
+          },
+        },
+      }),
+    });
+    assert.equal(resUnknownParams.status, 400);
+    assert.equal((await resUnknownParams.json()).error.code, "INVALID_MCP_REQUEST");
+    assert.equal(upstreamCalls, 0);
+
+    // 4e. Chave desconhecida em params.arguments -> HTTP 400 sem chamar runtime.
+    const resUnknownArg = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 14,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "chave desconhecida arguments",
+            unexpected_arg_key: 42,
+          },
+        },
+      }),
+    });
+    assert.equal(resUnknownArg.status, 400);
+    assert.equal((await resUnknownArg.json()).error.code, "INVALID_MCP_REQUEST");
+    assert.equal(upstreamCalls, 0);
+
+    // 4f. Allowlist fechada de authority: qualquer valor fora de ["containment_gate"] é rejeitado (403).
+    const resUnknownAuthorityPayload = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 15,
+        method: "tools/call",
+        authority: "admin_override",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "autoridade fora da allowlist",
+          },
+        },
+      }),
+    });
+    assert.equal(resUnknownAuthorityPayload.status, 403);
+    assert.equal((await resUnknownAuthorityPayload.json()).error.code, "UNMEDIATED_CALL_REJECTED");
+    assert.equal(upstreamCalls, 0);
+
+    const resUnknownAuthorityHeader = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "1",
+        "x-arkhe-authority": "custom_mode",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 16,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "cabeçalho authority fora da allowlist",
+          },
+        },
+      }),
+    });
+    assert.equal(resUnknownAuthorityHeader.status, 403);
+    assert.equal((await resUnknownAuthorityHeader.json()).error.code, "UNMEDIATED_CALL_REJECTED");
+    assert.equal(upstreamCalls, 0);
+
+    // 4g. Decisão contraditória vinda do ContainmentGate -> HTTP 403 CONTAINMENT_GATE_DENIED.
+    upstreamMode = "contradictory";
+    const resContradictory = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "2",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 17,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "decisão contraditória do gate",
+          },
+        },
+      }),
+    });
+    assert.equal(resContradictory.status, 403);
+    assert.equal((await resContradictory.json()).error.code, "CONTAINMENT_GATE_DENIED");
+    assert.equal(upstreamCalls, 1);
+
+    // 4h. Resposta do ContainmentGate com chave JSON duplicada -> HTTP 503 CONTAINMENT_GATE_UNAVAILABLE.
+    upstreamMode = "duplicate_json";
+    const resUpstreamDup = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "3",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 18,
+        method: "tools/call",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "resposta upstream com chave duplicada",
+          },
+        },
+      }),
+    });
+    assert.equal(resUpstreamDup.status, 503);
+    assert.equal((await resUpstreamDup.json()).error.code, "CONTAINMENT_GATE_UNAVAILABLE");
+    assert.equal(upstreamCalls, 2);
+
+    // 4i. Chamada válida com authority="containment_gate" -> HTTP 200 e sem decision.raw.raw.
+    upstreamMode = "valid";
+    const resValid = await fetch(`${mcpUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-arkhe-fencing-epoch": "4",
+        "x-arkhe-authority": "containment_gate",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 19,
+        method: "tools/call",
+        authority: "containment_gate",
+        params: {
+          name: "arkhe_submit_work",
+          arguments: {
+            tenant_id: "tenant-prod",
+            capability: "publish",
+            prompt: "chamada válida com contrato fechado F0.1",
+          },
+        },
+      }),
+    });
+    assert.equal(resValid.status, 200);
+    const validBody = await resValid.json();
+    assert.equal(validBody.result.ok, true);
+    assert.equal(validBody.result.decision.operationId, "op-f01-001");
+    assert.equal(validBody.result.decision.raw.operation_id, "op-f01-001");
+    assert.equal(validBody.result.decision.raw.raw, undefined);
+    assert.equal(upstreamCalls, 3);
+  } finally {
+    await stopServer(mcpServer);
+    await stopServer(runtimeMock);
   }
 });
 

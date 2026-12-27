@@ -329,6 +329,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "wait-timeout",
 ]
 
@@ -543,6 +544,7 @@ dependencies = [
  "getrandom 0.2.17",
  "risc0-zkvm",
  "serde",
+ "sha3",
  "thiserror 2.0.21",
 ]
 

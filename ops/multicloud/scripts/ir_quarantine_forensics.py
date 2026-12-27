@@ -128,6 +128,24 @@ INCIDENT_METADATA_ALLOWED_KEYS: frozenset[str] = frozenset(
         "additional_alerts",
     }
 )
+ALERT_META_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "alertname",
+        "severity",
+        "severity_level",
+        "category",
+        "target_scope",
+        "instance",
+        "tenant_id",
+        "k8s_ns_name",
+        "k8s_pod_name",
+        "startsAt",
+        "summary",
+        "description",
+        "decision",
+        "tripwire",
+    }
+)
 QUARANTINE_PLAN_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "schema_version",
@@ -197,6 +215,7 @@ SHA256SUMS_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
         "size_bytes",
     }
 )
+SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS: frozenset[str] = SHA256SUMS_ENTRY_ALLOWED_KEYS
 _K8S_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _INSTANCE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -751,7 +770,7 @@ def _check_closed_keys(
             VerificationFinding(
                 code=FORENSIC_UNKNOWN_FIELD_CODE,
                 path=path,
-                message=(f"Campo desconhecido fora do schema fechado F0.1 em '{path}': {key!r}."),
+                message=f"Campo desconhecido fora do schema fechado F0.1 em '{path}': {key!r}.",
             )
         )
 
@@ -925,23 +944,18 @@ def _verify_target_containment_entry(
         )
 
     if "tripwire" in entry:
-        raw_tw = entry.get("tripwire")
-        if raw_tw is not None and raw_tw != "":
-            if (
-                not isinstance(raw_tw, str)
-                or raw_tw != raw_tw.strip()
-                or raw_tw not in VALID_TRIPWIRE_IDS
-            ):
-                findings.append(
-                    VerificationFinding(
-                        code=INVALID_TRIPWIRE_CODE,
-                        path=rel,
-                        message=(
-                            f"{context_prefix}Campo 'tripwire' inválido em quarantine-plan.json: "
-                            f"{raw_tw!r} (permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
-                        ),
-                    )
+        entry_tripwire = entry.get("tripwire")
+        if not isinstance(entry_tripwire, str) or entry_tripwire not in VALID_TRIPWIRE_IDS:
+            findings.append(
+                VerificationFinding(
+                    code=INVALID_TRIPWIRE_CODE,
+                    path=rel,
+                    message=(
+                        f"{context_prefix}Campo 'tripwire' inválido em quarantine-plan.json: "
+                        f"{entry_tripwire!r} (permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
+                    ),
                 )
+            )
 
     requires_l5 = _requires_l5_alert_meta(alert_meta) or _requires_l5_alert_meta(entry)
 
@@ -1052,6 +1066,14 @@ def _verify_target_containment_entry(
                             "fail-closed com tenant_id e trace_level TRACE L2/L3."
                         ),
                     )
+                )
+            elif "v1_h5_integrity_check" in tenant_containment:
+                _verify_v1_h5_integrity_check(
+                    tenant_containment.get("v1_h5_integrity_check"),
+                    require_mandatory=False,
+                    path=rel,
+                    context_label=f"{context_prefix}tenant_containment",
+                    findings=findings,
                 )
         containment_actions = entry.get("containment_actions")
         action_names = {
@@ -1281,6 +1303,14 @@ def _verify_target_containment_entry(
             context_label=f"{context_prefix}quarantine-plan.json (TRACE L5)",
             findings=findings,
         )
+    elif "v1_h5_integrity_check" in entry and entry.get("v1_h5_integrity_check") is not None:
+        _verify_v1_h5_integrity_check(
+            entry.get("v1_h5_integrity_check"),
+            require_mandatory=False,
+            path=rel,
+            context_label=f"{context_prefix}quarantine-plan.json",
+            findings=findings,
+        )
 
 
 def _verify_quarantine_plan(
@@ -1359,6 +1389,12 @@ def _verify_quarantine_plan(
                     )
                 )
                 continue
+            _check_closed_keys(
+                item,
+                QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS,
+                f"{rel}:additional_targets[{idx}]",
+                findings,
+            )
             item_key = _plan_entry_target_key(item)
             covered_additional_keys.add(item_key)
             _verify_target_containment_entry(
@@ -1432,6 +1468,22 @@ def _validate_alert_meta_dict(
             )
         )
         return None
+
+    _check_closed_keys(alert_obj, ALERT_META_ALLOWED_KEYS, f"{rel}:{field_label}", findings)
+
+    if "tripwire" in alert_obj:
+        tripwire_val = alert_obj.get("tripwire")
+        if not isinstance(tripwire_val, str) or tripwire_val not in VALID_TRIPWIRE_IDS:
+            findings.append(
+                VerificationFinding(
+                    code=INVALID_TRIPWIRE_CODE,
+                    path=rel,
+                    message=(
+                        f"Campo '{field_label}.tripwire' inválido em incident-metadata.json: "
+                        f"{tripwire_val!r} (permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
+                    ),
+                )
+            )
 
     alertname = alert_obj.get("alertname")
     severity = alert_obj.get("severity")
@@ -1532,23 +1584,6 @@ def _validate_alert_meta_dict(
                 )
             )
             return None
-
-    raw_tripwire = alert_obj.get("tripwire")
-    if raw_tripwire is not None and (
-        not isinstance(raw_tripwire, str)
-        or (raw_tripwire.strip() and raw_tripwire.strip().upper() not in VALID_TRIPWIRE_IDS)
-    ):
-        findings.append(
-            VerificationFinding(
-                code=INVALID_TRIPWIRE_CODE,
-                path=rel,
-                message=(
-                    f"Campo '{field_label}.tripwire' inválido em incident-metadata.json: "
-                    f"{raw_tripwire!r} (permitidos: {sorted(VALID_TRIPWIRE_IDS)})."
-                ),
-            )
-        )
-        return None
 
     return alert_obj
 
@@ -2066,7 +2101,12 @@ def verify_forensic_bundle(
             )
             continue
 
-        _check_closed_keys(entry, SHA256SUMS_ENTRY_ALLOWED_KEYS, SHA256SUMS_FILENAME, findings)
+        _check_closed_keys(
+            entry,
+            SHA256SUMS_FILE_ENTRY_ALLOWED_KEYS,
+            f"{SHA256SUMS_FILENAME}:bundle_files[{rel_path}]",
+            findings,
+        )
 
         expected_sha = entry.get("sha256")
         expected_size = entry.get("size_bytes")
@@ -2160,16 +2200,6 @@ def verify_forensic_bundle(
                 "quarantine-plan.json",
                 findings,
             )
-            raw_additional_targets = plan_doc.get("additional_targets")
-            if isinstance(raw_additional_targets, list):
-                for target_entry in raw_additional_targets:
-                    if isinstance(target_entry, dict):
-                        _check_closed_keys(
-                            target_entry,
-                            QUARANTINE_PLAN_ADDITIONAL_TARGET_ALLOWED_KEYS,
-                            "quarantine-plan.json",
-                            findings,
-                        )
             _verify_quarantine_plan(
                 plan_doc,
                 findings,
@@ -2280,9 +2310,9 @@ def _validate_tripwire(value: Any) -> str:
             f"{INVALID_TRIPWIRE_CODE}: Campo 'tripwire' inválido (esperado um de "
             f"{sorted(VALID_TRIPWIRE_IDS)}; obtido: {value!r})."
         )
-    cleaned = value.strip().upper()
-    if not cleaned:
+    if value == "":
         return ""
+    cleaned = value.strip().upper()
     if cleaned not in VALID_TRIPWIRE_IDS:
         raise ValueError(
             f"{INVALID_TRIPWIRE_CODE}: Campo 'tripwire' fora do conjunto permitido "
