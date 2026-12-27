@@ -473,7 +473,8 @@ impl GovernanceTrustRegistry {
     /// - validade do snapshot (`snapshot_issued_at <= now <= snapshot_issued_at + snapshot_ttl_seconds`);
     /// - quórum mínimo (`threshold`) com assinaturas Ed25519 estritas e chaves ativas no escopo;
     /// - separação institucional (`distinct_orgs >= min_distinct_orgs`);
-    /// - diversidade jurisdicional (`distinct_jurisdictions >= min_distinct_jurisdictions`).
+    /// - diversidade jurisdicional (`distinct_jurisdictions >= min_distinct_jurisdictions`);
+    /// - independência de custódia (`independent_custody_signers >= min_independent_custody`).
     #[allow(clippy::too_many_arguments)]
     pub fn verify_quorum_ms<F>(
         &self,
@@ -526,6 +527,7 @@ impl GovernanceTrustRegistry {
         let mut seen_keys = std::collections::HashSet::new();
         let mut distinct_orgs = std::collections::HashSet::new();
         let mut distinct_jurisdictions = std::collections::HashSet::new();
+        let mut independent_custody_signers: u32 = 0;
         let mut approval_valid_until_ms = i64::MAX;
 
         for approval in approvals {
@@ -557,6 +559,12 @@ impl GovernanceTrustRegistry {
 
             distinct_orgs.insert(root.org_id.to_ascii_lowercase());
             distinct_jurisdictions.insert(root.jurisdiction.to_ascii_uppercase());
+            if matches!(
+                root.custody_model,
+                CustodyModel::IndependentCustodian | CustodyModel::HsmQuorum
+            ) {
+                independent_custody_signers += 1;
+            }
             approval_valid_until_ms = approval_valid_until_ms.min(root.valid_until_ms);
         }
 
@@ -574,12 +582,18 @@ impl GovernanceTrustRegistry {
                 found: found_jurisdictions,
             });
         }
+        if independent_custody_signers < self.min_independent_custody {
+            return Err(TrustRegistryError::InsufficientCustodyIndependence {
+                required: self.min_independent_custody,
+                found: independent_custody_signers,
+            });
+        }
 
         Ok(VerifiedQuorum {
             approval_valid_until_ms,
             distinct_orgs: found_orgs,
             distinct_jurisdictions: found_jurisdictions,
-            independent_custody_signers: 0,
+            independent_custody_signers,
             revocation_epoch: self.revocation_epoch,
         })
     }
