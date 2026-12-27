@@ -12,6 +12,8 @@ from check_architecture import (  # noqa: E402
     ADR_CATALOG_REL_PATH,
     ADR_TEMPLATE_REL_PATH,
     CONNECTOR_BLUEPRINTS_REL_PATH,
+    OPENAPI_SPEC_TO_SLO_SERVICE,
+    REQUIRED_SLO_SERVICES,
     RUST_CRATE_ROOTS,
     SLO_BUDGETS_REL_PATH,
     check_adr_catalog,
@@ -23,7 +25,9 @@ from check_architecture import (  # noqa: E402
     discover_adr_files,
     discover_crates,
     parse_adr_catalog,
+    validate_slo_budgets_parity,
 )
+from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
 
 
 def _valid_madr_body(title: str, status: str = "Aceito") -> str:
@@ -382,13 +386,13 @@ class SloBudgetsParityTests(unittest.TestCase):
             )
 
     def test_slo_budgets_fail_closed_on_missing_service_or_auth_bypass(self):
-        """Remover arkhe-custody/arkhe_serving_gateway, rota não-health, fail_on_missing_auth ou guardrail k6/Makefile deve falhar fechado."""
+        """Remover arkhe-custody/arkhe_serving_gateway/aaca-evidence-api, rota não-health, fail_on_missing_auth ou guardrail k6/Makefile deve falhar fechado."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
             base_budgets = json.loads((ROOT / SLO_BUDGETS_REL_PATH).read_text(encoding="utf-8"))
 
-            # 1. Ausência de arkhe-custody ou arkhe_serving_gateway deve falhar fechado.
-            for svc_name in ("arkhe-custody", "arkhe_serving_gateway"):
+            # 1. Ausência de arkhe-custody, arkhe_serving_gateway ou aaca-evidence-api deve falhar fechado.
+            for svc_name in ("arkhe-custody", "arkhe_serving_gateway", "aaca-evidence-api"):
                 mutated_budgets = json.loads(json.dumps(base_budgets))
                 mutated_budgets["services"].pop(svc_name, None)
                 mutated_path = tmp_root / f"missing-{svc_name}.json"
@@ -467,6 +471,75 @@ class SloBudgetsParityTests(unittest.TestCase):
                     for err in makefile_errors
                 ),
                 msg=f"expected Makefile check-contracts coupling error, got: {makefile_errors}",
+            )
+
+    def test_every_openapi_gateway_has_slo_budget_entry(self):
+        """Paridade 1:1 entre DEFAULT_OPENAPI_SPECS e slo-budgets.json deve passar no baseline e falhar fechado em qualquer drift."""
+        self.assertEqual(validate_slo_budgets_parity(ROOT), [])
+        self.assertIn("aaca-evidence-api", REQUIRED_SLO_SERVICES)
+        self.assertEqual(
+            OPENAPI_SPEC_TO_SLO_SERVICE.get("schemas/aaca/aaca-evidence-api.openapi.v1.json"),
+            "aaca-evidence-api",
+        )
+
+        budgets = json.loads((ROOT / SLO_BUDGETS_REL_PATH).read_text(encoding="utf-8"))
+        self.assertEqual(set(DEFAULT_OPENAPI_SPECS), set(OPENAPI_SPEC_TO_SLO_SERVICE.keys()))
+        for spec_path in DEFAULT_OPENAPI_SPECS:
+            svc_name = OPENAPI_SPEC_TO_SLO_SERVICE[spec_path]
+            self.assertIn(
+                svc_name,
+                budgets["services"],
+                msg=f"OpenAPI spec '{spec_path}' deve possuir orçamento em slo-budgets.json para '{svc_name}'",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+
+            # 1. Novo spec em DEFAULT_OPENAPI_SPECS sem mapeamento em OPENAPI_SPEC_TO_SLO_SERVICE deve falhar fechado.
+            unmapped_spec = "apps/unmapped-gateway/openapi.json"
+            unmapped_errors = validate_slo_budgets_parity(
+                ROOT,
+                openapi_specs=(*DEFAULT_OPENAPI_SPECS, unmapped_spec),
+            )
+            self.assertTrue(
+                any("openapi_parity" in err and unmapped_spec in err for err in unmapped_errors),
+                msg=f"expected unmapped OpenAPI spec error, got: {unmapped_errors}",
+            )
+
+            # 2. Spec mapeado para serviço ausente em slo-budgets.json deve falhar fechado.
+            missing_aaca = json.loads(json.dumps(budgets))
+            missing_aaca["services"].pop("aaca-evidence-api", None)
+            missing_aaca_path = tmp_root / "missing-aaca.json"
+            missing_aaca_path.write_text(json.dumps(missing_aaca), encoding="utf-8")
+            missing_aaca_errors = validate_slo_budgets_parity(ROOT, budgets_path=missing_aaca_path)
+            self.assertTrue(
+                any(
+                    "openapi_parity" in err
+                    and "schemas/aaca/aaca-evidence-api.openapi.v1.json" in err
+                    and "aaca-evidence-api" in err
+                    for err in missing_aaca_errors
+                ),
+                msg=f"expected openapi_parity missing service error, got: {missing_aaca_errors}",
+            )
+
+            # 3. Mapeamento duplicado (dois specs apontando para o mesmo serviço) viola paridade 1:1 e deve falhar fechado.
+            dup_mapping = dict(OPENAPI_SPEC_TO_SLO_SERVICE)
+            dup_mapping["schemas/aaca/aaca-evidence-api.openapi.v1.json"] = "arkhe-ask"
+            dup_errors = validate_slo_budgets_parity(ROOT, spec_to_service=dup_mapping)
+            self.assertTrue(
+                any(
+                    "openapi_parity" in err and "duplicate 1:1 mapping" in err for err in dup_errors
+                ),
+                msg=f"expected duplicate 1:1 mapping error, got: {dup_errors}",
+            )
+
+            # 4. Entrada órfã/obsoleta em OPENAPI_SPEC_TO_SLO_SERVICE fora de DEFAULT_OPENAPI_SPECS deve falhar fechado.
+            stale_mapping = dict(OPENAPI_SPEC_TO_SLO_SERVICE)
+            stale_mapping["apps/stale-gateway/openapi.json"] = "stale-gateway"
+            stale_errors = validate_slo_budgets_parity(ROOT, spec_to_service=stale_mapping)
+            self.assertTrue(
+                any("openapi_parity" in err and "stale mapping" in err for err in stale_errors),
+                msg=f"expected stale mapping error, got: {stale_errors}",
             )
 
 
@@ -573,6 +646,12 @@ def test_slo_budgets_fail_closed_on_missing_service_or_auth_bypass():
     SloBudgetsParityTests(
         "test_slo_budgets_fail_closed_on_missing_service_or_auth_bypass"
     ).test_slo_budgets_fail_closed_on_missing_service_or_auth_bypass()
+
+
+def test_every_openapi_gateway_has_slo_budget_entry():
+    SloBudgetsParityTests(
+        "test_every_openapi_gateway_has_slo_budget_entry"
+    ).test_every_openapi_gateway_has_slo_budget_entry()
 
 
 if __name__ == "__main__":
