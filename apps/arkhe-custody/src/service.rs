@@ -13,6 +13,7 @@ use arkhe_chain::{
     btc_op_return, BitcoinBroadcastPolicy, HttpBitcoinRpc, HttpRekorSubmitter, PsbtSigner,
     RekorEntrySigner, RekorInclusionWitness,
 };
+use arkhe_core::egress::{is_loopback_ip, is_metadata_hostname, validate_outbound_ip};
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
 use arkhe_verify_core::rfc3161::{
     build_timestamp_req_der, parse_timestamp_resp_der, verify_cms_ocsp_responses_offline,
@@ -49,21 +50,16 @@ pub const MAX_TSA_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Teto máximo de bytes lidos por resposta HTTP de serviços KMS/TSA (1 MiB).
 pub const MAX_CUSTODY_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 
-fn is_loopback_host(host: &str) -> bool {
-    let bare = host
-        .trim_end_matches('.')
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    if bare.eq_ignore_ascii_case("localhost") || bare.to_ascii_lowercase().ends_with(".localhost") {
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
         return true;
     }
-    bare.parse::<IpAddr>()
-        .is_ok_and(arkhe_core::egress::is_loopback_ip)
-}
-
-fn validate_custody_service_ip(ip: IpAddr) -> Result<(), CustodyError> {
-    arkhe_core::egress::validate_outbound_ip(ip, true)
-        .map_err(|msg| CustodyError::InvalidRequest(format!("URL de serviço de custódia: {msg}")))
+    let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+    ip_candidate.parse::<IpAddr>().is_ok_and(is_loopback_ip)
 }
 
 /// Valida a URL de um serviço de custódia (KMS/TSA) contra credenciais embutidas (`user:pass@`),
@@ -86,14 +82,14 @@ pub fn validate_custody_service_url(raw: &str) -> Result<reqwest::Url, CustodyEr
         CustodyError::InvalidRequest("URL de serviço de custódia sem host".into())
     })?;
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if host_lower.is_empty() || arkhe_core::egress::is_metadata_hostname(&host_lower) {
+    if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
         return Err(CustodyError::InvalidRequest(format!(
             "host de metadata bloqueado em URL de serviço de custódia: {host_lower}"
         )));
     }
     let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
-        validate_custody_service_ip(ip)?;
+        validate_outbound_ip(ip, true).map_err(CustodyError::InvalidRequest)?;
     }
     Ok(parsed)
 }
@@ -187,8 +183,12 @@ impl HttpKmsCheckpointSigner {
         let endpoint = endpoint.into();
         let validated = validate_custody_service_url(&endpoint)
             .map_err(|e| CustodyError::Kms(format!("KMS endpoint rejected: {e}")))?;
-        let allow_loopback = validated.host_str().is_some_and(is_loopback_host);
-        let client = build_hardened_http_client(timeout, allow_loopback, "KMS", CustodyError::Kms)?;
+        let client = build_hardened_http_client(
+            timeout,
+            is_loopback_url(&validated),
+            "KMS",
+            CustodyError::Kms,
+        )?;
         Ok(Self {
             endpoint: validated.to_string(),
             bearer_token: bearer_token.into(),
@@ -281,8 +281,12 @@ impl HttpTsaClient {
         let endpoint = endpoint.into();
         let validated = validate_custody_service_url(&endpoint)
             .map_err(|e| CustodyError::Tsa(format!("TSA endpoint rejected: {e}")))?;
-        let allow_loopback = validated.host_str().is_some_and(is_loopback_host);
-        let client = build_hardened_http_client(timeout, allow_loopback, "TSA", CustodyError::Tsa)?;
+        let client = build_hardened_http_client(
+            timeout,
+            is_loopback_url(&validated),
+            "TSA",
+            CustodyError::Tsa,
+        )?;
         Ok(Self {
             endpoint: validated.to_string(),
             bearer_token,
