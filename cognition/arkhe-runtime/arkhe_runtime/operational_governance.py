@@ -2164,8 +2164,44 @@ class Camada0ConstitutionAnchor:
         )
 
 
-CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v1\x00"
+CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v2\x00"
 _CONSTITUTIONAL_RECEIPT_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CONSTITUTION_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _canonical_phi_c_value(phi_c: Any) -> float | str | None:
+    if phi_c is None:
+        return None
+    if isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
+        return repr(phi_c)
+    value = float(phi_c)
+    if math.isfinite(value):
+        return value
+    return str(phi_c)
+
+
+def compute_constitutional_receipt_digest(
+    *,
+    constitution_policy_id: str,
+    constitution_sha256: str,
+    phi_c: float | None,
+    phi_c_verdict: PhiCBoundaryVerdict,
+    declared_effect: str,
+    non_predatory_verdict: PhiCBoundaryVerdict,
+    target_scope: str | None = None,
+) -> str:
+    """Computa deterministicamente o digest SHA-256 canônico do recibo constitucional."""
+    normalized_effect = declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
+    payload = {
+        "constitution_policy_id": constitution_policy_id,
+        "constitution_sha256": constitution_sha256,
+        "declared_effect": normalized_effect,
+        "non_predatory_verdict": non_predatory_verdict.value,
+        "phi_c": _canonical_phi_c_value(phi_c),
+        "phi_c_verdict": phi_c_verdict.value,
+        "target_scope": target_scope,
+    }
+    return f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
 
 
 @dataclass(frozen=True)
@@ -2179,6 +2215,7 @@ class ConstitutionalReceipt:
     declared_effect: str
     target_scope: str | None
     receipt_digest: str
+    phi_c: float | None = None
 
     @property
     def is_valid_pass(self) -> bool:
@@ -2186,7 +2223,7 @@ class ConstitutionalReceipt:
         return (
             self.phi_c_verdict is PhiCBoundaryVerdict.PASS
             and self.non_predatory_verdict is PhiCBoundaryVerdict.PASS
-            and bool(self.constitution_sha256)
+            and bool(_CONSTITUTION_SHA256_RE.match(self.constitution_sha256))
             and bool(_CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(self.receipt_digest))
         )
 

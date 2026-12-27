@@ -160,10 +160,6 @@ class SelfReferenceContinuityError(PersistenceContinuityError, AsmStateError):
 
 WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION = "arkhe.asm.working-memory-snapshot.v1"
 
-ALLOWED_SELF_REFERENCE_KEYS: frozenset[str] = frozenset(
-    {"recursion_depth", "lineage_hashes", "phi_c", "declared_effect"}
-)
-
 
 def _load_self_reference_primitives() -> tuple[Any, ...]:
     """Carrega preguiçosamente os contratos de `metacognition` evitando ciclos de importação."""
@@ -285,6 +281,8 @@ ALLOWED_SELF_REFERENCE_KEYS: frozenset[str] = frozenset(
         "phi_c",
         "declared_effect",
         "constitutional_receipt_digest",
+        "constitution_sha256",
+        "target_scope",
     }
 )
 

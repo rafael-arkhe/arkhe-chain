@@ -48,9 +48,10 @@ class SelfReferenceEnvelope:
 
     Carrega a profundidade de recursão (`recursion_depth`), a trilha de hashes de
     linhagem (`lineage_hashes`), o índice de coerência constitucional (`phi_c`),
-    o efeito declarado (`declared_effect`) e o digest do recibo constitucional
-    (`constitutional_receipt_digest`) emitido pela avaliação de `Φ_C` e Camada 0
-    via `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
+    o efeito declarado (`declared_effect`), o digest do recibo constitucional
+    (`constitutional_receipt_digest`), o hash da âncora Camada 0
+    (`constitution_sha256`) e o escopo alvo (`target_scope`) vinculados
+    deterministicamente via `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
     """
 
     recursion_depth: int
@@ -58,6 +59,8 @@ class SelfReferenceEnvelope:
     phi_c: float
     declared_effect: str
     constitutional_receipt_digest: str
+    constitution_sha256: str
+    target_scope: str | None = None
 
     @property
     def non_predatory_verdict(self) -> VerificationOutcome:
