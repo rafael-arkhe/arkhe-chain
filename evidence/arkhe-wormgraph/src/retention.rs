@@ -13,6 +13,7 @@ pub const MIN_IMMEDIATE_DAYS: u32 = 92;
 ///
 /// Jamais depende de `wall-clock` para ordenação ou decisões de vacuum/reclaim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogicalCommitPosition {
     pub protocol_epoch: u64,
     pub commit_seq: u64,
@@ -94,6 +95,7 @@ pub enum ReclaimDecision {
 /// Complementa [`RetentionPolicy`] garantindo que decisões de vacuum jamais dependam de
 /// `wall-clock` (evitando reclaim prematuro sob clock skew ou saltos NTP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SafeReclaimWatermark {
     protocol_epoch: u64,
     commit_seq: u64,

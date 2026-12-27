@@ -56,6 +56,7 @@ pub fn is_external_effect_intent(intent_type: &WorkIntentType) -> bool {
 /// Outbound execution request sent to a configured external provider after
 /// `arkhe_exec_adapter::admit` succeeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExternalProviderRequest {
     pub intent_digest: String,
     pub operation_id: String,
@@ -74,6 +75,7 @@ pub struct ExternalProviderRequest {
 
 /// Receipt returned by a configured external provider after executing an effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExternalProviderReceipt {
     pub provider_id: String,
     pub receipt_id: String,
@@ -119,6 +121,7 @@ pub fn compute_provider_receipt_digest(
 /// Registro persistido no outbox durável de despacho direto, ancorado ao ciclo de vida
 /// canônico [`EffectLedgerState`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispatchOutboxEntry {
     /// Chave de idempotência determinística derivada de `WorkIntent::operation_id().to_hex()`.
     pub idempotency_key: String,
@@ -588,7 +591,7 @@ pub const OUTBOX_ACTOR_CHANNEL_CAPACITY: usize = 1024;
 /// Registro append-only (uma linha JSON por transição validada) persistido no WAL
 /// NDJSON do [`FileDurableDispatchOutbox`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OutboxWalRecord {
     /// Persiste o estado completo e validado de uma entrada após transição monotônica.
     UpsertEntry {
@@ -2597,6 +2600,7 @@ pub const ERR_WAL_TAIL_SUPPRESSION: &str = "ERR_WAL_TAIL_SUPPRESSION";
 /// e o digest BLAKE3 encadeado de todos os registros até a cauda, permitindo detectar
 /// supressão silenciosa ou substituição de registros da cauda em modo fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutboxWalTailAnchor {
     /// Quantidade mínima esperada de registros válidos no WAL.
     pub expected_wal_record_count: usize,
