@@ -376,21 +376,26 @@ def validate_arch_expressivity_declaration(
     )
     capabilities = _normalize_external_capabilities(declaration.external_capabilities)
 
-    if (
-        has_disguised_hybrid_signals(
-            architecture_family=family,
-            uses_external_tools=uses_tools,
-            uses_external_memory=uses_memory,
-            uses_explicit_state_scratchpad=uses_scratchpad,
-            external_capabilities=capabilities,
-        )
-        and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE
-    ):
+    has_hybrid_signals = has_disguised_hybrid_signals(
+        architecture_family=family,
+        uses_external_tools=uses_tools,
+        uses_external_memory=uses_memory,
+        uses_explicit_state_scratchpad=uses_scratchpad,
+        external_capabilities=capabilities,
+    )
+    if has_hybrid_signals and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE:
         raise ArchExpressivityContractError(
             "ARCH-G1: arquitetura híbrida com ferramentas, memória externa ou estado explícito "
             f"não pode declarar expressivity_class={parsed_class.value!r}; "
             f"exige '{ExpressivityClass.HYBRID_EXPLICIT_STATE.value}'.",
             reason=REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+        )
+    if parsed_class is ExpressivityClass.HYBRID_EXPLICIT_STATE and not has_hybrid_signals:
+        raise ArchExpressivityContractError(
+            "ARCH-G1: expressivity_class='HYBRID_EXPLICIT_STATE' exige ao menos um sinal "
+            "explícito de ferramenta, memória externa, scratchpad, external_capabilities "
+            "ou família híbrida em architecture_family.",
+            reason=REASON_EMPTY_HYBRID_EXPLICIT_STATE,
         )
     return declaration
 
@@ -448,17 +453,17 @@ def validate_expressivity_fields_for_promotion(
     if parsed_class is not None and valid_bools:
         if parsed_class is ExpressivityClass.OUT_OF_CLASS:
             reasons.append(REASON_ARCH_G1_OUT_OF_CLASS_REJECTED)
-        if (
-            has_disguised_hybrid_signals(
-                architecture_family=clean_family,
-                uses_external_tools=uses_external_tools,
-                uses_external_memory=uses_external_memory,
-                uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
-                external_capabilities=normalized_caps,
-            )
-            and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE
-        ):
+        has_hybrid_signals = has_disguised_hybrid_signals(
+            architecture_family=clean_family,
+            uses_external_tools=uses_external_tools,
+            uses_external_memory=uses_external_memory,
+            uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
+            external_capabilities=normalized_caps,
+        )
+        if has_hybrid_signals and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE:
             reasons.append(REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS)
+        if parsed_class is ExpressivityClass.HYBRID_EXPLICIT_STATE and not has_hybrid_signals:
+            reasons.append(REASON_EMPTY_HYBRID_EXPLICIT_STATE)
 
     if expected_expressivity_class is not None:
         try:

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
+from arkhe_runtime.arch_expressivity_contract import validate_expressivity_fields_for_promotion
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 from arkhe_runtime.independent_assurance import AssuranceGateStatus
 from arkhe_runtime.model_artifact_manifest import (
@@ -1140,10 +1141,17 @@ def validate_model_passport(
             "Modelo open-weight no ModelPassport exige allowed_interface='ADVISORY_ONLY'.",
             reason="open_weight_requires_advisory_only",
         )
-    try:
-        parse_expressivity_class(passport.identity.expressivity_class, required=True)
-    except ModelArtifactManifestError as exc:
-        raise ModelPassportValidationError(str(exc), reason=exc.reason) from exc
+    expressivity_reasons = validate_expressivity_fields_for_promotion(
+        expressivity_class=passport.identity.expressivity_class,
+        architecture_family=passport.identity.architecture_family,
+    )
+    if expressivity_reasons:
+        raise ModelPassportValidationError(
+            "ARCH-G1: classificação de expressividade inválida ou inconsistente em "
+            f"identity ({', '.join(expressivity_reasons)}).",
+            reason=expressivity_reasons[0],
+            reasons=tuple(expressivity_reasons),
+        )
 
     # Bloco weights
     if not isinstance(passport.weights, PassportWeights):
