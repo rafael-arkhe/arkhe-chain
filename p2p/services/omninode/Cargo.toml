@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = []
+risc0-prover = ["dep:arkhe-zkvm-prover", "dep:async-trait"]
 
 [dependencies]
 # Justificativa: publicação atômica e leitura lock-free de snapshots pré-validados em ReputationStakeAdmissionPolicy::check_peer (já presente no Cargo.lock).
@@ -23,7 +24,8 @@ arkhe-omninode-client.workspace = true
 arkhe-openclaw.workspace = true
 arkhe-consensus-core.workspace = true
 arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
-arkhe-sp1-prover.workspace = true
+arkhe-zkvm-prover = { path = "../../crates/common/arkhe-zkvm-prover", optional = true }
+async-trait = { workspace = true, optional = true }
 futures = "0.3"
 libp2p-connection-limits = "0.6"
 libp2p-core = "0.43"
