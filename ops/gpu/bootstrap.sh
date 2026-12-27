@@ -92,16 +92,16 @@ else:
 ' 2>/dev/null || echo "indisponivel")"
 echo "[arkhe-gpu]   triton: ${TRITON_STATUS}"
 
-# 7. Executar probe de ambiente (e validar resumo Nsight externo se informado)
+# 7. Executar probe de ambiente (e validar perfil Nsight externo se informado)
 PROBE_DIR="${OUTPUT_DIR}/probe-$(date -u +%Y%m%dT%H%M%SZ)"
 PROBE_ARGS=(--mode probe --output-dir "${PROBE_DIR}")
-if [[ -n "${ARKHE_NSIGHT_SUMMARY_PATH:-}" ]]; then
-  if [[ ! -f "${ARKHE_NSIGHT_SUMMARY_PATH}" ]]; then
-    echo "[arkhe-gpu] ERRO: ARKHE_NSIGHT_SUMMARY_PATH nao existe: ${ARKHE_NSIGHT_SUMMARY_PATH}" >&2
+if [[ -n "${ARKHE_NSIGHT_PROFILE_PATH:-}" ]]; then
+  if [[ ! -f "${ARKHE_NSIGHT_PROFILE_PATH}" ]]; then
+    echo "[arkhe-gpu] ERRO: ARKHE_NSIGHT_PROFILE_PATH nao existe: ${ARKHE_NSIGHT_PROFILE_PATH}" >&2
     exit 1
   fi
-  echo "[arkhe-gpu] Validando resumo Nsight externo: ${ARKHE_NSIGHT_SUMMARY_PATH}"
-  PROBE_ARGS+=(--nsight-summary "${ARKHE_NSIGHT_SUMMARY_PATH}")
+  echo "[arkhe-gpu] Validando perfil Nsight externo: ${ARKHE_NSIGHT_PROFILE_PATH}"
+  PROBE_ARGS+=(--nsight-profile "${ARKHE_NSIGHT_PROFILE_PATH}")
 fi
 
 python3 "${REPO_ROOT}/ops/gpu/run_gpu_validation.py" "${PROBE_ARGS[@]}"

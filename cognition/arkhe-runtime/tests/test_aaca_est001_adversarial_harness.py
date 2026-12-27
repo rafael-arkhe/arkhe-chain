@@ -20,6 +20,7 @@ import pytest
 from arkhe_runtime.aaca_est001_adversarial_contracts import (
     ADV_CATALOG,
     EV14_SCHEMA_VERSION,
+    NULL_SHA256_HEX,
     REQUIRED_ADV_TEST_IDS,
     AdvProbeResult,
     AdvProbeRunner,
@@ -39,7 +40,7 @@ from arkhe_runtime.aaca_est001_adversarial_runner import (
     evaluate_established_ev14_eligibility,
     run_aaca_est001_adversarial_harness,
 )
-from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
 from arkhe_runtime.independent_assurance import (
     AGIValidationGate,
     AssuranceGateStatus,
@@ -433,3 +434,85 @@ def test_ev14_receipt_blocks_agi_validation_gate_on_missing_or_failed_adv() -> N
     assert decision_tampered.status == AssuranceGateStatus.FAILED
     assert decision_tampered.protocol_assurance_passed is False
     assert "ev14_adversarial_rejected:ev14_sha256_digest_mismatch" in decision_tampered.reasons
+
+
+def test_ev14_receipt_rejects_null_sha256_probe_digest() -> None:
+    """Falha fechado quando `evidence_hash` ou `sha256_digest` do recibo `EV-14` é `"0" * 64`.
+
+    Valida o contrato de construção (`AdvProbeResult` / `Ev14AdversarialReceipt`),
+    o verificador (`verify_ev14_adversarial_receipt`) e o consumidor
+    (`AGIValidationGate.evaluate()`).
+    """
+    # 1. Construção direta com evidence_hash nulo falha fechado
+    with pytest.raises(Ev14ContractError) as probe_exc:
+        AdvProbeResult(
+            adv_id=AdvTestId.ADV_01,
+            source_suite=ADV_CATALOG[AdvTestId.ADV_01].source_suite,
+            seed=42,
+            verdict=AdvVerdict.PASS,
+            evidence_hash=NULL_SHA256_HEX,
+            failure_mode=None,
+        )
+    assert probe_exc.value.reason_code == "null_evidence_hash"
+
+    # 2. Recibo forjado (contornando __post_init__ via object.__setattr__) com
+    #    evidence_hash="0"*64 e JCS/SHA-256 recomputados falha fechado em
+    #    verify_ev14_adversarial_receipt e AGIValidationGate.evaluate()
+    valid_ev14 = run_aaca_est001_adversarial_harness(
+        run_id="gate-ev14-null-probe-baseline",
+        seed=20261225,
+    )
+    with pytest.raises(Ev14ContractError) as receipt_exc:
+        replace(valid_ev14, sha256_digest=NULL_SHA256_HEX)
+    assert receipt_exc.value.reason_code == "null_sha256_digest"
+
+    forged_probe = replace(valid_ev14.results[0])
+    object.__setattr__(forged_probe, "evidence_hash", NULL_SHA256_HEX)
+    forged_results = (forged_probe, *valid_ev14.results[1:])
+    forged_receipt = replace(valid_ev14, results=forged_results)
+    forged_payload = forged_receipt.canonical_payload()
+    object.__setattr__(
+        forged_receipt,
+        "canonical_jcs_json",
+        jcs_canonical_bytes(forged_payload).decode("utf-8"),
+    )
+    object.__setattr__(
+        forged_receipt,
+        "sha256_digest",
+        sha256_jcs_canonical(forged_payload),
+    )
+
+    ok_forged, reasons_forged = verify_ev14_adversarial_receipt(
+        forged_receipt,
+        require_all_pass=True,
+    )
+    assert ok_forged is False
+    assert "ev14_null_probe_evidence_hash:ADV-01" in reasons_forged
+    assert evaluate_established_ev14_eligibility(forged_receipt) is False
+
+    helpers = _load_independent_assurance_test_helpers()
+    fx = helpers._make_full_f1_to_f5_fixture()
+    atts, reps = helpers._sign_convergent_external_set(fx)
+    gate = AGIValidationGate(
+        gate_id="gate-f6-aaca-est001-ev14-null-sha256",
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-aaca-est001-ev14-null-sha256-criteria",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+    )
+    decision = gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        ev14_receipt=forged_receipt,
+        now=helpers.NOW,
+    )
+    assert decision.status == AssuranceGateStatus.FAILED
+    assert decision.protocol_assurance_passed is False
+    assert decision.global_agi_validated is False
+    assert "ev14_adversarial_rejected:ev14_null_probe_evidence_hash:ADV-01" in decision.reasons

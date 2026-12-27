@@ -243,6 +243,11 @@ VALID_ADR_STATUSES = frozenset(
     }
 )
 VALID_ADR_REVERSIBILITIES = frozenset({"1-way", "2-way"})
+ADR_REVERSIBILITY_COMPATIBILITY = {
+    "reversible": frozenset({"2-way"}),
+    "partially_reversible": frozenset({"1-way", "2-way"}),
+    "irreversible": frozenset({"1-way"}),
+}
 REQUIRED_ADR_SECTION_MATCHERS = (
     ("Contexto", ("contexto", "context")),
     ("Decisão", ("decisão", "decisao", "decision")),
@@ -803,7 +808,7 @@ def _validate_adr_frontmatter(rel_path, text, schema):
 def _validate_new_adr_document(rel_path, text, adr_num=None):
     """Validate mandatory Status/Reversibilidade headers and MADR sections on non-legacy ADR documents."""
     errors = []
-    _frontmatter_raw, body_text, _extract_err = extract_adr_frontmatter(text)
+    frontmatter_raw, body_text, extract_err = extract_adr_frontmatter(text)
     status_token = None
     reversibility_token = None
     headings = []
@@ -845,6 +850,18 @@ def _validate_new_adr_document(rel_path, text, adr_num=None):
             f"adr_catalog: {rel_path} has invalid Reversibilidade value {reversibility_token!r} "
             f"(expected one of {sorted(VALID_ADR_REVERSIBILITIES)})"
         )
+    elif frontmatter_raw is not None and extract_err is None:
+        parsed_fm, fm_parse_err = parse_yaml_frontmatter(frontmatter_raw)
+        if fm_parse_err is None and isinstance(parsed_fm, dict):
+            fm_reversibility = parsed_fm.get("reversibility")
+            allowed_headers = ADR_REVERSIBILITY_COMPATIBILITY.get(fm_reversibility)
+            if allowed_headers is not None and reversibility_token not in allowed_headers:
+                errors.append(
+                    f"adr_catalog: {rel_path} contradictory reversibility: "
+                    f"frontmatter reversibility={fm_reversibility!r} is incompatible with "
+                    f"'Reversibilidade: {reversibility_token}' "
+                    f"(expected one of {sorted(allowed_headers)})"
+                )
 
     for label, keywords in REQUIRED_ADR_SECTION_MATCHERS:
         if not any(any(kw in heading for kw in keywords) for heading in headings):

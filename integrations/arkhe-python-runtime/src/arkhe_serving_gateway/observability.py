@@ -223,6 +223,9 @@ class ServingMetricsRegistry:
         self._request_durations: dict[tuple[str, str], _HistogramSeries] = {}
         self._upstream_errors_total: dict[tuple[str, str], int] = {}
         self._queue_enqueued_total: dict[tuple[str, str], int] = {}
+        self._ttft_seconds: dict[tuple[str, str], _HistogramSeries] = {}
+        self._tpot_seconds: dict[tuple[str, str], _HistogramSeries] = {}
+        self._context_limit_rejections_total: dict[tuple[str, str], int] = {}
 
     def observe_request(
         self,
@@ -244,6 +247,34 @@ class ServingMetricsRegistry:
                 self._request_durations[dur_key] = series
             series.observe(duration_seconds)
 
+    def observe_ttft(self, *, backend: str, route: str, ttft_seconds: float) -> None:
+        """Registra uma observação de Time to First Token (TTFT) em segundos."""
+        key = (backend, route)
+        with self._lock:
+            series = self._ttft_seconds.get(key)
+            if series is None:
+                series = _HistogramSeries(buckets=self._duration_buckets)
+                self._ttft_seconds[key] = series
+            series.observe(ttft_seconds)
+
+    def observe_tpot(self, *, backend: str, route: str, tpot_seconds: float) -> None:
+        """Registra uma observação de Time Per Output Token (TPOT) em segundos."""
+        key = (backend, route)
+        with self._lock:
+            series = self._tpot_seconds.get(key)
+            if series is None:
+                series = _HistogramSeries(buckets=self._duration_buckets)
+                self._tpot_seconds[key] = series
+            series.observe(tpot_seconds)
+
+    def inc_context_limit_rejection(self, *, route: str, reason: str) -> None:
+        """Incrementa o contador de rejeições fail-closed por orçamento de contexto/KV cache."""
+        key = (route, reason)
+        with self._lock:
+            self._context_limit_rejections_total[key] = (
+                self._context_limit_rejections_total.get(key, 0) + 1
+            )
+
     def inc_upstream_error(self, *, backend: str, error_code: str) -> None:
         """Incrementa o contador de erros upstream (vLLM, Ollama, arkhe-ask, Redis, etc.)."""
         key = (backend, error_code)
@@ -255,6 +286,28 @@ class ServingMetricsRegistry:
         key = (queue_name, backend)
         with self._lock:
             self._queue_enqueued_total[key] = self._queue_enqueued_total.get(key, 0) + 1
+
+    @staticmethod
+    def _append_histogram(
+        lines: list[str],
+        *,
+        metric_name: str,
+        help_text: str,
+        label_names: tuple[str, str],
+        series_map: Mapping[tuple[str, str], _HistogramSeries],
+    ) -> None:
+        lines.append(f"# HELP {metric_name} {help_text}")
+        lines.append(f"# TYPE {metric_name} histogram")
+        k1, k2 = label_names
+        for (v1, v2), series in sorted(series_map.items()):
+            for bound, bucket_count in zip(series.buckets, series.bucket_counts, strict=True):
+                labels = _format_prom_labels(((k1, v1), (k2, v2), ("le", f"{bound:g}")))
+                lines.append(f"{metric_name}_bucket{labels} {bucket_count}")
+            inf_labels = _format_prom_labels(((k1, v1), (k2, v2), ("le", "+Inf")))
+            lines.append(f"{metric_name}_bucket{inf_labels} {series.total_count}")
+            base_labels = _format_prom_labels(((k1, v1), (k2, v2)))
+            lines.append(f"{metric_name}_sum{base_labels} {series.total_sum:.6f}")
+            lines.append(f"{metric_name}_count{base_labels} {series.total_count}")
 
     def render_prometheus(self) -> str:
         """Serializa todas as métricas registradas no formato Prometheus text exposition 0.0.4."""
@@ -270,31 +323,38 @@ class ServingMetricsRegistry:
                 )
                 lines.append(f"arkhe_serving_requests_total{labels} {count}")
 
-            lines.append(
-                "# HELP arkhe_serving_request_duration_seconds Duração das requisições HTTP em segundos."
+            self._append_histogram(
+                lines,
+                metric_name="arkhe_serving_request_duration_seconds",
+                help_text="Duração das requisições HTTP em segundos.",
+                label_names=("method", "route"),
+                series_map=self._request_durations,
             )
-            lines.append("# TYPE arkhe_serving_request_duration_seconds histogram")
-            for (method, route), series in sorted(self._request_durations.items()):
-                for bound, bucket_count in zip(series.buckets, series.bucket_counts, strict=True):
-                    labels = _format_prom_labels(
-                        (("method", method), ("route", route), ("le", f"{bound:g}"))
-                    )
-                    lines.append(
-                        f"arkhe_serving_request_duration_seconds_bucket{labels} {bucket_count}"
-                    )
-                inf_labels = _format_prom_labels(
-                    (("method", method), ("route", route), ("le", "+Inf"))
-                )
-                lines.append(
-                    f"arkhe_serving_request_duration_seconds_bucket{inf_labels} {series.total_count}"
-                )
-                base_labels = _format_prom_labels((("method", method), ("route", route)))
-                lines.append(
-                    f"arkhe_serving_request_duration_seconds_sum{base_labels} {series.total_sum:.6f}"
-                )
-                lines.append(
-                    f"arkhe_serving_request_duration_seconds_count{base_labels} {series.total_count}"
-                )
+
+            self._append_histogram(
+                lines,
+                metric_name="arkhe_serving_ttft_seconds",
+                help_text="Time to First Token (TTFT) em segundos no serving gateway.",
+                label_names=("backend", "route"),
+                series_map=self._ttft_seconds,
+            )
+
+            self._append_histogram(
+                lines,
+                metric_name="arkhe_serving_tpot_seconds",
+                help_text="Time Per Output Token (TPOT) em segundos no serving gateway.",
+                label_names=("backend", "route"),
+                series_map=self._tpot_seconds,
+            )
+
+            lines.append(
+                "# HELP arkhe_serving_context_limit_rejections_total "
+                "Total de rejeições fail-closed por orçamento de contexto/KV cache."
+            )
+            lines.append("# TYPE arkhe_serving_context_limit_rejections_total counter")
+            for (route, reason), count in sorted(self._context_limit_rejections_total.items()):
+                labels = _format_prom_labels((("route", route), ("reason", reason)))
+                lines.append(f"arkhe_serving_context_limit_rejections_total{labels} {count}")
 
             lines.append(
                 "# HELP arkhe_serving_upstream_errors_total Total de falhas em backends upstream e fila."
