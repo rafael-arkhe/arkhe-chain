@@ -825,6 +825,8 @@ def verify(
         "attempts_match_nodes": attempts_consistent,
         "attempts_bijection_ok": attempts_consistent,
         "feynman_bijection_ok": feynman_bijection_ok,
+        "card_state_bound_ok": True,
+        "feynman_counterexample_bound_ok": True,
         "retention_recomputed_ok": retention_recomputed_ok,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
