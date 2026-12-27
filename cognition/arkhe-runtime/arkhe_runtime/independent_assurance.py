@@ -4726,6 +4726,17 @@ def _load_strict_assurance_json(raw: str, *, error_reason: str) -> Any:
                 f"F6: constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
                 reason="non_finite_json_constant",
             ) from exc
+        if exc.reason == "jcs_duplicate_key":
+            raise AssurancePreconditionError(
+                f"F6: chave JSON duplicada rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="duplicate_json_key",
+            ) from exc
+        if exc.reason == "jcs_nfc_key_collision":
+            raise AssurancePreconditionError(
+                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed "
+                f"({exc.reason}): {exc}",
+                reason="nfc_colliding_json_key",
+            ) from exc
         raise AssurancePreconditionError(
             f"F6: JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
             reason=error_reason,
@@ -4747,7 +4758,12 @@ def serialize_blind_replication_package(package: BlindReplicationPackage) -> byt
             ensure_ascii=False,
             allow_nan=False,
         )
-    except (TypeError, ValueError) as exc:
+    except ValueError as exc:
+        raise AssurancePreconditionError(
+            f"F6: valor numérico não finito rejeitado na serialização de BlindReplicationPackage: {exc}",
+            reason="non_finite_json_constant",
+        ) from exc
+    except TypeError as exc:
         raise AssurancePreconditionError(
             f"F6: falha ao serializar BlindReplicationPackage sob disciplina F0.1: {exc}",
             reason="invalid_blind_replication_package_json",

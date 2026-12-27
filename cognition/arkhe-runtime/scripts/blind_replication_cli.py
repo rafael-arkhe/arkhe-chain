@@ -128,6 +128,17 @@ def _load_json_object(path: Path, *, label: str) -> dict[str, Any]:
                 f"F6: constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
                 reason="non_finite_json_constant",
             ) from exc
+        if exc.reason == "jcs_duplicate_key":
+            raise AssurancePreconditionError(
+                f"F6: chave JSON duplicada rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="duplicate_json_key",
+            ) from exc
+        if exc.reason == "jcs_nfc_key_collision":
+            raise AssurancePreconditionError(
+                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed "
+                f"({exc.reason}): {exc}",
+                reason="nfc_colliding_json_key",
+            ) from exc
         raise AssurancePreconditionError(
             f"F6: falha ao ler {label} em '{path}' ({exc.reason}): {exc}",
             reason=f"invalid_{label}_json",
