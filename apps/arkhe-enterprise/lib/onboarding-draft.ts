@@ -1,4 +1,5 @@
 import type { Preview } from '../../arkhe-intra/lib/enterprise-types';
+import type { Document } from '../../arkhe-intra/lib/types';
 
 export const ONBOARDING_DRAFT_STORAGE_KEY = 'arkhe.enterprise.onboarding.draft.v1';
 
@@ -1160,4 +1161,112 @@ export async function executeRepresentationFlow(
     certificatePem,
     intermediatePems,
   });
+}
+
+export type PersonaFocusRow = {
+  readonly label: string;
+  readonly detail: string;
+  readonly href: string;
+};
+
+export type DocumentsDeepLinkFilter = {
+  readonly state?: Document['state'];
+  readonly dept?: string;
+};
+
+const PERSONA_FOCUS_STATE_ENTRIES: ReadonlyArray<readonly [string, string]> = [
+  ['draft', 'Rascunho'],
+  ['review', 'Em revisão'],
+  ['reviewed', 'Revisado'],
+  ['changes_requested', 'Ajustes solicitados'],
+  ['approved', 'Aprovado'],
+  ['anchoring', 'Reconciliação pendente'],
+  ['published', 'Publicado'],
+];
+
+const VALID_PERSONA_FOCUS_STATES: ReadonlySet<string> = new Set(
+  PERSONA_FOCUS_STATE_ENTRIES.map(([state]) => state),
+);
+
+const MAX_EXECUTIVE_FOCUS_DEPARTMENTS = 6;
+
+function normalizeCoreUrl(coreUrl: string): string {
+  if (typeof coreUrl !== 'string') return '';
+  return coreUrl.trim().replace(/\/+$/, '');
+}
+
+export function buildDocumentsDeepLink(
+  coreUrl: string,
+  filter?: DocumentsDeepLinkFilter | null,
+): string {
+  const basePath = `${normalizeCoreUrl(coreUrl)}/documentos`;
+  if (!filter || typeof filter !== 'object') {
+    return basePath;
+  }
+
+  const params = new URLSearchParams();
+  const normalizedState = typeof filter.state === 'string' ? filter.state.trim() : '';
+  if (normalizedState && VALID_PERSONA_FOCUS_STATES.has(normalizedState)) {
+    params.set('state', normalizedState);
+  }
+
+  const normalizedDept = typeof filter.dept === 'string' ? filter.dept.trim() : '';
+  if (normalizedDept) {
+    params.set('dept', normalizedDept);
+  }
+
+  const query = params.toString();
+  return query ? `${basePath}?${query}` : basePath;
+}
+
+export function buildFinanceFocusRows(
+  docs: readonly Pick<Document, 'state'>[],
+  coreUrl: string,
+): PersonaFocusRow[] {
+  const countsByState = new Map<Document['state'], number>();
+  for (const doc of docs) {
+    if (typeof doc?.state !== 'string' || !VALID_PERSONA_FOCUS_STATES.has(doc.state)) {
+      continue;
+    }
+    countsByState.set(doc.state, (countsByState.get(doc.state) ?? 0) + 1);
+  }
+
+  return PERSONA_FOCUS_STATE_ENTRIES.map(([state, label]) => ({
+    label,
+    detail: `${countsByState.get(state) ?? 0} documento(s)`,
+    href: buildDocumentsDeepLink(coreUrl, { state }),
+  }));
+}
+
+export function buildExecutiveFocusRows(
+  docs: readonly Pick<Document, 'department' | 'state'>[],
+  coreUrl: string,
+): PersonaFocusRow[] {
+  const statsByDepartment = new Map<string, { total: number; published: number }>();
+  for (const doc of docs) {
+    const department = typeof doc?.department === 'string' ? doc.department.trim() : '';
+    if (!department) continue;
+    const isPublished = doc.state === 'published';
+    const current = statsByDepartment.get(department);
+    if (current) {
+      current.total += 1;
+      if (isPublished) current.published += 1;
+    } else {
+      statsByDepartment.set(department, {
+        total: 1,
+        published: isPublished ? 1 : 0,
+      });
+    }
+  }
+
+  const rows: PersonaFocusRow[] = [];
+  for (const [department, stats] of statsByDepartment) {
+    if (rows.length >= MAX_EXECUTIVE_FOCUS_DEPARTMENTS) break;
+    rows.push({
+      label: department,
+      detail: `${stats.published} publicado(s) / ${stats.total} documento(s)`,
+      href: buildDocumentsDeepLink(coreUrl, { dept: department }),
+    });
+  }
+  return rows;
 }
