@@ -114,14 +114,14 @@ class AuthorityTrustStoreProtocol(Protocol):
 
     def trust_store_digest(self) -> str: ...
 
-    def verify_obj(
+    def verify_action_signature(
         self,
-        domain: str,
-        obj: Any,
-        sig_hex: str,
         principal_id: str,
         role: str,
         operation: str,
+        domain_tag: str,
+        obj: Any,
+        sig_hex: str,
     ) -> None: ...
 
 
