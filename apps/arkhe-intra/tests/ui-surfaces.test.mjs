@@ -4684,7 +4684,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
   // 1. Contrato executável do helper puro resolveShellStatusBannerState (3 estados mutuamente exclusivos)
   assert.deepEqual(
     resolveShellStatusBannerState({
-      data: { auditIntegrity: true, counts: { events: 42 } },
+      data: { auditIntegrity: true, counts: { events: 42 }, rekorConfigured: true },
       isError: false,
     }),
     {
@@ -4692,12 +4692,13 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'PASS',
       summaryText: '42 eventos registrados',
       liveMessage: 'Integridade da trilha local: Aprovado · 42 eventos registrados',
+      rekorText: 'Rekor configurado',
     },
     'dashboard.data com auditIntegrity=true deve resolver estado ready/PASS',
   );
   assert.deepEqual(
     resolveShellStatusBannerState({
-      data: { auditIntegrity: false, counts: { events: 7 } },
+      data: { auditIntegrity: false, counts: { events: 7 }, rekorConfigured: false },
       isError: false,
     }),
     {
@@ -4705,6 +4706,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'FAIL',
       summaryText: '7 eventos registrados',
       liveMessage: 'Integridade da trilha local: Reprovado · 7 eventos registrados',
+      rekorText: 'Rekor não configurado',
     },
     'dashboard.data com auditIntegrity=false deve resolver estado ready/FAIL',
   );
@@ -4718,6 +4720,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Falha ao consultar trilha local',
       liveMessage: 'Integridade da trilha local: Falha ao consultar trilha local',
+      rekorText: 'Rekor: indisponível',
     },
     'dashboard.isError=true sem data deve resolver estado error/INCONCLUSIVE sem ficar preso em Consultando…',
   );
@@ -4731,6 +4734,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       verdict: 'INCONCLUSIVE',
       summaryText: 'Consultando…',
       liveMessage: 'Integridade da trilha local: Consultando…',
+      rekorText: 'Rekor: consultando…',
     },
     'sem data e sem erro deve resolver estado loading/INCONCLUSIVE',
   );
@@ -5613,8 +5617,8 @@ test('Componentes de arkhe-intra não expõem cause.message cru nem String(cause
   );
   assert.match(
     pixSrc,
-    /setError\(\s*formatUiError\(\s*cause\s*,\s*'Não verificável\.'\s*\)\s*\)/,
-    'components/pix-verifier.tsx deve formatar erros via formatUiError(cause, "Não verificável.")',
+    /setError\(\s*formatUiError\(\s*cause\s*,\s*'Falha ao verificar recibo Pix\.'\s*\)\s*\)/,
+    'components/pix-verifier.tsx deve formatar erros via formatUiError(cause, "Falha ao verificar recibo Pix.")',
   );
 
   const e02Src = readFileSync(join(root, 'components/e02-verifier.tsx'), 'utf8');
@@ -5626,6 +5630,46 @@ test('Componentes de arkhe-intra não expõem cause.message cru nem String(cause
   assert.ok(
     (e02Src.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 3,
     'components/e02-verifier.tsx deve formatar todos os 3 blocos catch (cause) via formatUiError',
+  );
+});
+
+test('Shell status-banner não afirma Rekor não configurado em loading ou error', () => {
+  assert.equal(
+    resolveShellStatusBannerState({ data: undefined, isError: false }).rekorText,
+    'Rekor: consultando…',
+    'estado loading deve derivar rekorText explícito "Rekor: consultando…"',
+  );
+  assert.equal(
+    resolveShellStatusBannerState({ data: undefined, isError: true }).rekorText,
+    'Rekor: indisponível',
+    'estado error deve derivar rekorText explícito "Rekor: indisponível"',
+  );
+  assert.equal(
+    resolveShellStatusBannerState({
+      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: true },
+      isError: false,
+    }).rekorText,
+    'Rekor configurado',
+    'estado ready com rekorConfigured=true deve derivar "Rekor configurado"',
+  );
+  assert.equal(
+    resolveShellStatusBannerState({
+      data: { auditIntegrity: true, counts: { events: 1 }, rekorConfigured: false },
+      isError: false,
+    }).rekorText,
+    'Rekor não configurado',
+    'estado ready com rekorConfigured=false deve derivar "Rekor não configurado"',
+  );
+
+  const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
+  assert.equal(
+    shellSrc.includes('dashboard.data?.rekorConfigured ?'),
+    false,
+    'components/shell.tsx não deve usar ternário booleano inseguro dashboard.data?.rekorConfigured ?',
+  );
+  assert.ok(
+    shellSrc.includes('{bannerState.rekorText}'),
+    'components/shell.tsx deve renderizar {bannerState.rekorText} derivado do contrato fechado',
   );
 });
 

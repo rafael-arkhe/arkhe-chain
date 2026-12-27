@@ -347,8 +347,8 @@ test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_
   );
   assert.match(
     verifierSource,
-    /setError\(\s*formatUiError\(\s*cause\s*,\s*'Não verificável\.'\s*\)\s*\)/,
-    'PixVerifier deve normalizar erros no bloco catch via formatUiError(cause, "Não verificável.")',
+    /setError\(\s*formatUiError\(\s*cause\s*,\s*'Falha ao verificar recibo Pix\.'\s*\)\s*\)/,
+    'PixVerifier deve normalizar erros no bloco catch via formatUiError(cause, "Falha ao verificar recibo Pix.")',
   );
   assert.equal(
     verifierSource.includes("cause instanceof Error ? cause.message : 'Não verificável.'"),
@@ -534,5 +534,56 @@ test('test_pix_verifier_supports_json_upload_clear_copy_and_export', () => {
     verifierSource,
     /<button[^>]*onClick=\{clearAll\}[^>]*>Limpar<\/button>/,
     'PixVerifier deve renderizar botão "Limpar" conectado a clearAll',
+  );
+});
+
+test('test_pix_verifier_formats_errors_without_duplicate_prefix_or_blank_message', async () => {
+  const { formatUiError } = await import('../lib/client.ts');
+  const fallback = 'Falha ao verificar recibo Pix.';
+
+  // 1. Error com mensagem vazia/espaços cai no fallback pt-BR não-vazio
+  assert.equal(
+    formatUiError(new Error('   '), fallback),
+    fallback,
+    'formatUiError deve retornar fallback pt-BR não-vazio para Error("   ")',
+  );
+
+  // 2. Mensagem que já inicia com "Não verificável." não pode duplicar prefixo
+  const alreadyPrefixed = formatUiError(new Error('Não verificável.'), fallback);
+  assert.equal(alreadyPrefixed, 'Não verificável.');
+  const formatPixNotice = (errorText) =>
+    errorText.startsWith('Não verificável.') ? errorText : `Não verificável. ${errorText}`;
+  assert.equal(formatPixNotice(alreadyPrefixed), 'Não verificável.');
+  assert.equal(
+    formatPixNotice(alreadyPrefixed).includes('Não verificável. Não verificável.'),
+    false,
+    'Notice de erro do Pix nunca deve produzir "Não verificável. Não verificável."',
+  );
+  assert.equal(
+    formatPixNotice(formatUiError(new Error('   '), fallback)),
+    `Não verificável. ${fallback}`,
+  );
+
+  // 3. Consumidor components/pix-verifier.tsx aplica formatUiError e guarda de prefixo
+  const verifierSource = readFileSync(new URL('../components/pix-verifier.tsx', import.meta.url), 'utf8');
+  assert.match(
+    verifierSource,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]\.\.\/lib\/client['"]/,
+    'PixVerifier deve importar formatUiError de ../lib/client',
+  );
+  assert.match(
+    verifierSource,
+    /setError\(formatUiError\(cause,\s*'Falha ao verificar recibo Pix\.'\)\)/,
+    'PixVerifier deve usar formatUiError(cause, fallback) no catch de verify()',
+  );
+  assert.equal(
+    verifierSource.includes('<Notice error>Não verificável. {error}</Notice>'),
+    false,
+    'PixVerifier não deve concatenar "Não verificável." incondicionalmente',
+  );
+  assert.match(
+    verifierSource,
+    /error\.startsWith\('Não verificável\.'\)/,
+    'PixVerifier deve guardar contra prefixo duplicado "Não verificável."',
   );
 });

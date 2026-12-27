@@ -77,6 +77,14 @@ test('UI pt-BR: rótulos do verificador de swap e LiveStatus do shell não expõ
   assert.equal(shell.includes('WORKPLACE FIDUCIÁRIO'), false);
   assert.equal(shell.includes('Digital workplace'), false);
 
+  const client = readFileSync(resolve(ROOT, 'lib/client.ts'), 'utf8');
+  assert.ok(client.includes('export function resolveShellStatusBannerState'));
+  assert.ok(client.includes("'Aprovado'"));
+  assert.ok(client.includes("'Reprovado'"));
+  assert.ok(client.includes("'PASS'"));
+  assert.ok(client.includes("'FAIL'"));
+  assert.ok(client.includes("'INCONCLUSIVE'"));
+
   const { resolveShellStatusBannerState } = await import('../lib/client.ts');
   const passBanner = resolveShellStatusBannerState({
     data: { auditIntegrity: true, counts: { events: 7 } },
@@ -84,17 +92,80 @@ test('UI pt-BR: rótulos do verificador de swap e LiveStatus do shell não expõ
   });
   assert.equal(passBanner.verdict, 'PASS');
   assert.ok(passBanner.liveMessage.includes('Aprovado'));
+  assert.equal(passBanner.liveMessage.includes('PASS'), false);
 
   const failBanner = resolveShellStatusBannerState({
-    data: { auditIntegrity: false, counts: { events: 7 } },
+    data: { auditIntegrity: false, counts: { events: 3 } },
     isError: false,
   });
   assert.equal(failBanner.verdict, 'FAIL');
   assert.ok(failBanner.liveMessage.includes('Reprovado'));
+  assert.equal(failBanner.liveMessage.includes('FAIL'), false);
 
   const loadingBanner = resolveShellStatusBannerState({ data: null, isError: false });
   assert.equal(loadingBanner.verdict, 'INCONCLUSIVE');
   assert.ok(loadingBanner.liveMessage.includes('Consultando…'));
+  assert.equal(loadingBanner.liveMessage.includes('INCONCLUSIVE'), false);
+});
+
+test('Verificadores públicos usam formatUiError sem expor String(cause) ou prefixo duplicado', () => {
+  const solanaSwap = readFileSync(resolve(ROOT, 'components/solana-swap-verifier.tsx'), 'utf8');
+  const pix = readFileSync(resolve(ROOT, 'components/pix-verifier.tsx'), 'utf8');
+  const e02 = readFileSync(resolve(ROOT, 'components/e02-verifier.tsx'), 'utf8');
+
+  for (const [name, src] of [
+    ['solana-swap-verifier.tsx', solanaSwap],
+    ['pix-verifier.tsx', pix],
+    ['e02-verifier.tsx', e02],
+  ]) {
+    assert.match(src, /\bformatUiError\b/, `${name} deve importar e usar formatUiError`);
+    assert.doesNotMatch(
+      src,
+      /cause\s+instanceof\s+Error\s*\?\s*cause\.message/,
+      `${name} não deve usar ternário cause instanceof Error ? cause.message`,
+    );
+    assert.doesNotMatch(
+      src,
+      /\bString\(cause\)/,
+      `${name} não deve expor String(cause) diretamente na UI`,
+    );
+  }
+
+  assert.ok(
+    (solanaSwap.match(/formatUiError\(cause,/g) || []).length >= 4,
+    'solana-swap-verifier.tsx deve migrar os 4 blocos catch para formatUiError(cause, ...)',
+  );
+  assert.match(
+    solanaSwap,
+    /\(data as \{ error: string \}\)\.error\.trim\(\)/,
+    'solana-swap-verifier.tsx deve aplicar .trim() em payloadError antes de preferi-lo ao fallback HTTP',
+  );
+
+  assert.match(
+    pix,
+    /setError\(formatUiError\(cause,\s*'Falha ao verificar recibo Pix\.'\)\)/,
+    'pix-verifier.tsx deve usar formatUiError com fallback pt-BR específico',
+  );
+  assert.equal(
+    pix.includes('<Notice error>Não verificável. {error}</Notice>'),
+    false,
+    'pix-verifier.tsx não deve prefixar incondicionalmente "Não verificável." gerando duplicação',
+  );
+  assert.match(
+    pix,
+    /error\.startsWith\('Não verificável\.'\)/,
+    'pix-verifier.tsx deve evitar duplicar o prefixo "Não verificável." no <Notice error>',
+  );
+
+  assert.ok(
+    (e02.match(/formatUiError\(cause,/g) || []).length >= 3,
+    'e02-verifier.tsx deve migrar os 3 blocos catch para formatUiError(cause, ...)',
+  );
+  assert.doesNotMatch(
+    e02,
+    /t\('error\.wasmLoadDetail',\s*\{\s*message:\s*cause\.message\s*\}\)/,
+    'e02-verifier.tsx não deve interpolar cause.message bruto em error.wasmLoadDetail',
+  );
 });
 
 test('proxy POST /api/solana-swap exige Origin permitido e sessão arkhe_session válida', async () => {
