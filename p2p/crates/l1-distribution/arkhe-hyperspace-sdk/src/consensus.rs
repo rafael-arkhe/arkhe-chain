@@ -375,6 +375,22 @@ impl MysticetiDagState {
         &self.trust_roots
     }
 
+    /// Verifica em tempo O(1) esperado se `author` já possui um bloco inserido
+    /// na rodada `round`, consultando diretamente o índice `author_round_blocks`.
+    pub fn has_author_block_in_round(&self, round: u64, author: &str) -> bool {
+        self.author_round_blocks
+            .contains_key(&(round, author.to_string()))
+    }
+
+    /// Retorna uma cópia dos hashes dos blocos inseridos na rodada `round` ordenados
+    /// deterministicamente por `Digest32::as_bytes()`, consultando diretamente o índice
+    /// `round_blocks` em tempo O(k log k) onde k <= |comitê|.
+    pub fn sorted_round_parents(&self, round: u64) -> Vec<Digest32> {
+        let mut parents = self.round_blocks.get(&round).cloned().unwrap_or_default();
+        parents.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        parents
+    }
+
     /// Validates and inserts a signed [`DagBlock`], detecting equivocation and advancing
     /// 3-round Mysticeti wave commits.
     pub fn insert_block(&mut self, block: DagBlock) -> Result<(), ConsensusError> {
