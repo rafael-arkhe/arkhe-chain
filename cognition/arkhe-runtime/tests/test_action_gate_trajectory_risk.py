@@ -259,7 +259,6 @@ def test_caution_without_stop_is_blocking_in_action_gate_and_observer() -> None:
             constitutional_receipt_digest=issue_constitutional_receipt(
                 phi_c=0.85,
                 declared_effect="simulate",
-                target_scope="test:action_gate_trajectory_risk",
             ).receipt_digest,
         ),
     )

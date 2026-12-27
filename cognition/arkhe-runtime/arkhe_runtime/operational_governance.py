@@ -30,7 +30,6 @@ import hmac
 import math
 import re
 import socket
-import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -2275,8 +2274,16 @@ class ConstitutionalReceipt:
         )
 
 
-_ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK = threading.RLock()
-_ISSUED_CONSTITUTIONAL_RECEIPTS: dict[str, ConstitutionalReceipt] = {}
+def _canonical_phi_c_for_receipt(phi_c: Any) -> float | str | None:
+    """Normaliza `Φ_C` de forma determinística para o payload canônico do recibo constitucional."""
+    if phi_c is None:
+        return None
+    if isinstance(phi_c, bool) or not isinstance(phi_c, (int, float)):
+        return repr(phi_c)
+    value = float(phi_c)
+    if math.isfinite(value):
+        return 0.0 if value == 0.0 else value
+    return str(value)
 
 
 def issue_constitutional_receipt(
@@ -2289,8 +2296,10 @@ def issue_constitutional_receipt(
 ) -> ConstitutionalReceipt:
     """Emite recibo constitucional canônico vinculando `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
 
-    Apenas recibos aprovados em ambos os portões discretos (`PhiCBoundaryVerdict.PASS`)
-    são registrados como digests válidos para verificação pelo `L4MetacognitiveGate`.
+    O digest vincula deterministicamente o valor canônico de `phi_c`, o `declared_effect`
+    normalizado, o `target_scope`, o hash da constituição (`constitution_sha256`) e os
+    veredictos discretos, permitindo verificação stateless e reproduzível entre processos
+    distintos via `verify_constitutional_receipt_digest`.
     """
     phi_verdict = evaluate_phi_c_boundary(phi_c)
     if anchor is not None:
@@ -2315,11 +2324,12 @@ def issue_constitutional_receipt(
         "constitution_sha256": non_predatory.constitution_sha256,
         "declared_effect": normalized_effect,
         "non_predatory_verdict": non_predatory.verdict.value,
+        "phi_c": _canonical_phi_c_for_receipt(phi_c),
         "phi_c_verdict": phi_verdict.value,
         "target_scope": target_scope,
     }
     digest = f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
-    receipt = ConstitutionalReceipt(
+    return ConstitutionalReceipt(
         phi_c_verdict=phi_verdict,
         non_predatory_verdict=non_predatory.verdict,
         constitution_policy_id=non_predatory.constitution_policy_id,
@@ -2328,21 +2338,38 @@ def issue_constitutional_receipt(
         target_scope=target_scope,
         receipt_digest=digest,
     )
-    if receipt.is_valid_pass:
-        with _ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK:
-            _ISSUED_CONSTITUTIONAL_RECEIPTS[digest] = receipt
-    return receipt
 
 
-def verify_constitutional_receipt_digest(receipt_digest: Any) -> bool:
-    """Valida em modo fail-closed se o digest corresponde a um recibo constitucional PASS emitido."""
+def verify_constitutional_receipt_digest(
+    receipt_digest: Any,
+    *,
+    phi_c: float | None,
+    declared_effect: str,
+    target_scope: str | None = None,
+    anchor: Camada0ConstitutionAnchor | None = None,
+    constitution_path: Path | None = None,
+) -> bool:
+    """Valida em modo stateless e fail-closed se o digest corresponde a um recibo constitucional PASS.
+
+    Recomputa deterministicamente o recibo a partir de `phi_c`, `declared_effect`,
+    `target_scope` opcional e da âncora canônica `Camada0ConstitutionAnchor`
+    (`governance/camada0/CONSTITUTION-v1.json`), rejeitando qualquer divergência
+    de `phi_c`, efeito declarado, escopo, constituição ou veredicto não-PASS.
+    """
     if not isinstance(receipt_digest, str) or not _CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(
         receipt_digest
     ):
         return False
-    with _ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK:
-        receipt = _ISSUED_CONSTITUTIONAL_RECEIPTS.get(receipt_digest)
-    return receipt is not None and receipt.is_valid_pass
+    expected = issue_constitutional_receipt(
+        phi_c=phi_c,
+        declared_effect=declared_effect,
+        target_scope=target_scope,
+        anchor=anchor,
+        constitution_path=constitution_path,
+    )
+    if not expected.is_valid_pass:
+        return False
+    return hmac.compare_digest(receipt_digest, expected.receipt_digest)
 
 
 @dataclass(frozen=True)
@@ -6882,8 +6909,10 @@ class OperationalGovernanceController:
             self._kill_switch_provider = None
         self._last_kill_switch_epoch: int = root_policy.kill_switch_epoch
         self._active_token_ids: set[str] = set()
+        self._active_authority_token_ids: set[str] = set()
         self._session_identities: dict[str, SessionIdentityBinding] = {}
         self._revoked_token_ids: set[str] = set()
+        self._revoked_authority_token_ids: set[str] = set()
         self._idempotency_to_operation: dict[str, str] = {}
         self._operations: dict[str, _PreparedOperationContext] = {}
         self._operation_states: dict[str, EffectLedgerState] = {}
@@ -7030,6 +7059,11 @@ class OperationalGovernanceController:
         return tuple(self._recovery_records)
 
     @property
+    def revoked_authority_token_ids(self) -> tuple[str, ...]:
+        """Retorna os identificadores de `AuthorityToken` revogados de forma segregada e ordenada."""
+        return tuple(sorted(self._revoked_authority_token_ids))
+
+    @property
     def aaca_reconciliation_records(self) -> tuple[SeamS6ReconciliationRecord, ...]:
         """Retorna o histórico imutável de reconciliações pós-efeito do Seam S6."""
         return tuple(self._aaca_reconciliation_records)
@@ -7053,7 +7087,7 @@ class OperationalGovernanceController:
         revoked_token_ids: Sequence[str] = (),
         affected_operation_ids: Sequence[str] = (),
     ) -> ContainmentEvent:
-        """Registra evento de contenção (`HOLD`/`REVOKED`) e rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` sempre que `effective_status == AuthorityStatus.REVOKED`."""
+        """Registra evento de contenção (`HOLD`/`REVOKED`), rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` e drena tokens ativos (`_active_authority_token_ids` e `_active_token_ids`) para `_revoked_authority_token_ids` e `_revoked_token_ids` sempre que `effective_status == AuthorityStatus.REVOKED`."""
         prev = self._authority_status
         prev_autonomy = self._autonomy_stage
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
@@ -7065,6 +7099,16 @@ class OperationalGovernanceController:
         self._authority_status = effective_status
         revoked = tuple(sorted({tid for tid in revoked_token_ids if tid}))
         if effective_status == AuthorityStatus.REVOKED:
+            drained_authority_ids = tuple(sorted(self._active_authority_token_ids))
+            drained_active_ids = tuple(sorted(self._active_token_ids))
+            self._active_authority_token_ids.clear()
+            self._active_token_ids.clear()
+            self._revoked_authority_token_ids.update(drained_authority_ids)
+            revoked = tuple(
+                sorted(
+                    {tid for tid in (*revoked, *drained_active_ids, *drained_authority_ids) if tid}
+                )
+            )
             self._revoked_token_ids.update(revoked)
             self._autonomy_stage = AutonomyStage.ASI_0
         self._event_seq += 1
@@ -8785,7 +8829,7 @@ class OperationalGovernanceController:
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
-        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow."""
+        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `REVOKED`."""
         self.enforce_kill_switch(
             now=int(issued_at_unix_secs)
             if isinstance(issued_at_unix_secs, (int, float))
@@ -8879,7 +8923,7 @@ class OperationalGovernanceController:
         else:
             effective_escalation_budget = human_escalation_budget
 
-        return AuthorityToken.sign(
+        token = AuthorityToken.sign(
             token_id=token_id,
             subject_did=subject_did,
             capability_scope=capability_scope,
@@ -8895,6 +8939,9 @@ class OperationalGovernanceController:
             human_escalation_budget=effective_escalation_budget,
             escalation_now_unix_ms=escalation_now_unix_ms,
         )
+        self._active_authority_token_ids.add(token.token_id)
+        self._active_token_ids.add(token.token_id)
+        return token
 
     def execute_verifiable_recovery(
         self,
