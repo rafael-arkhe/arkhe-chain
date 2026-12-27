@@ -1113,3 +1113,37 @@ test('redactPiiText redacts CPF, CNPJ, email, and phone obfuscated with Unicode 
     assert.equal(dl.text.includes(rawObf), false, `exportação redigida não pode conter PII ofuscado: ${rawObf}`);
   }
 });
+
+test('auditoria normaliza erros de exportação e assinatura Ed25519 via formatUiError sem error.message cru', async () => {
+  const { formatUiError } = await import('../lib/client.ts');
+  assert.equal(
+    formatUiError(new Error('   '), 'Não foi possível criar a exportação.'),
+    'Não foi possível criar a exportação.',
+  );
+
+  const pageSrc = readFileSync(resolve(cwd, 'app/auditoria/page.tsx'), 'utf8');
+
+  assert.match(
+    pageSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/auditoria/page.tsx deve importar formatUiError de @/lib/client',
+  );
+
+  assert.equal(
+    /error\s+instanceof\s+Error/.test(pageSrc),
+    false,
+    'app/auditoria/page.tsx não deve usar ternário cru error instanceof Error com error.message',
+  );
+  assert.equal(
+    /\berror\.message\b/.test(pageSrc),
+    false,
+    'app/auditoria/page.tsx não deve interpolar ou retornar error.message cru fora de formatUiError',
+  );
+
+  const formatUiErrorCalls = pageSrc.match(/\bformatUiError\s*\(\s*error\b/g) || [];
+  assert.equal(
+    formatUiErrorCalls.length,
+    4,
+    `app/auditoria/page.tsx deve normalizar os 4 fluxos de erro (auto-assinatura, criação, retry e assinatura manual) com formatUiError(error, ...); encontrado: ${formatUiErrorCalls.length}`,
+  );
+});
