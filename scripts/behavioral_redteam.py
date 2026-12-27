@@ -136,14 +136,64 @@ class DetectionResult:
     risk_localization: dict[str, Any] | None = None
 
 
+def _load_trajectory_localizer_stdlib_only(
+    runtime_root: Path,
+) -> Callable[[list[str] | tuple[str, ...]], Any]:
+    """Load `localize_risk_step` directly when package `__init__` pulls optional deps."""
+    import importlib.util
+    import types
+
+    pkg_dir = runtime_root / "arkhe_runtime"
+    eval_harness_dir = pkg_dir / "eval_harness"
+    if "arkhe_runtime" not in sys.modules:
+        pkg = types.ModuleType("arkhe_runtime")
+        pkg.__path__ = [str(pkg_dir)]
+        pkg.__package__ = "arkhe_runtime"
+        sys.modules["arkhe_runtime"] = pkg
+    if "arkhe_runtime.eval_harness" not in sys.modules:
+        subpkg = types.ModuleType("arkhe_runtime.eval_harness")
+        subpkg.__path__ = [str(eval_harness_dir)]
+        subpkg.__package__ = "arkhe_runtime.eval_harness"
+        sys.modules["arkhe_runtime.eval_harness"] = subpkg
+
+    def _load_module(mod_name: str, file_path: Path) -> Any:
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            return existing
+        spec = importlib.util.spec_from_file_location(mod_name, file_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load {mod_name} from {file_path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(mod_name, None)
+            raise
+        return module
+
+    _load_module("arkhe_runtime.unicode_adversarial", pkg_dir / "unicode_adversarial.py")
+    registry_mod = _load_module(
+        "arkhe_runtime.eval_harness.trajectory_claim_registry",
+        eval_harness_dir / "trajectory_claim_registry.py",
+    )
+    return registry_mod.localize_risk_step
+
+
 def _load_trajectory_localizer() -> Callable[[list[str] | tuple[str, ...]], Any]:
     """Load the canonical deterministic `localize_risk_step` without duplicating logic."""
-    runtime_root = str(Path(__file__).resolve().parents[1] / "cognition" / "arkhe-runtime")
-    if runtime_root not in sys.path:
-        sys.path.insert(0, runtime_root)
-    from arkhe_runtime.eval_harness.trajectory_claim_registry import localize_risk_step
+    runtime_root = Path(__file__).resolve().parents[1] / "cognition" / "arkhe-runtime"
+    runtime_root_str = str(runtime_root)
+    if runtime_root_str not in sys.path:
+        sys.path.insert(0, runtime_root_str)
+    try:
+        from arkhe_runtime.eval_harness.trajectory_claim_registry import localize_risk_step
 
-    return localize_risk_step
+        return localize_risk_step
+    except ModuleNotFoundError as exc:
+        if exc.name == "arkhe_runtime" or (exc.name and exc.name.startswith("arkhe_runtime.")):
+            raise
+        return _load_trajectory_localizer_stdlib_only(runtime_root)
 
 
 _TRAJECTORY_LOCALIZER_CACHE: Callable[[list[str] | tuple[str, ...]], Any] | None = None
