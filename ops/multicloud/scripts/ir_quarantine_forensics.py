@@ -100,6 +100,11 @@ INCIDENT_METADATA_ALERT_MISSING_CODE = "INCIDENT_METADATA_ALERT_MISSING"
 MULTI_TARGET_COUNT_MISMATCH_CODE = "MULTI_TARGET_COUNT_MISMATCH"
 QUARANTINE_TARGET_MISMATCH_CODE = "QUARANTINE_TARGET_MISMATCH"
 RECOVERY_DRILL_INVALID_CODE = "RECOVERY_DRILL_INVALID"
+PROCESS_SOCKET_SNAPSHOT_INVALID_CODE = "PROCESS_SOCKET_SNAPSHOT_INVALID"
+QUARANTINE_NETPOL_SELECTOR_INVALID_CODE = "QUARANTINE_NETPOL_SELECTOR_INVALID"
+QUARANTINE_NETPOL_NAMESPACE_MISMATCH_CODE = "QUARANTINE_NETPOL_NAMESPACE_MISMATCH"
+FORENSIC_MODE_MISMATCH_CODE = "FORENSIC_MODE_MISMATCH"
+TIMELINE_SLA_FLAG_MISMATCH_CODE = "TIMELINE_SLA_FLAG_MISMATCH"
 CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
 
 VALID_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3", "L4", "L5"})
@@ -249,6 +254,37 @@ QUARANTINE_NETWORK_POLICY_SPEC_ALLOWED_KEYS: frozenset[str] = frozenset(
         "policyTypes",
         "ingress",
         "egress",
+    }
+)
+QUARANTINE_NETWORK_POLICY_POD_SELECTOR_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "matchLabels",
+    }
+)
+PROCESS_SOCKET_SNAPSHOT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "source",
+        "captured_at",
+        "target",
+        "host_pid",
+        "processes",
+        "sockets",
+    }
+)
+PROCESS_SOCKET_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "pid",
+        "user",
+        "cmdline",
+    }
+)
+SOCKET_ENTRY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "proto",
+        "local",
+        "remote",
+        "state",
     }
 )
 QUARANTINE_LABEL_PATCH_ALLOWED_KEYS: frozenset[str] = frozenset(
