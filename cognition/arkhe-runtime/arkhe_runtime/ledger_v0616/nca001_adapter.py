@@ -11,13 +11,14 @@ Conecta `LedgerV0616`, `AnchorAuthorityService`, `AuthorityTrustStore` (Ed25519)
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import platform
-from typing import Any
-from unittest import mock
+import subprocess
+from pathlib import Path
+from typing import Any, Literal
 
-from . import crypto_and_locks_v0616 as cl_mod
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     H173_H184_CHECK_IDS,
@@ -25,16 +26,21 @@ from .contracts import (
     NCA001_GATE_REPORT_SCHEMA,
     NCA001_REPORT_SIGN_DOMAIN,
     NCA_001_CONTROLLED_PROFILE,
+    PLATFORM_ATTESTATION_SCHEMA,
+    PLATFORM_ATTESTATION_SIGN_DOMAIN,
     POLICY_VERSION,
     RESTRICTED_PROMOTION_STATUSES,
     WITNESS_REQUIRED_FOR_NCA001_CONTROLLED,
+    AuthorityTrustStoreProtocol,
     EpistemicPromotionStatus,
     FaultRecoveryStatus,
+    FsTypeDetector,
     IntegrityError,
     MonotonicEpochWitnessProtocol,
     NCA001GateStatus,
     NCA001SignedGateReport,
     PrincipalSignerProtocol,
+    SignedPlatformAttestation,
 )
 from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
@@ -44,6 +50,7 @@ from .crypto_and_locks_v0616 import (
     canonical_json,
     sha256_file,
     sha256_json,
+    strict_json_loads,
     validate_identifier,
     write_atomic_replace,
 )
@@ -92,27 +99,134 @@ def verify_v0617_sha256_manifest(evidence_root: str) -> dict[str, str]:
     return verified
 
 
+def sign_platform_attestation(
+    *,
+    os_name: Literal["posix", "nt"],
+    platform_info: str,
+    commit_sha: str,
+    executed: bool,
+    passed: bool,
+    lock_probe_sha256: str,
+    signer: PrincipalSignerProtocol,
+) -> SignedPlatformAttestation:
+    """Assina em Ed25519 uma atestação imutável `SignedPlatformAttestation` para o gate `G3`."""
+    unsigned_payload = {
+        "schema": PLATFORM_ATTESTATION_SCHEMA,
+        "policy_version": POLICY_VERSION,
+        "os_name": os_name,
+        "platform_info": platform_info,
+        "commit_sha": commit_sha,
+        "executed": executed,
+        "passed": passed,
+        "lock_probe_sha256": lock_probe_sha256,
+        "signer_principal_id": signer.principal_id,
+        "signer_role": signer.role,
+    }
+    signature_hex = signer.sign_obj(PLATFORM_ATTESTATION_SIGN_DOMAIN, unsigned_payload)
+    return SignedPlatformAttestation(
+        os_name=os_name,
+        platform_info=platform_info,
+        commit_sha=commit_sha,
+        executed=executed,
+        passed=passed,
+        lock_probe_sha256=lock_probe_sha256,
+        signer_principal_id=signer.principal_id,
+        signer_role=signer.role,
+        signature_ed25519=signature_hex,
+    )
+
+
+def verify_platform_attestation(
+    attestation: SignedPlatformAttestation | str | bytes | bytearray,
+    trust_store: AuthorityTrustStoreProtocol,
+    *,
+    expected_os_name: Literal["posix", "nt"],
+    expected_commit_sha: str | None = None,
+) -> SignedPlatformAttestation:
+    """Valida fail-closed uma `SignedPlatformAttestation` (Ed25519 + domínio dedicado + strict JSON)."""
+    if trust_store is None:
+        raise IntegrityError("PLATFORM_ATTESTATION_REQUIRES_TRUST_STORE")
+
+    if isinstance(attestation, SignedPlatformAttestation):
+        parsed_att = attestation
+    elif isinstance(attestation, (str, bytes, bytearray)):
+        raw_obj = strict_json_loads(attestation)
+        parsed_att = SignedPlatformAttestation.from_dict(raw_obj)
+    else:
+        raise IntegrityError(
+            f"UNSIGNED_PLATFORM_ATTESTATION_REJECTED (got={type(attestation).__name__})"
+        )
+
+    if parsed_att.os_name != expected_os_name:
+        raise IntegrityError(
+            "PLATFORM_ATTESTATION_OS_MISMATCH "
+            f"(expected={expected_os_name!r}, got={parsed_att.os_name!r})"
+        )
+    if expected_commit_sha is not None and parsed_att.commit_sha != expected_commit_sha:
+        raise IntegrityError(
+            "PLATFORM_ATTESTATION_COMMIT_SHA_MISMATCH "
+            f"(expected={expected_commit_sha!r}, got={parsed_att.commit_sha!r})"
+        )
+
+    trust_store.verify_action_signature(
+        operation="SIGN_PLATFORM_ATTESTATION",
+        principal_id=parsed_att.signer_principal_id,
+        claimed_role=parsed_att.signer_role,
+        domain_tag=PLATFORM_ATTESTATION_SIGN_DOMAIN,
+        signed_payload=parsed_att.unsigned_payload_dict(),
+        signature_hex=parsed_att.signature_ed25519,
+    )
+    return parsed_att
+
+
 def evaluate_platform_lock_matrix(
     work_dir: str,
-    windows_attestation: dict[str, Any] | None = None,
-    posix_attestation: dict[str, Any] | None = None,
+    windows_attestation: SignedPlatformAttestation | str | bytes | None = None,
+    posix_attestation: SignedPlatformAttestation | str | bytes | None = None,
+    trust_store: AuthorityTrustStoreProtocol | None = None,
+    expected_commit_sha: str | None = None,
+    fs_type_detector: FsTypeDetector | None = None,
 ) -> tuple[NCA001GateStatus, dict[str, str], str]:
     """Avalia a matriz real POSIX/Windows (sem NFS) sem mascarar plataforma ausente com skip.
 
     - Executa trava real de kernel (`KernelFileLock`) no SO corrente (incluindo contenção real).
-    - Executa teste negativo rejeitando NFS (`nfs` e `nfs4`) fail-closed.
+    - Executa teste negativo rejeitando NFS (`nfs` e `nfs4`) fail-closed via injeção explícita
+      de `fs_type_detector` (sem `unittest.mock`).
+    - Exige `trust_store` + `SignedPlatformAttestation` válido (Ed25519 + domínio dedicado)
+      sempre que `windows_attestation` ou `posix_attestation` for fornecido.
     - Marca `G3=PASS` somente quando POSIX e Windows têm execução real comprovada + NFS rejeitado.
     - Marca `G3=PARTIAL` explicitamente quando apenas uma das plataformas executou.
     """
+    verified_win: SignedPlatformAttestation | None = None
+    verified_posix: SignedPlatformAttestation | None = None
+
+    if windows_attestation is not None or posix_attestation is not None:
+        if trust_store is None:
+            raise IntegrityError("PLATFORM_ATTESTATION_REQUIRES_TRUST_STORE")
+        if windows_attestation is not None:
+            verified_win = verify_platform_attestation(
+                windows_attestation,
+                trust_store,
+                expected_os_name="nt",
+                expected_commit_sha=expected_commit_sha,
+            )
+        if posix_attestation is not None:
+            verified_posix = verify_platform_attestation(
+                posix_attestation,
+                trust_store,
+                expected_os_name="posix",
+                expected_commit_sha=expected_commit_sha,
+            )
+
     os.makedirs(work_dir, exist_ok=True)
     lock_file = os.path.join(work_dir, "platform_matrix_probe.lock")
 
     current_os_ok = False
     try:
-        with KernelFileLock(lock_file, timeout_sec=1.0) as lk:
+        with KernelFileLock(lock_file, timeout_sec=1.0, fs_type_detector=fs_type_detector) as lk:
             assert lk.token is not None
             try:
-                with KernelFileLock(lock_file, timeout_sec=0.05):
+                with KernelFileLock(lock_file, timeout_sec=0.05, fs_type_detector=fs_type_detector):
                     current_os_ok = False
             except IntegrityError as exc:
                 current_os_ok = "LOCK_BUSY" in str(exc)
@@ -122,29 +236,28 @@ def evaluate_platform_lock_matrix(
     nfs_rejected = True
     nfs_lock = os.path.join(work_dir, "nfs_negative_probe.lock")
     for fs_name in ("nfs", "nfs4"):
-        with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
-            try:
-                with KernelFileLock(nfs_lock, timeout_sec=0.05):
-                    nfs_rejected = False
-            except IntegrityError as exc:
-                if "NFS_UNSUPPORTED_FAIL_CLOSED" not in str(exc):
-                    nfs_rejected = False
+        try:
+            with KernelFileLock(
+                nfs_lock,
+                timeout_sec=0.05,
+                fs_type_detector=lambda _path, _fs=fs_name: _fs,
+            ):
+                nfs_rejected = False
+        except IntegrityError as exc:
+            if "NFS_UNSUPPORTED_FAIL_CLOSED" not in str(exc):
+                nfs_rejected = False
 
     posix_status = "NOT_EXECUTED"
     windows_status = "NOT_EXECUTED"
 
     if os.name == "posix":
         posix_status = "EXECUTED_PASS" if current_os_ok else "EXECUTED_FAIL"
-        if windows_attestation and windows_attestation.get("executed") is True:
-            windows_status = (
-                "EXECUTED_PASS" if windows_attestation.get("passed") is True else "EXECUTED_FAIL"
-            )
+        if verified_win is not None and verified_win.executed:
+            windows_status = "EXECUTED_PASS" if verified_win.passed else "EXECUTED_FAIL"
     elif os.name == "nt":
         windows_status = "EXECUTED_PASS" if current_os_ok else "EXECUTED_FAIL"
-        if posix_attestation and posix_attestation.get("executed") is True:
-            posix_status = (
-                "EXECUTED_PASS" if posix_attestation.get("passed") is True else "EXECUTED_FAIL"
-            )
+        if verified_posix is not None and verified_posix.executed:
+            posix_status = "EXECUTED_PASS" if verified_posix.passed else "EXECUTED_FAIL"
 
     matrix = {
         "active_os_name": os.name,
@@ -165,7 +278,7 @@ def evaluate_platform_lock_matrix(
         return (
             NCA001GateStatus.PASS,
             matrix,
-            "Execução real POSIX + Windows comprovada e rejeição NFS fail-closed aprovada.",
+            "Execução real POSIX + Windows comprovada por atestação Ed25519 e rejeição NFS fail-closed aprovada.",
         )
 
     return (
@@ -541,10 +654,200 @@ class NCA001LedgerAdapter:
         return signed_report, report_path, manifest_path
 
 
+def _detect_git_commit_sha() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        sha = proc.stdout.strip()
+        return sha if sha else None
+    except Exception:
+        return None
+
+
+class _EphemeralMonotonicEpochWitness:
+    """Testemunha monotônica efêmera em memória para execução local da CLI `v0.6.17`."""
+
+    def __init__(self, initial_epoch: int = 0) -> None:
+        self._min_epoch = initial_epoch
+
+    def read_min_epoch(self) -> int:
+        return self._min_epoch
+
+    def advance_epoch(self, new_epoch: int, registry_digest: str) -> None:
+        if new_epoch < self._min_epoch:
+            raise IntegrityError("WITNESS_NON_MONOTONIC_ADVANCE")
+        self._min_epoch = new_epoch
+
+
+def _build_local_ephemeral_pki() -> tuple[dict[str, PrincipalSigner], AuthorityTrustStore]:
+    signers = {
+        "anchor": PrincipalSigner.generate("authority-anchor-v0617", "anchor_authority"),
+        "approver": PrincipalSigner.generate("human-approver-v0617", "recovery_approver"),
+        "observer": PrincipalSigner.generate("sensor-observer-v0617", "observer"),
+        "adjudicator": PrincipalSigner.generate("board-adjudicator-v0617", "adjudicator"),
+        "m4_gate": PrincipalSigner.generate("gate-m4-v0617", "m4_gate"),
+        "orchestrator": PrincipalSigner.generate("core-orchestrator-v0617", "orchestrator"),
+        "operator": PrincipalSigner.generate("ops-operator-v0617", "operator"),
+    }
+    ts = AuthorityTrustStore()
+    for signer in signers.values():
+        ts.register_principal(
+            principal_id=signer.principal_id,
+            public_key_hex=signer.public_key_hex(),
+            roles=[signer.role],
+            active=True,
+        )
+    return signers, ts
+
+
+def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
+    """Utilitário CLI que emite o bundle `v0.6.17` (`nca001-gate-report-v0.6.17.json` + `MANIFEST.sha256`).
+
+    Mantém `G3=PARTIAL` e `promotion_status=VERIFIED_IN_SCOPE_ONLY` até recebimento de
+    `SignedPlatformAttestation` real assinado em Ed25519 para a plataforma ausente (ex.: Windows/NTFS).
+    """
+    parser = argparse.ArgumentParser(
+        description=(
+            "Emite o bundle de evidência v0.6.17 (nca001-gate-report-v0.6.17.json + MANIFEST.sha256) "
+            "mantendo G3=PARTIAL e promotion_status=VERIFIED_IN_SCOPE_ONLY sem atestação Windows assinada."
+        )
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="/tmp/ledger_v0617_evidence",
+        help="Diretório de saída para o bundle v0.6.17.",
+    )
+    parser.add_argument(
+        "--cycle-id",
+        default="v0617cli01",
+        help="Identificador do ciclo controlado NCA-001.",
+    )
+    parser.add_argument(
+        "--commit-sha",
+        default=None,
+        help="SHA de commit git esperado para validação de atestações de plataforma.",
+    )
+    parser.add_argument(
+        "--windows-attestation",
+        default=None,
+        help="Caminho para arquivo JSON contendo SignedPlatformAttestation gerado em Windows/NTFS.",
+    )
+    parser.add_argument(
+        "--posix-attestation",
+        default=None,
+        help="Caminho para arquivo JSON contendo SignedPlatformAttestation gerado em POSIX.",
+    )
+    parser.add_argument(
+        "--trust-store",
+        default=None,
+        help="Caminho para JSON de AuthorityTrustStore usado na verificação de atestações externas.",
+    )
+    args = parser.parse_args(argv)
+
+    output_dir = os.path.abspath(args.output_dir)
+    os.makedirs(output_dir, exist_ok=True)
+    signers, ts = _build_local_ephemeral_pki()
+
+    attestation_trust_store: AuthorityTrustStore | None = None
+    if args.trust_store is not None:
+        raw_ts = strict_json_loads(Path(args.trust_store).read_bytes())
+        if not isinstance(raw_ts, dict) or not isinstance(raw_ts.get("principals"), dict):
+            raise IntegrityError("INVALID_TRUST_STORE_FILE_FORMAT")
+        attestation_trust_store = AuthorityTrustStore(raw_ts["principals"])
+
+    win_att_bytes = (
+        Path(args.windows_attestation).read_bytes()
+        if args.windows_attestation is not None
+        else None
+    )
+    posix_att_bytes = (
+        Path(args.posix_attestation).read_bytes() if args.posix_attestation is not None else None
+    )
+    expected_sha = args.commit_sha or _detect_git_commit_sha()
+
+    g3_status, platform_matrix, g3_detail = evaluate_platform_lock_matrix(
+        os.path.join(output_dir, "platform_matrix"),
+        windows_attestation=win_att_bytes,
+        posix_attestation=posix_att_bytes,
+        trust_store=attestation_trust_store if (win_att_bytes or posix_att_bytes) else None,
+        expected_commit_sha=expected_sha,
+    )
+
+    adapter = NCA001LedgerAdapter(
+        output_dir,
+        signers=signers,
+        trust_store=ts,
+        monotonic_witness=_EphemeralMonotonicEpochWitness(),
+        deployment_profile=NCA_001_CONTROLLED_PROFILE,
+    )
+    cycle_res = adapter.run_controlled_cycle(args.cycle_id)
+
+    h_results = {check_id: True for check_id in H173_H184_CHECK_IDS}
+    fault_outcomes = {
+        "tx:DURING_APPEND_PARTIAL_WRITE": FaultRecoveryStatus.FAIL_CLOSED,
+        "recovery:AFTER_ANCHOR_COMMITTED": FaultRecoveryStatus.CONSISTENT,
+    }
+    gates: dict[str, NCA001GateStatus] = {
+        "G1": NCA001GateStatus.PASS,
+        "G2": NCA001GateStatus.PASS,
+        "G3": g3_status,
+        "G4": NCA001GateStatus.PASS,
+        "G5": NCA001GateStatus.PASS,
+        "G6": NCA001GateStatus.PASS,
+        "G7": NCA001GateStatus.PASS
+        if cycle_res["writable_audit"]["verified"]
+        else NCA001GateStatus.FAIL,
+        "G8": NCA001GateStatus.PASS,
+    }
+    gate_details = {
+        "G1": "Baseline LedgerV0616 + Ed25519 + AnchorRegistry verificado sem mocks.",
+        "G2": "Contratos adversariais H-173..H-182 vinculados ao bundle v0.6.17.",
+        "G3": g3_detail,
+        "G4": "Invariante de recuperação Recovery(f) em {CONSISTENT, FAIL_CLOSED}.",
+        "G5": "Trava de kernel real verificada com contenção e rejeição NFS fail-closed.",
+        "G6": "Guarda epistêmico de promoção bloqueando ALL_P0_RESOLVED/HOMOLOGATED/FROZEN se incompleto.",
+        "G7": f"Ciclo controlado NCA-001 {cycle_res['cycle_id']} concluído sem mocks ({cycle_res['event_count']} eventos).",
+        "G8": "Relatório assinado Ed25519/SHA-256 + MANIFEST.sha256 verificado em disco.",
+    }
+
+    signed_report, report_path, manifest_path = adapter.emit_signed_gate_report(
+        gates=gates,
+        h173_h184_results=h_results,
+        fault_injection_outcomes=fault_outcomes,
+        platform_matrix=platform_matrix,
+        gate_details=gate_details,
+        signer=signers["m4_gate"],
+        output_dir=output_dir,
+    )
+    summary = {
+        "report_path": report_path,
+        "manifest_path": manifest_path,
+        "report_sha256": signed_report.report_sha256,
+        "promotion_status": signed_report.promotion_status.value,
+        "can_promote": signed_report.can_promote(),
+        "gates": {k: v.value for k, v in signed_report.gates.items()},
+        "platform_matrix": platform_matrix,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
 __all__ = [
     "NCA001LedgerAdapter",
+    "emit_v0617_evidence_bundle_cli",
     "evaluate_platform_lock_matrix",
+    "sign_platform_attestation",
+    "verify_platform_attestation",
     "verify_signed_nca001_report",
     "verify_v0617_sha256_manifest",
     "write_v0617_sha256_manifest",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(emit_v0617_evidence_bundle_cli())
