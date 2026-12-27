@@ -245,6 +245,36 @@ function normalizeProfileSearchText(value: string): string {
     .trim();
 }
 
+export const MAX_PROFILES_SEARCH_QUERY_LENGTH = 120;
+
+function normalizeProfilesSearchParam(value: string | null | undefined): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, MAX_PROFILES_SEARCH_QUERY_LENGTH).trim();
+}
+
+export function parseProfilesSearchQuery(
+  searchParams: Pick<URLSearchParams, 'get'>,
+): string {
+  return normalizeProfilesSearchParam(searchParams.get('q'));
+}
+
+export function buildProfilesSearchHref(
+  pathname: string,
+  currentSearchParams: URLSearchParams,
+  nextQuery: string,
+): string {
+  const basePath = typeof pathname === 'string' && pathname.trim() ? pathname.trim() : '/perfis';
+  const params = new URLSearchParams(currentSearchParams.toString());
+  const normalized = normalizeProfilesSearchParam(nextQuery);
+  if (normalized) {
+    params.set('q', normalized);
+  } else {
+    params.delete('q');
+  }
+  const serialized = params.toString();
+  return serialized ? `${basePath}?${serialized}` : basePath;
+}
+
 export function filterEnterpriseProfiles<T extends SearchableEnterpriseProfile>(
   profiles: readonly T[],
   query: string,
@@ -381,6 +411,78 @@ export function resolveEvidenceDialogViewState({
     return 'error';
   }
   return 'ready';
+}
+
+function normalizeEvidenceJsonValue(value: unknown, ancestors: WeakSet<object>): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (ancestors.has(value)) {
+    throw new TypeError('Circular reference in evidence payload');
+  }
+  ancestors.add(value);
+  try {
+    if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+      return normalizeEvidenceJsonValue(
+        (value as { toJSON: () => unknown }).toJSON(),
+        ancestors,
+      );
+    }
+    if (Array.isArray(value)) {
+      return value.map(item => normalizeEvidenceJsonValue(item, ancestors));
+    }
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      sorted[key] = normalizeEvidenceJsonValue(record[key], ancestors);
+    }
+    return sorted;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+export function formatEvidenceJson(data: unknown): string | null {
+  if (data === null || data === undefined) {
+    return null;
+  }
+  try {
+    const normalized = normalizeEvidenceJsonValue(data, new WeakSet<object>());
+    const serialized = JSON.stringify(normalized, null, 2);
+    return typeof serialized === 'string' ? serialized : null;
+  } catch {
+    return null;
+  }
+}
+
+export const ENTERPRISE_DASHBOARD_ERROR_FALLBACK =
+  'Não foi possível carregar o painel corporativo.';
+
+export type EnterpriseDashboardViewState = 'loading' | 'error' | 'empty' | 'ready';
+
+export type EnterpriseDashboardQueryState = {
+  isPending: boolean;
+  isError: boolean;
+  isFetching?: boolean;
+  data?: { documents?: readonly unknown[] | null } | null;
+};
+
+export function resolveEnterpriseDashboardViewState({
+  isPending,
+  isError,
+  data,
+}: EnterpriseDashboardQueryState): EnterpriseDashboardViewState {
+  if (isPending && !data) {
+    return 'loading';
+  }
+  if (isError && !data) {
+    return 'error';
+  }
+  if (!data) {
+    return 'loading';
+  }
+  const documents = Array.isArray(data.documents) ? data.documents : [];
+  return documents.length === 0 ? 'empty' : 'ready';
 }
 
 export const MAX_ICP_PEM_BYTES = 65536;

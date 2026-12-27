@@ -1157,24 +1157,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         Ok(bundle)
     }
 
-    /// Avalia e efetiva um [`OpticalCandidateAct`] passando pelo `ActionGate` (`ContainmentGate`),
-    /// `SafetyPlane`, `Ring 6` e [`PhotonicFinalitySink`], emitindo `ExecutionHandle` `SINGLE_USE`
-    /// e [`FinalityReceipt`].
-    ///
-    /// Restrito exclusivamente a `#[cfg(any(test, feature = "test-utils"))]` para impedir
-    /// o contorno do caminho canônico com evidência gNMI/V1/H5
-    /// ([`Self::authorize_photonic_act_with_evidence`]) em builds de produção.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn authorize_photonic_act(
-        &self,
-        act: &OpticalCandidateAct,
-        envelope: &PhotonicPolicyEnvelope,
-        telemetry: Option<&OpticalTelemetry>,
-    ) -> Result<PhotonicExecutionOutcome, PhotonicFinalityError> {
-        self.authorize_photonic_act_inner(act, envelope, telemetry, None)
-            .await
-    }
-
     /// Valida de forma fail-closed a política fotônica assinada (`SignedPolicyBundle::verify_at`),
     /// completude do descritor, estado de revogação (`revocation_state`/`revoked_device_ids`),
     /// época de política, janela de frescor `freshness_ns` (com teto canônico

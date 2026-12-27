@@ -45,6 +45,7 @@ import {
   hasGovVerifyStateContent,
   isGovEvidenceAction,
   isGovSaveShortcut,
+  isGovTechNotFoundError,
   parseGovTechQueryState,
   parseGovTechTab,
   readGovCaseDraft,
@@ -52,9 +53,11 @@ import {
   readGovSourceDigest,
   readGovVerifyBundle,
   resolveCaseByCursor,
+  resolveGovTechSelectedCaseState,
   triggerGovBlobDownload,
   writeGovCaseDraft,
 } from '../lib/govtech-tabs.ts';
+import { ApiError, formatUiError, isApiNotFoundError } from '../../arkhe-intra/lib/client.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -2092,17 +2095,37 @@ test('test_govtech_paginated_case_deeplink_and_inspect_receipt_contract', () => 
   assert.doesNotMatch(
     appSrc,
     /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\)\s*return;\s*\n\s*setMissingCaseNotice/,
-    'GovtechApp não deve disparar missingCaseNotice imediatamente quando !c sem verificar selectedCaseQuery.isError',
+    'GovtechApp não deve disparar missingCaseNotice imediatamente quando !c sem resolver selectedCaseState',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /selectedCaseQuery\.isError\)\s*return;\s*\n\s*setMissingCaseNotice/,
+    'GovtechApp não deve tratar selectedCaseQuery.isError genérico como missingCaseNotice (404)',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /if\s*\(\s*!data\s*\|\|\s*tab\s*!==\s*'cases'\s*\|\|\s*!selected\s*\|\|\s*c\s*\|\|\s*!selectedCaseQuery\.isError\s*\)\s*return;/,
+    'GovtechApp não deve tratar selectedCaseQuery.isError genérico (5xx/401/403/rede) como 404 Not Found',
   );
   assert.match(
     appSrc,
-    /selectedCaseQuery\.isError[\s\S]*?setMissingCaseNotice\([\s\S]*?router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/,
-    'GovtechApp deve anunciar missingCaseNotice e redirecionar somente quando selectedCaseQuery.isError for verdadeiro',
+    /selectedCaseState\.kind\s*!==\s*'not_found'[\s\S]*?setMissingCaseNotice\([\s\S]*?router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/,
+    'GovtechApp deve anunciar missingCaseNotice e redirecionar somente quando selectedCaseState.kind === "not_found" (HTTP 404)',
   );
   assert.match(
     appSrc,
-    /selectedCaseQuery\.isPending[\s\S]*?role="status"[\s\S]*?Carregando processo…/,
-    'GovtechApp deve exibir estado explícito role="status" ("Carregando processo…") enquanto selectedCaseQuery.isPending',
+    /selectedCaseState\.kind\s*===\s*'loading'[\s\S]*?role="status"[\s\S]*?Carregando processo…/,
+    'GovtechApp deve exibir estado explícito role="status" ("Carregando processo…") enquanto selectedCaseState.kind === "loading"',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseState\.kind\s*===\s*'error'\s*&&\s*<section[^>]*role="alert"[^>]*>[\s\S]*?formatUiError\(selectedCaseQuery\.error,\s*'Não foi possível carregar o processo\.'\)[\s\S]*?disabled=\{selectedCaseQuery\.isFetching\}[\s\S]*?onClick=\{\(\)\s*=>\s*void\s+selectedCaseQuery\.refetch\(\)\}[\s\S]*?Tentar novamente[\s\S]*?onClick=\{closeCase\}[\s\S]*?Todos os processos/,
+    'GovtechApp deve renderizar painel role="alert" com formatUiError, botão "Tentar novamente" (refetch) e "Todos os processos" (closeCase) para erros não-404 sem apagar a URL',
+  );
+  assert.match(
+    appSrc,
+    /selectedCaseState\.kind\s*!==\s*'loading'\s*&&\s*selectedCaseState\.kind\s*!==\s*'error'/,
+    'GovtechApp não deve renderizar a lista de processos simultaneamente ao painel de erro operacional não-404',
   );
 
   // 2. GovtechApp expõe inspectReceipt(caseId: string) com cache, fallback GET govtech/cases/:id, trava busy/resolvingCaseId e setError/setExecutionInspectError
@@ -2292,4 +2315,231 @@ test('test_govtech_cursor_fallback_resolves_missing_case_and_blocks_silent_inspe
   });
   assert.equal(stuckHit.status, 'page_limit_reached');
   assert.equal(stuckCalls, 1);
+});
+
+test('test_govtech_deeplink_distinguishes_404_from_operational_error_with_retry', () => {
+  // 1. Comportamento puro de isGovTechNotFoundError
+  assert.equal(isGovTechNotFoundError(new ApiError(404, 'Processo não encontrado.')), true);
+  assert.equal(isGovTechNotFoundError({ status: 404 }), true);
+  assert.equal(isGovTechNotFoundError(new ApiError(500, 'Erro interno do servidor.')), false);
+  assert.equal(isGovTechNotFoundError(new ApiError(401, 'Sessão expirada.')), false);
+  assert.equal(isGovTechNotFoundError(new ApiError(403, 'Acesso negado.')), false);
+  assert.equal(isGovTechNotFoundError(new TypeError('Failed to fetch')), false);
+  assert.equal(isGovTechNotFoundError({ status: '404' }), false);
+  assert.equal(isGovTechNotFoundError(null), false);
+  assert.equal(isGovTechNotFoundError(undefined), false);
+
+  // 2. Máquina de estados pura resolveGovTechSelectedCaseState
+  const sampleCase = { id: 'case-123', title: 'Processo 123' };
+
+  // idle: sem dados, fora da aba cases ou sem selected
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: false,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: true,
+      isError: false,
+      formatError: formatUiError,
+    }),
+    { kind: 'idle' },
+  );
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'overview',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: false,
+      isError: true,
+      error: new ApiError(404, 'Processo não encontrado.'),
+      formatError: formatUiError,
+    }),
+    { kind: 'idle' },
+  );
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: null,
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: false,
+      isError: false,
+      formatError: formatUiError,
+    }),
+    { kind: 'idle' },
+  );
+
+  // found: cache local ou resposta remota
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: sampleCase,
+      fetchedCase: null,
+      isPending: false,
+      isError: false,
+      formatError: formatUiError,
+    }),
+    { kind: 'found', item: sampleCase },
+  );
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: sampleCase,
+      isPending: false,
+      isError: false,
+      formatError: formatUiError,
+    }),
+    { kind: 'found', item: sampleCase },
+  );
+
+  // loading: busca pendente sem erro
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: true,
+      isError: false,
+      formatError: formatUiError,
+    }),
+    { kind: 'loading' },
+  );
+
+  // not_found: estritamente ApiError(404)
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-404',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: false,
+      isError: true,
+      error: new ApiError(404, 'Processo não encontrado.'),
+      formatError: formatUiError,
+    }),
+    { kind: 'not_found' },
+  );
+
+  // error operacional: 500, 503, 401, 403, erro de rede (TypeError) -> nunca not_found
+  const operationalErrors = [
+    new ApiError(500, 'Erro interno do servidor (HTTP 500).'),
+    new ApiError(503, 'Serviço temporariamente indisponível (HTTP 503).'),
+    new ApiError(401, 'Sessão expirada ou não autenticada.'),
+    new ApiError(403, 'Você não tem permissão para executar esta operação.'),
+    new TypeError('Failed to fetch'),
+  ];
+  for (const err of operationalErrors) {
+    const state = resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: false,
+      isError: true,
+      error: err,
+      formatError: formatUiError,
+    });
+    assert.equal(state.kind, 'error', `Erro ${err.message} deve produzir kind === "error" e nunca "not_found"`);
+    assert.equal(state.message, err.message);
+  }
+
+  // fallback de mensagem quando erro não possui texto legível
+  assert.deepEqual(
+    resolveGovTechSelectedCaseState({
+      hasData: true,
+      tab: 'cases',
+      selected: 'case-123',
+      cachedCase: null,
+      fetchedCase: null,
+      isPending: false,
+      isError: true,
+      error: {},
+      formatError: formatUiError,
+    }),
+    { kind: 'error', message: 'Não foi possível carregar o processo.' },
+  );
+
+  // 3. Contrato de consumidor em govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  assert.match(
+    appSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*'@intra\/lib\/client'/,
+    'govtech-app.tsx deve importar formatUiError de @intra/lib/client',
+  );
+  assert.match(
+    appSrc,
+    /import\s*\{[^}]*\bresolveGovTechSelectedCaseState\b[^}]*\}\s*from\s*'@\/lib\/govtech-tabs'/,
+    'govtech-app.tsx deve importar resolveGovTechSelectedCaseState de @/lib/govtech-tabs',
+  );
+  assert.match(
+    appSrc,
+    /const\s+selectedCaseState\s*=\s*resolveGovTechSelectedCaseState\(\{[\s\S]*?error:\s*selectedCaseQuery\.error[\s\S]*?formatError:\s*formatUiError[\s\S]*?\}\)/,
+    'govtech-app.tsx deve derivar selectedCaseState via resolveGovTechSelectedCaseState com selectedCaseQuery.error e formatUiError',
+  );
+
+  // useEffect dispara missingCaseNotice + router.replace exclusivamente em not_found
+  const effectMatch = appSrc.match(/useEffect\(\(\)\s*=>\s*\{\s*if\s*\([^)]*selectedCaseState\.kind\s*!==\s*'not_found'[\s\S]*?\},\s*\[[^\]]*\]\);/);
+  assert.ok(effectMatch, 'useEffect de deep-link deve filtrar exclusivamente por selectedCaseState.kind !== "not_found"');
+  assert.match(effectMatch[0], /setMissingCaseNotice\(/, 'useEffect de not_found deve anunciar missingCaseNotice');
+  assert.match(effectMatch[0], /router\.replace\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/, 'useEffect de not_found deve substituir URL via router.replace');
+
+  // Lista não renderiza durante loading ou error
+  assert.match(
+    appSrc,
+    /selectedCaseState\.kind\s*!==\s*'loading'\s*&&\s*selectedCaseState\.kind\s*!==\s*'error'/,
+    'Aba cases não deve renderizar a lista enquanto selectedCaseState.kind for loading ou error',
+  );
+
+  // Ramo de erro operacional preserva deep-link, anuncia role="alert" e expõe Tentar novamente + Todos os processos
+  const errorBranchMatch = appSrc.match(/selectedCaseState\.kind\s*===\s*'error'\s*&&\s*<section[\s\S]*?<\/section>/);
+  assert.ok(errorBranchMatch, 'govtech-app.tsx deve renderizar painel explícito quando selectedCaseState.kind === "error"');
+  const errorBranchSrc = errorBranchMatch[0];
+  assert.match(errorBranchSrc, /role="alert"/, 'Painel de erro operacional deve declarar role="alert"');
+  assert.match(errorBranchSrc, /aria-live="assertive"/, 'Painel de erro operacional deve declarar aria-live="assertive"');
+  assert.match(errorBranchSrc, /aria-atomic="true"/, 'Painel de erro operacional deve declarar aria-atomic="true"');
+  assert.match(
+    errorBranchSrc,
+    /formatUiError\(selectedCaseQuery\.error,\s*'Não foi possível carregar o processo\.'\)/,
+    'Painel de erro operacional deve formatar erro com formatUiError(selectedCaseQuery.error, ...)',
+  );
+  assert.match(
+    errorBranchSrc,
+    /<button[^>]*type="button"[^>]*disabled=\{selectedCaseQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+selectedCaseQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'Painel de erro operacional deve expor botão "Tentar novamente" com disabled={selectedCaseQuery.isFetching} e onClick={() => void selectedCaseQuery.refetch()}',
+  );
+  assert.match(
+    errorBranchSrc,
+    /<button[^>]*type="button"[^>]*onClick=\{closeCase\}[^>]*>[\s\S]*?Todos os processos<\/button>/,
+    'Painel de erro operacional deve expor ação secundária "Todos os processos" conectada a closeCase',
+  );
+});
+
+test('test_is_api_not_found_error_distinguishes_404_from_operational_and_network_errors', () => {
+  assert.equal(isApiNotFoundError(new ApiError(404, 'Processo não encontrado.')), true);
+  assert.equal(isApiNotFoundError(new ApiError(500, 'Erro interno do servidor.')), false);
+  assert.equal(isApiNotFoundError(new ApiError(502, 'Bad Gateway')), false);
+  assert.equal(isApiNotFoundError(new ApiError(503, 'Serviço indisponível')), false);
+  assert.equal(isApiNotFoundError(new ApiError(401, 'Não autenticado')), false);
+  assert.equal(isApiNotFoundError(new ApiError(403, 'Sem permissão')), false);
+  assert.equal(isApiNotFoundError(new TypeError('Failed to fetch')), false);
+  assert.equal(isApiNotFoundError(new Error('Network timeout')), false);
+  assert.equal(isApiNotFoundError({ status: 404, message: 'fake' }), false);
+  assert.equal(isApiNotFoundError(null), false);
+  assert.equal(isApiNotFoundError(undefined), false);
+  assert.equal(isApiNotFoundError('404'), false);
 });

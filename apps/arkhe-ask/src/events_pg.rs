@@ -18,16 +18,229 @@ use arkhe_core::{
 };
 use arkhe_wormgraph::{anchor::SignedCheckpoint, regenerate::advance_peaks, WormGraph};
 use async_trait::async_trait;
-use rskafka::client::partition::OffsetAt;
+use futures_util::stream::{self, StreamExt};
+use rskafka::client::partition::{OffsetAt, PartitionClient};
 use sqlx::{PgConnection, PgPool};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    ops::Range,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tracing::Instrument;
 
 const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
+
+/// Concorrência limitada padrão para preparação de candidatos de lote (`prepare_batch_candidate`).
+pub const DEFAULT_BATCH_PREPARE_CONCURRENCY: usize = 4;
+
+/// Teto máximo permitido de concorrência em voo na preparação de candidatos de lote.
+pub const MAX_BATCH_PREPARE_CONCURRENCY: usize = 64;
+
+/// Configuração validada (fail-closed) de concorrência limitada para preparação de candidatos em lote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchPrepareConcurrency(usize);
+
+impl Default for BatchPrepareConcurrency {
+    fn default() -> Self {
+        Self(DEFAULT_BATCH_PREPARE_CONCURRENCY)
+    }
+}
+
+impl BatchPrepareConcurrency {
+    /// Constrói uma configuração validada exigindo `1..=MAX_BATCH_PREPARE_CONCURRENCY`.
+    pub fn new(max_in_flight: usize) -> Result<Self, String> {
+        if max_in_flight == 0 {
+            return Err("FAIL_CLOSED: BatchPrepareConcurrency deve ser >= 1".into());
+        }
+        if max_in_flight > MAX_BATCH_PREPARE_CONCURRENCY {
+            return Err(format!(
+                "FAIL_CLOSED: BatchPrepareConcurrency ({max_in_flight}) excede o teto máximo ({MAX_BATCH_PREPARE_CONCURRENCY})"
+            ));
+        }
+        Ok(Self(max_in_flight))
+    }
+
+    /// Concorrência estritamente sequencial (`1`).
+    pub const fn sequential() -> Self {
+        Self(1)
+    }
+
+    /// Retorna o limite máximo de tarefas em voo (`K`).
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// Resultado preparado de um item de lote associado ao índice de offset original.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedPreparedCandidate<T> {
+    pub offset_index: usize,
+    pub offset: i64,
+    pub outcome: T,
+}
+
+/// Executa a preparação de candidatos de lote com concorrência limitada
+/// (`futures_util::stream::iter(...).buffered(K)`) e preservação determinística
+/// da ordem por `offset_index`.
+pub async fn prepare_candidates_ordered<Item, Out, Fut, F>(
+    items: Vec<(usize, i64, Item)>,
+    concurrency: BatchPrepareConcurrency,
+    mut prepare: F,
+) -> Result<Vec<IndexedPreparedCandidate<Out>>, String>
+where
+    F: FnMut(Item) -> Fut,
+    Fut: std::future::Future<Output = Out>,
+{
+    let expected_len = items.len();
+    let results: Vec<IndexedPreparedCandidate<Out>> =
+        stream::iter(items.into_iter().map(|(offset_index, offset, item)| {
+            let fut = prepare(item);
+            async move {
+                let outcome = fut.await;
+                IndexedPreparedCandidate {
+                    offset_index,
+                    offset,
+                    outcome,
+                }
+            }
+        }))
+        .buffered(concurrency.get())
+        .collect()
+        .await;
+    verify_deterministic_offset_order(&results, expected_len)?;
+    Ok(results)
+}
+
+/// Resultado pré-buscado de uma partição Kafka pronto para processamento determinístico.
+#[derive(Debug)]
+pub struct PrefetchedPartition {
+    pub partition_id: i32,
+    pub current_offset: i64,
+    pub earliest_offset: i64,
+    pub records: Vec<rskafka::record::RecordAndOffset>,
+    pub high_watermark: i64,
+}
+
+/// Contrato testável para leitura de `OffsetAt::Earliest` e busca de lote em uma partição Kafka.
+#[async_trait]
+pub trait PartitionFetchClient: Send + Sync {
+    /// Consulta o menor offset retido (`OffsetAt::Earliest`) na partição.
+    async fn earliest_offset(&self) -> Result<i64, String>;
+
+    /// Busca registros a partir de `offset`, retornando `(records, high_watermark)`.
+    async fn fetch_records(
+        &self,
+        offset: i64,
+        bytes: Range<i32>,
+        max_wait_ms: i32,
+    ) -> Result<(Vec<rskafka::record::RecordAndOffset>, i64), String>;
+}
+
+#[async_trait]
+impl PartitionFetchClient for PartitionClient {
+    async fn earliest_offset(&self) -> Result<i64, String> {
+        self.get_offset(OffsetAt::Earliest)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn fetch_records(
+        &self,
+        offset: i64,
+        bytes: Range<i32>,
+        max_wait_ms: i32,
+    ) -> Result<(Vec<rskafka::record::RecordAndOffset>, i64), String> {
+        self.fetch_records(offset, bytes, max_wait_ms)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Pré-busca em paralelo (`JoinSet` + `Semaphore`) `OffsetAt::Earliest` e lotes de registros
+/// para todas as partições, falhando fechado em caso de retention gap (`current_offset < earliest`)
+/// e retornando `Vec<PrefetchedPartition>` ordenado deterministicamente por `partition_id`.
+pub async fn prefetch_partition_batches<P>(
+    partitions: &BTreeMap<i32, Arc<P>>,
+    cursors: &HashMap<i32, i64>,
+    rpc_timeout: Duration,
+    max_concurrency: usize,
+) -> Result<Vec<PrefetchedPartition>, String>
+where
+    P: PartitionFetchClient + 'static,
+{
+    if partitions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (&partition_id, partition_client) in partitions {
+        let current_offset = cursors.get(&partition_id).copied().unwrap_or(0);
+        let client = Arc::clone(partition_client);
+        let sem = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|_| "Kafka prefetch semaphore closed".to_string())?;
+            let earliest_offset = tokio::time::timeout(rpc_timeout, client.earliest_offset())
+                .await
+                .map_err(|_| "Kafka earliest offset timed out".to_string())??;
+            if current_offset < earliest_offset {
+                tracing::error!(
+                    partition = partition_id,
+                    cursor_offset = current_offset,
+                    earliest_offset = earliest_offset,
+                    "Kafka retention gap detected; halting consumption until manual replay"
+                );
+                return Err("Kafka retention gap; manual replay required".into());
+            }
+            let (records, high_watermark) = tokio::time::timeout(
+                rpc_timeout,
+                client.fetch_records(current_offset, 1..1_048_576, 100),
+            )
+            .await
+            .map_err(|_| "Kafka fetch timed out".to_string())??;
+            Ok::<PrefetchedPartition, String>(PrefetchedPartition {
+                partition_id,
+                current_offset,
+                earliest_offset,
+                records,
+                high_watermark,
+            })
+        });
+    }
+
+    let mut prefetched = Vec::with_capacity(partitions.len());
+    while let Some(joined) = join_set.join_next().await {
+        let item = joined.map_err(|e| format!("Kafka prefetch task failed: {e}"))??;
+        prefetched.push(item);
+    }
+    prefetched.sort_unstable_by_key(|item| item.partition_id);
+    Ok(prefetched)
+}
+
+fn verify_deterministic_offset_order<T>(
+    results: &[IndexedPreparedCandidate<T>],
+    expected_len: usize,
+) -> Result<(), String> {
+    if results.len() != expected_len {
+        return Err(format!(
+            "FAIL_CLOSED: quantidade de candidatos preparados ({}) diverge do lote ({expected_len})",
+            results.len()
+        ));
+    }
+    for (expected_idx, item) in results.iter().enumerate() {
+        if item.offset_index != expected_idx {
+            return Err(format!(
+                "FAIL_CLOSED: violação de ordem determinística de offsets: esperado índice {expected_idx}, obtido {}",
+                item.offset_index
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Consulta SQL em lote para inserir âncoras de custódia em uma única instrução `INSERT ... SELECT FROM UNNEST`.
 pub const INSERT_CUSTODY_ANCHORS_BATCH_SQL: &str = "INSERT INTO ask_proof_anchors( \
@@ -180,6 +393,7 @@ pub struct PgProofJournal {
     rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
     external_timeout: Duration,
     max_batch_size: usize,
+    batch_prepare_concurrency: BatchPrepareConcurrency,
     frontier: Arc<tokio::sync::RwLock<AnchorFrontier>>,
 }
 impl PgProofJournal {
@@ -349,6 +563,7 @@ impl PgProofJournal {
             rekor: None,
             external_timeout: external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS"),
             max_batch_size: DEFAULT_OUTBOX_MAX_BATCH_SIZE,
+            batch_prepare_concurrency: BatchPrepareConcurrency::default(),
             frontier: Arc::new(tokio::sync::RwLock::new(frontier)),
         })
     }
@@ -383,6 +598,17 @@ impl PgProofJournal {
         self.max_batch_size
     }
 
+    /// Configura a concorrência limitada para preparação de candidatos em lote.
+    pub fn with_batch_prepare_concurrency(mut self, concurrency: BatchPrepareConcurrency) -> Self {
+        self.batch_prepare_concurrency = concurrency;
+        self
+    }
+
+    /// Retorna a concorrência limitada configurada para preparação de candidatos em lote.
+    pub fn batch_prepare_concurrency(&self) -> BatchPrepareConcurrency {
+        self.batch_prepare_concurrency
+    }
+
     /// Create a sibling journal view sharing the rehydrated graph, custody config,
     /// cached MMR peak frontier, and Rekor submitter, but backed by an isolated
     /// PostgreSQL connection pool.
@@ -394,6 +620,7 @@ impl PgProofJournal {
             rekor: self.rekor.clone(),
             external_timeout: self.external_timeout,
             max_batch_size: self.max_batch_size,
+            batch_prepare_concurrency: self.batch_prepare_concurrency,
             frontier: Arc::clone(&self.frontier),
         }
     }
@@ -1291,7 +1518,6 @@ impl PgProofJournal {
         topic: &str,
         partition: i32,
         pending_batch: &mut Vec<PendingBatchEntry>,
-        seen_in_batch: &mut HashMap<String, serde_json::Value>,
         current_offset: &mut i64,
         processed: &mut usize,
     ) -> Result<bool, ConsumeRecordError> {
@@ -1313,7 +1539,6 @@ impl PgProofJournal {
             )
             .await?;
         pending_batch.clear();
-        seen_in_batch.clear();
         match committed {
             Some(envelopes) => {
                 for envelope in envelopes {
@@ -1383,40 +1608,29 @@ impl PgProofJournal {
         let mut total_lag = 0u64;
         let mut quarantined_any = false;
 
-        for (&partition_id, partition_client) in &bus.partitions {
-            // Step 1: Short query to initialize and read durable cursor (no FOR UPDATE across I/O).
-            let mut current_offset: i64 = {
-                let mut tx = self.pool.begin_system().await?;
-                sqlx::query(
-                    "INSERT INTO ask_kafka_cursors(topic, partition, next_offset) \
-                     VALUES($1, $2, 0) ON CONFLICT DO NOTHING",
-                )
-                .bind(&bus.topic)
-                .bind(partition_id)
-                .execute(tx.conn())
-                .await
-                .map_err(|e| e.to_string())?;
-                let (offset,): (i64,) = sqlx::query_as(
-                    "SELECT next_offset FROM ask_kafka_cursors \
-                     WHERE topic = $1 AND partition = $2",
-                )
-                .bind(&bus.topic)
-                .bind(partition_id)
-                .fetch_one(tx.conn())
-                .await
-                .map_err(|e| e.to_string())?;
-                tx.commit().await?;
-                offset
-            };
+        // Step 1: Consolidate cursor initialization and reads for all partitions into 1 UNNEST
+        // transaction with fail-closed validation (no FOR UPDATE across Kafka I/O).
+        let partition_ids: Vec<i32> = bus.partitions.keys().copied().collect();
+        let cursors = self
+            .ensure_and_fetch_topic_cursors(&bus.topic, &partition_ids)
+            .await?;
 
-            // Step 2: Kafka broker RPCs completely outside any database transaction.
-            let earliest = tokio::time::timeout(
-                Duration::from_secs(10),
-                partition_client.get_offset(OffsetAt::Earliest),
-            )
-            .await
-            .map_err(|_| "Kafka earliest offset timed out".to_string())?
-            .map_err(|e| e.to_string())?;
+        // Step 2: Parallel Kafka broker prefetch (`OffsetAt::Earliest` + `fetch_records`)
+        // completely outside any database transaction, bounded by `Semaphore` and returned
+        // in deterministic `partition_id` order.
+        let prefetched_partitions = prefetch_partition_batches(
+            &bus.partitions,
+            &cursors,
+            DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT,
+            DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+        )
+        .await?;
+
+        // Step 3: Deterministic per-partition processing, candidate preparation, DLQ, and cursor commit.
+        for prefetched in prefetched_partitions {
+            let partition_id = prefetched.partition_id;
+            let mut current_offset = prefetched.current_offset;
+            let earliest = prefetched.earliest_offset;
             if current_offset < earliest {
                 tracing::error!(
                     topic = %bus.topic,
@@ -1427,27 +1641,26 @@ impl PgProofJournal {
                 );
                 return Err("Kafka retention gap; manual replay required".into());
             }
-            let (records, high_watermark) = tokio::time::timeout(
-                Duration::from_secs(10),
-                partition_client.fetch_records(current_offset, 1..1_048_576, 100),
-            )
-            .await
-            .map_err(|_| "Kafka fetch timed out".to_string())?
-            .map_err(|e| e.to_string())?;
+            let records = prefetched.records;
+            let high_watermark = prefetched.high_watermark;
 
             let mut pending_batch: Vec<PendingBatchEntry> =
                 Vec::with_capacity(records.len().min(batch_cap));
             let mut seen_in_batch: HashMap<String, serde_json::Value> = HashMap::new();
             let mut cursor_contested = false;
 
-            for record in records.iter().take(batch_cap) {
-                let next_offset = record
-                    .offset
-                    .checked_add(1)
-                    .ok_or("Kafka offset overflow")?;
+            let batch_records: Vec<(usize, i64, &rskafka::record::RecordAndOffset)> = records
+                .iter()
+                .take(batch_cap)
+                .enumerate()
+                .map(|(offset_index, record)| (offset_index, record.offset, record))
+                .collect();
 
-                let candidate_res: Result<BatchCandidate, ConsumeRecordError> =
-                    match parse_kafka_record(record) {
+            let prepared_candidates = prepare_candidates_ordered(
+                batch_records,
+                self.batch_prepare_concurrency,
+                |record| async move {
+                    let prepared_res = match parse_kafka_record(record) {
                         Ok(event) => {
                             let context: HashMap<String, String> = record
                                 .record
@@ -1469,46 +1682,54 @@ impl PgProofJournal {
                             crate::telemetry::restore_parent(&consumer, &context);
                             let anchor =
                                 tracing::info_span!(parent: &consumer, "arkhe.ask.proof.anchor");
-                            let candidate =
-                                self.prepare_batch_candidate(event).instrument(anchor).await;
-                            match candidate {
-                                Ok(BatchCandidate::New {
-                                    event,
-                                    payload_json,
-                                }) => {
-                                    if let Some(prev_payload) = seen_in_batch.get(&event.event_id) {
-                                        if prev_payload != &payload_json {
-                                            Err(ConsumeRecordError::Permanent {
-                                                reason: PoisonPillReason::AnchorCollision,
-                                                detail: "anchor id collision".into(),
-                                            })
-                                        } else {
-                                            event
-                                                .envelope_with_policy(
-                                                    self.custody.as_ref().map(|c| c.policy_digest),
-                                                )
-                                                .map(|envelope| BatchCandidate::AlreadyAnchored {
-                                                    envelope,
-                                                })
-                                                .map_err(|e| ConsumeRecordError::Permanent {
-                                                    reason: PoisonPillReason::InvalidEvent,
-                                                    detail: e,
-                                                })
-                                        }
-                                    } else {
-                                        seen_in_batch
-                                            .insert(event.event_id.clone(), payload_json.clone());
-                                        Ok(BatchCandidate::New {
-                                            event,
-                                            payload_json,
-                                        })
-                                    }
-                                }
-                                other => other,
-                            }
+                            self.prepare_batch_candidate(event).instrument(anchor).await
                         }
                         Err(err) => Err(err),
                     };
+                    (record, prepared_res)
+                },
+            )
+            .await?;
+
+            for prepared in prepared_candidates {
+                let (record, prepared_res) = prepared.outcome;
+                let next_offset = record
+                    .offset
+                    .checked_add(1)
+                    .ok_or("Kafka offset overflow")?;
+
+                let candidate_res: Result<BatchCandidate, ConsumeRecordError> = match prepared_res {
+                    Ok(BatchCandidate::New {
+                        event,
+                        payload_json,
+                    }) => {
+                        if let Some(prev_payload) = seen_in_batch.get(&event.event_id) {
+                            if prev_payload != &payload_json {
+                                Err(ConsumeRecordError::Permanent {
+                                    reason: PoisonPillReason::AnchorCollision,
+                                    detail: "anchor id collision".into(),
+                                })
+                            } else {
+                                event
+                                    .envelope_with_policy(
+                                        self.custody.as_ref().map(|c| c.policy_digest),
+                                    )
+                                    .map(|envelope| BatchCandidate::AlreadyAnchored { envelope })
+                                    .map_err(|e| ConsumeRecordError::Permanent {
+                                        reason: PoisonPillReason::InvalidEvent,
+                                        detail: e,
+                                    })
+                            }
+                        } else {
+                            seen_in_batch.insert(event.event_id.clone(), payload_json.clone());
+                            Ok(BatchCandidate::New {
+                                event,
+                                payload_json,
+                            })
+                        }
+                    }
+                    other => other,
+                };
 
                 match candidate_res {
                     Ok(candidate) => {
@@ -1524,7 +1745,6 @@ impl PgProofJournal {
                                 &bus.topic,
                                 partition_id,
                                 &mut pending_batch,
-                                &mut seen_in_batch,
                                 &mut current_offset,
                                 &mut total_processed,
                             )
@@ -1585,7 +1805,6 @@ impl PgProofJournal {
                         &bus.topic,
                         partition_id,
                         &mut pending_batch,
-                        &mut seen_in_batch,
                         &mut current_offset,
                         &mut total_processed,
                     )
@@ -2074,6 +2293,136 @@ impl PgProofJournal {
             updates,
         )
         .await
+    }
+}
+
+/// Consulta SQL em lote para garantir a existência dos cursores de partições em `ask_kafka_cursors` via `UNNEST`.
+pub const ENSURE_TOPIC_CURSORS_BATCH_SQL: &str =
+    "INSERT INTO ask_kafka_cursors(topic, partition, next_offset) \
+     SELECT $1, p, 0 \
+     FROM UNNEST($2::int4[]) AS p \
+     ON CONFLICT (topic, partition) DO NOTHING";
+
+/// Consulta SQL em lote para ler os cursores duráveis das partições solicitadas em `ask_kafka_cursors`.
+pub const FETCH_TOPIC_CURSORS_BATCH_SQL: &str = "SELECT partition, next_offset \
+     FROM ask_kafka_cursors \
+     WHERE topic = $1 AND partition = ANY($2::int4[])";
+
+/// Contrato de execução SQL para inicialização e leitura em lote de cursores Kafka em `ask_kafka_cursors`.
+#[async_trait]
+pub trait TopicCursorBatchSqlExecutor: Send {
+    async fn execute_ensure_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<(), String>;
+
+    async fn execute_fetch_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<Vec<(i32, i64)>, String>;
+}
+
+struct PgTxTopicCursorBatchExecutor<'a>(&'a mut sqlx::PgConnection);
+
+#[async_trait]
+impl TopicCursorBatchSqlExecutor for PgTxTopicCursorBatchExecutor<'_> {
+    async fn execute_ensure_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<(), String> {
+        sqlx::query(sql)
+            .bind(topic)
+            .bind(partitions)
+            .execute(&mut *self.0)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn execute_fetch_topic_cursors_batch(
+        &mut self,
+        sql: &'static str,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<Vec<(i32, i64)>, String> {
+        sqlx::query_as(sql)
+            .bind(topic)
+            .bind(partitions)
+            .fetch_all(&mut *self.0)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl PgProofJournal {
+    /// Inicializa (se ausentes) e lê em lote os cursores de `partitions` para `topic`
+    /// usando um executor SQL injetável, falhando fechado se alguma partição solicitada
+    /// estiver ausente ou possuir offset negativo.
+    pub async fn ensure_and_fetch_topic_cursors_with_executor(
+        executor: &mut dyn TopicCursorBatchSqlExecutor,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<HashMap<i32, i64>, String> {
+        if partitions.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if let Some(&invalid_partition) = partitions.iter().find(|&&p| p < 0) {
+            return Err(format!(
+                "partição Kafka inválida (negativa) em ask_kafka_cursors para tópico '{topic}': {invalid_partition}"
+            ));
+        }
+
+        executor
+            .execute_ensure_topic_cursors_batch(ENSURE_TOPIC_CURSORS_BATCH_SQL, topic, partitions)
+            .await?;
+        let rows = executor
+            .execute_fetch_topic_cursors_batch(FETCH_TOPIC_CURSORS_BATCH_SQL, topic, partitions)
+            .await?;
+
+        let mut cursors = HashMap::with_capacity(rows.len());
+        for (partition_id, next_offset) in rows {
+            if next_offset < 0 {
+                return Err(format!(
+                    "offset negativo ({next_offset}) em ask_kafka_cursors para tópico '{topic}' partição {partition_id}"
+                ));
+            }
+            cursors.insert(partition_id, next_offset);
+        }
+
+        for &partition_id in partitions {
+            if !cursors.contains_key(&partition_id) {
+                return Err(format!(
+                    "cursor ausente em ask_kafka_cursors para tópico '{topic}' partição {partition_id}"
+                ));
+            }
+        }
+
+        Ok(cursors)
+    }
+
+    /// Garante a existência e lê os cursores duráveis de todas as `partitions` de `topic`
+    /// em uma única transação `ask_kafka_cursors` baseada em `UNNEST`.
+    pub async fn ensure_and_fetch_topic_cursors(
+        &self,
+        topic: &str,
+        partitions: &[i32],
+    ) -> Result<HashMap<i32, i64>, String> {
+        if partitions.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut tx = self.pool.begin_system().await?;
+        let mut executor = PgTxTopicCursorBatchExecutor(tx.conn());
+        let cursors =
+            Self::ensure_and_fetch_topic_cursors_with_executor(&mut executor, topic, partitions)
+                .await?;
+        tx.commit().await?;
+        Ok(cursors)
     }
 }
 

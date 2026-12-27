@@ -1,0 +1,332 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/aaca/stitch-integration-contract.v1.schema.json",
+  "title": "AACA-CCL-STITCH Integration Contract Manifest (v1)",
+  "description": "Contrato fechado em JSON Schema Draft 2020-12 (additionalProperties: false) para manifesto de loop externo (Stitch Loop), write-set permitido, caminhos proibidos congelados e registro de evidência I-03 em rafael-arkhe/arkhe-chain.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "contract_id",
+    "loop_manifest",
+    "allowed_write_set",
+    "forbidden_paths",
+    "epistemic_boundary",
+    "evidence_record_i03"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "arkhe.aaca.stitch-integration-contract.v1"
+    },
+    "contract_id": {
+      "type": "string",
+      "pattern": "^AACA-CCL-STITCH-[A-Z0-9-]+$",
+      "minLength": 17,
+      "maxLength": 128
+    },
+    "loop_manifest": {
+      "$ref": "#/$defs/LoopManifest"
+    },
+    "allowed_write_set": {
+      "description": "Lista explícita de caminhos relativos permitidos para escrita pelo loop, estritamente disjunta das zonas congeladas/proibidas.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/AllowedWritePath"
+      }
+    },
+    "forbidden_paths": {
+      "description": "Lista de caminhos proibidos que deve declarar obrigatoriamente eval/tasks/, eval/verifiers/FROZEN, governance/camada0/ e .github/workflows/.",
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 128,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/RelativeRepoPath"
+      },
+      "allOf": [
+        { "contains": { "const": "eval/tasks/" } },
+        { "contains": { "const": "eval/verifiers/FROZEN" } },
+        { "contains": { "const": "governance/camada0/" } },
+        { "contains": { "const": ".github/workflows/" } }
+      ]
+    },
+    "epistemic_boundary": {
+      "$ref": "#/$defs/EpistemicBoundary"
+    },
+    "evidence_record_i03": {
+      "$ref": "#/$defs/EvidenceRecordI03"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "epistemic_boundary": {
+            "type": "object",
+            "required": ["epistemic_state"],
+            "properties": {
+              "epistemic_state": {
+                "$ref": "#/$defs/PromotedEpistemicState"
+              }
+            }
+          }
+        },
+        "required": ["epistemic_boundary"]
+      },
+      "then": {
+        "required": ["epistemic_boundary", "evidence_record_i03"],
+        "properties": {
+          "epistemic_boundary": {
+            "type": "object",
+            "required": ["independent_oracle"],
+            "properties": {
+              "independent_oracle": {
+                "type": "object",
+                "required": [
+                  "oracle_id",
+                  "independent_from_loop",
+                  "verified",
+                  "attestation_sha256"
+                ],
+                "properties": {
+                  "independent_from_loop": { "const": true },
+                  "verified": { "const": true }
+                }
+              }
+            }
+          },
+          "evidence_record_i03": {
+            "type": "object",
+            "required": ["oracle_type", "oracle_verdict", "blind_evaluation"],
+            "properties": {
+              "oracle_type": {
+                "enum": [
+                  "independent_ci_verifier",
+                  "external_auditor",
+                  "formal_proof_checker"
+                ]
+              },
+              "oracle_verdict": { "const": "PASS" },
+              "blind_evaluation": { "const": true }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "Sha256Hex": {
+      "description": "Digest SHA-256 hexadecimal minúsculo de 64 caracteres, proibindo o digest nulo.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "not": {
+        "const": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "Iso8601UtcDateTime": {
+      "description": "Carimbo temporal RFC 3339 estritamente em UTC (sufixo Z).",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z$"
+    },
+    "NonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "\\S"
+    },
+    "RelativeRepoPath": {
+      "description": "Caminho relativo seguro dentro do repositório (sem barra inicial, sem travessia '..' e sem coringas).",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!/)(?!.*\\.\\.)[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/?$"
+    },
+    "AllowedWritePath": {
+      "description": "Caminho relativo permitido para escrita, proibindo explicitamente eval/verifiers/FROZEN, eval/tasks/, governance/camada0/, .github/workflows/ e .github/CODEOWNERS.",
+      "allOf": [
+        { "$ref": "#/$defs/RelativeRepoPath" },
+        {
+          "not": {
+            "anyOf": [
+              { "pattern": "^eval/verifiers/FROZEN(/.*)?$" },
+              { "pattern": "^eval/tasks(/.*)?$" },
+              { "pattern": "^governance/camada0(/.*)?$" },
+              { "pattern": "^\\.github/workflows(/.*)?$" },
+              { "pattern": "^\\.github/CODEOWNERS$" }
+            ]
+          }
+        }
+      ]
+    },
+    "NonPromotedEpistemicState": {
+      "type": "string",
+      "enum": [
+        "SPECIFIED",
+        "HYPOTHESIS_ONLY",
+        "PROPOSED_INTERVENTION",
+        "IMPLEMENTED",
+        "UNVERIFIED"
+      ]
+    },
+    "PromotedEpistemicState": {
+      "type": "string",
+      "enum": [
+        "VERIFIED_IN_SCOPE",
+        "INDEPENDENTLY_VERIFIED",
+        "FORMALLY_VERIFIED",
+        "ESTABLISHED"
+      ]
+    },
+    "EpistemicState": {
+      "oneOf": [
+        { "$ref": "#/$defs/NonPromotedEpistemicState" },
+        { "$ref": "#/$defs/PromotedEpistemicState" }
+      ]
+    },
+    "LoopManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "loop_id",
+        "loop_provider",
+        "authorization_state",
+        "target_repository",
+        "base_ref",
+        "epistemic_role",
+        "max_new_files_per_pr"
+      ],
+      "properties": {
+        "loop_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:-]{3,128}$"
+        },
+        "loop_provider": {
+          "type": "string",
+          "enum": ["google_stitch_loop", "external_engineering_loop"]
+        },
+        "authorization_state": {
+          "type": "string",
+          "enum": ["NOT_AUTHORIZED", "PR_ONLY_SUPERVISED"]
+        },
+        "target_repository": {
+          "const": "rafael-arkhe/arkhe-chain"
+        },
+        "base_ref": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "epistemic_role": {
+          "const": "engineering_intervention"
+        },
+        "max_new_files_per_pr": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2
+        }
+      }
+    },
+    "IndependentOracleAttestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "oracle_id",
+        "independent_from_loop",
+        "verified",
+        "attestation_sha256"
+      ],
+      "properties": {
+        "oracle_id": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "independent_from_loop": {
+          "type": "boolean"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "attestation_sha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        }
+      }
+    },
+    "EpistemicBoundary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "epistemic_state",
+        "self_promotion_forbidden",
+        "requires_independent_oracle"
+      ],
+      "properties": {
+        "epistemic_state": {
+          "$ref": "#/$defs/EpistemicState"
+        },
+        "self_promotion_forbidden": {
+          "const": true
+        },
+        "requires_independent_oracle": {
+          "const": true
+        },
+        "independent_oracle": {
+          "$ref": "#/$defs/IndependentOracleAttestation"
+        }
+      }
+    },
+    "EvidenceRecordI03": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record_id",
+        "invariant_ref",
+        "artifact_sha256",
+        "verification_command",
+        "oracle_type",
+        "oracle_id",
+        "oracle_verdict",
+        "blind_evaluation",
+        "created_at_utc"
+      ],
+      "properties": {
+        "record_id": {
+          "type": "string",
+          "pattern": "^I03-[A-Za-z0-9._-]{3,128}$"
+        },
+        "invariant_ref": {
+          "const": "I-03"
+        },
+        "artifact_sha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "verification_command": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "oracle_type": {
+          "type": "string",
+          "enum": [
+            "none",
+            "self_report",
+            "independent_ci_verifier",
+            "external_auditor",
+            "formal_proof_checker"
+          ]
+        },
+        "oracle_id": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "oracle_verdict": {
+          "type": "string",
+          "enum": ["PENDING", "PASS", "FAIL", "INCONCLUSIVE"]
+        },
+        "blind_evaluation": {
+          "type": "boolean"
+        },
+        "created_at_utc": {
+          "$ref": "#/$defs/Iso8601UtcDateTime"
+        }
+      }
+    }
+  }
+}

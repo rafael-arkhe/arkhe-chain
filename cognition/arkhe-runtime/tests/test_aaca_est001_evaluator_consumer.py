@@ -16,6 +16,7 @@ Cobre obrigatoriamente:
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import json
@@ -33,6 +34,7 @@ from arkhe_runtime.aaca_est001_contracts import (
     AGI_BLOCK_IDS,
     ASI_BLOCK_IDS,
     EST_I12_UNAPPROVED_THRESHOLD_REASON,
+    INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON,
     ITEM_ID_PATTERN,
     JSON_SCHEMA_DRAFT_2020_12,
     PREDICATE_KEYS,
@@ -806,3 +808,120 @@ def test_governance_establishment_snapshot_ingested_fail_closed() -> None:
     with pytest.raises(AacaEst001Error) as mismatch_exc:
         ingest_governance_establishment_snapshot(tampered_block0, claim_contract=raw_contract)
     assert mismatch_exc.value.reason_code == "GOVERNANCE_CONTRACT_DIGEST_MISMATCH"
+
+
+def test_load_governance_snapshot_rejects_duplicate_keys_and_nan_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Rejeita chaves duplicadas, colisões NFC e NaN/Infinity fail-closed (F0.1).
+
+    Falha imediatamente se `strict_json_loads` for revertido para `json.loads`.
+    """
+    repo_root = Path(__file__).resolve().parents[3]
+    establishment_dir = repo_root / "governance" / "establishment"
+    snapshot_filenames = (
+        "block0-assessments.json",
+        "AACA-EST-001-claim-contract.json",
+        "sweep-evidence.json",
+    )
+    canonical_texts = {
+        filename: (establishment_dir / filename).read_text(encoding="utf-8")
+        for filename in snapshot_filenames
+    }
+
+    def _reset_snapshot_dir(target_dir: Path) -> None:
+        for filename, content in canonical_texts.items():
+            (target_dir / filename).write_text(content, encoding="utf-8")
+
+    def _inject_top_level_members(raw_json: str, members_snippet: str) -> str:
+        stripped = raw_json.lstrip()
+        assert stripped.startswith("{"), "Snapshot canônico deve iniciar com objeto JSON."
+        return "{" + members_snippet + ", " + stripped[1:]
+
+    # Baseline: cópia íntegra dos snapshots canônicos carrega normalmente
+    _reset_snapshot_dir(tmp_path)
+    baseline_matrix = load_governance_establishment_snapshot(tmp_path)
+    assert len(baseline_matrix.items) == 20
+
+    nfc_key = unicodedata.normalize("NFC", "métrica_café")
+    nfd_key = unicodedata.normalize("NFD", "métrica_café")
+    assert nfc_key != nfd_key
+
+    adversarial_members: dict[str, str] = {
+        "duplicate_keys": '"dupGuard": 1, "dupGuard": 2',
+        "nfc_collision": f'"{nfc_key}": "PASS", "{nfd_key}": "FAIL"',
+        "nan_literal": '"nanGuard": NaN',
+        "infinity_literal": '"infGuard": Infinity',
+        "neg_infinity_literal": '"negInfGuard": -Infinity',
+    }
+
+    # Para cada um dos 3 arquivos, violações F0.1 devem falhar fechado com o reason code canônico
+    for filename in snapshot_filenames:
+        for members_snippet in adversarial_members.values():
+            _reset_snapshot_dir(tmp_path)
+            payload = _inject_top_level_members(canonical_texts[filename], members_snippet)
+            (tmp_path / filename).write_text(payload, encoding="utf-8")
+            with pytest.raises(AacaEst001Error) as exc_info:
+                load_governance_establishment_snapshot(tmp_path)
+            assert exc_info.value.reason_code == INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON
+
+        # Sintaxe JSON malformada também falha fechado com o mesmo reason code de contrato
+        _reset_snapshot_dir(tmp_path)
+        (tmp_path / filename).write_text('{"incompleto": ', encoding="utf-8")
+        with pytest.raises(AacaEst001Error) as syntax_exc:
+            load_governance_establishment_snapshot(tmp_path)
+        assert syntax_exc.value.reason_code == INVALID_GOVERNANCE_SNAPSHOT_JSON_REASON
+
+
+def test_aaca_est001_evaluator_forbids_stdlib_json_loads_ast() -> None:
+    """Guarda AST: proíbe chamadas diretas a `json.loads`/`json.load` em `aaca_est001_evaluator.py`."""
+    evaluator_path = (
+        Path(__file__).resolve().parents[1] / "arkhe_runtime" / "aaca_est001_evaluator.py"
+    )
+    tree = ast.parse(evaluator_path.read_text(encoding="utf-8"), filename=str(evaluator_path))
+
+    json_module_aliases: set[str] = {"json"}
+    forbidden_direct_names: set[str] = set()
+    strict_json_calls = 0
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "json":
+                    json_module_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "json":
+            for alias in node.names:
+                if alias.name in {"loads", "load"}:
+                    forbidden_direct_names.add(alias.asname or alias.name)
+
+    assert not forbidden_direct_names, (
+        "Import direto proibido de json.loads/json.load em aaca_est001_evaluator.py: "
+        f"{sorted(forbidden_direct_names)}"
+    )
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute):
+            if (
+                isinstance(func.value, ast.Name)
+                and func.value.id in json_module_aliases
+                and func.attr in {"loads", "load"}
+            ):
+                raise AssertionError(
+                    f"Chamada proibida a {func.value.id}.{func.attr}() na linha {node.lineno} "
+                    "de aaca_est001_evaluator.py; utilize strict_json_loads (F0.1)."
+                )
+        elif isinstance(func, ast.Name):
+            if func.id in forbidden_direct_names:
+                raise AssertionError(
+                    f"Chamada proibida a {func.id}() na linha {node.lineno} "
+                    "de aaca_est001_evaluator.py; utilize strict_json_loads (F0.1)."
+                )
+            if func.id == "strict_json_loads":
+                strict_json_calls += 1
+
+    assert strict_json_calls >= 1, (
+        "aaca_est001_evaluator.py deve invocar strict_json_loads para ingestão F0.1."
+    )

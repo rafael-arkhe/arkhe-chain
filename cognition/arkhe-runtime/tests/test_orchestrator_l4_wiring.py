@@ -4673,6 +4673,62 @@ def test_decide_forbids_unmediated_working_memory_mutation():
     assert len(cycle_ok.asm_state_transition_receipts) >= 1
 
 
+def test_orchestrator_couples_constitutional_self_reference_and_rejects_none_or_forged():
+    """Garante acoplamento de SelfReferenceEnvelope com recibo constitucional no orchestrator.py."""
+    from arkhe_runtime.metacognition import SelfReferenceEnvelope
+
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+
+    decision = cycle.decide(NOMINAL)
+
+    # 1. evaluate_l4_gate_readonly emite e passa SelfReferenceEnvelope constitucional válido.
+    ro_ok = cycle.evaluate_l4_gate_readonly(decision)
+    assert ro_ok["allowed"] is True
+
+    # 2. evaluate_l4_gate_readonly rejeita fail-closed self_reference=None e recibo forjado.
+    ro_none = cycle.evaluate_l4_gate_readonly(decision, self_reference=None)
+    assert ro_none["allowed"] is False
+    assert ro_none["action"] == "halt"
+    assert ro_none["error"] is not None
+    assert "self_reference_missing" in ro_none["error"]
+
+    forged_env = SelfReferenceEnvelope(
+        recursion_depth=0,
+        lineage_hashes=("sha256:forged-orch",),
+        phi_c=0.85,
+        declared_effect="simulate",
+        constitutional_receipt_digest="sha256:" + "0" * 64,
+    )
+    ro_forged = cycle.evaluate_l4_gate_readonly(decision, self_reference=forged_env)
+    assert ro_forged["allowed"] is False
+    assert ro_forged["action"] == "halt"
+    assert ro_forged["error"] is not None
+    assert "self_reference_invalid_constitutional_receipt" in ro_forged["error"]
+
+    # 3. step() normal emite SelfReferenceEnvelope constitucional válido e permite atuação.
+    step_ok = cycle.step(NOMINAL, authority_token=_orch_authority_token())
+    assert step_ok["halted"] is False
+    assert step_ok["l4_gate"]["allowed"] is True
+    assert len(body.apply_calls) == 1
+
+    # 4. step() com self_reference=None falha fechado (halt) sem atuar no corpo.
+    step_none = cycle.step(
+        NOMINAL,
+        authority_token=_orch_authority_token(),
+        self_reference=None,
+    )
+    assert step_none["halted"] is True
+    assert step_none["l4_gate"]["allowed"] is False
+    assert "self_reference_missing" in str(step_none["l4_gate"]["error"])
+    assert len(body.apply_calls) == 1
+
+
 def test_orchestrator_decide_rejects_lgpd_tombstoned_belief_premise(tmp_path):
     """F2/M1: AgenticCognitiveCycle.decide() aceita premissas verificadas antes da retração,
     rejeita fail-closed premissa retratada via tombstone LGPD (`INT-03`) e mantém premissa ativa.
@@ -4820,3 +4876,152 @@ def test_orchestrator_decide_rejects_lgpd_tombstoned_belief_premise(tmp_path):
         required_verified_beliefs=("fact-estavel",),
     )
     assert decision_after["belief_state_snapshot"].snapshot_digest == snap_after.snapshot_digest
+
+
+def test_bridge_worker_main_rejects_duplicate_keys_and_nan_stdin(monkeypatch) -> None:
+    """Contrato F0.1: bridge_worker.main() rejeita chaves duplicadas, colisão NFC e NaN/Infinity."""
+    import io
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime import bridge_worker
+    from arkhe_runtime.experiment_contract import strict_json_loads
+
+    monkeypatch.setattr(bridge_worker, "_apply_cpu_limit", lambda: None)
+
+    def _run_main(raw_stdin: str) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        monkeypatch.setattr(sys, "stdin", io.StringIO(raw_stdin))
+        monkeypatch.setattr(sys, "stdout", out_buf)
+        monkeypatch.setattr(sys, "stderr", err_buf)
+        rc = bridge_worker.main()
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    # 1) Entrada nominal válida produz resposta JSON canônica parseável via strict_json_loads.
+    rc_ok, out_ok, err_ok = _run_main(json.dumps({"telemetry": NOMINAL}, allow_nan=False))
+    assert rc_ok == 0
+    assert err_ok == ""
+    parsed_ok = strict_json_loads(out_ok)
+    assert parsed_ok["l4_gate"]["allowed"] is True
+
+    # 2) Subprocesso real rejeita chaves duplicadas e NaN/Infinity em stdin com rc=1 e stdout vazio.
+    runtime_dir = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["ARKHE_BRIDGE_CPU_LIMIT_SECS"] = "10"
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
+    )
+    for raw_stdin in (
+        '{"op":"propose","op":"snapshot_layers","telemetry":{"cpu_usage":35.0,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}',
+        '{"op":"snapshot_layers","telemetry":{"cpu_usage":NaN,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}',
+        '{"op":"propose","op":"snapshot_layers","telemetry":{"cpu_usage":Infinity}}',
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-m", "arkhe_runtime.bridge_worker"],
+            input=raw_stdin,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert proc.stdout == ""
+        assert "bridge_worker error:" in proc.stderr
+
+    # 3) Entradas ambíguas/não finitas em stdin falham fechado sem despachar nenhum handler.
+    dispatched: list[dict] = []
+
+    def _spy_handle_request(payload: dict) -> dict:
+        dispatched.append(payload)
+        return {"score": float("nan")}
+
+    monkeypatch.setattr(bridge_worker, "handle_request", _spy_handle_request)
+
+    bad_inputs = (
+        '{"op":"propose","op":"propose","telemetry":{"cpu_usage":35.0}}',
+        '{"telemetry":{"cpu_usage":35.0,"cpu_usage":99.0}}',
+        '{"caf\\u00e9":1,"cafe\\u0301":2}',
+        '{"telemetry":{"cpu_usage":NaN}}',
+        '{"telemetry":{"cpu_usage":Infinity}}',
+        '{"telemetry":{"cpu_usage":-Infinity}}',
+    )
+    for bad_raw in bad_inputs:
+        rc, out, err = _run_main(bad_raw)
+        assert rc == 1, f"Esperado rc=1 para entrada F0.1 inválida: {bad_raw!r}"
+        assert out == ""
+        assert "bridge_worker error:" in err
+    assert dispatched == []
+
+    # 4) Resposta contendo float não finito também falha fechado na serialização de saída.
+    rc_nan, out_nan, err_nan = _run_main('{"op":"propose"}')
+    assert rc_nan == 1
+    assert len(dispatched) == 1
+    assert out_nan == ""
+    assert "bridge_worker error:" in err_nan
+
+
+def test_bridge_worker_main_rejects_duplicate_op_nfc_collision_and_nan_f01(monkeypatch):
+    import io
+    import sys
+
+    from arkhe_runtime import bridge_worker
+
+    monkeypatch.setattr(bridge_worker, "_apply_cpu_limit", lambda: None)
+
+    def _run_main(raw_stdin: str) -> tuple[int, str, str]:
+        stdin_buf = io.StringIO(raw_stdin)
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        monkeypatch.setattr(sys, "stdin", stdin_buf)
+        monkeypatch.setattr(sys, "stdout", stdout_buf)
+        monkeypatch.setattr(sys, "stderr", stderr_buf)
+        code = bridge_worker.main()
+        return code, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+    # 1. Chave `op` duplicada deve falhar fechado sob disciplina F0.1
+    dup_op_payload = (
+        '{"op":"propose","op":"snapshot_layers","telemetry":'
+        '{"cpu_usage":35.0,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}'
+    )
+    code, out, err = _run_main(dup_op_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err
+
+    # 2. Colisão de chaves após normalização Unicode NFC deve falhar fechado
+    nfc_collision_payload = (
+        '{"op":"propose","telemetry":{"cpu_usage":35.0,"network_latency":25.0,'
+        '"active_connections":150,"memory_usage":45.0,'
+        '"scenario_metadata":{"caf\\u00e9":1,"cafe\\u0301":2}}}'
+    )
+    code, out, err = _run_main(nfc_collision_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err
+
+    # 3. `NaN` em `telemetry` na entrada deve falhar fechado
+    nan_telemetry_payload = (
+        '{"op":"propose","telemetry":{"cpu_usage":NaN,"network_latency":25.0,'
+        '"active_connections":150,"memory_usage":45.0}}'
+    )
+    code, out, err = _run_main(nan_telemetry_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err
+
+    # 4. Egresso JSON com `NaN` deve falhar fechado via serialização estrita F0.1
+    monkeypatch.setattr(
+        bridge_worker,
+        "handle_request",
+        lambda _payload: {"anchor": "NOMINAL_ACTIVE", "saturation": float("nan")},
+    )
+    valid_payload = json.dumps({"op": "propose", "telemetry": NOMINAL})
+    code, out, err = _run_main(valid_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err

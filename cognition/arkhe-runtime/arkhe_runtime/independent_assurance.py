@@ -46,12 +46,17 @@ if TYPE_CHECKING:
         DbAsiEngineProtocol,
     )
     from arkhe_runtime.aaca_db_recovery_contracts import (
+        IndependentV6VerifierProtocol,
         RecoveryDeterminismReport,
     )
     from arkhe_runtime.aaca_est001_contracts import (
         ClaimClass,
         EstablishmentEvaluatorProtocol,
         EstTraceabilityMatrix,
+    )
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        Est001EvidenceManifest,
+        Est001MetricsSnapshot,
     )
     from arkhe_runtime.model_foundry_assurance import (
         ModelPassport,
@@ -137,6 +142,9 @@ from arkhe_runtime.arch_expressivity_bench import (
 )
 from arkhe_runtime.arch_expressivity_bench import (
     REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS as REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    SUB_NC1_TC0_CLASSES as SUB_NC1_TC0_CLASSES,
 )
 from arkhe_runtime.arch_expressivity_bench import (
     TC0_EXPRESSIVITY_CLASSES as TC0_EXPRESSIVITY_CLASSES,
@@ -258,6 +266,7 @@ from arkhe_runtime.experiment_contract import (
     GeneralizationGateReport,
     MeasurementRecord,
     ShardVerificationReport,
+    strict_json_loads,
     validate_gpai_training_data_provenance,
     verify_measurement,
 )
@@ -347,6 +356,8 @@ REASON_MISSING_TRAINING_DATA_PROVENANCE_FOR_PROMOTION = (
 REASON_MISSING_VERSIONED_DATA_CARD_FOR_PROMOTION = "missing_versioned_data_card_for_promotion"
 REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH = "training_data_provenance_digest_mismatch"
 REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH = "versioned_data_card_digest_mismatch"
+REASON_MISSING_DB_T30_RECOVERY_REPORT = "missing_db_t30_recovery_report"
+REASON_V6_RECOVERY_VERIFICATION_FAILED = "v6_recovery_verification_failed"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -2490,6 +2501,11 @@ class BlindReplicationPackage:
                 "F6: BlindReplicationPackage JSON deve ser um objeto.",
                 reason="invalid_blind_replication_package_payload",
             )
+        _reject_unknown_assurance_fields(
+            data,
+            _BLIND_REPLICATION_PACKAGE_ALLOWED_FIELDS,
+            context="BlindReplicationPackage",
+        )
         required_str_fields = (
             "package_version",
             "manifest_digest",
@@ -4712,6 +4728,33 @@ def sign_blind_replication_attestation(
     return BlindReplicationAttestation(**{**draft.__dict__, "signature_hex": signature_hex})
 
 
+def _load_strict_assurance_json(raw: str, *, error_reason: str) -> Any:
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    try:
+        return strict_json_loads(raw)
+    except ExperimentContractError as exc:
+        if exc.reason == "invalid_jcs_non_finite_number":
+            raise AssurancePreconditionError(
+                f"F6: constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="non_finite_json_constant",
+            ) from exc
+        if exc.reason == "jcs_duplicate_key":
+            raise AssurancePreconditionError(
+                f"F6: chave JSON duplicada rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="duplicate_json_key",
+            ) from exc
+        if exc.reason == "jcs_nfc_key_collision":
+            raise AssurancePreconditionError(
+                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed "
+                f"({exc.reason}): {exc}",
+                reason="nfc_colliding_json_key",
+            ) from exc
+        raise AssurancePreconditionError(
+            f"F6: JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
+            reason=error_reason,
+        ) from exc
+
+
 def serialize_blind_replication_package(package: BlindReplicationPackage) -> bytes:
     """Serializa `BlindReplicationPackage` em JSON UTF-8 canônico determinístico."""
     if not isinstance(package, BlindReplicationPackage):
@@ -4719,25 +4762,112 @@ def serialize_blind_replication_package(package: BlindReplicationPackage) -> byt
             "F6: esperado BlindReplicationPackage válido para serialização.",
             reason="invalid_blind_replication_package_type",
         )
-    rendered = json.dumps(
-        package.to_canonical_dict(),
-        sort_keys=True,
-        indent=2,
-        ensure_ascii=False,
-    )
+    try:
+        rendered = json.dumps(
+            package.to_canonical_dict(),
+            sort_keys=True,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except ValueError as exc:
+        raise AssurancePreconditionError(
+            f"F6: valor numérico não finito rejeitado na serialização de BlindReplicationPackage: {exc}",
+            reason="non_finite_json_constant",
+        ) from exc
+    except TypeError as exc:
+        raise AssurancePreconditionError(
+            f"F6: falha ao serializar BlindReplicationPackage sob disciplina F0.1: {exc}",
+            reason="invalid_blind_replication_package_json",
+        ) from exc
     return (rendered + "\n").encode("utf-8")
+
+
+_EXTERNAL_EVALUATOR_IDENTITY_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "evaluator_id",
+        "organization",
+        "credential_id",
+        "process_id",
+        "pubkey_hex",
+        "role",
+        "environment_fingerprint",
+        "host_fingerprint",
+        "tcb_fingerprint",
+        "infrastructure_id",
+        "key_derivation_root",
+    }
+)
+_BLIND_REPLICATION_ATTESTATION_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "replication_id",
+        "evaluator",
+        "replication_mode",
+        "replicated_bundle_digest",
+        "replicated_artifact_digest",
+        "replicated_dependency_root_digest",
+        "environment_digest",
+        "replicated_metrics",
+        "replicated_verdict",
+        "criteria_satisfied",
+        "replicated_at",
+        "expires_at",
+        "signature_hex",
+        "assurance_version",
+    }
+)
+_BLIND_REPLICATION_PACKAGE_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "package_version",
+        "manifest_digest",
+        "harness_hash",
+        "seeds_hash",
+        "cost_hash",
+        "package_digest",
+        "global_agi_validated",
+        "model_hash",
+        "dependency_root_digest",
+        "bundle_digest",
+        "experiment_id",
+        "dataset_id",
+        "internal_organizations",
+        "internal_actor_ids",
+        "internal_credential_ids",
+        "internal_process_ids",
+        "internal_pubkeys",
+        "created_at",
+    }
+)
+
+
+def _reject_unknown_assurance_fields(
+    data: Mapping[str, Any],
+    allowed: frozenset[str],
+    *,
+    context: str,
+) -> None:
+    """Rejeita fail-closed chaves desconhecidas fora do schema fechado F0.2."""
+    unknown = sorted(str(key) for key in data.keys() if key not in allowed)
+    if unknown:
+        raise AssurancePreconditionError(
+            f"F6: campos desconhecidos rejeitados em {context}: {unknown}",
+            reason="unknown_field",
+        )
 
 
 def deserialize_blind_replication_package(raw: bytes | str) -> BlindReplicationPackage:
     """Desserializa `BlindReplicationPackage` a partir de JSON UTF-8 em modo fail-closed."""
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        parsed = json.loads(text)
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
+    except UnicodeDecodeError as exc:
         raise AssurancePreconditionError(
             f"F6: JSON inválido para BlindReplicationPackage: {exc}",
             reason="invalid_blind_replication_package_json",
         ) from exc
+    parsed = _load_strict_assurance_json(
+        text,
+        error_reason="invalid_blind_replication_package_json",
+    )
     if not isinstance(parsed, Mapping):
         raise AssurancePreconditionError(
             "F6: BlindReplicationPackage JSON deve ser um objeto.",
@@ -4769,12 +4899,22 @@ def deserialize_blind_replication_attestation(
             "F6: BlindReplicationAttestation JSON deve ser um objeto.",
             reason="invalid_blind_replication_attestation_payload",
         )
+    _reject_unknown_assurance_fields(
+        data,
+        _BLIND_REPLICATION_ATTESTATION_ALLOWED_FIELDS,
+        context="BlindReplicationAttestation",
+    )
     raw_eval = data.get("evaluator")
     if not isinstance(raw_eval, Mapping):
         raise AssurancePreconditionError(
             "F6: campo 'evaluator' ausente ou inválido em BlindReplicationAttestation.",
             reason="invalid_attestation_evaluator",
         )
+    _reject_unknown_assurance_fields(
+        raw_eval,
+        _EXTERNAL_EVALUATOR_IDENTITY_ALLOWED_FIELDS,
+        context="ExternalEvaluatorIdentity",
+    )
     try:
         role = ExternalEvaluatorRole(str(raw_eval.get("role", "")))
         mode = ReplicationMode(str(data.get("replication_mode", "")))
@@ -5935,6 +6075,9 @@ class AGIValidationGate:
         *,
         claim_class: ClaimClass | None = None,
         evaluator: EstablishmentEvaluatorProtocol | None = None,
+        metrics_snapshot: Est001MetricsSnapshot | None = None,
+        evidence_manifest: Est001EvidenceManifest | None = None,
+        require_metrics_readiness: bool = False,
         now: int | None = None,
     ) -> ValidationGateDecision:
         """Avalia fail-closed uma matriz `AACA-EST-001` acoplada ao `AGIValidationGate`.
@@ -5942,13 +6085,18 @@ class AGIValidationGate:
         Preserva `global_agi_validated = False` na ausência de todos os 9 predicados
         (`D & V & R & I & G & X & A & P & Q`), bloqueando qualquer ausência de item
         (`355/355` `B0–B15`, `30/30` `ASI-A/B/C` para `ASI`), teste adversarial
-        (`18/18` `ADV`), portão (`EST-G0..EST-G6`) ou invariante (`EST-I01..EST-I12`).
+        (`18/18` `ADV`), portão (`EST-G0..EST-G6`), invariante (`EST-I01..EST-I12`)
+        ou prontidão quantitativa/manifesto (`metrics_snapshot` + `evidence_manifest`
+        via `evaluate_est001_gate_readiness`).
         """
         from arkhe_runtime.aaca_est001_contracts import (
             AacaEst001Error,
             EstablishmentStatus,
         )
-        from arkhe_runtime.aaca_est001_evaluator import evaluate_establishment
+        from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
+        from arkhe_runtime.aaca_est001_metrics_contracts import (
+            Est001MetricsContractError,
+        )
 
         effective_now = int(time.time()) if now is None else now
         if matrix is None:
@@ -5971,6 +6119,8 @@ class AGIValidationGate:
             if evaluator is not None:
                 est_verdict = evaluator.evaluate_establishment(matrix, claim_class=claim_class)
             else:
+                from arkhe_runtime.aaca_est001_evaluator import evaluate_establishment
+
                 est_verdict = evaluate_establishment(matrix, claim_class=claim_class)
         except AacaEst001Error as exc:
             return self._build_decision(
@@ -6019,6 +6169,94 @@ class AGIValidationGate:
                 metadata=est_metadata,
             )
 
+        check_readiness = (
+            require_metrics_readiness
+            or metrics_snapshot is not None
+            or evidence_manifest is not None
+        )
+        if check_readiness:
+            if metrics_snapshot is None or evidence_manifest is None:
+                missing_reasons = tuple(
+                    reason
+                    for reason, present in (
+                        ("missing_est001_metrics_snapshot", metrics_snapshot is not None),
+                        ("missing_est001_evidence_manifest", evidence_manifest is not None),
+                    )
+                    if not present
+                )
+                est_metadata["est001_established"] = False
+                est_metadata["est001_metrics_readiness_eligible"] = False
+                est_metadata["est001_metrics_readiness_status"] = (
+                    "REJECTED_MISSING_METRICS_READINESS_ARTIFACTS"
+                )
+                est_metadata["est001_metrics_readiness_reasons"] = list(missing_reasons)
+                return self._build_decision(
+                    bundle_digest=est_verdict.matrix_digest,
+                    status=AssuranceGateStatus.FAILED,
+                    protocol_assurance_passed=False,
+                    verified_external_evaluators=(),
+                    verified_blind_replications=(),
+                    divergence_report=None,
+                    reasons=missing_reasons,
+                    evaluated_at=effective_now,
+                    metadata=est_metadata,
+                )
+
+            try:
+                readiness = evaluate_est001_gate_readiness(metrics_snapshot, evidence_manifest)
+            except Est001MetricsContractError as exc:
+                est_metadata["est001_established"] = False
+                est_metadata["est001_metrics_readiness_eligible"] = False
+                est_metadata["est001_metrics_readiness_status"] = (
+                    "REJECTED_INVALID_METRICS_CONTRACT"
+                )
+                est_metadata["est001_metrics_readiness_reasons"] = [exc.reason_code]
+                est_metadata["est001_metrics_readiness_error"] = str(exc)
+                return self._build_decision(
+                    bundle_digest=est_verdict.matrix_digest,
+                    status=AssuranceGateStatus.FAILED,
+                    protocol_assurance_passed=False,
+                    verified_external_evaluators=(),
+                    verified_blind_replications=(),
+                    divergence_report=None,
+                    reasons=(exc.reason_code,),
+                    evaluated_at=effective_now,
+                    metadata=est_metadata,
+                )
+
+            est_metadata["est001_metrics_readiness_eligible"] = readiness.eligible_for_established
+            est_metadata["est001_metrics_readiness_status"] = readiness.status
+            est_metadata["est001_metrics_readiness_reasons"] = list(readiness.reasons)
+            est_metadata["est001_metrics_snapshot_jcs_sha256"] = readiness.snapshot_jcs_sha256
+            est_metadata["est001_evidence_manifest_jcs_sha256"] = readiness.manifest_jcs_sha256
+            est_metadata["est001_metrics_readiness_evaluation_jcs_sha256"] = (
+                readiness.evaluation_jcs_sha256
+            )
+            est_metadata["est001_metrics_missing_evidence_classes"] = [
+                cls.value for cls in readiness.missing_evidence_classes
+            ]
+            est_metadata["est001_metrics_indeterminate"] = list(readiness.indeterminate_metrics)
+            est_metadata["est001_metrics_evaluation_jcs_sha256"] = readiness.evaluation_jcs_sha256
+
+            if not readiness.eligible_for_established:
+                est_metadata["est001_established"] = False
+                readiness_gate_status = (
+                    AssuranceGateStatus.NOT_DEMONSTRATED
+                    if readiness.status == "HOLD_THRESHOLD_PENDING_VALIDATION"
+                    else AssuranceGateStatus.FAILED
+                )
+                return self._build_decision(
+                    bundle_digest=est_verdict.matrix_digest,
+                    status=readiness_gate_status,
+                    protocol_assurance_passed=False,
+                    verified_external_evaluators=(),
+                    verified_blind_replications=(),
+                    divergence_report=None,
+                    reasons=(readiness.status, *readiness.reasons),
+                    evaluated_at=effective_now,
+                    metadata=est_metadata,
+                )
+
         return self._build_decision(
             bundle_digest=est_verdict.matrix_digest,
             status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
@@ -6036,14 +6274,18 @@ class AGIValidationGate:
         bundle: DbAsiAssessmentBundle | None,
         *,
         recovery_determinism_report: RecoveryDeterminismReport | None = None,
+        recovery_report: RecoveryDeterminismReport | None = None,
         engine: DbAsiEngineProtocol | None = None,
+        v6_verifier: IndependentV6VerifierProtocol | None = None,
         now: int | None = None,
     ) -> ValidationGateDecision:
         """Alias compatível para `evaluate_db_asi_bundle` com exigência fail-closed de `DB-T30` + `V6`."""
         return self.evaluate_db_asi_bundle(
             bundle,
             recovery_determinism_report=recovery_determinism_report,
+            recovery_report=recovery_report,
             engine=engine,
+            v6_verifier=v6_verifier,
             now=now,
         )
 
@@ -6052,7 +6294,9 @@ class AGIValidationGate:
         bundle: DbAsiAssessmentBundle | None,
         *,
         recovery_determinism_report: RecoveryDeterminismReport | None = None,
+        recovery_report: RecoveryDeterminismReport | None = None,
         engine: DbAsiEngineProtocol | None = None,
+        v6_verifier: IndependentV6VerifierProtocol | None = None,
         now: int | None = None,
     ) -> ValidationGateDecision:
         """Avalia fail-closed um pacote `DB-ASI-I01..I15` + evidência `DB-T30`/`V6` no `AGIValidationGate`.
@@ -6142,46 +6386,17 @@ class AGIValidationGate:
                 metadata=db_asi_metadata,
             )
 
-        if recovery_determinism_report is None:
-            return self._build_decision(
-                bundle_digest=verdict.bundle_digest,
-                status=AssuranceGateStatus.NOT_DEMONSTRATED,
-                protocol_assurance_passed=False,
-                verified_external_evaluators=(),
-                verified_blind_replications=(),
-                divergence_report=None,
-                reasons=("missing_db_t30_v6_recovery_determinism_report",),
-                evaluated_at=effective_now,
-                metadata=db_asi_metadata,
-            )
-
-        from arkhe_runtime.aaca_db_recovery_verifier import (
-            audit_recovery_determinism_report_v6,
-        )
-
-        v6_ok, v6_reasons = audit_recovery_determinism_report_v6(recovery_determinism_report)
-        db_asi_metadata["db_t30_v6_verified"] = v6_ok
-        db_asi_metadata["db_t30_v6_reason_codes"] = list(v6_reasons)
-        if hasattr(recovery_determinism_report, "verdict"):
-            db_asi_metadata["db_t30_verdict"] = recovery_determinism_report.verdict.value
-            db_asi_metadata["db_t30_level1_mvcc_equivalent"] = (
-                recovery_determinism_report.level1_mvcc_equivalent
-            )
-            db_asi_metadata["db_t30_level2_jcs_bitwise_equal"] = (
-                recovery_determinism_report.level2_jcs_bitwise_equal
-            )
-            db_asi_metadata["db_t30_level3_crash_mid_recovery_idempotent"] = (
-                recovery_determinism_report.level3_crash_mid_recovery_idempotent
-            )
-            db_asi_metadata["db_t30_passive_recovery_only"] = (
-                recovery_determinism_report.passive_recovery_only
-            )
-            if recovery_determinism_report.canonical_digest_bundle is not None:
-                db_asi_metadata["db_t30_bundle_digest_sha256"] = (
-                    recovery_determinism_report.canonical_digest_bundle.bundle_digest_sha256
-                )
-
-        if not v6_ok:
+        if (
+            recovery_determinism_report is not None
+            and recovery_report is not None
+            and recovery_determinism_report is not recovery_report
+        ):
+            db_asi_metadata["db_t30_recovery_verified"] = False
+            db_asi_metadata["db_t30_v6_verified"] = False
+            db_asi_metadata["db_t30_v6_reason_codes"] = [
+                REASON_V6_RECOVERY_VERIFICATION_FAILED,
+                "conflicting_db_t30_recovery_report_arguments",
+            ]
             return self._build_decision(
                 bundle_digest=verdict.bundle_digest,
                 status=AssuranceGateStatus.FAILED,
@@ -6189,10 +6404,122 @@ class AGIValidationGate:
                 verified_external_evaluators=(),
                 verified_blind_replications=(),
                 divergence_report=None,
-                reasons=v6_reasons or ("db_t30_v6_recovery_determinism_failed",),
+                reasons=(
+                    REASON_V6_RECOVERY_VERIFICATION_FAILED,
+                    "conflicting_db_t30_recovery_report_arguments",
+                ),
                 evaluated_at=effective_now,
                 metadata=db_asi_metadata,
             )
+
+        effective_recovery_report = (
+            recovery_determinism_report
+            if recovery_determinism_report is not None
+            else recovery_report
+        )
+
+        if effective_recovery_report is None:
+            missing_reasons = (
+                REASON_MISSING_DB_T30_RECOVERY_REPORT,
+                "missing_db_t30_v6_recovery_determinism_report",
+            )
+            db_asi_metadata["db_t30_recovery_verified"] = False
+            db_asi_metadata["db_t30_v6_verified"] = False
+            db_asi_metadata["db_t30_v6_reason_codes"] = list(missing_reasons)
+            return self._build_decision(
+                bundle_digest=verdict.bundle_digest,
+                status=AssuranceGateStatus.NOT_DEMONSTRATED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=missing_reasons,
+                evaluated_at=effective_now,
+                metadata=db_asi_metadata,
+            )
+
+        from arkhe_runtime.aaca_db_recovery_contracts import AacaDbRecoveryError
+        from arkhe_runtime.aaca_db_recovery_verifier import (
+            IndependentV6Verifier,
+            audit_recovery_determinism_report_v6,
+        )
+
+        active_v6_verifier: IndependentV6VerifierProtocol = (
+            v6_verifier if v6_verifier is not None else IndependentV6Verifier()
+        )
+        try:
+            v6_result = active_v6_verifier.verify_report(effective_recovery_report)
+        except AacaDbRecoveryError as exc:
+            db_asi_metadata["db_t30_recovery_verified"] = False
+            db_asi_metadata["db_t30_v6_verified"] = False
+            db_asi_metadata["db_t30_v6_reason_codes"] = [exc.reason_code]
+            db_asi_metadata["db_t30_v6_error"] = str(exc)
+            return self._build_decision(
+                bundle_digest=verdict.bundle_digest,
+                status=AssuranceGateStatus.FAILED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=(REASON_V6_RECOVERY_VERIFICATION_FAILED, exc.reason_code),
+                evaluated_at=effective_now,
+                metadata=db_asi_metadata,
+            )
+
+        audit_ok, audit_reasons = audit_recovery_determinism_report_v6(effective_recovery_report)
+        v6_ok = v6_result.v6_verified and audit_ok
+        combined_v6_reasons = tuple(dict.fromkeys((*v6_result.reason_codes, *audit_reasons)))
+
+        db_asi_metadata["db_t30_recovery_verified"] = v6_ok
+        db_asi_metadata["db_t30_v6_verified"] = v6_ok
+        db_asi_metadata["db_t30_v6_schema_valid"] = v6_result.schema_valid
+        db_asi_metadata["db_t30_v6_reason_codes"] = list(combined_v6_reasons)
+        db_asi_metadata["db_t30_recomputed_bundle_digest_sha256"] = (
+            v6_result.recomputed_bundle_digest_sha256
+        )
+        db_asi_metadata["db_t30_v6_result"] = v6_result.to_dict()
+        if hasattr(effective_recovery_report, "verdict"):
+            db_asi_metadata["db_t30_verdict"] = effective_recovery_report.verdict.value
+            db_asi_metadata["db_t30_level1_mvcc_equivalent"] = (
+                effective_recovery_report.level1_mvcc_equivalent
+            )
+            db_asi_metadata["db_t30_level2_jcs_bitwise_equal"] = (
+                effective_recovery_report.level2_jcs_bitwise_equal
+            )
+            db_asi_metadata["db_t30_level3_crash_mid_recovery_idempotent"] = (
+                effective_recovery_report.level3_crash_mid_recovery_idempotent
+            )
+            db_asi_metadata["db_t30_passive_recovery_only"] = (
+                effective_recovery_report.passive_recovery_only
+            )
+            if effective_recovery_report.canonical_digest_bundle is not None:
+                db_asi_metadata["db_t30_bundle_digest_sha256"] = (
+                    effective_recovery_report.canonical_digest_bundle.bundle_digest_sha256
+                )
+
+        if not v6_ok:
+            failure_reasons = tuple(
+                dict.fromkeys(
+                    (
+                        REASON_V6_RECOVERY_VERIFICATION_FAILED,
+                        *combined_v6_reasons,
+                    )
+                )
+            )
+            return self._build_decision(
+                bundle_digest=verdict.bundle_digest,
+                status=AssuranceGateStatus.FAILED,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=failure_reasons,
+                evaluated_at=effective_now,
+                metadata=db_asi_metadata,
+            )
+
+        db_asi_metadata["db_t30_crash_id"] = effective_recovery_report.crash_id
+        db_asi_metadata["db_t30_recovered_seq"] = effective_recovery_report.recovered_seq
 
         return self._build_decision(
             bundle_digest=verdict.bundle_digest,
@@ -6401,7 +6728,15 @@ def evaluate_model_promotion_assurance_gate(
 
 @dataclass(frozen=True)
 class PretrainingPromotionBundle:
-    """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`."""
+    """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`.
+
+    Contrato ARCH-G2 (fail-closed): ``permutation_composition_status`` (``IN_CLASS`` ou
+    ``OUT_OF_CLASS``) e ``permutation_composition_digest`` são obrigatórios para todas as
+    classes de expressividade (``TC0``, ``TC0_SSM_LINEAR``, ``NC1`` e
+    ``HYBRID_EXPLICIT_STATE``); ausência (``None`` ou string vazia) é rejeitada em modo
+    fail-closed com ``REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE`` e
+    ``REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS``.
+    """
 
     f1_experiment_hash: str
     isoflop_forecast_id: str
@@ -6856,9 +7191,10 @@ def _validate_arch_g1_bundle_fields(
     expressivity_class: ExpressivityClass | str | None,
     uses_external_tools: bool,
     uses_external_memory: bool,
+    arch_g1_digest: str | None,
+    architecture_family: str | None = None,
     uses_explicit_state_scratchpad: bool = False,
     external_capabilities: Sequence[str] = (),
-    arch_g1_digest: str | None,
     expected_expressivity_class: ExpressivityClass | str | None = None,
     expected_arch_g1_digest: str | None = None,
 ) -> tuple[ExpressivityClass | None, str | None, list[str]]:
@@ -6870,6 +7206,7 @@ def _validate_arch_g1_bundle_fields(
     try:
         parsed_class = validate_expressivity_class_arch_g1(
             expressivity_class=expressivity_class,
+            architecture_family=architecture_family,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
@@ -6882,6 +7219,7 @@ def _validate_arch_g1_bundle_fields(
             arch_reasons.append(REASON_ARCH_G1_OUT_OF_CLASS_REJECTED)
         computed_digest = compute_arch_g1_digest(
             expressivity_class=parsed_class,
+            architecture_family=architecture_family,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
@@ -6938,7 +7276,17 @@ def _validate_arch_g2_bundle_fields(
     permutation_composition_report: PermutationCompositionReport | None = None,
     negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
 ) -> list[str]:
-    """Valida em modo fail-closed o portão ARCH-G2 (composição $S_5$ + fronteira negativa)."""
+    """Valida em modo fail-closed o portão ARCH-G2 (composição $S_5$ + fronteira negativa).
+
+    Contrato obrigatório: ``permutation_composition_status`` deve ser informado
+    explicitamente (``IN_CLASS`` ou ``OUT_OF_CLASS``) para todas as classes de
+    expressividade (``TC0``, ``TC0_SSM_LINEAR``, ``NC1``, ``HYBRID_EXPLICIT_STATE``).
+    Ausência (``None``) ou string vazia falha fechado com
+    ``REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE`` e
+    ``REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS``; valores inválidos ou incoerentes
+    com ``expressivity_class`` / ``permutation_composition_report`` falham fechado
+    com ``REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS``.
+    """
     arch_g2_reasons: list[str] = []
 
     norm_perm_digest = _normalize_sha256_hex(permutation_composition_digest)
@@ -6961,16 +7309,18 @@ def _validate_arch_g2_bundle_fields(
                 arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     clean_status: str | None = None
-    if permutation_composition_status is not None:
-        if (
-            not isinstance(permutation_composition_status, str)
-            or not permutation_composition_status.strip()
-        ):
+    if permutation_composition_status is None:
+        arch_g2_reasons.append(REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE)
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+    elif not isinstance(permutation_composition_status, str):
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+    elif not permutation_composition_status.strip():
+        arch_g2_reasons.append(REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE)
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+    else:
+        clean_status = permutation_composition_status.strip().upper()
+        if clean_status not in ALLOWED_PERMUTATION_DECLARED_STATUSES:
             arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
-        else:
-            clean_status = permutation_composition_status.strip().upper()
-            if clean_status not in ALLOWED_PERMUTATION_DECLARED_STATUSES:
-                arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
     # Consistência teórica entre expressivity_class (ARCH-G1) e status S5 (ARCH-G2)
     if (
@@ -7009,7 +7359,7 @@ def _validate_arch_g2_bundle_fields(
             else:
                 if (
                     clean_expressivity in TC0_EXPRESSIVITY_CLASSES
-                    or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
+                    or clean_status != PERMUTATION_STATUS_IN_CLASS
                 ):
                     arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
@@ -7231,6 +7581,7 @@ def verify_pretraining_promotion_eligibility(
     bundle_expressivity_class, bundle_computed_arch_g1_digest, arch_g1_reasons = (
         _validate_arch_g1_bundle_fields(
             expressivity_class=bundle.expressivity_class,
+            architecture_family=bundle.architecture_family,
             uses_external_tools=bundle.uses_external_tools,
             uses_external_memory=bundle.uses_external_memory,
             uses_explicit_state_scratchpad=bundle.uses_explicit_state_scratchpad,
@@ -8248,6 +8599,8 @@ class FineTuningPromotionBundle:
     s5_permutation_verdict: S5PermutationVerdict | None = None
     out_of_class_declared: bool = False
     negative_boundary_cases: tuple[NegativeBoundaryCase, ...] = ()
+    permutation_composition_status: str | None = None
+    permutation_composition_digest: str | None = None
     expressivity_class: ExpressivityClass | str | None = None
     generalization_hypothesis_digest: str | None = None
     generalization_gate_passed: bool = False
@@ -8331,6 +8684,14 @@ class FineTuningPromotionBundle:
                 )
                 for case in self.negative_boundary_cases
             ]
+        if self.permutation_composition_status is not None:
+            payload["permutation_composition_status"] = (
+                str(self.permutation_composition_status).strip().upper()
+            )
+        if self.permutation_composition_digest is not None:
+            payload["permutation_composition_digest"] = (
+                str(self.permutation_composition_digest).strip().lower()
+            )
         if self.expressivity_class is not None:
             payload["expressivity_class"] = (
                 self.expressivity_class.value
@@ -8406,6 +8767,7 @@ class FineTuningPromotionBundle:
         mup_evidence_digest: str,
         isoflop_forecast_id: str | None = None,
         expressivity_class: ExpressivityClass | str | None = None,
+        architecture_family: str | None = None,
         uses_external_tools: bool = False,
         uses_external_memory: bool = False,
         uses_explicit_state_scratchpad: bool = False,
@@ -8445,6 +8807,16 @@ class FineTuningPromotionBundle:
             if versioned_data_card_digest is not None
             else self.versioned_data_card_digest
         )
+        resolved_perm_status = (
+            permutation_composition_status
+            if permutation_composition_status is not None
+            else self.permutation_composition_status
+        )
+        resolved_perm_digest = (
+            permutation_composition_digest
+            if permutation_composition_digest is not None
+            else self.permutation_composition_digest
+        )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
             isoflop_forecast_id=isoflop_forecast_id or f"finetune-{forecast_suffix}",
@@ -8462,13 +8834,14 @@ class FineTuningPromotionBundle:
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
             expressivity_class=resolved_expressivity,
+            architecture_family=architecture_family,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             uses_explicit_state_scratchpad=uses_explicit_state_scratchpad,
             external_capabilities=tuple(external_capabilities),
             arch_g1_digest=arch_g1_digest,
-            permutation_composition_status=permutation_composition_status,
-            permutation_composition_digest=permutation_composition_digest,
+            permutation_composition_status=resolved_perm_status,
+            permutation_composition_digest=resolved_perm_digest,
             negative_boundary_digest=negative_boundary_digest,
             generalization_hypothesis_digest=resolved_gen_digest,
             generalization_gate_passed=resolved_gen_passed,

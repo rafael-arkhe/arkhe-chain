@@ -30,6 +30,7 @@ import hmac
 import math
 import re
 import socket
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -1149,10 +1150,22 @@ class KillSwitchStateProvider(Protocol):
         ...
 
 
+MAX_KILL_SWITCH_IPC_LINE_BYTES: int = 16_384
+_KILL_SWITCH_RESPONSE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"ok", "engaged", "epoch", "operator", "error", "preempted_operations"}
+)
+
+
 class UnixSocketKillSwitchProvider:
     """Cliente Unix domain socket fail-closed para consultar `KillSwitchCommand::Status` no `KillSwitchController` Rust."""
 
-    def __init__(self, socket_path: str | Path, *, timeout_s: float = 1.0) -> None:
+    def __init__(
+        self,
+        socket_path: str | Path,
+        *,
+        timeout_s: float = 1.0,
+        max_line_bytes: int = MAX_KILL_SWITCH_IPC_LINE_BYTES,
+    ) -> None:
         self._socket_path = Path(socket_path)
         if (
             isinstance(timeout_s, bool)
@@ -1164,35 +1177,82 @@ class UnixSocketKillSwitchProvider:
                 "timeout_s do UnixSocketKillSwitchProvider deve ser finito e positivo.",
                 reason="invalid_kill_switch_timeout",
             )
+        if (
+            isinstance(max_line_bytes, bool)
+            or not isinstance(max_line_bytes, int)
+            or max_line_bytes <= 0
+            or max_line_bytes > MAX_KILL_SWITCH_IPC_LINE_BYTES
+        ):
+            raise OperationalGovernanceError(
+                f"max_line_bytes do UnixSocketKillSwitchProvider deve estar entre 1 e {MAX_KILL_SWITCH_IPC_LINE_BYTES}.",
+                reason="invalid_kill_switch_max_line_bytes",
+            )
         self._timeout_s = float(timeout_s)
+        self._max_line_bytes = max_line_bytes
 
     @property
     def socket_path(self) -> Path:
         """Retorna o caminho do socket Unix do `KillSwitchController`."""
         return self._socket_path
 
+    @property
+    def max_line_bytes(self) -> int:
+        """Retorna o teto máximo de bytes aceitos por linha IPC do `GlobalKillSwitch`."""
+        return self._max_line_bytes
+
     def get_kill_switch_status(self) -> KillSwitchStatus:
         """Consulta `{"command":"status"}` no socket Unix e falha fechado em caso de indisponibilidade ou resposta inválida."""
+        raw_line_bytes: bytes
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(self._timeout_s)
                 sock.connect(str(self._socket_path))
                 sock.sendall(b'{"command":"status"}\n')
                 chunks: list[bytes] = []
+                total_bytes = 0
+                line_limit_exceeded = False
                 while True:
-                    chunk = sock.recv(4096)
+                    remaining = (self._max_line_bytes + 1) - total_bytes
+                    if remaining <= 0:
+                        line_limit_exceeded = True
+                        break
+                    chunk = sock.recv(min(4096, remaining))
                     if not chunk:
                         break
-                    chunks.append(chunk)
-                    if b"\n" in chunk:
+                    newline_idx = chunk.find(b"\n")
+                    if newline_idx != -1:
+                        before_newline = chunk[:newline_idx]
+                        if total_bytes + len(before_newline) > self._max_line_bytes:
+                            line_limit_exceeded = True
+                        else:
+                            chunks.append(before_newline)
                         break
+                    total_bytes += len(chunk)
+                    if total_bytes > self._max_line_bytes:
+                        line_limit_exceeded = True
+                        break
+                    chunks.append(chunk)
         except OSError as exc:
             raise ContainmentActiveError(
                 f"INT-10 FAIL_CLOSED: socket Unix do GlobalKillSwitch indisponível ({self._socket_path}): {exc}",
                 reason="global_kill_switch_unreachable",
             ) from exc
 
-        raw_line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if line_limit_exceeded:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: linha IPC do GlobalKillSwitch excedeu o teto de {self._max_line_bytes} bytes ({self._socket_path}).",
+                reason="global_kill_switch_invalid_response",
+            )
+
+        raw_line_bytes = b"".join(chunks)
+        try:
+            raw_line = raw_line_bytes.decode("utf-8", errors="strict").strip()
+        except UnicodeDecodeError as exc:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: resposta UTF-8 inválida do socket GlobalKillSwitch ({self._socket_path}): {exc}",
+                reason="global_kill_switch_invalid_response",
+            ) from exc
+
         if not raw_line:
             raise ContainmentActiveError(
                 f"INT-10 FAIL_CLOSED: resposta vazia do socket GlobalKillSwitch ({self._socket_path}).",
@@ -1208,6 +1268,12 @@ class UnixSocketKillSwitchProvider:
         if not isinstance(parsed, Mapping):
             raise ContainmentActiveError(
                 "INT-10 FAIL_CLOSED: resposta do GlobalKillSwitch deve ser objeto JSON.",
+                reason="global_kill_switch_invalid_response",
+            )
+        unknown_keys = set(parsed.keys()) - _KILL_SWITCH_RESPONSE_ALLOWED_KEYS
+        if unknown_keys:
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: resposta do GlobalKillSwitch contém chaves desconhecidas: {sorted(unknown_keys)!r}",
                 reason="global_kill_switch_invalid_response",
             )
         ok = parsed.get("ok")
@@ -1226,11 +1292,30 @@ class UnixSocketKillSwitchProvider:
                 f"INT-10 FAIL_CLOSED: resposta não confiável do GlobalKillSwitch: {parsed!r}",
                 reason="global_kill_switch_invalid_response",
             )
+        if operator is not None and not isinstance(operator, str):
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: campo 'operator' da resposta do GlobalKillSwitch deve ser str ou None: {operator!r}",
+                reason="global_kill_switch_invalid_response",
+            )
+        if error is not None and not isinstance(error, str):
+            raise ContainmentActiveError(
+                f"INT-10 FAIL_CLOSED: campo 'error' da resposta do GlobalKillSwitch deve ser str ou None: {error!r}",
+                reason="global_kill_switch_invalid_response",
+            )
+        if "preempted_operations" in parsed:
+            preempted_operations = parsed["preempted_operations"]
+            if not isinstance(preempted_operations, list) or any(
+                not isinstance(item, str) for item in preempted_operations
+            ):
+                raise ContainmentActiveError(
+                    f"INT-10 FAIL_CLOSED: campo 'preempted_operations' da resposta do GlobalKillSwitch deve ser list[str]: {preempted_operations!r}",
+                    reason="global_kill_switch_invalid_response",
+                )
         return KillSwitchStatus(
             engaged=engaged,
             epoch=epoch,
-            operator=operator if isinstance(operator, str) else None,
-            error=error if isinstance(error, str) else None,
+            operator=operator,
+            error=error,
         )
 
 
@@ -2146,6 +2231,118 @@ class Camada0ConstitutionAnchor:
             constitution_policy_id=self.policy_id,
             constitution_sha256=self.sha256,
         )
+
+    def issue_constitutional_receipt(
+        self,
+        *,
+        phi_c: float | None,
+        declared_effect: str,
+        target_scope: str | None = None,
+    ) -> ConstitutionalReceipt:
+        """Emite recibo constitucional vinculando `evaluate_phi_c_boundary` a esta âncora Camada 0."""
+        return issue_constitutional_receipt(
+            phi_c=phi_c,
+            declared_effect=declared_effect,
+            target_scope=target_scope,
+            anchor=self,
+        )
+
+
+CONSTITUTIONAL_RECEIPT_DOMAIN = b"ARKHE:CAMADA0:CONSTITUTIONAL-RECEIPT:v1\x00"
+_CONSTITUTIONAL_RECEIPT_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class ConstitutionalReceipt:
+    """Recibo constitucional emitido exclusivamente por `evaluate_phi_c_boundary` + `Camada0ConstitutionAnchor`."""
+
+    phi_c_verdict: PhiCBoundaryVerdict
+    non_predatory_verdict: PhiCBoundaryVerdict
+    constitution_policy_id: str
+    constitution_sha256: str
+    declared_effect: str
+    target_scope: str | None
+    receipt_digest: str
+
+    @property
+    def is_valid_pass(self) -> bool:
+        """Retorna True somente se ambos os veredictos discretos forem PASS sobre âncora válida."""
+        return (
+            self.phi_c_verdict is PhiCBoundaryVerdict.PASS
+            and self.non_predatory_verdict is PhiCBoundaryVerdict.PASS
+            and bool(self.constitution_sha256)
+            and bool(_CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(self.receipt_digest))
+        )
+
+
+_ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK = threading.RLock()
+_ISSUED_CONSTITUTIONAL_RECEIPTS: dict[str, ConstitutionalReceipt] = {}
+
+
+def issue_constitutional_receipt(
+    *,
+    phi_c: float | None,
+    declared_effect: str,
+    target_scope: str | None = None,
+    anchor: Camada0ConstitutionAnchor | None = None,
+    constitution_path: Path | None = None,
+) -> ConstitutionalReceipt:
+    """Emite recibo constitucional canônico vinculando `evaluate_phi_c_boundary` e `Camada0ConstitutionAnchor`.
+
+    Apenas recibos aprovados em ambos os portões discretos (`PhiCBoundaryVerdict.PASS`)
+    são registrados como digests válidos para verificação pelo `L4MetacognitiveGate`.
+    """
+    phi_verdict = evaluate_phi_c_boundary(phi_c)
+    if anchor is not None:
+        non_predatory = anchor.check_non_predatory(declared_effect, target_scope)
+    else:
+        try:
+            resolved_anchor = Camada0ConstitutionAnchor.load_canonical(constitution_path)
+        except ValueError as exc:
+            non_predatory = NonPredatoryCheckResult(
+                verdict=PhiCBoundaryVerdict.INCONCLUSIVE,
+                constitution_policy_id=CAMADA0_CONSTITUTION_POLICY_ID,
+                constitution_sha256="",
+                violation_kind=NonPredatoryViolationKind.INVALID_CONSTITUTION_ANCHOR,
+                violation_detail=str(exc),
+            )
+        else:
+            non_predatory = resolved_anchor.check_non_predatory(declared_effect, target_scope)
+
+    normalized_effect = declared_effect.strip().lower() if isinstance(declared_effect, str) else ""
+    payload = {
+        "constitution_policy_id": non_predatory.constitution_policy_id,
+        "constitution_sha256": non_predatory.constitution_sha256,
+        "declared_effect": normalized_effect,
+        "non_predatory_verdict": non_predatory.verdict.value,
+        "phi_c_verdict": phi_verdict.value,
+        "target_scope": target_scope,
+    }
+    digest = f"sha256:{hashlib.sha256(CONSTITUTIONAL_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()}"
+    receipt = ConstitutionalReceipt(
+        phi_c_verdict=phi_verdict,
+        non_predatory_verdict=non_predatory.verdict,
+        constitution_policy_id=non_predatory.constitution_policy_id,
+        constitution_sha256=non_predatory.constitution_sha256,
+        declared_effect=normalized_effect,
+        target_scope=target_scope,
+        receipt_digest=digest,
+    )
+    if receipt.is_valid_pass:
+        with _ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK:
+            _ISSUED_CONSTITUTIONAL_RECEIPTS[digest] = receipt
+    return receipt
+
+
+def verify_constitutional_receipt_digest(receipt_digest: Any) -> bool:
+    """Valida em modo fail-closed se o digest corresponde a um recibo constitucional PASS emitido."""
+    if not isinstance(receipt_digest, str) or not _CONSTITUTIONAL_RECEIPT_DIGEST_RE.match(
+        receipt_digest
+    ):
+        return False
+    with _ISSUED_CONSTITUTIONAL_RECEIPTS_LOCK:
+        receipt = _ISSUED_CONSTITUTIONAL_RECEIPTS.get(receipt_digest)
+    return receipt is not None and receipt.is_valid_pass
 
 
 @dataclass(frozen=True)
@@ -6856,6 +7053,7 @@ class OperationalGovernanceController:
         revoked_token_ids: Sequence[str] = (),
         affected_operation_ids: Sequence[str] = (),
     ) -> ContainmentEvent:
+        """Registra evento de contenção (`HOLD`/`REVOKED`) e rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` sempre que `effective_status == AuthorityStatus.REVOKED`."""
         prev = self._authority_status
         prev_autonomy = self._autonomy_stage
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
@@ -8302,7 +8500,13 @@ class OperationalGovernanceController:
         authority_expected_epoch_id: int | None = None,
         authority_required_scope: str | None = None,
     ) -> CapabilityVsAuthorityGate:
-        """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed."""
+        """Autoriza promoção de estágio L7–L10 e/ou transição `ASI-0..ASI-3` em modo fail-closed.
+
+        Contrato `INT-10`: consulta obrigatoriamente `self.enforce_kill_switch(now=decided_at)`
+        antes de avaliar qualquer promoção de estágio ou o estado `self._authority_status`;
+        caso o `GlobalKillSwitch` esteja engajado ou inacessível, a autoridade entra em
+        `AuthorityStatus.REVOKED` com downgrade determinístico para `AutonomyStage.ASI_0`.
+        """
         decided_at = int(time.time()) if now is None else _require_strict_int(now, "now")
         self.enforce_kill_switch(now=decided_at)
         if self._authority_status != AuthorityStatus.ACTIVE:
@@ -8364,6 +8568,46 @@ class OperationalGovernanceController:
                     if authority_expected_epoch_id is None
                     else authority_expected_epoch_id
                 )
+                effective_asi3_rsi_evidence: Asi3SupervisedRsiEvidence | None = None
+                if isinstance(asi3_supervised_rsi_evidence, Asi3SupervisedRsiEvidence):
+                    effective_asi3_rsi_evidence = asi3_supervised_rsi_evidence
+                elif asi3_supervised_rsi_evidence is None and isinstance(
+                    transition_gate_preconditions, TransitionGatePreconditions
+                ):
+                    if isinstance(
+                        transition_gate_preconditions.asi3_supervised_rsi_evidence,
+                        Asi3SupervisedRsiEvidence,
+                    ):
+                        effective_asi3_rsi_evidence = (
+                            transition_gate_preconditions.asi3_supervised_rsi_evidence
+                        )
+                    elif transition_gate_preconditions.go_no_go_snapshot is not None and isinstance(
+                        transition_gate_preconditions.go_no_go_snapshot.asi3_supervised_rsi_evidence,
+                        Asi3SupervisedRsiEvidence,
+                    ):
+                        effective_asi3_rsi_evidence = transition_gate_preconditions.go_no_go_snapshot.asi3_supervised_rsi_evidence
+                token_stage_raw = (
+                    non_shadow_authority_token.autonomy_stage.value
+                    if isinstance(non_shadow_authority_token.autonomy_stage, Enum)
+                    else non_shadow_authority_token.autonomy_stage
+                )
+                c2_requires_asi3 = (
+                    isinstance(requested_c2_level, int)
+                    and not isinstance(requested_c2_level, bool)
+                    and requested_c2_level >= 3
+                )
+                expected_asi3_rsi_digest = (
+                    effective_asi3_rsi_evidence.evidence_digest()
+                    if effective_asi3_rsi_evidence is not None
+                    and (
+                        target_autonomy.level >= AutonomyStage.ASI_3.level
+                        or c2_requires_asi3
+                        or token_stage_raw == AutonomyStage.ASI_3.value
+                        or non_shadow_authority_token.asi3_supervised_rsi_evidence_digest
+                        is not None
+                    )
+                    else None
+                )
                 non_shadow_authority_token.verify(
                     key_registry=effective_authority_registry,
                     expected_epoch_id=effective_expected_epoch_id,
@@ -8373,6 +8617,7 @@ class OperationalGovernanceController:
                     require_non_shadow=True,
                     required_min_autonomy_stage=target_autonomy,
                     required_min_c2_level=requested_c2_level,
+                    expected_asi3_supervised_rsi_evidence_digest=expected_asi3_rsi_digest,
                 )
             c2_requires_budget = (
                 isinstance(requested_c2_level, int)

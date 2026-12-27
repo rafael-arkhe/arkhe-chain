@@ -3021,3 +3021,134 @@ def test_execute_action_with_bitllm_enforces_compositional_trajectory_guard_and_
     assert r_unknown.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
     assert len(gateway_calls) == gateway_before_unknown
     assert len(bitllm_exec_calls) == bitllm_exec_before_unknown
+
+
+def test_build_prompt_and_json_rpc_reject_nan_infinity_fail_closed(monkeypatch: Any) -> None:
+    """Fronteira F0.1: `build_prompt()` e `_json_rpc()` rejeitam NaN/Infinity fail-closed e emitem JCS."""
+    import pytest
+    from arkhe_runtime.action_gate_client import _json_rpc
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        jcs_canonical_bytes,
+        strict_json_loads,
+    )
+
+    bad_telemetries: list[dict[str, float]] = [
+        {"cpu_usage": float("nan"), "network_latency": 1.0},
+        {"cpu_usage": 0.25, "network_latency": float("inf")},
+        {"cpu_usage": float("-inf"), "network_latency": 1.0},
+        {"cpu_usage": float("nan"), "network_latency": float("inf")},
+    ]
+    for telemetry in bad_telemetries:
+        with pytest.raises((ExperimentContractError, ValueError)):
+            ActionGateClient.build_prompt(
+                action="read_status",
+                goal="health_check",
+                anchor="anchor:f01",
+                telemetry=telemetry,
+                step_index=0,
+            )
+
+    prompt_bytes = ActionGateClient.build_prompt(
+        action="read_status",
+        goal="health_check",
+        anchor="anchor:f01",
+        telemetry={"cpu_usage": 0.25, "network_latency": 2.0},
+        step_index=1,
+    )
+    expected_prompt = jcs_canonical_bytes(
+        {
+            "action": "read_status",
+            "anchor": "anchor:f01",
+            "cpu_usage": 0.25,
+            "goal": "health_check",
+            "network_latency": 2.0,
+            "step_index": 1,
+        }
+    )
+    assert prompt_bytes == expected_prompt
+    assert strict_json_loads(prompt_bytes.decode("utf-8"))["cpu_usage"] == 0.25
+
+    # Disciplina UTF-8 -> NFC -> JCS: "e\u0301" (NFD) normalizado para "\u00e9" (NFC) e 0.0 -> 0.
+    canonical_nfc = ActionGateClient.build_prompt(
+        action="read_status",
+        goal="cafe\u0301",
+        anchor="anchor:f01",
+        telemetry={"cpu_usage": 0.0, "network_latency": 1.5},
+        step_index=2,
+    )
+    assert canonical_nfc == (
+        b'{"action":"read_status","anchor":"anchor:f01","cpu_usage":0,'
+        b'"goal":"caf\xc3\xa9","network_latency":1.5,"step_index":2}'
+    )
+
+    captured_requests: list[Any] = []
+
+    def _recording_fetch(req: Any, *, timeout_secs: float = 10.0) -> dict[str, Any]:
+        captured_requests.append((req, timeout_secs))
+        return {"jsonrpc": "2.0", "id": 1, "result": "0x1"}
+
+    monkeypatch.setattr("arkhe_runtime.action_gate_client.fetch_bounded_json", _recording_fetch)
+
+    for bad_params in (
+        [{"metric": float("nan")}],
+        [float("inf")],
+        [float("-inf")],
+    ):
+        with pytest.raises((ExperimentContractError, ValueError)):
+            _json_rpc("http://127.0.0.1:8545", "eth_call", bad_params)
+    assert captured_requests == []
+
+    result = _json_rpc("http://127.0.0.1:8545", "eth_blockNumber", [])
+    assert result == "0x1"
+    assert len(captured_requests) == 1
+    req_obj, _ = captured_requests[0]
+    assert req_obj.data == jcs_canonical_bytes(
+        {"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}
+    )
+
+
+def test_json_rpc_rejects_duplicate_keys_and_nan_response_fail_closed() -> None:
+    """Teste consumidor F0.1: `_json_rpc` falha fechado via `fetch_bounded_json` em resposta ambígua."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    import pytest
+    from arkhe_runtime.action_gate_client import _json_rpc
+    from arkhe_runtime.http_egress import HttpEgressError
+
+    bodies: dict[str, bytes] = {
+        "/dup": b'{"jsonrpc":"2.0","id":1,"result":"0x1","result":"0x2"}',
+        "/nan": b'{"jsonrpc":"2.0","id":1,"result":NaN}',
+        "/inf": b'{"jsonrpc":"2.0","id":1,"result":Infinity}',
+        "/dup-and-nan": b'{"jsonrpc":"2.0","id":1,"result":"0x00","result":"0x01","gas":NaN}',
+        "/ok": b'{"jsonrpc":"2.0","id":1,"result":"0x2a"}',
+    }
+
+    class _RpcHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = bodies.get(self.path, b'{"jsonrpc":"2.0","id":1,"error":"not_found"}')
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), _RpcHandler)
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://{host}:{port}"
+    try:
+        assert _json_rpc(f"{base_url}/ok", "eth_blockNumber", [], timeout_secs=2.0) == "0x2a"
+        for bad_path in ("/dup", "/nan", "/inf", "/dup-and-nan"):
+            with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
+                _json_rpc(f"{base_url}{bad_path}", "eth_blockNumber", [], timeout_secs=2.0)
+    finally:
+        server.shutdown()
+        server.server_close()

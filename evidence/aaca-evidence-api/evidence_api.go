@@ -41,6 +41,13 @@ const (
 	HeaderTenantID       = "X-Arkhe-Tenant-ID"
 	HeaderIdempotencyKey = "Idempotency-Key"
 	HeaderTraceparent    = "traceparent"
+	HeaderIfNoneMatch    = "If-None-Match"
+	HeaderETag           = "ETag"
+	HeaderCacheControl   = "Cache-Control"
+	HeaderVary           = "Vary"
+
+	CacheControlEvidencePrivate = "private, max-age=60, must-revalidate"
+	CacheControlNoStore         = "no-store"
 
 	MaxPayloadBytes = 1048576 // 1 MiB
 	MaxJSONDepth    = 32
@@ -360,21 +367,37 @@ func (s *InMemoryEvidenceStore) GetByID(_ context.Context, tenantID, id string) 
 }
 
 // SQLRLSPolicyAuditor audita a migração PostgreSQL quanto a ENABLE/FORCE RLS.
+//
+// Contrato imutável: migrationSQL é imutável após a construção da instância e
+// sua validação por ValidatePostgresRLSMigration é puramente determinística e
+// fail-closed. Portanto, o resultado da auditoria pode ser avaliado uma única
+// vez por instância e reutilizado em O(1) nas verificações subsequentes.
 type SQLRLSPolicyAuditor struct {
 	migrationSQL string
+	once         sync.Once
+	auditErr     error
 }
 
-// NewSQLRLSPolicyAuditor cria um auditor de política PostgreSQL RLS.
+// NewSQLRLSPolicyAuditor cria um auditor de política PostgreSQL RLS com
+// contrato imutável e avaliação determinística fail-closed sobre migrationSQL.
 func NewSQLRLSPolicyAuditor(migrationSQL string) *SQLRLSPolicyAuditor {
-	return &SQLRLSPolicyAuditor{migrationSQL: migrationSQL}
+	a := &SQLRLSPolicyAuditor{migrationSQL: migrationSQL}
+	a.once.Do(func() {
+		a.auditErr = ValidatePostgresRLSMigration(a.migrationSQL)
+	})
+	return a
 }
 
-// AuditRLSPolicy valida a política RLS em modo fail-closed.
+// AuditRLSPolicy retorna o resultado determinístico fail-closed da política RLS
+// sobre o migrationSQL imutável da instância.
 func (a *SQLRLSPolicyAuditor) AuditRLSPolicy(_ context.Context) error {
 	if a == nil {
 		return ErrRLSPolicyInvalid
 	}
-	return ValidatePostgresRLSMigration(a.migrationSQL)
+	a.once.Do(func() {
+		a.auditErr = ValidatePostgresRLSMigration(a.migrationSQL)
+	})
+	return a.auditErr
 }
 
 // ValidatePostgresRLSMigration verifica que o schema PostgreSQL impõe
@@ -451,6 +474,20 @@ type durationHistogram struct {
 	buckets []uint64
 	count   uint64
 	sum     float64
+}
+
+// metricsSnapshot representa uma cópia pontual e isolada do estado interno de
+// PrometheusMetrics, coletada sob mutex para permitir ordenação, formatação e
+// escrita HTTP sem reter o lock durante operações de I/O.
+type metricsSnapshot struct {
+	requests         map[reqMetricKey]uint64
+	rejections       map[string]uint64
+	replays          uint64
+	buckets          []float64
+	durations        map[string]durationHistogram
+	traceparentValid uint64
+	traceparentInval uint64
+	ready            bool
 }
 
 // PrometheusMetrics exporta métricas no formato Prometheus 0.0.4 com
@@ -536,17 +573,59 @@ func (m *PrometheusMetrics) SetReady(ready bool) {
 	m.ready = ready
 }
 
+func (m *PrometheusMetrics) snapshot() metricsSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	requests := make(map[reqMetricKey]uint64, len(m.requests))
+	for k, v := range m.requests {
+		requests[k] = v
+	}
+
+	rejections := make(map[string]uint64, len(m.rejections))
+	for k, v := range m.rejections {
+		rejections[k] = v
+	}
+
+	buckets := make([]float64, len(m.buckets))
+	copy(buckets, m.buckets)
+
+	durations := make(map[string]durationHistogram, len(m.durations))
+	for route, h := range m.durations {
+		if h == nil {
+			continue
+		}
+		copiedBuckets := make([]uint64, len(h.buckets))
+		copy(copiedBuckets, h.buckets)
+		durations[route] = durationHistogram{
+			buckets: copiedBuckets,
+			count:   h.count,
+			sum:     h.sum,
+		}
+	}
+
+	return metricsSnapshot{
+		requests:         requests,
+		rejections:       rejections,
+		replays:          m.replays,
+		buckets:          buckets,
+		durations:        durations,
+		traceparentValid: m.traceparentValid,
+		traceparentInval: m.traceparentInval,
+		ready:            m.ready,
+	}
+}
+
 // Handler expõe /metrics em formato textual Prometheus 0.0.4.
 func (m *PrometheusMetrics) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		m.mu.Lock()
-		defer m.mu.Unlock()
+		snap := m.snapshot()
 
 		var b strings.Builder
 		b.WriteString("# HELP aaca_evidence_requests_total Total de requisições HTTP processadas pela AACA Evidence API.\n")
 		b.WriteString("# TYPE aaca_evidence_requests_total counter\n")
-		reqKeys := make([]reqMetricKey, 0, len(m.requests))
-		for k := range m.requests {
+		reqKeys := make([]reqMetricKey, 0, len(snap.requests))
+		for k := range snap.requests {
 			reqKeys = append(reqKeys, k)
 		}
 		sort.Slice(reqKeys, func(i, j int) bool {
@@ -559,34 +638,34 @@ func (m *PrometheusMetrics) Handler() http.Handler {
 			return reqKeys[i].status < reqKeys[j].status
 		})
 		for _, k := range reqKeys {
-			fmt.Fprintf(&b, "aaca_evidence_requests_total{method=%q,route=%q,status=%q} %d\n", k.method, k.route, strconv.Itoa(k.status), m.requests[k])
+			fmt.Fprintf(&b, "aaca_evidence_requests_total{method=%q,route=%q,status=%q} %d\n", k.method, k.route, strconv.Itoa(k.status), snap.requests[k])
 		}
 
 		b.WriteString("# HELP aaca_evidence_rejections_total Total de rejeições fail-closed por motivo.\n")
 		b.WriteString("# TYPE aaca_evidence_rejections_total counter\n")
-		reasons := make([]string, 0, len(m.rejections))
-		for r := range m.rejections {
+		reasons := make([]string, 0, len(snap.rejections))
+		for r := range snap.rejections {
 			reasons = append(reasons, r)
 		}
 		sort.Strings(reasons)
 		for _, r := range reasons {
-			fmt.Fprintf(&b, "aaca_evidence_rejections_total{reason=%q} %d\n", r, m.rejections[r])
+			fmt.Fprintf(&b, "aaca_evidence_rejections_total{reason=%q} %d\n", r, snap.rejections[r])
 		}
 
 		b.WriteString("# HELP aaca_evidence_idempotent_replays_total Total de replays idempotentes atendidos.\n")
 		b.WriteString("# TYPE aaca_evidence_idempotent_replays_total counter\n")
-		fmt.Fprintf(&b, "aaca_evidence_idempotent_replays_total %d\n", m.replays)
+		fmt.Fprintf(&b, "aaca_evidence_idempotent_replays_total %d\n", snap.replays)
 
 		b.WriteString("# HELP aaca_evidence_request_duration_seconds Distribuição de duração das requisições HTTP em segundos por rota.\n")
 		b.WriteString("# TYPE aaca_evidence_request_duration_seconds histogram\n")
-		routes := make([]string, 0, len(m.durations))
-		for r := range m.durations {
+		routes := make([]string, 0, len(snap.durations))
+		for r := range snap.durations {
 			routes = append(routes, r)
 		}
 		sort.Strings(routes)
 		for _, r := range routes {
-			h := m.durations[r]
-			for i, bound := range m.buckets {
+			h := snap.durations[r]
+			for i, bound := range snap.buckets {
 				le := strconv.FormatFloat(bound, 'g', -1, 64)
 				fmt.Fprintf(&b, "aaca_evidence_request_duration_seconds_bucket{route=%q,le=%q} %d\n", r, le, h.buckets[i])
 			}
@@ -597,18 +676,19 @@ func (m *PrometheusMetrics) Handler() http.Handler {
 
 		b.WriteString("# HELP aaca_evidence_traceparent_propagated_total Total de cabeçalhos W3C traceparent correlacionados.\n")
 		b.WriteString("# TYPE aaca_evidence_traceparent_propagated_total counter\n")
-		fmt.Fprintf(&b, "aaca_evidence_traceparent_propagated_total{valid=\"true\"} %d\n", m.traceparentValid)
-		fmt.Fprintf(&b, "aaca_evidence_traceparent_propagated_total{valid=\"false\"} %d\n", m.traceparentInval)
+		fmt.Fprintf(&b, "aaca_evidence_traceparent_propagated_total{valid=\"true\"} %d\n", snap.traceparentValid)
+		fmt.Fprintf(&b, "aaca_evidence_traceparent_propagated_total{valid=\"false\"} %d\n", snap.traceparentInval)
 
 		b.WriteString("# HELP aaca_evidence_readyz_status Estado atual de prontidão fail-closed (1=pronto, 0=não pronto).\n")
 		b.WriteString("# TYPE aaca_evidence_readyz_status gauge\n")
 		readyVal := 0
-		if m.ready {
+		if snap.ready {
 			readyVal = 1
 		}
 		fmt.Fprintf(&b, "aaca_evidence_readyz_status %d\n", readyVal)
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.Header().Set(HeaderCacheControl, CacheControlNoStore)
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, b.String())
 	})
@@ -1089,6 +1169,7 @@ func (s *apiServer) checkReadiness(ctx context.Context) (bool, map[string]string
 }
 
 func (s *apiServer) handleReadyz(w http.ResponseWriter, r *http.Request, tc traceContext) {
+	w.Header().Set(HeaderCacheControl, CacheControlNoStore)
 	ready, checks := s.checkReadiness(r.Context())
 	if !ready {
 		s.metrics.RecordRejection("not_ready")
@@ -1260,7 +1341,42 @@ func (s *apiServer) handleGetEvidence(w http.ResponseWriter, r *http.Request, id
 		}
 		return
 	}
+	etag := strongETagFromSHA256(rec.PayloadSHA256)
+	w.Header().Set(HeaderETag, etag)
+	w.Header().Set(HeaderCacheControl, CacheControlEvidencePrivate)
+	w.Header().Set(HeaderVary, HeaderTenantID)
+	if ifNoneMatchMatches(r.Header, etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	s.writeJSON(w, http.StatusOK, rec)
+}
+
+func strongETagFromSHA256(digestHex string) string {
+	return `"` + digestHex + `"`
+}
+
+// ifNoneMatchMatches avalia o cabeçalho If-None-Match conforme a comparação
+// fraca definida na RFC 9110 §13.1.2 (incluindo listas separadas por vírgula,
+// prefixo fraco W/ e curinga *).
+func ifNoneMatchMatches(headers http.Header, strongETag string) bool {
+	target := strings.TrimSpace(strongETag)
+	if target == "" {
+		return false
+	}
+	for _, raw := range headers.Values(HeaderIfNoneMatch) {
+		for _, candidate := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "*" {
+				return true
+			}
+			normalized := strings.TrimSpace(strings.TrimPrefix(trimmed, "W/"))
+			if normalized == target {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func computeRequestDigest(env SignedEvidenceEnvelope, canonicalHashHex string) string {

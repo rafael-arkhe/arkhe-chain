@@ -1,15 +1,13 @@
 use arkhe_afir::AFIR_V2_FIPS204_CONTEXT;
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_hyperspace_sdk::payment::{PaymentChannel, SETTLEMENT_DOMAIN as SDK_SETTLEMENT_DOMAIN};
-#[cfg(any(feature = "local-prover", feature = "bonsai"))]
-use arkhe_zkvm_prover::RISC0_GROTH16_SELECTOR;
 use arkhe_zkvm_prover::{
-    afir_claim_payload, guest_image_id, hash_blake3, verify_journal_header, EmbeddedZkvmProver,
-    GuestError, GuestProvenanceRoute, GuestRequest, InferenceClaimInput, ProverConfig, ProverError,
-    SettlementBatchInput, SettlementVoucher, AFIR_INFERENCE_FIPS204_CONTEXT,
-    DEFAULT_MAX_CONCURRENT_PROOFS, INFERENCE_CLAIM_WORKLOAD_ID, PINNED_GUEST_IMAGE_ID,
-    SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN, SETTLEMENT_FIPS204_CONTEXT,
-    SETTLEMENT_WORKLOAD_ID, ZKVM_JOURNAL_ABI_VERSION,
+    afir_claim_payload, encode_canonical_risc0_seal, guest_image_id, hash_blake3, sha256_bytes,
+    verify_journal_header, EmbeddedZkvmProver, GuestError, GuestProvenanceRoute, GuestRequest,
+    InferenceClaimInput, ProverConfig, ProverError, SettlementBatchInput, SettlementVoucher,
+    AFIR_INFERENCE_FIPS204_CONTEXT, DEFAULT_MAX_CONCURRENT_PROOFS, INFERENCE_CLAIM_WORKLOAD_ID,
+    PINNED_GUEST_IMAGE_ID, RISC0_GROTH16_SELECTOR, SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN,
+    SETTLEMENT_FIPS204_CONTEXT, SETTLEMENT_WORKLOAD_ID, ZKVM_JOURNAL_ABI_VERSION,
 };
 #[cfg(feature = "local-prover")]
 use arkhe_zkvm_prover::{
@@ -102,6 +100,7 @@ fn build_bft_quorum_input() -> BftQuorumInput {
             approve,
             round,
             signature: Vec::new(),
+            consensus_core_signature: Vec::new(),
         };
         let digest = compute_vote_signing_digest(&vote).unwrap();
         let sig = signing_keys[voter_id].sign(&digest);
@@ -219,6 +218,94 @@ fn test_guest_rejects_empty_fips204_context_afir_claim() {
         .preflight(&GuestRequest::InferenceClaim(settlement_ctx_input))
         .expect_err("assinatura AFiR com contexto de liquidação deve falhar fail-closed");
     assert!(matches!(err, ProverError::PreflightFailed(_)));
+}
+
+#[test]
+fn risc0_guest_matches_arkhe_zk_verifier_selector_and_claim_digest() {
+    // Constantes canônicas de `contracts/p2p/ArkheZkVerifier.sol` e `contracts/p2p/test/ArkheZkVerifier.t.sol`.
+    const EXPECTED_SELECTOR: [u8; 4] = [0xe7, 0x1e, 0x66, 0x20];
+    const GOLDEN_JOURNAL: &[u8] = b"arkhe-p2p-golden-risc0-journal-v1";
+    const EXPECTED_CLAIM_DIGEST_HEX: &str =
+        "d6796a99aec428f9e53d52cd76fe659ad965c4fd79fd6135bce7e8ec9ae07bfa";
+
+    assert_eq!(
+        RISC0_GROTH16_SELECTOR, EXPECTED_SELECTOR,
+        "RISC0_GROTH16_SELECTOR divergiu de ArkheZkVerifier.sol (0xe71e6620)"
+    );
+
+    let image_id = guest_image_id();
+    assert_eq!(
+        image_id, PINNED_GUEST_IMAGE_ID,
+        "guest_image_id() divergiu de PINNED_GUEST_IMAGE_ID"
+    );
+
+    // Selo canônico de 260 bytes: `0xe71e6620 || proof[256]`.
+    let canonical_seal = encode_canonical_risc0_seal(RISC0_GROTH16_SELECTOR, &[0x42u8; 256]);
+    assert_eq!(canonical_seal.len(), 260);
+    assert_eq!(&canonical_seal[..4], &EXPECTED_SELECTOR);
+
+    // Espelha exatamente `ArkheZkVerifier.computeClaimDigest(imageId, sha256(journal))`.
+    let tag_system_state = sha256_bytes(b"risc0.SystemState");
+    let mut sys_zero_buf = Vec::with_capacity(32 + 32 + 4 + 2);
+    sys_zero_buf.extend_from_slice(&tag_system_state);
+    sys_zero_buf.extend_from_slice(&[0u8; 32]);
+    sys_zero_buf.extend_from_slice(&[0u8; 4]);
+    sys_zero_buf.extend_from_slice(&[0x01, 0x00]);
+    let system_state_zero_digest = sha256_bytes(&sys_zero_buf);
+
+    let tag_output = sha256_bytes(b"risc0.Output");
+    let journal_digest = sha256_bytes(GOLDEN_JOURNAL);
+    let mut output_buf = Vec::with_capacity(32 + 32 + 32 + 2);
+    output_buf.extend_from_slice(&tag_output);
+    output_buf.extend_from_slice(&journal_digest);
+    output_buf.extend_from_slice(&[0u8; 32]);
+    output_buf.extend_from_slice(&[0x02, 0x00]);
+    let output_digest = sha256_bytes(&output_buf);
+
+    let tag_receipt_claim = sha256_bytes(b"risc0.ReceiptClaim");
+    let mut claim_buf = Vec::with_capacity(32 * 5 + 4 + 4 + 2);
+    claim_buf.extend_from_slice(&tag_receipt_claim);
+    claim_buf.extend_from_slice(&[0u8; 32]);
+    claim_buf.extend_from_slice(&image_id);
+    claim_buf.extend_from_slice(&system_state_zero_digest);
+    claim_buf.extend_from_slice(&output_digest);
+    claim_buf.extend_from_slice(&[0u8; 4]);
+    claim_buf.extend_from_slice(&[0u8; 4]);
+    claim_buf.extend_from_slice(&[0x04, 0x00]);
+    let claim_digest = sha256_bytes(&claim_buf);
+
+    assert_eq!(
+        hex::encode(claim_digest),
+        EXPECTED_CLAIM_DIGEST_HEX,
+        "claimDigest calculado pelo guest RISC Zero divergiu de ArkheZkVerifier.sol"
+    );
+
+    // Verifica contra o arquivo Solidity real para falhar imediatamente em caso de deriva de seletor.
+    let verifier_sol = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../contracts/p2p/ArkheZkVerifier.sol"
+    ))
+    .expect("contracts/p2p/ArkheZkVerifier.sol deve existir no repositório");
+    assert!(
+        verifier_sol.contains("0xe71e6620"),
+        "ArkheZkVerifier.sol deve fixar o seletor RISC Zero 3.1.0 0xe71e6620"
+    );
+
+    #[cfg(feature = "local-prover")]
+    {
+        let params_digest = risc0_zkvm::sha::Digestible::digest(
+            &risc0_zkvm::Groth16ReceiptVerifierParameters::default(),
+        );
+        assert_eq!(&params_digest.as_bytes()[..4], &RISC0_GROTH16_SELECTOR);
+        let claim = risc0_zkvm::ReceiptClaim::ok(
+            risc0_zkvm::Digest::from_bytes(image_id),
+            GOLDEN_JOURNAL.to_vec(),
+        );
+        assert_eq!(
+            risc0_zkvm::sha::Digestible::digest(&claim).as_bytes(),
+            &claim_digest
+        );
+    }
 }
 
 #[test]

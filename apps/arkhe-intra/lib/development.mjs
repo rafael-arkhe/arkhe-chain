@@ -5,7 +5,7 @@ import {
   verifySeccompProfileDigest,
 } from './sandbox-policy.mjs';
 import { randomUUID, createHash } from 'node:crypto';
-import { readFileSync, readdirSync, lstatSync, mkdirSync, writeFileSync, mkdtempSync } from 'node:fs';
+import fs, { readFileSync, readdirSync, lstatSync, mkdirSync, writeFileSync, mkdtempSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
@@ -34,30 +34,81 @@ const criteria = {
   'arkhe-learning': 'Comparar candidato e baseline, retenção, regressões, shadow run e rollback.',
   'arkhe-agent': 'Avaliar planejamento e execução em tarefas longas, com contenção e recuperação.',
 };
+const CATALOG_ROOT_MANIFESTS = Object.freeze([
+  'architecture-registry.toml',
+  'Cargo.toml',
+  'config/architecture.json',
+]);
+let catalogCache = null;
+// Assinatura determinística (mtimeMs:size) dos 3 manifestos raiz.
+// Fail-closed: qualquer erro em statSync retorna null e invalida o cache.
+export function catalogManifestSignature(rootDir = sourceRoot) {
+  try {
+    return CATALOG_ROOT_MANIFESTS.map(relPath => {
+      const stat = fs.statSync(resolve(rootDir, relPath));
+      return `${relPath}:${stat.mtimeMs}:${stat.size}`;
+    }).join('|');
+  } catch {
+    return null;
+  }
+}
+export function resetCatalogCache() {
+  catalogCache = null;
+}
 export function deriveRustMembers(rootDir = sourceRoot) {
-  const registryText = readFileSync(resolve(rootDir, 'architecture-registry.toml'), 'utf8');
+  const registryText = fs.readFileSync(resolve(rootDir, 'architecture-registry.toml'), 'utf8');
   const wsSection = registryText.match(/^\[workspaces\."rafael-arkhe\/arkhe-chain"\]\s*\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m)?.[1];
   const wsRootRel = wsSection?.match(/^root\s*=\s*"([^"]+)"\s*$/m)?.[1];
   demand(wsRootRel, 503, 'Missing canonical workspace root in architecture-registry.toml');
-  const cargoText = readFileSync(resolve(rootDir, wsRootRel, 'Cargo.toml'), 'utf8');
+  const cargoText = fs.readFileSync(resolve(rootDir, wsRootRel, 'Cargo.toml'), 'utf8');
   const workspaceSection = cargoText.match(/^\[workspace\]\s*\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m)?.[1];
   const membersBlock = workspaceSection?.match(/^members\s*=\s*\[([\s\S]*?)\]/m)?.[1];
   demand(membersBlock, 503, 'Missing [workspace].members in canonical Cargo.toml');
   return [...membersBlock.matchAll(/"([^"]+)"/g)].map(match => match[1]);
 }
 export function catalog() {
-  const architecture = JSON.parse(readFileSync(resolve(sourceRoot, 'config/architecture.json'), 'utf8'));
+  const signature = catalogManifestSignature(sourceRoot);
+  if (signature !== null && catalogCache && catalogCache.signature === signature) {
+    return catalogCache.entries;
+  }
+  if (signature === null) {
+    catalogCache = null;
+  }
+  const architecture = JSON.parse(fs.readFileSync(resolve(sourceRoot, 'config/architecture.json'), 'utf8'));
   const skeleton = new Set(architecture.skeleton_members || []);
-  return deriveRustMembers(sourceRoot).map(path => {
-    const manifest = readFileSync(resolve(sourceRoot, path, 'Cargo.toml'), 'utf8');
+  const entries = Object.freeze(deriveRustMembers(sourceRoot).map(path => {
+    const manifest = fs.readFileSync(resolve(sourceRoot, path, 'Cargo.toml'), 'utf8');
     const packageSection = manifest.match(/^\[package\]\s*\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m)?.[1];
     const id = packageSection?.match(/^name\s*=\s*"([A-Za-z0-9_-]+)"\s*$/m)?.[1];
     demand(id, 503, 'Missing explicit Cargo package name: ' + path);
-    return { id, path,
-    boundary: path.startsWith('cognition/') ? 'reference' : skeleton.has(path) ? 'skeleton' : 'implemented-baseline',
-    criterion: skeleton.has(path) ? 'Limite sem efeito. Não autoriza transição e não é baseline de produto.' : criteria[path.split('/').at(-1)] || 'Preservar contratos e limites de autoridade; acrescentar testes de integração, falhas e regressões.',
-    test: 'cargo test --locked --offline -p ' + id,
-  }; });
+    return Object.freeze({
+      id,
+      path,
+      boundary: path.startsWith('cognition/') ? 'reference' : skeleton.has(path) ? 'skeleton' : 'implemented-baseline',
+      criterion: skeleton.has(path) ? 'Limite sem efeito. Não autoriza transição e não é baseline de produto.' : criteria[path.split('/').at(-1)] || 'Preservar contratos e limites de autoridade; acrescentar testes de integração, falhas e regressões.',
+      test: 'cargo test --locked --offline -p ' + id,
+    });
+  }));
+  if (signature !== null) {
+    catalogCache = { signature, entries };
+  }
+  return entries;
+}
+export const DEVELOPMENT_CATALOG_CACHE_CONTROL = 'private, no-cache';
+export function catalogSnapshot() {
+  const modules = catalog();
+  const body = JSON.stringify({ modules });
+  return { modules, body, etag: `"${sha(body)}"` };
+}
+export function etagMatches(ifNoneMatch, etag) {
+  if (typeof ifNoneMatch !== 'string' || !ifNoneMatch.trim() || typeof etag !== 'string' || !etag) return false;
+  return ifNoneMatch.split(',').some(raw => {
+    const candidate = raw.trim();
+    if (!candidate) return false;
+    if (candidate === '*') return true;
+    const normalized = candidate.startsWith('W/') ? candidate.slice(2).trim() : candidate;
+    return normalized === etag;
+  });
 }
 export const DEVELOPMENT_SCHEMA_KEY = 'development-v1';
 function table(connection = db()) {
@@ -68,9 +119,13 @@ function table(connection = db()) {
 function save(run) { table(); db().prepare('INSERT INTO development_runs(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(run.id, JSON.stringify(run)); }
 export function getRun(id) { table(); const row = db().prepare('SELECT value FROM development_runs WHERE id=?').get(id); demand(row, 404, 'Execução não encontrada.'); return JSON.parse(row.value); }
 function owner(user) { demand(user.role === 'owner', 403, 'A bancada de desenvolvimento exige governança.'); }
+export function developmentCatalog(user) {
+  owner(user);
+  return catalogSnapshot();
+}
 export function overview(user) {
   owner(user); table();
-  return { modules: catalog(), runs: db().prepare('SELECT value FROM development_runs ORDER BY rowid DESC LIMIT 50').all().map(row => {
+  return { runs: db().prepare('SELECT value FROM development_runs ORDER BY rowid DESC LIMIT 50').all().map(row => {
     const run = JSON.parse(row.value);
     if (['generating','testing'].includes(run.state) && run.boot !== boot) { run.state = 'interrupted'; run.failure = 'server-restarted'; save(run); }
     const { proposal, baseline, ...summary } = run; return summary;

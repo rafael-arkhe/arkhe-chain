@@ -28,7 +28,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NoReturn
+from typing import Any
 
 from arkhe_runtime.aaca_algorithm_card import (
     CANONICAL_FAMILY_BY_ALGORITHM,
@@ -71,6 +71,7 @@ from arkhe_runtime.experiment_contract import (
     DependencyGraph,
     ExperimentContractError,
     sha256_jcs_canonical,
+    strict_json_loads,
 )
 from arkhe_runtime.independent_assurance import (
     BlindReplicationAttestation,
@@ -401,6 +402,11 @@ class ExecutionEvidenceReceipt:
                 "payload de ExecutionEvidenceReceipt deve ser um mapeamento JSON",
                 reason="invalid_execution_receipt_payload",
             )
+        _reject_unknown_fields(
+            data,
+            _EXECUTION_RECEIPT_ALLOWED_FIELDS,
+            context="ExecutionEvidenceReceipt",
+        )
         raw_passed = data.get("passed_tests")
         raw_failed = data.get("failed_tests", ())
         if not isinstance(raw_passed, Sequence) or isinstance(raw_passed, (str, bytes)):
@@ -419,14 +425,26 @@ class ExecutionEvidenceReceipt:
                 "receipt_digest obrigatório ausente em ExecutionEvidenceReceipt serializado",
                 reason="missing_or_unverified_execution_receipt",
             )
+        raw_multi_seed = data.get("multi_seed", False)
+        if not isinstance(raw_multi_seed, bool):
+            raise PatchworkAuditError(
+                "multi_seed deve ser booleano explícito em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
+        raw_cross_domain = data.get("cross_domain", False)
+        if not isinstance(raw_cross_domain, bool):
+            raise PatchworkAuditError(
+                "cross_domain deve ser booleano explícito em ExecutionEvidenceReceipt",
+                reason="invalid_execution_receipt_payload",
+            )
         return cls(
             suite_command=data.get("suite_command", ""),  # type: ignore[arg-type]
             git_commit=data.get("git_commit", ""),  # type: ignore[arg-type]
             passed_tests=tuple(raw_passed),
             failed_tests=tuple(raw_failed),
             receipt_digest=receipt_digest,
-            multi_seed=bool(data.get("multi_seed", False)),
-            cross_domain=bool(data.get("cross_domain", False)),
+            multi_seed=raw_multi_seed,
+            cross_domain=raw_cross_domain,
         )
 
 
@@ -465,23 +483,35 @@ def load_execution_receipts_file(path: Path) -> tuple[ExecutionEvidenceReceipt, 
     """Carrega e valida lista JSON de `ExecutionEvidenceReceipt` em modo fail-closed (F0.1).
 
     Contrato F0.1 fail-closed (alinhado a `load_patchwork_evidence_manifest_file()`):
-    - Constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) devem ser rejeitadas
-      no parser JSON via `parse_constant=_reject_non_finite_json_constant`, levantando
-      `PatchworkAuditError(reason="invalid_patchwork_manifest_payload")`.
+    - Delega ao parser canônico `strict_json_loads` (`_load_strict_patchwork_json`),
+      rejeitando constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) com
+      `PatchworkAuditError(reason="invalid_patchwork_manifest_payload")`, bem como
+      chaves duplicadas e colisões Unicode NFC/NFD.
     - Erros de leitura/UTF-8/sintaxe JSON ou estrutura raiz inválida levantam
       `PatchworkAuditError(reason="invalid_execution_receipt_payload")`.
     """
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de recibos de execução '{path}': {exc}",
             reason="invalid_execution_receipt_payload",
         ) from exc
-    if isinstance(parsed, Mapping) and "receipts" in parsed:
+    parsed = _load_strict_patchwork_json(
+        raw,
+        error_reason="invalid_execution_receipt_payload",
+    )
+    if isinstance(parsed, Mapping):
+        _reject_unknown_fields(
+            parsed,
+            _EXECUTION_RECEIPTS_WRAPPER_ALLOWED_FIELDS,
+            context="execution_receipts_file",
+        )
+        if "receipts" not in parsed:
+            raise PatchworkAuditError(
+                "arquivo de recibos de execução deve conter uma lista JSON ou objeto com chave 'receipts'",
+                reason="invalid_execution_receipt_payload",
+            )
         raw_items = parsed["receipts"]
     else:
         raw_items = parsed
@@ -509,6 +539,7 @@ _EXECUTION_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
         "cross_domain",
     }
 )
+_EXECUTION_RECEIPTS_WRAPPER_ALLOWED_FIELDS: frozenset[str] = frozenset({"receipts"})
 _PATCHWORK_MANIFEST_ALLOWED_FIELDS: frozenset[str] = frozenset(
     {
         "schema_version",
@@ -605,12 +636,31 @@ _CONTAINMENT_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
 )
 
 
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
-    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
-    raise PatchworkAuditError(
-        f"constante JSON não finita rejeitada em modo fail-closed: {token!r}",
-        reason="invalid_patchwork_manifest_payload",
-    )
+def _load_strict_patchwork_json(raw: str, *, error_reason: str) -> Any:
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    try:
+        return strict_json_loads(raw)
+    except ExperimentContractError as exc:
+        if exc.reason == "invalid_jcs_non_finite_number":
+            raise PatchworkAuditError(
+                f"constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="invalid_patchwork_manifest_payload",
+            ) from exc
+        if exc.reason == "jcs_duplicate_key":
+            raise PatchworkAuditError(
+                f"chave JSON duplicada rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="duplicate_json_key",
+            ) from exc
+        if exc.reason == "jcs_nfc_key_collision":
+            raise PatchworkAuditError(
+                "colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed "
+                f"({exc.reason}): {exc}",
+                reason="nfc_colliding_json_key",
+            ) from exc
+        raise PatchworkAuditError(
+            f"payload JSON inválido sob disciplina F0.1 ({exc.reason}): {exc}",
+            reason=error_reason,
+        ) from exc
 
 
 def _reject_unknown_fields(
@@ -1258,15 +1308,16 @@ def _parse_aaca_bundles_mapping(
 def load_patchwork_evidence_manifest_file(path: Path) -> PatchworkEvidenceManifest:
     """Carrega e valida `PatchworkEvidenceManifest` JSON em modo fail-closed (F0.1)."""
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de manifesto de evidências '{path}': {exc}",
             reason="invalid_patchwork_manifest_payload",
         ) from exc
+    parsed = _load_strict_patchwork_json(
+        raw,
+        error_reason="invalid_patchwork_manifest_payload",
+    )
     if not isinstance(parsed, Mapping):
         raise PatchworkAuditError(
             "arquivo de manifesto de evidências deve conter objeto JSON",
@@ -1554,6 +1605,38 @@ def build_execution_receipt_from_junit_xml(
     )
 
 
+def _collect_passing_testcases_across_junit_xmls(
+    xml_paths: tuple[Path, ...],
+    *,
+    suite_name: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """Valida cada JUnit XML individualmente em modo fail-closed e agrega os testcases aprovados.
+
+    Cada relatório em `xml_paths` deve ser validado via `_parse_junit_xml_passing_testcases()`
+    (rejeitando XML malformado, `<!DOCTYPE`/`<!ENTITY`, suíte vazia `tests=0` e qualquer
+    `<failure>`, `<error>` ou `<skipped>`), retornando a união determinística e ordenada de
+    tuplas `(file_attr, classname, tc_name)`.
+    """
+    if not xml_paths:
+        raise PatchworkAuditError(
+            "ao menos um relatório JUnit XML deve ser fornecido para agregação",
+            reason="invalid_junit_xml",
+        )
+    if not isinstance(suite_name, str) or not suite_name.strip():
+        raise PatchworkAuditError(
+            "suite_name deve ser string não vazia em _collect_passing_testcases_across_junit_xmls",
+            reason="invalid_execution_receipt_payload",
+        )
+    aggregated: set[tuple[str, str, str]] = set()
+    for xml_path in xml_paths:
+        passing_cases = _parse_junit_xml_passing_testcases(
+            Path(xml_path),
+            suite_name=suite_name,
+        )
+        aggregated.update(passing_cases)
+    return tuple(sorted(aggregated))
+
+
 def build_manifest_from_junit_xml(
     junit_xml_paths: Path | Sequence[Path],
     *,
@@ -1563,12 +1646,28 @@ def build_manifest_from_junit_xml(
     command: str | None = None,
     multi_seed: bool = True,
     cross_domain: bool = False,
+    merge_across_xmls: bool = False,
     aaca_bundles_by_item: Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]
     | None = None,
     derivation_timestamp: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP,
     repo_root: Path | None = None,
 ) -> PatchworkEvidenceManifest:
-    """Constrói fail-closed um `PatchworkEvidenceManifest` F0.1 a partir de relatórios JUnit XML."""
+    """Constrói fail-closed um `PatchworkEvidenceManifest` F0.1 a partir de relatórios JUnit XML.
+
+    Por padrão (`merge_across_xmls=False`), preserva o isolamento por arquivo XML. Quando
+    `merge_across_xmls=True` (opt-in via API ou `--merge-junit-xmls` na CLI), valida cada
+    arquivo individualmente em modo fail-closed (rejeitando `<!DOCTYPE`/`<!ENTITY`, `tests=0`,
+    `<failure>`, `<error>` ou `<skipped>` em qualquer relatório), agrega determinísticamente os
+    testcases aprovados cross-XML via `_collect_passing_testcases_across_junit_xmls()` para
+    cobrir itens multi-arquivo/multi-suíte (como `H4`) e emite um `ExecutionEvidenceReceipt`
+    consolidado com `passed_tests` ordenados e `suite_command` determinístico (baseado nos
+    nomes ordenados dos arquivos XML quando `command is None`).
+    """
+    if not isinstance(merge_across_xmls, bool):
+        raise PatchworkAuditError(
+            "merge_across_xmls deve ser booleano em build_manifest_from_junit_xml",
+            reason="invalid_execution_receipt_payload",
+        )
     if isinstance(junit_xml_paths, (str, Path)):
         xml_paths: tuple[Path, ...] = (Path(junit_xml_paths),)
     elif isinstance(junit_xml_paths, Sequence) and not isinstance(junit_xml_paths, bytes):
@@ -1606,7 +1705,67 @@ def build_manifest_from_junit_xml(
         requested_items = tuple(dict.fromkeys(validated_items))
 
     receipts: list[ExecutionEvidenceReceipt] = []
-    if len(xml_paths) == 1:
+    if merge_across_xmls:
+        if command is not None and (not isinstance(command, str) or not command.strip()):
+            raise PatchworkAuditError(
+                "command deve ser string não vazia em build_manifest_from_junit_xml",
+                reason="invalid_execution_receipt_payload",
+            )
+        if not isinstance(multi_seed, bool) or not isinstance(cross_domain, bool):
+            raise PatchworkAuditError(
+                "multi_seed e cross_domain devem ser booleanos em build_manifest_from_junit_xml",
+                reason="invalid_execution_receipt_payload",
+            )
+        passing_cases = _collect_passing_testcases_across_junit_xmls(
+            xml_paths,
+            suite_name=suite_name,
+        )
+        matched_test_ids: set[str] = set()
+        if requested_items is not None:
+            for item_id in requested_items:
+                for req_tid in required_map[item_id]:
+                    if not any(
+                        _junit_testcase_matches_test_id(tc, req_tid) for tc in passing_cases
+                    ):
+                        raise PatchworkAuditError(
+                            f"agregação de relatórios JUnit XML da suíte '{suite_name}' "
+                            f"não contém o teste obrigatório {req_tid!r} para o item {item_id}",
+                            reason="missing_required_junit_test_id",
+                            item_id=item_id,
+                        )
+                    matched_test_ids.add(req_tid)
+        else:
+            covered_items = tuple(
+                item_id
+                for item_id in PATCHWORK_V2_ITEM_IDS
+                if item_id in required_map
+                and all(
+                    any(_junit_testcase_matches_test_id(tc, tid) for tc in passing_cases)
+                    for tid in required_map[item_id]
+                )
+            )
+            if not covered_items:
+                raise PatchworkAuditError(
+                    "agregação dos relatórios JUnit XML fornecidos não cobriu integralmente nenhum item de RECEIPT_PROMOTABLE_PATCHWORK_ITEMS",
+                    reason="missing_required_junit_test_id",
+                )
+            for item_id in covered_items:
+                matched_test_ids.update(required_map[item_id])
+        sorted_xml_args = " ".join(
+            f"--junitxml={name}" for name in sorted(p.name for p in xml_paths)
+        )
+        eff_command = command if command is not None else f"pytest {sorted_xml_args}"
+        receipts.append(
+            ExecutionEvidenceReceipt(
+                suite_command=eff_command,
+                git_commit=resolved_commit,
+                passed_tests=tuple(sorted(matched_test_ids)),
+                failed_tests=(),
+                multi_seed=multi_seed,
+                cross_domain=cross_domain,
+            )
+        )
+    elif len(xml_paths) == 1:
         xml_path = xml_paths[0]
         eff_command = command if command is not None else f"pytest --junitxml={xml_path.name}"
         if requested_items is None:
@@ -1698,15 +1857,16 @@ def load_aaca_bundles_file(
 ) -> Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]:
     """Carrega e valida arquivo JSON de bundles AACA por item em modo fail-closed."""
     try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_non_finite_json_constant,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise PatchworkAuditError(
             f"falha ao ler arquivo de bundles AACA '{path}': {exc}",
             reason="invalid_aaca_bundles_mapping",
         ) from exc
+    parsed = _load_strict_patchwork_json(
+        raw,
+        error_reason="invalid_aaca_bundles_mapping",
+    )
     if not isinstance(parsed, Mapping):
         raise PatchworkAuditError(
             "arquivo de bundles AACA deve conter objeto JSON",
@@ -4023,6 +4183,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Comando da suíte de testes registrado nos recibos emitidos por --emit-manifest.",
     )
+    parser.add_argument(
+        "--merge-junit-xmls",
+        action="store_true",
+        help="Agrega fail-closed múltiplos relatórios --junit-xml em um único recibo consolidado no modo --emit-manifest.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         if args.emit_manifest:
@@ -4055,6 +4220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 git_commit=args.git_commit,
                 suite_name=args.suite_name,
                 command=args.command,
+                merge_across_xmls=args.merge_junit_xmls,
                 aaca_bundles_by_item=aaca_bundles,
                 repo_root=args.repo_root,
             )
@@ -4080,9 +4246,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.output is not None
             or args.item_ids is not None
             or args.command is not None
+            or args.merge_junit_xmls
         ):
             raise PatchworkAuditError(
-                "--junit-xml, --git-commit, --output, --item-ids e --command exigem --emit-manifest",
+                "--junit-xml, --git-commit, --output, --item-ids, --command e --merge-junit-xmls exigem --emit-manifest",
                 reason="conflicting_cli_arguments",
             )
         if args.receipts_manifest is not None and args.execution_receipts is not None:

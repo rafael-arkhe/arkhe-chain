@@ -115,17 +115,12 @@ contract ArkheZkVerifier is IZkVerifier {
             revert InvalidVerifyingKey();
         }
         if (
-            _isZeroPoint(vk.alpha1) || _isZeroPoint(vk.ic0) || _isZeroPoint(vk.ic1) || _isZeroPoint(vk.ic2)
-                || _isZeroPoint(vk.ic3) || _isZeroPoint(vk.ic4) || _isZeroPoint(vk.ic5)
+            _isInvalidG1(vk.alpha1) || _isInvalidG1(vk.ic0) || _isInvalidG1(vk.ic1) || _isInvalidG1(vk.ic2)
+                || _isInvalidG1(vk.ic3) || _isInvalidG1(vk.ic4) || _isInvalidG1(vk.ic5)
         ) {
             revert InvalidVerifyingKey();
         }
-        if (
-            vk.alpha1[0] >= PRIME_Q || vk.alpha1[1] >= PRIME_Q || vk.ic0[0] >= PRIME_Q || vk.ic0[1] >= PRIME_Q
-                || vk.ic1[0] >= PRIME_Q || vk.ic1[1] >= PRIME_Q || vk.ic2[0] >= PRIME_Q || vk.ic2[1] >= PRIME_Q
-                || vk.ic3[0] >= PRIME_Q || vk.ic3[1] >= PRIME_Q || vk.ic4[0] >= PRIME_Q || vk.ic4[1] >= PRIME_Q
-                || vk.ic5[0] >= PRIME_Q || vk.ic5[1] >= PRIME_Q
-        ) {
+        if (_isInvalidG2(vk.beta2) || _isInvalidG2(vk.gamma2) || _isInvalidG2(vk.delta2)) {
             revert InvalidVerifyingKey();
         }
 
@@ -177,7 +172,7 @@ contract ArkheZkVerifier is IZkVerifier {
     }
 
     /**
-     * @notice Returns the canonical RISC Zero 3.1.0 (`risc0-groth16 3.0.6`) BN254 Groth16 verifying key.
+     * @notice Retorna a chave de verificação BN254 Groth16 canônica do RISC Zero 3.1.0 (`risc0-groth16 3.0.6`).
      */
     function risc0VerifyingKey() public pure returns (VerifyingKey memory vk) {
         return Risc0Groth16VerifyingKey.verifyingKey();
@@ -351,8 +346,13 @@ contract ArkheZkVerifier is IZkVerifier {
         return success && out[0] == 1;
     }
 
-    function _isZeroPoint(uint256[2] memory p) internal pure returns (bool) {
-        return p[0] == 0 && p[1] == 0;
+    function _isInvalidG1(uint256[2] memory p) internal pure returns (bool) {
+        return p[0] >= PRIME_Q || p[1] >= PRIME_Q || (p[0] == 0 && p[1] == 0);
+    }
+
+    function _isInvalidG2(uint256[2][2] memory p) internal pure returns (bool) {
+        return p[0][0] >= PRIME_Q || p[0][1] >= PRIME_Q || p[1][0] >= PRIME_Q || p[1][1] >= PRIME_Q
+            || (p[0][0] == 0 && p[0][1] == 0 && p[1][0] == 0 && p[1][1] == 0);
     }
 
     function _ecAdd(uint256[2] memory p1, uint256[2] memory p2)

@@ -656,14 +656,14 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
         bad_json = verify_receipt_json_text("{json_malformado")
         self.assertEqual(bad_json["status"], "FAIL_CLOSED")
 
-        valid_json = json.dumps(_build_valid_test_receipt("stripe"))
+        valid_json = json.dumps(_build_valid_test_receipt("stripe"), allow_nan=False)
         dup_key_json = '{"amount_minor": 999,' + valid_json[1:]
         verdict_dup = verify_receipt_json_text(dup_key_json)
         self.assertEqual(verdict_dup["status"], "FAIL_CLOSED")
         self.assertTrue(any("duplicada" in err for err in verdict_dup["errors"]), verdict_dup)
 
     def test_rejects_non_finite_json_constants_and_canonical_nan(self) -> None:
-        valid_json = json.dumps(_build_valid_test_receipt("stripe"))
+        valid_json = json.dumps(_build_valid_test_receipt("stripe"), allow_nan=False)
         for token in ("NaN", "Infinity", "-Infinity"):
             poisoned_json = valid_json.replace('"amount_minor": 100', f'"amount_minor": {token}', 1)
             self.assertNotEqual(poisoned_json, valid_json)
@@ -675,7 +675,10 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
                 f"constante não-finita {token} deve falhar na fronteira sintática antes da verificação",
             )
             self.assertTrue(
-                any(f"non-finite JSON constant rejected: {token}" in err for err in verdict["errors"]),
+                any(
+                    f"non-finite JSON constant rejected: {token}" in err
+                    for err in verdict["errors"]
+                ),
                 f"token={token}: {verdict}",
             )
 
@@ -706,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
                     [f"FAIL_CLOSED: arquivo de recibo não encontrado: {path}"],
                     [],
                 )
-                print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+                print(json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False))
                 return 1
             raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -714,11 +717,11 @@ def main(argv: list[str] | None = None) -> int:
             [f"FAIL_CLOSED: falha ao ler entrada '{args.receipt_path}': {exc}"],
             [],
         )
-        print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+        print(json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False))
         return 1
 
     verdict = verify_receipt_json_text(raw)
-    print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+    print(json.dumps(verdict, ensure_ascii=False, sort_keys=True, allow_nan=False))
     return 0 if verdict["status"] == "PASS" else 1
 
 

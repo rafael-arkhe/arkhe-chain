@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign, createHash, scryptSync } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-development-test-'));
 delete process.env.ARKHE_SANDBOX_IMAGE;
 const devMod = await import('../lib/development.mjs');
-const { catalog, deriveRustMembers, overview, validateProposal, sourceSnapshot, sandboxArguments, startRun, reviewChallenge, decideRun, readRun, rejectRun } = devMod;
+const { catalog, catalogManifestSignature, resetCatalogCache, deriveRustMembers, developmentCatalog, overview, validateProposal, sourceSnapshot, sandboxArguments, startRun, reviewChallenge, decideRun, readRun, rejectRun } = devMod;
 const { db, auditIntegrity, events } = await import('../lib/store.mjs');
 const { handle, origin } = await import('../lib/http.mjs');
 const { login } = await import('../lib/auth.mjs');
@@ -220,14 +220,20 @@ test('desenvolvimento page formats native challenge expiration with explicit pt-
 });
 
 test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value', async () => {
-  const { readValidatedPemFile } = await import('../lib/client.ts');
+  const { readValidatedPemFile, PEM_KEY_EMPTY_ERROR, PEM_KEY_MAX_BYTES_ERROR } = await import('../lib/client.ts');
+  const { formatPemLoadError, DEFAULT_PEM_LOAD_ERROR } = await import('../lib/development-view-state.mjs');
 
-  // 1. Contrato puro readValidatedPemFile: aceita até 2 KiB, rejeita excesso, ausência e erro de leitura
+  // 1. Contrato puro readValidatedPemFile: aceita até 2 KiB, rejeita vazio, excesso, ausência e erro de leitura
   const pemContent = '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n';
   assert.equal(
     await readValidatedPemFile({ size: 2048, text: async () => pemContent }),
     pemContent,
     'arquivo PEM de exatamente 2048 bytes deve ser aceito',
+  );
+  await assert.rejects(
+    () => readValidatedPemFile({ size: 0, text: async () => '' }),
+    /O arquivo de chave PEM está vazio\./,
+    'arquivo PEM vazio deve ser rejeitado com erro específico',
   );
   await assert.rejects(
     () => readValidatedPemFile({ size: 2049, text: async () => pemContent }),
@@ -238,11 +244,6 @@ test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value
     () => readValidatedPemFile({ size: 129, text: async () => pemContent }, 128),
     /Selecione uma chave PEM de até 2 KiB\./,
     'limite customizado maxBytes deve ser respeitado',
-  );
-  await assert.rejects(
-    () => readValidatedPemFile({ size: 0, text: async () => '' }),
-    /O arquivo de chave PEM está vazio\./,
-    'arquivo PEM vazio deve ser rejeitado com mensagem específica',
   );
   await assert.rejects(
     () => readValidatedPemFile(null),
@@ -261,12 +262,44 @@ test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value
     'falha de leitura do arquivo PEM deve ser rejeitada com erro explícito',
   );
 
-  // 2. Consumidor app/desenvolvimento/page.tsx: handler único handlePemFileChange com try/catch/finally e reset do input
+  // 2. Contrato puro formatPemLoadError: preserva erro específico de readValidatedPemFile e aplica fallback fail-closed
+  assert.equal(
+    formatPemLoadError(new Error(PEM_KEY_EMPTY_ERROR)),
+    PEM_KEY_EMPTY_ERROR,
+    'formatPemLoadError deve preservar a mensagem específica de arquivo PEM vazio',
+  );
+  assert.equal(
+    formatPemLoadError(new Error(PEM_KEY_MAX_BYTES_ERROR)),
+    PEM_KEY_MAX_BYTES_ERROR,
+    'formatPemLoadError deve preservar a mensagem específica de arquivo PEM acima de 2 KiB',
+  );
+  assert.equal(
+    formatPemLoadError('Chave PEM corrompida.'),
+    'Chave PEM corrompida.',
+    'formatPemLoadError deve aceitar string não vazia',
+  );
+  assert.equal(
+    formatPemLoadError(new Error('   ')),
+    DEFAULT_PEM_LOAD_ERROR,
+    'formatPemLoadError deve aplicar fallback fail-closed para Error com mensagem vazia',
+  );
+  assert.equal(
+    formatPemLoadError(null),
+    DEFAULT_PEM_LOAD_ERROR,
+    'formatPemLoadError deve aplicar fallback fail-closed para causa nula ou desconhecida',
+  );
+
+  // 3. Consumidor app/desenvolvimento/page.tsx: handler único handlePemFileChange preservando erro específico via formatPemLoadError
   const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
   assert.match(
     pageSource,
     /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
     'app/desenvolvimento/page.tsx deve importar readValidatedPemFile de @/lib/client',
+  );
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bformatPemLoadError\b[^}]*\}\s*from\s*['"]@\/lib\/development-view-state\.mjs['"]/,
+    'app/desenvolvimento/page.tsx deve importar formatPemLoadError de @/lib/development-view-state.mjs',
   );
 
   const handlerMatch = pageSource.match(
@@ -276,13 +309,13 @@ test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value
   const handlerSource = handlerMatch[0];
   assert.match(handlerSource, /\breadValidatedPemFile\s*\(/, 'handlePemFileChange deve delegar validação/leitura para readValidatedPemFile');
   assert.match(handlerSource, /\btry\s*\{/, 'handlePemFileChange deve usar try');
-  assert.match(handlerSource, /\bcatch\s*\(\s*e\s*\)\s*\{/, 'handlePemFileChange deve capturar o erro em catch (e) para preservar a mensagem de readValidatedPemFile');
+  assert.match(handlerSource, /\bcatch\s*\(\s*\w+\s*\)/, 'handlePemFileChange deve capturar o erro em catch(err)');
   assert.match(handlerSource, /\bfinally\s*\{[\s\S]*?event\.target\.value\s*=\s*['"]['"]\s*;/, "handlePemFileChange deve sempre resetar event.target.value = '' em finally");
   assert.match(handlerSource, /setError\(['"]['"]\)/, "handlePemFileChange deve limpar erro anterior com setError('') em sucesso");
   assert.match(
     handlerSource,
-    /setError\(\s*e instanceof Error && e\.message\s*\?\s*e\.message\s*:\s*['"]Selecione uma chave PEM de até 2 KiB\.['"],?\s*\)/,
-    "handlePemFileChange deve propagar e.message de readValidatedPemFile com fallback 'Selecione uma chave PEM de até 2 KiB.'",
+    /setError\(\s*formatPemLoadError\s*\(\s*\w+\s*\)\s*\)/,
+    'handlePemFileChange deve preservar o erro específico via setError(formatPemLoadError(err))',
   );
   assert.match(handlerSource, /onLoaded\(['"]['"]\)/, "handlePemFileChange deve limpar a chave carregada com onLoaded('') em falha");
 
@@ -311,20 +344,520 @@ test('test_desenvolvimento_pem_inputs_report_oversize_error_and_reset_file_value
   );
 });
 
-test('test_desenvolvimento_session_and_detail_query_fail_closed', () => {
+test('test_resolve_development_view_state_fail_closed', async () => {
+  const { resolveDevelopmentViewState } = await import('../lib/development-view-state.mjs');
+
+  // 1. loading-session: enquanto user.isPending é verdadeiro, nunca exibe forbidden nem habilita bancada
+  const loadingState = resolveDevelopmentViewState({
+    user: { isPending: true, error: null, data: undefined },
+    overview: { isPending: true, error: null, data: undefined },
+    detail: { isPending: true, error: null, data: undefined },
+    effectiveSelected: '',
+  });
+  assert.equal(loadingState.kind, 'loading-session');
+  assert.equal(loadingState.isOwner, false);
+  assert.equal(loadingState.showWorkbench, false);
+  assert.equal(loadingState.useDetailData, false);
+
+  // 2. session-error: falha em /api/me prioriza session-error com retry e não mascara como forbidden
+  const sessionErrorState = resolveDevelopmentViewState({
+    user: { isPending: false, isError: true, error: new Error('HTTP 503'), data: undefined },
+    overview: { isPending: false, error: null, data: undefined },
+    detail: { isPending: false, error: null, data: undefined },
+    effectiveSelected: 'run-1',
+  });
+  assert.equal(sessionErrorState.kind, 'session-error');
+  assert.equal(sessionErrorState.isOwner, false);
+  assert.equal(sessionErrorState.showWorkbench, false);
+
+  // 3. forbidden (fail-closed): papel diferente de owner ou usuário ausente bloqueia acesso
+  for (const userCase of [
+    { isPending: false, error: null, data: { role: 'author' } },
+    { isPending: false, error: null, data: { role: 'reviewer' } },
+    { isPending: false, error: null, data: null },
+    null,
+  ]) {
+    const forbiddenState = resolveDevelopmentViewState({
+      user: userCase,
+      overview: { isPending: false, error: null, data: null },
+      detail: { isPending: false, error: null, data: null },
+      effectiveSelected: '',
+    });
+    assert.equal(forbiddenState.kind, 'forbidden');
+    assert.equal(forbiddenState.isOwner, false);
+    assert.equal(forbiddenState.showWorkbench, false);
+  }
+
+  // 4. detail-error: falha ao buscar detalhes de execução selecionada recusa fallback silencioso
+  const detailErrorState = resolveDevelopmentViewState({
+    user: { isPending: false, error: null, data: { role: 'owner' } },
+    overview: { isPending: false, error: null, data: { runs: [{ id: 'run-1' }] } },
+    detail: { isPending: false, isError: true, error: new Error('Falha ao carregar execução'), data: { id: 'run-1' } },
+    effectiveSelected: 'run-1',
+  });
+  assert.equal(detailErrorState.kind, 'detail-error');
+  assert.equal(detailErrorState.isOwner, true);
+  assert.equal(detailErrorState.showWorkbench, true);
+  assert.equal(detailErrorState.isDetailError, true);
+  assert.equal(detailErrorState.isDetailPending, false);
+  assert.equal(detailErrorState.useDetailData, false);
+
+  // 5. ready com detalhe pendente: sinaliza isDetailPending sem liberar activeRun
+  const detailPendingState = resolveDevelopmentViewState({
+    user: { isPending: false, error: null, data: { role: 'owner' } },
+    overview: { isPending: false, error: null, data: { runs: [{ id: 'run-1' }] } },
+    detail: { isPending: true, error: null, data: undefined },
+    effectiveSelected: 'run-1',
+  });
+  assert.equal(detailPendingState.kind, 'ready');
+  assert.equal(detailPendingState.isDetailPending, true);
+  assert.equal(detailPendingState.isDetailError, false);
+  assert.equal(detailPendingState.useDetailData, false);
+
+  // 6. ready com detalhe carregado: libera useDetailData
+  const readyState = resolveDevelopmentViewState({
+    user: { isPending: false, error: null, data: { role: 'owner' } },
+    overview: { isPending: false, error: null, data: { runs: [{ id: 'run-1' }] } },
+    detail: { isPending: false, error: null, data: { id: 'run-1', state: 'passed' } },
+    effectiveSelected: 'run-1',
+  });
+  assert.equal(readyState.kind, 'ready');
+  assert.equal(readyState.isOwner, true);
+  assert.equal(readyState.showWorkbench, true);
+  assert.equal(readyState.isDetailPending, false);
+  assert.equal(readyState.isDetailError, false);
+  assert.equal(readyState.useDetailData, true);
+
+  // 7. Consumidor app/desenvolvimento/page.tsx: usa resolveDevelopmentViewState, trata sessão/detalhe com LoadingCards e QueryPanelState e remove fallback silencioso
   const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
-
-  // 1. Sessão (user): tratar user.isPending e user.error antes de exibir o aviso de credencial de governança
   assert.match(
     pageSource,
-    /\{user\.isPending\s*\?\s*\(\s*<LoadingCards\s*\/>\s*\)\s*:\s*user\.error\s*\?\s*\(\s*<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError(?:\s|=\s*\{true\})[\s\S]*?error=\{user\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]*?retryDisabled=\{user\.isFetching\}[\s\S]*?\/>\s*\)\s*:\s*!owner\s*\?\s*\(\s*<Notice>Esta bancada exige uma credencial de governança\.<\/Notice>\s*\)/,
-    'app/desenvolvimento/page.tsx deve tratar user.isPending (<LoadingCards />) e user.error (<QueryPanelState ... onRetry={() => void user.refetch()} retryDisabled={user.isFetching} />) antes de avaliar !owner',
+    /import\s*\{[^}]*\bresolveDevelopmentViewState\b[^}]*\}\s*from\s*['"]@\/lib\/development-view-state\.mjs['"]/,
+    'app/desenvolvimento/page.tsx deve importar resolveDevelopmentViewState de @/lib/development-view-state.mjs',
   );
-
-  // 2. Detalhe da execução (detail): quando effectiveSelected estiver ativo e detail.isError, exibir Notice error com botão Tentar novamente
   assert.match(
     pageSource,
-    /effectiveSelected\s*&&\s*detail\.isError[\s\S]{0,600}<Notice\s+error>[\s\S]{0,600}<button[\s\S]{0,220}type="button"[\s\S]{0,220}disabled=\{detail\.isFetching\}[\s\S]{0,220}onClick=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}[\s\S]{0,80}>[\s\S]{0,40}Tentar novamente[\s\S]{0,40}<\/button>[\s\S]{0,120}<\/Notice>/,
-    'app/desenvolvimento/page.tsx deve exibir <Notice error> com botão type="button" "Tentar novamente" vinculado a detail.refetch() e disabled={detail.isFetching} quando effectiveSelected && detail.isError',
+    /resolveDevelopmentViewState\(\s*\{\s*user\s*,\s*overview\s*,\s*detail\s*,\s*effectiveSelected\s*\}\s*\)/,
+    'app/desenvolvimento/page.tsx deve invocar resolveDevelopmentViewState({ user, overview, detail, effectiveSelected })',
   );
+  assert.match(
+    pageSource,
+    /viewState\.kind\s*===\s*['"]loading-session['"][\s\S]{0,220}<LoadingCards\s*\/>/,
+    'app/desenvolvimento/page.tsx deve renderizar <LoadingCards /> no estado loading-session',
+  );
+  assert.match(
+    pageSource,
+    /viewState\.kind\s*===\s*['"]session-error['"][\s\S]{0,320}<QueryPanelState[\s\S]{0,260}error=\{user\.error\}[\s\S]{0,220}onRetry=\{\(\)\s*=>\s*void\s+user\.refetch\(\)\}[\s\S]{0,140}retryDisabled=\{user\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve renderizar QueryPanelState com user.refetch() e user.isFetching no estado session-error',
+  );
+  assert.match(
+    pageSource,
+    /viewState\.kind\s*===\s*['"]forbidden['"]/,
+    'app/desenvolvimento/page.tsx deve tratar explicitamente o estado forbidden',
+  );
+  assert.match(
+    pageSource,
+    /<QueryPanelState[\s\S]{0,240}isPending=\{viewState\.isDetailPending\}[\s\S]{0,140}isError=\{viewState\.isDetailError\}[\s\S]{0,140}error=\{detail\.error\}[\s\S]{0,220}onRetry=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}[\s\S]{0,140}retryDisabled=\{detail\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve envolver o detalhe da execução em QueryPanelState com detail.refetch() e detail.isFetching',
+  );
+  assert.doesNotMatch(
+    pageSource,
+    /detail\.data\s*\?\?\s*selectedSummary/,
+    'app/desenvolvimento/page.tsx não deve fazer fallback silencioso de detail.data para selectedSummary',
+  );
+});
+
+test('test_resolve_development_catalog_state_fail_closed', async () => {
+  const { resolveDevelopmentCatalogState } = await import('../lib/development-view-state.mjs');
+
+  const sampleCatalog = {
+    modules: [
+      { id: 'arkhe-agent', boundary: 'reference' },
+      { id: 'arkhe-kernel', boundary: 'implemented-baseline' },
+    ],
+  };
+
+  // 1. loading: bloqueia seletor e envio e oculta contagem 0 de 0
+  const loadingState = resolveDevelopmentCatalogState({
+    isPending: true,
+    isError: false,
+    error: null,
+    catalog: undefined,
+    filteredCount: 0,
+  });
+  assert.equal(loadingState.kind, 'loading');
+  assert.equal(loadingState.isPending, true);
+  assert.equal(loadingState.isError, false);
+  assert.equal(loadingState.isEmptyFiltered, false);
+  assert.equal(loadingState.isReady, false);
+  assert.equal(loadingState.canSelectModule, false);
+  assert.equal(loadingState.canSubmit, false);
+  assert.equal(loadingState.showCount, false);
+  assert.equal(loadingState.showCatalogGrid, false);
+
+  // 2. error: falha explícita ou catálogo ausente falha fechado e tem precedência sobre isPending
+  for (const errorInput of [
+    { isPending: false, isError: true, error: new Error('HTTP 503'), catalog: undefined, filteredCount: 0 },
+    { isPending: true, isError: true, error: new Error('Falha de rede'), catalog: sampleCatalog, filteredCount: 2 },
+    { isPending: false, isError: false, error: new Error('Timeout'), catalog: null, filteredCount: 0 },
+    { isPending: false, isError: false, error: null, catalog: null, filteredCount: 0 },
+    { isPending: false, isError: false, error: null, catalog: undefined, filteredCount: 0 },
+  ]) {
+    const errorState = resolveDevelopmentCatalogState(errorInput);
+    assert.equal(errorState.kind, 'error');
+    assert.equal(errorState.isError, true);
+    assert.equal(errorState.isPending, false);
+    assert.equal(errorState.canSelectModule, false);
+    assert.equal(errorState.canSubmit, false);
+    assert.equal(errorState.showCount, false);
+    assert.equal(errorState.showCatalogGrid, false);
+  }
+
+  // 3. empty_filtered: catálogo carregado com 0 itens após filtro exibe feedback vazio mantendo seletor carregado
+  const emptyFilteredState = resolveDevelopmentCatalogState({
+    isPending: false,
+    isError: false,
+    error: null,
+    catalog: sampleCatalog,
+    filteredCount: 0,
+  });
+  assert.equal(emptyFilteredState.kind, 'empty_filtered');
+  assert.equal(emptyFilteredState.isEmptyFiltered, true);
+  assert.equal(emptyFilteredState.isReady, false);
+  assert.equal(emptyFilteredState.canSelectModule, true);
+  assert.equal(emptyFilteredState.canSubmit, true);
+  assert.equal(emptyFilteredState.showCount, true);
+  assert.equal(emptyFilteredState.showCatalogGrid, false);
+  assert.equal(emptyFilteredState.totalCount, 2);
+  assert.equal(emptyFilteredState.filteredCount, 0);
+
+  // Catálogo carregado porém vazio (0 módulos) também bloqueia seleção/envio (fail-closed)
+  const emptyCatalogState = resolveDevelopmentCatalogState({
+    isPending: false,
+    isError: false,
+    error: null,
+    catalog: { modules: [] },
+    filteredCount: 0,
+  });
+  assert.equal(emptyCatalogState.kind, 'empty_filtered');
+  assert.equal(emptyCatalogState.canSelectModule, false);
+  assert.equal(emptyCatalogState.canSubmit, false);
+
+  // 4. ready: catálogo carregado e itens filtrados visíveis
+  const readyState = resolveDevelopmentCatalogState({
+    isPending: false,
+    isError: false,
+    error: null,
+    catalog: sampleCatalog,
+    filteredCount: 1,
+  });
+  assert.equal(readyState.kind, 'ready');
+  assert.equal(readyState.isPending, false);
+  assert.equal(readyState.isError, false);
+  assert.equal(readyState.isEmptyFiltered, false);
+  assert.equal(readyState.isReady, true);
+  assert.equal(readyState.canSelectModule, true);
+  assert.equal(readyState.canSubmit, true);
+  assert.equal(readyState.showCount, true);
+  assert.equal(readyState.showCatalogGrid, true);
+  assert.equal(readyState.totalCount, 2);
+  assert.equal(readyState.filteredCount, 1);
+
+  // 5. Consumidor app/desenvolvimento/page.tsx: usa resolveDevelopmentCatalogState, QueryPanelState, Empty e formatUiError
+  const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bresolveDevelopmentCatalogState\b[^}]*\}\s*from\s*['"]@\/lib\/development-view-state\.mjs['"]/,
+    'app/desenvolvimento/page.tsx deve importar resolveDevelopmentCatalogState de @/lib/development-view-state.mjs',
+  );
+  assert.match(
+    pageSource,
+    /resolveDevelopmentCatalogState\(\s*\{[\s\S]{0,220}isPending:\s*catalog\.isPending[\s\S]{0,120}isError:\s*catalog\.isError[\s\S]{0,120}error:\s*catalog\.error[\s\S]{0,120}catalog:\s*catalog\.data[\s\S]{0,120}filteredCount:\s*filteredCatalog\.length[\s\S]{0,40}\}\s*\)/,
+    'app/desenvolvimento/page.tsx deve invocar resolveDevelopmentCatalogState com o estado da query catalog e filteredCatalog.length',
+  );
+  assert.match(
+    pageSource,
+    /<select\b[\s\S]{0,180}id="development-module"[\s\S]{0,180}disabled=\{runFormBusy\s*\|\|\s*!catalogState\.canSelectModule\}/,
+    'app/desenvolvimento/page.tsx deve bloquear #development-module quando catalogState.canSelectModule for falso',
+  );
+  assert.match(
+    pageSource,
+    /<QueryPanelState[\s\S]{0,220}isPending=\{catalogState\.isPending\}[\s\S]{0,140}isError=\{catalogState\.isError\}[\s\S]{0,140}error=\{catalog\.error\}[\s\S]{0,220}onRetry=\{\(\)\s*=>\s*void\s+catalog\.refetch\(\)\}[\s\S]{0,140}retryDisabled=\{catalog\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve renderizar QueryPanelState para catalog com catalog.refetch() e catalog.isFetching',
+  );
+  assert.doesNotMatch(
+    pageSource,
+    /catalog\.isError\s*&&\s*\(\s*<div className="query-panel-error">/,
+    'app/desenvolvimento/page.tsx não deve renderizar bloco manual <div className="query-panel-error"> para catalog',
+  );
+  assert.match(
+    pageSource,
+    /catalogState\.kind\s*===\s*['"]empty_filtered['"][\s\S]{0,240}<Empty\s+title="Nenhum módulo encontrado">[\s\S]{0,600}Limpar filtros/,
+    'app/desenvolvimento/page.tsx deve exibir <Empty title="Nenhum módulo encontrado"> com ação Limpar filtros quando empty_filtered',
+  );
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/desenvolvimento/page.tsx deve importar formatUiError de @/lib/client',
+  );
+  assert.match(
+    pageSource,
+    /setError\(\s*formatUiError\(\s*e\s*,\s*['"]Operação indisponível\.['"]\s*\)\s*\)/,
+    'app/desenvolvimento/page.tsx deve usar formatUiError(e, "Operação indisponível.") em operation()',
+  );
+  assert.doesNotMatch(
+    pageSource,
+    /e\s+instanceof\s+Error\s*\?\s*e\.message\s*:\s*['"]Operação indisponível\.['"]/,
+    'app/desenvolvimento/page.tsx não deve manter o fallback cru e instanceof Error ? e.message em operation()',
+  );
+});
+
+test('GET /api/development/catalog returns ETag and 304 Not Modified while GET /api/development omits static modules', async () => {
+  const { GET: getCatalogRoute } = await import('../app/api/development/catalog/route.ts');
+  const { operationRoute } = await import('../lib/observability.mjs');
+
+  // 1. overview() unit contract: static modules must not be returned in lightweight polling payload
+  const lightOverview = overview(owner);
+  assert.equal(Object.hasOwn(lightOverview, 'modules'), false, 'overview() não deve incluir modules no payload de polling');
+  assert.ok(Array.isArray(lightOverview.runs));
+  assert.equal(typeof lightOverview.busy, 'boolean');
+  assert.equal(typeof lightOverview.policy?.sandboxConfigured, 'boolean');
+
+  // 2. Seed accounts and authenticate owner + non-owner sessions
+  const authorPair = generateKeyPairSync('ed25519');
+  const makeAccount = (id, role, email, password, pub) => {
+    const salt = 'catalog-salt-' + id;
+    return {
+      id,
+      name: id,
+      email,
+      role,
+      salt,
+      passwordHash: scryptSync(password, salt, 64).toString('hex'),
+      publicKey: pub,
+    };
+  };
+  writeFileSync(
+    join(process.env.ARKHE_INTRA_DATA_DIR, 'accounts.json'),
+    JSON.stringify([
+      makeAccount('test-owner', 'owner', 'catalog-owner@local.test', 'owner-pass-123', owner.publicKey),
+      makeAccount('test-author', 'author', 'catalog-author@local.test', 'author-pass-123', authorPair.publicKey.export({ type: 'spki', format: 'pem' })),
+    ]),
+  );
+  const ownerSession = await login('catalog-owner@local.test', 'owner-pass-123');
+  const authorSession = await login('catalog-author@local.test', 'author-pass-123');
+
+  // 3. Unauthenticated and non-owner requests to GET /api/development/catalog fail closed (401 / 403)
+  const unauthRes = await getCatalogRoute(new Request(`${origin()}/api/development/catalog`));
+  assert.equal(unauthRes.status, 401);
+
+  const forbiddenRes = await getCatalogRoute(
+    new Request(`${origin()}/api/development/catalog`, {
+      headers: { cookie: `arkhe_session=${authorSession.token}` },
+    }),
+  );
+  assert.equal(forbiddenRes.status, 403);
+
+  // 4. Authenticated owner receives 200 OK with strong ETag, private/no-cache, Vary: Cookie, and full static catalog
+  const firstRes = await getCatalogRoute(
+    new Request(`${origin()}/api/development/catalog`, {
+      headers: { cookie: `arkhe_session=${ownerSession.token}` },
+    }),
+  );
+  assert.equal(firstRes.status, 200);
+  const etag = firstRes.headers.get('etag');
+  assert.ok(etag && /^"[a-f0-9]{64}"$/.test(etag), `ETag forte esperado, recebido: ${etag}`);
+  assert.equal(firstRes.headers.get('cache-control'), 'private, no-cache');
+  assert.equal(firstRes.headers.get('vary'), 'Cookie');
+  assert.equal(firstRes.headers.get('x-content-type-options'), 'nosniff');
+  const firstBody = await firstRes.json();
+  assert.deepEqual(firstBody.modules, catalog());
+
+  // 5. Conditional GET with matching If-None-Match (exact, weak W/, list, wildcard) returns 304 Not Modified with empty body
+  for (const headerValue of [etag, `W/${etag}`, `"stale-tag", ${etag}`, '*']) {
+    const notModifiedRes = await getCatalogRoute(
+      new Request(`${origin()}/api/development/catalog`, {
+        headers: {
+          cookie: `arkhe_session=${ownerSession.token}`,
+          'if-none-match': headerValue,
+        },
+      }),
+    );
+    assert.equal(notModifiedRes.status, 304, `esperado 304 para If-None-Match=${headerValue}`);
+    assert.equal(notModifiedRes.headers.get('etag'), etag);
+    assert.equal(notModifiedRes.headers.get('cache-control'), 'private, no-cache');
+    assert.equal(await notModifiedRes.text(), '');
+  }
+
+  // 6. Conditional GET with mismatched If-None-Match returns 200 OK with full catalog
+  const staleRes = await getCatalogRoute(
+    new Request(`${origin()}/api/development/catalog`, {
+      headers: {
+        cookie: `arkhe_session=${ownerSession.token}`,
+        'if-none-match': '"0000000000000000000000000000000000000000000000000000000000000000"',
+      },
+    }),
+  );
+  assert.equal(staleRes.status, 200);
+  assert.equal(staleRes.headers.get('etag'), etag);
+  const staleBody = await staleRes.json();
+  assert.equal(staleBody.modules.length, firstBody.modules.length);
+
+  // 7. GET /api/development polling endpoint omits static modules
+  const pollRes = await handle(
+    new Request(`${origin()}/api/development`, {
+      headers: { cookie: `arkhe_session=${ownerSession.token}` },
+    }),
+    ['development'],
+  );
+  assert.equal(pollRes.status, 200);
+  const pollBody = await pollRes.json();
+  assert.equal(Object.hasOwn(pollBody, 'modules'), false, 'GET /api/development não deve retornar modules no polling de 5s');
+  assert.ok(Array.isArray(pollBody.runs));
+
+  // 8. Observability classifies development/catalog explicitly
+  assert.equal(operationRoute(['development', 'catalog']), 'development/catalog');
+
+  // 9. UI consumers: /desenvolvimento fetches development/catalog separately; /avaliacoes polls lightweight development
+  const devPageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
+  assert.match(devPageSource, /queryKey:\s*\['development-catalog'\]/, 'app/desenvolvimento/page.tsx deve consultar queryKey development-catalog');
+  assert.match(devPageSource, /api<Catalog>\('development\/catalog'/, 'app/desenvolvimento/page.tsx deve consumir GET /api/development/catalog');
+  assert.match(devPageSource, /staleTime:\s*Infinity/, 'catálogo estático em /desenvolvimento deve usar staleTime: Infinity');
+  assert.match(devPageSource, /catalog\.data\?\.modules\s*\?\?\s*\[\]/, 'app/desenvolvimento/page.tsx deve ler modules de catalog.data');
+  assert.doesNotMatch(devPageSource, /overview\.data\?\.modules/, 'app/desenvolvimento/page.tsx não deve ler modules de overview.data');
+  assert.doesNotMatch(
+    devPageSource,
+    /className="query-panel-error"/,
+    'app/desenvolvimento/page.tsx não deve manter bloco manual query-panel-error para catalog',
+  );
+  assert.match(
+    devPageSource,
+    /<QueryPanelState[\s\S]*?isPending=\{catalogState\.isPending\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void catalog\.refetch\(\)\}/,
+    'app/desenvolvimento/page.tsx deve envolver o Mapa dos módulos em <QueryPanelState> conectado a catalog',
+  );
+  assert.match(
+    devPageSource,
+    /id="development-module"[\s\S]*?disabled=\{[^}]*!catalogState\.canSelectModule[^}]*\}/,
+    'app/desenvolvimento/page.tsx deve desabilitar o seletor de módulo enquanto !catalogState.canSelectModule',
+  );
+  assert.match(
+    devPageSource,
+    /function submitRun\(\)\s*\{[\s\S]*?!catalogState\.canSubmit[\s\S]*?return;/,
+    'app/desenvolvimento/page.tsx deve bloquear submitRun() enquanto !catalogState.canSubmit',
+  );
+  assert.match(
+    devPageSource,
+    /<button[\s\S]*?disabled=\{[\s\S]*?!catalogState\.canSubmit[\s\S]*?\}[\s\S]*?>\s*Gerar e testar em sandbox/,
+    'app/desenvolvimento/page.tsx deve desabilitar o botão de envio enquanto !catalogState.canSubmit',
+  );
+  assert.match(
+    devPageSource,
+    /catalogState\.kind\s*===\s*'empty_filtered'\s*\?[\s\S]*?<Empty\b/,
+    'app/desenvolvimento/page.tsx deve exibir <Empty> quando catalogState.kind === "empty_filtered"',
+  );
+  assert.doesNotMatch(
+    devPageSource,
+    /e instanceof Error\s*\?\s*e\.message/,
+    'app/desenvolvimento/page.tsx não deve usar fallback manual e instanceof Error ? e.message em operation()',
+  );
+  assert.match(
+    devPageSource,
+    /setError\(formatUiError\(e,\s*'Operação indisponível\.'\)\)/,
+    'app/desenvolvimento/page.tsx deve padronizar operation() com formatUiError',
+  );
+
+  const evalPageSource = readFileSync(new URL('../app/avaliacoes/page.tsx', import.meta.url), 'utf8');
+  assert.match(evalPageSource, /api<DevelopmentOverview>\('development'\)/, 'app/avaliacoes/page.tsx deve usar DevelopmentOverview leve no polling de 5s');
+  assert.doesNotMatch(evalPageSource, /development\/catalog/, 'app/avaliacoes/page.tsx não deve requisitar o catálogo estático');
+});
+
+test('catalog caches parsed manifests across repeated polls until root manifest signature changes', (t) => {
+  resetCatalogCache();
+  const realReadFileSync = fs.readFileSync;
+  const realStatSync = fs.statSync;
+  let readCount = 0;
+  let statOffset = 0;
+  let failStat = false;
+
+  t.mock.method(fs, 'readFileSync', (...args) => {
+    readCount += 1;
+    return realReadFileSync(...args);
+  });
+  t.mock.method(fs, 'statSync', (targetPath, ...rest) => {
+    if (failStat) {
+      throw new Error('EIO: simulated statSync failure');
+    }
+    const stat = realStatSync(targetPath, ...rest);
+    if (statOffset !== 0 && String(targetPath).endsWith('Cargo.toml')) {
+      return { mtimeMs: stat.mtimeMs + statOffset, size: stat.size + statOffset };
+    }
+    return stat;
+  });
+
+  try {
+    const sig1 = catalogManifestSignature();
+    assert.equal(typeof sig1, 'string');
+    assert.ok(sig1.includes('architecture-registry.toml:'));
+    assert.ok(sig1.includes('Cargo.toml:'));
+    assert.ok(sig1.includes('config/architecture.json:'));
+
+    // 1. Primeira chamada (cache frio): lê os manifestos e devolve estrutura imutável
+    const first = catalog();
+    const coldReads = readCount;
+    assert.ok(coldReads > 10, `esperava leitura dos manifestos no cache frio, obteve ${coldReads}`);
+    assert.ok(Object.isFrozen(first), 'lista retornada por catalog() deve estar congelada');
+    assert.ok(Object.isFrozen(first[0]), 'itens retornados por catalog() devem estar congelados');
+    assert.throws(() => { first.push({ id: 'mutated' }); }, TypeError);
+    assert.throws(() => { first[0].id = 'mutated'; }, TypeError);
+
+    // 2. Pollings repetidos (catalog, developmentCatalog e overview): 0 chamadas adicionais a readFileSync
+    readCount = 0;
+    const second = catalog();
+    const third = developmentCatalog(owner).modules;
+    overview(owner);
+    assert.equal(readCount, 0, 'chamadas repetidas com mesma assinatura não devem reler arquivos');
+    assert.strictEqual(second, first);
+    assert.strictEqual(third, first);
+
+    // 3. Alteração de assinatura em manifesto raiz invalida o cache e relê os manifestos
+    statOffset = 1000;
+    const sig2 = catalogManifestSignature();
+    assert.notEqual(sig2, sig1);
+    readCount = 0;
+    const refreshed = catalog();
+    assert.equal(readCount, coldReads, 'mudança na assinatura raiz deve disparar releitura completa');
+    assert.notStrictEqual(refreshed, first);
+    assert.deepEqual(refreshed, first);
+
+    // Nova chamada com a assinatura atualizada volta a acertar o cache
+    readCount = 0;
+    assert.strictEqual(catalog(), refreshed);
+    assert.equal(readCount, 0);
+
+    // 4. Falha em statSync é fail-closed: assinatura null invalida cache e força releitura
+    failStat = true;
+    assert.equal(catalogManifestSignature(), null);
+    readCount = 0;
+    const uncached = catalog();
+    assert.equal(readCount, coldReads, 'erro em statSync deve invalidar o cache (fail-closed)');
+    assert.deepEqual(uncached, first);
+
+    // 5. Recuperação de statSync + resetCatalogCache() força nova leitura
+    failStat = false;
+    statOffset = 0;
+    readCount = 0;
+    const recached = catalog();
+    assert.equal(readCount, coldReads);
+    readCount = 0;
+    assert.strictEqual(catalog(), recached);
+    assert.equal(readCount, 0);
+
+    resetCatalogCache();
+    readCount = 0;
+    const afterReset = catalog();
+    assert.equal(readCount, coldReads, 'resetCatalogCache() deve forçar releitura dos manifestos');
+    assert.deepEqual(afterReset, first);
+  } finally {
+    resetCatalogCache();
+  }
 });

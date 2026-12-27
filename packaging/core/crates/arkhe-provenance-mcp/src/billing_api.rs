@@ -1784,9 +1784,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn http_stripe_client_rejects_ssrf_and_insecure_api_base_urls() {
+    #[tokio::test]
+    async fn http_stripe_client_rejects_ssrf_and_insecure_api_base_urls() {
+        use arkhe_core::egress::SafeEgressResolver;
         use arkhe_platform::StripeCheckoutConfig;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
 
         let make_cfg = |api_base_url: &str| StripeCheckoutConfig {
             api_base_url: api_base_url.to_string(),
@@ -1809,7 +1814,11 @@ mod tests {
             "https://100.64.0.1",
             "https://0.0.0.0",
             "https://[::]",
+            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
             "https://metadata.google.internal",
+            "https://metadata.aws.internal",
+            "https://metadata.azure.internal",
             "https://user:pass@api.stripe.com",
             "https://api.stripe.com?foo=bar",
             "ftp://api.stripe.com",
@@ -1828,6 +1837,51 @@ mod tests {
                 "HttpStripeClient::from_config deve aceitar api_base_url válida: {allowed}"
             );
         }
+
+        // Valida rejeição de DNS rebinding no SafeEgressResolver canônico e no cliente Stripe.
+        let strict_resolver = SafeEgressResolver::new(false);
+        assert!(strict_resolver
+            .validate_addrs(vec![
+                "93.184.216.34:443".parse().unwrap(),
+                "169.254.169.254:80".parse().unwrap(),
+            ])
+            .is_err());
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/",
+                get(move || {
+                    let hits = Arc::clone(&hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, "ok")
+                    }
+                }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let prod_client = HttpStripeClient::from_config(&make_cfg("https://api.stripe.com"))
+            .expect("build prod HttpStripeClient");
+        assert!(
+            prod_client
+                .http_client()
+                .get(format!("http://localhost:{}/", addr.port()))
+                .send()
+                .await
+                .is_err(),
+            "HttpStripeClient de produção deve bloquear resolução DNS para localhost via SafeEgressResolver"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "nenhuma requisição pode atingir o destino local bloqueado pelo SafeEgressResolver"
+        );
+        server.abort();
     }
 
     #[tokio::test]

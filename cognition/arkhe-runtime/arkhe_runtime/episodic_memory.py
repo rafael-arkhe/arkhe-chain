@@ -36,6 +36,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     jcs_canonical_bytes,
     sha256_jcs_canonical,
+    strict_json_loads,
 )
 from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.model_artifact_manifest import (
@@ -239,21 +240,53 @@ def validate_state_recursion_guard(
         ) from exc
 
 
+def _encode_jcs_bytes(payload: Any, *, context: str = "json") -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
+    try:
+        return jcs_canonical_bytes(payload)
+    except ExperimentContractError as exc:
+        raise PersistenceContinuityError(
+            f"FAIL_CLOSED:CANONICAL_JCS_REJECTED:{context}:{exc}"
+        ) from exc
+
+
 def _loads_json_bounded(
     raw: str | bytes,
     *,
     max_depth: int | None = None,
     context: str = "json",
 ) -> Any:
-    """Decodifica JSON com guarda fail-closed contra `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
+    """Decodifica JSON estrito F0.1 (`UTF-8 -> NFC -> JCS`) com guarda fail-closed contra `RecursionError`, ciclos e profundidade `> MAX_STATE_DEPTH`."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text: Any = bytes(raw).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ExperimentContractError(
+                f"Entrada JSON inválida em UTF-8 proibida sob disciplina F0.1 ({context}): {exc}",
+                reason="invalid_jcs_utf8_string",
+                invariant="F0-I03",
+            ) from exc
+    else:
+        text = raw
     try:
-        parsed = json.loads(raw)
+        parsed = strict_json_loads(text)
     except RecursionError as exc:
         raise SelfReferenceContinuityError(
             f"FAIL_CLOSED:SELF_REFERENCE_STATE_DEPTH_EXCEEDED:{context}:json_recursion_error"
         ) from exc
     validate_state_recursion_guard(parsed, max_depth=max_depth, context=context)
     return parsed
+
+
+ALLOWED_SELF_REFERENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "recursion_depth",
+        "lineage_hashes",
+        "phi_c",
+        "declared_effect",
+        "constitutional_receipt_digest",
+    }
+)
 
 
 def serialize_self_reference_envelope(
@@ -291,6 +324,7 @@ def serialize_self_reference_envelope(
         "lineage_hashes": list(envelope.lineage_hashes),
         "phi_c": float(envelope.phi_c),
         "declared_effect": str(envelope.declared_effect),
+        "constitutional_receipt_digest": envelope.constitutional_receipt_digest,
     }
 
 
@@ -338,9 +372,15 @@ def deserialize_self_reference_envelope(
     unknown_keys = sorted(set(safe_raw.keys()) - ALLOWED_SELF_REFERENCE_KEYS)
     if unknown_keys:
         raise SelfReferenceContinuityError(
-            f"FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS:{unknown_keys}"
+            f"FAIL_CLOSED:SELF_REFERENCE_UNKNOWN_KEYS:unknown_keys={unknown_keys}"
         )
-    required_keys = ("recursion_depth", "lineage_hashes", "phi_c", "declared_effect")
+    required_keys = (
+        "recursion_depth",
+        "lineage_hashes",
+        "phi_c",
+        "declared_effect",
+        "constitutional_receipt_digest",
+    )
     missing = [key for key in required_keys if key not in safe_raw]
     if missing:
         raise SelfReferenceContinuityError(
@@ -359,6 +399,7 @@ def deserialize_self_reference_envelope(
         lineage_hashes=tuple(raw_lineage),
         phi_c=safe_raw["phi_c"],
         declared_effect=safe_raw["declared_effect"],
+        constitutional_receipt_digest=safe_raw["constitutional_receipt_digest"],
     )
     try:
         envelope.validate(max_depth=effective_max_depth)
@@ -1617,6 +1658,7 @@ def _default_json_rpc(
     payload = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
     req = urllib.request.Request(
         rpc_url,
@@ -2427,7 +2469,7 @@ class EpisodicMemoryWormGraphAdapter:
     def _atomic_write_json(self, filename: str, payload: Any) -> None:
         target = self._safe_storage_path(filename)
         tmp_path = self._safe_storage_path(f"{filename}.tmp")
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        encoded = _encode_jcs_bytes(payload, context=f"atomic_write:{filename}")
         with tmp_path.open("wb") as handle:
             handle.write(encoded)
             handle.flush()
@@ -2463,7 +2505,12 @@ class EpisodicMemoryWormGraphAdapter:
                 )
             except SelfReferenceContinuityError:
                 raise
-            except (OSError, json.JSONDecodeError) as exc:
+            except (
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ExperimentContractError,
+            ) as exc:
                 raise PersistenceContinuityError(f"FAIL_CLOSED:VAULT_CORRUPTION:{exc}") from exc
             if not isinstance(raw_vault, dict):
                 raise PersistenceContinuityError("FAIL_CLOSED:VAULT_CORRUPTION:invalid_schema")
@@ -2481,7 +2528,12 @@ class EpisodicMemoryWormGraphAdapter:
                 )
             except SelfReferenceContinuityError:
                 raise
-            except (OSError, json.JSONDecodeError) as exc:
+            except (
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ExperimentContractError,
+            ) as exc:
                 raise PersistenceContinuityError(f"FAIL_CLOSED:KEY_VAULT_CORRUPTION:{exc}") from exc
             active = raw_keys.get("active_keys") or {}
             shredded = raw_keys.get("shredded_subjects") or {}
@@ -2503,7 +2555,12 @@ class EpisodicMemoryWormGraphAdapter:
                 )
             except SelfReferenceContinuityError:
                 raise
-            except (OSError, json.JSONDecodeError) as exc:
+            except (
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ExperimentContractError,
+            ) as exc:
                 raise PersistenceContinuityError(
                     f"FAIL_CLOSED:REPLAY_STORE_CORRUPTION:{exc}"
                 ) from exc
@@ -2774,12 +2831,9 @@ class EpisodicMemoryWormGraphAdapter:
                     raise PersistenceContinuityError("FAIL_CLOSED:SIMULATED_CRASH:torn_wal_frame")
 
                 # Etapa 1: grava e sincroniza frame WAL delimitado por digest SHA-256.
+                wal_frame_bytes = _encode_jcs_bytes(wal_frame, context="wal_frame") + b"\n"
                 with wal_path.open("ab") as wal_handle:
-                    wal_handle.write(
-                        (
-                            json.dumps(wal_frame, sort_keys=True, separators=(",", ":")) + "\n"
-                        ).encode("utf-8")
-                    )
+                    wal_handle.write(wal_frame_bytes)
                     wal_handle.flush()
                     os.fsync(wal_handle.fileno())
 
@@ -2798,9 +2852,7 @@ class EpisodicMemoryWormGraphAdapter:
                     for k, v in asdict(anchor).items()
                     if not (k == "self_reference" and v is None)
                 }
-                anchor_bytes = json.dumps(
-                    anchor_dict, sort_keys=True, separators=(",", ":")
-                ).encode("utf-8")
+                anchor_bytes = _encode_jcs_bytes(anchor_dict, context="commit_anchor")
                 with tmp_anchor_path.open("wb") as tmp_handle:
                     tmp_handle.write(anchor_bytes)
                     tmp_handle.flush()
@@ -2885,7 +2937,11 @@ class EpisodicMemoryWormGraphAdapter:
                             )
                         except SelfReferenceContinuityError:
                             raise
-                        except json.JSONDecodeError as exc:
+                        except (
+                            UnicodeDecodeError,
+                            json.JSONDecodeError,
+                            ExperimentContractError,
+                        ) as exc:
                             raise PersistenceContinuityError(
                                 f"FAIL_CLOSED:HISTORY_CORRUPTION:{exc}"
                             ) from exc
@@ -2923,7 +2979,12 @@ class EpisodicMemoryWormGraphAdapter:
                     )
                 except SelfReferenceContinuityError:
                     raise
-                except (OSError, json.JSONDecodeError) as exc:
+                except (
+                    OSError,
+                    UnicodeDecodeError,
+                    json.JSONDecodeError,
+                    ExperimentContractError,
+                ) as exc:
                     raise PersistenceContinuityError(
                         f"FAIL_CLOSED:POISONED_SNAPSHOT:INVALID_JSON:{exc}"
                     ) from exc
@@ -2964,13 +3025,17 @@ class EpisodicMemoryWormGraphAdapter:
                         break
                     try:
                         frame = _loads_json_bounded(
-                            raw_line.decode("utf-8"),
+                            raw_line,
                             max_depth=self._max_state_depth,
                             context="wal_frame",
                         )
                     except SelfReferenceContinuityError:
                         raise
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    except (
+                        UnicodeDecodeError,
+                        json.JSONDecodeError,
+                        ExperimentContractError,
+                    ) as exc:
                         raise PersistenceContinuityError(
                             f"FAIL_CLOSED:WAL_CORRUPTION:COMMITTED_FRAME_TORN:{exc}"
                         ) from exc
@@ -3143,6 +3208,7 @@ class EpisodicMemoryWormGraphAdapter:
                 lineage_hashes=(*prev_env.lineage_hashes, anchor.anchor_hash),
                 phi_c=prev_env.phi_c,
                 declared_effect=prev_env.declared_effect,
+                constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
             )
             serialized_self_ref = serialize_self_reference_envelope(
                 advanced_env,
@@ -3282,6 +3348,8 @@ class EpisodicMemoryWormGraphAdapter:
                 "FAIL_CLOSED:LGPD_TOMBSTONE_SHREDDED:SUBJECT_OR_LEAF_ERASED"
             )
 
+        plaintext = _encode_jcs_bytes(dict(safe_payload), context="pii_payload")
+
         dek = self._subject_keys.get(subject_id_hash)
         if dek is None:
             dek = bytearray(secrets.token_bytes(32))
@@ -3289,9 +3357,6 @@ class EpisodicMemoryWormGraphAdapter:
 
         aesgcm = self._get_aesgcm_cls()(bytes(dek))
         nonce = secrets.token_bytes(12)
-        plaintext = json.dumps(dict(safe_payload), sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
         aad = f"{key_hash}|{subject_id_hash}".encode()
         ciphertext = aesgcm.encrypt(nonce, plaintext, aad)
         pii_commitment = "0x" + hashlib.sha256(nonce + ciphertext).hexdigest()
@@ -3342,7 +3407,21 @@ class EpisodicMemoryWormGraphAdapter:
             raise PersistenceContinuityError(
                 f"FAIL_CLOSED:PII_DECRYPT_INTEGRITY_ERROR:{exc}"
             ) from exc
-        return dict(json.loads(plaintext.decode("utf-8")))
+        try:
+            decoded = _loads_json_bounded(
+                plaintext,
+                max_depth=self._max_state_depth,
+                context="pii_envelope",
+            )
+        except SelfReferenceContinuityError:
+            raise
+        except (UnicodeDecodeError, ExperimentContractError) as exc:
+            raise PersistenceContinuityError(f"FAIL_CLOSED:PII_PAYLOAD_F01_REJECTED:{exc}") from exc
+        if not isinstance(decoded, dict):
+            raise PersistenceContinuityError(
+                "FAIL_CLOSED:PII_PAYLOAD_INVALID_SCHEMA:expected_object"
+            )
+        return dict(decoded)
 
     def apply_lgpd_tombstone(
         self,
@@ -3764,5 +3843,3 @@ class CrossInstanceContinuityProtocol(Protocol):
     ) -> WorkingMemorySnapshot:
         """Restaura snapshot cross-instância com validação fail-closed e rollback determinístico."""
         ...
-
-

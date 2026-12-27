@@ -21,7 +21,6 @@ from __future__ import annotations
 import ast
 import hashlib
 import inspect
-import json
 import math
 import time
 import unicodedata
@@ -83,6 +82,7 @@ from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     sha256_jcs_canonical,
     sign_measurement,
+    strict_json_loads,
     transition_task_state,
     validate_generalization_promotion,
 )
@@ -118,6 +118,47 @@ DEFAULT_MIN_TEMPLATE_CONCORDANCE = 0.85
 
 RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
 ARCH_G2_S5_PERMUTATION_DOMAIN = b"ARKHE:F2:ARCH_G2_S5_PERMUTATION:v1\x00"
+
+F01_STRICT_JSON_NORMATIVE_EVAL_MODULES: tuple[str, ...] = (
+    "agi_eval_protocol.py",
+    "eval_receipt.py",
+    "longitudinal_soak.py",
+)
+
+OOD_PREREG_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "hypothesis_id",
+        "experiment_id",
+        "hypothesis_statement",
+        "target_domains",
+        "min_ood_floor",
+        "min_transfer_ratio",
+        "seeds",
+        "registered_at",
+        "falsification_criteria",
+    }
+)
+OOD_PREREG_OPTIONAL_FIELDS: frozenset[str] = frozenset({"tau_label"})
+OOD_PREREG_ALLOWED_FIELDS: frozenset[str] = OOD_PREREG_REQUIRED_FIELDS | OOD_PREREG_OPTIONAL_FIELDS
+
+ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "benchmark_id",
+        "budget_capacity",
+        "claim_kind",
+        "description",
+        "domain",
+        "epistemic_classification",
+        "events",
+        "global_agi_validated",
+        "risk_level",
+        "seed",
+        "suite_version",
+        "target_behaviors",
+        "tau_status",
+    }
+)
 ARCH_G2_S5_CASES_DOMAIN = b"ARKHE:F2:ARCH_G2_S5_CASES:v1\x00"
 ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN = b"ARKHE:F2:ARCH_G2_NEGATIVE_BOUNDARY:v1\x00"
 RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
@@ -5350,11 +5391,34 @@ def evaluate_agi_battery(
     return verdict
 
 
-def _reject_non_finite_json_constant(token: str) -> Any:
-    raise OodPreregistrationError(
-        f"Constante JSON não finita proibida no arquivo de pré-registro OOD: {token!r}.",
-        reason=OOD_PREREG_INVALID_FILE_REASON,
-    )
+def _loads_ood_prereg_json_strict(raw_text: str, *, path: Path) -> Any:
+    """Desserializa pré-registro OOD sob disciplina F0.1 mapeando erro para OodPreregistrationError."""
+    try:
+        return strict_json_loads(raw_text)
+    except ExperimentContractError as exc:
+        raise OodPreregistrationError(
+            f"JSON inválido sob disciplina F0.1 no arquivo de pré-registro OOD '{path}' "
+            f"({exc.reason}): {exc}",
+            reason=OOD_PREREG_INVALID_FILE_REASON,
+        ) from exc
+
+
+def _loads_suite_jsonl_record_strict(
+    raw_line: str,
+    *,
+    path: Path,
+    line_no: int,
+    reason: str,
+) -> Any:
+    """Desserializa linha JSONL de suíte sob disciplina F0.1 mapeando erro para AgiEvalProtocolError."""
+    try:
+        return strict_json_loads(raw_line)
+    except ExperimentContractError as exc:
+        raise AgiEvalProtocolError(
+            f"Linha JSONL inválida sob disciplina F0.1 ({path}:{line_no}) [{exc.reason}]: {exc}",
+            reason=reason,
+            invariant="F0-I03",
+        ) from exc
 
 
 def _assert_no_forecast_in_ood_prereg_payload(
@@ -5434,15 +5498,7 @@ def load_ood_preregistration_file(
             reason=OOD_PREREG_INVALID_FILE_REASON,
         ) from exc
 
-    try:
-        parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
-    except OodPreregistrationError:
-        raise
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise OodPreregistrationError(
-            f"JSON inválido no arquivo de pré-registro OOD '{path}': {exc}",
-            reason=OOD_PREREG_INVALID_FILE_REASON,
-        ) from exc
+    parsed = _loads_ood_prereg_json_strict(raw_text, path=path)
 
     if not isinstance(parsed, Mapping):
         raise OodPreregistrationError(
@@ -5452,19 +5508,15 @@ def load_ood_preregistration_file(
 
     _assert_no_forecast_in_ood_prereg_payload(parsed)
 
-    required_fields = (
-        "schema_version",
-        "hypothesis_id",
-        "experiment_id",
-        "hypothesis_statement",
-        "target_domains",
-        "min_ood_floor",
-        "min_transfer_ratio",
-        "seeds",
-        "registered_at",
-        "falsification_criteria",
-    )
-    missing = [key for key in required_fields if key not in parsed]
+    unknown_fields = sorted(key for key in parsed if key not in OOD_PREREG_ALLOWED_FIELDS)
+    if unknown_fields:
+        raise OodPreregistrationError(
+            "Campos desconhecidos proibidos no arquivo de pré-registro OOD (esquema fechado): "
+            f"{', '.join(unknown_fields)}.",
+            reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+        )
+
+    missing = sorted(key for key in OOD_PREREG_REQUIRED_FIELDS if key not in parsed)
     if missing:
         raise OodPreregistrationError(
             f"Campos obrigatórios ausentes no arquivo de pré-registro OOD: {', '.join(missing)}.",
@@ -6738,14 +6790,12 @@ def filter_suite_cases_by_domain(
             stripped = raw_line.strip()
             if not stripped:
                 continue
-            try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise AgiEvalProtocolError(
-                    f"Linha JSONL inválida ({suite_path}:{line_no}): {exc}",
-                    reason="invalid_suite_jsonl",
-                    invariant="F0-I03",
-                ) from exc
+            parsed = _loads_suite_jsonl_record_strict(
+                stripped,
+                path=suite_path,
+                line_no=line_no,
+                reason="invalid_suite_jsonl",
+            )
             if not isinstance(parsed, dict):
                 raise AgiEvalProtocolError(
                     f"Caso JSONL deve ser objeto JSON ({suite_path}:{line_no}).",
@@ -7679,10 +7729,23 @@ def load_asm_benchmark_suite(suite_path: str | Path) -> tuple[dict[str, Any], ..
         stripped = raw_line.strip()
         if not stripped:
             continue
-        parsed = json.loads(stripped)
+        parsed = _loads_suite_jsonl_record_strict(
+            stripped,
+            path=path,
+            line_no=line_no,
+            reason="invalid_asm_suite_record",
+        )
         if not isinstance(parsed, dict):
             raise AgiEvalProtocolError(
                 f"Linha {line_no} de {path} não é um objeto JSON válido.",
+                reason="invalid_asm_suite_record",
+                invariant="F0-I03",
+            )
+        unknown_keys = sorted(set(parsed.keys()) - ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS)
+        if unknown_keys:
+            raise AgiEvalProtocolError(
+                f"Campos desconhecidos proibidos na linha {line_no} de {path} (esquema fechado): "
+                f"{', '.join(unknown_keys)}.",
                 reason="invalid_asm_suite_record",
                 invariant="F0-I03",
             )
@@ -8454,6 +8517,7 @@ __all__ = [
     "FORECAST_MARKER_VALUES",
     "GENERALIZATION_GATE_REASONS",
     "INFERENCE_LAYER_MODULES",
+    "OOD_PREREG_ALLOWED_FIELDS",
     "OOD_PREREG_ALLOWED_TAU_LABELS",
     "OOD_PREREG_DOMAIN_MISMATCH_REASON",
     "OOD_PREREG_EXPERIMENT_MISMATCH_REASON",
@@ -8517,11 +8581,13 @@ __all__ = [
     "ClaimRegistry",
     "CompositionalGeneralizationAuditResult",
     "CompositionalGeneralizationMetric",
+    "ASM_BENCHMARK_SUITE_RECORD_ALLOWED_KEYS",
     "ComputeCostDivergence",
     "ContaminationAuditResult",
     "EvalSplit",
     "ExecutionBudget",
     "ExecutorTaskEnvelope",
+    "F01_STRICT_JSON_NORMATIVE_EVAL_MODULES",
     "FieldDivergence",
     "Forecast",
     "GeneralizationGateError",
@@ -8542,6 +8608,8 @@ __all__ = [
     "JaggedFrontierReport",
     "LongHorizonMetric",
     "NegativeBoundaryCase",
+    "OOD_PREREG_OPTIONAL_FIELDS",
+    "OOD_PREREG_REQUIRED_FIELDS",
     "OodEvaluationRunResult",
     "OodFailureEvidenceItem",
     "OodHypothesisPreregistration",
