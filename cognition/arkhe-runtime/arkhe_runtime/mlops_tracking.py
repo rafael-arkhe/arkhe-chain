@@ -23,6 +23,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -84,6 +85,33 @@ class DriftVerdictStatus(str, Enum):
 
 def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"Constante JSON não finita proibida: {token!r}.")
+
+
+def _reject_duplicate_or_nfc_colliding_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves JSON duplicadas ou em colisão Unicode NFC em modo fail-closed."""
+    result: dict[str, Any] = {}
+    seen_nfc_keys: dict[str, str] = {}
+    for key, value in pairs:
+        normalized_key = unicodedata.normalize("NFC", key)
+        if key in result:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada proibida: {key!r}.")
+        if normalized_key in seen_nfc_keys:
+            raise ValueError(
+                "FAIL_CLOSED: colisão de chaves JSON após normalização Unicode NFC proibida: "
+                f"{seen_nfc_keys[normalized_key]!r} vs {key!r}."
+            )
+        seen_nfc_keys[normalized_key] = key
+        result[key] = value
+    return result
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
+    """Desserializa JSON estrito em modo fail-closed (rejeita NaN/Infinity, duplicatas e colisões NFC)."""
+    return json.loads(
+        raw,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
+    )
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:

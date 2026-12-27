@@ -2589,3 +2589,65 @@ def test_read_records_and_mlflow_rest_reject_non_finite_json(tmp_path: Path) -> 
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_read_records_and_mlflow_rest_reject_duplicate_json_keys(tmp_path: Path) -> None:
+    """Teste consumidor fail-closed: rejeita chaves duplicadas e colisões Unicode NFC em read_records e MlflowHttpTracker._request_json."""
+    # 1. Ledger JSONL com entry_kind duplicado ("eval_run" -> "noop") ou colisão NFC deve falhar fechado em read_records()
+    tampered_lines = (
+        '{"entry_kind": "eval_run", "record": {"run_id": "evil"}, "record_digest": "deadbeef", "entry_kind": "noop"}\n',
+        '{"entry_kind": "drift_verdict", "caf\u00e9": 1, "cafe\u0301": 2}\n',
+        '{"entry_kind": "drift_verdict", "nested": {"k": 1, "k": 2}}\n',
+    )
+    for idx, raw_line in enumerate(tampered_lines):
+        ledger_path = tmp_path / f"duplicate_keys_ledger_{idx}.jsonl"
+        ledger_path.write_text(raw_line, encoding="utf-8")
+        tracker = MlflowOrLocalTracker(ledger_path)
+        with pytest.raises(MlopsTrackingError) as exc_info:
+            tracker.read_records()
+        assert exc_info.value.reason == "invalid_ledger_entry"
+
+    # 2. Servidor HTTP local devolvendo respostas 200 e 404 com chaves duplicadas ou colisões NFC
+    class _DuplicateKeyJsonHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            routes: dict[str, tuple[int, bytes]] = {
+                "/ok-dup": (200, b'{"metric": 1, "metric": 2}'),
+                "/ok-nfc": (200, '{"caf\u00e9": 1, "cafe\u0301": 2}'.encode()),
+                "/notfound-dup": (
+                    404,
+                    b'{"error_code": "RESOURCE_DOES_NOT_EXIST", "error_code": "OK"}',
+                ),
+                "/notfound-nfc": (
+                    404,
+                    '{"error_code": "RESOURCE_DOES_NOT_EXIST", "caf\u00e9": 1, "cafe\u0301": 2}'.encode(),
+                ),
+                "/notfound-text": (404, b"plain not found"),
+            }
+            status_code, body = routes.get(self.path, (200, b"{}"))
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _DuplicateKeyJsonHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = MlflowHttpTracker(tracking_uri=f"http://127.0.0.1:{port}")
+
+        for path in ("/ok-dup", "/ok-nfc", "/notfound-dup", "/notfound-nfc"):
+            with pytest.raises(MlflowTrackingError):
+                client._request_json("GET", path)
+
+        status_404, body_404 = client._request_json("GET", "/notfound-text")
+        assert status_404 == 404
+        assert body_404["error_code"] == "RESOURCE_DOES_NOT_EXIST"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
