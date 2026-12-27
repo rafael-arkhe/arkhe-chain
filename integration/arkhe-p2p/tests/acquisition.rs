@@ -239,20 +239,40 @@ async fn disallowed_origin_credentials_and_wrong_locator_are_rejected_before_net
             Err(Error::InvalidInput)
         ));
     }
-    for disallowed_origin in [
-        "http://127.0.0.1/",
-        "https://127.0.0.1/",
-        "https://169.254.169.254/",
-        "https://10.0.0.1/",
-        "https://metadata.google.internal/",
-    ] {
+    for disallowed_loopback in ["http://127.0.0.1/", "https://127.0.0.1/"] {
         assert!(
             BlossomTransport::new(
-                vec![Url::parse(disallowed_origin).unwrap()],
+                vec![Url::parse(disallowed_loopback).unwrap()],
                 EndpointPolicy::default()
             )
             .is_err(),
-            "EndpointPolicy::default deve rejeitar origem SSRF/loopback: {disallowed_origin}"
+            "EndpointPolicy::default deve rejeitar origem loopback: {disallowed_loopback}"
+        );
+    }
+
+    for forbidden_origin in [
+        "https://169.254.169.254/",
+        "https://10.0.0.1/",
+        "https://172.16.0.1/",
+        "https://192.168.1.1/",
+        "https://100.64.0.1/",
+        "https://[fc00::1]/",
+        "https://[fe80::1]/",
+        "https://[fd00:ec2::254]/",
+        "https://[::ffff:10.0.0.1]/",
+        "https://[::ffff:169.254.169.254]/",
+        "https://metadata.google.internal/",
+        "https://metadata.aws.internal/",
+        "https://metadata.azure.internal/",
+    ] {
+        let origin = Url::parse(forbidden_origin).unwrap();
+        assert!(
+            BlossomTransport::new(vec![origin.clone()], EndpointPolicy::default()).is_err(),
+            "BlossomTransport estrito deve rejeitar origem SSRF: {forbidden_origin}"
+        );
+        assert!(
+            BlossomTransport::new(vec![origin], POLICY).is_err(),
+            "BlossomTransport com loopback habilitado ainda deve rejeitar origem SSRF: {forbidden_origin}"
         );
     }
 }

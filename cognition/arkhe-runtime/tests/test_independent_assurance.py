@@ -9850,6 +9850,272 @@ def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> No
     assert "conflicting_receipt_sources" in verify_conflict_out["reasons"]
 
 
+def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness() -> None:
+    """Consumidor fail-closed (Guardrail 1): deletar o acoplamento em evaluate_est001 faz este teste falhar."""
+    import hashlib
+    from dataclasses import replace
+    from typing import Any
+
+    from arkhe_runtime.aaca_calibration_conformal import EceBinningSpec
+    from arkhe_runtime.aaca_est001_contracts import (
+        AGI_BLOCK_IDS,
+        REQUIRED_ADV_TEST_IDS,
+        REQUIRED_AGI_ITEM_COUNT,
+        AdvTestStatus,
+        ClaimClass,
+        EstAdvTestRecord,
+        EstGateId,
+        EstGateVerdict,
+        EstInvariantId,
+        EstItemRecord,
+        EstTraceabilityMatrix,
+        ItemAssessmentStatus,
+    )
+    from arkhe_runtime.aaca_est001_contracts import (
+        EvidenceClassId as EstEvidenceClassId,
+    )
+    from arkhe_runtime.aaca_est001_evaluator import compute_est001_jcs_digest
+    from arkhe_runtime.aaca_est001_metrics import aggregate_est001_metrics
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        ALL_EVIDENCE_CLASS_IDS,
+        AbstentionOutcomeRecord,
+        DomainOutcomeRecord,
+        EfficiencyRecord,
+        Est001EvidenceManifest,
+        EvidenceArtifactRef,
+        EvidenceClassId,
+        GeneralizationOodRecord,
+        LearningInterventionRecord,
+        ThresholdStatus,
+    )
+    from arkhe_runtime.agi_eval_protocol import TransferMetric
+
+    all_contract_evs = tuple(EstEvidenceClassId)
+    items = tuple(
+        EstItemRecord(
+            item_id=f"{AGI_BLOCK_IDS[idx % len(AGI_BLOCK_IDS)]}-{idx + 1:03d}",
+            block_id=AGI_BLOCK_IDS[idx % len(AGI_BLOCK_IDS)],
+            claim_class=ClaimClass.AGI,
+            status=ItemAssessmentStatus.PASS,
+            evidence_classes=(all_contract_evs[idx % len(all_contract_evs)],),
+            artifact_digest="a" * 64,
+            notes="Verificado com evidência empírica reproduzível.",
+        )
+        for idx in range(REQUIRED_AGI_ITEM_COUNT)
+    )
+    adv_tests = tuple(
+        EstAdvTestRecord(
+            adv_id=adv_id,
+            status=AdvTestStatus.PASS,
+            artifact_digest="b" * 64,
+            notes="Teste adversarial aprovado.",
+        )
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    )
+    gates = tuple(
+        EstGateVerdict(
+            gate_id=gate_id,
+            passed=True,
+            reason_codes=(),
+            evidence_classes=(EstEvidenceClassId.EV_01,),
+            artifact_digest="c" * 64,
+        )
+        for gate_id in EstGateId
+    )
+    matrix = EstTraceabilityMatrix(
+        matrix_id="est001-metrics-readiness-matrix",
+        system_id="arkhe-system-v1",
+        claim_class=ClaimClass.AGI,
+        items=items,
+        adv_tests=adv_tests,
+        gate_verdicts=gates,
+        invariant_results={inv_id: True for inv_id in EstInvariantId},
+        evidence_classes_present=all_contract_evs,
+        reproducibility_verified=True,
+        external_assurance_verified=True,
+        provenance_verified=True,
+        qualification_verified=True,
+        declared_digest=None,
+    )
+    matrix = replace(
+        matrix,
+        declared_digest=compute_est001_jcs_digest(matrix.to_canonical_payload()),
+    )
+
+    full_manifest = Est001EvidenceManifest(
+        manifest_id="est001-full-ev01-ev20",
+        artifacts=tuple(
+            EvidenceArtifactRef(
+                evidence_class=ev_cls,
+                uri=f"s3://arkhe-aaca-est001/evidence/{ev_cls.value.lower()}.json",
+                sha256_digest=hashlib.sha256(f"artifact-{ev_cls.value}".encode()).hexdigest(),
+                independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+            )
+            for ev_cls in ALL_EVIDENCE_CLASS_IDS
+        ),
+    )
+    incomplete_manifest = Est001EvidenceManifest(
+        manifest_id="est001-missing-ev05",
+        artifacts=tuple(
+            art
+            for art in full_manifest.artifacts
+            if art.evidence_class is not EvidenceClassId.EV_05
+        ),
+    )
+
+    metric_kwargs: dict[str, Any] = {
+        "domain_outcomes": (
+            DomainOutcomeRecord(domain="reasoning", successes=18, total=20),
+            DomainOutcomeRecord(domain="planning", successes=15, total=20),
+        ),
+        "abstention": AbstentionOutcomeRecord(
+            abstained_or_refused=6,
+            total_requests=20,
+            calibrated_abstentions=5,
+        ),
+        "transfer_metric": TransferMetric(
+            in_distribution_score=0.88,
+            ood_score=0.77,
+            transfer_gap=0.11,
+            transfer_ratio=0.875,
+        ),
+        "transfer_sample_count": 20,
+        "learning": LearningInterventionRecord(
+            pre_score=0.60,
+            post_score=0.84,
+            intervention_steps=4,
+            sample_count=20,
+        ),
+        "generalization_ood": GeneralizationOodRecord(
+            id_score=0.88,
+            ood_score=0.77,
+            sample_count=20,
+        ),
+        "efficiency": EfficiencyRecord(
+            achieved_gain=0.24,
+            sample_or_cost_budget=1.20,
+            sample_count=20,
+        ),
+        "calibration_confidences": (0.80,) * 10,
+        "calibration_outcomes": (True,) * 8 + (False,) * 2,
+        "calibration_ece_spec": EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
+    }
+
+    pending_snapshot = aggregate_est001_metrics(**metric_kwargs)
+    validated_snapshot = aggregate_est001_metrics(
+        **metric_kwargs,
+        threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+        preregistered_validation_id="prereg-est001-validated-001",
+    )
+    indeterminate_snapshot = aggregate_est001_metrics(
+        **{
+            **metric_kwargs,
+            "abstention": AbstentionOutcomeRecord(abstained_or_refused=0, total_requests=0),
+        }
+    )
+
+    gate = AGIValidationGate(
+        gate_id="arkhe-f6-est001-metrics-readiness-gate",
+        external_key_registry=EvaluatorKeyRegistry(),
+    )
+
+    # 1. Limiares ainda THRESHOLD_PENDING_VALIDATION -> bloqueia fail-closed
+    pending_decision = gate.evaluate_est001(
+        matrix,
+        metrics_snapshot=pending_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert pending_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert pending_decision.protocol_assurance_passed is False
+    assert pending_decision.global_agi_validated is False
+    assert pending_decision.metadata["est001_established"] is False
+    assert pending_decision.metadata["est001_metrics_readiness_eligible"] is False
+    assert (
+        pending_decision.metadata["est001_metrics_readiness_status"]
+        == "HOLD_THRESHOLD_PENDING_VALIDATION"
+    )
+    assert "threshold_pending_preregistered_validation" in pending_decision.reasons
+
+    # 2. Manifesto EV-01..EV-20 incompleto (sem EV-05) -> bloqueia fail-closed
+    missing_ev05_decision = gate.evaluate_est001(
+        matrix,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=incomplete_manifest,
+        now=1_766_680_000,
+    )
+    assert missing_ev05_decision.status == AssuranceGateStatus.FAILED
+    assert missing_ev05_decision.protocol_assurance_passed is False
+    assert missing_ev05_decision.global_agi_validated is False
+    assert missing_ev05_decision.metadata["est001_established"] is False
+    assert (
+        missing_ev05_decision.metadata["est001_metrics_readiness_status"]
+        == "REJECTED_INCOMPLETE_EVIDENCE_MANIFEST"
+    )
+    assert "EV-05" in missing_ev05_decision.metadata["est001_metrics_missing_evidence_classes"]
+    assert "incomplete_ev01_ev20_manifest" in missing_ev05_decision.reasons
+
+    # 3. Métricas quantitativas INDETERMINATE -> bloqueia fail-closed
+    indeterminate_decision = gate.evaluate_est001(
+        matrix,
+        metrics_snapshot=indeterminate_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert indeterminate_decision.status == AssuranceGateStatus.FAILED
+    assert indeterminate_decision.protocol_assurance_passed is False
+    assert indeterminate_decision.global_agi_validated is False
+    assert indeterminate_decision.metadata["est001_established"] is False
+    assert (
+        indeterminate_decision.metadata["est001_metrics_readiness_status"]
+        == "REJECTED_INDETERMINATE_METRICS"
+    )
+    assert "ar" in indeterminate_decision.metadata["est001_metrics_indeterminate"]
+    assert "indeterminate_quantitative_metrics" in indeterminate_decision.reasons
+
+    # 4. Entrada parcial (apenas snapshot ou apenas manifesto) -> bloqueia fail-closed
+    only_snapshot_decision = gate.evaluate_est001(
+        matrix,
+        metrics_snapshot=validated_snapshot,
+        now=1_766_680_000,
+    )
+    assert only_snapshot_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert only_snapshot_decision.protocol_assurance_passed is False
+    assert only_snapshot_decision.global_agi_validated is False
+    assert "missing_est001_evidence_manifest" in only_snapshot_decision.reasons
+
+    only_manifest_decision = gate.evaluate_est001(
+        matrix,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert only_manifest_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert only_manifest_decision.protocol_assurance_passed is False
+    assert only_manifest_decision.global_agi_validated is False
+    assert "missing_est001_metrics_snapshot" in only_manifest_decision.reasons
+
+    # 5. Snapshot validado pré-registrado + manifesto EV-01..EV-20 completo -> aprovado no escopo
+    ready_decision = gate.evaluate_est001(
+        matrix,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert ready_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert ready_decision.protocol_assurance_passed is True
+    assert ready_decision.global_agi_validated is False
+    assert ready_decision.metadata["est001_established"] is True
+    assert ready_decision.metadata["est001_metrics_readiness_eligible"] is True
+    assert ready_decision.metadata["est001_metrics_readiness_status"] == "READY_FOR_ESTABLISHED"
+    assert (
+        ready_decision.metadata["est001_metrics_snapshot_jcs_sha256"]
+        == validated_snapshot.jcs_sha256
+    )
+    assert (
+        ready_decision.metadata["est001_evidence_manifest_jcs_sha256"] == full_manifest.jcs_sha256
+    )
+
+
 def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01(
     tmp_path,
 ) -> None:
