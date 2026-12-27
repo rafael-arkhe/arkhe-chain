@@ -29,6 +29,7 @@ from arkhe_runtime.aaca import (
     InvariantType,
     ReconciliationRecord,
     RejectionCode,
+    _canonical_json_bytes,
     admit_algorithm_to_runtime,
     build_a3_algorithm_card,
     derive_epistemic_state,
@@ -753,3 +754,14 @@ def test_boundary_modules_forbid_bare_json_loads_and_dumps_f01() -> None:
     assert not violations, "Violações da disciplina F0.1 em módulos de fronteira:\n" + "\n".join(
         violations
     )
+
+
+def test_aaca_canonical_bytes_rejects_nan_and_infinity() -> None:
+    """Fail-closed: _canonical_json_bytes rejeita NaN, +Infinity e -Infinity preservando formato ASCII."""
+    assert _canonical_json_bytes({"b": "café", "a": 1.5}) == b'{"a":1.5,"b":"caf\\u00e9"}'
+
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            _canonical_json_bytes({"metric": bad_value})
+        with pytest.raises(ValueError):
+            _canonical_json_bytes({"nested": {"values": [0.5, bad_value]}})

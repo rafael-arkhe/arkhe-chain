@@ -24,6 +24,7 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 import check_cloud_security_soc as soc  # noqa: E402
+import check_stride_threat_models as stride  # noqa: E402
 
 CHART = ROOT / "ops/multicloud/charts/arkhe-service"
 INFRA = ROOT / "ops/multicloud/infra"
@@ -1352,7 +1353,7 @@ def test_soc_auditor_rejects_duplicate_yaml_keys_in_rules() -> None:
 
 
 def test_soc_manifest_audit_rejects_unknown_keys_and_duplicate_anchors() -> None:
-    """Falha fechado se `audit_security_boundaries_manifest` divergir da fonte única e aceitar chaves desconhecidas (F0.1) ou âncoras duplicadas."""
+    """Teste consumidor fail-closed (F0.1): auditor SOC e STRIDE rejeitam chaves desconhecidas e âncoras duplicadas no manifesto."""
     manifest_src = ROOT / soc.SECURITY_BOUNDARIES_MANIFEST_REL_PATH
     matrix_src = ROOT / soc.ZERO_TRUST_MATRIX_REL_PATH
     base_manifest = json.loads(manifest_src.read_text(encoding="utf-8"))
@@ -1360,53 +1361,60 @@ def test_soc_manifest_audit_rejects_unknown_keys_and_duplicate_anchors() -> None
     # Caso positivo: repositório real passa integralmente.
     assert soc.audit_security_boundaries_manifest(ROOT) == []
 
-    def _run_mutated_manifest(mutated_payload: dict[str, object]) -> list[soc.Finding]:
+    def _run_mutated_manifest(mutated_payload: dict[str, object]) -> tuple[set[str], set[str]]:
         with tempfile.TemporaryDirectory(prefix="arkhe-soc-manifest-f01-") as tmp:
             tmp_root = Path(tmp)
-            dst_manifest = tmp_root / soc.SECURITY_BOUNDARIES_MANIFEST_REL_PATH
-            dst_manifest.parent.mkdir(parents=True, exist_ok=True)
-            dst_manifest.write_text(
+            manifest_dst = tmp_root / soc.SECURITY_BOUNDARIES_MANIFEST_REL_PATH
+            manifest_dst.parent.mkdir(parents=True, exist_ok=True)
+            manifest_dst.write_text(
                 json.dumps(mutated_payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-            dst_matrix = tmp_root / soc.ZERO_TRUST_MATRIX_REL_PATH
-            dst_matrix.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(matrix_src, dst_matrix)
-            return soc.audit_security_boundaries_manifest(tmp_root)
+            matrix_dst = tmp_root / soc.ZERO_TRUST_MATRIX_REL_PATH
+            matrix_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(matrix_src, matrix_dst)
 
-    # 1. Chave desconhecida na raiz
+            soc_findings = soc.audit_security_boundaries_manifest(tmp_root)
+            _, _, stride_findings = stride.load_security_boundaries_manifest(tmp_root)
+            return {f.code for f in soc_findings}, {f.code for f in stride_findings}
+
+    # 1. Chave desconhecida na raiz do manifesto (F0.1)
     mut_root = json.loads(json.dumps(base_manifest))
     mut_root["unexpected_root_key"] = True
-    findings_root = _run_mutated_manifest(mut_root)
-    assert soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in {f.code for f in findings_root}, (
-        f"Chave desconhecida na raiz deveria emitir {soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID}, obtido: {findings_root}"
+    soc_codes, stride_codes = _run_mutated_manifest(mut_root)
+    assert soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in soc_codes, (
+        f"Auditor SOC deve rejeitar chave desconhecida na raiz (F0.1), obtido: {soc_codes}"
     )
+    assert stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in stride_codes
 
-    # 2. Chave desconhecida em `enums`
+    # 2. Chave desconhecida em `enums` (F0.1)
     mut_enums = json.loads(json.dumps(base_manifest))
     mut_enums["enums"]["unexpected_enum"] = ["x"]
-    findings_enums = _run_mutated_manifest(mut_enums)
-    assert soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in {f.code for f in findings_enums}, (
-        f"Chave desconhecida em `enums` deveria emitir {soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID}, obtido: {findings_enums}"
+    soc_codes, stride_codes = _run_mutated_manifest(mut_enums)
+    assert soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in soc_codes, (
+        f"Auditor SOC deve rejeitar chave desconhecida em `enums` (F0.1), obtido: {soc_codes}"
     )
+    assert stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in stride_codes
 
-    # 3. Chave desconhecida em uma entrada de `boundaries`
+    # 3. Chave desconhecida em um item de `boundaries[]` (F0.1)
     mut_entry = json.loads(json.dumps(base_manifest))
-    mut_entry["boundaries"][0]["unexpected_entry_key"] = "forged"
-    findings_entry = _run_mutated_manifest(mut_entry)
-    assert soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in {f.code for f in findings_entry}, (
-        f"Chave desconhecida em `boundaries[0]` deveria emitir {soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID}, obtido: {findings_entry}"
+    mut_entry["boundaries"][0]["unexpected_boundary_key"] = "bypass"
+    soc_codes, stride_codes = _run_mutated_manifest(mut_entry)
+    assert soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in soc_codes, (
+        f"Auditor SOC deve rejeitar chave desconhecida em `boundaries[0]` (F0.1), obtido: {soc_codes}"
     )
+    assert stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in stride_codes
 
-    # 4. Âncora duplicada com ID distinto
+    # 4. Âncora duplicada com ID distinto na mesma superfície
     mut_dup_anchor = json.loads(json.dumps(base_manifest))
-    dup_entry = dict(mut_dup_anchor["boundaries"][0])
-    dup_entry["id"] = "SB-999"
-    mut_dup_anchor["boundaries"].append(dup_entry)
-    findings_dup = _run_mutated_manifest(mut_dup_anchor)
-    assert soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in {f.code for f in findings_dup}, (
-        f"Âncora duplicada deveria emitir {soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID}, obtido: {findings_dup}"
+    duplicated = dict(mut_dup_anchor["boundaries"][0])
+    duplicated["id"] = "SB-999"
+    mut_dup_anchor["boundaries"].append(duplicated)
+    soc_codes, stride_codes = _run_mutated_manifest(mut_dup_anchor)
+    assert soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in soc_codes, (
+        f"Auditor SOC deve rejeitar âncora duplicada com ID distinto, obtido: {soc_codes}"
     )
+    assert stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in stride_codes
 
 
 if __name__ == "__main__":

@@ -96,7 +96,7 @@ ALLOWED_MANIFEST_ENUM_KEYS: frozenset[str] = frozenset(
         "symbol_kind",
     }
 )
-ALLOWED_BOUNDARY_ENTRY_KEYS: frozenset[str] = frozenset(
+ALLOWED_MANIFEST_BOUNDARY_KEYS: frozenset[str] = frozenset(
     {
         "id",
         "ring",
@@ -108,6 +108,7 @@ ALLOWED_BOUNDARY_ENTRY_KEYS: frozenset[str] = frozenset(
         "symbol_kind",
     }
 )
+ALLOWED_BOUNDARY_ENTRY_KEYS: frozenset[str] = ALLOWED_MANIFEST_BOUNDARY_KEYS
 _SYMBOL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BOUNDARY_ID_RE = re.compile(r"^SB-[0-9]{3,}$")
 _FORBIDDEN_PLACEHOLDERS: frozenset[str] = frozenset(
@@ -230,8 +231,8 @@ def load_security_boundaries_manifest(
                 code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
                 path=rel_manifest,
                 message=(
-                    "Chaves desconhecidas na raiz do manifesto de fronteiras "
-                    f"(schema fechado F0.1): {unknown_root_keys}."
+                    "Chaves desconhecidas na raiz do manifesto (schema fechado F0.1): "
+                    f"{unknown_root_keys}."
                 ),
             )
         )
@@ -272,8 +273,8 @@ def load_security_boundaries_manifest(
                     code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
                     path=rel_manifest,
                     message=(
-                        "Chaves desconhecidas em `enums` do manifesto de fronteiras "
-                        f"(schema fechado F0.1): {unknown_enum_keys}."
+                        "Chaves desconhecidas em `enums` (schema fechado F0.1): "
+                        f"{unknown_enum_keys}."
                     ),
                 )
             )
@@ -347,14 +348,14 @@ def load_security_boundaries_manifest(
                 )
             seen_ids.add(entry_id)
 
-        unknown_entry_keys = sorted(set(entry.keys()) - ALLOWED_BOUNDARY_ENTRY_KEYS)
+        unknown_entry_keys = sorted(set(entry.keys()) - ALLOWED_MANIFEST_BOUNDARY_KEYS)
         if unknown_entry_keys:
             findings.append(
                 Finding(
                     code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
                     path=rel_manifest,
                     message=(
-                        f"{label}: chaves desconhecidas na entrada do manifesto "
+                        f"{label}: chaves desconhecidas no objeto de fronteira "
                         f"(schema fechado F0.1): {unknown_entry_keys}."
                     ),
                 )

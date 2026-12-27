@@ -1276,13 +1276,19 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         "SB-080",
         "SB-081",
         "SB-082",
+        "SB-083",
+        "SB-084",
+        "SB-085",
+        "SB-086",
+        "SB-087",
+        "SB-088",
     ):
         assert expected_id in boundary_ids, (
             f"Manifesto deve conter a fronteira Ring 0–6 obrigatória `{expected_id}`."
         )
     for entry in boundaries_list:
         assert isinstance(entry, dict)
-        assert set(entry.keys()) == set(stride.ALLOWED_BOUNDARY_ENTRY_KEYS)
+        assert set(entry.keys()) == set(stride.ALLOWED_MANIFEST_BOUNDARY_KEYS)
 
     expected_new_local_by_doc: dict[str, tuple[str, ...]] = {
         "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
@@ -1297,17 +1303,23 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py::ModelArtifactManifest",
             "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::UnixSocketKillSwitchProvider",
             "kernel/arkhe-kernel/src/broker_sqlite.rs::GlobalKillSwitchState",
+            "cognition/arkhe-runtime/arkhe_runtime/jinja_ssti_guard.py::validate_jinja_template",
+            "evidence/arkhe-evidential-daemon/src/server.rs::read_bounded_ipc_line",
+            "integration/arkhe-ethercat-bus/src/daemon.rs::read_bounded_ipc_line",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "governance/arkhe-governance/src/authority_snapshot.rs::GovernanceAuthoritySnapshot",
             "kernel/arkhe-core/src/workload_identity.rs::SessionIdentityBinding",
             "orchestration/arkhe-runtime/src/emergent_aggregator.rs::resume_chain_state",
             "ops/merge_gate/readonly_actiongate.py::evaluate_merge_gate",
+            "kernel/arkhe-core/src/egress.rs::validate_rpc_or_http_endpoint",
+            "orchestration/arkhe-lease-distributor/src/lib.rs::MAX_LEASE_HTTP_RESPONSE_BYTES",
         ),
     }
     expected_new_external_by_doc: dict[str, tuple[str, ...]] = {
         "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
             "quadratic-agi/packages/agi-core/src/agi_core/graph_contract.py::from_dict",
+            "quadratic-agi/packages/agi-core/src/agi_core/mcp_browser_sidecar.py::BrowserSandboxSidecarEngine",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::JsonRpcClient",
