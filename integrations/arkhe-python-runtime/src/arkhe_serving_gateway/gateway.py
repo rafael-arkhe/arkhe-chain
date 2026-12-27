@@ -228,9 +228,42 @@ def _reject_non_finite_json_constant(constant: str) -> Any:
     )
 
 
-def _loads_strict_json(raw: str) -> Any:
-    """Desserializa JSON estrito em modo fail-closed, rejeitando `NaN`/`Infinity`/`-Infinity`."""
-    return json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves JSON duplicadas exatas ou colisões após normalização Unicode NFC em fail-closed."""
+    obj: dict[str, Any] = {}
+    seen_nfc: dict[str, str] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada proibida em payload do gateway: {key!r}"
+            )
+        normalized_key = _jcs_normalize_utf8_nfc(key)
+        if normalized_key in seen_nfc:
+            raise ValueError(
+                "FAIL_CLOSED: colisão de chaves JSON após normalização NFC em payload do gateway: "
+                f"{seen_nfc[normalized_key]!r} vs {key!r} -> {normalized_key!r}"
+            )
+        seen_nfc[normalized_key] = key
+        obj[key] = value
+    return obj
+
+
+def _loads_strict_json(raw: str | bytes | bytearray) -> Any:
+    """Desserializa JSON estrito em modo fail-closed, rejeitando constantes não finitas e chaves duplicadas/NFC."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: payload JSON inválido em UTF-8 estrito no gateway: {exc}"
+            ) from exc
+    else:
+        text = raw
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
+    )
 
 
 def _compute_strong_etag(payload_bytes: bytes) -> str:
@@ -2420,10 +2453,7 @@ class RedisJobQueue:
                             "redis_idempotency_race",
                             "Falha transitória ao resolver chave de idempotência no Redis.",
                         )
-                    existing_meta = json.loads(
-                        existing_raw,
-                        parse_constant=_reject_non_finite_json_constant,
-                    )
+                    existing_meta = _loads_strict_json(existing_raw)
                     if not isinstance(existing_meta, dict):
                         raise QueueUnavailableError(
                             "redis_idempotency_corrupted",
@@ -2500,7 +2530,7 @@ class RedisJobQueue:
             ) from exc
         if raw is None:
             return None
-        parsed = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+        parsed = _loads_strict_json(raw)
         if isinstance(parsed, dict):
             parsed.pop("traceparent", None)
             parsed.pop("tracestate", None)
@@ -5876,7 +5906,7 @@ def create_serving_gateway_app(
             return Response(status_code=304, headers=cache_headers)
         return JSONResponse(
             status_code=200,
-            content=json.loads(payload_bytes, parse_constant=_reject_non_finite_json_constant),
+            content=_loads_strict_json(payload_bytes),
             headers=cache_headers,
         )
 

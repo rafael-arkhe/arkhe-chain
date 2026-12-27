@@ -997,10 +997,6 @@ class AuthorityToken:
             raise AuthorityTokenError(
                 "authority_token_invalid: expected_epoch_id must be provided as non-negative int."
             )
-        if self.epoch_id != expected_epoch_id:
-            raise AuthorityTokenError(
-                f"authority_token_epoch_mismatch: expected={expected_epoch_id}, got={self.epoch_id}."
-            )
         if not isinstance(key_registry, AuthorityKeyRegistry) or not key_registry.trusted_pubkeys:
             raise AuthorityTokenError(
                 "authority_token_invalid: trusted AuthorityKeyRegistry is required."
@@ -1037,6 +1033,10 @@ class AuthorityToken:
         if revoked_token_ids is not None and self.token_id in revoked_token_ids:
             raise AuthorityTokenError(
                 f"authority_token_revoked: token '{self.token_id}' is revoked."
+            )
+        if self.epoch_id != expected_epoch_id:
+            raise AuthorityTokenError(
+                f"authority_token_epoch_mismatch: expected={expected_epoch_id}, got={self.epoch_id}."
             )
         if self.is_expired(now_unix_secs=now_unix_secs):
             raise AuthorityTokenError(

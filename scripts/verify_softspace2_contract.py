@@ -18,13 +18,10 @@ Contrato de canonicalização (`F0-I03`): todo hash estruturado do bundle `SS-I1
 obedece estritamente à disciplina `UTF-8 -> NFC -> RFC 8785 JCS`, rejeitando em
 modo fail-closed valores não finitos (`NaN`/`Inf`) e colisões de chave após NFC.
 
-Pré-requisitos Python obrigatórios (fail-closed):
+Pré-requisitos Python obrigatórios (fail-closed, TCB mínimo `SS-I19`, sem `numpy`):
 - `cryptography`: exigido por `cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py`
-  (`PiiMaskVault` / `AESGCM`);
-- `numpy`: exigido por `cognition/arkhe-runtime/arkhe_runtime/orchestrator.py`, importado
-  por `test_belief_state_retraction_tombstone_blocks_stale_premise_and_preserves_mmr`
-  em `cognition/arkhe-runtime/tests/test_softspace2_persistence_continuity.py`
-  (instale via `cognition/arkhe-runtime/pyproject.toml` ou `formal/requirements-proofs.lock`).
+  (`PiiMaskVault` / `AESGCM`; instale via `cognition/arkhe-runtime/pyproject.toml`
+  ou `formal/requirements-proofs.lock`).
 """
 
 from __future__ import annotations
@@ -53,7 +50,7 @@ from verify_federation_contract import loads_strict_json_object  # noqa: E402
 SCHEMA_VERSION = "arkhe.softspace2.contract-verification.v1"
 INVARIANT_ID = "SS-I19"
 REQUIRED_PHASE0_DECISIONS = 25
-REQUIRED_PYTHON_PREREQUISITES: tuple[str, ...] = ("cryptography", "numpy")
+REQUIRED_PYTHON_PREREQUISITES: tuple[str, ...] = ("cryptography",)
 
 SOFTSPACE2_MANIFEST_SCOPE = "softspace2"
 SOFTSPACE2_MANIFEST_REL_PATH = "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
@@ -592,8 +589,8 @@ def _check_python_prerequisites(
         joined = ", ".join(missing)
         error = (
             f"Pré-requisito Python obrigatório ausente para SS-I19: {joined}. "
-            "Instale as dependências de cognition/arkhe-runtime/pyproject.toml "
-            "(incluindo numpy>=1.26) ou formal/requirements-proofs.lock."
+            "Instale cryptography via cognition/arkhe-runtime/pyproject.toml "
+            "ou formal/requirements-proofs.lock (TCB mínimo SS-I19, sem numpy)."
         )
     return {
         "required": list(required),
@@ -1045,9 +1042,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Executa e consolida o relatório determinístico SS-I19 do contrato Softspace² "
-            "compatível com M7GovernanceGate. Requer pré-requisitos Python explícitos "
-            "(cryptography e numpy, exigido por test_softspace2_persistence_continuity.py "
-            "via arkhe_runtime.orchestrator)."
+            "compatível com M7GovernanceGate. Requer apenas o pré-requisito Python explícito "
+            "de TCB mínimo SS-I19 (cryptography, sem numpy)."
         )
     )
     parser.add_argument(

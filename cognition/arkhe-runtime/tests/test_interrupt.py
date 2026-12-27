@@ -2253,7 +2253,6 @@ def test_metacognitive_gate_evaluate_readonly_does_not_mutate_interrupt_authorit
         constitutional_receipt_digest=issue_constitutional_receipt(
             phi_c=0.85,
             declared_effect="simulate",
-            target_scope="test:interrupt:ro",
         ).receipt_digest,
     )
 
@@ -2364,7 +2363,6 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
         constitutional_receipt_digest=issue_constitutional_receipt(
             phi_c=0.85,
             declared_effect="simulate",
-            target_scope="test:interrupt:ditl",
         ).receipt_digest,
     )
 
