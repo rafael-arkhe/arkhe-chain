@@ -1303,6 +1303,15 @@ def _validate_numeric_precision(precision: NumericPrecisionSpec) -> None:
                 "Modo BF16 exige loss_scaling_mode=='none' e ausência de init_scale.",
                 reason=REASON_BF16_FORBIDS_LOSS_SCALING,
             )
+        if any(
+            key in prec_dict
+            for key in ("fp8_scaling_strategy", "fp8_amax_history_len", "fp8_format")
+        ):
+            raise PretrainingArchContractError(
+                "Modo BF16 proíbe campos exclusivos de FP8 "
+                "(fp8_scaling_strategy, fp8_amax_history_len, fp8_format).",
+                reason=REASON_NON_FP8_FORBIDS_FP8_FIELDS,
+            )
         return
 
     if compute_dtype == "FP16":
@@ -1316,9 +1325,23 @@ def _validate_numeric_precision(precision: NumericPrecisionSpec) -> None:
                 "Modo FP16 exige init_scale finito e estritamente positivo (> 0).",
                 reason=REASON_INVALID_LOSS_SCALING_INIT_SCALE,
             )
+        if any(
+            key in prec_dict
+            for key in ("fp8_scaling_strategy", "fp8_amax_history_len", "fp8_format")
+        ):
+            raise PretrainingArchContractError(
+                "Modo FP16 proíbe campos exclusivos de FP8 "
+                "(fp8_scaling_strategy, fp8_amax_history_len, fp8_format).",
+                reason=REASON_NON_FP8_FORBIDS_FP8_FIELDS,
+            )
         return
 
     if compute_dtype == "FP8":
+        if loss_scaling_mode != "none" or "init_scale" in prec_dict:
+            raise PretrainingArchContractError(
+                "Modo FP8 exige loss_scaling_mode=='none' e ausência de init_scale.",
+                reason=REASON_FP8_FORBIDS_LOSS_SCALING,
+            )
         strategy = prec_dict.get("fp8_scaling_strategy")
         if strategy is None:
             raise PretrainingArchContractError(
@@ -1377,7 +1400,7 @@ def estimate_distributed_vram_gb(
             reason="invalid_compute_dtype",
         )
 
-    param_bytes = 2.0 if dtype == "BF16" else 1.0
+    param_bytes = COMPUTE_DTYPE_PARAM_BYTES[dtype]
     grad_bytes = 2.0
     optimizer_bytes = 12.0  # FP32 master weights (4B) + estados de otimizador m/v (8B)
 
