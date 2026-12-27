@@ -480,6 +480,7 @@ fn key_free_bcb_client_verifies_cob_and_settlement_through_gateway_and_mtls_psp(
             channel_certificate_sha256: certpic_fp,
             server_ca_certs_pem: ca_pem.into_bytes(),
             timeout: Duration::from_secs(5),
+            allow_loopback: true,
         })
         .unwrap(),
     );

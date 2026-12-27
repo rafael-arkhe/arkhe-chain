@@ -304,6 +304,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
             channel_certificate_sha256: [0xAB; 32],
             server_ca_certs_pem: ca_pem.clone().into_bytes(),
             timeout: Duration::from_secs(5),
+            allow_loopback: true,
         }),
         Err(TransportError::ChannelCredentialMismatch)
     ));
@@ -315,6 +316,7 @@ fn rustls_mtls_transport_creates_cob_against_local_mtls_psp_server() {
             channel_certificate_sha256: client_fp,
             server_ca_certs_pem: ca_pem.into_bytes(),
             timeout: Duration::from_secs(5),
+            allow_loopback: true,
         })
         .unwrap(),
     );
@@ -627,6 +629,7 @@ fn native_bcb_client_completes_oauth2_put_cob_get_cob_and_get_pix_over_mtls() {
             channel_certificate_sha256: client_fp,
             server_ca_certs_pem: ca_pem.into_bytes(),
             timeout: Duration::from_secs(5),
+            allow_loopback: true,
         })
         .unwrap(),
     );

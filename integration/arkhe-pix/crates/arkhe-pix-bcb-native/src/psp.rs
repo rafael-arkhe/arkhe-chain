@@ -139,6 +139,8 @@ pub enum TransportError {
     InvalidConfig(String),
     #[error("insecure URL rejected: PSP transport requires https://")]
     InsecureUrl,
+    #[error("egress URL blocked by anti-SSRF policy: {0}")]
+    BlockedEgressUrl(String),
     #[error("channel certificate fingerprint does not match configured mTLS client credential")]
     ChannelCredentialMismatch,
     #[error("PSP HTTP request failed or timed out: {0}")]
@@ -179,11 +181,18 @@ pub mod rustls_http {
         pub server_ca_certs_pem: Vec<u8>,
         /// Strict end-to-end timeout; requests fail closed if exceeded.
         pub timeout: Duration,
+        /// Allows loopback targets (`127.0.0.0/8`, `::1`, `localhost`).
+        /// Must remain `false` in production (fail-closed); enable only for local/loopback tests.
+        pub allow_loopback: bool,
     }
+
+    /// Alias for [`RustlsPspTransportConfig`].
+    pub type PspTransportConfig = RustlsPspTransportConfig;
 
     pub struct RustlsPspTransport {
         agent: Agent,
         channel_certificate_sha256: [u8; 32],
+        allow_loopback: bool,
     }
 
     impl RustlsPspTransport {
@@ -274,7 +283,13 @@ pub mod rustls_http {
             Ok(Self {
                 agent: Agent::new_with_config(agent_config),
                 channel_certificate_sha256: config.channel_certificate_sha256,
+                allow_loopback: config.allow_loopback,
             })
+        }
+
+        /// Returns whether loopback targets are permitted by this transport.
+        pub const fn allow_loopback(&self) -> bool {
+            self.allow_loopback
         }
     }
 

@@ -1461,12 +1461,41 @@ fn fetch_ocsp_from_url(
         })
 }
 
+/// Configuration for live HTTP CRL/OCSP revocation clients (`x509` + `psp-http` features).
+///
+/// Production deployments must keep `allow_loopback = false` (fail-closed default);
+/// set `allow_loopback = true` only for local integration tests.
+#[cfg(feature = "psp-http")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpRevocationConfig {
+    pub timeout: std::time::Duration,
+    pub allow_loopback: bool,
+}
+
+#[cfg(feature = "psp-http")]
+impl HttpRevocationConfig {
+    /// Creates a fail-closed production configuration (`allow_loopback = false`).
+    pub const fn new(timeout: std::time::Duration) -> Self {
+        Self {
+            timeout,
+            allow_loopback: false,
+        }
+    }
+
+    /// Configures whether loopback hosts/IPs (`127.0.0.0/8`, `::1`, `localhost`) are allowed.
+    pub const fn with_allow_loopback(mut self, allow_loopback: bool) -> Self {
+        self.allow_loopback = allow_loopback;
+        self
+    }
+}
+
 /// Live HTTP CRL fetcher (`x509` + `psp-http` features) supporting either a pinned
 /// CRL URL or dynamic extraction from the certificate's `CRLDistributionPoints` extension.
 #[cfg(feature = "psp-http")]
 pub struct HttpCrlRevocationSource {
     crl_url: Option<String>,
     agent: ureq::Agent,
+    allow_loopback: bool,
 }
 
 #[cfg(feature = "psp-http")]
@@ -1475,27 +1504,38 @@ impl HttpCrlRevocationSource {
         crl_url: impl Into<String>,
         timeout: std::time::Duration,
     ) -> Result<Self, CertificateError> {
-        let crl_url = crl_url.into();
-        if !crl_url.starts_with("http://") && !crl_url.starts_with("https://") {
-            return Err(CertificateError::RevocationCheckFailed(
-                "CRL URL must use http:// or https://".into(),
-            ));
-        }
-        let agent = build_revocation_http_agent(timeout)?;
-        Ok(Self {
-            crl_url: Some(crl_url),
-            agent,
-        })
+        Self::with_config(Some(crl_url.into()), HttpRevocationConfig::new(timeout))
     }
 
     /// Creates an HTTP CRL source that resolves URLs dynamically from each certificate's
-    /// `CRLDistributionPoints` extension.
+    /// `CRLDistributionPoints` extension (fail-closed `allow_loopback = false`).
     pub fn from_certificate_cdp(timeout: std::time::Duration) -> Result<Self, CertificateError> {
-        let agent = build_revocation_http_agent(timeout)?;
+        Self::with_config(None, HttpRevocationConfig::new(timeout))
+    }
+
+    /// Creates an HTTP CRL source with explicit [`HttpRevocationConfig`].
+    pub fn with_config(
+        crl_url: Option<String>,
+        config: HttpRevocationConfig,
+    ) -> Result<Self, CertificateError> {
+        if let Some(ref url) = crl_url {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(CertificateError::RevocationCheckFailed(
+                    "CRL URL must use http:// or https://".into(),
+                ));
+            }
+        }
+        let agent = build_revocation_http_agent(config.timeout)?;
         Ok(Self {
-            crl_url: None,
+            crl_url,
             agent,
+            allow_loopback: config.allow_loopback,
         })
+    }
+
+    /// Returns whether loopback targets are permitted by this CRL source.
+    pub const fn allow_loopback(&self) -> bool {
+        self.allow_loopback
     }
 }
 
@@ -1538,6 +1578,7 @@ impl RevocationSource for HttpCrlRevocationSource {
 pub struct HttpOcspRevocationSource {
     ocsp_url: Option<String>,
     agent: ureq::Agent,
+    allow_loopback: bool,
 }
 
 #[cfg(feature = "psp-http")]
@@ -1546,26 +1587,32 @@ impl HttpOcspRevocationSource {
         ocsp_url: impl Into<String>,
         timeout: std::time::Duration,
     ) -> Result<Self, CertificateError> {
-        let ocsp_url = ocsp_url.into();
-        if !ocsp_url.starts_with("http://") && !ocsp_url.starts_with("https://") {
-            return Err(CertificateError::RevocationCheckFailed(
-                "OCSP URL must use http:// or https://".into(),
-            ));
-        }
-        let agent = build_revocation_http_agent(timeout)?;
-        Ok(Self {
-            ocsp_url: Some(ocsp_url),
-            agent,
-        })
+        Self::with_config(Some(ocsp_url.into()), HttpRevocationConfig::new(timeout))
     }
 
     /// Creates an HTTP OCSP client that resolves responder URLs dynamically from each
-    /// certificate's `AuthorityInfoAccess` (`id-ad-ocsp`) extension.
+    /// certificate's `AuthorityInfoAccess` (`id-ad-ocsp`) extension (fail-closed `allow_loopback = false`).
     pub fn from_certificate_aia(timeout: std::time::Duration) -> Result<Self, CertificateError> {
-        let agent = build_revocation_http_agent(timeout)?;
+        Self::with_config(None, HttpRevocationConfig::new(timeout))
+    }
+
+    /// Creates an HTTP OCSP client with explicit [`HttpRevocationConfig`].
+    pub fn with_config(
+        ocsp_url: Option<String>,
+        config: HttpRevocationConfig,
+    ) -> Result<Self, CertificateError> {
+        if let Some(ref url) = ocsp_url {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(CertificateError::RevocationCheckFailed(
+                    "OCSP URL must use http:// or https://".into(),
+                ));
+            }
+        }
+        let agent = build_revocation_http_agent(config.timeout)?;
         Ok(Self {
-            ocsp_url: None,
+            ocsp_url,
             agent,
+            allow_loopback: config.allow_loopback,
         })
     }
 
@@ -1580,6 +1627,11 @@ impl HttpOcspRevocationSource {
         timeout: std::time::Duration,
     ) -> Result<Self, CertificateError> {
         Self::new(ocsp_url, timeout)
+    }
+
+    /// Returns whether loopback targets are permitted by this OCSP source.
+    pub const fn allow_loopback(&self) -> bool {
+        self.allow_loopback
     }
 }
 
@@ -1630,13 +1682,27 @@ impl RevocationSource for HttpOcspRevocationSource {
 #[cfg(feature = "psp-http")]
 pub struct HttpOcspCrlRevocationChecker {
     agent: ureq::Agent,
+    allow_loopback: bool,
 }
 
 #[cfg(feature = "psp-http")]
 impl HttpOcspCrlRevocationChecker {
     pub fn new(timeout: std::time::Duration) -> Result<Self, CertificateError> {
-        let agent = build_revocation_http_agent(timeout)?;
-        Ok(Self { agent })
+        Self::with_config(HttpRevocationConfig::new(timeout))
+    }
+
+    /// Creates an HTTP OCSP/CRL revocation checker with explicit [`HttpRevocationConfig`].
+    pub fn with_config(config: HttpRevocationConfig) -> Result<Self, CertificateError> {
+        let agent = build_revocation_http_agent(config.timeout)?;
+        Ok(Self {
+            agent,
+            allow_loopback: config.allow_loopback,
+        })
+    }
+
+    /// Returns whether loopback targets are permitted by this revocation checker.
+    pub const fn allow_loopback(&self) -> bool {
+        self.allow_loopback
     }
 }
 

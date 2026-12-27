@@ -5,13 +5,13 @@ use arkhe_pix_bcb_native::certificates::{
     NativeCertificateRegistry as CertificateRegistry, Purpose, RevocationCheckInput,
     RevocationChecker, RevocationDecision,
 };
-#[cfg(feature = "psp-http")]
-use arkhe_pix_bcb_native::x509::HttpOcspCrlRevocationChecker;
 use arkhe_pix_bcb_native::x509::{
     certificate_sha256, extract_crl_distribution_points, extract_ocsp_urls, public_key_sha256,
     CrlOcspRevocationChecker, IcpBrasilPolicy, InMemoryRevocationSource, RevocationEvidence,
     TrustAnchorStore,
 };
+#[cfg(feature = "psp-http")]
+use arkhe_pix_bcb_native::x509::{HttpOcspCrlRevocationChecker, HttpRevocationConfig};
 use const_oid::db::rfc5280::{
     ID_AD_OCSP, ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_CRL_DISTRIBUTION_POINTS,
     ID_CE_EXT_KEY_USAGE, ID_CE_KEY_USAGE, ID_KP_CLIENT_AUTH, ID_PE_AUTHORITY_INFO_ACCESS,
@@ -1196,7 +1196,10 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
             stream.flush().unwrap();
         });
 
-        let checker = HttpOcspCrlRevocationChecker::new(Duration::from_secs(5)).unwrap();
+        let checker = HttpOcspCrlRevocationChecker::with_config(
+            HttpRevocationConfig::new(Duration::from_secs(5)).with_allow_loopback(true),
+        )
+        .unwrap();
         let mut reg = CertificateRegistry::empty();
         let fp = reg
             .register_x509(
@@ -1238,7 +1241,10 @@ fn cdp_and_aia_drive_live_ocsp_with_crl_fallback_and_fail_closed_on_expired_or_u
         &format!("http://127.0.0.1:{port2}/ocsp"),
         &format!("http://127.0.0.1:{port2}/ca.crl"),
     );
-    let checker = HttpOcspCrlRevocationChecker::new(Duration::from_secs(5)).unwrap();
+    let checker = HttpOcspCrlRevocationChecker::with_config(
+        HttpRevocationConfig::new(Duration::from_secs(5)).with_allow_loopback(true),
+    )
+    .unwrap();
     let mut reg2 = CertificateRegistry::empty();
     let fp2 = reg2
         .register_x509(
