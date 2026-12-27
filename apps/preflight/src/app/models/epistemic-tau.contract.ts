@@ -14,6 +14,32 @@ export type EpistemicTauState =
   | 'INDETERMINATE'
   | 'NAO_DEMONSTRADO';
 
+/**
+ * Rótulos canônicos `τ` definidos em `governance/ptbr-glossary.v1.json::epistemicClarity.canonicalTauLabels`.
+ */
+export const CANONICAL_TAU_LABELS = Object.freeze([
+  'CONFIRMADO',
+  'REPORTADO',
+  'DERIVADO',
+  'HIPÓTESE',
+  'NÃO ENCONTRADO',
+] as const);
+
+export type CanonicalTauLabel = (typeof CANONICAL_TAU_LABELS)[number];
+
+/**
+ * Ponte semiótica fail-closed entre `EpistemicTauState` e a taxonomia canônica `τ`,
+ * espelhando `rafael-arkhe/arkhe/arkhe-ui/src/cockpit/epistemic-tau.ts`.
+ */
+export const EPISTEMIC_STATE_TO_CANONICAL_TAU: Readonly<
+  Record<EpistemicTauState, CanonicalTauLabel>
+> = Object.freeze({
+  VERIFICADO: 'CONFIRMADO',
+  HOLD: 'HIPÓTESE',
+  INDETERMINATE: 'HIPÓTESE',
+  NAO_DEMONSTRADO: 'NÃO ENCONTRADO',
+});
+
 export type EpistemicTauSourceKind =
   | 'preflight_runtime'
   | 'preflight_worker_error'
@@ -34,6 +60,7 @@ export interface EpistemicTauWcagColors {
 
 export interface EpistemicTauDescriptor {
   readonly state: EpistemicTauState;
+  readonly canonicalTauLabel: CanonicalTauLabel;
   readonly labelPtBr: string;
   readonly shortBadgePtBr: string;
   readonly descriptionPtBr: string;
@@ -133,6 +160,7 @@ export const EPISTEMIC_TAU_WCAG_PALETTE: Readonly<Record<EpistemicTauState, Epis
 export const EPISTEMIC_TAU_DESCRIPTORS: Readonly<Record<EpistemicTauState, EpistemicTauDescriptor>> = {
   VERIFICADO: {
     state: 'VERIFICADO',
+    canonicalTauLabel: EPISTEMIC_STATE_TO_CANONICAL_TAU.VERIFICADO,
     labelPtBr: 'VERIFICADO',
     shortBadgePtBr: 'τ = VERIFICADO',
     descriptionPtBr:
@@ -143,6 +171,7 @@ export const EPISTEMIC_TAU_DESCRIPTORS: Readonly<Record<EpistemicTauState, Epist
   },
   HOLD: {
     state: 'HOLD',
+    canonicalTauLabel: EPISTEMIC_STATE_TO_CANONICAL_TAU.HOLD,
     labelPtBr: 'HOLD',
     shortBadgePtBr: 'τ = HOLD',
     descriptionPtBr:
@@ -153,6 +182,7 @@ export const EPISTEMIC_TAU_DESCRIPTORS: Readonly<Record<EpistemicTauState, Epist
   },
   INDETERMINATE: {
     state: 'INDETERMINATE',
+    canonicalTauLabel: EPISTEMIC_STATE_TO_CANONICAL_TAU.INDETERMINATE,
     labelPtBr: 'INDETERMINATE',
     shortBadgePtBr: 'τ = INDETERMINATE',
     descriptionPtBr:
@@ -163,6 +193,7 @@ export const EPISTEMIC_TAU_DESCRIPTORS: Readonly<Record<EpistemicTauState, Epist
   },
   NAO_DEMONSTRADO: {
     state: 'NAO_DEMONSTRADO',
+    canonicalTauLabel: EPISTEMIC_STATE_TO_CANONICAL_TAU.NAO_DEMONSTRADO,
     labelPtBr: 'NÃO DEMONSTRADO',
     shortBadgePtBr: 'τ = NÃO DEMONSTRADO',
     descriptionPtBr:
