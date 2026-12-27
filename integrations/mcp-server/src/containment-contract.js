@@ -9,6 +9,7 @@ import crypto from "node:crypto";
  */
 
 export const MCP_AUTHORITY_MODE = "containment_gate";
+export const ALLOWED_AUTHORITY_MODES = Object.freeze([MCP_AUTHORITY_MODE]);
 export const MCP_MEDIATION_POLICY = "fail_closed";
 export const DEFAULT_CONTAINMENT_ENDPOINT = "/v1/work/simple";
 export const DEFAULT_CONTAINMENT_TIMEOUT_MS = 5000;
@@ -18,14 +19,6 @@ export const RUNTIME_SCOPE_WORK_SUBMIT = "work:submit";
 export const DEFAULT_TOKEN_TTL_SECS = 60;
 export const MAX_DELEGATED_TOKEN_TTL_SECS = 300;
 export const HEADER_FENCING_EPOCH = "x-arkhe-fencing-epoch";
-
-export const FORBIDDEN_UNMEDIATED_AUTHORITIES = Object.freeze([
-  "none",
-  "bypass",
-  "unmediated",
-  "direct",
-  "permissive",
-]);
 
 export const FORBIDDEN_BYPASS_FIELDS = Object.freeze([
   "bypassContainment",
@@ -52,6 +45,217 @@ export class ContainmentMediationError extends Error {
     this.name = "ContainmentMediationError";
     this.code = code;
     this.status = status;
+  }
+}
+
+const MAX_JSON_DEPTH = 64;
+const JSON_NUMBER_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const POSITIVE_CONTAINMENT_VERDICTS = new Set([
+  "allow",
+  "admitted",
+  "authorized",
+  "proceed",
+]);
+const NORMALIZED_DECISION_SYMBOL = Symbol("arkhe.normalizedContainmentDecision");
+
+/**
+ * Parser JSON estrito compatível com AACA/F0.1.
+ * Valida léxico JSON (RFC 8259), profundidade máxima e unicidade de chaves após
+ * normalização Unicode NFC em qualquer profundidade antes de chamar `JSON.parse`.
+ */
+export function parseStrictJsonF01(rawText) {
+  if (typeof rawText !== "string" || rawText.trim().length === 0) {
+    throw new ContainmentMediationError(
+      "INVALID_MCP_REQUEST",
+      "FAIL_CLOSED: entrada JSON vazia ou inválida",
+      400,
+    );
+  }
+
+  const len = rawText.length;
+  let pos = 0;
+
+  function failMalformed() {
+    throw new ContainmentMediationError(
+      "INVALID_MCP_REQUEST",
+      "FAIL_CLOSED: JSON malformado",
+      400,
+    );
+  }
+
+  function skipWhitespace() {
+    while (pos < len) {
+      const code = rawText.charCodeAt(pos);
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+        pos++;
+      } else {
+        break;
+      }
+    }
+  }
+
+  function scanString() {
+    if (pos >= len || rawText.charCodeAt(pos) !== 0x22) {
+      failMalformed();
+    }
+    const start = pos;
+    pos++;
+    while (pos < len) {
+      const code = rawText.charCodeAt(pos);
+      if (code === 0x22) {
+        pos++;
+        try {
+          return JSON.parse(rawText.slice(start, pos));
+        } catch {
+          failMalformed();
+        }
+      }
+      if (code === 0x5c) {
+        pos += 2;
+        if (pos > len) {
+          failMalformed();
+        }
+      } else if (code < 0x20) {
+        failMalformed();
+      } else {
+        pos++;
+      }
+    }
+    failMalformed();
+  }
+
+  function scanObject(depth) {
+    if (depth > MAX_JSON_DEPTH) {
+      throw new ContainmentMediationError(
+        "INVALID_MCP_REQUEST",
+        "FAIL_CLOSED: profundidade máxima de JSON excedida",
+        400,
+      );
+    }
+    pos++; // '{'
+    skipWhitespace();
+    if (pos < len && rawText.charCodeAt(pos) === 0x7d) {
+      pos++; // '}'
+      return;
+    }
+    const seenKeys = new Set();
+    while (true) {
+      skipWhitespace();
+      const key = scanString();
+      const normalizedKey = key.normalize("NFC");
+      if (seenKeys.has(normalizedKey)) {
+        throw new ContainmentMediationError(
+          "INVALID_MCP_REQUEST",
+          `FAIL_CLOSED: chave JSON duplicada ou colisão Unicode NFC detectada ('${normalizedKey}')`,
+          400,
+        );
+      }
+      seenKeys.add(normalizedKey);
+      skipWhitespace();
+      if (pos >= len || rawText.charCodeAt(pos) !== 0x3a) {
+        failMalformed();
+      }
+      pos++; // ':'
+      scanValue(depth + 1);
+      skipWhitespace();
+      if (pos >= len) {
+        failMalformed();
+      }
+      const sep = rawText.charCodeAt(pos);
+      if (sep === 0x2c) {
+        pos++; // ','
+        continue;
+      }
+      if (sep === 0x7d) {
+        pos++; // '}'
+        return;
+      }
+      failMalformed();
+    }
+  }
+
+  function scanArray(depth) {
+    if (depth > MAX_JSON_DEPTH) {
+      throw new ContainmentMediationError(
+        "INVALID_MCP_REQUEST",
+        "FAIL_CLOSED: profundidade máxima de JSON excedida",
+        400,
+      );
+    }
+    pos++; // '['
+    skipWhitespace();
+    if (pos < len && rawText.charCodeAt(pos) === 0x5d) {
+      pos++; // ']'
+      return;
+    }
+    while (true) {
+      scanValue(depth + 1);
+      skipWhitespace();
+      if (pos >= len) {
+        failMalformed();
+      }
+      const sep = rawText.charCodeAt(pos);
+      if (sep === 0x2c) {
+        pos++; // ','
+        continue;
+      }
+      if (sep === 0x5d) {
+        pos++; // ']'
+        return;
+      }
+      failMalformed();
+    }
+  }
+
+  function scanValue(depth) {
+    skipWhitespace();
+    if (pos >= len) {
+      failMalformed();
+    }
+    const code = rawText.charCodeAt(pos);
+    if (code === 0x7b) {
+      scanObject(depth);
+      return;
+    }
+    if (code === 0x5b) {
+      scanArray(depth);
+      return;
+    }
+    if (code === 0x22) {
+      scanString();
+      return;
+    }
+    if (code === 0x74 && rawText.startsWith("true", pos)) {
+      pos += 4;
+      return;
+    }
+    if (code === 0x66 && rawText.startsWith("false", pos)) {
+      pos += 5;
+      return;
+    }
+    if (code === 0x6e && rawText.startsWith("null", pos)) {
+      pos += 4;
+      return;
+    }
+    JSON_NUMBER_RE.lastIndex = pos;
+    const match = JSON_NUMBER_RE.exec(rawText);
+    if (match) {
+      pos = JSON_NUMBER_RE.lastIndex;
+      return;
+    }
+    failMalformed();
+  }
+
+  scanValue(0);
+  skipWhitespace();
+  if (pos !== len) {
+    failMalformed();
+  }
+
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    failMalformed();
   }
 }
 
@@ -138,12 +342,13 @@ function assertNoUnmediatedFlags(obj, contextLabel) {
   if (!obj || typeof obj !== "object") {
     return;
   }
-  if (typeof obj.authority === "string") {
-    const normalized = obj.authority.trim().toLowerCase();
-    if (FORBIDDEN_UNMEDIATED_AUTHORITIES.includes(normalized)) {
+  if (Object.prototype.hasOwnProperty.call(obj, "authority") && obj.authority !== undefined) {
+    const normalized =
+      typeof obj.authority === "string" ? obj.authority.trim().toLowerCase() : "";
+    if (!ALLOWED_AUTHORITY_MODES.includes(normalized)) {
       throw new ContainmentMediationError(
         "UNMEDIATED_CALL_REJECTED",
-        `FAIL_CLOSED: autoridade não mediada '${obj.authority}' proibida em ${contextLabel}; mediação pelo ContainmentGate é obrigatória`,
+        `FAIL_CLOSED: autoridade '${obj.authority}' fora da allowlist fechada (${ALLOWED_AUTHORITY_MODES.join(", ")}) em ${contextLabel}; mediação pelo ContainmentGate é obrigatória`,
         403,
       );
     }
@@ -176,15 +381,16 @@ export function validateMediationRequest(payload, headers = {}) {
     }
   }
   const authorityHeader = headers["x-arkhe-authority"];
-  if (
-    typeof authorityHeader === "string" &&
-    FORBIDDEN_UNMEDIATED_AUTHORITIES.includes(authorityHeader.trim().toLowerCase())
-  ) {
-    throw new ContainmentMediationError(
-      "UNMEDIATED_CALL_REJECTED",
-      `FAIL_CLOSED: cabeçalho x-arkhe-authority='${authorityHeader}' proibido; mediação pelo ContainmentGate é obrigatória`,
-      403,
-    );
+  if (authorityHeader !== undefined) {
+    const normalizedHeader =
+      typeof authorityHeader === "string" ? authorityHeader.trim().toLowerCase() : "";
+    if (!ALLOWED_AUTHORITY_MODES.includes(normalizedHeader)) {
+      throw new ContainmentMediationError(
+        "UNMEDIATED_CALL_REJECTED",
+        `FAIL_CLOSED: cabeçalho x-arkhe-authority='${authorityHeader}' fora da allowlist fechada (${ALLOWED_AUTHORITY_MODES.join(", ")}); mediação pelo ContainmentGate é obrigatória`,
+        403,
+      );
+    }
   }
 
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -287,21 +493,33 @@ export function validateMediationRequest(payload, headers = {}) {
  * lançam `ContainmentMediationError`.
  */
 export function assertContainmentDecision(decision) {
-  if (!decision || typeof decision !== "object") {
+  if (!decision || typeof decision !== "object" || Array.isArray(decision)) {
     throw new ContainmentMediationError(
       "CONTAINMENT_GATE_UNAVAILABLE",
       "FAIL_CLOSED: resposta vazia ou inválida do ContainmentGate",
       503,
     );
   }
+  if (decision[NORMALIZED_DECISION_SYMBOL] === true) {
+    return decision;
+  }
+
+  const hasNegativeSignal =
+    (decision.admitted !== undefined && decision.admitted !== true) ||
+    (decision.allowed !== undefined && decision.allowed !== true) ||
+    (decision.decision !== undefined &&
+      decision.decision !== null &&
+      !POSITIVE_CONTAINMENT_VERDICTS.has(String(decision.decision).trim().toLowerCase())) ||
+    (decision.status !== undefined &&
+      decision.status !== null &&
+      !POSITIVE_CONTAINMENT_VERDICTS.has(String(decision.status).trim().toLowerCase()));
+
   const verdict = String(decision.decision ?? decision.status ?? "").trim().toLowerCase();
   const explicitlyAdmitted =
-    decision.admitted === true ||
-    decision.allowed === true ||
-    verdict === "allow" ||
-    verdict === "admitted" ||
-    verdict === "authorized" ||
-    verdict === "proceed";
+    !hasNegativeSignal &&
+    (decision.admitted === true ||
+      decision.allowed === true ||
+      POSITIVE_CONTAINMENT_VERDICTS.has(verdict));
 
   if (!explicitlyAdmitted) {
     const reason =
@@ -312,11 +530,16 @@ export function assertContainmentDecision(decision) {
       403,
     );
   }
-  return {
+  const normalized = {
     admitted: true,
     authority: MCP_AUTHORITY_MODE,
     operationId: decision.operation_id ?? decision.operationId ?? null,
     receiptDigest: decision.receipt_digest ?? decision.receiptDigest ?? null,
     raw: decision,
   };
+  Object.defineProperty(normalized, NORMALIZED_DECISION_SYMBOL, {
+    value: true,
+    enumerable: false,
+  });
+  return normalized;
 }

@@ -2669,6 +2669,8 @@ class AutonomousStateManager:
                 phi_c=prev_env.phi_c,
                 declared_effect=prev_env.declared_effect,
                 constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
+                constitution_sha256=prev_env.constitution_sha256,
+                target_scope=prev_env.target_scope,
             )
             validated_env = deserialize_self_reference_envelope(
                 candidate_env,
@@ -2689,6 +2691,8 @@ class AutonomousStateManager:
                 phi_c=0.85,
                 declared_effect="prepare_evidence_bundle",
                 constitutional_receipt_digest=receipt.receipt_digest,
+                constitution_sha256=receipt.constitution_sha256,
+                target_scope=receipt.target_scope,
             )
             validated_env = deserialize_self_reference_envelope(
                 root_env,

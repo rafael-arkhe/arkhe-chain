@@ -160,10 +160,6 @@ class SelfReferenceContinuityError(PersistenceContinuityError, AsmStateError):
 
 WORKING_MEMORY_SNAPSHOT_SCHEMA_VERSION = "arkhe.asm.working-memory-snapshot.v1"
 
-ALLOWED_SELF_REFERENCE_KEYS: frozenset[str] = frozenset(
-    {"recursion_depth", "lineage_hashes", "phi_c", "declared_effect"}
-)
-
 
 def _load_self_reference_primitives() -> tuple[Any, ...]:
     """Carrega preguiçosamente os contratos de `metacognition` evitando ciclos de importação."""
@@ -285,6 +281,8 @@ ALLOWED_SELF_REFERENCE_KEYS: frozenset[str] = frozenset(
         "phi_c",
         "declared_effect",
         "constitutional_receipt_digest",
+        "constitution_sha256",
+        "target_scope",
     }
 )
 
@@ -325,6 +323,8 @@ def serialize_self_reference_envelope(
         "phi_c": float(envelope.phi_c),
         "declared_effect": str(envelope.declared_effect),
         "constitutional_receipt_digest": envelope.constitutional_receipt_digest,
+        "constitution_sha256": str(envelope.constitution_sha256),
+        "target_scope": envelope.target_scope,
     }
 
 
@@ -380,6 +380,8 @@ def deserialize_self_reference_envelope(
         "phi_c",
         "declared_effect",
         "constitutional_receipt_digest",
+        "constitution_sha256",
+        "target_scope",
     )
     missing = [key for key in required_keys if key not in safe_raw]
     if missing:
@@ -400,6 +402,8 @@ def deserialize_self_reference_envelope(
         phi_c=safe_raw["phi_c"],
         declared_effect=safe_raw["declared_effect"],
         constitutional_receipt_digest=safe_raw["constitutional_receipt_digest"],
+        constitution_sha256=safe_raw["constitution_sha256"],
+        target_scope=safe_raw["target_scope"],
     )
     try:
         envelope.validate(max_depth=effective_max_depth)
@@ -3209,6 +3213,8 @@ class EpisodicMemoryWormGraphAdapter:
                 phi_c=prev_env.phi_c,
                 declared_effect=prev_env.declared_effect,
                 constitutional_receipt_digest=prev_env.constitutional_receipt_digest,
+                constitution_sha256=prev_env.constitution_sha256,
+                target_scope=prev_env.target_scope,
             )
             serialized_self_ref = serialize_self_reference_envelope(
                 advanced_env,

@@ -2,10 +2,10 @@
 19fc7dbba8d5f40d7dfb31212e1201a2ab88752ba69ef3e2d60b986aa1c71fa7  docs/evidence/2026-12-26-agi-external-audit-handoff/README.md
 84b2491b1866d54c5973e6783f13f3cd87a8a124251f437e7fbe1f073b0d17c5  docs/evidence/2026-12-26-agi-external-audit-handoff/B0-DOSSIER.md
 b9ec752066aa77a1f0a482d994e1549d035f0b949cac654b848b03e26c8b31ac  docs/evidence/2026-12-26-agi-external-audit-handoff/THRESHOLD-RESOLUTION-MATRIX.md
-1e712d6cca6fcecbb0fa2c05be11e6baa69bacf0591fc8d2ffa2617e41a637cc  docs/evidence/2026-12-26-agi-external-audit-handoff/threshold-matrix.json
+c40c8c852070d8eac402ef8ae7a10f581fa5bc5140c7b931ec897147eb9bd4f0  docs/evidence/2026-12-26-agi-external-audit-handoff/threshold-matrix.json
 3dd2e746ecdc8ed1b89a282631412944a502f02410edff86ae01369b455f9839  docs/evidence/2026-12-26-agi-external-audit-handoff/AUDITOR-REPORT-TEMPLATE.md
 0313ea03bd2d33f39cd3a4bfe4aff1c8a84aee17b018b887dda97fde1be9ef0a  docs/evidence/2026-12-26-agi-external-audit-handoff/verify_handoff.py
-3a2fbac7bfcb404f53334702fa57538d5cd9d437d21dc7de4cabc9635f05cc00  docs/specs/AACA-EST-001-CANONICAL.md
+f0f5f7bc6ed39d2d4663f4fd162a4e16310221d85956c71550a61b26387d06a3  docs/specs/AACA-EST-001-CANONICAL.md
 77425239f2bf43d791803fffdb1b73047dedf601eb111cc2051698ec40e50ba3  config/release-gates.json
 5bd51279625c12afd5bbd052c4e25963908dc576d231ba8ed8a39454abff2584  config/capability-status.json
 c5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e  formal/constitutional_invariants.json
