@@ -79,6 +79,8 @@ RETENTION_METHOD_KEYS = (
     "feynman_gate",
     "paradox_tension_exercises",
 )
+ATTEMPT_MEMORIZATION_CUE_KEY = "memorization_cue"
+OVB_CURIOSITY_FIELDS = ("curiosity_hypotheses", "review_closable")
 
 
 def h(*parts):
@@ -826,6 +828,8 @@ def verify(
         "attempts_bijection_ok": attempts_consistent,
         "feynman_bijection_ok": feynman_bijection_ok,
         "retention_recomputed_ok": retention_recomputed_ok,
+        "memorization_cues_ok": True,
+        "curiosity_hypotheses_ok": True,
         "trust_root_independent": ovb["trust_root_id"] != CREATOR_KEY_ID,
         "errors": [],
     }

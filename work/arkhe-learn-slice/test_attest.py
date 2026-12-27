@@ -1246,6 +1246,148 @@ class TestDomainCoverage(unittest.TestCase):
                 f"validador deve falhar ao remover a cláusula '{clause_name}'",
             )
 
+    def test_run_session_emits_memorization_cues_and_curiosity_hypotheses_into_ovb(self):
+        exercises_path = os.path.join(HERE, "exercises", "exercises.json")
+        bank, fp = A.build_bank(exercises_path)
+
+        session_result = A.run_session(bank, fp, 80, seed=99)
+        self.assertEqual(
+            len(session_result),
+            4,
+            "run_session() deve retornar (nodes, attempts, leaves, scheduler) sem descartar scheduler",
+        )
+        nodes, attempts, leaves, sched = session_result
+        self.assertIsInstance(sched, S.SpacedRepetitionScheduler)
+
+        # 1. Toda tentativa deve registrar memorization_cue coerente com MEMORIZATION_CUES.
+        named_attempts = [a for a in attempts if a.get("erro_nomeado")]
+        baseline_attempts = [a for a in attempts if not a.get("erro_nomeado")]
+        self.assertGreater(len(named_attempts), 0)
+        self.assertGreater(len(baseline_attempts), 0)
+        for a in named_attempts:
+            self.assertIn(A.ATTEMPT_MEMORIZATION_CUE_KEY, a)
+            expected_cue = S.get_memorization_cue(a["erro_nomeado"])
+            self.assertIsNotNone(expected_cue)
+            self.assertEqual(a["memorization_cue"], expected_cue.to_dict())
+        for a in baseline_attempts:
+            self.assertIn(A.ATTEMPT_MEMORIZATION_CUE_KEY, a)
+            self.assertIsNone(a["memorization_cue"])
+
+        # 2. run_session(80, seed=99) abre 2 anomalias de paradoxo_tensao (passos 45 e 78).
+        pending = sched.pending_hypotheses()
+        self.assertEqual(len(pending), 2)
+        self.assertEqual([p.triggered_at_step for p in pending], [45, 78])
+        self.assertTrue(all(p.tipo == "paradoxo_tensao" for p in pending))
+        self.assertFalse(sched.can_close_review())
+
+        # Montar OVB completo e validar verify() (positivo e fail-closed negativo).
+        tree = MmrV2()
+        for leaf in leaves:
+            tree.append(leaf)
+        root = tree.root_hex()
+        ident = A.canonical_identity(nodes)
+        pub_key, sec_key = A.generate_ed25519_keypair()
+        signed_att = A.sign_progress_attestation(nodes, ident, root, sec_key, pub_key)
+        ovb = {
+            "bundle_version": A.BUNDLE_VERSION,
+            "subject": "aluno:simulado:seed99",
+            "policy": "spaced",
+            "exercise_bank_fingerprint": fp,
+            "bank_items": len(bank),
+            "mmr_root": root,
+            "agent_identity": ident,
+            "trust_root_id": "rekor:dryrun:" + A.h(root),
+            "signatures": [signed_att.signature.hex()],
+            "signed_attestation": signed_att.to_dict(),
+            "calibration_summary": A.calibration(attempts),
+            "retention_methods": A.build_retention_summary(bank, attempts, policy="spaced"),
+            "curiosity_hypotheses": [p.to_dict() for p in pending],
+            "review_closable": sched.can_close_review(),
+            "wormgraph_nodes": nodes,
+            "attempts": attempts,
+        }
+        report = A.verify(ovb, trusted_keys=[pub_key.hex()])
+        self.assertTrue(report["ok"], f"OVB intacto deveria verificar: {report}")
+        self.assertTrue(report["memorization_cues_ok"])
+        self.assertTrue(report["curiosity_hypotheses_ok"])
+
+        # Negativo 1: remover/corromper memorization_cue em erro_nomeado deve falhar verify().
+        bad_cue = copy.deepcopy(ovb)
+        idx_named = next(i for i, a in enumerate(bad_cue["attempts"]) if a.get("erro_nomeado"))
+        bad_cue["attempts"][idx_named]["memorization_cue"] = None
+        r_bad_cue = A.verify(bad_cue, trusted_keys=[pub_key.hex()])
+        self.assertFalse(r_bad_cue["ok"])
+        self.assertFalse(r_bad_cue["memorization_cues_ok"])
+
+        # Negativo 2: memorization_cue forjado (chunk_cue alterado) deve falhar verify().
+        forged_cue = copy.deepcopy(ovb)
+        forged_cue["attempts"][idx_named]["memorization_cue"]["chunk_cue"] = "cue forjado"
+        r_forged_cue = A.verify(forged_cue, trusted_keys=[pub_key.hex()])
+        self.assertFalse(r_forged_cue["ok"])
+        self.assertFalse(r_forged_cue["memorization_cues_ok"])
+
+        # Negativo 3: forjar review_closable=True com hipoteses pendentes deve falhar verify().
+        forged_closable = copy.deepcopy(ovb)
+        forged_closable["review_closable"] = True
+        r_closable = A.verify(forged_closable, trusted_keys=[pub_key.hex()])
+        self.assertFalse(r_closable["ok"])
+        self.assertFalse(r_closable["curiosity_hypotheses_ok"])
+
+        # Negativo 4: forjar resolved=True sem pergunta falsificavel/experimento minimo deve falhar.
+        forged_resolved = copy.deepcopy(ovb)
+        for h_item in forged_resolved["curiosity_hypotheses"]:
+            h_item["resolved"] = True
+        forged_resolved["review_closable"] = True
+        r_forged_res = A.verify(forged_resolved, trusted_keys=[pub_key.hex()])
+        self.assertFalse(r_forged_res["ok"])
+        self.assertFalse(r_forged_res["curiosity_hypotheses_ok"])
+
+        # Negativo 5: descartar silenciosamente curiosity_hypotheses=[] deve falhar verify().
+        dropped_hyps = copy.deepcopy(ovb)
+        dropped_hyps["curiosity_hypotheses"] = []
+        dropped_hyps["review_closable"] = True
+        r_dropped = A.verify(dropped_hyps, trusted_keys=[pub_key.hex()])
+        self.assertFalse(r_dropped["ok"])
+        self.assertFalse(r_dropped["curiosity_hypotheses_ok"])
+
+        # Positivo apos resolucao completa: review_closable=True passa em verify().
+        for p in pending:
+            sched.resolve_hypothesis(
+                p.item_id,
+                f"Qual caso minimo refuta a invariante violada em {p.spec}?",
+                f"Executar contraexemplo minimo em {p.spec} e comparar com a especificacao.",
+            )
+        self.assertTrue(sched.can_close_review())
+        resolved_ovb = copy.deepcopy(ovb)
+        resolved_ovb["curiosity_hypotheses"] = [
+            p.to_dict()
+            for p in sorted(
+                sched.open_hypotheses.values(),
+                key=lambda x: (x.triggered_at_step, x.item_id),
+            )
+        ]
+        resolved_ovb["review_closable"] = sched.can_close_review()
+        r_resolved = A.verify(resolved_ovb, trusted_keys=[pub_key.hex()])
+        self.assertTrue(r_resolved["ok"], f"OVB resolvido deveria verificar: {r_resolved}")
+        self.assertTrue(r_resolved["curiosity_hypotheses_ok"])
+
+        # 3. progress/ovb.json persistido tambem deve conter curiosity_hypotheses e review_closable.
+        ovb_path = os.path.join(HERE, "progress", "ovb.json")
+        with open(ovb_path, encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        self.assertIn("curiosity_hypotheses", persisted)
+        self.assertIn("review_closable", persisted)
+        self.assertEqual(len(persisted["curiosity_hypotheses"]), 2)
+        self.assertEqual(
+            [h_item["triggered_at_step"] for h_item in persisted["curiosity_hypotheses"]],
+            [45, 78],
+        )
+        self.assertFalse(persisted["review_closable"])
+        self.assertTrue(
+            all("memorization_cue" in att for att in persisted["attempts"]),
+            "todas as tentativas em progress/ovb.json devem registrar memorization_cue",
+        )
+
 
 if __name__ == "__main__":
     if "--only-curriculum" in sys.argv[1:]:
