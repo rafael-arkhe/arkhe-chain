@@ -6909,8 +6909,10 @@ class OperationalGovernanceController:
             self._kill_switch_provider = None
         self._last_kill_switch_epoch: int = root_policy.kill_switch_epoch
         self._active_token_ids: set[str] = set()
+        self._active_authority_token_ids: set[str] = set()
         self._session_identities: dict[str, SessionIdentityBinding] = {}
         self._revoked_token_ids: set[str] = set()
+        self._revoked_authority_token_ids: set[str] = set()
         self._idempotency_to_operation: dict[str, str] = {}
         self._operations: dict[str, _PreparedOperationContext] = {}
         self._operation_states: dict[str, EffectLedgerState] = {}
@@ -7057,6 +7059,11 @@ class OperationalGovernanceController:
         return tuple(self._recovery_records)
 
     @property
+    def revoked_authority_token_ids(self) -> tuple[str, ...]:
+        """Retorna os identificadores de `AuthorityToken` revogados de forma segregada e ordenada."""
+        return tuple(sorted(self._revoked_authority_token_ids))
+
+    @property
     def aaca_reconciliation_records(self) -> tuple[SeamS6ReconciliationRecord, ...]:
         """Retorna o histórico imutável de reconciliações pós-efeito do Seam S6."""
         return tuple(self._aaca_reconciliation_records)
@@ -7080,7 +7087,7 @@ class OperationalGovernanceController:
         revoked_token_ids: Sequence[str] = (),
         affected_operation_ids: Sequence[str] = (),
     ) -> ContainmentEvent:
-        """Registra evento de contenção (`HOLD`/`REVOKED`) e rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` sempre que `effective_status == AuthorityStatus.REVOKED`."""
+        """Registra evento de contenção (`HOLD`/`REVOKED`), rebaixa mecanicamente `autonomy_stage` para `AutonomyStage.ASI_0` e drena tokens ativos (`_active_authority_token_ids` e `_active_token_ids`) para `_revoked_authority_token_ids` e `_revoked_token_ids` sempre que `effective_status == AuthorityStatus.REVOKED`."""
         prev = self._authority_status
         prev_autonomy = self._autonomy_stage
         # Nunca rebaixa REVOKED para HOLD sem recuperação verificável.
@@ -7092,6 +7099,16 @@ class OperationalGovernanceController:
         self._authority_status = effective_status
         revoked = tuple(sorted({tid for tid in revoked_token_ids if tid}))
         if effective_status == AuthorityStatus.REVOKED:
+            drained_authority_ids = tuple(sorted(self._active_authority_token_ids))
+            drained_active_ids = tuple(sorted(self._active_token_ids))
+            self._active_authority_token_ids.clear()
+            self._active_token_ids.clear()
+            self._revoked_authority_token_ids.update(drained_authority_ids)
+            revoked = tuple(
+                sorted(
+                    {tid for tid in (*revoked, *drained_active_ids, *drained_authority_ids) if tid}
+                )
+            )
             self._revoked_token_ids.update(revoked)
             self._autonomy_stage = AutonomyStage.ASI_0
         self._event_seq += 1
@@ -8812,7 +8829,7 @@ class OperationalGovernanceController:
         human_escalation_budget: Any | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> Any:
-        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow."""
+        """Emite `AuthorityToken` na borda do controlador exigindo `AgiToAsiTransitionGate` para tokens não-shadow e registra `token.token_id` como ativo (`_active_authority_token_ids` e `_active_token_ids`) para revogação fail-closed em contenção `REVOKED`."""
         self.enforce_kill_switch(
             now=int(issued_at_unix_secs)
             if isinstance(issued_at_unix_secs, (int, float))
@@ -8906,7 +8923,7 @@ class OperationalGovernanceController:
         else:
             effective_escalation_budget = human_escalation_budget
 
-        return AuthorityToken.sign(
+        token = AuthorityToken.sign(
             token_id=token_id,
             subject_did=subject_did,
             capability_scope=capability_scope,
@@ -8922,6 +8939,9 @@ class OperationalGovernanceController:
             human_escalation_budget=effective_escalation_budget,
             escalation_now_unix_ms=escalation_now_unix_ms,
         )
+        self._active_authority_token_ids.add(token.token_id)
+        self._active_token_ids.add(token.token_id)
+        return token
 
     def execute_verifiable_recovery(
         self,
