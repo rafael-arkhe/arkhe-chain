@@ -23,7 +23,9 @@ fn map_policy_bundle_error(err: PolicyBundleError) -> PhotonicFinalityError {
     let code = match err {
         PolicyBundleError::Expired
         | PolicyBundleError::NotYetValid
-        | PolicyBundleError::RollbackDetected => PhotonicRejectionCode::RejectedStalePolicy,
+        | PolicyBundleError::RollbackDetected
+        | PolicyBundleError::StaleRevocationEpoch
+        | PolicyBundleError::SnapshotExpired => PhotonicRejectionCode::RejectedStalePolicy,
         PolicyBundleError::TrustStoreRequired
         | PolicyBundleError::UnsignedBundle
         | PolicyBundleError::MalformedVersion
