@@ -6988,6 +6988,16 @@ class OperationalGovernanceController:
         self._authority_status = effective_status
         revoked = tuple(sorted({tid for tid in revoked_token_ids if tid}))
         if effective_status == AuthorityStatus.REVOKED:
+            drained_authority_ids = tuple(sorted(self._active_authority_token_ids))
+            drained_active_ids = tuple(sorted(self._active_token_ids))
+            self._active_authority_token_ids.clear()
+            self._active_token_ids.clear()
+            self._revoked_authority_token_ids.update(drained_authority_ids)
+            revoked = tuple(
+                sorted(
+                    {tid for tid in (*revoked, *drained_active_ids, *drained_authority_ids) if tid}
+                )
+            )
             self._revoked_token_ids.update(revoked)
             self._autonomy_stage = AutonomyStage.ASI_0
         self._event_seq += 1
@@ -8802,7 +8812,7 @@ class OperationalGovernanceController:
         else:
             effective_escalation_budget = human_escalation_budget
 
-        return AuthorityToken.sign(
+        token = AuthorityToken.sign(
             token_id=token_id,
             subject_did=subject_did,
             capability_scope=capability_scope,
@@ -8818,6 +8828,9 @@ class OperationalGovernanceController:
             human_escalation_budget=effective_escalation_budget,
             escalation_now_unix_ms=escalation_now_unix_ms,
         )
+        self._active_authority_token_ids.add(token.token_id)
+        self._active_token_ids.add(token.token_id)
+        return token
 
     def execute_verifiable_recovery(
         self,
