@@ -36,7 +36,10 @@ from arkhe_runtime.ledger_v0616 import (
     H173_H184_CHECK_IDS,
     NCA001_GATE_IDS,
     POLICY_VERSION,
+    PRINCIPAL_ALREADY_REGISTERED_ERROR,
+    PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR,
     RESTRICTED_PROMOTION_STATUSES,
+    TRUST_STORE_SEALED_ERROR,
     AdjudicationError,
     AnchorAuthorityService,
     AuthorityTrustStore,
@@ -53,6 +56,7 @@ from arkhe_runtime.ledger_v0616 import (
     NCA001SignedGateReport,
     PrincipalSigner,
     ProjectionV0616,
+    TrustStoreMutationError,
     activate_reserved_ledger,
     apply_event_semantic,
     approval_op_journal_path,
@@ -1073,6 +1077,118 @@ def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
                     output_dir=nca_ws,
                     requested_promotion=restricted,
                 )
+
+
+def test_trust_store_rejects_silent_reactivation_of_revoked_principal(tmp_path: Path) -> None:
+    """Garante bloqueio fail-closed de reativação/sobrescrita e imutabilidade após a primeira âncora."""
+    signers, ts = _make_real_pki()
+    assert ts.is_sealed is False
+
+    # 1. Reativação silenciosa de principal já revogado (pré-revogado ou recém-revogado) deve falhar fechado
+    revoked_approver = signers["approver_revoked"]
+    with pytest.raises(TrustStoreMutationError, match=PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR):
+        ts.register_principal(
+            principal_id=revoked_approver.principal_id,
+            public_key_hex=revoked_approver.public_key_hex(),
+            roles=[revoked_approver.role],
+            active=True,
+        )
+    assert ts.to_dict()["principals"][revoked_approver.principal_id]["active"] is False
+
+    # Revogar um principal antes da primeira âncora e tentar reativá-lo com a mesma ou nova chave
+    operator = signers["operator"]
+    ts.revoke_principal(operator.principal_id)
+    replacement_operator = PrincipalSigner.generate(operator.principal_id, operator.role)
+    for candidate_key in (operator.public_key_hex(), replacement_operator.public_key_hex()):
+        with pytest.raises(TrustStoreMutationError, match=PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR):
+            ts.register_principal(
+                principal_id=operator.principal_id,
+                public_key_hex=candidate_key,
+                roles=[operator.role],
+                active=True,
+            )
+    assert ts.to_dict()["principals"][operator.principal_id]["active"] is False
+    sig_revoked = operator.sign_obj(EVENT_SIGN_DOMAIN, {"op": "post-revoke"})
+    with pytest.raises(AdjudicationError, match="REVOKED_PRINCIPAL"):
+        ts.verify_action_signature(
+            operation="MANAGE_DEPENDENCY",
+            principal_id=operator.principal_id,
+            claimed_role=operator.role,
+            domain_tag=EVENT_SIGN_DOMAIN,
+            signed_payload={"op": "post-revoke"},
+            signature_hex=sig_revoked,
+        )
+
+    # 2. Sobrescrita de principal ativo já registrado (substituição silenciosa de chave) deve falhar fechado
+    orchestrator = signers["orchestrator"]
+    rogue_orchestrator = PrincipalSigner.generate(orchestrator.principal_id, orchestrator.role)
+    with pytest.raises(TrustStoreMutationError, match=PRINCIPAL_ALREADY_REGISTERED_ERROR):
+        ts.register_principal(
+            principal_id=orchestrator.principal_id,
+            public_key_hex=rogue_orchestrator.public_key_hex(),
+            roles=[orchestrator.role],
+            active=True,
+        )
+    assert (
+        ts.to_dict()["principals"][orchestrator.principal_id]["public_key_hex"]
+        == orchestrator.public_key_hex()
+    )
+
+    # 3. Após a primeira âncora do segmento, AuthorityTrustStore torna-se estritamente imutável
+    root = str(tmp_path)
+    anc_path = os.path.join(root, "anchor_sealed.json")
+    anc = AnchorAuthorityService(
+        anc_path, ts, authority_signer=signers["anchor"], allowed_root=root
+    )
+    anc.initialize_empty_registry()
+    assert ts.is_sealed is True
+    digest_before = ts.trust_store_digest()
+
+    with pytest.raises(TrustStoreMutationError, match=TRUST_STORE_SEALED_ERROR):
+        ts.revoke_principal(orchestrator.principal_id)
+
+    extra = PrincipalSigner.generate("extra-observer-sealed", "observer")
+    with pytest.raises(TrustStoreMutationError, match=TRUST_STORE_SEALED_ERROR):
+        ts.register_principal(
+            principal_id=extra.principal_id,
+            public_key_hex=extra.public_key_hex(),
+            roles=[extra.role],
+            active=True,
+        )
+
+    # O digest e a âncora do segmento corrente permanecem intactos (sem invalidação retroativa)
+    assert ts.trust_store_digest() == digest_before
+    assert anc.load_verified_unlocked()["trust_store_digest"] == digest_before
+
+    # 4. Carregar uma âncora existente também sela a instância de AuthorityTrustStore vinculada
+    ts_loaded = AuthorityTrustStore(ts.to_dict()["principals"])
+    assert ts_loaded.is_sealed is False
+    anc_loaded = AnchorAuthorityService(
+        anc_path, ts_loaded, authority_signer=signers["anchor"], allowed_root=root
+    )
+    anc_loaded.load_verified_unlocked()
+    assert ts_loaded.is_sealed is True
+    with pytest.raises(TrustStoreMutationError, match=TRUST_STORE_SEALED_ERROR):
+        ts_loaded.revoke_principal(orchestrator.principal_id)
+
+    # 5. Rotação explícita de segmento/checkpoint permite revogar chave em novo trust store e selar nova âncora
+    ts_next = AuthorityTrustStore(ts.to_dict()["principals"])
+    assert ts_next.is_sealed is False
+    ts_next.revoke_principal(orchestrator.principal_id)
+    with pytest.raises(TrustStoreMutationError, match=PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR):
+        ts_next.register_principal(
+            principal_id=orchestrator.principal_id,
+            public_key_hex=orchestrator.public_key_hex(),
+            roles=[orchestrator.role],
+            active=True,
+        )
+    anc_next_path = os.path.join(root, "anchor_next_segment.json")
+    anc_next = AnchorAuthorityService(
+        anc_next_path, ts_next, authority_signer=signers["anchor"], allowed_root=root
+    )
+    anc_next.initialize_empty_registry()
+    assert ts_next.is_sealed is True
+    assert anc_next.load_verified_unlocked()["trust_store_digest"] == ts_next.trust_store_digest()
 
 
 def run_v0617_evidence_bundle(output_dir: str) -> dict[str, Any]:

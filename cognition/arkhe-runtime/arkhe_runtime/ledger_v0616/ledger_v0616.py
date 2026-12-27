@@ -538,6 +538,8 @@ class AnchorAuthorityService:
             if self.monotonic_witness is not None:
                 self.monotonic_witness.advance_epoch(1, doc["entries_digest"])
             write_atomic_exclusive_link(self.registry_path, canonical_bytes(doc))
+            if hasattr(self.trust_store, "seal"):
+                self.trust_store.seal()
             return doc
 
     def _sign_registry_doc(self, registry_epoch: int, entries: dict[str, dict]) -> dict:
@@ -632,6 +634,8 @@ class AnchorAuthorityService:
                     f"(registry_epoch={doc['registry_epoch']} < witness_min_epoch={min_epoch})"
                 )
 
+        if hasattr(self.trust_store, "seal"):
+            self.trust_store.seal()
         return doc
 
     def get_entry(self, ledger_path: str) -> dict | None:

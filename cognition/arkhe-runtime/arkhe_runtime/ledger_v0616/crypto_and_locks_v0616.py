@@ -191,11 +191,13 @@ class PrincipalSigner:
 class AuthorityTrustStore:
     """
     Verifies principal signatures using Ed25519 public keys ONLY.
-    Enforces per-operation role grants and revocation status.
+    Enforces per-operation role grants, revocation status, no silent overwrite/reactivation,
+    and strict immutability once sealed by the segment's first anchor.
     """
 
     def __init__(self, records: dict[str, dict] | None = None):
         self._records: dict[str, dict] = {}
+        self._sealed: bool = False
         if records:
             for pid, rec in records.items():
                 self.register_principal(
@@ -205,6 +207,15 @@ class AuthorityTrustStore:
                     active=rec.get("active", True),
                 )
 
+    @property
+    def is_sealed(self) -> bool:
+        """Indica se o trust store já foi selado após a primeira âncora do segmento."""
+        return self._sealed
+
+    def seal(self) -> None:
+        """Sela o trust store tornando-o estritamente imutável no segmento corrente."""
+        self._sealed = True
+
     def register_principal(
         self,
         principal_id: str,
@@ -212,7 +223,17 @@ class AuthorityTrustStore:
         roles: Iterable[str],
         active: bool = True,
     ) -> None:
+        if self._sealed:
+            raise TrustStoreMutationError(
+                f"{TRUST_STORE_SEALED_ERROR} (register_principal={principal_id!r})"
+            )
         validate_identifier(principal_id, "principal_id")
+        if principal_id in self._records:
+            if not self._records[principal_id]["active"]:
+                raise TrustStoreMutationError(
+                    f"{PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR} ({principal_id})"
+                )
+            raise TrustStoreMutationError(f"{PRINCIPAL_ALREADY_REGISTERED_ERROR} ({principal_id})")
         if not isinstance(public_key_hex, str) or not HEX64_RE.match(public_key_hex):
             raise IntegrityError(f"INVALID_ED25519_PUBKEY_HEX ({principal_id})")
         role_set = sorted(set(roles))
@@ -233,6 +254,10 @@ class AuthorityTrustStore:
         }
 
     def revoke_principal(self, principal_id: str) -> None:
+        if self._sealed:
+            raise TrustStoreMutationError(
+                f"{TRUST_STORE_SEALED_ERROR} (revoke_principal={principal_id!r})"
+            )
         if principal_id not in self._records:
             raise IntegrityError(f"UNKNOWN_PRINCIPAL ({principal_id})")
         self._records[principal_id]["active"] = False
