@@ -192,11 +192,11 @@ arkhe-pix-bcb = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb" }
 arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-native" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-agi-invariant-plane = { path = "cognition/arkhe-agi-invariant-plane" }
-arkhe-agi-lean-bridge = { git = "https://github.com/rafael-arkhe/arkhe", rev = "82e5a0215aad2e790108ef68b178a104d860465d", features = ["serde"] }
-arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "82e5a0215aad2e790108ef68b178a104d860465d" }
-arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "82e5a0215aad2e790108ef68b178a104d860465d", default-features = false }
-arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "82e5a0215aad2e790108ef68b178a104d860465d" }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "82e5a0215aad2e790108ef68b178a104d860465d" }
+arkhe-agi-lean-bridge = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292", features = ["serde"] }
+arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292" }
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292", default-features = false }
+arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292" }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "3ee91a556caa1c2cf21b193ba73d2ec3671de292" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
 arkhe-p2p-health = { path = "p2p/crates/common/arkhe-p2p-health" }
