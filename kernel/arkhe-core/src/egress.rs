@@ -300,6 +300,7 @@ pub fn validate_rpc_or_http_endpoint(
 ///
 /// Aplica sempre:
 /// - `reqwest::redirect::Policy::none()` (impede redirecionamentos para redes internas/metadata);
+/// - `.no_proxy()` (impede desvio por variáveis `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`);
 /// - `connect_timeout` limitado a `timeout`;
 /// - `timeout` total explícito;
 /// - [`SafeEgressResolver`] via `.dns_resolver(...)` para mitigação fail-closed de SSRF e DNS rebinding.
@@ -311,9 +312,42 @@ pub fn hardened_http_client_builder(
 ) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .connect_timeout(connect_timeout.min(timeout))
         .timeout(timeout)
         .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(allow_loopback)))
+}
+
+/// Retorna um [`reqwest::blocking::ClientBuilder`] endurecido canônico do workspace `arkhe-chain`.
+///
+/// Aplica sempre:
+/// - `reqwest::redirect::Policy::none()` (impede redirecionamentos para redes internas/metadata);
+/// - `.no_proxy()` (impede desvio por variáveis `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`);
+/// - `connect_timeout` limitado a `timeout`;
+/// - `timeout` total explícito;
+/// - [`SafeEgressResolver`] via `.dns_resolver(...)` para mitigação fail-closed de SSRF e DNS rebinding.
+#[cfg(feature = "egress-blocking")]
+pub fn hardened_blocking_http_client_builder(
+    timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+    allow_loopback: bool,
+) -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(connect_timeout.min(timeout))
+        .timeout(timeout)
+        .dns_resolver(std::sync::Arc::new(SafeEgressResolver::new(allow_loopback)))
+}
+
+/// Constrói o `reqwest::blocking::Client` endurecido canônico do workspace `arkhe-chain`.
+#[cfg(feature = "egress-blocking")]
+pub fn build_hardened_blocking_http_client(
+    timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+    allow_loopback: bool,
+) -> Result<reqwest::blocking::Client, reqwest::Error> {
+    hardened_blocking_http_client_builder(timeout, connect_timeout, allow_loopback).build()
 }
 
 /// Constrói o `reqwest::Client` endurecido canônico do workspace `arkhe-chain`.
@@ -542,9 +576,63 @@ mod tests {
     #[cfg(feature = "egress")]
     #[tokio::test]
     async fn build_hardened_http_client_enforces_loopback_policy_and_blocks_metadata() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+
+        struct ProxyEnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl ProxyEnvGuard {
+            fn set(proxy_url: &str) -> Self {
+                let keys = [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ];
+                let saved = keys
+                    .iter()
+                    .map(|&k| (k, std::env::var(k).ok()))
+                    .collect::<Vec<_>>();
+                for &k in &keys {
+                    std::env::set_var(k, proxy_url);
+                }
+                Self { saved }
+            }
+        }
+        impl Drop for ProxyEnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_bg = Arc::clone(&proxy_hits);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = proxy_listener.accept().await {
+                proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy",
+                    )
+                    .await;
+            }
+        });
+        let _proxy_env = ProxyEnvGuard::set(&format!("http://{proxy_addr}"));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -569,7 +657,7 @@ mod tests {
                 .send()
                 .await
                 .is_err(),
-            "build_hardened_http_client(allow_loopback=false) deve bloquear localhost via SafeEgressResolver"
+            "build_hardened_http_client(allow_loopback=false) deve bloquear localhost via SafeEgressResolver mesmo com HTTP_PROXY"
         );
         assert!(
             strict
@@ -577,7 +665,12 @@ mod tests {
                 .send()
                 .await
                 .is_err(),
-            "build_hardened_http_client deve bloquear host de metadata via SafeEgressResolver"
+            "build_hardened_http_client deve bloquear host de metadata via SafeEgressResolver mesmo com HTTP_PROXY/HTTPS_PROXY"
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "HTTP_PROXY/HTTPS_PROXY não deve desviar requisições do SafeEgressResolver"
         );
 
         let loopback_allowed =
@@ -587,8 +680,19 @@ mod tests {
             .get(format!("http://{addr}/"))
             .send()
             .await
-            .expect("build_hardened_http_client(allow_loopback=true) deve permitir loopback");
+            .expect("build_hardened_http_client(allow_loopback=true) deve permitir loopback direto");
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.text().await.unwrap(),
+            "ok",
+            "requisição em loopback deve ir ao destino direto e não ao proxy"
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "nenhuma requisição deve ser desviada para HTTP_PROXY/HTTPS_PROXY"
+        );
+        proxy_task.abort();
     }
 
     #[cfg(feature = "egress")]
