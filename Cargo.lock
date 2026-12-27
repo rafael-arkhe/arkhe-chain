@@ -1563,6 +1563,7 @@ name = "arkhe-onchain-client"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-telemetry",
  "hex",
  "reqwest 0.12.28",
  "serde",
@@ -1570,6 +1571,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2655,6 +2657,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-mmr",
  "arkhe-sql",
+ "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
  "blake3",
@@ -2668,6 +2671,7 @@ dependencies = [
  "sha3",
  "sqlx",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
