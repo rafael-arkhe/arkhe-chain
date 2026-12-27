@@ -25,6 +25,7 @@ import {
   resetFormFileInput,
   resolveApiErrorMessage,
   resolveCredentialsTab,
+  resolveHomeDashboardState,
   resolveShellStatusBannerState,
   resolveTotpSectionState,
   shouldSubmitAssistantShortcut,
@@ -4959,6 +4960,101 @@ test('resolveHomeViewState fail-closed under dashboard error', () => {
     homeSrc,
     /dashboard\.isPending\s*\?\s*\(\s*<p\s+className="thinking"/,
     'app/page.tsx não deve manter o ramo aberto dashboard.isPending para a seção de tarefas',
+  );
+});
+
+test('home dashboard error suppresses false empty states and pending Rekor status', () => {
+  // 1. Contrato puro resolveHomeDashboardState: máquina fechada loading | error | ready
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: true,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    'loading',
+    'isPending=true sem data e sem erro deve resolver loading',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: true,
+      error: new Error('Falha 503'),
+      data: undefined,
+    }),
+    'error',
+    'isError=true deve resolver error',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: new Error('Erro de rede'),
+      data: undefined,
+    }),
+    'error',
+    'Boolean(error) verdadeiro deve resolver error mesmo se isError for falso',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: true,
+      error: new Error('Falha ao atualizar'),
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    'error',
+    'erro em refetch com data anterior deve permanecer fail-closed em error',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: undefined,
+    }),
+    'loading',
+    'ausência de data sem erro não deve resolver ready',
+  );
+  assert.equal(
+    resolveHomeDashboardState({
+      isPending: false,
+      isError: false,
+      error: null,
+      data: { documents: [], tasks: [], rekorConfigured: false },
+    }),
+    'ready',
+    'data validado sem erro deve resolver ready',
+  );
+
+  // 2. Consumidor apps/arkhe-intra/app/page.tsx: guarda explícita nos 3 painéis com QueryPanelState inline em erro
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+
+  // Sem o ternário aberto que exibe "Pendente" em loading/error
+  assert.equal(
+    homeSrc.includes("data?.rekorConfigured ? 'Configurada' : 'Pendente'"),
+    false,
+    'app/page.tsx não deve usar o ternário aberto data?.rekorConfigured ? Configurada : Pendente fora de viewState.kind === ready',
+  );
+
+  // Painel Documentos & diretrizes: loading -> LoadingCards, error -> QueryPanelState, ready -> documentos ou COMECE POR UMA MINUTA
+  assert.match(
+    homeSrc,
+    /Documentos &amp; diretrizes[\s\S]*?viewState\.kind === 'loading'\s*\?\s*[\s\S]*?<LoadingCards\s*\/>[\s\S]*?viewState\.kind === 'error'\s*\?\s*[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError[\s\S]*?error=\{dashboard\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}[\s\S]*?\/>[\s\S]*?COMECE POR UMA MINUTA/,
+    'Documentos & diretrizes deve renderizar QueryPanelState no ramo viewState.kind === error e suprimir COMECE POR UMA MINUTA',
+  );
+
+  // Painel Minhas tarefas: loading -> status, error -> QueryPanelState, ready -> tarefas ou Você está em dia
+  assert.match(
+    homeSrc,
+    /Minhas tarefas[\s\S]*?viewState\.kind === 'loading'\s*\?\s*[\s\S]*?Consultando suas tarefas…[\s\S]*?viewState\.kind === 'error'\s*\?\s*[\s\S]*?<QueryPanelState[\s\S]*?isPending=\{false\}[\s\S]*?isError[\s\S]*?error=\{dashboard\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}[\s\S]*?\/>[\s\S]*?Você está em dia/,
+    'Minhas tarefas deve renderizar QueryPanelState no ramo viewState.kind === error e suprimir Você está em dia',
+  );
+
+  // Camada fiduciária: Âncora Rekor renderiza viewState.rekorLabel fechado
+  assert.match(
+    homeSrc,
+    /<dt>Âncora Rekor<\/dt>\s*<dd>\{viewState\.rekorLabel\}<\/dd>/,
+    'Camada fiduciária deve renderizar viewState.rekorLabel fechado em <dt>Âncora Rekor</dt>',
   );
 });
 
