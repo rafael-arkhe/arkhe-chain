@@ -10,6 +10,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from multiprocessing import shared_memory
+from types import TracebackType
 
 import numpy as np
 import posix_ipc
@@ -20,24 +21,38 @@ from deepinfer.logger import init_logger
 
 logger = init_logger(__name__)
 
+SHM_DIR = "/dev/shm"
+DEFAULT_SHM_MODE = 0o600
+DEFAULT_ALLOC_TIMEOUT_S = 30.0
+
 
 class SharedMemory:
+    """Segmento de memória compartilhada em `/dev/shm` com ciclo de vida controlado pelo criador."""
+
     def __init__(
         self,
-        name: str,
+        name: str | None = None,
         create: bool = False,
         size: int = 0,
+        mode: int = DEFAULT_SHM_MODE,
     ) -> None:
-        self.name = name
+        self.name = name or ""
+        self._creator_pid: int | None = os.getpid() if create else None
+        self._unlinked = False
         if create:
-            self._shm = posix_ipc.SharedMemory(name, posix_ipc.O_CREX, mode=0o777)
+            self._shm = posix_ipc.SharedMemory(self.name, posix_ipc.O_CREX, mode=mode)
             os.ftruncate(self._shm.fd, size)
         else:
-            self._shm = posix_ipc.SharedMemory(name)
-        self._mm = None
-        self._buf = None
+            self._shm = posix_ipc.SharedMemory(self.name)
+        self._mm: mmap.mmap | None = None
+        self._buf: memoryview | None = None
         self.size = self._shm.size
         self.closed = False
+
+    @property
+    def is_creator(self) -> bool:
+        """Retorna True somente no processo que criou este segmento."""
+        return self._creator_pid is not None and self._creator_pid == os.getpid()
 
     @property
     def buf(self) -> memoryview | None:
@@ -59,9 +74,24 @@ class SharedMemory:
             self._shm = None
 
     def unlink(self) -> None:
+        if not self.is_creator or self._unlinked:
+            return
+        self._unlinked = True
         self._shm.unlink()
 
-    def __reduce__(self) -> tuple[type, tuple[str]]:
+    def __enter__(self) -> SharedMemory:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+        self.unlink()
+
+    def __reduce__(self) -> tuple[type[SharedMemory], tuple[str]]:
         return (self.__class__, (self.name,))
 
 
@@ -70,6 +100,7 @@ class BlockHandle:
     block_id: int
     offset: int
     nbytes: int
+    generation: int = 0
 
 
 def _shared_array(n: int, dtype: torch.dtype, fill: int) -> np.ndarray:
@@ -164,9 +195,9 @@ class SharedTorchMemoryPool:
         self.nexts[idx] = self.meta_head[0]
         self.meta_head[0] = idx
 
-    def alloc(self, nbytes: int) -> BlockHandle:
+    def alloc(self, nbytes: int, timeout_s: float | None = DEFAULT_ALLOC_TIMEOUT_S) -> BlockHandle:
         """
-        分配 nbytes，返回句柄。
+        Aloca `nbytes` (alinhado) e retorna o `BlockHandle` correspondente, falhando de forma fechada se exceder `timeout_s`.
         """
         if nbytes <= 0:
             raise ValueError("nbytes must be > 0")
@@ -297,12 +328,13 @@ class SharedTorchMemoryPool:
         self,
         shape: Sequence[int],
         dtype: torch.dtype = torch.float32,
+        timeout_s: float | None = DEFAULT_ALLOC_TIMEOUT_S,
     ) -> tuple[BlockHandle, torch.Tensor]:
         """
         按 shape + dtype 分配，并直接返回 Tensor 视图。
         """
         shape = tuple(int(x) for x in shape)
-        handle = self.alloc(math.prod(shape) * dtype.itemsize)
+        handle = self.alloc(math.prod(shape) * dtype.itemsize, timeout_s=timeout_s)
         try:
             return handle, self.get_tensor(handle, shape, dtype)
         except Exception:
