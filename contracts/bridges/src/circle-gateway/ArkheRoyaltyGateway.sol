@@ -72,6 +72,13 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     uint256 private constant CCTP_V2_HOOK_OFFSET = CCTP_V2_HEADER_LEN + CCTP_V2_BURN_BODY_FIXED_LEN;
     uint256 private constant ARKHE_HOOK_DATA_LEN = 128;
 
+    /// @notice Upper bound for defaultMaxFee (100 USDC in 6-decimal base units).
+    uint256 public constant MAX_DEFAULT_CCTP_FEE = 100_000_000;
+
+    /// @notice Supported Circle CCTP V2 finality threshold bounds (1000 = fast/confirmed, 2000 = finalized).
+    uint32 public constant MIN_CCTP_FINALITY_THRESHOLD = 1000;
+    uint32 public constant MAX_CCTP_FINALITY_THRESHOLD = 2000;
+
     /// @notice Default CCTP V2 finality threshold (2000 = finalized).
     uint32 public defaultMinFinalityThreshold = 2000;
     uint256 public defaultMaxFee = 0;
@@ -99,6 +106,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 receiptId;
         bytes32 workId;
         bytes32 provenanceHash;
+        uint256 amount;
+        bytes32 splitsHash;
         bytes32 sourceTxHash;
         uint32 sourceDomain;
         bytes32 sourceNonce;
@@ -143,6 +152,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 expectedWorkId, bytes32 actualWorkId, bytes32 expectedProvenanceHash, bytes32 actualProvenanceHash
     );
     error UntrustedRemoteGateway(uint32 sourceDomain, bytes32 messageSender);
+    error MaxFeeExceedsCap(uint256 maxFee, uint256 cap);
+    error InvalidFinalityThreshold(uint32 threshold, uint32 minThreshold, uint32 maxThreshold);
 
     event RoyaltySettledViaCCTP(
         bytes32 indexed settlementId,
@@ -171,6 +182,9 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     event TrustedRemoteGatewayUpdated(uint32 indexed domain, bytes32 remoteGateway);
     event TokenMessengerUpdated(address indexed previousMessenger, address indexed newMessenger);
     event MessageTransmitterUpdated(address indexed previousTransmitter, address indexed newTransmitter);
+    event TreasuryParametersUpdated(
+        uint256 previousMaxFee, uint256 newMaxFee, uint32 previousMinFinalityThreshold, uint32 newMinFinalityThreshold
+    );
 
     constructor(address admin, address usdcToken, address cctpTokenMessenger, address cctpMessageTransmitter) {
         if (
@@ -314,6 +328,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             receiptId: receiptId,
             workId: workId,
             provenanceHash: provenanceHash,
+            amount: 0,
+            splitsHash: bytes32(0),
             sourceTxHash: sourceTxHash,
             sourceDomain: sourceDomain,
             sourceNonce: sourceNonce,
@@ -480,6 +496,10 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         address previous = address(messageTransmitter);
         messageTransmitter = IMessageTransmitter(newTransmitter);
         emit MessageTransmitterUpdated(previous, newTransmitter);
+    }
+
+    function setDefaultFeePolicy(uint256, uint32) external {
+        revert("Not implemented");
     }
 
     function pause() external onlyRole(PAUSER_ROLE) {
