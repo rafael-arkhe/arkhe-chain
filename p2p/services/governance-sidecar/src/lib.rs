@@ -6,7 +6,6 @@ pub mod ledger;
 pub mod ledger_store;
 pub mod policy;
 pub mod promotion;
-pub mod prover;
 pub mod quorum;
 pub mod receipt;
 #[cfg(feature = "risc0-prover")]
@@ -40,7 +39,6 @@ pub use policy::AuthorityPolicyManifest;
 pub use promotion::{
     compute_weights_hash, PromotionRequest, ReferenceProbePayload, TensorData, WeightPayload,
 };
-pub use prover::BftQuorumProofDispatcher;
 pub use quorum::{
     current_unix_timestamp, GovernanceConfig, GovernanceEngine, GovernanceError,
     ProposalEvaluationResult, ProposalRecord, WeightGateEvaluationResult, WeightGateStateSnapshot,
@@ -50,3 +48,5 @@ pub use receipt::{
     ConstitutionalEnvelopeSummary, EvaluationReceipt, EvaluatorKeyRegistry,
     GuardrailPolicyDeltaSummary, ReceiptError, StepMetricsSummary, RECEIPT_SCHEMA_VERSION,
 };
+#[cfg(feature = "risc0-prover")]
+pub use zk_prover::BftQuorumProofDispatcher;
