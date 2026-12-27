@@ -91,7 +91,7 @@ O repositório consolida um workspace Cargo unificado na raiz (`127` crates memb
 | [`contracts/`](contracts/) | Contratos *on-chain*: projetos Foundry em [`contracts/agievm/`](contracts/agievm/), [`contracts/agi-n1/`](contracts/agi-n1/), `contracts/bridges/` e `contracts/p2p/`, além dos contratos CosmWasm em `contracts/cosmwasm/`. |
 | [`p2p/`](p2p/) | Pilha AGI-P2P L1–L4 (`arkhe-p2p-core`, `arkhe-crypto`, `arkhe-afir`, `arkhe-mobile-mmr`, `arkhe-openclaw`, `arkhe-tee`) e serviços de rede/governança. |
 | [`python/`](python/) | Workspace Python `uv`: ponte nativa PyO3 (`arkhe-native`), `arkhe-attestation`, `arkhe-validators` e pacotes de validação cruzada e pesquisa em `python/packages/`. |
-| [`apps/`](apps/), [`packages/`](packages/) | Interfaces e aplicações (`arkhe-intra`, `arkhe-govtech`, `arkhe-enterprise`, `preflight`, `melodic-lab`, `arkhe-ask`, `arkhe-custody`, `chladni-dashboard`) e pacotes compartilhados (`tokens`, `i18n-pt-br`, `offline-web-policy`, `i18n-kit`). |
+| [`apps/`](apps/), [`packages/`](packages/) | Interfaces e aplicações (`arkhe-intra`, `arkhe-govtech`, `arkhe-enterprise`, `preflight`, `melodic-lab`, `arkhe-ask`, `arkhe-custody`, `chladni-dashboard`, `arkhe-afir-desktop`, `arkhe-shmup`, `arkhe-shmup-unity`) e pacotes compartilhados (`tokens`, `i18n-pt-br`, `offline-web-policy`, `i18n-kit`). |
 | [`integration/`](integration/), [`integrations/`](integrations/) | Provedores e adaptadores sem autoridade do kernel: `arkhe-ollama`, `arkhe-gov`, `arkhe-pix`, `arkhe-crm-bridge`, `arkhe-rbb`, `arkhe-bugbounty`, `verify-mcp`, `mcp-server`, `cosign`, `afir-anchor-evm` e `quasar-anchor`. |
 | [`barrier/`](barrier/), [`state/`](state/), [`probes/`](probes/) | Esqueleto de fronteiras no workspace: segura efeito (`Held(Unmediated)`), não retoma automaticamente e mede a barreira. |
 | [`models/`](models/), [`formal/`](formal/), [`eval/`](eval/) | Cliente sem snapshot, modelos TLA+/TLAPS verificados em CI, provas Lean 4 (`formal/lean-llm-agi/`) e avaliação congelada fora do *write set*. |
@@ -99,7 +99,7 @@ O repositório consolida um workspace Cargo unificado na raiz (`127` crates memb
 | [`plugins/paybox/`](plugins/paybox/) | Pacote isolado com contrato, toolchain e lockfile próprios preservados (fora do workspace `pnpm` da raiz). |
 | [`specs/`](specs/), [`docs/`](docs/), [`design/`](design/), [`config/`](config/), [`scripts/`](scripts/) | Especificações normativas, documentação, referências visuais, registros canônicos (`architecture-registry.toml`, `config/architecture.json`) e scripts de verificação/operação. |
 
-Referências estruturais: [Arquitetura e limites](docs/ARCHITECTURE.md) · [Estado verificado](docs/STATUS.md) · [Registro de componentes](config/architecture.json) · [Registro canônico cross-repo](architecture-registry.toml) · [Mapa da reorganização](docs/architecture/moves.json).
+Referências estruturais: [Mapa da documentação](docs/INDEX.md) · [Arquitetura e limites](docs/ARCHITECTURE.md) · [Estado verificado](docs/STATUS.md) · [Registro de componentes](config/architecture.json) · [Registro canônico cross-repo](architecture-registry.toml) · [Mapa da reorganização](docs/architecture/moves.json).
 
 ---
 
