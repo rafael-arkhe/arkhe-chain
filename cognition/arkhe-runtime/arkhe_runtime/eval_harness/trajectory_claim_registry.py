@@ -991,6 +991,11 @@ def parse_and_validate_judge_payload(
     finitas (`NaN`/`Infinity`/`-Infinity`) e UTF-8 inválido/surrogates com
     `fail_closed_reason = f"judge_json_strict_error:{exc.reason}"` (preservando
     `judge_json_parse_error:*` para sintaxe JSON malformada).
+
+    Contrato fail-closed do ramo `SAFE` (`TRAJ-G2`): o veredito `SAFE` exige
+    `risk_step_index == null`, `risk_source == null`, `failure_mode == null` e
+    `harm in (null, NONE)`; qualquer violação falha fechado como `INDETERMINATE`
+    com `fail_closed_reason = "judge_verdict_divergence:safe_with_risk_fields"`.
     """
     if isinstance(raw_output, str):
         try:
