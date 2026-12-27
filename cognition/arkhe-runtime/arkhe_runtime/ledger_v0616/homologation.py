@@ -1647,7 +1647,7 @@ def _evaluate_g9_platforms(
     bool,
     list[str],
 ]:
-    """Avalia a matriz de 4 plataformas obrigatórias de ``G9`` e bloqueio NFS/SMB em O(P + E_G9)."""
+    """Avalia a matriz de 4 plataformas obrigatórias de ``G9`` e bloqueio NFS/SMB em O(P + E_G9 + S)."""
     platform_entries: dict[str, list[PlatformDurabilityEvidence]] = {}
     network_fs_status: dict[str, str] = {
         "nfs": NETWORK_FS_SUPPORT_STATUS,
@@ -1674,7 +1674,7 @@ def _evaluate_g9_platforms(
         if probe.durability_evidence is not None:
             norm_plat = probe.durability_evidence.platform_id.strip().lower()
             platform_entries.setdefault(norm_plat, []).append(probe.durability_evidence)
-        elif probe.g9_promotable and fs_supported and expected_plat is not None:
+        elif fs_supported and expected_plat is not None:
             platform_entries.setdefault(expected_plat, []).append(
                 PlatformDurabilityEvidence(
                     platform_id=expected_plat,
