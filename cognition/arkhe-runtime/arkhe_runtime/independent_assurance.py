@@ -139,6 +139,9 @@ from arkhe_runtime.arch_expressivity_bench import (
     REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS as REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
 )
 from arkhe_runtime.arch_expressivity_bench import (
+    SUB_NC1_TC0_CLASSES as SUB_NC1_TC0_CLASSES,
+)
+from arkhe_runtime.arch_expressivity_bench import (
     TC0_EXPRESSIVITY_CLASSES as TC0_EXPRESSIVITY_CLASSES,
 )
 from arkhe_runtime.arch_expressivity_bench import (
