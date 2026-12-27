@@ -1017,55 +1017,123 @@ impl Reranker for CalibratedScoreReranker {
         }
 
         let query_tokens = tokenize(query);
-        let query_unique: BTreeSet<&str> = query_tokens.iter().map(String::as_str).collect();
-        let query_bigrams: BTreeSet<(&str, &str)> = query_tokens
-            .windows(2)
-            .map(|w| (w[0].as_str(), w[1].as_str()))
-            .collect();
-
         let doc_count = index.doc_count() as f64;
-        let term_idf = |term: &str| -> f64 {
-            let df = index.term_df(term) as f64;
-            (1.0 + (doc_count - df + 0.5).max(0.0) / (df + 0.5)).ln()
-        };
-        let total_query_idf: f64 = query_unique.iter().map(|t| term_idf(t)).sum();
+        let mut query_term_map: HashMap<&str, (usize, f64)> =
+            HashMap::with_capacity(query_tokens.len());
+        let mut total_query_idf = 0.0_f64;
+        for token in &query_tokens {
+            if !query_term_map.contains_key(token.as_str()) {
+                let idx = query_term_map.len();
+                let df = index.term_df(token.as_str()) as f64;
+                let idf = (1.0 + (doc_count - df + 0.5).max(0.0) / (df + 0.5)).ln();
+                query_term_map.insert(token.as_str(), (idx, idf));
+                total_query_idf += idf;
+            }
+        }
 
+        let mut query_bigram_map: HashMap<(usize, usize), usize> =
+            HashMap::with_capacity(query_tokens.len().saturating_sub(1));
+        for w in query_tokens.windows(2) {
+            let prev_idx = query_term_map[w[0].as_str()].0;
+            let cur_idx = query_term_map[w[1].as_str()].0;
+            let next_idx = query_bigram_map.len();
+            query_bigram_map
+                .entry((prev_idx, cur_idx))
+                .or_insert(next_idx);
+        }
+
+        let query_unique_len = query_term_map.len();
+        let query_bigrams_len = query_bigram_map.len();
         let max_rrf = hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+
+        let mut token_buf = String::with_capacity(64);
+        let mut seen_q_terms = vec![0u32; query_unique_len];
+        let mut seen_q_bigrams = vec![0u32; query_bigrams_len];
+        let mut generation: u32 = 0;
 
         let mut scored: Vec<(Hit, f64)> = Vec::with_capacity(hits.len());
         for hit in hits {
             let document = index
                 .document(&hit.id)
                 .ok_or("reranker received unknown document")?;
-            let doc_tokens = tokenize(&document.text);
-            let doc_unique: BTreeSet<&str> = doc_tokens.iter().map(String::as_str).collect();
+
+            let mut matched_idf_sum = 0.0_f64;
+            let mut matched_unique_terms: usize = 0;
+            let mut matched_bigrams: usize = 0;
+            let mut total_tokens: usize = 0;
+
+            if query_unique_len > 0 {
+                generation = generation.wrapping_add(1);
+                if generation == 0 {
+                    seen_q_terms.fill(0);
+                    seen_q_bigrams.fill(0);
+                    generation = 1;
+                }
+                let mut prev_q_idx: Option<usize> = None;
+
+                for raw in document
+                    .text
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                {
+                    total_tokens += 1;
+                    let token: &str =
+                        if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+                            raw
+                        } else if raw.is_ascii() {
+                            token_buf.clear();
+                            token_buf.push_str(raw);
+                            token_buf.make_ascii_lowercase();
+                            token_buf.as_str()
+                        } else {
+                            token_buf.clear();
+                            for ch in raw.chars() {
+                                for lc in ch.to_lowercase() {
+                                    token_buf.push(lc);
+                                }
+                            }
+                            token_buf.as_str()
+                        };
+
+                    let cur_q_idx = if let Some(&(q_idx, idf)) = query_term_map.get(token) {
+                        if seen_q_terms[q_idx] != generation {
+                            seen_q_terms[q_idx] = generation;
+                            matched_idf_sum += idf;
+                            matched_unique_terms += 1;
+                        }
+                        if let Some(prev_idx) = prev_q_idx {
+                            if let Some(&bi_idx) = query_bigram_map.get(&(prev_idx, q_idx)) {
+                                if seen_q_bigrams[bi_idx] != generation {
+                                    seen_q_bigrams[bi_idx] = generation;
+                                    matched_bigrams += 1;
+                                }
+                            }
+                        }
+                        Some(q_idx)
+                    } else {
+                        None
+                    };
+                    prev_q_idx = cur_q_idx;
+                }
+            }
 
             let idf_coverage = if total_query_idf > 0.0 {
-                let matched_idf: f64 = query_unique
-                    .iter()
-                    .filter(|t| doc_unique.contains(*t))
-                    .map(|t| term_idf(t))
-                    .sum();
-                (matched_idf / total_query_idf).clamp(0.0, 1.0)
+                (matched_idf_sum / total_query_idf).clamp(0.0, 1.0)
             } else {
                 0.0
             };
 
-            let bigram_coverage = if !query_bigrams.is_empty() {
-                let doc_bigrams: BTreeSet<(&str, &str)> = doc_tokens
-                    .windows(2)
-                    .map(|w| (w[0].as_str(), w[1].as_str()))
-                    .collect();
-                let matched = query_bigrams.intersection(&doc_bigrams).count();
-                (matched as f64 / query_bigrams.len() as f64).clamp(0.0, 1.0)
+            let bigram_coverage = if query_bigrams_len > 0 {
+                (matched_bigrams as f64 / query_bigrams_len as f64).clamp(0.0, 1.0)
             } else {
                 idf_coverage
             };
 
-            let lexical_density = if !query_unique.is_empty() && !doc_unique.is_empty() {
-                let overlap = query_unique.intersection(&doc_unique).count() as f64;
-                (overlap / ((query_unique.len() as f64) * (doc_unique.len() as f64)).sqrt())
-                    .clamp(0.0, 1.0)
+            let doc_unique_len = index.doc_unique_term_count(&hit.id).unwrap_or(total_tokens);
+            let lexical_density = if query_unique_len > 0 && doc_unique_len > 0 {
+                (matched_unique_terms as f64
+                    / ((query_unique_len as f64) * (doc_unique_len as f64)).sqrt())
+                .clamp(0.0, 1.0)
             } else {
                 0.0
             };
