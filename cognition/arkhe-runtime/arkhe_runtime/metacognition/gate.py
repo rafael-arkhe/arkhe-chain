@@ -37,7 +37,11 @@ class SelfReferenceViolationError(ValueError):
 
 @functools.lru_cache(maxsize=1)
 def _load_canonical_constitution_anchor() -> Any:
-    """Carrega e faz cache da âncora constitucional canônica `CONSTITUTION-v1.json`."""
+    """Carrega a âncora constitucional canônica `CONSTITUTION-v1.json`.
+
+    Delega diretamente para `Camada0ConstitutionAnchor.load_canonical()`, que mantém
+    cache indexado por `(resolved_path, mtime_ns, size)` com invalidação automática.
+    """
     from ..operational_governance import Camada0ConstitutionAnchor
 
     return Camada0ConstitutionAnchor.load_canonical()
@@ -85,7 +89,17 @@ class SelfReferenceEnvelope:
         return VerificationOutcome.INCONCLUSIVE
 
     def validate(self, *, max_depth: int = MAX_SELF_REFERENCE_DEPTH) -> VerificationOutcome:
-        """Valida o envelope em modo fail-closed, lançando `SelfReferenceViolationError`."""
+        """Valida o envelope em modo fail-closed, lançando `SelfReferenceViolationError`.
+
+        Contrato de invariantes estruturais de linhagem (`O(L)` tempo/espaço, `L <= max_depth + 1`):
+        - `len(lineage_hashes) <= max_depth + 1`: bloqueio imediato `O(1)` fail-closed com
+          `self_reference_lineage_length_exceeded` (evita DoS por arrays arbitrários com `recursion_depth=0`).
+        - `len(lineage_hashes) >= recursion_depth` quando `recursion_depth > 0`: bloqueio
+          fail-closed com `self_reference_lineage_depth_mismatch` (além de
+          `self_reference_missing_lineage` quando `lineage_hashes` estiver vazio).
+        - Ausência de pontos fixos degenerados (`self_reference_degenerate_fixed_point`) e
+          ciclos (`self_reference_lineage_cycle`) verificados via tabela hash (`set[str]`).
+        """
         if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
             raise SelfReferenceViolationError(
                 f"self_reference_invalid_max_depth: max_depth deve ser inteiro >= 0, obtido {max_depth!r}."

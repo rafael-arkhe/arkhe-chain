@@ -2724,9 +2724,15 @@ class EpisodicMemoryWormGraphAdapter:
     ) -> SnapshotAnchor:
         """Persiste snapshot transacional atômico com WAL, guarda `SelfReferenceEnvelope` e linearização única (`SS-I9..SS-I12`).
 
-        Quando `working_memory` é fornecido sem `self_reference` explícito, exige `phi_c` e
-        `declared_effect` explícitos para emissão fresca de recibo constitucional (fail-closed com
-        `SelfReferenceContinuityError` se ausentes).
+        Contrato fail-closed de continuidade de auto-referência:
+        - Quando `working_memory` é fornecido sem `self_reference` explícito, exige `phi_c` e
+          `declared_effect` explícitos para emissão fresca de recibo constitucional (fail-closed com
+          `SelfReferenceContinuityError` se ausentes).
+        - Uma vez estabelecido `self._last_self_reference` (ou `self._last_anchor.self_reference`),
+          commits subsequentes sem `self_reference` (nem `working_memory`) explícito **não** podem
+          apagá-lo silenciosamente: falham fechado com
+          `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_LINEAGE_RESET_FORBIDDEN")`
+          antes de gravar WAL ou âncora.
         """
         with self._exclusive_storage_lock():
             active_session = self.session_id if session_id is None else str(session_id)
@@ -3178,7 +3184,13 @@ class EpisodicMemoryWormGraphAdapter:
         ttl_secs: int = 300,
         self_reference: SelfReferenceEnvelope | None = None,
     ) -> ContinuityReplayToken:
-        """Emite `ContinuityReplayToken` autenticado com guarda `SelfReferenceEnvelope` (`M5`)."""
+        """Emite `ContinuityReplayToken` autenticado com guarda `SelfReferenceEnvelope` (`M5`).
+
+        Contrato fail-closed de anti-ciclo cross-instância (`O(L)` sobre `frozenset(lineage_hashes)`):
+        - Rejeita `target_session_id` já presente no conjunto de linhagem
+          (`frozenset(prev_env.lineage_hashes)` ou `frozenset(validated_env.lineage_hashes)`)
+          lançando `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
+        """
         if self._last_anchor is None:
             raise PersistenceContinuityError("FAIL_CLOSED:NO_COMMITTED_SNAPSHOT")
         target_clean = str(target_session_id).strip()
@@ -3256,7 +3268,16 @@ class EpisodicMemoryWormGraphAdapter:
         now_unix: int,
         self_reference: SelfReferenceEnvelope | None = None,
     ) -> SnapshotAnchor:
-        """Valida `ContinuityReplayToken` e `SelfReferenceEnvelope` (single-use, TTL, MAC, ciclos) e retoma sessão (`M5`)."""
+        """Valida `ContinuityReplayToken` e `SelfReferenceEnvelope` (single-use, TTL, MAC, ciclos) e retoma sessão (`M5`).
+
+        Contrato fail-closed de anti-ciclo cross-instância após reinício de processo:
+        - Executa `recover_from_crash()` / leitura da âncora persistida antes do guarda de ciclo,
+          preservando também eventual linhagem em memória pré-recovery.
+        - Verifica `session_id not in frozenset(effective_env.lineage_hashes)` e
+          `token.anchor_hash not in prior_lineage_set` (além do último hash de linhagem) mesmo
+          quando a instância recém-iniciada possui `_last_self_reference is None` antes do recovery,
+          falhando fechado com `SelfReferenceContinuityError("FAIL_CLOSED:SELF_REFERENCE_CROSS_INSTANCE_CYCLE:...")`.
+        """
         expected_mac = self._compute_replay_token_mac(asdict(token))
         if not hmac.compare_digest(token.token_mac, expected_mac):
             raise PersistenceContinuityError("FAIL_CLOSED:REPLAY_TOKEN_MAC_INVALID")
