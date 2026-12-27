@@ -367,8 +367,13 @@ func (s *InMemoryEvidenceStore) GetByID(_ context.Context, tenantID, id string) 
 }
 
 // SQLRLSPolicyAuditor audita a migração PostgreSQL quanto a ENABLE/FORCE RLS.
+// O resultado da validação de migrationSQL é imutável por instância e
+// armazenado em cache na primeira execução de AuditRLSPolicy via sync.Once
+// (não deve ser copiado por valor após o uso).
 type SQLRLSPolicyAuditor struct {
 	migrationSQL string
+	once         sync.Once
+	err          error
 }
 
 // NewSQLRLSPolicyAuditor cria um auditor de política PostgreSQL RLS.
