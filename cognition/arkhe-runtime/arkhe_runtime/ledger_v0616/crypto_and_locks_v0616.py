@@ -139,6 +139,14 @@ def sha256_file(path: str) -> str:
 # Ed25519 Per-Principal Signer & Public-Key Trust Store (I-5)
 # ---------------------------------------------------------------------------
 
+TRUST_STORE_SEALED_ERROR = "TRUST_STORE_SEALED_IMMUTABLE"
+PRINCIPAL_ALREADY_REGISTERED_ERROR = "PRINCIPAL_ALREADY_REGISTERED"
+PRINCIPAL_REACTIVATION_FORBIDDEN_ERROR = "PRINCIPAL_REACTIVATION_FORBIDDEN"
+
+
+class TrustStoreMutationError(IntegrityError):
+    """Levantada em tentativa fail-closed de reativação/sobrescrita de principal ou mutação de trust store selado."""
+
 
 class PrincipalSigner:
     """Holds an individual principal's Ed25519 private key (never stored in Ledger)."""
