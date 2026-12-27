@@ -139,9 +139,7 @@ class CausalDecisionEngine:
                         )
                     futil = float(util_val)
                     if not np.isfinite(futil):
-                        raise ValueError(
-                            f"utilidade 'utilities.{bucket}.{policy}' deve ser finita"
-                        )
+                        raise ValueError(f"utilidade 'utilities.{bucket}.{policy}' deve ser finita")
                     validated_bucket[policy] = futil
                 validated_utilities[bucket] = validated_bucket
             validated["utilities"] = validated_utilities
