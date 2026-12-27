@@ -164,4 +164,101 @@ contract PaymentChannelTest is ZkTestHelper {
             PaymentChannel(verifyingContract).openChannel{value: 1 ether}(worker, expectedPubkeyHash);
         require(onChainChannelId == expectedChannelId, "openChannel channelId diverged from Rust SDK vector");
     }
+
+    function testUpdateChallengePeriodRejectsExcessiveLockup() public {
+        vm.startPrank(governance);
+        vm.expectRevert(PaymentChannel.ChallengePeriodOutOfBounds.selector);
+        channelContract.updateChallengePeriod(365 days);
+
+        vm.expectRevert(PaymentChannel.ChallengePeriodOutOfBounds.selector);
+        channelContract.updateChallengePeriod(channelContract.MAX_CHALLENGE_PERIOD() + 1);
+
+        vm.expectRevert(PaymentChannel.ChallengePeriodOutOfBounds.selector);
+        channelContract.updateChallengePeriod(channelContract.MIN_CHALLENGE_PERIOD() - 1);
+
+        uint256 maxPeriod = channelContract.MAX_CHALLENGE_PERIOD();
+        channelContract.updateChallengePeriod(maxPeriod);
+        require(channelContract.challengePeriod() == maxPeriod, "challengePeriod should accept MAX_CHALLENGE_PERIOD");
+        vm.stopPrank();
+    }
+
+    function testCooperativeCloseSettlesInstantlyWithoutChallengeWait() public {
+        vm.prank(sender);
+        bytes32 channelId = channelContract.openChannel{value: 2 ether}(worker, senderPubkeyHash);
+
+        uint256 tsBefore = block.timestamp;
+        vm.prank(sender);
+        channelContract.cooperativeClose(channelId, 1.25 ether);
+
+        vm.prank(worker);
+        channelContract.cooperativeClose(channelId, 1.25 ether);
+        require(block.timestamp == tsBefore, "cooperative close must settle without waiting");
+
+        (,,,,,,,, bool closed) = channelContract.channels(channelId);
+        require(closed, "channel must be immediately closed");
+        require(channelContract.pendingWithdrawals(worker) == 1.25 ether, "worker pending payout");
+        require(channelContract.pendingWithdrawals(sender) == 0.75 ether, "sender pending refund");
+
+        uint256 workerBalBefore = worker.balance;
+        vm.prank(worker);
+        channelContract.withdraw();
+        require(worker.balance == workerBalBefore + 1.25 ether, "worker received cooperative payout");
+
+        uint256 senderBalBefore = sender.balance;
+        vm.prank(sender);
+        channelContract.withdraw();
+        require(sender.balance == senderBalBefore + 0.75 ether, "sender received cooperative refund");
+    }
+
+    function testUnilateralGriefingForfeitsCloseBondToWorker() public {
+        uint256 bond = channelContract.CLOSE_BOND();
+
+        // Uncontested unilateral close refunds closeBond to sender
+        vm.prank(sender);
+        bytes32 uncontestedId = channelContract.openChannel{value: 1 ether}(worker, senderPubkeyHash);
+
+        vm.prank(sender);
+        vm.expectRevert(PaymentChannel.InsufficientCloseBond.selector);
+        channelContract.initiateClose(uncontestedId);
+
+        vm.prank(sender);
+        channelContract.initiateClose{value: bond}(uncontestedId);
+
+        vm.warp(block.timestamp + CHALLENGE_PERIOD);
+        channelContract.finalizeClose(uncontestedId);
+        require(channelContract.pendingWithdrawals(sender) == 1 ether + bond, "uncontested close must refund bond");
+
+        vm.prank(sender);
+        channelContract.withdraw();
+
+        // Stale unilateral close contested by worker slashes closeBond to worker
+        vm.prank(sender);
+        bytes32 channelId = channelContract.openChannel{value: 2 ether}(worker, senderPubkeyHash);
+
+        vm.prank(sender);
+        channelContract.initiateClose{value: bond}(channelId);
+
+        bytes memory disputePv = _encodeSettlementPV(channelId, senderPubkeyHash, 1.1 ether, 7);
+        bytes memory disputeProof = _makeGroth16Proof(settlementVKey, disputePv);
+        vm.prank(worker);
+        channelContract.settleWithProof(channelId, disputePv, disputeProof);
+
+        require(channelContract.pendingWithdrawals(worker) == bond, "closeBond must be slashed to worker on dispute");
+
+        vm.warp(block.timestamp + CHALLENGE_PERIOD);
+        channelContract.finalizeClose(channelId);
+
+        require(channelContract.pendingWithdrawals(worker) == 1.1 ether + bond, "worker payout + slashed bond");
+        require(channelContract.pendingWithdrawals(sender) == 0.9 ether, "sender forfeits closeBond");
+
+        uint256 workerBalBefore = worker.balance;
+        vm.prank(worker);
+        channelContract.withdraw();
+        require(worker.balance == workerBalBefore + 1.1 ether + bond, "worker withdrew payout + bond");
+
+        uint256 senderBalBefore = sender.balance;
+        vm.prank(sender);
+        channelContract.withdraw();
+        require(sender.balance == senderBalBefore + 0.9 ether, "sender withdrew remaining deposit only");
+    }
 }

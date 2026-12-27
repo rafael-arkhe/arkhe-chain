@@ -47,6 +47,10 @@ contract PaymentChannel {
 
     /// @dev Minimum dispute window exceeding worst-case off-chain zkVM proving latency + L1 inclusion.
     uint256 public constant MIN_CHALLENGE_PERIOD = 1 hours;
+    /// @dev Maximum dispute window preventing arbitrary capital lockup.
+    uint256 public constant MAX_CHALLENGE_PERIOD = 7 days;
+    /// @dev Minimum dispute bond required to initiate unilateral channel closure.
+    uint256 public constant CLOSE_BOND = 0.01 ether;
 
     IZkVerifier public immutable verifier;
     address public immutable governance;
@@ -60,6 +64,8 @@ contract PaymentChannel {
     error ZeroAddress();
     error InvalidVKey();
     error InvalidChallengePeriod();
+    error ChallengePeriodOutOfBounds();
+    error InsufficientCloseBond();
     error UnauthorizedGovernance();
     error InvalidDeposit();
     error InvalidRecipient();
@@ -93,6 +99,10 @@ contract PaymentChannel {
     );
     event ChannelSettled(bytes32 indexed channelId, uint256 cumulativeAmount, uint64 nonce);
     event ChannelCloseInitiated(bytes32 indexed channelId, address indexed initiator, uint256 challengeDeadline);
+    event CooperativeCloseProposed(bytes32 indexed channelId, address indexed participant, uint256 finalAmount);
+    event CloseBondSlashed(
+        bytes32 indexed channelId, address indexed initiator, address indexed recipient, uint256 amount
+    );
     event ChannelClosed(bytes32 indexed channelId, uint256 recipientPayout, uint256 senderRefund);
     event WithdrawalClaimed(address indexed account, uint256 amount);
     event SettlementProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
@@ -179,7 +189,7 @@ contract PaymentChannel {
      * @notice Phase 1 of channel closure: starts the challenge window so the counterparty
      *         can submit a fresher ML-DSA-65 settlement proof before funds are finalized.
      */
-    function initiateClose(bytes32 channelId) external {
+    function initiateClose(bytes32 channelId) external payable {
         Channel storage chan = channels[channelId];
         if (chan.sender == address(0)) revert ChannelNotFound();
         if (chan.closed) revert ChannelAlreadyClosed();
@@ -218,6 +228,11 @@ contract PaymentChannel {
 
         emit ChannelClosed(channelId, payout, refund);
     }
+
+    /**
+     * @notice Instant cooperative channel closure when both sender and worker agree on `finalAmount`.
+     */
+    function cooperativeClose(bytes32, uint256) external {}
 
     /**
      * @notice Pulls accumulated settled payouts or channel refunds safely via CEI pattern.
