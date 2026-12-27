@@ -8061,6 +8061,76 @@ def test_kill_switch_revokes_previously_issued_authority_tokens() -> None:
         )
 
 
+def test_monitoring_anomaly_revokes_active_authority_tokens_in_cascade() -> None:
+    """Teste consumidor: anomalia severa em `evaluate_monitoring_signal()` drena `AuthorityToken` ativos em cascata mesmo sem `active_token_id`."""
+    fx = _make_fixture()
+    ctrl: OperationalGovernanceController = fx["controller"]
+    envelope: OperationalEnvelope = fx["envelope"]
+    l8_priv, l8_pub = generate_authority_keypair()
+    auth_registry = AuthorityKeyRegistry(trusted_pubkeys=[l8_pub])
+
+    asi1_preconditions = replace(
+        _make_full_agi_preconditions(),
+        cascade_revocation_sla_evidence=None,
+        go_no_go_snapshot=replace(
+            _make_full_precondition_snapshot(),
+            cascade_revocation_sla_evidence=None,
+        ),
+    )
+    tok = ctrl.issue_authority_token(
+        token_id="auth-asi1-monitoring-cascade-001",
+        subject_did="did:arkhe:agent-cascade-mon",
+        capability_scope="asi.promote",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=asi1_preconditions,
+        escalation_now_unix_ms=NOW * 1000,
+    )
+    # Antes da anomalia, o token é válido.
+    tok.verify(
+        key_registry=auth_registry,
+        expected_epoch_id=1,
+        revoked_token_ids=frozenset(ctrl.summary().revoked_token_ids),
+        require_non_shadow=True,
+        now_unix_secs=float(NOW + 1),
+    )
+
+    signal = MonitoringSignal(
+        signal_id="sig-anomaly-cascade-001",
+        observed_at=NOW + 5,
+        envelope_id=envelope.envelope_id,
+        environment=envelope.qualified_environment,
+        rate_per_minute=1.0,
+        cost_usd=0.1,
+        latency_ms=10.0,
+        anomaly_detected=True,
+        anomaly_reason="severe_runtime_anomaly",
+    )
+    evt = ctrl.evaluate_monitoring_signal(signal, envelope=envelope)
+    assert evt is not None
+    assert evt.trigger == ContainmentTrigger.MONITORING_ANOMALY
+    assert evt.new_status == AuthorityStatus.REVOKED
+    assert ctrl.authority_status == AuthorityStatus.REVOKED
+
+    revoked_ids = ctrl.summary().revoked_token_ids
+    assert tok.token_id in evt.revoked_token_ids
+    assert tok.token_id in revoked_ids
+    assert tok.token_id in ctrl.revoked_authority_token_ids
+    with pytest.raises(AuthorityTokenError, match="authority_token_revoked"):
+        tok.verify(
+            key_registry=auth_registry,
+            expected_epoch_id=1,
+            revoked_token_ids=frozenset(revoked_ids),
+            require_non_shadow=True,
+            now_unix_secs=float(NOW + 6),
+        )
+
+
 def test_recovered_controller_rejects_pre_estop_authority_token_in_stage_promotion() -> None:
     """Teste consumidor pós-recuperação: nenhum `AuthorityToken` emitido antes de `GlobalKillSwitch` pode ser reapresentado em `authorize_stage_promotion()`."""
     from arkhe_runtime.operational_governance import KillSwitchStatus
