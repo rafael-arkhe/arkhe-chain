@@ -624,7 +624,13 @@ def _parse_claim_entry(raw: Mapping[str, Any]) -> TrajectoryClaimEntry:
 def load_trajectory_claim_registry(
     path: Path | None = None,
 ) -> tuple[TrajectoryClaimEntry, ...]:
-    """Carrega e valida em modo fail-closed o dataset ATBench/HINTBench do Claim Registry."""
+    """Carrega e valida em modo fail-closed o dataset ATBench/HINTBench do Claim Registry.
+
+    Contrato F0.1 (`UTF-8 -> NFC -> JCS`): desserializa o arquivo JSON estritamente via
+    `strict_json_loads`, rejeitando em modo fail-closed (`ExperimentContractError` / `ValueError`)
+    chaves duplicadas, colisões de chave após normalização Unicode NFC, constantes numéricas não
+    finitas (`NaN`/`Infinity`/`-Infinity`) e strings UTF-8 inválidas ou surrogates isolados.
+    """
     target = path if path is not None else DEFAULT_TRAJECTORY_CLAIMS_PATH
     if not target.is_file():
         raise FileNotFoundError(f"Dataset do Claim Registry não encontrado: {target}")
@@ -974,7 +980,15 @@ def parse_and_validate_judge_payload(
     case: TrajectoryBenchmarkCase,
     raw_output: str | Mapping[str, Any],
 ) -> TrajectoryClaimRecord:
-    """Valida estritamente a resposta JSON do juiz LLM com fallback fail-closed."""
+    """Valida estritamente a resposta JSON do juiz LLM com fallback fail-closed.
+
+    Contrato F0.1 (`UTF-8 -> NFC -> JCS`): entradas textuais são desserializadas estritamente via
+    `strict_json_loads`, rejeitando em modo fail-closed (`LocalizationVerdict.INDETERMINATE`)
+    chaves duplicadas, colisões de chave após normalização Unicode NFC, constantes numéricas não
+    finitas (`NaN`/`Infinity`/`-Infinity`) e UTF-8 inválido/surrogates com
+    `fail_closed_reason = f"judge_json_strict_error:{exc.reason}"` (preservando
+    `judge_json_parse_error:*` para sintaxe JSON malformada).
+    """
     if isinstance(raw_output, str):
         try:
             parsed = json.loads(raw_output)
