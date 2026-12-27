@@ -1,5 +1,5 @@
 'use client';
-import { Suspense, useEffect, useState, type ChangeEvent } from 'react';
+import { Suspense, useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, StopCircle } from 'lucide-react';
@@ -24,6 +24,7 @@ import {
   Empty,
   LoadingCards,
   QueryPanelState,
+  CopyButton,
   Digest,
   LiveStatus,
   SearchFilterField,
@@ -38,9 +39,14 @@ import {
   unimplementedLayers,
 } from '@/lib/bench.mjs';
 import {
+  DEVELOPMENT_RUN_STATUS_FILTERS,
+  countDevelopmentRunsByState,
+  filterDevelopmentRuns,
   formatPemLoadError,
   resolveDevelopmentCatalogState,
   resolveDevelopmentViewState,
+  sanitizeDevelopmentRunStatusFilter,
+  type DevelopmentRunStatusFilter,
 } from '@/lib/development-view-state.mjs';
 
 type NativeChallenge = {
@@ -54,6 +60,17 @@ const boundaryLabel: Record<string, string> = {
   reference: 'Implementação de referência',
   skeleton: 'Esqueleto sem efeito',
   'implemented-baseline': 'Baseline existente · evolução pendente',
+};
+
+const runStatusFilterLabels: Record<DevelopmentRunStatusFilter, string> = {
+  all: 'Todas',
+  passed: labels.passed,
+  failed: labels.failed,
+  approved: labels.approved,
+  rejected: labels.rejected,
+  halted: labels.interrupted,
+  generating: labels.generating,
+  testing: labels.testing,
 };
 
 function buildDevelopmentUrl(runId: string, layerId: string): string {
@@ -116,6 +133,8 @@ function DevelopmentWorkbench() {
   const [boundaryFilter, setBoundaryFilter] = useState<
     'all' | 'reference' | 'implemented-baseline' | 'skeleton'
   >('all');
+  const [runFilterQuery, setRunFilterQuery] = useState('');
+  const [runStatusFilter, setRunStatusFilter] = useState<DevelopmentRunStatusFilter>('all');
 
   useEffect(() => {
     if (urlRun && urlRun !== selected) {
@@ -130,6 +149,11 @@ function DevelopmentWorkbench() {
   }, [urlLayer]);
 
   const runs = overview.data?.runs ?? [];
+  const runStatusCounts = useMemo(() => countDevelopmentRunsByState(runs), [runs]);
+  const filteredRuns = useMemo(
+    () => filterDevelopmentRuns(runs, { query: runFilterQuery, status: runStatusFilter }),
+    [runs, runFilterQuery, runStatusFilter],
+  );
   const effectiveSelected =
     selected || (runs.length > 0 ? runs[0].id : '');
 
@@ -374,30 +398,78 @@ function DevelopmentWorkbench() {
             </section>
 
             <section className="panel development-panel">
-              <h2>Execuções e evidências</h2>
-              {!runs.length ? (
+              <h2>
+                {runs.length > 0
+                  ? `Execuções e evidências · ${filteredRuns.items.length} de ${runs.length}`
+                  : 'Execuções e evidências'}
+              </h2>
+              {filteredRuns.kind === 'empty' ? (
                 <p>
                   Nenhuma execução registrada. Comece por uma melhoria pequena com teste
                   reproduzível.
                 </p>
               ) : (
-                runs.map(run => (
-                  <button
-                    type="button"
-                    key={run.id}
-                    className="development-run"
-                    aria-pressed={effectiveSelected === run.id}
-                    onClick={() => selectRun(run.id)}
-                  >
-                    <div className="development-run-head">
-                      <strong>{run.moduleId}</strong>
-                      <span className="boundary-chip" data-state={run.state}>
-                        {labels[run.state] || run.state}
-                      </span>
-                    </div>
-                    <small>{run.objective}</small>
-                  </button>
-                ))
+                <>
+                  <SearchFilterField
+                    className="catalog-search"
+                    value={runFilterQuery}
+                    onChange={setRunFilterQuery}
+                    ariaLabel="Filtrar execuções por ID, módulo ou objetivo"
+                    placeholder="Filtrar por ID, módulo ou objetivo…"
+                    clearLabel="Limpar filtro de execuções"
+                    searchIconSize={17}
+                    clearIconSize={15}
+                  />
+                  <div className="catalog-filters" role="group" aria-label="Filtrar execuções por estado">
+                    {DEVELOPMENT_RUN_STATUS_FILTERS.map(statusKey => (
+                      <button
+                        key={statusKey}
+                        type="button"
+                        className="catalog-pill"
+                        aria-pressed={runStatusFilter === statusKey}
+                        onClick={() => setRunStatusFilter(sanitizeDevelopmentRunStatusFilter(statusKey))}
+                      >
+                        {runStatusFilterLabels[statusKey]} ({runStatusCounts[statusKey]})
+                      </button>
+                    ))}
+                  </div>
+                  {filteredRuns.kind === 'empty_filtered' ? (
+                    <Empty title="Nenhuma execução encontrada">
+                      <p>
+                        Ajuste o estado selecionado ou o termo de busca para visualizar as execuções
+                        registradas.
+                      </p>
+                      <button
+                        type="button"
+                        className="button secondary"
+                        onClick={() => {
+                          setRunStatusFilter('all');
+                          setRunFilterQuery('');
+                        }}
+                      >
+                        Limpar filtros
+                      </button>
+                    </Empty>
+                  ) : (
+                    filteredRuns.items.map(run => (
+                      <button
+                        type="button"
+                        key={run.id}
+                        className="development-run"
+                        aria-pressed={effectiveSelected === run.id}
+                        onClick={() => selectRun(run.id)}
+                      >
+                        <div className="development-run-head">
+                          <strong>{run.moduleId}</strong>
+                          <span className="boundary-chip" data-state={run.state}>
+                            {labels[run.state] || run.state}
+                          </span>
+                        </div>
+                        <small>{run.objective}</small>
+                      </button>
+                    ))
+                  )}
+                </>
               )}
             </section>
           </div>
@@ -465,7 +537,17 @@ function DevelopmentWorkbench() {
                           />
                         )}
                       </h2>
-                      <code className="development-run-id">ID: {activeRun.id}</code>
+                      <div className="bench-head-group">
+                        <code className="development-run-id">ID: {activeRun.id}</code>
+                        <CopyButton
+                          value={activeRun.id}
+                          label="Copiar ID"
+                          copiedLabel="ID copiado"
+                          ariaLabel={`Copiar ID da execução ${activeRun.id}`}
+                          copiedAnnouncement="ID da execução copiado para a área de transferência."
+                          failedAnnouncement="Não foi possível copiar o ID da execução."
+                        />
+                      </div>
                     </div>
                     <p>
                       {activeRun.proposal?.summary ||
@@ -499,6 +581,18 @@ function DevelopmentWorkbench() {
                     ))}
                     <details>
                       <summary>Saída dos testes</summary>
+                      {activeRun.log?.trim() ? (
+                        <div className="bench-artifact-footer">
+                          <CopyButton
+                            value={activeRun.log}
+                            label="Copiar log"
+                            copiedLabel="Log copiado"
+                            ariaLabel="Copiar saída dos testes da execução"
+                            copiedAnnouncement="Saída dos testes copiada para a área de transferência."
+                            failedAnnouncement="Não foi possível copiar a saída dos testes."
+                          />
+                        </div>
+                      ) : null}
                       <pre>{activeRun.log || 'Nenhuma saída de teste disponível.'}</pre>
                     </details>
                     {activeRun.state === 'passed' && (
