@@ -113,7 +113,8 @@ pub enum MandateError {
 
 impl Constitution {
     /// Reject a constitution that cannot be applied: wrong schema, no effects,
-    /// an effect it also reserves, a non-positive delegation window.
+    /// an effect it also reserves, empty or malformed ISO-3166-1 alpha-2
+    /// jurisdictions, or a non-positive delegation window.
     pub fn validate(&self) -> Result<(), MandateError> {
         if self.schema != CONSTITUTION_SCHEMA {
             return Err(MandateError::SchemaMismatch {
@@ -129,13 +130,13 @@ impl Constitution {
                 return Err(MandateError::ReservedDecisionDelegated(effect.clone()));
             }
         }
+        validate_jurisdictions(&self.jurisdictions)?;
         if self.max_mandate_seconds <= 0 {
             return Err(MandateError::WindowTooLong {
                 maximum: self.max_mandate_seconds,
                 requested: 0,
             });
         }
-        validate_jurisdictions(&self.jurisdictions)?;
         Ok(())
     }
 }

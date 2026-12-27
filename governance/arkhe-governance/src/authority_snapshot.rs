@@ -110,7 +110,7 @@ pub struct GovernanceAuthoritySnapshot {
     pub reserved_decisions: Vec<String>,
     /// Tetos financeiros efetivos (nunca superiores aos da `Constitution`).
     pub ceilings: Ceilings,
-    /// Jurisdições efetivamente autorizadas (sempre subconjunto não vazio da `Constitution` e do `Mandate`).
+    /// Jurisdições ISO-3166-1 alpha-2 efetivamente autorizadas (sempre subconjunto não vazio da `Constitution` e do `Mandate`).
     pub jurisdictions: Vec<String>,
     /// Época monotônica persistida do `GlobalKillSwitch` no instante da emissão.
     pub kill_switch_epoch: u64,
@@ -173,6 +173,7 @@ pub fn compute_authority_policy_digest(
     sorted_reserved.sort();
     let mut sorted_jurisdictions = jurisdictions.to_vec();
     sorted_jurisdictions.sort();
+    sorted_jurisdictions.dedup();
     let payload = json!({
         "constitution_digest": constitution_digest,
         "mandate_digest": mandate_digest,
@@ -282,13 +283,17 @@ impl GovernanceAuthoritySnapshot {
             return Err(AuthoritySnapshotError::MalformedWindow);
         }
 
+        let mut jurisdictions = mandate.jurisdictions;
+        jurisdictions.sort();
+        jurisdictions.dedup();
+
         let policy_digest = compute_authority_policy_digest(
             &constitution_digest,
             &mandate_digest,
             &mandate.effects,
             &constitution.reserved,
             &mandate.ceilings,
-            &mandate.jurisdictions,
+            &jurisdictions,
             ks_status.epoch,
             ks_status.engaged,
             session_identity.as_ref(),
@@ -304,7 +309,7 @@ impl GovernanceAuthoritySnapshot {
             allowed_effects: mandate.effects,
             reserved_decisions: constitution.reserved,
             ceilings: mandate.ceilings,
-            jurisdictions: mandate.jurisdictions,
+            jurisdictions,
             kill_switch_epoch: ks_status.epoch,
             kill_switch_engaged: ks_status.engaged,
             issuer: issuer.to_owned(),
