@@ -13,9 +13,12 @@ import {
   CreditCard,
   History,
   AlertTriangle,
+  Check,
+  Link2,
 } from 'lucide-react';
 import { api, ApiError, formatUiError, readValidatedPemFile, resetFormFileInput, signLocally } from '@/lib/client';
 import {
+  buildDocumentShareUrl,
   clearLocalDraft,
   clearStaleDocumentDrafts,
   DRAFT_AUTOSAVE_DEBOUNCE_MS,
@@ -26,10 +29,11 @@ import {
   readLocalDraft,
   writeLocalDraft,
 } from '@/lib/document-drafts';
+import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import { computeRevisionDiff } from '@/lib/revision-diff.mjs';
 import type { User, Document, DraftStorageScope, LocalDocumentDraft } from '@/lib/types';
 import { stateNames } from '@/lib/types';
-import { PageTitle, Badge, Digest, Notice, QueryPanelState } from './ui';
+import { PageTitle, Badge, CopyButton, Digest, Notice, QueryPanelState } from './ui';
 import { RevisionComparator } from './revision-comparator';
 import { JsonReceiptFileInput } from './json-receipt-file-input';
 
@@ -45,6 +49,16 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
   const [reason, setReason] = useState('');
   const [viewModeChoice, setViewModeChoice] = useState<{ key: string; mode: 'diff' | 'full' } | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const {
+    status: linkCopyStatus,
+    announcement: linkCopyAnnouncement,
+    copy: copyDocumentLink,
+    reset: resetLinkCopy,
+    liveRegionProps: linkLiveRegionProps,
+  } = useClipboardCopy({
+    copiedAnnouncement: 'Link do documento copiado para a área de transferência.',
+    errorAnnouncement: 'Não foi possível copiar o link do documento.',
+  });
 
   const doc = useQuery({ queryKey: ['document', id], queryFn: () => api<Document>('documents/' + id) });
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
@@ -57,6 +71,24 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
     enabled: Boolean(doc.data),
     retry: false,
   });
+
+  useEffect(() => {
+    resetLinkCopy({ clearAnnouncement: true });
+  }, [id, resetLinkCopy]);
+
+  const revisionHistory = doc.data?.revisionHistory;
+  const history = useMemo(
+    () => (Array.isArray(revisionHistory) ? revisionHistory : []),
+    [revisionHistory],
+  );
+  const archivedCyclesDescending = useMemo(() => [...history].reverse(), [history]);
+
+  async function handleCopyDocumentLink() {
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const shareUrl = buildDocumentShareUrl(origin, id);
+    if (!shareUrl) return;
+    await copyDocumentLink(shareUrl);
+  }
 
   async function refresh() {
     await Promise.all([
@@ -170,7 +202,6 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
 
   const entry = d.receipt ? Object.entries(d.receipt)[0] : null;
   const nativeRecord = native.data?.records.find(record => record.revision === d.revision);
-  const history = Array.isArray(d.revisionHistory) ? d.revisionHistory : [];
   const activeRejection =
     d.state === 'changes_requested'
       ? [...d.signatures].reverse().find(sig => sig.action === 'request_changes')
@@ -253,6 +284,25 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
         </span>
         <span>Revisão {d.revision}</span>
         <Digest value={d.digest} />
+        <button
+          type="button"
+          className="button secondary"
+          onClick={() => void handleCopyDocumentLink()}
+        >
+          {linkCopyStatus === 'copied' ? (
+            <Check size={16} aria-hidden="true" />
+          ) : (
+            <Link2 size={16} aria-hidden="true" />
+          )}
+          {linkCopyStatus === 'copied'
+            ? 'Link copiado'
+            : linkCopyStatus === 'error'
+              ? 'Falha ao copiar link'
+              : 'Copiar link'}
+        </button>
+        <span className="sr-only" {...linkLiveRegionProps} role="status" aria-live="polite">
+          {linkCopyAnnouncement}
+        </span>
         <a className="button secondary" href={'/api/documents/' + id + '/export'}>
           <Download size={16} />
           Exportar evidência
@@ -559,11 +609,26 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
                   Ciclos arquivados ({history.length})
                 </summary>
                 <ul className="archived-cycle-list">
-                  {[...history].reverse().map(cycle => (
+                  {archivedCyclesDescending.map(cycle => (
                     <li key={cycle.revision}>
                       <strong>
                         <span>Revisão v{cycle.revision}</span>
-                        <span className="mono">{cycle.digest.slice(0, 10)}…</span>
+                        <span
+                          className="archived-cycle-digest"
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                        >
+                          <span className="mono" title={cycle.digest}>
+                            {cycle.digest.slice(0, 10)}…
+                          </span>
+                          <CopyButton
+                            value={cycle.digest}
+                            className="arkhe-control-btn arkhe-control-btn--icon"
+                            ariaLabel={`Copiar digest da revisão v${cycle.revision}`}
+                            title={`Copiar digest completo da revisão v${cycle.revision}`}
+                            copiedAnnouncement={`Digest da revisão v${cycle.revision} copiado para a área de transferência.`}
+                            failedAnnouncement={`Não foi possível copiar o digest da revisão v${cycle.revision}.`}
+                          />
+                        </span>
                       </strong>
                       {cycle.rejection ? (
                         <p>

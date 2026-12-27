@@ -4684,7 +4684,7 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
   // 1. Contrato executável do helper puro resolveShellStatusBannerState (3 estados mutuamente exclusivos)
   assert.deepEqual(
     resolveShellStatusBannerState({
-      data: { auditIntegrity: true, counts: { events: 42 } },
+      data: { auditIntegrity: true, counts: { events: 42 }, rekorConfigured: true },
       isError: false,
     }),
     {
@@ -4693,15 +4693,15 @@ test('Shell: logout fail-closed com logoutBusy e status-banner sem estado preso 
       summaryText: '42 eventos registrados',
       liveMessage: 'Integridade da trilha local: Aprovado · 42 eventos registrados',
       rekorStatus: {
-        kind: 'not_configured',
-        label: 'Rekor não configurado',
+        kind: 'configured',
+        label: 'Rekor configurado',
       },
     },
     'dashboard.data com auditIntegrity=true deve resolver estado ready/PASS',
   );
   assert.deepEqual(
     resolveShellStatusBannerState({
-      data: { auditIntegrity: false, counts: { events: 7 } },
+      data: { auditIntegrity: false, counts: { events: 7 }, rekorConfigured: false },
       isError: false,
     }),
     {
