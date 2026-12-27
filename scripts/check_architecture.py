@@ -58,7 +58,16 @@ REQUIRED_SLO_SERVICES = (
     "arkhe-intra",
     "arkhe-custody",
     "arkhe_serving_gateway",
+    "aaca-evidence-api",
 )
+OPENAPI_SPEC_TO_SLO_SERVICE = {
+    "apps/arkhe-ask/openapi.json": "arkhe-ask",
+    "apps/arkhe-custody/openapi.json": "arkhe-custody",
+    "orchestration/arkhe-runtime/openapi.json": "arkhe-runtime",
+    "orchestration/arkhe-runtime/config/solana-swap-openapi.json": "solana-swap-gateway",
+    "integrations/arkhe-python-runtime/openapi.json": "arkhe_serving_gateway",
+    "schemas/aaca/aaca-evidence-api.openapi.v1.json": "aaca-evidence-api",
+}
 REQUIRED_SLO_PROFILES = ("smoke", "load", "stress")
 STRICT_AUTH_SLO_PROFILES = ("load", "stress")
 SLO_HEALTH_ROUTE_RE = re.compile(r"(?:^|[/_-])(?:healthz?|readyz?)(?:[/_-]|$)", re.IGNORECASE)
