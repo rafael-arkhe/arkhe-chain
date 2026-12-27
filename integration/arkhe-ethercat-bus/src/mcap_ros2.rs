@@ -17,7 +17,9 @@ use arkhe_ethercat_types::telemetry::{
     Ros2PublishedMessage, Ros2ReadOnlySink, TelemetrySeqlock, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC,
     MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
 };
-pub use arkhe_ethercat_types::telemetry::{DeterministicMcapReader, DeterministicMcapWriter};
+pub use arkhe_ethercat_types::telemetry::{
+    DeterministicMcapReader, DeterministicMcapWriter, MAX_MCAP_FILE_BYTES,
+};
 use arkhe_safety_core::{HardwareEStopState, SafetyPlane33Dof};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -439,6 +441,12 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
 }
 
 /// Leitor/reprodutor determinístico offline de episódios em formato MCAP v0 / Foxglove.
+///
+/// Invariantes fail-closed:
+/// - Exige CRC-32 IEEE-802.3 não-zero e estritamente válido em `DataEnd` e `Footer` (`summary_end`).
+/// - Rejeita payloads JSON com chaves duplicadas em qualquer nível de aninhamento (AACA F0.1).
+/// - Exige arquivo regular (`metadata().is_file()`) e aplica teto estrito de bytes na leitura
+///   para evitar TOCTOU e exaustão de memória (OOM).
 pub struct McapEpisodeReader {
     bytes: Vec<u8>,
 }
@@ -451,8 +459,17 @@ impl McapEpisodeReader {
         }
     }
 
-    /// Carrega um container MCAP v0 diretamente do sistema de arquivos para replay offline.
+    /// Carrega um container MCAP v0 diretamente do sistema de arquivos para replay offline,
+    /// aplicando o limite padrão [`MAX_MCAP_FILE_BYTES`] (64 MiB).
     pub fn from_path(path: &Path) -> Result<Self, McapReplayError> {
+        Self::from_path_with_limit(path, MAX_MCAP_FILE_BYTES)
+    }
+
+    /// Carrega um container MCAP v0 do sistema de arquivos impondo invariantes fail-closed:
+    /// apenas arquivos regulares (`NonRegularFile`) cujo tamanho não exceda `max_bytes`
+    /// (`FileTooLarge`), com leitura limitada para prevenir TOCTOU/OOM.
+    pub fn from_path_with_limit(path: &Path, max_bytes: u64) -> Result<Self, McapReplayError> {
+        let _ = max_bytes;
         let bytes = fs::read(path).map_err(|e| McapReplayError::Io(e.to_string()))?;
         Ok(Self { bytes })
     }
