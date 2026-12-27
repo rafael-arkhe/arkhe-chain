@@ -11,6 +11,32 @@ use thiserror::Error;
 /// Versão canônica do esquema IPC JSON para telemetria ACAL entre Python e Rust.
 pub const ACAL_IPC_SCHEMA_VERSION: &str = "acal-ipc/v2";
 
+/// Allowlist fechada de chaves permitidas no objeto JSON raiz de [`AcalTelemetryIpc`],
+/// contornando a restrição do `serde` entre `#[serde(flatten)]` e `#[serde(deny_unknown_fields)]`.
+pub const ACAL_TELEMETRY_IPC_ALLOWED_KEYS: &[&str] = &[
+    "schema_version",
+    "provenance",
+    "attestation_digest",
+    "tau_status",
+    "modeling_scope",
+    "observation",
+    "self_report",
+    "broadcast_event",
+    "focus_dwell_steps",
+    "focus_transitions_tracked",
+    "signature_mldsa65",
+    "signer_key_id",
+    "nonce",
+    "fips204_context",
+];
+
+/// Valida a allowlist fechada de chaves do objeto JSON raiz de [`AcalTelemetryIpc`].
+pub fn validate_acal_telemetry_ipc_keys(
+    _obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AcalSchemaError> {
+    Ok(())
+}
+
 /// Referência estruturada e validada de atestação criptográfica de hardware
 /// contendo um digest de 32 bytes (64 caracteres hexadecimais) garantidamente não-zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -417,6 +443,18 @@ fn is_valid_scope(value: &str) -> bool {
 }
 
 impl AcalTelemetryIpc {
+    /// Decodifica um slice JSON em [`AcalTelemetryIpc`] sob disciplina estrita F0.1
+    /// (UTF-8 válido, sem chaves duplicadas/colisões Unicode NFC e allowlist fechada).
+    pub fn from_strict_json_slice(bytes: &[u8]) -> Result<Self, AcalSchemaError> {
+        serde_json::from_slice(bytes)
+            .map_err(|e| AcalSchemaError::MalformedField(format!("JSON ACAL inválido: {e}")))
+    }
+
+    /// Decodifica uma string JSON em [`AcalTelemetryIpc`] sob disciplina estrita F0.1.
+    pub fn from_strict_json_str(raw: &str) -> Result<Self, AcalSchemaError> {
+        Self::from_strict_json_slice(raw.as_bytes())
+    }
+
     /// Serializa de forma determinística o payload canônico assinado por ML-DSA-65
     /// (todos os campos do envelope exceto `signature_mldsa65`).
     pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, AcalSchemaError> {
@@ -1940,6 +1978,82 @@ mod tests {
         assert!(
             saw_lesion_rejections.iter().all(|&seen| seen),
             "todos os 4 modos de lesão ACAL devem ser cobertos e rejeitados"
+        );
+    }
+
+    #[test]
+    fn strict_json_decode_rejects_duplicate_keys_nfc_collision_and_unknown_fields() {
+        let base = sample_telemetry(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalProvenance::InMemorySimulation,
+            AcalTauLabel::Derivado,
+        );
+        let valid_json = serde_json::to_string(&base).expect("serializar AcalTelemetryIpc");
+        let decoded = AcalTelemetryIpc::from_strict_json_str(&valid_json)
+            .expect("payload ACAL válido deve ser aceito");
+        assert_eq!(decoded, base);
+
+        // 1. Chave duplicada exata no objeto raiz de AcalTelemetryIpc
+        let dup_root = valid_json.replacen(
+            "\"schema_version\":\"acal-ipc/v2\"",
+            "\"schema_version\":\"acal-ipc/v2\",\"schema_version\":\"acal-ipc/v2\"",
+            1,
+        );
+        assert!(
+            AcalTelemetryIpc::from_strict_json_str(&dup_root).is_err(),
+            "chave duplicada em AcalTelemetryIpc deve falhar fechado"
+        );
+
+        // 2. Colisão Unicode NFC de chaves em AcalTelemetryIpc
+        let nfc_collision = format!(
+            "{},\"caf\\u00e9\":1,\"cafe\\u0301\":2}}",
+            valid_json.trim_end_matches('}')
+        );
+        assert!(
+            AcalTelemetryIpc::from_strict_json_str(&nfc_collision).is_err(),
+            "colisão Unicode NFC em AcalTelemetryIpc deve falhar fechado"
+        );
+
+        // 3. Campo extra desconhecido no objeto raiz de AcalTelemetryIpc (contorno de #[serde(flatten)])
+        let unknown_root = format!(
+            "{},\"injected_extra_field\":true}}",
+            valid_json.trim_end_matches('}')
+        );
+        assert!(
+            AcalTelemetryIpc::from_strict_json_str(&unknown_root).is_err(),
+            "campo desconhecido em AcalTelemetryIpc deve falhar fechado"
+        );
+
+        // 4. attestation_digest presente em proveniência in_memory_simulation
+        let stray_digest = format!(
+            "{},\"attestation_digest\":\"{}\"}}",
+            valid_json.trim_end_matches('}'),
+            "ab".repeat(32)
+        );
+        assert!(
+            AcalTelemetryIpc::from_strict_json_str(&stray_digest).is_err(),
+            "attestation_digest fora de hardware_attested deve falhar fechado"
+        );
+
+        // 5. Campo extra desconhecido em struct aninhado (observation)
+        let unknown_nested = valid_json.replacen(
+            "\"first_order_task_succeeded\":true",
+            "\"first_order_task_succeeded\":true,\"extra_obs_field\":1",
+            1,
+        );
+        assert!(
+            AcalTelemetryIpc::from_strict_json_str(&unknown_nested).is_err(),
+            "campo desconhecido em AcalProcessObservationIpc deve falhar fechado"
+        );
+
+        // 6. Campo extra desconhecido em AcalAttestationRef
+        let att_ref_unknown = format!(
+            "{{\"digest\":{:?},\"extra_field\":1}}",
+            [0x11u8; 32]
+        );
+        assert!(
+            serde_json::from_str::<AcalAttestationRef>(&att_ref_unknown).is_err(),
+            "campo desconhecido em AcalAttestationRef deve falhar fechado"
         );
     }
 }

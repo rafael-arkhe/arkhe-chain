@@ -4876,3 +4876,66 @@ def test_orchestrator_decide_rejects_lgpd_tombstoned_belief_premise(tmp_path):
         required_verified_beliefs=("fact-estavel",),
     )
     assert decision_after["belief_state_snapshot"].snapshot_digest == snap_after.snapshot_digest
+
+
+def test_bridge_worker_main_rejects_duplicate_op_nfc_collision_and_nan_f01(monkeypatch):
+    import io
+    import sys
+
+    from arkhe_runtime import bridge_worker
+
+    monkeypatch.setattr(bridge_worker, "_apply_cpu_limit", lambda: None)
+
+    def _run_main(raw_stdin: str) -> tuple[int, str, str]:
+        stdin_buf = io.StringIO(raw_stdin)
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        monkeypatch.setattr(sys, "stdin", stdin_buf)
+        monkeypatch.setattr(sys, "stdout", stdout_buf)
+        monkeypatch.setattr(sys, "stderr", stderr_buf)
+        code = bridge_worker.main()
+        return code, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+    # 1. Chave `op` duplicada deve falhar fechado sob disciplina F0.1
+    dup_op_payload = (
+        '{"op":"propose","op":"snapshot_layers","telemetry":'
+        '{"cpu_usage":35.0,"network_latency":25.0,"active_connections":150,"memory_usage":45.0}}'
+    )
+    code, out, err = _run_main(dup_op_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err
+
+    # 2. Colisão de chaves após normalização Unicode NFC deve falhar fechado
+    nfc_collision_payload = (
+        '{"op":"propose","telemetry":{"cpu_usage":35.0,"network_latency":25.0,'
+        '"active_connections":150,"memory_usage":45.0,'
+        '"scenario_metadata":{"caf\\u00e9":1,"cafe\\u0301":2}}}'
+    )
+    code, out, err = _run_main(nfc_collision_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err
+
+    # 3. `NaN` em `telemetry` na entrada deve falhar fechado
+    nan_telemetry_payload = (
+        '{"op":"propose","telemetry":{"cpu_usage":NaN,"network_latency":25.0,'
+        '"active_connections":150,"memory_usage":45.0}}'
+    )
+    code, out, err = _run_main(nan_telemetry_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err
+
+    # 4. Egresso JSON com `NaN` deve falhar fechado via `allow_nan=False`
+    monkeypatch.setattr(
+        bridge_worker,
+        "handle_request",
+        lambda _payload: {"anchor": "NOMINAL_ACTIVE", "saturation": float("nan")},
+    )
+    valid_payload = json.dumps({"op": "propose", "telemetry": NOMINAL})
+    code, out, err = _run_main(valid_payload)
+    assert code == 1
+    assert out == ""
+    assert "bridge_worker error:" in err
+

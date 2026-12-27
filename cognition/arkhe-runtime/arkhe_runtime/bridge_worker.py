@@ -488,6 +488,17 @@ def handle_request(payload: dict) -> dict:
     raise ValueError(f"unsupported bridge operation: {op!r}")
 
 
+def _decode_request_payload(raw: str) -> dict:
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("request must be a JSON object")
+    return payload
+
+
+def _encode_json_response(response: dict) -> str:
+    return json.dumps(response, sort_keys=True)
+
+
 def main() -> int:
     _apply_cpu_limit()
     raw = sys.stdin.read()
@@ -495,14 +506,13 @@ def main() -> int:
         sys.stderr.write("empty request\n")
         return 2
     try:
-        payload = json.loads(raw)
-        if not isinstance(payload, dict):
-            raise ValueError("request must be a JSON object")
+        payload = _decode_request_payload(raw)
         response = handle_request(payload)
+        encoded = _encode_json_response(response)
     except Exception as exc:
         sys.stderr.write(f"bridge_worker error: {exc}\n")
         return 1
-    sys.stdout.write(json.dumps(response, sort_keys=True))
+    sys.stdout.write(encoded)
     sys.stdout.flush()
     return 0
 
