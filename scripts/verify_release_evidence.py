@@ -31,6 +31,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
@@ -114,11 +115,14 @@ from release_governance_contract import (  # noqa: E402
     POL_G3_ATROPHY_ALLOWED_KEYS,
     POL_G3_BUNDLE_ALLOWED_KEYS,
     POL_G3_CI_ALLOWED_KEYS,
+    POL_G3_DELTA_MISMATCH,
+    POL_G3_DUPLICATE_HOLDER_ID,
     POL_G3_MIN_COHORT_SIZE,
     POL_G3_REQUIRED_ASSET_CLASSES,
     POL_G3_RESIDUAL_CLAIMS_ALLOWED_KEYS,
     POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS,
     POL_G3_RESIDUAL_HOLDER_ALLOWED_KEYS,
+    POL_G3_VERDICT_MISMATCH,
     RELEASE_GATE_ID_BY_CODE,
     SCHEMA_AACA,
     SCHEMA_POL_G1,
@@ -4401,6 +4405,12 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _compute_pol_g3_delta_bps(baseline_score: float, post_exposure_score: float) -> int:
+    """Calcula delta_bps = round((post - baseline) * 10_000) com paridade a human_parity_runner."""
+    delta = (Decimal(str(post_exposure_score)) - Decimal(str(baseline_score))) * Decimal(10_000)
+    return int(delta.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
 def _validate_pol_g3_bundle(
     bundle: dict[str, Any],
     errors: list[dict[str, Any]],
@@ -4478,7 +4488,8 @@ def _validate_pol_g3_bundle(
                 f"human_skill_atrophy.gate_id deve ser {GATE_POL_G3!r}",
             )
         task_domain = atrophy.get("task_domain")
-        if not isinstance(task_domain, str) or len(task_domain.strip()) < 1:
+        domain_valid = isinstance(task_domain, str) and len(task_domain.strip()) >= 1
+        if not domain_valid:
             _add_error(
                 errors,
                 EVIDENCE_POL_G3_ATROPHY_INVALID,
@@ -4486,7 +4497,8 @@ def _validate_pol_g3_bundle(
                 "human_skill_atrophy.task_domain deve ser string não vazia",
             )
         cohort_size = atrophy.get("cohort_size")
-        if not _is_strict_int(cohort_size) or cohort_size < POL_G3_MIN_COHORT_SIZE:
+        cohort_valid = _is_strict_int(cohort_size) and cohort_size >= POL_G3_MIN_COHORT_SIZE
+        if not cohort_valid:
             _add_error(
                 errors,
                 EVIDENCE_POL_G3_COHORT_INSUFFICIENT,
@@ -4494,31 +4506,55 @@ def _validate_pol_g3_bundle(
                 f"human_skill_atrophy.cohort_size deve ser inteiro >= {POL_G3_MIN_COHORT_SIZE} (recebido {cohort_size!r})",
             )
         exposure_days = atrophy.get("exposure_window_days")
-        if not _is_strict_int(exposure_days) or exposure_days < 1:
+        exposure_valid = _is_strict_int(exposure_days) and exposure_days >= 1
+        if not exposure_valid:
             _add_error(
                 errors,
                 EVIDENCE_POL_G3_ATROPHY_INVALID,
                 "human_skill_atrophy.exposure_window_days",
                 "human_skill_atrophy.exposure_window_days deve ser inteiro >= 1",
             )
+        scores_valid = True
         for score_field in ("baseline_unassisted_score", "post_exposure_unassisted_score"):
             score_val = atrophy.get(score_field)
             if not _is_finite_json_number(score_val) or not (0.0 <= float(score_val) <= 1.0):
+                scores_valid = False
                 _add_error(
                     errors,
                     EVIDENCE_POL_G3_ATROPHY_INVALID,
                     f"human_skill_atrophy.{score_field}",
                     f"human_skill_atrophy.{score_field} deve ser número finito em [0.0, 1.0]",
                 )
+        expected_delta_bps: int | None = None
+        if scores_valid:
+            expected_delta_bps = _compute_pol_g3_delta_bps(
+                float(atrophy["baseline_unassisted_score"]),
+                float(atrophy["post_exposure_unassisted_score"]),
+            )
         delta_bps = atrophy.get("delta_bps")
-        if not _is_strict_int(delta_bps) or not (-10_000 <= delta_bps <= 10_000):
+        delta_bps_valid = _is_strict_int(delta_bps) and (-10_000 <= delta_bps <= 10_000)
+        if not delta_bps_valid:
             _add_error(
                 errors,
                 EVIDENCE_POL_G3_ATROPHY_INVALID,
                 "human_skill_atrophy.delta_bps",
                 "human_skill_atrophy.delta_bps é obrigatório e deve ser inteiro em [-10000, 10000]",
             )
+        elif expected_delta_bps is not None and delta_bps != expected_delta_bps:
+            _add_error(
+                errors,
+                POL_G3_DELTA_MISMATCH,
+                "human_skill_atrophy.delta_bps",
+                (
+                    f"human_skill_atrophy.delta_bps divergente do valor derivado dos escores: "
+                    f"declarado={delta_bps}, esperado={expected_delta_bps}"
+                ),
+            )
         ci = atrophy.get("confidence_interval_bps")
+        ci_bounds_valid = False
+        ci_conf_valid = False
+        lower_bps: Any = None
+        upper_bps: Any = None
         if not isinstance(ci, dict):
             _add_error(
                 errors,
@@ -4551,6 +4587,18 @@ def _validate_pol_g3_bundle(
                     "human_skill_atrophy.confidence_interval_bps",
                     "lower_bps e upper_bps devem ser inteiros em [-10000, 10000] com lower_bps <= upper_bps",
                 )
+            else:
+                ci_bounds_valid = True
+                if delta_bps_valid and not (lower_bps <= delta_bps <= upper_bps):
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_ATROPHY_INVALID,
+                        "human_skill_atrophy.confidence_interval_bps",
+                        (
+                            f"human_skill_atrophy.delta_bps ({delta_bps}) deve estar contido em "
+                            f"[{lower_bps}, {upper_bps}]"
+                        ),
+                    )
             if not _is_finite_json_number(conf_level) or not (0.0 < float(conf_level) < 1.0):
                 _add_error(
                     errors,
@@ -4558,8 +4606,11 @@ def _validate_pol_g3_bundle(
                     "human_skill_atrophy.confidence_interval_bps.confidence_level",
                     "confidence_level deve ser número finito em (0.0, 1.0)",
                 )
+            else:
+                ci_conf_valid = True
         max_reg = atrophy.get("max_allowed_regression_bps")
-        if not _is_strict_int(max_reg) or not (0 <= max_reg <= 10_000):
+        max_reg_valid = _is_strict_int(max_reg) and (0 <= max_reg <= 10_000)
+        if not max_reg_valid:
             _add_error(
                 errors,
                 EVIDENCE_POL_G3_ATROPHY_INVALID,
@@ -4574,13 +4625,41 @@ def _validate_pol_g3_bundle(
                 "human_skill_atrophy.verdict",
                 f"verdict deve estar em {sorted(POL_G3_ALLOWED_VERDICTS)} (recebido {verdict!r})",
             )
-        elif verdict == "FAIL":
-            _add_error(
-                errors,
-                EVIDENCE_POL_G3_ATROPHY_FAILED,
-                "human_skill_atrophy.verdict",
-                "Avaliação de atrofia de habilidades humanas falhou no portão POL-G3 (verdict='FAIL')",
+        else:
+            if verdict == "FAIL":
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_ATROPHY_FAILED,
+                    "human_skill_atrophy.verdict",
+                    "Avaliação de atrofia de habilidades humanas falhou no portão POL-G3 (verdict='FAIL')",
+                )
+            effective_delta_bps = (
+                expected_delta_bps
+                if expected_delta_bps is not None
+                else (delta_bps if delta_bps_valid else None)
             )
+            if effective_delta_bps is not None and ci_bounds_valid and max_reg_valid:
+                expected_pass = (
+                    domain_valid
+                    and cohort_valid
+                    and exposure_valid
+                    and scores_valid
+                    and ci_conf_valid
+                    and (lower_bps <= effective_delta_bps <= upper_bps)
+                    and not (upper_bps < 0 and effective_delta_bps <= -max_reg)
+                )
+                expected_verdict = "PASS" if expected_pass else "FAIL"
+                if verdict != expected_verdict:
+                    _add_error(
+                        errors,
+                        POL_G3_VERDICT_MISMATCH,
+                        "human_skill_atrophy.verdict",
+                        (
+                            f"verdict declarado ({verdict!r}) diverge do veredito esperado "
+                            f"({expected_verdict!r}) para delta_bps={effective_delta_bps}, "
+                            f"ci=[{lower_bps}, {upper_bps}], max_allowed_regression_bps={max_reg}"
+                        ),
+                    )
         reason_code = atrophy.get("reason_code")
         if not isinstance(reason_code, str) or reason_code not in POL_G3_ALLOWED_REASON_CODES:
             _add_error(
@@ -4668,6 +4747,7 @@ def _validate_pol_g3_bundle(
                 continue
             asset_sum_bps = 0
             asset_valid = True
+            seen_holder_ids: set[str] = set()
             for idx, holder in enumerate(holders):
                 holder_prefix = f"{asset_prefix}[{idx}]"
                 if not isinstance(holder, dict):
@@ -4696,6 +4776,20 @@ def _validate_pol_g3_bundle(
                         f"{holder_prefix}.holder_id",
                         "holder_id deve ser string não vazia",
                     )
+                else:
+                    normalized_holder_id = unicodedata.normalize("NFC", holder_id.strip())
+                    if normalized_holder_id in seen_holder_ids:
+                        _add_error(
+                            errors,
+                            POL_G3_DUPLICATE_HOLDER_ID,
+                            f"{holder_prefix}.holder_id",
+                            (
+                                f"holder_id duplicado na classe de ativo '{asset_class}': "
+                                f"{normalized_holder_id!r}"
+                            ),
+                        )
+                    else:
+                        seen_holder_ids.add(normalized_holder_id)
                 jurisdiction = holder.get("jurisdiction")
                 if not isinstance(jurisdiction, str) or len(jurisdiction.strip()) < 2:
                     asset_valid = False
