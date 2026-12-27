@@ -227,14 +227,6 @@ def test_billing_sdk_helpers():
                     assert "FAIL_CLOSED" in str(exc)
 
         # Guardrail fail-closed: HTTP_PROXY nunca intercepta Authorization: Bearer de billing.
-        opener = _build_egress_opener()
-        proxy_handlers = [
-            handler
-            for handler in opener.handlers
-            if isinstance(handler, urllib.request.ProxyHandler)
-        ]
-        assert proxy_handlers and all(handler.proxies == {} for handler in proxy_handlers)
-
         proxy_hits = []
 
         class ProxyTrapHandler(BaseHTTPRequestHandler):
@@ -271,6 +263,14 @@ def test_billing_sdk_helpers():
             os.environ["http_proxy"] = proxy_url
             os.environ.pop("NO_PROXY", None)
             os.environ.pop("no_proxy", None)
+
+            opener = _build_egress_opener()
+            proxy_handlers = [
+                handler
+                for handler in opener.handlers
+                if isinstance(handler, urllib.request.ProxyHandler)
+            ]
+            assert all(handler.proxies == {} for handler in proxy_handlers)
 
             acc_no_proxy = get_billing_account(base_url, "tok_no_proxy_secret")
             assert acc_no_proxy["status"] == "active"

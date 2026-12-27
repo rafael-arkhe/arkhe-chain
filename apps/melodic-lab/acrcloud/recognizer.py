@@ -108,7 +108,7 @@ def _read_limited_response(resp, max_bytes: int = MAX_ACRCLOUD_RESPONSE_BYTES) -
 
 def _build_egress_opener() -> urllib.request.OpenerDirector:
     """Constrói opener urllib sem redirecionamentos e sem herdar proxy de ambiente."""
-    return urllib.request.build_opener(_NoRedirectHandler())
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 def _send_acrcloud_request(req: urllib.request.Request, timeout: int | float) -> str:

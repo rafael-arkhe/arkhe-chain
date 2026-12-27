@@ -6,6 +6,7 @@ A verdict is not an effect and not a payment. Gate 1 is a record outside this mo
 import ipaddress
 import json
 import math
+import socket
 import subprocess
 import sys
 import urllib.error
@@ -36,6 +37,13 @@ _BLOCKED_METADATA_IPS = frozenset(
         ipaddress.ip_address("fd00:ec2::254"),
     }
 )
+_BLOCKED_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -60,6 +68,30 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+def _normalize_ip(raw_ip):
+    """Normaliza IP (incluindo remoção de zone-id IPv6 e desembrulho de IPv4-mapped)."""
+    candidate = raw_ip.split("%", 1)[0]
+    parsed_ip = ipaddress.ip_address(candidate)
+    if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is not None:
+        return parsed_ip.ipv4_mapped
+    return parsed_ip
+
+
+def _is_blocked_egress_ip(ip, *, allow_loopback=False):
+    """Retorna True em O(1) se o IP pertencer a metadados, link-local, RFC1918, CGNAT ou ULA."""
+    if ip.is_loopback:
+        return not allow_loopback
+    if (
+        ip in _BLOCKED_METADATA_IPS
+        or ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_multicast
+        or ip.is_reserved
+    ):
+        return True
+    return any(ip in network for network in _BLOCKED_PRIVATE_NETWORKS)
+
+
 def _validate_egress_url(url, *, allow_loopback_http=True):
     if not isinstance(url, str) or not url.strip():
         raise ValueError("FAIL_CLOSED: URL de egress ausente ou vazia")
@@ -78,7 +110,7 @@ def _validate_egress_url(url, *, allow_loopback_http=True):
         raise ValueError("FAIL_CLOSED: URL de egress sem hostname válido")
 
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError(f"FAIL_CLOSED: porta inválida na URL de egress: {exc}") from exc
 
@@ -88,27 +120,49 @@ def _validate_egress_url(url, *, allow_loopback_http=True):
 
     ip = None
     try:
-        parsed_ip = ipaddress.ip_address(host)
-        ip = (
-            parsed_ip.ipv4_mapped
-            if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is not None
-            else parsed_ip
-        )
+        ip = _normalize_ip(host)
     except ValueError:
         ip = None
 
-    if ip is not None and (
-        ip in _BLOCKED_METADATA_IPS or ip.is_link_local or ip.is_unspecified or ip.is_multicast
-    ):
-        raise ValueError(f"FAIL_CLOSED: endereço IP bloqueado para egress: {raw_host!r}")
+    if ip is not None:
+        is_loopback = ip.is_loopback
+        if _is_blocked_egress_ip(ip, allow_loopback=allow_loopback_http):
+            raise ValueError(f"FAIL_CLOSED: endereço IP bloqueado para egress: {raw_host!r}")
+        if scheme == "http" and not (allow_loopback_http and is_loopback):
+            raise ValueError(
+                f"FAIL_CLOSED: HTTP em texto claro fora de loopback é proibido: {raw_host!r}"
+            )
+        return url
 
-    is_loopback = (
-        host == "localhost" or host.endswith(".localhost") or (ip is not None and ip.is_loopback)
-    )
+    is_loopback = host == "localhost" or host.endswith(".localhost")
     if scheme == "http" and not (allow_loopback_http and is_loopback):
         raise ValueError(
             f"FAIL_CLOSED: HTTP em texto claro fora de loopback é proibido: {raw_host!r}"
         )
+
+    effective_port = port or (443 if scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(host, effective_port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(
+            f"FAIL_CLOSED: falha ao resolver DNS de egress para {raw_host!r}: {exc}"
+        ) from exc
+
+    if not addr_infos:
+        raise ValueError(f"FAIL_CLOSED: DNS não retornou endereços para egress: {raw_host!r}")
+
+    allow_resolved_loopback = allow_loopback_http and is_loopback
+    for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
+        try:
+            resolved_ip = _normalize_ip(sockaddr[0])
+        except ValueError as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: endereço IP inválido retornado pelo DNS para {raw_host!r}"
+            ) from exc
+        if _is_blocked_egress_ip(resolved_ip, allow_loopback=allow_resolved_loopback):
+            raise ValueError(
+                f"FAIL_CLOSED: endereço IP resolvido bloqueado para egress: {raw_host!r} -> {resolved_ip}"
+            )
     return url
 
 
@@ -123,7 +177,7 @@ def _read_bounded_bytes(stream, *, max_bytes=_DEFAULT_MAX_RESPONSE_BYTES):
 
 def _build_egress_opener():
     """Constrói opener urllib para egresso HTTP seguro (sem redirects nem proxy implícito)."""
-    return urllib.request.build_opener(_NoRedirectHandler)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
 
 
 def _safe_urlopen_json(

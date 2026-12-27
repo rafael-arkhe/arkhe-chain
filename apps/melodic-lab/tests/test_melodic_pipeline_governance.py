@@ -429,14 +429,6 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
         assert oversize_resp["status"]["code"] != 0
 
         # 3b. Ignora HTTP_PROXY/HTTPS_PROXY em recognizer.py (não vaza Authorization: Bearer)
-        opener = rec_mod._build_egress_opener()
-        proxy_handlers = [
-            handler
-            for handler in opener.handlers
-            if isinstance(handler, rec_mod.urllib.request.ProxyHandler)
-        ]
-        assert proxy_handlers and all(handler.proxies == {} for handler in proxy_handlers)
-
         proxy_hits: list[tuple[str, str]] = []
 
         class _ProxyTrapHandler(BaseHTTPRequestHandler):
@@ -472,6 +464,14 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
             monkeypatch.setenv("https_proxy", proxy_url)
             monkeypatch.delenv("NO_PROXY", raising=False)
             monkeypatch.delenv("no_proxy", raising=False)
+
+            opener = rec_mod._build_egress_opener()
+            proxy_handlers = [
+                handler
+                for handler in opener.handlers
+                if isinstance(handler, rec_mod.urllib.request.ProxyHandler)
+            ]
+            assert all(handler.proxies == {} for handler in proxy_handlers)
 
             _RedirectAndOversizeHandler.mode = "ok"
             no_proxy_resp = json.loads(
