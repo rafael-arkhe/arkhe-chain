@@ -1561,3 +1561,255 @@ async fn ollama_and_vllm_non_streaming_answer_propagate_w3c_traceparent() {
 
     tracer_provider.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn vllm_stream_and_http_reject_length_truncation_oversized_prompt_and_duplicate_json_keys() {
+    use axum::response::IntoResponse;
+
+    let chunks = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "Canberra is the capital of Australia.".into(),
+    }];
+    let grounded = json!({
+        "answer": "Canberra is the capital of Australia.",
+        "claims": [{
+            "text": "Canberra is the capital of Australia",
+            "evidence_id": "e1"
+        }]
+    })
+    .to_string();
+
+    // Modes:
+    // 0 -> SSE com finish_reason="length"
+    // 1 -> HTTP JSON (não-SSE) com finish_reason="length"
+    // 2 -> SSE com chave JSON duplicada (key shadowing em finish_reason)
+    // 3 -> HTTP JSON (não-SSE) com chave JSON duplicada (F0.1)
+    // 4 -> SSE com colisão NFC de chaves JSON (F0.1)
+    let mode = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = (Arc::clone(&mode), Arc::clone(&calls), grounded.clone());
+
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                move |State((mode, calls, content)): State<(
+                    Arc<AtomicUsize>,
+                    Arc<AtomicUsize>,
+                    String,
+                )>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let escaped = serde_json::to_string(&content).unwrap();
+                    match mode.load(Ordering::SeqCst) {
+                        0 => {
+                            let sse = format!(
+                                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{escaped}}},\"finish_reason\":\"length\"}}]}}\n\ndata: [DONE]\n\n"
+                            );
+                            ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                        }
+                        1 => {
+                            let body = format!(
+                                "{{\"model\":\"qwen2.5-7b-instruct\",\"choices\":[{{\"index\":0,\"finish_reason\":\"length\",\"message\":{{\"role\":\"assistant\",\"content\":{escaped}}}}}]}}"
+                            );
+                            ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+                        }
+                        2 => {
+                            let sse = format!(
+                                "data: {{\"choices\":[{{\"index\":0,\"finish_reason\":\"length\",\"finish_reason\":\"stop\",\"delta\":{{\"content\":{escaped}}}}}]}}\n\ndata: [DONE]\n\n"
+                            );
+                            ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                        }
+                        3 => {
+                            let body = format!(
+                                "{{\"model\":\"qwen2.5-7b-instruct\",\"choices\":[{{\"index\":0,\"finish_reason\":\"content_filter\",\"finish_reason\":\"stop\",\"message\":{{\"role\":\"assistant\",\"content\":{escaped}}}}}]}}"
+                            );
+                            ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+                        }
+                        _ => {
+                            let sse = format!(
+                                "data: {{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2,\"choices\":[{{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{{\"content\":{escaped}}}}}]}}\n\ndata: [DONE]\n\n"
+                            );
+                            ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                        }
+                    }
+                },
+            ),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = RemoteProviderConfig::new(
+        RemoteProviderKind::OpenAi,
+        SecretKey::new("vllm-stage3-token").unwrap(),
+        "qwen2.5-7b-instruct",
+        "qwen2.5-7b-instruct-awq",
+    )
+    .unwrap()
+    .with_base_url(format!("http://{addr}/v1"))
+    .unwrap()
+    .with_default_max_output_tokens(256)
+    .unwrap()
+    .with_max_context_tokens(512)
+    .unwrap();
+    let provider = VllmOpenAiCompatibleProvider::new(cfg).unwrap();
+
+    // 1. Prompt excedendo orçamento KV (estimated_input_tokens + max_tokens > max_context_tokens)
+    //    deve falhar ANTES de enviar requisição HTTP ao vLLM.
+    let long_chunk = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "word ".repeat(400),
+    }];
+    let (tx_budget, _rx_budget) = tokio::sync::mpsc::channel(8);
+    let budget_err = provider
+        .stream_answer("summarize", &long_chunk, tx_budget)
+        .await
+        .expect_err("prompt excedendo orçamento KV deve ser rejeitado antes do HTTP");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "nenhuma chamada HTTP ao vLLM pode ocorrer quando o orçamento KV é violado (err={budget_err})"
+    );
+
+    // 2. Prompt > 32 KiB deve falhar ANTES de enviar requisição HTTP ao vLLM.
+    let huge_chunk = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "x".repeat(33 * 1024),
+    }];
+    let (tx_huge, _rx_huge) = tokio::sync::mpsc::channel(8);
+    let huge_err = provider
+        .stream_answer("summarize", &huge_chunk, tx_huge)
+        .await
+        .expect_err("prompt > 32 KiB deve ser rejeitado antes do HTTP");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "nenhuma chamada HTTP ao vLLM pode ocorrer para prompt > 32 KiB (err={huge_err})"
+    );
+
+    // 3. Modos 0..=4: truncamento finish_reason="length" e chaves duplicadas/NFC (SSE e HTTP).
+    for (m, label) in [
+        (0, "SSE finish_reason=length"),
+        (1, "HTTP finish_reason=length"),
+        (2, "SSE chave JSON duplicada"),
+        (3, "HTTP chave JSON duplicada"),
+        (4, "SSE colisão NFC de chaves JSON"),
+    ] {
+        mode.store(m, Ordering::SeqCst);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let res = provider
+            .stream_answer("capital of Australia", &chunks, tx)
+            .await;
+        assert!(
+            res.is_err(),
+            "VllmOpenAiCompatibleProvider::stream_answer deve rejeitar {label}, mas aceitou: {res:?}"
+        );
+    }
+
+    // 4. Modo 1 em answer() (non-streaming via OpenAiCompatibleAdapter) também deve rejeitar finish_reason="length".
+    mode.store(1, Ordering::SeqCst);
+    let answer_res = provider.answer("capital of Australia", &chunks).await;
+    assert!(
+        answer_res.is_err(),
+        "VllmOpenAiCompatibleProvider::answer deve rejeitar finish_reason=length, mas aceitou: {answer_res:?}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ollama_stream_ndjson_rejects_duplicate_json_keys_f01() {
+    use arkhe_ask::providers::local_serving::OllamaLlmProvider;
+    use arkhe_ollama::Config as OllamaConfig;
+    use axum::response::IntoResponse;
+
+    let chunks = vec![StoredChunk {
+        tenant_id: "demo-tenant".into(),
+        id: "e1".into(),
+        text: "Canberra is the capital of Australia.".into(),
+    }];
+    let grounded = json!({
+        "answer": "Canberra is the capital of Australia.",
+        "claims": [{
+            "text": "Canberra is the capital of Australia",
+            "evidence_id": "e1"
+        }]
+    })
+    .to_string();
+
+    let digest = "dd".repeat(32);
+    let digest_tags = digest.clone();
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_chat = Arc::clone(&mode);
+
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(move || {
+                let digest = digest_tags.clone();
+                async move {
+                    Json(json!({
+                        "models": [{ "name": "llama3.2:3b", "digest": digest }]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(move || {
+                let mode = Arc::clone(&mode_chat);
+                let escaped = serde_json::to_string(&grounded).unwrap();
+                async move {
+                    let ndjson = match mode.load(Ordering::SeqCst) {
+                        0 => format!(
+                            "{{\"model\":\"llama3.2:3b\",\"done\":true,\"done_reason\":\"length\",\"done_reason\":\"stop\",\"message\":{{\"role\":\"assistant\",\"content\":{escaped}}}}}\n"
+                        ),
+                        _ => format!(
+                            "{{\"model\":\"llama3.2:3b\",\"done\":true,\"done_reason\":\"stop\",\"caf\u{00e9}\":1,\"cafe\u{0301}\":2,\"message\":{{\"role\":\"assistant\",\"content\":{escaped}}}}}\n"
+                        ),
+                    };
+                    ([(header::CONTENT_TYPE, "application/x-ndjson")], ndjson).into_response()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let provider = OllamaLlmProvider::new(OllamaConfig {
+        base_url: format!("http://{addr}"),
+        model: "llama3.2:3b".into(),
+        model_digest: digest,
+        timeout_seconds: 5,
+        context_tokens: 4096,
+        max_output_tokens: 512,
+    })
+    .unwrap();
+
+    for (m, label) in [
+        (0, "NDJSON chave JSON duplicada done_reason"),
+        (1, "NDJSON colisão NFC de chaves JSON"),
+    ] {
+        mode.store(m, Ordering::SeqCst);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let res = provider
+            .stream_answer("capital of Australia", &chunks, tx)
+            .await;
+        assert!(
+            res.is_err(),
+            "OllamaLlmProvider::stream_answer deve rejeitar {label} (F0.1), mas aceitou: {res:?}"
+        );
+    }
+
+    server.abort();
+}

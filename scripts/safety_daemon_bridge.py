@@ -30,13 +30,21 @@ DEFAULT_STDERR_READ_TIMEOUT_SECS: float = 0.5
 DEFAULT_SHUTDOWN_TIMEOUT_SECS: float = 5.0
 DEFAULT_KILL_TIMEOUT_SECS: float = 2.0
 
+# Aliases retrocompatíveis com o contrato IPC anterior de `scripts/sim_mujoco_hil.py`.
+DEFAULT_IPC_STEP_TIMEOUT_S: float = DEFAULT_STEP_TIMEOUT_SECS
+MAX_IPC_LINE_BYTES: int = DEFAULT_MAX_RESPONSE_BYTES
+MAX_IPC_STDERR_BYTES: int = DEFAULT_MAX_STDERR_BYTES
+
 __all__ = [
+    "DEFAULT_IPC_STEP_TIMEOUT_S",
     "DEFAULT_KILL_TIMEOUT_SECS",
     "DEFAULT_MAX_RESPONSE_BYTES",
     "DEFAULT_MAX_STDERR_BYTES",
     "DEFAULT_SHUTDOWN_TIMEOUT_SECS",
     "DEFAULT_STDERR_READ_TIMEOUT_SECS",
     "DEFAULT_STEP_TIMEOUT_SECS",
+    "MAX_IPC_LINE_BYTES",
+    "MAX_IPC_STDERR_BYTES",
     "REPO_ROOT",
     "SafetyDaemonBridge",
     "SafetyLimitsConfig",
@@ -169,7 +177,7 @@ def resolve_safety_daemon_binary(
         candidates.append(Path(env_bin))
 
     for root in (target_root, default_target_root):
-        for profile in ("debug", "release"):
+        for profile in ("release", "debug"):
             candidate = root / profile / "arkhe-safety-daemon"
             if candidate not in candidates:
                 candidates.append(candidate)
@@ -224,13 +232,16 @@ class SafetyDaemonBridge:
         limits: SafetyLimitsConfig | None = None,
         *,
         step_timeout_secs: float = DEFAULT_STEP_TIMEOUT_SECS,
+        step_timeout_s: float | None = None,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES,
         stderr_read_timeout_secs: float = DEFAULT_STDERR_READ_TIMEOUT_SECS,
     ) -> None:
         self._daemon_bin = Path(daemon_bin)
         self._limits = limits or SafetyLimitsConfig()
-        self._step_timeout_secs = _validate_positive_float("step_timeout_secs", step_timeout_secs)
+        effective_timeout = step_timeout_s if step_timeout_s is not None else step_timeout_secs
+        timeout_name = "step_timeout_s" if step_timeout_s is not None else "step_timeout_secs"
+        self._step_timeout_secs = _validate_positive_float(timeout_name, effective_timeout)
         self._max_response_bytes = _validate_positive_int("max_response_bytes", max_response_bytes)
         self._max_stderr_bytes = _validate_positive_int("max_stderr_bytes", max_stderr_bytes)
         self._stderr_read_timeout_secs = _validate_positive_float(
@@ -258,6 +269,17 @@ class SafetyDaemonBridge:
         )
         return self
 
+    def _kill_proc(self) -> None:
+        """Encerra imediatamente o subprocesso do daemon (fail-closed)."""
+        if self._proc is None:
+            return
+        if self._proc.poll() is None:
+            self._proc.kill()
+            try:
+                self._proc.wait(timeout=DEFAULT_KILL_TIMEOUT_SECS)
+            except subprocess.TimeoutExpired:
+                pass
+
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._proc is None:
             return
@@ -266,8 +288,7 @@ class SafetyDaemonBridge:
                 self._proc.stdin.close()
             self._proc.wait(timeout=DEFAULT_SHUTDOWN_TIMEOUT_SECS)
         except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait(timeout=DEFAULT_KILL_TIMEOUT_SECS)
+            self._kill_proc()
         finally:
             for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
                 if stream is not None and not stream.closed:
@@ -316,6 +337,7 @@ class SafetyDaemonBridge:
         nl = self._stdout_buf.find(b"\n")
         if nl != -1:
             if nl + 1 > self._max_response_bytes:
+                self._kill_proc()
                 raise RuntimeError(
                     f"Resposta do arkhe-safety-daemon sim-bridge excedeu o limite de "
                     f"{self._max_response_bytes} bytes."
@@ -325,6 +347,7 @@ class SafetyDaemonBridge:
             return line
 
         if len(self._stdout_buf) >= self._max_response_bytes:
+            self._kill_proc()
             raise RuntimeError(
                 f"Resposta do arkhe-safety-daemon sim-bridge excedeu o limite de "
                 f"{self._max_response_bytes} bytes sem delimitador de linha."
@@ -336,6 +359,7 @@ class SafetyDaemonBridge:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
+                self._kill_proc()
                 raise TimeoutError(
                     f"Timeout ({self._step_timeout_secs:.3f}s) aguardando resposta do "
                     f"arkhe-safety-daemon sim-bridge."
@@ -345,6 +369,7 @@ class SafetyDaemonBridge:
             except InterruptedError:
                 continue
             if not ready:
+                self._kill_proc()
                 raise TimeoutError(
                     f"Timeout ({self._step_timeout_secs:.3f}s) aguardando resposta do "
                     f"arkhe-safety-daemon sim-bridge."
@@ -366,6 +391,7 @@ class SafetyDaemonBridge:
             nl = self._stdout_buf.find(b"\n")
             if nl != -1:
                 if nl + 1 > self._max_response_bytes:
+                    self._kill_proc()
                     raise RuntimeError(
                         f"Resposta do arkhe-safety-daemon sim-bridge excedeu o limite de "
                         f"{self._max_response_bytes} bytes."
@@ -375,6 +401,7 @@ class SafetyDaemonBridge:
                 return line
 
             if len(self._stdout_buf) >= self._max_response_bytes:
+                self._kill_proc()
                 raise RuntimeError(
                     f"Resposta do arkhe-safety-daemon sim-bridge excedeu o limite de "
                     f"{self._max_response_bytes} bytes sem delimitador de linha."

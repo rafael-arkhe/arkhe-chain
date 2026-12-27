@@ -34,11 +34,25 @@ const MAX_UPSTREAM_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 const CONNECT_TIMEOUT_SECS: u64 = 5;
 const REQUEST_TIMEOUT_SECS: u64 = 15;
 
-fn build_hardened_client() -> Result<Client, String> {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::none())
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+        host_lower == "localhost"
+            || host_lower.ends_with(".localhost")
+            || host_lower
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(arkhe_core::egress::is_loopback_ip)
+    })
+}
+
+fn build_upstream_client(
+    timeout: Duration,
+    connect_timeout: Duration,
+    allow_loopback: bool,
+) -> Result<Client, String> {
+    arkhe_core::egress::hardened_http_client_builder(timeout, connect_timeout, allow_loopback)
         .user_agent("arkhe-solana-swap-gateway/0.1")
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))
@@ -59,7 +73,7 @@ pub fn apply_upstream_trace_headers(req: reqwest::RequestBuilder) -> reqwest::Re
     )
 }
 
-async fn read_bounded_bytes(resp: reqwest::Response) -> Result<Vec<u8>, String> {
+async fn read_bounded_bytes(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
         if len > MAX_UPSTREAM_BODY_BYTES as u64 {
             return Err(format!(
@@ -67,17 +81,24 @@ async fn read_bounded_bytes(resp: reqwest::Response) -> Result<Vec<u8>, String> 
             ));
         }
     }
-    let bytes = resp
-        .bytes()
+    let initial_capacity = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(MAX_UPSTREAM_BODY_BYTES));
+    let mut buf = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("failed reading upstream response body: {e}"))?;
-    if bytes.len() > MAX_UPSTREAM_BODY_BYTES {
-        return Err(format!(
-            "upstream response body ({} bytes) exceeds {MAX_UPSTREAM_BODY_BYTES} byte limit",
-            bytes.len()
-        ));
+        .map_err(|e| format!("failed reading upstream response body: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_UPSTREAM_BODY_BYTES {
+            return Err(format!(
+                "upstream response body exceeds {MAX_UPSTREAM_BODY_BYTES} byte limit during chunked read"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(buf)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,12 +130,8 @@ pub struct ZeroXSwapClient {
 impl ZeroXSwapClient {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Result<Self, String> {
         let base_url = base_url.into().trim().trim_end_matches('/').to_string();
-        let parsed = reqwest::Url::parse(&base_url)
+        let parsed = arkhe_core::egress::validate_rpc_or_http_endpoint(&base_url, true)
             .map_err(|e| format!("invalid 0x base URL '{base_url}': {e}"))?;
-        let scheme = parsed.scheme();
-        if scheme != "https" && scheme != "http" {
-            return Err(format!("unsupported 0x URL scheme '{scheme}'"));
-        }
         let host = parsed
             .host_str()
             .ok_or_else(|| "0x base URL missing host".to_string())?
@@ -132,8 +149,13 @@ impl ZeroXSwapClient {
         if api_key.is_empty() {
             return Err("0x API key must be non-empty".to_string());
         }
+        let allow_loopback = is_loopback_url(&parsed);
         Ok(Self {
-            client: build_hardened_client()?,
+            client: build_upstream_client(
+                Duration::from_secs(REQUEST_TIMEOUT_SECS),
+                Duration::from_secs(CONNECT_TIMEOUT_SECS),
+                allow_loopback,
+            )?,
             base_url,
             authority,
             api_key,
@@ -251,17 +273,15 @@ impl SolanaRpcReadOnlyClient {
         alt_observer: Option<AltObserverSigner>,
     ) -> Result<Self, String> {
         let mut cleaned = Vec::new();
+        let mut allow_loopback = false;
         for u in rpc_urls {
             let trimmed = u.trim().to_string();
             if trimmed.is_empty() {
                 continue;
             }
-            let parsed = reqwest::Url::parse(&trimmed)
+            let parsed = arkhe_core::egress::validate_rpc_or_http_endpoint(&trimmed, true)
                 .map_err(|e| format!("invalid Solana RPC URL '{trimmed}': {e}"))?;
-            let scheme = parsed.scheme();
-            if scheme != "https" && scheme != "http" {
-                return Err(format!("unsupported Solana RPC URL scheme '{scheme}'"));
-            }
+            allow_loopback |= is_loopback_url(&parsed);
             cleaned.push(trimmed);
         }
         if cleaned.is_empty() {
@@ -274,7 +294,11 @@ impl SolanaRpcReadOnlyClient {
             ));
         }
         Ok(Self {
-            client: build_hardened_client()?,
+            client: build_upstream_client(
+                Duration::from_secs(REQUEST_TIMEOUT_SECS),
+                Duration::from_secs(CONNECT_TIMEOUT_SECS),
+                allow_loopback,
+            )?,
             rpc_urls: cleaned,
             min_alt_quorum,
             network: network.into(),
@@ -297,12 +321,7 @@ impl SolanaRpcReadOnlyClient {
 
     #[cfg(test)]
     pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self, String> {
-        self.client = Client::builder()
-            .connect_timeout(timeout)
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("arkhe-solana-swap-gateway/0.1")
-            .build()
+        self.client = build_upstream_client(timeout, timeout, true)
             .map_err(|e| format!("failed to build HTTP client with custom timeout: {e}"))?;
         Ok(self)
     }
@@ -765,4 +784,89 @@ fn decode_compact_u16_prefix(bytes: &[u8]) -> Result<(u16, usize), String> {
         u16::from(b0 & 0x7f) | (u16::from(b1 & 0x7f) << 7) | (u16::from(b2) << 14),
         3,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn zerox_and_solana_clients_reject_plaintext_imds_and_chunked_overflow() {
+        use axum::{body::Body, http::StatusCode, response::IntoResponse, routing::post, Router};
+
+        for forbidden in [
+            "http://api.0x.org",
+            "http://api.mainnet-beta.solana.com",
+            "https://169.254.169.254",
+            "http://169.254.169.254/latest/meta-data",
+            "https://metadata.google.internal",
+            "https://10.0.0.1",
+            "https://192.168.1.1",
+            "https://[::ffff:169.254.169.254]",
+            "https://user:pass@api.0x.org",
+        ] {
+            assert!(
+                ZeroXSwapClient::new(forbidden, "test-key").is_err(),
+                "ZeroXSwapClient deve rejeitar URL proibida: {forbidden}"
+            );
+            assert!(
+                SolanaRpcReadOnlyClient::new(forbidden, "mainnet-beta", None, None).is_err(),
+                "SolanaRpcReadOnlyClient deve rejeitar URL proibida: {forbidden}"
+            );
+        }
+
+        // Servidor local que emite resposta chunked (sem Content-Length) acima de MAX_UPSTREAM_BODY_BYTES.
+        fn chunked_overflow_response() -> impl IntoResponse {
+            let chunk_count = (MAX_UPSTREAM_BODY_BYTES / (64 * 1024)) + 4;
+            let chunks: Vec<Result<Vec<u8>, std::io::Error>> = (0..chunk_count)
+                .map(|_| Ok(vec![b'a'; 64 * 1024]))
+                .collect();
+            (
+                StatusCode::OK,
+                Body::from_stream(tokio_stream::iter(chunks)),
+            )
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route(
+                "/solana/swap-instructions",
+                post(|| async { chunked_overflow_response() }),
+            )
+            .route("/", post(|| async { chunked_overflow_response() }));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let zerox = ZeroXSwapClient::new(format!("http://{addr}"), "test-key")
+            .expect("loopback 0x fixture deve inicializar");
+        let zerox_err = zerox
+            .fetch_swap_instructions(&ZeroXQuoteRequest {
+                token_in: "So11111111111111111111111111111111111111112".into(),
+                token_out: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".into(),
+                amount_in: 1_000_000,
+                taker: "11111111111111111111111111111111".into(),
+                slippage_bps: Some(50),
+            })
+            .await
+            .expect_err("resposta chunked > MAX_UPSTREAM_BODY_BYTES deve falhar fechado em 0x");
+        assert!(
+            zerox_err.contains("exceeds"),
+            "erro inesperado para overflow chunked 0x: {zerox_err}"
+        );
+
+        let rpc =
+            SolanaRpcReadOnlyClient::new(format!("http://{addr}"), "mainnet-beta", None, None)
+                .expect("loopback Solana RPC fixture deve inicializar");
+        let rpc_err = rpc.get_genesis_hash().await.expect_err(
+            "resposta chunked > MAX_UPSTREAM_BODY_BYTES deve falhar fechado em Solana RPC",
+        );
+        assert!(
+            rpc_err.contains("exceeds"),
+            "erro inesperado para overflow chunked Solana RPC: {rpc_err}"
+        );
+
+        handle.abort();
+    }
 }

@@ -24,12 +24,15 @@ except ModuleNotFoundError:
 
 try:
     from scripts.safety_daemon_bridge import (
+        DEFAULT_IPC_STEP_TIMEOUT_S,
         DEFAULT_KILL_TIMEOUT_SECS,
         DEFAULT_MAX_RESPONSE_BYTES,
         DEFAULT_MAX_STDERR_BYTES,
         DEFAULT_SHUTDOWN_TIMEOUT_SECS,
         DEFAULT_STDERR_READ_TIMEOUT_SECS,
         DEFAULT_STEP_TIMEOUT_SECS,
+        MAX_IPC_LINE_BYTES,
+        MAX_IPC_STDERR_BYTES,
         REPO_ROOT,
         SafetyDaemonBridge,
         SafetyLimitsConfig,
@@ -41,12 +44,15 @@ except ModuleNotFoundError:
     if _SCRIPTS_DIR not in sys.path:
         sys.path.insert(0, _SCRIPTS_DIR)
     from safety_daemon_bridge import (  # type: ignore[no-redef]
+        DEFAULT_IPC_STEP_TIMEOUT_S,
         DEFAULT_KILL_TIMEOUT_SECS,
         DEFAULT_MAX_RESPONSE_BYTES,
         DEFAULT_MAX_STDERR_BYTES,
         DEFAULT_SHUTDOWN_TIMEOUT_SECS,
         DEFAULT_STDERR_READ_TIMEOUT_SECS,
         DEFAULT_STEP_TIMEOUT_SECS,
+        MAX_IPC_LINE_BYTES,
+        MAX_IPC_STDERR_BYTES,
         REPO_ROOT,
         SafetyDaemonBridge,
         SafetyLimitsConfig,
@@ -58,6 +64,7 @@ DEFAULT_MJCF_PATH = REPO_ROOT / "docs" / "humanoid" / "models" / "humanoid_33dof
 
 __all__ = [
     "CANONICAL_JOINT_IDS",
+    "DEFAULT_IPC_STEP_TIMEOUT_S",
     "DEFAULT_KILL_TIMEOUT_SECS",
     "DEFAULT_MAX_RESPONSE_BYTES",
     "DEFAULT_MAX_STDERR_BYTES",
@@ -67,6 +74,8 @@ __all__ = [
     "DEFAULT_STEP_TIMEOUT_SECS",
     "DOF_COUNT",
     "HilScenarioReport",
+    "MAX_IPC_LINE_BYTES",
+    "MAX_IPC_STDERR_BYTES",
     "MujocoHilRunner",
     "PerturbationConfig",
     "REPO_ROOT",
@@ -254,9 +263,9 @@ class MujocoHilRunner:
         record_ticks: bool = True,
     ) -> HilScenarioReport:
         """Executa `num_ticks` passos de 1 kHz em malha fechada com o safety daemon."""
-        mj = _require_mujoco()
         if num_ticks <= 0:
             raise ValueError("num_ticks deve ser > 0")
+        mj = _require_mujoco()
         pert = perturbation or PerturbationConfig()
         model, data, joint_addresses = self._load_and_validate_model(pert)
 

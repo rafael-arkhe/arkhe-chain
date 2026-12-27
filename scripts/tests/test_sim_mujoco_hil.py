@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,9 @@ class TestSafetyDaemonBridgeStdlib(unittest.TestCase):
         self.assertEqual(
             sim_hil.DEFAULT_STDERR_READ_TIMEOUT_SECS, bridge_mod.DEFAULT_STDERR_READ_TIMEOUT_SECS
         )
+        self.assertEqual(sim_hil.MAX_IPC_LINE_BYTES, bridge_mod.DEFAULT_MAX_RESPONSE_BYTES)
+        self.assertEqual(sim_hil.MAX_IPC_STDERR_BYTES, bridge_mod.DEFAULT_MAX_STDERR_BYTES)
+        self.assertEqual(sim_hil.DEFAULT_IPC_STEP_TIMEOUT_S, bridge_mod.DEFAULT_STEP_TIMEOUT_SECS)
         if mujoco is None:
             with self.assertRaises(RuntimeError):
                 sim_hil._require_mujoco()
@@ -96,13 +100,16 @@ class TestSafetyDaemonBridgeStdlib(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             abs_target = root / "custom-cargo-target"
-            abs_bin = _write_executable_python_stub(
+            abs_release_bin = _write_executable_python_stub(
+                abs_target / "release" / "arkhe-safety-daemon", "pass"
+            )
+            abs_debug_bin = _write_executable_python_stub(
                 abs_target / "debug" / "arkhe-safety-daemon", "pass"
             )
             default_dir = root / "target" / "debug"
             _write_executable_python_stub(default_dir / "arkhe-safety-daemon", "pass")
 
-            # 1. CARGO_TARGET_DIR absoluto tem precedência sobre target/ padrão sem chamar cargo build.
+            # 1. CARGO_TARGET_DIR absoluto tem precedência sobre target/ padrão (release > debug).
             with (
                 mock.patch.dict(
                     os.environ,
@@ -112,7 +119,13 @@ class TestSafetyDaemonBridgeStdlib(unittest.TestCase):
                 mock.patch.object(bridge_mod.subprocess, "run") as mock_run,
             ):
                 resolved = bridge_mod.resolve_safety_daemon_binary(repo_root=root)
-                self.assertEqual(resolved, abs_bin)
+                self.assertEqual(resolved, abs_release_bin)
+                mock_run.assert_not_called()
+
+                # Binário não executável em release deve ser ignorado em favor de debug executável.
+                abs_release_bin.chmod(0o644)
+                resolved_debug = bridge_mod.resolve_safety_daemon_binary(repo_root=root)
+                self.assertEqual(resolved_debug, abs_debug_bin)
                 mock_run.assert_not_called()
 
             # 2. CARGO_TARGET_DIR relativo é resolvido a partir de repo_root.
@@ -224,19 +237,28 @@ for _ in sys.stdin:
             ) as bridge:
                 with self.assertRaisesRegex(RuntimeError, "128 bytes"):
                     bridge.step({"tick": 0})
+                self.assertIsNotNone(bridge._proc)
+                assert bridge._proc is not None
+                self.assertIsNotNone(bridge._proc.poll())
 
     def test_bridge_enforces_step_timeout_fail_closed(self) -> None:
         stub_code = """
 import sys, time
 
 for _ in sys.stdin:
-    time.sleep(0.6)
+    time.sleep(10.0)
 """
         with tempfile.TemporaryDirectory() as tmpdir:
             stub_bin = _write_executable_python_stub(Path(tmpdir) / "slow-daemon", stub_code)
             with bridge_mod.SafetyDaemonBridge(stub_bin, step_timeout_secs=0.15) as bridge:
+                started = time.monotonic()
                 with self.assertRaises(TimeoutError):
                     bridge.step({"tick": 0})
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 2.0)
+                self.assertIsNotNone(bridge._proc)
+                assert bridge._proc is not None
+                self.assertIsNotNone(bridge._proc.poll())
 
     def test_bridge_bounds_stderr_on_unexpected_exit(self) -> None:
         stub_code = """
@@ -266,6 +288,8 @@ sys.exit(1)
             bridge_mod.SafetyDaemonBridge(dummy, step_timeout_secs=0.0)
         with self.assertRaises(ValueError):
             bridge_mod.SafetyDaemonBridge(dummy, step_timeout_secs=float("nan"))
+        with self.assertRaises(ValueError):
+            bridge_mod.SafetyDaemonBridge(dummy, step_timeout_s=0.0)
         with self.assertRaises(ValueError):
             bridge_mod.SafetyDaemonBridge(dummy, max_response_bytes=0)
         with self.assertRaises(ValueError):

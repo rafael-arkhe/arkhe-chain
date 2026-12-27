@@ -211,3 +211,96 @@ async fn added_server_tool_cannot_expand_integration_allowlist_even_with_a_pin()
     assert_eq!(s.calls.load(Ordering::SeqCst), 1);
     task.abort();
 }
+
+#[tokio::test]
+async fn authenticated_mcp_rejects_imds_private_ip_and_env_proxy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for forbidden in [
+        "https://169.254.169.254/mcp",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://metadata.google.internal/mcp",
+        "https://10.0.0.1/mcp",
+        "https://192.168.1.1/mcp",
+        "https://[::ffff:169.254.169.254]/mcp",
+        "http://example.com/mcp",
+    ] {
+        assert!(
+            matches!(
+                AuthenticatedMcp::connect(forbidden, "ephemeral-test-key", pins()).await,
+                Err(HackenProofError::Permanent(_))
+            ),
+            "AuthenticatedMcp::connect deve rejeitar destino proibido: {forbidden}"
+        );
+    }
+
+    struct ProxyEnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+    impl ProxyEnvGuard {
+        fn set(proxy_url: &str) -> Self {
+            let keys = [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ];
+            let saved = keys
+                .iter()
+                .map(|&k| (k, std::env::var(k).ok()))
+                .collect::<Vec<_>>();
+            for &k in &keys {
+                std::env::set_var(k, proxy_url);
+            }
+            Self { saved }
+        }
+    }
+    impl Drop for ProxyEnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_bg = Arc::clone(&proxy_hits);
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = proxy_listener.accept().await {
+            proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    let _proxy_guard = ProxyEnvGuard::set(&format!("http://{proxy_addr}"));
+
+    let (url, _s, task) = start().await;
+    let client = AuthenticatedMcp::connect(&url, "ephemeral-test-key", pins())
+        .await
+        .expect(
+            "AuthenticatedMcp deve conectar direto ao loopback ignorando HTTP_PROXY/HTTPS_PROXY",
+        );
+    assert_eq!(
+        client.call_tool("triage_report", json!({})).await.unwrap()["structuredContent"]
+            ["accepted"],
+        true
+    );
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "HTTP_PROXY/HTTPS_PROXY não deve interceptar requisições do AuthenticatedMcp"
+    );
+
+    task.abort();
+    proxy_task.abort();
+}
