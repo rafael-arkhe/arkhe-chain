@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 
@@ -483,12 +482,18 @@ fn extract_batch_scores(
     Ok(scores)
 }
 
-/// Trigramas de caracteres pré-computados sem alocações de `String` no heap.
+/// Empacota 3 escalares Unicode (`<= 0x10FFFF`, 21 bits cada) em um `u64` bijetivo de 63 bits.
+#[inline]
+fn pack_trigram(c0: char, c1: char, c2: char) -> u64 {
+    ((c0 as u64) << 42) | ((c1 as u64) << 21) | (c2 as u64)
+}
+
+/// Trigramas de caracteres pré-computados em `Vec<u64>` ordenado sem tabelas hash.
 enum CharTrigrams {
     Empty,
     Short1(char),
     Short2([char; 2]),
-    Grams(HashSet<[char; 3]>),
+    Grams(Vec<u64>),
 }
 
 impl CharTrigrams {
@@ -503,13 +508,17 @@ impl CharTrigrams {
         let Some(c2) = chars.next() else {
             return Self::Short2([c0, c1]);
         };
-        let mut grams = HashSet::with_capacity(s.len().saturating_sub(2));
-        let mut window = [c0, c1, c2];
-        grams.insert(window);
+        let mut grams = Vec::with_capacity(s.len().saturating_sub(2));
+        let (mut w0, mut w1, mut w2) = (c0, c1, c2);
+        grams.push(pack_trigram(w0, w1, w2));
         for ch in chars {
-            window = [window[1], window[2], ch];
-            grams.insert(window);
+            w0 = w1;
+            w1 = w2;
+            w2 = ch;
+            grams.push(pack_trigram(w0, w1, w2));
         }
+        grams.sort_unstable();
+        grams.dedup();
         Self::Grams(grams)
     }
 }
@@ -518,7 +527,7 @@ impl CharTrigrams {
 pub(crate) struct PreparedQuery {
     token_count: usize,
     unique_tokens: Vec<String>,
-    bigrams: HashSet<(String, String)>,
+    unique_bigram_ids: Vec<(u32, u32)>,
     norm_query: String,
     trigrams: CharTrigrams,
 }
@@ -532,7 +541,7 @@ impl PreparedQuery {
             return Self {
                 token_count: 0,
                 unique_tokens: Vec::new(),
-                bigrams: HashSet::new(),
+                unique_bigram_ids: Vec::new(),
                 norm_query: String::new(),
                 trigrams: CharTrigrams::Empty,
             };
@@ -541,23 +550,35 @@ impl PreparedQuery {
         let norm_query = q_tokens.join(" ");
         let trigrams = CharTrigrams::from_normalized(&norm_query);
 
-        let mut bigrams = if token_count >= 2 {
-            HashSet::with_capacity(token_count - 1)
-        } else {
-            HashSet::new()
-        };
-        for w in q_tokens.windows(2) {
-            bigrams.insert((w[0].clone(), w[1].clone()));
-        }
-
-        let mut unique_tokens = q_tokens;
+        let mut unique_tokens = q_tokens.clone();
         unique_tokens.sort_unstable();
         unique_tokens.dedup();
+
+        let unique_bigram_ids = if token_count >= 2 {
+            let mut ids = Vec::with_capacity(token_count - 1);
+            let mut prev_id = unique_tokens
+                .binary_search(&q_tokens[0])
+                .expect("token da query presente em unique_tokens")
+                as u32;
+            for tok in &q_tokens[1..] {
+                let cur_id = unique_tokens
+                    .binary_search(tok)
+                    .expect("token da query presente em unique_tokens")
+                    as u32;
+                ids.push((prev_id, cur_id));
+                prev_id = cur_id;
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        } else {
+            Vec::new()
+        };
 
         Self {
             token_count,
             unique_tokens,
-            bigrams,
+            unique_bigram_ids,
             norm_query,
             trigrams,
         }
@@ -566,81 +587,150 @@ impl PreparedQuery {
 
 /// Buffers reutilizáveis no loop de lote para extração de features sem realocações por documento.
 #[derive(Default)]
-pub(crate) struct FeatureScratch {}
+pub(crate) struct FeatureScratch {
+    norm_doc: String,
+    token_spans: Vec<(usize, usize)>,
+    unmatched_spans: Vec<(usize, usize)>,
+    q_tf: Vec<u32>,
+    q_prefix_seen: Vec<bool>,
+    bigram_seen: Vec<bool>,
+    doc_trigrams: Vec<u64>,
+}
+
+/// Normaliza `document` em passagem única para `scratch.norm_doc` e registra spans em `scratch.token_spans`,
+/// preservando paridade exata com `tokenize(document)` e `d_tokens.join(" ")`.
+fn normalize_document_into_scratch(document: &str, scratch: &mut FeatureScratch) {
+    scratch.norm_doc.clear();
+    scratch.token_spans.clear();
+
+    for raw_tok in document
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        if !scratch.norm_doc.is_empty() {
+            scratch.norm_doc.push(' ');
+        }
+        let start = scratch.norm_doc.len();
+        if raw_tok.is_ascii() {
+            for b in raw_tok.bytes() {
+                scratch.norm_doc.push(b.to_ascii_lowercase() as char);
+            }
+        } else if !raw_tok.contains('Σ') {
+            for ch in raw_tok.chars() {
+                for lc in ch.to_lowercase() {
+                    scratch.norm_doc.push(lc);
+                }
+            }
+        } else {
+            // Preserva o mapeamento sensível ao contexto de sigma final grego (`Σ` -> `ς`).
+            scratch.norm_doc.push_str(&raw_tok.to_lowercase());
+        }
+        let end = scratch.norm_doc.len();
+        scratch.token_spans.push((start, end));
+    }
+}
 
 /// Extrai 8 features determinísticas para um par `(PreparedQuery, documento)` reutilizando `scratch`.
 pub(crate) fn extract_pair_features_prepared_with_scratch(
     prepared: &PreparedQuery,
     document: &str,
-    _scratch: &mut FeatureScratch,
+    scratch: &mut FeatureScratch,
 ) -> [f32; CROSS_ENCODER_FEATURE_DIM] {
     if prepared.token_count == 0 {
         return [0.0; CROSS_ENCODER_FEATURE_DIM];
     }
-    let d_tokens = tokenize(document);
-    if d_tokens.is_empty() {
+    normalize_document_into_scratch(document, scratch);
+    let d_token_count = scratch.token_spans.len();
+    if d_token_count == 0 {
         return [0.0; CROSS_ENCODER_FEATURE_DIM];
     }
 
-    let mut doc_tf: HashMap<&str, usize> = HashMap::with_capacity(d_tokens.len());
-    for tok in &d_tokens {
-        *doc_tf.entry(tok.as_str()).or_insert(0) += 1;
+    let q_uniq_len = prepared.unique_tokens.len();
+    scratch.q_tf.clear();
+    scratch.q_tf.resize(q_uniq_len, 0);
+    scratch.q_prefix_seen.clear();
+    scratch.q_prefix_seen.resize(q_uniq_len, false);
+    scratch.bigram_seen.clear();
+    scratch
+        .bigram_seen
+        .resize(prepared.unique_bigram_ids.len(), false);
+    scratch.unmatched_spans.clear();
+
+    let has_q_bigrams = !prepared.unique_bigram_ids.is_empty() && d_token_count >= 2;
+    let mut prev_q_id: Option<u32> = None;
+
+    for (idx, &(start, end)) in scratch.token_spans.iter().enumerate() {
+        let tok = &scratch.norm_doc[start..end];
+        if let Ok(q_id) = prepared
+            .unique_tokens
+            .binary_search_by(|q| q.as_str().cmp(tok))
+        {
+            scratch.q_tf[q_id] += 1;
+            if idx < 16 {
+                scratch.q_prefix_seen[q_id] = true;
+            }
+            let cur_id = q_id as u32;
+            if has_q_bigrams {
+                if let Some(p_id) = prev_q_id {
+                    if let Ok(b_idx) = prepared.unique_bigram_ids.binary_search(&(p_id, cur_id)) {
+                        scratch.bigram_seen[b_idx] = true;
+                    }
+                }
+            }
+            prev_q_id = Some(cur_id);
+        } else {
+            prev_q_id = None;
+            scratch.unmatched_spans.push((start, end));
+        }
     }
 
-    let q_unique_len = prepared.unique_tokens.len() as f32;
+    let norm_doc = scratch.norm_doc.as_str();
+    scratch
+        .unmatched_spans
+        .sort_unstable_by(|&(a0, a1), &(b0, b1)| norm_doc[a0..a1].cmp(&norm_doc[b0..b1]));
+    scratch
+        .unmatched_spans
+        .dedup_by(|&mut (a0, a1), &mut (b0, b1)| norm_doc[a0..a1] == norm_doc[b0..b1]);
+
+    let q_unique_len = q_uniq_len as f32;
     let mut intersection = 0usize;
     let mut tf_sat_sum = 0.0f32;
-    for term in &prepared.unique_tokens {
-        if let Some(&count) = doc_tf.get(term.as_str()) {
+    for &count in &scratch.q_tf {
+        if count > 0 {
             intersection += 1;
             let tf = count as f32;
             tf_sat_sum += tf / (tf + 1.0);
         }
     }
 
+    let doc_unique_count = intersection + scratch.unmatched_spans.len();
     let query_coverage = intersection as f32 / q_unique_len;
-    let doc_precision = intersection as f32 / doc_tf.len() as f32;
+    let doc_precision = intersection as f32 / doc_unique_count as f32;
     let tf_saturation = tf_sat_sum / q_unique_len;
 
-    let bigram_overlap = if !prepared.bigrams.is_empty() && d_tokens.len() >= 2 {
-        let mut d_bigrams: HashSet<(&str, &str)> = HashSet::with_capacity(d_tokens.len() - 1);
-        for w in d_tokens.windows(2) {
-            d_bigrams.insert((w[0].as_str(), w[1].as_str()));
-        }
-        let shared = prepared
-            .bigrams
-            .iter()
-            .filter(|(a, b)| d_bigrams.contains(&(a.as_str(), b.as_str())))
-            .count();
-        shared as f32 / prepared.bigrams.len() as f32
+    let bigram_overlap = if has_q_bigrams {
+        let shared = scratch.bigram_seen.iter().filter(|&&seen| seen).count();
+        shared as f32 / prepared.unique_bigram_ids.len() as f32
     } else {
         0.0
     };
 
-    let norm_d = d_tokens.join(" ");
     let exact_substring =
-        if !prepared.norm_query.is_empty() && norm_d.contains(&prepared.norm_query) {
+        if !prepared.norm_query.is_empty() && norm_doc.contains(&prepared.norm_query) {
             1.0
         } else {
             0.0
         };
 
-    let mut prefix_set: HashSet<&str> = HashSet::with_capacity(d_tokens.len().min(16));
-    for tok in d_tokens.iter().take(16) {
-        prefix_set.insert(tok.as_str());
-    }
-    let prefix_hits = prepared
-        .unique_tokens
-        .iter()
-        .filter(|term| prefix_set.contains(term.as_str()))
-        .count();
+    let prefix_hits = scratch.q_prefix_seen.iter().filter(|&&seen| seen).count();
     let prefix_hit = prefix_hits as f32 / q_unique_len;
 
-    let min_len = prepared.token_count.min(d_tokens.len()) as f32;
-    let max_len = prepared.token_count.max(d_tokens.len()) as f32;
+    let min_len = prepared.token_count.min(d_token_count) as f32;
+    let max_len = prepared.token_count.max(d_token_count) as f32;
     let length_balance = min_len / max_len;
 
-    let char_trigram_jaccard = char_trigram_jaccard_prepared(&prepared.trigrams, &norm_d);
+    let char_trigram_jaccard =
+        char_trigram_jaccard_prepared(&prepared.trigrams, norm_doc, &mut scratch.doc_trigrams);
 
     [
         query_coverage,
@@ -669,7 +759,11 @@ pub fn extract_pair_features(query: &str, document: &str) -> [f32; CROSS_ENCODER
     extract_pair_features_prepared(&prepared, document)
 }
 
-fn char_trigram_jaccard_prepared(q_trigrams: &CharTrigrams, doc_norm: &str) -> f32 {
+fn char_trigram_jaccard_prepared(
+    q_trigrams: &CharTrigrams,
+    doc_norm: &str,
+    doc_trigrams: &mut Vec<u64>,
+) -> f32 {
     let mut chars = doc_norm.chars();
     let Some(c0) = chars.next() else {
         return 0.0;
@@ -691,19 +785,33 @@ fn char_trigram_jaccard_prepared(q_trigrams: &CharTrigrams, doc_norm: &str) -> f
         return 0.0;
     };
 
-    let mut d_grams: HashSet<[char; 3]> = HashSet::with_capacity(doc_norm.len().saturating_sub(2));
-    let mut inter = 0usize;
-    let mut window = [c0, c1, c2];
-    if d_grams.insert(window) && q_grams.contains(&window) {
-        inter += 1;
-    }
+    doc_trigrams.clear();
+    let (mut w0, mut w1, mut w2) = (c0, c1, c2);
+    doc_trigrams.push(pack_trigram(w0, w1, w2));
     for ch in chars {
-        window = [window[1], window[2], ch];
-        if d_grams.insert(window) && q_grams.contains(&window) {
-            inter += 1;
+        w0 = w1;
+        w1 = w2;
+        w2 = ch;
+        doc_trigrams.push(pack_trigram(w0, w1, w2));
+    }
+    doc_trigrams.sort_unstable();
+    doc_trigrams.dedup();
+
+    let mut inter = 0usize;
+    let mut qi = 0usize;
+    let mut di = 0usize;
+    while qi < q_grams.len() && di < doc_trigrams.len() {
+        match q_grams[qi].cmp(&doc_trigrams[di]) {
+            std::cmp::Ordering::Less => qi += 1,
+            std::cmp::Ordering::Greater => di += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                qi += 1;
+                di += 1;
+            }
         }
     }
-    let union = q_grams.len() + d_grams.len() - inter;
+    let union = q_grams.len() + doc_trigrams.len() - inter;
     inter as f32 / union as f32
 }
 
@@ -1137,10 +1245,11 @@ mod tests {
             ("\u{1F600}\u{1F601}\u{1F602}", "\u{1F600}\u{1F601}\u{1F603}"),
             ("\u{10FFFF}a\u{1F600}", "\u{10FFFF}a\u{1F600}b"),
         ];
+        let mut doc_trigrams = Vec::new();
         for &(a, b) in trigram_cases {
             let expected = reference_char_trigram_similarity(a, b);
             let q_trigrams = CharTrigrams::from_normalized(a);
-            let actual = char_trigram_jaccard_prepared(&q_trigrams, b);
+            let actual = char_trigram_jaccard_prepared(&q_trigrams, b, &mut doc_trigrams);
             assert!(
                 (expected - actual).abs() <= 1e-6,
                 "divergência em char_trigram_jaccard_prepared para a={a:?}, b={b:?}: esperado={expected}, obtido={actual}"
