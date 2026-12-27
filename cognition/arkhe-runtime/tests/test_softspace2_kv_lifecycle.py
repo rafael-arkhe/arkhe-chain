@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from decimal import Decimal
 
 import pytest
@@ -521,3 +522,268 @@ def test_kv_canonical_digest_enforces_nfc_jcs_and_rejects_nan() -> None:
     assert nfc_key != nfd_key
     with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:"):
         _canonical_sha256({nfc_key: 1, nfd_key: 2})
+
+
+def test_failed_allocate_and_promote_preserve_warm_blocks_and_state_digest_atomically() -> None:
+    """Teste consumidor fail-first: falhas em allocate/promote não podem mutar estado nem zerar WARM."""
+    ctx = _tenant_ctx("tenant-atomic")
+
+    # Cenário 1: HOT=1000B, WARM=500B; HOT=[b1(400B, unpinned), b2(500B, pinned)], WARM=[w0(400B, unpinned)]
+    budget_alloc = _budget_27b_4bit(
+        weights_gb=Decimal("13.4999985"),
+        hot_gb=Decimal("0.0000010"),
+        warm_gb=Decimal("0.0000005"),
+    )
+    assert budget_alloc.hot_tier_cap_bytes == 1000
+    assert budget_alloc.warm_tier_cap_bytes == 500
+
+    ctrl = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=budget_alloc,
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=20261227,
+    )
+
+    p_w0 = b"W" * 400
+    p_b1 = b"1" * 400
+    p_b2 = b"2" * 500
+    p_b3 = b"3" * 600
+    w0 = _make_block("w0", tenant_id="tenant-atomic", epoch=1, payload=p_w0, sequence_slot=0)
+    b1 = _make_block("b1", tenant_id="tenant-atomic", epoch=1, payload=p_b1, sequence_slot=1)
+    b2 = _make_block("b2", tenant_id="tenant-atomic", epoch=1, payload=p_b2, sequence_slot=2)
+    b3 = _make_block("b3", tenant_id="tenant-atomic", epoch=1, payload=p_b3, sequence_slot=3)
+
+    ctrl.allocate_block(w0, payload=p_w0, security_context=ctx, pinned=False)
+    ctrl.page_out_deterministic(400)
+    ctrl.allocate_block(b1, payload=p_b1, security_context=ctx, pinned=False)
+    ctrl.allocate_block(b2, payload=p_b2, security_context=ctx, pinned=True)
+
+    before_alloc = ctrl.state()
+    assert before_alloc.hot_bytes == 900
+    assert before_alloc.warm_bytes == 400
+    assert before_alloc.zeroized_block_count == 0
+    assert bytes(ctrl._warm_entries["w0"].buffer) == p_w0
+
+    # Tentar alocar b3(600B) exige liberar 500B de HOT, mas só há 400B unpinned -> falha atômica
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I2"):
+        ctrl.allocate_block(b3, payload=p_b3, security_context=ctx, pinned=False)
+
+    after_alloc = ctrl.state()
+    assert after_alloc.state_digest_sha256 == before_alloc.state_digest_sha256
+    assert after_alloc.hot_blocks == before_alloc.hot_blocks
+    assert after_alloc.warm_blocks == before_alloc.warm_blocks
+    assert after_alloc.hot_bytes == before_alloc.hot_bytes
+    assert after_alloc.warm_bytes == before_alloc.warm_bytes
+    assert after_alloc.zeroized_block_count == before_alloc.zeroized_block_count
+    assert after_alloc.eviction_count == before_alloc.eviction_count
+    assert after_alloc.paging_count == before_alloc.paging_count
+    assert bytes(ctrl._warm_entries["w0"].buffer) == p_w0
+    assert ctrl.verify_invariants().passed is True
+
+    # Cenário 2: promote_block incompatível também deve falhar atomicamente preservando WARM e digest
+    budget_promote = _budget_27b_4bit(
+        weights_gb=Decimal("13.4999980"),
+        hot_gb=Decimal("0.0000010"),
+        warm_gb=Decimal("0.0000010"),
+    )
+    ctrl_promote = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=budget_promote,
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=20261227,
+    )
+
+    p_w_keep = b"K" * 400
+    p_w_big = b"M" * 600
+    p_h_unpinned = b"U" * 300
+    p_h_pinned = b"P" * 600
+    w_keep = _make_block(
+        "w-keep", tenant_id="tenant-atomic", epoch=1, payload=p_w_keep, sequence_slot=0
+    )
+    w_big = _make_block(
+        "w-big", tenant_id="tenant-atomic", epoch=1, payload=p_w_big, sequence_slot=1
+    )
+    h_unpinned = _make_block(
+        "h-unpinned", tenant_id="tenant-atomic", epoch=1, payload=p_h_unpinned, sequence_slot=2
+    )
+    h_pinned = _make_block(
+        "h-pinned", tenant_id="tenant-atomic", epoch=1, payload=p_h_pinned, sequence_slot=3
+    )
+
+    ctrl_promote.allocate_block(w_keep, payload=p_w_keep, security_context=ctx, pinned=False)
+    ctrl_promote.allocate_block(w_big, payload=p_w_big, security_context=ctx, pinned=False)
+    ctrl_promote.page_out_deterministic(1000)
+    ctrl_promote.allocate_block(
+        h_unpinned, payload=p_h_unpinned, security_context=ctx, pinned=False
+    )
+    ctrl_promote.allocate_block(h_pinned, payload=p_h_pinned, security_context=ctx, pinned=True)
+
+    before_promote = ctrl_promote.state()
+    assert before_promote.hot_bytes == 900
+    assert before_promote.warm_bytes == 1000
+    assert before_promote.zeroized_block_count == 0
+
+    # Promover w_big(600B) exige liberar 500B de HOT, mas só há 300B unpinned -> falha atômica
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:.*SS-I2"):
+        ctrl_promote.promote_block(w_big, security_context=ctx)
+
+    after_promote = ctrl_promote.state()
+    assert after_promote.state_digest_sha256 == before_promote.state_digest_sha256
+    assert after_promote.hot_blocks == before_promote.hot_blocks
+    assert after_promote.warm_blocks == before_promote.warm_blocks
+    assert after_promote.hot_bytes == before_promote.hot_bytes
+    assert after_promote.warm_bytes == before_promote.warm_bytes
+    assert after_promote.zeroized_block_count == before_promote.zeroized_block_count
+    assert after_promote.eviction_count == before_promote.eviction_count
+    assert after_promote.paging_count == before_promote.paging_count
+    assert bytes(ctrl_promote._warm_entries["w-keep"].buffer) == p_w_keep
+    assert bytes(ctrl_promote._warm_entries["w-big"].buffer) == p_w_big
+    assert ctrl_promote.access_block(w_keep, security_context=ctx).tier is KvTier.WARM_PAGED
+    assert ctrl_promote.verify_invariants().passed is True
+
+
+def test_page_out_deterministic_min_heap_parity_and_subquadratic_scaling() -> None:
+    """Valida paridade bit-a-bit de EvictionDecision/digest e escalabilidade O(k log N) em N=2000."""
+    ctx = _tenant_ctx("tenant-heap")
+    seed = 20261227
+
+    # Parte 1: paridade bit-a-bit contra oráculo de ordenação canônica (tick, tiebreak, block_id)
+    budget_parity = _budget_27b_4bit(
+        weights_gb=Decimal("13.499990"),
+        hot_gb=Decimal("0.000008"),
+        warm_gb=Decimal("0.000002"),
+    )
+    ctrl_a = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=budget_parity,
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=seed,
+    )
+    ctrl_b = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=budget_parity,
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=seed,
+    )
+
+    blocks: list[KvBlockId] = []
+    # Oráculo local: acompanha (last_access_tick, tiebreak_digest, size_bytes, pinned)
+    oracle_hot: dict[str, tuple[int, str, int, bool, KvBlockId]] = {}
+    oracle_warm: dict[str, tuple[int, str, int, bool, KvBlockId]] = {}
+    oracle_tick = 0
+
+    for idx in range(40):
+        payload = bytes([33 + (idx % 90)]) * 200
+        blk = _make_block(
+            f"blk-{idx:03d}",
+            tenant_id="tenant-heap",
+            epoch=1,
+            payload=payload,
+            sequence_slot=idx,
+        )
+        blocks.append(blk)
+        is_pinned = idx % 10 == 0
+        ctrl_a.allocate_block(blk, payload=payload, security_context=ctx, pinned=is_pinned)
+        ctrl_b.allocate_block(blk, payload=payload, security_context=ctx, pinned=is_pinned)
+        oracle_tick += 1
+        tiebreak = hashlib.sha256(f"{seed}:{blk.block_id}".encode()).hexdigest()
+        oracle_hot[blk.block_id] = (oracle_tick, tiebreak, 200, is_pinned, blk)
+
+    # Acessa alguns blocos para exercitar atualização de tick e lazy deletion no heap
+    for idx in (1, 3, 5, 7, 1, 9, 15, 21):
+        ctrl_a.access_block(blocks[idx], security_context=ctx)
+        ctrl_b.access_block(blocks[idx], security_context=ctx)
+        oracle_tick += 1
+        old_tick, tiebreak, size_b, is_pinned, blk = oracle_hot[blocks[idx].block_id]
+        assert oracle_tick > old_tick
+        oracle_hot[blk.block_id] = (oracle_tick, tiebreak, size_b, is_pinned, blk)
+
+    decisions_a = ctrl_a.page_out_deterministic(6000)
+    decisions_b = ctrl_b.page_out_deterministic(6000)
+    assert decisions_a == decisions_b
+    assert ctrl_a.state().state_digest_sha256 == ctrl_b.state().state_digest_sha256
+
+    # Simula o oráculo canônico para verificar paridade exata de cada EvictionDecision
+    expected_decisions: list[tuple[str, KvTier, KvTier, int, str, bool]] = []
+    freed = 0
+    warm_bytes = 0
+    while freed < 6000:
+        hot_key = min(
+            (k for k, v in oracle_hot.items() if not v[3]),
+            key=lambda k: (oracle_hot[k][0], oracle_hot[k][1], k),
+        )
+        tick_h, tb_h, sz_h, pin_h, blk_h = oracle_hot.pop(hot_key)
+        freed += sz_h
+        while warm_bytes + sz_h > budget_parity.warm_tier_cap_bytes:
+            warm_key = min(
+                (k for k, v in oracle_warm.items() if not v[3]),
+                key=lambda k: (oracle_warm[k][0], oracle_warm[k][1], k),
+            )
+            _, tb_w, sz_w, _, blk_w = oracle_warm.pop(warm_key)
+            warm_bytes -= sz_w
+            expected_decisions.append(
+                (blk_w.block_id, KvTier.WARM_PAGED, KvTier.ZEROIZED, sz_w, tb_w, True)
+            )
+        oracle_warm[hot_key] = (tick_h, tb_h, sz_h, pin_h, blk_h)
+        warm_bytes += sz_h
+        expected_decisions.append(
+            (blk_h.block_id, KvTier.HOT, KvTier.WARM_PAGED, sz_h, tb_h, False)
+        )
+
+    actual_decisions = [
+        (d.block_id.block_id, d.from_tier, d.to_tier, d.freed_bytes, d.tiebreak_digest, d.zeroized)
+        for d in decisions_a
+    ]
+    assert actual_decisions == expected_decisions
+    assert ctrl_a.verify_invariants().passed is True
+
+    # Parte 2: orçamento de tempo compatível com O(k log N) em N=2000
+    n_blocks = 2000
+    block_size = 100
+    budget_scale = _budget_27b_4bit(
+        weights_gb=Decimal("13.499700"),
+        hot_gb=Decimal("0.000200"),
+        warm_gb=Decimal("0.000100"),
+    )
+    ctrl_scale = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=budget_scale,
+        initial_security_context=ctx,
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=seed,
+    )
+    payload_scale = b"S" * block_size
+    digest_scale = hashlib.sha256(payload_scale).hexdigest()
+    scale_blocks: list[KvBlockId] = []
+    for idx in range(n_blocks):
+        blk = KvBlockId(
+            block_id=f"scale-{idx:04d}",
+            tenant_id="tenant-heap",
+            epoch=1,
+            layer_index=0,
+            sequence_slot=idx,
+            content_digest=digest_scale,
+        )
+        scale_blocks.append(blk)
+        ctrl_scale.allocate_block(blk, payload=payload_scale, security_context=ctx, pinned=False)
+
+    # Exercita atualizações de acesso (lazy deletion) antes de drenar o pool inteiro
+    for idx in range(0, n_blocks, 10):
+        ctrl_scale.access_block(scale_blocks[idx], security_context=ctx)
+
+    started = time.perf_counter()
+    scale_decisions = ctrl_scale.page_out_deterministic(n_blocks * block_size)
+    elapsed_seconds = time.perf_counter() - started
+
+    assert len(scale_decisions) == 3000  # 2000 HOT->WARM + 1000 WARM->ZEROIZED
+    assert ctrl_scale.state().hot_bytes == 0
+    assert ctrl_scale.state().warm_bytes == 100_000
+    assert elapsed_seconds < 1.0, (
+        f"page_out_deterministic em N={n_blocks} levou {elapsed_seconds:.3f}s "
+        "(acima do orçamento subquadrático de 1.0s)"
+    )
+    assert ctrl_scale.verify_invariants().passed is True
