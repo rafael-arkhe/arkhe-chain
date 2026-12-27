@@ -37,6 +37,7 @@ pub enum VerifierRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RosterEntry {
     pub verifier_public_key: [u8; 32],
     pub role: VerifierRole,
@@ -55,6 +56,7 @@ impl RosterEntry {
 /// One quorum approval: an Ed25519 signature by a roster member over the
 /// unsigned canonical roster bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RosterApproval {
     pub signer_public_key: [u8; 32],
     #[serde(with = "sig64")]
@@ -83,6 +85,7 @@ enum Authority<'a> {
 ///
 /// Unsigned projection excludes `approvals` (AKG-CBOR-v1 doctrine).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GovernanceRoster {
     /// strictly increasing; genesis is 1
     pub version: u32,
@@ -641,6 +644,88 @@ mod tests {
             }
             assert!(roster.verify(None, NOW).is_err(), "corruption accepted");
         }
+    }
+
+    #[test]
+    fn roster_rejects_unknown_fields_and_preserves_duplicate_rejection() {
+        let roster = genesis();
+
+        // RosterEntry rejeita campo desconhecido fail-closed.
+        let mut entry_val = serde_json::to_value(&roster.entries[0]).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RosterEntry>(entry_val.clone()).unwrap(),
+            roster.entries[0]
+        );
+        entry_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_extra_field".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<RosterEntry>(entry_val).is_err());
+
+        // RosterApproval rejeita campo desconhecido fail-closed.
+        let mut approval_val = serde_json::to_value(&roster.approvals[0]).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RosterApproval>(approval_val.clone()).unwrap(),
+            roster.approvals[0]
+        );
+        approval_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_extra_field".into(), serde_json::json!("x"));
+        assert!(serde_json::from_value::<RosterApproval>(approval_val).is_err());
+
+        // GovernanceRoster rejeita campo desconhecido fail-closed.
+        let mut roster_val = serde_json::to_value(&roster).unwrap();
+        assert_eq!(
+            serde_json::from_value::<GovernanceRoster>(roster_val.clone()).unwrap(),
+            roster
+        );
+        roster_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_extra_field".into(), serde_json::json!(123));
+        assert!(serde_json::from_value::<GovernanceRoster>(roster_val).is_err());
+
+        // Entrada duplicada em entries retorna MalformedEntry.
+        let mut dup_entries = entries();
+        dup_entries.push(dup_entries[0].clone());
+        let mut dup_entry_roster = GovernanceRoster {
+            version: 1,
+            quorum_threshold: 2,
+            entries: dup_entries.clone(),
+            approvals: vec![],
+        };
+        dup_entry_roster.approvals = approve(&dup_entry_roster.canonical_bytes(), &[1, 2]);
+        assert_eq!(
+            GovernanceRoster::genesis(dup_entries, 2, &dup_entry_roster.approvals),
+            Err(RosterViolation::MalformedEntry)
+        );
+
+        // Signatário duplicado em approvals retorna DuplicateSigner.
+        let mut dup_signer_roster = GovernanceRoster {
+            version: 1,
+            quorum_threshold: 2,
+            entries: entries(),
+            approvals: vec![],
+        };
+        dup_signer_roster.approvals = approve(&dup_signer_roster.canonical_bytes(), &[1, 1]);
+        assert_eq!(
+            GovernanceRoster::genesis(entries(), 2, &dup_signer_roster.approvals),
+            Err(RosterViolation::DuplicateSigner)
+        );
+
+        // Signatário fora do conjunto de autoridade retorna SignerNotInAuthority.
+        let mut foreign_roster = GovernanceRoster {
+            version: 1,
+            quorum_threshold: 2,
+            entries: entries(),
+            approvals: vec![],
+        };
+        foreign_roster.approvals = approve(&foreign_roster.canonical_bytes(), &[1, 9]);
+        assert_eq!(
+            GovernanceRoster::genesis(entries(), 2, &foreign_roster.approvals),
+            Err(RosterViolation::SignerNotInAuthority)
+        );
     }
 }
 
