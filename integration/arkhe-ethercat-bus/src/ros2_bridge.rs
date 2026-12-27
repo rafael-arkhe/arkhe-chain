@@ -25,6 +25,9 @@ use thiserror::Error;
 /// Idade máxima permitida para comandos entrantes de tópicos ROS 2 (10 ms em nanossegundos).
 pub const MAX_ROS2_COMMAND_AGE_NS: u64 = 10_000_000;
 
+/// TTL máximo padrão (em milissegundos) permitido para retenção anti-replay de nonces de `ProceedToken`.
+pub const DEFAULT_ROS2_NONCE_TTL_MS: u64 = 1_000;
+
 /// Capacidade máxima rígida de nonces anti-replay ativos em memória na ponte ROS 2.
 pub const MAX_ACTIVE_ROS2_NONCES: usize = 16_384;
 
@@ -66,7 +69,6 @@ impl Ros2BridgeConfig {
         }
     }
 }
-
 /// Tópico ROS 2 de transformações geométricas (`/tf`).
 pub const TOPIC_TF: &str = "/tf";
 
@@ -169,6 +171,14 @@ pub enum BridgeRejectReason {
     IntentDigestMismatch,
     #[error("ProceedToken expirado (now_ms={now_ms}, expires_at_ms={expires_at_ms})")]
     ExpiredAuthorizationToken { now_ms: u64, expires_at_ms: u64 },
+    #[error(
+        "TTL do ProceedToken excede o TTL uniforme configurado na ponte (now_ms={now_ms}, expires_at_ms={expires_at_ms}, max_ttl_ms={max_ttl_ms})"
+    )]
+    AuthorizationTokenTtlExceeded {
+        now_ms: u64,
+        expires_at_ms: u64,
+        max_ttl_ms: u64,
+    },
     #[error("assinatura Ed25519 do ProceedToken inválida")]
     InvalidAuthorizationToken,
     #[error("nonce {nonce} do ProceedToken já foi consumido (proteção anti-replay)")]
@@ -313,6 +323,7 @@ pub struct FailClosedRos2Bridge {
     governance_verifying_key: VerifyingKey,
     safety_plane: SafetyPlane33Dof,
     max_command_age_ns: u64,
+    nonce_ttl_ms: u64,
     nonce_cache: BoundedNonceReplayCache,
     published_frames_count: u64,
     accepted_commands_count: u64,
@@ -341,6 +352,7 @@ impl FailClosedRos2Bridge {
             governance_verifying_key,
             safety_plane,
             max_command_age_ns: config.effective_max_command_age_ns(),
+            nonce_ttl_ms: DEFAULT_ROS2_NONCE_TTL_MS,
             nonce_cache: BoundedNonceReplayCache::new(config.effective_max_active_nonces()),
             published_frames_count: 0,
             accepted_commands_count: 0,
@@ -354,15 +366,31 @@ impl FailClosedRos2Bridge {
         self
     }
 
+    /// Fixa o TTL máximo (em milissegundos) aceito para nonces de `ProceedToken` admitidos pela ponte.
+    pub fn with_nonce_ttl_ms(mut self, nonce_ttl_ms: u64) -> Self {
+        self.nonce_ttl_ms = nonce_ttl_ms;
+        self
+    }
+
     /// Ajusta a capacidade máxima de nonces anti-replay ativos (limitada ao teto de [`MAX_ACTIVE_ROS2_NONCES`]).
     pub fn with_max_active_nonces(mut self, max_active_nonces: usize) -> Self {
         self.nonce_cache.set_max_entries(max_active_nonces);
         self
     }
 
+    /// TTL máximo (em milissegundos) configurado para retenção de nonces na ponte.
+    pub fn nonce_ttl_ms(&self) -> u64 {
+        self.nonce_ttl_ms
+    }
+
     /// Quantidade atual de nonces anti-replay ativos mantidos em memória.
     pub fn active_nonce_count(&self) -> usize {
         self.nonce_cache.len()
+    }
+
+    /// Alias compatível para [`Self::active_nonce_count`].
+    pub fn active_nonces_count(&self) -> usize {
+        self.active_nonce_count()
     }
 
     /// Capacidade máxima efetiva de nonces anti-replay ativos na ponte.
@@ -530,6 +558,15 @@ impl Ros2BridgeBoundary for FailClosedRos2Bridge {
             return self.reject(BridgeRejectReason::ExpiredAuthorizationToken {
                 now_ms,
                 expires_at_ms: token.expires_at_ms,
+            });
+        }
+
+        let uniform_expires_at_ms = now_ms.saturating_add(self.nonce_ttl_ms);
+        if token.expires_at_ms > uniform_expires_at_ms {
+            return self.reject(BridgeRejectReason::AuthorizationTokenTtlExceeded {
+                now_ms,
+                expires_at_ms: token.expires_at_ms,
+                max_ttl_ms: self.nonce_ttl_ms,
             });
         }
 

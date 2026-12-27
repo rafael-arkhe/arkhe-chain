@@ -32,6 +32,7 @@ from arkhe_runtime.ledger_v0616 import (
     NCA_001_CONTROLLED_PROFILE,
     PLATFORM_J1_J12_IDS,
     SUITE_I_IMPLEMENTED_IDS,
+    SUPPORTED_G9_REAL_FILESYSTEMS,
     AdversarialExecutionResult,
     AdversarialTestState,
     AuthorityTrustStore,
@@ -987,6 +988,30 @@ def test_homologation_matrix_g11_fails_on_quadratic_regression_and_benchmark_fai
     assert ok_matrix.g12_homologated is True
     assert ok_matrix.agi_status == AGI_STATUS_NOT_DEMONSTRATED
 
+    # Bateria K1–K24 aprovada não infla G11 quando adversarial_report está parcial
+    partial_adv = evaluate_adversarial_coverage(
+        [
+            AdversarialExecutionResult(
+                test_id=tid,
+                state=AdversarialTestState.TESTED_PASS,
+                executed_real=True,
+                used_mocks=False,
+                evidence_sha256=_sha(f"adv-mix-{tid}"),
+            )
+            for tid in SUITE_I_IMPLEMENTED_IDS[:10]
+        ]
+    )
+    mixed_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+        adversarial_report=partial_adv,
+        benchmark_report=ok_bench,
+    )
+    assert mixed_matrix.gates[GateId.G11].state is ChecklistItemState.PARTIAL
+    assert mixed_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert mixed_matrix.g12_homologated is False
+
 
 def test_homologation_matrix_g9_blocks_overlay_probe_and_accepts_four_supported_probes() -> None:
     """Guardrail #1: PlatformNativeProbeResult em overlay bloqueia G9 e 4 sondas válidas promovem G9."""
@@ -1013,7 +1038,7 @@ def test_homologation_matrix_g9_blocks_overlay_probe_and_accepts_four_supported_
     assert overlay_matrix.agi_status == AGI_STATUS_NOT_DEMONSTRATED
 
     # 4 sondas nativas válidas (ext4, xfs, apfs, ntfs) promovem G9 sem precisar de g9_platforms manual
-    four_probes = tuple(_make_platform_probe(fs) for fs in ("ext4", "xfs", "apfs", "ntfs"))
+    four_probes = tuple(_make_platform_probe(fs) for fs in sorted(SUPPORTED_G9_REAL_FILESYSTEMS))
     promoted_matrix = evaluate_homologation_matrix(
         _all_prereq_passing_evidence(),
         g9_platforms=(),
@@ -1027,6 +1052,86 @@ def test_homologation_matrix_g9_blocks_overlay_probe_and_accepts_four_supported_
         assert probe.probe_sha256 in promoted_matrix.gates[GateId.G9].artifact_sha256s
     assert promoted_matrix.gates[GateId.G12].state is ChecklistItemState.HOMOLOGATED
     assert promoted_matrix.g12_homologated is True
+
+    # Apenas 3 de 4 sondas -> G9 PARTIAL e G12 bloqueado
+    partial_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=(),
+        platform_probes=four_probes[:3],
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+    assert partial_matrix.gates[GateId.G9].state is ChecklistItemState.PARTIAL
+    assert partial_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert partial_matrix.g12_homologated is False
+
+    # Sonda em filesystem suportado (ext4) com falha em item J -> G9 TESTED_FAIL e matriz reflete falha
+    failed_j_checks = tuple(
+        PlatformCheckJResult(
+            check_id=cid,
+            title=f"Item {cid}",
+            state=(
+                ChecklistItemState.TESTED_FAIL if cid == "J4" else ChecklistItemState.TESTED_PASS
+            ),
+            detail="Falha simulada de contenção LOCK_BUSY." if cid == "J4" else "ok",
+        )
+        for cid in PLATFORM_J1_J12_IDS
+    )
+    ext4_fail_probe = PlatformNativeProbeResult.build(
+        os_name="posix",
+        platform_info="Linux-ext4-fail",
+        detected_filesystem="ext4",
+        j1_j12_results=failed_j_checks,
+        commit_sha=_COMMIT_SHA,
+        verifier_id="runner-ext4-fail",
+        blocking_reasons=("J4_LOCK_CONTENTION_NOT_ENFORCED",),
+    )
+    j_fail_matrix = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        platform_probes=(ext4_fail_probe,),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+    assert j_fail_matrix.g9_platform_matrix["linux_ext4"] is ChecklistItemState.TESTED_FAIL
+    assert j_fail_matrix.gates[GateId.G9].state is ChecklistItemState.TESTED_FAIL
+    assert "J4_LOCK_CONTENTION_NOT_ENFORCED" in j_fail_matrix.gates[GateId.G9].blocking_reasons
+    assert j_fail_matrix.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert j_fail_matrix.g12_homologated is False
+
+
+@pytest.mark.parametrize("blocked_fs", ["overlay", "tmpfs", "nfs", "smb", "btrfs"])
+def test_homologation_matrix_blocks_g9_on_non_promotable_platform_probe(
+    tmp_path: Path,
+    blocked_fs: str,
+) -> None:
+    """Sonda nativa não promovível (overlay/tmpfs/nfs/smb/btrfs) bloqueia G9 e G12 fail-closed."""
+
+    def _blocked_fs_detector(_p: str) -> str:
+        return blocked_fs
+
+    probe = collect_native_platform_j_evidence(
+        str(tmp_path / f"probe_{blocked_fs}"),
+        commit_sha=_COMMIT_SHA,
+        verifier_id=f"runner-{blocked_fs}",
+        fs_type_detector=_blocked_fs_detector,
+    )
+    assert probe.g9_promotable is False
+
+    report = evaluate_homologation_matrix(
+        _all_prereq_passing_evidence(),
+        g9_platforms=_all_four_g9_platforms(),
+        platform_probes=(probe,),
+        g12_approval=_valid_independent_g12_approval(approved_for_freeze=True),
+    )
+    assert report.gates[GateId.G9].state is ChecklistItemState.BLOCKED
+    assert probe.probe_sha256 in report.gates[GateId.G9].artifact_sha256s
+    assert any(
+        reason in report.gates[GateId.G9].blocking_reasons for reason in probe.blocking_reasons
+    )
+    assert report.network_fs_status["nfs"] == NETWORK_FS_SUPPORT_STATUS
+    assert report.network_fs_status["smb"] == NETWORK_FS_SUPPORT_STATUS
+    assert report.gates[GateId.G12].state is ChecklistItemState.BLOCKED
+    assert report.g12_homologated is False
+    assert report.frozen_allowed is False
 
 
 def test_homologation_matrix_rejects_invalid_benchmark_or_platform_probe_types() -> None:

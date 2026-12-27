@@ -21,11 +21,12 @@ Compila os headers e fontes C++20 reais (`csrc/tensor_boundary_utils.hpp`, `csrc
 - `MTPVarlen::update_runtime` rejeita curva vazia, `graph_size > max_curve` e `graph_size <= 0`;
 - `asc_utils.cpp::checked_round_up_page_size` e `alloc_tensor` rejeitam `0`, `SIZE_MAX - 1`,
   `SIZE_MAX` e `kMaxAllocBytes + 1` sem wrap-around nem chamada a `aclrtMalloc`;
-- `graph_timer_cuda.cpp` (`EventHandle::owned`, `EventHandle::borrowed`, `checked_handle`,
-  `EventRecordNodeHandle` e `GraphHandle`) garante `cudaEventDestroy == 1` para handle proprietário +
-  cópias, `== 0` para handle emprestado, tolerância a `cudaErrorCudartUnloading` no destrutor,
-  rejeição fail-closed em handle `0` antes de qualquer `reinterpret_cast`/chamada CUDA e retenção de
-  `graph_owner_` em `EventRecordNodeHandle`.
+- `graph_timer_cuda.cpp` (`OwnedEventHandle`, `BorrowedEventView`, `checked_handle`,
+  `EventRecordNodeHandle` e `GraphHandle`) garante RAII move-only com `cudaEventDestroy` exato para
+  `OwnedEventHandle`, `== 0` para `BorrowedEventView`, tolerância a `cudaErrorCudartUnloading` no
+  destrutor, rejeição fail-closed em handle `0`/movido antes de qualquer `reinterpret_cast`/chamada
+  CUDA, holder `std::unique_ptr` em `pybind.cpp` e retenção de `graph_owner_` em
+  `EventRecordNodeHandle`.
 """
 
 from __future__ import annotations
@@ -1569,10 +1570,12 @@ _GRAPH_TIMER_TORCH_EXTENSION_H = r"""
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
-namespace deepinfer_graph_timer_stub {
+namespace deepinfer_gt_stub {
 
 template <typename... Args>
 inline std::string format_check_msg(Args &&...args) {
@@ -1581,33 +1584,42 @@ inline std::string format_check_msg(Args &&...args) {
     return oss.str();
 }
 
-} // namespace deepinfer_graph_timer_stub
+struct RegisteredClass {
+    std::string name;
+    bool unique_ptr_holder = false;
+};
 
-#define TORCH_CHECK(cond, ...)                                                                         \
-    do {                                                                                               \
-        if (!(cond)) {                                                                                 \
-            throw std::runtime_error(::deepinfer_graph_timer_stub::format_check_msg(__VA_ARGS__));     \
-        }                                                                                              \
+inline std::vector<RegisteredClass> g_registered_classes;
+
+inline void reset_pybind_registry() { g_registered_classes.clear(); }
+
+} // namespace deepinfer_gt_stub
+
+#define TORCH_CHECK(cond, ...)                                                                  \
+    do {                                                                                        \
+        if (!(cond)) {                                                                          \
+            throw std::runtime_error(::deepinfer_gt_stub::format_check_msg(__VA_ARGS__));       \
+        }                                                                                       \
     } while (0)
 
 namespace pybind11 {
+
+struct gil_scoped_release {};
+
+template <typename... Guards>
+struct call_guard {};
+
+template <size_t Nurse, size_t Patient>
+struct keep_alive {};
+
+struct is_operator {};
 
 struct arg {
     explicit arg(const char *) {}
 };
 
-struct is_operator {};
-
 template <typename... Args>
 struct init {};
-
-template <typename Guard>
-struct call_guard {};
-
-struct gil_scoped_release {};
-
-template <size_t Nurse, size_t Patient>
-struct keep_alive {};
 
 class object {
 public:
@@ -1635,7 +1647,11 @@ public:
 
     template <typename T>
     T cast() const {
-        return static_cast<T>(callable_value_);
+        if constexpr (std::is_same_v<T, int64_t>) {
+            return callable_value_;
+        } else {
+            return static_cast<T>(callable_value_);
+        }
     }
 
     void set_int64_method(const char *name, int64_t value) {
@@ -1668,10 +1684,15 @@ public:
     }
 };
 
-template <typename T>
+struct DefaultHolder {};
+
+template <typename T, typename Holder = DefaultHolder>
 class class_ {
 public:
-    class_(module &, const char *) {}
+    class_(module &, const char *name) {
+        ::deepinfer_gt_stub::g_registered_classes.push_back(
+            {std::string(name), std::is_same_v<Holder, std::unique_ptr<T>>});
+    }
 
     template <typename... Args>
     class_ &def(Args &&...) {
@@ -1713,15 +1734,15 @@ using cudaGraphNode_t = CUgraphNode_st *;
 
 enum cudaError_t {
     cudaSuccess = 0,
+    cudaErrorInvalidValue = 1,
     cudaErrorMemoryAllocation = 2,
     cudaErrorCudartUnloading = 4,
     cudaErrorNotReady = 600,
-    cudaErrorInvalidValue = 1,
 };
 
 enum cudaGraphNodeType {
     cudaGraphNodeTypeKernel = 0,
-    cudaGraphNodeTypeEventRecord = 7,
+    cudaGraphNodeTypeEventRecord = 4,
 };
 
 inline constexpr unsigned int cudaEventRecordDefault = 0;
@@ -1729,157 +1750,178 @@ inline constexpr unsigned int cudaEventRecordExternal = 1;
 
 namespace deepinfer_cuda_stub {
 
-inline int g_event_create_calls = 0;
-inline int g_event_destroy_calls = 0;
-inline int g_get_last_error_calls = 0;
-inline int g_cuda_api_calls_on_null = 0;
+inline int g_create_calls = 0;
+inline int g_destroy_calls = 0;
 inline int g_record_calls = 0;
 inline int g_sync_calls = 0;
 inline int g_query_calls = 0;
 inline int g_elapsed_calls = 0;
+inline int g_get_last_error_calls = 0;
 inline int g_set_event_calls = 0;
+inline int g_cuda_api_calls_on_null = 0;
 inline cudaError_t g_next_create_error = cudaSuccess;
 inline cudaError_t g_next_destroy_error = cudaSuccess;
-inline cudaError_t g_next_query_error = cudaSuccess;
 inline bool g_create_returns_null = false;
+inline bool g_get_event_returns_null = false;
+inline bool g_get_nodes_returns_null = false;
+inline cudaError_t g_query_result = cudaSuccess;
+inline cudaStream_t g_last_record_stream = nullptr;
+inline unsigned int g_last_record_flags = 0;
+inline cudaEvent_t g_last_set_event = nullptr;
 inline cudaEvent_t g_node_event = nullptr;
-inline std::vector<cudaGraphNode_t> g_graph_nodes;
 inline std::vector<cudaEvent_t> g_destroyed_events;
-inline uintptr_t g_next_event_addr = 0x10000;
+inline std::vector<CUevent_st> g_event_pool(16);
+inline int g_next_event_idx = 0;
+inline CUgraphNode_st g_kernel_node{10};
+inline CUgraphNode_st g_record_node{20};
 
 inline void reset() {
-    g_event_create_calls = 0;
-    g_event_destroy_calls = 0;
-    g_get_last_error_calls = 0;
-    g_cuda_api_calls_on_null = 0;
+    g_create_calls = 0;
+    g_destroy_calls = 0;
     g_record_calls = 0;
     g_sync_calls = 0;
     g_query_calls = 0;
     g_elapsed_calls = 0;
+    g_get_last_error_calls = 0;
     g_set_event_calls = 0;
+    g_cuda_api_calls_on_null = 0;
     g_next_create_error = cudaSuccess;
     g_next_destroy_error = cudaSuccess;
-    g_next_query_error = cudaSuccess;
     g_create_returns_null = false;
+    g_get_event_returns_null = false;
+    g_get_nodes_returns_null = false;
+    g_query_result = cudaSuccess;
+    g_last_record_stream = nullptr;
+    g_last_record_flags = 0;
+    g_last_set_event = nullptr;
     g_node_event = nullptr;
-    g_graph_nodes.clear();
     g_destroyed_events.clear();
-    g_next_event_addr = 0x10000;
+    g_next_event_idx = 0;
+    for (int i = 0; i < static_cast<int>(g_event_pool.size()); ++i) {
+        g_event_pool[i].id = i + 1;
+    }
 }
 
 } // namespace deepinfer_cuda_stub
 
 inline cudaError_t cudaGetLastError() {
-    ++deepinfer_cuda_stub::g_get_last_error_calls;
+    ::deepinfer_cuda_stub::g_get_last_error_calls++;
     return cudaSuccess;
 }
 
 inline cudaError_t cudaEventCreate(cudaEvent_t *event) {
-    ++deepinfer_cuda_stub::g_event_create_calls;
-    if (deepinfer_cuda_stub::g_next_create_error != cudaSuccess) {
-        cudaError_t err = deepinfer_cuda_stub::g_next_create_error;
-        deepinfer_cuda_stub::g_next_create_error = cudaSuccess;
+    ::deepinfer_cuda_stub::g_create_calls++;
+    if (::deepinfer_cuda_stub::g_next_create_error != cudaSuccess) {
+        cudaError_t err = ::deepinfer_cuda_stub::g_next_create_error;
+        ::deepinfer_cuda_stub::g_next_create_error = cudaSuccess;
         return err;
     }
-    if (deepinfer_cuda_stub::g_create_returns_null) {
+    if (::deepinfer_cuda_stub::g_create_returns_null) {
         *event = nullptr;
         return cudaSuccess;
     }
-    deepinfer_cuda_stub::g_next_event_addr += 0x100;
-    *event = reinterpret_cast<cudaEvent_t>(deepinfer_cuda_stub::g_next_event_addr);
+    *event = &::deepinfer_cuda_stub::g_event_pool[::deepinfer_cuda_stub::g_next_event_idx++];
     return cudaSuccess;
 }
 
 inline cudaError_t cudaEventDestroy(cudaEvent_t event) {
-    ++deepinfer_cuda_stub::g_event_destroy_calls;
+    ::deepinfer_cuda_stub::g_destroy_calls++;
     if (event == nullptr) {
-        ++deepinfer_cuda_stub::g_cuda_api_calls_on_null;
+        ::deepinfer_cuda_stub::g_cuda_api_calls_on_null++;
         return cudaErrorInvalidValue;
     }
-    deepinfer_cuda_stub::g_destroyed_events.push_back(event);
-    cudaError_t err = deepinfer_cuda_stub::g_next_destroy_error;
-    deepinfer_cuda_stub::g_next_destroy_error = cudaSuccess;
+    ::deepinfer_cuda_stub::g_destroyed_events.push_back(event);
+    cudaError_t err = ::deepinfer_cuda_stub::g_next_destroy_error;
+    ::deepinfer_cuda_stub::g_next_destroy_error = cudaSuccess;
     return err;
 }
 
-inline cudaError_t cudaEventRecordWithFlags(cudaEvent_t event, cudaStream_t, unsigned int) {
-    ++deepinfer_cuda_stub::g_record_calls;
+inline cudaError_t cudaEventRecordWithFlags(cudaEvent_t event, cudaStream_t stream, unsigned int flags) {
+    ::deepinfer_cuda_stub::g_record_calls++;
     if (event == nullptr) {
-        ++deepinfer_cuda_stub::g_cuda_api_calls_on_null;
+        ::deepinfer_cuda_stub::g_cuda_api_calls_on_null++;
         return cudaErrorInvalidValue;
     }
+    ::deepinfer_cuda_stub::g_last_record_stream = stream;
+    ::deepinfer_cuda_stub::g_last_record_flags = flags;
     return cudaSuccess;
 }
 
 inline cudaError_t cudaEventSynchronize(cudaEvent_t event) {
-    ++deepinfer_cuda_stub::g_sync_calls;
+    ::deepinfer_cuda_stub::g_sync_calls++;
     if (event == nullptr) {
-        ++deepinfer_cuda_stub::g_cuda_api_calls_on_null;
+        ::deepinfer_cuda_stub::g_cuda_api_calls_on_null++;
         return cudaErrorInvalidValue;
     }
     return cudaSuccess;
 }
 
 inline cudaError_t cudaEventQuery(cudaEvent_t event) {
-    ++deepinfer_cuda_stub::g_query_calls;
+    ::deepinfer_cuda_stub::g_query_calls++;
     if (event == nullptr) {
-        ++deepinfer_cuda_stub::g_cuda_api_calls_on_null;
+        ::deepinfer_cuda_stub::g_cuda_api_calls_on_null++;
         return cudaErrorInvalidValue;
     }
-    cudaError_t err = deepinfer_cuda_stub::g_next_query_error;
-    deepinfer_cuda_stub::g_next_query_error = cudaSuccess;
-    return err;
+    return ::deepinfer_cuda_stub::g_query_result;
 }
 
 inline cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t start, cudaEvent_t end) {
-    ++deepinfer_cuda_stub::g_elapsed_calls;
+    ::deepinfer_cuda_stub::g_elapsed_calls++;
     if (start == nullptr || end == nullptr) {
-        ++deepinfer_cuda_stub::g_cuda_api_calls_on_null;
+        ::deepinfer_cuda_stub::g_cuda_api_calls_on_null++;
         return cudaErrorInvalidValue;
     }
-    *ms = 1.25f;
+    *ms = 3.25f;
     return cudaSuccess;
 }
 
 inline cudaError_t cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *num_nodes) {
     if (graph == nullptr) {
-        ++deepinfer_cuda_stub::g_cuda_api_calls_on_null;
+        ::deepinfer_cuda_stub::g_cuda_api_calls_on_null++;
         return cudaErrorInvalidValue;
     }
-    *num_nodes = deepinfer_cuda_stub::g_graph_nodes.size();
-    if (nodes != nullptr) {
-        for (size_t i = 0; i < deepinfer_cuda_stub::g_graph_nodes.size(); ++i) {
-            nodes[i] = deepinfer_cuda_stub::g_graph_nodes[i];
+    if (::deepinfer_cuda_stub::g_get_nodes_returns_null) {
+        if (nodes == nullptr) {
+            *num_nodes = 1;
+        } else {
+            nodes[0] = nullptr;
         }
+        return cudaSuccess;
+    }
+    if (nodes == nullptr) {
+        *num_nodes = 2;
+    } else {
+        nodes[0] = &::deepinfer_cuda_stub::g_kernel_node;
+        nodes[1] = &::deepinfer_cuda_stub::g_record_node;
     }
     return cudaSuccess;
 }
 
 inline cudaError_t cudaGraphNodeGetType(cudaGraphNode_t node, cudaGraphNodeType *type) {
     if (node == nullptr) {
-        ++deepinfer_cuda_stub::g_cuda_api_calls_on_null;
+        ::deepinfer_cuda_stub::g_cuda_api_calls_on_null++;
         return cudaErrorInvalidValue;
     }
-    *type = cudaGraphNodeTypeEventRecord;
+    *type = (node == &::deepinfer_cuda_stub::g_record_node) ? cudaGraphNodeTypeEventRecord : cudaGraphNodeTypeKernel;
     return cudaSuccess;
 }
 
 inline cudaError_t cudaGraphEventRecordNodeGetEvent(cudaGraphNode_t node, cudaEvent_t *event) {
     if (node == nullptr) {
-        ++deepinfer_cuda_stub::g_cuda_api_calls_on_null;
+        ::deepinfer_cuda_stub::g_cuda_api_calls_on_null++;
         return cudaErrorInvalidValue;
     }
-    *event = deepinfer_cuda_stub::g_node_event;
+    *event = ::deepinfer_cuda_stub::g_get_event_returns_null ? nullptr : ::deepinfer_cuda_stub::g_node_event;
     return cudaSuccess;
 }
 
 inline cudaError_t cudaGraphExecEventRecordNodeSetEvent(cudaGraphExec_t graph_exec, cudaGraphNode_t node, cudaEvent_t event) {
-    ++deepinfer_cuda_stub::g_set_event_calls;
+    ::deepinfer_cuda_stub::g_set_event_calls++;
     if (graph_exec == nullptr || node == nullptr || event == nullptr) {
-        ++deepinfer_cuda_stub::g_cuda_api_calls_on_null;
+        ::deepinfer_cuda_stub::g_cuda_api_calls_on_null++;
         return cudaErrorInvalidValue;
     }
-    deepinfer_cuda_stub::g_node_event = event;
+    ::deepinfer_cuda_stub::g_last_set_event = event;
     return cudaSuccess;
 }
 """
@@ -1906,14 +1948,22 @@ _GRAPH_TIMER_HARNESS_CPP = r"""
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
+
 #include "graph_timer/graph_timer.hpp"
 
 using namespace deepinfer::graph_timer;
-using namespace deepinfer_cuda_stub;
+
+static_assert(!std::is_copy_constructible_v<OwnedEventHandle>, "OwnedEventHandle must not be copy-constructible");
+static_assert(!std::is_copy_assignable_v<OwnedEventHandle>, "OwnedEventHandle must not be copy-assignable");
+static_assert(std::is_move_constructible_v<OwnedEventHandle>, "OwnedEventHandle must be move-constructible");
+static_assert(std::is_move_assignable_v<OwnedEventHandle>, "OwnedEventHandle must be move-assignable");
+static_assert(std::is_copy_constructible_v<BorrowedEventView>, "BorrowedEventView must be copy-constructible");
+static_assert(std::is_copy_assignable_v<BorrowedEventView>, "BorrowedEventView must be copy-assignable");
 
 static void expect_fail_closed(const std::string &label, const std::function<void()> &fn) {
     bool threw = false;
@@ -1934,233 +1984,312 @@ static void expect_fail_closed(const std::string &label, const std::function<voi
     }
 }
 
+static py::object make_graph_obj(int64_t raw_graph, int64_t raw_graph_exec) {
+    py::object obj(false);
+    obj.set_int64_method("raw_cuda_graph", raw_graph);
+    obj.set_int64_method("raw_cuda_graph_exec", raw_graph_exec);
+    return obj;
+}
+
 int main() {
-    // 1. Owned handle + copies -> cudaEventDestroy called exactly once when last copy drops.
-    reset();
-    {
-        EventHandle owned_primary = EventHandle::owned();
-        if (!owned_primary.is_owned() || owned_primary.raw_event() == 0) {
-            std::cerr << "owned_primary must be owned and non-null\n";
-            return 1;
-        }
-        {
-            EventHandle copy1 = owned_primary;
-            EventHandle copy2(copy1);
-            if (!(copy1 == owned_primary) || copy1.hash() != owned_primary.hash()) {
-                std::cerr << "owned copy equality/hash mismatch\n";
+    using namespace deepinfer_cuda_stub;
+    using namespace deepinfer_gt_stub;
+
+    // 1. Verify pybind.cpp registers OwnedEventHandle with std::unique_ptr holder and BorrowedEventView.
+    reset_pybind_registry();
+    pybind11::module mod;
+    pymodule_init(mod);
+    bool found_owned = false;
+    bool found_borrowed = false;
+    bool found_legacy = false;
+    for (const auto &cls : g_registered_classes) {
+        if (cls.name == "OwnedEventHandle") {
+            if (!cls.unique_ptr_holder) {
+                std::cerr << "OwnedEventHandle must use std::unique_ptr holder in pybind.cpp\n";
                 return 1;
             }
-            if (g_event_destroy_calls != 0) {
-                std::cerr << "cudaEventDestroy called prematurely while copies alive\n";
-                return 1;
-            }
+            found_owned = true;
         }
-        if (g_event_destroy_calls != 0) {
-            std::cerr << "cudaEventDestroy called prematurely while primary still alive\n";
-            return 1;
+        if (cls.name == "BorrowedEventView") {
+            found_borrowed = true;
+        }
+        if (cls.name == "EventHandle") {
+            found_legacy = true;
         }
     }
-    if (g_event_create_calls != 1 || g_event_destroy_calls != 1) {
-        std::cerr << "expected create==1, destroy==1 for owned handle + copies, got create="
-                  << g_event_create_calls << " destroy=" << g_event_destroy_calls << "\n";
+    if (!found_owned || !found_borrowed || found_legacy) {
+        std::cerr << "unexpected pybind class registration state\n";
         return 1;
     }
 
-    // 1b. Default constructor EventHandle() also owns and destroys exactly once.
+    // 2. RAII lifecycle: scope exit, move construction, move assignment, and non-owning BorrowedEventView.
     reset();
     {
-        EventHandle default_owned;
-        EventHandle default_copy = default_owned;
-        default_copy.record(0, false); // stream == 0 is valid default CUDA stream
-        default_copy.synchronize();
-        if (!default_copy.query()) {
-            std::cerr << "expected query() == true\n";
+        OwnedEventHandle e1;
+        if (g_create_calls != 1 || g_destroy_calls != 0) {
+            std::cerr << "expected 1 create and 0 destroys while e1 is alive\n";
             return 1;
         }
-        g_next_query_error = cudaErrorNotReady;
-        if (default_copy.query()) {
-            std::cerr << "expected query() == false on cudaErrorNotReady\n";
+        BorrowedEventView v1 = e1.view();
+        BorrowedEventView v2 = v1;
+        if (!(e1 == v1) || !(v1 == e1) || !(v1 == v2) || e1.hash() != v1.hash()) {
+            std::cerr << "OwnedEventHandle and BorrowedEventView identity/hash mismatch\n";
+            return 1;
+        }
+        OwnedEventHandle e2(std::move(e1));
+        if (g_destroy_calls != 0) {
+            std::cerr << "move construction must not destroy the moved event\n";
+            return 1;
+        }
+        OwnedEventHandle e3;
+        if (g_create_calls != 2 || g_destroy_calls != 0) {
+            std::cerr << "expected 2 creates and 0 destroys before move assignment\n";
+            return 1;
+        }
+        e3 = std::move(e2);
+        if (g_destroy_calls != 1) {
+            std::cerr << "move assignment must destroy replaced destination event once, got " << g_destroy_calls << "\n";
+            return 1;
+        }
+
+        // Moved-from handles (e1, e2) must fail closed on every operation without touching CUDA APIs.
+        const int rec_before = g_record_calls;
+        const int sync_before = g_sync_calls;
+        const int query_before = g_query_calls;
+        const int elapsed_before = g_elapsed_calls;
+        expect_fail_closed("moved-from record", [&] { e1.record(0x1000, false); });
+        expect_fail_closed("moved-from synchronize", [&] { e1.synchronize(); });
+        expect_fail_closed("moved-from query", [&] { (void)e1.query(); });
+        expect_fail_closed("moved-from elapsed_time(self)", [&] { (void)e1.elapsed_time(e3); });
+        expect_fail_closed("moved-from elapsed_time(end)", [&] { (void)e3.elapsed_time(e2); });
+        expect_fail_closed("moved-from view", [&] { (void)e1.view(); });
+        if (g_record_calls != rec_before || g_sync_calls != sync_before || g_query_calls != query_before ||
+            g_elapsed_calls != elapsed_before) {
+            std::cerr << "CUDA API invoked on moved-from OwnedEventHandle!\n";
             return 1;
         }
     }
-    if (g_event_create_calls != 1 || g_event_destroy_calls != 1) {
-        std::cerr << "expected create==1, destroy==1 for default EventHandle(), got create="
-                  << g_event_create_calls << " destroy=" << g_event_destroy_calls << "\n";
+    if (g_destroy_calls != 2) {
+        std::cerr << "expected exactly 2 cudaEventDestroy calls after scope exit, got " << g_destroy_calls << "\n";
         return 1;
     }
 
-    // 2. Borrowed handle + copies -> cudaEventDestroy == 0, equality/hash matches owned handle.
+    // 2b. Destructor tolerates cudaErrorCudartUnloading without throwing or calling cudaGetLastError,
+    //     and clears sticky error on non-unloading destroy errors.
     reset();
     {
-        EventHandle owned_evt = EventHandle::owned();
-        {
-            EventHandle borrowed1 = EventHandle::borrowed(owned_evt.raw_event());
-            EventHandle borrowed2 = borrowed1;
-            if (borrowed1.is_owned() || borrowed2.is_owned()) {
-                std::cerr << "borrowed handle must not report is_owned() == true\n";
-                return 1;
-            }
-            if (!(borrowed1 == owned_evt) || borrowed1.hash() != owned_evt.hash()) {
-                std::cerr << "borrowed and owned handles wrapping same raw event must match\n";
-                return 1;
-            }
-        }
-        if (g_event_destroy_calls != 0) {
-            std::cerr << "destroying borrowed handles must not invoke cudaEventDestroy, got "
-                      << g_event_destroy_calls << "\n";
-            return 1;
-        }
-    }
-    if (g_event_destroy_calls != 1) {
-        std::cerr << "expected exactly 1 cudaEventDestroy when owned handle finally drops, got "
-                  << g_event_destroy_calls << "\n";
-        return 1;
-    }
-
-    // 3. Destructor tolerates cudaErrorCudartUnloading without throwing or calling cudaGetLastError.
-    reset();
-    {
-        EventHandle unloading_evt = EventHandle::owned();
+        OwnedEventHandle unloading_evt;
         g_next_destroy_error = cudaErrorCudartUnloading;
     }
-    if (g_event_destroy_calls != 1 || g_get_last_error_calls != 0) {
-        std::cerr << "expected destroy==1 and get_last_error==0 on cudaErrorCudartUnloading, got destroy="
-                  << g_event_destroy_calls << " get_last_error=" << g_get_last_error_calls << "\n";
+    if (g_destroy_calls != 1 || g_get_last_error_calls != 0) {
+        std::cerr << "expected destroy==1 and get_last_error==0 on cudaErrorCudartUnloading\n";
+        return 1;
+    }
+    reset();
+    {
+        OwnedEventHandle err_evt;
+        g_next_destroy_error = cudaErrorInvalidValue;
+    }
+    if (g_destroy_calls != 1 || g_get_last_error_calls != 1) {
+        std::cerr << "expected destroy==1 and get_last_error==1 on non-unloading destroy error\n";
         return 1;
     }
 
-    // 4. cudaEventCreate failure throws without invoking cudaEventDestroy.
+    // 3. Default-constructed null BorrowedEventView and checked_handle(0) must fail closed.
+    reset();
+    expect_fail_closed("checked_handle(0)", [] { (void)checked_handle<cudaEvent_t>(0, "test_event"); });
+    {
+        BorrowedEventView null_view;
+        OwnedEventHandle live_evt;
+        BorrowedEventView live_view = live_evt.view();
+        expect_fail_closed("null BorrowedEventView record", [&] { null_view.record(0x1000, false); });
+        expect_fail_closed("null BorrowedEventView synchronize", [&] { null_view.synchronize(); });
+        expect_fail_closed("null BorrowedEventView query", [&] { (void)null_view.query(); });
+        expect_fail_closed("null BorrowedEventView elapsed_time(self)", [&] { (void)null_view.elapsed_time(live_view); });
+        expect_fail_closed("null BorrowedEventView elapsed_time(end)", [&] { (void)live_view.elapsed_time(null_view); });
+        if (g_record_calls != 0 || g_sync_calls != 0 || g_query_calls != 0 || g_elapsed_calls != 0) {
+            std::cerr << "CUDA API invoked on null BorrowedEventView!\n";
+            return 1;
+        }
+    }
+    if (g_destroy_calls != 1) {
+        std::cerr << "BorrowedEventView destruction must not call cudaEventDestroy\n";
+        return 1;
+    }
+
+    // 4. cudaEventCreate error/null return and capture_external with stream == 0 must fail closed.
     reset();
     g_next_create_error = cudaErrorMemoryAllocation;
     bool create_threw = false;
     try {
-        (void)EventHandle::owned();
+        OwnedEventHandle bad;
+        (void)bad;
     } catch (const std::runtime_error &) {
         create_threw = true;
     }
-    if (!create_threw || g_event_destroy_calls != 0) {
+    if (!create_threw || g_destroy_calls != 0) {
         std::cerr << "expected throw and destroy==0 when cudaEventCreate fails\n";
         return 1;
     }
 
-    // 4b. cudaEventCreate returning null fails closed without invoking cudaEventDestroy.
     reset();
     g_create_returns_null = true;
-    expect_fail_closed("cudaEventCreate null handle", [] { (void)EventHandle::owned(); });
-    if (g_event_destroy_calls != 0) {
+    expect_fail_closed("cudaEventCreate null return", [] { OwnedEventHandle bad; (void)bad; });
+    g_create_returns_null = false;
+    if (g_destroy_calls != 0) {
         std::cerr << "expected destroy==0 when cudaEventCreate returns null\n";
         return 1;
     }
 
-    // 5. Fail-closed null guards on handle == 0 before any reinterpret_cast or CUDA call.
+    {
+        OwnedEventHandle e_start;
+        OwnedEventHandle e_end;
+        expect_fail_closed("capture_external with stream == 0", [&] { e_start.record(0, true); });
+        if (g_record_calls != 0) {
+            std::cerr << "cudaEventRecordWithFlags called on capture_external with stream == 0\n";
+            return 1;
+        }
+        // Default stream (0) with capture_external == false succeeds with nullptr stream.
+        e_start.record(0, false);
+        if (g_record_calls != 1 || g_last_record_stream != nullptr || g_last_record_flags != cudaEventRecordDefault) {
+            std::cerr << "default stream record failed\n";
+            return 1;
+        }
+        // Non-zero stream with capture_external == true succeeds.
+        CUstream_st fake_stream{7};
+        e_end.record(reinterpret_cast<int64_t>(&fake_stream), true);
+        if (g_record_calls != 2 || g_last_record_stream != &fake_stream || g_last_record_flags != cudaEventRecordExternal) {
+            std::cerr << "capture_external non-null stream record failed\n";
+            return 1;
+        }
+        e_start.synchronize();
+        g_query_result = cudaErrorNotReady;
+        if (e_start.query() || g_get_last_error_calls != 1) {
+            std::cerr << "query not-ready did not return false and clear sticky error\n";
+            return 1;
+        }
+        g_query_result = cudaSuccess;
+        if (!e_start.query()) {
+            std::cerr << "query ready did not return true\n";
+            return 1;
+        }
+        if (e_start.elapsed_time(e_end) != 3.25f) {
+            std::cerr << "elapsed_time mismatch\n";
+            return 1;
+        }
+    }
+
+    // 5. GraphHandle and EventRecordNodeHandle null guards, graph_owner retention, and positive flow.
     reset();
-    expect_fail_closed("checked_handle(0)", [] { (void)checked_handle<cudaEvent_t>(0, "test_event"); });
-    expect_fail_closed("EventHandle::borrowed(0)", [] { (void)EventHandle::borrowed(0); });
+    CUgraph_st fake_graph{1};
+    CUgraphExec_st fake_graph_exec{2};
+    const int64_t raw_g = reinterpret_cast<int64_t>(&fake_graph);
+    const int64_t raw_ge = reinterpret_cast<int64_t>(&fake_graph_exec);
 
-    EventHandle valid_evt = EventHandle::owned();
-    EventHandle moved_from = EventHandle::owned();
-    EventHandle moved_to = std::move(moved_from);
-    if (moved_from.raw_event() != 0 || moved_from.is_owned()) {
-        std::cerr << "moved-from EventHandle must have raw_event == 0 and is_owned == false\n";
-        return 1;
-    }
-    expect_fail_closed("moved-from EventHandle::record", [&] { moved_from.record(0, false); });
-    expect_fail_closed("moved-from EventHandle::synchronize", [&] { moved_from.synchronize(); });
-    expect_fail_closed("moved-from EventHandle::query", [&] { (void)moved_from.query(); });
-    expect_fail_closed("moved-from EventHandle::elapsed_time (this)", [&] { (void)moved_from.elapsed_time(valid_evt); });
-    expect_fail_closed("moved-from EventHandle::elapsed_time (end)", [&] { (void)valid_evt.elapsed_time(moved_from); });
+    expect_fail_closed("GraphHandle(None)", [] { GraphHandle gh(py::none()); (void)gh; });
+    expect_fail_closed("GraphHandle null raw_cuda_graph", [&] { GraphHandle gh(make_graph_obj(0, raw_ge)); (void)gh; });
+    expect_fail_closed("GraphHandle null raw_cuda_graph_exec", [&] { GraphHandle gh(make_graph_obj(raw_g, 0)); (void)gh; });
 
-    // GraphHandle rejects None, raw_cuda_graph == 0, raw_cuda_graph_exec == 0.
-    expect_fail_closed("GraphHandle(None)", [] { (void)GraphHandle(py::none()); });
-    {
-        py::object bad_graph(false);
-        bad_graph.set_int64_method("raw_cuda_graph", 0);
-        bad_graph.set_int64_method("raw_cuda_graph_exec", 0x2000);
-        expect_fail_closed("GraphHandle raw_cuda_graph == 0", [&] { (void)GraphHandle(bad_graph); });
-    }
-    {
-        py::object bad_exec(false);
-        bad_exec.set_int64_method("raw_cuda_graph", 0x1000);
-        bad_exec.set_int64_method("raw_cuda_graph_exec", 0);
-        expect_fail_closed("GraphHandle raw_cuda_graph_exec == 0", [&] { (void)GraphHandle(bad_exec); });
-    }
-
-    // 6. EventRecordNodeHandle retains graph_owner_ after GraphHandle drops, and fails closed when moved-from.
     int graph_owner_destroyed = 0;
     {
-        g_graph_nodes = {reinterpret_cast<cudaGraphNode_t>(0x3000)};
-        g_node_event = reinterpret_cast<cudaEvent_t>(moved_to.raw_event());
-
         std::vector<EventRecordNodeHandle> nodes;
         {
-            py::object py_graph(false);
-            py_graph.set_int64_method("raw_cuda_graph", 0x1000);
-            py_graph.set_int64_method("raw_cuda_graph_exec", 0x2000);
+            py::object py_graph = make_graph_obj(raw_g, raw_ge);
             py_graph.set_owner_token(std::shared_ptr<void>(
                 reinterpret_cast<void *>(0x1), [&](void *) { ++graph_owner_destroyed; }));
 
             GraphHandle gh(py_graph);
+            g_get_nodes_returns_null = true;
+            expect_fail_closed("GraphHandle::get_event_record_nodes null node", [&] { (void)gh.get_event_record_nodes(); });
+            g_get_nodes_returns_null = false;
+
             nodes = gh.get_event_record_nodes();
         }
-        // GraphHandle and local py_graph are destroyed, but EventRecordNodeHandle keeps graph_owner_ alive.
+        // GraphHandle and local py_graph dropped, but EventRecordNodeHandle keeps graph_owner_ alive.
         if (nodes.size() != 1 || graph_owner_destroyed != 0 || nodes[0].graph_owner().is_none()) {
             std::cerr << "EventRecordNodeHandle failed to retain graph_owner_ alive\n";
             return 1;
         }
 
-        // get_event() returns borrowed handle (no cudaEventDestroy when dropped).
-        const int destroy_before = g_event_destroy_calls;
+        g_get_event_returns_null = true;
+        expect_fail_closed("EventRecordNodeHandle::get_event null", [&] { (void)nodes[0].get_event(); });
+        g_get_event_returns_null = false;
+
         {
-            EventHandle node_evt = nodes[0].get_event();
-            if (node_evt.is_owned() || !(node_evt == moved_to)) {
-                std::cerr << "get_event() must return borrowed EventHandle matching node event\n";
+            OwnedEventHandle original;
+            OwnedEventHandle replacement;
+            OwnedEventHandle moved_target(std::move(replacement));
+            g_node_event = &g_event_pool[0];
+
+            BorrowedEventView borrowed = nodes[0].get_event();
+            if (!(borrowed == original) || !(original == borrowed) || borrowed.hash() != original.hash()) {
+                std::cerr << "EventRecordNodeHandle::get_event view did not match original OwnedEventHandle\n";
                 return 1;
             }
+            // Reject moved-from OwnedEventHandle in set_event without touching CUDA API.
+            expect_fail_closed("EventRecordNodeHandle::set_event moved-from", [&] { nodes[0].set_event(replacement); });
+            if (g_set_event_calls != 0) {
+                std::cerr << "cudaGraphExecEventRecordNodeSetEvent called on moved-from handle\n";
+                return 1;
+            }
+            nodes[0].set_event(moved_target);
+            if (g_set_event_calls != 1 || g_last_set_event != &g_event_pool[1]) {
+                std::cerr << "EventRecordNodeHandle::set_event did not pass replacement handle\n";
+                return 1;
+            }
+
+            // Moved-from EventRecordNodeHandle fails closed on get_event() and set_event().
+            EventRecordNodeHandle moved_node = std::move(nodes[0]);
+            expect_fail_closed("moved-from EventRecordNodeHandle::get_event", [&] { (void)nodes[0].get_event(); });
+            expect_fail_closed("moved-from EventRecordNodeHandle::set_event", [&] { nodes[0].set_event(moved_target); });
+            (void)moved_node.get_event();
         }
-        if (g_event_destroy_calls != destroy_before) {
-            std::cerr << "borrowed handle from get_event() invoked cudaEventDestroy\n";
+        if (g_destroy_calls != 2) {
+            std::cerr << "expected 2 cudaEventDestroy calls (and 0 from BorrowedEventView), got " << g_destroy_calls << "\n";
             return 1;
         }
-
-        // set_event() rejects moved-from (null) event and accepts valid event.
-        expect_fail_closed("EventRecordNodeHandle::set_event(null event)", [&] { nodes[0].set_event(moved_from); });
-        nodes[0].set_event(valid_evt);
-        if (g_set_event_calls != 1) {
-            std::cerr << "expected 1 valid set_event call, got " << g_set_event_calls << "\n";
-            return 1;
-        }
-
-        // Moved-from EventRecordNodeHandle fails closed on get_event() and set_event().
-        EventRecordNodeHandle moved_node = std::move(nodes[0]);
-        expect_fail_closed("moved-from EventRecordNodeHandle::get_event", [&] { (void)nodes[0].get_event(); });
-        expect_fail_closed("moved-from EventRecordNodeHandle::set_event", [&] { nodes[0].set_event(valid_evt); });
-        (void)moved_node.get_event();
     }
     if (graph_owner_destroyed != 1) {
         std::cerr << "expected graph_owner_destroyed == 1 after EventRecordNodeHandle dropped, got "
                   << graph_owner_destroyed << "\n";
         return 1;
     }
-
     if (g_cuda_api_calls_on_null != 0) {
         std::cerr << "CUDA API was invoked with null handle " << g_cuda_api_calls_on_null << " time(s)\n";
         return 1;
     }
 
-    // Ensure pybind.cpp symbols link cleanly.
-    py::module m;
-    pymodule_init(m);
+    return 0;
+}
+"""
+
+_GRAPH_TIMER_NPU_HARNESS_CPP = r"""
+#include <type_traits>
+
+#include "graph_timer/graph_timer.hpp"
+
+using namespace deepinfer::graph_timer;
+
+static_assert(!std::is_copy_constructible_v<OwnedEventHandle>, "OwnedEventHandle must not be copy-constructible under WITH_NPU");
+static_assert(!std::is_copy_assignable_v<OwnedEventHandle>, "OwnedEventHandle must not be copy-assignable under WITH_NPU");
+static_assert(std::is_move_constructible_v<OwnedEventHandle>, "OwnedEventHandle must be move-constructible under WITH_NPU");
+static_assert(std::is_copy_constructible_v<BorrowedEventView>, "BorrowedEventView must be copy-constructible under WITH_NPU");
+
+int main() {
+    pybind11::module mod;
+    pymodule_init(mod);
     return 0;
 }
 """
 
 
 def test_graph_timer_event_handle_raii_and_null_guards(tmp_path: Path) -> None:
-    """Compila `csrc/graph_timer/graph_timer_cuda.cpp` e `pybind.cpp` reais com stub CUDA em CPU.
+    """Compila e executa `graph_timer_cuda.cpp`, `graph_timer_asc.cpp` e `pybind.cpp` reais.
 
-    Valida `cudaEventDestroy == 1` para handle proprietário + cópias, `== 0` para handle emprestado,
-    tolerância a `cudaErrorCudartUnloading` no destrutor, exceção fail-closed em handle `0` e
-    retenção de `graph_owner_` em `EventRecordNodeHandle`.
+    Valida RAII move-only em `OwnedEventHandle` (`std::unique_ptr` com `cudaEventDestroy` e
+    tolerância a `cudaErrorCudartUnloading`), view não-proprietária `BorrowedEventView`,
+    guardas fail-closed em todo `reinterpret_cast`, retenção de `graph_owner_` em
+    `EventRecordNodeHandle` e adaptação de `deepinfer/timer.py`.
     """
     compiler = _find_cxx_compiler()
     stub_inc = tmp_path / "stubs"
@@ -2171,34 +2300,37 @@ def test_graph_timer_event_handle_raii_and_null_guards(tmp_path: Path) -> None:
     (stub_inc / "cuda_runtime.h").write_text(_GRAPH_TIMER_CUDA_RUNTIME_H, encoding="utf-8")
     (stub_inc / "c10" / "cuda" / "CUDAException.h").write_text(_GRAPH_TIMER_CUDA_EXCEPTION_H, encoding="utf-8")
 
-    harness = tmp_path / "graph_timer_harness.cpp"
-    harness.write_text(_GRAPH_TIMER_HARNESS_CPP, encoding="utf-8")
-    binary = tmp_path / "graph_timer_harness"
-
-    cmd = [
+    # 1. CUDA build: real graph_timer_cuda.cpp + pybind.cpp + harness.
+    cuda_harness = tmp_path / "graph_timer_cuda_harness.cpp"
+    cuda_harness.write_text(_GRAPH_TIMER_HARNESS_CPP, encoding="utf-8")
+    cuda_bin = tmp_path / "graph_timer_cuda_harness"
+    cmd_cuda = [
         compiler,
         "-std=c++20",
         "-O2",
         "-Wall",
         "-Wextra",
+        "-Wno-unused-parameter",
         "-I",
         str(stub_inc),
         "-I",
         str(_CSRC_DIR),
         str(_CSRC_DIR / "graph_timer" / "graph_timer_cuda.cpp"),
         str(_CSRC_DIR / "graph_timer" / "pybind.cpp"),
-        str(harness),
+        str(cuda_harness),
         "-o",
-        str(binary),
+        str(cuda_bin),
     ]
-    res_compile = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res_compile = subprocess.run(cmd_cuda, capture_output=True, text=True, check=False)
     assert res_compile.returncode == 0, f"Falha ao compilar graph_timer_cuda.cpp/pybind.cpp:\n{res_compile.stderr}"
 
-    res_run = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
-    assert res_run.returncode == 0, f"Harness graph_timer falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
+    res_run = subprocess.run([str(cuda_bin)], capture_output=True, text=True, check=False)
+    assert res_run.returncode == 0, f"Harness graph_timer CUDA falhou:\nSTDOUT:\n{res_run.stdout}\nSTDERR:\n{res_run.stderr}"
 
-    # Verifica também que o backend NPU (`graph_timer_asc.cpp`) continua compilando com `-DWITH_NPU`.
-    npu_obj = tmp_path / "graph_timer_asc.o"
+    # 2. NPU build (-DWITH_NPU): real graph_timer_asc.cpp + pybind.cpp + harness.
+    npu_harness = tmp_path / "graph_timer_npu_harness.cpp"
+    npu_harness.write_text(_GRAPH_TIMER_NPU_HARNESS_CPP, encoding="utf-8")
+    npu_bin = tmp_path / "graph_timer_npu_harness"
     cmd_npu = [
         compiler,
         "-std=c++20",
@@ -2211,10 +2343,20 @@ def test_graph_timer_event_handle_raii_and_null_guards(tmp_path: Path) -> None:
         str(stub_inc),
         "-I",
         str(_CSRC_DIR),
-        "-c",
         str(_CSRC_DIR / "graph_timer" / "graph_timer_asc.cpp"),
+        str(_CSRC_DIR / "graph_timer" / "pybind.cpp"),
+        str(npu_harness),
         "-o",
-        str(npu_obj),
+        str(npu_bin),
     ]
-    res_npu = subprocess.run(cmd_npu, capture_output=True, text=True, check=False)
-    assert res_npu.returncode == 0, f"Falha ao compilar graph_timer_asc.cpp (-DWITH_NPU):\n{res_npu.stderr}"
+    res_npu_compile = subprocess.run(cmd_npu, capture_output=True, text=True, check=False)
+    assert res_npu_compile.returncode == 0, f"Falha ao compilar graph_timer_asc.cpp/pybind.cpp (-DWITH_NPU):\n{res_npu_compile.stderr}"
+
+    res_npu_run = subprocess.run([str(npu_bin)], capture_output=True, text=True, check=False)
+    assert res_npu_run.returncode == 0, f"Harness graph_timer NPU falhou:\nSTDOUT:\n{res_npu_run.stdout}\nSTDERR:\n{res_npu_run.stderr}"
+
+    # 3. Verify deepinfer/timer.py migrated completely from EventHandle to OwnedEventHandle/BorrowedEventView.
+    timer_src = (_DEEPINFER_ROOT / "deepinfer" / "timer.py").read_text(encoding="utf-8")
+    assert "OwnedEventHandle" in timer_src
+    assert "BorrowedEventView" in timer_src
+    assert "EventHandle" not in timer_src.replace("OwnedEventHandle", "")

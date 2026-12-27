@@ -5,12 +5,13 @@ use arkhe_ethercat_bus::{
     canonical_foxglove_schemas, crc32_ieee, ActuatorGroup, BoundedReadOnlyRos2Bridge,
     BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter, GroupRingCycleReport,
     InMemoryRos2ReadOnlySink, JointFeedback, JointId, McapEpisodeReader, McapEpisodeWriter,
-    McapReplayError, ProprioceptiveImuSnapshot, ReadOnlyRos2Bridge, RingCycleReport, RingHealth,
-    RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError, SafetyPlaneTelemetryState,
-    TelemetrySampleBundle, TransportMode, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EXPECTED_LOWER_WKC,
-    EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, MAX_JITTER_BUDGET_NS, MCAP_MAGIC,
-    NOMINAL_CYCLE_PERIOD_US, SCHEMA_ARKHE_SAFETY_STATE, SCHEMA_FOXGLOVE_IMU,
-    SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU, TOPIC_JOINT_STATES, TOPIC_SAFETY_STATE,
+    McapReadPolicy, McapReplayError, ProprioceptiveImuSnapshot, ReadOnlyRos2Bridge,
+    RingCycleReport, RingHealth, RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError,
+    SafetyPlaneTelemetryState, TelemetrySampleBundle, TransportMode,
+    DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
+    MAX_JITTER_BUDGET_NS, MAX_MCAP_FILE_BYTES, MCAP_MAGIC, NOMINAL_CYCLE_PERIOD_US,
+    SCHEMA_ARKHE_SAFETY_STATE, SCHEMA_FOXGLOVE_IMU, SCHEMA_FOXGLOVE_JOINT_STATES, TOPIC_IMU,
+    TOPIC_JOINT_STATES, TOPIC_SAFETY_STATE,
 };
 #[cfg(feature = "sim-test-only")]
 use arkhe_ethercat_bus::{read_telemetry_frame_from_seqlock, DaemonConfig, EtherCatDaemonHandle};
@@ -507,10 +508,10 @@ fn ros2_signed_commands_bridge_rejects_unsigned_and_stale_fail_closed() {
 }
 
 #[cfg(feature = "ros2-signed-commands")]
-fn signed_ros2_command(
+fn signed_ros2_command_at(
     gov_key: &ed25519_dalek::SigningKey,
     sequence: u64,
-    now_ns: u64,
+    timestamp_ns: u64,
     nonce: u64,
     expires_at_ms: u64,
 ) -> arkhe_ethercat_bus::IncomingRos2Command {
@@ -521,7 +522,6 @@ fn signed_ros2_command(
     use arkhe_safety_mcu::ProceedToken;
 
     let topic = "/joint_trajectory_controller/commands";
-    let timestamp_ns = now_ns.saturating_sub(1_000_000);
     let commands = vec![
         JointCommand {
             target_position_rad: 0.0,
@@ -547,6 +547,119 @@ fn signed_ros2_command(
         elapsed_since_heartbeat_ms: 1,
         proceed_token: Some(token),
         commands,
+    }
+}
+
+#[cfg(feature = "ros2-signed-commands")]
+fn signed_ros2_command(
+    gov_key: &ed25519_dalek::SigningKey,
+    sequence: u64,
+    now_ns: u64,
+    nonce: u64,
+    expires_at_ms: u64,
+) -> arkhe_ethercat_bus::IncomingRos2Command {
+    signed_ros2_command_at(
+        gov_key,
+        sequence,
+        now_ns.saturating_sub(1_000_000),
+        nonce,
+        expires_at_ms,
+    )
+}
+
+#[cfg(feature = "ros2-signed-commands")]
+#[test]
+fn ros2_signed_commands_bridge_prunes_expired_nonces_fifo_in_bounded_memory() {
+    use arkhe_ethercat_bus::{
+        safety_limits_from_actuator_map, ActuatorMap, BridgeRejectReason, FailClosedRos2Bridge,
+        Ros2BridgeBoundary,
+    };
+    use arkhe_safety_core::SafetyPlane33Dof;
+    use ed25519_dalek::SigningKey;
+
+    let gov_key = SigningKey::from_bytes(&[0x72; 32]);
+    let map = ActuatorMap::humanoid_33dof();
+    let safety_plane = SafetyPlane33Dof::new(safety_limits_from_actuator_map(&map));
+    let ttl_ms = 100u64;
+    let max_entries = 4usize;
+    let mut bridge = FailClosedRos2Bridge::new(gov_key.verifying_key(), safety_plane)
+        .with_nonce_ttl_ms(ttl_ms)
+        .with_max_active_nonces(max_entries);
+
+    assert_eq!(bridge.nonce_ttl_ms(), ttl_ms);
+    assert_eq!(bridge.max_active_nonces(), max_entries);
+    assert_eq!(bridge.active_nonces_count(), 0);
+
+    // Preenche a janela com 4 nonces em t = 1000, 1010, 1020, 1030 ms (expirações: 1100..1130 ms).
+    let mut first_four = Vec::new();
+    for i in 0..4u64 {
+        let now_ms = 1_000 + i * 10;
+        let now_ns = now_ms * 1_000_000;
+        let cmd =
+            signed_ros2_command_at(&gov_key, i + 1, now_ns - 1_000_000, i + 1, now_ms + ttl_ms);
+        bridge
+            .ingest_external_command(&cmd, now_ns)
+            .expect("comando válido dentro do limite deve ser aceito");
+        first_four.push(cmd);
+    }
+    assert_eq!(bridge.active_nonces_count(), 4);
+
+    // Em t = 1110 ms, os dois primeiros nonces (expires_at_ms = 1100 e 1110) são podados.
+    let now_ms = 1_110u64;
+    let now_ns = now_ms * 1_000_000;
+    let fifth = signed_ros2_command_at(&gov_key, 5, now_ns - 1_000_000, 5, now_ms + ttl_ms);
+    bridge
+        .ingest_external_command(&fifth, now_ns)
+        .expect("poda deve liberar slots expirados antes de admitir novo nonce");
+    assert_eq!(
+        bridge.active_nonces_count(),
+        3,
+        "2 nonces expirados podados + 1 inserido => 3 ativos"
+    );
+
+    // Nonce 3 ainda não expirou (expires_at_ms = 1120 > 1110): replay deve continuar rejeitado.
+    let replay_active = signed_ros2_command_at(&gov_key, 6, now_ns - 1_000_000, 3, now_ms + 10);
+    assert_eq!(
+        bridge.ingest_external_command(&replay_active, now_ns),
+        Err(BridgeRejectReason::ReplayedAuthorizationNonce { nonce: 3 })
+    );
+
+    // Nonce 1 já foi podado (expires_at_ms = 1100 <= 1110): mesmo com timestamp fresco no frame,
+    // qualquer token com expires_at_ms = 1100 falha fail-closed por ExpiredAuthorizationToken.
+    let replayed_expired = signed_ros2_command_at(&gov_key, 7, now_ns - 1_000_000, 1, 1_100);
+    assert_eq!(
+        bridge.ingest_external_command(&replayed_expired, now_ns),
+        Err(BridgeRejectReason::ExpiredAuthorizationToken {
+            now_ms,
+            expires_at_ms: 1_100,
+        })
+    );
+    assert!(matches!(
+        bridge.ingest_external_command(&first_four[0], now_ns),
+        Err(BridgeRejectReason::StaleTimestamp { .. })
+    ));
+
+    // Fluxo contínuo de 60 quadros avançando 50 ms por quadro mantém cardinalidade estritamente limitada.
+    for step in 0..60u64 {
+        let step_ms = 1_200 + step * 50;
+        let step_ns = step_ms * 1_000_000;
+        let nonce = 100 + step;
+        let cmd = signed_ros2_command_at(
+            &gov_key,
+            nonce,
+            step_ns - 1_000_000,
+            nonce,
+            step_ms + ttl_ms,
+        );
+        bridge
+            .ingest_external_command(&cmd, step_ns)
+            .expect("fluxo contínuo com poda não deve saturar");
+        assert!(
+            bridge.active_nonces_count() <= max_entries,
+            "cache anti-replay excedeu o teto configurado: {} > {}",
+            bridge.active_nonces_count(),
+            max_entries
+        );
     }
 }
 
@@ -633,6 +746,104 @@ fn ros2_bridge_prunes_expired_nonces_and_bounds_memory() {
         5 + windows * window_size as u64
     );
     assert_eq!(bridge.active_nonce_count(), window_size);
+}
+
+#[cfg(feature = "ros2-signed-commands")]
+#[test]
+fn ros2_signed_commands_bridge_rejects_fail_closed_on_nonce_saturation_and_ttl_violation() {
+    use arkhe_ethercat_bus::{
+        safety_limits_from_actuator_map, ActuatorMap, BridgeRejectReason, FailClosedRos2Bridge,
+        Ros2BridgeBoundary, MAX_ACTIVE_ROS2_NONCES,
+    };
+    use arkhe_safety_core::SafetyPlane33Dof;
+    use ed25519_dalek::SigningKey;
+
+    let gov_key = SigningKey::from_bytes(&[0x73; 32]);
+    let map = ActuatorMap::humanoid_33dof();
+    let safety_plane = SafetyPlane33Dof::new(safety_limits_from_actuator_map(&map));
+    let ttl_ms = 200u64;
+    let max_entries = 3usize;
+
+    // Confirma clamp de segurança contra configuração acima de MAX_ACTIVE_ROS2_NONCES.
+    let clamped_bridge = FailClosedRos2Bridge::new(gov_key.verifying_key(), safety_plane.clone())
+        .with_max_active_nonces(MAX_ACTIVE_ROS2_NONCES + 1_000);
+    assert_eq!(clamped_bridge.max_active_nonces(), MAX_ACTIVE_ROS2_NONCES);
+
+    let mut bridge = FailClosedRos2Bridge::new(gov_key.verifying_key(), safety_plane)
+        .with_nonce_ttl_ms(ttl_ms)
+        .with_max_active_nonces(max_entries);
+
+    let base_ms = 5_000u64;
+    let base_ns = base_ms * 1_000_000;
+
+    // 1. Token com TTL maior que o TTL máximo da ponte -> rejeitado fail-closed sem consumir slot.
+    let over_ttl_cmd =
+        signed_ros2_command_at(&gov_key, 1, base_ns - 1_000_000, 1, base_ms + ttl_ms + 1);
+    assert_eq!(
+        bridge.ingest_external_command(&over_ttl_cmd, base_ns),
+        Err(BridgeRejectReason::AuthorizationTokenTtlExceeded {
+            now_ms: base_ms,
+            expires_at_ms: base_ms + ttl_ms + 1,
+            max_ttl_ms: ttl_ms,
+        })
+    );
+    assert_eq!(bridge.active_nonces_count(), 0);
+
+    // 2. Preenche os 3 slots disponíveis dentro da janela ativa (t = 5000, 5001, 5002 ms).
+    for i in 0..3u64 {
+        let now_ms = base_ms + i;
+        let now_ns = now_ms * 1_000_000;
+        let cmd = signed_ros2_command_at(
+            &gov_key,
+            i + 10,
+            now_ns - 1_000_000,
+            i + 10,
+            now_ms + ttl_ms,
+        );
+        bridge
+            .ingest_external_command(&cmd, now_ns)
+            .expect("slots livres devem ser aceitos");
+    }
+    assert_eq!(bridge.active_nonces_count(), max_entries);
+
+    // 3. Novo nonce com cache saturado e nenhum item expirado -> rejeição fail-closed por saturação.
+    let sat_ms = base_ms + 3;
+    let sat_ns = sat_ms * 1_000_000;
+    let saturated_cmd =
+        signed_ros2_command_at(&gov_key, 20, sat_ns - 1_000_000, 20, sat_ms + ttl_ms);
+    assert_eq!(
+        bridge.ingest_external_command(&saturated_cmd, sat_ns),
+        Err(BridgeRejectReason::NonceCacheSaturated {
+            active: max_entries,
+            max: max_entries,
+        })
+    );
+    assert_eq!(bridge.active_nonces_count(), max_entries);
+    assert_eq!(bridge.accepted_commands_count(), 3);
+
+    // 4. Replay de nonce ativo mesmo sob saturação continua classificado como replay.
+    let replay_cmd = signed_ros2_command_at(&gov_key, 21, sat_ns - 1_000_000, 10, sat_ms + ttl_ms);
+    assert_eq!(
+        bridge.ingest_external_command(&replay_cmd, sat_ns),
+        Err(BridgeRejectReason::ReplayedAuthorizationNonce { nonce: 10 })
+    );
+
+    // 5. Quando o primeiro nonce expira (t = base_ms + ttl_ms = 5200 ms), a poda libera 1 slot.
+    let recover_ms = base_ms + ttl_ms;
+    let recover_ns = recover_ms * 1_000_000;
+    let recovered_cmd = signed_ros2_command_at(
+        &gov_key,
+        22,
+        recover_ns - 1_000_000,
+        22,
+        recover_ms + ttl_ms,
+    );
+    let auth = bridge
+        .ingest_external_command(&recovered_cmd, recover_ns)
+        .expect("poda deve permitir recuperação automática após expiração do elemento mais antigo");
+    assert_eq!(auth.token_nonce, 22);
+    assert_eq!(bridge.active_nonces_count(), max_entries);
+    assert_eq!(bridge.accepted_commands_count(), 4);
 }
 
 #[cfg(feature = "ros2-signed-commands")]
@@ -827,4 +1038,579 @@ fn mcap_ros2_exposes_canonical_foxglove_schemas_for_joint_states_imu_and_safety_
         assert_eq!(frames.len(), 1);
         assert_eq!(replay_summary, summary);
     }
+}
+
+fn find_mcap_record_body_range(bytes: &[u8], target_opcode: u8) -> (usize, usize) {
+    let end = bytes.len() - MCAP_MAGIC.len();
+    let mut cursor = MCAP_MAGIC.len();
+    while cursor < end {
+        let opcode = bytes[cursor];
+        cursor += 1;
+        let len = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap()) as usize;
+        cursor += 8;
+        let body_start = cursor;
+        let body_end = body_start + len;
+        if opcode == target_opcode {
+            return (body_start, body_end);
+        }
+        cursor = body_end;
+    }
+    panic!("registro MCAP com opcode 0x{target_opcode:02x} não encontrado");
+}
+
+fn zero_data_end_crc(mcap: &[u8]) -> Vec<u8> {
+    let (start, end) = find_mcap_record_body_range(mcap, 0x0F);
+    assert_eq!(end - start, 4);
+    let mut out = mcap.to_vec();
+    out[start..end].fill(0);
+    out
+}
+
+fn zero_footer_summary_crc(mcap: &[u8]) -> Vec<u8> {
+    let (start, end) = find_mcap_record_body_range(mcap, 0x02);
+    assert_eq!(end - start, 20);
+    let mut out = mcap.to_vec();
+    out[start + 16..end].fill(0);
+    out
+}
+
+fn rebuild_mcap_with_custom_message_payload(valid_bytes: &[u8], new_payload: &[u8]) -> Vec<u8> {
+    const OP_FOOTER: u8 = 0x02;
+    const OP_MESSAGE: u8 = 0x05;
+    const OP_STATISTICS: u8 = 0x0B;
+    const OP_DATA_END: u8 = 0x0F;
+
+    let end = valid_bytes.len() - MCAP_MAGIC.len();
+    let mut cursor = MCAP_MAGIC.len();
+    let mut out = Vec::with_capacity(valid_bytes.len() + new_payload.len());
+    out.extend_from_slice(&MCAP_MAGIC);
+
+    let mut summary_start: Option<u64> = None;
+
+    while cursor < end {
+        let opcode = valid_bytes[cursor];
+        cursor += 1;
+        let len = u64::from_le_bytes(valid_bytes[cursor..cursor + 8].try_into().unwrap()) as usize;
+        cursor += 8;
+        let body = &valid_bytes[cursor..cursor + len];
+        cursor += len;
+
+        match opcode {
+            OP_MESSAGE => {
+                let mut new_body = Vec::with_capacity(22 + new_payload.len());
+                new_body.extend_from_slice(&body[..22]);
+                new_body.extend_from_slice(new_payload);
+                out.push(OP_MESSAGE);
+                out.extend_from_slice(&(new_body.len() as u64).to_le_bytes());
+                out.extend_from_slice(&new_body);
+            }
+            OP_DATA_END => {
+                let data_crc = crc32_ieee(&out);
+                out.push(OP_DATA_END);
+                out.extend_from_slice(&4u64.to_le_bytes());
+                out.extend_from_slice(&data_crc.to_le_bytes());
+            }
+            OP_STATISTICS => {
+                summary_start = Some(out.len() as u64);
+                out.push(OP_STATISTICS);
+                out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+                out.extend_from_slice(body);
+            }
+            OP_FOOTER => {
+                let sum_start = summary_start.expect("Statistics deve preceder Footer");
+                let mut footer_prefix = [0u8; 25];
+                footer_prefix[0] = OP_FOOTER;
+                footer_prefix[1..9].copy_from_slice(&20u64.to_le_bytes());
+                footer_prefix[9..17].copy_from_slice(&sum_start.to_le_bytes());
+                footer_prefix[17..25].copy_from_slice(&0u64.to_le_bytes());
+
+                let mut summary_crc_input = Vec::new();
+                summary_crc_input.extend_from_slice(&out[(sum_start as usize)..]);
+                summary_crc_input.extend_from_slice(&footer_prefix);
+                let summary_crc = crc32_ieee(&summary_crc_input);
+
+                out.extend_from_slice(&footer_prefix);
+                out.extend_from_slice(&summary_crc.to_le_bytes());
+            }
+            _ => {
+                out.push(opcode);
+                out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+                out.extend_from_slice(body);
+            }
+        }
+    }
+
+    out.extend_from_slice(&MCAP_MAGIC);
+    out
+}
+
+fn build_mcap_with_mutated_message_payload(
+    mcap: &[u8],
+    mutate_payload: impl FnOnce(&str) -> String,
+) -> Vec<u8> {
+    let (msg_start, msg_end) = find_mcap_record_body_range(mcap, 0x05);
+    let payload_str =
+        std::str::from_utf8(&mcap[msg_start + 22..msg_end]).expect("payload JSON UTF-8");
+    let new_payload = mutate_payload(payload_str);
+    rebuild_mcap_with_custom_message_payload(mcap, new_payload.as_bytes())
+}
+
+#[test]
+fn mcap_reader_rejects_zeroed_data_end_and_summary_end_crc() {
+    let mut writer = McapEpisodeWriter::new_canonical("ep-crc-zero-neg").expect("writer válido");
+    writer
+        .record_frame(&sample_frame("ep-crc-zero-neg", 1))
+        .expect("gravação válida");
+    let (valid_bytes, _) = writer.finish().expect("finalização válida");
+
+    // 1. Zerar os 4 bytes de CRC-32 no registro DataEnd (0x0F) deve falhar fail-closed.
+    let (data_end_start, data_end_end) = find_mcap_record_body_range(&valid_bytes, 0x0F);
+    assert_eq!(data_end_end - data_end_start, 4);
+    let mut zeroed_data_end = valid_bytes.clone();
+    zeroed_data_end[data_end_start..data_end_end].fill(0);
+    let err_data_end = McapEpisodeReader::from_bytes(zeroed_data_end)
+        .replay_frames()
+        .expect_err("CRC-32 zerado em data_end deve ser rejeitado fail-closed");
+    assert_eq!(
+        err_data_end,
+        McapReplayError::MissingChecksum {
+            section: "data_end"
+        }
+    );
+
+    // 2. Zerar os 4 bytes de summary_crc no registro Footer (0x02) deve falhar fail-closed.
+    let (footer_start, footer_end) = find_mcap_record_body_range(&valid_bytes, 0x02);
+    assert_eq!(footer_end - footer_start, 20);
+    let mut zeroed_summary_end = valid_bytes;
+    zeroed_summary_end[footer_start + 16..footer_end].fill(0);
+    let err_summary_end = McapEpisodeReader::from_bytes(zeroed_summary_end)
+        .replay_frames()
+        .expect_err("CRC-32 zerado em summary_end deve ser rejeitado fail-closed");
+    assert_eq!(
+        err_summary_end,
+        McapReplayError::MissingChecksum {
+            section: "summary_end"
+        }
+    );
+}
+
+#[test]
+fn mcap_reader_rejects_duplicate_json_keys_f01() {
+    let frame = sample_frame("ep-f01-dup-key", 1);
+    let mut writer = McapEpisodeWriter::new_canonical("ep-f01-dup-key").expect("writer válido");
+    writer.record_frame(&frame).expect("gravação válida");
+    let (valid_bytes, _) = writer.finish().expect("finalização válida");
+
+    // Controle positivo: reconstrução com payload JSON legítimo e CRCs válidos passa.
+    let clean_json = serde_json::to_string(&frame).expect("serialização JSON válida");
+    let rebuilt_clean =
+        rebuild_mcap_with_custom_message_payload(&valid_bytes, clean_json.as_bytes());
+    let (replayed, _) = McapEpisodeReader::from_bytes(rebuilt_clean)
+        .replay_frames()
+        .expect("container reconstruído sem chaves duplicadas deve ser aceito");
+    assert_eq!(replayed.len(), 1);
+
+    // 1. Chave duplicada no nível raiz do JSON (mesmo com CRC-32 recalculado válido).
+    let dup_top_json = clean_json.replacen(
+        r#"{"episode_id":"#,
+        r#"{"episode_id":"ep-spoofed","episode_id":"#,
+        1,
+    );
+    assert_ne!(dup_top_json, clean_json);
+    let mcap_dup_top =
+        rebuild_mcap_with_custom_message_payload(&valid_bytes, dup_top_json.as_bytes());
+    let err_top = McapEpisodeReader::from_bytes(mcap_dup_top)
+        .replay_frames()
+        .expect_err("chave duplicada no nível raiz deve falhar fail-closed (AACA F0.1)");
+    assert_eq!(
+        err_top,
+        McapReplayError::DuplicateJsonKey("episode_id".to_string())
+    );
+
+    // 2. Chave duplicada em objeto aninhado (`snapshot.energized`) com CRC-32 válido.
+    let dup_nested_json = clean_json.replacen(
+        r#""energized":true"#,
+        r#""energized":false,"energized":true"#,
+        1,
+    );
+    assert_ne!(dup_nested_json, clean_json);
+    let mcap_dup_nested =
+        rebuild_mcap_with_custom_message_payload(&valid_bytes, dup_nested_json.as_bytes());
+    let err_nested = McapEpisodeReader::from_bytes(mcap_dup_nested)
+        .replay_frames()
+        .expect_err("chave duplicada aninhada deve falhar fail-closed (AACA F0.1)");
+    assert_eq!(
+        err_nested,
+        McapReplayError::DuplicateJsonKey("energized".to_string())
+    );
+}
+
+#[test]
+fn mcap_reader_rejects_file_exceeding_max_bytes() {
+    assert_eq!(MAX_MCAP_FILE_BYTES, 64 * 1024 * 1024);
+
+    let tmp = tempfile::tempdir().expect("diretório temporário");
+    let mcap_path = tmp.path().join("bounded-episode.mcap");
+
+    let mut writer = McapEpisodeWriter::new_canonical("ep-bounded-read").expect("writer válido");
+    writer
+        .record_frame(&sample_frame("ep-bounded-read", 1))
+        .expect("gravação válida");
+    let expected_summary = writer
+        .finish_to_path(&mcap_path)
+        .expect("gravação em disco válida");
+
+    let file_len = std::fs::metadata(&mcap_path)
+        .expect("metadados do arquivo MCAP")
+        .len();
+    assert!(file_len > 1);
+
+    // Limite estritamente menor que o tamanho do arquivo -> rejeição fail-closed FileTooLarge.
+    let err_too_large = McapEpisodeReader::from_path_with_limit(&mcap_path, file_len - 1)
+        .err()
+        .expect("arquivo acima de max_bytes deve falhar fail-closed");
+    assert_eq!(
+        err_too_large,
+        McapReplayError::FileTooLarge {
+            actual: file_len,
+            max: file_len - 1,
+        }
+    );
+
+    // Limite exato igual ao tamanho do arquivo -> aceito e reproduzido deterministicamente.
+    let reader_exact = McapEpisodeReader::from_path_with_limit(&mcap_path, file_len)
+        .expect("arquivo exatamente no limite deve ser aceito");
+    let (_, summary) = reader_exact.replay_frames().expect("replay válido");
+    assert_eq!(summary, expected_summary);
+
+    // Diretório (arquivo não regular) -> rejeição fail-closed NonRegularFile.
+    let err_non_regular = McapEpisodeReader::from_path(tmp.path())
+        .err()
+        .expect("diretório não regular deve falhar fail-closed");
+    assert_eq!(err_non_regular, McapReplayError::NonRegularFile);
+}
+
+#[test]
+fn mcap_writer_finish_to_path_is_atomic_and_leaves_no_temp_file() {
+    let tmp = tempfile::tempdir().expect("diretório temporário");
+    let mcap_path = tmp.path().join("atomic-episode.mcap");
+
+    // 1. Gravação inicial cria apenas o arquivo final, sem temporários residuais.
+    let mut writer_v1 = McapEpisodeWriter::new_canonical("ep-atomic-v1").expect("writer v1");
+    writer_v1
+        .record_frame(&sample_frame("ep-atomic-v1", 1))
+        .expect("gravação v1");
+    let summary_v1 = writer_v1
+        .finish_to_path(&mcap_path)
+        .expect("persistência atômica v1");
+
+    let entries_v1: Vec<String> = std::fs::read_dir(tmp.path())
+        .expect("leitura do diretório")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(entries_v1, vec!["atomic-episode.mcap".to_string()]);
+
+    let (_, replayed_v1) = McapEpisodeReader::from_path(&mcap_path)
+        .expect("leitura v1")
+        .replay_frames()
+        .expect("replay v1");
+    assert_eq!(replayed_v1, summary_v1);
+
+    // 2. Sobrescrita atômica substitui o arquivo existente e não deixa `.tmp.*`.
+    let mut writer_v2 = McapEpisodeWriter::new_canonical("ep-atomic-v2").expect("writer v2");
+    for seq in 1..=3 {
+        writer_v2
+            .record_frame(&sample_frame("ep-atomic-v2", seq))
+            .expect("gravação v2");
+    }
+    let summary_v2 = writer_v2
+        .finish_to_path(&mcap_path)
+        .expect("persistência atômica v2");
+
+    let entries_v2: Vec<String> = std::fs::read_dir(tmp.path())
+        .expect("leitura do diretório após sobrescrita")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(entries_v2, vec!["atomic-episode.mcap".to_string()]);
+
+    let (frames_v2, replayed_v2) = McapEpisodeReader::from_path(&mcap_path)
+        .expect("leitura v2")
+        .replay_frames()
+        .expect("replay v2");
+    assert_eq!(frames_v2.len(), 3);
+    assert_eq!(replayed_v2, summary_v2);
+
+    // 3. Falha no rename (alvo é um diretório existente) retorna Io e limpa o arquivo temporário.
+    let dir_target = tmp.path().join("target-is-dir");
+    std::fs::create_dir(&dir_target).expect("criação de diretório alvo");
+    let mut writer_err = McapEpisodeWriter::new_canonical("ep-atomic-err").expect("writer erro");
+    writer_err
+        .record_frame(&sample_frame("ep-atomic-err", 1))
+        .expect("gravação erro");
+    let err = writer_err
+        .finish_to_path(&dir_target)
+        .expect_err("rename sobre diretório deve falhar");
+    assert!(matches!(err, McapReplayError::Io(_)));
+
+    let leftover_temps: Vec<String> = std::fs::read_dir(tmp.path())
+        .expect("leitura do diretório após erro")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_temps.is_empty(),
+        "nenhum arquivo temporário pode permanecer após erro: {leftover_temps:?}"
+    );
+}
+
+#[test]
+fn mcap_reader_strict_default_rejects_zero_crc_and_duplicate_keys() {
+    assert_eq!(McapReadPolicy::default(), McapReadPolicy::Strict);
+
+    let mut writer = McapEpisodeWriter::new_canonical("ep-strict-guard").expect("writer válido");
+    writer
+        .record_frame(&sample_frame("ep-strict-guard", 1))
+        .expect("gravação válida");
+    let (valid_bytes, valid_summary) = writer.finish().expect("finalização válida");
+    assert!(!valid_summary.unverified_crc);
+
+    let default_reader = McapEpisodeReader::from_bytes(valid_bytes.clone());
+    assert_eq!(default_reader.policy(), McapReadPolicy::Strict);
+    let (_, replayed_summary) = default_reader
+        .replay_frames()
+        .expect("container válido com CRC não-zero deve passar em Strict");
+    assert!(!replayed_summary.unverified_crc);
+
+    // 1. DataEnd com CRC=0 deve falhar fail-closed em Strict (from_bytes e from_path).
+    let zero_data_crc = zero_data_end_crc(&valid_bytes);
+    assert_eq!(
+        McapEpisodeReader::from_bytes(zero_data_crc.clone()).replay_frames(),
+        Err(McapReplayError::MissingChecksum {
+            section: "data_end",
+        })
+    );
+
+    let tmp = tempfile::tempdir().expect("diretório temporário");
+    let zero_data_path = tmp.path().join("zero-data-crc.mcap");
+    std::fs::write(&zero_data_path, &zero_data_crc).expect("escrita fixture");
+    let path_reader = McapEpisodeReader::from_path(&zero_data_path).expect("leitura arquivo");
+    assert_eq!(path_reader.policy(), McapReadPolicy::Strict);
+    assert_eq!(
+        path_reader.replay_frames(),
+        Err(McapReplayError::MissingChecksum {
+            section: "data_end",
+        })
+    );
+
+    // 2. Footer com summary_crc=0 deve falhar fail-closed em Strict (from_bytes e from_path).
+    let zero_footer_crc = zero_footer_summary_crc(&valid_bytes);
+    assert_eq!(
+        McapEpisodeReader::from_bytes(zero_footer_crc.clone()).replay_frames(),
+        Err(McapReplayError::MissingChecksum {
+            section: "summary_end",
+        })
+    );
+    let zero_footer_path = tmp.path().join("zero-footer-crc.mcap");
+    std::fs::write(&zero_footer_path, &zero_footer_crc).expect("escrita fixture");
+    assert_eq!(
+        McapEpisodeReader::from_path(&zero_footer_path)
+            .expect("leitura arquivo")
+            .replay_frames(),
+        Err(McapReplayError::MissingChecksum {
+            section: "summary_end",
+        })
+    );
+
+    // 3. Payload JSON com chave duplicada no nível raiz (F0.1), mesmo com CRCs válidos, deve falhar.
+    let dup_top_bytes = build_mcap_with_mutated_message_payload(&valid_bytes, |json| {
+        json.replacen(
+            r#""episode_id":"ep-strict-guard""#,
+            r#""episode_id":"ep-strict-guard","episode_id":"ep-strict-guard""#,
+            1,
+        )
+    });
+    assert_eq!(
+        McapEpisodeReader::from_bytes(dup_top_bytes).replay_frames(),
+        Err(McapReplayError::DuplicateJsonKey("episode_id".to_string()))
+    );
+
+    // 4. Payload JSON com chave duplicada aninhada em `snapshot` (F0.1) também deve falhar.
+    let dup_nested_bytes = build_mcap_with_mutated_message_payload(&valid_bytes, |json| {
+        json.replacen(
+            r#""watchdog_stage":"NOMINAL""#,
+            r#""watchdog_stage":"NOMINAL","watchdog_stage":"NOMINAL""#,
+            1,
+        )
+    });
+    assert_eq!(
+        McapEpisodeReader::from_bytes(dup_nested_bytes).replay_frames(),
+        Err(McapReplayError::DuplicateJsonKey(
+            "watchdog_stage".to_string()
+        ))
+    );
+}
+
+#[test]
+fn mcap_reader_legacy_optional_crc_marks_unverified_crc_and_keeps_f01_and_tamper_guards() {
+    let mut writer = McapEpisodeWriter::new_canonical("ep-legacy-audit").expect("writer válido");
+    writer
+        .record_frame(&sample_frame("ep-legacy-audit", 1))
+        .expect("gravação válida");
+    let (valid_bytes, _) = writer.finish().expect("finalização válida");
+
+    let zero_data_crc = zero_data_end_crc(&valid_bytes);
+    let zero_footer_crc = zero_footer_summary_crc(&valid_bytes);
+
+    // 1. API explícita `allow_unverified_crc` aceita data_end CRC=0 emitindo `unverified_crc: true`.
+    let (frames_data, summary_data) =
+        McapEpisodeReader::from_bytes_allow_unverified_crc(zero_data_crc.clone())
+            .replay_frames()
+            .expect("LegacyOptionalCrc deve permitir data_end CRC=0");
+    assert_eq!(frames_data.len(), 1);
+    assert!(
+        summary_data.unverified_crc,
+        "relatório de replay deve sinalizar integridade degradada (unverified_crc=true)"
+    );
+
+    // Builder `.allow_unverified_crc()` e `from_path_with_policy` / `from_path_allow_unverified_crc`.
+    let (_, summary_builder) = McapEpisodeReader::from_bytes(zero_footer_crc.clone())
+        .allow_unverified_crc()
+        .replay_frames()
+        .expect("LegacyOptionalCrc deve permitir footer summary_crc=0");
+    assert!(summary_builder.unverified_crc);
+
+    let tmp = tempfile::tempdir().expect("diretório temporário");
+    let legacy_path = tmp.path().join("legacy-zero-crc.mcap");
+    std::fs::write(&legacy_path, &zero_data_crc).expect("escrita fixture");
+
+    let (_, summary_path_policy) =
+        McapEpisodeReader::from_path_with_policy(&legacy_path, McapReadPolicy::LegacyOptionalCrc)
+            .expect("leitura arquivo com política legada")
+            .replay_frames()
+            .expect("replay legado via from_path_with_policy");
+    assert!(summary_path_policy.unverified_crc);
+
+    let (_, summary_path_explicit) =
+        McapEpisodeReader::from_path_allow_unverified_crc(&legacy_path)
+            .expect("leitura arquivo com allow_unverified_crc")
+            .replay_frames()
+            .expect("replay legado via from_path_allow_unverified_crc");
+    assert!(summary_path_explicit.unverified_crc);
+
+    // 2. Quando os CRCs são não-zero e válidos, mesmo sob LegacyOptionalCrc `unverified_crc` é false.
+    let (_, summary_verified) =
+        McapEpisodeReader::from_bytes_allow_unverified_crc(valid_bytes.clone())
+            .replay_frames()
+            .expect("CRCs válidos devem passar");
+    assert!(!summary_verified.unverified_crc);
+
+    // 3. CRC não-zero adulterado continua rejeitado fail-closed mesmo em LegacyOptionalCrc.
+    let mut tampered_summary_crc = valid_bytes.clone();
+    let crc_idx = tampered_summary_crc.len() - MCAP_MAGIC.len() - 1;
+    tampered_summary_crc[crc_idx] ^= 0x01;
+    let err = McapEpisodeReader::from_bytes_allow_unverified_crc(tampered_summary_crc)
+        .replay_frames()
+        .expect_err("CRC não-zero adulterado deve falhar mesmo em LegacyOptionalCrc");
+    assert!(matches!(err, McapReplayError::ChecksumMismatch { .. }));
+
+    // 4. Chaves JSON duplicadas (F0.1) continuam rejeitadas fail-closed mesmo em LegacyOptionalCrc.
+    let dup_bytes = build_mcap_with_mutated_message_payload(&valid_bytes, |json| {
+        json.replacen(
+            r#""episode_id":"ep-legacy-audit""#,
+            r#""episode_id":"ep-legacy-audit","episode_id":"ep-legacy-audit""#,
+            1,
+        )
+    });
+    assert_eq!(
+        McapEpisodeReader::from_bytes_allow_unverified_crc(dup_bytes).replay_frames(),
+        Err(McapReplayError::DuplicateJsonKey("episode_id".to_string()))
+    );
+}
+
+#[test]
+fn mcap_reader_enforces_max_file_bytes_regular_file_and_atomic_write() {
+    let tmp = tempfile::tempdir().expect("diretório temporário");
+    let mcap_path = tmp.path().join("atomic-episode.mcap");
+
+    // 1. Escrita atômica cria arquivo válido e não deixa artefatos `.tmp.*` residuais (inclusive em sobrescrita).
+    for cycle_seq in [1u64, 2u64] {
+        let mut writer =
+            McapEpisodeWriter::new_canonical("ep-atomic-write").expect("writer válido");
+        writer
+            .record_frame(&sample_frame("ep-atomic-write", cycle_seq))
+            .expect("gravação válida");
+        let summary = writer
+            .finish_to_path(&mcap_path)
+            .expect("finish_to_path atômico deve suceder");
+        let (frames, replayed) = McapEpisodeReader::from_path(&mcap_path)
+            .expect("leitura arquivo gravado")
+            .replay_frames()
+            .expect("replay válido");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].cycle_seq, cycle_seq);
+        assert_eq!(replayed, summary);
+    }
+    let leftover_tmps: Vec<_> = std::fs::read_dir(tmp.path())
+        .expect("leitura diretório")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.contains(".tmp."))
+        })
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "escrita atômica não pode deixar arquivos .tmp residuais: {leftover_tmps:?}"
+    );
+
+    // 2. Caminho não-regular (diretório) deve ser rejeitado fail-closed em ambas as políticas.
+    assert_eq!(
+        McapEpisodeReader::from_path(tmp.path()).err(),
+        Some(McapReplayError::NonRegularFile)
+    );
+    assert_eq!(
+        McapEpisodeReader::from_path_with_policy(tmp.path(), McapReadPolicy::LegacyOptionalCrc)
+            .err(),
+        Some(McapReplayError::NonRegularFile)
+    );
+
+    // 3. Arquivo esparso excedendo MAX_MCAP_FILE_BYTES deve ser rejeitado fail-closed em O(1) antes da leitura total.
+    let oversized_path = tmp.path().join("oversized.mcap");
+    let oversized_len = MAX_MCAP_FILE_BYTES + 1;
+    let file = std::fs::File::create(&oversized_path).expect("criar arquivo esparso");
+    file.set_len(oversized_len)
+        .expect("definir tamanho esparso > MAX_MCAP_FILE_BYTES");
+    drop(file);
+
+    assert_eq!(
+        McapEpisodeReader::from_path(&oversized_path).err(),
+        Some(McapReplayError::FileTooLarge {
+            actual: oversized_len,
+            max: MAX_MCAP_FILE_BYTES,
+        })
+    );
+    assert_eq!(
+        McapEpisodeReader::from_path_allow_unverified_crc(&oversized_path).err(),
+        Some(McapReplayError::FileTooLarge {
+            actual: oversized_len,
+            max: MAX_MCAP_FILE_BYTES,
+        })
+    );
 }

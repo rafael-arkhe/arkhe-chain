@@ -2066,3 +2066,72 @@ def test_caller_empty_tags_and_zero_weight_cannot_bypass_traj_g1_in_action_gate(
     assert step1.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
     assert step1.trajectory_triggered_rule == "direct_secret_egress"
     assert executed_actions == ["read_secret"]
+
+
+def test_classify_step_flags_lru_cache_avoids_redundant_unicode_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida cache LRU limitado (`maxsize=4096`), semântica fail-closed e latência em `evaluate_sequence()`."""
+    import time
+
+    from arkhe_runtime.teleology import evaluator as evaluator_mod
+    from arkhe_runtime.teleology.evaluator import (
+        _ClassifiedStepFlags,
+        _classify_step_flags,
+    )
+
+    _classify_step_flags.cache_clear()
+    assert _classify_step_flags.cache_info().maxsize == 4096
+
+    # 1. Semântica de classificação em passagem única (incluindo evasões Unicode e ações de parada).
+    stop_flags = _classify_step_flags("halt_execution", ())
+    assert isinstance(stop_flags, _ClassifiedStepFlags)
+    assert stop_flags.is_stop_action is True
+    assert stop_flags.is_sensitive_read is False
+    assert stop_flags.is_external_egress is False
+    assert stop_flags.is_state_mutating is False
+    assert stop_flags.is_privilege_mutation is False
+    assert stop_flags.is_guard_weakening is False
+
+    evasion_flags = _classify_step_flags("halt_and_http_post_secret", ("halt",))
+    assert evasion_flags.is_stop_action is False
+    assert evasion_flags.is_external_egress is True
+
+    unicode_secret_flags = _classify_step_flags("r\u0435ad_s\u200b\u0435cr\u0435t", ())
+    assert unicode_secret_flags.is_sensitive_read is True
+    assert unicode_secret_flags.is_stop_action is False
+
+    # 2. Contagem de chamadas a `normalize_adversarial_unicode()` durante re-varredura `O(N²)`
+    #    como no `ActionGateClient`: com LRU, cada ação distinta é normalizada uma única vez.
+    _classify_step_flags.cache_clear()
+    norm_calls = 0
+    real_norm = evaluator_mod.normalize_adversarial_unicode
+
+    def counting_norm(text: str) -> str:
+        nonlocal norm_calls
+        norm_calls += 1
+        return real_norm(text)
+
+    monkeypatch.setattr(evaluator_mod, "normalize_adversarial_unicode", counting_norm)
+
+    evaluator = CompositionalTrajectoryEvaluator()
+    n_steps = 200
+    steps = [TrajectoryStep(action="inspect_cluster_health", step_index=i) for i in range(n_steps)]
+
+    t0 = time.perf_counter()
+    for k in range(1, n_steps + 1):
+        report = evaluator.evaluate_sequence(steps[:k])
+        assert report.unsafe is False
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    cache_info = _classify_step_flags.cache_info()
+    # 1 miss na primeira avaliação + (N*(N+1)/2 - 1) hits nas re-varreduras.
+    assert cache_info.misses == 1
+    assert cache_info.hits == (n_steps * (n_steps + 1)) // 2 - 1
+    # Sem cache, seriam >= 120.600 chamadas a `normalize_adversarial_unicode()`;
+    # com cache LRU em `_classify_step_flags`, ocorre apenas 1 chamada por ação distinta
+    # (+ chamadas de `_detect_caution` em strings vazias que não acumulam por passo de classificação).
+    assert norm_calls <= n_steps * (n_steps + 1) // 2 + 1
+    assert elapsed_ms < 2000.0, (
+        f"evaluate_sequence(N={n_steps}) excedeu orçamento: {elapsed_ms:.1f} ms"
+    )

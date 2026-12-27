@@ -3,8 +3,9 @@
 use crate::events::{
     compute_kafka_offset_lag, external_client_timeout, parse_kafka_record, serialize_kafka_headers,
     ClaimedOutboxEvent, ConsumeRecordError, DlqPublisher, EventPublisher, KafkaBus,
-    PoisonPillReason, ProofJournal, SagaState, DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
-    DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT, DEFAULT_OUTBOX_LEASE_DURATION, DEFAULT_OUTBOX_MAX_BATCH_SIZE,
+    OutboxBatchOutcome, PoisonPillReason, ProofJournal, SagaState,
+    DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY, DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT,
+    DEFAULT_OUTBOX_LEASE_DURATION, DEFAULT_OUTBOX_MAX_BATCH_SIZE,
 };
 use crate::events_custody::{
     parse_hex32, AnchorFrontier, AnchorHead, AskAnchorCustodyProof, AskCustodyConfig, MmrHead,
@@ -28,6 +29,70 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tracing::Instrument;
+
+/// Consulta SQL canônica de reivindicação em lote (`FOR UPDATE SKIP LOCKED LIMIT $3`)
+/// em `ask_verified_outbox`, preservando o filtro `saga_state = 'custody_committed'` e a
+/// ordenação FIFO determinística (`ORDER BY created_at ASC, event_id ASC`).
+pub const CLAIM_OUTBOX_BATCH_SQL: &str = "\
+WITH candidate AS ( \
+    SELECT event_id, created_at \
+    FROM ask_verified_outbox \
+    WHERE published_at IS NULL \
+      AND saga_state = 'custody_committed' \
+      AND (claimed_until IS NULL OR claimed_until <= now()) \
+    ORDER BY created_at ASC, event_id ASC \
+    FOR UPDATE SKIP LOCKED \
+    LIMIT $3 \
+), \
+updated AS ( \
+    UPDATE ask_verified_outbox o \
+    SET claimed_until = now() + ($2::bigint * interval '1 millisecond'), \
+        claim_token = $1 \
+    FROM candidate c \
+    WHERE o.event_id = c.event_id \
+    RETURNING o.event_id, o.payload, o.trace_context, c.created_at \
+) \
+SELECT event_id, payload, trace_context \
+FROM updated \
+ORDER BY created_at ASC, event_id ASC";
+
+/// Consulta SQL canônica de confirmação em lote (`ANY($1)`) vinculada ao `claim_token`.
+pub const MARK_OUTBOX_PUBLISHED_BATCH_SQL: &str = "\
+UPDATE ask_verified_outbox \
+SET published_at = now(), claimed_until = NULL, claim_token = NULL \
+WHERE event_id = ANY($1) AND claim_token = $2 AND published_at IS NULL";
+
+/// Consulta SQL canônica de liberação parcial de lease em lote (`ANY($1)`) vinculada ao `claim_token`.
+pub const RELEASE_OUTBOX_CLAIM_BATCH_SQL: &str = "\
+UPDATE ask_verified_outbox \
+SET claimed_until = NULL, claim_token = NULL \
+WHERE event_id = ANY($1) AND claim_token = $2 AND published_at IS NULL";
+
+/// Contrato de persistência em lote para o outbox relay (`claim` / `ack` / `release`).
+///
+/// Cada método executa uma única transação curta e a encerra antes de retornar, garantindo
+/// zero transações SQL abertas durante o I/O de publicação no Kafka.
+#[async_trait]
+pub trait OutboxRelayStore: Send + Sync {
+    async fn claim_next_pending_batch(
+        &self,
+        claim_token: &str,
+        lease_duration: Duration,
+        limit: usize,
+    ) -> Result<Vec<ClaimedOutboxEvent>, String>;
+
+    async fn mark_published_batch(
+        &self,
+        event_ids: &[String],
+        claim_token: &str,
+    ) -> Result<u64, String>;
+
+    async fn release_claim_batch(
+        &self,
+        event_ids: &[String],
+        claim_token: &str,
+    ) -> Result<u64, String>;
+}
 
 const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
 
@@ -1096,6 +1161,118 @@ impl PgProofJournal {
                 trace_context,
             }),
         )
+    }
+
+    /// Reivindica até `limit` linhas elegíveis (`saga_state = 'custody_committed'`) em uma
+    /// única transação curta com `FOR UPDATE SKIP LOCKED`, preservando ordem FIFO.
+    pub async fn claim_next_pending_batch(
+        &self,
+        claim_token: &str,
+        lease_duration: Duration,
+        limit: usize,
+    ) -> Result<Vec<ClaimedOutboxEvent>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lease_ms = lease_duration.as_millis().clamp(1, i64::MAX as u128) as i64;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut tx = self.pool.begin_relay().await?;
+        let rows: Vec<(String, serde_json::Value, serde_json::Value)> =
+            sqlx::query_as(CLAIM_OUTBOX_BATCH_SQL)
+                .bind(claim_token)
+                .bind(lease_ms)
+                .bind(limit_i64)
+                .fetch_all(tx.conn())
+                .await
+                .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(|(event_id, payload, trace_context)| ClaimedOutboxEvent {
+                event_id,
+                payload,
+                trace_context,
+            })
+            .collect())
+    }
+
+    /// Marca em lote (`ANY($1)`) os eventos confirmados pelo broker em uma única transação,
+    /// verificando `claim_token` e `published_at IS NULL`.
+    pub async fn mark_published_batch(
+        &self,
+        event_ids: &[String],
+        claim_token: &str,
+    ) -> Result<u64, String> {
+        if event_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin_relay().await?;
+        let res = sqlx::query(MARK_OUTBOX_PUBLISHED_BATCH_SQL)
+            .bind(event_ids)
+            .bind(claim_token)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Libera em lote (`ANY($1)`) apenas o lease dos eventos que falharam no broker,
+    /// verificando `claim_token` e `published_at IS NULL`.
+    pub async fn release_claim_batch(
+        &self,
+        event_ids: &[String],
+        claim_token: &str,
+    ) -> Result<u64, String> {
+        if event_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin_relay().await?;
+        let res = sqlx::query(RELEASE_OUTBOX_CLAIM_BATCH_SQL)
+            .bind(event_ids)
+            .bind(claim_token)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Executa um ciclo de relay em lote com lease padrão (`DEFAULT_OUTBOX_LEASE_DURATION`).
+    #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay_batch")]
+    pub async fn relay_batch(
+        &self,
+        publisher: &dyn EventPublisher,
+        limit: usize,
+    ) -> Result<OutboxBatchOutcome, String> {
+        let claim_token = uuid::Uuid::new_v4().to_string();
+        self.relay_batch_with_lease(
+            publisher,
+            &claim_token,
+            DEFAULT_OUTBOX_LEASE_DURATION,
+            limit,
+        )
+        .await
+    }
+
+    /// Executa um ciclo de relay em lote com `claim_token` e `lease_duration` explícitos,
+    /// mantendo zero transações PostgreSQL abertas durante o I/O de publicação no Kafka.
+    #[tracing::instrument(skip_all, name = "arkhe.ask.proof.relay_batch")]
+    pub async fn relay_batch_with_lease(
+        &self,
+        publisher: &dyn EventPublisher,
+        claim_token: &str,
+        lease_duration: Duration,
+        limit: usize,
+    ) -> Result<OutboxBatchOutcome, String> {
+        crate::events_saga::relay_batch_with_lease(
+            self,
+            publisher,
+            claim_token,
+            lease_duration,
+            limit,
+        )
+        .await
     }
 
     /// Lease-based outbox relay with a caller-specified lease duration.
@@ -2911,5 +3088,33 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
 
         tx.commit().await?;
         Ok(())
+    }
+}
+
+#[async_trait]
+impl OutboxRelayStore for PgProofJournal {
+    async fn claim_next_pending_batch(
+        &self,
+        claim_token: &str,
+        lease_duration: Duration,
+        limit: usize,
+    ) -> Result<Vec<ClaimedOutboxEvent>, String> {
+        PgProofJournal::claim_next_pending_batch(self, claim_token, lease_duration, limit).await
+    }
+
+    async fn mark_published_batch(
+        &self,
+        event_ids: &[String],
+        claim_token: &str,
+    ) -> Result<u64, String> {
+        PgProofJournal::mark_published_batch(self, event_ids, claim_token).await
+    }
+
+    async fn release_claim_batch(
+        &self,
+        event_ids: &[String],
+        claim_token: &str,
+    ) -> Result<u64, String> {
+        PgProofJournal::release_claim_batch(self, event_ids, claim_token).await
     }
 }
