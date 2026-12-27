@@ -252,9 +252,13 @@ export function EnterpriseDashboard() {
 
       {dashboard.isError ? (
         <div className="ent-alert" role="alert">
-          {dashboard.error.message}
-          <button type="button" onClick={() => dashboard.refetch()}>
-            Tentar novamente
+          {dashboard.error?.message?.trim() || 'Não foi possível carregar os dados do painel.'}
+          <button
+            type="button"
+            disabled={dashboard.isFetching}
+            onClick={() => void dashboard.refetch()}
+          >
+            {dashboard.isFetching ? 'Tentando novamente…' : 'Tentar novamente'}
           </button>
         </div>
       ) : null}
@@ -299,7 +303,13 @@ export function EnterpriseDashboard() {
             <span className="ent-eyebrow">INTEGRIDADE DA TRILHA LOCAL</span>
             <strong className={value?.auditIntegrity ? 'ent-big' : 'ent-label'}>
               <ShieldCheck size={15} aria-hidden="true" />
-              {value ? (value.auditIntegrity ? 'Íntegra' : 'Falha detectada') : 'Consultando…'}
+              {value
+                ? value.auditIntegrity
+                  ? 'Íntegra'
+                  : 'Falha detectada'
+                : dashboard.isError
+                  ? 'Indisponível'
+                  : 'Consultando…'}
             </strong>
           </div>
           <p>Consistência do encadeamento de eventos da aplicação.</p>
@@ -310,7 +320,9 @@ export function EnterpriseDashboard() {
                 ? value.rekorConfigured
                   ? 'Configurado'
                   : 'Não configurado'
-                : 'Consultando…'}
+                : dashboard.isError
+                  ? 'Indisponível'
+                  : 'Consultando…'}
             </b>
           </div>
           <div className="ent-service">
@@ -361,6 +373,15 @@ export function EnterpriseDashboard() {
           </div>
           {dashboard.isPending ? (
             <p role="status">Carregando registros…</p>
+          ) : dashboard.isError ? (
+            <div className="ent-empty">
+              <Fingerprint size={36} aria-hidden="true" />
+              <h3>Não foi possível carregar os registros</h3>
+              <p>
+                {dashboard.error?.message?.trim() ||
+                  'A consulta dos registros recentes falhou. Tente novamente para atualizar o painel.'}
+              </p>
+            </div>
           ) : value?.documents.length ? (
             <div className="ent-records">
               {value.documents.slice(0, 6).map(doc => (
@@ -427,7 +448,13 @@ export function EnterpriseDashboard() {
             </div>
             <div className="ent-coverage">
               <strong>{value ? `${coverage}%` : '—'}</strong>
-              <span>{value ? `${published} de ${total} documentos` : 'Aguardando dados'}</span>
+              <span>
+                {value
+                  ? `${published} de ${total} documentos`
+                  : dashboard.isError
+                    ? 'Indisponível'
+                    : 'Aguardando dados'}
+              </span>
             </div>
             <progress
               value={value ? coverage : undefined}

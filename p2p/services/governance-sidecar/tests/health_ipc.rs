@@ -34,6 +34,7 @@ fn build_test_engine(ledger_path: Option<PathBuf>) -> GovernanceEngine {
         trusted_telemetry_pubkeys: vec![validator_key.verifying_key().to_bytes()],
         policy_manifest: None,
         gateway_policy: GatewayTrustPolicy::default(),
+        allowed_weights_dir: None,
     })
     .unwrap()
 }
@@ -736,6 +737,7 @@ async fn audit_ledger_open_rejects_tampered_entry_and_opt_in_verify_full_succeed
         trusted_telemetry_pubkeys: vec![validator_key.verifying_key().to_bytes()],
         policy_manifest: None,
         gateway_policy: GatewayTrustPolicy::default(),
+        allowed_weights_dir: None,
     });
     assert!(
         tampered_engine.is_err(),
@@ -765,6 +767,7 @@ async fn audit_ledger_open_rejects_tampered_entry_and_opt_in_verify_full_succeed
         trusted_telemetry_pubkeys: vec![validator_key.verifying_key().to_bytes()],
         policy_manifest: None,
         gateway_policy: GatewayTrustPolicy::default(),
+        allowed_weights_dir: None,
     })
     .unwrap();
 
