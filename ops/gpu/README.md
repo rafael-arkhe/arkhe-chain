@@ -77,7 +77,20 @@ python3 ops/gpu/run_gpu_validation.py \
 python3 ops/gpu/run_gpu_validation.py \
   --mode profile \
   --output-dir /workspace/output/profile-01
+
+# 5. Suite canonica de paridade de kernels (CPU ref + CUDA + Triton)
+python3 ops/gpu/run_gpu_validation.py \
+  --mode kernel-parity \
+  --output-dir /workspace/output/kernel-parity-01
 ```
+
+## 2.1 Contratos canônicos de saída e migração *fail-closed*
+
+- **Paridade de kernels (`arkhe-gpu-kernel-parity/v1`):** existe um único schema canônico validado por `validate_kernel_parity_record`, exigindo os campos epistêmicos obrigatórios `authority: false`, `capability_demonstrated: false` e `agi_established: false`, além das métricas de execução (`backend`, `M`, `N`, `K`, `tile_m`, `tile_n`, `tile_k`, `shared_mem_bytes`, `atol`, `rtol`, `max_abs_err`, `tflops`, `gb_s`, `verified`).
+- **Profiling Nsight (`arkhe-nsight-profile/v1`):** existe um único schema Nsight canônico validado por `validate_nsight_profile` (tanto na coleta via `--mode profile` / `--nsight` quanto na validação externa via `--nsight-profile` / `ARKHE_NSIGHT_PROFILE_PATH`).
+- **Migração de flags legadas (comportamento *fail-closed*):**
+  - A flag legada `--kernel-parity` foi removida em favor de `--mode kernel-parity`. Qualquer invocação externa usando `--kernel-parity` falhará imediatamente com erro de argumento explícito.
+  - O schema legado `arkhe-nsight-summary/v1` e a flag `--nsight-summary` (`ARKHE_NSIGHT_SUMMARY_PATH`) foram removidos em favor de `arkhe-nsight-profile/v1` e `--nsight-profile` (`ARKHE_NSIGHT_PROFILE_PATH`).
 
 ## 3. Uso via Docker + NVIDIA Container Toolkit
 
