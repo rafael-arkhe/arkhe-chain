@@ -16,7 +16,7 @@ use arkhe_core::{
         AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalVerifier,
         EpistemicClass, OperationClass,
     },
-    work::ContextKind,
+    work::{ContextEntry, ContextKind, WorkIntent},
     ArkheInvariant, Digest32, VerificationOutcome,
 };
 use arkhe_governance::mandate::Constitution;
@@ -32,6 +32,57 @@ pub const PHI_C_SIGNAL_PREFIX: &str = "arkhe:constitutional:phi_c:";
 
 /// Prefixo de sinal em `ContextKind::Named` para efeito constitucional declarado na Camada 0.
 pub const CONSTITUTION_EFFECT_SIGNAL_PREFIX: &str = "arkhe:constitutional:effect:";
+
+/// Constrói uma entrada de contexto `ContextKind::Named` com o sinal explícito de coerência
+/// constitucional `Φ_C` (`arkhe:constitutional:phi_c:<valor>`) para avaliação em `INV-ARKHE-17`.
+#[must_use]
+pub fn phi_c_signal_entry(phi_c: f64) -> ContextEntry {
+    let raw = format!("{PHI_C_SIGNAL_PREFIX}{phi_c}");
+    let hash = Digest32::blake3(b"ARKHE:CONSTITUTIONAL:PHI_C", raw.as_bytes());
+    ContextEntry {
+        kind: ContextKind::Named(raw),
+        hash,
+    }
+}
+
+/// Constrói uma entrada de contexto `ContextKind::Named` com o efeito constitucional declarado
+/// na Camada 0 (`arkhe:constitutional:effect:<efeito>`) para avaliação em `INV-ARKHE-17`.
+#[must_use]
+pub fn constitution_effect_signal_entry(declared_effect: &str) -> ContextEntry {
+    let raw = format!("{CONSTITUTION_EFFECT_SIGNAL_PREFIX}{declared_effect}");
+    let hash = Digest32::blake3(b"ARKHE:CONSTITUTIONAL:EFFECT", raw.as_bytes());
+    ContextEntry {
+        kind: ContextKind::Named(raw),
+        hash,
+    }
+}
+
+/// Constrói o par canônico de entradas de contexto exigidas em modo `Strict` por `INV-ARKHE-17`:
+/// coerência `Φ_C` na banda Gap-1 (`0.577350 < Φ_C <= 0.999900`) e efeito constitucional
+/// não-predatório ancorado em `governance/camada0/CONSTITUTION-v1.json`.
+#[must_use]
+pub fn constitutional_signal_entries(phi_c: f64, declared_effect: &str) -> [ContextEntry; 2] {
+    [
+        phi_c_signal_entry(phi_c),
+        constitution_effect_signal_entry(declared_effect),
+    ]
+}
+
+/// Anexa ao [`WorkIntent`] os sinais canônicos de `INV-ARKHE-17` (`Φ_C` e efeito Camada 0),
+/// substituindo eventuais entradas anteriores com os mesmos prefixos.
+pub fn attach_constitutional_signals(intent: &mut WorkIntent, phi_c: f64, declared_effect: &str) {
+    intent.context.retain(|entry| {
+        !matches!(
+            entry.kind,
+            ContextKind::Named(ref name)
+                if name.starts_with(PHI_C_SIGNAL_PREFIX)
+                    || name.starts_with(CONSTITUTION_EFFECT_SIGNAL_PREFIX)
+        )
+    });
+    intent
+        .context
+        .extend(constitutional_signal_entries(phi_c, declared_effect));
+}
 
 /// Modo de imposição constitucional em `GovernanceGateVerifier` (`INV-ARKHE-17`).
 ///
@@ -636,6 +687,21 @@ pub fn default_constitutional_enforcer() -> ConstitutionalEnforcer {
     ));
     enforcer.register(Arc::new(EpistemicEconomicVerifier));
     enforcer.register(Arc::new(GovernanceGateVerifier::default()));
+    enforcer.register(Arc::new(AntiExpansionVerifier));
+    enforcer
+}
+
+/// Constrói o [`ConstitutionalEnforcer`] canônico em modo estrito (`GovernanceGateVerifier::strict()`),
+/// impondo `INV-ARKHE-17` (*fail-closed* para sinais `Φ_C` e efeito Camada 0) de forma idêntica
+/// em builds de produção e sob `#[cfg(test)]`, sem qualquer fallback para `TestOnlyPermissive`.
+pub fn strict_constitutional_enforcer() -> ConstitutionalEnforcer {
+    let mut enforcer = ConstitutionalEnforcer::new();
+    enforcer.register(Arc::new(TcbEpistemicVerifier));
+    enforcer.register(Arc::new(
+        ConfinementVerifier::with_strict_journal_and_window(DEFAULT_MAX_EPOCH_WINDOW_SECS),
+    ));
+    enforcer.register(Arc::new(EpistemicEconomicVerifier));
+    enforcer.register(Arc::new(GovernanceGateVerifier::strict()));
     enforcer.register(Arc::new(AntiExpansionVerifier));
     enforcer
 }

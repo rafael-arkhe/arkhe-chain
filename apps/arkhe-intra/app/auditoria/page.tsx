@@ -29,7 +29,7 @@ import {
   type AuditDatePreset,
   type AuditOrder,
 } from '@/lib/audit-client';
-import { api, signLocally } from '@/lib/client';
+import { api, resolveGovernanceAccessState, signLocally } from '@/lib/client';
 import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import {
   canAccessRoute,
@@ -188,7 +188,8 @@ function AuditTrail() {
     queryKey: ['me'],
     queryFn: () => api<User>('me'),
   });
-  const isOwner = canAccessRoute('/auditoria', user.data?.role);
+  const accessState = resolveGovernanceAccessState(user);
+  const isOwner = accessState === 'ready' && canAccessRoute('/auditoria', user.data?.role);
 
   useEffect(() => {
     const trimmed = searchInput.trim();
@@ -498,7 +499,7 @@ function AuditTrail() {
   const activeJobCount = jobs.filter(job => job.status === 'queued' || job.status === 'running').length;
   const drawerBusy = exportBusy || signingJobId !== null || retryingJobId !== null;
 
-  if (user.isPending) {
+  if (accessState === 'loading') {
     return (
       <>
         <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria" />
@@ -507,7 +508,23 @@ function AuditTrail() {
     );
   }
 
-  if (!isOwner) {
+  if (accessState === 'session_error') {
+    return (
+      <>
+        <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria" />
+        <QueryPanelState
+          isPending={false}
+          isError
+          error={user.error}
+          errorMessage="Não foi possível validar sua sessão de governança."
+          onRetry={() => void user.refetch()}
+          retryDisabled={user.isFetching}
+        />
+      </>
+    );
+  }
+
+  if (accessState === 'forbidden') {
     return (
       <>
         <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria" />
