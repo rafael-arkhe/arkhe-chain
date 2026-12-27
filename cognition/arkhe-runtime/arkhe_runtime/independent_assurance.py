@@ -6030,6 +6030,86 @@ class AGIValidationGate:
                 metadata=est_metadata,
             )
 
+        if metrics_snapshot is not None or evidence_manifest is not None:
+            if metrics_snapshot is None or evidence_manifest is None:
+                missing_reason = (
+                    "missing_est001_metrics_snapshot"
+                    if metrics_snapshot is None
+                    else "missing_est001_evidence_manifest"
+                )
+                est_metadata["est001_established"] = False
+                est_metadata["est001_metrics_readiness_eligible"] = False
+                est_metadata["est001_metrics_readiness_status"] = (
+                    "REJECTED_INCOMPLETE_METRICS_INPUT"
+                )
+                est_metadata["est001_metrics_readiness_reasons"] = [missing_reason]
+                return self._build_decision(
+                    bundle_digest=est_verdict.matrix_digest,
+                    status=AssuranceGateStatus.NOT_DEMONSTRATED,
+                    protocol_assurance_passed=False,
+                    verified_external_evaluators=(),
+                    verified_blind_replications=(),
+                    divergence_report=None,
+                    reasons=(missing_reason,),
+                    evaluated_at=effective_now,
+                    metadata=est_metadata,
+                )
+
+            from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
+            from arkhe_runtime.aaca_est001_metrics_contracts import Est001MetricsContractError
+
+            try:
+                readiness = evaluate_est001_gate_readiness(metrics_snapshot, evidence_manifest)
+            except Est001MetricsContractError as exc:
+                est_metadata["est001_established"] = False
+                est_metadata["est001_metrics_readiness_eligible"] = False
+                est_metadata["est001_metrics_readiness_status"] = "REJECTED_CONTRACT_ERROR"
+                est_metadata["est001_metrics_readiness_reasons"] = [exc.reason_code]
+                est_metadata["est001_metrics_readiness_error"] = str(exc)
+                return self._build_decision(
+                    bundle_digest=est_verdict.matrix_digest,
+                    status=AssuranceGateStatus.FAILED,
+                    protocol_assurance_passed=False,
+                    verified_external_evaluators=(),
+                    verified_blind_replications=(),
+                    divergence_report=None,
+                    reasons=(exc.reason_code,),
+                    evaluated_at=effective_now,
+                    metadata=est_metadata,
+                )
+
+            est_metadata["est001_metrics_readiness_eligible"] = readiness.eligible_for_established
+            est_metadata["est001_metrics_readiness_status"] = readiness.status
+            est_metadata["est001_metrics_readiness_reasons"] = list(readiness.reasons)
+            est_metadata["est001_metrics_snapshot_jcs_sha256"] = readiness.snapshot_jcs_sha256
+            est_metadata["est001_evidence_manifest_jcs_sha256"] = readiness.manifest_jcs_sha256
+            est_metadata["est001_metrics_readiness_evaluation_jcs_sha256"] = (
+                readiness.evaluation_jcs_sha256
+            )
+            est_metadata["est001_metrics_missing_evidence_classes"] = [
+                cls.value for cls in readiness.missing_evidence_classes
+            ]
+            est_metadata["est001_metrics_indeterminate"] = list(readiness.indeterminate_metrics)
+
+            if not readiness.eligible_for_established:
+                est_metadata["est001_established"] = False
+                readiness_gate_status = (
+                    AssuranceGateStatus.NOT_DEMONSTRATED
+                    if readiness.status == "HOLD_THRESHOLD_PENDING_VALIDATION"
+                    else AssuranceGateStatus.FAILED
+                )
+                return self._build_decision(
+                    bundle_digest=est_verdict.matrix_digest,
+                    status=readiness_gate_status,
+                    protocol_assurance_passed=False,
+                    verified_external_evaluators=(),
+                    verified_blind_replications=(),
+                    divergence_report=None,
+                    reasons=readiness.reasons or (readiness.status.lower(),),
+                    evaluated_at=effective_now,
+                    metadata=est_metadata,
+                )
+
         return self._build_decision(
             bundle_digest=est_verdict.matrix_digest,
             status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
