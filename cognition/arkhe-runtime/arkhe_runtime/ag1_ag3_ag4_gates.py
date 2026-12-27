@@ -57,6 +57,7 @@ GateId = AdmissionGateId
 AlgorithmCard = AlgorithmCardV1
 
 AACA_SCHEMA_VERSION = "arkhe.aaca-gates.v1"
+AACA_CANONICALIZATION_PROFILE = "AACA-F0.1-B27-NFC-JCS-SHA256"
 _AACA_PROOF_DOMAIN = "ARKHE:AACA:GATE_DECISION:v1:"
 
 

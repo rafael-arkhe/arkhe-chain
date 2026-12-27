@@ -662,3 +662,139 @@ def test_aaca_card_invariants_and_gate_inference_rejection() -> None:
     assert res_claim.admitted is False
     assert res_claim.status is AacaGateStatus.REJECTED_UNLABELED_CLAIM
     assert res_claim.epistemic_state is EpistemicState.UNVERIFIED
+
+
+def test_ag1_ag3_ag4_proof_hash_enforces_f01_b27_and_rejects_non_json_objects() -> None:
+    """Teste consumidor negativo (F0.1 B27): proof_hash exige NFC -> JCS -> SHA-256 sem default=str."""
+    import hashlib
+    import json
+    import unicodedata
+
+    import pytest
+    from arkhe_runtime.ag1_ag3_ag4_gates import (
+        _AACA_PROOF_DOMAIN,
+        AACA_CANONICALIZATION_PROFILE,
+        AACA_SCHEMA_VERSION,
+        _compute_decision_proof_hash,
+    )
+    from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
+
+    assert AACA_CANONICALIZATION_PROFILE == "AACA-F0.1-B27-NFC-JCS-SHA256"
+
+    note_nfc = unicodedata.normalize("NFC", "calibração-A17")
+    note_nfd = unicodedata.normalize("NFD", "calibração-A17")
+    assert note_nfc != note_nfd
+
+    card_hash = "b" * 64
+    diag_nfc = {"nota": note_nfc, "zero": -0.0}
+    diag_nfd = {"nota": note_nfd, "zero": 0.0}
+
+    hash_nfc = _compute_decision_proof_hash(
+        gate_id=GateId.A_G4,
+        algorithm_id=AlgorithmId.A17,
+        admitted=True,
+        status=AacaGateStatus.ADMITTED,
+        epistemic_state=EpistemicState.EMPIRICALLY_VALIDATED,
+        card_artifact_hash=card_hash,
+        diagnostics=diag_nfc,
+    )
+    hash_nfd = _compute_decision_proof_hash(
+        gate_id=GateId.A_G4,
+        algorithm_id=AlgorithmId.A17,
+        admitted=True,
+        status=AacaGateStatus.ADMITTED,
+        epistemic_state=EpistemicState.EMPIRICALLY_VALIDATED,
+        card_artifact_hash=card_hash,
+        diagnostics=diag_nfd,
+    )
+
+    expected_payload = {
+        "schema_version": AACA_SCHEMA_VERSION,
+        "gate_id": GateId.A_G4.value,
+        "algorithm_id": AlgorithmId.A17.value,
+        "admitted": True,
+        "status": AacaGateStatus.ADMITTED.value,
+        "epistemic_state": EpistemicState.EMPIRICALLY_VALIDATED.value,
+        "card_artifact_hash": card_hash,
+        "diagnostics": diag_nfc,
+    }
+    expected_jcs_hash = hashlib.sha256(
+        _AACA_PROOF_DOMAIN.encode("utf-8") + jcs_canonical_bytes(expected_payload)
+    ).hexdigest()
+    legacy_hash = hashlib.sha256(
+        _AACA_PROOF_DOMAIN.encode("utf-8")
+        + json.dumps(
+            expected_payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    assert hash_nfc == expected_jcs_hash
+    assert hash_nfd == expected_jcs_hash
+    assert hash_nfc != legacy_hash
+
+    # Caminho consumidor real via Ag4StructureUncertaintyGate: NFC == NFD em nomes de nós
+    gate_g4 = Ag4StructureUncertaintyGate()
+    card_a17 = _make_card(
+        algorithm_id=AlgorithmId.A17,
+        family=AlgorithmFamily.F2_INSTANCE_PROBABILISTIC,
+        gate=GateId.A_G4,
+        statement="d-separacao bloqueia todos os caminhos backdoor",
+        derivation="Criterio backdoor de Pearl em grafo mutilado.",
+        mechanism_removed="d_separation_backdoor_check",
+        expected_failure="REJECTED_HIDDEN_CONFOUNDER_OPEN_BACKDOOR",
+    )
+    treat_nfc = unicodedata.normalize("NFC", "ação")
+    treat_nfd = unicodedata.normalize("NFD", "ação")
+    dec_nfc = gate_g4.evaluate_a17_d_separation(
+        card_a17,
+        BayesianNetworkQueryInput(
+            nodes=("Z", treat_nfc, "Y"),
+            edges=(("Z", treat_nfc), ("Z", "Y"), (treat_nfc, "Y")),
+            treatment=treat_nfc,
+            outcome="Y",
+            conditioning_set=("Z",),
+        ),
+    )
+    dec_nfd = gate_g4.evaluate_a17_d_separation(
+        card_a17,
+        BayesianNetworkQueryInput(
+            nodes=("Z", treat_nfd, "Y"),
+            edges=(("Z", treat_nfd), ("Z", "Y"), (treat_nfd, "Y")),
+            treatment=treat_nfd,
+            outcome="Y",
+            conditioning_set=("Z",),
+        ),
+    )
+    assert dec_nfc.admitted is True
+    assert dec_nfd.admitted is True
+    assert dec_nfc.proof_hash == dec_nfd.proof_hash
+
+    # Fail-closed: rejeita objetos não-JSON (sem fallback default=str), NaN/Infinity e colisão NFC
+    for invalid_value in (object(), {1, 2}, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ExperimentContractError):
+            _compute_decision_proof_hash(
+                gate_id=GateId.A_G1,
+                algorithm_id=AlgorithmId.A1,
+                admitted=False,
+                status=AacaGateStatus.REJECTED_INVALID_INPUT,
+                epistemic_state=EpistemicState.UNVERIFIED,
+                card_artifact_hash=card_hash,
+                diagnostics={"invalido": invalid_value},
+            )
+
+    key_nfc = unicodedata.normalize("NFC", "ação")
+    key_nfd = unicodedata.normalize("NFD", "ação")
+    with pytest.raises(ExperimentContractError):
+        _compute_decision_proof_hash(
+            gate_id=GateId.A_G1,
+            algorithm_id=AlgorithmId.A1,
+            admitted=False,
+            status=AacaGateStatus.REJECTED_INVALID_INPUT,
+            epistemic_state=EpistemicState.UNVERIFIED,
+            card_artifact_hash=card_hash,
+            diagnostics={key_nfc: 1, key_nfd: 2},
+        )
