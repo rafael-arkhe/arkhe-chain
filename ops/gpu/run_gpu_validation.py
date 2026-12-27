@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+TRITON_MATMUL_PATH = Path(__file__).resolve().parent / "kernels" / "triton_matmul.py"
 ALLOWED_MODES = ("dry-run", "probe", "run")
 REQUIRED_MANIFEST_KEYS = (
     "schema",
@@ -394,8 +395,42 @@ def write_manifest_sha256(output_dir: Path, names: list[str]) -> Path:
     return manifest_file
 
 
+def load_triton_matmul_module() -> Any:
+    """Carrega ops/gpu/kernels/triton_matmul.py de forma fail-closed."""
+    if not TRITON_MATMUL_PATH.is_file():
+        raise ValidationError(
+            f"FAIL_CLOSED: modulo Triton matmul nao encontrado: {TRITON_MATMUL_PATH}"
+        )
+    spec = importlib.util.spec_from_file_location("arkhe_triton_matmul", TRITON_MATMUL_PATH)
+    if spec is None or spec.loader is None:
+        raise ValidationError(
+            f"FAIL_CLOSED: nao foi possivel carregar especificacao do modulo: {TRITON_MATMUL_PATH}"
+        )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["arkhe_triton_matmul"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_triton_matmul_parity(*, require_gpu: bool = False, seed: int = 42) -> dict[str, Any]:
+    """Executa e valida o contrato arkhe-gpu-kernel-parity/v1 para triton_matmul."""
+    module = load_triton_matmul_module()
+    if not hasattr(module, "run_parity_check"):
+        raise ValidationError("FAIL_CLOSED: modulo Triton matmul sem run_parity_check")
+    try:
+        report = module.run_parity_check(seed=seed, require_gpu=require_gpu)
+    except (RuntimeError, ValueError) as exc:
+        raise ValidationError(str(exc)) from exc
+    return validate_kernel_parity_report(report)
+
+
 def execute(
-    mode: str, output_dir: Path, manifest_path: Path | None, model_path: Path | None
+    mode: str,
+    output_dir: Path,
+    manifest_path: Path | None,
+    model_path: Path | None,
+    *,
+    kernel_parity: bool = False,
 ) -> int:
     if mode not in ALLOWED_MODES:
         raise ValidationError(f"modo invalido: {mode!r} (permitidos: {ALLOWED_MODES})")
@@ -422,6 +457,7 @@ def execute(
         if manifest_path is None:
             raise ValidationError(f"--manifest e obrigatorio no modo {mode}")
         manifest = load_strict_manifest(manifest_path)
+        parity_seed = int(manifest["seed"])
         summary["manifest_schema"] = manifest["schema"]
         summary["manifest_sha256"] = sha256_file(manifest_path)
         summary["benchmarks"] = verify_benchmark_files(manifest)
@@ -452,7 +488,22 @@ def execute(
         else:
             summary["status"] = "DRY_RUN_VALIDATED"
     else:
+        parity_seed = 42
         summary["status"] = "PROBE_COMPLETE"
+
+    if kernel_parity:
+        parity_report = run_triton_matmul_parity(require_gpu=(mode == "run"), seed=parity_seed)
+        write_strict_json(output_dir / "kernel-parity.json", parity_report)
+        emitted.append("kernel-parity.json")
+        summary["kernel_parity"] = {
+            "schema": parity_report["schema"],
+            "kernel_name": parity_report["kernel_name"],
+            "status": parity_report["status"],
+        }
+        if mode == "run" and parity_report["status"] != "PARITY_PASSED":
+            raise ValidationError(
+                f"FAIL_CLOSED: paridade do kernel Triton falhou: {parity_report['status']} ({parity_report['reason']})"
+            )
 
     summary["elapsed_seconds"] = round(time.monotonic() - started, 4)
     write_strict_json(output_dir / "run-summary.json", summary)
@@ -468,13 +519,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--model", type=Path, default=None)
+    parser.add_argument(
+        "--kernel-parity",
+        action="store_true",
+        help="Executa e valida o contrato arkhe-gpu-kernel-parity/v1 para triton_matmul.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        return execute(args.mode, args.output_dir.resolve(), args.manifest, args.model)
+        return execute(
+            args.mode,
+            args.output_dir.resolve(),
+            args.manifest,
+            args.model,
+            kernel_parity=args.kernel_parity,
+        )
     except ValidationError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
