@@ -20,6 +20,7 @@ x509 = [
     "dep:x509-ocsp",
 ]
 psp-http = [
+    "dep:arkhe-core",
     "dep:base64",
     "dep:hex",
     "dep:rustls",
@@ -32,6 +33,7 @@ hsm-pkcs11 = [
     "dep:cryptoki",
 ]
 kms-aws = [
+    "dep:arkhe-core",
     "dep:base64",
     "dep:hex",
     "dep:hmac",
@@ -50,6 +52,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 # Optional: psp-http / kms-aws (remote signer & AWS KMS SigV4 signing adapter)
+arkhe-core = { path = "../../../../kernel/arkhe-core", features = ["egress-ureq"], optional = true }
 base64 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }

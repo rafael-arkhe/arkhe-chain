@@ -20,6 +20,8 @@ pub const ADVISORY_SCHEMA_VERSION: &str = "v2";
 pub const DEFAULT_SIDECAR_TIMEOUT_MS: u64 = 250;
 /// Timeout máximo de conexão TCP para o sidecar cognitivo em loopback.
 pub const DEFAULT_SIDECAR_CONNECT_TIMEOUT_MS: u64 = 2_000;
+/// Limite máximo (256 KiB) para o corpo JSON retornado pelo sidecar cognitivo.
+pub const MAX_SIDECAR_RESPONSE_BYTES: usize = 256 * 1024;
 pub const ADVISORY_HMAC_HEADER: &str = "x-arkhe-signature";
 pub const ADVISORY_TIMESTAMP_HEADER: &str = "x-arkhe-timestamp";
 
@@ -257,10 +259,7 @@ pub struct CognitiveAdvisoryClient {
 
 fn build_sidecar_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
     let connect_timeout = timeout.min(Duration::from_millis(DEFAULT_SIDECAR_CONNECT_TIMEOUT_MS));
-    reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
+    arkhe_core::egress::hardened_http_client_builder(timeout, connect_timeout, true)
         .no_proxy()
         .build()
 }
@@ -404,7 +403,20 @@ impl CognitiveAdvisoryClient {
             );
         }
 
-        let payload: SidecarAdvisoryPayload = match response.json().await {
+        let body = match arkhe_runtime_client::http_egress::read_http_body_bounded(
+            response,
+            MAX_SIDECAR_RESPONSE_BYTES,
+            "cognitive_advisory",
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) if err.contains("exceeds maximum size limit") => {
+                return deterministic_fallback(telemetry, "sidecar_response_too_large");
+            }
+            Err(_) => return deterministic_fallback(telemetry, "sidecar_schema_rejected"),
+        };
+        let payload: SidecarAdvisoryPayload = match serde_json::from_slice(&body) {
             Ok(parsed) => parsed,
             Err(_) => return deterministic_fallback(telemetry, "sidecar_schema_rejected"),
         };
@@ -569,16 +581,10 @@ fn telemetry_is_finite(t: &TelemetrySnapshot) -> bool {
 }
 
 fn is_loopback_http_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
+    let Ok(parsed) = arkhe_core::egress::validate_rpc_or_http_endpoint(url, true) else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    parsed.scheme() == "http" && parsed.query().is_none() && parsed.fragment().is_none()
 }
 
 /// Deterministic Rust fallback policy used whenever the Python advisory sidecar

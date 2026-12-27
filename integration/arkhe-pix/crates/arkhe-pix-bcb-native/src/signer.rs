@@ -303,12 +303,25 @@ pub mod aws_kms {
             let endpoint_url = config
                 .endpoint_url
                 .unwrap_or_else(|| format!("https://kms.{}.amazonaws.com", config.region));
-            if !endpoint_url.starts_with("https://") {
+            let validated_uri = arkhe_core::egress::validate_ureq_endpoint(&endpoint_url, true)
+                .map_err(|err| {
+                    SignerError::BackendError(format!("AWS KMS endpoint_url rejected: {err}"))
+                })?;
+            if !validated_uri
+                .scheme_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+            {
                 return Err(SignerError::BackendError(
                     "AWS KMS endpoint_url must use https://".into(),
                 ));
             }
-            let host_header = extract_host_header(&endpoint_url)?;
+            let host_header = validated_uri
+                .authority()
+                .ok_or_else(|| {
+                    SignerError::BackendError("AWS KMS endpoint_url missing host".into())
+                })?
+                .as_str()
+                .to_string();
 
             let server_roots: Vec<CertificateDer<'static>> =
                 rustls_pemfile::certs(&mut Cursor::new(&config.server_ca_certs_pem))
@@ -336,11 +349,14 @@ pub mod aws_kms {
             let agent_config = Agent::config_builder()
                 .tls_config(tls)
                 .timeout_global(Some(config.timeout))
+                .max_redirects(0)
+                .max_redirects_will_error(true)
                 .http_status_as_error(false)
+                .proxy(None)
                 .build();
 
             Ok(Self {
-                agent: Agent::new_with_config(agent_config),
+                agent: arkhe_core::egress::build_hardened_ureq_agent(agent_config, true),
                 region: config.region,
                 access_key_id: config.access_key_id,
                 secret_access_key: config.secret_access_key,
@@ -480,19 +496,6 @@ pub mod aws_kms {
             }
             Ok(sig_bytes)
         }
-    }
-
-    fn extract_host_header(endpoint_url: &str) -> Result<String, SignerError> {
-        let rest = endpoint_url.strip_prefix("https://").ok_or_else(|| {
-            SignerError::BackendError("AWS KMS endpoint_url must use https://".into())
-        })?;
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.is_empty() {
-            return Err(SignerError::BackendError(
-                "AWS KMS endpoint_url missing host".into(),
-            ));
-        }
-        Ok(authority.to_string())
     }
 
     fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, SignerError> {
@@ -667,7 +670,16 @@ pub mod remote {
 
             let transport = match config.endpoint {
                 RemoteSignerEndpoint::Url(url) => {
-                    if url.starts_with("https://") {
+                    let validated_uri = arkhe_core::egress::validate_ureq_endpoint(&url, true)
+                        .map_err(|err| {
+                            SignerError::BackendError(format!(
+                                "remote signer URL rejected by egress policy: {err}"
+                            ))
+                        })?;
+                    if validated_uri
+                        .scheme_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+                    {
                         let ca_pem = config.server_ca_certs_pem.ok_or_else(|| {
                             SignerError::BackendError(
                                 "HTTPS remote signer requires pinned server_ca_certs_pem".into(),
@@ -703,25 +715,35 @@ pub mod remote {
                         let agent_config = Agent::config_builder()
                             .tls_config(tls)
                             .timeout_global(Some(config.timeout))
+                            .max_redirects(0)
+                            .max_redirects_will_error(true)
                             .http_status_as_error(false)
+                            .proxy(None)
                             .build();
 
                         RemoteTransport::Http {
-                            agent: Agent::new_with_config(agent_config),
+                            agent: arkhe_core::egress::build_hardened_ureq_agent(
+                                agent_config,
+                                true,
+                            ),
                             url,
                         }
-                    } else if url.starts_with("http://") {
-                        if !is_loopback_http_url(&url) {
-                            return Err(SignerError::BackendError(
-                                "remote signer rejects plain http:// on non-loopback hosts".into(),
-                            ));
-                        }
+                    } else if validated_uri
+                        .scheme_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("http"))
+                    {
                         let agent_config = Agent::config_builder()
                             .timeout_global(Some(config.timeout))
+                            .max_redirects(0)
+                            .max_redirects_will_error(true)
                             .http_status_as_error(false)
+                            .proxy(None)
                             .build();
                         RemoteTransport::Http {
-                            agent: Agent::new_with_config(agent_config),
+                            agent: arkhe_core::egress::build_hardened_ureq_agent(
+                                agent_config,
+                                true,
+                            ),
                             url,
                         }
                     } else {
@@ -857,40 +879,6 @@ pub mod remote {
             SigningAlgorithm::EcdsaP256Sha256 => "ES256",
             SigningAlgorithm::EcdsaP384Sha384 => "ES384",
         }
-    }
-
-    fn is_loopback_http_url(url: &str) -> bool {
-        let Some(rest) = url.strip_prefix("http://") else {
-            return false;
-        };
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.is_empty() || authority.contains('@') {
-            return false;
-        }
-        if let Some(after_bracket) = authority.strip_prefix('[') {
-            let Some((host, remainder)) = after_bracket.split_once(']') else {
-                return false;
-            };
-            if host != "::1" {
-                return false;
-            }
-            if remainder.is_empty() {
-                return true;
-            }
-            return remainder
-                .strip_prefix(':')
-                .is_some_and(|port| port.parse::<u16>().is_ok());
-        }
-        let (host, port) = match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        };
-        if let Some(p) = port {
-            if p.parse::<u16>().is_err() {
-                return false;
-            }
-        }
-        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
     }
 
     #[cfg(unix)]
