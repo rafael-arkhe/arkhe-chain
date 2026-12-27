@@ -25,7 +25,9 @@ Nota epistemológica: `NOT_SOURCE_IDENTICAL` ao `.proto` original não recuperad
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import heapq
 import json
 import re
 import shutil
@@ -229,6 +231,14 @@ class Rc4NormativeProfile:
         return type_name in self.messages
 
 
+@functools.lru_cache(maxsize=16)
+def _load_rc4_normative_profile_cached(
+    resolved_path: str, st_mtime_ns: int, st_size: int
+) -> Rc4NormativeProfile:
+    raw = json.loads(Path(resolved_path).read_text(encoding="utf-8"))
+    return Rc4NormativeProfile(raw)
+
+
 def load_rc4_normative_profile(schema_dir: Path | None = None) -> Rc4NormativeProfile:
     """Carrega `usf_canon_v1_rc4_normative_profile.json` com contrato de cache limitado.
 
@@ -238,9 +248,9 @@ def load_rc4_normative_profile(schema_dir: Path | None = None) -> Rc4NormativePr
     `st_mtime_ns` ou o tamanho `st_size` em disco mudarem.
     """
     base = schema_dir or default_rc4_schema_dir()
-    profile_path = base / "usf_canon_v1_rc4_normative_profile.json"
-    raw = json.loads(profile_path.read_text(encoding="utf-8"))
-    return Rc4NormativeProfile(raw)
+    profile_path = (base / "usf_canon_v1_rc4_normative_profile.json").resolve()
+    stat = profile_path.stat()
+    return _load_rc4_normative_profile_cached(str(profile_path), stat.st_mtime_ns, stat.st_size)
 
 
 # ---------------------------------------------------------------------------
@@ -1767,16 +1777,16 @@ class UsfRc4SemanticGateVerifier:
             adj[src].append(dst)
             indeg[dst] += 1
 
-        ready = sorted(nid for nid, deg in indeg.items() if deg == 0)
+        ready = [nid for nid, deg in indeg.items() if deg == 0]
+        heapq.heapify(ready)
         topo_order: list[str] = []
         while ready:
-            cur = ready.pop(0)
+            cur = heapq.heappop(ready)
             topo_order.append(cur)
-            for nxt in sorted(adj[cur]):
+            for nxt in adj[cur]:
                 indeg[nxt] -= 1
                 if indeg[nxt] == 0:
-                    ready.append(nxt)
-                    ready.sort()
+                    heapq.heappush(ready, nxt)
 
         require_rc4(
             len(topo_order) == len(node_ids),
