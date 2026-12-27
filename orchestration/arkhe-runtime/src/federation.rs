@@ -1563,6 +1563,7 @@ impl FederationCoordinator {
                         QuarantineLedgerOp::Prepare {
                             order: snapshot,
                             required_peer_hub_ids: Vec::new(),
+                            target_instance_id: None,
                             now_unix,
                         },
                         QuarantineLedgerOp::Transition {
@@ -2579,6 +2580,7 @@ impl FederationCoordinator {
                     QuarantineLedgerOp::Prepare {
                         order: snapshot,
                         required_peer_hub_ids: Vec::new(),
+                        target_instance_id: None,
                         now_unix,
                     },
                     QuarantineLedgerOp::Transition {

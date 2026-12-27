@@ -456,6 +456,7 @@ impl WalQuarantineLedgerStore {
                 QuarantineLedgerOp::Prepare {
                     order,
                     required_peer_hub_ids,
+                    target_instance_id,
                     now_unix,
                 } => {
                     if order.order_id.trim().is_empty() {
@@ -478,6 +479,7 @@ impl WalQuarantineLedgerStore {
                         pending_peer_hub_ids: normalize_peer_ids(required_peer_hub_ids),
                         acked_peer_hub_ids: Vec::new(),
                         order,
+                        target_instance_id,
                         receipt_digest: None,
                         reason: None,
                         updated_at_unix: now_unix,
@@ -531,6 +533,7 @@ impl WalQuarantineLedgerStore {
                         pending_peer_hub_ids: pending,
                         acked_peer_hub_ids: acked,
                         order: current.order.clone(),
+                        target_instance_id: current.target_instance_id.clone(),
                         receipt_digest,
                         reason,
                         updated_at_unix: now_unix,
@@ -816,15 +819,17 @@ impl Drop for WalQuarantineLedgerStore {
 
 #[async_trait::async_trait]
 impl QuarantineLedgerStore for WalQuarantineLedgerStore {
-    fn prepare(
+    fn prepare_for_instance(
         &self,
         order: QuarantineOrderSnapshot,
         required_peer_hub_ids: Vec<String>,
+        target_instance_id: Option<String>,
         now_unix: i64,
     ) -> Result<QuarantineLedgerEntry, QuarantineLedgerError> {
         let mut results = self.submit_batch_sync(vec![QuarantineLedgerOp::Prepare {
             order,
             required_peer_hub_ids,
+            target_instance_id,
             now_unix,
         }])?;
         results.pop().ok_or_else(|| {
