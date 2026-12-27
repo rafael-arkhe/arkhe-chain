@@ -34,9 +34,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -71,9 +71,311 @@ pub struct Ap2PaymentChannel {
     pub allowed_currencies: Vec<String>,
     /// Maximum single payment amount in minor units.
     pub max_amount_minor: u64,
+    /// Duração da janela deslizante em segundos para orçamento acumulado e velocidade.
+    #[serde(default)]
+    pub window_secs: u64,
+    /// Teto acumulado de gasto por moeda na janela deslizante (unidades menores).
+    #[serde(default)]
+    pub window_max_amount_minor: u64,
+    /// Limite máximo de transações por moeda dentro da janela deslizante.
+    #[serde(default)]
+    pub max_tx_per_window: u32,
+    /// Limiar de drawdown acumulado por moeda que abre o circuit-breaker fail-closed.
+    #[serde(default)]
+    pub drawdown_halt_threshold_minor: u64,
     /// Per-request HTTP timeout in milliseconds.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+}
+
+/// Limites fail-closed de orçamento de risco para um canal de pagamento AP2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRiskLimits {
+    /// Teto máximo de um único pagamento em unidades menores.
+    pub max_amount_minor: u64,
+    /// Duração da janela deslizante em segundos.
+    pub window_secs: u64,
+    /// Teto acumulado de gasto por moeda na janela deslizante.
+    pub window_max_amount_minor: u64,
+    /// Número máximo de transações por moeda na janela deslizante.
+    pub max_tx_per_window: u32,
+    /// Limiar de drawdown acumulado por moeda que coloca o canal em quarentena fail-closed.
+    pub drawdown_halt_threshold_minor: u64,
+}
+
+impl ChannelRiskLimits {
+    /// Valida de forma fail-closed que todos os parâmetros de risco são estritamente positivos.
+    pub fn validate(&self, network: &str) -> Result<(), String> {
+        if self.max_amount_minor == 0
+            || self.window_secs == 0
+            || self.window_max_amount_minor == 0
+            || self.max_tx_per_window == 0
+            || self.drawdown_halt_threshold_minor == 0
+        {
+            return Err(format!(
+                "FAIL_CLOSED: invalid AP2 payment channel risk budget for network '{network}' (all risk limits must be > 0)"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reserva pré-envio de orçamento de risco vinculada a uma operação AP2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskBudgetReservation {
+    pub operation_id: Digest32,
+    pub currency: String,
+    pub amount_minor: u64,
+    pub reserved_at_unix: i64,
+}
+
+/// Registro auditado de reset explícito do circuit-breaker de drawdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawdownResetAudit {
+    pub channel_id: String,
+    pub currency: String,
+    pub operator_id: String,
+    pub reason: String,
+    pub reset_at_unix: i64,
+    pub previous_drawdown_minor: u64,
+}
+
+#[derive(Debug, Clone)]
+struct WindowLedgerEntry {
+    operation_id: Digest32,
+    amount_minor: u64,
+    timestamp_unix: i64,
+}
+
+#[derive(Debug, Default)]
+struct CurrencyRiskState {
+    window_entries: VecDeque<WindowLedgerEntry>,
+    cumulative_drawdown_minor: u64,
+    halted: bool,
+    halt_reason: Option<String>,
+    reset_audits: Vec<DrawdownResetAudit>,
+}
+
+/// Avaliador composto de orçamento de risco acumulado fail-closed por canal/moeda.
+///
+/// Controla teto por transação, teto acumulado em janela deslizante, limite de
+/// velocidade (`max_tx_per_window`) e circuit-breaker de drawdown acumulado com
+/// reserva pré-envio e liberação em erro pré-liquidação.
+#[derive(Debug)]
+pub struct ChannelRiskBudget {
+    channel_id: String,
+    limits: ChannelRiskLimits,
+    per_currency: Mutex<BTreeMap<String, CurrencyRiskState>>,
+}
+
+impl ChannelRiskBudget {
+    pub fn new(channel_id: String, limits: ChannelRiskLimits) -> Self {
+        Self {
+            channel_id,
+            limits,
+            per_currency: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn limits(&self) -> ChannelRiskLimits {
+        self.limits
+    }
+
+    /// Avalia teto por transação, circuit-breaker de drawdown, limite de velocidade e
+    /// teto acumulado na janela deslizante, reservando o orçamento antes do envio HTTP.
+    pub fn check_and_reserve(
+        &self,
+        operation_id: Digest32,
+        currency: &str,
+        amount_minor: u64,
+        now_unix: i64,
+    ) -> Result<RiskBudgetReservation, String> {
+        if amount_minor == 0 || amount_minor > self.limits.max_amount_minor {
+            return Err(format!(
+                "FAIL_CLOSED: payment amount {} outside channel ceiling {}",
+                amount_minor, self.limits.max_amount_minor
+            ));
+        }
+
+        let currency_key = currency.trim().to_ascii_uppercase();
+        let mut guard = self
+            .per_currency
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
+        let state = guard.entry(currency_key.clone()).or_default();
+
+        if state.halted {
+            let reason = state
+                .halt_reason
+                .as_deref()
+                .unwrap_or("drawdown circuit-breaker active");
+            return Err(format!(
+                "FAIL_CLOSED: drawdown circuit-breaker halted channel '{}' currency '{}': {}",
+                self.channel_id, currency_key, reason
+            ));
+        }
+
+        let projected_drawdown = state.cumulative_drawdown_minor.saturating_add(amount_minor);
+        if projected_drawdown > self.limits.drawdown_halt_threshold_minor {
+            let reason = format!(
+                "projected drawdown {} exceeds drawdown_halt_threshold_minor {}",
+                projected_drawdown, self.limits.drawdown_halt_threshold_minor
+            );
+            state.halted = true;
+            state.halt_reason = Some(reason.clone());
+            return Err(format!(
+                "FAIL_CLOSED: drawdown circuit-breaker halted channel '{}' currency '{}': {}",
+                self.channel_id, currency_key, reason
+            ));
+        }
+
+        let window_secs = i64::try_from(self.limits.window_secs).unwrap_or(i64::MAX);
+        while let Some(front) = state.window_entries.front() {
+            if now_unix >= front.timestamp_unix
+                && now_unix.saturating_sub(front.timestamp_unix) >= window_secs
+            {
+                state.window_entries.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let window_tx_count = state.window_entries.len();
+        if window_tx_count >= self.limits.max_tx_per_window as usize {
+            return Err(format!(
+                "FAIL_CLOSED: cumulative spend/velocity ceiling exceeded on channel '{}' currency '{}': tx_count={} >= max_tx_per_window={}",
+                self.channel_id, currency_key, window_tx_count, self.limits.max_tx_per_window
+            ));
+        }
+
+        let window_spent_minor: u64 = state
+            .window_entries
+            .iter()
+            .fold(0u64, |acc, entry| acc.saturating_add(entry.amount_minor));
+        let projected_window_spent = window_spent_minor.saturating_add(amount_minor);
+        if projected_window_spent > self.limits.window_max_amount_minor {
+            return Err(format!(
+                "FAIL_CLOSED: cumulative spend/velocity ceiling exceeded on channel '{}' currency '{}': projected_window_minor={} > window_max_amount_minor={}",
+                self.channel_id,
+                currency_key,
+                projected_window_spent,
+                self.limits.window_max_amount_minor
+            ));
+        }
+
+        state.window_entries.push_back(WindowLedgerEntry {
+            operation_id,
+            amount_minor,
+            timestamp_unix: now_unix,
+        });
+        state.cumulative_drawdown_minor = projected_drawdown;
+
+        Ok(RiskBudgetReservation {
+            operation_id,
+            currency: currency_key,
+            amount_minor,
+            reserved_at_unix: now_unix,
+        })
+    }
+
+    /// Confirma a liquidação da reserva e aciona quarentena fail-closed caso o drawdown
+    /// acumulado tenha atingido `drawdown_halt_threshold_minor`.
+    pub fn commit(&self, reservation: &RiskBudgetReservation) -> Result<(), String> {
+        let mut guard = self
+            .per_currency
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
+        if let Some(state) = guard.get_mut(&reservation.currency) {
+            if state.cumulative_drawdown_minor >= self.limits.drawdown_halt_threshold_minor {
+                state.halted = true;
+                state.halt_reason = Some(format!(
+                    "cumulative drawdown {} reached drawdown_halt_threshold_minor {}",
+                    state.cumulative_drawdown_minor, self.limits.drawdown_halt_threshold_minor
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Libera uma reserva pré-envio quando ocorre falha pré-liquidação (erro de transporte,
+    /// redirect bloqueado ou rejeição HTTP pelo trilho).
+    pub fn release(&self, reservation: &RiskBudgetReservation) {
+        let Ok(mut guard) = self.per_currency.lock() else {
+            return;
+        };
+        if let Some(state) = guard.get_mut(&reservation.currency) {
+            if let Some(pos) = state
+                .window_entries
+                .iter()
+                .rposition(|e| e.operation_id == reservation.operation_id)
+            {
+                state.window_entries.remove(pos);
+                state.cumulative_drawdown_minor = state
+                    .cumulative_drawdown_minor
+                    .saturating_sub(reservation.amount_minor);
+            }
+        }
+    }
+
+    /// Indica se o par `(canal, moeda)` está em quarentena fail-closed pelo circuit-breaker.
+    pub fn is_halted(&self, currency: &str) -> Result<bool, String> {
+        let currency_key = currency.trim().to_ascii_uppercase();
+        let guard = self
+            .per_currency
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
+        Ok(guard.get(&currency_key).is_some_and(|s| s.halted))
+    }
+
+    /// Executa reset explícito e auditado da quarentena de drawdown para `(canal, moeda)`.
+    pub fn reset_drawdown_quarantine(
+        &self,
+        currency: &str,
+        operator_id: &str,
+        reason: &str,
+        now_unix: i64,
+    ) -> Result<DrawdownResetAudit, String> {
+        let operator = operator_id.trim();
+        let reason_trimmed = reason.trim();
+        if operator.is_empty() || reason_trimmed.is_empty() {
+            return Err(
+                "FAIL_CLOSED: drawdown quarantine reset requires non-empty operator_id and reason"
+                    .into(),
+            );
+        }
+        let currency_key = currency.trim().to_ascii_uppercase();
+        let mut guard = self
+            .per_currency
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
+        let state = guard.entry(currency_key.clone()).or_default();
+        let audit = DrawdownResetAudit {
+            channel_id: self.channel_id.clone(),
+            currency: currency_key,
+            operator_id: operator.to_owned(),
+            reason: reason_trimmed.to_owned(),
+            reset_at_unix: now_unix,
+            previous_drawdown_minor: state.cumulative_drawdown_minor,
+        };
+        state.halted = false;
+        state.halt_reason = None;
+        state.cumulative_drawdown_minor = 0;
+        state.reset_audits.push(audit.clone());
+        Ok(audit)
+    }
+
+    /// Retorna o histórico auditado de resets explícitos de drawdown para `(canal, moeda)`.
+    pub fn reset_audits(&self, currency: &str) -> Result<Vec<DrawdownResetAudit>, String> {
+        let currency_key = currency.trim().to_ascii_uppercase();
+        let guard = self
+            .per_currency
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: channel risk budget lock poisoned".to_string())?;
+        Ok(guard
+            .get(&currency_key)
+            .map(|s| s.reset_audits.clone())
+            .unwrap_or_default())
+    }
 }
 
 /// Map of payment `network` name -> host-configured [`Ap2PaymentChannel`].
@@ -136,7 +438,7 @@ pub struct Ap2PaymentReceipt {
     pub broker_signature_hex: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct BoundPaymentChannel {
     channel_id: String,
     settlement_rail: String,
@@ -144,6 +446,7 @@ struct BoundPaymentChannel {
     credential_secret: String,
     allowed_currencies: Vec<String>,
     max_amount_minor: u64,
+    risk_budget: ChannelRiskBudget,
     client: reqwest::Client,
 }
 
@@ -258,12 +561,19 @@ impl Ap2PaymentExecutor {
             if network.trim().is_empty()
                 || ch.channel_id.trim().is_empty()
                 || ch.allowed_currencies.is_empty()
-                || ch.max_amount_minor == 0
             {
                 return Err(format!(
                     "FAIL_CLOSED: invalid AP2 payment channel configuration for network '{network}'"
                 ));
             }
+            let risk_limits = ChannelRiskLimits {
+                max_amount_minor: ch.max_amount_minor,
+                window_secs: ch.window_secs,
+                window_max_amount_minor: ch.window_max_amount_minor,
+                max_tx_per_window: ch.max_tx_per_window,
+                drawdown_halt_threshold_minor: ch.drawdown_halt_threshold_minor,
+            };
+            risk_limits.validate(network)?;
             validate_service_url_with_policy(&ch.settlement_rail, allow_loopback_http)
                 .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
             let status_url = ch
@@ -286,6 +596,7 @@ impl Ap2PaymentExecutor {
                     credential_secret,
                     allowed_currencies: ch.allowed_currencies.clone(),
                     max_amount_minor: ch.max_amount_minor,
+                    risk_budget: ChannelRiskBudget::new(ch.channel_id.clone(), risk_limits),
                     client,
                 },
             );
@@ -302,6 +613,46 @@ impl Ap2PaymentExecutor {
 
     pub fn channel_count(&self) -> usize {
         self.channels.len()
+    }
+
+    /// Indica se o canal/moeda está em quarentena fail-closed por drawdown acumulado.
+    pub fn is_channel_halted(&self, network: &str, currency: &str) -> Result<bool, String> {
+        let channel = self
+            .channels
+            .get(network)
+            .ok_or_else(|| format!("FAIL_CLOSED: unconfigured payment network '{network}'"))?;
+        channel.risk_budget.is_halted(currency)
+    }
+
+    /// Executa reset explícito e auditado da quarentena de drawdown para um canal/moeda.
+    pub fn reset_channel_drawdown_quarantine(
+        &self,
+        network: &str,
+        currency: &str,
+        operator_id: &str,
+        reason: &str,
+    ) -> Result<DrawdownResetAudit, String> {
+        let channel = self
+            .channels
+            .get(network)
+            .ok_or_else(|| format!("FAIL_CLOSED: unconfigured payment network '{network}'"))?;
+        let now_unix = unix_now_ns() / 1_000_000_000;
+        channel
+            .risk_budget
+            .reset_drawdown_quarantine(currency, operator_id, reason, now_unix)
+    }
+
+    /// Retorna o histórico auditado de resets explícitos de drawdown para um canal/moeda.
+    pub fn drawdown_reset_audits(
+        &self,
+        network: &str,
+        currency: &str,
+    ) -> Result<Vec<DrawdownResetAudit>, String> {
+        let channel = self
+            .channels
+            .get(network)
+            .ok_or_else(|| format!("FAIL_CLOSED: unconfigured payment network '{network}'"))?;
+        channel.risk_budget.reset_audits(currency)
     }
 
     fn extract_payment_execution(payload: &serde_json::Value) -> Result<PaymentExecution, String> {
