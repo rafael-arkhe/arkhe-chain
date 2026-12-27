@@ -1358,6 +1358,9 @@ def test_soc_manifest_audit_rejects_unknown_keys_and_duplicate_anchors() -> None
     matrix_src = ROOT / soc.ZERO_TRUST_MATRIX_REL_PATH
     base_manifest = json.loads(manifest_src.read_text(encoding="utf-8"))
 
+    # Caso positivo: repositório real passa integralmente.
+    assert soc.audit_security_boundaries_manifest(ROOT) == []
+
     def _run_mutated_manifest(mutated_payload: dict[str, object]) -> tuple[set[str], set[str]]:
         with tempfile.TemporaryDirectory(prefix="arkhe-soc-manifest-f01-") as tmp:
             tmp_root = Path(tmp)
