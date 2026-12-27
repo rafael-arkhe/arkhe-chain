@@ -1288,6 +1288,14 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         "SB-092",
         "SB-093",
         "SB-094",
+        "SB-095",
+        "SB-096",
+        "SB-097",
+        "SB-098",
+        "SB-099",
+        "SB-100",
+        "SB-101",
+        "SB-102",
     ):
         assert expected_id in boundary_ids, (
             f"Manifesto deve conter a fronteira Ring 0–6 obrigatória `{expected_id}`."
@@ -1314,9 +1322,13 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "integration/arkhe-ethercat-bus/src/daemon.rs::read_bounded_ipc_line",
             "integrations/mcp-server/src/containment-contract.js::validateMediationRequest",
             "cognition/arkhe-runtime/arkhe_runtime/metacognition/graduated_response.py::AuthorityToken",
+            "cognition/arkhe-runtime/arkhe_runtime/fleet_quarantine.py::HumanEscalationBudget",
+            "orchestration/arkhe-broker-daemon/src/ap2_payment.rs::ChannelRiskBudget",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "governance/arkhe-governance/src/authority_snapshot.rs::GovernanceAuthoritySnapshot",
+            "governance/arkhe-governance/src/policy_bundle.rs::GovernanceTrustRegistry",
+            "governance/arkhe-governance/src/mandate.rs::mandate_within_constitution",
             "kernel/arkhe-core/src/workload_identity.rs::SessionIdentityBinding",
             "orchestration/arkhe-runtime/src/emergent_aggregator.rs::resume_chain_state",
             "ops/merge_gate/readonly_actiongate.py::evaluate_merge_gate",
@@ -1324,18 +1336,22 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "orchestration/arkhe-lease-distributor/src/lib.rs::MAX_LEASE_HTTP_RESPONSE_BYTES",
             "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/crypto_and_locks_v0616.py::AuthorityTrustStore",
             "cognition/arkhe-runtime/arkhe_runtime/ledger_v0616/nca001_adapter.py::verify_v0617_sha256_manifest",
+            "p2p/crates/common/arkhe-tee/src/collateral_cache.rs::validate_cache_key",
         ),
     }
     expected_new_external_by_doc: dict[str, tuple[str, ...]] = {
         "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
             "quadratic-agi/packages/agi-core/src/agi_core/graph_contract.py::from_dict",
             "quadratic-agi/packages/agi-core/src/agi_core/mcp_browser_sidecar.py::BrowserSandboxSidecarEngine",
+            "quadratic-agi/packages/agi-core/src/agi_core/mcp_browser_client.py::McpBrowserSidecarClient",
             "quadratic-agi/packages/agi-core/src/agi_core/artifact_guard.py::validate_artifact_bytes",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::JsonRpcClient",
             "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/trust_root.rs::TrustRootManifest",
             "quadratic-agi/packages/agi-core/src/agi_core/release_manifest.py::verify_local_release_manifest",
+            "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/transport.py::validate_rpc_url",
+            "quadratic-agi/scripts/check_agievm_abi_drift.py::check_parity",
         ),
     }
 
@@ -1349,9 +1365,9 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
     declared_ids = {
         entry["id"] for entry in manifest.get("boundaries", []) if isinstance(entry, dict)
     }
-    expected_sb_ids = {f"SB-{num:03d}" for num in range(75, 95)}
+    expected_sb_ids = {f"SB-{num:03d}" for num in range(75, 103)}
     assert expected_sb_ids.issubset(declared_ids), (
-        f"Manifesto omitiu IDs obrigatórios SB-075..SB-094: {sorted(expected_sb_ids - declared_ids)}"
+        f"Manifesto omitiu IDs obrigatórios SB-075..SB-102: {sorted(expected_sb_ids - declared_ids)}"
     )
 
     local_anchors, external_anchors = stride.load_required_surface_anchors(ROOT)
