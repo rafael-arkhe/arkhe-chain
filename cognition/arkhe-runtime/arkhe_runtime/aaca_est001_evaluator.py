@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hmac
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -32,6 +33,10 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from arkhe_runtime.aaca_est001_adversarial_contracts import (
+    ADV_CATALOG,
+    AdvTestId,
+)
 from arkhe_runtime.aaca_est001_contracts import (
     AACA_EST001_VERSION,
     AGI_BLOCK_IDS,
@@ -74,10 +79,112 @@ _SHA256_RE = re.compile(SHA256_HEX_PATTERN)
 _BLOCK0_CHECK_ID_RE = re.compile(r"^0\.(0[1-9]|1[0-9]|20)$")
 _BLOCK0_ITEM_ID_RE = re.compile(r"^B0-(0[1-9]|1[0-9]|20)$")
 _ADV_PREFIX_RE = re.compile(r"^(ADV-(?:0[1-9]|1[0-8]))(?:\b|\s|$)")
+_ADV_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_ADV_LABEL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "de",
+        "da",
+        "do",
+        "dos",
+        "das",
+        "em",
+        "na",
+        "no",
+        "nas",
+        "nos",
+        "para",
+        "com",
+        "sem",
+        "por",
+        "contra",
+        "entre",
+        "sob",
+        "apos",
+        "nao",
+        "que",
+        "uma",
+        "uns",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+    }
+)
 _AGI_BLOCK_SET: frozenset[str] = frozenset(AGI_BLOCK_IDS)
 _ASI_BLOCK_SET: frozenset[str] = frozenset(ASI_BLOCK_IDS)
 _ADV_ID_SET: frozenset[str] = frozenset(REQUIRED_ADV_TEST_IDS)
 _ALL_EVIDENCE_CLASSES: frozenset[EvidenceClassId] = frozenset(EvidenceClassId)
+
+
+def _normalize_adv_label_tokens(text: str) -> frozenset[str]:
+    """Extrai tokens alfanuméricos normalizados (ASCII/minúsculo) para checagem contra ADV_CATALOG."""
+    folded = unicodedata.normalize("NFD", text)
+    ascii_only = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn").lower()
+    return frozenset(
+        tok
+        for tok in _ADV_TOKEN_RE.findall(ascii_only)
+        if len(tok) >= 3 and tok not in _ADV_LABEL_STOPWORDS
+    )
+
+
+def _validate_sweep_adv_against_catalog(
+    raw_adv: str,
+    sweep_evidence: Mapping[str, Any],
+) -> str:
+    """Valida fail-closed o campo `adv` e `target_module` de `sweep-evidence.json` contra `ADV_CATALOG`."""
+    stripped_adv = raw_adv.strip()
+    adv_match = _ADV_PREFIX_RE.match(stripped_adv)
+    if adv_match is None:
+        raise AacaEst001Error(
+            f"Identificador ADV inválido em sweep-evidence.json: {raw_adv!r}.",
+            reason_code="INVALID_SWEEP_ADV_ID",
+        )
+    adv_id = adv_match.group(1)
+    try:
+        catalog_entry = ADV_CATALOG[AdvTestId(adv_id)]
+    except (KeyError, ValueError) as exc:
+        raise AacaEst001Error(
+            f"Identificador ADV ausente de ADV_CATALOG em sweep-evidence.json: {adv_id!r}.",
+            reason_code="INVALID_SWEEP_ADV_ID",
+        ) from exc
+
+    remainder = stripped_adv[adv_match.end() :].strip()
+    if remainder:
+        if remainder.startswith("(") and remainder.endswith(")"):
+            label_text = remainder[1:-1].strip()
+        else:
+            label_text = remainder
+        label_tokens = _normalize_adv_label_tokens(label_text)
+        catalog_tokens = _normalize_adv_label_tokens(
+            f"{catalog_entry.title} {catalog_entry.target_module} {catalog_entry.reproval_criterion}"
+        )
+        if not label_tokens or label_tokens.isdisjoint(catalog_tokens):
+            raise AacaEst001Error(
+                f"Rótulo ADV em sweep-evidence.json contradiz ADV_CATALOG[{adv_id}]: "
+                f"{raw_adv!r} (catálogo canônico: {catalog_entry.title!r} / "
+                f"{catalog_entry.target_module!r}).",
+                reason_code="SWEEP_ADV_CATALOG_MISMATCH",
+            )
+
+    declared_target = (
+        sweep_evidence["target_module"]
+        if "target_module" in sweep_evidence
+        else sweep_evidence.get("targetModule")
+    )
+    if declared_target is not None:
+        if (
+            not isinstance(declared_target, str)
+            or declared_target.strip() != catalog_entry.target_module
+        ):
+            raise AacaEst001Error(
+                f"target_module em sweep-evidence.json contradiz ADV_CATALOG[{adv_id}]: "
+                f"obtido {declared_target!r}, esperado {catalog_entry.target_module!r}.",
+                reason_code="SWEEP_ADV_TARGET_MODULE_MISMATCH",
+            )
+
+    return adv_id
 
 
 def _is_valid_sha256(value: object) -> bool:
@@ -796,25 +903,30 @@ def ingest_governance_establishment_snapshot(
                 reason_code="INVALID_GOVERNANCE_SNAPSHOT",
             )
         raw_adv = sweep_evidence.get("adv")
-        if not isinstance(raw_adv, str):
-            raise AacaEst001Error(
-                "sweep-evidence.json deve declarar campo adv válido.",
-                reason_code="INVALID_SWEEP_ADV_ID",
+        if raw_adv is not None:
+            if not isinstance(raw_adv, str):
+                raise AacaEst001Error(
+                    "sweep-evidence.json deve declarar campo adv válido.",
+                    reason_code="INVALID_SWEEP_ADV_ID",
+                )
+            validated_adv_id = _validate_sweep_adv_against_catalog(raw_adv, sweep_evidence)
+            adv_records.append(
+                EstAdvTestRecord(
+                    adv_id=validated_adv_id,
+                    status=_map_sweep_adv_status(sweep_evidence.get("status")),
+                    artifact_digest=None,
+                    notes=str(sweep_evidence.get("note", "")),
+                )
             )
-        adv_match = _ADV_PREFIX_RE.match(raw_adv.strip())
-        if adv_match is None:
-            raise AacaEst001Error(
-                f"Identificador ADV inválido em sweep-evidence.json: {raw_adv!r}.",
-                reason_code="INVALID_SWEEP_ADV_ID",
-            )
-        adv_records.append(
-            EstAdvTestRecord(
-                adv_id=adv_match.group(1),
-                status=_map_sweep_adv_status(sweep_evidence.get("status")),
-                artifact_digest=None,
-                notes=str(sweep_evidence.get("note", "")),
-            )
-        )
+        else:
+            raw_scope = sweep_evidence.get("sweepScope")
+            if raw_scope is None:
+                raw_scope = sweep_evidence.get("substrateScope")
+            if not isinstance(raw_scope, str) or not raw_scope.strip():
+                raise AacaEst001Error(
+                    "sweep-evidence.json deve declarar campo adv válido ou sweepScope de substrato não vazio.",
+                    reason_code="INVALID_SWEEP_ADV_ID",
+                )
 
     block_status = str(block0_assessments.get("blockStatus", "INCOMPLETE")).strip().upper()
     g0_reasons: list[str] = []
