@@ -35,6 +35,107 @@ SUPPORTED_TEMPLATE_PROMPT_EXTENSIONS: frozenset[str] = (
 
 DEFAULT_MAX_ARTIFACT_BYTES = 512 * 1024  # 512 KiB
 DEFAULT_MAX_JINJA_BLOCKS = 512
+DEFAULT_MAX_AST_DEPTH = 24
+
+REASON_DYNAMIC_SUBSCRIPT_FORBIDDEN = "jinja_ssti_dynamic_subscript_forbidden"
+REASON_FORBIDDEN_OPERATOR = "jinja_ssti_forbidden_operator"
+REASON_FORBIDDEN_CALL = "jinja_ssti_forbidden_call"
+
+DEFAULT_ALLOWED_JINJA_TAGS: frozenset[str] = frozenset(
+    {
+        "block",
+        "elif",
+        "else",
+        "endblock",
+        "endfilter",
+        "endfor",
+        "endif",
+        "endmacro",
+        "endraw",
+        "endset",
+        "endwith",
+        "filter",
+        "for",
+        "if",
+        "macro",
+        "raw",
+        "set",
+        "with",
+    }
+)
+
+DEFAULT_ALLOWED_JINJA_FILTERS: frozenset[str] = frozenset(
+    {
+        "abs",
+        "bool",
+        "capitalize",
+        "center",
+        "d",
+        "default",
+        "e",
+        "escape",
+        "first",
+        "float",
+        "indent",
+        "int",
+        "last",
+        "length",
+        "lower",
+        "reverse",
+        "round",
+        "string",
+        "striptags",
+        "title",
+        "to_nice_yaml",
+        "tojson",
+        "trim",
+        "truncate",
+        "unique",
+        "upper",
+        "urlencode",
+        "wordcount",
+    }
+)
+
+DEFAULT_ALLOWED_JINJA_CALLABLES: frozenset[str] = frozenset(
+    {
+        "abs",
+        "bool",
+        "float",
+        "int",
+        "len",
+        "max",
+        "min",
+        "round",
+        "str",
+        "sum",
+    }
+)
+
+DEFAULT_ALLOWED_JINJA_METHODS: frozenset[str] = frozenset(
+    {
+        "capitalize",
+        "count",
+        "endswith",
+        "get",
+        "isalnum",
+        "isalpha",
+        "isdigit",
+        "islower",
+        "isspace",
+        "isupper",
+        "items",
+        "keys",
+        "lower",
+        "lstrip",
+        "rstrip",
+        "startswith",
+        "strip",
+        "title",
+        "upper",
+        "values",
+    }
+)
 
 DEFAULT_FORBIDDEN_JINJA_TAGS: frozenset[str] = frozenset(
     {
@@ -150,13 +251,20 @@ class JinjaSstiGuardError(ValueError):
 
 @dataclass(frozen=True)
 class JinjaSstiGuardPolicy:
-    """Política determinística da guarda anti-SSTI e validação `.prompt`/`.mdc`."""
+    """Política determinística fechada da guarda anti-SSTI e validação `.prompt`/`.mdc`."""
 
     max_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES
     max_jinja_blocks: int = DEFAULT_MAX_JINJA_BLOCKS
+    max_ast_depth: int = DEFAULT_MAX_AST_DEPTH
     forbidden_tags: frozenset[str] = DEFAULT_FORBIDDEN_JINJA_TAGS
+    allowed_tags: frozenset[str] = DEFAULT_ALLOWED_JINJA_TAGS
     forbidden_identifiers: frozenset[str] = DEFAULT_FORBIDDEN_JINJA_IDENTIFIERS
     forbidden_filters: frozenset[str] = DEFAULT_FORBIDDEN_JINJA_FILTERS
+    allowed_filters: frozenset[str] = DEFAULT_ALLOWED_JINJA_FILTERS
+    allowed_callables: frozenset[str] = DEFAULT_ALLOWED_JINJA_CALLABLES
+    allowed_methods: frozenset[str] = DEFAULT_ALLOWED_JINJA_METHODS
+    allow_dynamic_subscript: bool = False
+    allow_arbitrary_calls: bool = False
     require_mdc_description: bool = True
 
 
@@ -171,6 +279,7 @@ class TemplatePromptValidationReport:
     jinja_block_count: int
     frontmatter_keys: tuple[str, ...] = ()
     schema_version: str = JINJA_SSTI_GUARD_SCHEMA_VERSION
+    jinja_expression_count: int = 0
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o relatório em dicionário determinístico com chaves ordenadas."""
@@ -189,11 +298,14 @@ class TemplatePromptValidationReport:
 class TemplatePromptGuardProtocol(Protocol):
     """Protocolo canônico para consumidores da guarda anti-SSTI e validação `.prompt`/`.mdc`."""
 
+    policy: JinjaSstiGuardPolicy
+
     def validate_jinja(
         self,
         content: str | bytes,
         *,
         source_name: str = "<memory>",
+        policy: JinjaSstiGuardPolicy | None = None,
     ) -> TemplatePromptValidationReport: ...
 
     def validate_prompt(
@@ -201,6 +313,7 @@ class TemplatePromptGuardProtocol(Protocol):
         content: str | bytes,
         *,
         source_name: str = "<memory>",
+        policy: JinjaSstiGuardPolicy | None = None,
     ) -> TemplatePromptValidationReport: ...
 
     def validate_mdc(
@@ -208,6 +321,7 @@ class TemplatePromptGuardProtocol(Protocol):
         content: str | bytes,
         *,
         source_name: str = "<memory>",
+        policy: JinjaSstiGuardPolicy | None = None,
     ) -> TemplatePromptValidationReport: ...
 
 
@@ -763,13 +877,21 @@ def compute_prompt_bundle_sha256(
 
 
 __all__ = [
+    "DEFAULT_ALLOWED_JINJA_CALLABLES",
+    "DEFAULT_ALLOWED_JINJA_FILTERS",
+    "DEFAULT_ALLOWED_JINJA_METHODS",
+    "DEFAULT_ALLOWED_JINJA_TAGS",
     "DEFAULT_FORBIDDEN_JINJA_FILTERS",
     "DEFAULT_FORBIDDEN_JINJA_IDENTIFIERS",
     "DEFAULT_FORBIDDEN_JINJA_TAGS",
     "DEFAULT_MAX_ARTIFACT_BYTES",
+    "DEFAULT_MAX_AST_DEPTH",
     "DEFAULT_MAX_JINJA_BLOCKS",
     "JINJA_SSTI_GUARD_INVARIANT",
     "JINJA_SSTI_GUARD_SCHEMA_VERSION",
+    "REASON_DYNAMIC_SUBSCRIPT_FORBIDDEN",
+    "REASON_FORBIDDEN_CALL",
+    "REASON_FORBIDDEN_OPERATOR",
     "SUPPORTED_JINJA_EXTENSIONS",
     "SUPPORTED_PROMPT_EXTENSIONS",
     "SUPPORTED_TEMPLATE_PROMPT_EXTENSIONS",

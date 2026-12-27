@@ -517,3 +517,45 @@ def test_unknown_format_and_manifest_digest_mismatch_fail_closed(tmp_path: Path)
             expected_digests={"vocab.json": "1" * 64},
         )
     assert exc_digest.value.reason == "portable_artifact_digest_mismatch"
+
+
+def test_portable_validator_delegates_jinja_ssti_guard_and_blocks_dynamic_subscripts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor obrigatório: falha se portable_artifact_validator deixar de delegar ao jinja_ssti_guard."""
+    from arkhe_runtime import jinja_ssti_guard
+
+    validator = UnifiedPortableArtifactValidator()
+    poc_payloads = (
+        b"{{ ''[['__', 'class', '__']|join] }}",
+        b"{{ ''['_' * 2 ~ 'class' ~ '_' * 2] }}",
+        b"{{ ''['%sclass%s' % ('__', '__')] }}",
+        b"{{ ''['XXclassXX'|replace('X', '_')] }}",
+        b"{% set u = '_' %}{% set c = u ~ u ~ 'class' ~ u ~ u %}{{ ''[c] }}",
+        (
+            b"{% set u = '_' %}{% set c = u ~ u ~ 'class' ~ u ~ u %}"
+            b"{% set m = u ~ u ~ 'mro' ~ u ~ u %}{% set s = u ~ u ~ 'subclasses' ~ u ~ u %}"
+            b"{{ ''[c][m][1][s]() }}"
+        ),
+    )
+
+    for payload in poc_payloads:
+        for artifact_name in ("poc.jinja", "poc.j2", "poc.prompt"):
+            verdict = validator.validate_bytes(payload, artifact_name=artifact_name)
+            assert verdict.passed is False, (
+                f"Vetor SSTI dinâmico deveria ser bloqueado em {artifact_name}: {payload!r}"
+            )
+
+    # Verifica delegação efetiva para a fonte canônica `jinja_ssti_guard.validate_jinja_template`
+    delegated_calls: list[str] = []
+    real_validate = jinja_ssti_guard.validate_jinja_template
+
+    def _spy_validate(content: str | bytes, **kwargs: object) -> object:
+        delegated_calls.append(str(kwargs.get("source_name", "")))
+        return real_validate(content, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(jinja_ssti_guard, "validate_jinja_template", _spy_validate)
+    verdict_ok = validator.validate_bytes(b"Ola {{ user_name | upper }}!", artifact_name="ok.jinja")
+    assert verdict_ok.passed is True
+    assert delegated_calls == ["ok.jinja"]
+
