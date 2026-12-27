@@ -326,6 +326,41 @@ POL_G2_REQUIRED_DIMENSIONS: tuple[str, ...] = (
 )
 EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES"
 EVIDENCE_POL_G2_REGIME_INVALID = "EVIDENCE_POL_G2_REGIME_INVALID"
+POL_G2_REGIME_CLASSIFICATION_MISMATCH = "POL_G2_REGIME_CLASSIFICATION_MISMATCH"
+# Limiares determinísticos replicados de `political_economy_observatory._classify_economic_regime_pol_g2`
+# para uso exclusivo do verificador offline (sem importar `cognition/arkhe-runtime`).
+POL_G2_INDETERMINATE_UNCERTAINTY_BPS = 2500
+POL_G2_CONCENTRATION_SHOCK_THRESHOLD = 0.65
+POL_G2_ADOPTION_ACTIVE_THRESHOLD = 0.25
+POL_G2_DISPLACEMENT_DELTA_THRESHOLD = -0.05
+
+
+def classify_pol_g2_economic_regime(
+    *,
+    adoption: float,
+    employment: float,
+    wages: float,
+    concentration: float,
+    uncertainty_bps: int,
+) -> str:
+    """Classifica deterministicamente o regime econômico POL-G2 para o verificador offline.
+
+    Replica os limiares canônicos de `political_economy_observatory._classify_economic_regime_pol_g2`
+    para preservar o isolamento de empacotamento entre `scripts/` e `cognition/arkhe-runtime`.
+    """
+    if uncertainty_bps >= POL_G2_INDETERMINATE_UNCERTAINTY_BPS:
+        return "INDETERMINATE"
+    if concentration >= POL_G2_CONCENTRATION_SHOCK_THRESHOLD:
+        return "CONCENTRATION_SHOCK"
+    if adoption >= POL_G2_ADOPTION_ACTIVE_THRESHOLD and (
+        employment <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
+        or wages <= POL_G2_DISPLACEMENT_DELTA_THRESHOLD
+    ):
+        return "DISPLACEMENT_TRANSITION"
+    if adoption >= POL_G2_ADOPTION_ACTIVE_THRESHOLD and employment >= 0.0 and wages >= 0.0:
+        return "DIFFUSION_AUGMENTATION"
+    return "BASELINE_STABLE"
+
 
 SCHEMA_POL_G3 = "arkhe-evidence-political-economy-pol-g3/v1"
 POL_G3_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/political-economy-pol-g3.v1.schema.json"
