@@ -1112,4 +1112,184 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn agievm_and_solana_rpc_propagate_w3c_traceparent() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tracing::Instrument;
+
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-onchain-client-test", "info").await;
+            })
+            .await;
+
+        async fn read_http_headers(stream: &mut tokio::net::TcpStream) -> HashMap<String, String> {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") && raw.len() < 16 * 1024 {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let head = text.split("\r\n\r\n").next().unwrap_or("");
+            let mut headers = HashMap::new();
+            for line in head.lines().skip(1) {
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                }
+            }
+            headers
+        }
+
+        fn assert_w3c_traceparent(
+            headers: &HashMap<String, String>,
+            expected_trace_id: &str,
+            expected_tracestate: &str,
+            label: &str,
+        ) {
+            let tp = headers
+                .get("traceparent")
+                .unwrap_or_else(|| panic!("{label}: cabeçalho traceparent ausente: {headers:?}"));
+            let parts: Vec<&str> = tp.split('-').collect();
+            assert_eq!(
+                parts.len(),
+                4,
+                "{label}: traceparent deve seguir 00-<trace_id>-<span_id>-01, obtido: {tp}"
+            );
+            assert_eq!(parts[0], "00", "{label}: versão W3C inválida em {tp}");
+            assert_eq!(
+                parts[1], expected_trace_id,
+                "{label}: trace_id divergente em {tp}"
+            );
+            assert_eq!(
+                parts[2].len(),
+                16,
+                "{label}: span_id deve ter 16 hex em {tp}"
+            );
+            assert!(
+                parts[2].chars().all(|c| c.is_ascii_hexdigit()) && parts[2] != "0000000000000000",
+                "{label}: span_id inválido em {tp}"
+            );
+            assert_eq!(parts[3], "01", "{label}: trace-flags esperado 01 em {tp}");
+            assert_eq!(
+                headers.get("tracestate").map(String::as_str),
+                Some(expected_tracestate),
+                "{label}: tracestate divergente"
+            );
+        }
+
+        let agievm_captured: Arc<Mutex<Option<HashMap<String, String>>>> =
+            Arc::new(Mutex::new(None));
+        let agievm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let agievm_addr = agievm_listener.local_addr().unwrap();
+        let agievm_cap_srv = Arc::clone(&agievm_captured);
+        let agievm_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = agievm_listener.accept().await {
+                let headers = read_http_headers(&mut stream).await;
+                *agievm_cap_srv.lock().unwrap() = Some(headers);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x7a69"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let solana_captured: Arc<Mutex<Option<HashMap<String, String>>>> =
+            Arc::new(Mutex::new(None));
+        let solana_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let solana_addr = solana_listener.local_addr().unwrap();
+        let solana_cap_srv = Arc::clone(&solana_captured);
+        let solana_srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = solana_listener.accept().await {
+                let headers = read_http_headers(&mut stream).await;
+                *solana_cap_srv.lock().unwrap() = Some(headers);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":"5MockSig1111111111111111111111"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let expected_tracestate = "arkhe=onchain-client-rpc";
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("onchain_client.w3c_rpc");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        let addresses = AgievmContractAddresses {
+            action_gate: EvmAddress([0x01; 20]),
+            safety_plane: EvmAddress([0x02; 20]),
+            aegis_policy_registry: EvmAddress([0x03; 20]),
+            wavs_sgx_tee_verifier: EvmAddress([0x04; 20]),
+            proof_scheme_router: EvmAddress([0x05; 20]),
+        };
+        let agievm = AgievmOnchainClient::new(format!("http://{agievm_addr}"), addresses)
+            .expect("cliente AGIEVM loopback válido");
+        let solana = SolanaMmrAnchorClient::new(
+            ARKHE_VERIFY_PROGRAM_ID,
+            Some(format!("http://{solana_addr}")),
+        )
+        .expect("cliente Solana loopback válido");
+
+        async {
+            let chain_id = agievm
+                .eth_chain_id()
+                .await
+                .expect("eth_chainId deve suceder");
+            assert_eq!(chain_id, 31337);
+            let sig = solana
+                .send_signed_transaction("AAAA")
+                .await
+                .expect("send_signed_transaction deve suceder");
+            assert_eq!(sig, "5MockSig1111111111111111111111");
+        }
+        .instrument(span)
+        .await;
+
+        let _ = agievm_srv.await;
+        let _ = solana_srv.await;
+
+        let agievm_headers = agievm_captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("requisição AGIEVM não recebida");
+        assert_w3c_traceparent(
+            &agievm_headers,
+            expected_trace_id,
+            expected_tracestate,
+            "AgievmOnchainClient::rpc_call",
+        );
+
+        let solana_headers = solana_captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("requisição Solana não recebida");
+        assert_w3c_traceparent(
+            &solana_headers,
+            expected_trace_id,
+            expected_tracestate,
+            "SolanaMmrAnchorClient::send_signed_transaction",
+        );
+    }
 }
