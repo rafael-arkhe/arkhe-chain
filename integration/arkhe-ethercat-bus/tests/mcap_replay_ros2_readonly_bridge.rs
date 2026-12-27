@@ -506,6 +506,218 @@ fn ros2_signed_commands_bridge_rejects_unsigned_and_stale_fail_closed() {
     ));
 }
 
+#[cfg(feature = "ros2-signed-commands")]
+fn signed_ros2_command(
+    gov_key: &ed25519_dalek::SigningKey,
+    sequence: u64,
+    now_ns: u64,
+    nonce: u64,
+    expires_at_ms: u64,
+) -> arkhe_ethercat_bus::IncomingRos2Command {
+    use arkhe_ethercat_bus::{
+        compute_ros2_command_intent_digest, IncomingRos2Command, JointCommand, OperationMode,
+        DOF_COUNT,
+    };
+    use arkhe_safety_mcu::ProceedToken;
+
+    let topic = "/joint_trajectory_controller/commands";
+    let timestamp_ns = now_ns.saturating_sub(1_000_000);
+    let commands = vec![
+        JointCommand {
+            target_position_rad: 0.0,
+            target_velocity_rad_s: 0.0,
+            target_torque_nm: 1.0,
+            mode: OperationMode::CyclicSynchronousTorque,
+        };
+        DOF_COUNT
+    ];
+    let digest = compute_ros2_command_intent_digest(topic, sequence, timestamp_ns, &commands);
+    let token = ProceedToken::sign(
+        gov_key,
+        digest,
+        [0x22; 32],
+        nonce,
+        timestamp_ns / 1_000_000,
+        expires_at_ms,
+    );
+    IncomingRos2Command {
+        source_topic: topic.to_string(),
+        sequence,
+        timestamp_ns,
+        elapsed_since_heartbeat_ms: 1,
+        proceed_token: Some(token),
+        commands,
+    }
+}
+
+#[cfg(feature = "ros2-signed-commands")]
+#[test]
+fn ros2_bridge_prunes_expired_nonces_and_bounds_memory() {
+    use arkhe_ethercat_bus::{
+        safety_limits_from_actuator_map, ActuatorMap, BridgeRejectReason, FailClosedRos2Bridge,
+        Ros2BridgeBoundary, Ros2BridgeConfig, MAX_ROS2_COMMAND_AGE_NS,
+    };
+    use arkhe_safety_core::SafetyPlane33Dof;
+    use ed25519_dalek::SigningKey;
+
+    let gov_key = SigningKey::from_bytes(&[0x81; 32]);
+    let map = ActuatorMap::humanoid_33dof();
+    let safety_plane = SafetyPlane33Dof::new(safety_limits_from_actuator_map(&map));
+    let mut bridge = FailClosedRos2Bridge::with_config(
+        gov_key.verifying_key(),
+        safety_plane,
+        Ros2BridgeConfig {
+            max_command_age_ns: MAX_ROS2_COMMAND_AGE_NS,
+            max_active_nonces: 32,
+        },
+    );
+
+    // 1. TTLs heterogêneos fora de ordem comprovam poda ordenada pelo min-heap.
+    let t0_ms = 1_000u64;
+    let t0_ns = t0_ms * 1_000_000;
+    let heterogeneous_ttls = [1_060u64, 1_020, 1_080, 1_010];
+    for (idx, &expires_at_ms) in heterogeneous_ttls.iter().enumerate() {
+        let seq = (idx + 1) as u64;
+        let cmd = signed_ros2_command(&gov_key, seq, t0_ns, seq, expires_at_ms);
+        bridge
+            .ingest_external_command(&cmd, t0_ns)
+            .expect("comando válido na janela inicial deve ser admitido");
+    }
+    assert_eq!(bridge.active_nonce_count(), 4);
+
+    // Em t = 1025 ms, os nonces com expiração 1010 e 1020 são podados antes de inserir o nonce 5.
+    let t1_ns = 1_025 * 1_000_000;
+    let cmd5 = signed_ros2_command(&gov_key, 5, t1_ns, 5, 1_090);
+    bridge
+        .ingest_external_command(&cmd5, t1_ns)
+        .expect("novo comando após poda parcial deve ser admitido");
+    assert_eq!(
+        bridge.active_nonce_count(),
+        3,
+        "nonces expirados (1010 ms e 1020 ms) devem ser podados do cache"
+    );
+
+    // Replay de nonce ainda ativo continua sendo bloqueado fail-closed.
+    assert_eq!(
+        bridge.ingest_external_command(&cmd5, t1_ns),
+        Err(BridgeRejectReason::ReplayedAuthorizationNonce { nonce: 5 })
+    );
+
+    // 2. Múltiplas janelas temporais consecutivas (> 3x max_active_nonces) mantêm memória limitada.
+    let window_size = 10usize;
+    let windows = 10u64;
+    let mut seq = 10u64;
+    for w in 0..windows {
+        let now_ms = 2_000 + w * 100;
+        let now_ns = now_ms * 1_000_000;
+        let expires_at_ms = now_ms + 50;
+        for _ in 0..window_size {
+            seq += 1;
+            let cmd = signed_ros2_command(&gov_key, seq, now_ns, seq, expires_at_ms);
+            bridge
+                .ingest_external_command(&cmd, now_ns)
+                .expect("comando válido em nova janela deve ser admitido após poda");
+        }
+        assert!(
+            bridge.active_nonce_count() <= window_size,
+            "cache anti-replay cresceu além da janela ativa ({} > {}) na janela {}",
+            bridge.active_nonce_count(),
+            window_size,
+            w
+        );
+        assert_eq!(bridge.active_nonce_count(), window_size);
+    }
+
+    assert_eq!(
+        bridge.accepted_commands_count(),
+        5 + windows * window_size as u64
+    );
+    assert_eq!(bridge.active_nonce_count(), window_size);
+}
+
+#[cfg(feature = "ros2-signed-commands")]
+#[test]
+fn ros2_bridge_rejects_fail_closed_when_nonce_cache_saturated() {
+    use arkhe_ethercat_bus::{
+        safety_limits_from_actuator_map, ActuatorMap, BridgeRejectReason, FailClosedRos2Bridge,
+        Ros2BridgeBoundary, Ros2BridgeConfig, MAX_ACTIVE_ROS2_NONCES, MAX_ROS2_COMMAND_AGE_NS,
+    };
+    use arkhe_safety_core::SafetyPlane33Dof;
+    use ed25519_dalek::SigningKey;
+
+    let gov_key = SigningKey::from_bytes(&[0x92; 32]);
+    let map = ActuatorMap::humanoid_33dof();
+    let safety_plane = SafetyPlane33Dof::new(safety_limits_from_actuator_map(&map));
+
+    // 1. Teto rígido MAX_ACTIVE_ROS2_NONCES não pode ser ultrapassado por configuração.
+    let clamped_bridge = FailClosedRos2Bridge::with_config(
+        gov_key.verifying_key(),
+        safety_plane.clone(),
+        Ros2BridgeConfig {
+            max_command_age_ns: MAX_ROS2_COMMAND_AGE_NS * 4,
+            max_active_nonces: MAX_ACTIVE_ROS2_NONCES + 1_024,
+        },
+    );
+    assert_eq!(clamped_bridge.max_active_nonces(), MAX_ACTIVE_ROS2_NONCES);
+
+    // 2. Capacidade zero falha fail-closed já no primeiro comando.
+    let mut zero_cap_bridge =
+        FailClosedRos2Bridge::new(gov_key.verifying_key(), safety_plane.clone())
+            .with_max_active_nonces(0);
+    let t_zero_ns = 4_000 * 1_000_000;
+    let first_cmd = signed_ros2_command(&gov_key, 1, t_zero_ns, 1, 4_500);
+    assert_eq!(
+        zero_cap_bridge.ingest_external_command(&first_cmd, t_zero_ns),
+        Err(BridgeRejectReason::NonceCacheSaturated { active: 0, max: 0 })
+    );
+
+    // 3. Saturação com max_entries = 8 nonces válidos simultâneos -> 9º rejeitado fail-closed.
+    let max_entries = 8usize;
+    let mut bridge = FailClosedRos2Bridge::with_config(
+        gov_key.verifying_key(),
+        safety_plane,
+        Ros2BridgeConfig {
+            max_command_age_ns: MAX_ROS2_COMMAND_AGE_NS,
+            max_active_nonces: max_entries,
+        },
+    );
+
+    let now_ms = 5_000u64;
+    let now_ns = now_ms * 1_000_000;
+    let expires_at_ms = now_ms + 500;
+
+    for i in 1..=(max_entries as u64) {
+        let cmd = signed_ros2_command(&gov_key, i, now_ns, i, expires_at_ms);
+        bridge
+            .ingest_external_command(&cmd, now_ns)
+            .expect("nonce dentro da capacidade deve ser admitido");
+    }
+    assert_eq!(bridge.active_nonce_count(), max_entries);
+
+    let overflow_cmd = signed_ros2_command(&gov_key, 9, now_ns, 9, expires_at_ms);
+    assert_eq!(
+        bridge.ingest_external_command(&overflow_cmd, now_ns),
+        Err(BridgeRejectReason::NonceCacheSaturated {
+            active: max_entries,
+            max: max_entries,
+        })
+    );
+    assert_eq!(bridge.active_nonce_count(), max_entries);
+    assert_eq!(bridge.accepted_commands_count(), max_entries as u64);
+    assert_eq!(bridge.rejected_commands_count(), 1);
+
+    // 4. Após expiração da janela saturada, a poda libera espaço e o próximo comando é admitido.
+    let after_expiry_ms = expires_at_ms;
+    let after_expiry_ns = after_expiry_ms * 1_000_000;
+    let recovered_cmd =
+        signed_ros2_command(&gov_key, 10, after_expiry_ns, 10, after_expiry_ms + 500);
+    bridge
+        .ingest_external_command(&recovered_cmd, after_expiry_ns)
+        .expect("após expiração e poda dos nonces antigos, novo comando deve ser admitido");
+    assert_eq!(bridge.active_nonce_count(), 1);
+    assert_eq!(bridge.accepted_commands_count(), (max_entries + 1) as u64);
+}
+
 #[test]
 fn crc32_ieee_matches_standard_check_vector_and_rejects_data_and_summary_crc_corruption() {
     assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
