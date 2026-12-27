@@ -467,6 +467,151 @@ test('test_resolve_development_view_state_fail_closed', async () => {
   );
 });
 
+test('test_resolve_development_catalog_state_fail_closed', async () => {
+  const { resolveDevelopmentCatalogState } = await import('../lib/development-view-state.mjs');
+
+  const sampleCatalog = {
+    modules: [
+      { id: 'arkhe-agent', boundary: 'reference' },
+      { id: 'arkhe-kernel', boundary: 'implemented-baseline' },
+    ],
+  };
+
+  // 1. loading: bloqueia seletor e envio e oculta contagem 0 de 0
+  const loadingState = resolveDevelopmentCatalogState({
+    isPending: true,
+    isError: false,
+    error: null,
+    catalog: undefined,
+    filteredCount: 0,
+  });
+  assert.equal(loadingState.kind, 'loading');
+  assert.equal(loadingState.isPending, true);
+  assert.equal(loadingState.isError, false);
+  assert.equal(loadingState.isEmptyFiltered, false);
+  assert.equal(loadingState.isReady, false);
+  assert.equal(loadingState.canSelectModule, false);
+  assert.equal(loadingState.canSubmit, false);
+  assert.equal(loadingState.showCount, false);
+  assert.equal(loadingState.showCatalogGrid, false);
+
+  // 2. error: falha explícita ou catálogo ausente falha fechado e tem precedência sobre isPending
+  for (const errorInput of [
+    { isPending: false, isError: true, error: new Error('HTTP 503'), catalog: undefined, filteredCount: 0 },
+    { isPending: true, isError: true, error: new Error('Falha de rede'), catalog: sampleCatalog, filteredCount: 2 },
+    { isPending: false, isError: false, error: new Error('Timeout'), catalog: null, filteredCount: 0 },
+    { isPending: false, isError: false, error: null, catalog: null, filteredCount: 0 },
+    { isPending: false, isError: false, error: null, catalog: undefined, filteredCount: 0 },
+  ]) {
+    const errorState = resolveDevelopmentCatalogState(errorInput);
+    assert.equal(errorState.kind, 'error');
+    assert.equal(errorState.isError, true);
+    assert.equal(errorState.isPending, false);
+    assert.equal(errorState.canSelectModule, false);
+    assert.equal(errorState.canSubmit, false);
+    assert.equal(errorState.showCount, false);
+    assert.equal(errorState.showCatalogGrid, false);
+  }
+
+  // 3. empty_filtered: catálogo carregado com 0 itens após filtro exibe feedback vazio mantendo seletor carregado
+  const emptyFilteredState = resolveDevelopmentCatalogState({
+    isPending: false,
+    isError: false,
+    error: null,
+    catalog: sampleCatalog,
+    filteredCount: 0,
+  });
+  assert.equal(emptyFilteredState.kind, 'empty_filtered');
+  assert.equal(emptyFilteredState.isEmptyFiltered, true);
+  assert.equal(emptyFilteredState.isReady, false);
+  assert.equal(emptyFilteredState.canSelectModule, true);
+  assert.equal(emptyFilteredState.canSubmit, true);
+  assert.equal(emptyFilteredState.showCount, true);
+  assert.equal(emptyFilteredState.showCatalogGrid, false);
+  assert.equal(emptyFilteredState.totalCount, 2);
+  assert.equal(emptyFilteredState.filteredCount, 0);
+
+  // Catálogo carregado porém vazio (0 módulos) também bloqueia seleção/envio (fail-closed)
+  const emptyCatalogState = resolveDevelopmentCatalogState({
+    isPending: false,
+    isError: false,
+    error: null,
+    catalog: { modules: [] },
+    filteredCount: 0,
+  });
+  assert.equal(emptyCatalogState.kind, 'empty_filtered');
+  assert.equal(emptyCatalogState.canSelectModule, false);
+  assert.equal(emptyCatalogState.canSubmit, false);
+
+  // 4. ready: catálogo carregado e itens filtrados visíveis
+  const readyState = resolveDevelopmentCatalogState({
+    isPending: false,
+    isError: false,
+    error: null,
+    catalog: sampleCatalog,
+    filteredCount: 1,
+  });
+  assert.equal(readyState.kind, 'ready');
+  assert.equal(readyState.isPending, false);
+  assert.equal(readyState.isError, false);
+  assert.equal(readyState.isEmptyFiltered, false);
+  assert.equal(readyState.isReady, true);
+  assert.equal(readyState.canSelectModule, true);
+  assert.equal(readyState.canSubmit, true);
+  assert.equal(readyState.showCount, true);
+  assert.equal(readyState.showCatalogGrid, true);
+  assert.equal(readyState.totalCount, 2);
+  assert.equal(readyState.filteredCount, 1);
+
+  // 5. Consumidor app/desenvolvimento/page.tsx: usa resolveDevelopmentCatalogState, QueryPanelState, Empty e formatUiError
+  const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bresolveDevelopmentCatalogState\b[^}]*\}\s*from\s*['"]@\/lib\/development-view-state\.mjs['"]/,
+    'app/desenvolvimento/page.tsx deve importar resolveDevelopmentCatalogState de @/lib/development-view-state.mjs',
+  );
+  assert.match(
+    pageSource,
+    /resolveDevelopmentCatalogState\(\s*\{[\s\S]{0,220}isPending:\s*catalog\.isPending[\s\S]{0,120}isError:\s*catalog\.isError[\s\S]{0,120}error:\s*catalog\.error[\s\S]{0,120}catalog:\s*catalog\.data[\s\S]{0,120}filteredCount:\s*filteredCatalog\.length[\s\S]{0,40}\}\s*\)/,
+    'app/desenvolvimento/page.tsx deve invocar resolveDevelopmentCatalogState com o estado da query catalog e filteredCatalog.length',
+  );
+  assert.match(
+    pageSource,
+    /<select\b[\s\S]{0,180}id="development-module"[\s\S]{0,180}disabled=\{runFormBusy\s*\|\|\s*!catalogState\.canSelectModule\}/,
+    'app/desenvolvimento/page.tsx deve bloquear #development-module quando catalogState.canSelectModule for falso',
+  );
+  assert.match(
+    pageSource,
+    /<QueryPanelState[\s\S]{0,220}isPending=\{catalogState\.isPending\}[\s\S]{0,140}isError=\{catalogState\.isError\}[\s\S]{0,140}error=\{catalog\.error\}[\s\S]{0,220}onRetry=\{\(\)\s*=>\s*void\s+catalog\.refetch\(\)\}[\s\S]{0,140}retryDisabled=\{catalog\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve renderizar QueryPanelState para catalog com catalog.refetch() e catalog.isFetching',
+  );
+  assert.doesNotMatch(
+    pageSource,
+    /catalog\.isError\s*&&\s*\(\s*<div className="query-panel-error">/,
+    'app/desenvolvimento/page.tsx não deve renderizar bloco manual <div className="query-panel-error"> para catalog',
+  );
+  assert.match(
+    pageSource,
+    /catalogState\.kind\s*===\s*['"]empty_filtered['"][\s\S]{0,240}<Empty\s+title="Nenhum módulo encontrado">[\s\S]{0,600}Limpar filtros/,
+    'app/desenvolvimento/page.tsx deve exibir <Empty title="Nenhum módulo encontrado"> com ação Limpar filtros quando empty_filtered',
+  );
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/desenvolvimento/page.tsx deve importar formatUiError de @/lib/client',
+  );
+  assert.match(
+    pageSource,
+    /setError\(\s*formatUiError\(\s*e\s*,\s*['"]Operação indisponível\.['"]\s*\)\s*\)/,
+    'app/desenvolvimento/page.tsx deve usar formatUiError(e, "Operação indisponível.") em operation()',
+  );
+  assert.doesNotMatch(
+    pageSource,
+    /e\s+instanceof\s+Error\s*\?\s*e\.message\s*:\s*['"]Operação indisponível\.['"]/,
+    'app/desenvolvimento/page.tsx não deve manter o fallback cru e instanceof Error ? e.message em operation()',
+  );
+});
+
 test('GET /api/development/catalog returns ETag and 304 Not Modified while GET /api/development omits static modules', async () => {
   const { GET: getCatalogRoute } = await import('../app/api/development/catalog/route.ts');
   const { operationRoute } = await import('../lib/observability.mjs');
