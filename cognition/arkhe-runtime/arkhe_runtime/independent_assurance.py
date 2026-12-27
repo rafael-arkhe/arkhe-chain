@@ -4861,15 +4861,23 @@ def sign_blind_replication_attestation(
     return BlindReplicationAttestation(**{**draft.__dict__, "signature_hex": signature_hex})
 
 
+_NON_FINITE_JSON_ERROR_REASON: str = "non_finite_json_constant"
+
+
 def _load_strict_assurance_json(raw: str, *, error_reason: str) -> Any:
-    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed.
+
+    Contrato de erro local: rejeita constantes não finitas (`NaN`, `Infinity`, `-Infinity`)
+    e literais numéricos de overflow IEEE-754 (`1e309`, `-1e309`) com
+    `AssurancePreconditionError(..., reason=_NON_FINITE_JSON_ERROR_REASON)`.
+    """
     try:
         return strict_json_loads(raw)
     except ExperimentContractError as exc:
         if exc.reason == "invalid_jcs_non_finite_number":
             raise AssurancePreconditionError(
                 f"F6: constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
-                reason="non_finite_json_constant",
+                reason=_NON_FINITE_JSON_ERROR_REASON,
             ) from exc
         if exc.reason == "jcs_duplicate_key":
             raise AssurancePreconditionError(

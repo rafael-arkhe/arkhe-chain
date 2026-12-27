@@ -11401,3 +11401,70 @@ def test_blind_replication_cli_load_key_registry_rejects_non_string_and_invalid_
         assert l4_out["passed"] is False
         assert l4_out["global_agi_validated"] is False
         assert expected_reason in l4_out["reasons"]
+
+
+def test_patchwork_assurance_local_isfinite_guard_rejects_ieee754_overflow(tmp_path) -> None:
+    """Consumidor F0.1 fail-closed: _load_seed_metrics_file() e _load_strict_assurance_json() rejeitam overflow IEEE-754 (1e309/-1e309)."""
+    import importlib.util
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        _NON_FINITE_JSON_ERROR_REASON,
+        _load_strict_assurance_json,
+        deserialize_blind_replication_package,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_isfinite", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # Controle positivo: valores finitos permanecem aceitos em ambos os consumidores.
+    valid_flat_path = Path(tmp_path) / "valid_flat_metrics.json"
+    valid_flat_path.write_text('{"ood_score": 0.92, "latency_ms": 12.5}', encoding="utf-8")
+    assert cli_mod._load_seed_metrics_file(valid_flat_path, label="reference_metrics") == {
+        "default": {"ood_score": 0.92, "latency_ms": 12.5}
+    }
+    valid_nested_path = Path(tmp_path) / "valid_nested_metrics.json"
+    valid_nested_path.write_text('{"seed_1": {"ood_score": 0.88}}', encoding="utf-8")
+    assert cli_mod._load_seed_metrics_file(valid_nested_path, label="replicated_metrics") == {
+        "seed_1": {"ood_score": 0.88}
+    }
+    assert _load_strict_assurance_json(
+        '{"score": 0.95, "nested": [1.0, {"delta": -0.25}]}',
+        error_reason="invalid_blind_replication_package_json",
+    ) == {"score": 0.95, "nested": [1.0, {"delta": -0.25}]}
+
+    # 1. blind_replication_cli._load_seed_metrics_file(): formato plano e por seed com 1e309 / -1e309
+    for idx, token in enumerate(("1e309", "-1e309")):
+        flat_overflow = Path(tmp_path) / f"flat_overflow_{idx}.json"
+        flat_overflow.write_text(f'{{"ood_score": {token}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_flat:
+            cli_mod._load_seed_metrics_file(flat_overflow, label="reference_metrics")
+        assert exc_flat.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+
+        nested_overflow = Path(tmp_path) / f"nested_overflow_{idx}.json"
+        nested_overflow.write_text(f'{{"seed_1": {{"ood_score": {token}}}}}', encoding="utf-8")
+        with pytest.raises(AssurancePreconditionError) as exc_nested:
+            cli_mod._load_seed_metrics_file(nested_overflow, label="replicated_metrics")
+        assert exc_nested.value.reason == cli_mod._NON_FINITE_METRIC_ERROR_REASON
+
+    # 2. independent_assurance._load_strict_assurance_json() e consumidor deserialize_blind_replication_package()
+    for token in ("1e309", "-1e309"):
+        for raw_payload in (
+            token,
+            f'{{"metric": {token}}}',
+            f'{{"nested": [{{"items": [{token}]}}]}}',
+        ):
+            with pytest.raises(AssurancePreconditionError) as exc_assurance:
+                _load_strict_assurance_json(
+                    raw_payload,
+                    error_reason="invalid_blind_replication_package_json",
+                )
+            assert exc_assurance.value.reason == _NON_FINITE_JSON_ERROR_REASON
+
+        with pytest.raises(AssurancePreconditionError) as exc_pkg:
+            deserialize_blind_replication_package(f'{{"reference_metrics": {{"score": {token}}}}}')
+        assert exc_pkg.value.reason == _NON_FINITE_JSON_ERROR_REASON

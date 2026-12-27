@@ -512,7 +512,16 @@ def _empty_failed_divergence_report(
     return payload
 
 
+_NON_FINITE_METRIC_ERROR_REASON: str = "non_finite_json_constant"
+
+
 def _load_seed_metrics_file(path: Path, *, label: str) -> dict[str, dict[str, float]]:
+    """Carrega métricas por seed de arquivo JSON estrito, rejeitando valores não finitos.
+
+    Contrato de erro local: rejeita literais numéricos não finitos (incluindo overflow
+    IEEE-754 `1e309`/`-1e309`) com
+    `AssurancePreconditionError(..., reason=_NON_FINITE_METRIC_ERROR_REASON)`.
+    """
     data = _load_json_object(path, label=label)
     if not data:
         return {}

@@ -637,15 +637,23 @@ _CONTAINMENT_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
 )
 
 
+_NON_FINITE_JSON_ERROR_REASON: str = "invalid_patchwork_manifest_payload"
+
+
 def _load_strict_patchwork_json(raw: str, *, error_reason: str) -> Any:
-    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed."""
+    """Decodifica JSON estritamente sob disciplina F0.1 (`strict_json_loads`), fail-closed.
+
+    Contrato de erro local: rejeita constantes não finitas (`NaN`, `Infinity`, `-Infinity`)
+    e literais numéricos de overflow IEEE-754 (`1e309`, `-1e309`) com
+    `PatchworkAuditError(..., reason=_NON_FINITE_JSON_ERROR_REASON)`.
+    """
     try:
         return strict_json_loads(raw)
     except ExperimentContractError as exc:
         if exc.reason == "invalid_jcs_non_finite_number":
             raise PatchworkAuditError(
                 f"constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
-                reason="invalid_patchwork_manifest_payload",
+                reason=_NON_FINITE_JSON_ERROR_REASON,
             ) from exc
         if exc.reason == "jcs_duplicate_key":
             raise PatchworkAuditError(
