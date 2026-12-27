@@ -107,6 +107,7 @@ DIVERGENCE_REPORT_REQUIRED_FIELDS: tuple[str, ...] = (
 
 DEFAULT_PATCHWORK_INTERNAL_ORGS: tuple[str, ...] = ("arkhe internal research",)
 DEFAULT_PATCHWORK_CREATED_AT = 1_760_200_000
+_KEY_REGISTRY_ALLOWED_FIELDS: frozenset[str] = frozenset({"trusted_pubkeys", "revoked_pubkeys"})
 
 
 def _sha256_label(label: str) -> str:

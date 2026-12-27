@@ -512,6 +512,7 @@ _EXECUTION_RECEIPT_ALLOWED_FIELDS: frozenset[str] = frozenset(
         "cross_domain",
     }
 )
+_EXECUTION_RECEIPTS_WRAPPER_ALLOWED_FIELDS: frozenset[str] = frozenset({"receipts"})
 _PATCHWORK_MANIFEST_ALLOWED_FIELDS: frozenset[str] = frozenset(
     {
         "schema_version",

@@ -4778,6 +4778,63 @@ def serialize_blind_replication_package(package: BlindReplicationPackage) -> byt
     return (rendered + "\n").encode("utf-8")
 
 
+_EXTERNAL_EVALUATOR_IDENTITY_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "evaluator_id",
+        "organization",
+        "credential_id",
+        "process_id",
+        "pubkey_hex",
+        "role",
+        "environment_fingerprint",
+        "host_fingerprint",
+        "tcb_fingerprint",
+        "infrastructure_id",
+        "key_derivation_root",
+    }
+)
+_BLIND_REPLICATION_ATTESTATION_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "replication_id",
+        "evaluator",
+        "replication_mode",
+        "replicated_bundle_digest",
+        "replicated_artifact_digest",
+        "replicated_dependency_root_digest",
+        "environment_digest",
+        "replicated_metrics",
+        "replicated_verdict",
+        "criteria_satisfied",
+        "replicated_at",
+        "expires_at",
+        "signature_hex",
+        "assurance_version",
+    }
+)
+_BLIND_REPLICATION_PACKAGE_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        "package_version",
+        "manifest_digest",
+        "harness_hash",
+        "seeds_hash",
+        "cost_hash",
+        "package_digest",
+        "global_agi_validated",
+        "model_hash",
+        "dependency_root_digest",
+        "bundle_digest",
+        "experiment_id",
+        "dataset_id",
+        "internal_organizations",
+        "internal_actor_ids",
+        "internal_credential_ids",
+        "internal_process_ids",
+        "internal_pubkeys",
+        "created_at",
+    }
+)
+
+
 def deserialize_blind_replication_package(raw: bytes | str) -> BlindReplicationPackage:
     """Desserializa `BlindReplicationPackage` a partir de JSON UTF-8 em modo fail-closed."""
     try:
