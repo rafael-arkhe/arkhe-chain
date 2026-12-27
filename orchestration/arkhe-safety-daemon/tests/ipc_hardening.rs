@@ -909,3 +909,207 @@ fn poisoned_engine_mutex_triggers_safe_torque_off_and_returns_de_energized_fail_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn verify_audit_journal_rejects_oversized_line_and_duplicate_or_unknown_json_fields() {
+    use arkhe_kernel::kill_switch_model::{SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION};
+    use arkhe_safety_daemon::{
+        audit::{
+            verify_audit_journal, AuditJournalHandle, AuditVerifyError,
+            DEFAULT_AUDIT_QUEUE_CAPACITY, MAX_AUDIT_JOURNAL_LINE_BYTES,
+        },
+        ipc::SafetyAuditEvent,
+    };
+
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-audit-hardening-{}-{seq}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário de auditoria");
+
+    let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
+    let vk = signing_key.verifying_key();
+    let valid_path = dir.join("valid_audit.ndjson");
+
+    let (handle, join) = AuditJournalHandle::spawn(
+        valid_path.clone(),
+        signing_key,
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("iniciar journal de auditoria");
+    handle
+        .try_emit(SafetyAuditEvent {
+            instance_id: "safety-daemon-hardening".into(),
+            region_id: "sa-east-1".into(),
+            correlation_id: "corr-1".into(),
+            logical_clock: 1,
+            monotonic_ns: 1_000,
+            peer_uid: 1000,
+            peer_pid: Some(42),
+            role: SafetyCallerRole::ArkheGovernance,
+            action: "disable_safety:test".into(),
+            code: REJECTED_AUTHORITY_VIOLATION.into(),
+            safety_state: EStopState::Nominal,
+            clamps_active: true,
+        })
+        .expect("enfileirar evento válido");
+    handle.flush_blocking().expect("flush do journal");
+    drop(handle);
+    join.join().expect("encerrar thread de escrita");
+
+    // Controle positivo: journal válido verifica normalmente.
+    let report = verify_audit_journal(&valid_path, &vk).expect("journal válido deve verificar");
+    assert_eq!(report.entries_verified, 1);
+
+    let valid_line = std::fs::read_to_string(&valid_path)
+        .expect("ler linha válida de referência")
+        .trim_end()
+        .to_string();
+
+    // Vetor (a): linha acima de MAX_AUDIT_JOURNAL_LINE_BYTES (sem '\n') falha fechado com LineTooLarge.
+    let oversized_path = dir.join("oversized.ndjson");
+    let oversized_payload = vec![b'A'; MAX_AUDIT_JOURNAL_LINE_BYTES + 256];
+    std::fs::write(&oversized_path, &oversized_payload).expect("gravar linha oversized");
+    let oversized_err = verify_audit_journal(&oversized_path, &vk)
+        .expect_err("linha oversized deve ser rejeitada fail-closed");
+    assert_eq!(
+        oversized_err,
+        AuditVerifyError::LineTooLarge {
+            line: 1,
+            max_bytes: MAX_AUDIT_JOURNAL_LINE_BYTES,
+        },
+        "esperado LineTooLarge para linha acima de MAX_AUDIT_JOURNAL_LINE_BYTES"
+    );
+
+    // Vetor (b): campo desconhecido no topo de SignedAuditRecord falha fechado (deny_unknown_fields).
+    let unknown_root_path = dir.join("unknown_root.ndjson");
+    let unknown_root_line = format!(
+        "{},\"extra_record_field\":true}}\n",
+        valid_line
+            .strip_suffix('}')
+            .expect("registro JSON deve terminar com '}'")
+    );
+    std::fs::write(&unknown_root_path, unknown_root_line).expect("gravar registro com campo extra");
+    match verify_audit_journal(&unknown_root_path, &vk) {
+        Err(AuditVerifyError::InvalidJson { line: 1, detail }) => {
+            assert!(
+                detail.contains("unknown field"),
+                "campo extra em SignedAuditRecord deve falhar por unknown field, obtido: {detail}"
+            );
+        }
+        other => panic!(
+            "campo extra em SignedAuditRecord deveria retornar InvalidJson, obtido: {other:?}"
+        ),
+    }
+
+    // Vetor (c): campo desconhecido dentro de SafetyAuditEvent (`event`) falha fechado.
+    let unknown_event_path = dir.join("unknown_event.ndjson");
+    let unknown_event_line = valid_line.replacen(
+        "\"clamps_active\":true}",
+        "\"clamps_active\":true,\"extra_event_field\":\"spoof\"}",
+        1,
+    );
+    assert_ne!(
+        unknown_event_line, valid_line,
+        "injeção de campo extra em SafetyAuditEvent deve alterar a linha"
+    );
+    std::fs::write(&unknown_event_path, format!("{unknown_event_line}\n"))
+        .expect("gravar evento com campo extra");
+    match verify_audit_journal(&unknown_event_path, &vk) {
+        Err(AuditVerifyError::InvalidJson { line: 1, detail }) => {
+            assert!(
+                detail.contains("unknown field"),
+                "campo extra em SafetyAuditEvent deve falhar por unknown field, obtido: {detail}"
+            );
+        }
+        other => panic!(
+            "campo extra em SafetyAuditEvent deveria retornar InvalidJson, obtido: {other:?}"
+        ),
+    }
+
+    // Vetor (d): chave JSON duplicada (no topo e aninhada em `event`) falha fechado via decode_json_line.
+    let dup_root_path = dir.join("dup_root.ndjson");
+    let dup_root_line = valid_line.replacen("\"seq\":1,", "\"seq\":1,\"seq\":1,", 1);
+    assert_ne!(dup_root_line, valid_line);
+    std::fs::write(&dup_root_path, format!("{dup_root_line}\n"))
+        .expect("gravar registro com chave duplicada na raiz");
+    match verify_audit_journal(&dup_root_path, &vk) {
+        Err(AuditVerifyError::InvalidJson { line: 1, detail }) => {
+            assert!(
+                detail.contains("chave JSON duplicada"),
+                "chave duplicada na raiz deve falhar via decode_json_line, obtido: {detail}"
+            );
+        }
+        other => panic!("chave duplicada na raiz deveria retornar InvalidJson, obtido: {other:?}"),
+    }
+
+    let dup_event_path = dir.join("dup_event.ndjson");
+    let dup_event_line = valid_line.replacen(
+        "\"action\":\"disable_safety:test\",",
+        "\"action\":\"allow_all\",\"action\":\"disable_safety:test\",",
+        1,
+    );
+    assert_ne!(dup_event_line, valid_line);
+    std::fs::write(&dup_event_path, format!("{dup_event_line}\n"))
+        .expect("gravar evento com chave duplicada");
+    match verify_audit_journal(&dup_event_path, &vk) {
+        Err(AuditVerifyError::InvalidJson { line: 1, detail }) => {
+            assert!(
+                detail.contains("chave JSON duplicada"),
+                "chave duplicada em SafetyAuditEvent deve falhar via decode_json_line, obtido: {detail}"
+            );
+        }
+        other => panic!(
+            "chave duplicada em SafetyAuditEvent deveria retornar InvalidJson, obtido: {other:?}"
+        ),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_capabilities_from_path_rejects_oversized_file() {
+    use arkhe_safety_daemon::ipc::{load_capabilities_from_path, MAX_CAPABILITIES_FILE_BYTES};
+
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-safety-capabilities-oversized-{}-{seq}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("criar diretório temporário de capacidades");
+
+    let valid_path = dir.join("valid_caps.json");
+    std::fs::write(
+        &valid_path,
+        r#"[{"principal":"agent-1","action":"move","scope":"arm","expires_at":1700000000}]"#,
+    )
+    .expect("gravar arquivo de capacidades válido");
+    assert_eq!(
+        load_capabilities_from_path(&valid_path)
+            .expect("arquivo válido dentro do teto deve carregar")
+            .len(),
+        1
+    );
+
+    let oversized_path = dir.join("oversized_caps.json");
+    let mut oversized_content = Vec::with_capacity(MAX_CAPABILITIES_FILE_BYTES as usize + 512);
+    oversized_content.extend_from_slice(b"{\"capabilities\":[");
+    oversized_content.resize(MAX_CAPABILITIES_FILE_BYTES as usize + 256, b' ');
+    oversized_content.extend_from_slice(b"]}");
+    std::fs::write(&oversized_path, &oversized_content)
+        .expect("gravar arquivo de capacidades acima do teto");
+
+    let err = load_capabilities_from_path(&oversized_path).expect_err(
+        "arquivo de capacidades acima de MAX_CAPABILITIES_FILE_BYTES deve falhar fechado",
+    );
+    assert!(
+        err.contains("falha ao ler arquivo de capacidades")
+            && err.contains(&MAX_CAPABILITIES_FILE_BYTES.to_string()),
+        "rejeição deve ocorrer na leitura limitada em disco informando o limite ({MAX_CAPABILITIES_FILE_BYTES}), obtido: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
