@@ -434,3 +434,229 @@ fn stale_revocation_epoch_or_expired_trust_snapshot_is_rejected() {
         Err(PolicyBundleError::SnapshotExpired)
     );
 }
+
+#[test]
+fn constitution_rejects_empty_or_malformed_jurisdictions() {
+    let (base, _) = constitution();
+    assert_eq!(base.validate(), Ok(()));
+
+    let mut empty = base.clone();
+    empty.jurisdictions.clear();
+    assert_eq!(
+        empty.validate(),
+        Err(MandateError::EmptyJurisdictions),
+        "constituição sem jurisdições deve falhar fechado"
+    );
+
+    for malformed in ["", "B", "BRA", "br", "Br", "12", "B1", "BR ", " BR", "B-"] {
+        let mut invalid = base.clone();
+        invalid.jurisdictions = vec!["BR".into(), malformed.into()];
+        assert_eq!(
+            invalid.validate(),
+            Err(MandateError::InvalidJurisdiction(malformed.into())),
+            "jurisdição malformada `{malformed}` deve ser rejeitada"
+        );
+    }
+
+    let mut multi = base;
+    multi.jurisdictions = vec!["BR".into(), "US".into(), "PT".into()];
+    assert_eq!(multi.validate(), Ok(()));
+}
+
+#[test]
+fn policy_digest_changes_when_jurisdictions_change() {
+    use arkhe_governance::authority_snapshot::{
+        compute_authority_policy_digest, GovernanceAuthoritySnapshot, KillSwitchStateProvider,
+        KillSwitchStatus,
+    };
+    use arkhe_governance::policy_bundle::sign_policy_bundle;
+    use ed25519_dalek::SigningKey;
+
+    struct StaticKillSwitch(KillSwitchStatus);
+    impl KillSwitchStateProvider for StaticKillSwitch {
+        fn kill_switch_status(&self) -> Result<KillSwitchStatus, String> {
+            Ok(self.0)
+        }
+    }
+
+    let (base_constitution, constitution_digest) = constitution();
+    let (base_mandate, mandate_bundle) = mandate(MANDATE_ENGINEERING);
+    let mandate_digest = format!("blake3:{}", mandate_bundle.payload_digest().to_hex());
+
+    let digest_br = compute_authority_policy_digest(
+        &constitution_digest,
+        &mandate_digest,
+        &base_mandate.effects,
+        &base_constitution.reserved,
+        &base_mandate.ceilings,
+        &["BR".into()],
+        0,
+        false,
+        None,
+    );
+    let digest_us = compute_authority_policy_digest(
+        &constitution_digest,
+        &mandate_digest,
+        &base_mandate.effects,
+        &base_constitution.reserved,
+        &base_mandate.ceilings,
+        &["US".into()],
+        0,
+        false,
+        None,
+    );
+    let digest_br_us = compute_authority_policy_digest(
+        &constitution_digest,
+        &mandate_digest,
+        &base_mandate.effects,
+        &base_constitution.reserved,
+        &base_mandate.ceilings,
+        &["BR".into(), "US".into()],
+        0,
+        false,
+        None,
+    );
+    let digest_us_br_dup = compute_authority_policy_digest(
+        &constitution_digest,
+        &mandate_digest,
+        &base_mandate.effects,
+        &base_constitution.reserved,
+        &base_mandate.ceilings,
+        &["US".into(), "BR".into(), "BR".into()],
+        0,
+        false,
+        None,
+    );
+
+    assert_ne!(
+        digest_br, digest_us,
+        "alterar jurisdição deve alterar policy_digest"
+    );
+    assert_ne!(
+        digest_br, digest_br_us,
+        "adicionar jurisdição deve alterar policy_digest"
+    );
+    assert_eq!(
+        digest_br_us, digest_us_br_dup,
+        "conjunto canônico de jurisdições deve ser invariante a ordem e duplicatas"
+    );
+
+    // Verifica emissão e verificação ponta a ponta do GovernanceAuthoritySnapshot.
+    let signer = SigningKey::from_bytes(&[0x42; 32]);
+    let mut store = TrustStore::new();
+    store
+        .insert_signing("camada0-jurisdiction-key", &signer)
+        .unwrap();
+
+    let mut const_a = base_constitution.clone();
+    const_a.jurisdictions = vec!["BR".into()];
+    let const_bundle_a = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "arkhe-constitution-a".into(),
+            statements: serde_json::to_value(&const_a).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "camada0-jurisdiction-key",
+        NOW - 10,
+        NOW + 86_400,
+        &signer,
+    );
+    let mut mandate_a = base_mandate.clone();
+    mandate_a.constitution_digest = format!("blake3:{}", const_bundle_a.payload_digest().to_hex());
+    let mandate_bundle_a = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-a".into(),
+            statements: serde_json::to_value(&mandate_a).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "camada0-jurisdiction-key",
+        NOW - 5,
+        NOW + 3_600,
+        &signer,
+    );
+
+    let mut const_b = base_constitution;
+    const_b.jurisdictions = vec!["US".into(), "BR".into(), "BR".into()];
+    let const_bundle_b = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "arkhe-constitution-b".into(),
+            statements: serde_json::to_value(&const_b).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "camada0-jurisdiction-key",
+        NOW - 10,
+        NOW + 86_400,
+        &signer,
+    );
+    let mut mandate_b = base_mandate;
+    mandate_b.constitution_digest = format!("blake3:{}", const_bundle_b.payload_digest().to_hex());
+    let mandate_bundle_b = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "mandate-b".into(),
+            statements: serde_json::to_value(&mandate_b).unwrap(),
+        },
+        1,
+        1,
+        "founder",
+        "camada0-jurisdiction-key",
+        NOW - 5,
+        NOW + 3_600,
+        &signer,
+    );
+
+    let ks = StaticKillSwitch(KillSwitchStatus {
+        engaged: false,
+        epoch: 1,
+    });
+    let snap_a = GovernanceAuthoritySnapshot::emit(
+        &const_bundle_a,
+        &mandate_bundle_a,
+        &store,
+        1,
+        1,
+        SignaturePolicy::Required,
+        &ks,
+        None,
+        None,
+        "camada0-test",
+        "camada0-jurisdiction-key",
+        &signer,
+        NOW,
+    )
+    .expect("snapshot A deve emitir");
+    let snap_b = GovernanceAuthoritySnapshot::emit(
+        &const_bundle_b,
+        &mandate_bundle_b,
+        &store,
+        1,
+        1,
+        SignaturePolicy::Required,
+        &ks,
+        None,
+        None,
+        "camada0-test",
+        "camada0-jurisdiction-key",
+        &signer,
+        NOW,
+    )
+    .expect("snapshot B deve emitir");
+
+    assert_eq!(snap_a.jurisdictions, vec!["BR".to_string()]);
+    assert_eq!(
+        snap_b.jurisdictions,
+        vec!["BR".to_string(), "US".to_string()]
+    );
+    assert_ne!(snap_a.policy_digest, snap_b.policy_digest);
+    snap_a
+        .verify(&store, SignaturePolicy::Required, NOW)
+        .expect("snapshot A deve verificar");
+    snap_b
+        .verify(&store, SignaturePolicy::Required, NOW)
+        .expect("snapshot B deve verificar");
+}
