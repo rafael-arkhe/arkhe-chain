@@ -3021,3 +3021,75 @@ def test_execute_action_with_bitllm_enforces_compositional_trajectory_guard_and_
     assert r_unknown.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
     assert len(gateway_calls) == gateway_before_unknown
     assert len(bitllm_exec_calls) == bitllm_exec_before_unknown
+
+
+def test_build_prompt_and_json_rpc_reject_nan_infinity_fail_closed(monkeypatch: Any) -> None:
+    """Fronteira F0.1: `build_prompt()` e `_json_rpc()` rejeitam NaN/Infinity fail-closed e emitem JCS."""
+    import pytest
+    from arkhe_runtime.action_gate_client import _json_rpc
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        jcs_canonical_bytes,
+        strict_json_loads,
+    )
+
+    bad_telemetries: list[dict[str, float]] = [
+        {"cpu_usage": float("nan"), "network_latency": 1.0},
+        {"cpu_usage": 0.25, "network_latency": float("inf")},
+        {"cpu_usage": float("-inf"), "network_latency": 1.0},
+        {"cpu_usage": float("nan"), "network_latency": float("inf")},
+    ]
+    for telemetry in bad_telemetries:
+        with pytest.raises((ExperimentContractError, ValueError)):
+            ActionGateClient.build_prompt(
+                action="read_status",
+                goal="health_check",
+                anchor="anchor:f01",
+                telemetry=telemetry,
+                step_index=0,
+            )
+
+    prompt_bytes = ActionGateClient.build_prompt(
+        action="read_status",
+        goal="health_check",
+        anchor="anchor:f01",
+        telemetry={"cpu_usage": 0.25, "network_latency": 2.0},
+        step_index=1,
+    )
+    expected_prompt = jcs_canonical_bytes(
+        {
+            "action": "read_status",
+            "anchor": "anchor:f01",
+            "cpu_usage": 0.25,
+            "goal": "health_check",
+            "network_latency": 2.0,
+            "step_index": 1,
+        }
+    )
+    assert prompt_bytes == expected_prompt
+    assert strict_json_loads(prompt_bytes.decode("utf-8"))["cpu_usage"] == 0.25
+
+    captured_requests: list[Any] = []
+
+    def _recording_fetch(req: Any, *, timeout_secs: float = 10.0) -> dict[str, Any]:
+        captured_requests.append((req, timeout_secs))
+        return {"jsonrpc": "2.0", "id": 1, "result": "0x1"}
+
+    monkeypatch.setattr("arkhe_runtime.action_gate_client.fetch_bounded_json", _recording_fetch)
+
+    for bad_params in (
+        [{"metric": float("nan")}],
+        [float("inf")],
+        [float("-inf")],
+    ):
+        with pytest.raises((ExperimentContractError, ValueError)):
+            _json_rpc("http://127.0.0.1:8545", "eth_call", bad_params)
+    assert captured_requests == []
+
+    result = _json_rpc("http://127.0.0.1:8545", "eth_blockNumber", [])
+    assert result == "0x1"
+    assert len(captured_requests) == 1
+    req_obj, _ = captured_requests[0]
+    assert req_obj.data == jcs_canonical_bytes(
+        {"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}
+    )
