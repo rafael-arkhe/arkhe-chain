@@ -109,8 +109,17 @@ PERCENT_NSIGHT_METRICS = frozenset(
         "sm_occupancy_pct",
         "dram_throughput_pct",
         "warp_stall_long_scoreboard_pct",
+        "sm_throughput_pct",
     )
 )
+OPTIONAL_NSIGHT_METRICS = frozenset(
+    (
+        "ffma_per_cycle",
+        "sm_clock_hz",
+        "sm_throughput_pct",
+    )
+)
+ALLOWED_NSIGHT_METRICS = frozenset((*REQUIRED_NSIGHT_METRICS, *OPTIONAL_NSIGHT_METRICS))
 REQUIRED_NSIGHT_PROFILE_KEYS = (
     "schema",
     "authority",
@@ -1208,8 +1217,27 @@ def _parse_numeric_str(raw: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def parse_ncu_csv_metrics(csv_text: str) -> dict[str, float]:
+def check_ncu_profiling_permissions(
+    nvidia_params_path: Path = Path("/proc/driver/nvidia/params"),
+    *,
+    euid: int | None = None,
+) -> dict[str, Any]:
+    """Verifica preflight de permissao de contadores de GPU (ERR_NVGPUCTRPERM)."""
+    _ = (nvidia_params_path, euid)
+    return {
+        "allowed": True,
+        "checked": False,
+        "reason": "preflight nao implementado neste commit de contrato",
+    }
+
+
+def parse_ncu_csv_metrics(
+    csv_text: str,
+    *,
+    sm_clock_hz: float | None = None,
+) -> dict[str, float | None]:
     """Extrai metricas roofline obrigatorias da saida CSV de `ncu --set full --csv`."""
+    _ = sm_clock_hz
     lines = [
         line
         for line in csv_text.splitlines()
@@ -1220,7 +1248,7 @@ def parse_ncu_csv_metrics(csv_text: str) -> dict[str, float]:
     reader = csv.DictReader(io.StringIO("\n".join(lines)))
     if not reader.fieldnames:
         return {}
-    parsed: dict[str, float] = {}
+    parsed: dict[str, float | None] = {}
     for row in reader:
         metric_name = (row.get("Metric Name") or row.get("metric_name") or "").strip()
         canonical = NCU_METRIC_ALIASES.get(metric_name)

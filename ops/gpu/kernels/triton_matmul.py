@@ -97,6 +97,21 @@ AUTOTUNE_CONFIG_SPECS: tuple[dict[str, int], ...] = (
 AUTOTUNE_SEARCH_SPACE = AUTOTUNE_CONFIG_SPECS
 
 SUPPORTED_DTYPES = ("float16", "bfloat16", "float32")
+DTYPE_ELEMENT_SIZES: dict[str, int] = {
+    "float16": 2,
+    "bfloat16": 2,
+    "float32": 4,
+}
+MAX_SHARED_MEM_BYTES_FP32 = 99 * 1024
+
+
+def estimate_shared_mem_bytes(cfg: dict[str, int], element_size: int = 4) -> int:
+    """Estima o uso de shared memory (bytes) de uma configuracao de autotune."""
+    tile_m = int(cfg["BLOCK_SIZE_M"])
+    tile_n = int(cfg["BLOCK_SIZE_N"])
+    tile_k = int(cfg["BLOCK_SIZE_K"])
+    num_stages = int(cfg["num_stages"])
+    return (tile_m * tile_k + tile_k * tile_n) * int(element_size) * num_stages
 
 
 def get_autotune_config_specs() -> list[dict[str, int]]:
