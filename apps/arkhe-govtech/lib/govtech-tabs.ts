@@ -42,6 +42,7 @@ export type GovTechQueryState = {
   status: GovTechStatusFilter;
   evQ: string;
   evAction: string;
+  execQ: string;
 };
 
 const VALID_TABS: ReadonlySet<string> = new Set(GOVTECH_TABS);
@@ -136,7 +137,7 @@ export function parseGovTechQueryState(searchParams?: GovTechSearchParamsInput):
     ? trimmedEvAction
     : DEFAULT_GOVTECH_FILTER_ALL;
 
-  return { tab, caseId, q, agency, status, evQ, evAction };
+  return { tab, caseId, q, agency, status, evQ, evAction, execQ: '' };
 }
 
 function toMutableSearchParams(currentParams?: GovTechCurrentParamsInput): URLSearchParams {
@@ -478,6 +479,40 @@ export function formatGovEvidenceCsv(events: readonly GovEvidenceEventLike[]): s
       .join(','),
   );
   return [header, ...rows].join('\n');
+}
+
+export type GovExecutionReceiptLike = {
+  operationId: string;
+  caseId: string;
+  target: string;
+  total: number;
+  at: string;
+  externalEffect: boolean;
+};
+
+export type GovExecutionCaseTitleLike = {
+  id: string;
+  title: string;
+};
+
+export function filterGovExecutionReceipts<
+  TReceipt extends GovExecutionReceiptLike,
+  TCase extends GovExecutionCaseTitleLike = GovExecutionCaseTitleLike,
+>(
+  _receipts: readonly TReceipt[],
+  _query?: string | null,
+  _casesById?: ReadonlyMap<string, TCase> | null,
+): TReceipt[] {
+  throw new Error('filterGovExecutionReceipts ainda não implementado.');
+}
+
+export function formatGovExecutionCsv<
+  TCase extends GovExecutionCaseTitleLike = GovExecutionCaseTitleLike,
+>(
+  _receipts: readonly GovExecutionReceiptLike[],
+  _casesById?: ReadonlyMap<string, TCase> | null,
+): string {
+  throw new Error('formatGovExecutionCsv ainda não implementado.');
 }
 
 export const DEFAULT_GOV_BLOB_REVOKE_DELAY_MS = DEFAULT_BLOB_REVOKE_DELAY_MS;
