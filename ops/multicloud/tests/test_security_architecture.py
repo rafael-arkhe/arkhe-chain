@@ -12,6 +12,7 @@ Inclui testes contra os artefatos reais do repositório e testes negativos
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -54,7 +55,7 @@ def _write_synthetic_anchor(root: Path, ref: str) -> None:
     target = root / file_part
     target.parent.mkdir(parents=True, exist_ok=True)
     existing = target.read_text(encoding="utf-8") if target.is_file() else ""
-    if symbol and symbol not in existing:
+    if symbol and re.search(rf"\b{re.escape(symbol)}\b", existing) is None:
         target.write_text(f"{existing}# synthetic anchor\n{symbol} = True\n", encoding="utf-8")
     elif not target.is_file():
         target.write_text("# synthetic anchor\n", encoding="utf-8")
