@@ -49,6 +49,8 @@ fn fixture() -> (
         version: 1,
         registry_id: "synthetic-registry".into(),
         threshold: 2,
+        revocation_epoch: 1,
+        snapshot_ttl_seconds: 3600,
         keys: keys
             .iter()
             .enumerate()

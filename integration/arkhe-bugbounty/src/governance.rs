@@ -111,6 +111,10 @@ pub struct GovernanceTrustRegistry {
     pub version: u16,
     pub registry_id: String,
     pub threshold: u16,
+    #[serde(default)]
+    pub revocation_epoch: u64,
+    #[serde(default)]
+    pub snapshot_ttl_seconds: u64,
     pub keys: Vec<TrustedGovernanceKey>,
 }
 impl GovernanceTrustRegistry {

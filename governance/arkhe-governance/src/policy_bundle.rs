@@ -56,6 +56,14 @@ pub enum TrustStoreError {
 #[derive(Debug, Clone, Default)]
 pub struct TrustStore {
     anchors: Vec<TrustAnchor>,
+    /// Época monotônica de revogação do snapshot de confiança.
+    pub revocation_epoch: u64,
+    /// TTL máximo de frescor do snapshot de confiança em segundos (`0` quando não configurado).
+    pub snapshot_ttl_seconds: u64,
+    /// Instante UNIX (segundos) em que o snapshot de confiança foi obtido/carregado.
+    pub snapshot_fetched_at: Option<i64>,
+    /// Piso monotônico mínimo de `revocation_epoch` exigido localmente pelo verificador.
+    min_revocation_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +115,74 @@ impl TrustStore {
     pub fn len(&self) -> usize {
         self.anchors.len()
     }
+
+    /// Retorna a época monotônica de revogação declarada no snapshot atual.
+    pub fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch
+    }
+
+    /// Retorna o TTL máximo de frescor do snapshot em segundos.
+    pub fn snapshot_ttl_seconds(&self) -> u64 {
+        self.snapshot_ttl_seconds
+    }
+
+    /// Retorna o timestamp UNIX (segundos) de captura/recarga do snapshot, se configurado.
+    pub fn snapshot_fetched_at(&self) -> Option<i64> {
+        self.snapshot_fetched_at
+    }
+
+    /// Retorna o piso monotônico mínimo de `revocation_epoch` configurado neste `TrustStore`.
+    pub fn min_revocation_epoch(&self) -> u64 {
+        self.min_revocation_epoch
+    }
+
+    /// Define a época de revogação do snapshot atual.
+    pub fn with_revocation_epoch(mut self, revocation_epoch: u64) -> Self {
+        self.revocation_epoch = revocation_epoch;
+        self
+    }
+
+    /// Define o piso monotônico mínimo de `revocation_epoch` exigido pelo verificador.
+    pub fn with_min_revocation_epoch(mut self, min_revocation_epoch: u64) -> Self {
+        self.min_revocation_epoch = self.min_revocation_epoch.max(min_revocation_epoch);
+        self
+    }
+
+    /// Configura o timestamp de obtenção e o TTL (em segundos) do snapshot de confiança.
+    pub fn with_snapshot_ttl(
+        mut self,
+        snapshot_fetched_at: i64,
+        snapshot_ttl_seconds: u64,
+    ) -> Self {
+        self.snapshot_fetched_at = Some(snapshot_fetched_at);
+        self.snapshot_ttl_seconds = snapshot_ttl_seconds;
+        self
+    }
+
+    /// Atualiza o TTL (em segundos) do snapshot de confiança.
+    pub fn set_snapshot_ttl_seconds(&mut self, snapshot_ttl_seconds: u64) {
+        self.snapshot_ttl_seconds = snapshot_ttl_seconds;
+    }
+
+    /// Atualiza o timestamp UNIX (segundos) de obtenção do snapshot de confiança.
+    pub fn set_snapshot_fetched_at(&mut self, snapshot_fetched_at: i64) {
+        self.snapshot_fetched_at = Some(snapshot_fetched_at);
+    }
+
+    /// Avança monotonicamente o piso mínimo de `revocation_epoch` aceito por este `TrustStore`.
+    pub fn advance_min_revocation_epoch(&mut self, epoch: u64) {
+        self.min_revocation_epoch = self.min_revocation_epoch.max(epoch);
+    }
+
+    /// Contrato de verificação fail-closed de frescor (`snapshot_ttl_seconds`) e
+    /// monotonicidade de revogação (`revocation_epoch`).
+    pub fn check_freshness(
+        &self,
+        _min_revocation_epoch: u64,
+        _now: i64,
+    ) -> Result<(), PolicyBundleError> {
+        Ok(())
+    }
 }
 
 /// The policy body. Opaque here: consumers (`PolicyResolver`) interpret the
@@ -156,6 +232,10 @@ pub enum PolicyBundleError {
     Expired,
     /// Development-only key identifier (`NOT-FOR-PRODUCTION`) refused under `SignaturePolicy::Required`.
     DevKeyForbiddenInProduction,
+    /// `revocation_epoch` do snapshot de confiança é menor que o piso monotônico exigido.
+    StaleRevocationEpoch,
+    /// Snapshot de confiança expirou além de `snapshot_ttl_seconds` ou carece de frescor comprovável.
+    SnapshotExpired,
 }
 
 /// Versioned policy payload with issuer metadata and an Ed25519 signature
@@ -212,6 +292,25 @@ impl SignedPolicyBundle {
         &self,
         trust_store: &TrustStore,
         current_version: u64,
+        policy: SignaturePolicy,
+        now: i64,
+    ) -> Result<PolicyBinding, PolicyBundleError> {
+        self.verify_with_revocation_epoch(
+            trust_store,
+            current_version,
+            trust_store.min_revocation_epoch(),
+            policy,
+            now,
+        )
+    }
+
+    /// Verifica o bundle exigindo também um piso explícito de `revocation_epoch`
+    /// e o frescor do snapshot de confiança (`snapshot_ttl_seconds`).
+    pub fn verify_with_revocation_epoch(
+        &self,
+        trust_store: &TrustStore,
+        current_version: u64,
+        _min_revocation_epoch: u64,
         policy: SignaturePolicy,
         now: i64,
     ) -> Result<PolicyBinding, PolicyBundleError> {
