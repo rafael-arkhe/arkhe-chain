@@ -782,6 +782,19 @@ def test_authorize_stage_promotion_asi2_blocked_when_human_escalation_budget_exh
         root_policy=root_policy,
         key_registry=registry,
     )
+    tok_asi1 = controller.issue_authority_token(
+        token_id="auth-asi1-escalation-promo",
+        subject_did="did:arkhe:ops-executor-1",
+        capability_scope="asi1.promote",
+        epoch_id=root_policy.kill_switch_epoch,
+        issued_at_unix_secs=float(now_sec),
+        ttl_secs=600.0,
+        private_key_hex=authority_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
     # 1. Promove ASI-0 -> ASI-1 normalmente.
     controller.authorize_stage_promotion(
         target_stage=AutonomyStage.ASI_1,
@@ -791,9 +804,32 @@ def test_authorize_stage_promotion_asi2_blocked_when_human_escalation_budget_exh
         now=now_sec,
         requested_c2_level=1,
         transition_gate_preconditions=preconditions,
-        non_shadow_authority_token=True,
+        non_shadow_authority_token=tok_asi1,
     )
     assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    healthy_tracker = HumanEscalationWindowTracker(
+        HumanEscalationBudget(
+            window_duration_ms=60_000,
+            max_escalations_per_window=2,
+            review_sla_ms=10_000,
+        )
+    )
+    tok_asi2 = controller.issue_authority_token(
+        token_id="auth-asi2-escalation-promo",
+        subject_did="did:arkhe:ops-executor-1",
+        capability_scope="asi2.promote",
+        epoch_id=root_policy.kill_switch_epoch,
+        issued_at_unix_secs=float(now_sec),
+        ttl_secs=600.0,
+        private_key_hex=authority_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_2,
+        requested_c2_level=2,
+        transition_gate_preconditions=preconditions,
+        human_escalation_budget=healthy_tracker,
+        escalation_now_unix_ms=now_sec * 1000,
+    )
 
     # 2. Promoção ASI-1 -> ASI-2 sem HumanEscalationBudget falha fechado em HOLD.
     with pytest.raises(AgiToAsiTransitionError) as exc_missing:
@@ -805,7 +841,7 @@ def test_authorize_stage_promotion_asi2_blocked_when_human_escalation_budget_exh
             now=now_sec,
             requested_c2_level=2,
             transition_gate_preconditions=preconditions,
-            non_shadow_authority_token=True,
+            non_shadow_authority_token=tok_asi2,
             human_escalation_budget=None,
         )
     assert exc_missing.value.reason == HUMAN_ESCALATION_INVALID_BUDGET_CODE
@@ -833,7 +869,7 @@ def test_authorize_stage_promotion_asi2_blocked_when_human_escalation_budget_exh
             now=now_sec,
             requested_c2_level=2,
             transition_gate_preconditions=preconditions,
-            non_shadow_authority_token=True,
+            non_shadow_authority_token=tok_asi2,
             human_escalation_budget=tracker,
             escalation_now_unix_ms=now_sec * 1000 + 500,
         )
@@ -841,13 +877,6 @@ def test_authorize_stage_promotion_asi2_blocked_when_human_escalation_budget_exh
     assert controller.autonomy_stage is AutonomyStage.ASI_1
 
     # 4. Com HumanEscalationBudget saudável -> promoção ASI-1 -> ASI-2 é autorizada.
-    healthy_tracker = HumanEscalationWindowTracker(
-        HumanEscalationBudget(
-            window_duration_ms=60_000,
-            max_escalations_per_window=2,
-            review_sla_ms=10_000,
-        )
-    )
     controller.authorize_stage_promotion(
         target_stage=AutonomyStage.ASI_2,
         promotion_gate=promo_gate,
@@ -856,7 +885,7 @@ def test_authorize_stage_promotion_asi2_blocked_when_human_escalation_budget_exh
         now=now_sec,
         requested_c2_level=2,
         transition_gate_preconditions=preconditions,
-        non_shadow_authority_token=True,
+        non_shadow_authority_token=tok_asi2,
         human_escalation_budget=healthy_tracker,
         escalation_now_unix_ms=now_sec * 1000 + 1_000,
     )

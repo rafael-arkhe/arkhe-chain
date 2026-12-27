@@ -20,7 +20,7 @@ use arkhe_ethercat_types::sim_to_real::{
     ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile,
     DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
     PhysicsBackend33Dof, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
-    SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
+    SimClockMode, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
     SimStepOutput, SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock,
     DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_PELVIS_HEIGHT_M,
     NOMINAL_SIM_DT_S, SIM_CONTROL_BUDGET_US,
@@ -276,6 +276,8 @@ pub struct SimRunSummary {
     pub trajectory_digest: [u8; 32],
     pub max_latency_us: u64,
     pub p99_latency_us: u64,
+    /// Maior tempo de parede observado em microssegundos (telemetria observacional fora do `state_digest`).
+    pub max_observed_wall_latency_us: u64,
     pub safe_stop_steps: usize,
     pub budget_violations: usize,
 }
@@ -297,33 +299,72 @@ pub struct SimToRealHarness<
     last_timestamp_us: Option<u64>,
     fail_closed_latched: bool,
     budget_us: u64,
+    clock_mode: SimClockMode,
+    last_observed_wall_latency_us: u64,
 }
 
 impl<B: SimPhysicsBackend, G: ContainmentGateHook> SimToRealHarness<B, G, SystemMonotonicClock> {
-    /// Constrói o harness validando a cena física e o perfil de perturbação (fail-closed),
-    /// utilizando [`SystemMonotonicClock`] como relógio padrão.
+    /// Constrói o harness em modo [`SimClockMode::DeterministicInjected`] validando
+    /// a cena física e o perfil de perturbação (fail-closed), utilizando
+    /// [`SystemMonotonicClock`] como relógio padrão.
     pub fn new(
         backend: B,
         containment_gate: G,
         perturbation: DomainPerturbationProfile,
     ) -> Result<Self, SimContractError> {
-        Self::with_clock(
+        Self::new_with_clock_mode(
+            backend,
+            containment_gate,
+            perturbation,
+            SimClockMode::DeterministicInjected,
+        )
+    }
+
+    /// Constrói o harness com [`SystemMonotonicClock`] e [`SimClockMode`] explícito,
+    /// validando a cena física e o perfil de perturbação (fail-closed).
+    pub fn new_with_clock_mode(
+        backend: B,
+        containment_gate: G,
+        perturbation: DomainPerturbationProfile,
+        clock_mode: SimClockMode,
+    ) -> Result<Self, SimContractError> {
+        Self::with_clock_and_mode(
             backend,
             containment_gate,
             perturbation,
             SystemMonotonicClock::new(),
+            clock_mode,
         )
     }
 }
 
 impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness<B, G, C> {
     /// Constrói o harness com um [`SimClock`] explícito (por exemplo, [`DeterministicSimClock`])
-    /// validando a cena física e o perfil de perturbação em modo fail-closed.
+    /// em modo [`SimClockMode::RealtimeMonotonic`] para que o tempo medido pelo relógio injetado
+    /// participe da decisão de orçamento de 1 kHz.
     pub fn with_clock(
+        backend: B,
+        containment_gate: G,
+        perturbation: DomainPerturbationProfile,
+        clock: C,
+    ) -> Result<Self, SimContractError> {
+        Self::with_clock_and_mode(
+            backend,
+            containment_gate,
+            perturbation,
+            clock,
+            SimClockMode::RealtimeMonotonic,
+        )
+    }
+
+    /// Constrói o harness com um [`SimClock`] e [`SimClockMode`] explícitos,
+    /// validando a cena física e o perfil de perturbação em modo fail-closed.
+    pub fn with_clock_and_mode(
         mut backend: B,
         containment_gate: G,
         perturbation: DomainPerturbationProfile,
         clock: C,
+        clock_mode: SimClockMode,
     ) -> Result<Self, SimContractError> {
         backend.scene_descriptor().validate()?;
         perturbation.validate()?;
@@ -346,6 +387,8 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
             last_timestamp_us: None,
             fail_closed_latched: false,
             budget_us: SIM_CONTROL_BUDGET_US,
+            clock_mode,
+            last_observed_wall_latency_us: 0,
         })
     }
 
@@ -357,6 +400,21 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
     /// Retorna o perfil de perturbação ativo.
     pub const fn perturbation(&self) -> &DomainPerturbationProfile {
         &self.perturbation
+    }
+
+    /// Retorna o modo de relógio ativo do harness.
+    pub const fn clock_mode(&self) -> SimClockMode {
+        self.clock_mode
+    }
+
+    /// Atualiza o modo de relógio utilizado na verificação do orçamento de 1 kHz.
+    pub fn set_clock_mode(&mut self, clock_mode: SimClockMode) {
+        self.clock_mode = clock_mode;
+    }
+
+    /// Retorna o último tempo de parede observado em microssegundos (telemetria observacional).
+    pub const fn last_observed_wall_latency_us(&self) -> u64 {
+        self.last_observed_wall_latency_us
     }
 
     /// Retorna o orçamento de controle em microssegundos (fixo em `1000 µs` = 1 kHz).
@@ -400,11 +458,16 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
         self.safety_plane = SafetyPlane33Dof::new(limits);
         self.perturbation = perturbation;
         self.delay_queue.clear();
+        let required_capacity = perturbation.bus_delay_cycles + 1;
+        if self.delay_queue.capacity() < required_capacity {
+            self.delay_queue = VecDeque::with_capacity(required_capacity);
+        }
         for _ in 0..perturbation.bus_delay_cycles {
             self.delay_queue.push_back([0.0; DOF_COUNT]);
         }
         self.last_timestamp_us = None;
         self.fail_closed_latched = false;
+        self.last_observed_wall_latency_us = 0;
         Ok(())
     }
 
@@ -606,7 +669,7 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
         };
 
         // 9. Verificar orçamento determinístico de 1 kHz (1000 µs) ANTES de aplicar torque.
-        let pre_step_latency_us = self.measure_effective_latency_us(cycle_start_ns);
+        let pre_step_latency_us = self.measure_decision_latency_us(cycle_start_ns);
         if pre_step_latency_us > self.budget_us {
             self.latch_fail_closed();
             return self.finalize_safe_stop(
@@ -665,7 +728,7 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
             };
 
         // 11. Conferência pós-passo do orçamento de 1 kHz.
-        let effective_latency_us = self.measure_effective_latency_us(cycle_start_ns);
+        let effective_latency_us = self.measure_decision_latency_us(cycle_start_ns);
         let within_1khz_budget = effective_latency_us <= self.budget_us;
         let mut safe_stop_engaged = watchdog_stage == WatchdogStage::DeEnergized
             || self.safety_plane.core().estop_state() == HardwareEStopState::Tripped;
@@ -719,6 +782,7 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
         let mut safe_stop_steps = 0usize;
         let mut budget_violations = 0usize;
         let mut max_latency_us = 0u64;
+        let mut max_observed_wall_latency_us = 0u64;
         let mut final_state_digest = [0u8; 32];
 
         for input in inputs {
@@ -726,6 +790,8 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
             traj_hasher.update(&out.state_digest);
             final_state_digest = out.state_digest;
             max_latency_us = max_latency_us.max(out.effective_latency_us);
+            max_observed_wall_latency_us =
+                max_observed_wall_latency_us.max(self.last_observed_wall_latency_us);
             latencies_us.push(out.effective_latency_us);
             if out.safe_stop_engaged {
                 safe_stop_steps += 1;
@@ -736,14 +802,14 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
             outputs.push(out);
         }
 
-        latencies_us.sort_unstable();
         let p99_latency_us = if latencies_us.is_empty() {
             0
         } else {
             let idx = ((latencies_us.len() as f64 * 0.99).ceil() as usize)
                 .saturating_sub(1)
                 .min(latencies_us.len() - 1);
-            latencies_us[idx]
+            let (_, nth, _) = latencies_us.select_nth_unstable(idx);
+            *nth
         };
 
         let summary = SimRunSummary {
@@ -752,6 +818,7 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
             trajectory_digest: *traj_hasher.finalize().as_bytes(),
             max_latency_us,
             p99_latency_us,
+            max_observed_wall_latency_us,
             safe_stop_steps,
             budget_violations,
         };
@@ -766,9 +833,11 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
         }
     }
 
-    fn measure_effective_latency_us(&self, cycle_start_ns: u64) -> u64 {
-        let elapsed_us = self.clock.elapsed_ns(cycle_start_ns) / 1_000;
-        elapsed_us.saturating_add(self.perturbation.injected_step_latency_us)
+    fn measure_decision_latency_us(&mut self, cycle_start_ns: u64) -> u64 {
+        let wall_us = self.clock.elapsed_ns(cycle_start_ns) / 1_000;
+        self.last_observed_wall_latency_us = wall_us;
+        self.clock_mode
+            .decision_latency_us(wall_us, self.perturbation.injected_step_latency_us)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -787,7 +856,7 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
             .step_physics(dt_s, &zero_torques, &self.perturbation)
             .unwrap_or_else(|_| self.backend.current_state());
 
-        let effective_latency_us = self.measure_effective_latency_us(cycle_start_ns);
+        let effective_latency_us = self.measure_decision_latency_us(cycle_start_ns);
         let within_1khz_budget = !matches!(fault, SimFaultReason::ControlBudgetExceeded { .. })
             && effective_latency_us <= self.budget_us;
 
@@ -2072,5 +2141,28 @@ mod tests {
             ),
             Err(SimBackendError::MujocoUnavailable(_))
         ));
+    }
+
+    #[test]
+    fn default_mujoco_runner_script_and_mjcf_model_exist_in_repo() {
+        assert_eq!(DEFAULT_MUJOCO_RUNNER_SCRIPT, "scripts/sim_mujoco_hil.py");
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("raiz do repositório deve ser resolvível");
+        let runner_path = repo_root.join(DEFAULT_MUJOCO_RUNNER_SCRIPT);
+        let model_path = repo_root.join(DEFAULT_MJCF_MODEL_PATH);
+
+        assert!(
+            runner_path.is_file(),
+            "DEFAULT_MUJOCO_RUNNER_SCRIPT aponta para arquivo inexistente: '{}'",
+            runner_path.display()
+        );
+        assert!(
+            model_path.is_file(),
+            "DEFAULT_MJCF_MODEL_PATH aponta para arquivo inexistente: '{}'",
+            model_path.display()
+        );
     }
 }

@@ -49,6 +49,44 @@ pub const NOMINAL_PELVIS_HEIGHT_M: f64 = 0.92;
 /// Limite superior de ciclos de atraso determinístico de barramento suportados pelo contrato.
 pub const MAX_BUS_DELAY_CYCLES: usize = 32;
 
+/// Modo de relógio utilizado pelo harness Sim-to-Real para contabilizar e aplicar
+/// o orçamento de controle de 1 kHz (`1000 µs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SimClockMode {
+    /// Modo determinístico (padrão para CI e replay bit-a-bit): utiliza apenas a
+    /// latência lógica/injetada (`injected_step_latency_us`) na decisão fail-closed
+    /// do orçamento de 1 kHz; o tempo de parede (`wall_us`) permanece somente como
+    /// telemetria observacional fora do `state_digest`.
+    #[default]
+    DeterministicInjected,
+    /// Modo monotônico em tempo real (HIL/bancada): soma o tempo de parede monotônico
+    /// (`Instant::now()` / [`SimClock`]) à latência injetada e aplica corte fail-closed
+    /// quando o total excede o orçamento de 1 kHz.
+    RealtimeMonotonic,
+}
+
+impl SimClockMode {
+    /// Identificador canônico do modo de relógio para telemetria e auditoria.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeterministicInjected => "deterministic-injected",
+            Self::RealtimeMonotonic => "realtime-monotonic",
+        }
+    }
+
+    /// Calcula a latência efetiva utilizada na decisão do orçamento de 1 kHz.
+    ///
+    /// Em [`SimClockMode::DeterministicInjected`], ignora `wall_us` para impedir que
+    /// jitter de escalonador ou carga de CPU altere o resultado fail-closed.
+    /// Em [`SimClockMode::RealtimeMonotonic`], soma `wall_us` e `injected_step_latency_us`.
+    pub const fn decision_latency_us(self, wall_us: u64, injected_step_latency_us: u64) -> u64 {
+        match self {
+            Self::DeterministicInjected => injected_step_latency_us,
+            Self::RealtimeMonotonic => wall_us.saturating_add(injected_step_latency_us),
+        }
+    }
+}
+
 /// Relógio monotônico injetável para medição determinística de latência de ciclo no harness.
 pub trait SimClock: Send + Sync {
     /// Retorna o instante monotônico atual em nanossegundos.
@@ -949,5 +987,38 @@ mod tests {
             invalid.validate(),
             Err(SimBackendError::InvalidDomainConfig(_))
         ));
+    }
+
+    #[test]
+    fn sim_clock_mode_computes_decision_latency_deterministically() {
+        assert_eq!(SimClockMode::default(), SimClockMode::DeterministicInjected);
+        assert_eq!(
+            SimClockMode::DeterministicInjected.as_str(),
+            "deterministic-injected"
+        );
+        assert_eq!(
+            SimClockMode::RealtimeMonotonic.as_str(),
+            "realtime-monotonic"
+        );
+
+        // No modo determinístico, o tempo de parede (wall_us) nunca afeta a decisão.
+        assert_eq!(
+            SimClockMode::DeterministicInjected.decision_latency_us(9_500, 0),
+            0
+        );
+        assert_eq!(
+            SimClockMode::DeterministicInjected.decision_latency_us(9_500, 1_001),
+            1_001
+        );
+
+        // No modo monotônico em tempo real, soma wall_us com a latência injetada (saturating).
+        assert_eq!(
+            SimClockMode::RealtimeMonotonic.decision_latency_us(1_250, 50),
+            1_300
+        );
+        assert_eq!(
+            SimClockMode::RealtimeMonotonic.decision_latency_us(u64::MAX, 10),
+            u64::MAX
+        );
     }
 }

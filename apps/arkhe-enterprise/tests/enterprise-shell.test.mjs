@@ -27,6 +27,7 @@ import {
   validatePrivateKeyPemFile,
   validateRepresentationPemInputs,
 } from '../lib/onboarding-draft.ts';
+import { ApiError, resolveSessionBootstrapState } from '../../arkhe-intra/lib/client.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(root, '../..');
@@ -1786,4 +1787,87 @@ test('EnterpriseOnboarding expõe CopyButton fail-closed para previewHash na Eta
     },
   });
   assert.equal(failedCopy.ok, false);
+});
+
+test('enterprise context renders session_error with retry instead of login CTA on 5xx /api/me failure', () => {
+  // 1. Contrato compartilhado resolveSessionBootstrapState
+  assert.equal(
+    resolveSessionBootstrapState({ isPending: true, isError: false, data: undefined }),
+    'loading',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(401, 'Sessão expirada'),
+      data: undefined,
+    }),
+    'unauthenticated',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(503, 'Serviço indisponível'),
+      data: undefined,
+    }),
+    'session_error',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new TypeError('Failed to fetch'),
+      data: { id: 'cached' },
+    }),
+    'session_error',
+  );
+
+  // 2. Contrato de consumidor em apps/arkhe-enterprise/components/enterprise-context.tsx
+  const ctxSrc = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
+  assert.match(
+    ctxSrc,
+    /import\s*\{[^}]*\bresolveSessionBootstrapState\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'enterprise-context.tsx deve importar resolveSessionBootstrapState de @intra/lib/client',
+  );
+  assert.match(
+    ctxSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'enterprise-context.tsx deve importar formatUiError de @intra/lib/client',
+  );
+  assert.equal(
+    /if\s*\(\s*!userQuery\.data\s*\)/.test(ctxSrc),
+    false,
+    'enterprise-context.tsx não deve manter o fallback implícito if (!userQuery.data) sobre erro',
+  );
+  assert.match(
+    ctxSrc,
+    /const\s+sessionState\s*=\s*resolveSessionBootstrapState\(\s*userQuery\s*\)/,
+    'enterprise-context.tsx deve derivar sessionState via resolveSessionBootstrapState(userQuery)',
+  );
+
+  const errorBranchMatch = ctxSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'session_error'\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(
+    errorBranchMatch,
+    'enterprise-context.tsx deve renderizar estado explícito sessionState === "session_error"',
+  );
+  const errorBranch = errorBranchMatch[1];
+  assert.match(errorBranch, /role="alert"/, 'painel session_error deve declarar role="alert"');
+  assert.match(
+    errorBranch,
+    /formatUiError\(\s*userQuery\.error\s*,\s*'Não foi possível verificar sua sessão agora\.'\s*\)/,
+    'painel session_error deve formatar userQuery.error com formatUiError',
+  );
+  assert.match(
+    errorBranch,
+    /<button[^>]*type="button"[^>]*disabled=\{userQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+userQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'painel session_error deve expor botão Tentar novamente chamando userQuery.refetch() desabilitado durante userQuery.isFetching',
+  );
+  assert.equal(
+    errorBranch.includes('Entrar no Arkhe Enterprise'),
+    false,
+    'painel session_error não deve renderizar CTA de login em falha 5xx/rede',
+  );
 });
