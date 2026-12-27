@@ -34,12 +34,14 @@ pub use ipc::{
 };
 pub use master::{EtherCatMaster, MasterError};
 pub use mcap_export::{
-    canonical_foxglove_schemas, validate_bus_telemetry_snapshot, FoxgloveSchemaSpec,
-    McapExportError, ProprioceptiveTelemetryRecord, RecordingStats, SafetyJointLimitSnapshot,
+    canonical_foxglove_schemas, read_mcap_recording, validate_bus_telemetry_snapshot,
+    DecodedMcapMessage, FoxgloveSchemaSpec, McapChannelRecord, McapExportError, McapHeaderInfo,
+    McapRecording, McapSchemaRecord, McapStatisticsRecord, McapTelemetryWriter,
+    ProprioceptiveTelemetryRecord, RecordingStats, SafetyJointLimitSnapshot,
     SafetyPlane33DofSnapshot, TelemetryRecorder, BUS_TELEMETRY_SCHEMA_JSON,
     CHANNEL_ID_BUS_TELEMETRY, CHANNEL_ID_PROPRIOCEPTIVE, CHANNEL_ID_SAFETY_PLANE,
-    FOXGLOVE_MESSAGE_ENCODING_JSON, FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA,
-    PROPRIOCEPTIVE_SCHEMA_JSON, SAFETY_PLANE_SCHEMA_JSON, SCHEMA_ID_BUS_TELEMETRY,
+    FOXGLOVE_MESSAGE_ENCODING_JSON, FOXGLOVE_SCHEMA_ENCODING_JSONSCHEMA, MCAP_LIBRARY, MCAP_MAGIC,
+    MCAP_PROFILE, PROPRIOCEPTIVE_SCHEMA_JSON, SAFETY_PLANE_SCHEMA_JSON, SCHEMA_ID_BUS_TELEMETRY,
     SCHEMA_ID_PROPRIOCEPTIVE, SCHEMA_ID_SAFETY_PLANE, SCHEMA_NAME_BUS_TELEMETRY,
     SCHEMA_NAME_PROPRIOCEPTIVE, SCHEMA_NAME_SAFETY_PLANE, TOPIC_BUS_TELEMETRY,
     TOPIC_PROPRIOCEPTIVE_STATE, TOPIC_SAFETY_PLANE_33DOF,
