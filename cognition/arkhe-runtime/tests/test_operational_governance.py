@@ -6194,6 +6194,7 @@ def test_authorize_stage_promotion_rejects_asi1_token_for_asi2_promotion() -> No
         allowed_actions=("promote_stage_l7", "promote_stage_l9"),
         allowed_environments=("sandbox-qualified",),
         max_token_ttl_s=3600,
+        kill_switch_epoch=1,
     )
     manifest = _make_manifest(experiment_id="exp-f5-asi2-authority-token-binding")
     manifest_digest = manifest.artifact_digest()
@@ -6383,6 +6384,7 @@ def test_authorize_stage_promotion_asi3_rejects_mismatched_asi3_rsi_digest_in_au
         allowed_actions=("promote_stage_l7", "promote_stage_l9", "promote_stage_l10"),
         allowed_environments=("sandbox-qualified",),
         max_token_ttl_s=3600,
+        kill_switch_epoch=1,
     )
     manifest = _make_manifest(experiment_id="exp-f5-asi3-authority-token-rsi-digest")
     manifest_digest = manifest.artifact_digest()
@@ -7081,6 +7083,7 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
         allowed_actions=("promote_stage_l7", "promote_stage_l9"),
         allowed_environments=("sandbox-qualified",),
         max_token_ttl_s=3600,
+        kill_switch_epoch=1,
     )
     manifest = _make_manifest(experiment_id="exp-int10-kill-switch-asi0-downgrade")
     manifest_digest = manifest.artifact_digest()
@@ -7292,6 +7295,20 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
             human_escalation_budget=escalation_tracker,
             kill_switch_socket_path=sock_path,
         )
+        tok_asi1_epoch3 = hold_controller.issue_authority_token(
+            token_id="auth-asi1-int10-hold-epoch3",
+            subject_did="did:arkhe:agent-int10",
+            capability_scope="asi.promote",
+            epoch_id=3,
+            issued_at_unix_secs=float(NOW + 12),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=asi1_preconditions,
+            escalation_now_unix_ms=(NOW + 12) * 1000,
+        )
         hold_controller.authorize_stage_promotion(
             target_stage="L7",
             promotion_gate=promotion_gate,
@@ -7301,7 +7318,7 @@ def test_authorize_stage_promotion_blocked_when_kill_switch_engaged_and_revoke_e
             autonomy_stage=AutonomyStage.ASI_1,
             requested_c2_level=1,
             transition_gate_preconditions=asi1_preconditions,
-            non_shadow_authority_token=tok_asi1,
+            non_shadow_authority_token=tok_asi1_epoch3,
         )
         assert hold_controller.autonomy_stage is AutonomyStage.ASI_1
         hold_envelope = OperationalEnvelope(
@@ -7980,18 +7997,6 @@ def test_authorize_stage_promotion_rejects_stale_kill_switch_epoch_and_mismatche
             aaca_evidence=alt_aaca_evidence,
         ),
     )
-    alt_const_check = replace(
-        asi2_preconditions.constitutional_check,
-        constitution_sha256=_hex64("6"),
-    )
-    alt_constitution = replace(
-        asi2_preconditions,
-        constitutional_check=alt_const_check,
-        go_no_go_snapshot=replace(
-            asi2_preconditions.go_no_go_snapshot,
-            constitutional_check=alt_const_check,
-        ),
-    )
     alt_sla = replace(valid_sla, evidence_digest=_hex64("5"))
     alt_cascade_sla = replace(
         asi2_preconditions,
@@ -8006,7 +8011,6 @@ def test_authorize_stage_promotion_rejects_stale_kill_switch_epoch_and_mismatche
         alt_preconditions_only,
         alt_snapshot,
         alt_aaca,
-        alt_constitution,
         alt_cascade_sla,
     ):
         with pytest.raises(
@@ -8024,6 +8028,29 @@ def test_authorize_stage_promotion_rejects_stale_kill_switch_epoch_and_mismatche
                 non_shadow_authority_token=tok_asi2_epoch3,
             )
         assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    # 4b. Divergência de constitution_sha256 em token validamente assinado na época 3 -> falha fail-closed.
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(l8_priv))
+    tok_alt_constitution_unsigned = replace(tok_asi2_epoch3, constitution_sha256=_hex64("6"))
+    tok_alt_constitution = replace(
+        tok_alt_constitution_unsigned,
+        signature_hex=priv_key.sign(tok_alt_constitution_unsigned.signing_bytes()).hex(),
+    )
+    with pytest.raises(AuthorityTokenError, match=AUTHORITY_TOKEN_TRANSITION_DIGEST_MISMATCH_CODE):
+        controller.authorize_stage_promotion(
+            target_stage="L9",
+            promotion_gate=promotion_gate,
+            manifest=manifest,
+            capability_token=cap_token_l9,
+            now=NOW + 15,
+            autonomy_stage=AutonomyStage.ASI_2,
+            requested_c2_level=2,
+            transition_gate_preconditions=asi2_preconditions,
+            non_shadow_authority_token=tok_alt_constitution,
+        )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
 
     # 5. Controle positivo: época 3 e todos os digests coincidentes autorizam promoção ASI-1 -> ASI-2.
     verified_gate = controller.authorize_stage_promotion(
