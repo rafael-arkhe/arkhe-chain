@@ -19,10 +19,70 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-import mujoco
+try:
+    import mujoco
+except ModuleNotFoundError:
+    mujoco = None  # type: ignore[assignment]
+
+try:
+    from scripts.safety_daemon_bridge import (
+        DEFAULT_KILL_TIMEOUT_SECS,
+        DEFAULT_MAX_RESPONSE_BYTES,
+        DEFAULT_MAX_STDERR_BYTES,
+        DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        DEFAULT_STDERR_READ_TIMEOUT_SECS,
+        DEFAULT_STEP_TIMEOUT_SECS,
+        parse_strict_json_object,
+    )
+except ModuleNotFoundError:
+    _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
+    from safety_daemon_bridge import (
+        DEFAULT_KILL_TIMEOUT_SECS,
+        DEFAULT_MAX_RESPONSE_BYTES,
+        DEFAULT_MAX_STDERR_BYTES,
+        DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        DEFAULT_STDERR_READ_TIMEOUT_SECS,
+        DEFAULT_STEP_TIMEOUT_SECS,
+        parse_strict_json_object,
+    )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MJCF_PATH = REPO_ROOT / "docs" / "humanoid" / "models" / "humanoid_33dof.mjcf"
+
+__all__ = [
+    "CANONICAL_JOINT_IDS",
+    "DEFAULT_KILL_TIMEOUT_SECS",
+    "DEFAULT_MAX_RESPONSE_BYTES",
+    "DEFAULT_MAX_STDERR_BYTES",
+    "DEFAULT_MJCF_PATH",
+    "DEFAULT_SHUTDOWN_TIMEOUT_SECS",
+    "DEFAULT_STDERR_READ_TIMEOUT_SECS",
+    "DEFAULT_STEP_TIMEOUT_SECS",
+    "DOF_COUNT",
+    "HilScenarioReport",
+    "MujocoHilRunner",
+    "PerturbationConfig",
+    "REPO_ROOT",
+    "SafetyDaemonBridge",
+    "SafetyLimitsConfig",
+    "TickTelemetry",
+    "main",
+    "parse_strict_json_object",
+    "resolve_safety_daemon_binary",
+    "run_scenario_suite",
+]
+
+
+def _require_mujoco() -> Any:
+    """Garante fail-closed que `mujoco` está disponível antes de executar a simulação."""
+    if mujoco is None:
+        raise RuntimeError(
+            "Dependência opcional 'mujoco' indisponível neste host para execução do loop MuJoCo HIL."
+        )
+    return mujoco
+
 
 # Tabela canônica de 33 DOF idêntica a `CANONICAL_JOINT_ACTUATOR_IDS` em `arkhe-safety-core`.
 CANONICAL_JOINT_IDS: tuple[str, ...] = (
