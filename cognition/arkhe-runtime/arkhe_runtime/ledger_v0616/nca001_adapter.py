@@ -14,19 +14,23 @@ from __future__ import annotations
 import json
 import os
 import platform
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 from unittest import mock
 
 from . import crypto_and_locks_v0616 as cl_mod
 from .contracts import (
+    ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     H173_H184_CHECK_IDS,
     NCA001_GATE_IDS,
     NCA001_GATE_REPORT_SCHEMA,
     NCA001_REPORT_SIGN_DOMAIN,
+    NCA_001_CONTROLLED_PROFILE,
     POLICY_VERSION,
     EpistemicPromotionStatus,
     FaultRecoveryStatus,
     IntegrityError,
+    MonotonicEpochWitnessProtocol,
     NCA001GateStatus,
     NCA001SignedGateReport,
     PrincipalSignerProtocol,
@@ -239,6 +243,43 @@ def verify_signed_nca001_report(
     return computed_sha
 
 
+ALLOWED_NCA001_DEPLOYMENT_PROFILES: frozenset[str] = frozenset(
+    {
+        NCA_001_CONTROLLED_PROFILE,
+        ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+    }
+)
+
+
+@dataclass(frozen=True)
+class NCA001AntiRollbackGateResult:
+    """Contrato de resultado dos gates anti-rollback (G2/G10) do adaptador NCA-001.
+
+    Emite ``g2_status='TESTED_FAIL'`` e ``g10_status='NOT_APPROVED'`` sempre que o
+    escopo efetivo não for ``NCA_001_CONTROLLED`` com testemunha monotônica ativa.
+    """
+
+    deployment_profile: str
+    deployment_scope: str
+    anti_rollback_policy: str
+    g2_status: Literal["PASS", "TESTED_FAIL"]
+    g10_status: Literal["APPROVED", "NOT_APPROVED"]
+    witness_min_epoch: int | None
+    approved: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o veredito anti-rollback G2/G10 em dicionário canônico."""
+        return {
+            "deployment_profile": self.deployment_profile,
+            "deployment_scope": self.deployment_scope,
+            "anti_rollback_policy": self.anti_rollback_policy,
+            "g2_status": self.g2_status,
+            "g10_status": self.g10_status,
+            "witness_min_epoch": self.witness_min_epoch,
+            "approved": self.approved,
+        }
+
+
 class NCA001LedgerAdapter:
     """Adaptador mínimo conectando `LedgerV0616` real a um ciclo controlado `NCA-001` (sem mocks)."""
 
@@ -248,12 +289,24 @@ class NCA001LedgerAdapter:
         signers: dict[str, PrincipalSigner],
         trust_store: AuthorityTrustStore,
         lock_timeout_sec: float = 5.0,
+        monotonic_witness: MonotonicEpochWitnessProtocol | None = None,
+        deployment_profile: str = NCA_001_CONTROLLED_PROFILE,
     ) -> None:
+        if deployment_profile not in ALLOWED_NCA001_DEPLOYMENT_PROFILES:
+            raise IntegrityError(f"INVALID_NCA001_DEPLOYMENT_PROFILE ({deployment_profile!r})")
+        if deployment_profile == NCA_001_CONTROLLED_PROFILE and monotonic_witness is None:
+            raise IntegrityError("ANCHOR_EXTERNAL_WITNESS_REQUIRED_FOR_NCA_001_CONTROLLED")
+        if monotonic_witness is not None and not isinstance(
+            monotonic_witness, MonotonicEpochWitnessProtocol
+        ):
+            raise IntegrityError("INVALID_MONOTONIC_WITNESS")
         self.workspace_dir = os.path.abspath(workspace_dir)
         os.makedirs(self.workspace_dir, exist_ok=True)
         self.signers = signers
         self.trust_store = trust_store
         self.lock_timeout_sec = lock_timeout_sec
+        self.deployment_profile = deployment_profile
+        self.monotonic_witness = monotonic_witness
         self.anchor_path = os.path.join(self.workspace_dir, "nca001_anchor_registry.json")
         self.anchor_service = AnchorAuthorityService(
             self.anchor_path,
@@ -262,6 +315,10 @@ class NCA001LedgerAdapter:
             allowed_root=self.workspace_dir,
             lock_timeout_sec=self.lock_timeout_sec,
         )
+
+    def evaluate_anti_rollback_gate_verdict(self) -> NCA001AntiRollbackGateResult:
+        """Avalia o veredito contratual de G2/G10 conforme perfil e testemunha monotônica."""
+        raise NotImplementedError("Pendente conexão da testemunha monotônica no adaptador.")
 
     def run_controlled_cycle(self, cycle_id: str) -> dict[str, Any]:
         """Executa ciclo controlado NCA-001 ponta a ponta em disco real sem mocks."""
@@ -501,6 +558,8 @@ class NCA001LedgerAdapter:
 
 
 __all__ = [
+    "ALLOWED_NCA001_DEPLOYMENT_PROFILES",
+    "NCA001AntiRollbackGateResult",
     "NCA001LedgerAdapter",
     "evaluate_platform_lock_matrix",
     "verify_signed_nca001_report",
