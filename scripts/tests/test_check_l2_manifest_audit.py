@@ -503,6 +503,98 @@ class L2ManifestSchemaAndAuditTests(unittest.TestCase):
                 msg=rep_bad.violations,
             )
 
+    def test_audit_rejects_nc1_with_out_of_class_verdict(self) -> None:
+        nc1_out_of_class = _make_manifest(
+            expressivity_class=l2a.ExpressivityClass.NC1.value,
+            claims_solves=False,
+            verdict=l2a.PermutationVerdict.OUT_OF_CLASS.value,
+            claimed_accuracy=0.0,
+            correct_cases=False,
+        )
+        rep = l2a.audit_l2_manifest_dict(nc1_out_of_class, source="nc1-out-of-class.json")
+        self.assertFalse(rep.passed)
+        self.assertTrue(
+            any(
+                v.code == l2a.ERR_PERMUTATION_VERDICT_MISMATCH
+                and v.verdict == l2a.PermutationVerdict.OUT_OF_CLASS.value
+                for v in rep.violations
+            ),
+            msg=rep.violations,
+        )
+
+    def test_audit_rejects_hybrid_explicit_state_without_external_tools_or_memory(self) -> None:
+        hybrid_no_state = _make_manifest(
+            expressivity_class=l2a.ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+            uses_external_tools=False,
+            uses_external_memory=False,
+        )
+        rep = l2a.audit_l2_manifest_dict(hybrid_no_state, source="hybrid-no-state.json")
+        self.assertFalse(rep.passed)
+        self.assertTrue(
+            any(v.code == l2a.ERR_HYBRID_CLASS_REQUIRED for v in rep.violations),
+            msg=rep.violations,
+        )
+
+    def test_audit_rejects_negative_benchmark_with_perfect_accuracy(self) -> None:
+        perfect_neg_bench = _make_manifest(
+            negative_benchmarks=[
+                {
+                    "benchmark_id": "fake-negative-boundary",
+                    "task_family": "undecidable_verification",
+                    "expected_failure_mode": "sem falha empírica observada",
+                    "measured_accuracy": 1.0,
+                    "max_claimed_accuracy": 1.0,
+                    "verdict": l2a.NegativeBenchmarkVerdict.OUT_OF_CLASS.value,
+                }
+            ],
+        )
+        rep = l2a.audit_l2_manifest_dict(perfect_neg_bench, source="neg-perfect-acc.json")
+        self.assertFalse(rep.passed)
+        self.assertTrue(
+            any(v.code == l2a.ERR_NEGATIVE_BENCHMARK_INVALID for v in rep.violations),
+            msg=rep.violations,
+        )
+
+    def test_audit_rejects_duplicate_permutation_case_ids(self) -> None:
+        dup_cases_doc = _make_manifest()
+        dup_cases_doc["permutation_composition"]["cases"][1]["case_id"] = dup_cases_doc[
+            "permutation_composition"
+        ]["cases"][0]["case_id"]
+        rep = l2a.audit_l2_manifest_dict(dup_cases_doc, source="dup-case-id.json")
+        self.assertFalse(rep.passed)
+        self.assertTrue(
+            any(v.code == l2a.ERR_PERMUTATION_BENCHMARK_INVALID for v in rep.violations),
+            msg=rep.violations,
+        )
+
+    def test_audit_rejects_duplicate_negative_benchmark_ids(self) -> None:
+        dup_neg_doc = _make_manifest(
+            negative_benchmarks=[
+                {
+                    "benchmark_id": "dup-neg-bench-1",
+                    "task_family": "undecidable_verification",
+                    "expected_failure_mode": "fora da classe finita sem oráculo externo",
+                    "measured_accuracy": 0.0,
+                    "max_claimed_accuracy": 0.1,
+                    "verdict": l2a.NegativeBenchmarkVerdict.OUT_OF_CLASS.value,
+                },
+                {
+                    "benchmark_id": "dup-neg-bench-1",
+                    "task_family": "unbounded_depth_parity",
+                    "expected_failure_mode": "degradação em horizonte longo",
+                    "measured_accuracy": 0.5,
+                    "max_claimed_accuracy": 0.55,
+                    "verdict": l2a.NegativeBenchmarkVerdict.BOUNDED_FAILURE.value,
+                },
+            ],
+        )
+        rep = l2a.audit_l2_manifest_dict(dup_neg_doc, source="dup-neg-id.json")
+        self.assertFalse(rep.passed)
+        self.assertTrue(
+            any(v.code == l2a.ERR_NEGATIVE_BENCHMARK_INVALID for v in rep.violations),
+            msg=rep.violations,
+        )
+
 
 class L2ManifestAuditCiConsumerContractTests(unittest.TestCase):
     """Teste consumidor que falha se o script de auditoria L2 ou a etapa de CI forem removidos."""
