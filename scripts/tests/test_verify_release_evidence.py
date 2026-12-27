@@ -1866,9 +1866,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
 
         # 2. hhi_bps ligeiramente adulterado em relação ao HHI exato (mesmo abaixo de max_hhi_bps).
         drifted_payload = copy.deepcopy(TestVerifyReleaseEvidence._make_pol_g1_payload())
-        drifted_payload["segments"][0]["hhi_bps"] = (
-            drifted_payload["segments"][0]["hhi_bps"] - 1
-        )
+        drifted_payload["segments"][0]["hhi_bps"] = drifted_payload["segments"][0]["hhi_bps"] - 1
         signed_drift, pubkey_drift = TestVerifyReleaseEvidence._sign_pol_g1_ed25519(drifted_payload)
         res_drift = ev.verify_evidence_bundle(
             signed_drift, trusted_pubkeys={"acme-kms-key-01": pubkey_drift}
@@ -2118,12 +2116,12 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                         "bargaining_power_index_bps": 1800,
                     },
                     "participant_shares_bps": {
-                        "market_share_bps": [1200, 2800, 3500, 2500],
-                        "compute_control_bps": [1500, 3000, 3500, 2000],
-                        "data_control_bps": [1100, 2900, 3200, 2800],
-                        "bargaining_power_index_bps": [1800, 2700, 3000, 2500],
+                        "market_share_bps": [1200, 2200, 2200, 2200, 2200],
+                        "compute_control_bps": [1500, 2100, 2100, 2100, 2200],
+                        "data_control_bps": [1100, 2200, 2200, 2200, 2300],
+                        "bargaining_power_index_bps": [1800, 2000, 2000, 2100, 2100],
                     },
-                    "hhi_bps": 2200,
+                    "hhi_bps": 2102,
                     "methodology_ref": "cade-isic-concentration-methodology-v1",
                 },
                 {
@@ -2136,12 +2134,12 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
                         "bargaining_power_index_bps": 1300,
                     },
                     "participant_shares_bps": {
-                        "market_share_bps": [900, 3100, 3200, 2800],
-                        "compute_control_bps": [1400, 2600, 3400, 2600],
-                        "data_control_bps": [1000, 3000, 3000, 3000],
-                        "bargaining_power_index_bps": [1300, 2700, 3000, 3000],
+                        "market_share_bps": [900, 2200, 2300, 2300, 2300],
+                        "compute_control_bps": [1400, 2100, 2100, 2200, 2200],
+                        "data_control_bps": [1000, 2200, 2200, 2300, 2300],
+                        "bargaining_power_index_bps": [1300, 2100, 2200, 2200, 2200],
                     },
-                    "hhi_bps": 2150,
+                    "hhi_bps": 2152,
                     "methodology_ref": "eu-dma-isic-concentration-methodology-v1",
                 },
             ],
