@@ -37,7 +37,6 @@ import math
 import re
 import sys
 import unicodedata
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -120,9 +119,10 @@ def load_preflight_version() -> str:
     manifest_path = Path(__file__).resolve().parent / "version.json"
     try:
         data = strict_json_loads(manifest_path.read_text(encoding="utf-8"))
-        version = str(data.get("version", "")).strip()
-        if version:
-            return version
+        if isinstance(data, dict):
+            version = str(data.get("version", "")).strip()
+            if version:
+                return version
     except (OSError, ValueError, TypeError):
         pass
     return DEFAULT_PREFLIGHT_VERSION
@@ -165,46 +165,43 @@ def _h_ascii(s: str) -> str:
     return hashlib.sha256(s.encode("ascii")).hexdigest()
 
 
-def _normalize_nfc_value(obj):
-    if obj is None or isinstance(obj, (bool, int)):
-        return obj
-    if isinstance(obj, float):
-        if not math.isfinite(obj):
-            raise ValueError(
-                f"FAIL_CLOSED: float não-finito proibido em canonical_bytes (AACA/F0.1): {obj!r}"
-            )
-        return obj
+def _normalize_nfc(obj):
+    """Normaliza recursivamente strings e chaves para Unicode NFC e rejeita floats não-finitos (AACA/F0.1)."""
     if isinstance(obj, str):
         try:
             obj.encode("utf-8", errors="strict")
         except UnicodeEncodeError as exc:
             raise ValueError(
-                "FAIL_CLOSED: string com UTF-8 inválido proibida em canonical_bytes (AACA/F0.1)"
+                "FAIL_CLOSED: string com UTF-8 inválido proibida em JSON canônico AACA/F0.1"
             ) from exc
         return unicodedata.normalize("NFC", obj)
-    if isinstance(obj, (list, tuple)):
-        return [_normalize_nfc_value(item) for item in obj]
-    if isinstance(obj, Mapping):
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(
+                f"FAIL_CLOSED: float não-finito proibido em JSON canônico AACA/F0.1: {obj!r}"
+            )
+        return obj
+    if isinstance(obj, dict):
         normalized = {}
-        for k, v in obj.items():
-            if not isinstance(k, str):
-                raise TypeError(f"Chave de objeto JSON deve ser str, obtido {type(k).__name__}")
-            try:
-                k.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as exc:
+        for key, value in obj.items():
+            norm_key = _normalize_nfc(key) if isinstance(key, str) else key
+            if norm_key in normalized:
                 raise ValueError(
-                    "FAIL_CLOSED: chave com UTF-8 inválido proibida em canonical_bytes (AACA/F0.1)"
-                ) from exc
-            nk = unicodedata.normalize("NFC", k)
-            if nk in normalized:
-                raise ValueError(f"FAIL_CLOSED: chave JSON duplicada após normalização NFC: {nk!r}")
-            normalized[nk] = _normalize_nfc_value(v)
+                    f"FAIL_CLOSED: colisão de chave pós-NFC proibida pela disciplina AACA/F0.1: {norm_key!r}"
+                )
+            normalized[norm_key] = _normalize_nfc(value)
         return normalized
+    if isinstance(obj, list):
+        return [_normalize_nfc(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_normalize_nfc(item) for item in obj)
     return obj
 
 
 def canonical_bytes(obj) -> bytes:
-    normalized = _normalize_nfc_value(obj)
+    normalized = _normalize_nfc(obj)
     if rfc8785 is not None:
         return rfc8785.dumps(normalized)
     return json.dumps(
@@ -568,7 +565,7 @@ else:
 
 
 # ────────────────────────────────────────────────────────────
-# Parse (estrito F0.1: rejeição de chaves duplicadas/NFC e não-finitos)
+# Parse (estrito AACA/F0.1: UTF-8, sem duplicatas nem NaN/Infinity)
 # ────────────────────────────────────────────────────────────
 
 
@@ -579,7 +576,7 @@ def parse_and_validate(data, result):
         result.add(Check("PARSE", "JSON válido", FAIL, str(e), "hard"))
         return None, None
     except ValueError as e:
-        result.add(Check("PARSE", "JSON estrito F0.1", FAIL, str(e), "hard"))
+        result.add(Check("PARSE", "JSON estrito AACA/F0.1", FAIL, str(e), "hard"))
         return None, None
 
     if not isinstance(raw, dict):

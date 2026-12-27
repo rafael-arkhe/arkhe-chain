@@ -71,36 +71,37 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def strict_json_loads(raw_data: str | bytes | bytearray) -> Any:
-    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1).
+def strict_json_loads(raw: str | bytes | bytearray) -> Any:
+    """Desserializa JSON em modo estrito fail-closed (AACA/F0.1, stdlib-only).
 
     Rejeita UTF-8 inválido, constantes não-finitas (`NaN`, `Infinity`, `-Infinity`)
     e chaves duplicadas em objetos JSON (incluindo colisões após normalização NFC).
     """
-    if isinstance(raw_data, (bytes, bytearray)):
+    if isinstance(raw, (bytes, bytearray)):
         try:
-            raw_text = bytes(raw_data).decode("utf-8", errors="strict")
+            text = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise ValueError(
                 "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
             ) from exc
-    elif isinstance(raw_data, str):
+    elif isinstance(raw, str):
         try:
-            raw_data.encode("utf-8", errors="strict")
+            raw.encode("utf-8", errors="strict")
         except UnicodeEncodeError as exc:
             raise ValueError(
                 "FAIL_CLOSED: entrada JSON com UTF-8 inválido proibida pela disciplina AACA/F0.1"
             ) from exc
-        raw_text = raw_data
+        text = raw
     else:
         raise ValueError(
-            "FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str ou bytes, "
-            f"obtido {type(raw_data).__name__}"
+            "FAIL_CLOSED: entrada JSON estrita AACA/F0.1 deve ser str/bytes, "
+            f"obtido {type(raw).__name__}"
         )
+
     return json.loads(
-        raw_text,
-        parse_constant=_reject_non_finite_json_constant,
+        text,
         object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_non_finite_json_constant,
     )
 
 
@@ -426,4 +427,10 @@ def guarded_post_json(
         resolve_dns=resolve_dns,
         session=session,
     )
-    return strict_json_loads(body)
+    try:
+        return strict_json_loads(body)
+    except ValueError as exc:
+        message = str(exc)
+        if not message.startswith("FAIL_CLOSED:"):
+            message = f"FAIL_CLOSED: resposta JSON inválida: {message}"
+        raise EgressBlockedError(message) from exc
