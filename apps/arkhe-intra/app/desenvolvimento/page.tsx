@@ -3,7 +3,13 @@ import { Suspense, useEffect, useState, type ChangeEvent } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, StopCircle } from 'lucide-react';
-import { api, formatUiError, readValidatedPemFile, signLocally, signHexLocally } from '@/lib/client';
+import {
+  api,
+  formatUiError,
+  readValidatedPemFile,
+  signLocally,
+  signHexLocally,
+} from '@/lib/client';
 import {
   developmentStateLabels as labels,
   type DevelopmentCatalog as Catalog,
@@ -15,10 +21,10 @@ import {
 import {
   PageTitle,
   Notice,
+  Empty,
   LoadingCards,
   QueryPanelState,
   Digest,
-  Empty,
   LiveStatus,
   SearchFilterField,
   TauBadge,
@@ -33,6 +39,7 @@ import {
 } from '@/lib/bench.mjs';
 import {
   formatPemLoadError,
+  resolveDevelopmentCatalogState,
   resolveDevelopmentViewState,
 } from '@/lib/development-view-state.mjs';
 
@@ -165,6 +172,14 @@ function DevelopmentWorkbench() {
         .toLocaleLowerCase('pt-BR')
         .includes(catalogFilter.toLocaleLowerCase('pt-BR')),
   );
+  const catalogState = resolveDevelopmentCatalogState({
+    isPending: catalog.isPending,
+    isError: catalog.isError,
+    error: catalog.error,
+    catalog: catalog.data,
+    filteredCount: filteredCatalog.length,
+  });
+  const hasValidModule = catalogState.canSelectModule && Boolean(module);
 
   const viewState = resolveDevelopmentViewState({ user, overview, detail, effectiveSelected });
   const activeRun = viewState.useDetailData ? (detail.data ?? null) : null;
@@ -210,7 +225,8 @@ function DevelopmentWorkbench() {
   function submitRun() {
     if (
       runFormBusy ||
-      !catalog.data ||
+      !catalogState.canSubmit ||
+      !hasValidModule ||
       !overview.data?.policy.sandboxConfigured ||
       objective.trim().length < 10
     ) {
@@ -279,24 +295,34 @@ function DevelopmentWorkbench() {
                 <label htmlFor="development-module">Módulo</label>
                 <select
                   id="development-module"
-                  disabled={runFormBusy || !catalog.data}
-                  value={moduleId}
+                  disabled={runFormBusy || !catalogState.canSelectModule}
+                  value={hasValidModule ? moduleId : ''}
                   onChange={event => setModule(event.target.value)}
                 >
-                  <optgroup label="Módulos cognitivos (referência)">
-                    {referenceModules.map(row => (
-                      <option key={row.id} value={row.id}>
-                        {row.id}
-                      </option>
-                    ))}
-                  </optgroup>
-                  <optgroup label="Baselines implementados">
-                    {baselineModules.map(row => (
-                      <option key={row.id} value={row.id}>
-                        {row.id}
-                      </option>
-                    ))}
-                  </optgroup>
+                  {!catalogState.canSelectModule ? (
+                    <option value="">
+                      {catalogState.isError
+                        ? 'Catálogo de módulos indisponível'
+                        : 'Carregando catálogo de módulos…'}
+                    </option>
+                  ) : (
+                    <>
+                      <optgroup label="Módulos cognitivos (referência)">
+                        {referenceModules.map(row => (
+                          <option key={row.id} value={row.id}>
+                            {row.id}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Baselines implementados">
+                        {baselineModules.map(row => (
+                          <option key={row.id} value={row.id}>
+                            {row.id}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </>
+                  )}
                 </select>
                 <label htmlFor="development-objective">Objetivo verificável</label>
                 <textarea
@@ -322,17 +348,22 @@ function DevelopmentWorkbench() {
                     {trimmedLength} / 2000
                   </span>
                 </div>
-                <p>
-                  <strong>Critério de evolução</strong>
-                  <br />
-                  {module?.criterion}
-                </p>
-                <code>{module?.test}</code>
+                {hasValidModule && module ? (
+                  <>
+                    <p>
+                      <strong>Critério de evolução</strong>
+                      <br />
+                      {module.criterion}
+                    </p>
+                    <code>{module.test}</code>
+                  </>
+                ) : null}
                 <button
                   className="button"
                   disabled={
                     runFormBusy ||
-                    !catalog.data ||
+                    !catalogState.canSubmit ||
+                    !hasValidModule ||
                     !overview.data?.policy.sandboxConfigured ||
                     trimmedLength < 10
                   }
@@ -729,7 +760,9 @@ function DevelopmentWorkbench() {
           <section className="panel development-panel">
             <div className="catalog-toolbar">
               <h2>
-                Mapa dos módulos · {filteredCatalog.length} de {modules.length}
+                {catalogState.showCount
+                  ? `Mapa dos módulos · ${filteredCatalog.length} de ${modules.length}`
+                  : 'Mapa dos módulos'}
               </h2>
               <div className="catalog-filters" role="group" aria-label="Filtrar por fronteira">
                 {(
@@ -744,6 +777,7 @@ function DevelopmentWorkbench() {
                     key={id}
                     type="button"
                     className="catalog-pill"
+                    disabled={!catalogState.showCount}
                     aria-pressed={boundaryFilter === id}
                     onClick={() => setBoundaryFilter(id)}
                   >
@@ -753,8 +787,8 @@ function DevelopmentWorkbench() {
               </div>
             </div>
             <QueryPanelState
-              isPending={catalog.isPending}
-              isError={Boolean(catalog.error)}
+              isPending={catalogState.isPending}
+              isError={catalogState.isError}
               error={catalog.error}
               errorMessage="Não foi possível carregar o catálogo estático de módulos."
               onRetry={() => void catalog.refetch()}
@@ -770,9 +804,22 @@ function DevelopmentWorkbench() {
                 searchIconSize={17}
                 clearIconSize={15}
               />
-              {filteredCatalog.length === 0 ? (
+              {catalogState.kind === 'empty_filtered' ? (
                 <Empty title="Nenhum módulo encontrado">
-                  <p>Ajuste o filtro de busca ou a fronteira selecionada.</p>
+                  <p>
+                    Ajuste a fronteira selecionada ou o termo de busca para visualizar os módulos
+                    disponíveis.
+                  </p>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => {
+                      setBoundaryFilter('all');
+                      setCatalogFilter('');
+                    }}
+                  >
+                    Limpar filtros
+                  </button>
                 </Empty>
               ) : (
                 <div className="development-catalog">
