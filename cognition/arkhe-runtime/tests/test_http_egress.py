@@ -113,7 +113,7 @@ def _start_test_server() -> tuple[HTTPServer, str, list[dict[str, Any]], list[st
                 return
 
             if self.path == "/nfc-collision":
-                body = '{"caf\\u00e9":1,"cafe\\u0301":2}'.encode("utf-8")
+                body = b'{"caf\\u00e9":1,"cafe\\u0301":2}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -146,7 +146,7 @@ def _start_test_server() -> tuple[HTTPServer, str, list[dict[str, Any]], list[st
             routes: dict[str, bytes] = {
                 "/ok": b'{"status":"admitted","ok":true}',
                 "/dup-keys": b'{"a":1,"a":2}',
-                "/nfc-collision": '{"caf\\u00e9":1,"cafe\\u0301":2}'.encode("utf-8"),
+                "/nfc-collision": b'{"caf\\u00e9":1,"cafe\\u0301":2}',
                 "/nan": b'{"metric": NaN}',
                 "/inf": b'{"metric": Infinity}',
                 "/neg-inf": b'{"metric": -Infinity}',
@@ -285,4 +285,3 @@ def test_post_bounded_json_object_rejects_nan_request_and_duplicate_key_response
     finally:
         server.shutdown()
         server.server_close()
-

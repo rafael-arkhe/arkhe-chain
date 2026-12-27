@@ -3150,4 +3150,3 @@ def test_json_rpc_rejects_duplicate_keys_and_nan_response_fail_closed() -> None:
     finally:
         server.shutdown()
         server.server_close()
-
