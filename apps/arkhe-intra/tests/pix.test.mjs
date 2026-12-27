@@ -340,6 +340,21 @@ test('test_pix_verifier_renders_error_notice_on_negative_verdict_and_normalizes_
     /import\s*\{[^}]*\bclassifyPixOutcome\b[^}]*\bnormalizeHexPublicKey\b[^}]*\}\s*from\s*['"]\.\.\/lib\/client['"]/,
     'PixVerifier deve importar classifyPixOutcome e normalizeHexPublicKey de ../lib/client',
   );
+  assert.match(
+    verifierSource,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]\.\.\/lib\/client['"]/,
+    'PixVerifier deve importar formatUiError de ../lib/client',
+  );
+  assert.match(
+    verifierSource,
+    /setError\(\s*formatUiError\(\s*cause\s*,\s*'Não verificável\.'\s*\)\s*\)/,
+    'PixVerifier deve normalizar erros no bloco catch via formatUiError(cause, "Não verificável.")',
+  );
+  assert.equal(
+    verifierSource.includes("cause instanceof Error ? cause.message : 'Não verificável.'"),
+    false,
+    'PixVerifier não deve manter formatação manual cause instanceof Error ? cause.message',
+  );
   assert.doesNotMatch(
     verifierSource,
     /isNegativeOutcome|!result\?\.decision/,

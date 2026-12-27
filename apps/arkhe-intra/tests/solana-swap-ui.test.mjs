@@ -43,7 +43,7 @@ test('UI /verificar/solana-swap: arquivos de rota, componente WASM, proxy seguro
   assert.ok(wasmGlue.includes('reconcile_solana_swap_confirmation'));
 });
 
-test('UI pt-BR: rótulos do verificador de swap e LiveStatus do shell não expõem termos em inglês', () => {
+test('UI pt-BR: rótulos do verificador de swap e LiveStatus do shell não expõem termos em inglês', async () => {
   const comp = readFileSync(resolve(ROOT, 'components/solana-swap-verifier.tsx'), 'utf8');
   assert.ok(comp.includes('Navegador · arkhe-verify-wasm (compile_solana_swap_message_v0)'));
   assert.ok(comp.includes('Navegador · arkhe-verify-wasm (evaluate_solana_swap_message_v0)'));
@@ -53,14 +53,48 @@ test('UI pt-BR: rótulos do verificador de swap e LiveStatus do shell não expõ
   assert.equal(comp.includes('Browser · arkhe-verify-wasm'), false);
   assert.equal(comp.includes('Health &amp; Contadores'), false);
   assert.equal(comp.includes('Receipt ID'), false);
+  assert.match(
+    comp,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"](?:@\/|\.\.\/)lib\/client['"]/,
+    'SolanaSwapVerifier deve importar formatUiError de lib/client',
+  );
+  assert.equal(
+    comp.includes('cause instanceof Error ? cause.message : String(cause)'),
+    false,
+    'SolanaSwapVerifier não deve expor cause.message cru nem String(cause)',
+  );
+  assert.ok(
+    (comp.match(/\bformatUiError\(\s*cause\s*,/g) || []).length >= 4,
+    'SolanaSwapVerifier deve normalizar os 4 blocos catch (cause) com formatUiError',
+  );
 
   const shell = readFileSync(resolve(ROOT, 'components/shell.tsx'), 'utf8');
-  assert.ok(shell.includes("dashboard.data.auditIntegrity ? 'Aprovado' : 'Reprovado'"));
-  assert.ok(shell.includes("dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE'"));
+  assert.ok(shell.includes('resolveShellStatusBannerState('));
+  assert.ok(shell.includes('<LiveStatus message={bannerState.liveMessage}>'));
+  assert.ok(shell.includes('<Badge verdict={bannerState.verdict} />'));
   assert.ok(shell.includes('ESPAÇO DE TRABALHO FIDUCIÁRIO'));
   assert.ok(shell.includes('Espaço de trabalho digital · Evidência antes da autoridade'));
   assert.equal(shell.includes('WORKPLACE FIDUCIÁRIO'), false);
   assert.equal(shell.includes('Digital workplace'), false);
+
+  const { resolveShellStatusBannerState } = await import('../lib/client.ts');
+  const passBanner = resolveShellStatusBannerState({
+    data: { auditIntegrity: true, counts: { events: 7 } },
+    isError: false,
+  });
+  assert.equal(passBanner.verdict, 'PASS');
+  assert.ok(passBanner.liveMessage.includes('Aprovado'));
+
+  const failBanner = resolveShellStatusBannerState({
+    data: { auditIntegrity: false, counts: { events: 7 } },
+    isError: false,
+  });
+  assert.equal(failBanner.verdict, 'FAIL');
+  assert.ok(failBanner.liveMessage.includes('Reprovado'));
+
+  const loadingBanner = resolveShellStatusBannerState({ data: null, isError: false });
+  assert.equal(loadingBanner.verdict, 'INCONCLUSIVE');
+  assert.ok(loadingBanner.liveMessage.includes('Consultando…'));
 });
 
 test('proxy POST /api/solana-swap exige Origin permitido e sessão arkhe_session válida', async () => {
