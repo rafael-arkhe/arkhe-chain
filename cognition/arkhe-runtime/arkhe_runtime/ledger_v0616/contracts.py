@@ -401,6 +401,19 @@ class NCA001SignedGateReport:
         if not isinstance(self.promotion_status, EpistemicPromotionStatus):
             raise IntegrityError(f"INVALID_PROMOTION_STATUS ({self.promotion_status!r})")
 
+        if self.platform_matrix and self.gates["G3"] is NCA001GateStatus.PASS:
+            if (
+                self.platform_matrix.get("posix") != "EXECUTED_PASS"
+                or self.platform_matrix.get("windows") != "EXECUTED_PASS"
+                or self.platform_matrix.get("nfs_negative") != "PASS"
+            ):
+                raise IntegrityError(
+                    "G3_CANNOT_PASS_WITHOUT_BOTH_PLATFORMS_AND_NFS_NEGATIVE "
+                    f"(posix={self.platform_matrix.get('posix')!r}, "
+                    f"windows={self.platform_matrix.get('windows')!r}, "
+                    f"nfs_negative={self.platform_matrix.get('nfs_negative')!r})"
+                )
+
         if self.promotion_status in RESTRICTED_PROMOTION_STATUSES and not self.can_promote():
             failing_gates = [
                 g for g in sorted(NCA001_GATE_IDS) if self.gates[g] is not NCA001GateStatus.PASS
@@ -738,6 +751,25 @@ class LedgerV0616Protocol(Protocol):
 
 
 @runtime_checkable
+class FilesystemTypeDetectorProtocol(Protocol):
+    """Contrato de detector injetável do tipo de filesystem POSIX (sem monkeypatch)."""
+
+    def __call__(self, path: str) -> str | None: ...
+
+
+@runtime_checkable
+class PlatformLockMatrixEvaluatorProtocol(Protocol):
+    """Contrato fail-closed da matriz de travas POSIX/Windows (Gate G3).
+
+    Não aceita parâmetros de atestação não assinada (`windows_attestation` ou
+    `posix_attestation`) até a introdução de atestação criptográfica assinada,
+    mantendo `G3=PARTIAL` sempre que executado em SO único.
+    """
+
+    def __call__(self, work_dir: str) -> tuple[NCA001GateStatus, dict[str, str], str]: ...
+
+
+@runtime_checkable
 class NCA001AdapterProtocol(Protocol):
     """Contrato mínimo do adaptador NCA-001 sobre LedgerV0616 real (sem mocks)."""
 
@@ -940,6 +972,7 @@ __all__ = [
     "FaultInjectedError",
     "FaultInjectionOutcome",
     "FaultRecoveryStatus",
+    "FilesystemTypeDetectorProtocol",
     "H173_H184_CHECK_IDS",
     "IntegrityError",
     "LedgerV0616Protocol",
@@ -957,6 +990,7 @@ __all__ = [
     "NCA_001_CONTROLLED_PROFILE",
     "OPERATION_ROLES",
     "POLICY_VERSION",
+    "PlatformLockMatrixEvaluatorProtocol",
     "PrincipalSignerProtocol",
     "QUARANTINE_ALLOWED_SOURCE_STATUSES",
     "QUARANTINE_BLOCKED_SOURCE_STATUSES",
