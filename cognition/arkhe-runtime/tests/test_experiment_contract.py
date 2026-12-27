@@ -3077,4 +3077,3 @@ def test_f1_fertility_and_shard_ingestion_rejects_permissive_json_f0_1(tmp_path:
         assert exc_shard.value.reason == expected_reason, (
             f"load_f1_shard_texts falhou em mapear {case_name}: {exc_shard.value.reason}"
         )
-
