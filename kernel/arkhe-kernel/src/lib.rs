@@ -440,6 +440,7 @@ impl<'a> PhotonicSingleUseReservation<'a> {
         handles: &'a Mutex<HashSet<String>>,
         nonces: &'a Mutex<HashSet<String>>,
         nonce: &str,
+        max_nonces: usize,
     ) -> Result<Self, PhotonicFinalityError> {
         let mut locked_nonces = nonces.lock().map_err(|_| {
             PhotonicFinalityError::new(
@@ -447,12 +448,23 @@ impl<'a> PhotonicSingleUseReservation<'a> {
                 "lock de nonces fotônicos envenenado (fail-closed)",
             )
         })?;
-        if !locked_nonces.insert(nonce.to_string()) {
+        if locked_nonces.contains(nonce) {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedReplay,
                 format!("replay detectado para nonce fotônico '{nonce}' (SINGLE_USE)"),
             ));
         }
+        if locked_nonces.len() >= max_nonces {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!(
+                    "FAIL_CLOSED: capacidade máxima de nonces fotônicos anti-replay atingida ({}/{})",
+                    locked_nonces.len(),
+                    max_nonces
+                ),
+            ));
+        }
+        locked_nonces.insert(nonce.to_string());
         Ok(Self {
             handles,
             nonces,
@@ -462,19 +474,34 @@ impl<'a> PhotonicSingleUseReservation<'a> {
         })
     }
 
-    fn reserve_handle(&mut self, handle_id: &str) -> Result<(), PhotonicFinalityError> {
+    fn reserve_handle(
+        &mut self,
+        handle_id: &str,
+        max_handles: usize,
+    ) -> Result<(), PhotonicFinalityError> {
         let mut locked_handles = self.handles.lock().map_err(|_| {
             PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedInvalidReceipt,
                 "lock de handles fotônicos envenenado (fail-closed)",
             )
         })?;
-        if !locked_handles.insert(handle_id.to_string()) {
+        if locked_handles.contains(handle_id) {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedReplay,
                 format!("replay detectado para ExecutionHandle '{handle_id}' (SINGLE_USE)"),
             ));
         }
+        if locked_handles.len() >= max_handles {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!(
+                    "FAIL_CLOSED: capacidade máxima de ExecutionHandles fotônicos anti-replay atingida ({}/{})",
+                    locked_handles.len(),
+                    max_handles
+                ),
+            ));
+        }
+        locked_handles.insert(handle_id.to_string());
         self.reserved_handle = Some(handle_id.to_string());
         Ok(())
     }
@@ -808,6 +835,70 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .unwrap_or_default()
     }
 
+    fn ensure_photonic_evidence_capacity(&self) -> Result<(), PhotonicFinalityError> {
+        let records = self.photonic_evidence_records.lock().map_err(|_| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "lock do histórico de evidência V1/H5 fotônico envenenado (fail-closed)",
+            )
+        })?;
+        if records.len() >= self.photonic_capacity_limits.max_evidence_records {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!(
+                    "FAIL_CLOSED: capacidade máxima do histórico de evidência V1/H5 fotônico atingida ({}/{})",
+                    records.len(),
+                    self.photonic_capacity_limits.max_evidence_records
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_ring6_photonic_escalation_capacity(&self) -> Result<(), PhotonicFinalityError> {
+        let ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "lock do registrador Ring 6 envenenado (fail-closed)",
+            )
+        })?;
+        if ring6.len() >= self.photonic_capacity_limits.max_ring6_escalations {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!(
+                    "FAIL_CLOSED: capacidade máxima da fila de escalonamentos Ring 6 fotônicos atingida ({}/{})",
+                    ring6.len(),
+                    self.photonic_capacity_limits.max_ring6_escalations
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn push_ring6_photonic_escalation(
+        &self,
+        escalation: PhotonicRing6Escalation,
+    ) -> Result<(), PhotonicFinalityError> {
+        let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "lock do registrador Ring 6 envenenado (fail-closed)",
+            )
+        })?;
+        if ring6.len() >= self.photonic_capacity_limits.max_ring6_escalations {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!(
+                    "FAIL_CLOSED: capacidade máxima da fila de escalonamentos Ring 6 fotônicos atingida ({}/{})",
+                    ring6.len(),
+                    self.photonic_capacity_limits.max_ring6_escalations
+                ),
+            ));
+        }
+        ring6.push(escalation);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn append_photonic_v1_h5_evidence(
         &self,
@@ -884,6 +975,23 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             causal_parents,
         };
 
+        let mut records = self.photonic_evidence_records.lock().map_err(|_| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "lock do histórico de evidência V1/H5 fotônico envenenado (fail-closed)",
+            )
+        })?;
+        if records.len() >= self.photonic_capacity_limits.max_evidence_records {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!(
+                    "FAIL_CLOSED: capacidade máxima do histórico de evidência V1/H5 fotônico atingida ({}/{})",
+                    records.len(),
+                    self.photonic_capacity_limits.max_evidence_records
+                ),
+            ));
+        }
+
         let (mmr_leaf_index, mmr_root) = {
             let mut frontier = self.photonic_mmr_frontier.lock().map_err(|_| {
                 PhotonicFinalityError::new(
@@ -929,12 +1037,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             public_key_hex: hex::encode(signer.verifying_key().as_bytes()),
         };
 
-        let mut records = self.photonic_evidence_records.lock().map_err(|_| {
-            PhotonicFinalityError::new(
-                PhotonicRejectionCode::RejectedInvalidReceipt,
-                "lock do histórico de evidência V1/H5 fotônico envenenado (fail-closed)",
-            )
-        })?;
         records.push(record.clone());
         Ok(record)
     }
@@ -973,6 +1075,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
         // Passo 2 (fail-closed): tripwire PHOT-I12 (pre-FEC BER trending >1 década/dia -> L2/L3).
         if let Some(tier) = gnmi_sample.evaluate_prefec_ber_tripwire() {
+            self.ensure_ring6_photonic_escalation_capacity()?;
             let escalation_act = act.ring6_link_degradation_escalation(
                 tier,
                 gnmi_sample.pre_fec_ber_e12,
@@ -988,19 +1091,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 None,
                 Some(tier),
             )?;
-            {
-                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
-                    PhotonicFinalityError::new(
-                        PhotonicRejectionCode::RejectedInvalidReceipt,
-                        "lock do registrador Ring 6 envenenado (fail-closed)",
-                    )
-                })?;
-                ring6.push(PhotonicRing6Escalation {
-                    act: escalation_act.clone(),
-                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
-                    mmr_leaf_index: evidence.mmr_leaf_index,
-                });
-            }
+            self.push_ring6_photonic_escalation(PhotonicRing6Escalation {
+                act: escalation_act.clone(),
+                evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                mmr_leaf_index: evidence.mmr_leaf_index,
+            })?;
             return Err(PhotonicFinalityError::with_link_degradation_escalation(
                 format!(
                     "PHOT-I12 disparado: pre-FEC BER trending >1 década/dia (baseline={} atual={} janela={}s); escalado para {} em {}",
@@ -1014,6 +1109,10 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 escalation_act,
             ));
         }
+
+        // Passo 2-bis (fail-closed): garantir capacidade no histórico de evidência V1/H5 antes de
+        // autorizar e efetuar qualquer atuação no sink.
+        self.ensure_photonic_evidence_capacity()?;
 
         // Passo 3: reutilizar integralmente ActionGate + SafetyPlane + Ring 6 + PhotonicFinalitySink.
         let telemetry = gnmi_sample.to_optical_telemetry();
@@ -1262,10 +1361,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 format!("estado de revogação não ativo: {:?}", act.revocation_state),
             ));
         }
-        if policy_rules
-            .revoked_device_ids
-            .iter()
-            .any(|dev| dev == &act.package_id || dev == &act.chiplet_id)
+        if policy_view.is_device_revoked(&act.package_id)
+            || policy_view.is_device_revoked(&act.chiplet_id)
         {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedStalePolicy,
@@ -1310,10 +1407,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         // 4. Validação de escopo de egresso (rota, tenant, data_class e perfil IETF).
         if !envelope.allowed_routes.contains(&act.route)
             || !envelope.allowed_tenants.contains(&act.tenant)
-            || !policy_rules
-                .allowed_tenants
-                .iter()
-                .any(|t| t == &act.tenant)
+            || !policy_view.is_tenant_allowed(&act.tenant)
         {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedEgressOutOfScope,
@@ -1327,10 +1421,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .allowed_data_classes
             .iter()
             .any(|d| d == &act.data_class)
-            || !policy_rules
-                .allowed_data_classes
-                .iter()
-                .any(|d| d == &act.data_class)
+            || !policy_view.is_data_class_allowed(&act.data_class)
         {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedDataClassNotAllowed,
@@ -1472,6 +1563,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ));
         }
         if telemetry.tfln_bias_drift_mv.unsigned_abs() > envelope.max_tfln_bias_drift_mv {
+            self.ensure_ring6_photonic_escalation_capacity()?;
             let escalation_act =
                 act.ring6_bias_drift_escalation(telemetry.tfln_bias_drift_mv, envelope.now_ns);
             let sample = gnmi_sample.cloned().unwrap_or_else(|| GnmiTelemetrySample {
@@ -1495,19 +1587,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 None,
                 None,
             )?;
-            {
-                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
-                    PhotonicFinalityError::new(
-                        PhotonicRejectionCode::RejectedInvalidReceipt,
-                        "lock do registrador Ring 6 envenenado (fail-closed)",
-                    )
-                })?;
-                ring6.push(PhotonicRing6Escalation {
-                    act: escalation_act.clone(),
-                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
-                    mmr_leaf_index: evidence.mmr_leaf_index,
-                });
-            }
+            self.push_ring6_photonic_escalation(PhotonicRing6Escalation {
+                act: escalation_act.clone(),
+                evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                mmr_leaf_index: evidence.mmr_leaf_index,
+            })?;
             return Err(PhotonicFinalityError::with_ring6_escalation(
                 PhotonicRejectionCode::RejectedBiasDrift,
                 format!(
@@ -1527,6 +1611,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             &self.consumed_photonic_handles,
             &self.consumed_photonic_nonces,
             &act.nonce,
+            self.photonic_capacity_limits.max_consumed_nonces,
         )?;
 
         // 8. Acoplamento obrigatório ao SafetyPlane existente (status nominal + pre_dispatch).
@@ -1580,7 +1665,10 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         handle.verify_binding(act, envelope, route_commitment)?;
 
         // Reserva atômica do ExecutionHandle antes de acionar `sink.commit_execution`.
-        reservation.reserve_handle(&handle.handle_id)?;
+        reservation.reserve_handle(
+            &handle.handle_id,
+            self.photonic_capacity_limits.max_consumed_handles,
+        )?;
         // A partir deste ponto a atuação será iniciada: nenhum rollback é permitido.
         reservation.disarm_before_actuation();
 

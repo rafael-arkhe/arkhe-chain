@@ -247,11 +247,19 @@ impl LockFreePhotonicSnapshotBuffer {
     }
 
     /// Publica uma nova amostra imutável no próximo slot inativo e promove-a atomicamente.
+    ///
+    /// Caso `write_guard` esteja envenenado (`PoisonError`), falha fechado via
+    /// [`Self::record_source_error`] sem publicar a amostra nem reativar `healthy`.
     pub fn publish(&self, sample: PhotonicCollectorSample) {
         let encoded = encode_sample_words(&sample);
         let mut cursor = match self.write_guard.lock() {
             Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+            Err(_) => {
+                self.record_source_error(
+                    "write_guard do buffer fotônico lock-free envenenado (fail-closed)",
+                );
+                return;
+            }
         };
         let slot_idx = *cursor % SNAPSHOT_BUFFER_SLOTS;
         *cursor = cursor.wrapping_add(1);
@@ -636,5 +644,82 @@ impl Drop for PhotonicTelemetryCollector {
         if let Some(handle) = self.worker.take() {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_fixture(sequence: u64) -> PhotonicCollectorSample {
+        PhotonicCollectorSample {
+            sequence,
+            cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+            sampled_at_ns: 10_000_000_000 + sequence,
+            pre_fec_ber_e12: 20,
+            baseline_ber_e12: 20,
+            observation_window_secs: 60,
+            tfln_bias_drift_mv: 2,
+            measured_power_mw: 250,
+            measured_temp_c: 65,
+            hardware_fingerprint: Digest32::blake3(b"test:collector:hw", b"pkg-01"),
+            observed_egress_digest: Digest32::blake3(b"test:collector:egress", b"route-01"),
+        }
+    }
+
+    #[test]
+    fn publish_fails_closed_on_poisoned_write_guard() {
+        let buffer = Arc::new(LockFreePhotonicSnapshotBuffer::new());
+        let first = sample_fixture(1);
+        buffer.publish(first);
+        assert!(buffer.is_healthy());
+        assert_eq!(
+            buffer
+                .telemetry()
+                .published_snapshots
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(buffer.read_latest().expect("leitura nominal"), Some(first));
+
+        // Envenena explicitamente `write_guard` por meio de panic sob o lock.
+        let poison_target = Arc::clone(&buffer);
+        let join = std::thread::spawn(move || {
+            let _guard = poison_target
+                .write_guard
+                .lock()
+                .expect("lock inicial de write_guard");
+            panic!("envenenamento controlado de write_guard para teste fail-closed");
+        });
+        assert!(join.join().is_err());
+
+        // Nova publicação deve falhar fechado via `record_source_error`, sem publicar nem restaurar saúde.
+        buffer.publish(sample_fixture(2));
+
+        assert!(
+            !buffer.is_healthy(),
+            "buffer deve permanecer não saudável (fail-closed) quando write_guard está envenenado"
+        );
+        assert_eq!(
+            buffer
+                .telemetry()
+                .published_snapshots
+                .load(Ordering::Relaxed),
+            1,
+            "amostra pós-envenenamento não pode ser publicada"
+        );
+        assert!(
+            buffer.telemetry().source_errors.load(Ordering::Relaxed) >= 1,
+            "record_source_error deve contabilizar a falha de write_guard envenenado"
+        );
+        let err = buffer
+            .read_latest()
+            .expect_err("leitura após write_guard envenenado deve falhar fechado");
+        assert_eq!(err.code, PhotonicRejectionCode::RejectedTelemetryMissing);
+        assert!(
+            err.detail.contains("envenenado"),
+            "detalhe de erro deve preservar causa do envenenamento: {}",
+            err.detail
+        );
     }
 }

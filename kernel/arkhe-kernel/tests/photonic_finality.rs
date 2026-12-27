@@ -4377,3 +4377,221 @@ async fn test_differential_parity_between_containment_gate_and_photonic_h5_verif
         );
     }
 }
+
+#[tokio::test]
+async fn rejects_fail_closed_when_photonic_replay_capacity_is_saturated() {
+    let envelope = fixture_envelope();
+
+    // 1. Saturação do conjunto anti-replay de nonces (`consumed_photonic_nonces`).
+    let sink_nonces = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let (gate_nonces, _provider_nonces) = build_governed_gate(Arc::clone(&sink_nonces), &envelope);
+    let gate_nonces =
+        gate_nonces.with_photonic_capacity_limits(arkhe_kernel::PhotonicCapacityLimits {
+            max_consumed_handles: 8,
+            max_consumed_nonces: 2,
+            max_evidence_records: 8,
+            max_ring6_escalations: 8,
+        });
+
+    // Verifica consultas indexadas O(log N) em `PhotonicPolicyBundleView`.
+    let policy_view = gate_nonces
+        .photonic_policy_bundle()
+        .expect("policy bundle fotônico acoplado");
+    assert!(policy_view.is_tenant_allowed("tenant-alpha"));
+    assert!(!policy_view.is_tenant_allowed("tenant-unknown"));
+    assert!(policy_view.is_data_class_allowed("confidential"));
+    assert!(!policy_view.is_data_class_allowed("public-untrusted"));
+    assert!(policy_view.is_device_revoked("pkg-revoked-01"));
+    assert!(!policy_view.is_device_revoked("pkg-cpo-01"));
+
+    for idx in 1..=2 {
+        let mut act = fixture_act();
+        act.act_id = format!("act-cap-nonce-{idx}");
+        act.nonce = format!("nonce-cap-{idx}");
+        gate_nonces
+            .authorize_photonic_act_with_evidence(&act, &envelope)
+            .await
+            .expect("execuções dentro da capacidade anti-replay devem suceder");
+    }
+    assert_eq!(sink_nonces.issued_count(), 2);
+    assert_eq!(sink_nonces.commit_count(), 2);
+
+    // Replay de nonce já consumido continua retornando `RejectedReplay` mesmo no limite.
+    let mut replay_act = fixture_act();
+    replay_act.act_id = "act-cap-nonce-replay".into();
+    replay_act.nonce = "nonce-cap-1".into();
+    let replay_err = gate_nonces
+        .authorize_photonic_act_with_evidence(&replay_act, &envelope)
+        .await
+        .expect_err("replay de nonce já consumido deve continuar rejeitado com RejectedReplay");
+    assert_eq!(replay_err.code, PhotonicRejectionCode::RejectedReplay);
+
+    // 3º nonce inédito excede a capacidade e falha fechado sem acionar o sink.
+    let mut overflow_nonce_act = fixture_act();
+    overflow_nonce_act.act_id = "act-cap-nonce-3".into();
+    overflow_nonce_act.nonce = "nonce-cap-3".into();
+    let nonce_cap_err = gate_nonces
+        .authorize_photonic_act_with_evidence(&overflow_nonce_act, &envelope)
+        .await
+        .expect_err("saturação de consumed_photonic_nonces deve falhar fechado");
+    assert_eq!(
+        nonce_cap_err.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+    assert_eq!(
+        sink_nonces.issued_count(),
+        2,
+        "sink não pode emitir handle quando consumed_photonic_nonces está saturado"
+    );
+    assert_eq!(sink_nonces.commit_count(), 2);
+
+    // 2. Saturação do conjunto anti-replay de handles (`consumed_photonic_handles`).
+    let sink_handles = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let (gate_handles, _provider_handles) =
+        build_governed_gate(Arc::clone(&sink_handles), &envelope);
+    let gate_handles =
+        gate_handles.with_photonic_capacity_limits(arkhe_kernel::PhotonicCapacityLimits {
+            max_consumed_handles: 1,
+            max_consumed_nonces: 4,
+            max_evidence_records: 8,
+            max_ring6_escalations: 8,
+        });
+
+    let mut h1 = fixture_act();
+    h1.act_id = "act-cap-handle-1".into();
+    h1.nonce = "nonce-handle-cap-1".into();
+    gate_handles
+        .authorize_photonic_act_with_evidence(&h1, &envelope)
+        .await
+        .expect("primeira execução dentro do limite de handles deve suceder");
+    assert_eq!(sink_handles.commit_count(), 1);
+
+    let mut h2 = fixture_act();
+    h2.act_id = "act-cap-handle-2".into();
+    h2.nonce = "nonce-handle-cap-2".into();
+    let handle_cap_err = gate_handles
+        .authorize_photonic_act_with_evidence(&h2, &envelope)
+        .await
+        .expect_err("saturação de consumed_photonic_handles deve falhar fechado antes do commit");
+    assert_eq!(
+        handle_cap_err.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+    assert_eq!(
+        sink_handles.commit_count(),
+        1,
+        "commit_execution não pode ocorrer quando consumed_photonic_handles está saturado"
+    );
+
+    // 3. Saturação do histórico de evidência V1/H5 (`photonic_evidence_records`).
+    let sink_evidence = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let (gate_evidence, _provider_evidence) =
+        build_governed_gate(Arc::clone(&sink_evidence), &envelope);
+    let gate_evidence =
+        gate_evidence.with_photonic_capacity_limits(arkhe_kernel::PhotonicCapacityLimits {
+            max_consumed_handles: 8,
+            max_consumed_nonces: 8,
+            max_evidence_records: 1,
+            max_ring6_escalations: 8,
+        });
+
+    let mut ev1 = fixture_act();
+    ev1.act_id = "act-cap-evidence-1".into();
+    ev1.nonce = "nonce-evidence-cap-1".into();
+    gate_evidence
+        .authorize_photonic_act_with_evidence(&ev1, &envelope)
+        .await
+        .expect("primeira evidência dentro da capacidade deve suceder");
+    assert_eq!(gate_evidence.photonic_evidence_records().len(), 1);
+    assert_eq!(sink_evidence.commit_count(), 1);
+
+    let mut ev2 = fixture_act();
+    ev2.act_id = "act-cap-evidence-2".into();
+    ev2.nonce = "nonce-evidence-cap-2".into();
+    let evidence_cap_err = gate_evidence
+        .authorize_photonic_act_with_evidence(&ev2, &envelope)
+        .await
+        .expect_err("saturação de photonic_evidence_records deve falhar fechado antes da atuação");
+    assert_eq!(
+        evidence_cap_err.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+    assert_eq!(gate_evidence.photonic_evidence_records().len(), 1);
+    assert_eq!(
+        sink_evidence.commit_count(),
+        1,
+        "sink não pode efetuar commit quando photonic_evidence_records está saturado"
+    );
+
+    // 4. Saturação da fila de escalonamentos Ring 6 (`ring6_photonic_escalations`).
+    let sink_ring6 = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let (gate_ring6, provider_ring6) = build_governed_gate(Arc::clone(&sink_ring6), &envelope);
+    let gate_ring6 =
+        gate_ring6.with_photonic_capacity_limits(arkhe_kernel::PhotonicCapacityLimits {
+            max_consumed_handles: 8,
+            max_consumed_nonces: 8,
+            max_evidence_records: 8,
+            max_ring6_escalations: 1,
+        });
+    provider_ring6.set_gnmi_sample(GnmiTelemetrySample {
+        stream_id: "gnmi-cap-ring6".into(),
+        cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+        sampled_at_ns: envelope.now_ns - 10_000_000,
+        pre_fec_ber_e12: 20,
+        baseline_ber_e12: 20,
+        observation_window_secs: 60,
+        tfln_bias_drift_mv: (envelope.max_tfln_bias_drift_mv as i32) + 10,
+        measured_power_mw: 240,
+        measured_temp_c: 68,
+        hardware_fingerprint: envelope.expected_fingerprint,
+    });
+
+    let mut r1 = fixture_act();
+    r1.act_id = "act-cap-ring6-1".into();
+    r1.nonce = "nonce-ring6-cap-1".into();
+    let first_drift_err = gate_ring6
+        .authorize_photonic_act_with_evidence(&r1, &envelope)
+        .await
+        .expect_err("primeiro desvio TFLN deve escalar para Ring 6");
+    assert_eq!(
+        first_drift_err.code,
+        PhotonicRejectionCode::RejectedBiasDrift
+    );
+    assert_eq!(gate_ring6.ring6_photonic_escalations().len(), 1);
+    assert_eq!(gate_ring6.photonic_evidence_records().len(), 1);
+
+    let mut r2 = fixture_act();
+    r2.act_id = "act-cap-ring6-2".into();
+    r2.nonce = "nonce-ring6-cap-2".into();
+    let ring6_cap_err = gate_ring6
+        .authorize_photonic_act_with_evidence(&r2, &envelope)
+        .await
+        .expect_err("saturação de ring6_photonic_escalations deve falhar fechado");
+    assert_eq!(
+        ring6_cap_err.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+    assert_eq!(gate_ring6.ring6_photonic_escalations().len(), 1);
+    assert_eq!(
+        gate_ring6.photonic_evidence_records().len(),
+        1,
+        "evidência órfã não deve ser anexada quando ring6_photonic_escalations está saturado"
+    );
+    assert_eq!(sink_ring6.commit_count(), 0);
+}
