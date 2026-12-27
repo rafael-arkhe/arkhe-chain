@@ -682,3 +682,74 @@ def test_load_a3_lean_convexity_proof_rejects_admit_and_nested_comment_bypass(
     target_lean.write_text(valid_nested, encoding="utf-8")
     proof = load_a3_lean_convexity_proof(repo_root=tmp_path)
     assert proof.verified_no_sorry is True
+
+
+def test_boundary_modules_forbid_bare_json_loads_and_dumps_f01() -> None:
+    """Regressão AST F0.1: proíbe json.loads/load nu e json.dumps/dump sem allow_nan=False nas fronteiras."""
+    import ast
+
+    runtime_pkg = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    boundary_modules = (
+        runtime_pkg / "http_egress.py",
+        runtime_pkg / "bridge_worker.py",
+    )
+
+    violations: list[str] = []
+    for module_path in boundary_modules:
+        assert module_path.is_file(), f"Módulo de fronteira F0.1 ausente: {module_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        json_aliases: set[str] = set()
+        loads_aliases: set[str] = set()
+        dumps_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    if alias.name in {"loads", "load"}:
+                        loads_aliases.add(bound)
+                    elif alias.name in {"dumps", "dump"}:
+                        dumps_aliases.add(bound)
+
+        rel_path = module_path.relative_to(runtime_pkg.parent)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            is_loads = (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in json_aliases
+                and func.attr in {"loads", "load"}
+            ) or (isinstance(func, ast.Name) and func.id in loads_aliases)
+            if is_loads:
+                violations.append(
+                    f"{rel_path}:{node.lineno}: json.loads/load nu proibido; use strict_json_loads (F0.1)"
+                )
+                continue
+
+            is_dumps = (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in json_aliases
+                and func.attr in {"dumps", "dump"}
+            ) or (isinstance(func, ast.Name) and func.id in dumps_aliases)
+            if is_dumps:
+                allow_nan_false = any(
+                    kw.arg == "allow_nan"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value is False
+                    for kw in node.keywords
+                )
+                if not allow_nan_false:
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: json.dumps/dump sem allow_nan=False; use jcs_canonical_bytes ou allow_nan=False"
+                    )
+
+    assert not violations, "Violações da disciplina F0.1 em módulos de fronteira:\n" + "\n".join(
+        violations
+    )

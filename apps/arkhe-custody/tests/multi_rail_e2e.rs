@@ -2521,3 +2521,39 @@ async fn revocation_fetcher_blocks_ssrf_redirects_and_oversized_payloads_fail_cl
 
     handle.abort();
 }
+
+#[test]
+fn kms_and_tsa_clients_reject_private_and_metadata_egress() {
+    let forbidden_endpoints = [
+        "https://10.0.0.1/v1/sign",
+        "https://172.16.0.1/v1/sign",
+        "https://192.168.1.1/v1/sign",
+        "https://100.64.0.1/v1/sign",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[fc00::1]/v1/sign",
+        "https://[fe80::1]/v1/sign",
+        "https://[fd00:ec2::254]/v1/sign",
+        "https://[::ffff:10.0.0.1]/v1/sign",
+        "https://[::ffff:169.254.169.254]/v1/sign",
+        "https://metadata.google.internal/v1/sign",
+        "https://metadata.aws.internal/v1/sign",
+        "https://metadata.azure.internal/v1/sign",
+    ];
+
+    for endpoint in forbidden_endpoints {
+        assert!(
+            HttpKmsCheckpointSigner::new(
+                endpoint,
+                "kms-test-token",
+                "kms-key-1",
+                Duration::from_secs(5),
+            )
+            .is_err(),
+            "HttpKmsCheckpointSigner::new deve rejeitar endpoint privado/metadata: {endpoint}"
+        );
+        assert!(
+            HttpTsaClient::new(endpoint, None, Duration::from_secs(5)).is_err(),
+            "HttpTsaClient::new deve rejeitar endpoint privado/metadata: {endpoint}"
+        );
+    }
+}

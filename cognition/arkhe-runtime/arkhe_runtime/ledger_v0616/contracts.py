@@ -8,19 +8,33 @@ concreta conforme o guardrail de interface em commit anterior.
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+import os
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Literal, Protocol, runtime_checkable
 
 # ---------------------------------------------------------------------------
-# Constantes de política, escopo e schemas canônicos (v0.6.16)
+# Constantes de política, escopo e schemas canônicos (v0.6.16 / v0.6.17)
 # ---------------------------------------------------------------------------
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 POLICY_VERSION = "ocrh-policy-v0.6.16"
 AUTHORITY_SCOPE = "ED25519_PER_PRINCIPAL_LOCAL_TRUST_STORE_NOT_EXTERNAL_PKI_OR_HSM"
 ANCHOR_DEPLOYMENT_SCOPE = "LOCAL_SIGNED_ANCHOR_FILE_NOT_REMOTE_IMMUTABLE_SERVICE"
+ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY = "LOCAL_DEV_ONLY_NO_EXTERNAL_WITNESS"
+NCA_001_CONTROLLED_PROFILE = "NCA_001_CONTROLLED"
 
 EVENT_SIGN_DOMAIN = "AACA-LEDGER-EVENT-v0.6.16"
 ANCHOR_SIGN_DOMAIN = "AACA-ANCHOR-REGISTRY-v0.6.16"
 APPROVAL_SIGN_DOMAIN = "AACA-RECOVERY-APPROVAL-v0.6.16"
+NCA001_REPORT_SIGN_DOMAIN = "AACA-NCA001-GATE-REPORT-v0.6.17"
+PLATFORM_ATTESTATION_SIGN_DOMAIN = "AACA-PLATFORM-LOCK-ATTESTATION-v0.6.17"
 
 ANCHOR_SCHEMA = "aaca-anchor-registry-v0.6.16"
 MANIFEST_SCHEMA = "aaca-recovery-manifest-v0.6.16"
@@ -28,6 +42,24 @@ APPROVAL_SCHEMA = "aaca-recovery-approval-v0.6.16"
 RECOVERY_OP_SCHEMA = "aaca-recovery-op-journal-v0.6.16"
 APPROVAL_OP_SCHEMA = "aaca-approval-op-journal-v0.6.16"
 TX_INTENT_SCHEMA = "aaca-tx-intent-journal-v0.6.16"
+PLATFORM_ATTESTATION_SCHEMA = "aaca-platform-lock-attestation-v0.6.17"
+PLATFORM_ATTESTATION_OS_NAMES: frozenset[str] = frozenset({"posix", "nt"})
+PLATFORM_ATTESTATION_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "policy_version",
+        "os_name",
+        "platform_info",
+        "commit_sha",
+        "executed",
+        "passed",
+        "lock_probe_sha256",
+        "signer_principal_id",
+        "signer_role",
+        "signature_ed25519",
+    }
+)
+H173_H184_CHECK_IDS: tuple[str, ...] = tuple(f"H-{idx}" for idx in range(173, 185))
 
 VALID_ROLES = frozenset(
     {
@@ -50,6 +82,8 @@ OPERATION_ROLES: dict[str, frozenset[str]] = {
     "MANAGE_INVESTIGATION": frozenset({"operator", "adjudicator"}),
     "APPROVE_RECOVERY": frozenset({"recovery_approver"}),
     "SIGN_ANCHOR_REGISTRY": frozenset({"anchor_authority"}),
+    "SIGN_NCA001_REPORT": frozenset({"m4_gate", "anchor_authority"}),
+    "SIGN_PLATFORM_ATTESTATION": frozenset({"m4_gate", "anchor_authority"}),
 }
 
 RETENTION_ENUM = frozenset({"REQUIRED", "NOT_RETAINED"})
@@ -65,6 +99,163 @@ ANCHOR_STATUSES = frozenset(
 )
 BRANCH_B_RESUMABLE_APPROVAL_PHASES = frozenset({"JOURNAL_RECORDED", "APPROVAL_PUBLISHED"})
 
+# ---------------------------------------------------------------------------
+# Matriz fechada de pré-condições de recuperação (P0-01) e pós-condições
+# do ramo APPROVED em resume_from_recovery() (P0-04)
+# ---------------------------------------------------------------------------
+
+QUARANTINE_ALLOWED_SOURCE_STATUSES = frozenset(
+    {
+        "REGISTERED_CLEAN",
+        "CLEAN_VERIFIED",
+        "APPROVED",
+    }
+)
+QUARANTINE_BLOCKED_SOURCE_STATUSES = frozenset(
+    {
+        "RESERVED",
+        "PENDING",
+        "QUARANTINED_SUPERSEDED",
+    }
+)
+
+# Códigos de falha fail-closed (P0-01 / P0-04)
+SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR = "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR"
+APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH"
+
+
+@dataclass(frozen=True)
+class SourceRecoveryPreconditionResult:
+    """Resultado imutável da validação fail-closed de pré-condições de origem (P0-01).
+
+    Matriz fechada de pré-condições de `quarantine_and_recover_segment()` (P0-01),
+    validada integralmente ANTES da criação de `.recovery_op.json` ou da cópia de quarentena:
+      1. Status de origem no anchor:
+         - Permitidos para nova operação: `REGISTERED_CLEAN`, `CLEAN_VERIFIED`, `APPROVED`.
+         - Bloqueados explicitamente: `RESERVED`, `PENDING`, `QUARANTINED_SUPERSEDED`
+           (exceto retomada idempotente de crash com `.recovery_op.json` existente em
+           `phase == "ANCHOR_COMMITTED"` e entrada recuperada vinculada ao mesmo `recovery_op_id`).
+      2. Compromisso de conteúdo contra `src_entry["current_file_sha256"]`,
+         `src_entry["current_head_digest"]` e `src_entry["current_event_count"]`:
+         - Se `actual_file_sha256 == current_file_sha256`: exige replay completo sem erro de cauda
+           (`tail_integrity_failed is False`), `valid_prefix_event_count == current_event_count`
+           e `valid_prefix_head_digest == current_head_digest` (`recovery_mode="CLEAN_VERIFIED"`).
+         - Se `actual_file_sha256 != current_file_sha256`: exige falha de integridade de cauda
+           (`tail_integrity_failed is True`) com prefixo válido recuperável preservando
+           integralmente os `current_event_count` eventos já ancorados (contagem >= ancorada,
+           bytes de prefixo ancorado com SHA-256 == `current_file_sha256` e digest do evento
+           `current_event_count` igual a `current_head_digest`). Qualquer substituição total,
+           mutação não ancorada sem cauda corrompida ou truncamento abaixo do compromisso ancorado
+           falha de forma fechada com `IntegrityError(SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR)`.
+
+    Pós-condições do ramo `APPROVED` em `resume_from_recovery()` (P0-04), exigidas ANTES de
+    qualquer remoção de `.pending_recovery` ou `.approval_op.json` e do retorno
+    `IDEMPOTENT_RESUME_COMPLETED`:
+      - Replay completo de `self.persist_path` contra o trust store.
+      - Derivação do prefixo de snapshot: `actual_event_count >= snapshot_event_count`,
+        `sha256(prefix[:snapshot_event_count]) == mf["recovered_sha256"] == anchor["snapshot_recovered_sha256"]`
+        e `head_at_snapshot == anchor["snapshot_head_digest"] == mf["last_valid_event_digest"]`.
+      - Compromisso corrente integral do anchor:
+        `actual_file_sha256 == anchor["current_file_sha256"]`,
+        `actual_head == anchor["current_head_digest"]` e
+        `actual_event_count == anchor["current_event_count"]`.
+      - Qualquer divergência levanta `IntegrityError(APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH)`
+        preservando os sidecars em disco intactos.
+    """
+
+    source_status: str
+    actual_file_sha256: str
+    anchored_file_sha256: str
+    anchored_head_digest: str
+    anchored_event_count: int
+    valid_prefix_event_count: int
+    valid_prefix_head_digest: str
+    tail_integrity_failed: bool
+    recovery_mode: Literal["CLEAN_VERIFIED", "CORRUPT_TAIL_PREFIX_PRESERVED"]
+    resumed_after_anchor_commit: bool = False
+
+
+TX_INTENT_KEYS = frozenset(
+    {
+        "schema",
+        "prev_head_digest",
+        "prev_event_count",
+        "prev_file_sha256",
+        "new_head_digest",
+        "new_event_count",
+        "new_file_sha256",
+        "signed_event",
+    }
+)
+
+RECOVERY_OP_KEYS = frozenset(
+    {
+        "schema",
+        "recovery_op_id",
+        "source_ledger_id",
+        "recovered_ledger_id",
+        "original_path",
+        "original_sha256",
+        "quarantine_path",
+        "recovered_path",
+        "original_retention_policy",
+        "phase",
+    }
+)
+
+RECOVERY_OP_PHASE_ORDER: tuple[str, ...] = (
+    "STARTED",
+    "QUARANTINE_PUBLISHED",
+    "RECOVERED_PUBLISHED",
+    "MANIFEST_PUBLISHED",
+    "PENDING_PUBLISHED",
+    "ANCHOR_COMMITTED",
+)
+
+RECOVERY_OP_PHASES = frozenset(RECOVERY_OP_PHASE_ORDER)
+
+APPROVAL_OP_KEYS = frozenset(
+    {
+        "schema",
+        "manifest_sha256",
+        "approval_digest",
+        "phase",
+    }
+)
+
+APPROVAL_OP_PHASES = frozenset(
+    {
+        "JOURNAL_RECORDED",
+        "APPROVAL_PUBLISHED",
+        "ANCHOR_APPROVED",
+    }
+)
+
+QUARANTINED_SUPERSEDED_RECOVERY_FIELDS: tuple[str, ...] = (
+    "recovery_op_id",
+    "manifest_sha256",
+    "snapshot_recovered_sha256",
+    "snapshot_head_digest",
+    "snapshot_event_count",
+    "expected_original_path",
+    "expected_quarantine_path",
+)
+
+QUARANTINED_SUPERSEDED_VARIANTS = frozenset(
+    {
+        "REGISTERED_CLEAN_ORIGIN",
+        "RECOVERED_ORIGIN",
+    }
+)
+
+FAULT_RECOVERY_OUTCOMES: frozenset[str] = frozenset({"CONSISTENT", "FAIL_CLOSED"})
+NCA001_GATE_IDS: frozenset[str] = frozenset({"G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8"})
+NCA001_GATE_VERDICTS: frozenset[str] = frozenset({"PASS", "FAIL"})
+NCA001_GATE_REPORT_SCHEMA = "aaca-nca001-gate-report-v0.6.17"
+NCA001_DEFAULT_EPISTEMIC_BOUNDARY = (
+    "LEDGER_V0617_PHASE1_ADVERSARIAL_ONLY | NCA001_DRAFT_NOT_PREREGISTERED | "
+    "G7_FAIL_PENDING_NCA001_INTEGRATION | AGI_NOT_DEMONSTRATED"
+)
 EVENT_COMMON_KEYS: frozenset[str] = frozenset(
     {
         "event_id",
@@ -138,6 +329,396 @@ class FaultInjectedError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
+# Contratos v0.6.17 — Gates NCA-001 (G1..G8), Matriz de Falhas e Promoção
+# ---------------------------------------------------------------------------
+
+
+class NCA001GateStatus(str, Enum):
+    """Status explícito por gate de entrada do NCA-001 (sem skips silenciosos)."""
+
+    PASS = "PASS"
+    FAIL = "FAIL"
+    NOT_EXECUTED = "NOT_EXECUTED"
+    PARTIAL = "PARTIAL"
+
+
+class FaultRecoveryStatus(str, Enum):
+    """Resultado permitido de recuperação sob injeção de falha: Recovery(f) ∈ {CONSISTENT, FAIL_CLOSED}."""
+
+    CONSISTENT = "CONSISTENT"
+    FAIL_CLOSED = "FAIL_CLOSED"
+
+
+class EpistemicPromotionStatus(str, Enum):
+    """Status epistêmico de promoção impedindo afirmações prematuras sem G1..G8 e H-173..H-184 verdes."""
+
+    BLOCKED_INCOMPLETE_GATES = "BLOCKED_INCOMPLETE_GATES"
+    VERIFIED_IN_SCOPE_ONLY = "VERIFIED_IN_SCOPE_ONLY"
+    ALL_P0_RESOLVED = "ALL_P0_RESOLVED"
+    HOMOLOGATED = "HOMOLOGATED"
+    FROZEN = "FROZEN"
+
+
+RESTRICTED_PROMOTION_STATUSES: frozenset[EpistemicPromotionStatus] = frozenset(
+    {
+        EpistemicPromotionStatus.ALL_P0_RESOLVED,
+        EpistemicPromotionStatus.HOMOLOGATED,
+        EpistemicPromotionStatus.FROZEN,
+    }
+)
+
+
+FsTypeDetector = Callable[[str], str | None]
+
+
+@dataclass(frozen=True)
+class SignedPlatformAttestation:
+    """Contrato imutável de atestação criptográfica Ed25519 da matriz de travas G3 (v0.6.17).
+
+    Substitui dicts crus não assinados na promoção de `G3=PASS`, vinculando
+    plataforma (`posix|nt`), commit git, hash SHA-256 da sonda de trava e
+    assinatura Ed25519 emitida por principal autorizado no `AuthorityTrustStore`.
+    """
+
+    os_name: Literal["posix", "nt"]
+    platform_info: str
+    commit_sha: str
+    executed: bool
+    passed: bool
+    lock_probe_sha256: str
+    signer_principal_id: str
+    signer_role: str
+    signature_ed25519: str
+    schema: str = PLATFORM_ATTESTATION_SCHEMA
+    policy_version: str = POLICY_VERSION
+
+    def __post_init__(self) -> None:
+        if self.schema != PLATFORM_ATTESTATION_SCHEMA:
+            raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_SCHEMA ({self.schema!r})")
+        if self.policy_version != POLICY_VERSION:
+            raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_POLICY ({self.policy_version!r})")
+        if self.os_name not in PLATFORM_ATTESTATION_OS_NAMES:
+            raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_OS_NAME ({self.os_name!r})")
+        if not isinstance(self.platform_info, str) or not self.platform_info.strip():
+            raise IntegrityError(
+                f"INVALID_PLATFORM_ATTESTATION_PLATFORM_INFO ({self.platform_info!r})"
+            )
+        if not isinstance(self.commit_sha, str) or not _COMMIT_SHA_RE.match(self.commit_sha):
+            raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_COMMIT_SHA ({self.commit_sha!r})")
+        if not isinstance(self.executed, bool):
+            raise IntegrityError(f"PLATFORM_ATTESTATION_EXECUTED_MUST_BE_BOOL ({self.executed!r})")
+        if not isinstance(self.passed, bool):
+            raise IntegrityError(f"PLATFORM_ATTESTATION_PASSED_MUST_BE_BOOL ({self.passed!r})")
+        if self.passed and not self.executed:
+            raise IntegrityError("PLATFORM_ATTESTATION_PASSED_WITHOUT_EXECUTION")
+        if not isinstance(self.lock_probe_sha256, str) or not _HEX64_RE.match(
+            self.lock_probe_sha256
+        ):
+            raise IntegrityError(
+                f"INVALID_PLATFORM_ATTESTATION_LOCK_PROBE_SHA256 ({self.lock_probe_sha256!r})"
+            )
+        if not isinstance(self.signer_principal_id, str) or not _SAFE_ID_RE.match(
+            self.signer_principal_id
+        ):
+            raise IntegrityError(
+                f"INVALID_PLATFORM_ATTESTATION_SIGNER_ID ({self.signer_principal_id!r})"
+            )
+        if not isinstance(self.signer_role, str) or self.signer_role not in VALID_ROLES:
+            raise IntegrityError(f"INVALID_PLATFORM_ATTESTATION_SIGNER_ROLE ({self.signer_role!r})")
+        if not isinstance(self.signature_ed25519, str) or not _HEX128_RE.match(
+            self.signature_ed25519
+        ):
+            raise IntegrityError("INVALID_PLATFORM_ATTESTATION_SIGNATURE_HEX")
+
+    def unsigned_payload_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "os_name": self.os_name,
+            "platform_info": self.platform_info,
+            "commit_sha": self.commit_sha,
+            "executed": self.executed,
+            "passed": self.passed,
+            "lock_probe_sha256": self.lock_probe_sha256,
+            "signer_principal_id": self.signer_principal_id,
+            "signer_role": self.signer_role,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.unsigned_payload_dict()
+        payload["signature_ed25519"] = self.signature_ed25519
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: object) -> SignedPlatformAttestation:
+        if not isinstance(data, dict) or set(data.keys()) != PLATFORM_ATTESTATION_KEYS:
+            raise IntegrityError("INVALID_PLATFORM_ATTESTATION_KEYS")
+        return cls(
+            os_name=data["os_name"],
+            platform_info=data["platform_info"],
+            commit_sha=data["commit_sha"],
+            executed=data["executed"],
+            passed=data["passed"],
+            lock_probe_sha256=data["lock_probe_sha256"],
+            signer_principal_id=data["signer_principal_id"],
+            signer_role=data["signer_role"],
+            signature_ed25519=data["signature_ed25519"],
+            schema=data["schema"],
+            policy_version=data["policy_version"],
+        )
+
+
+@dataclass(frozen=True)
+class NCA001SignedGateReport:
+    """Relatório tipado, assinado em Ed25519 e fail-closed dos gates G1..G8 do NCA-001 e checks H-173..H-184.
+
+    Bloqueia estruturalmente a emissão de `ALL_P0_RESOLVED`, `HOMOLOGATED` ou `FROZEN`
+    enquanto qualquer gate `G1..G8` não estiver em `PASS` ou qualquer check `H-173..H-184`
+    não tiver sido executado e aprovado.
+    """
+
+    gates: dict[str, NCA001GateStatus]
+    h173_h184_results: dict[str, bool]
+    fault_injection_outcomes: dict[str, FaultRecoveryStatus]
+    promotion_status: EpistemicPromotionStatus
+    platform_matrix: dict[str, str] = field(default_factory=dict)
+    gate_details: dict[str, str] = field(default_factory=dict)
+    schema: str = NCA001_GATE_REPORT_SCHEMA
+    policy_version: str = POLICY_VERSION
+    report_sha256: str | None = None
+    signature_ed25519: str | None = None
+    signer_principal_id: str | None = None
+    signer_role: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.schema != NCA001_GATE_REPORT_SCHEMA:
+            raise IntegrityError(f"INVALID_NCA001_REPORT_SCHEMA ({self.schema!r})")
+        if self.policy_version != POLICY_VERSION:
+            raise IntegrityError(f"INVALID_NCA001_REPORT_POLICY ({self.policy_version!r})")
+
+        if not isinstance(self.gates, dict) or set(self.gates.keys()) != NCA001_GATE_IDS:
+            raise IntegrityError(
+                f"NCA001_GATES_INCOMPLETE_OR_EXTRA (got={sorted(self.gates.keys()) if isinstance(self.gates, dict) else type(self.gates).__name__})"
+            )
+        for gate_id, status in self.gates.items():
+            if not isinstance(status, NCA001GateStatus):
+                raise IntegrityError(f"INVALID_GATE_STATUS ({gate_id}={status!r})")
+
+        if not isinstance(self.h173_h184_results, dict) or set(
+            self.h173_h184_results.keys()
+        ) != set(H173_H184_CHECK_IDS):
+            raise IntegrityError("H173_H184_RESULTS_INCOMPLETE_OR_EXTRA")
+        for check_id, passed in self.h173_h184_results.items():
+            if not isinstance(passed, bool):
+                raise IntegrityError(f"H173_H184_RESULT_MUST_BE_BOOL ({check_id}={passed!r})")
+
+        if not isinstance(self.fault_injection_outcomes, dict):
+            raise IntegrityError("FAULT_INJECTION_OUTCOMES_MUST_BE_DICT")
+        for boundary, outcome in self.fault_injection_outcomes.items():
+            if not isinstance(boundary, str) or not boundary.strip():
+                raise IntegrityError(f"INVALID_FAULT_BOUNDARY_KEY ({boundary!r})")
+            if not isinstance(outcome, FaultRecoveryStatus):
+                raise IntegrityError(f"INVALID_FAULT_INJECTION_OUTCOME ({boundary}={outcome!r})")
+
+        if not isinstance(self.promotion_status, EpistemicPromotionStatus):
+            raise IntegrityError(f"INVALID_PROMOTION_STATUS ({self.promotion_status!r})")
+
+        if self.promotion_status in RESTRICTED_PROMOTION_STATUSES and not self.can_promote():
+            failing_gates = [
+                g for g in sorted(NCA001_GATE_IDS) if self.gates[g] is not NCA001GateStatus.PASS
+            ]
+            failing_checks = [c for c in H173_H184_CHECK_IDS if not self.h173_h184_results[c]]
+            raise IntegrityError(
+                "EPISTEMIC_PROMOTION_BLOCKED_INCOMPLETE_GATES_OR_CHECKS "
+                f"(status={self.promotion_status.value}, gates={failing_gates}, checks={failing_checks})"
+            )
+
+    def all_gates_passed(self) -> bool:
+        return all(self.gates[g] is NCA001GateStatus.PASS for g in NCA001_GATE_IDS)
+
+    def all_h173_h184_passed(self) -> bool:
+        return all(self.h173_h184_results[c] is True for c in H173_H184_CHECK_IDS)
+
+    def can_promote(self) -> bool:
+        return self.all_gates_passed() and self.all_h173_h184_passed()
+
+    def unsigned_payload_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "gates": {g: self.gates[g].value for g in sorted(NCA001_GATE_IDS)},
+            "h173_h184_results": {c: self.h173_h184_results[c] for c in H173_H184_CHECK_IDS},
+            "fault_injection_outcomes": {
+                k: v.value for k, v in sorted(self.fault_injection_outcomes.items())
+            },
+            "promotion_status": self.promotion_status.value,
+            "platform_matrix": dict(sorted(self.platform_matrix.items())),
+            "gate_details": dict(sorted(self.gate_details.items())),
+            "can_promote": self.can_promote(),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.unsigned_payload_dict()
+        payload.update(
+            {
+                "report_sha256": self.report_sha256,
+                "signature_ed25519": self.signature_ed25519,
+                "signer_principal_id": self.signer_principal_id,
+                "signer_role": self.signer_role,
+            }
+        )
+        return payload
+
+
+# ---------------------------------------------------------------------------
+# Validadores de schema fechado para journals e variantes QUARANTINED_SUPERSEDED (v0.6.17)
+# ---------------------------------------------------------------------------
+
+
+def _is_nonneg_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_pos_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _is_hex64(val: object) -> bool:
+    return isinstance(val, str) and bool(_HEX64_RE.match(val))
+
+
+def _is_safe_id(val: object) -> bool:
+    return isinstance(val, str) and bool(_SAFE_ID_RE.match(val))
+
+
+def _is_abs_path_str(val: object) -> bool:
+    return isinstance(val, str) and bool(val) and "\x00" not in val and os.path.isabs(val)
+
+
+def _check_head_vs_count(head: object, count: object, label: str, prefix: str) -> None:
+    if not _is_nonneg_int(count):
+        raise IntegrityError(f"{prefix}: INVALID_COUNT_INT ({label})")
+    if count == 0:
+        if head != "GENESIS":
+            raise IntegrityError(f"{prefix}: ZERO_COUNT_REQUIRES_GENESIS ({label})")
+    elif not _is_hex64(head):
+        raise IntegrityError(f"{prefix}: NONZERO_COUNT_REQUIRES_HEX64_HEAD ({label})")
+
+
+def validate_tx_intent_v0617(intent: object) -> dict[str, Any]:
+    """P1-02: Valida `.tx_intent.json` em schema fechado com tipos, contagens e hex64."""
+    prefix = "TX_INTENT_CORRUPT_FAIL_CLOSED (CORRUPT_TX_INTENT_JOURNAL)"
+    if not isinstance(intent, dict) or set(intent.keys()) != TX_INTENT_KEYS:
+        raise IntegrityError(f"{prefix}: INVALID_TX_INTENT_KEYS")
+    if intent["schema"] != TX_INTENT_SCHEMA:
+        raise IntegrityError(f"{prefix}: INVALID_TX_INTENT_SCHEMA")
+
+    prev_cnt = intent["prev_event_count"]
+    new_cnt = intent["new_event_count"]
+    _check_head_vs_count(intent["prev_head_digest"], prev_cnt, "tx_intent.prev", prefix)
+    if not _is_pos_int(new_cnt) or new_cnt != prev_cnt + 1:
+        raise IntegrityError(f"{prefix}: INVALID_EVENT_COUNT_TRANSITION")
+    if not _is_hex64(intent["new_head_digest"]):
+        raise IntegrityError(f"{prefix}: INVALID_NEW_HEAD_DIGEST")
+    if not _is_hex64(intent["prev_file_sha256"]) or not _is_hex64(intent["new_file_sha256"]):
+        raise IntegrityError(f"{prefix}: INVALID_FILE_SHA256")
+
+    ev = intent["signed_event"]
+    if not isinstance(ev, dict):
+        raise IntegrityError(f"{prefix}: SIGNED_EVENT_MUST_BE_DICT")
+    if ev.get("event_digest") != intent["new_head_digest"]:
+        raise IntegrityError(f"{prefix}: SIGNED_EVENT_DIGEST_MISMATCH")
+    if ev.get("previous_event_digest") != intent["prev_head_digest"]:
+        raise IntegrityError(f"{prefix}: SIGNED_EVENT_PREV_HEAD_MISMATCH")
+    return intent
+
+
+def validate_recovery_op_v0617(jdoc: object) -> dict[str, Any]:
+    """P1-03: Valida `.recovery_op.json` em schema fechado, identificadores, paths e fase."""
+    if not isinstance(jdoc, dict) or set(jdoc.keys()) != RECOVERY_OP_KEYS:
+        raise IntegrityError("RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_RECOVERY_OP_KEYS")
+    if jdoc["schema"] != RECOVERY_OP_SCHEMA:
+        raise IntegrityError("RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_RECOVERY_OP_SCHEMA")
+    for id_field in ("recovery_op_id", "source_ledger_id", "recovered_ledger_id"):
+        if not _is_safe_id(jdoc[id_field]):
+            raise IntegrityError(f"RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_{id_field.upper()}")
+    if not _is_hex64(jdoc["original_sha256"]):
+        raise IntegrityError("RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_ORIGINAL_SHA256")
+    for path_field in ("original_path", "quarantine_path", "recovered_path"):
+        if not _is_abs_path_str(jdoc[path_field]):
+            raise IntegrityError(f"RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_{path_field.upper()}")
+    if jdoc["original_retention_policy"] not in RETENTION_ENUM:
+        raise IntegrityError("RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_RETENTION_POLICY")
+    if jdoc["phase"] not in RECOVERY_OP_PHASES:
+        raise IntegrityError(f"RECOVERY_OP_CORRUPT_FAIL_CLOSED: INVALID_PHASE ({jdoc['phase']!r})")
+    return jdoc
+
+
+def validate_approval_op_v0617(jdoc: object) -> dict[str, Any]:
+    """P1-07: Valida `.approval_op.json` em schema fechado, digests hex64 e fase."""
+    if not isinstance(jdoc, dict) or set(jdoc.keys()) != APPROVAL_OP_KEYS:
+        raise IntegrityError("P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED (INVALID_APPROVAL_OP_KEYS)")
+    if jdoc["schema"] != APPROVAL_OP_SCHEMA:
+        raise IntegrityError("P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED (INVALID_APPROVAL_OP_SCHEMA)")
+    if not _is_hex64(jdoc["manifest_sha256"]) or not _is_hex64(jdoc["approval_digest"]):
+        raise IntegrityError("P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED (INVALID_HEX64_DIGEST)")
+    if jdoc["phase"] not in APPROVAL_OP_PHASES:
+        raise IntegrityError(
+            f"P1-07: APPROVAL_OP_CORRUPT_FAIL_CLOSED (INVALID_PHASE: {jdoc['phase']!r})"
+        )
+    return jdoc
+
+
+def classify_quarantined_superseded_variant_v0617(
+    entry: dict[str, Any], ledger_key: str = "<entry>"
+) -> str:
+    """P1-05: Impõe variantes fechadas para `QUARANTINED_SUPERSEDED`.
+
+    Variantes admitidas:
+      1. `REGISTERED_CLEAN_ORIGIN`: todos os 7 campos de recuperação são `None` e
+         `approval_digest` é `None`.
+      2. `RECOVERED_ORIGIN` (derivado de `CLEAN_VERIFIED` ou `APPROVED`): todos os 7 campos
+         de recuperação são não-nulos e estritamente válidos (`current_event_count >=
+         snapshot_event_count`), e `approval_digest` é `None` (`CLEAN_VERIFIED`) ou `hex64`
+         (`APPROVED`).
+
+    Qualquer combinação híbrida falha fechado com `IntegrityError`.
+    """
+    rec_values = [entry[field] for field in QUARANTINED_SUPERSEDED_RECOVERY_FIELDS]
+    all_null = all(v is None for v in rec_values)
+    all_present = all(v is not None for v in rec_values)
+    if not all_null and not all_present:
+        raise IntegrityError(f"P1-05: HYBRID_QUARANTINED_SUPERSEDED_FIELDS ({ledger_key})")
+
+    ap_dig = entry["approval_digest"]
+    if all_null:
+        if ap_dig is not None:
+            raise IntegrityError(
+                f"P1-05: FORBIDDEN_APPROVAL_DIGEST_ON_CLEAN_ORIGIN_QUARANTINED ({ledger_key})"
+            )
+        return "REGISTERED_CLEAN_ORIGIN"
+
+    if not _is_safe_id(entry["recovery_op_id"]):
+        raise IntegrityError(f"P1-05: INVALID_RECOVERY_OP_ID_ON_QUARANTINED ({ledger_key})")
+    if not _is_hex64(entry["manifest_sha256"]) or not _is_hex64(entry["snapshot_recovered_sha256"]):
+        raise IntegrityError(f"P1-05: INVALID_RECOVERY_HASHES_ON_QUARANTINED ({ledger_key})")
+    _check_head_vs_count(
+        entry["snapshot_head_digest"],
+        entry["snapshot_event_count"],
+        f"{ledger_key}.snapshot",
+        "P1-05",
+    )
+    if entry["current_event_count"] < entry["snapshot_event_count"]:
+        raise IntegrityError(f"P1-05: CURRENT_COUNT_BELOW_SNAPSHOT_ON_QUARANTINED ({ledger_key})")
+    for path_key in ("expected_original_path", "expected_quarantine_path"):
+        if not _is_abs_path_str(entry[path_key]):
+            raise IntegrityError(f"P1-05: INVALID_EXPECTED_PATH_ON_QUARANTINED ({path_key})")
+    if ap_dig is not None and not _is_hex64(ap_dig):
+        raise IntegrityError(f"P1-05: INVALID_APPROVAL_DIGEST_ON_QUARANTINED ({ledger_key})")
+    return "RECOVERED_ORIGIN"
+
+
+# ---------------------------------------------------------------------------
 # Protocolos públicos de consumo
 # ---------------------------------------------------------------------------
 
@@ -195,17 +776,49 @@ class AuthorityTrustStoreProtocol(Protocol):
     ) -> None: ...
 
 
+class AntiRollbackPolicy(str, Enum):
+    """Política anti-rollback aplicada ao serviço de registro de âncoras."""
+
+    EXTERNAL_WITNESS_REQUIRED = "EXTERNAL_WITNESS_REQUIRED"
+    LOCAL_DEV_ONLY_RESTRICTED = "LOCAL_DEV_ONLY_RESTRICTED"
+
+
+@runtime_checkable
+class MonotonicEpochWitnessProtocol(Protocol):
+    """Contrato de testemunha monotônica externa anti-rollback para `registry_epoch`."""
+
+    def read_min_epoch(self) -> int: ...
+
+    def advance_epoch(self, new_epoch: int, registry_digest: str) -> None: ...
+
+
 @runtime_checkable
 class AnchorAuthorityServiceProtocol(Protocol):
     """Contrato do serviço de registro de âncoras assinado em Ed25519."""
 
-    allowed_root: str
+    allowed_root: str | None
     trust_store: Any
     lock_timeout_sec: float
+    monotonic_witness: MonotonicEpochWitnessProtocol | None
+    anti_rollback_policy: AntiRollbackPolicy
+    deployment_scope: str
 
     def initialize_empty_registry(self) -> dict[str, Any]: ...
 
     def get_entry(self, ledger_path: str) -> dict[str, Any] | None: ...
+
+    def commit_head_advance(
+        self,
+        ledger_path: str,
+        expected_prev_head: str,
+        expected_prev_count: int,
+        expected_prev_file_sha: str,
+        new_event: dict[str, Any],
+        new_file_sha256: str,
+    ) -> dict[str, Any]:
+        """Avança o head de forma monotônica exigindo verificação independente de `new_event`,
+        recálculo de `event_digest`, assinatura Ed25519 e validação de `new_file_sha256`."""
+        ...
 
 
 @runtime_checkable
@@ -246,33 +859,272 @@ class LedgerV0616Protocol(Protocol):
         ...
 
 
+@runtime_checkable
+class PlatformLockMatrixEvaluatorProtocol(Protocol):
+    """Contrato público de `evaluate_platform_lock_matrix()` (v0.6.17).
+
+    Exige `trust_store` sempre que `windows_attestation` ou `posix_attestation`
+    for fornecido e aceita injeção explícita de `fs_type_detector` sem monkey-patching.
+    """
+
+    def __call__(
+        self,
+        work_dir: str,
+        windows_attestation: SignedPlatformAttestation | str | bytes | None = None,
+        posix_attestation: SignedPlatformAttestation | str | bytes | None = None,
+        trust_store: AuthorityTrustStoreProtocol | None = None,
+        expected_commit_sha: str | None = None,
+        fs_type_detector: FsTypeDetector | None = None,
+    ) -> tuple[NCA001GateStatus, dict[str, str], str]: ...
+
+
+@runtime_checkable
+class NCA001AdapterProtocol(Protocol):
+    """Contrato mínimo do adaptador NCA-001 sobre LedgerV0616 real (sem mocks)."""
+
+    def run_controlled_cycle(self, cycle_id: str) -> dict[str, Any]: ...
+
+    def emit_signed_gate_report(
+        self,
+        gates: dict[str, NCA001GateStatus],
+        h173_h184_results: dict[str, bool],
+        fault_injection_outcomes: dict[str, FaultRecoveryStatus],
+        platform_matrix: dict[str, str],
+        gate_details: dict[str, str],
+        signer: PrincipalSignerProtocol,
+        output_dir: str,
+        requested_promotion: EpistemicPromotionStatus | None = None,
+    ) -> tuple[NCA001SignedGateReport, str, str]: ...
+
+
+# ---------------------------------------------------------------------------
+# Contratos da Fase 1 v0.6.17 — Matriz de Falhas e Relatório de Gates NCA-001
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FaultInjectionOutcome:
+    """Resultado estruturado de injeção de falha em uma fronteira de persistência.
+
+    Enforça o invariante fail-closed ``Recovery(f) ∈ {CONSISTENT, FAIL_CLOSED}``:
+    qualquer outro estado de recuperação é rejeitado imediatamente com ``IntegrityError``.
+    """
+
+    boundary: str
+    operation: str
+    fault_point: str
+    fault_injected: bool
+    mid_state_fail_closed: bool
+    recovery_status: Literal["CONSISTENT", "FAIL_CLOSED"]
+    recovered_event_count: int | None = None
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        for field_name in ("boundary", "operation", "fault_point"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value.strip():
+                raise IntegrityError(f"INVALID_FAULT_OUTCOME_FIELD ({field_name}={value!r})")
+        if not isinstance(self.fault_injected, bool):
+            raise IntegrityError("FAULT_INJECTED_MUST_BE_BOOL")
+        if not isinstance(self.mid_state_fail_closed, bool):
+            raise IntegrityError("MID_STATE_FAIL_CLOSED_MUST_BE_BOOL")
+        if self.recovery_status not in FAULT_RECOVERY_OUTCOMES:
+            raise IntegrityError(
+                f"INVALID_FAULT_RECOVERY_STATUS ({self.recovery_status!r} not in {sorted(FAULT_RECOVERY_OUTCOMES)})"
+            )
+        if self.recovered_event_count is not None and (
+            isinstance(self.recovered_event_count, bool)
+            or not isinstance(self.recovered_event_count, int)
+            or self.recovered_event_count < 0
+        ):
+            raise IntegrityError(f"INVALID_RECOVERED_EVENT_COUNT ({self.recovered_event_count!r})")
+        if not isinstance(self.detail, str):
+            raise IntegrityError("FAULT_OUTCOME_DETAIL_MUST_BE_STR")
+
+    def is_safe_outcome(self) -> bool:
+        """Retorna ``True`` sse a falha foi injetada, o estado intermediário falhou fechado e a recuperação foi segura."""
+        return (
+            self.fault_injected
+            and self.mid_state_fail_closed
+            and self.recovery_status in FAULT_RECOVERY_OUTCOMES
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado em dicionário canônico JSON-compatível."""
+        return {
+            "boundary": self.boundary,
+            "operation": self.operation,
+            "fault_point": self.fault_point,
+            "fault_injected": self.fault_injected,
+            "mid_state_fail_closed": self.mid_state_fail_closed,
+            "recovery_status": self.recovery_status,
+            "recovered_event_count": self.recovered_event_count,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class NCA001GateReport:
+    """Relatório fail-closed dos gates G1–G8 do contrato experimental NCA-001 (v0.6.17).
+
+    Enforça conjunto fechado de gates ``G1..G8`` com vereditos ``PASS``/``FAIL`` e
+    proíbe a promoção de ``G7`` para ``PASS`` enquanto ``nca001_preregistration_status``
+    não for ``PREREGISTERED``.
+    """
+
+    gates: dict[str, str]
+    nca001_preregistration_status: str = "NOT_PREREGISTERED"
+    h173_h184_passed: int = 0
+    h173_h184_total: int = 12
+    fault_matrix_outcomes: tuple[FaultInjectionOutcome, ...] = ()
+    schema: str = NCA001_GATE_REPORT_SCHEMA
+    policy_version: str = POLICY_VERSION
+    epistemic_boundary: str = NCA001_DEFAULT_EPISTEMIC_BOUNDARY
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.gates, dict) or set(self.gates.keys()) != NCA001_GATE_IDS:
+            raise IntegrityError(
+                f"INVALID_NCA001_GATE_KEYS (expected={sorted(NCA001_GATE_IDS)}, got={sorted(self.gates.keys()) if isinstance(self.gates, dict) else type(self.gates).__name__})"
+            )
+        for gate_id, verdict in self.gates.items():
+            if verdict not in NCA001_GATE_VERDICTS:
+                raise IntegrityError(f"INVALID_NCA001_GATE_VERDICT ({gate_id}={verdict!r})")
+        if (
+            not isinstance(self.nca001_preregistration_status, str)
+            or not self.nca001_preregistration_status.strip()
+        ):
+            raise IntegrityError("INVALID_NCA001_PREREGISTRATION_STATUS")
+        if self.nca001_preregistration_status != "PREREGISTERED" and self.gates["G7"] != "FAIL":
+            raise IntegrityError(
+                "NCA001_G7_CANNOT_PASS_WITHOUT_PREREGISTRATION "
+                f"(status={self.nca001_preregistration_status!r})"
+            )
+        for count_name in ("h173_h184_passed", "h173_h184_total"):
+            count_val = getattr(self, count_name)
+            if isinstance(count_val, bool) or not isinstance(count_val, int) or count_val < 0:
+                raise IntegrityError(f"INVALID_NCA001_COUNT ({count_name}={count_val!r})")
+        if self.h173_h184_passed > self.h173_h184_total:
+            raise IntegrityError(
+                f"INVALID_NCA001_PASSED_EXCEEDS_TOTAL ({self.h173_h184_passed} > {self.h173_h184_total})"
+            )
+        if not isinstance(self.fault_matrix_outcomes, tuple):
+            raise IntegrityError("FAULT_MATRIX_OUTCOMES_MUST_BE_TUPLE")
+        for outcome in self.fault_matrix_outcomes:
+            if not isinstance(outcome, FaultInjectionOutcome) or not outcome.is_safe_outcome():
+                raise IntegrityError(f"UNSAFE_OR_INVALID_FAULT_OUTCOME ({outcome!r})")
+        if self.schema != NCA001_GATE_REPORT_SCHEMA:
+            raise IntegrityError(f"INVALID_NCA001_GATE_REPORT_SCHEMA ({self.schema!r})")
+
+    @property
+    def passed_gates(self) -> int:
+        return sum(1 for verdict in self.gates.values() if verdict == "PASS")
+
+    @property
+    def total_gates(self) -> int:
+        return len(self.gates)
+
+    @property
+    def g7_status(self) -> str:
+        return self.gates["G7"]
+
+    @property
+    def all_gates_passed(self) -> bool:
+        return all(verdict == "PASS" for verdict in self.gates.values())
+
+    @property
+    def release_ready(self) -> bool:
+        return self.all_gates_passed and self.nca001_preregistration_status == "PREREGISTERED"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o relatório de gates em dicionário canônico JSON-compatível."""
+        return {
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "nca001_preregistration_status": self.nca001_preregistration_status,
+            "gates": {k: self.gates[k] for k in sorted(self.gates.keys())},
+            "passed_gates": self.passed_gates,
+            "total_gates": self.total_gates,
+            "g7_status": self.g7_status,
+            "all_gates_passed": self.all_gates_passed,
+            "release_ready": self.release_ready,
+            "h173_h184_passed": self.h173_h184_passed,
+            "h173_h184_total": self.h173_h184_total,
+            "fault_matrix_count": len(self.fault_matrix_outcomes),
+            "fault_matrix_outcomes": [o.to_dict() for o in self.fault_matrix_outcomes],
+            "epistemic_boundary": self.epistemic_boundary,
+        }
+
+
 __all__ = [
     "ANCHOR_DEPLOYMENT_SCOPE",
+    "ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY",
     "ANCHOR_SCHEMA",
     "ANCHOR_SIGN_DOMAIN",
     "ANCHOR_STATUSES",
+    "APPROVAL_OP_KEYS",
+    "APPROVAL_OP_PHASES",
     "APPROVAL_OP_SCHEMA",
     "APPROVAL_SCHEMA",
     "APPROVAL_SIGN_DOMAIN",
+    "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH",
     "AUTHORITY_SCOPE",
     "AdjudicationError",
     "AnchorAuthorityServiceProtocol",
+    "AntiRollbackPolicy",
     "AuthorityTrustStoreProtocol",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
     "EVENT_ALLOWED_KEYS_BY_KIND",
     "EVENT_COMMON_KEYS",
     "EVENT_SIGN_DOMAIN",
+    "EpistemicPromotionStatus",
+    "FAULT_RECOVERY_OUTCOMES",
     "FaultInjectedError",
+    "FaultInjectionOutcome",
+    "FaultRecoveryStatus",
+    "FsTypeDetector",
+    "H173_H184_CHECK_IDS",
     "IntegrityError",
     "LedgerV0616Protocol",
     "MANIFEST_SCHEMA",
+    "MonotonicEpochWitnessProtocol",
+    "NCA001AdapterProtocol",
+    "NCA001GateReport",
+    "NCA001GateStatus",
+    "NCA001SignedGateReport",
+    "NCA001_DEFAULT_EPISTEMIC_BOUNDARY",
+    "NCA001_GATE_IDS",
+    "NCA001_GATE_REPORT_SCHEMA",
+    "NCA001_GATE_VERDICTS",
+    "NCA001_REPORT_SIGN_DOMAIN",
+    "NCA_001_CONTROLLED_PROFILE",
     "OPERATION_ROLES",
+    "PLATFORM_ATTESTATION_KEYS",
+    "PLATFORM_ATTESTATION_OS_NAMES",
+    "PLATFORM_ATTESTATION_SCHEMA",
+    "PLATFORM_ATTESTATION_SIGN_DOMAIN",
     "POLICY_VERSION",
+    "PlatformLockMatrixEvaluatorProtocol",
     "PrincipalSignerProtocol",
+    "QUARANTINE_ALLOWED_SOURCE_STATUSES",
+    "QUARANTINE_BLOCKED_SOURCE_STATUSES",
+    "QUARANTINED_SUPERSEDED_RECOVERY_FIELDS",
+    "QUARANTINED_SUPERSEDED_VARIANTS",
+    "RECOVERY_OP_KEYS",
+    "RECOVERY_OP_PHASES",
+    "RECOVERY_OP_PHASE_ORDER",
     "RECOVERY_OP_SCHEMA",
+    "RESTRICTED_PROMOTION_STATUSES",
     "RETENTION_ENUM",
+    "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
     "SerializationContractProtocol",
+    "SignedPlatformAttestation",
+    "SourceRecoveryPreconditionResult",
     "StrictJsonLoaderProtocol",
+    "TX_INTENT_KEYS",
     "TX_INTENT_SCHEMA",
     "VALID_ROLES",
+    "classify_quarantined_superseded_variant_v0617",
+    "validate_approval_op_v0617",
+    "validate_recovery_op_v0617",
+    "validate_tx_intent_v0617",
 ]

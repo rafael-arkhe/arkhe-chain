@@ -19,10 +19,11 @@ use arkhe_core::{
 use arkhe_wormgraph::{anchor::SignedCheckpoint, regenerate::advance_peaks, WormGraph};
 use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt};
-use rskafka::client::partition::OffsetAt;
+use rskafka::client::partition::{OffsetAt, PartitionClient};
 use sqlx::{PgConnection, PgPool};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -109,6 +110,115 @@ where
         .await;
     verify_deterministic_offset_order(&results, expected_len)?;
     Ok(results)
+}
+
+/// Resultado pré-buscado de uma partição Kafka pronto para processamento determinístico.
+#[derive(Debug)]
+pub struct PrefetchedPartition {
+    pub partition_id: i32,
+    pub current_offset: i64,
+    pub earliest_offset: i64,
+    pub records: Vec<rskafka::record::RecordAndOffset>,
+    pub high_watermark: i64,
+}
+
+/// Contrato testável para leitura de `OffsetAt::Earliest` e busca de lote em uma partição Kafka.
+#[async_trait]
+pub trait PartitionFetchClient: Send + Sync {
+    /// Consulta o menor offset retido (`OffsetAt::Earliest`) na partição.
+    async fn earliest_offset(&self) -> Result<i64, String>;
+
+    /// Busca registros a partir de `offset`, retornando `(records, high_watermark)`.
+    async fn fetch_records(
+        &self,
+        offset: i64,
+        bytes: Range<i32>,
+        max_wait_ms: i32,
+    ) -> Result<(Vec<rskafka::record::RecordAndOffset>, i64), String>;
+}
+
+#[async_trait]
+impl PartitionFetchClient for PartitionClient {
+    async fn earliest_offset(&self) -> Result<i64, String> {
+        self.get_offset(OffsetAt::Earliest)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn fetch_records(
+        &self,
+        offset: i64,
+        bytes: Range<i32>,
+        max_wait_ms: i32,
+    ) -> Result<(Vec<rskafka::record::RecordAndOffset>, i64), String> {
+        self.fetch_records(offset, bytes, max_wait_ms)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Pré-busca em paralelo (`JoinSet` + `Semaphore`) `OffsetAt::Earliest` e lotes de registros
+/// para todas as partições, falhando fechado em caso de retention gap (`current_offset < earliest`)
+/// e retornando `Vec<PrefetchedPartition>` ordenado deterministicamente por `partition_id`.
+pub async fn prefetch_partition_batches<P>(
+    partitions: &BTreeMap<i32, Arc<P>>,
+    cursors: &HashMap<i32, i64>,
+    rpc_timeout: Duration,
+    max_concurrency: usize,
+) -> Result<Vec<PrefetchedPartition>, String>
+where
+    P: PartitionFetchClient + 'static,
+{
+    if partitions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (&partition_id, partition_client) in partitions {
+        let current_offset = cursors.get(&partition_id).copied().unwrap_or(0);
+        let client = Arc::clone(partition_client);
+        let sem = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|_| "Kafka prefetch semaphore closed".to_string())?;
+            let earliest_offset = tokio::time::timeout(rpc_timeout, client.earliest_offset())
+                .await
+                .map_err(|_| "Kafka earliest offset timed out".to_string())??;
+            if current_offset < earliest_offset {
+                tracing::error!(
+                    partition = partition_id,
+                    cursor_offset = current_offset,
+                    earliest_offset = earliest_offset,
+                    "Kafka retention gap detected; halting consumption until manual replay"
+                );
+                return Err("Kafka retention gap; manual replay required".into());
+            }
+            let (records, high_watermark) = tokio::time::timeout(
+                rpc_timeout,
+                client.fetch_records(current_offset, 1..1_048_576, 100),
+            )
+            .await
+            .map_err(|_| "Kafka fetch timed out".to_string())??;
+            Ok::<PrefetchedPartition, String>(PrefetchedPartition {
+                partition_id,
+                current_offset,
+                earliest_offset,
+                records,
+                high_watermark,
+            })
+        });
+    }
+
+    let mut prefetched = Vec::with_capacity(partitions.len());
+    while let Some(joined) = join_set.join_next().await {
+        let item = joined.map_err(|e| format!("Kafka prefetch task failed: {e}"))??;
+        prefetched.push(item);
+    }
+    prefetched.sort_unstable_by_key(|item| item.partition_id);
+    Ok(prefetched)
 }
 
 fn verify_deterministic_offset_order<T>(
@@ -1471,40 +1581,52 @@ impl PgProofJournal {
         let mut total_lag = 0u64;
         let mut quarantined_any = false;
 
-        for (&partition_id, partition_client) in &bus.partitions {
-            // Step 1: Short query to initialize and read durable cursor (no FOR UPDATE across I/O).
-            let mut current_offset: i64 = {
-                let mut tx = self.pool.begin_system().await?;
-                sqlx::query(
-                    "INSERT INTO ask_kafka_cursors(topic, partition, next_offset) \
-                     VALUES($1, $2, 0) ON CONFLICT DO NOTHING",
-                )
-                .bind(&bus.topic)
-                .bind(partition_id)
-                .execute(tx.conn())
-                .await
-                .map_err(|e| e.to_string())?;
-                let (offset,): (i64,) = sqlx::query_as(
-                    "SELECT next_offset FROM ask_kafka_cursors \
-                     WHERE topic = $1 AND partition = $2",
-                )
-                .bind(&bus.topic)
-                .bind(partition_id)
-                .fetch_one(tx.conn())
-                .await
-                .map_err(|e| e.to_string())?;
-                tx.commit().await?;
-                offset
-            };
-
-            // Step 2: Kafka broker RPCs completely outside any database transaction.
-            let earliest = tokio::time::timeout(
-                Duration::from_secs(10),
-                partition_client.get_offset(OffsetAt::Earliest),
+        // Step 1: Consolidate cursor initialization and reads for all partitions into 1 transaction
+        // (no FOR UPDATE across Kafka I/O).
+        let partition_ids: Vec<i32> = bus.partitions.keys().copied().collect();
+        let cursors: HashMap<i32, i64> = if partition_ids.is_empty() {
+            HashMap::new()
+        } else {
+            let mut tx = self.pool.begin_system().await?;
+            sqlx::query(
+                "INSERT INTO ask_kafka_cursors(topic, partition, next_offset) \
+                 SELECT $1, p, 0 FROM UNNEST($2::int4[]) AS p \
+                 ON CONFLICT DO NOTHING",
             )
+            .bind(&bus.topic)
+            .bind(&partition_ids)
+            .execute(tx.conn())
             .await
-            .map_err(|_| "Kafka earliest offset timed out".to_string())?
             .map_err(|e| e.to_string())?;
+            let rows: Vec<(i32, i64)> = sqlx::query_as(
+                "SELECT partition, next_offset FROM ask_kafka_cursors \
+                 WHERE topic = $1 AND partition = ANY($2::int4[])",
+            )
+            .bind(&bus.topic)
+            .bind(&partition_ids)
+            .fetch_all(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+            tx.commit().await?;
+            rows.into_iter().collect()
+        };
+
+        // Step 2: Parallel Kafka broker prefetch (`OffsetAt::Earliest` + `fetch_records`)
+        // completely outside any database transaction, bounded by `Semaphore` and returned
+        // in deterministic `partition_id` order.
+        let prefetched_partitions = prefetch_partition_batches(
+            &bus.partitions,
+            &cursors,
+            DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT,
+            DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+        )
+        .await?;
+
+        // Step 3: Deterministic per-partition processing, candidate preparation, DLQ, and cursor commit.
+        for prefetched in prefetched_partitions {
+            let partition_id = prefetched.partition_id;
+            let mut current_offset = prefetched.current_offset;
+            let earliest = prefetched.earliest_offset;
             if current_offset < earliest {
                 tracing::error!(
                     topic = %bus.topic,
@@ -1515,13 +1637,8 @@ impl PgProofJournal {
                 );
                 return Err("Kafka retention gap; manual replay required".into());
             }
-            let (records, high_watermark) = tokio::time::timeout(
-                Duration::from_secs(10),
-                partition_client.fetch_records(current_offset, 1..1_048_576, 100),
-            )
-            .await
-            .map_err(|_| "Kafka fetch timed out".to_string())?
-            .map_err(|e| e.to_string())?;
+            let records = prefetched.records;
+            let high_watermark = prefetched.high_watermark;
 
             let batch_records = &records[..records.len().min(batch_cap)];
             let parsed_records: Vec<Result<VerifiedEvent, ConsumeRecordError>> =

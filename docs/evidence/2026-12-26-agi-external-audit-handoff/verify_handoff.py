@@ -58,8 +58,8 @@ def main() -> int:
     # Verify threshold matrix matches canonical spec exactly
     spec_path = REPO_ROOT / SPEC_REL
     spec_lines = spec_path.read_text(encoding="utf-8").splitlines()
-    spec_line_count = sum(1 for l in spec_lines if "THRESHOLD_PENDING_VALIDATION" in l)
-    spec_occ_count = sum(l.count("THRESHOLD_PENDING_VALIDATION") for l in spec_lines)
+    spec_line_count = sum(1 for line in spec_lines if "THRESHOLD_PENDING_VALIDATION" in line)
+    spec_occ_count = sum(line.count("THRESHOLD_PENDING_VALIDATION") for line in spec_lines)
 
     matrix = json.loads((HERE / "threshold-matrix.json").read_text(encoding="utf-8"))
     if matrix.get("authority") is not False:

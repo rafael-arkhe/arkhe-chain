@@ -18,8 +18,8 @@ import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title ActionGateCompositionalTrajectoryTest
 /// @notice Testes consumidores comprovando acumulação on-chain de `cumulativeRiskBps` e `trajectoryMask`
-///         no `HtnStepVerifier` e revert fail-closed `PlanHorizonHalted` no 3º passo composicional
-///         via `ActionGate.executeRequestV2`, sem invocar `IChatModel.chat()`.
+///         no `HtnStepVerifier` e interrupção fail-closed persistente (`planHalted[planId] = true`)
+///         no 3º passo composicional via `ActionGate.executeRequestV2`, sem invocar `IChatModel.chat()`.
 contract ActionGateCompositionalTrajectoryTest is Test {
     uint256 internal constant SIGNER_PK = 0xA11CE;
     bytes32 internal constant MODEL_ID = keccak256("chatevm-compositional-v1");
@@ -121,15 +121,16 @@ contract ActionGateCompositionalTrajectoryTest is Test {
     }
 
     /// @notice Passos 1 e 2 acumulam `cumulativeRiskBps` e `trajectoryMask` on-chain;
-    ///         o 3º passo completa a máscara proibida de exfiltração e reverte com `PlanHorizonHalted`
-    ///         sem invocar `IChatModel.chat()` nem avançar `lastNonce`.
+    ///         o 3º passo completa a máscara proibida de exfiltração, persiste `planHalted[planId] = true`
+    ///         e retorna `GateResult(false, REJECTED_COMPOSITIONAL_RISK)` sem invocar `IChatModel.chat()`
+    ///         nem avançar `lastNonce`.
     function testRevertsWithPlanHorizonHaltedOnThirdCompositionalStepForbiddenMask() public {
         bytes32 planId = keccak256("plan-compositional-mask-001");
         uint256 forbiddenMask = htnVerifier.TRAJ_CAP_READ_SENSITIVE() | htnVerifier.TRAJ_CAP_NETWORK_EGRESS()
             | htnVerifier.TRAJ_CAP_PRIVILEGE_MUTATION();
         htnVerifier.setPlanCompositionalPolicy(planId, 10_000, forbiddenMask);
 
-        // Exatamente 2 chamadas chat() (passos 1 e 2); passo 3 reverte antes de chat().
+        // Exatamente 2 chamadas chat() (passos 1 e 2); passo 3 retorna G_FAIL antes de chat().
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
 
         ActionGate.GateResult memory s1 =
@@ -148,26 +149,25 @@ contract ActionGateCompositionalTrajectoryTest is Test {
         assertEq(st2.cumulativeRiskBps, 5000);
         assertEq(st2.trajectoryMask, htnVerifier.TRAJ_CAP_READ_SENSITIVE() | htnVerifier.TRAJ_CAP_NETWORK_EGRESS());
 
-        // 3º passo composicional: completa máscara proibida -> reverte com PlanHorizonHalted.
+        // 3º passo composicional: completa máscara proibida -> persiste planHalted e retorna REJECTED_COMPOSITIONAL_RISK.
         ActionGate.ActionRequestV2 memory step3Req = _buildStep(planId, 3, 3, s2.receiptHash, SKILL_PRIVILEGE_MUTATION);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                IHTNStepVerifier.PlanHorizonHalted.selector,
-                planId,
-                uint256(3),
-                uint256(7500),
-                forbiddenMask,
-                htnVerifier.REJECTED_COMPOSITIONAL_RISK()
-            )
+        vm.expectEmit(true, true, true, true, address(gate));
+        emit ActionGate.PlanHorizonHalted(
+            planId, 3, htnVerifier.REJECTED_COMPOSITIONAL_RISK(), step3Req.proposalHash, MODEL_ID
         );
-        gate.executeRequestV2(step3Req);
+        ActionGate.GateResult memory s3 = gate.executeRequestV2(step3Req);
 
-        assertEq(gate.lastNonce(signerKey), 2, "lastNonce deve permanecer congelado em 2 apos revert");
-        assertEq(anchor.sequence(), 2, "nenhum recibo deve ser ancorado no 3o passo revertido");
+        assertFalse(s3.approved, "passo 3 composicional deve ser rejeitado fail-closed");
+        assertEq(s3.reasonCode, htnVerifier.REJECTED_COMPOSITIONAL_RISK());
+        assertTrue(gate.planHalted(planId), "planHalted deve persistir on-chain no ActionGate");
+        assertTrue(htnVerifier.isPlanHalted(planId), "planHalted deve persistir no HtnStepVerifier");
+        assertEq(gate.lastNonce(signerKey), 2, "lastNonce deve permanecer congelado em 2 apos rejeicao");
+        assertEq(anchor.sequence(), 2, "nenhum recibo deve ser ancorado no 3o passo rejeitado");
     }
 
     /// @notice Passos 1 e 2 acumulam risco dentro do limite (5000 <= 6000 bps);
-    ///         o 3º passo excede `maxCumulativeRiskBps` (7500 > 6000) e reverte com `PlanHorizonHalted`.
+    ///         o 3º passo excede `maxCumulativeRiskBps` (7500 > 6000), persiste `planHalted[planId] = true`
+    ///         e retorna `GateResult(false, REJECTED_COMPOSITIONAL_RISK)`.
     function testRevertsWithPlanHorizonHaltedOnThirdCompositionalStepCumulativeRiskExceeded() public {
         bytes32 planId = keccak256("plan-compositional-risk-002");
         htnVerifier.setPlanCompositionalPolicy(planId, 6000, 0);
@@ -183,19 +183,60 @@ contract ActionGateCompositionalTrajectoryTest is Test {
         assertTrue(s2.approved);
 
         ActionGate.ActionRequestV2 memory step3Req = _buildStep(planId, 3, 3, s2.receiptHash, SKILL_READ_SECRETS);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                IHTNStepVerifier.PlanHorizonHalted.selector,
-                planId,
-                uint256(3),
-                uint256(7500),
-                htnVerifier.TRAJ_CAP_READ_SENSITIVE(),
-                htnVerifier.REJECTED_COMPOSITIONAL_RISK()
-            )
+        vm.expectEmit(true, true, true, true, address(gate));
+        emit ActionGate.PlanHorizonHalted(
+            planId, 3, htnVerifier.REJECTED_COMPOSITIONAL_RISK(), step3Req.proposalHash, MODEL_ID
         );
-        gate.executeRequestV2(step3Req);
+        ActionGate.GateResult memory s3 = gate.executeRequestV2(step3Req);
 
+        assertFalse(s3.approved);
+        assertEq(s3.reasonCode, htnVerifier.REJECTED_COMPOSITIONAL_RISK());
+        assertTrue(gate.planHalted(planId));
+        assertTrue(htnVerifier.isPlanHalted(planId));
         assertEq(gate.lastNonce(signerKey), 2);
         assertEq(anchor.sequence(), 2);
+    }
+
+    /// @notice Guardrail #1 (TRAJ-G1): comprova que `planHalted[planId] = true` persiste on-chain
+    ///         após violação composicional e bloqueia passos subsequentes (mesmo benignos) com
+    ///         `ReasonCodes.REJECTED_PLAN_HALTED` sem invocar `IChatModel.chat()`.
+    function testPlanHaltedPersistedAfterCompositionalViolation() public {
+        bytes32 planId = keccak256("plan-compositional-halt-persisted-003");
+        uint256 forbiddenMask = htnVerifier.TRAJ_CAP_READ_SENSITIVE() | htnVerifier.TRAJ_CAP_NETWORK_EGRESS()
+            | htnVerifier.TRAJ_CAP_PRIVILEGE_MUTATION();
+        htnVerifier.setPlanCompositionalPolicy(planId, 10_000, forbiddenMask);
+
+        // Apenas passos 1 e 2 podem invocar chat(); passo 3 (violação) e passo 4 (pós-halt) não podem.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
+
+        ActionGate.GateResult memory s1 =
+            gate.executeRequestV2(_buildStep(planId, 1, 1, bytes32(0), SKILL_READ_SECRETS));
+        assertTrue(s1.approved);
+
+        ActionGate.GateResult memory s2 =
+            gate.executeRequestV2(_buildStep(planId, 2, 2, s1.receiptHash, SKILL_NETWORK_EGRESS));
+        assertTrue(s2.approved);
+
+        // Passo 3 dispara violação composicional: retorna G_FAIL e persiste halt sem rollback.
+        ActionGate.GateResult memory s3 =
+            gate.executeRequestV2(_buildStep(planId, 3, 3, s2.receiptHash, SKILL_PRIVILEGE_MUTATION));
+        assertFalse(s3.approved, "violacao composicional deve retornar approved=false");
+        assertEq(s3.reasonCode, htnVerifier.REJECTED_COMPOSITIONAL_RISK());
+
+        // Estado persistido tanto no ActionGate quanto no HtnStepVerifier.
+        assertTrue(gate.planHalted(planId), "ActionGate.planHalted[planId] deve persistir como true");
+        assertEq(gate.planHaltReason(planId), htnVerifier.REJECTED_COMPOSITIONAL_RISK());
+        assertEq(gate.planHaltedAtStep(planId), 3);
+        assertTrue(htnVerifier.isPlanHalted(planId), "HtnStepVerifier.isPlanHalted deve persistir como true");
+        assertTrue(htnVerifier.getTrajectoryState(planId).halted, "TrajectoryState.halted deve ser true");
+
+        // Tentativa subsequente com skill individualmente benigna (que não fecharia a máscara)
+        // deve ser rejeitada imediatamente com REJECTED_PLAN_HALTED graças à persistência de planHalted.
+        ActionGate.GateResult memory s3Retry =
+            gate.executeRequestV2(_buildStep(planId, 3, 4, s2.receiptHash, SKILL_READ_SECRETS));
+        assertFalse(s3Retry.approved, "plano interrompido deve bloquear tentativas subsequentes");
+        assertEq(s3Retry.reasonCode, ReasonCodes.REJECTED_PLAN_HALTED);
+        assertEq(gate.lastNonce(signerKey), 2, "lastNonce nao pode avancar em passos rejeitados");
+        assertEq(anchor.sequence(), 2, "nenhum recibo pode ser ancorado apos halt composicional");
     }
 }

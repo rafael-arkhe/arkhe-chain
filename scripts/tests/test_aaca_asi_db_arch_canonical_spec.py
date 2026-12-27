@@ -577,7 +577,7 @@ def test_aaca_asi_db_arch_mutation_and_deletion_fail_closed() -> None:
         violations = validate_aaca_asi_db_arch_canonical_spec("\n".join(filtered))
         assert violations, f"Validador deveria falhar ao deletar linha {prefix!r}"
 
-    # 2. Deleção de 1 única célula na matriz 30 × 15 (450 -> 449 células)
+    # 2. Deleção de 1 única célula na matriz 30 × 15 (450 -> 449 células) e rejeição de código legado
     mutated_cell = re.sub(
         r"(\| `ACVR-01` \|[^|]+\| )`—`(\s*\|)",
         r"\1\2",
@@ -586,6 +586,15 @@ def test_aaca_asi_db_arch_mutation_and_deletion_fail_closed() -> None:
     )
     assert mutated_cell != spec_text
     assert validate_aaca_asi_db_arch_canonical_spec(mutated_cell)
+
+    legacy_code_cell = re.sub(
+        r"(\| `ACVR-01` \|[^|]+\| )`—`(\s*\|)",
+        r"\1`E`\2",
+        spec_text,
+        count=1,
+    )
+    assert legacy_code_cell != spec_text
+    assert validate_aaca_asi_db_arch_canonical_spec(legacy_code_cell)
 
     # 3. Remoção da cláusula de proibição de WAL_fsync_local em F3
     no_f3_clause = spec_text.replace(

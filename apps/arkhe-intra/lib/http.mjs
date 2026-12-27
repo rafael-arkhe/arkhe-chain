@@ -25,7 +25,7 @@ import { existsSync } from 'node:fs';
 import { readiness } from './store.mjs';
 import { events } from './store.mjs';
 import { askOllama } from './ollama.mjs';
-import { overview as developmentOverview, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun } from './development.mjs';
+import { overview as developmentOverview, developmentCatalog, etagMatches, DEVELOPMENT_CATALOG_CACHE_CONTROL, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun } from './development.mjs';
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
@@ -381,6 +381,22 @@ async function dispatch(request, segments = []) {
     if (path === 'evaluations/roleplay/verify' && method === 'POST') return json(verifyRoleplayReceipt(user, await body(request, MAX_ROLEPLAY_BODY_BYTES)));
     if (segments[0] === 'evaluations' && segments[1] === 'studies' && /^[a-f0-9-]{36}$/.test(segments[2] || '') && segments.length === 3 && method === 'GET') return json(readEvaluation(user,segments[2]),200,{'Content-Disposition':`attachment; filename="arkhe-evaluation-${segments[2]}.json"`});
     if (path === 'development' && method === 'GET') return json(developmentOverview(user));
+    if (path === 'development/catalog' && method === 'GET') {
+      const { body: payload, etag } = developmentCatalog(user);
+      const headers = {
+        ...SECURITY_HEADERS,
+        'Cache-Control': DEVELOPMENT_CATALOG_CACHE_CONTROL,
+        ETag: etag,
+        Vary: 'Cookie',
+      };
+      if (etagMatches(request.headers.get('if-none-match'), etag)) {
+        return new Response(null, { status: 304, headers });
+      }
+      return new Response(payload, {
+        status: 200,
+        headers: { ...headers, 'Content-Type': 'application/json; charset=utf-8' },
+      });
+    }
     if (path === 'development/runs' && method === 'POST') return json(await startRun(user, await body(request)), 202);
     if (segments[0] === 'development' && segments[1] === 'runs' && /^[a-f0-9-]{36}$/.test(segments[2] || '')) {
       const id = segments[2];

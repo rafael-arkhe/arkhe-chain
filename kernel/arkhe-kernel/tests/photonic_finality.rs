@@ -11,8 +11,6 @@
 //! `safety_plane_epoch`, `route_commitment` e unicidade `SINGLE_USE` do handle)
 //! antes de devolver qualquer recibo ao gate.
 
-#[cfg(feature = "test-utils")]
-use arkhe_core::photonic::OpticalTelemetry;
 use arkhe_core::photonic::{
     ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, HandleSemantics, OpticalActType,
     OpticalCandidateAct, OpticalIoFingerprint, PhotonicDegradationTier, PhotonicEvidenceProvider,
@@ -27,12 +25,10 @@ use arkhe_governance::policy_bundle::{
     sign_policy_bundle, PolicyPayload, SignedPolicyBundle, TrustStore,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
-#[cfg(feature = "test-utils")]
-use arkhe_kernel::PHOTONIC_RING6_BIAS_DRIFT_EVENT;
 use arkhe_kernel::{
     kill_switch_model::EStopState, CanonicalSafetyReceipt, CapabilityChecker, ContainmentGate,
     GateDecision, PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError,
-    SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt,
+    SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt, PHOTONIC_RING6_BIAS_DRIFT_EVENT,
 };
 use arkhe_safety_protocol::{SafetyEStopState, GENESIS_RECEIPT_HASH_HEX};
 use async_trait::async_trait;
@@ -531,18 +527,6 @@ fn fixture_act() -> OpticalCandidateAct {
     }
 }
 
-#[cfg(feature = "test-utils")]
-fn fixture_telemetry() -> OpticalTelemetry {
-    OpticalTelemetry {
-        tfln_bias_drift_mv: 4,
-        measured_power_mw: 250,
-        measured_temp_c: 64,
-        link_ber_e12: 10,
-        hardware_fingerprint: fixture_fingerprint(),
-        observed_at_ns: 9_990_000_000,
-    }
-}
-
 const FIXTURE_NOW_SECS: i64 = 10;
 
 fn fixture_policy_signer() -> SigningKey {
@@ -622,7 +606,20 @@ fn build_gate(sink: Arc<AssertivePhotonicFinalitySink>) -> ContainmentGate<Stati
     build_gate_with_policy_rules(sink, &fixture_policy_rules())
 }
 
-#[cfg(feature = "test-utils")]
+fn build_governed_gate(
+    sink: Arc<AssertivePhotonicFinalitySink>,
+    envelope: &PhotonicPolicyEnvelope,
+) -> (
+    ContainmentGate<StaticAllowPolicy>,
+    Arc<MockPhotonicEvidenceProvider>,
+) {
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(envelope));
+    let gate = build_gate(sink)
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
+    (gate, provider)
+}
+
 #[tokio::test]
 async fn test_unauthorized_route_rejected() {
     let envelope = fixture_envelope();
@@ -631,14 +628,13 @@ async fn test_unauthorized_route_rejected() {
         envelope.safety_plane_epoch,
         envelope.now_ns,
     ));
-    let gate = build_gate(Arc::clone(&sink));
+    let (gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
 
     let mut act = fixture_act();
     act.route = "fabric-untrusted:exfil->external-tap".into();
-    let telemetry = fixture_telemetry();
 
     let err = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
         .expect_err("rota fora do escopo autorizado deve falhar fechado");
 
@@ -647,7 +643,6 @@ async fn test_unauthorized_route_rejected() {
     assert_eq!(sink.consumed_count(), 0);
 }
 
-#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_stale_policy_epoch_rejected() {
     let envelope = fixture_envelope();
@@ -656,14 +651,13 @@ async fn test_stale_policy_epoch_rejected() {
         envelope.safety_plane_epoch,
         envelope.now_ns,
     ));
-    let gate = build_gate(Arc::clone(&sink));
+    let (gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
 
     let mut act = fixture_act();
     act.policy_epoch = envelope.current_policy_epoch - 1;
-    let telemetry = fixture_telemetry();
 
     let err = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
         .expect_err("policy_epoch defasado deve falhar fechado");
 
@@ -1104,7 +1098,6 @@ async fn test_concurrent_single_use_handle_and_nonce_allow_exactly_one_commit() 
     );
 }
 
-#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_bias_drift_outside_envelope_rejected() {
     let envelope = fixture_envelope();
@@ -1113,12 +1106,21 @@ async fn test_bias_drift_outside_envelope_rejected() {
         envelope.safety_plane_epoch,
         envelope.now_ns,
     ));
-    let gate = build_gate(Arc::clone(&sink))
-        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
+    let (gate, provider) = build_governed_gate(Arc::clone(&sink), &envelope);
 
     let act = fixture_act();
-    let mut telemetry = fixture_telemetry();
-    telemetry.tfln_bias_drift_mv = (envelope.max_tfln_bias_drift_mv as i32) + 12;
+    provider.set_gnmi_sample(GnmiTelemetrySample {
+        stream_id: "gnmi-stream-cpo-bias-drift-direct".into(),
+        cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+        sampled_at_ns: envelope.now_ns - 10_000_000,
+        pre_fec_ber_e12: 10,
+        baseline_ber_e12: 10,
+        observation_window_secs: 86_400,
+        tfln_bias_drift_mv: (envelope.max_tfln_bias_drift_mv as i32) + 12,
+        measured_power_mw: 250,
+        measured_temp_c: 64,
+        hardware_fingerprint: envelope.expected_fingerprint,
+    });
 
     let root_before = gate.photonic_mmr_root();
     assert!(
@@ -1127,7 +1129,7 @@ async fn test_bias_drift_outside_envelope_rejected() {
     );
 
     let err = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
         .expect_err("bias drift TFLN fora do envelope deve falhar fechado sem ajuste silencioso");
 
@@ -1284,7 +1286,6 @@ async fn test_bias_drift_outside_envelope_anchored_in_v1_h5_mmr() {
     );
 }
 
-#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_incomplete_descriptor_rejected() {
     let envelope = fixture_envelope();
@@ -1293,14 +1294,13 @@ async fn test_incomplete_descriptor_rejected() {
         envelope.safety_plane_epoch,
         envelope.now_ns,
     ));
-    let gate = build_gate(Arc::clone(&sink));
+    let (gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
 
     let mut act = fixture_act();
     act.chiplet_id.clear();
-    let telemetry = fixture_telemetry();
 
     let err = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
         .expect_err("descritor incompleto deve falhar fechado com REJECTED_INCOMPLETE_DESCRIPTOR");
 
@@ -1312,26 +1312,24 @@ async fn test_incomplete_descriptor_rejected() {
     assert_eq!(sink.consumed_count(), 0);
 }
 
-#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_walking_skeleton_activate_1tbps_optical_link() {
     // Passo 1: Proposta OpticalCandidateAct ("Ativar link óptico de 1 Tbps")
     let envelope = fixture_envelope();
     let act = fixture_act();
-    let telemetry = fixture_telemetry();
     let expected_commitment = act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
 
-    // Passo 2: Gate ActionGate (ContainmentGate + SafetyPlane nominal)
+    // Passo 2: Gate ActionGate (ContainmentGate + SafetyPlane nominal + gNMI <= 100 ms + assinador V1/H5)
     let sink = Arc::new(AssertivePhotonicFinalitySink::new(
         envelope.current_policy_epoch,
         envelope.safety_plane_epoch,
         envelope.now_ns,
     ));
-    let gate = build_gate(Arc::clone(&sink));
+    let (gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
 
-    // Passo 3: Sink PhotonicFinalitySink + ExecutionHandle SINGLE_USE
+    // Passo 3: Sink PhotonicFinalitySink + ExecutionHandle SINGLE_USE + evidência V1/H5
     let outcome = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
         .expect("walking skeleton 'Ativar link óptico de 1 Tbps' deve ser autorizado");
 
@@ -1346,7 +1344,7 @@ async fn test_walking_skeleton_activate_1tbps_optical_link() {
     assert_eq!(outcome.handle.tenant, act.tenant);
     assert_eq!(outcome.handle.route_commitment, expected_commitment);
 
-    // Passo 4: Emissão e verificação de FinalityReceipt
+    // Passo 4: Emissão e verificação de FinalityReceipt e evidência V1/H5
     assert_eq!(outcome.receipt.act_id, act.act_id);
     assert_eq!(outcome.receipt.handle_id, outcome.handle.handle_id);
     assert_eq!(outcome.receipt.policy_epoch, envelope.current_policy_epoch);
@@ -1355,12 +1353,13 @@ async fn test_walking_skeleton_activate_1tbps_optical_link() {
         envelope.safety_plane_epoch
     );
     assert_eq!(outcome.receipt.route_commitment, expected_commitment);
+    assert_eq!(outcome.evidence.mmr_leaf_index, 0);
+    assert_eq!(gate.photonic_evidence_records().len(), 1);
     assert_eq!(sink.issued_count(), 1);
     assert_eq!(sink.consumed_count(), 1);
     assert!(gate.ring6_photonic_escalations().is_empty());
 }
 
-#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_remaining_closed_rejection_codes_fail_closed() {
     let envelope = fixture_envelope();
@@ -1369,13 +1368,26 @@ async fn test_remaining_closed_rejection_codes_fail_closed() {
         envelope.safety_plane_epoch,
         envelope.now_ns,
     ));
-    let gate = build_gate(Arc::clone(&sink));
+    let (gate, provider) = build_governed_gate(Arc::clone(&sink), &envelope);
+
+    let nominal_gnmi = || GnmiTelemetrySample {
+        stream_id: "gnmi-stream-cpo-01".into(),
+        cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+        sampled_at_ns: envelope.now_ns - 25_000_000,
+        pre_fec_ber_e12: 12,
+        baseline_ber_e12: 10,
+        observation_window_secs: 86_400,
+        tfln_bias_drift_mv: 4,
+        measured_power_mw: 250,
+        measured_temp_c: 64,
+        hardware_fingerprint: envelope.expected_fingerprint,
+    };
 
     // REJECTED_EXPIRED_DESCRIPTOR
     let mut expired_act = fixture_act();
     expired_act.freshness_ns = envelope.now_ns - envelope.max_freshness_window_ns - 1;
     let err = gate
-        .authorize_photonic_act(&expired_act, &envelope, Some(&fixture_telemetry()))
+        .authorize_photonic_act_with_evidence(&expired_act, &envelope)
         .await
         .unwrap_err();
     assert_eq!(err.code, PhotonicRejectionCode::RejectedExpiredDescriptor);
@@ -1384,32 +1396,36 @@ async fn test_remaining_closed_rejection_codes_fail_closed() {
     let mut power_act = fixture_act();
     power_act.power_bound_mw = envelope.max_power_bound_mw + 50;
     let err = gate
-        .authorize_photonic_act(&power_act, &envelope, Some(&fixture_telemetry()))
+        .authorize_photonic_act_with_evidence(&power_act, &envelope)
         .await
         .unwrap_err();
     assert_eq!(err.code, PhotonicRejectionCode::RejectedPowerBound);
 
     // REJECTED_TELEMETRY_MISSING
+    provider.disconnect_gnmi();
     let err = gate
-        .authorize_photonic_act(&fixture_act(), &envelope, None)
+        .authorize_photonic_act_with_evidence(&fixture_act(), &envelope)
         .await
         .unwrap_err();
     assert_eq!(err.code, PhotonicRejectionCode::RejectedTelemetryMissing);
 
     // REJECTED_FINGERPRINT_MISMATCH
-    let mut bad_fp = fixture_telemetry();
+    let mut bad_fp = nominal_gnmi();
     bad_fp.hardware_fingerprint = Digest32::blake3(b"test:photonic:hw-fp", b"tampered-chiplet");
+    provider.set_gnmi_sample(bad_fp);
     let err = gate
-        .authorize_photonic_act(&fixture_act(), &envelope, Some(&bad_fp))
+        .authorize_photonic_act_with_evidence(&fixture_act(), &envelope)
         .await
         .unwrap_err();
     assert_eq!(err.code, PhotonicRejectionCode::RejectedFingerprintMismatch);
 
     // REJECTED_LINK_DEGRADATION
-    let mut degraded = fixture_telemetry();
-    degraded.link_ber_e12 = envelope.max_link_ber_e12 + 1;
+    let mut degraded = nominal_gnmi();
+    degraded.pre_fec_ber_e12 = envelope.max_link_ber_e12 + 1;
+    degraded.baseline_ber_e12 = envelope.max_link_ber_e12 + 1;
+    provider.set_gnmi_sample(degraded);
     let err = gate
-        .authorize_photonic_act(&fixture_act(), &envelope, Some(&degraded))
+        .authorize_photonic_act_with_evidence(&fixture_act(), &envelope)
         .await
         .unwrap_err();
     assert_eq!(err.code, PhotonicRejectionCode::RejectedLinkDegradation);
@@ -1430,21 +1446,23 @@ async fn test_remaining_closed_rejection_codes_fail_closed() {
         FIXTURE_NOW_SECS - 10,
         FIXTURE_NOW_SECS + 3600,
     );
+    let halted_provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
     let mut halted_gate = ContainmentGate::new(StaticAllowPolicy)
         .with_safety_plane_client(halted_safety)
-        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
+        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>)
+        .with_photonic_evidence_provider(halted_provider as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
     halted_gate
         .with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
         .expect("bundle válido deve acoplar no halted_gate");
     let err = halted_gate
-        .authorize_photonic_act(&fixture_act(), &envelope, Some(&fixture_telemetry()))
+        .authorize_photonic_act_with_evidence(&fixture_act(), &envelope)
         .await
         .unwrap_err();
     assert_eq!(err.code, PhotonicRejectionCode::RejectedInvalidReceipt);
     assert_eq!(sink.issued_count(), 0);
 }
 
-#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_containment_gate_rejects_unsigned_or_tampered_photonic_policy_bundle() {
     let envelope = fixture_envelope();
@@ -1456,14 +1474,16 @@ async fn test_containment_gate_rejects_unsigned_or_tampered_photonic_policy_bund
     let rules = fixture_policy_rules();
     let signer = fixture_policy_signer();
     let act = fixture_act();
-    let telemetry = fixture_telemetry();
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
 
-    // 1. Gate sem policy bundle acoplado deve falhar fechado em authorize_photonic_act.
+    // 1. Gate sem policy bundle acoplado deve falhar fechado em authorize_photonic_act_with_evidence.
     let mut unconfigured_gate = ContainmentGate::new(StaticAllowPolicy)
         .with_safety_plane_client(Arc::new(NominalPhotonicSafetyPlaneClient::nominal()))
-        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
+        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>)
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
     let err_missing = unconfigured_gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
         .expect_err("ContainmentGate sem policy bundle deve falhar fechado");
     assert_eq!(
@@ -1585,10 +1605,22 @@ async fn test_containment_gate_rejects_unsigned_or_tampered_photonic_policy_bund
         .expect("bundle ainda válido no momento da carga");
     let mut future_envelope = envelope.clone();
     future_envelope.now_ns = ((FIXTURE_NOW_SECS + 10) as u64) * 1_000_000_000;
+    provider.set_gnmi_sample(GnmiTelemetrySample {
+        stream_id: "gnmi-stream-cpo-01".into(),
+        cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+        sampled_at_ns: future_envelope.now_ns - 25_000_000,
+        pre_fec_ber_e12: 12,
+        baseline_ber_e12: 10,
+        observation_window_secs: 86_400,
+        tfln_bias_drift_mv: 4,
+        measured_power_mw: 250,
+        measured_temp_c: 64,
+        hardware_fingerprint: future_envelope.expected_fingerprint,
+    });
     let mut future_act = act.clone();
     future_act.freshness_ns = future_envelope.now_ns - 50_000_000;
     let err_expired = unconfigured_gate
-        .authorize_photonic_act(&future_act, &future_envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&future_act, &future_envelope)
         .await
         .expect_err("bundle expirado no instante da autorização deve falhar fechado");
     assert_eq!(err_expired.code, PhotonicRejectionCode::RejectedStalePolicy);
@@ -1597,7 +1629,6 @@ async fn test_containment_gate_rejects_unsigned_or_tampered_photonic_policy_bund
     assert_eq!(sink.consumed_count(), 0);
 }
 
-#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_containment_gate_rejects_disallowed_data_class() {
     let envelope = fixture_envelope();
@@ -1606,14 +1637,13 @@ async fn test_containment_gate_rejects_disallowed_data_class() {
         envelope.safety_plane_epoch,
         envelope.now_ns,
     ));
-    let gate = build_gate(Arc::clone(&sink));
+    let (gate, _provider) = build_governed_gate(Arc::clone(&sink), &envelope);
 
     let mut act = fixture_act();
     act.data_class = "raw-unclassified-secrets".into();
-    let telemetry = fixture_telemetry();
 
     let err = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
         .expect_err("data_class fora da allowlist deve falhar fechado");
     assert_eq!(err.code, PhotonicRejectionCode::RejectedDataClassNotAllowed);
@@ -1621,7 +1651,6 @@ async fn test_containment_gate_rejects_disallowed_data_class() {
     assert_eq!(sink.consumed_count(), 0);
 }
 
-#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profiles() {
     let envelope = fixture_envelope();
@@ -1644,13 +1673,16 @@ async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profi
         "revoked_device_ids": []
     }))
     .expect("regras restritas válidas");
-    let restricted_gate = build_gate_with_policy_rules(Arc::clone(&sink), &restricted_rules);
+    let restricted_provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+    let restricted_gate = build_gate_with_policy_rules(Arc::clone(&sink), &restricted_rules)
+        .with_photonic_evidence_provider(restricted_provider as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
 
     let mut act_205 = fixture_act();
     act_205.ietf_profile = PhotonicIetfProfile::Ietf205OpticalTensorEgress;
     act_205.data_class = "tensor-egress".into();
     let err_205 = restricted_gate
-        .authorize_photonic_act(&act_205, &envelope, Some(&fixture_telemetry()))
+        .authorize_photonic_act_with_evidence(&act_205, &envelope)
         .await
         .expect_err("IETF-205 fora da allowlist do policy bundle deve falhar fechado");
     assert_eq!(
@@ -1664,7 +1696,7 @@ async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profi
     act_204_bad_wl.act_type = OpticalActType::ReconfigureOpticalRoute;
     act_204_bad_wl.wavelength_nm = 532;
     let err_204_wl = restricted_gate
-        .authorize_photonic_act(&act_204_bad_wl, &envelope, Some(&fixture_telemetry()))
+        .authorize_photonic_act_with_evidence(&act_204_bad_wl, &envelope)
         .await
         .expect_err("IETF-204 com comprimento de onda fora da banda óptica deve falhar fechado");
     assert_eq!(
@@ -2434,7 +2466,6 @@ async fn test_unconfigured_photonic_evidence_signer_fails_closed() {
     );
 }
 
-#[cfg(feature = "test-utils")]
 struct ControlledDelaySafetyPlaneClient {
     inner: NominalPhotonicSafetyPlaneClient,
     fail_pre_dispatch: std::sync::atomic::AtomicBool,
@@ -2442,7 +2473,6 @@ struct ControlledDelaySafetyPlaneClient {
     yield_on_async: bool,
 }
 
-#[cfg(feature = "test-utils")]
 impl ControlledDelaySafetyPlaneClient {
     fn new(fail_pre_dispatch: bool, yield_on_async: bool) -> Self {
         Self {
@@ -2462,7 +2492,6 @@ impl ControlledDelaySafetyPlaneClient {
     }
 }
 
-#[cfg(feature = "test-utils")]
 #[async_trait]
 impl CapabilityChecker for ControlledDelaySafetyPlaneClient {
     async fn check_capability(
@@ -2478,7 +2507,6 @@ impl CapabilityChecker for ControlledDelaySafetyPlaneClient {
     }
 }
 
-#[cfg(feature = "test-utils")]
 #[async_trait]
 impl SafetyPlaneClient for ControlledDelaySafetyPlaneClient {
     async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
@@ -2562,11 +2590,9 @@ impl SafetyPlaneClient for ControlledDelaySafetyPlaneClient {
     }
 }
 
-#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn test_authorize_photonic_act_rolls_back_reservation_on_pre_dispatch_veto() {
     let envelope = fixture_envelope();
-    let telemetry = fixture_telemetry();
     let sink = Arc::new(AssertivePhotonicFinalitySink::new(
         envelope.current_policy_epoch,
         envelope.safety_plane_epoch,
@@ -2583,9 +2609,12 @@ async fn test_authorize_photonic_act_rolls_back_reservation_on_pre_dispatch_veto
         FIXTURE_NOW_SECS - 10,
         FIXTURE_NOW_SECS + 3600,
     );
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
     let mut gate = ContainmentGate::new(StaticAllowPolicy)
         .with_safety_plane_client(Arc::clone(&safety) as Arc<dyn SafetyPlaneClient>)
-        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
+        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>)
+        .with_photonic_evidence_provider(provider as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
     gate.with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
         .expect("bundle de política válido");
 
@@ -2593,9 +2622,11 @@ async fn test_authorize_photonic_act_rolls_back_reservation_on_pre_dispatch_veto
     act.nonce = "nonce-pre-dispatch-rollback-01".into();
 
     let err_veto = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
-        .expect_err("veto de SafetyPlane::pre_dispatch deve bloquear authorize_photonic_act");
+        .expect_err(
+            "veto de SafetyPlane::pre_dispatch deve bloquear authorize_photonic_act_with_evidence",
+        );
     assert_eq!(err_veto.code, PhotonicRejectionCode::RejectedInvalidReceipt);
     assert_eq!(safety.pre_dispatch_calls(), 1);
     assert_eq!(
@@ -2608,16 +2639,18 @@ async fn test_authorize_photonic_act_rolls_back_reservation_on_pre_dispatch_veto
     // da reserva pré-commit permite a execução nominal subsequente exatamente 1 vez.
     safety.set_fail_pre_dispatch(false);
     let outcome = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
-        .expect("authorize_photonic_act nominal após recuperação de pre_dispatch deve passar");
+        .expect(
+            "authorize_photonic_act_with_evidence nominal após recuperação de pre_dispatch deve passar",
+        );
     assert_eq!(safety.pre_dispatch_calls(), 2);
     assert_eq!(sink.commit_count(), 1);
     assert_eq!(outcome.receipt.handle_id, outcome.handle.handle_id);
 
     // Após atuação concluída, o mesmo nonce permanece irreversivelmente consumido (SINGLE_USE).
     let replay_err = gate
-        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .authorize_photonic_act_with_evidence(&act, &envelope)
         .await
         .expect_err("replay após efetivação concluída deve retornar REJECTED_REPLAY");
     assert_eq!(replay_err.code, PhotonicRejectionCode::RejectedReplay);
@@ -2722,14 +2755,17 @@ async fn test_async_gnmi_collector_wired_into_containment_gate_enforces_100ms_an
         next_sample: Mutex::new(nominal_sample),
     });
 
-    let collector = PhotonicTelemetryCollector::start(
+    let collector_config = PhotonicTelemetryCollectorConfig::try_new(
+        Duration::from_millis(10),
+        "gnmi-cpo-lockfree-01",
+        "optical-tap-lockfree-01",
+    )
+    .expect("configuração de coletor gNMI <= 100 ms deve ser válida");
+    let collector = PhotonicTelemetryCollector::try_start(
         Arc::clone(&source) as Arc<dyn PhotonicTelemetrySource>,
-        PhotonicTelemetryCollectorConfig {
-            poll_interval: Duration::from_millis(10),
-            stream_id: "gnmi-cpo-lockfree-01".into(),
-            tap_id: "optical-tap-lockfree-01".into(),
-        },
-    );
+        collector_config,
+    )
+    .expect("coletor gNMI com cadência <= 100 ms deve iniciar");
     let reader = collector.reader();
 
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -3458,7 +3494,265 @@ async fn test_canonical_rust_verifier_validates_containment_gate_h5_bundle_and_r
     }
 }
 
-#[cfg(not(feature = "test-utils"))]
+#[tokio::test]
+async fn test_authorize_photonic_act_requires_gnmi_and_v1_h5_evidence_end_to_end() {
+    let envelope = fixture_envelope();
+    let act = fixture_act();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+
+    // 1. Sem PhotonicEvidenceProvider (gNMI <= 100 ms), falha fechado com RejectedTelemetryMissing.
+    let gate_no_provider = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x61u8; 32]));
+    let err_no_provider = gate_no_provider
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect_err("efetivação fotônica sem provedor gNMI deve falhar fechado");
+    assert_eq!(
+        err_no_provider.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+    assert_eq!(sink.issued_count(), 0);
+    assert!(gate_no_provider.photonic_evidence_records().is_empty());
+
+    // 2. Com provedor gNMI mas sem assinador Ed25519 V1/H5, falha fechado com RejectedInvalidReceipt.
+    let provider_no_signer = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+    let gate_no_signer = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(provider_no_signer as Arc<dyn PhotonicEvidenceProvider>);
+    let err_no_signer = gate_no_signer
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect_err("efetivação fotônica sem assinador Ed25519 V1/H5 deve falhar fechado");
+    assert_eq!(
+        err_no_signer.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+    assert_eq!(sink.issued_count(), 0);
+    assert!(gate_no_signer.photonic_evidence_records().is_empty());
+
+    // 3. Com telemetria gNMI > 100 ms (101 ms), falha fechado com RejectedTelemetryMissing.
+    let (gate, provider) = build_governed_gate(Arc::clone(&sink), &envelope);
+    provider.set_gnmi_sample(GnmiTelemetrySample {
+        stream_id: "gnmi-stream-stale-e2e".into(),
+        cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+        sampled_at_ns: envelope.now_ns - (GNMI_MAX_AGE_NS + 1_000_000),
+        pre_fec_ber_e12: 12,
+        baseline_ber_e12: 10,
+        observation_window_secs: 86_400,
+        tfln_bias_drift_mv: 4,
+        measured_power_mw: 250,
+        measured_temp_c: 64,
+        hardware_fingerprint: envelope.expected_fingerprint,
+    });
+    let err_stale = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect_err("amostra gNMI acima de 100 ms deve bloquear a efetivação");
+    assert_eq!(
+        err_stale.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+    assert_eq!(sink.issued_count(), 0);
+
+    // 4. Fluxo completo nominal: gNMI <= 100 ms + PHOT-I12 nominal + io_fingerprint + V1/H5 MMR.
+    provider.set_gnmi_sample(GnmiTelemetrySample {
+        stream_id: "gnmi-stream-fresh-e2e".into(),
+        cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+        sampled_at_ns: envelope.now_ns - 20_000_000,
+        pre_fec_ber_e12: 12,
+        baseline_ber_e12: 10,
+        observation_window_secs: 86_400,
+        tfln_bias_drift_mv: 4,
+        measured_power_mw: 250,
+        measured_temp_c: 64,
+        hardware_fingerprint: envelope.expected_fingerprint,
+    });
+    assert!(gate.photonic_mmr_root().is_none());
+    let governed = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect("efetivação fotônica com gNMI <= 100 ms e evidência V1/H5 deve suceder");
+    assert_eq!(governed.handle.semantics, HandleSemantics::SingleUse);
+    assert_eq!(governed.receipt.handle_id, governed.handle.handle_id);
+    assert_eq!(governed.gnmi_sample.stream_id, "gnmi-stream-fresh-e2e");
+    assert_eq!(governed.evidence.mmr_leaf_index, 0);
+    assert_eq!(gate.photonic_mmr_root(), Some(governed.evidence.mmr_root));
+    assert_eq!(gate.photonic_evidence_records().len(), 1);
+    assert_eq!(sink.issued_count(), 1);
+    assert_eq!(sink.consumed_count(), 1);
+}
+
+#[tokio::test]
+async fn test_collector_config_rejects_fail_open_or_cadence_above_100ms() {
+    use arkhe_kernel::photonic_telemetry_collector::{
+        PhotonicCollectorSample, PhotonicTelemetryCollector, PhotonicTelemetryCollectorConfig,
+        PhotonicTelemetrySource,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    // 1. Cadência nula (0 ms) e cadências > 100 ms (100 ms + 1 ns, 101 ms, 250 ms) devem falhar fechado.
+    for invalid_interval in [
+        Duration::ZERO,
+        Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS) + Duration::from_nanos(1),
+        Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS + 1),
+        Duration::from_millis(250),
+    ] {
+        let err = PhotonicTelemetryCollectorConfig::try_new(
+            invalid_interval,
+            "gnmi-stream-hardened",
+            "optical-tap-hardened",
+        )
+        .expect_err("cadência nula ou > 100 ms deve ser rejeitada por PhotonicTelemetryCollectorConfig::try_new");
+        assert_eq!(err.code, PhotonicRejectionCode::RejectedTelemetryMissing);
+    }
+
+    // 2. stream_id ou tap_id vazios também devem ser rejeitados fail-closed.
+    let err_empty_stream = PhotonicTelemetryCollectorConfig::try_new(
+        Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS),
+        "   ",
+        "optical-tap-hardened",
+    )
+    .expect_err("stream_id vazio deve ser rejeitado");
+    assert_eq!(
+        err_empty_stream.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+
+    let err_empty_tap = PhotonicTelemetryCollectorConfig::try_new(
+        Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS),
+        "gnmi-stream-hardened",
+        "",
+    )
+    .expect_err("tap_id vazio deve ser rejeitado");
+    assert_eq!(
+        err_empty_tap.code,
+        PhotonicRejectionCode::RejectedTelemetryMissing
+    );
+
+    // 3. Padrão canônico e limite exato de 100 ms são aceitos.
+    let default_cfg = PhotonicTelemetryCollectorConfig::default();
+    assert_eq!(
+        default_cfg.poll_interval(),
+        Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS)
+    );
+    let exact_100ms = PhotonicTelemetryCollectorConfig::try_new(
+        Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS),
+        "gnmi-stream-100ms",
+        "optical-tap-100ms",
+    )
+    .expect("cadência exatamente igual a 100 ms deve ser aceita");
+    assert_eq!(
+        exact_100ms.poll_interval(),
+        Duration::from_millis(GNMI_TELEMETRY_CADENCE_MS)
+    );
+    assert_eq!(exact_100ms.stream_id(), "gnmi-stream-100ms");
+    assert_eq!(exact_100ms.tap_id(), "optical-tap-100ms");
+
+    // 4. Sem modo fail-open: qualquer erro na fonte gNMI invalida imediatamente o buffer
+    //    (fail-closed) e bloqueia authorize_photonic_act_with_evidence no ContainmentGate.
+    struct FailingSource {
+        fail: AtomicBool,
+        sample: PhotonicCollectorSample,
+    }
+
+    #[async_trait]
+    impl PhotonicTelemetrySource for FailingSource {
+        async fn sample(&self) -> Result<PhotonicCollectorSample, String> {
+            if self.fail.load(Ordering::Acquire) {
+                return Err("erro determinístico na subscrição gNMI".into());
+            }
+            Ok(self.sample)
+        }
+    }
+
+    let envelope = fixture_envelope();
+    let act = fixture_act();
+    let expected_egress = OpticalIoFingerprint::expected_egress_digest(
+        &act.route,
+        &act.tenant,
+        &envelope.wavelength_id,
+        &envelope.switch_port,
+    );
+    let source = Arc::new(FailingSource {
+        fail: AtomicBool::new(false),
+        sample: PhotonicCollectorSample {
+            sequence: 1,
+            cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+            sampled_at_ns: envelope.now_ns - 10_000_000,
+            pre_fec_ber_e12: 12,
+            baseline_ber_e12: 10,
+            observation_window_secs: 86_400,
+            tfln_bias_drift_mv: 4,
+            measured_power_mw: 250,
+            measured_temp_c: 64,
+            hardware_fingerprint: envelope.expected_fingerprint,
+            observed_egress_digest: expected_egress,
+        },
+    });
+
+    let cfg = PhotonicTelemetryCollectorConfig::try_new(
+        Duration::from_millis(10),
+        "gnmi-stream-fail-closed",
+        "optical-tap-fail-closed",
+    )
+    .expect("configuração 10 ms válida");
+    let collector = PhotonicTelemetryCollector::try_start(
+        Arc::clone(&source) as Arc<dyn PhotonicTelemetrySource>,
+        cfg,
+    )
+    .expect("coletor deve iniciar com cadência 10 ms");
+    let reader = collector.reader();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector
+            .telemetry()
+            .published_snapshots
+            .load(Ordering::Relaxed)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve publicar amostra nominal inicial");
+    assert!(reader.is_healthy());
+
+    // Dispara erro de fonte: o coletor deve invalidar incondicionalmente o buffer (fail-closed).
+    source.fail.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while collector.telemetry().source_errors.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coletor deve registrar erro da fonte gNMI");
+    assert!(
+        !reader.is_healthy(),
+        "erro de fonte gNMI deve sempre marcar o leitor como não saudável (fail-closed)"
+    );
+
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(Arc::new(reader) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x62u8; 32]));
+    let err = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect_err("ContainmentGate deve rejeitar fail-closed após erro na fonte do coletor gNMI");
+    assert_eq!(err.code, PhotonicRejectionCode::RejectedTelemetryMissing);
+    assert_eq!(sink.issued_count(), 0);
+
+    collector.shutdown().await;
+}
+
 mod production_excludes_authorize_photonic_act {
     use super::{build_gate, fixture_act, fixture_envelope, AssertivePhotonicFinalitySink};
     use arkhe_core::photonic::{OpticalCandidateAct, OpticalTelemetry, PhotonicPolicyEnvelope};
@@ -3472,16 +3766,16 @@ mod production_excludes_authorize_photonic_act {
             _envelope: &PhotonicPolicyEnvelope,
             _telemetry: Option<&OpticalTelemetry>,
         ) -> &'static str {
-            "absent_in_production"
+            "absent_in_all_builds"
         }
     }
 
     impl<P: arkhe_governance::PolicyResolver> ProbeNoAuthorizePhotonicAct for ContainmentGate<P> {}
 
     #[test]
-    fn authorize_photonic_act_is_not_exposed_without_test_utils() {
-        // Em builds de produção sem `test-utils`, `ContainmentGate::authorize_photonic_act`
-        // não pode existir como método inerente; caso contrário, sombrearia o trait acima.
+    fn authorize_photonic_act_is_not_exposed_in_any_build() {
+        // `ContainmentGate::authorize_photonic_act` foi removido integralmente;
+        // caso volte a existir como método inerente, sombrearia o trait acima.
         let envelope = fixture_envelope();
         let sink = Arc::new(AssertivePhotonicFinalitySink::new(
             envelope.current_policy_epoch,
@@ -3491,184 +3785,8 @@ mod production_excludes_authorize_photonic_act {
         let gate = build_gate(sink);
         let act = fixture_act();
         let marker: &'static str = gate.authorize_photonic_act(&act, &envelope, None);
-        assert_eq!(marker, "absent_in_production");
+        assert_eq!(marker, "absent_in_all_builds");
     }
-}
-
-/// Teste consumidor/integração fail-closed para `PhotonicTelemetryCollector::start`:
-/// - Limita `poll_interval` acima de `100 ms` (`GNMI_TELEMETRY_CADENCE_MS`) para `<= 100 ms`
-///   e `Duration::ZERO` para `>= 1 ms`;
-/// - Invalida obrigatoriamente o buffer em erro da fonte gNMI, bloqueando
-///   `ContainmentGate::authorize_photonic_act_with_evidence` com `RejectedTelemetryMissing`.
-#[tokio::test]
-async fn test_collector_clamps_cadence_to_100ms_and_invalidates_buffer_on_source_error() {
-    use arkhe_kernel::photonic_telemetry_collector::{
-        PhotonicCollectorSample, PhotonicTelemetryCollector, PhotonicTelemetryCollectorConfig,
-        PhotonicTelemetrySource,
-    };
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
-
-    struct FlakyCadenceSource {
-        seq: AtomicU64,
-        fail_next: AtomicBool,
-        sample: PhotonicCollectorSample,
-    }
-
-    #[async_trait]
-    impl PhotonicTelemetrySource for FlakyCadenceSource {
-        async fn sample(&self) -> Result<PhotonicCollectorSample, String> {
-            if self.fail_next.load(Ordering::Acquire) {
-                return Err("falha de transporte na subscrição gNMI".into());
-            }
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let mut next = self.sample;
-            next.sequence = seq;
-            Ok(next)
-        }
-    }
-
-    let envelope = fixture_envelope();
-    let act = fixture_act();
-    let expected_egress = OpticalIoFingerprint::expected_egress_digest(
-        &act.route,
-        &act.tenant,
-        &envelope.wavelength_id,
-        &envelope.switch_port,
-    );
-    let base_sample = PhotonicCollectorSample {
-        sequence: 1,
-        cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
-        sampled_at_ns: envelope.now_ns - 15_000_000,
-        pre_fec_ber_e12: 12,
-        baseline_ber_e12: 10,
-        observation_window_secs: 86_400,
-        tfln_bias_drift_mv: 4,
-        measured_power_mw: 250,
-        measured_temp_c: 64,
-        hardware_fingerprint: envelope.expected_fingerprint,
-        observed_egress_digest: expected_egress,
-    };
-
-    // 1) Cadência configurada em 60 s (>> 100 ms) deve sofrer clamping fail-closed para <= 100 ms:
-    // 3 ciclos completos (t=0, t=100ms, t=200ms) devem ocorrer em menos de 800 ms.
-    let source = Arc::new(FlakyCadenceSource {
-        seq: AtomicU64::new(0),
-        fail_next: AtomicBool::new(false),
-        sample: base_sample,
-    });
-    let collector = PhotonicTelemetryCollector::start(
-        Arc::clone(&source) as Arc<dyn PhotonicTelemetrySource>,
-        PhotonicTelemetryCollectorConfig {
-            poll_interval: Duration::from_secs(60),
-            stream_id: "gnmi-clamp-test-01".into(),
-            tap_id: "optical-tap-clamp-01".into(),
-        },
-    );
-    let reader = collector.reader();
-
-    tokio::time::timeout(Duration::from_millis(800), async {
-        while collector
-            .telemetry()
-            .published_snapshots
-            .load(Ordering::Relaxed)
-            < 3
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("poll_interval acima de 100 ms deve sofrer clamping para <= 100 ms");
-    assert!(
-        collector.telemetry().poll_cycles.load(Ordering::Relaxed) >= 3,
-        "clamping para <= 100 ms deve executar ao menos 3 ciclos de coleta dentro de 800 ms"
-    );
-    assert!(reader.is_healthy());
-
-    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
-        envelope.current_policy_epoch,
-        envelope.safety_plane_epoch,
-        envelope.now_ns,
-    ));
-    let gate = build_gate(Arc::clone(&sink))
-        .with_photonic_evidence_provider(
-            Arc::new(reader.clone()) as Arc<dyn PhotonicEvidenceProvider>
-        )
-        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
-
-    gate.authorize_photonic_act_with_evidence(&act, &envelope)
-        .await
-        .expect("autorização nominal com coletor saudável deve passar");
-    assert_eq!(sink.commit_count(), 1);
-
-    // 2) Erro na fonte gNMI deve invalidar obrigatoriamente o buffer (sem caminho fail-open)
-    // e fazer o ContainmentGate rejeitar com RejectedTelemetryMissing sem efetivar no sink.
-    source.fail_next.store(true, Ordering::Release);
-    tokio::time::timeout(Duration::from_millis(800), async {
-        while collector.telemetry().source_errors.load(Ordering::Relaxed) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("coletor com cadência limitada a <= 100 ms deve observar erro da fonte rapidamente");
-
-    assert!(
-        !reader.is_healthy(),
-        "erro da fonte deve invalidar obrigatoriamente a saúde do buffer"
-    );
-    let latest_err = reader
-        .latest_sample()
-        .expect_err("leitura do buffer após erro da fonte deve falhar fechado");
-    assert_eq!(
-        latest_err.code,
-        PhotonicRejectionCode::RejectedTelemetryMissing
-    );
-
-    let mut act_after_err = fixture_act();
-    act_after_err.nonce = "nonce-clamp-source-error-fail-closed".into();
-    let gate_err = gate
-        .authorize_photonic_act_with_evidence(&act_after_err, &envelope)
-        .await
-        .expect_err("ContainmentGate deve falhar fechado quando o coletor registra erro de fonte");
-    assert_eq!(
-        gate_err.code,
-        PhotonicRejectionCode::RejectedTelemetryMissing
-    );
-    assert_eq!(
-        sink.commit_count(),
-        1,
-        "nenhum commit adicional pode ocorrer após invalidação do buffer por erro de fonte"
-    );
-
-    collector.shutdown().await;
-
-    // 3) Limite inferior fail-closed: Duration::ZERO deve sofrer clamping para >= 1 ms sem pânico.
-    let zero_source = Arc::new(FlakyCadenceSource {
-        seq: AtomicU64::new(0),
-        fail_next: AtomicBool::new(false),
-        sample: base_sample,
-    });
-    let zero_collector = PhotonicTelemetryCollector::start(
-        Arc::clone(&zero_source) as Arc<dyn PhotonicTelemetrySource>,
-        PhotonicTelemetryCollectorConfig {
-            poll_interval: Duration::ZERO,
-            stream_id: "gnmi-clamp-zero-01".into(),
-            tap_id: "optical-tap-clamp-zero-01".into(),
-        },
-    );
-    tokio::time::timeout(Duration::from_millis(500), async {
-        while zero_collector
-            .telemetry()
-            .published_snapshots
-            .load(Ordering::Relaxed)
-            < 1
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("poll_interval igual a zero deve sofrer clamping para >= 1 ms e publicar amostras");
-    zero_collector.shutdown().await;
 }
 
 /// Constrói um `PhotonicH5BundleV1` criptograficamente íntegro (AKG-CBOR-v1, BLAKE3 e
