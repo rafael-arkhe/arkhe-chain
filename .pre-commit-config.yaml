@@ -45,6 +45,11 @@ repos:
         entry: python3 scripts/check_architecture.py
         language: system
         pass_filenames: false
+      - id: check-adr-epistemic
+        name: Verificador de completude epistêmica de ADRs
+        entry: python3 scripts/check_adr_epistemic.py
+        language: system
+        pass_filenames: false
       - id: check-telemetry-deps
         name: Verificador de contrato de dependência arkhe-telemetry
         entry: python3 scripts/check_telemetry_deps.py

@@ -19,6 +19,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from .adversarial_catalog import (
+    ADVERSARIAL_CATALOG_TOTAL_CASES,
+    AdversarialCoverageReport,
+)
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
@@ -29,6 +33,7 @@ from .contracts import (
     IntegrityError,
     NCA001GateStatus,
     SignedPlatformAttestation,
+    V0617ManifestVerificationResult,
 )
 from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
@@ -586,6 +591,8 @@ class HomologationMatrixReport:
     blocking_reasons: tuple[str, ...] = ()
     anti_rollback_verdict: dict[str, Any] | None = None
     platform_lock_matrix: dict[str, str] | None = None
+    adversarial_coverage: dict[str, Any] | None = None
+    manifest_verification: dict[str, Any] | None = None
     agi_status: str = AGI_STATUS_NOT_DEMONSTRATED
     schema: str = HOMOLOGATION_SCHEMA
     policy_version: str = POLICY_VERSION
@@ -650,6 +657,8 @@ class HomologationMatrixReport:
             "blocking_reasons": list(self.blocking_reasons),
             "anti_rollback_verdict": self.anti_rollback_verdict,
             "platform_lock_matrix": self.platform_lock_matrix,
+            "adversarial_coverage": self.adversarial_coverage,
+            "manifest_verification": self.manifest_verification,
         }
 
 
@@ -975,6 +984,123 @@ def _validate_g12_approval(approval: G12ApprovalRecord | None) -> list[str]:
     return reasons
 
 
+def _evaluate_g8_manifest_verification(
+    effective_state: ChecklistItemState,
+    manifest_verification: V0617ManifestVerificationResult,
+) -> tuple[ChecklistItemState, list[str], list[str]]:
+    """Aplica regras contratuais fail-closed de ``MANIFEST.sha256`` sobre o gate ``G8``.
+
+    Bloqueia ``G8`` quando ``manifest_verification.unmanifested_files`` não estiver vazio,
+    quando houver avisos de verificação ou quando a verificação não comprovar nenhum arquivo.
+    """
+    reasons: list[str] = []
+    details: list[str] = []
+    state = effective_state
+
+    if not manifest_verification.verified_files:
+        state = ChecklistItemState.TESTED_FAIL
+        reasons.append("G8_MANIFEST_VERIFICATION_FAILED:NO_VERIFIED_FILES")
+        details.append("Verificação de MANIFEST.sha256 falhou: nenhum arquivo verificado.")
+
+    if manifest_verification.unmanifested_files:
+        if state is not ChecklistItemState.TESTED_FAIL:
+            state = ChecklistItemState.BLOCKED
+        reasons.append(
+            "G8_MANIFEST_UNMANIFESTED_FILES:" + ",".join(manifest_verification.unmanifested_files)
+        )
+        details.append(
+            f"MANIFEST.sha256 bloqueado em G8: {len(manifest_verification.unmanifested_files)} "
+            "arquivo(s) não manifestado(s) encontrado(s)."
+        )
+    elif manifest_verification.warnings:
+        if state is not ChecklistItemState.TESTED_FAIL:
+            state = ChecklistItemState.BLOCKED
+        reasons.append(
+            "G8_MANIFEST_VERIFICATION_WARNINGS:" + ",".join(manifest_verification.warnings)
+        )
+        details.append(
+            f"MANIFEST.sha256 bloqueado em G8 por {len(manifest_verification.warnings)} "
+            "aviso(s) de verificação."
+        )
+    elif manifest_verification.verified_files:
+        details.append(
+            f"MANIFEST.sha256 verificado integralmente em G8 "
+            f"({len(manifest_verification.verified_files)} arquivo(s) verificado(s), "
+            "0 arquivo(s) não manifestado(s))."
+        )
+
+    return state, reasons, details
+
+
+def _evaluate_g11_adversarial_report(
+    effective_state: ChecklistItemState,
+    adversarial_report: AdversarialCoverageReport,
+) -> tuple[ChecklistItemState, list[str], list[str]]:
+    """Aplica regras contratuais fail-closed do catálogo ``T-001..T-115`` sobre ``G11``.
+
+    ``G11`` só pode manter ``TESTED_PASS`` quando ``tested_pass_count == 115`` e
+    ``failed_ids == ()`` (sem casos bloqueados ou pendentes em ``NOT_STARTED``).
+    """
+    reasons: list[str] = []
+    details: list[str] = []
+    state = effective_state
+
+    if adversarial_report.failed_ids or adversarial_report.tested_fail_count > 0:
+        state = ChecklistItemState.TESTED_FAIL
+        reasons.append(
+            f"G11_ADVERSARIAL_TESTED_FAIL:"
+            f"{adversarial_report.tested_fail_count}/{ADVERSARIAL_CATALOG_TOTAL_CASES}"
+        )
+        details.append(
+            f"Catálogo adversarial T-001..T-115 reprovado em G11: "
+            f"{adversarial_report.tested_fail_count} falha(s)."
+        )
+    elif adversarial_report.blocked_ids or adversarial_report.blocked_count > 0:
+        if state is not ChecklistItemState.TESTED_FAIL:
+            state = ChecklistItemState.BLOCKED
+        reasons.append(
+            f"G11_ADVERSARIAL_BLOCKED:"
+            f"{adversarial_report.blocked_count}/{ADVERSARIAL_CATALOG_TOTAL_CASES}"
+        )
+        details.append(
+            f"Catálogo adversarial T-001..T-115 bloqueado em G11: "
+            f"{adversarial_report.blocked_count} caso(s) bloqueado(s)."
+        )
+    elif (
+        adversarial_report.tested_pass_count != ADVERSARIAL_CATALOG_TOTAL_CASES
+        or adversarial_report.not_started_ids
+    ):
+        reasons.append(
+            f"G11_ADVERSARIAL_COVERAGE_INCOMPLETE:"
+            f"{adversarial_report.tested_pass_count}/{ADVERSARIAL_CATALOG_TOTAL_CASES}"
+        )
+        if adversarial_report.tested_pass_count > 0:
+            if state not in {ChecklistItemState.TESTED_FAIL, ChecklistItemState.BLOCKED}:
+                state = ChecklistItemState.PARTIAL
+            details.append(
+                f"Cobertura adversarial parcial em G11: "
+                f"{adversarial_report.tested_pass_count}/{ADVERSARIAL_CATALOG_TOTAL_CASES} "
+                f"em TESTED_PASS (exige {ADVERSARIAL_CATALOG_TOTAL_CASES}/"
+                f"{ADVERSARIAL_CATALOG_TOTAL_CASES} sem falhas)."
+            )
+        else:
+            if state is ChecklistItemState.TESTED_PASS:
+                state = ChecklistItemState.BLOCKED
+            elif state not in {ChecklistItemState.TESTED_FAIL, ChecklistItemState.BLOCKED}:
+                state = ChecklistItemState.NOT_STARTED
+            details.append(
+                f"Catálogo adversarial T-001..T-115 sem execuções aprovadas em G11 "
+                f"(0/{ADVERSARIAL_CATALOG_TOTAL_CASES})."
+            )
+    else:
+        details.append(
+            f"Catálogo adversarial T-001..T-115 completo aprovado em G11 "
+            f"({ADVERSARIAL_CATALOG_TOTAL_CASES}/{ADVERSARIAL_CATALOG_TOTAL_CASES}, failed_ids=())."
+        )
+
+    return state, reasons, details
+
+
 # ---------------------------------------------------------------------------
 # API pública de avaliação determinística O(G + E) e inspeção do baseline
 # ---------------------------------------------------------------------------
@@ -994,14 +1120,30 @@ def evaluate_homologation_matrix(
     trust_store: AuthorityTrustStoreProtocol | None = None,
     expected_commit_sha: str | None = None,
     fs_type_detector: FsTypeDetector | None = None,
+    adversarial_report: AdversarialCoverageReport | None = None,
+    manifest_verification: V0617ManifestVerificationResult | None = None,
 ) -> HomologationMatrixReport:
     """Avalia deterministicamente a matriz de homologação ``G0–G12`` em tempo ``O(G + E)``.
 
     Rejeita evidência declarada sem ``artifact_sha256`` válido, bloqueia fechamento
     sem qualquer campo obrigatório, impõe ``NFS/SMB = NOT_ESTABLISHED``, exige as 4
-    plataformas em ``G9``, bloqueia auto-aprovação em ``G12`` e preserva
+    plataformas em ``G9``, bloqueia ``G8`` quando ``MANIFEST.sha256`` contiver arquivos
+    não manifestados ou falhar, exige ``115/115`` sem falhas em ``G11`` quando
+    ``adversarial_report`` for fornecido, bloqueia auto-aprovação em ``G12`` e preserva
     ``agi_status == "NOT_DEMONSTRATED"``.
     """
+    if adversarial_report is not None and not isinstance(
+        adversarial_report, AdversarialCoverageReport
+    ):
+        raise IntegrityError(
+            f"INVALID_ADVERSARIAL_REPORT_TYPE ({type(adversarial_report).__name__})"
+        )
+    if manifest_verification is not None and not isinstance(
+        manifest_verification, V0617ManifestVerificationResult
+    ):
+        raise IntegrityError(
+            f"INVALID_MANIFEST_VERIFICATION_TYPE ({type(manifest_verification).__name__})"
+        )
     # 1. Indexação única O(E) por GateId (zero varreduras quadráticas)
     evidence_by_gate: dict[GateId, list[EvidenceRecord]] = {gid: [] for gid in ALL_GATE_IDS}
     for rec in evidence:
@@ -1094,6 +1236,23 @@ def evaluate_homologation_matrix(
                 }:
                     effective_state = ChecklistItemState.NOT_STARTED
                 reasons.append("G3_PLATFORM_LOCK_MATRIX_NOT_EXECUTED")
+
+        # Integração real de G8 com V0617ManifestVerificationResult (MANIFEST.sha256)
+        if gid is GateId.G8 and manifest_verification is not None:
+            effective_state, g8_mf_reasons, g8_mf_details = _evaluate_g8_manifest_verification(
+                effective_state, manifest_verification
+            )
+            reasons.extend(g8_mf_reasons)
+            detail_parts.extend(g8_mf_details)
+
+        # Integração real de G11 com AdversarialCoverageReport (T-001..T-115)
+        if gid is GateId.G11 and adversarial_report is not None:
+            effective_state, g11_adv_reasons, g11_adv_details = _evaluate_g11_adversarial_report(
+                effective_state, adversarial_report
+            )
+            reasons.extend(g11_adv_reasons)
+            detail_parts.extend(g11_adv_details)
+            art_shas = tuple(dict.fromkeys((*art_shas, adversarial_report.report_sha256)))
 
         # Regra das 4 plataformas obrigatórias e bloqueio NFS/SMB em G9
         if gid is GateId.G9:
@@ -1242,6 +1401,12 @@ def evaluate_homologation_matrix(
         anti_rollback_verdict=resolved_ar.to_dict() if resolved_ar is not None else None,
         platform_lock_matrix=dict(sorted(resolved_lock[1].items()))
         if resolved_lock is not None
+        else None,
+        adversarial_coverage=adversarial_report.to_dict()
+        if adversarial_report is not None
+        else None,
+        manifest_verification=manifest_verification.to_dict()
+        if manifest_verification is not None
         else None,
         agi_status=AGI_STATUS_NOT_DEMONSTRATED,
         checklist_states=checklist_states,

@@ -1480,3 +1480,80 @@ fn strict_json_checker_rejects_nfc_colliding_keys() {
         .expect("objetos irmãos válidos em slice devem ser aceitos");
     assert_eq!(parsed_str, parsed_slice);
 }
+
+#[test]
+fn bm25_search_filtered_matches_full_scan_and_preserves_deterministic_tie_break() {
+    let docs = vec![
+        Document::new("doc-d", "auditoria pagamento recibo"),
+        Document::new("doc-b", "auditoria pagamento recibo"),
+        Document::new("doc-a", "auditoria pagamento recibo"),
+        Document::new("doc-c", "auditoria pagamento recibo"),
+        Document::new("doc-e", "auditoria pagamento recibo"),
+        Document::new(
+            "doc-top",
+            "auditoria pagamento pagamento pagamento recibo consenso",
+        ),
+        Document::new("doc-mid", "auditoria pagamento consenso"),
+        Document::new("doc-low", "auditoria"),
+        Document::new("doc-empty", ""),
+    ];
+    let index = Bm25Index::new(docs.clone(), 1.2, 0.75).unwrap();
+    let mut reversed_docs = docs;
+    reversed_docs.reverse();
+    let reversed_index = Bm25Index::new(reversed_docs, 1.2, 0.75).unwrap();
+
+    // 1. Paridade exata entre search_filtered e full-scan + filtro pós-scan para vários k e predicados.
+    let queries = [
+        "auditoria pagamento recibo",
+        "pagamento pagamento consenso",
+        "auditoria",
+        "termo-inexistente",
+        "",
+    ];
+    for query in queries {
+        let full = index.search(query, index.doc_count());
+        for k in [0, 1, 2, 3, 5, 16] {
+            let expected_all: Vec<(String, f64)> = full
+                .iter()
+                .take(k)
+                .map(|hit| (hit.id.clone(), hit.score))
+                .collect();
+            assert_eq!(
+                index.search_filtered(query, k, |_| true),
+                expected_all,
+                "paridade sem filtro falhou para query='{query}' k={k}"
+            );
+
+            let predicate = |id: &str| id != "doc-top" && id != "doc-a" && id != "doc-d";
+            let expected_filtered: Vec<(String, f64)> = full
+                .iter()
+                .filter(|hit| predicate(&hit.id))
+                .take(k)
+                .map(|hit| (hit.id.clone(), hit.score))
+                .collect();
+            let got_filtered = index.search_filtered(query, k, predicate);
+            assert_eq!(
+                got_filtered, expected_filtered,
+                "paridade com filtro falhou para query='{query}' k={k}"
+            );
+            assert_eq!(
+                reversed_index.search_filtered(query, k, predicate),
+                expected_filtered,
+                "invariância à ordem de inserção falhou para query='{query}' k={k}"
+            );
+
+            assert!(
+                index.search_filtered(query, k, |_| false).is_empty(),
+                "predicado falso deve retornar lista vazia para query='{query}' k={k}"
+            );
+        }
+    }
+
+    // 2. Desempate determinístico (score desc, doc_id asc) quando scores são idênticos.
+    let tied = index.search_filtered("auditoria pagamento recibo", 2, |id| {
+        matches!(id, "doc-a" | "doc-b" | "doc-c" | "doc-d" | "doc-e") && id != "doc-a"
+    });
+    let tied_ids: Vec<&str> = tied.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(tied_ids, vec!["doc-b", "doc-c"]);
+    assert_eq!(tied[0].1.to_bits(), tied[1].1.to_bits());
+}
