@@ -5,6 +5,69 @@ interface IRiscZeroVerifier {
     function verify(bytes calldata seal, bytes32 imageId, bytes32 journalDigest) external view;
 }
 
+/// @title IAfirBond
+/// @notice Contrato de interface para caucionamento (bond) e slashing com commit-reveal anti-MEV,
+///         pull-withdrawal para tesouraria e teto de unbondingPeriod.
+interface IAfirBond {
+    struct Bond {
+        bytes32 keyDigest;
+        address bonder;
+        uint256 amount;
+        uint64 unbondAt;
+        bool slashed;
+    }
+
+    event Bonded(bytes32 indexed deviceId, bytes32 indexed keyDigest, address bonder, uint256 amount);
+    event SlashCommitted(bytes32 indexed commitHash, address indexed challenger, uint256 commitBlock);
+    event Slashed(
+        bytes32 indexed deviceId,
+        bytes32 idLow,
+        bytes32 idHigh,
+        address indexed challenger,
+        uint256 paid,
+        uint256 locked
+    );
+    event TreasuryWithdrawn(address indexed treasury, uint256 amount);
+    event UnbondRequested(bytes32 indexed deviceId, uint64 availableAt);
+    event Withdrawn(bytes32 indexed deviceId, address bonder, uint256 amount);
+
+    error AlreadySlashed();
+    error AlreadyUnbonding();
+    error BondExists();
+    error CommitExists();
+    error CommitExpired();
+    error CommitMissing();
+    error CommitTooRecent();
+    error Empty();
+    error ImageId();
+    error InsufficientBond();
+    error Journal();
+    error MinBond();
+    error NoBond();
+    error NotBonder();
+    error NothingToWithdraw();
+    error NotUnbonding();
+    error Period();
+    error Share();
+    error TooEarly();
+    error TransferFailed();
+    error ZeroAddress();
+
+    function MAX_UNBONDING_PERIOD() external view returns (uint64);
+    function MIN_COMMIT_DELAY() external view returns (uint256);
+    function MAX_COMMIT_AGE() external view returns (uint256);
+    function treasury() external view returns (address);
+    function claimableTreasury() external view returns (uint256);
+    function slashCommits(address challenger, bytes32 commitHash) external view returns (uint256);
+
+    function bond(bytes32 deviceId, bytes32 keyDigest) external payable;
+    function requestUnbond(bytes32 deviceId) external;
+    function withdraw(bytes32 deviceId) external;
+    function commitSlash(bytes32 commitHash) external;
+    function slash(bytes calldata seal, bytes calldata journal, bytes32 salt) external;
+    function withdrawTreasury() external;
+}
+
 /// @title AfirBond
 /// @notice Slashing bond escrow for AFIR devices verified by a RISC Zero fraud proof router.
 contract AfirBond {
