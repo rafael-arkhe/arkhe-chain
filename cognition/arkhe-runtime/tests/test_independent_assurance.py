@@ -9352,3 +9352,227 @@ def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> No
     assert verify_conflict_out["passed"] is False
     assert verify_conflict_out["global_agi_validated"] is False
     assert "conflicting_receipt_sources" in verify_conflict_out["reasons"]
+
+
+def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness() -> None:
+    """Teste consumidor obrigatório (Guardrail 1): falha se o acoplamento de
+    `evaluate_est001_gate_readiness` em `AGIValidationGate.evaluate_est001` for removido.
+    """
+    import hashlib
+    from typing import Any
+
+    from arkhe_runtime.aaca_calibration_conformal import EceBinningSpec
+    from arkhe_runtime.aaca_est001_contracts import (
+        PREDICATE_KEYS,
+        ClaimClass,
+        EstablishmentStatus,
+        EstGateId,
+        EstInvariantId,
+        EstPromotionVerdict,
+        EstTraceabilityMatrix,
+    )
+    from arkhe_runtime.aaca_est001_metrics import aggregate_est001_metrics
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        ALL_EVIDENCE_CLASS_IDS,
+        AutonomyOutcomeRecord,
+        DomainOutcomeRecord,
+        EnergyEfficiencyRecord,
+        Est001EvidenceManifest,
+        EvidenceArtifactRef,
+        EvidenceClassId,
+        GeneralizationOodRecord,
+        LongitudinalRetentionRecord,
+        ThresholdStatus,
+    )
+    from arkhe_runtime.agi_eval_protocol import TransferMetric
+
+    class _StubEstablishedEvaluator:
+        def evaluate_establishment(
+            self,
+            matrix: EstTraceabilityMatrix,
+            *,
+            claim_class: ClaimClass | None = None,
+        ) -> EstPromotionVerdict:
+            effective_claim = claim_class or matrix.claim_class
+            return EstPromotionVerdict(
+                claim_class=effective_claim,
+                system_id=matrix.system_id,
+                status=EstablishmentStatus.ESTABLISHED,
+                established=True,
+                predicates=dict.fromkeys(PREDICATE_KEYS, True),
+                agi_items_passed=355,
+                agi_items_required=355,
+                asi_items_passed=0,
+                asi_items_required=0,
+                adv_tests_passed=18,
+                adv_tests_required=18,
+                gates_passed=tuple(EstGateId),
+                gates_failed=(),
+                invariants_satisfied=tuple(EstInvariantId),
+                invariants_violated=(),
+                reason_codes=(),
+                canonical_digest="a" * 64,
+                matrix_digest="b" * 64,
+            )
+
+    matrix = EstTraceabilityMatrix(
+        matrix_id="est001-consumer-matrix-v1",
+        system_id="arkhe-candidate-v1",
+        claim_class=ClaimClass.AGI,
+        items=(),
+        adv_tests=(),
+        gate_verdicts=(),
+        invariant_results=dict.fromkeys(EstInvariantId, True),
+    )
+    stub_evaluator = _StubEstablishedEvaluator()
+    gate = AGIValidationGate(
+        gate_id="arkhe-f6-est001-metrics-readiness-gate",
+        external_key_registry=EvaluatorKeyRegistry(),
+    )
+
+    def _make_manifest(*, omit: EvidenceClassId | None = None) -> Est001EvidenceManifest:
+        artifacts = tuple(
+            EvidenceArtifactRef(
+                evidence_class=ev_cls,
+                uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
+                sha256_digest=hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest(),
+                independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+            )
+            for ev_cls in ALL_EVIDENCE_CLASS_IDS
+            if ev_cls is not omit
+        )
+        return Est001EvidenceManifest(
+            manifest_id="est001-manifest-full" if omit is None else f"est001-omit-{omit.value}",
+            artifacts=artifacts,
+        )
+
+    base_inputs: dict[str, Any] = {
+        "domain_outcomes": (DomainOutcomeRecord(domain="d01", successes=9, total=10),),
+        "autonomy_outcomes": tuple(
+            AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=0)
+            for _ in range(10)
+        ),
+        "transfer_metric": TransferMetric(
+            in_distribution_score=0.90,
+            ood_score=0.81,
+            transfer_gap=0.09,
+            transfer_ratio=0.90,
+        ),
+        "transfer_sample_count": 10,
+        "retention_records": tuple(
+            LongitudinalRetentionRecord(score_pre=0.80, score_post=0.76) for _ in range(5)
+        ),
+        "generalization_ood": GeneralizationOodRecord(sr_id=0.90, sr_ood=0.81, sample_count=10),
+        "energy_efficiency": EnergyEfficiencyRecord(
+            weighted_sr=0.85,
+            e_measured=1.5,
+            e_ref=1.0,
+            sample_count=10,
+        ),
+        "calibration_confidences": (0.80,) * 10,
+        "calibration_outcomes": (True,) * 8 + (False,) * 2,
+        "calibration_ece_spec": EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
+    }
+
+    full_manifest = _make_manifest()
+    validated_snapshot = aggregate_est001_metrics(
+        **base_inputs,
+        threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+        preregistered_validation_id="prereg-est001-consumer-001",
+    )
+
+    # 1. Snapshot validado + manifesto EV-01..EV-20 completo -> aprovado em escopo de protocolo
+    ok_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        require_metrics_readiness=True,
+        now=1_766_680_000,
+    )
+    assert ok_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert ok_decision.protocol_assurance_passed is True
+    assert ok_decision.global_agi_validated is False
+    assert ok_decision.metadata["est001_metrics_readiness_eligible"] is True
+    assert ok_decision.metadata["est001_metrics_readiness_status"] == "READY_FOR_ESTABLISHED"
+
+    # 2. Limiar pendente (THRESHOLD_PENDING_VALIDATION) -> bloqueia promoção fail-closed
+    pending_snapshot = aggregate_est001_metrics(**base_inputs)
+    pending_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        metrics_snapshot=pending_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert pending_decision.status == AssuranceGateStatus.NOT_DEMONSTRATED
+    assert pending_decision.protocol_assurance_passed is False
+    assert pending_decision.global_agi_validated is False
+    assert pending_decision.metadata["est001_established"] is False
+    assert pending_decision.metadata["est001_metrics_readiness_eligible"] is False
+    assert "HOLD_THRESHOLD_PENDING_VALIDATION" in pending_decision.reasons
+
+    # 3. Métrica INDETERMINATE (ex.: e_measured == 0.0 -> EI INDETERMINATE) -> bloqueia promoção
+    indeterminate_inputs = dict(base_inputs)
+    indeterminate_inputs["energy_efficiency"] = EnergyEfficiencyRecord(
+        weighted_sr=0.85,
+        e_measured=0.0,
+        e_ref=1.0,
+        sample_count=10,
+    )
+    indeterminate_snapshot = aggregate_est001_metrics(**indeterminate_inputs)
+    indeterminate_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        metrics_snapshot=indeterminate_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert indeterminate_decision.status == AssuranceGateStatus.FAILED
+    assert indeterminate_decision.protocol_assurance_passed is False
+    assert indeterminate_decision.global_agi_validated is False
+    assert indeterminate_decision.metadata["est001_established"] is False
+    assert "ei" in indeterminate_decision.metadata["est001_metrics_indeterminate"]
+
+    # 4. Cobertura EV-01..EV-20 incompleta (sem EV-05) -> bloqueia promoção
+    incomplete_manifest = _make_manifest(omit=EvidenceClassId.EV_05)
+    incomplete_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=incomplete_manifest,
+        now=1_766_680_000,
+    )
+    assert incomplete_decision.status == AssuranceGateStatus.FAILED
+    assert incomplete_decision.protocol_assurance_passed is False
+    assert incomplete_decision.global_agi_validated is False
+    assert incomplete_decision.metadata["est001_established"] is False
+    assert incomplete_decision.metadata["est001_metrics_missing_evidence_classes"] == ["EV-05"]
+
+    # 5. require_metrics_readiness=True sem snapshot/manifesto -> bloqueia fail-closed
+    missing_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        require_metrics_readiness=True,
+        now=1_766_680_000,
+    )
+    assert missing_decision.status == AssuranceGateStatus.FAILED
+    assert missing_decision.protocol_assurance_passed is False
+    assert missing_decision.global_agi_validated is False
+    assert missing_decision.metadata["est001_established"] is False
+    assert "missing_est001_metrics_snapshot" in missing_decision.reasons
+    assert "missing_est001_evidence_manifest" in missing_decision.reasons
+
+    # 6. Snapshot inválido (tipo errado) -> bloqueia fail-closed via Est001MetricsContractError
+    invalid_decision = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        metrics_snapshot={"forged": True},  # type: ignore[arg-type]
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert invalid_decision.status == AssuranceGateStatus.FAILED
+    assert invalid_decision.protocol_assurance_passed is False
+    assert invalid_decision.global_agi_validated is False
+    assert invalid_decision.metadata["est001_established"] is False
+    assert "EST001_INVALID_SNAPSHOT" in invalid_decision.reasons
