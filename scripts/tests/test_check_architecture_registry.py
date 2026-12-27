@@ -2539,6 +2539,68 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                         msg=errors_fallback,
                     )
 
+    def test_constitutional_manifest_allows_converged_arkhe_core_rev_and_rejects_invalid_sha(
+        self,
+    ) -> None:
+        """Aceita rev convergido de arkhe-core (483459d8...), preserva legado (ed9f2a49...) e rejeita SHA inválido."""
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+
+        def _manifest_with_rev(rev: str) -> list[tuple[str, str, dict]]:
+            return [
+                (
+                    "workspace-root",
+                    ".",
+                    {
+                        "workspace": {
+                            "dependencies": {
+                                "arkhe-core": {
+                                    "git": "https://github.com/rafael-arkhe/arkhe-chain",
+                                    "rev": rev,
+                                }
+                            }
+                        }
+                    },
+                )
+            ]
+
+        converged_errors = check_architecture_registry.validate_constitutional_manifest(
+            ROOT,
+            "rafael-arkhe/arkhe-os",
+            registry,
+            parsed_manifests=_manifest_with_rev("483459d8d339cf4cbb31b023bcc44213671b56ab"),
+        )
+        self.assertEqual(converged_errors, [], msg=converged_errors)
+
+        arkhe_os_errors = check_architecture_registry.validate_constitutional_manifest(
+            ROOT,
+            "rafael-arkhe/arkhe-os",
+            registry,
+            parsed_manifests=_manifest_with_rev("ed9f2a4918998b196b3b2b1ad0be9043c8968412"),
+        )
+        self.assertEqual(arkhe_os_errors, [], msg=arkhe_os_errors)
+
+        divergent_errors = check_architecture_registry.validate_constitutional_manifest(
+            ROOT,
+            "rafael-arkhe/arkhe-os",
+            registry,
+            parsed_manifests=_manifest_with_rev("0000000000000000000000000000000000000000"),
+        )
+        self.assertTrue(
+            any("pino obsoleto ou divergente de arkhe-core" in err for err in divergent_errors),
+            msg=divergent_errors,
+        )
+
+        malformed_errors = check_architecture_registry.validate_constitutional_manifest(
+            ROOT,
+            "rafael-arkhe/arkhe-os",
+            registry,
+            parsed_manifests=_manifest_with_rev("not-a-valid-sha"),
+        )
+        self.assertTrue(
+            any("deve fixar 'rev' Git completo de 40 hex" in err for err in malformed_errors),
+            msg=malformed_errors,
+        )
+
 
 def test_aaca_canonical_contracts_have_single_definition() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""
