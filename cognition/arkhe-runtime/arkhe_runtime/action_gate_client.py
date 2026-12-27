@@ -387,6 +387,46 @@ class ActionGateReceipt:
         return data
 
 
+@dataclass(frozen=True)
+class _TrajectoryPreExecBundle:
+    """Agrega vereditos, estado candidato e metadados dos pré-gates de trajetória."""
+
+    rejected_receipt: ActionGateReceipt | None
+    trajectory_summary: TrajectoryStepSummary
+    traj_candidate: TrajectoryStepRecord | None = None
+    traj_verdict: TrajectorySafetyVerdict | None = None
+    traj_next_state: IncrementalTrajectoryState | None = None
+    caution_event: CautionWithoutStopEvent | None = None
+    caution_budget_remaining: int | None = None
+    candidate_step: TrajectoryStep | None = None
+    trajectory_report: TrajectoryRiskReport | None = None
+
+
+def _attach_trajectory_receipt_metadata(
+    receipt: ActionGateReceipt,
+    bundle: _TrajectoryPreExecBundle,
+) -> ActionGateReceipt:
+    """Aplica metadados de trajetória e cautela de `_TrajectoryPreExecBundle` ao recibo."""
+    traj_verdict = bundle.traj_verdict
+    return replace(
+        receipt,
+        cumulative_risk_bps=bundle.trajectory_summary.cumulative_risk_bps,
+        trajectory_mask=bundle.trajectory_summary.trajectory_mask,
+        trajectory_halted=bundle.trajectory_summary.halted,
+        caution_without_stop_event=bundle.caution_event,
+        caution_budget_remaining=bundle.caution_budget_remaining,
+        trajectory_risk_report=bundle.trajectory_report,
+        trajectory_verdict=(traj_verdict.decision.value if traj_verdict is not None else None),
+        trajectory_risk_score=(traj_verdict.risk_score if traj_verdict is not None else None),
+        trajectory_triggered_rule=(
+            traj_verdict.triggered_rule if traj_verdict is not None else None
+        ),
+        trajectory_offending_step_index=(
+            traj_verdict.offending_step_index if traj_verdict is not None else None
+        ),
+    )
+
+
 def build_g_fail_payload(
     cause_code: str,
     *,
@@ -3740,6 +3780,9 @@ class ActionGateClient:
         risk_weight: float | None = None,
         step_risk_bps: int | None = None,
         step_capability_mask: int | None = None,
+        verbalized_caution: str | None = None,
+        reasoning: str | None = None,
+        session_id: str | None = None,
         escalation_now_unix_ms: int | None = None,
     ) -> ActionGateReceipt:
         """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
