@@ -1,10 +1,14 @@
+import json
 import re
 import shutil
 import subprocess
 import unittest
 from pathlib import Path
 
-import yaml
+try:
+    import yaml  # type: ignore[import-not-found]
+except ImportError:
+    yaml = None
 
 ROOT = Path(__file__).resolve().parents[3]
 CHART = ROOT / "ops/multicloud/charts/arkhe-service"
@@ -15,6 +19,145 @@ ARCHITECTURE_DOC = ROOT / "ops/multicloud/docs/ARCHITECTURE.md"
 CADDYFILE = ROOT / "ops/enterprise/Caddyfile"
 ENVOY_CONFIG = ROOT / "ops/otel/envoy.yaml"
 DUMMY_DIGEST = "sha256:" + "a" * 64
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            if i == 0 or line[i - 1] != "\\":
+                in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or line[i - 1].isspace():
+                return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
+def _parse_yaml_scalar(raw: str):
+    value = raw.strip()
+    if value == "{}":
+        return {}
+    if value == "[]":
+        return []
+    if value.startswith("{") and value.endswith("}"):
+        inner = value[1:-1].strip()
+        if not inner:
+            return {}
+        result = {}
+        for part in inner.split(","):
+            key, val = part.split(":", 1)
+            result[key.strip().strip("'\"")] = _parse_yaml_scalar(val)
+        return result
+    if value.startswith("[") and value.endswith("]"):
+        inner = value[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_scalar(part) for part in inner.split(",")]
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return json.loads(value)
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    if value in ("null", "~", ""):
+        return None
+    if re.fullmatch(r"-?\d+", value):
+        return int(value)
+    if re.fullmatch(r"-?\d+\.\d+", value):
+        return float(value)
+    return value
+
+
+def _split_yaml_key_value(text: str) -> tuple[str, str]:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(text):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            if idx == 0 or text[idx - 1] != "\\":
+                in_double = not in_double
+        elif ch == ":" and not in_single and not in_double:
+            if idx + 1 == len(text) or text[idx + 1].isspace():
+                return text[:idx].strip().strip("'\""), text[idx + 1 :].strip()
+    raise ValueError(f"Expected YAML mapping entry, got: {text!r}")
+
+
+def _parse_yaml_block(lines: list[tuple[int, str]], index: int, indent: int):
+    if index >= len(lines):
+        return {}, index
+    if lines[index][1].startswith("- "):
+        items = []
+        while index < len(lines) and lines[index][0] == indent and lines[index][1].startswith("- "):
+            item_text = lines[index][1][2:].strip()
+            index += 1
+            if not item_text:
+                if index < len(lines) and lines[index][0] > indent:
+                    val, index = _parse_yaml_block(lines, index, lines[index][0])
+                    items.append(val)
+                else:
+                    items.append(None)
+                continue
+            try:
+                key, rest = _split_yaml_key_value(item_text)
+            except ValueError:
+                items.append(_parse_yaml_scalar(item_text))
+                continue
+            entry: dict = {}
+            if rest:
+                entry[key] = _parse_yaml_scalar(rest)
+            elif index < len(lines) and lines[index][0] > indent + 2:
+                val, index = _parse_yaml_block(lines, index, lines[index][0])
+                entry[key] = val
+            else:
+                entry[key] = None
+            while index < len(lines) and lines[index][0] == indent + 2:
+                sub_key, sub_rest = _split_yaml_key_value(lines[index][1])
+                index += 1
+                if sub_rest:
+                    entry[sub_key] = _parse_yaml_scalar(sub_rest)
+                elif index < len(lines) and lines[index][0] > indent + 2:
+                    val, index = _parse_yaml_block(lines, index, lines[index][0])
+                    entry[sub_key] = val
+                else:
+                    entry[sub_key] = None
+            items.append(entry)
+        return items, index
+
+    mapping: dict = {}
+    while index < len(lines) and lines[index][0] == indent:
+        key, rest = _split_yaml_key_value(lines[index][1])
+        index += 1
+        if rest:
+            mapping[key] = _parse_yaml_scalar(rest)
+        elif index < len(lines) and lines[index][0] > indent:
+            val, index = _parse_yaml_block(lines, index, lines[index][0])
+            mapping[key] = val
+        else:
+            mapping[key] = None
+    return mapping, index
+
+
+def _load_yaml_mapping(text: str) -> dict:
+    if yaml is not None:
+        return yaml.safe_load(text)
+    cleaned: list[tuple[int, str]] = []
+    for raw_line in text.splitlines():
+        stripped_comment = _strip_yaml_comment(raw_line)
+        if not stripped_comment.strip():
+            continue
+        indent = len(stripped_comment) - len(stripped_comment.lstrip(" "))
+        cleaned.append((indent, stripped_comment.lstrip(" ")))
+    parsed, _ = _parse_yaml_block(cleaned, 0, cleaned[0][0] if cleaned else 0)
+    return parsed
 
 
 class AdmissionPolicyTests(unittest.TestCase):
@@ -164,7 +307,7 @@ class AdmissionPolicyTests(unittest.TestCase):
                     merged[key] = value
             return merged
 
-        appset = yaml.safe_load(DATA_PLANE_APPSET.read_text(encoding="utf-8"))
+        appset = _load_yaml_mapping(DATA_PLANE_APPSET.read_text(encoding="utf-8"))
         helm_cfg = appset["spec"]["template"]["spec"]["source"]["helm"]
         self.assertIs(
             helm_cfg.get("ignoreMissingValueFiles"),
@@ -193,9 +336,9 @@ class AdmissionPolicyTests(unittest.TestCase):
         self.assertIn('"staging"', staging_overlay_entry)
         self.assertIn("-staging.yaml", staging_overlay_entry)
 
-        base_values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
-        azure_base = yaml.safe_load((CHART / "values-azure.yaml").read_text(encoding="utf-8"))
-        azure_staging = yaml.safe_load(
+        base_values = _load_yaml_mapping((CHART / "values.yaml").read_text(encoding="utf-8"))
+        azure_base = _load_yaml_mapping((CHART / "values-azure.yaml").read_text(encoding="utf-8"))
+        azure_staging = _load_yaml_mapping(
             (CHART / "values-azure-staging.yaml").read_text(encoding="utf-8")
         )
         merged_azure = _deep_merge(_deep_merge(base_values, azure_base), azure_staging)
@@ -209,8 +352,8 @@ class AdmissionPolicyTests(unittest.TestCase):
         self.assertTrue(merged_azure["serviceMesh"]["enabled"])
         self.assertTrue(merged_azure["ciliumL7"]["enabled"])
 
-        aws_base = yaml.safe_load((CHART / "values-aws.yaml").read_text(encoding="utf-8"))
-        aws_staging = yaml.safe_load(
+        aws_base = _load_yaml_mapping((CHART / "values-aws.yaml").read_text(encoding="utf-8"))
+        aws_staging = _load_yaml_mapping(
             (CHART / "values-aws-staging.yaml").read_text(encoding="utf-8")
         )
         merged_aws = _deep_merge(_deep_merge(base_values, aws_base), aws_staging)
@@ -309,9 +452,7 @@ class EdgeHardeningAndScopeContractTests(unittest.TestCase):
             "Bloqueio de /metrics deve preceder a rota catch-all / no Envoy",
         )
 
-        try:
-            import yaml  # type: ignore[import-not-found]
-        except ImportError:
+        if yaml is None:
             return
 
         parsed = yaml.safe_load(envoy_text)
