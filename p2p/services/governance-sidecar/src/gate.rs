@@ -5,7 +5,8 @@ use arkhe_ann_spec::{
     DEFAULT_MAX_GRAD_NORM_FP,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 /// Discrete verification outcomes mandated by INV-ARKHE-02,
 /// matching `agi_core.teleology.constraint_engine.VerificationOutcome`.
@@ -699,9 +700,10 @@ pub(crate) fn verify_evidence_claim_bindings(
             }
             "constraint_outcomes" => {
                 let expected_map: BTreeMap<String, VerificationOutcome> =
-                    serde_json::from_str(&tag[1]).map_err(|err| {
+                    arkhe_core::from_strict_json_slice(tag[1].as_bytes()).map_err(|err| {
                         format!("Tag constraint_outcomes JSON inválida em nostr_event.tags: {err}")
                     })?;
+                validate_nostr_constraint_outcomes_nfc(&expected_map)?;
                 if &expected_map != constraint_outcomes {
                     return Err(
                         "constraint_outcomes diverge do mapa verificado em nostr_event.tags."
@@ -710,6 +712,30 @@ pub(crate) fn verify_evidence_claim_bindings(
                 }
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Garante que todas as chaves da tag Nostr `constraint_outcomes` estejam na forma canônica
+/// Unicode NFC e não colidam após normalização NFC (política fail-closed AACA F0.1).
+fn validate_nostr_constraint_outcomes_nfc(
+    outcomes: &BTreeMap<String, VerificationOutcome>,
+) -> Result<(), String> {
+    let mut seen_nfc = HashSet::with_capacity(outcomes.len());
+    for key in outcomes.keys() {
+        let normalized: String = key.nfc().collect();
+        if !seen_nfc.insert(normalized) {
+            return Err(format!(
+                "FAIL_CLOSED: colisão Unicode NFC detectada na tag constraint_outcomes para a chave '{key}'"
+            ));
+        }
+    }
+    for key in outcomes.keys() {
+        if !is_nfc(key) {
+            return Err(format!(
+                "FAIL_CLOSED: chave fora da forma canônica Unicode NFC na tag constraint_outcomes: '{key}'"
+            ));
         }
     }
     Ok(())
