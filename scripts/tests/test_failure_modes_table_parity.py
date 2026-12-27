@@ -148,6 +148,31 @@ class FailureModesTableParityTests(unittest.TestCase):
         self.assertEqual(missing_after_extra, set())
         self.assertEqual(extra_after_extra, {fabricated_code})
 
+    def test_compositional_risk_code_regression(self) -> None:
+        code = "REJECTED_COMPOSITIONAL_RISK"
+        source_codes = self._collect_source_rejection_codes()
+        self.assertIn(
+            code,
+            source_codes,
+            f"Esperava `{code}` nos contratos-fonte monitorados (`ActionGate.sol`).",
+        )
+
+        matching_rows = [
+            line for line in self.doc_text.splitlines() if line.startswith("|") and code in line
+        ]
+        self.assertTrue(
+            matching_rows,
+            f"Entrada operacional para `{code}` ausente na tabela de `{DOC_PATH.name}`.",
+        )
+        self.assertTrue(
+            any("ActionGate.sol" in row and "HtnStepVerifier.sol" in row for row in matching_rows),
+            f"Entrada de `{code}` em `{DOC_PATH.name}` deve referenciar `ActionGate.sol` e `HtnStepVerifier.sol`.",
+        )
+
+        mutated_missing = self.doc_text.replace(code, "")
+        missing, _ = check_rejection_code_parity(source_codes, mutated_missing)
+        self.assertIn(code, missing)
+
     def test_failure_modes_parity_wired_in_contracts_gate(self) -> None:
         # 1. Makefile: alvo `check-contracts:` deve executar o teste de paridade.
         self.assertTrue(MAKEFILE_PATH.is_file(), f"Makefile ausente: {MAKEFILE_PATH}")

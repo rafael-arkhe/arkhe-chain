@@ -33,11 +33,13 @@ use arkhe_cognition_sdk::{
     agi_params, AgiInvariantGate, AgiVerdictCode, Digest32, LeanGateError, LeanInvariantGate,
     PreferenceConsistencyMetrics, VerifyCoreInvariantGate,
 };
+use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use unicode_normalization::UnicodeNormalization;
 
 pub const AUTHORIZED_FOR_INTEGRATION: &str = "AUTHORIZED_FOR_INTEGRATION";
 pub const STATUS_AUTHORIZED: &str = AUTHORIZED_FOR_INTEGRATION;
@@ -215,23 +217,200 @@ pub fn evaluate_phi_c_boundary(phi_c: Option<f64>) -> PhiCBoundaryVerdict {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct RawCamada0ConstitutionFile {
-    payload: RawCamada0ConstitutionPayload,
-    version: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum F01DuplicateKeyKind {
+    Exact,
+    NfcCollision,
+}
+
+struct StrictF01JsonKeyGuard<'a>(&'a mut Option<F01DuplicateKeyKind>);
+
+impl<'de> DeserializeSeed<'de> for StrictF01JsonKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictF01JsonKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("valid F0.1 JSON value without duplicate or NFC-colliding keys")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i128<E>(self, _v: i128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u128<E>(self, _v: u128) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_byte_buf<E>(self, _v: Vec<u8>) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(StrictF01JsonKeyGuard(self.0))?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen_raw = HashSet::new();
+        let mut seen_nfc = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen_raw.insert(key.clone()) {
+                *self.0 = Some(F01DuplicateKeyKind::Exact);
+                return Err(de::Error::custom("duplicate JSON key (F0.1)"));
+            }
+            let nfc_key: String = key.nfc().collect();
+            if !seen_nfc.insert(nfc_key) {
+                *self.0 = Some(F01DuplicateKeyKind::NfcCollision);
+                return Err(de::Error::custom(
+                    "duplicate JSON key after NFC normalization (F0.1)",
+                ));
+            }
+            map.next_value_seed(StrictF01JsonKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_strict_f01_json_str<T: DeserializeOwned>(raw_json: &str) -> Result<T, String> {
+    let mut duplicate = None;
+    let mut scan_de = serde_json::Deserializer::from_str(raw_json);
+    let scan_res = StrictF01JsonKeyGuard(&mut duplicate).deserialize(&mut scan_de);
+    if let Some(kind) = duplicate {
+        let detail = match kind {
+            F01DuplicateKeyKind::Exact => {
+                "chave JSON duplicada proibida sob F0.1 em CONSTITUTION-v1.json"
+            }
+            F01DuplicateKeyKind::NfcCollision => {
+                "colisão de chaves JSON após normalização Unicode NFC proibida sob F0.1 em CONSTITUTION-v1.json"
+            }
+        };
+        return Err(detail.to_string());
+    }
+    scan_res.map_err(|err| format!("falha ao validar JSON F0.1 de CONSTITUTION-v1.json: {err}"))?;
+    scan_de.end().map_err(|err| {
+        format!("conteúdo excedente após JSON raiz de CONSTITUTION-v1.json: {err}")
+    })?;
+
+    let mut target_de = serde_json::Deserializer::from_str(raw_json);
+    let parsed = T::deserialize(&mut target_de)
+        .map_err(|err| format!("falha ao desserializar CONSTITUTION-v1.json: {err}"))?;
+    target_de.end().map_err(|err| {
+        format!("conteúdo excedente após JSON raiz de CONSTITUTION-v1.json: {err}")
+    })?;
+    Ok(parsed)
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RawCamada0ConstitutionFile {
+    payload: RawCamada0ConstitutionPayload,
+    version: u64,
+    #[serde(default)]
+    min_version: Option<u64>,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default)]
+    key_id: Option<String>,
+    #[serde(default)]
+    issued_at: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<u64>,
+    #[serde(default)]
+    signature: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCamada0ConstitutionPayload {
     policy_id: String,
     statements: RawCamada0ConstitutionStatements,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct RawCamada0ConstitutionCeilings {
+    currency: String,
+    per_action_minor: u64,
+    daily_minor: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct RawCamada0ConstitutionStatements {
     schema: String,
     effects: Vec<String>,
     reserved: Vec<String>,
+    #[serde(default)]
+    ceilings: Option<RawCamada0ConstitutionCeilings>,
+    #[serde(default)]
+    jurisdictions: Option<Vec<String>>,
+    #[serde(default)]
+    max_mandate_seconds: Option<u64>,
 }
 
 impl Camada0ConstitutionAnchor {
@@ -241,9 +420,15 @@ impl Camada0ConstitutionAnchor {
     }
 
     /// Carrega e valida uma âncora constitucional Camada 0 a partir do JSON canônico.
+    ///
+    /// Contrato F0.1 *fail-closed*:
+    /// - rejeita chaves JSON duplicadas exatas ou colisões após normalização Unicode NFC
+    ///   em qualquer nível de aninhamento;
+    /// - impõe esquema fechado (`#[serde(deny_unknown_fields)]`) em arquivo, payload,
+    ///   statements e ceilings;
+    /// - rejeita conteúdo excedente após o objeto JSON raiz.
     pub fn from_json(raw_json: &str) -> Result<Self, String> {
-        let parsed: RawCamada0ConstitutionFile = serde_json::from_str(raw_json)
-            .map_err(|err| format!("falha ao desserializar CONSTITUTION-v1.json: {err}"))?;
+        let parsed: RawCamada0ConstitutionFile = parse_strict_f01_json_str(raw_json)?;
         if parsed.payload.policy_id != CAMADA0_CONSTITUTION_POLICY_ID {
             return Err(format!(
                 "policy_id constitucional inválido: esperado '{}', obtido '{}'",
@@ -3366,5 +3551,114 @@ mod tests {
         let trace_lesioned = gate.ingest_live_attention_observation(&in_envelope);
         assert_eq!(trace_lesioned.tau_status, TauEpistemicStatus::Hold);
         assert_eq!(trace_lesioned.tau_label, "HOLD");
+    }
+
+    #[test]
+    fn camada0_constitution_from_json_rejects_unknown_fields_duplicate_keys_and_nfc_collisions() {
+        // 1. Documento canônico embutido deve continuar válido sob esquema fechado F0.1.
+        let embedded = Camada0ConstitutionAnchor::embedded()
+            .expect("CONSTITUTION-v1.json canônica deve validar sob esquema fechado F0.1");
+        assert_eq!(embedded.policy_id, CAMADA0_CONSTITUTION_POLICY_ID);
+
+        // 2. Campo desconhecido na raiz deve ser rejeitado (deny_unknown_fields).
+        let unknown_root = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"]
+                }
+            },
+            "version": 1,
+            "unexpected_field": true
+        }"#;
+        let err_root = Camada0ConstitutionAnchor::from_json(unknown_root)
+            .expect_err("campo desconhecido na raiz deve falhar fechado");
+        assert!(
+            err_root.contains("unknown field"),
+            "erro esperado de unknown field na raiz, obtido: {err_root}"
+        );
+
+        // 3. Campo desconhecido em statements e ceilings deve ser rejeitado.
+        let unknown_statements = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "rogue_statement": "bypass"
+                }
+            },
+            "version": 1
+        }"#;
+        let err_stmt = Camada0ConstitutionAnchor::from_json(unknown_statements)
+            .expect_err("campo desconhecido em statements deve falhar fechado");
+        assert!(
+            err_stmt.contains("unknown field"),
+            "erro esperado de unknown field em statements, obtido: {err_stmt}"
+        );
+
+        // 4. Chave "effects" duplicada deve ser rejeitada pelo guard F0.1.
+        let dup_effects = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "effects": ["simulate"],
+                    "reserved": ["sign_constitution"]
+                }
+            },
+            "version": 1
+        }"#;
+        let err_dup_effects = Camada0ConstitutionAnchor::from_json(dup_effects)
+            .expect_err("chave effects duplicada deve falhar fechado");
+        assert!(
+            err_dup_effects.contains("F0.1"),
+            "erro esperado de violação F0.1 para chave duplicada effects, obtido: {err_dup_effects}"
+        );
+
+        // 5. Chave "reserved" duplicada deve ser rejeitada pelo guard F0.1.
+        let dup_reserved = r#"{
+            "payload": {
+                "policy_id": "arkhe-constitution",
+                "statements": {
+                    "schema": "arkhe.governance.constitution/1",
+                    "effects": ["run_tests"],
+                    "reserved": ["sign_constitution"],
+                    "reserved": []
+                }
+            },
+            "version": 1
+        }"#;
+        let err_dup_reserved = Camada0ConstitutionAnchor::from_json(dup_reserved)
+            .expect_err("chave reserved duplicada deve falhar fechado");
+        assert!(
+            err_dup_reserved.contains("F0.1"),
+            "erro esperado de violação F0.1 para chave duplicada reserved, obtido: {err_dup_reserved}"
+        );
+
+        // 6. Colisão de chaves após normalização Unicode NFC deve ser rejeitada pelo guard F0.1.
+        let nfc_collision = "{\
+            \"payload\": {\
+                \"policy_id\": \"arkhe-constitution\",\
+                \"statements\": {\
+                    \"schema\": \"arkhe.governance.constitution/1\",\
+                    \"effects\": [\"run_tests\"],\
+                    \"reserved\": [\"sign_constitution\"],\
+                    \"caf\\u00e9\": 1,\
+                    \"cafe\\u0301\": 2\
+                }\
+            },\
+            \"version\": 1\
+        }";
+        let err_nfc = Camada0ConstitutionAnchor::from_json(nfc_collision)
+            .expect_err("colisão NFC de chaves JSON deve falhar fechado");
+        assert!(
+            err_nfc.contains("NFC") && err_nfc.contains("F0.1"),
+            "erro esperado de colisão NFC F0.1, obtido: {err_nfc}"
+        );
     }
 }
