@@ -33,7 +33,12 @@ from verify_federation_contract import loads_strict_json_object  # noqa: E402
 BUNDLE_SCHEMA_V1 = "arkhe-photonic-h5-bundle/v1"
 VERDICT_SCHEMA_V1 = "arkhe-photonic-h5-verification-verdict/v1"
 MAX_DESCRIPTOR_FRESHNESS_WINDOW_NS = 5_000_000_000
+MAX_H5_BUNDLE_BYTES = 16 * 1024 * 1024
+VERIFIER_TIMEOUT_SECS = 30.0
+CARGO_BUILD_TIMEOUT_SECS = 180.0
 REJECTION_FRESHNESS_EXPIRED = "FRESHNESS_EXPIRED"
+REJECTION_INPUT_TOO_LARGE = "INPUT_TOO_LARGE"
+REJECTION_VERIFIER_TIMEOUT = "VERIFIER_TIMEOUT"
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
