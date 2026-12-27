@@ -472,7 +472,7 @@ def test_sidecar_attester_ipc_rejects_forged_ed25519_signature():
     )
     with _run_unix_ipc_once(raw) as sock_path:
         attester = SidecarEd25519Attester(socket_path=sock_path, expected_pubkey_hex=pk_hex)
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
             attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "forged"})
 
 
@@ -520,7 +520,7 @@ def test_sidecar_attester_ipc_rejects_duplicate_json_key_and_nan():
     ).encode()
     with _run_unix_ipc_once(dup_payload) as sock_path:
         attester = SidecarEd25519Attester(socket_path=sock_path, expected_pubkey_hex=pk_hex)
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
             attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "dup-key"})
 
     nan_payload = (
@@ -529,7 +529,7 @@ def test_sidecar_attester_ipc_rejects_duplicate_json_key_and_nan():
     ).encode()
     with _run_unix_ipc_once(nan_payload) as sock_path:
         attester = SidecarEd25519Attester(socket_path=sock_path, expected_pubkey_hex=pk_hex)
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
             attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "nan-val"})
 
 
@@ -544,7 +544,7 @@ def test_sidecar_attester_ipc_rejects_non_object_and_extra_keys():
 
     with _run_unix_ipc_once(b'["signed"]\n') as sock_path:
         attester = SidecarEd25519Attester(socket_path=sock_path, expected_pubkey_hex=pk_hex)
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
             attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "non-obj"})
 
     extra_payload = (
@@ -560,17 +560,27 @@ def test_sidecar_attester_ipc_rejects_non_object_and_extra_keys():
     )
     with _run_unix_ipc_once(extra_payload) as sock_path:
         attester = SidecarEd25519Attester(socket_path=sock_path, expected_pubkey_hex=pk_hex)
-        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        with pytest.raises(RuntimeError, match="FAIL_CLOSED"):
             attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "extra-key"})
 
 
 def test_sidecar_attester_ipc_rejects_oversized_response():
-    max_frame_bytes, SidecarEd25519Attester, _, _, _ = _import_sidecar_solidity()
+    max_frame_bytes, SidecarEd25519Attester, Ed25519PrivateKey, Encoding, PublicFormat = (
+        _import_sidecar_solidity()
+    )
     assert max_frame_bytes == 262_144
+    sk = Ed25519PrivateKey.from_private_bytes(bytes([0x66] * 32))
+    pk_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     digest = bytes([0xEE] * 32)
     oversized = b"A" * 256  # sem '\n' e acima de max_response_bytes=128
 
     with _run_unix_ipc_once(oversized) as sock_path:
-        attester = SidecarEd25519Attester(socket_path=sock_path, max_response_bytes=128)
-        with pytest.raises(ValueError, match="FAIL_CLOSED: resposta IPC excede limite máximo"):
+        attester = SidecarEd25519Attester(
+            socket_path=sock_path,
+            expected_pubkey_hex=pk_hex,
+            max_response_bytes=128,
+        )
+        with pytest.raises(
+            RuntimeError, match="FAIL_CLOSED: resposta IPC do sidecar excedeu o limite máximo"
+        ):
             attester.sign_proposal_digest(digest, proposal_payload={"proposal_id": "oversized"})

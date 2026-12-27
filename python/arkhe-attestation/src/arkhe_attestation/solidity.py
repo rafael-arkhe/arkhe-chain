@@ -13,6 +13,7 @@ import json
 import math
 import os
 import socket
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -34,55 +35,11 @@ DEFAULT_MODEL_ADDRESS = "0x0000000000000000000000000000000000000001"
 DEFAULT_GATE_ADDRESS = "0x0000000000000000000000000000000000000002"
 DEFAULT_TARGET_SCOPE = "lifelong_projector.encoder"
 DEFAULT_CHAIN_ID = 421614  # Arbitrum Sepolia
+MAX_IPC_RESPONSE_BYTES = 65536
 MAX_IPC_FRAME_BYTES = 262_144  # 256 KiB
-_IPC_SIGNED_RESPONSE_KEYS = frozenset({"status", "signature_hex", "signer_pubkey_hex"})
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada na resposta IPC: {key!r}")
-        obj[key] = value
-    return obj
-
-
-def _reject_non_finite_json_constant(constant: str) -> Any:
-    raise ValueError(
-        f"FAIL_CLOSED: constante JSON não finita não permitida na resposta IPC: {constant!r}"
-    )
-
-
-def _strict_json_loads(raw_bytes: bytes) -> Any:
-    """Decodificação JSON estrita (F0.1): rejeita chaves duplicadas e NaN/Infinity."""
-    try:
-        raw_text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"FAIL_CLOSED: resposta IPC não é UTF-8 válido: {exc}") from exc
-    try:
-        return json.loads(
-            raw_text,
-            object_pairs_hook=_reject_duplicate_json_keys,
-            parse_constant=_reject_non_finite_json_constant,
-        )
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"FAIL_CLOSED: payload JSON IPC inválido: {exc}") from exc
-
-
-def _decode_exact_hex(value: Any, *, expected_bytes: int, field_name: str) -> bytes:
-    if not isinstance(value, str):
-        raise ValueError(f"FAIL_CLOSED: {field_name} deve ser string hexadecimal")
-    cleaned = value.strip()
-    if cleaned.startswith(("0x", "0X")):
-        cleaned = cleaned[2:]
-    if len(cleaned) != expected_bytes * 2 or not all(
-        ch in "0123456789abcdefABCDEF" for ch in cleaned
-    ):
-        raise ValueError(
-            f"FAIL_CLOSED: {field_name} deve ter exatamente {expected_bytes} bytes em hexadecimal"
-        )
-    return bytes.fromhex(cleaned)
-
+_IPC_ALLOWED_RESPONSE_KEYS = frozenset(
+    {"status", "signature_hex", "signer_pubkey_hex", "proposal_digest_hex"}
+)
 
 # Constantes de rodada do Keccak-f[1600] (Ethereum Keccak-256, padding 0x01).
 _KECCAK_RC: tuple[int, ...] = (
@@ -444,6 +401,84 @@ def verify_attestation_signature(
         return False
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        norm_key = unicodedata.normalize("NFC", key)
+        if norm_key in obj:
+            raise ValueError(
+                f"FAIL_CLOSED: chave JSON duplicada ou colisão pós-NFC proibida sob F0.1: {norm_key!r}"
+            )
+        obj[norm_key] = value
+    return obj
+
+
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    raise ValueError(f"FAIL_CLOSED: constante JSON não finita proibida sob F0.1: {constant!r}")
+
+
+def _strict_json_loads(raw_text: str) -> Any:
+    """Decodificação JSON estrita (F0.1): rejeita chaves duplicadas/colisões NFC e NaN/Infinity."""
+    try:
+        return json.loads(
+            raw_text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_non_finite_json_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"FAIL_CLOSED: payload JSON IPC inválido sob F0.1: {exc}") from exc
+
+
+def _parse_ed25519_signature_hex(
+    signature_hex: str,
+    *,
+    field_name: str = "signature_hex",
+) -> bytes:
+    """Valida e decodifica uma assinatura Ed25519 hexadecimal de 64 bytes (fail-closed)."""
+    if (
+        not isinstance(signature_hex, str)
+        or not signature_hex
+        or signature_hex != signature_hex.strip()
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} deve ser uma string hexadecimal Ed25519 de 64 bytes"
+        )
+    normalized = signature_hex[2:] if signature_hex.lower().startswith("0x") else signature_hex
+    if len(normalized) != 128:
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} deve ter exatamente 64 bytes (128 chars hex), recebido {len(normalized)}"
+        )
+    try:
+        return bytes.fromhex(normalized)
+    except ValueError as exc:
+        raise ValueError(f"FAIL_CLOSED: {field_name} contém hexadecimal inválido") from exc
+
+
+def _parse_ed25519_pubkey_hex(
+    pubkey_hex: str,
+    *,
+    field_name: str = "expected_pubkey_hex",
+) -> bytes:
+    """Valida e decodifica uma chave pública Ed25519 hexadecimal de 32 bytes (fail-closed)."""
+    if not isinstance(pubkey_hex, str) or not pubkey_hex or pubkey_hex != pubkey_hex.strip():
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} deve ser uma string hexadecimal Ed25519 de 32 bytes"
+        )
+    normalized = pubkey_hex[2:] if pubkey_hex.lower().startswith("0x") else pubkey_hex
+    if len(normalized) != 64:
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} deve ter exatamente 32 bytes (64 chars hex), recebido {len(normalized)}"
+        )
+    try:
+        raw = bytes.fromhex(normalized)
+        Ed25519PublicKey.from_public_bytes(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FAIL_CLOSED: {field_name} contém chave pública Ed25519 inválida"
+        ) from exc
+    return raw
+
+
 class SidecarEd25519Attester:
     """Signatário Ed25519 (socket IPC do governance-sidecar ou chave local) para `MetacognitiveGate.Proposal`."""
 
@@ -454,9 +489,9 @@ class SidecarEd25519Attester:
         gate_address: str = DEFAULT_GATE_ADDRESS,
         private_key: Ed25519PrivateKey | None = None,
         socket_path: str | os.PathLike[str] | None = None,
-        timeout_secs: float = 5.0,
         expected_pubkey_hex: str | None = None,
-        max_response_bytes: int = MAX_IPC_FRAME_BYTES,
+        timeout_secs: float = 5.0,
+        max_response_bytes: int = MAX_IPC_RESPONSE_BYTES,
     ):
         if private_key is None and socket_path is None:
             raise ValueError("informe private_key ou socket_path para SidecarEd25519Attester")
@@ -464,41 +499,48 @@ class SidecarEd25519Attester:
             isinstance(max_response_bytes, bool)
             or not isinstance(max_response_bytes, int)
             or max_response_bytes <= 0
+            or max_response_bytes > MAX_IPC_FRAME_BYTES
         ):
             raise ValueError(
-                "FAIL_CLOSED: max_response_bytes deve ser inteiro positivo, "
-                f"recebido {max_response_bytes!r}"
+                "FAIL_CLOSED: max_response_bytes deve ser inteiro positivo até "
+                f"{MAX_IPC_FRAME_BYTES}, recebido {max_response_bytes!r}"
             )
-        expected_pubkey_bytes: bytes | None = None
-        if expected_pubkey_hex is not None:
-            expected_pubkey_bytes = _decode_exact_hex(
-                expected_pubkey_hex,
-                expected_bytes=32,
-                field_name="expected_pubkey_hex",
-            )
-            try:
-                Ed25519PublicKey.from_public_bytes(expected_pubkey_bytes)
-            except ValueError as exc:
+
+        if socket_path is not None:
+            if expected_pubkey_hex is None:
                 raise ValueError(
-                    f"FAIL_CLOSED: expected_pubkey_hex não é chave pública Ed25519 válida: {exc}"
-                ) from exc
+                    "FAIL_CLOSED: expected_pubkey_hex é obrigatório quando socket_path é fornecido (TOFU proibido)"
+                )
+            expected_pubkey_bytes = _parse_ed25519_pubkey_hex(expected_pubkey_hex)
+            if private_key is not None:
+                derived_pub = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                if not hmac.compare_digest(derived_pub, expected_pubkey_bytes):
+                    raise ValueError(
+                        "FAIL_CLOSED: expected_pubkey_hex diverge da chave pública derivada de private_key"
+                    )
+        else:
+            assert private_key is not None
+            expected_pubkey_bytes = private_key.public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw
+            )
+            if expected_pubkey_hex is not None:
+                pinned = _parse_ed25519_pubkey_hex(expected_pubkey_hex)
+                if not hmac.compare_digest(expected_pubkey_bytes, pinned):
+                    raise ValueError(
+                        "FAIL_CLOSED: expected_pubkey_hex diverge da chave pública derivada de private_key"
+                    )
 
         self.chain_id = int(chain_id)
         self.gate_address = gate_address
         self._private_key = private_key
         self._socket_path = os.fspath(socket_path) if socket_path is not None else None
-        self._timeout_secs = max(0.05, float(timeout_secs))
         self._expected_pubkey_bytes = expected_pubkey_bytes
-        self._expected_pubkey_hex = (
-            expected_pubkey_bytes.hex() if expected_pubkey_bytes is not None else None
-        )
+        self._timeout_secs = max(0.05, float(timeout_secs))
         self._max_response_bytes = max_response_bytes
 
     @property
-    def pubkey_hex(self) -> str | None:
-        if self._private_key is not None:
-            return self._private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
-        return self._expected_pubkey_hex
+    def pubkey_hex(self) -> str:
+        return self._expected_pubkey_bytes.hex()
 
     def sign_proposal_digest(
         self,
@@ -515,40 +557,25 @@ class SidecarEd25519Attester:
                 proposal_payload=proposal_payload,
                 proposal_digest_hex=digest.hex(),
             )
-            sig = _decode_exact_hex(
-                signature_hex,
-                expected_bytes=64,
-                field_name="signature_hex",
-            )
-            pub = _decode_exact_hex(
-                signer_pubkey_hex,
-                expected_bytes=32,
-                field_name="signer_pubkey_hex",
-            )
-        else:
-            assert self._private_key is not None
-            sig = self._private_key.sign(digest)
-            pub = self._private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+            sig_bytes = _parse_ed25519_signature_hex(signature_hex, field_name="signature_hex")
+            pub_bytes = _parse_ed25519_pubkey_hex(signer_pubkey_hex, field_name="signer_pubkey_hex")
+            if not hmac.compare_digest(pub_bytes, self._expected_pubkey_bytes):
+                raise ValueError(
+                    "FAIL_CLOSED: signer_pubkey_hex retornado pelo sidecar IPC diverge da chave pública pinada"
+                )
+            try:
+                Ed25519PublicKey.from_public_bytes(self._expected_pubkey_bytes).verify(
+                    sig_bytes, digest
+                )
+            except InvalidSignature as exc:
+                raise RuntimeError(
+                    "FAIL_CLOSED: assinatura Ed25519 retornada pelo sidecar IPC falhou na verificação criptográfica"
+                ) from exc
+            return sig_bytes, self._expected_pubkey_bytes
 
-        if len(sig) != 64:
-            raise ValueError(
-                f"FAIL_CLOSED: assinatura Ed25519 deve ter 64 bytes, recebido {len(sig)}"
-            )
-        if len(pub) != 32:
-            raise ValueError(
-                f"FAIL_CLOSED: chave pública Ed25519 deve ter 32 bytes, recebido {len(pub)}"
-            )
-        if self._expected_pubkey_bytes is not None and not hmac.compare_digest(
-            pub, self._expected_pubkey_bytes
-        ):
-            raise ValueError("FAIL_CLOSED: chave pública do sidecar diverge de expected_pubkey_hex")
-        try:
-            Ed25519PublicKey.from_public_bytes(pub).verify(sig, digest)
-        except (ValueError, InvalidSignature) as exc:
-            raise ValueError(
-                "FAIL_CLOSED: assinatura Ed25519 inválida para o digest da proposta"
-            ) from exc
-
+        assert self._private_key is not None
+        sig = self._private_key.sign(digest)
+        pub = self._private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         return sig, pub
 
     def attest_transition(
@@ -666,44 +693,64 @@ class SidecarEd25519Attester:
             ).encode("utf-8")
             + b"\n"
         )
+        chunks = bytearray()
+        found_newline = False
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(self._timeout_secs)
             sock.connect(self._socket_path)
             sock.sendall(frame)
-            chunks = bytearray()
             while True:
-                remaining = (self._max_response_bytes + 1) - len(chunks)
+                remaining = self._max_response_bytes - len(chunks) + 1
                 chunk = sock.recv(min(65536, remaining))
                 if not chunk:
                     break
                 nl = chunk.find(b"\n")
                 if nl != -1:
                     if len(chunks) + nl > self._max_response_bytes:
-                        raise ValueError("FAIL_CLOSED: resposta IPC excede limite máximo")
+                        raise RuntimeError(
+                            f"FAIL_CLOSED: resposta IPC do sidecar excedeu o limite máximo de {self._max_response_bytes} bytes"
+                        )
                     chunks.extend(chunk[:nl])
+                    found_newline = True
                     break
+                if len(chunks) + len(chunk) > self._max_response_bytes:
+                    raise RuntimeError(
+                        f"FAIL_CLOSED: resposta IPC do sidecar excedeu o limite máximo de {self._max_response_bytes} bytes"
+                    )
                 chunks.extend(chunk)
-                if len(chunks) > self._max_response_bytes:
-                    raise ValueError("FAIL_CLOSED: resposta IPC excede limite máximo")
-        resp = _strict_json_loads(bytes(chunks))
+        if not found_newline or not chunks:
+            raise RuntimeError(
+                "FAIL_CLOSED: resposta IPC do sidecar vazia ou sem terminador de linha"
+            )
+        try:
+            raw_text = chunks.decode("utf-8")
+            resp = _strict_json_loads(raw_text)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError(f"FAIL_CLOSED: resposta IPC inválida do sidecar: {exc}") from exc
         if not isinstance(resp, dict):
-            raise ValueError("FAIL_CLOSED: resposta IPC deve ser um objeto JSON")
+            raise RuntimeError(
+                f"FAIL_CLOSED: resposta IPC do sidecar deve ser objeto JSON, recebido {type(resp).__name__}"
+            )
         status = resp.get("status")
         if not isinstance(status, str) or status not in ("attested", "signed"):
             raise RuntimeError(f"sidecar recusou assinatura da proposta: {resp!r}")
-        extra_keys = set(resp.keys()) - _IPC_SIGNED_RESPONSE_KEYS
+        extra_keys = set(resp.keys()) - _IPC_ALLOWED_RESPONSE_KEYS
         if extra_keys:
-            raise ValueError(
+            raise RuntimeError(
                 f"FAIL_CLOSED: chaves inesperadas na resposta IPC: {sorted(extra_keys)!r}"
             )
-        missing_keys = _IPC_SIGNED_RESPONSE_KEYS - set(resp.keys())
-        if missing_keys:
-            raise ValueError(
-                "FAIL_CLOSED: chaves obrigatórias ausentes na resposta IPC: "
-                f"{sorted(missing_keys)!r}"
-            )
-        signature_hex = resp["signature_hex"]
-        signer_pubkey_hex = resp["signer_pubkey_hex"]
+        if "proposal_digest_hex" in resp:
+            echoed_digest = resp["proposal_digest_hex"]
+            if not isinstance(echoed_digest, str) or echoed_digest.lower().removeprefix(
+                "0x"
+            ) != proposal_digest_hex.lower().removeprefix("0x"):
+                raise RuntimeError(
+                    "FAIL_CLOSED: proposal_digest_hex ecoado pelo sidecar IPC diverge do digest solicitado"
+                )
+        signature_hex = resp.get("signature_hex")
+        signer_pubkey_hex = resp.get("signer_pubkey_hex")
         if not isinstance(signature_hex, str) or not isinstance(signer_pubkey_hex, str):
-            raise ValueError("FAIL_CLOSED: signature_hex e signer_pubkey_hex devem ser strings")
+            raise RuntimeError(
+                "FAIL_CLOSED: resposta IPC do sidecar deve conter signature_hex e signer_pubkey_hex como strings"
+            )
         return signature_hex, signer_pubkey_hex
