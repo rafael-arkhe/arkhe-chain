@@ -147,6 +147,8 @@ def main():
     check("node_id recomputa", r["node_ids_recomputed_ok"])
     check("cadeia de pais intacta", r["parent_chain_ok"])
     check("compromissos de resposta conferem", r["answer_commitments_ok"])
+    check("bijecao attempts <-> wormgraph_nodes confere", r["attempts_bijection_ok"])
+    check("calibration_summary recomputado confere", r["calibration_recomputed_ok"])
     check(
         "calibracao foi medida, nao zerada",
         ovb["calibration_summary"]["samples"] > 0,
@@ -305,13 +307,15 @@ def main():
             x["content"],
         )["node_id"]
         prev = x["node_id"]
-    for a in t["attempts"]:
+    for a, x in zip(t["attempts"], t["wormgraph_nodes"]):
         if a["k"] == target:
             a["resposta"] = c["resposta"]
             a["answer_commit"] = commit
             a["acertou"] = True
             a["verdict"] = "Allow"
             a["reject_reason"] = None
+        a["node_id"] = x["node_id"]
+    t["calibration_summary"] = A.calibration(t["attempts"])
     new_tree = MmrV2()
     for x in t["wormgraph_nodes"]:
         new_tree.append(x["node_id"].encode("utf-8"))

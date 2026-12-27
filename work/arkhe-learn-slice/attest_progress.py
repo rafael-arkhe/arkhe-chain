@@ -393,14 +393,84 @@ def verify(ovb):
             commits_ok = False
             break
 
-    # O array `attempts` e metadado fora da cadeia: confere contra os nos.
-    attempts_consistent = True
-    for a in ovb.get("attempts") or []:
-        if h(DOM_ATTEMPT, a["nonce"], a["resposta"], f"{a['confianca']:.2f}") != a["answer_commit"]:
-            attempts_consistent = False
+    # Recomputa visao canonica das tentativas a partir dos nos encadeados para
+    # validar bijecao 1-para-1 `attempts <-> wormgraph_nodes` e `calibration_summary`.
+    node_records = []
+    nodes_semantically_valid = True
+    seen_node_ids = set()
+    for nd in nodes:
+        try:
+            c = json.loads(nd["content"])
+            if not isinstance(c, dict):
+                nodes_semantically_valid = False
+                break
+            acertou = c["resposta"] == c["gabarito"]
+            expected_verdict = "Allow" if acertou else "Reject"
+            expected_reason = (
+                None
+                if acertou
+                else ("falso_aprovado" if c["resposta"] == "correto" else "falso_rejeitado")
+            )
+            if nd["verdict"] != expected_verdict or nd["reject_reason"] != expected_reason:
+                nodes_semantically_valid = False
+                break
+            expected_commit = h(DOM_ATTEMPT, c["nonce"], c["resposta"], f"{c['confianca']:.2f}")
+            node_id = nd["node_id"]
+            if node_id in seen_node_ids:
+                nodes_semantically_valid = False
+                break
+            seen_node_ids.add(node_id)
+            node_records.append(
+                (nd, c, expected_commit, acertou, expected_verdict, expected_reason)
+            )
+        except (KeyError, ValueError, TypeError):
+            nodes_semantically_valid = False
             break
-    attempts_bijection_ok = attempts_consistent
-    calibration_recomputed_ok = True
+
+    attempts = ovb.get("attempts")
+    attempts_bijection_ok = (
+        nodes_semantically_valid and isinstance(attempts, list) and len(attempts) == len(nodes)
+    )
+    if attempts_bijection_ok:
+        for (nd, c, expected_commit, acertou, expected_verdict, expected_reason), a in zip(
+            node_records, attempts
+        ):
+            if not isinstance(a, dict):
+                attempts_bijection_ok = False
+                break
+            if (
+                a.get("node_id") != nd["node_id"]
+                or a.get("k") != nd["timestamp"]
+                or a.get("item_id") != c["item_id"]
+                or a.get("spec") != c["spec"]
+                or a.get("tipo") != c["tipo"]
+                or a.get("nonce") != c["nonce"]
+                or a.get("resposta") != c["resposta"]
+                or a.get("confianca") != c["confianca"]
+                or a.get("gabarito") != c["gabarito"]
+                or a.get("answer_commit") != expected_commit
+                or a.get("verdict") != expected_verdict
+                or a.get("reject_reason") != expected_reason
+                or a.get("acertou") is not acertou
+            ):
+                attempts_bijection_ok = False
+                break
+
+    stored_cal = ovb.get("calibration_summary")
+    if nodes_semantically_valid and isinstance(stored_cal, dict):
+        expected_cal = calibration(
+            [
+                {
+                    "acertou": acertou,
+                    "confianca": c["confianca"],
+                    "reject_reason": expected_reason,
+                }
+                for _nd, c, _commit, acertou, _verdict, expected_reason in node_records
+            ]
+        )
+        calibration_recomputed_ok = stored_cal == expected_cal
+    else:
+        calibration_recomputed_ok = False
 
     signed_env = ovb.get("signed_attestation")
     signature_ok = True
