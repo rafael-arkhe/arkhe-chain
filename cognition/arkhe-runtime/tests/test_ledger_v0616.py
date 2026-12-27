@@ -2940,6 +2940,128 @@ def test_authority_trust_store_protocol_signature_parity() -> None:
         assert proto_params == impl_params
 
 
+def test_strict_json_loads_rejects_oversized_payload_fail_closed(tmp_path: Path) -> None:
+    """Anti-DoS (F0.1): strict_json_loads rejeita payloads acima de max_bytes em modo fail-closed."""
+    from arkhe_runtime.ledger_v0616 import (
+        DEFAULT_MAX_JSON_BYTES,
+        DEFAULT_MAX_JSON_DEPTH,
+        SerializationContractProtocol,
+        StrictJsonLoaderProtocol,
+        strict_json_loads,
+    )
+
+    assert DEFAULT_MAX_JSON_BYTES == 1_048_576
+    assert DEFAULT_MAX_JSON_DEPTH == 32
+    assert cl_mod.DEFAULT_MAX_JSON_BYTES == DEFAULT_MAX_JSON_BYTES
+    assert cl_mod.DEFAULT_MAX_JSON_DEPTH == DEFAULT_MAX_JSON_DEPTH
+    assert isinstance(strict_json_loads, StrictJsonLoaderProtocol)
+
+    # Paridade de assinatura com os protocolos públicos
+    impl_params = list(inspect.signature(strict_json_loads).parameters.keys())
+    assert impl_params == ["raw", "max_bytes", "max_depth"]
+    assert list(inspect.signature(StrictJsonLoaderProtocol.__call__).parameters.keys()) == [
+        "self",
+        *impl_params,
+    ]
+    assert list(
+        inspect.signature(SerializationContractProtocol.strict_json_loads).parameters.keys()
+    ) == ["self", *impl_params]
+
+    # Fronteira exata (== max_bytes) aceita para str, bytes e bytearray
+    exact_payload = '{"k":"' + ("a" * 24) + '"}'  # 32 bytes exatos
+    assert len(exact_payload.encode("utf-8")) == 32
+    expected_obj = {"k": "a" * 24}
+    assert strict_json_loads(exact_payload, max_bytes=32) == expected_obj
+    assert strict_json_loads(exact_payload.encode("utf-8"), max_bytes=32) == expected_obj
+    assert strict_json_loads(bytearray(exact_payload.encode("utf-8")), max_bytes=32) == expected_obj
+
+    # max_bytes + 1 rejeitado fail-closed (str, bytes e bytearray)
+    oversized_small = '{"k":"' + ("a" * 25) + '"}'  # 33 bytes
+    with pytest.raises(IntegrityError, match="JSON_PAYLOAD_TOO_LARGE"):
+        strict_json_loads(oversized_small, max_bytes=32)
+    with pytest.raises(IntegrityError, match="JSON_PAYLOAD_TOO_LARGE"):
+        strict_json_loads(oversized_small.encode("utf-8"), max_bytes=32)
+    with pytest.raises(IntegrityError, match="JSON_PAYLOAD_TOO_LARGE"):
+        strict_json_loads(bytearray(oversized_small.encode("utf-8")), max_bytes=32)
+
+    # String UTF-8 multibyte com len(str) <= max_bytes mas len(utf8) > max_bytes
+    multibyte_payload = '{"k":"' + ("é" * 10) + '"}'  # 18 chars, 28 bytes UTF-8
+    assert len(multibyte_payload) == 18
+    assert len(multibyte_payload.encode("utf-8")) == 28
+    assert strict_json_loads(multibyte_payload, max_bytes=28) == {"k": "é" * 10}
+    with pytest.raises(IntegrityError, match="JSON_PAYLOAD_TOO_LARGE"):
+        strict_json_loads(multibyte_payload, max_bytes=27)
+
+    # Limite padrão (DEFAULT_MAX_JSON_BYTES + 1) rejeitado sem parâmetros explícitos
+    default_oversized = '{"x":"' + ("z" * (DEFAULT_MAX_JSON_BYTES - 7)) + '"}'
+    assert len(default_oversized.encode("utf-8")) == DEFAULT_MAX_JSON_BYTES + 1
+    with pytest.raises(IntegrityError, match="JSON_PAYLOAD_TOO_LARGE"):
+        strict_json_loads(default_oversized)
+
+    # Parâmetro max_bytes inválido falha fechado
+    for bad_limit in (0, -1, True, False, "64"):
+        with pytest.raises(IntegrityError, match="INVALID_JSON_MAX_BYTES"):
+            strict_json_loads("{}", max_bytes=bad_limit)  # type: ignore[arg-type]
+
+    # Consumidor real: replay_v0616 rejeita linha JSONL acima do limite padrão em disco
+    _, ts = _build_signers_and_trust_store()
+    oversized_jsonl = tmp_path / "oversized.jsonl"
+    oversized_jsonl.write_text(default_oversized + "\n", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="JSON_PAYLOAD_TOO_LARGE"):
+        replay_v0616(str(oversized_jsonl), ts)
+
+
+def test_strict_json_loads_rejects_deeply_nested_payload_fail_closed(tmp_path: Path) -> None:
+    """Anti-DoS (F0.1): strict_json_loads rejeita aninhamento acima de max_depth sem RecursionError."""
+    from arkhe_runtime.ledger_v0616 import (
+        DEFAULT_MAX_JSON_DEPTH,
+        strict_json_loads,
+    )
+
+    def _nested_dict(levels: int) -> str:
+        return ('{"a":' * levels) + "1" + ("}" * levels)
+
+    def _nested_list(levels: int) -> str:
+        return ("[" * levels) + "1" + ("]" * levels)
+
+    # Fronteira exata (== max_depth) aceita para objetos e listas
+    assert strict_json_loads(_nested_dict(4), max_depth=4) == {"a": {"a": {"a": {"a": 1}}}}
+    assert strict_json_loads(_nested_list(4), max_depth=4) == [[[[1]]]]
+    assert strict_json_loads(_nested_list(DEFAULT_MAX_JSON_DEPTH)) is not None
+
+    # max_depth + 1 rejeitado fail-closed (customizado e padrão)
+    with pytest.raises(IntegrityError, match="JSON_MAX_DEPTH_EXCEEDED"):
+        strict_json_loads(_nested_dict(5), max_depth=4)
+    with pytest.raises(IntegrityError, match="JSON_MAX_DEPTH_EXCEEDED"):
+        strict_json_loads(_nested_list(5), max_depth=4)
+    with pytest.raises(IntegrityError, match="JSON_MAX_DEPTH_EXCEEDED"):
+        strict_json_loads(_nested_dict(DEFAULT_MAX_JSON_DEPTH + 1))
+    with pytest.raises(IntegrityError, match="JSON_MAX_DEPTH_EXCEEDED"):
+        strict_json_loads(_nested_list(DEFAULT_MAX_JSON_DEPTH + 1))
+
+    # Delimitadores dentro de strings JSON (incluindo escapes \" e \\) não inflam profundidade
+    escaped_expected = {"text": '{{[[[[\\""[[[{{{]]]}}}'}
+    escaped_str_payload = json.dumps(escaped_expected)
+    assert strict_json_loads(escaped_str_payload, max_depth=1) == escaped_expected
+
+    # Payload extremamente aninhado (5000 níveis) falha fechado com IntegrityError sem RecursionError
+    extreme_nested = _nested_list(5000)
+    with pytest.raises(IntegrityError, match="JSON_MAX_DEPTH_EXCEEDED"):
+        strict_json_loads(extreme_nested)
+
+    # Parâmetro max_depth inválido falha fechado
+    for bad_depth in (0, -5, True, False, "32"):
+        with pytest.raises(IntegrityError, match="INVALID_JSON_MAX_DEPTH"):
+            strict_json_loads("{}", max_depth=bad_depth)  # type: ignore[arg-type]
+
+    # Consumidor real: replay_v0616 rejeita linha JSONL profundamente aninhada em disco
+    _, ts = _build_signers_and_trust_store()
+    nested_jsonl = tmp_path / "deeply_nested.jsonl"
+    nested_jsonl.write_text(_nested_dict(DEFAULT_MAX_JSON_DEPTH + 1) + "\n", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="JSON_MAX_DEPTH_EXCEEDED"):
+        replay_v0616(str(nested_jsonl), ts)
+
+
 if __name__ == "__main__":
     base_dir = os.path.dirname(os.path.abspath(__file__))
     ev_dir = os.path.join(base_dir, "evidence")

@@ -111,10 +111,11 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: verifier-parity-cosmwasm
+          workspaces: contracts/cosmwasm -> target
 
       - name: Check CosmWasm verifier workspace crates
         run: >
-          cargo check --locked
+          cargo check --locked --manifest-path contracts/cosmwasm/Cargo.toml
           -p arkhe-cw-secp256k1
           -p bn254-groth16-verifier
           -p metacognitive-gate
@@ -124,7 +125,7 @@ jobs:
 
       - name: Run CosmWasm verifier unit and multi-test suite
         run: >
-          cargo test --locked
+          cargo test --locked --manifest-path contracts/cosmwasm/Cargo.toml
           -p arkhe-cw-secp256k1
           -p bn254-groth16-verifier
           -p metacognitive-gate
@@ -134,12 +135,12 @@ jobs:
 
       - name: Verify CosmWasm cross-chain golden vector parity
         run: >
-          cargo test --locked -p proof-scheme-router
+          cargo test --locked --manifest-path contracts/cosmwasm/Cargo.toml -p proof-scheme-router
           cosmwasm_verifies_published_cross_chain_test_vectors -- --nocapture
 
       - name: Lint CosmWasm verifier crates with Clippy (-D warnings)
         run: >
-          cargo clippy --locked
+          cargo clippy --locked --manifest-path contracts/cosmwasm/Cargo.toml
           -p arkhe-cw-secp256k1
           -p bn254-groth16-verifier
           -p metacognitive-gate
@@ -152,7 +153,7 @@ jobs:
         env:
           RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
         run: >
-          cargo build --locked --profile wasm-release --target wasm32-unknown-unknown --lib
+          cargo build --locked --manifest-path contracts/cosmwasm/Cargo.toml --profile wasm-release --target wasm32-unknown-unknown --lib
           -p bn254-groth16-verifier
           -p metacognitive-gate
           -p proof-scheme-router

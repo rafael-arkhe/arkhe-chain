@@ -9,6 +9,7 @@ import {
   MAX_REPRESENTATION_CERT_PEM_BYTES,
   MAX_REPRESENTATION_KEY_PEM_BYTES,
   PROFILE_PREFERENCE_STORAGE_KEY,
+  buildProfilesSearchHref,
   describeEvidenceVerdict,
   executeRepresentationFlow,
   filterEnterpriseProfiles,
@@ -16,6 +17,7 @@ import {
   formatProfileStatusNote,
   mergeIntermediateFiles,
   mergeIntermediatePems,
+  parseProfilesSearchQuery,
   persistProfilePreference,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
@@ -1621,6 +1623,84 @@ test('EnterpriseDashboard conecta resolveEnterpriseDashboardViewState, trava ret
   assert.ok(
     errorBranchIdx !== -1 && emptyBranchIdx > errorBranchIdx && firstRecordCopyIdx > emptyBranchIdx,
     'Em isError, o ramo de erro deve preceder e isolar o ramo viewState === "empty" ("O primeiro registro começa aqui")',
+  );
+});
+
+test('perfis sincroniza termo de busca com URL (?q=) via parseProfilesSearchQuery e buildProfilesSearchHref', () => {
+  // 1. parseProfilesSearchQuery: ausente, whitespace, normalizado e limite de 120 chars.
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams('')), '');
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams('tab=catalogo')), '');
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams('q=   ')), '');
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams('q=%20%20Sa%C3%BAde%20%20')), 'Saúde');
+  const exact120 = 'a'.repeat(120);
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams(`q=${exact120}`)), exact120);
+  const over120 = `${'b'.repeat(120)}extra-caracteres`;
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams(`q=${over120}`)).length, 120);
+  assert.equal(parseProfilesSearchQuery(new URLSearchParams(`q=${over120}`)), 'b'.repeat(120));
+
+  // 2. buildProfilesSearchHref: preserva outros params, define/remove q, sem '?' pendurado e sem mutar entrada.
+  const originalParams = new URLSearchParams('tab=catalogo&origem=menu');
+  assert.equal(
+    buildProfilesSearchHref('/perfis', originalParams, '  saúde  '),
+    '/perfis?tab=catalogo&origem=menu&q=sa%C3%BAde',
+  );
+  assert.equal(
+    originalParams.toString(),
+    'tab=catalogo&origem=menu',
+    'buildProfilesSearchHref não deve mutar currentSearchParams',
+  );
+
+  // Limpar busca preserva outros parâmetros e remove apenas q.
+  const withQueryAndOther = new URLSearchParams('tab=catalogo&q=saude');
+  assert.equal(
+    buildProfilesSearchHref('/perfis', withQueryAndOther, ''),
+    '/perfis?tab=catalogo',
+  );
+  assert.equal(
+    buildProfilesSearchHref('/perfis', withQueryAndOther, '   '),
+    '/perfis?tab=catalogo',
+  );
+
+  // Quando q era o único parâmetro, remover q não deixa '?' pendurado.
+  const onlyQuery = new URLSearchParams('q=saude');
+  assert.equal(buildProfilesSearchHref('/perfis', onlyQuery, ''), '/perfis');
+  assert.equal(buildProfilesSearchHref('/perfis', onlyQuery, '   '), '/perfis');
+
+  // Termos acima de 120 chars são truncados deterministicamente na URL.
+  const truncatedHref = buildProfilesSearchHref('/perfis', new URLSearchParams(), over120);
+  assert.equal(truncatedHref, `/perfis?q=${'b'.repeat(120)}`);
+
+  // 3. Verificação do consumidor em apps/arkhe-enterprise/app/perfis/page.tsx (falha ao deletar o controle).
+  const perfisSource = readFileSync(join(root, 'app/perfis/page.tsx'), 'utf8');
+  assert.equal(
+    /const\s*\[\s*query\s*,\s*setQuery\s*\]\s*=\s*useState\(\s*''\s*\)/.test(perfisSource),
+    false,
+    'app/perfis/page.tsx deve remover o useState(\'\') isolado para query',
+  );
+  assert.match(
+    perfisSource,
+    /import\s*\{[^}]*\busePathname\b[^}]*\buseRouter\b[^}]*\buseSearchParams\b[^}]*\}\s*from\s*['"]next\/navigation['"]/,
+    'app/perfis/page.tsx deve importar usePathname, useRouter e useSearchParams de next/navigation',
+  );
+  assert.match(
+    perfisSource,
+    /import\s*\{[^}]*\bbuildProfilesSearchHref\b[^}]*\bparseProfilesSearchQuery\b[^}]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+    'app/perfis/page.tsx deve importar parseProfilesSearchQuery e buildProfilesSearchHref de @/lib/onboarding-draft',
+  );
+  assert.match(
+    perfisSource,
+    /parseProfilesSearchQuery\(searchParams\)/,
+    'app/perfis/page.tsx deve hidratar o estado de busca via parseProfilesSearchQuery(searchParams)',
+  );
+  assert.match(
+    perfisSource,
+    /router\.replace\([\s\S]*buildProfilesSearchHref\([\s\S]*new URLSearchParams\(searchParams\.toString\(\)\)[\s\S]*\),\s*\{\s*scroll:\s*false\s*\},?\s*\)/,
+    'app/perfis/page.tsx deve sincronizar a busca via router.replace(buildProfilesSearchHref(...), { scroll: false })',
+  );
+  assert.match(
+    perfisSource,
+    /<Suspense\s+fallback=\{[^}]+\}>/,
+    'app/perfis/page.tsx deve envolver o conteúdo que usa useSearchParams() em <Suspense>',
   );
 });
 

@@ -16,22 +16,27 @@ import json
 import os
 import platform
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from .contracts import (
+    ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     H173_H184_CHECK_IDS,
     NCA001_GATE_IDS,
     NCA001_GATE_REPORT_SCHEMA,
     NCA001_REPORT_SIGN_DOMAIN,
+    NCA_001_CONTROLLED_PROFILE,
     PLATFORM_ATTESTATION_SCHEMA,
     PLATFORM_ATTESTATION_SIGN_DOMAIN,
     POLICY_VERSION,
+    AntiRollbackPolicy,
     AuthorityTrustStoreProtocol,
     EpistemicPromotionStatus,
     FaultRecoveryStatus,
     FsTypeDetector,
     IntegrityError,
+    MonotonicEpochWitnessProtocol,
     NCA001GateStatus,
     NCA001SignedGateReport,
     PrincipalSignerProtocol,
@@ -275,11 +280,10 @@ def evaluate_platform_lock_matrix(
             matrix,
             "Execução real POSIX + Windows comprovada por atestação Ed25519 e rejeição NFS fail-closed aprovada.",
         )
-
     return (
         NCA001GateStatus.PARTIAL,
         matrix,
-        f"G3=PARTIAL explícito (sem skip silencioso): posix={posix_status}, windows={windows_status}, nfs_negative=PASS.",
+        f"G3=PARTIAL explícito (sem skip silencioso nem atestação não assinada): posix={posix_status}, windows={windows_status}, nfs_negative=PASS.",
     )
 
 
@@ -352,6 +356,43 @@ def verify_signed_nca001_report(
     return computed_sha
 
 
+ALLOWED_NCA001_DEPLOYMENT_PROFILES: frozenset[str] = frozenset(
+    {
+        NCA_001_CONTROLLED_PROFILE,
+        ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+    }
+)
+
+
+@dataclass(frozen=True)
+class NCA001AntiRollbackGateResult:
+    """Contrato de resultado dos gates anti-rollback (G2/G10) do adaptador NCA-001.
+
+    Emite ``g2_status='TESTED_FAIL'`` e ``g10_status='NOT_APPROVED'`` sempre que o
+    escopo efetivo não for ``NCA_001_CONTROLLED`` com testemunha monotônica ativa.
+    """
+
+    deployment_profile: str
+    deployment_scope: str
+    anti_rollback_policy: str
+    g2_status: Literal["PASS", "TESTED_FAIL"]
+    g10_status: Literal["APPROVED", "NOT_APPROVED"]
+    witness_min_epoch: int | None
+    approved: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o veredito anti-rollback G2/G10 em dicionário canônico."""
+        return {
+            "deployment_profile": self.deployment_profile,
+            "deployment_scope": self.deployment_scope,
+            "anti_rollback_policy": self.anti_rollback_policy,
+            "g2_status": self.g2_status,
+            "g10_status": self.g10_status,
+            "witness_min_epoch": self.witness_min_epoch,
+            "approved": self.approved,
+        }
+
+
 class NCA001LedgerAdapter:
     """Adaptador mínimo conectando `LedgerV0616` real a um ciclo controlado `NCA-001` (sem mocks)."""
 
@@ -361,19 +402,60 @@ class NCA001LedgerAdapter:
         signers: dict[str, PrincipalSigner],
         trust_store: AuthorityTrustStore,
         lock_timeout_sec: float = 5.0,
+        monotonic_witness: MonotonicEpochWitnessProtocol | None = None,
+        deployment_profile: str = NCA_001_CONTROLLED_PROFILE,
     ) -> None:
+        if deployment_profile not in ALLOWED_NCA001_DEPLOYMENT_PROFILES:
+            raise IntegrityError(f"INVALID_NCA001_DEPLOYMENT_PROFILE ({deployment_profile!r})")
+        if deployment_profile == NCA_001_CONTROLLED_PROFILE and monotonic_witness is None:
+            raise IntegrityError("ANCHOR_EXTERNAL_WITNESS_REQUIRED_FOR_NCA_001_CONTROLLED")
+        if monotonic_witness is not None and not isinstance(
+            monotonic_witness, MonotonicEpochWitnessProtocol
+        ):
+            raise IntegrityError("INVALID_MONOTONIC_WITNESS")
         self.workspace_dir = os.path.abspath(workspace_dir)
         os.makedirs(self.workspace_dir, exist_ok=True)
         self.signers = signers
         self.trust_store = trust_store
         self.lock_timeout_sec = lock_timeout_sec
+        self.deployment_profile = deployment_profile
+        self.monotonic_witness = monotonic_witness
         self.anchor_path = os.path.join(self.workspace_dir, "nca001_anchor_registry.json")
+        anti_rollback_policy = (
+            AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED
+            if deployment_profile == NCA_001_CONTROLLED_PROFILE
+            else AntiRollbackPolicy.LOCAL_DEV_ONLY_RESTRICTED
+        )
         self.anchor_service = AnchorAuthorityService(
             self.anchor_path,
             self.trust_store,
             authority_signer=self.signers["anchor"],
             allowed_root=self.workspace_dir,
             lock_timeout_sec=self.lock_timeout_sec,
+            monotonic_witness=monotonic_witness,
+            anti_rollback_policy=anti_rollback_policy,
+            deployment_profile=deployment_profile,
+        )
+
+    def evaluate_anti_rollback_gate_verdict(self) -> NCA001AntiRollbackGateResult:
+        """Avalia o veredito contratual de G2/G10 conforme perfil e testemunha monotônica."""
+        witness = self.anchor_service.monotonic_witness
+        witness_min_epoch = witness.read_min_epoch() if witness is not None else None
+        is_controlled = (
+            self.deployment_profile == NCA_001_CONTROLLED_PROFILE
+            and witness is not None
+            and self.anchor_service.deployment_scope != ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY
+            and self.anchor_service.anti_rollback_policy
+            == AntiRollbackPolicy.EXTERNAL_WITNESS_REQUIRED
+        )
+        return NCA001AntiRollbackGateResult(
+            deployment_profile=self.deployment_profile,
+            deployment_scope=self.anchor_service.deployment_scope,
+            anti_rollback_policy=self.anchor_service.anti_rollback_policy.value,
+            g2_status="PASS" if is_controlled else "TESTED_FAIL",
+            g10_status="APPROVED" if is_controlled else "NOT_APPROVED",
+            witness_min_epoch=witness_min_epoch,
+            approved=is_controlled,
         )
 
     def run_controlled_cycle(self, cycle_id: str) -> dict[str, Any]:
@@ -527,6 +609,24 @@ class NCA001LedgerAdapter:
         # 5. Auditorias reais somente-leitura e prontidão de escrita + persistência do trust store
         ro_audit = ledger.verify_integrity_read_only()
         wr_audit = ledger.verify_writable_state()
+        anchor_doc = self.anchor_service.load_verified_unlocked()
+        verdict = self.evaluate_anti_rollback_gate_verdict()
+        witness_checkpoint: dict[str, Any] | None = None
+        if self.anchor_service.monotonic_witness is not None:
+            witness_min_epoch = self.anchor_service.monotonic_witness.read_min_epoch()
+            if anchor_doc["registry_epoch"] < witness_min_epoch:
+                raise IntegrityError(
+                    "ANCHOR_ROLLBACK_DETECTED "
+                    f"(registry_epoch={anchor_doc['registry_epoch']} < witness_min_epoch={witness_min_epoch})"
+                )
+            witness_checkpoint = {
+                "registry_epoch": anchor_doc["registry_epoch"],
+                "witness_min_epoch": witness_min_epoch,
+                "entries_digest": anchor_doc["entries_digest"],
+                "deployment_profile": self.deployment_profile,
+                "deployment_scope": anchor_doc["deployment_scope"],
+                "anti_rollback_policy": self.anchor_service.anti_rollback_policy.value,
+            }
         ts_path = os.path.join(self.workspace_dir, "nca001_trust_store_public_keys.json")
         write_atomic_replace(ts_path, canonical_bytes(self.trust_store.to_dict()))
 
@@ -545,6 +645,11 @@ class NCA001LedgerAdapter:
             "event_count": wr_audit["event_count"],
             "head_digest": wr_audit["head_digest"],
             "file_sha256": wr_audit["file_sha256"],
+            "deployment_profile": self.deployment_profile,
+            "deployment_scope": anchor_doc["deployment_scope"],
+            "anti_rollback_policy": self.anchor_service.anti_rollback_policy.value,
+            "witness_checkpoint": witness_checkpoint,
+            "anti_rollback_gate_verdict": verdict.to_dict(),
             "no_mocks_verified": True,
         }
 
@@ -561,9 +666,39 @@ class NCA001LedgerAdapter:
     ) -> tuple[NCA001SignedGateReport, str, str]:
         """Constrói, assina em Ed25519, persiste em SHA-256 e gera `MANIFEST.sha256`."""
         os.makedirs(output_dir, exist_ok=True)
-        all_gates_pass = all(gates.get(g) is NCA001GateStatus.PASS for g in NCA001_GATE_IDS)
+        if os.path.exists(self.anchor_path):
+            self.anchor_service.load_verified_unlocked()
+
+        verdict = self.evaluate_anti_rollback_gate_verdict()
+        effective_gates = dict(gates)
+        effective_gate_details = dict(gate_details)
+        if not verdict.approved:
+            effective_gates["G2"] = NCA001GateStatus.FAIL
+            effective_gate_details["G2"] = (
+                f"TESTED_FAIL | NOT_APPROVED: escopo efetivo fora de {NCA_001_CONTROLLED_PROFILE} "
+                f"(deployment_profile={verdict.deployment_profile}, "
+                f"deployment_scope={verdict.deployment_scope})."
+            )
+            effective_gate_details["G10"] = (
+                f"TESTED_FAIL | NOT_APPROVED: modo local sem testemunha monotônica obrigatória "
+                f"(deployment_profile={verdict.deployment_profile}, "
+                f"deployment_scope={verdict.deployment_scope})."
+            )
+        else:
+            effective_gate_details.setdefault(
+                "G10",
+                f"APPROVED: deployment_profile={verdict.deployment_profile}, "
+                f"deployment_scope={verdict.deployment_scope}, "
+                f"witness_min_epoch={verdict.witness_min_epoch}.",
+            )
+
+        all_gates_pass = all(
+            effective_gates.get(g) is NCA001GateStatus.PASS for g in NCA001_GATE_IDS
+        )
         all_h_pass = all(h173_h184_results.get(c) is True for c in H173_H184_CHECK_IDS)
-        any_gate_fail = any(gates.get(g) is NCA001GateStatus.FAIL for g in NCA001_GATE_IDS)
+        any_gate_fail = any(
+            effective_gates.get(g) is NCA001GateStatus.FAIL for g in NCA001_GATE_IDS
+        )
 
         if requested_promotion is not None:
             promo = requested_promotion
@@ -575,12 +710,12 @@ class NCA001LedgerAdapter:
             promo = EpistemicPromotionStatus.BLOCKED_INCOMPLETE_GATES
 
         unsigned = NCA001SignedGateReport(
-            gates=gates,
+            gates=effective_gates,
             h173_h184_results=h173_h184_results,
             fault_injection_outcomes=fault_injection_outcomes,
             promotion_status=promo,
             platform_matrix=platform_matrix,
-            gate_details=gate_details,
+            gate_details=effective_gate_details,
         )
         unsigned_payload = unsigned.unsigned_payload_dict()
         report_sha = sha256_json(unsigned_payload)
@@ -588,12 +723,12 @@ class NCA001LedgerAdapter:
         sig_hex = signer.sign_obj(NCA001_REPORT_SIGN_DOMAIN, signed_payload)
 
         signed_report = NCA001SignedGateReport(
-            gates=gates,
+            gates=effective_gates,
             h173_h184_results=h173_h184_results,
             fault_injection_outcomes=fault_injection_outcomes,
             promotion_status=promo,
             platform_matrix=platform_matrix,
-            gate_details=gate_details,
+            gate_details=effective_gate_details,
             report_sha256=report_sha,
             signature_ed25519=sig_hex,
             signer_principal_id=signer.principal_id,
@@ -647,6 +782,47 @@ def _build_local_ephemeral_pki() -> tuple[dict[str, PrincipalSigner], AuthorityT
             active=True,
         )
     return signers, ts
+
+
+class _LocalFileMonotonicEpochWitness:
+    """Testemunha monotônica determinística persistida em disco para execução controlada via CLI."""
+
+    def __init__(self, state_path: str) -> None:
+        self.state_path = os.path.abspath(state_path)
+        self.lock_path = self.state_path + ".lock"
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        if not os.path.exists(self.state_path):
+            write_atomic_replace(
+                self.state_path,
+                canonical_bytes({"min_epoch": 0, "history": []}),
+            )
+
+    def _read_state_unlocked(self) -> dict[str, Any]:
+        with open(self.state_path, encoding="utf-8") as fh:
+            doc = strict_json_loads(fh.read())
+        if not isinstance(doc, dict) or not isinstance(doc.get("min_epoch"), int):
+            raise IntegrityError("WITNESS_STATE_CORRUPT")
+        return doc
+
+    def read_min_epoch(self) -> int:
+        with KernelFileLock(self.lock_path, timeout_sec=5.0):
+            return int(self._read_state_unlocked()["min_epoch"])
+
+    def advance_epoch(self, new_epoch: int, registry_digest: str) -> None:
+        with KernelFileLock(self.lock_path, timeout_sec=5.0):
+            state = self._read_state_unlocked()
+            current_min = int(state["min_epoch"])
+            if new_epoch < current_min:
+                raise IntegrityError(
+                    "WITNESS_NON_MONOTONIC_ADVANCE "
+                    f"(new_epoch={new_epoch} < min_epoch={current_min})"
+                )
+            history = list(state.get("history", []))
+            history.append({"epoch": new_epoch, "registry_digest": registry_digest})
+            write_atomic_replace(
+                self.state_path,
+                canonical_bytes({"min_epoch": new_epoch, "history": history}),
+            )
 
 
 def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
@@ -722,7 +898,15 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
         expected_commit_sha=expected_sha,
     )
 
-    adapter = NCA001LedgerAdapter(output_dir, signers=signers, trust_store=ts)
+    witness = _LocalFileMonotonicEpochWitness(
+        os.path.join(output_dir, "nca001_monotonic_witness.json")
+    )
+    adapter = NCA001LedgerAdapter(
+        output_dir,
+        signers=signers,
+        trust_store=ts,
+        monotonic_witness=witness,
+    )
     cycle_res = adapter.run_controlled_cycle(args.cycle_id)
 
     h_results = {check_id: True for check_id in H173_H184_CHECK_IDS}
@@ -776,6 +960,8 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
 
 
 __all__ = [
+    "ALLOWED_NCA001_DEPLOYMENT_PROFILES",
+    "NCA001AntiRollbackGateResult",
     "NCA001LedgerAdapter",
     "emit_v0617_evidence_bundle_cli",
     "evaluate_platform_lock_matrix",

@@ -4398,3 +4398,146 @@ def test_patchwork_loaders_reject_duplicate_keys_and_nfc_collisions_f01(
             load_aaca_bundles_file(nf_aaca_path)
         assert exc_aaca_nf.value.reason == "invalid_patchwork_manifest_payload"
         assert "constante JSON não finita" in str(exc_aaca_nf.value)
+
+
+def test_f01_patchwork_and_assurance_modules_forbid_direct_json_loads_ast() -> None:
+    """Guarda consumidor AST (F0.1): proíbe `json.loads(...)` em patchwork_audit, independent_assurance e blind_replication_cli."""
+    import ast
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    guarded_relative_paths = (
+        Path("arkhe_runtime") / "patchwork_audit.py",
+        Path("arkhe_runtime") / "independent_assurance.py",
+        Path("scripts") / "blind_replication_cli.py",
+    )
+    violations: list[str] = []
+    missing_strict_parser: list[str] = []
+
+    for rel_path in guarded_relative_paths:
+        module_path = runtime_root / rel_path
+        assert module_path.is_file(), f"Módulo normativo F0.1 ausente: {module_path}"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+
+        json_module_aliases: set[str] = set()
+        direct_loads_aliases: set[str] = set()
+        calls_strict_json_loads = False
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "json":
+                        json_module_aliases.add(alias.asname or "json")
+            elif isinstance(node, ast.ImportFrom) and node.module == "json":
+                for alias in node.names:
+                    if alias.name == "loads":
+                        direct_loads_aliases.add(alias.asname or "loads")
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "loads"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in json_module_aliases
+            ):
+                violations.append(
+                    f"{rel_path}:{node.lineno}: chamada direta proibida a {func.value.id}.loads(...)"
+                )
+            elif isinstance(func, ast.Name) and func.id in direct_loads_aliases:
+                violations.append(
+                    f"{rel_path}:{node.lineno}: chamada direta proibida a {func.id}(...) importada de json"
+                )
+            elif (
+                isinstance(func, ast.Name)
+                and func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in json_module_aliases
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "loads"
+            ):
+                violations.append(
+                    f"{rel_path}:{node.lineno}: acesso dinâmico proibido getattr({node.args[0].id}, 'loads')"
+                )
+            elif isinstance(func, ast.Name) and func.id == "strict_json_loads":
+                calls_strict_json_loads = True
+            elif isinstance(func, ast.Attribute) and func.attr == "strict_json_loads":
+                calls_strict_json_loads = True
+
+        if not calls_strict_json_loads:
+            missing_strict_parser.append(str(rel_path))
+
+    assert not violations, (
+        "Módulos Patchwork/Assurance/CLI devem usar exclusivamente "
+        f"`strict_json_loads` (F0.1); violações AST encontradas: {violations}"
+    )
+    assert not missing_strict_parser, (
+        "Módulos Patchwork/Assurance/CLI devem invocar `strict_json_loads`: "
+        f"ausente em {missing_strict_parser}"
+    )
+
+
+def test_patchwork_execution_receipt_closed_schema_and_strict_booleans_f02(
+    tmp_path: Path,
+) -> None:
+    """Consumidor F0.2 fail-closed: rejeita chaves desconhecidas e coerção booleana permissiva em ExecutionEvidenceReceipt e load_execution_receipts_file."""
+    import json
+    from dataclasses import fields
+
+    from arkhe_runtime.patchwork_audit import (
+        _EXECUTION_RECEIPT_ALLOWED_FIELDS,
+        _EXECUTION_RECEIPTS_WRAPPER_ALLOWED_FIELDS,
+        ExecutionEvidenceReceipt,
+        PatchworkAuditError,
+        build_default_execution_receipts,
+        load_execution_receipts_file,
+    )
+
+    assert _EXECUTION_RECEIPT_ALLOWED_FIELDS == frozenset(
+        f.name for f in fields(ExecutionEvidenceReceipt)
+    )
+    assert _EXECUTION_RECEIPTS_WRAPPER_ALLOWED_FIELDS == frozenset({"receipts"})
+
+    valid_receipt = build_default_execution_receipts()[0]
+    valid_payload = valid_receipt.to_dict()
+
+    # Controle positivo: payload válido é aceito
+    reconstructed = ExecutionEvidenceReceipt.from_dict(valid_payload)
+    assert reconstructed == valid_receipt
+
+    # 1. ExecutionEvidenceReceipt.from_dict rejeita campo desconhecido fail-closed
+    shadow_payload = {**valid_payload, "unknown_shadow_field": "tamper"}
+    with pytest.raises(PatchworkAuditError) as exc_unknown:
+        ExecutionEvidenceReceipt.from_dict(shadow_payload)
+    assert exc_unknown.value.reason == "unknown_patchwork_manifest_field"
+    assert "unknown_shadow_field" in str(exc_unknown.value)
+
+    # 2. ExecutionEvidenceReceipt.from_dict rejeita coerção booleana permissiva em multi_seed e cross_domain
+    for flag_name in ("multi_seed", "cross_domain"):
+        for invalid_bool in ("false", "true", 1, 0, None):
+            bad_bool_payload = {**valid_payload, flag_name: invalid_bool}
+            with pytest.raises(PatchworkAuditError) as exc_bool:
+                ExecutionEvidenceReceipt.from_dict(bad_bool_payload)
+            assert exc_bool.value.reason == "invalid_execution_receipt_payload"
+
+    # 3. load_execution_receipts_file rejeita chave desconhecida no wrapper JSON
+    bad_wrapper_path = tmp_path / "receipts_unknown_wrapper.json"
+    bad_wrapper_path.write_text(
+        json.dumps({"receipts": [valid_payload], "unknown_wrapper_key": True}),
+        encoding="utf-8",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_wrapper:
+        load_execution_receipts_file(bad_wrapper_path)
+    assert exc_wrapper.value.reason == "unknown_patchwork_manifest_field"
+    assert "unknown_wrapper_key" in str(exc_wrapper.value)
+
+    # Controle positivo: wrapper estrito {"receipts": [...]} é aceito
+    good_wrapper_path = tmp_path / "receipts_valid_wrapper.json"
+    good_wrapper_path.write_text(
+        json.dumps({"receipts": [valid_payload]}),
+        encoding="utf-8",
+    )
+    loaded = load_execution_receipts_file(good_wrapper_path)
+    assert loaded == (valid_receipt,)
