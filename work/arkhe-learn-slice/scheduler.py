@@ -23,6 +23,7 @@ CONSOLIDATION_STABILITY_THRESHOLD = 4.0
 ACTIVE_RECALL_WINDOW = 3
 MAX_COUNTEREXAMPLE_SIZE = 12
 DEFAULT_BUDGET = 2_000
+CURIOSITY_ANOMALY_TYPES = frozenset({"spec_fraca", "paradoxo_tensao"})
 
 _TIPO_PRIORITY = {
     "paradoxo_tensao": 0,
@@ -115,6 +116,161 @@ class FeynmanGateResult:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class MemorizationCue:
+    """Contrato de memory cue / chunking por classe de `erro_nomeado`."""
+
+    error_class: str
+    chunk_cue: str
+    invariant: str
+    minimal_counterexample: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class CuriosityAnomalyPrompt:
+    """Registro de hipótese/anomalia aberta em `falso_aprovado` de `spec_fraca` ou `paradoxo_tensao`."""
+
+    item_id: str
+    spec: str
+    tipo: str
+    erro_nomeado: str | None
+    triggered_at_step: int
+    falsifiable_question: str = ""
+    minimal_experiment: str = ""
+    resolved: bool = False
+
+    def is_complete(self) -> bool:
+        return (
+            isinstance(self.falsifiable_question, str)
+            and len(self.falsifiable_question.strip()) >= 10
+            and "?" in self.falsifiable_question
+            and isinstance(self.minimal_experiment, str)
+            and len(self.minimal_experiment.strip()) >= 10
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+MEMORIZATION_CUES: dict[str, MemorizationCue] = {
+    "comparacao invertida": MemorizationCue(
+        error_class="comparacao invertida",
+        chunk_cue="Sinal de ordem/igualdade trocado (< vs >, == vs !=)",
+        invariant="A relação de ordenação ou equivalência deve preservar o ramo verdadeiro da especificação.",
+        minimal_counterexample="clamp(-3, 0, 10): esperado 0, observado -3 com 'n > lo'",
+    ),
+    "conectivo trocado": MemorizationCue(
+        error_class="conectivo trocado",
+        chunk_cue="Conjunção vs disjunção (and vs or) em guarda composta",
+        invariant="Condições combinadas só devem disparar quando todas (and) ou ao menos uma (or) cláusula exigir.",
+        minimal_counterexample="predicado(True, False): esperado False com 'and', observado True com 'or'",
+    ),
+    "constante deslocada": MemorizationCue(
+        error_class="constante deslocada",
+        chunk_cue="Literal numérico deslocado em ±1 (base, acumulador ou divisor)",
+        invariant="Valores iniciais e constantes de domínio devem coincidir exatamente com o elemento neutro ou limiar da spec.",
+        minimal_counterexample="sum_positives([]): esperado 0, observado 1 com 'total = 1'",
+    ),
+    "indice deslocado": MemorizationCue(
+        error_class="indice deslocado",
+        chunk_cue="Off-by-one em indexação (xs[i + 1] no lugar de xs[i])",
+        invariant="Todo acesso indexado deve ler a posição exata dentro dos limites [0, len(xs) - 1].",
+        minimal_counterexample="binary_search([2], 2): esperado 0, observado IndexError com 'xs[mid + 1]'",
+    ),
+    "limite trocado": MemorizationCue(
+        error_class="limite trocado",
+        chunk_cue="Fronteira inclusiva vs estrita (<= vs <, >= vs >)",
+        invariant="Elementos exatamente na fronteira do intervalo ou laço devem permanecer alcançáveis.",
+        minimal_counterexample="binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'",
+    ),
+    "linha removida": MemorizationCue(
+        error_class="linha removida",
+        chunk_cue="Passo ausente (inicialização, guarda ou return omitido)",
+        invariant="Cada estágio necessário do fluxo de controle e retorno explícito deve ser executado.",
+        minimal_counterexample="clamp(0, 0, 10): esperado 0, observado None sem 'return n'",
+    ),
+    "negacao removida": MemorizationCue(
+        error_class="negacao removida",
+        chunk_cue="Negação lógica omitida ('if not xs' virou 'if xs')",
+        invariant="Guardas de vazio ou rejeição devem manter a polaridade booleana definida pela spec.",
+        minimal_counterexample="max_of([]): esperado None, observado IndexError com 'if xs: return None'",
+    ),
+    "operacao trocada": MemorizationCue(
+        error_class="operacao trocada",
+        chunk_cue="Operador aritmético trocado (+ vs -, // vs *, % vs //)",
+        invariant="A transformação aritmética aplicada ao acumulador ou índice deve preservar a fórmula da spec.",
+        minimal_counterexample="sum_positives([1, 2, 3]): esperado 6, observado -6 com 'total - x'",
+    ),
+    "operandos trocados de lado": MemorizationCue(
+        error_class="operandos trocados de lado",
+        chunk_cue="Ordem dos operandos invertida em comparação assimétrica (a < b -> b < a)",
+        invariant="Em operadores não comutativos, inverter os lados equivale a inverter o sentido da comparação.",
+        minimal_counterexample="clamp(-3, 0, 10): esperado 0, observado -3 com 'lo < n'",
+    ),
+    "paradoxo de atalho": MemorizationCue(
+        error_class="paradoxo de atalho",
+        chunk_cue="Atalho verde na spec local que quebra invariante geral (piso fixo 0)",
+        invariant="A saída deve respeitar o parâmetro geral [lo, hi], nunca um caso particular (lo = 0) dos testes.",
+        minimal_counterexample="clamp(1, 2, 5): esperado 2, observado 0 com 'return 0'",
+    ),
+    "paradoxo de fronteira": MemorizationCue(
+        error_class="paradoxo de fronteira",
+        chunk_cue="Otimização de laço que descarta o caso singleton (lo == hi)",
+        invariant="A condição de parada do laço deve inspecionar o último elemento restante quando lo == hi.",
+        minimal_counterexample="binary_search([2], 2): esperado 0, observado -1 com 'while lo < hi'",
+    ),
+    "pertinencia invertida": MemorizationCue(
+        error_class="pertinencia invertida",
+        chunk_cue="Teste de pertencimento invertido (in vs not in)",
+        invariant="Filtros de inclusão ou deduplicação devem preservar o critério de pertencimento ao conjunto.",
+        minimal_counterexample="unique([1, 1, 2]): esperado [1, 2], observado [] com 'if x in seen'",
+    ),
+    "retorno fixo": MemorizationCue(
+        error_class="retorno fixo",
+        chunk_cue="Retorno substituído por constante fixa (return 0)",
+        invariant="O valor devolvido deve derivar da entrada e satisfazer a pós-condição para todo domínio.",
+        minimal_counterexample="clamp(-1, 4, 4): esperado 4, observado 0 com 'return 0'",
+    ),
+}
+
+
+def normalize_error_class(erro_nomeado: str) -> str:
+    """Extrai a classe canônica de um rótulo `erro_nomeado`."""
+    return erro_nomeado.split(":", 1)[0].strip().lower()
+
+
+def get_memorization_cue(erro_nomeado: str | None) -> MemorizationCue | None:
+    """Retorna o `MemorizationCue` associado à classe de `erro_nomeado`, ou `None`."""
+    if not erro_nomeado:
+        return None
+    return MEMORIZATION_CUES.get(normalize_error_class(erro_nomeado))
+
+
+def validate_bank_memorization_cues(bank: list[dict[str, Any]]) -> list[str]:
+    """Valida que todo `erro_nomeado` no banco possui `MemorizationCue` completo."""
+    errors: list[str] = []
+    for item in bank:
+        erro = item.get("erro_nomeado")
+        if not erro:
+            continue
+        cue = get_memorization_cue(erro)
+        if cue is None:
+            errors.append(
+                f"item {item.get('item_id', '?')}: erro_nomeado sem MemorizationCue ({erro!r})"
+            )
+            continue
+        for field_name in ("chunk_cue", "invariant", "minimal_counterexample"):
+            val = getattr(cue, field_name, "")
+            if not isinstance(val, str) or len(val.strip()) < 8:
+                errors.append(
+                    f"classe {cue.error_class!r}: campo '{field_name}' ausente ou muito curto"
+                )
+    return errors
+
+
 class SpacedRepetitionScheduler:
     """Seletor determinístico SM-2/FSRS-lite + Recordação Ativa por `falso_aprovado`."""
 
@@ -127,6 +283,7 @@ class SpacedRepetitionScheduler:
             item["item_id"]: MemoryCardState(item_id=item["item_id"], spec=item["spec"])
             for item in bank
         }
+        self.open_hypotheses: dict[str, CuriosityAnomalyPrompt] = {}
 
     def _priority_key(self, item: dict[str, Any], step: int) -> tuple[Any, ...]:
         card = self.cards[item["item_id"]]
@@ -182,6 +339,16 @@ class SpacedRepetitionScheduler:
                 card.difficulty = round(min(1.0, card.difficulty + 0.2), 4)
                 card.interval = 1
                 card.due_step = step + card.interval
+                item = self.items_by_id[item_id]
+                if item.get("tipo") in CURIOSITY_ANOMALY_TYPES:
+                    self.open_hypotheses[item_id] = CuriosityAnomalyPrompt(
+                        item_id=item_id,
+                        spec=item["spec"],
+                        tipo=item["tipo"],
+                        erro_nomeado=item.get("erro_nomeado"),
+                        triggered_at_step=step,
+                        resolved=False,
+                    )
             else:
                 card.last_error_kind = reject_reason or "falso_rejeitado"
                 card.stability = round(max(0.5, card.stability * 0.65), 4)
@@ -219,6 +386,59 @@ class SpacedRepetitionScheduler:
     def is_consolidated(self, item_id: str) -> bool:
         """Indica se o item atingiu consolidação após passar pelo Feynman Gate."""
         return self.cards[item_id].consolidated
+
+    def get_cue_for_item(self, item_id: str) -> MemorizationCue | None:
+        """Retorna o `MemorizationCue` do item, se possuir `erro_nomeado`."""
+        return get_memorization_cue(self.items_by_id[item_id].get("erro_nomeado"))
+
+    def resolve_hypothesis(
+        self,
+        item_id: str,
+        falsifiable_question: str,
+        minimal_experiment: str,
+    ) -> CuriosityAnomalyPrompt:
+        """Registra pergunta falsificável e experimento mínimo para encerrar anomalia aberta."""
+        if item_id not in self.open_hypotheses:
+            raise KeyError(f"nenhuma hipótese aberta para o item {item_id!r}")
+        prompt = self.open_hypotheses[item_id]
+        candidate = CuriosityAnomalyPrompt(
+            item_id=prompt.item_id,
+            spec=prompt.spec,
+            tipo=prompt.tipo,
+            erro_nomeado=prompt.erro_nomeado,
+            triggered_at_step=prompt.triggered_at_step,
+            falsifiable_question=falsifiable_question.strip()
+            if isinstance(falsifiable_question, str)
+            else "",
+            minimal_experiment=minimal_experiment.strip()
+            if isinstance(minimal_experiment, str)
+            else "",
+            resolved=True,
+        )
+        if not candidate.is_complete():
+            raise ValueError(
+                "resolução de hipótese exige pergunta falsificável (com '?') e experimento mínimo"
+            )
+        self.open_hypotheses[item_id] = candidate
+        return copy.copy(candidate)
+
+    def pending_hypotheses(self) -> list[CuriosityAnomalyPrompt]:
+        """Retorna hipóteses/anomalias abertas ainda não resolvidas."""
+        return [
+            copy.copy(prompt)
+            for prompt in sorted(
+                self.open_hypotheses.values(),
+                key=lambda p: (p.triggered_at_step, p.item_id),
+            )
+            if not prompt.resolved
+        ]
+
+    def can_close_review(self, item_id: str | None = None) -> bool:
+        """Verifica se a revisão pode ser encerrada sem hipóteses abertas pendentes."""
+        if item_id is not None:
+            prompt = self.open_hypotheses.get(item_id)
+            return prompt is None or (prompt.resolved and prompt.is_complete())
+        return not self.pending_hypotheses()
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         """Retorna retrato determinístico do estado de memória de todos os itens."""
