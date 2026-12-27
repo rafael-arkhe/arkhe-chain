@@ -31,7 +31,8 @@ pub use egress::{
     hardened_http_client_builder, validate_rpc_or_http_endpoint,
 };
 pub use egress::{
-    is_loopback_ip, is_metadata_hostname, validate_outbound_ip, EgressError, SafeEgressResolver,
+    is_loopback_ip, is_metadata_hostname, validate_outbound_ip, EgressError, EgressUrlPolicy,
+    SafeEgressResolver,
 };
 pub use error::CoreCompatError;
 pub use photonic::{
