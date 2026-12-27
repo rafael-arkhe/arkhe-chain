@@ -1,6 +1,6 @@
 {
-  "fingerprint": "6756133373ef64e64322e86bdf7afe606185080f4b96b947f218267775190e26",
-  "total": 135,
+  "fingerprint": "a980f418da6fe9bc972791ff34e1d04acb0e1b109f0478c08eb2f53ddbb0f87c",
+  "total": 137,
   "exercicios": [
     {
       "spec": "clamp",
@@ -3953,6 +3953,69 @@
         "expected": 1,
         "got": -1,
         "steps": 8
+      },
+      "checks": {
+        "cabe_na_tela": true,
+        "diff_local": true,
+        "contraexemplo_pequeno": true
+      },
+      "legivel": true
+    },
+    {
+      "spec": "binary_search",
+      "requirement": "Indice de t na lista ordenada xs, ou -1 se nao existir.",
+      "mutant_id": "p001_paradoxo_tensao_binary_search",
+      "erro_nomeado": "paradoxo de fronteira: while lo < hi otimiza iteracoes mas ignora singleton",
+      "tensao": "Trocar 'lo <= hi' por 'lo < hi' parece evitar uma iteracao extra em intervalos semiabertos, mas falha quando o alvo esta no unico elemento restante (lo == hi).",
+      "tipo": "paradoxo_tensao",
+      "baseline": "def binary_search(xs, t):\n    lo = 0\n    hi = len(xs) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if xs[mid] == t:\n            return mid\n        if xs[mid] < t:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1",
+      "candidato": "def binary_search(xs, t):\n    lo = 0\n    hi = len(xs) - 1\n    while lo < hi:\n        mid = (lo + hi) // 2\n        if xs[mid] == t:\n            return mid\n        if xs[mid] < t:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1",
+      "diff_linhas": 1,
+      "linhas": 12,
+      "largura_max": 28,
+      "budget": 2000,
+      "contraexemplo": {
+        "size": 3,
+        "args": [
+          [
+            2
+          ],
+          2
+        ],
+        "expected": 0,
+        "got": -1,
+        "steps": 4
+      },
+      "checks": {
+        "cabe_na_tela": true,
+        "diff_local": true,
+        "contraexemplo_pequeno": true
+      },
+      "legivel": true
+    },
+    {
+      "spec": "clamp",
+      "requirement": "Devolve n limitado ao intervalo fechado [lo, hi].",
+      "mutant_id": "p002_paradoxo_tensao_clamp",
+      "erro_nomeado": "paradoxo de atalho: piso fixo 0 passa na spec com lo=0 mas viola lo deslocado",
+      "tensao": "Substituir 'return lo' por 'return 0' passa em 100% dos testes originais com lo=0 (ilusao de testes verdes), mas quebra a invariante n in [lo, hi] para qualquer intervalo com lo != 0.",
+      "tipo": "paradoxo_tensao",
+      "baseline": "def clamp(n, lo, hi):\n    if n < lo:\n        return lo\n    if n > hi:\n        return hi\n    return n",
+      "candidato": "def clamp(n, lo, hi):\n    if n < lo:\n        return 0\n    if n > hi:\n        return hi\n    return n",
+      "diff_linhas": 1,
+      "linhas": 6,
+      "largura_max": 21,
+      "budget": 2000,
+      "contraexemplo": {
+        "size": 8,
+        "args": [
+          1,
+          2,
+          5
+        ],
+        "expected": 2,
+        "got": 0,
+        "steps": 2
       },
       "checks": {
         "cabe_na_tela": true,

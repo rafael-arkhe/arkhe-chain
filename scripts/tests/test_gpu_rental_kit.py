@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUNNER_PATH = REPO_ROOT / "ops" / "gpu" / "run_gpu_validation.py"
+BOOTSTRAP_PATH = REPO_ROOT / "ops" / "gpu" / "bootstrap.sh"
+DOCKERFILE_PATH = REPO_ROOT / "ops" / "gpu" / "Dockerfile.gpu"
 MANIFEST_EXAMPLE = REPO_ROOT / "ops" / "gpu" / "gpu-eval-manifest.example.json"
 
 spec = importlib.util.spec_from_file_location("run_gpu_validation", RUNNER_PATH)
@@ -176,57 +181,579 @@ class TestGpuRentalKit(unittest.TestCase):
                 runner.load_strict_manifest(p_dup_nested)
             self.assertIn("duplicada", str(ctx.exception))
 
-    def test_probe_reports_cuda_triton_nsight_toolchain(self) -> None:
-        fake_paths = {
-            "nvcc": "/usr/local/cuda/bin/nvcc",
-            "ncu": "/usr/local/cuda/bin/ncu",
-            "nsys": "/usr/local/cuda/bin/nsys",
+    def test_kernel_parity_contract_rejects_unverified_or_divergent_results(self) -> None:
+        valid_record = {
+            "schema": "arkhe-gpu-kernel-parity/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "backend": "cuda",
+            "M": 129,
+            "N": 131,
+            "K": 67,
+            "tile_m": 32,
+            "tile_n": 32,
+            "tile_k": 32,
+            "shared_mem_bytes": 8448,
+            "atol": 1e-3,
+            "rtol": 1e-3,
+            "max_abs_err": 1.2e-5,
+            "tflops": 1.42,
+            "gb_s": 210.5,
+            "verified": True,
         }
-        fake_versions = {
-            "/usr/local/cuda/bin/nvcc": "nvcc: NVIDIA (R) Cuda compiler driver\nCuda compilation tools, release 12.4, V12.4.131\n",
-            "/usr/local/cuda/bin/ncu": "NVIDIA (R) Nsight Compute Command Line Profiler\nVersion 2024.1.1.0\n",
-            "/usr/local/cuda/bin/nsys": "NVIDIA Nsight Systems version 2024.2.3.38\n",
-        }
+        validated = runner.validate_kernel_parity_record(valid_record)
+        self.assertEqual(validated["schema"], "arkhe-gpu-kernel-parity/v1")
+        self.assertFalse(validated["authority"])
+        self.assertFalse(validated["capability_demonstrated"])
+        self.assertFalse(validated["agi_established"])
 
-        def fake_which(name: str) -> str | None:
-            return fake_paths.get(name)
+        # Rejeita elevacao epistemica ou de autoridade
+        for flag in ("authority", "capability_demonstrated", "agi_established"):
+            bad_flag = dict(valid_record, **{flag: True})
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_kernel_parity_record(bad_flag)
 
-        def fake_run(cmd: list[str], **kwargs: object) -> mock.Mock:
-            proc = mock.Mock()
-            proc.returncode = 0
-            if cmd[0] == "git":
-                proc.stdout = "0123456789abcdef\n"
-            else:
-                proc.stdout = fake_versions[cmd[0]]
-            proc.stderr = ""
-            return proc
+        # Rejeita resultado nao verificado (fail-closed)
+        unverified = dict(valid_record, verified=False)
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.validate_kernel_parity_record(unverified)
+        self.assertIn("nao verificado", str(ctx.exception))
 
-        def fake_find_spec(name: str) -> object | None:
-            return object() if name == "triton" else None
+        # Rejeita divergencia numerica acima de atol mesmo se verified=True
+        divergent = dict(valid_record, max_abs_err=2.5e-3, verified=True)
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.validate_kernel_parity_record(divergent)
+        self.assertIn("max_abs_err", str(ctx.exception))
 
-        with (
-            mock.patch.object(runner.shutil, "which", side_effect=fake_which),
-            mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
-            mock.patch.object(runner.importlib.util, "find_spec", side_effect=fake_find_spec),
-            mock.patch.object(runner.importlib.metadata, "version", return_value="3.1.0"),
-            tempfile.TemporaryDirectory() as tmp,
+        # Rejeita NaN, backend desconhecido, campo extra e CUDA sem shared_mem_bytes
+        for bad_patch in (
+            {"max_abs_err": float("nan")},
+            {"backend": "opencl"},
+            {"extra_field": 1},
+            {"shared_mem_bytes": 0},
+            {"M": True},
         ):
-            out = Path(tmp) / "probe"
-            rc = runner.execute("probe", out, None, None)
-            self.assertEqual(rc, 0)
-            env = json.loads((out / "environment.json").read_text(encoding="utf-8"))
+            bad = dict(valid_record, **bad_patch)
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_kernel_parity_record(bad)
 
-        self.assertIn("triton", env["optional_runtimes"])
-        self.assertTrue(env["optional_runtimes"]["triton"])
-        self.assertIn("toolchain", env)
-        for binary in ("nvcc", "ncu", "nsys"):
-            entry = env["toolchain"][binary]
-            self.assertTrue(entry["available"])
-            self.assertEqual(entry["path"], fake_paths[binary])
-            self.assertIsInstance(entry["version"], str)
-            self.assertTrue(entry["version"])
-        self.assertTrue(env["toolchain"]["triton"]["available"])
-        self.assertEqual(env["toolchain"]["triton"]["version"], "3.1.0")
+        # Rejeita JSON com chave duplicada via load_strict_kernel_parity
+        with tempfile.TemporaryDirectory() as tmp:
+            dup_path = Path(tmp) / "dup_parity.json"
+            raw = json.dumps(valid_record).replace('"M": 129,', '"M": 129, "M": 130,', 1)
+            dup_path.write_text(raw, encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_kernel_parity(dup_path)
+            self.assertIn("duplicada", str(ctx.exception))
+
+    def test_kernel_parity_mode_runs_cpu_reference_and_emits_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "parity"
+            rc = runner.execute(
+                "kernel-parity", out, None, None, kernel_m=33, kernel_n=35, kernel_k=19
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue((out / "kernel-parity.json").is_file())
+            self.assertTrue((out / "MANIFEST.sha256").is_file())
+            payload = json.loads((out / "kernel-parity.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["record_schema"], "arkhe-gpu-kernel-parity/v1")
+            self.assertEqual(payload["records"][0]["backend"], "cpu-ref")
+            self.assertFalse(payload["records"][0]["authority"])
+            self.assertFalse(payload["records"][0]["capability_demonstrated"])
+            self.assertFalse(payload["records"][0]["agi_established"])
+            self.assertTrue(payload["records"][0]["verified"])
+            self.assertLessEqual(payload["records"][0]["max_abs_err"], 1e-3)
+            manifest_text = (out / "MANIFEST.sha256").read_text(encoding="utf-8")
+            self.assertIn("kernel-parity.json", manifest_text)
+
+    def test_cuda_tiled_matmul_source_invariants_and_nvcc_integration(self) -> None:
+        cu_path = REPO_ROOT / "ops" / "gpu" / "kernels" / "tiled_matmul.cu"
+        self.assertTrue(cu_path.is_file())
+        source = cu_path.read_text(encoding="utf-8")
+        self.assertIn("constexpr int TILE = 32;", source)
+        self.assertIn("__shared__ float As[32][33];", source)
+        self.assertIn("__shared__ float Bs[32][33];", source)
+        self.assertGreaterEqual(source.count("__syncthreads();"), 2)
+        self.assertIn("if (row < M && col < N)", source)
+        self.assertIn("arkhe-gpu-kernel-parity/v1", source)
+        self.assertIn('\\"authority\\": false', source)
+        self.assertIn('\\"capability_demonstrated\\": false', source)
+        self.assertIn('\\"agi_established\\": false', source)
+
+        fake_cuda_json = json.dumps(
+            {
+                "schema": "arkhe-gpu-kernel-parity/v1",
+                "authority": False,
+                "capability_demonstrated": False,
+                "agi_established": False,
+                "backend": "cuda",
+                "reference_backend": "cpu-ref",
+                "M": 129,
+                "N": 131,
+                "K": 67,
+                "tile_m": 32,
+                "tile_n": 32,
+                "tile_k": 32,
+                "shared_mem_bytes": 8448,
+                "atol": 1e-3,
+                "rtol": 1e-3,
+                "max_abs_err": 1.5e-5,
+                "tflops": 2.35,
+                "gb_s": 180.0,
+                "latency_ms": 0.095,
+                "verified": True,
+            }
+        )
+        fake_ok = mock.Mock(returncode=0, stdout=fake_cuda_json, stderr="")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner.shutil, "which", return_value="/usr/local/cuda/bin/nvcc"),
+            mock.patch.object(
+                runner.subprocess,
+                "run",
+                side_effect=[mock.Mock(returncode=0, stdout="", stderr=""), fake_ok],
+            ),
+        ):
+            rec = runner.run_cuda_tiled_matmul_parity(129, 131, 67, output_dir=Path(tmp))
+        self.assertEqual(rec["backend"], "cuda")
+        self.assertEqual(rec["shared_mem_bytes"], 8448)
+        self.assertLessEqual(rec["max_abs_err"], 1e-3)
+        self.assertTrue(rec["verified"])
+        self.assertEqual(len(rec["kernel_sha256"]), 64)
+
+    def test_tiled_matmul_cuda_and_triton_parity(self) -> None:
+        triton_path = REPO_ROOT / "ops" / "gpu" / "kernels" / "triton_matmul.py"
+        self.assertTrue(triton_path.is_file())
+        triton_src = triton_path.read_text(encoding="utf-8")
+        for token in (
+            "@triton.autotune",
+            "@triton.jit",
+            "BLOCK_SIZE_M",
+            "BLOCK_SIZE_N",
+            "BLOCK_SIZE_K",
+            "num_warps",
+            "num_stages",
+            "torch.matmul",
+            "a_mask",
+            "b_mask",
+            "c_mask",
+        ):
+            self.assertIn(token, triton_src)
+
+        # Valida fail-closed quando --require-gpu e exigido sem GPU disponivel
+        no_gpu_env = {
+            "gpu": {"available": False, "gpus": [], "reason": "sem GPU"},
+            "optional_runtimes": {"torch": False, "triton": False},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(runner.ValidationError):
+                runner.run_kernel_parity_suite(
+                    Path(tmp),
+                    m=129,
+                    n=131,
+                    k=67,
+                    require_gpu_backends=True,
+                    env=no_gpu_env,
+                )
+
+        # Se GPU + nvcc + torch + triton estiverem disponiveis, executa paridade real em GPU
+        real_env = runner.collect_environment(Path(tempfile.gettempdir()))
+        real_gpu = (
+            bool(real_env["gpu"]["available"])
+            and bool(runner.shutil.which("nvcc"))
+            and bool(real_env["optional_runtimes"].get("torch"))
+            and bool(real_env["optional_runtimes"].get("triton"))
+        )
+        if real_gpu:
+            with tempfile.TemporaryDirectory() as tmp:
+                suite = runner.run_kernel_parity_suite(
+                    Path(tmp),
+                    m=129,
+                    n=131,
+                    k=67,
+                    require_gpu_backends=True,
+                )
+            self.assertTrue(suite["gpu_kernels_verified"])
+            by_backend = {r["backend"]: r for r in suite["records"]}
+            self.assertLessEqual(by_backend["cuda"]["max_abs_err"], 1e-3)
+            self.assertLessEqual(by_backend["triton"]["max_abs_err"], 1e-3)
+            return
+
+        # Em CI CPU-only: valida referencia CPU real (M=129, N=131, K=67) + orquestracao CUDA e Triton
+        fake_gpu_env = {
+            "gpu": {
+                "available": True,
+                "gpus": [
+                    {
+                        "name": "NVIDIA A100",
+                        "driver_version": "550.54",
+                        "memory_total_mb": 40960,
+                        "compute_cap": "8.0",
+                    }
+                ],
+                "reason": "ok",
+            },
+            "optional_runtimes": {"torch": True, "triton": True},
+        }
+        fake_cuda = {
+            "schema": "arkhe-gpu-kernel-parity/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "backend": "cuda",
+            "reference_backend": "cpu-ref",
+            "M": 129,
+            "N": 131,
+            "K": 67,
+            "tile_m": 32,
+            "tile_n": 32,
+            "tile_k": 32,
+            "shared_mem_bytes": 8448,
+            "atol": 1e-3,
+            "rtol": 1e-3,
+            "max_abs_err": 2.4e-5,
+            "tflops": 2.1,
+            "gb_s": 175.0,
+            "latency_ms": 0.11,
+            "verified": True,
+        }
+        fake_triton = {
+            "schema": "arkhe-gpu-kernel-parity/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "backend": "triton",
+            "reference_backend": "torch",
+            "M": 129,
+            "N": 131,
+            "K": 67,
+            "tile_m": 64,
+            "tile_n": 64,
+            "tile_k": 32,
+            "shared_mem_bytes": 49152,
+            "atol": 1e-3,
+            "rtol": 1e-3,
+            "max_abs_err": 1.8e-5,
+            "tflops": 2.8,
+            "gb_s": 210.0,
+            "latency_ms": 0.082,
+            "verified": True,
+            "autotune_config": {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": 64,
+                "BLOCK_SIZE_K": 32,
+                "num_warps": 4,
+                "num_stages": 3,
+            },
+            "cuda_comparison": {
+                "cuda_latency_ms": 0.11,
+                "triton_latency_ms": 0.082,
+                "speedup_vs_cuda": 1.3415,
+            },
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(runner.shutil, "which", return_value="/usr/local/cuda/bin/nvcc"),
+            mock.patch.object(runner, "run_cuda_tiled_matmul_parity", return_value=fake_cuda),
+            mock.patch.object(runner, "run_triton_matmul_parity", return_value=fake_triton),
+        ):
+            suite = runner.run_kernel_parity_suite(
+                Path(tmp),
+                m=129,
+                n=131,
+                k=67,
+                require_gpu_backends=True,
+                env=fake_gpu_env,
+            )
+        self.assertTrue(suite["gpu_kernels_verified"])
+        by_backend = {r["backend"]: r for r in suite["records"]}
+        self.assertEqual(set(by_backend), {"cpu-ref", "cuda", "triton"})
+        for backend_name, rec in by_backend.items():
+            validated = runner.validate_kernel_parity_record(rec, require_verified=True)
+            self.assertLessEqual(validated["max_abs_err"], 1e-3, msg=backend_name)
+            self.assertEqual((validated["M"], validated["N"], validated["K"]), (129, 131, 67))
+
+    def test_probe_reports_cuda_triton_nsight_toolchain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_host = Path(tmp) / "probe-host"
+            rc = runner.execute("probe", out_host, None, None)
+            self.assertEqual(rc, 0)
+            env_host = json.loads((out_host / "environment.json").read_text(encoding="utf-8"))
+            summary_host = json.loads((out_host / "run-summary.json").read_text(encoding="utf-8"))
+            self.assertIn("triton", env_host["optional_runtimes"])
+            self.assertEqual(set(env_host["toolchain"]), {"triton", "nvcc", "ncu", "nsys"})
+            self.assertEqual(set(summary_host["toolchain"]), {"triton", "nvcc", "ncu", "nsys"})
+            self.assertNotIn("nsight_summary", summary_host)
+
+            fake_bins = {
+                "nvcc": "/usr/local/cuda/bin/nvcc",
+                "ncu": "/usr/local/cuda/bin/ncu",
+                "nsys": "/usr/local/cuda/bin/nsys",
+            }
+            fake_outputs = {
+                "/usr/local/cuda/bin/nvcc": (
+                    "nvcc: NVIDIA (R) Cuda compiler driver\n"
+                    "Cuda compilation tools, release 12.4, V12.4.131\n"
+                ),
+                "/usr/local/cuda/bin/ncu": (
+                    "NVIDIA (R) Nsight Compute Command Line Profiler\n"
+                    "Version 2024.1.1.0 (build 34014764) (public-release)\n"
+                ),
+                "/usr/local/cuda/bin/nsys": (
+                    "NVIDIA Nsight Systems version 2024.2.3.38-242334072579v0\n"
+                ),
+            }
+
+            def fake_which(name: str) -> str | None:
+                return fake_bins.get(name)
+
+            real_run = subprocess.run
+
+            def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd[0] in fake_outputs:
+                    return subprocess.CompletedProcess(
+                        args=cmd,
+                        returncode=0,
+                        stdout=fake_outputs[cmd[0]],
+                        stderr="",
+                    )
+                return real_run(cmd, **kwargs)
+
+            real_find_spec = importlib.util.find_spec
+
+            def fake_find_spec(name: str) -> object | None:
+                if name == "triton":
+                    return types.SimpleNamespace(
+                        origin="/opt/venv/lib/python3.12/site-packages/triton/__init__.py"
+                    )
+                return real_find_spec(name)
+
+            def fake_metadata_version(name: str) -> str:
+                if name == "triton":
+                    return "3.1.0"
+                raise importlib.metadata.PackageNotFoundError(name)
+
+            out_mocked = Path(tmp) / "probe-mocked"
+            with (
+                mock.patch.object(runner.shutil, "which", side_effect=fake_which),
+                mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(runner.importlib.util, "find_spec", side_effect=fake_find_spec),
+                mock.patch.object(
+                    runner.importlib.metadata, "version", side_effect=fake_metadata_version
+                ),
+            ):
+                rc_mocked = runner.execute("probe", out_mocked, None, None)
+
+            self.assertEqual(rc_mocked, 0)
+            env_mocked = json.loads((out_mocked / "environment.json").read_text(encoding="utf-8"))
+            summary_mocked = json.loads(
+                (out_mocked / "run-summary.json").read_text(encoding="utf-8")
+            )
+
+            self.assertTrue(env_mocked["optional_runtimes"]["triton"])
+            self.assertEqual(env_mocked["toolchain"]["triton"]["available"], True)
+            self.assertEqual(env_mocked["toolchain"]["triton"]["version"], "3.1.0")
+            for binary in ("nvcc", "ncu", "nsys"):
+                self.assertEqual(env_mocked["toolchain"][binary]["path"], fake_bins[binary])
+            self.assertEqual(env_mocked["toolchain"]["nvcc"]["available"], True)
+            self.assertEqual(env_mocked["toolchain"]["nvcc"]["version"], "12.4.131")
+            self.assertEqual(env_mocked["toolchain"]["ncu"]["available"], True)
+            self.assertEqual(env_mocked["toolchain"]["ncu"]["version"], "2024.1.1.0")
+            self.assertEqual(env_mocked["toolchain"]["nsys"]["available"], True)
+            self.assertEqual(
+                env_mocked["toolchain"]["nsys"]["version"],
+                "2024.2.3.38-242334072579v0",
+            )
+            self.assertEqual(summary_mocked["toolchain"]["nvcc"]["version"], "12.4.131")
+            self.assertEqual(summary_mocked["toolchain"]["triton"]["version"], "3.1.0")
+
+    def test_nsight_profile_external_valid_accepted_in_probe(self) -> None:
+        nsight_payload = {
+            "schema": "arkhe-nsight-profile/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "collected_at_utc": "2026-12-27T12:00:00Z",
+            "toolchain": {
+                "nvcc": {
+                    "available": True,
+                    "path": "/usr/local/cuda/bin/nvcc",
+                    "version": "12.4",
+                    "reason": "ok",
+                },
+                "ncu": {
+                    "available": True,
+                    "path": "/usr/local/cuda/bin/ncu",
+                    "version": "2024.1",
+                    "reason": "ok",
+                },
+                "nsys": {
+                    "available": True,
+                    "path": "/usr/local/cuda/bin/nsys",
+                    "version": "2024.2",
+                    "reason": "ok",
+                },
+                "triton": {"available": True, "version": "3.1.0", "reason": "ok"},
+            },
+            "metrics": {
+                "sm_occupancy_pct": 81.2,
+                "dram_throughput_pct": 74.0,
+                "achieved_tflops": 118.4,
+                "warp_stall_long_scoreboard_pct": 14.2,
+                "kernel_launch_overhead_us": 6.8,
+            },
+            "artifacts": {
+                "ncu_report": "profile.ncu-rep",
+                "nsys_report": "profile.nsys-rep",
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            nsight_file = tmp_path / "nsight-profile.json"
+            nsight_file.write_text(json.dumps(nsight_payload), encoding="utf-8")
+            out = tmp_path / "probe-nsight"
+            rc = runner.execute("probe", out, None, None, nsight_file)
+            self.assertEqual(rc, 0)
+            summary = json.loads((out / "run-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["nsight_schema"], "arkhe-nsight-profile/v1")
+            self.assertEqual(summary["nsight_profile"], nsight_file.name)
+            self.assertEqual(
+                summary["nsight_profile_sha256"],
+                hashlib.sha256(nsight_file.read_bytes()).hexdigest(),
+            )
+
+    def test_nsight_profile_loader_rejects_legacy_summary_and_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with self.assertRaises(runner.ValidationError):
+                runner.load_strict_nsight_profile(tmp_path / "missing.json")
+
+            legacy_summary = {
+                "schema": "arkhe-nsight-summary/v1",
+                "profiler": "ncu",
+                "tool_version": "2024.1.1.0",
+                "report_sha256": "b" * 64,
+                "kernel_count": 5,
+                "total_gpu_time_ms": 10.5,
+            }
+            p_legacy = tmp_path / "legacy-summary.json"
+            p_legacy.write_text(json.dumps(legacy_summary), encoding="utf-8")
+            with self.assertRaises(runner.ValidationError):
+                runner.load_strict_nsight_profile(p_legacy)
+
+    def test_bootstrap_script_syntax_and_toolchain_forwarding(self) -> None:
+        proc = subprocess.run(
+            ["bash", "-n", str(BOOTSTRAP_PATH)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        bootstrap_text = BOOTSTRAP_PATH.read_text(encoding="utf-8")
+        for token in (
+            "nvcc",
+            "ncu",
+            "nsys",
+            "triton",
+            "ARKHE_NSIGHT_PROFILE_PATH",
+            "--nsight-profile",
+        ):
+            self.assertIn(token, bootstrap_text)
+        self.assertNotIn("--nsight-summary", bootstrap_text)
+        self.assertNotIn("ARKHE_NSIGHT_SUMMARY_PATH", bootstrap_text)
+
+    def test_single_canonical_kernel_parity_and_nsight_schema_validators(self) -> None:
+        """Teste consumidor fail-closed: garante contrato unico para kernel-parity e Nsight."""
+        # 1. Apenas um validador canonico de paridade de kernel e um schema Nsight canonico.
+        self.assertTrue(callable(getattr(runner, "validate_kernel_parity_record", None)))
+        self.assertTrue(callable(getattr(runner, "validate_nsight_profile", None)))
+        self.assertTrue(callable(getattr(runner, "load_strict_nsight_profile", None)))
+        for removed_symbol in (
+            "validate_kernel_parity_report",
+            "NSIGHT_SUMMARY_SCHEMA",
+            "load_strict_nsight_summary",
+            "default_nsight_summary_report",
+            "detect_cuda_toolchain",
+        ):
+            self.assertFalse(
+                hasattr(runner, removed_symbol),
+                f"simbolo duplicado/legado ainda presente em run_gpu_validation.py: {removed_symbol}",
+            )
+
+        runner_src = RUNNER_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("arkhe-nsight-summary/v1", runner_src)
+        self.assertNotIn("--kernel-parity", runner_src)
+        self.assertNotIn("--nsight-summary", runner_src)
+
+        # 2. Flags CLI legadas falham fechado; --mode kernel-parity permanece ativo.
+        with self.assertRaises(SystemExit):
+            runner.parse_args(["--output-dir", "/tmp/out", "--kernel-parity"])
+        with self.assertRaises(SystemExit):
+            runner.parse_args(["--output-dir", "/tmp/out", "--nsight-summary", "/tmp/s.json"])
+        parsed = runner.parse_args(["--mode", "kernel-parity", "--output-dir", "/tmp/out"])
+        self.assertEqual(parsed.mode, "kernel-parity")
+
+        # 3. Contrato canonico arkhe-gpu-kernel-parity/v1 exige flags epistemicas + metricas.
+        for required_key in (
+            "schema",
+            "authority",
+            "capability_demonstrated",
+            "agi_established",
+            "backend",
+            "M",
+            "N",
+            "K",
+            "tile_m",
+            "tile_n",
+            "tile_k",
+            "shared_mem_bytes",
+            "atol",
+            "rtol",
+            "max_abs_err",
+            "tflops",
+            "gb_s",
+            "verified",
+        ):
+            self.assertIn(required_key, runner.REQUIRED_KERNEL_PARITY_RECORD_KEYS)
+
+        # 4. Modulo Triton expoe apenas o entrypoint canonico run_triton_parity.
+        triton_mod = runner.load_triton_matmul_module()
+        self.assertTrue(callable(getattr(triton_mod, "run_triton_parity", None)))
+        self.assertFalse(hasattr(triton_mod, "run_parity_check"))
+
+    def test_triton_matmul_contract_and_autotune_configs(self) -> None:
+        kernel_path = REPO_ROOT / "ops" / "gpu" / "kernels" / "triton_matmul.py"
+        self.assertTrue(kernel_path.is_file(), f"modulo Triton ausente: {kernel_path}")
+        source = kernel_path.read_text(encoding="utf-8")
+        self.assertIn("@triton.autotune", source)
+        self.assertIn("@triton.jit", source)
+
+        mod = runner.load_triton_matmul_module()
+        configs = mod.get_autotune_config_specs()
+        self.assertGreaterEqual(len(configs), 4)
+        for cfg in configs:
+            self.assertEqual(set(cfg), runner.REQUIRED_AUTOTUNE_CONFIG_KEYS)
+            for tile_key in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"):
+                val = cfg[tile_key]
+                self.assertGreater(val, 0)
+                self.assertEqual(val & (val - 1), 0, f"{tile_key} deve ser potencia de 2: {val}")
+            self.assertGreater(cfg["GROUP_SIZE_M"], 0)
+            self.assertGreater(cfg["num_stages"], 0)
+            self.assertGreater(cfg["num_warps"], 0)
+
+        # Fail-closed quando GPU/Triton nao esta disponivel no entrypoint canonico
+        if not (mod.TRITON_AVAILABLE and mod.TORCH_AVAILABLE and mod.torch.cuda.is_available()):
+            with self.assertRaises(runner.ValidationError):
+                runner.run_triton_matmul_parity(64, 64, 64, seed=42)
+
+        # Fail-closed se o modulo Triton for removido
+        with mock.patch.object(
+            runner, "TRITON_MATMUL_PATH", REPO_ROOT / "ops" / "gpu" / "kernels" / "missing.py"
+        ):
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_triton_matmul_module()
+            self.assertIn("FAIL_CLOSED:", str(ctx.exception))
 
     def test_nsight_profile_schema_rejects_missing_roofline_fields(self) -> None:
         valid_payload = {

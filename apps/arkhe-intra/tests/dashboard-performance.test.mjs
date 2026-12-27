@@ -227,3 +227,42 @@ test('GET /api/dashboard supports mode=status, bounded limit, and rejects invali
     assert.equal(res.status, 400, `expected 400 for ${invalid}`);
   }
 });
+
+test('documentCounts queries use covering index documents_state_author_id', () => {
+  const connection = db();
+  const indexes = connection
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='documents' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name")
+    .all()
+    .map(row => row.name);
+  assert.deepEqual(indexes, ['documents_author_id', 'documents_state_author_id']);
+
+  const queries = [
+    {
+      label: 'reviewer hiddenDrafts',
+      sql: `SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.state') = 'draft' AND COALESCE(json_extract(value, '$.authorId'), '') != ?`,
+      params: ['reviewer-1'],
+    },
+    {
+      label: 'author published',
+      sql: `SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.authorId') = ? AND json_extract(value, '$.state') = 'published'`,
+      params: ['author-a'],
+    },
+    {
+      label: 'published by state prefix',
+      sql: `SELECT COUNT(*) AS count FROM documents WHERE json_extract(value, '$.state') = 'published'`,
+      params: [],
+    },
+  ];
+
+  for (const { label, sql, params } of queries) {
+    const plan = connection
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map(row => row.detail)
+      .join('\n');
+    assert.ok(
+      plan.includes('USING COVERING INDEX documents_state_author_id'),
+      `expected ${label} to use covering index documents_state_author_id, got:\n${plan}`,
+    );
+  }
+});

@@ -12,7 +12,9 @@ Este diretório prepara o `rafael-arkhe/arkhe-chain` para ser testado de forma *
 | [`Dockerfile.gpu`](Dockerfile.gpu) | Imagem CUDA 12.4.1 `devel` (`nvcc`, `cuda-nsight-compute-12-4`, `cuda-nsight-systems-12-4`) + Python 3 + usuário não-root (`arkhe`, UID `10001`), sem segredos nem pesos |
 | [`docker-compose.gpu.yml`](docker-compose.gpu.yml) | Execução isolada com `read_only: true`, `no-new-privileges:true`, reserva de GPU e mounts separados para `/models` e `/output` |
 | [`gpu-eval-manifest.example.json`](gpu-eval-manifest.example.json) | Manifesto declarativo de orçamento (`max_tokens`, `output_cap`, `max_wall_clock_seconds`), VRAM mínima e digest esperado dos pesos |
-| [`run_gpu_validation.py`](run_gpu_validation.py) | Runner stdlib com modos `probe`, `dry-run`, `run` e `profile` (ou flag `--nsight`), emitindo `environment.json`, `run-summary.json`, `nsight-profile.json` (`arkhe-nsight-profile/v1`), artefatos `.ncu-rep`/`.nsys-rep` e `MANIFEST.sha256` |
+| [`run_gpu_validation.py`](run_gpu_validation.py) | Runner stdlib com modos `probe`, `dry-run`, `run`, `profile` (ou flag `--nsight`) e `kernel-parity` (`arkhe-gpu-kernel-parity/v1`), emitindo `environment.json`, `run-summary.json`, `kernel-parity.json`, `nsight-profile.json` (`arkhe-nsight-profile/v1`), artefatos `.ncu-rep`/`.nsys-rep` e `MANIFEST.sha256` |
+| [`kernels/tiled_matmul.cu`](kernels/tiled_matmul.cu) | Kernel CUDA Stage 2 (`TILE=32`, `__shared__ float As[32][33]` / `Bs[32][33]`, leitura coalescente por *warp*, `__syncthreads()` fora de ramos divergentes e guarda `row < M && col < N`) |
+| [`kernels/triton_matmul.py`](kernels/triton_matmul.py) | Kernel Triton Stage 2 com `@triton.autotune` + `@triton.jit`, mascaramento de borda e comparação de latência/paridade contra `torch.matmul` e CUDA |
 | [`ocioso_runner.py`](ocioso_runner.py) | Adaptador stdlib *fail-closed* para a API do [Ocioso](https://ocioso.genesisinnovation.io/docs) (`GET /api/gpus`, `POST /api/tarefas/orcamento`, `POST /api/tarefas` com confirmação explícita de preço e log + `MANIFEST.sha256` local) |
 
 ## 1.1 Uso rápido via Ocioso (`ocioso_runner.py`)
@@ -75,7 +77,20 @@ python3 ops/gpu/run_gpu_validation.py \
 python3 ops/gpu/run_gpu_validation.py \
   --mode profile \
   --output-dir /workspace/output/profile-01
+
+# 5. Suite canonica de paridade de kernels (CPU ref + CUDA + Triton)
+python3 ops/gpu/run_gpu_validation.py \
+  --mode kernel-parity \
+  --output-dir /workspace/output/kernel-parity-01
 ```
+
+## 2.1 Contratos canônicos de saída e migração *fail-closed*
+
+- **Paridade de kernels (`arkhe-gpu-kernel-parity/v1`):** existe um único schema canônico validado por `validate_kernel_parity_record`, exigindo os campos epistêmicos obrigatórios `authority: false`, `capability_demonstrated: false` e `agi_established: false`, além das métricas de execução (`backend`, `M`, `N`, `K`, `tile_m`, `tile_n`, `tile_k`, `shared_mem_bytes`, `atol`, `rtol`, `max_abs_err`, `tflops`, `gb_s`, `verified`).
+- **Profiling Nsight (`arkhe-nsight-profile/v1`):** existe um único schema Nsight canônico validado por `validate_nsight_profile` (tanto na coleta via `--mode profile` / `--nsight` quanto na validação externa via `--nsight-profile` / `ARKHE_NSIGHT_PROFILE_PATH`).
+- **Migração de flags legadas (comportamento *fail-closed*):**
+  - A flag legada `--kernel-parity` foi removida em favor de `--mode kernel-parity`. Qualquer invocação externa usando `--kernel-parity` falhará imediatamente com erro de argumento explícito.
+  - O schema legado `arkhe-nsight-summary/v1` e a flag `--nsight-summary` (`ARKHE_NSIGHT_SUMMARY_PATH`) foram removidos em favor de `arkhe-nsight-profile/v1` e `--nsight-profile` (`ARKHE_NSIGHT_PROFILE_PATH`).
 
 ## 3. Uso via Docker + NVIDIA Container Toolkit
 
@@ -87,6 +102,8 @@ ARKHE_MODELS_DIR=/workspace/models ARKHE_OUTPUT_DIR=/workspace/output \
   --model /models/seu-modelo.gguf \
   --output-dir /output/run-01
 ```
+
+> **Compatibilidade com `read_only: true` e caches em `/tmp`:** o serviço `arkhe-gpu` executa com sistema de arquivos raiz somente leitura (`read_only: true`) sem montar `$HOME` como gravável. Todos os caches efêmeros de compilação e profiling (`TRITON_CACHE_DIR`, `CUDA_CACHE_PATH`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME` e `TMPDIR`) são redirecionados para subdiretórios sob `/tmp`, respaldados por um `tmpfs` com limite explícito (`/tmp:rw,nosuid,nodev,size=2g`, preservando `exec` para compilação e execução de kernels `nvcc`/Triton em `--mode kernel-parity` e `--mode profile`).
 
 ## 4. Saídas geradas
 

@@ -12,13 +12,18 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
     ADR_CATALOG_REL_PATH,
     ADR_DECISION_SCHEMA_REL_PATH,
+    ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING,
     ADR_TEMPLATE_REL_PATH,
     CONNECTOR_BLUEPRINTS_REL_PATH,
     OPENAPI_SPEC_TO_SLO_SERVICE,
+    PRIORITY_GEOPOLITICAL_ADRS,
+    REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_DIMENSIONS,
+    REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS,
     REQUIRED_SLO_SERVICES,
     RUST_CRATE_ROOTS,
     SLO_BUDGETS_REL_PATH,
     check_adr_catalog,
+    check_adr_template_geopolitical_power_section,
     check_connector_blueprints,
     check_pure_verifier_dependencies,
     check_rust_members_against_registry,
@@ -32,15 +37,36 @@ from check_architecture import (  # noqa: E402
 from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
 
 
-def _valid_madr_body(title: str, status: str = "Aceito", reversibility: str = "2-way") -> str:
+def _valid_madr_body(
+    title: str,
+    status: str = "Aceito",
+    reversibility: str = "2-way",
+    *,
+    strategic_scope: str | None = None,
+    include_geopolitical_context: bool = False,
+) -> str:
+    scope_line = f"strategic_scope: {strategic_scope}\n" if strategic_scope else ""
+    geopolitical_section = (
+        "## Contexto Geopolítico, Histórico e de Sistemas de Poder\n\n"
+        "1. Exposição geopolítica e conflito de leis (BR/EU/US, sanções e controles de exportação).\n"
+        "2. Filosofia política e sistemas de poder (veto, separação de poderes, reversibilidade, captura).\n"
+        "3. Precedentes históricos (história militar de uso dual, história econômica e mundial).\n"
+        "4. Dinâmica sociológica e antropológica (incentivos, deriva principal-agente, confiança institucional).\n\n"
+        + _valid_geopolitical_power_table()
+        + "\n"
+        if include_geopolitical_context
+        else ""
+    )
     return (
         f"# {title}\n\n"
         f"Status: {status}\n"
         "Data: 2026-12-20\n"
         "Escopo: GLOBAL\n"
+        f"{scope_line}"
         f"Reversibilidade: {reversibility}\n\n"
         "## Contexto\n\n"
         "Contexto resumido da decisão.\n\n"
+        f"{geopolitical_section}"
         "## Decisão\n\n"
         "Decisão normativa adotada.\n\n"
         "## Alternativas Rejeitadas\n\n"
@@ -54,11 +80,34 @@ def _valid_madr_body(title: str, status: str = "Aceito", reversibility: str = "2
     )
 
 
+def _valid_geopolitical_power_table() -> str:
+    header_row = "| " + " | ".join(REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS) + " |"
+    separator_row = (
+        "| " + " | ".join("---" for _ in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS) + " |"
+    )
+    rows = [
+        f"| **{dim}** | Exposição exemplo | Falha exemplo | Mitigação exemplo |"
+        for dim in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_DIMENSIONS
+    ]
+    return "\n".join([header_row, separator_row, *rows, ""])
+
+
+def _valid_geopolitical_power_section() -> str:
+    return "\n".join(
+        [
+            ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING,
+            "",
+            _valid_geopolitical_power_table(),
+        ]
+    )
+
+
 def _write_minimal_catalog(root: Path, rows: list[str]) -> None:
     adr_dir = root / "docs/adr"
     adr_dir.mkdir(parents=True, exist_ok=True)
     (root / ADR_TEMPLATE_REL_PATH).write_text(
-        _valid_madr_body("ADR-XXXX — Template"), encoding="utf-8"
+        _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+        encoding="utf-8",
     )
     table = [
         "# Catálogo Mestre de ADRs",
@@ -182,6 +231,235 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 msg=f"expected missing validation section error, got: {bad_errors}",
             )
 
+    def test_adr_template_includes_geopolitical_power_section(self):
+        """ADR template and priority ADRs must include geopolitical, historical, and power-systems context headers, failing closed when removed."""
+        self.assertEqual(check_adr_template_geopolitical_power_section(ROOT), [])
+
+        template_text = (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+        self.assertIn(ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING, template_text)
+        for header in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS:
+            self.assertIn(
+                header,
+                template_text,
+                msg=f"{ADR_TEMPLATE_REL_PATH} deve conter o cabeçalho obrigatório {header!r}",
+            )
+        for dimension in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_DIMENSIONS:
+            self.assertIn(
+                dimension,
+                template_text,
+                msg=f"{ADR_TEMPLATE_REL_PATH} deve conter a dimensão obrigatória {dimension!r}",
+            )
+
+        for adr_rel_path in PRIORITY_GEOPOLITICAL_ADRS:
+            adr_text = (ROOT / adr_rel_path).read_text(encoding="utf-8")
+            self.assertIn(
+                ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING,
+                adr_text,
+                msg=f"{adr_rel_path} deve incluir '{ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING}'",
+            )
+            for header in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS:
+                self.assertIn(
+                    header,
+                    adr_text,
+                    msg=f"{adr_rel_path} deve incluir o cabeçalho de tabela {header!r}",
+                )
+
+        # Negative fail-closed check: removing the section or headers from the template must fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adr1 = "docs/adr/ADR-001-exemplo.md"
+            (root / adr1).parent.mkdir(parents=True, exist_ok=True)
+            (root / adr1).write_text(_valid_madr_body("ADR-001 — Exemplo"), encoding="utf-8")
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `GLOBAL-001` | Exemplo | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-001-exemplo.md](ADR-001-exemplo.md) |"
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                _valid_madr_body("ADR-XXXX — Template sem geopolítica"), encoding="utf-8"
+            )
+            template_errors = check_adr_template_geopolitical_power_section(root)
+            self.assertTrue(
+                any(ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING in err for err in template_errors),
+                msg=f"expected missing geopolitical section error, got: {template_errors}",
+            )
+            catalog_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any("missing geopolitical table header" in err for err in catalog_errors),
+                msg=f"expected missing geopolitical header error in check_adr_catalog, got: {catalog_errors}",
+            )
+
+    def test_strategic_adr_requires_geopolitical_and_power_context_section(self):
+        """ADR-032+, ADRs com strategic_scope: institutional e o template devem exigir a seção geopolítica e de sistemas de poder."""
+        # 1. Template real do repositório deve conter a seção obrigatória e os 4 eixos (8 tópicos) + fronteira POL-G1..G3.
+        template_text = (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+        self.assertIn("## Contexto Geopolítico, Histórico e de Sistemas de Poder", template_text)
+        for required_term in (
+            "Exposição geopolítica",
+            "Filosofia política",
+            "sistemas de poder",
+            "história militar",
+            "história econômica",
+            "história mundial",
+            "sociológica",
+            "antropológica",
+            "POL-G1..G3",
+        ):
+            self.assertIn(
+                required_term.lower(),
+                template_text.lower(),
+                msg=f"template {ADR_TEMPLATE_REL_PATH} deve cobrir {required_term!r}",
+            )
+
+        schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
+        valid_frontmatter = (
+            "---\n"
+            "reversibility: partially_reversible\n"
+            "confidence_p: 0.8\n"
+            "premortem_failure_modes:\n"
+            '  - "Deriva silenciosa de governança sem alerta em CI"\n'
+            "second_order_effects:\n"
+            '  - "Maior rigor na revisão institucional de novos ADRs"\n'
+            'steelman_alternative: "Validar apenas revisão manual reduz atrito inicial"\n'
+            'revisit_trigger: "Revisar após 10 ADRs publicados caso falso positivo > 5%"\n'
+            "---\n\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).write_text(
+                schema_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            adr31 = "docs/adr/ADR-031-legado-recente.md"
+            (root / adr31).parent.mkdir(parents=True, exist_ok=True)
+            (root / adr31).write_text(_valid_madr_body("ADR-031 — Recente"), encoding="utf-8")
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-031` | Recente | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-031-legado-recente.md](ADR-031-legado-recente.md) |"
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                valid_frontmatter
+                + _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+                encoding="utf-8",
+            )
+            # ADR-031 sem strategic_scope: institutional continua válido.
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
+
+            # 2. Template sem a seção obrigatória deve falhar fechado.
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                valid_frontmatter + _valid_madr_body("ADR-XXXX — Template sem seção"),
+                encoding="utf-8",
+            )
+            template_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    ADR_TEMPLATE_REL_PATH in err
+                    and "Contexto Geopolítico, Histórico e de Sistemas de Poder" in err
+                    for err in template_errors
+                ),
+                msg=f"expected missing template geopolitical section error, got: {template_errors}",
+            )
+            # Restaurar template válido.
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                valid_frontmatter
+                + _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+                encoding="utf-8",
+            )
+
+            # 3. Novo ADR-032 sem a seção obrigatória deve falhar fechado.
+            adr32 = "docs/adr/ADR-032-governanca-custodia.md"
+            (root / adr32).write_text(
+                valid_frontmatter + _valid_madr_body("ADR-032 — Governança e Custódia"),
+                encoding="utf-8",
+            )
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-031` | Recente | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-031-legado-recente.md](ADR-031-legado-recente.md) |",
+                    "| `ADR-032` | Governança e Custódia | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-governanca-custodia.md](ADR-032-governanca-custodia.md) |",
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                valid_frontmatter
+                + _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+                encoding="utf-8",
+            )
+            adr32_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    adr32 in err
+                    and "missing mandatory strategic section '## Contexto Geopolítico, Histórico e de Sistemas de Poder'"
+                    in err
+                    for err in adr32_errors
+                ),
+                msg=f"expected missing strategic section error for ADR-032, got: {adr32_errors}",
+            )
+
+            # ADR-032 com a seção obrigatória deve passar.
+            (root / adr32).write_text(
+                valid_frontmatter
+                + _valid_madr_body(
+                    "ADR-032 — Governança e Custódia", include_geopolitical_context=True
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
+
+            # 4. ADR anterior a 032 marcado com strategic_scope: institutional sem a seção deve falhar fechado.
+            adr20 = "docs/adr/ADR-020-escopo-institucional.md"
+            (root / adr20).write_text(
+                _valid_madr_body(
+                    "ADR-020 — Escopo Institucional",
+                    strategic_scope="institutional",
+                    include_geopolitical_context=False,
+                ),
+                encoding="utf-8",
+            )
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-020` | Escopo Institucional | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-020-escopo-institucional.md](ADR-020-escopo-institucional.md) |",
+                    "| `ADR-031` | Recente | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-031-legado-recente.md](ADR-031-legado-recente.md) |",
+                    "| `ADR-032` | Governança e Custódia | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-governanca-custodia.md](ADR-032-governanca-custodia.md) |",
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                valid_frontmatter
+                + _valid_madr_body("ADR-XXXX — Template", include_geopolitical_context=True),
+                encoding="utf-8",
+            )
+            inst_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    adr20 in err
+                    and "missing mandatory strategic section '## Contexto Geopolítico, Histórico e de Sistemas de Poder'"
+                    in err
+                    for err in inst_errors
+                ),
+                msg=f"expected missing strategic section error for strategic_scope: institutional ADR, got: {inst_errors}",
+            )
+
+            # Com a seção obrigatória presente, passa.
+            (root / adr20).write_text(
+                _valid_madr_body(
+                    "ADR-020 — Escopo Institucional",
+                    strategic_scope="institutional",
+                    include_geopolitical_context=True,
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(check_adr_catalog(root, legacy_exempt=frozenset()), [])
+
     def test_adr_frontmatter_rejects_missing_decision_schema_fields(self):
         """ADRs >= ADR-032 devem validar frontmatter YAML fechado contra schemas/adr-decision-record.v1.schema.json."""
         schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
@@ -212,7 +490,6 @@ class AdrCatalogCheckTests(unittest.TestCase):
             'revisit_trigger: "Revisar após 10 ADRs publicados caso taxa de falso positivo > 5%"\n'
             "---\n\n"
         )
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
@@ -226,7 +503,10 @@ class AdrCatalogCheckTests(unittest.TestCase):
             (root / adr31).parent.mkdir(parents=True, exist_ok=True)
             (root / adr31).write_text(_valid_madr_body("ADR-031 — Legado"), encoding="utf-8")
             (root / adr32).write_text(
-                valid_frontmatter + _valid_madr_body("ADR-032 — Decisão Estruturada"),
+                valid_frontmatter
+                + _valid_madr_body(
+                    "ADR-032 — Decisão Estruturada", include_geopolitical_context=True
+                ),
                 encoding="utf-8",
             )
             _write_minimal_catalog(
@@ -340,7 +620,7 @@ class AdrCatalogCheckTests(unittest.TestCase):
         """Fail closed when a new ADR (>= ADR-032) omits Reversibilidade, uses invalid value, or lacks structural pre-mortem section."""
         valid_frontmatter = (
             "---\n"
-            "reversibility: reversible\n"
+            "reversibility: partially_reversible\n"
             "confidence_p: 0.8\n"
             "premortem_failure_modes:\n"
             '  - "Deriva silenciosa sem alerta em CI"\n'
@@ -373,15 +653,19 @@ class AdrCatalogCheckTests(unittest.TestCase):
             # 1. Valid new ADR with 1-way reversibility and structural pre-mortem section passes.
             (root / adr_path).write_text(
                 valid_frontmatter
-                + _valid_madr_body("ADR-032 — Nova Decisão", reversibility="1-way"),
+                + _valid_madr_body(
+                    "ADR-032 — Nova Decisão",
+                    reversibility="1-way",
+                    include_geopolitical_context=True,
+                ),
                 encoding="utf-8",
             )
             self.assertEqual(check_adr_catalog(root), [])
 
             # 2. Missing Reversibilidade header must fail closed.
-            no_rev_body = valid_frontmatter + _valid_madr_body("ADR-032 — Nova Decisão").replace(
-                "Reversibilidade: 2-way\n", ""
-            )
+            no_rev_body = valid_frontmatter + _valid_madr_body(
+                "ADR-032 — Nova Decisão", include_geopolitical_context=True
+            ).replace("Reversibilidade: 2-way\n", "")
             (root / adr_path).write_text(no_rev_body, encoding="utf-8")
             no_rev_errors = check_adr_catalog(root)
             self.assertTrue(
@@ -392,7 +676,9 @@ class AdrCatalogCheckTests(unittest.TestCase):
             # 3. Invalid Reversibilidade values (including unfilled template placeholder) must fail closed.
             for invalid_rev in ("3-way", "1-way | 2-way"):
                 invalid_rev_body = valid_frontmatter + _valid_madr_body(
-                    "ADR-032 — Nova Decisão", reversibility=invalid_rev
+                    "ADR-032 — Nova Decisão",
+                    reversibility=invalid_rev,
+                    include_geopolitical_context=True,
                 )
                 (root / adr_path).write_text(invalid_rev_body, encoding="utf-8")
                 invalid_rev_errors = check_adr_catalog(root)
@@ -409,6 +695,7 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 "Escopo: GLOBAL\n"
                 "Reversibilidade: 2-way\n\n"
                 "## Contexto\n\nContexto.\n\n"
+                "## Contexto Geopolítico, Histórico e de Sistemas de Poder\n\nContexto estratégico.\n\n"
                 "## Decisão\n\nDecisão.\n\n"
                 "## Alternativas Rejeitadas\n\n- Alternativa.\n\n"
                 "## Consequências\n\n- Consequência.\n\n"
@@ -422,6 +709,105 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     for err in no_premortem_errors
                 ),
                 msg=f"expected missing pre-mortem section error, got: {no_premortem_errors}",
+            )
+
+    def test_adr_rejects_contradictory_reversibility_and_cromwell_extremes(self):
+        """ADRs >= ADR-032 devem rejeitar contradições entre frontmatter reversibility e Reversibilidade:, além de extremos 0.0/1.0 em confidence_p (regra de Cromwell)."""
+        schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
+        schema_obj = json.loads(schema_src.read_text(encoding="utf-8"))
+        confidence_schema = schema_obj["properties"]["confidence_p"]
+        self.assertEqual(confidence_schema.get("minimum"), 0.01)
+        self.assertEqual(confidence_schema.get("maximum"), 0.99)
+
+        def _make_adr(fm_reversibility: str, header_reversibility: str, confidence_p: float) -> str:
+            frontmatter = (
+                "---\n"
+                f"reversibility: {fm_reversibility}\n"
+                f"confidence_p: {confidence_p}\n"
+                "premortem_failure_modes:\n"
+                '  - "Falha de calibração ou reversibilidade contraditória não bloqueada em CI"\n'
+                "second_order_effects:\n"
+                '  - "Decisões irreversíveis classificadas com precisão antes da aprovação"\n'
+                'steelman_alternative: "Validar apenas revisão humana reduz rigidez inicial"\n'
+                'revisit_trigger: "Revisar após 10 ADRs publicados caso falso positivo > 5%"\n'
+                "---\n\n"
+            )
+            return frontmatter + _valid_madr_body(
+                "ADR-032 — Consistência de Reversibilidade e Cromwell",
+                reversibility=header_reversibility,
+                include_geopolitical_context=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).write_text(
+                schema_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            adr_path = "docs/adr/ADR-032-consistencia-reversibilidade.md"
+            (root / adr_path).parent.mkdir(parents=True, exist_ok=True)
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-032` | Consistência de Reversibilidade | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-consistencia-reversibilidade.md](ADR-032-consistencia-reversibilidade.md) |"
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+            # 1. Combinações válidas da tabela de compatibilidade + limites de Cromwell (0.01 e 0.99) devem passar.
+            for fm_rev, header_rev, conf in (
+                ("reversible", "2-way", 0.01),
+                ("irreversible", "1-way", 0.99),
+                ("partially_reversible", "1-way", 0.5),
+                ("partially_reversible", "2-way", 0.75),
+            ):
+                (root / adr_path).write_text(_make_adr(fm_rev, header_rev, conf), encoding="utf-8")
+                self.assertEqual(
+                    check_adr_catalog(root, legacy_exempt=frozenset()),
+                    [],
+                    msg=f"expected valid combination ({fm_rev}, {header_rev}, {conf}) to pass",
+                )
+
+            # 2. Contradições entre frontmatter reversibility e cabeçalho Reversibilidade: devem falhar fechado.
+            for fm_rev, header_rev in (
+                ("irreversible", "2-way"),
+                ("reversible", "1-way"),
+            ):
+                (root / adr_path).write_text(_make_adr(fm_rev, header_rev, 0.75), encoding="utf-8")
+                contradiction_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+                self.assertTrue(
+                    any(
+                        adr_path in err and "contradictory reversibility" in err
+                        for err in contradiction_errors
+                    ),
+                    msg=(
+                        f"expected contradictory reversibility error for "
+                        f"({fm_rev!r}, {header_rev!r}), got: {contradiction_errors}"
+                    ),
+                )
+
+            # 3. Extremos de Cromwell (confidence_p=0.0 e confidence_p=1.0) devem falhar fechado.
+            (root / adr_path).write_text(_make_adr("irreversible", "1-way", 0.0), encoding="utf-8")
+            zero_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    "$.confidence_p" in err and "less than minimum 0.01" in err
+                    for err in zero_errors
+                ),
+                msg=f"expected Cromwell lower-bound error for confidence_p=0.0, got: {zero_errors}",
+            )
+
+            (root / adr_path).write_text(_make_adr("irreversible", "1-way", 1.0), encoding="utf-8")
+            one_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    "$.confidence_p" in err and "exceeds maximum 0.99" in err for err in one_errors
+                ),
+                msg=f"expected Cromwell upper-bound error for confidence_p=1.0, got: {one_errors}",
             )
 
     def test_adr_template_has_epistemic_sections(self):
@@ -1041,6 +1427,18 @@ def test_adr_catalog_rejects_unindexed_or_duplicate_id():
     AdrCatalogCheckTests(
         "test_adr_catalog_rejects_unindexed_or_duplicate_id"
     ).test_adr_catalog_rejects_unindexed_or_duplicate_id()
+
+
+def test_adr_template_includes_geopolitical_power_section():
+    AdrCatalogCheckTests(
+        "test_adr_template_includes_geopolitical_power_section"
+    ).test_adr_template_includes_geopolitical_power_section()
+
+
+def test_strategic_adr_requires_geopolitical_and_power_context_section():
+    AdrCatalogCheckTests(
+        "test_strategic_adr_requires_geopolitical_and_power_context_section"
+    ).test_strategic_adr_requires_geopolitical_and_power_context_section()
 
 
 def test_adr_frontmatter_rejects_missing_decision_schema_fields():
