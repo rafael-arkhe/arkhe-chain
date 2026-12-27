@@ -76,6 +76,7 @@ from arkhe_runtime.experiment_contract import (
 )
 from arkhe_runtime.mup_coordinate_check import run_mup_coordinate_check
 from arkhe_runtime.pretraining_arch_contract import (
+    COMPUTE_DTYPE_PARAM_BYTES,
     REASON_DIST_NON_DETERMINISTIC_RANK_SEED,
     REASON_DIST_PIPELINE_BUBBLE_EXCEEDED,
     REASON_DIST_PIPELINE_SCHEDULE_WITHOUT_PP,
@@ -85,6 +86,8 @@ from arkhe_runtime.pretraining_arch_contract import (
     REASON_DIST_TP_KV_HEADS_NOT_DIVISIBLE,
     REASON_DIST_TP_MISSING_HEADS,
     REASON_DIST_VRAM_BUDGET_EXCEEDED,
+    REASON_FP8_FORBIDS_LOSS_SCALING,
+    REASON_NON_FP8_FORBIDS_FP8_FIELDS,
     ArchitectureSpec,
     CoordinateCheckEvidence,
     DistributedTrainingSpec,
@@ -3303,6 +3306,63 @@ def test_mixed_precision_bf16_fp16_fp8_contract_fail_closed() -> None:
             )
         assert exc_clip.value.reason == "invalid_grad_clip_norm"
 
+    # 5. Exclusividade cross-dtype fail-closed: BF16/FP16 proíbem campos FP8; FP8 proíbe loss scaling
+    fp8_only_field_cases: tuple[dict[str, Any], ...] = (
+        {"fp8_scaling_strategy": "delayed_scaling"},
+        {"fp8_amax_history_len": 16},
+        {"fp8_format": "E4M3_FWD_E5M2_BWD"},
+    )
+    for fp8_field_kwargs in fp8_only_field_cases:
+        bf16_with_fp8_field = replace(
+            base_contract,
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype="BF16",
+                master_accumulator_dtype="FP32",
+                z_loss_coeff=1e-4,
+                loss_scaling_mode="none",
+                **fp8_field_kwargs,
+            ),
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_bf16_fp8:
+            validate_arch_optimizer_contract(bf16_with_fp8_field)
+        assert exc_bf16_fp8.value.reason == REASON_NON_FP8_FORBIDS_FP8_FIELDS
+
+        fp16_with_fp8_field = replace(
+            base_contract,
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype="FP16",
+                master_accumulator_dtype="FP32",
+                z_loss_coeff=1e-4,
+                loss_scaling_mode="dynamic_grad_scaler",
+                init_scale=65536.0,
+                **fp8_field_kwargs,
+            ),
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_fp16_fp8:
+            validate_arch_optimizer_contract(fp16_with_fp8_field)
+        assert exc_fp16_fp8.value.reason == REASON_NON_FP8_FORBIDS_FP8_FIELDS
+
+    for bad_fp8_scaling in (
+        {"loss_scaling_mode": "dynamic_grad_scaler", "init_scale": 65536.0},
+        {"loss_scaling_mode": "dynamic_grad_scaler", "init_scale": None},
+        {"loss_scaling_mode": "none", "init_scale": 1024.0},
+    ):
+        fp8_with_loss_scaling = replace(
+            base_contract,
+            numeric_precision=NumericPrecisionSpec(
+                compute_dtype="FP8",
+                master_accumulator_dtype="FP32",
+                z_loss_coeff=1e-4,
+                fp8_scaling_strategy="delayed_scaling",
+                fp8_amax_history_len=16,
+                fp8_format="E4M3_FWD_E5M2_BWD",
+                **bad_fp8_scaling,
+            ),
+        )
+        with pytest.raises(PretrainingArchContractError) as exc_fp8_ls:
+            validate_arch_optimizer_contract(fp8_with_loss_scaling)
+        assert exc_fp8_ls.value.reason == REASON_FP8_FORBIDS_LOSS_SCALING
+
 
 def test_mixed_precision_runner_grad_scaler_delayed_fp8_and_nan_guard_zero_weight_updates(
     monkeypatch: pytest.MonkeyPatch,
@@ -3988,6 +4048,47 @@ def test_distributed_training_spec_fail_closed_topology_tp_vram_pipeline_and_jcs
         ),
     )
     assert manifest_a.experiment_hash() != manifest_b.experiment_hash()
+
+
+def test_fp16_distributed_vram_matches_bf16_and_rejects_budget_exceeded_fail_closed() -> None:
+    """Garante que FP16 usa 2.0 bytes/parâmetro (igual a BF16) e rejeita orçamento VRAM excedido."""
+    assert COMPUTE_DTYPE_PARAM_BYTES == {"BF16": 2.0, "FP16": 2.0, "FP8": 1.0}
+
+    ddp_72gb = DistributedTrainingSpec(
+        world_size=8,
+        dp_degree=8,
+        tp_degree=1,
+        pp_degree=1,
+        sharding_strategy=ShardingStrategy.DDP,
+        vram_per_gpu_gb=72.0,
+        n_heads=32,
+        n_kv_heads=8,
+    )
+    vram_fp16 = estimate_distributed_vram_gb(5_000_000_000, ddp_72gb, compute_dtype="FP16")
+    vram_bf16 = estimate_distributed_vram_gb(5_000_000_000, ddp_72gb, compute_dtype="BF16")
+    vram_fp8 = estimate_distributed_vram_gb(5_000_000_000, ddp_72gb, compute_dtype="FP8")
+
+    assert vram_fp16 == vram_bf16
+    assert vram_fp16 == pytest.approx(74.50580596923828)
+    assert vram_fp16 > 72.0
+    assert vram_fp8 < 72.0
+
+    local_contract = _build_valid_local_first_pretraining_contract()
+    fp16_5b_contract = replace(
+        local_contract,
+        architecture=replace(local_contract.architecture, total_params=5_000_000_000),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="FP16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+            loss_scaling_mode="dynamic_grad_scaler",
+            init_scale=65536.0,
+        ),
+        distributed_training=ddp_72gb,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_fp16_vram:
+        validate_arch_optimizer_contract(fp16_5b_contract)
+    assert exc_fp16_vram.value.reason == REASON_DIST_VRAM_BUDGET_EXCEEDED
 
 
 def test_run_pretraining_steps_gradient_accumulation_equivalence_and_rank_sharding(

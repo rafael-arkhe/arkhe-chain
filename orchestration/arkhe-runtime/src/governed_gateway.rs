@@ -2809,6 +2809,18 @@ pub struct GovernedTrustStoreConfig {
     pub corrector_trust: Vec<TrustAnchorEntry>,
     #[serde(default)]
     pub resolver_trust: Vec<TrustAnchorEntry>,
+    /// Época monotônica de revogação declarada no snapshot do Trust Registry v2.
+    #[serde(default)]
+    pub revocation_epoch: Option<u64>,
+    /// Piso monotônico mínimo de `revocation_epoch` exigido localmente.
+    #[serde(default)]
+    pub min_revocation_epoch: Option<u64>,
+    /// TTL máximo de frescor do snapshot de confiança em segundos.
+    #[serde(default)]
+    pub snapshot_ttl_seconds: Option<u64>,
+    /// Instante UNIX (segundos) de captura/emissão do snapshot de confiança.
+    #[serde(default, alias = "snapshot_issued_at")]
+    pub snapshot_fetched_at: Option<i64>,
 }
 
 /// JSON file format for host signing keys (`ARKHE_GOVERNED_SIGNING_KEYS`).
@@ -2838,23 +2850,24 @@ pub struct GovernedMountConfig {
 }
 
 #[cfg(feature = "sqlite-dispatch")]
-fn build_trust_store(entries: &[TrustAnchorEntry], label: &str) -> Result<TrustStore, String> {
-    let mut store = TrustStore::new();
-    for entry in entries {
-        let key_bytes: [u8; 32] = hex::decode(&entry.public_key_hex)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| {
-                format!(
-                    "{label}: public_key_hex for key_id {:?} must be 64 hex characters",
-                    entry.key_id
-                )
-            })?;
-        store
-            .insert(entry.key_id.clone(), key_bytes)
-            .map_err(|e| format!("{label}: failed to insert key {:?}: {e:?}", entry.key_id))?;
-    }
-    Ok(store)
+fn decode_trust_anchor_entries(
+    entries: &[TrustAnchorEntry],
+    label: &str,
+) -> Result<Vec<crate::policy::TrustStoreAnchorInput>, String> {
+    entries
+        .iter()
+        .map(|entry| {
+            let public_key = crate::policy::decode_hex_verifying_key(
+                &entry.key_id,
+                &entry.public_key_hex,
+                label,
+            )?;
+            Ok(crate::policy::TrustStoreAnchorInput {
+                key_id: entry.key_id.clone(),
+                public_key,
+            })
+        })
+        .collect()
 }
 
 #[cfg(feature = "sqlite-dispatch")]
@@ -2866,15 +2879,13 @@ fn decode_signing_key(hex_str: &str, label: &str) -> Result<SigningKey, String> 
     Ok(SigningKey::from_bytes(&bytes))
 }
 
-/// Build and mount the governed SQLite gateway from an explicit [`GovernedMountConfig`].
-///
-/// Opens `SqliteActivationStore` and initializes `CapabilityBroker` through
-/// `authenticated_dispatch::open` (which uses `SqliteDispatchJournal::open_halted` so the
-/// node starts fail-closed until an authenticated operator disengages the kill switch).
+/// Constrói e monta o gateway SQLite governado a partir de [`GovernedMountConfig`]
+/// aplicando as opções de frescor de [`TrustStore`](arkhe_governance::policy_bundle::TrustStore).
 #[cfg(feature = "sqlite-dispatch")]
-pub fn build_mounted_router(
+pub fn build_mounted_router_with_options(
     cfg: &GovernedMountConfig,
     evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    trust_options: crate::policy::TrustStoreLoadOptions,
 ) -> Result<(Arc<GovernedGatewayState>, Router), String> {
     let trust_raw = std::fs::read_to_string(&cfg.trust_store_path).map_err(|e| {
         format!(
@@ -2888,18 +2899,51 @@ pub fn build_mounted_router(
             cfg.trust_store_path.display()
         )
     })?;
-    let policy_trust = build_trust_store(&trust_cfg.policy_trust, "policy_trust")?;
-    if policy_trust.is_empty() {
-        return Err("policy_trust must contain at least one Ed25519 trust anchor".into());
-    }
-    let operator_trust = build_trust_store(&trust_cfg.operator_trust, "operator_trust")?;
-    if operator_trust.is_empty() {
-        return Err("operator_trust must contain at least one Ed25519 trust anchor".into());
-    }
-    let reviewer_trust = build_trust_store(&trust_cfg.reviewer_trust, "reviewer_trust")?;
-    let contester_trust = build_trust_store(&trust_cfg.contester_trust, "contester_trust")?;
-    let corrector_trust = build_trust_store(&trust_cfg.corrector_trust, "corrector_trust")?;
-    let resolver_trust = build_trust_store(&trust_cfg.resolver_trust, "resolver_trust")?;
+    let freshness = crate::policy::TrustStoreFreshness {
+        revocation_epoch: trust_cfg.revocation_epoch,
+        min_revocation_epoch: trust_cfg.min_revocation_epoch,
+        snapshot_ttl_seconds: trust_cfg.snapshot_ttl_seconds,
+        snapshot_fetched_at: trust_cfg.snapshot_fetched_at,
+    };
+    let required_opts = trust_options.with_allow_empty(false);
+    let optional_opts = trust_options.with_allow_empty(true);
+
+    let policy_trust = crate::policy::build_trust_store_from_anchors(
+        "policy_trust",
+        decode_trust_anchor_entries(&trust_cfg.policy_trust, "policy_trust")?,
+        freshness,
+        required_opts,
+    )?;
+    let operator_trust = crate::policy::build_trust_store_from_anchors(
+        "operator_trust",
+        decode_trust_anchor_entries(&trust_cfg.operator_trust, "operator_trust")?,
+        freshness,
+        required_opts,
+    )?;
+    let reviewer_trust = crate::policy::build_trust_store_from_anchors(
+        "reviewer_trust",
+        decode_trust_anchor_entries(&trust_cfg.reviewer_trust, "reviewer_trust")?,
+        freshness,
+        optional_opts,
+    )?;
+    let contester_trust = crate::policy::build_trust_store_from_anchors(
+        "contester_trust",
+        decode_trust_anchor_entries(&trust_cfg.contester_trust, "contester_trust")?,
+        freshness,
+        optional_opts,
+    )?;
+    let corrector_trust = crate::policy::build_trust_store_from_anchors(
+        "corrector_trust",
+        decode_trust_anchor_entries(&trust_cfg.corrector_trust, "corrector_trust")?,
+        freshness,
+        optional_opts,
+    )?;
+    let resolver_trust = crate::policy::build_trust_store_from_anchors(
+        "resolver_trust",
+        decode_trust_anchor_entries(&trust_cfg.resolver_trust, "resolver_trust")?,
+        freshness,
+        optional_opts,
+    )?;
 
     let keys_raw = std::fs::read_to_string(&cfg.signing_keys_path).map_err(|e| {
         format!(
@@ -3036,6 +3080,20 @@ pub fn build_mounted_router(
     Ok((state, app))
 }
 
+/// Build and mount the governed SQLite gateway from an explicit [`GovernedMountConfig`].
+///
+/// Opens `SqliteActivationStore` and initializes `CapabilityBroker` through
+/// `authenticated_dispatch::open` (which uses `SqliteDispatchJournal::open_halted` so the
+/// node starts fail-closed until an authenticated operator disengages the kill switch).
+#[cfg(feature = "sqlite-dispatch")]
+pub fn build_mounted_router(
+    cfg: &GovernedMountConfig,
+    evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+) -> Result<(Arc<GovernedGatewayState>, Router), String> {
+    let trust_options = crate::policy::TrustStoreLoadOptions::compat_from_env()?;
+    build_mounted_router_with_options(cfg, evidence_mirror, trust_options)
+}
+
 /// Mount `/v1/governed/*` and `/v1/policies/activate` from operator environment variables.
 ///
 /// Returns `Ok(None)` when none of the four required variables (`ARKHE_GOVERNED_ACTIVATION_DB`,
@@ -3078,7 +3136,8 @@ pub fn build_router_from_env(
                 operator_token,
                 operator_id,
             };
-            build_mounted_router(&cfg, evidence_mirror).map(Some)
+            let trust_options = crate::policy::TrustStoreLoadOptions::production_from_env()?;
+            build_mounted_router_with_options(&cfg, evidence_mirror, trust_options).map(Some)
         }
         _ => Err(
             "ARKHE_GOVERNED_ACTIVATION_DB, ARKHE_GOVERNED_DISPATCH_DB, ARKHE_GOVERNED_TRUST_STORE, and ARKHE_GOVERNED_SIGNING_KEYS must all be set together to mount /v1/governed/*"
