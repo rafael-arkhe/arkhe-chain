@@ -960,9 +960,15 @@ def test_softspace2_snapshot_and_replay_token_enforce_self_reference_envelope_an
         )
 
     # Emissão de token no limite máximo (recursion_depth == MAX_SELF_REFERENCE_DEPTH) bloqueia próximo salto.
+    assert wg_s2._last_self_reference is not None
+    prior_lineage = wg_s2._last_self_reference.lineage_hashes
+    remaining_hops = MAX_SELF_REFERENCE_DEPTH - len(prior_lineage)
     at_limit_env = SelfReferenceEnvelope(
         recursion_depth=MAX_SELF_REFERENCE_DEPTH,
-        lineage_hashes=tuple(f"sha256:lim-{i}" for i in range(MAX_SELF_REFERENCE_DEPTH)),
+        lineage_hashes=(
+            *prior_lineage,
+            *(f"sha256:lim-{i}" for i in range(remaining_hops)),
+        ),
         phi_c=0.85,
         declared_effect="prepare_evidence_bundle",
         constitutional_receipt_digest=valid_receipt.receipt_digest,
@@ -2638,4 +2644,3 @@ def test_commit_and_export_reject_explicit_self_reference_depth_regression_and_l
     ):
         asm.export_snapshot(instance_id="inst-mono", self_reference=divergent_same_depth_env)
     assert asm._last_self_reference == deep_env
-
