@@ -151,6 +151,13 @@ REQUIRED_CLOSING_EVIDENCE_FIELDS: tuple[str, ...] = (
     "summary",
 )
 
+# Códigos canônicos de bloqueio para amarração uniforme ao commit alvo (expected_commit_sha):
+# - ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` para ``EvidenceRecord`` em ``G0–G12``
+#   (incluindo todos os pré-requisitos ``G0–G11``).
+# - ``G11_BENCHMARK_COMMIT_SHA_MISMATCH`` para ``BenchmarkK1K24Report`` em ``G11``.
+EVIDENCE_COMMIT_SHA_MISMATCH_PREFIX = "EVIDENCE_COMMIT_SHA_MISMATCH"
+G11_BENCHMARK_COMMIT_SHA_MISMATCH_CODE = "G11_BENCHMARK_COMMIT_SHA_MISMATCH"
+
 
 # ---------------------------------------------------------------------------
 # Enums fechados (disciplina epistêmica estrita)
@@ -1772,8 +1779,15 @@ def _validate_evidence_record(record: EvidenceRecord) -> tuple[list[str], bool]:
 def _aggregate_gate_evidence(
     gate_id: GateId,
     records: Sequence[EvidenceRecord],
+    *,
+    expected_commit_sha: str | None = None,
 ) -> tuple[ChecklistItemState, tuple[str, ...], tuple[str, ...], list[str]]:
-    """Agrega evidências de um único gate em O(len(records))."""
+    """Agrega evidências de um único gate em O(len(records)).
+
+    Quando ``expected_commit_sha`` é informado, exige ``rec.commit_sha == expected_commit_sha``
+    em ``O(1)`` por registro, registrando ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` e
+    rebaixando o gate para ``BLOCKED`` (preservando ``TESTED_FAIL`` caso já tenha falhado).
+    """
     evidence_ids: list[str] = []
     artifact_shas: list[str] = []
     reasons: list[str] = []
@@ -2241,11 +2255,16 @@ def _evaluate_g11_adversarial_report(
 def _evaluate_g11_benchmark_report(
     effective_state: ChecklistItemState,
     benchmark_report: BenchmarkK1K24Report,
+    *,
+    expected_commit_sha: str | None = None,
 ) -> tuple[ChecklistItemState, list[str], list[str]]:
     """Aplica regras contratuais fail-closed da bateria ``K1–K24`` sobre o gate ``G11``.
 
     Rebaixa ``G11`` para ``TESTED_FAIL`` sempre que ``quadratic_regression_detected`` for
-    ``True`` ou ``not all_passed``, em tempo ``O(K)`` (``K=24``).
+    ``True`` ou ``not all_passed``, em tempo ``O(K)`` (``K=24``). Quando
+    ``expected_commit_sha`` é informado e diverge de ``benchmark_report.commit_sha``,
+    rebaixa ``G11`` para ``BLOCKED`` (preservando ``TESTED_FAIL`` se já falhou) com
+    o código ``G11_BENCHMARK_COMMIT_SHA_MISMATCH``.
     """
     reasons: list[str] = []
     details: list[str] = []
@@ -2304,9 +2323,12 @@ def evaluate_homologation_matrix(
     """Avalia deterministicamente a matriz de homologação ``G0–G12`` em tempo ``O(G + E + P + K)``.
 
     Rejeita evidência declarada sem ``artifact_sha256`` válido, bloqueia fechamento
-    sem qualquer campo obrigatório, impõe ``NFS/SMB = NOT_ESTABLISHED``, exige as 4
-    plataformas em ``G9`` (ingerindo ``platform_probes`` fail-closed), bloqueia ``G8``
-    quando ``MANIFEST.sha256`` contiver arquivos não manifestados ou falhar, exige
+    sem qualquer campo obrigatório, impõe amarração uniforme ao ``expected_commit_sha``
+    em ``G0–G12`` (emitindo ``EVIDENCE_COMMIT_SHA_MISMATCH:<evidence_id>`` para
+    ``EvidenceRecord`` divergentes e ``G11_BENCHMARK_COMMIT_SHA_MISMATCH`` para
+    ``BenchmarkK1K24Report`` divergente em ``G11``), impõe ``NFS/SMB = NOT_ESTABLISHED``,
+    exige as 4 plataformas em ``G9`` (ingerindo ``platform_probes`` fail-closed), bloqueia
+    ``G8`` quando ``MANIFEST.sha256`` contiver arquivos não manifestados ou falhar, exige
     ``115/115`` sem falhas em ``G11`` quando ``adversarial_report`` for fornecido,
     reprova ``G11`` em caso de falha ou regressão quadrática em ``benchmark_report``,
     bloqueia auto-aprovação em ``G12`` e preserva ``agi_status == "NOT_DEMONSTRATED"``.
