@@ -46,9 +46,9 @@ from arkhe_runtime.episodic_memory import (
     ZERO_BYTES32_HEX,
     CautionWithoutStopEvent,
     EpisodicMemoryAdapter,
+    IncrementalMmrAccumulator,
     TripwireEvent,
     _build_tripwire_event,
-    compute_mmr_root,
     decode_receipt_anchored_log,
     evaluate_caution_without_stop,
     keccak256,
@@ -4580,6 +4580,7 @@ class LocalActionGateSimulator:
         self.last_nonce: int = 0
         self.logs: list[dict[str, Any]] = []
         self._leaves: list[str] = []
+        self._mmr_accumulator = IncrementalMmrAccumulator()
         self._latest_receipt_hash = ZERO_BYTES32_HEX
         self.human_escalation_tracker: HumanEscalationWindowTracker | None = (
             coerce_human_escalation_tracker(human_escalation_budget)
@@ -4797,7 +4798,8 @@ class LocalActionGateSimulator:
         parent_hash = self._latest_receipt_hash
         self._leaves.append(receipt_hash)
         sequence = len(self._leaves)
-        mmr_root = compute_mmr_root(self._leaves)
+        self._mmr_accumulator.append(receipt_hash)
+        mmr_root = self._mmr_accumulator.root_hex()
         self._latest_receipt_hash = receipt_hash
 
         data_bytes = (
@@ -4936,7 +4938,8 @@ class LocalActionGateSimulator:
         parent_hash = self._latest_receipt_hash
         self._leaves.append(receipt_hash)
         sequence = len(self._leaves)
-        mmr_root = compute_mmr_root(self._leaves)
+        self._mmr_accumulator.append(receipt_hash)
+        mmr_root = self._mmr_accumulator.root_hex()
         self._latest_receipt_hash = receipt_hash
 
         data_bytes = (

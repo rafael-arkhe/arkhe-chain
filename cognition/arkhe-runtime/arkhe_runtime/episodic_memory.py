@@ -28,6 +28,11 @@ try:
 except ImportError:  # pragma: no cover - plataformas sem fcntl
     fcntl = None  # type: ignore[assignment]
 
+try:
+    from Crypto.Hash import keccak as _pycryptodome_keccak  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - fallback pure-Python
+    _pycryptodome_keccak = None
+
 if TYPE_CHECKING:
     from arkhe_runtime.metacognition.gate import SelfReferenceEnvelope
     from arkhe_runtime.wormgraph_client import AnchoredEpisode
@@ -136,7 +141,9 @@ def _keccak256_pure_python(data: bytes) -> bytes:
 
 
 def keccak256(data: bytes) -> bytes:
-    """Calcula Ethereum Keccak-256 (padding 0x01) com fallback determinístico em Python puro."""
+    """Calcula Ethereum Keccak-256 (padding 0x01) com fast-path nativo opcional (`pycryptodome`) e fallback em Python puro."""
+    if _pycryptodome_keccak is not None:
+        return bytes(_pycryptodome_keccak.new(digest_bits=256, data=data).digest())
     return _keccak256_pure_python(data)
 
 
