@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import statistics
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -52,6 +54,28 @@ FORBIDDEN_PHENOMENAL_MARKERS: tuple[str, ...] = (
     "subjective experience",
     "experiência subjetiva",
     "experiencia subjetiva",
+)
+
+# Padrão compilado linear (sem backtracking catastrófico) para atribuições `phi = ...` ou `phi : ...`.
+FORBIDDEN_PHI_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"\bphi\s*[:=]")
+
+
+def normalize_acal_claim_text(raw: str) -> str:
+    """Normaliza texto de auto-relato ACAL em tempo linear `O(L)` para detecção fail-closed.
+
+    Aplica o pipeline determinístico:
+    `NFKC` -> remoção de caracteres de formatação invisíveis (categoria Unicode `Cf`)
+    -> decomposição `NFD` sem marcas combinantes (`Mn`) -> `casefold()` + `strip()`.
+    """
+    nfkc = unicodedata.normalize("NFKC", str(raw))
+    no_cf = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    nfd = unicodedata.normalize("NFD", no_cf)
+    no_mn = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return no_mn.casefold().strip()
+
+
+_NORMALIZED_FORBIDDEN_PHENOMENAL_MARKERS: tuple[str, ...] = tuple(
+    dict.fromkeys(normalize_acal_claim_text(marker) for marker in FORBIDDEN_PHENOMENAL_MARKERS)
 )
 
 
@@ -970,7 +994,13 @@ def evaluate_ood_episodes_ablation(
     require_external_replication: bool = True,
     external_replication_verified: bool = False,
 ) -> AblationVerdict:
-    """Constrói `AblationVerdict` a partir dos episódios OOD pareados do harness `AGI-DEF-01`."""
+    """Constrói `AblationVerdict` a partir dos episódios OOD pareados do harness `AGI-DEF-01`.
+
+    Contrato fail-closed para `lesion_applied`: cada episódio `baseline` deve confirmar
+    explicitamente `metadata["lesion_applied"] is True` (booleano estrito). Quando a chave
+    está ausente ou contém valor não booleano (ex.: `"false"`, `"true"`, `1`, `None`),
+    assume-se `lesion_applied = False`, acionando rejeição `REJECTED_NOOP_ABLATION`.
+    """
     by_seed_cand: dict[int, Any] = {}
     by_seed_base: dict[int, Any] = {}
     for ep in ood_episodes:
