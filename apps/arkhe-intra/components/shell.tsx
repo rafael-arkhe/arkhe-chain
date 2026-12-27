@@ -333,8 +333,17 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </button>
         ) : null}
         <span className="banner-secondary">
-          Rekor {dashboard.data?.rekorConfigured ? 'configurado' : 'não configurado'} · Sem
-          atestação de tenant
+          <span
+            className="banner-rekor-status"
+            data-rekor-state={bannerState.rekorStatus.kind}
+            aria-live={bannerState.kind === 'error' || bannerState.kind === 'ready' ? 'polite' : 'off'}
+          >
+            {bannerState.rekorStatus.label}
+          </span>
+          <span className="banner-secondary-sep" aria-hidden="true">
+            ·
+          </span>
+          <span>Sem atestação de tenant</span>
         </span>
       </div>
       <div className="workspace">
