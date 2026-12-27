@@ -359,11 +359,20 @@ class VerifySpecLockTraceabilityTests(unittest.TestCase):
         self.assertIn("OK:", proc.stdout)
 
     def test_fails_closed_when_33dof_urdf_parity_is_tampered_or_removed(self) -> None:
-        canonical_urdf = (REPO_ROOT / "docs" / "humanoid" / "humanoid-33dof.urdf").read_text(
-            encoding="utf-8"
+        legacy_urdf = REPO_ROOT / "docs" / "humanoid" / "humanoid-33dof.urdf"
+        self.assertFalse(
+            legacy_urdf.exists(),
+            f"arquivo legado redundante não deve existir: {legacy_urdf}",
         )
+        canonical_urdf = (
+            REPO_ROOT / "docs" / "humanoid" / "models" / "humanoid_33dof.urdf"
+        ).read_text(encoding="utf-8")
         canonical_lock = json.loads(
             (REPO_ROOT / "docs" / "humanoid" / "spec.lock.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            canonical_lock["kinematic_model_path"],
+            "docs/humanoid/models/humanoid_33dof.urdf",
         )
         base_manifest = _load_canonical_manifest()
 
@@ -389,7 +398,7 @@ class VerifySpecLockTraceabilityTests(unittest.TestCase):
 
         # 2. Divergência de SHA-256 no URDF deve falhar fechado.
         with tempfile.TemporaryDirectory() as tmp:
-            urdf_path = Path(tmp) / "humanoid-33dof.urdf"
+            urdf_path = Path(tmp) / "humanoid_33dof.urdf"
             urdf_path.write_text(canonical_urdf + "\n", encoding="utf-8")
             with self.assertRaises(RuntimeError) as ctx:
                 verify_spec_lock.verify_kinematic_urdf_33dof(

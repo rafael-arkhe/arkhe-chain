@@ -27,14 +27,21 @@ fn canonical_urdf_and_mjcf_match_ethercat_map_and_safety_mcu_limits() {
     let mcu_limits = KinematicModel33Dof::safety_limits_from_actuator_map(&map);
     let canonical = KinematicModel33Dof::canonical();
 
-    // 1. Verificar o ativo URDF canônico materializado em docs/humanoid/humanoid-33dof.urdf.
-    let urdf_path = repo_root().join("docs/humanoid/humanoid-33dof.urdf");
+    // 1. Verificar o ativo URDF canônico materializado em docs/humanoid/models/humanoid_33dof.urdf
+    // e garantir que o arquivo legado redundante docs/humanoid/humanoid-33dof.urdf não existe.
+    let legacy_urdf_path = repo_root().join("docs/humanoid/humanoid-33dof.urdf");
+    assert!(
+        !legacy_urdf_path.exists(),
+        "arquivo legado redundante não deve existir: {}",
+        legacy_urdf_path.display()
+    );
+    let urdf_path = repo_root().join("docs/humanoid/models/humanoid_33dof.urdf");
     let urdf_on_disk = std::fs::read_to_string(&urdf_path)
         .unwrap_or_else(|e| panic!("FAIL_CLOSED: falha ao ler {}: {e}", urdf_path.display()));
     assert_eq!(
         urdf_on_disk,
         canonical.to_urdf_xml(),
-        "docs/humanoid/humanoid-33dof.urdf divergiu da serialização canônica determinística"
+        "docs/humanoid/models/humanoid_33dof.urdf divergiu da serialização canônica determinística"
     );
 
     let parsed_urdf =
@@ -59,10 +66,17 @@ fn canonical_urdf_and_mjcf_match_ethercat_map_and_safety_mcu_limits() {
         LOWER_DOF_COUNT
     );
 
-    // 2. Verificar derivação MJCF determinística e paridade ponta a ponta.
+    // 2. Verificar derivação MJCF determinística e paridade ponta a ponta com o arquivo versionado.
     let mjcf_xml = parsed_urdf.to_mjcf_xml();
     assert_eq!(mjcf_xml, canonical.to_mjcf_xml());
-    let parsed_mjcf = KinematicModel33Dof::parse_and_validate_mjcf(&mjcf_xml, &map, &mcu_limits)
+    let mjcf_path = repo_root().join("docs/humanoid/models/humanoid_33dof.mjcf");
+    let mjcf_on_disk = std::fs::read_to_string(&mjcf_path)
+        .unwrap_or_else(|e| panic!("FAIL_CLOSED: falha ao ler {}: {e}", mjcf_path.display()));
+    assert_eq!(
+        mjcf_on_disk, mjcf_xml,
+        "docs/humanoid/models/humanoid_33dof.mjcf divergiu da serialização canônica determinística"
+    );
+    let parsed_mjcf = KinematicModel33Dof::parse_and_validate_mjcf(&mjcf_on_disk, &map, &mcu_limits)
         .expect("MJCF derivado 33-DOF deve passar validação fail-closed");
     assert_eq!(parsed_mjcf.joints.len(), DOF_COUNT);
 
@@ -75,8 +89,12 @@ fn canonical_urdf_and_mjcf_match_ethercat_map_and_safety_mcu_limits() {
         )
     });
     assert!(
-        spec_lock_raw.contains("docs/humanoid/humanoid-33dof.urdf"),
-        "spec.lock.json deve referenciar docs/humanoid/humanoid-33dof.urdf"
+        spec_lock_raw.contains("docs/humanoid/models/humanoid_33dof.urdf"),
+        "spec.lock.json deve referenciar docs/humanoid/models/humanoid_33dof.urdf"
+    );
+    assert!(
+        !spec_lock_raw.contains("docs/humanoid/humanoid-33dof.urdf"),
+        "spec.lock.json não deve referenciar o caminho legado docs/humanoid/humanoid-33dof.urdf"
     );
 
     // 4. Consumidor real do firmware arkhe-safety-mcu: limites derivados do URDF 33-DOF.
@@ -302,8 +320,8 @@ fn rejects_tampered_mjcf_torque_or_missing_actuator() {
     let mjcf = KinematicModel33Dof::canonical().to_mjcf_xml();
 
     let tampered_torque = mjcf.replace(
-        "name=\"neck_yaw_motor\" joint=\"neck_yaw\" ctrllimited=\"true\" ctrlrange=\"-18.000000 18.000000\" forcelimited=\"true\" forcerange=\"-18.000000 18.000000\"",
-        "name=\"neck_yaw_motor\" joint=\"neck_yaw\" ctrllimited=\"true\" ctrlrange=\"-40.000000 40.000000\" forcelimited=\"true\" forcerange=\"-40.000000 40.000000\"",
+        "name=\"neck_yaw\" joint=\"neck_yaw\" ctrllimited=\"true\" ctrlrange=\"-18.000000 18.000000\" forcelimited=\"true\" forcerange=\"-18.000000 18.000000\"",
+        "name=\"neck_yaw\" joint=\"neck_yaw\" ctrllimited=\"true\" ctrlrange=\"-40.000000 40.000000\" forcelimited=\"true\" forcerange=\"-40.000000 40.000000\"",
     );
     assert_ne!(tampered_torque, mjcf);
     assert!(matches!(
@@ -316,7 +334,7 @@ fn rejects_tampered_mjcf_torque_or_missing_actuator() {
 
     let missing_motor = mjcf
         .lines()
-        .filter(|line| !line.contains("name=\"right_ankle_roll_motor\""))
+        .filter(|line| !line.contains("<motor name=\"right_ankle_roll\""))
         .collect::<Vec<_>>()
         .join("\n");
     assert!(matches!(

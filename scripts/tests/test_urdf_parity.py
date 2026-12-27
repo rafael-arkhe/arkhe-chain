@@ -59,7 +59,7 @@ class TestUrdfParity(unittest.TestCase):
 
     def test_fails_closed_when_joint_is_removed_from_urdf(self) -> None:
         urdf_text = DEFAULT_URDF_PATH.read_text(encoding="utf-8")
-        marker = '  <joint name="right_ankle_roll" type="revolute">'
+        marker = '  <joint name="right_ankle_roll" type="revolute"'
         start = urdf_text.index(marker)
         end = urdf_text.index("  </joint>", start) + len("  </joint>\n")
         mutated = urdf_text[:start] + urdf_text[end:]
