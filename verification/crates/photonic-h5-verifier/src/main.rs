@@ -32,6 +32,13 @@ const REJECTION_UNTRUSTED_SIGNER_PUBKEY: &str = "UNTRUSTED_SIGNER_PUBKEY";
 const REJECTION_FRESHNESS_EXPIRED: &str = "FRESHNESS_EXPIRED";
 const REJECTION_IETF_PROFILE_NOT_ALLOWED: &str = "IETF_PROFILE_NOT_ALLOWED";
 const REJECTION_TIMESTAMP_INCOHERENT: &str = "TIMESTAMP_INCOHERENT";
+#[allow(dead_code)]
+const REJECTION_INPUT_TOO_LARGE: &str = "INPUT_TOO_LARGE";
+
+#[allow(dead_code)]
+const MAX_H5_BUNDLE_BYTES: usize = 1024 * 1024;
+#[allow(dead_code)]
+const MAX_TRUSTED_PUBKEY_FILE_BYTES: usize = 4 * 1024;
 
 const RING6_PHOTONIC_ESCALATION_PATH: &str = "L4 -> RING 6 (R1-R9)";
 const V1_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + L5 + V1";
@@ -1904,6 +1911,15 @@ struct CliConfig {
 enum CliError {
     MissingTrustedPubkey(String),
     InvalidArgs(String),
+    #[allow(dead_code)]
+    InputTooLarge(String),
+}
+
+#[allow(dead_code)]
+enum BoundedReadError {
+    TooLarge { max_bytes: usize },
+    Io(String),
+    InvalidUtf8(String),
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
@@ -2007,14 +2023,18 @@ fn parse_cli_args(args: &[String]) -> Result<CliConfig, CliError> {
     })
 }
 
-fn emit_verdict(verdict: &Value, out_path: Option<&str>) {
-    let serialized = serde_json::to_string(verdict).expect("JSON válido");
+fn emit_verdict(verdict: &Value, out_path: Option<&str>) -> Result<(), String> {
+    let serialized = serde_json::to_string(verdict)
+        .map_err(|err| format!("FAIL_CLOSED: falha ao serializar veredito JSON: {err}"))?;
     if let Some(path) = out_path {
-        if let Err(err) = fs::write(path, format!("{serialized}\n")) {
-            eprintln!("FAIL_CLOSED: falha ao gravar --verdict-json em '{path}': {err}");
-        }
+        fs::write(path, format!("{serialized}\n")).map_err(|err| {
+            let msg = format!("FAIL_CLOSED: falha ao gravar --verdict-json em '{path}': {err}");
+            eprintln!("{msg}");
+            msg
+        })?;
     }
     println!("{serialized}");
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -2031,7 +2051,18 @@ fn main() -> ExitCode {
                 None,
                 vec![REJECTION_TRUSTED_PUBKEY_MISSING.to_string()],
             );
-            emit_verdict(&verdict, None);
+            let _ = emit_verdict(&verdict, None);
+            return ExitCode::from(1);
+        }
+        Err(CliError::InputTooLarge(err)) => {
+            let verdict = fail_verdict(
+                vec![format!("FAIL_CLOSED [{REJECTION_INPUT_TOO_LARGE}]: {err}")],
+                Vec::new(),
+                None,
+                None,
+                vec![REJECTION_INPUT_TOO_LARGE.to_string()],
+            );
+            let _ = emit_verdict(&verdict, None);
             return ExitCode::from(1);
         }
         Err(CliError::InvalidArgs(err)) => {
@@ -2042,7 +2073,7 @@ fn main() -> ExitCode {
                 None,
                 Vec::new(),
             );
-            emit_verdict(&verdict, None);
+            let _ = emit_verdict(&verdict, None);
             return ExitCode::from(1);
         }
     };
@@ -2059,7 +2090,7 @@ fn main() -> ExitCode {
                     None,
                     Vec::new(),
                 );
-                emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
+                let _ = emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
                 return ExitCode::from(1);
             }
         }
@@ -2077,7 +2108,7 @@ fn main() -> ExitCode {
                     None,
                     Vec::new(),
                 );
-                emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
+                let _ = emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
                 return ExitCode::from(1);
             }
         }
@@ -2089,7 +2120,11 @@ fn main() -> ExitCode {
         cfg.max_freshness_window_ns,
     );
     let passed = verdict.get("status").and_then(Value::as_str) == Some("PASS");
-    emit_verdict(&verdict, cfg.verdict_json_out.as_deref());
+    if let Err(err) = emit_verdict(&verdict, cfg.verdict_json_out.as_deref()) {
+        let fail = fail_verdict(vec![err], Vec::new(), None, None, Vec::new());
+        let _ = emit_verdict(&fail, None);
+        return ExitCode::from(1);
+    }
     if passed {
         ExitCode::SUCCESS
     } else {
