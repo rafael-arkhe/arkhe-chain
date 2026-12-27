@@ -15,6 +15,7 @@ Escopo exclusivo do PR 1 (`INV-ARKHE-09`):
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
@@ -23,6 +24,13 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+try:
+    import jinja2 as _jinja2
+    from jinja2 import nodes as _jinja2_nodes
+except ImportError:  # pragma: no cover - fallback AST Python estrito
+    _jinja2 = None  # type: ignore[assignment]
+    _jinja2_nodes = None  # type: ignore[assignment]
 
 JINJA_SSTI_GUARD_SCHEMA_VERSION = "arkhe.jinja-ssti-guard.v1"
 JINJA_SSTI_GUARD_INVARIANT = "INV-ARKHE-09"
@@ -211,17 +219,110 @@ _ESCAPE_OBFUSCATION_RE = re.compile(
     r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{3})"
 )
 _STRING_LITERAL_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"")
-_STRING_CONCAT_RE = re.compile(
-    r"(['\"])((?:\\.|(?!\1)[^\\])*)\1\s*[~+]\s*(['\"])((?:\\.|(?!\3)[^\\])*)\3"
-)
 _STMT_TAG_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)")
-_FILTER_PIPE_RE = re.compile(r"\|\s*([A-Za-z_][A-Za-z0-9_]*)")
-_MAP_ATTR_FILTER_RE = re.compile(
-    r"\|\s*(?:map|selectattr|rejectattr)\s*\(\s*['\"]attr['\"]",
-    re.IGNORECASE,
-)
-_IDENTIFIER_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
 _FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
+_JINJA_IS_TEST_RE = re.compile(r"\bis\s+(not\s+)?([A-Za-z_][A-Za-z0-9_]*)\b")
+
+_ALLOWED_JINJA_TESTS: frozenset[str] = frozenset(
+    {
+        "boolean",
+        "defined",
+        "divisibleby",
+        "eq",
+        "even",
+        "false",
+        "float",
+        "ge",
+        "gt",
+        "in",
+        "integer",
+        "iterable",
+        "le",
+        "lower",
+        "lt",
+        "mapping",
+        "ne",
+        "none",
+        "number",
+        "odd",
+        "sameas",
+        "sequence",
+        "string",
+        "true",
+        "undefined",
+        "upper",
+    }
+)
+
+_FORBIDDEN_ATTRIBUTES: frozenset[str] = frozenset(
+    {
+        "ag_frame",
+        "application",
+        "cr_frame",
+        "f_back",
+        "f_builtins",
+        "f_globals",
+        "f_locals",
+        "format",
+        "format_map",
+        "func_globals",
+        "gi_frame",
+        "tb_frame",
+    }
+)
+
+_ALLOWED_BLOCK_PAIRS: dict[str, str] = {
+    "block": "endblock",
+    "filter": "endfilter",
+    "for": "endfor",
+    "if": "endif",
+    "macro": "endmacro",
+    "raw": "endraw",
+    "with": "endwith",
+}
+
+_ALLOWED_PYTHON_AST_NODES: tuple[type[ast.AST], ...] = (
+    ast.Expression,
+    ast.Constant,
+    ast.Name,
+    ast.Load,
+    ast.Attribute,
+    ast.Subscript,
+    ast.Slice,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.BoolOp,
+    ast.Compare,
+    ast.IfExp,
+    ast.List,
+    ast.Tuple,
+    ast.Dict,
+    ast.Set,
+    ast.Call,
+    ast.keyword,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.FloorDiv,
+    ast.Mod,
+    ast.BitOr,
+    ast.UAdd,
+    ast.USub,
+    ast.Not,
+    ast.And,
+    ast.Or,
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.Is,
+    ast.IsNot,
+    ast.In,
+    ast.NotIn,
+)
 
 
 class TemplatePromptArtifactKind(str, Enum):
@@ -381,24 +482,65 @@ def _decode_and_check_hygiene(
     return text, digest, byte_length
 
 
+def _is_dunder(name: str) -> bool:
+    return len(name) > 4 and name.startswith("__") and name.endswith("__")
+
+
+def _is_numeric_constant_value(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _strip_trim_markers(raw_body: str) -> str:
+    body = raw_body.strip()
+    if body.startswith(("-", "+")):
+        body = body[1:].strip()
+    if body.endswith(("-", "+")):
+        body = body[:-1].strip()
+    return body
+
+
 def _extract_jinja_blocks(
     text: str,
     *,
     source_name: str,
     policy: JinjaSstiGuardPolicy,
 ) -> list[tuple[str, str]]:
-    """Extrai blocos Jinja (`{{ ... }}`, `{% ... %}`, `{# ... #}`) respeitando strings literais."""
+    """Extrai blocos Jinja (`{{ ... }}`, `{% ... %}`, `{# ... #}`) respeitando strings e `{% raw %}`."""
     blocks: list[tuple[str, str]] = []
     n = len(text)
     i = 0
+    in_raw = False
 
     while i < n:
-        if text[i] == "{" and i + 1 < n and text[i + 1] in ("{", "%", "#"):
-            opener = text[i : i + 2]
-            if opener == "{{":
+        if in_raw:
+            next_stmt = text.find("{%", i)
+            if next_stmt == -1:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: bloco Jinja '{{% raw %}}' sem '{{% endraw %}}' em '{source_name}'.",
+                    reason="unclosed_jinja_delimiter",
+                    source_path=source_name,
+                )
+            j = next_stmt + 2
+            end_idx = text.find("%}", j)
+            if end_idx == -1:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: delimitador Jinja '{{%' não fechado em '{source_name}'.",
+                    reason="unclosed_jinja_delimiter",
+                    source_path=source_name,
+                )
+            inner = _strip_trim_markers(text[j:end_idx])
+            if inner == "endraw":
+                in_raw = False
+                blocks.append(("stmt", "endraw"))
+            i = end_idx + 2
+            continue
+
+        two = text[i : i + 2]
+        if two in ("{{", "{%", "{#"):
+            if two == "{{":
                 kind = "expr"
                 closer = "}}"
-            elif opener == "{%":
+            elif two == "{%":
                 kind = "stmt"
                 closer = "%}"
             else:
@@ -426,7 +568,13 @@ def _extract_jinja_blocks(
                         continue
 
                 if text[j : j + 2] == closer:
-                    blocks.append((kind, text[i + 2 : j]))
+                    raw_inner = text[i + 2 : j]
+                    blocks.append((kind, raw_inner))
+                    if kind == "stmt":
+                        cleaned = _strip_trim_markers(raw_inner)
+                        parts = cleaned.split(None, 1)
+                        if parts and parts[0].lower() == "raw":
+                            in_raw = True
                     i = j + 2
                     found_close = True
                     break
@@ -434,7 +582,7 @@ def _extract_jinja_blocks(
 
             if not found_close:
                 raise JinjaSstiGuardError(
-                    f"FAIL_CLOSED: delimitador Jinja '{opener}' não fechado em '{source_name}'.",
+                    f"FAIL_CLOSED: delimitador Jinja '{two}' não fechado em '{source_name}'.",
                     reason="unclosed_jinja_delimiter",
                     source_path=source_name,
                 )
@@ -447,97 +595,824 @@ def _extract_jinja_blocks(
                     source_path=source_name,
                 )
             continue
+
+        if two in ("}}", "%}", "#}"):
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: delimitador de fechamento Jinja órfão '{two}' em '{source_name}'.",
+                reason="unmatched_jinja_delimiter",
+                source_path=source_name,
+            )
         i += 1
+
+    if in_raw:
+        raise JinjaSstiGuardError(
+            f"FAIL_CLOSED: bloco Jinja '{{% raw %}}' sem '{{% endraw %}}' em '{source_name}'.",
+            reason="unclosed_jinja_delimiter",
+            source_path=source_name,
+        )
 
     return blocks
 
 
-def _collapse_string_concatenations(expr: str) -> str:
-    """Colapsa concatenações literais (`'a' ~ 'b'` / `'a' + 'b'`) para detectar dunders ofuscados."""
-    collapsed = expr
-    for _ in range(8):
-        updated = _STRING_CONCAT_RE.sub(
-            lambda m: f"{m.group(1)}{m.group(2)}{m.group(4)}{m.group(1)}",
-            collapsed,
-        )
-        if updated == collapsed:
-            break
-        collapsed = updated
-    return collapsed
-
-
-def _validate_jinja_block(
-    kind: str,
-    raw_body: str,
+def _check_block_lexical_hygiene(
+    blocks: list[tuple[str, str]],
     *,
     source_name: str,
     policy: JinjaSstiGuardPolicy,
 ) -> None:
-    """Aplica todas as regras anti-SSTI fail-closed sobre um bloco Jinja extraído."""
-    if kind == "comment":
-        return
-
-    body = raw_body.strip()
-    if body.startswith(("-", "+")):
-        body = body[1:].strip()
-    if body.endswith(("-", "+")):
-        body = body[:-1].strip()
-
-    if kind == "stmt":
-        tag_match = _STMT_TAG_RE.match(body)
-        if tag_match:
+    """Valida escapes ofuscados, blocos vazios e tags proibidas antes da análise AST."""
+    for kind, raw_body in blocks:
+        if kind == "comment":
+            continue
+        body = _strip_trim_markers(raw_body)
+        if not body:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: bloco Jinja vazio em '{source_name}'.",
+                reason="jinja_empty_block",
+                source_path=source_name,
+            )
+        if kind == "stmt":
+            tag_match = _STMT_TAG_RE.match(body)
+            if not tag_match:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: diretiva Jinja malformada em '{source_name}'.",
+                    reason="jinja_invalid_syntax",
+                    source_path=source_name,
+                )
             tag = tag_match.group(1).lower()
-            if tag in policy.forbidden_tags:
+            if tag in policy.forbidden_tags or tag not in policy.allowed_tags:
                 raise JinjaSstiGuardError(
                     f"FAIL_CLOSED: diretiva Jinja proibida '{tag}' em '{source_name}'.",
                     reason="jinja_ssti_forbidden_tag",
                     source_path=source_name,
                 )
 
-    for literal in _STRING_LITERAL_RE.findall(body):
-        if _ESCAPE_OBFUSCATION_RE.search(literal):
-            raise JinjaSstiGuardError(
-                f"FAIL_CLOSED: sequência de escape hexadecimal/Unicode/octal proibida em literal "
-                f"Jinja de '{source_name}'.",
-                reason="jinja_ssti_escape_obfuscation",
-                source_path=source_name,
-            )
+        for literal in _STRING_LITERAL_RE.findall(body):
+            if _ESCAPE_OBFUSCATION_RE.search(literal):
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: sequência de escape hexadecimal/Unicode/octal proibida em literal "
+                    f"Jinja de '{source_name}'.",
+                    reason="jinja_ssti_escape_obfuscation",
+                    source_path=source_name,
+                )
 
-    collapsed = _collapse_string_concatenations(body)
-    dunder_match = _DUNDER_RE.search(collapsed)
-    if dunder_match:
+
+def _try_fold_jinja2_string(node: Any) -> str | None:
+    """Dobra concatenações estáticas de literais string na AST real do Jinja2."""
+    if _jinja2_nodes is None:
+        return None
+    if isinstance(node, _jinja2_nodes.Const) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, _jinja2_nodes.Concat):
+        parts: list[str] = []
+        for item in node.nodes:
+            folded = _try_fold_jinja2_string(item)
+            if folded is None:
+                return None
+            parts.append(folded)
+        return "".join(parts)
+    if isinstance(node, _jinja2_nodes.Add):
+        left = _try_fold_jinja2_string(node.left)
+        right = _try_fold_jinja2_string(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _validate_jinja2_ast_node(
+    node: Any,
+    *,
+    depth: int,
+    source_name: str,
+    policy: JinjaSstiGuardPolicy,
+) -> None:
+    """Walk determinístico sobre a AST fechada do `jinja2.Environment().parse`."""
+    assert _jinja2_nodes is not None
+    if depth > policy.max_ast_depth:
         raise JinjaSstiGuardError(
-            f"FAIL_CLOSED: travessia dunder proibida ({dunder_match.group(0)!r}) detectada em "
+            f"FAIL_CLOSED: profundidade máxima da AST ({policy.max_ast_depth}) excedida em "
             f"'{source_name}'.",
-            reason="jinja_ssti_dunder_traversal",
+            reason="jinja_ast_depth_exceeded",
             source_path=source_name,
         )
 
-    if _MAP_ATTR_FILTER_RE.search(body):
+    forbidden_tag_nodes = (
+        _jinja2_nodes.Import,
+        _jinja2_nodes.FromImport,
+        _jinja2_nodes.Include,
+        _jinja2_nodes.Extends,
+        _jinja2_nodes.CallBlock,
+        _jinja2_nodes.ExprStmt,
+    )
+    if isinstance(node, forbidden_tag_nodes):
         raise JinjaSstiGuardError(
-            f"FAIL_CLOSED: filtro dinâmico 'attr' via map/selectattr/rejectattr proibido em "
-            f"'{source_name}'.",
-            reason="jinja_ssti_forbidden_filter",
+            f"FAIL_CLOSED: diretiva Jinja proibida '{type(node).__name__}' em '{source_name}'.",
+            reason="jinja_ssti_forbidden_tag",
             source_path=source_name,
         )
 
-    code_without_strings = _STRING_LITERAL_RE.sub(" '' ", body)
+    allowed_nodes = (
+        _jinja2_nodes.Template,
+        _jinja2_nodes.Output,
+        _jinja2_nodes.TemplateData,
+        _jinja2_nodes.If,
+        _jinja2_nodes.For,
+        _jinja2_nodes.Assign,
+        _jinja2_nodes.AssignBlock,
+        _jinja2_nodes.Block,
+        _jinja2_nodes.Macro,
+        _jinja2_nodes.With,
+        _jinja2_nodes.Scope,
+        _jinja2_nodes.FilterBlock,
+        _jinja2_nodes.Const,
+        _jinja2_nodes.Name,
+        _jinja2_nodes.List,
+        _jinja2_nodes.Tuple,
+        _jinja2_nodes.Dict,
+        _jinja2_nodes.Pair,
+        _jinja2_nodes.Getattr,
+        _jinja2_nodes.Getitem,
+        _jinja2_nodes.Slice,
+        _jinja2_nodes.Filter,
+        _jinja2_nodes.Test,
+        _jinja2_nodes.CondExpr,
+        _jinja2_nodes.Concat,
+        _jinja2_nodes.Add,
+        _jinja2_nodes.Sub,
+        _jinja2_nodes.Mul,
+        _jinja2_nodes.Div,
+        _jinja2_nodes.FloorDiv,
+        _jinja2_nodes.Mod,
+        _jinja2_nodes.Pos,
+        _jinja2_nodes.Neg,
+        _jinja2_nodes.Not,
+        _jinja2_nodes.And,
+        _jinja2_nodes.Or,
+        _jinja2_nodes.Compare,
+        _jinja2_nodes.Operand,
+        _jinja2_nodes.Call,
+        _jinja2_nodes.Keyword,
+    )
+    if not isinstance(node, allowed_nodes):
+        raise JinjaSstiGuardError(
+            f"FAIL_CLOSED: nó AST Jinja proibido '{type(node).__name__}' em '{source_name}'.",
+            reason="jinja_ssti_forbidden_ast_node",
+            source_path=source_name,
+        )
 
-    for flt in _FILTER_PIPE_RE.findall(code_without_strings):
-        if flt.lower() in policy.forbidden_filters:
+    if isinstance(node, _jinja2_nodes.Getattr):
+        attr = node.attr
+        if _is_dunder(attr):
             raise JinjaSstiGuardError(
-                f"FAIL_CLOSED: filtro Jinja proibido '|{flt}' em '{source_name}'.",
-                reason="jinja_ssti_forbidden_filter",
+                f"FAIL_CLOSED: travessia dunder proibida ({attr!r}) detectada em '{source_name}'.",
+                reason="jinja_ssti_dunder_traversal",
                 source_path=source_name,
             )
+        _validate_jinja2_ast_node(
+            node.node, depth=depth + 1, source_name=source_name, policy=policy
+        )
+        if attr in policy.forbidden_identifiers:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: identificador/atributo Jinja proibido '.{attr}' em '{source_name}'.",
+                reason="jinja_ssti_forbidden_identifier",
+                source_path=source_name,
+            )
+        if attr.startswith("_") or attr in _FORBIDDEN_ATTRIBUTES:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: acesso a atributo proibido '.{attr}' em '{source_name}'.",
+                reason="jinja_ssti_forbidden_attribute",
+                source_path=source_name,
+            )
+        return
 
-    for ident in _IDENTIFIER_RE.findall(code_without_strings):
+    if isinstance(node, _jinja2_nodes.Name):
+        ident = node.name
+        if _is_dunder(ident):
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: travessia dunder proibida ({ident!r}) detectada em '{source_name}'.",
+                reason="jinja_ssti_dunder_traversal",
+                source_path=source_name,
+            )
         if ident in policy.forbidden_identifiers:
             raise JinjaSstiGuardError(
                 f"FAIL_CLOSED: identificador/callable Jinja proibido '{ident}' em '{source_name}'.",
                 reason="jinja_ssti_forbidden_identifier",
                 source_path=source_name,
             )
+        return
+
+    if isinstance(node, _jinja2_nodes.Const):
+        if isinstance(node.value, str):
+            dunder_match = _DUNDER_RE.search(node.value)
+            if dunder_match:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: travessia dunder proibida ({dunder_match.group(0)!r}) detectada "
+                    f"em '{source_name}'.",
+                    reason="jinja_ssti_dunder_traversal",
+                    source_path=source_name,
+                )
+        return
+
+    if isinstance(node, _jinja2_nodes.Getitem):
+        _validate_jinja2_ast_node(
+            node.node, depth=depth + 1, source_name=source_name, policy=policy
+        )
+        arg = node.arg
+        if isinstance(arg, _jinja2_nodes.Const):
+            if isinstance(arg.value, str):
+                dunder_match = _DUNDER_RE.search(arg.value)
+                if dunder_match:
+                    raise JinjaSstiGuardError(
+                        f"FAIL_CLOSED: travessia dunder proibida ({dunder_match.group(0)!r}) em "
+                        f"subscript de '{source_name}'.",
+                        reason="jinja_ssti_dunder_traversal",
+                        source_path=source_name,
+                    )
+                if arg.value.startswith("_") or arg.value in policy.forbidden_identifiers:
+                    raise JinjaSstiGuardError(
+                        f"FAIL_CLOSED: subscript proibido [{arg.value!r}] em '{source_name}'.",
+                        reason=REASON_DYNAMIC_SUBSCRIPT_FORBIDDEN,
+                        source_path=source_name,
+                    )
+            elif isinstance(arg.value, int) and not isinstance(arg.value, bool):
+                pass
+            elif not policy.allow_dynamic_subscript:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: índice de subscript não-constante/inseguro proibido em "
+                    f"'{source_name}'.",
+                    reason=REASON_DYNAMIC_SUBSCRIPT_FORBIDDEN,
+                    source_path=source_name,
+                )
+        elif not policy.allow_dynamic_subscript:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: subscript dinâmico proibido em '{source_name}'.",
+                reason=REASON_DYNAMIC_SUBSCRIPT_FORBIDDEN,
+                source_path=source_name,
+            )
+        else:
+            _validate_jinja2_ast_node(arg, depth=depth + 1, source_name=source_name, policy=policy)
+        return
+
+    if isinstance(node, (_jinja2_nodes.Mod, _jinja2_nodes.Mul)):
+        _validate_jinja2_ast_node(
+            node.left, depth=depth + 1, source_name=source_name, policy=policy
+        )
+        _validate_jinja2_ast_node(
+            node.right, depth=depth + 1, source_name=source_name, policy=policy
+        )
+        both_numeric = (
+            isinstance(node.left, _jinja2_nodes.Const)
+            and _is_numeric_constant_value(node.left.value)
+            and isinstance(node.right, _jinja2_nodes.Const)
+            and _is_numeric_constant_value(node.right.value)
+        )
+        if not both_numeric:
+            op_sym = "%" if isinstance(node, _jinja2_nodes.Mod) else "*"
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: operador '{op_sym}' sobre strings/expressões dinâmicas proibido em "
+                f"'{source_name}'.",
+                reason=REASON_FORBIDDEN_OPERATOR,
+                source_path=source_name,
+            )
+        return
+
+    if isinstance(node, _jinja2_nodes.Filter):
+        flt = node.name.lower()
+        if (
+            flt.startswith("_")
+            or flt in policy.forbidden_filters
+            or flt not in policy.allowed_filters
+        ):
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: filtro Jinja proibido '|{node.name}' em '{source_name}'.",
+                reason="jinja_ssti_forbidden_filter",
+                source_path=source_name,
+            )
+        for child in node.iter_child_nodes():
+            _validate_jinja2_ast_node(
+                child, depth=depth + 1, source_name=source_name, policy=policy
+            )
+        return
+
+    if isinstance(node, _jinja2_nodes.Test):
+        test_name = node.name.lower()
+        if test_name not in _ALLOWED_JINJA_TESTS:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: teste Jinja proibido 'is {node.name}' em '{source_name}'.",
+                reason="jinja_ssti_forbidden_filter",
+                source_path=source_name,
+            )
+        for child in node.iter_child_nodes():
+            _validate_jinja2_ast_node(
+                child, depth=depth + 1, source_name=source_name, policy=policy
+            )
+        return
+
+    if isinstance(node, _jinja2_nodes.Call):
+        for child in node.iter_child_nodes():
+            _validate_jinja2_ast_node(
+                child, depth=depth + 1, source_name=source_name, policy=policy
+            )
+        if not policy.allow_arbitrary_calls:
+            if node.dyn_args is not None or node.dyn_kwargs is not None:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: chamada com argumentos dinâmicos proibida em '{source_name}'.",
+                    reason=REASON_FORBIDDEN_CALL,
+                    source_path=source_name,
+                )
+            target = node.node
+            if isinstance(target, _jinja2_nodes.Name):
+                if target.name not in policy.allowed_callables:
+                    raise JinjaSstiGuardError(
+                        f"FAIL_CLOSED: chamada de função não permitida '{target.name}()' em "
+                        f"'{source_name}'.",
+                        reason=REASON_FORBIDDEN_CALL,
+                        source_path=source_name,
+                    )
+            elif isinstance(target, _jinja2_nodes.Getattr):
+                if target.attr not in policy.allowed_methods:
+                    raise JinjaSstiGuardError(
+                        f"FAIL_CLOSED: chamada de método não permitida '.{target.attr}()' em "
+                        f"'{source_name}'.",
+                        reason=REASON_FORBIDDEN_CALL,
+                        source_path=source_name,
+                    )
+            else:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: chamada dinâmica sobre alvo não permitido em '{source_name}'.",
+                    reason=REASON_FORBIDDEN_CALL,
+                    source_path=source_name,
+                )
+        return
+
+    for child in node.iter_child_nodes():
+        _validate_jinja2_ast_node(child, depth=depth + 1, source_name=source_name, policy=policy)
+
+    if isinstance(node, (_jinja2_nodes.Concat, _jinja2_nodes.Add)):
+        folded = _try_fold_jinja2_string(node)
+        if folded is not None:
+            dunder_match = _DUNDER_RE.search(folded)
+            if dunder_match:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: travessia dunder proibida ({dunder_match.group(0)!r}) detectada "
+                    f"em concatenação de '{source_name}'.",
+                    reason="jinja_ssti_dunder_traversal",
+                    source_path=source_name,
+                )
+
+
+def _normalize_jinja_expr_for_python_ast(expr: str, *, source_name: str) -> str:
+    """Normaliza `~` e testes `is [not] <test>` fora de literais string para análise AST Python."""
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(expr[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+        elif ch == "~":
+            out.append("+")
+        else:
+            out.append(ch)
+        i += 1
+    normalized = "".join(out)
+
+    # Valida e normaliza testes Jinja (`x is defined`, `x is not none`, etc.) fora de strings.
+    segments: list[str] = []
+    pos = 0
+    for match in _STRING_LITERAL_RE.finditer(normalized):
+        code_part = normalized[pos : match.start()]
+        segments.append(_replace_jinja_is_tests(code_part, source_name=source_name))
+        segments.append(match.group(0))
+        pos = match.end()
+    segments.append(_replace_jinja_is_tests(normalized[pos:], source_name=source_name))
+    return "".join(segments)
+
+
+def _replace_jinja_is_tests(code_segment: str, *, source_name: str) -> str:
+    def _sub(m: re.Match[str]) -> str:
+        is_not = bool(m.group(1))
+        test_name = m.group(2)
+        if test_name.lower() not in _ALLOWED_JINJA_TESTS:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: teste Jinja proibido 'is {test_name}' em '{source_name}'.",
+                reason="jinja_ssti_forbidden_filter",
+                source_path=source_name,
+            )
+        return "!= None" if is_not else "== None"
+
+    return _JINJA_IS_TEST_RE.sub(_sub, code_segment)
+
+
+def _try_fold_python_ast_string(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _try_fold_python_ast_string(node.left)
+        right = _try_fold_python_ast_string(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _validate_python_ast_node(
+    node: ast.AST,
+    *,
+    depth: int,
+    source_name: str,
+    policy: JinjaSstiGuardPolicy,
+) -> None:
+    """Fallback estrito baseado em AST Python quando `jinja2` não estiver disponível."""
+    if depth > policy.max_ast_depth:
+        raise JinjaSstiGuardError(
+            f"FAIL_CLOSED: profundidade máxima da AST ({policy.max_ast_depth}) excedida em "
+            f"'{source_name}'.",
+            reason="jinja_ast_depth_exceeded",
+            source_path=source_name,
+        )
+    if not isinstance(node, _ALLOWED_PYTHON_AST_NODES):
+        raise JinjaSstiGuardError(
+            f"FAIL_CLOSED: nó AST proibido '{type(node).__name__}' em '{source_name}'.",
+            reason="jinja_ssti_forbidden_ast_node",
+            source_path=source_name,
+        )
+
+    if isinstance(node, ast.Attribute):
+        attr = node.attr
+        if _is_dunder(attr):
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: travessia dunder proibida ({attr!r}) detectada em '{source_name}'.",
+                reason="jinja_ssti_dunder_traversal",
+                source_path=source_name,
+            )
+        _validate_python_ast_node(
+            node.value, depth=depth + 1, source_name=source_name, policy=policy
+        )
+        if attr in policy.forbidden_identifiers:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: identificador/atributo Jinja proibido '.{attr}' em '{source_name}'.",
+                reason="jinja_ssti_forbidden_identifier",
+                source_path=source_name,
+            )
+        if attr.startswith("_") or attr in _FORBIDDEN_ATTRIBUTES:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: acesso a atributo proibido '.{attr}' em '{source_name}'.",
+                reason="jinja_ssti_forbidden_attribute",
+                source_path=source_name,
+            )
+        return
+
+    if isinstance(node, ast.Name):
+        ident = node.id
+        if _is_dunder(ident):
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: travessia dunder proibida ({ident!r}) detectada em '{source_name}'.",
+                reason="jinja_ssti_dunder_traversal",
+                source_path=source_name,
+            )
+        if ident in policy.forbidden_identifiers:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: identificador/callable Jinja proibido '{ident}' em '{source_name}'.",
+                reason="jinja_ssti_forbidden_identifier",
+                source_path=source_name,
+            )
+        return
+
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            dunder_match = _DUNDER_RE.search(node.value)
+            if dunder_match:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: travessia dunder proibida ({dunder_match.group(0)!r}) detectada "
+                    f"em '{source_name}'.",
+                    reason="jinja_ssti_dunder_traversal",
+                    source_path=source_name,
+                )
+        return
+
+    if isinstance(node, ast.Subscript):
+        _validate_python_ast_node(
+            node.value, depth=depth + 1, source_name=source_name, policy=policy
+        )
+        slc = node.slice
+        if isinstance(slc, ast.Constant):
+            if isinstance(slc.value, str):
+                dunder_match = _DUNDER_RE.search(slc.value)
+                if dunder_match:
+                    raise JinjaSstiGuardError(
+                        f"FAIL_CLOSED: travessia dunder proibida ({dunder_match.group(0)!r}) em "
+                        f"subscript de '{source_name}'.",
+                        reason="jinja_ssti_dunder_traversal",
+                        source_path=source_name,
+                    )
+                if slc.value.startswith("_") or slc.value in policy.forbidden_identifiers:
+                    raise JinjaSstiGuardError(
+                        f"FAIL_CLOSED: subscript proibido [{slc.value!r}] em '{source_name}'.",
+                        reason=REASON_DYNAMIC_SUBSCRIPT_FORBIDDEN,
+                        source_path=source_name,
+                    )
+            elif isinstance(slc.value, int) and not isinstance(slc.value, bool):
+                pass
+            elif not policy.allow_dynamic_subscript:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: índice de subscript inseguro proibido em '{source_name}'.",
+                    reason=REASON_DYNAMIC_SUBSCRIPT_FORBIDDEN,
+                    source_path=source_name,
+                )
+        elif not policy.allow_dynamic_subscript:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: subscript dinâmico proibido em '{source_name}'.",
+                reason=REASON_DYNAMIC_SUBSCRIPT_FORBIDDEN,
+                source_path=source_name,
+            )
+        else:
+            _validate_python_ast_node(slc, depth=depth + 1, source_name=source_name, policy=policy)
+        return
+
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        _validate_python_ast_node(
+            node.left, depth=depth + 1, source_name=source_name, policy=policy
+        )
+        right = node.right
+        filter_name: str | None = None
+        filter_args: list[ast.AST] = []
+        if isinstance(right, ast.Name):
+            filter_name = right.id
+        elif isinstance(right, ast.Call) and isinstance(right.func, ast.Name):
+            filter_name = right.func.id
+            filter_args = [*right.args, *(kw.value for kw in right.keywords)]
+        if filter_name is None:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: filtro Jinja inválido/dinâmico em '{source_name}'.",
+                reason="jinja_ssti_forbidden_filter",
+                source_path=source_name,
+            )
+        flt = filter_name.lower()
+        if (
+            flt.startswith("_")
+            or flt in policy.forbidden_filters
+            or flt not in policy.allowed_filters
+        ):
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: filtro Jinja proibido '|{filter_name}' em '{source_name}'.",
+                reason="jinja_ssti_forbidden_filter",
+                source_path=source_name,
+            )
+        for arg_node in filter_args:
+            _validate_python_ast_node(
+                arg_node, depth=depth + 1, source_name=source_name, policy=policy
+            )
+        return
+
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mod, ast.Mult)):
+        _validate_python_ast_node(
+            node.left, depth=depth + 1, source_name=source_name, policy=policy
+        )
+        _validate_python_ast_node(
+            node.right, depth=depth + 1, source_name=source_name, policy=policy
+        )
+        both_numeric = (
+            isinstance(node.left, ast.Constant)
+            and _is_numeric_constant_value(node.left.value)
+            and isinstance(node.right, ast.Constant)
+            and _is_numeric_constant_value(node.right.value)
+        )
+        if not both_numeric:
+            op_sym = "%" if isinstance(node.op, ast.Mod) else "*"
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: operador '{op_sym}' sobre strings/expressões dinâmicas proibido em "
+                f"'{source_name}'.",
+                reason=REASON_FORBIDDEN_OPERATOR,
+                source_path=source_name,
+            )
+        return
+
+    if isinstance(node, ast.Call):
+        for child in ast.iter_child_nodes(node):
+            _validate_python_ast_node(
+                child, depth=depth + 1, source_name=source_name, policy=policy
+            )
+        if not policy.allow_arbitrary_calls:
+            if isinstance(node.func, ast.Name):
+                if node.func.id not in policy.allowed_callables:
+                    raise JinjaSstiGuardError(
+                        f"FAIL_CLOSED: chamada de função não permitida '{node.func.id}()' em "
+                        f"'{source_name}'.",
+                        reason=REASON_FORBIDDEN_CALL,
+                        source_path=source_name,
+                    )
+            elif isinstance(node.func, ast.Attribute):
+                if node.func.attr not in policy.allowed_methods:
+                    raise JinjaSstiGuardError(
+                        f"FAIL_CLOSED: chamada de método não permitida '.{node.func.attr}()' em "
+                        f"'{source_name}'.",
+                        reason=REASON_FORBIDDEN_CALL,
+                        source_path=source_name,
+                    )
+            else:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: chamada dinâmica sobre alvo não permitido em '{source_name}'.",
+                    reason=REASON_FORBIDDEN_CALL,
+                    source_path=source_name,
+                )
+        return
+
+    for child in ast.iter_child_nodes(node):
+        _validate_python_ast_node(child, depth=depth + 1, source_name=source_name, policy=policy)
+
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        folded = _try_fold_python_ast_string(node)
+        if folded is not None:
+            dunder_match = _DUNDER_RE.search(folded)
+            if dunder_match:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: travessia dunder proibida ({dunder_match.group(0)!r}) detectada "
+                    f"em concatenação de '{source_name}'.",
+                    reason="jinja_ssti_dunder_traversal",
+                    source_path=source_name,
+                )
+
+
+def _validate_python_ast_expression(
+    expr: str,
+    *,
+    source_name: str,
+    policy: JinjaSstiGuardPolicy,
+) -> None:
+    normalized = _normalize_jinja_expr_for_python_ast(expr.strip(), source_name=source_name)
+    if not normalized:
+        raise JinjaSstiGuardError(
+            f"FAIL_CLOSED: expressão Jinja vazia em '{source_name}'.",
+            reason="jinja_empty_block",
+            source_path=source_name,
+        )
+    try:
+        tree = ast.parse(normalized, mode="eval")
+    except SyntaxError as exc:
+        raise JinjaSstiGuardError(
+            f"FAIL_CLOSED: sintaxe inválida em expressão Jinja de '{source_name}': {exc.msg}.",
+            reason="jinja_invalid_syntax",
+            source_path=source_name,
+        ) from exc
+    _validate_python_ast_node(tree, depth=0, source_name=source_name, policy=policy)
+
+
+def _validate_blocks_python_ast(
+    blocks: list[tuple[str, str]],
+    *,
+    source_name: str,
+    policy: JinjaSstiGuardPolicy,
+) -> None:
+    """Valida blocos Jinja via fallback AST Python estrito com balanceamento de blocos."""
+    block_stack: list[str] = []
+    for kind, raw_body in blocks:
+        if kind == "comment":
+            continue
+        body = _strip_trim_markers(raw_body)
+        if kind == "expr":
+            _validate_python_ast_expression(body, source_name=source_name, policy=policy)
+            continue
+
+        parts = body.split(None, 1)
+        keyword = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if keyword in _ALLOWED_BLOCK_PAIRS:
+            block_stack.append(keyword)
+        elif keyword in _ALLOWED_BLOCK_PAIRS.values():
+            if not block_stack or _ALLOWED_BLOCK_PAIRS[block_stack[-1]] != keyword:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: fechamento de bloco '{keyword}' sem abertura correspondente em "
+                    f"'{source_name}'.",
+                    reason="jinja_unbalanced_block",
+                    source_path=source_name,
+                )
+            block_stack.pop()
+        elif keyword == "endset":
+            if not block_stack or block_stack[-1] != "set":
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: fechamento 'endset' sem 'set' correspondente em '{source_name}'.",
+                    reason="jinja_unbalanced_block",
+                    source_path=source_name,
+                )
+            block_stack.pop()
+
+        if keyword in ("if", "elif"):
+            if not rest:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: diretiva '{keyword}' exige condição em '{source_name}'.",
+                    reason="jinja_invalid_syntax",
+                    source_path=source_name,
+                )
+            _validate_python_ast_expression(rest, source_name=source_name, policy=policy)
+        elif keyword == "for":
+            if " in " not in rest:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: diretiva 'for' exige cláusula 'in' em '{source_name}'.",
+                    reason="jinja_invalid_syntax",
+                    source_path=source_name,
+                )
+            target_part, iter_part = rest.split(" in ", 1)
+            _validate_python_ast_expression(
+                target_part.strip(), source_name=source_name, policy=policy
+            )
+            _validate_python_ast_expression(
+                iter_part.strip(), source_name=source_name, policy=policy
+            )
+        elif keyword == "set":
+            if "=" in rest:
+                lhs, rhs = rest.split("=", 1)
+                _validate_python_ast_expression(lhs.strip(), source_name=source_name, policy=policy)
+                _validate_python_ast_expression(rhs.strip(), source_name=source_name, policy=policy)
+            else:
+                if not rest:
+                    raise JinjaSstiGuardError(
+                        f"FAIL_CLOSED: diretiva 'set' exige identificador em '{source_name}'.",
+                        reason="jinja_invalid_syntax",
+                        source_path=source_name,
+                    )
+                block_stack.append("set")
+                _validate_python_ast_expression(rest, source_name=source_name, policy=policy)
+        elif keyword == "filter":
+            if not rest:
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: diretiva 'filter' vazia em '{source_name}'.",
+                    reason="jinja_invalid_syntax",
+                    source_path=source_name,
+                )
+            flt_name = rest.split("(", 1)[0].strip().lower()
+            if (
+                flt_name.startswith("_")
+                or flt_name in policy.forbidden_filters
+                or flt_name not in policy.allowed_filters
+            ):
+                raise JinjaSstiGuardError(
+                    f"FAIL_CLOSED: filtro Jinja proibido '{flt_name}' em '{source_name}'.",
+                    reason="jinja_ssti_forbidden_filter",
+                    source_path=source_name,
+                )
+        elif keyword == "with" and rest:
+            for assignment in rest.split(","):
+                if "=" in assignment:
+                    lhs, rhs = assignment.split("=", 1)
+                    _validate_python_ast_expression(
+                        lhs.strip(), source_name=source_name, policy=policy
+                    )
+                    _validate_python_ast_expression(
+                        rhs.strip(), source_name=source_name, policy=policy
+                    )
+
+    if block_stack:
+        raise JinjaSstiGuardError(
+            f"FAIL_CLOSED: bloco(s) Jinja abertos sem fechamento ({', '.join(block_stack)}) em "
+            f"'{source_name}'.",
+            reason="jinja_unbalanced_block",
+            source_path=source_name,
+        )
+
+
+def _validate_single_jinja_text(
+    text: str,
+    *,
+    source_name: str,
+    policy: JinjaSstiGuardPolicy,
+    use_jinja2_parser: bool = True,
+) -> tuple[int, int]:
+    """Valida um texto Jinja usando AST real do Jinja2 (quando disponível) ou fallback AST Python."""
+    blocks = _extract_jinja_blocks(text, source_name=source_name, policy=policy)
+    if not blocks:
+        return 0, 0
+
+    _check_block_lexical_hygiene(blocks, source_name=source_name, policy=policy)
+
+    if use_jinja2_parser and _jinja2 is not None and _jinja2_nodes is not None:
+        env = _jinja2.Environment(autoescape=False)  # noqa: S701 - apenas parse AST estático, sem render
+        try:
+            ast_tree = env.parse(text)
+        except _jinja2.TemplateSyntaxError as exc:
+            raise JinjaSstiGuardError(
+                f"FAIL_CLOSED: sintaxe Jinja inválida em '{source_name}': {exc.message}.",
+                reason="jinja_invalid_syntax",
+                source_path=source_name,
+            ) from exc
+        _validate_jinja2_ast_node(ast_tree, depth=0, source_name=source_name, policy=policy)
+    else:
+        _validate_blocks_python_ast(blocks, source_name=source_name, policy=policy)
+
+    expr_count = sum(1 for kind, _ in blocks if kind == "expr")
+    return len(blocks), expr_count
 
 
 def _validate_jinja_content(
@@ -545,17 +1420,23 @@ def _validate_jinja_content(
     *,
     source_name: str,
     policy: JinjaSstiGuardPolicy,
-) -> int:
+    use_jinja2_parser: bool = True,
+) -> tuple[int, int]:
     """Valida tanto o nome da fonte (se contiver delimitadores Jinja) quanto o conteúdo."""
-    if any(tok in source_name for tok in ("{{", "{%", "{#")):
-        name_blocks = _extract_jinja_blocks(source_name, source_name=source_name, policy=policy)
-        for kind, inner in name_blocks:
-            _validate_jinja_block(kind, inner, source_name=source_name, policy=policy)
+    if any(tok in source_name for tok in ("{{", "{%", "{#", "}}", "%}", "#}")):
+        _validate_single_jinja_text(
+            source_name,
+            source_name=source_name,
+            policy=policy,
+            use_jinja2_parser=use_jinja2_parser,
+        )
 
-    blocks = _extract_jinja_blocks(text, source_name=source_name, policy=policy)
-    for kind, inner in blocks:
-        _validate_jinja_block(kind, inner, source_name=source_name, policy=policy)
-    return len(blocks)
+    return _validate_single_jinja_text(
+        text,
+        source_name=source_name,
+        policy=policy,
+        use_jinja2_parser=use_jinja2_parser,
+    )
 
 
 def _parse_scalar_yaml_value(raw: str) -> Any:
@@ -648,13 +1529,16 @@ def validate_jinja_template(
     text, digest, byte_length = _decode_and_check_hygiene(
         content, source_name=source_name, policy=effective_policy
     )
-    block_count = _validate_jinja_content(text, source_name=source_name, policy=effective_policy)
+    block_count, expr_count = _validate_jinja_content(
+        text, source_name=source_name, policy=effective_policy
+    )
     return TemplatePromptValidationReport(
         source_name=source_name,
         artifact_kind=TemplatePromptArtifactKind.JINJA,
         content_sha256=digest,
         byte_length=byte_length,
         jinja_block_count=block_count,
+        jinja_expression_count=expr_count,
     )
 
 
@@ -684,7 +1568,9 @@ def validate_prompt_artifact(
             source_path=source_name,
         )
 
-    block_count = _validate_jinja_content(text, source_name=source_name, policy=effective_policy)
+    block_count, expr_count = _validate_jinja_content(
+        text, source_name=source_name, policy=effective_policy
+    )
     frontmatter_keys = tuple(sorted(metadata.keys())) if metadata is not None else ()
     return TemplatePromptValidationReport(
         source_name=source_name,
@@ -693,6 +1579,7 @@ def validate_prompt_artifact(
         byte_length=byte_length,
         jinja_block_count=block_count,
         frontmatter_keys=frontmatter_keys,
+        jinja_expression_count=expr_count,
     )
 
 
@@ -756,7 +1643,9 @@ def validate_mdc_artifact(
             source_path=source_name,
         )
 
-    block_count = _validate_jinja_content(text, source_name=source_name, policy=effective_policy)
+    block_count, expr_count = _validate_jinja_content(
+        text, source_name=source_name, policy=effective_policy
+    )
     return TemplatePromptValidationReport(
         source_name=source_name,
         artifact_kind=TemplatePromptArtifactKind.MDC,
@@ -764,6 +1653,7 @@ def validate_mdc_artifact(
         byte_length=byte_length,
         jinja_block_count=block_count,
         frontmatter_keys=tuple(sorted(metadata.keys())),
+        jinja_expression_count=expr_count,
     )
 
 

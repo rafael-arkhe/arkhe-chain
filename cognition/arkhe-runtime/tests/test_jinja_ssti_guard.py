@@ -279,4 +279,3 @@ def test_jinja_ssti_guard_rejects_dynamic_dunder_synthesis_and_rce_chains(
             relative_to=tmp_path,
         )
     assert exc_harness.value.reason in _DYNAMIC_SSTI_REASONS
-

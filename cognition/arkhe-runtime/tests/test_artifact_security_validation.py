@@ -507,4 +507,3 @@ def test_artifact_security_validator_delegates_jinja_ssti_guard_and_blocks_dynam
     res = validate_jinja_template("Olá {{ user_name | trim }}", source="delegated.jinja")
     assert res.status is ValidationStatus.VALID
     assert delegated_calls == ["delegated.jinja"]
-

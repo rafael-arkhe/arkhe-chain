@@ -558,4 +558,3 @@ def test_portable_validator_delegates_jinja_ssti_guard_and_blocks_dynamic_subscr
     verdict_ok = validator.validate_bytes(b"Ola {{ user_name | upper }}!", artifact_name="ok.jinja")
     assert verdict_ok.passed is True
     assert delegated_calls == ["ok.jinja"]
-

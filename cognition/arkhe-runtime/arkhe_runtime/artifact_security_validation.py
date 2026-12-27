@@ -10,7 +10,6 @@ Define tipos, políticas, exceções, protocolos e validadores determinísticos 
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import io
 import json
@@ -23,6 +22,8 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+from arkhe_runtime import jinja_ssti_guard as _jinja_ssti_guard
 
 ARTIFACT_SECURITY_SCHEMA_VERSION = "arkhe.artifact-security-validation.v1"
 ARTIFACT_SECURITY_INVARIANT = "INV-ARKHE-09"
@@ -357,7 +358,6 @@ _UNSAFE_YAML_TAG_RE = re.compile(
 )
 _FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
 _MDC_REQUIRED_ANY_KEYS: frozenset[str] = frozenset({"description", "globs", "alwaysApply"})
-_DUNDER_STR_RE = re.compile(r"__[a-zA-Z0-9_]+__")
 
 
 class ArtifactFormat(str, Enum):
@@ -735,413 +735,9 @@ def _detect_pickle_protocol_from_bytes(
 
 
 # ---------------------------------------------------------------------------
-# Helpers internos de validação anti-SSTI (.jinja / .j2) e .prompt / .mdc
+# Helpers internos de validação estrutural de frontmatter (.prompt / .mdc)
+# (A validação anti-SSTI Jinja delega integralmente a `jinja_ssti_guard`.)
 # ---------------------------------------------------------------------------
-
-
-def _normalize_jinja_concat_operator(expr: str) -> str:
-    """Converte operador binário Jinja `~` fora de strings literais para `+` antes do `ast.parse`."""
-    out: list[str] = []
-    in_quote: str | None = None
-    escaped = False
-    for ch in expr:
-        if in_quote is not None:
-            out.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == in_quote:
-                in_quote = None
-            continue
-        if ch in ("'", '"'):
-            in_quote = ch
-            out.append(ch)
-        elif ch == "~":
-            out.append("+")
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def _scan_jinja_tokens(
-    text: str,
-    *,
-    source: str | None,
-) -> list[tuple[str, str]]:
-    """Extrai blocos `{{ ... }}` e `{% ... %}` rejeitando delimitadores desbalanceados."""
-    tokens: list[tuple[str, str]] = []
-    pos = 0
-    length = len(text)
-    in_raw = False
-
-    while pos < length:
-        next_expr = text.find("{{", pos)
-        next_tag = text.find("{%", pos)
-        next_comment = text.find("{#", pos)
-
-        # Verifica fechamento órfão fora de bloco quando não estiver em raw.
-        candidates = [idx for idx in (next_expr, next_tag, next_comment) if idx != -1]
-        next_open = min(candidates) if candidates else length
-        if not in_raw:
-            plain_segment = text[pos:next_open]
-            for stray in ("}}", "%}", "#}"):
-                if stray in plain_segment:
-                    raise TemplateSstiViolationError(
-                        f"FAIL_CLOSED: delimitador Jinja de fechamento órfão '{stray}' em {source or '<template>'}.",
-                        reason="jinja_unbalanced_delimiter",
-                        artifact_format=ArtifactFormat.JINJA,
-                    )
-
-        if not candidates:
-            break
-
-        if next_open == next_comment:
-            end_idx = text.find("#}", next_open + 2)
-            if end_idx == -1:
-                raise TemplateSstiViolationError(
-                    f"FAIL_CLOSED: comentário Jinja '{{#' não fechado em {source or '<template>'}.",
-                    reason="jinja_unclosed_comment",
-                    artifact_format=ArtifactFormat.JINJA,
-                )
-            pos = end_idx + 2
-            continue
-
-        if next_open == next_expr:
-            end_idx = text.find("}}", next_open + 2)
-            if end_idx == -1:
-                raise TemplateSstiViolationError(
-                    f"FAIL_CLOSED: expressão Jinja '{{{{' não fechada em {source or '<template>'}.",
-                    reason="jinja_unclosed_expression",
-                    artifact_format=ArtifactFormat.JINJA,
-                )
-            body = text[next_open + 2 : end_idx].strip()
-            if not in_raw:
-                if body.startswith("-"):
-                    body = body[1:].strip()
-                if body.endswith("-"):
-                    body = body[:-1].strip()
-                if not body:
-                    raise TemplateSstiViolationError(
-                        f"FAIL_CLOSED: expressão Jinja vazia em {source or '<template>'}.",
-                        reason="jinja_empty_expression",
-                        artifact_format=ArtifactFormat.JINJA,
-                    )
-                tokens.append(("expr", body))
-            pos = end_idx + 2
-            continue
-
-        # Tag {% ... %}
-        end_idx = text.find("%}", next_open + 2)
-        if end_idx == -1:
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: bloco Jinja '{{%' não fechado em {source or '<template>'}.",
-                reason="jinja_unclosed_tag",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-        body = text[next_open + 2 : end_idx].strip()
-        if body.startswith("-"):
-            body = body[1:].strip()
-        if body.endswith("-"):
-            body = body[:-1].strip()
-        if not body:
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: tag Jinja vazia em {source or '<template>'}.",
-                reason="jinja_empty_tag",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-        tag_head = body.split(None, 1)[0].lower()
-        if in_raw:
-            if tag_head == "endraw":
-                in_raw = False
-                tokens.append(("tag", body))
-        else:
-            if tag_head == "raw":
-                in_raw = True
-            tokens.append(("tag", body))
-        pos = end_idx + 2
-
-    if in_raw:
-        raise TemplateSstiViolationError(
-            f"FAIL_CLOSED: bloco Jinja 'raw' não fechado em {source or '<template>'}.",
-            reason="jinja_unclosed_raw_block",
-            artifact_format=ArtifactFormat.JINJA,
-        )
-
-    return tokens
-
-
-_ALLOWED_AST_NODE_TYPES: tuple[type[ast.AST], ...] = (
-    ast.Expression,
-    ast.Constant,
-    ast.Name,
-    ast.Load,
-    ast.Attribute,
-    ast.Subscript,
-    ast.Slice,
-    ast.BinOp,
-    ast.UnaryOp,
-    ast.BoolOp,
-    ast.Compare,
-    ast.IfExp,
-    ast.List,
-    ast.Tuple,
-    ast.Dict,
-    ast.Set,
-    ast.Call,
-    ast.keyword,
-    ast.Add,
-    ast.Sub,
-    ast.Mult,
-    ast.Div,
-    ast.FloorDiv,
-    ast.Mod,
-    ast.BitOr,
-    ast.UAdd,
-    ast.USub,
-    ast.Not,
-    ast.And,
-    ast.Or,
-    ast.Eq,
-    ast.NotEq,
-    ast.Lt,
-    ast.LtE,
-    ast.Gt,
-    ast.GtE,
-    ast.Is,
-    ast.IsNot,
-    ast.In,
-    ast.NotIn,
-)
-
-
-def _validate_jinja_ast_node(
-    node: ast.AST,
-    *,
-    depth: int,
-    max_depth: int,
-    source: str | None,
-) -> None:
-    if depth > max_depth:
-        raise TemplateSstiViolationError(
-            f"FAIL_CLOSED: profundidade máxima da AST ({max_depth}) excedida em {source or '<template>'}.",
-            reason="jinja_ast_depth_exceeded",
-            artifact_format=ArtifactFormat.JINJA,
-        )
-    if not isinstance(node, _ALLOWED_AST_NODE_TYPES):
-        raise TemplateSstiViolationError(
-            f"FAIL_CLOSED: nó AST proibido '{type(node).__name__}' em template Jinja ({source or '<template>'}).",
-            reason="jinja_forbidden_ast_node",
-            artifact_format=ArtifactFormat.JINJA,
-        )
-
-    if isinstance(node, ast.Name):
-        if node.id.startswith("_") or node.id in FORBIDDEN_SSTI_IDENTIFIERS:
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: identificador SSTI proibido '{node.id}' em {source or '<template>'}.",
-                reason="jinja_ssti_forbidden_identifier",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-    elif isinstance(node, ast.Attribute):
-        if (
-            node.attr.startswith("_")
-            or node.attr in FORBIDDEN_SSTI_IDENTIFIERS
-            or node.attr in FORBIDDEN_ATTRIBUTES
-        ):
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: acesso a atributo proibido '.{node.attr}' em {source or '<template>'}.",
-                reason="jinja_ssti_forbidden_attribute",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-        if _DUNDER_STR_RE.search(node.value):
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: literal contendo identificador dunder proibido em {source or '<template>'}.",
-                reason="jinja_ssti_forbidden_dunder_literal",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-    elif isinstance(node, ast.Subscript):
-        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
-            key = node.slice.value
-            if key.startswith("_") or key in FORBIDDEN_SSTI_IDENTIFIERS:
-                raise TemplateSstiViolationError(
-                    f"FAIL_CLOSED: indexação SSTI proibida [{key!r}] em {source or '<template>'}.",
-                    reason="jinja_ssti_forbidden_subscript",
-                    artifact_format=ArtifactFormat.JINJA,
-                )
-    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        filter_name: str | None = None
-        if isinstance(node.right, ast.Name):
-            filter_name = node.right.id
-        elif isinstance(node.right, ast.Call) and isinstance(node.right.func, ast.Name):
-            filter_name = node.right.func.id
-        if filter_name is not None and (
-            filter_name.startswith("_")
-            or filter_name in FORBIDDEN_JINJA_FILTERS
-            or filter_name in FORBIDDEN_SSTI_IDENTIFIERS
-        ):
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: filtro Jinja proibido '| {filter_name}' em {source or '<template>'}.",
-                reason="jinja_ssti_forbidden_filter",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-    elif isinstance(node, ast.Call):
-        if isinstance(node.func, ast.Name):
-            fname = node.func.id
-            if (
-                fname.startswith("_")
-                or fname in FORBIDDEN_SSTI_IDENTIFIERS
-                or fname in FORBIDDEN_JINJA_FILTERS
-                or fname not in ALLOWED_JINJA_CALLABLES
-            ):
-                raise TemplateSstiViolationError(
-                    f"FAIL_CLOSED: chamada de função proibida '{fname}()' em {source or '<template>'}.",
-                    reason="jinja_ssti_forbidden_call",
-                    artifact_format=ArtifactFormat.JINJA,
-                )
-        elif isinstance(node.func, ast.Attribute):
-            mname = node.func.attr
-            if (
-                mname.startswith("_")
-                or mname in FORBIDDEN_SSTI_IDENTIFIERS
-                or mname in FORBIDDEN_ATTRIBUTES
-                or mname not in ALLOWED_JINJA_METHODS
-            ):
-                raise TemplateSstiViolationError(
-                    f"FAIL_CLOSED: chamada de método proibida '.{mname}()' em {source or '<template>'}.",
-                    reason="jinja_ssti_forbidden_method_call",
-                    artifact_format=ArtifactFormat.JINJA,
-                )
-        else:
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: invocação dinâmica proibida em {source or '<template>'}.",
-                reason="jinja_ssti_dynamic_call_forbidden",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-
-    for child in ast.iter_child_nodes(node):
-        _validate_jinja_ast_node(
-            child,
-            depth=depth + 1,
-            max_depth=max_depth,
-            source=source,
-        )
-
-
-def _validate_jinja_expression(
-    expr: str,
-    *,
-    max_depth: int,
-    source: str | None,
-) -> None:
-    normalized = _normalize_jinja_concat_operator(expr.strip())
-    if not normalized:
-        raise TemplateSstiViolationError(
-            f"FAIL_CLOSED: expressão Jinja vazia em {source or '<template>'}.",
-            reason="jinja_empty_expression",
-            artifact_format=ArtifactFormat.JINJA,
-        )
-    try:
-        tree = ast.parse(normalized, mode="eval")
-    except SyntaxError as exc:
-        raise TemplateSstiViolationError(
-            f"FAIL_CLOSED: sintaxe de expressão Jinja inválida/não-auditável em {source or '<template>'}: {exc.msg}",
-            reason="jinja_invalid_expression_syntax",
-            artifact_format=ArtifactFormat.JINJA,
-        ) from exc
-    _validate_jinja_ast_node(tree, depth=0, max_depth=max_depth, source=source)
-
-
-def _validate_target_names(target_text: str, *, source: str | None) -> None:
-    parts = [part.strip() for part in target_text.split(",")]
-    if not parts or any(not p for p in parts):
-        raise TemplateSstiViolationError(
-            f"FAIL_CLOSED: variável alvo inválida '{target_text}' em {source or '<template>'}.",
-            reason="jinja_invalid_target_name",
-            artifact_format=ArtifactFormat.JINJA,
-        )
-    for name in parts:
-        if not name.isidentifier() or name.startswith("_") or name in FORBIDDEN_SSTI_IDENTIFIERS:
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: nome de variável proibido '{name}' em {source or '<template>'}.",
-                reason="jinja_ssti_forbidden_identifier",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-
-
-def _validate_jinja_tag(
-    tag_body: str,
-    *,
-    max_depth: int,
-    source: str | None,
-) -> None:
-    parts = tag_body.split(None, 1)
-    tag_name = parts[0].lower()
-    rest = parts[1].strip() if len(parts) > 1 else ""
-
-    if tag_name in FORBIDDEN_JINJA_TAGS or tag_name not in ALLOWED_JINJA_TAGS:
-        raise TemplateSstiViolationError(
-            f"FAIL_CLOSED: tag Jinja proibida ou não permitida '{tag_name}' em {source or '<template>'}.",
-            reason="jinja_forbidden_tag",
-            artifact_format=ArtifactFormat.JINJA,
-        )
-
-    if tag_name in ("if", "elif"):
-        if not rest:
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: tag '{tag_name}' sem condição em {source or '<template>'}.",
-                reason="jinja_invalid_tag_syntax",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-        _validate_jinja_expression(rest, max_depth=max_depth, source=source)
-    elif tag_name == "for":
-        match = re.match(r"^(.+?)\s+in\s+(.+)$", rest)
-        if not match:
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: sintaxe inválida de loop 'for' em {source or '<template>'}.",
-                reason="jinja_invalid_for_syntax",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-        _validate_target_names(match.group(1), source=source)
-        _validate_jinja_expression(match.group(2), max_depth=max_depth, source=source)
-    elif tag_name == "set":
-        if "=" in rest:
-            lhs, rhs = rest.split("=", 1)
-            _validate_target_names(lhs.strip(), source=source)
-            _validate_jinja_expression(rhs.strip(), max_depth=max_depth, source=source)
-        else:
-            _validate_target_names(rest, source=source)
-    elif tag_name == "filter":
-        if not rest:
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: tag 'filter' vazia em {source or '<template>'}.",
-                reason="jinja_invalid_tag_syntax",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-        filter_expr = rest.split("(", 1)[0].strip()
-        if (
-            filter_expr.startswith("_")
-            or filter_expr in FORBIDDEN_JINJA_FILTERS
-            or filter_expr in FORBIDDEN_SSTI_IDENTIFIERS
-        ):
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: filtro Jinja proibido '{filter_expr}' em {source or '<template>'}.",
-                reason="jinja_ssti_forbidden_filter",
-                artifact_format=ArtifactFormat.JINJA,
-            )
-    elif tag_name == "call" and rest:
-        _validate_jinja_expression(rest, max_depth=max_depth, source=source)
-    elif tag_name == "with" and rest:
-        for assignment in rest.split(","):
-            if "=" not in assignment:
-                raise TemplateSstiViolationError(
-                    f"FAIL_CLOSED: atribuição inválida em 'with' em {source or '<template>'}.",
-                    reason="jinja_invalid_tag_syntax",
-                    artifact_format=ArtifactFormat.JINJA,
-                )
-            lhs, rhs = assignment.split("=", 1)
-            _validate_target_names(lhs.strip(), source=source)
-            _validate_jinja_expression(rhs.strip(), max_depth=max_depth, source=source)
 
 
 def _parse_frontmatter(
@@ -1455,36 +1051,30 @@ class ArtifactSecurityValidator:
                 artifact_format=ArtifactFormat.JINJA,
             )
 
-        tokens = _scan_jinja_tokens(text, source=source)
-        if len(tokens) > self.policy.max_template_expressions:
-            raise TemplateSstiViolationError(
-                f"FAIL_CLOSED: número de blocos Jinja ({len(tokens)}) excede o limite ({self.policy.max_template_expressions}).",
-                reason="jinja_expression_limit_exceeded",
-                artifact_format=ArtifactFormat.JINJA,
+        guard_policy = _jinja_ssti_guard.JinjaSstiGuardPolicy(
+            max_bytes=self.policy.max_template_bytes,
+            max_jinja_blocks=self.policy.max_template_expressions,
+            max_ast_depth=self.policy.max_template_ast_depth,
+        )
+        try:
+            report = _jinja_ssti_guard.validate_jinja_template(
+                text,
+                source_name=source or "<template>",
+                policy=guard_policy,
             )
-
-        expr_count = 0
-        for kind, body in tokens:
-            if kind == "expr":
-                expr_count += 1
-                _validate_jinja_expression(
-                    body,
-                    max_depth=self.policy.max_template_ast_depth,
-                    source=source,
-                )
-            else:
-                _validate_jinja_tag(
-                    body,
-                    max_depth=self.policy.max_template_ast_depth,
-                    source=source,
-                )
+        except _jinja_ssti_guard.JinjaSstiGuardError as exc:
+            raise TemplateSstiViolationError(
+                str(exc),
+                reason=exc.reason,
+                artifact_format=ArtifactFormat.JINJA,
+            ) from exc
 
         return TemplateValidationResult(
             artifact_format=ArtifactFormat.JINJA,
             status=ValidationStatus.VALID,
-            sha256=hashlib.sha256(raw_bytes).hexdigest(),
-            byte_length=len(raw_bytes),
-            expression_count=expr_count,
+            sha256=report.content_sha256,
+            byte_length=report.byte_length,
+            expression_count=report.jinja_expression_count,
             source=source,
         )
 
