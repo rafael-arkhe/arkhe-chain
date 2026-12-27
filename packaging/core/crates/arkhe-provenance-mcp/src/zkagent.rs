@@ -427,6 +427,26 @@ pub fn fail_closed_parse_verdict(reason: String) -> Verdict {
     }
 }
 
+/// Valida em modo *fail-closed* que nenhuma flag exclusiva de `InternalBundle`
+/// (`arkhe-zkagent-bundle/v1`) foi fornecida ao verificar um envelope wire canônico
+/// (`arkhe-zkagent/v1`).
+pub fn validate_canonical_wire_flags(
+    supplied_flags: &[(&'static str, bool)],
+) -> Result<(), String> {
+    let unsupported: Vec<&'static str> = supplied_flags
+        .iter()
+        .filter_map(|(flag, present)| present.then_some(*flag))
+        .collect();
+    if unsupported.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "FAIL_CLOSED: flags exclusivas de `{ZKAGENT_BUNDLE_SCHEMA}` não são suportadas no modo wire canônico `{ZKAGENT_ENVELOPE_SCHEMA}`: {}",
+            unsupported.join(", ")
+        ))
+    }
+}
+
 /// Despacha e decodifica um arquivo `.zkagent` sem colisão de schema:
 ///
 /// - Bytes iniciados por [`ZKAGENT_MAGIC`] (`ARKHE:ZKAGENT:v1`) são delegados diretamente
