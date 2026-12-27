@@ -303,3 +303,21 @@ test("sidecar JSON output is strictly validated by SidecarVerdictSchema", async 
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("test_verify_c2pa_rejects_sidecar_binary_path_fail_closed", async () => {
+  await assert.rejects(
+    verifyC2paSignature({
+      sidecarBinaryPath: "/bin/echo",
+      assetBase64: "AAAA",
+      assetMimeType: "image/png",
+      trustAnchorsPem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----",
+    }),
+  );
+  await assert.rejects(
+    verifyC2paSignature({
+      envelopeJson: JSON.stringify(envelope(claim())),
+      trustRootsJson: JSON.stringify(roots()),
+      sidecarBinaryPath: "/bin/echo",
+    }),
+  );
+});

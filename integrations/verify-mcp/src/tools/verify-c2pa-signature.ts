@@ -178,6 +178,7 @@ export async function verifyC2paSignature(input: unknown) {
     return {
       ...localResult,
       verification_scope: "LOCAL_ONLY_ED25519",
+      authority: false,
     };
   }
 
@@ -228,5 +229,9 @@ export async function verifyC2paStandardSignature(input: unknown) {
     throw new Error("Both envelopeJson and trustRootsJson are required for standard C2PA signature verification");
   }
   const wasm = await loadVerifier();
-  return JSON.parse(wasm.verify_c2pa_standard_signature(args.envelopeJson, args.trustRootsJson));
+  const result = JSON.parse(wasm.verify_c2pa_standard_signature(args.envelopeJson, args.trustRootsJson));
+  return {
+    ...result,
+    authority: false,
+  };
 }
