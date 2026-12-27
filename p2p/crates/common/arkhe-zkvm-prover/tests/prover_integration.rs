@@ -226,7 +226,7 @@ fn risc0_guest_matches_arkhe_zk_verifier_selector_and_claim_digest() {
     const EXPECTED_SELECTOR: [u8; 4] = [0xe7, 0x1e, 0x66, 0x20];
     const GOLDEN_JOURNAL: &[u8] = b"arkhe-p2p-golden-risc0-journal-v1";
     const EXPECTED_CLAIM_DIGEST_HEX: &str =
-        "f0f434e17033e499cace88e1c8a88cbe8f823a2c03cd1ba61cf3cd20175a50fb";
+        "d6796a99aec428f9e53d52cd76fe659ad965c4fd79fd6135bce7e8ec9ae07bfa";
 
     assert_eq!(
         RISC0_GROTH16_SELECTOR, EXPECTED_SELECTOR,
