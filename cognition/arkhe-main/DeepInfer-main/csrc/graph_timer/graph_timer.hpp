@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include <torch/extension.h>
@@ -10,11 +12,37 @@ namespace py = pybind11;
 
 namespace deepinfer::graph_timer {
 
+template <typename T>
+inline T checked_handle(int64_t raw_handle, const char *name) {
+    TORCH_CHECK(raw_handle != 0, "FAIL_CLOSED: ", (name != nullptr ? name : "unknown"), " handle must be non-null");
+    return reinterpret_cast<T>(raw_handle);
+}
+
 class EventRecordNodeHandle;
 
 class GraphHandle {
 public:
     explicit GraphHandle(py::object graph);
+
+    GraphHandle(const GraphHandle &) = default;
+    GraphHandle &operator=(const GraphHandle &) = default;
+#ifndef WITH_NPU
+    GraphHandle(GraphHandle &&other) noexcept
+        : graph_(std::move(other.graph_)),
+          raw_graph_(std::exchange(other.raw_graph_, 0)),
+          raw_graph_exec_(std::exchange(other.raw_graph_exec_, 0)) {}
+    GraphHandle &operator=(GraphHandle &&other) noexcept {
+        if (this != &other) {
+            graph_ = std::move(other.graph_);
+            raw_graph_ = std::exchange(other.raw_graph_, 0);
+            raw_graph_exec_ = std::exchange(other.raw_graph_exec_, 0);
+        }
+        return *this;
+    }
+#else
+    GraphHandle(GraphHandle &&) noexcept = default;
+    GraphHandle &operator=(GraphHandle &&) noexcept = default;
+#endif
 
     std::vector<EventRecordNodeHandle> get_event_record_nodes() const;
 
@@ -33,6 +61,31 @@ private:
 class EventHandle {
 public:
     explicit EventHandle();
+
+    EventHandle(const EventHandle &) = default;
+    EventHandle &operator=(const EventHandle &) = default;
+#ifndef WITH_NPU
+    EventHandle(EventHandle &&other) noexcept
+        : raw_event_(std::exchange(other.raw_event_, 0)), owner_(std::move(other.owner_)) {}
+    EventHandle &operator=(EventHandle &&other) noexcept {
+        if (this != &other) {
+            raw_event_ = std::exchange(other.raw_event_, 0);
+            owner_ = std::move(other.owner_);
+        }
+        return *this;
+    }
+
+    /** Create a fresh CUDA event owned via RAII shared_ptr deleter (cudaEventDestroy). */
+    static EventHandle owned();
+
+    /** Wrap an already created non-null event handle without taking ownership (no deleter). */
+    static EventHandle borrowed(int64_t raw_event);
+
+    bool is_owned() const noexcept { return owner_ != nullptr; }
+#else
+    EventHandle(EventHandle &&) noexcept = default;
+    EventHandle &operator=(EventHandle &&) noexcept = default;
+#endif
 
     /**
      * Record onto a stream (e.g. cudaEventRecordWithFlags).
@@ -58,28 +111,53 @@ private:
     friend class EventRecordNodeHandle;
 
 #ifndef WITH_NPU
-    /** Wrap an already created event, without taking ownership. */
-    explicit EventHandle(int64_t raw_event);
+    EventHandle(int64_t raw_event, std::shared_ptr<void> owner);
 
     int64_t raw_event_{0};
+    std::shared_ptr<void> owner_;
 #endif
 };
 
 class EventRecordNodeHandle {
 public:
+    EventRecordNodeHandle(const EventRecordNodeHandle &) = default;
+    EventRecordNodeHandle &operator=(const EventRecordNodeHandle &) = default;
+#ifndef WITH_NPU
+    EventRecordNodeHandle(EventRecordNodeHandle &&other) noexcept
+        : raw_node_(std::exchange(other.raw_node_, 0)),
+          raw_graph_exec_(std::exchange(other.raw_graph_exec_, 0)),
+          graph_owner_(std::move(other.graph_owner_)) {}
+    EventRecordNodeHandle &operator=(EventRecordNodeHandle &&other) noexcept {
+        if (this != &other) {
+            raw_node_ = std::exchange(other.raw_node_, 0);
+            raw_graph_exec_ = std::exchange(other.raw_graph_exec_, 0);
+            graph_owner_ = std::move(other.graph_owner_);
+        }
+        return *this;
+    }
+#else
+    EventRecordNodeHandle(EventRecordNodeHandle &&) noexcept = default;
+    EventRecordNodeHandle &operator=(EventRecordNodeHandle &&) noexcept = default;
+#endif
+
     EventHandle get_event() const;
 
     void set_event(const EventHandle &event);
+
+    void retain_graph_owner(py::object graph_owner) { graph_owner_ = std::move(graph_owner); }
+
+    const py::object &graph_owner() const noexcept { return graph_owner_; }
 
 private:
     friend class GraphHandle;
 
 #ifndef WITH_NPU
-    EventRecordNodeHandle(int64_t raw_node, int64_t raw_graph_exec);
+    EventRecordNodeHandle(int64_t raw_node, int64_t raw_graph_exec, py::object graph_owner = py::object());
 
     int64_t raw_node_{0};
     int64_t raw_graph_exec_{0};
 #endif
+    py::object graph_owner_;
 };
 
 void pymodule_init(pybind11::module &m);
