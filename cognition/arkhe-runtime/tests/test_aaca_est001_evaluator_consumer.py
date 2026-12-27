@@ -573,7 +573,12 @@ def test_agi_validation_gate_blocks_established_when_any_predicate_or_item_missi
                 sha256_digest=(
                     valid_ev14_receipt.sha256_digest
                     if ev_cls is EvidenceClassId.EV_14
-                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                    else (
+                        validated_snapshot.calibration_audit_digest
+                        if ev_cls is EvidenceClassId.EV_05
+                        and validated_snapshot.calibration_audit_digest is not None
+                        else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                    )
                 ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
             )

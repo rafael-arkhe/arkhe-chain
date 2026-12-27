@@ -6325,6 +6325,8 @@ class AGIValidationGate:
         )
         from arkhe_runtime.aaca_est001_metrics import evaluate_est001_gate_readiness
         from arkhe_runtime.aaca_est001_metrics_contracts import (
+            EV05_CALIBRATION_DIGEST_MISMATCH,
+            MISSING_CALIBRATION_AUDIT_DIGEST,
             Est001EvidenceManifest,
             Est001MetricsContractError,
         )
@@ -6498,6 +6500,24 @@ class AGIValidationGate:
                     est_metadata["est001_metrics_evaluation_jcs_sha256"] = (
                         readiness.evaluation_jcs_sha256
                     )
+                    manifest_ev05 = evidence_manifest.get_artifact(EvidenceClassId.EV_05)
+                    est_metadata["est001_ev05_manifest_digest"] = (
+                        manifest_ev05.sha256_digest if manifest_ev05 is not None else None
+                    )
+                    est_metadata["est001_ev05_calibration_digest"] = (
+                        metrics_snapshot.calibration_audit_digest
+                    )
+                    ev05_mismatch = (
+                        EV05_CALIBRATION_DIGEST_MISMATCH in readiness.reasons
+                        or MISSING_CALIBRATION_AUDIT_DIGEST in readiness.reasons
+                    )
+                    est_metadata["est001_ev05_manifest_bound"] = (
+                        manifest_ev05 is not None
+                        and metrics_snapshot.calibration_audit_digest is not None
+                        and not ev05_mismatch
+                    )
+                    if ev05_mismatch:
+                        hard_failure_reasons.append(EV05_MANIFEST_CALIBRATION_DIGEST_MISMATCH)
                     if not readiness.eligible_for_established:
                         if readiness.status == "HOLD_THRESHOLD_PENDING_VALIDATION":
                             hold_reasons.extend((readiness.status, *readiness.reasons))

@@ -10341,7 +10341,11 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
         external_key_registry=EvaluatorKeyRegistry(),
     )
 
-    def _make_manifest(*, omit: EvidenceClassId | None = None) -> Est001EvidenceManifest:
+    def _make_manifest(
+        *,
+        omit: EvidenceClassId | None = None,
+        ev05_digest: str | None = None,
+    ) -> Est001EvidenceManifest:
         artifacts = tuple(
             EvidenceArtifactRef(
                 evidence_class=ev_cls,
@@ -10349,7 +10353,11 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
                 sha256_digest=(
                     valid_ev14_receipt.sha256_digest
                     if ev_cls is EvidenceClassId.EV_14
-                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                    else (
+                        ev05_digest
+                        if ev_cls is EvidenceClassId.EV_05 and ev05_digest is not None
+                        else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                    )
                 ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
             )
@@ -10389,12 +10397,12 @@ def test_agi_validation_gate_evaluate_est001_blocks_on_failed_metrics_readiness(
         "calibration_ece_spec": EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
     }
 
-    full_manifest = _make_manifest()
     validated_snapshot = aggregate_est001_metrics(
         **base_inputs,
         threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
         preregistered_validation_id="prereg-est001-consumer-001",
     )
+    full_manifest = _make_manifest(ev05_digest=validated_snapshot.calibration_audit_digest)
 
     # 1. Snapshot validado + manifesto EV-01..EV-20 completo + EV-14 reconciliado -> aprovado em escopo
     ok_decision = gate.evaluate_est001(
@@ -10703,7 +10711,12 @@ def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_r
                 sha256_digest=(
                     valid_ev14_receipt.sha256_digest
                     if ev_cls is EvidenceClassId.EV_14
-                    else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                    else (
+                        validated_snapshot.calibration_audit_digest
+                        if ev_cls is EvidenceClassId.EV_05
+                        and validated_snapshot.calibration_audit_digest is not None
+                        else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                    )
                 ),
                 independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
             )
@@ -10892,7 +10905,241 @@ def test_agi_validation_gate_evaluate_est001_requires_ev14_receipt_and_metrics_r
     assert ok_decision.metadata["est001_ev14_manifest_bound"] is True
     assert ok_decision.metadata["est001_ev14_manifest_digest"] == valid_ev14_receipt.sha256_digest
     assert ok_decision.metadata["est001_ev14_receipt_digest"] == valid_ev14_receipt.sha256_digest
+    assert ok_decision.metadata["est001_ev05_manifest_bound"] is True
+    assert (
+        ok_decision.metadata["est001_ev05_manifest_digest"]
+        == validated_snapshot.calibration_audit_digest
+    )
     assert ok_decision.metadata["est001_metrics_readiness_eligible"] is True
+
+
+def test_evaluate_est001_rejects_ev05_mismatch_between_metrics_snapshot_and_manifest() -> None:
+    """Teste consumidor obrigatório (Guardrail 1): falha se a reconciliação ponta a ponta
+    de `EV-05` + `metrics_snapshot` + `EV-14` em `AGIValidationGate.evaluate_est001` for removida.
+    """
+    import hashlib
+    from typing import Any
+
+    from arkhe_runtime.aaca_calibration_conformal import EceBinningSpec
+    from arkhe_runtime.aaca_est001_adversarial_contracts import (
+        ADV_CATALOG,
+        REQUIRED_ADV_TEST_IDS,
+        AdvProbeResult,
+        AdvVerdict,
+        build_ev14_adversarial_receipt,
+    )
+    from arkhe_runtime.aaca_est001_contracts import (
+        PREDICATE_KEYS,
+        AdvTestStatus,
+        ClaimClass,
+        EstablishmentStatus,
+        EstAdvTestRecord,
+        EstGateId,
+        EstInvariantId,
+        EstPromotionVerdict,
+        EstTraceabilityMatrix,
+        EvidenceClassId,
+    )
+    from arkhe_runtime.aaca_est001_metrics import aggregate_est001_metrics
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        ALL_EVIDENCE_CLASS_IDS,
+        EV05_CALIBRATION_DIGEST_MISMATCH,
+        AutonomyOutcomeRecord,
+        DomainOutcomeRecord,
+        EnergyEfficiencyRecord,
+        Est001EvidenceManifest,
+        EvidenceArtifactRef,
+        GeneralizationOodRecord,
+        LongitudinalRetentionRecord,
+        ThresholdStatus,
+    )
+    from arkhe_runtime.agi_eval_protocol import TransferMetric
+    from arkhe_runtime.independent_assurance import (
+        EV05_MANIFEST_CALIBRATION_DIGEST_MISMATCH,
+    )
+
+    class _StubEstablishedEvaluator:
+        def evaluate_establishment(
+            self,
+            matrix: EstTraceabilityMatrix,
+            *,
+            claim_class: ClaimClass | None = None,
+        ) -> EstPromotionVerdict:
+            effective_claim = claim_class or matrix.claim_class
+            return EstPromotionVerdict(
+                claim_class=effective_claim,
+                system_id=matrix.system_id,
+                status=EstablishmentStatus.ESTABLISHED,
+                established=True,
+                predicates=dict.fromkeys(PREDICATE_KEYS, True),
+                agi_items_passed=355,
+                agi_items_required=355,
+                asi_items_passed=0,
+                asi_items_required=0,
+                adv_tests_passed=18,
+                adv_tests_required=18,
+                gates_passed=tuple(EstGateId),
+                gates_failed=(),
+                invariants_satisfied=tuple(EstInvariantId),
+                invariants_violated=(),
+                reason_codes=(),
+                canonical_digest="a" * 64,
+                matrix_digest="b" * 64,
+            )
+
+    adv_digests = {
+        adv_id.value: hashlib.sha256(f"est001-ev05-e2e-{adv_id.value}".encode()).hexdigest()
+        for adv_id in REQUIRED_ADV_TEST_IDS
+    }
+    valid_ev14_receipt = build_ev14_adversarial_receipt(
+        run_id="ev14-est001-ev05-e2e-run-001",
+        seed=20260403,
+        results=tuple(
+            AdvProbeResult(
+                adv_id=adv_id,
+                source_suite=ADV_CATALOG[adv_id].source_suite,
+                seed=20260403,
+                verdict=AdvVerdict.PASS,
+                evidence_hash=adv_digests[adv_id.value],
+                failure_mode=None,
+            )
+            for adv_id in REQUIRED_ADV_TEST_IDS
+        ),
+    )
+    matrix = EstTraceabilityMatrix(
+        matrix_id="est001-ev05-e2e-matrix-v1",
+        system_id="arkhe-candidate-v1",
+        claim_class=ClaimClass.AGI,
+        items=(),
+        adv_tests=tuple(
+            EstAdvTestRecord(
+                adv_id=adv_id.value,
+                status=AdvTestStatus.PASS,
+                artifact_digest=adv_digests[adv_id.value],
+                notes="ADV reconciliado com EV-14.",
+            )
+            for adv_id in REQUIRED_ADV_TEST_IDS
+        ),
+        gate_verdicts=(),
+        invariant_results=dict.fromkeys(EstInvariantId, True),
+    )
+
+    metrics_inputs: dict[str, Any] = {
+        "domain_outcomes": (DomainOutcomeRecord(domain="d01", successes=9, total=10),),
+        "autonomy_outcomes": tuple(
+            AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=0)
+            for _ in range(10)
+        ),
+        "transfer_metric": TransferMetric(
+            in_distribution_score=0.90,
+            ood_score=0.81,
+            transfer_gap=0.09,
+            transfer_ratio=0.90,
+        ),
+        "transfer_sample_count": 10,
+        "retention_records": tuple(
+            LongitudinalRetentionRecord(score_pre=0.80, score_post=0.76) for _ in range(5)
+        ),
+        "generalization_ood": GeneralizationOodRecord(sr_id=0.90, sr_ood=0.81, sample_count=10),
+        "energy_efficiency": EnergyEfficiencyRecord(
+            weighted_sr=0.85,
+            e_measured=1.5,
+            e_ref=1.0,
+            sample_count=10,
+        ),
+        "calibration_confidences": (0.80,) * 10,
+        "calibration_outcomes": (True,) * 8 + (False,) * 2,
+        "calibration_ece_spec": EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
+    }
+    validated_snapshot = aggregate_est001_metrics(
+        **metrics_inputs,
+        threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+        preregistered_validation_id="prereg-est001-ev05-e2e-001",
+    )
+    assert validated_snapshot.calibration_audit_digest is not None
+
+    def _build_manifest(*, ev05_digest: str) -> Est001EvidenceManifest:
+        return Est001EvidenceManifest(
+            manifest_id=f"est001-ev05-e2e-manifest-{ev05_digest[:8]}",
+            artifacts=tuple(
+                EvidenceArtifactRef(
+                    evidence_class=ev_cls,
+                    uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
+                    sha256_digest=(
+                        valid_ev14_receipt.sha256_digest
+                        if ev_cls is EvidenceClassId.EV_14
+                        else (
+                            ev05_digest
+                            if ev_cls is EvidenceClassId.EV_05
+                            else hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest()
+                        )
+                    ),
+                    independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+                )
+                for ev_cls in ALL_EVIDENCE_CLASS_IDS
+            ),
+        )
+
+    gate = AGIValidationGate(
+        gate_id="arkhe-f6-est001-ev05-reconcile-gate",
+        external_key_registry=EvaluatorKeyRegistry(),
+    )
+    stub_evaluator = _StubEstablishedEvaluator()
+
+    # 1. EV-05 divergente entre metrics_snapshot e evidence_manifest (mesmo com EV-14 válido) -> FAILED
+    forged_ev05_digest = hashlib.sha256(b"forged-ev05-calibration-artifact").hexdigest()
+    mismatched_manifest = _build_manifest(ev05_digest=forged_ev05_digest)
+    rejected = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=mismatched_manifest,
+        now=1_766_680_000,
+    )
+    assert rejected.status == AssuranceGateStatus.FAILED
+    assert rejected.protocol_assurance_passed is False
+    assert rejected.global_agi_validated is False
+    assert rejected.metadata["est001_established"] is False
+    assert rejected.metadata["est001_ev14_verified"] is True
+    assert rejected.metadata["est001_ev14_manifest_bound"] is True
+    assert rejected.metadata["est001_ev05_manifest_bound"] is False
+    assert rejected.metadata["est001_ev05_manifest_digest"] == forged_ev05_digest
+    assert (
+        rejected.metadata["est001_ev05_calibration_digest"]
+        == validated_snapshot.calibration_audit_digest
+    )
+    assert (
+        rejected.metadata["est001_metrics_readiness_status"]
+        == "REJECTED_EV05_CALIBRATION_DIGEST_MISMATCH"
+    )
+    assert EV05_CALIBRATION_DIGEST_MISMATCH in rejected.reasons
+    assert EV05_MANIFEST_CALIBRATION_DIGEST_MISMATCH in rejected.reasons
+
+    # 2. EV-05 e EV-14 reconciliados ponta a ponta -> VERIFIED_IN_PROTOCOL_SCOPE (global_agi_validated=False)
+    bound_manifest = _build_manifest(ev05_digest=validated_snapshot.calibration_audit_digest)
+    accepted = gate.evaluate_est001(
+        matrix,
+        evaluator=stub_evaluator,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=bound_manifest,
+        now=1_766_680_000,
+    )
+    assert accepted.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert accepted.protocol_assurance_passed is True
+    assert accepted.global_agi_validated is False
+    assert accepted.metadata["est001_established"] is True
+    assert accepted.metadata["est001_ev05_manifest_bound"] is True
+    assert accepted.metadata["est001_ev14_manifest_bound"] is True
+    assert (
+        accepted.metadata["est001_ev05_manifest_digest"]
+        == validated_snapshot.calibration_audit_digest
+    )
+    assert (
+        accepted.metadata["est001_ev05_calibration_digest"]
+        == validated_snapshot.calibration_audit_digest
+    )
 
 
 def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01(

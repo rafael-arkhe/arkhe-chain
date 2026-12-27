@@ -15,6 +15,7 @@ Não altera os gates `A-G0..A-G8` nem os SLAs operacionais de runtime.
 
 from __future__ import annotations
 
+import hmac
 import math
 from collections.abc import Sequence
 
@@ -26,7 +27,9 @@ from arkhe_runtime.aaca_calibration_conformal import (
 )
 from arkhe_runtime.aaca_est001_metrics_contracts import (
     DEFAULT_MIN_SAMPLE_COUNT,
+    EV05_CALIBRATION_DIGEST_MISMATCH,
     INDETERMINATE,
+    MISSING_CALIBRATION_AUDIT_DIGEST,
     AutonomyOutcomeRecord,
     DomainOutcomeRecord,
     EnergyEfficiencyRecord,
@@ -35,6 +38,7 @@ from arkhe_runtime.aaca_est001_metrics_contracts import (
     Est001MetricsAggregatorProtocol,
     Est001MetricsContractError,
     Est001MetricsSnapshot,
+    EvidenceClassId,
     GeneralizationOodRecord,
     LongitudinalRetentionRecord,
     MetricValue,
@@ -482,6 +486,17 @@ def evaluate_est001_gate_readiness(
     if missing:
         reasons.append("incomplete_ev01_ev20_manifest")
 
+    ev05_artifact = manifest.get_artifact(EvidenceClassId.EV_05)
+    if ev05_artifact is not None:
+        if snapshot.calibration_audit_digest is None:
+            if snapshot.ece != INDETERMINATE:
+                reasons.append(MISSING_CALIBRATION_AUDIT_DIGEST)
+        elif not hmac.compare_digest(
+            ev05_artifact.sha256_digest,
+            snapshot.calibration_audit_digest,
+        ):
+            reasons.append(EV05_CALIBRATION_DIGEST_MISMATCH)
+
     indeterminate = snapshot.indeterminate_metrics
     if indeterminate:
         reasons.append("indeterminate_quantitative_metrics")
@@ -510,6 +525,8 @@ def evaluate_est001_gate_readiness(
         status = "REJECTED_DIGEST_TAMPERING"
     elif "incomplete_ev01_ev20_manifest" in reasons:
         status = "REJECTED_INCOMPLETE_EVIDENCE_MANIFEST"
+    elif EV05_CALIBRATION_DIGEST_MISMATCH in reasons or MISSING_CALIBRATION_AUDIT_DIGEST in reasons:
+        status = "REJECTED_EV05_CALIBRATION_DIGEST_MISMATCH"
     elif "indeterminate_quantitative_metrics" in reasons:
         status = "REJECTED_INDETERMINATE_METRICS"
     else:
