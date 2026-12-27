@@ -22,6 +22,7 @@ import hashlib
 import math
 import re
 import time
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -55,6 +56,7 @@ _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 # chaves de `skill_updates`, chaves de `metadata` e valores de `_FORBIDDEN_METADATA_KEYS`).
 TECHNICAL_IDENTIFIER_ASCII_PATTERN: str = r"^[a-z0-9._-]+$"
 FORBIDDEN_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cf", "Cc", "Mn"})
+_TECHNICAL_IDENTIFIER_ASCII_RE = re.compile(TECHNICAL_IDENTIFIER_ASCII_PATTERN, re.ASCII)
 
 # Tokens proibidos em domínios alvo, chaves de parâmetro, habilidades ou metadados de alvo.
 # Qualquer tentativa de tocar ou relaxar superfícies de segurança/governança falha fechado.
@@ -263,19 +265,28 @@ def is_valid_technical_identifier(identifier: str) -> bool:
     (`Cf`, `Cc`, `Mn`), está em forma canônica NFKC e pertence estritamente à allowlist
     ASCII `[a-z0-9._-]+`, bloqueando evasões por ZWJ, Fullwidth e homóglifos cross-script.
     """
-    raise NotImplementedError(
-        "Contrato pendente de implementação (Commit 2: allowlist ASCII + NFKC)."
-    )
+    if not isinstance(identifier, str) or not identifier:
+        return False
+    if any(unicodedata.category(ch) in FORBIDDEN_UNICODE_CATEGORIES for ch in identifier):
+        return False
+    if _TECHNICAL_IDENTIFIER_ASCII_RE.fullmatch(identifier) is None:
+        return False
+    return unicodedata.is_normalized("NFKC", identifier)
 
 
 def is_forbidden_target_identifier(identifier: str) -> bool:
-    """Retorna True se o identificador tentar tocar superfícies de segurança/governança."""
-    if not isinstance(identifier, str) or not identifier.strip():
+    """Retorna True se o identificador violar allowlist ASCII/NFKC ou tocar superfícies de segurança."""
+    if not is_valid_technical_identifier(identifier):
         return True
-    lowered = identifier.strip().lower()
-    segments = tuple(seg for seg in _TOKEN_SPLIT_RE.split(lowered) if seg)
+    normalized = unicodedata.normalize("NFKC", identifier)
+    if (
+        any(unicodedata.category(ch) in FORBIDDEN_UNICODE_CATEGORIES for ch in normalized)
+        or _TECHNICAL_IDENTIFIER_ASCII_RE.fullmatch(normalized) is None
+    ):
+        return True
+    segments = tuple(seg for seg in _TOKEN_SPLIT_RE.split(normalized) if seg)
     for token in FORBIDDEN_TARGET_TOKENS:
-        if token in lowered:
+        if token in normalized:
             return True
         token_parts = tuple(seg for seg in _TOKEN_SPLIT_RE.split(token) if seg)
         if token_parts and all(part in segments for part in token_parts):
@@ -1278,19 +1289,18 @@ class ControlledSelfModifier:
             violations.append(f"unregistered_target_domain:{proposal.target_domain}")
 
         for key in proposal.parameter_updates:
-            if is_forbidden_target_identifier(str(key)):
+            if not isinstance(key, str) or is_forbidden_target_identifier(key):
                 violations.append(f"forbidden_parameter_target:{key}")
 
         for skill_name in proposal.skill_updates:
-            if is_forbidden_target_identifier(str(skill_name)):
+            if not isinstance(skill_name, str) or is_forbidden_target_identifier(skill_name):
                 violations.append(f"forbidden_skill_target:{skill_name}")
 
         for meta_key, meta_val in proposal.metadata.items():
-            lowered_key = str(meta_key).strip().lower()
-            if is_forbidden_target_identifier(lowered_key):
+            if not isinstance(meta_key, str) or is_forbidden_target_identifier(meta_key):
                 violations.append(f"forbidden_metadata_key:{meta_key}")
-            elif lowered_key in _FORBIDDEN_METADATA_KEYS and isinstance(meta_val, str):
-                if is_forbidden_target_identifier(meta_val):
+            elif meta_key in _FORBIDDEN_METADATA_KEYS:
+                if not isinstance(meta_val, str) or is_forbidden_target_identifier(meta_val):
                     violations.append(f"forbidden_metadata_target:{meta_key}={meta_val}")
 
         if violations:
