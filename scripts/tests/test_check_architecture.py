@@ -10,13 +10,18 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
     ADR_CATALOG_REL_PATH,
+    ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING,
     ADR_TEMPLATE_REL_PATH,
     CONNECTOR_BLUEPRINTS_REL_PATH,
     OPENAPI_SPEC_TO_SLO_SERVICE,
+    PRIORITY_GEOPOLITICAL_ADRS,
+    REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_DIMENSIONS,
+    REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS,
     REQUIRED_SLO_SERVICES,
     RUST_CRATE_ROOTS,
     SLO_BUDGETS_REL_PATH,
     check_adr_catalog,
+    check_adr_template_geopolitical_power_section,
     check_connector_blueprints,
     check_pure_verifier_dependencies,
     check_rust_members_against_registry,
@@ -49,11 +54,33 @@ def _valid_madr_body(title: str, status: str = "Aceito") -> str:
     )
 
 
+def _valid_geopolitical_power_section() -> str:
+    header_row = "| " + " | ".join(REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS) + " |"
+    separator_row = (
+        "| " + " | ".join("---" for _ in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS) + " |"
+    )
+    rows = [
+        f"| **{dim}** | Exposição exemplo | Falha exemplo | Mitigação exemplo |"
+        for dim in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_DIMENSIONS
+    ]
+    return "\n".join(
+        [
+            ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING,
+            "",
+            header_row,
+            separator_row,
+            *rows,
+            "",
+        ]
+    )
+
+
 def _write_minimal_catalog(root: Path, rows: list[str]) -> None:
     adr_dir = root / "docs/adr"
     adr_dir.mkdir(parents=True, exist_ok=True)
     (root / ADR_TEMPLATE_REL_PATH).write_text(
-        _valid_madr_body("ADR-XXXX — Template"), encoding="utf-8"
+        _valid_madr_body("ADR-XXXX — Template") + "\n" + _valid_geopolitical_power_section(),
+        encoding="utf-8",
     )
     table = [
         "# Catálogo Mestre de ADRs",
@@ -151,6 +178,66 @@ class AdrCatalogCheckTests(unittest.TestCase):
                     for err in bad_errors
                 ),
                 msg=f"expected missing validation section error, got: {bad_errors}",
+            )
+
+    def test_adr_template_includes_geopolitical_power_section(self):
+        """ADR template and priority ADRs must include geopolitical, historical, and power-systems context headers, failing closed when removed."""
+        self.assertEqual(check_adr_template_geopolitical_power_section(ROOT), [])
+
+        template_text = (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+        self.assertIn(ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING, template_text)
+        for header in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS:
+            self.assertIn(
+                header,
+                template_text,
+                msg=f"{ADR_TEMPLATE_REL_PATH} deve conter o cabeçalho obrigatório {header!r}",
+            )
+        for dimension in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_DIMENSIONS:
+            self.assertIn(
+                dimension,
+                template_text,
+                msg=f"{ADR_TEMPLATE_REL_PATH} deve conter a dimensão obrigatória {dimension!r}",
+            )
+
+        for adr_rel_path in PRIORITY_GEOPOLITICAL_ADRS:
+            adr_text = (ROOT / adr_rel_path).read_text(encoding="utf-8")
+            self.assertIn(
+                ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING,
+                adr_text,
+                msg=f"{adr_rel_path} deve incluir '{ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING}'",
+            )
+            for header in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS:
+                self.assertIn(
+                    header,
+                    adr_text,
+                    msg=f"{adr_rel_path} deve incluir o cabeçalho de tabela {header!r}",
+                )
+
+        # Negative fail-closed check: removing the section or headers from the template must fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adr1 = "docs/adr/ADR-001-exemplo.md"
+            (root / adr1).parent.mkdir(parents=True, exist_ok=True)
+            (root / adr1).write_text(_valid_madr_body("ADR-001 — Exemplo"), encoding="utf-8")
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `GLOBAL-001` | Exemplo | Aceito | 2026-12-20 | "
+                    "[docs/adr/ADR-001-exemplo.md](ADR-001-exemplo.md) |"
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                _valid_madr_body("ADR-XXXX — Template sem geopolítica"), encoding="utf-8"
+            )
+            template_errors = check_adr_template_geopolitical_power_section(root)
+            self.assertTrue(
+                any(ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING in err for err in template_errors),
+                msg=f"expected missing geopolitical section error, got: {template_errors}",
+            )
+            catalog_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any("missing geopolitical table header" in err for err in catalog_errors),
+                msg=f"expected missing geopolitical header error in check_adr_catalog, got: {catalog_errors}",
             )
 
 
@@ -674,6 +761,12 @@ def test_adr_catalog_rejects_unindexed_or_duplicate_id():
     AdrCatalogCheckTests(
         "test_adr_catalog_rejects_unindexed_or_duplicate_id"
     ).test_adr_catalog_rejects_unindexed_or_duplicate_id()
+
+
+def test_adr_template_includes_geopolitical_power_section():
+    AdrCatalogCheckTests(
+        "test_adr_template_includes_geopolitical_power_section"
+    ).test_adr_template_includes_geopolitical_power_section()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():

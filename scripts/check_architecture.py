@@ -179,6 +179,27 @@ MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 ASCII_DIAGRAM_TOKENS = ("-->", "->", "┌", "+---")
 ADR_CATALOG_REL_PATH = "docs/adr/README.md"
 ADR_TEMPLATE_REL_PATH = "docs/adr/0000-template.md"
+ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING = (
+    "## Contexto Geopolítico, Histórico e de Sistemas de Poder"
+)
+REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS = (
+    "Dimensão",
+    "Exposição e Atores / Jurisdições",
+    "Mecanismo de Falha ou Captura",
+    "Mitigação Arquitetural / Limite Assumido",
+)
+REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_DIMENSIONS = (
+    "Jurisdição e Conflito de Leis",
+    "Adversários Estatais e Captura Institucional",
+    "Sanções, Controles de Exportação e Cadeia de Suprimentos",
+    "Dinâmica Macro-Histórica e Assimetria de Poder",
+)
+PRIORITY_GEOPOLITICAL_ADRS = (
+    "docs/adr/ADR-010-kya-brasil-consume-or-mirror.md",
+    "docs/adr/ADR-014-afir-as-default.md",
+    "docs/adr/ADR-017-bft-limits.md",
+    "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md",
+)
 ADR_FILENAME_RE = re.compile(r"^ADR-(\d+)(?:-.+)?\.md$")
 ADR_SCOPED_ID_RE = re.compile(r"^`?([A-Z][A-Z0-9]*)-(\d+)`?$")
 ADR_MARKDOWN_LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)$")
@@ -364,6 +385,36 @@ def _validate_new_adr_document(rel_path, text):
     return errors
 
 
+def check_adr_template_geopolitical_power_section(root=ROOT):
+    """Validate that docs/adr/0000-template.md includes the geopolitical, historical, and power-systems table."""
+    errors = []
+    root_resolved = Path(root).resolve()
+    template_path = root_resolved / ADR_TEMPLATE_REL_PATH
+    if not template_path.is_file():
+        return [f"adr_catalog: missing standard template {ADR_TEMPLATE_REL_PATH}"]
+
+    template_text = template_path.read_text(encoding="utf-8")
+    if ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING not in template_text:
+        errors.append(
+            f"adr_catalog: {ADR_TEMPLATE_REL_PATH} missing mandatory section "
+            f"'{ADR_TEMPLATE_GEOPOLITICAL_SECTION_HEADING}'"
+        )
+
+    for header in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_HEADERS:
+        if header not in template_text:
+            errors.append(
+                f"adr_catalog: {ADR_TEMPLATE_REL_PATH} missing geopolitical table header {header!r}"
+            )
+
+    for dimension in REQUIRED_ADR_TEMPLATE_GEOPOLITICAL_DIMENSIONS:
+        if dimension not in template_text:
+            errors.append(
+                f"adr_catalog: {ADR_TEMPLATE_REL_PATH} missing geopolitical dimension {dimension!r}"
+            )
+
+    return errors
+
+
 def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS):
     """Fail closed if any ADR is unindexed, collides IDs within a scope, or lacks required MADR structure."""
     errors = []
@@ -373,6 +424,8 @@ def check_adr_catalog(root=ROOT, legacy_exempt=LEGACY_EXEMPT_ADRS):
 
     if not template_path.is_file():
         errors.append(f"adr_catalog: missing standard template {ADR_TEMPLATE_REL_PATH}")
+    else:
+        errors.extend(check_adr_template_geopolitical_power_section(root_resolved))
 
     if not catalog_path.is_file():
         errors.append(f"adr_catalog: missing master catalog {ADR_CATALOG_REL_PATH}")
