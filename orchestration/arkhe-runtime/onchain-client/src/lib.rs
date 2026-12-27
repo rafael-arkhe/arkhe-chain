@@ -261,13 +261,15 @@ impl AgievmOnchainClient {
             method,
             params,
         };
-        let resp = self
-            .http
-            .post(&self.rpc_url)
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| OnchainClientError::Transport(e.to_string()))?;
+        let http_req = self.http.post(&self.rpc_url).json(&req);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            http_req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| OnchainClientError::Transport(e.to_string()))?;
         let body = read_rpc_body_bounded(resp, MAX_RPC_RESPONSE_BYTES).await?;
         let parsed: JsonRpcResponse = serde_json::from_slice(&body)
             .map_err(|e| OnchainClientError::InvalidResponse(e.to_string()))?;
@@ -870,13 +872,15 @@ impl SolanaMmrAnchorClient {
                 { "encoding": "base64", "preflightCommitment": "confirmed" }
             ]),
         };
-        let resp = self
-            .http
-            .post(rpc_url)
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| OnchainClientError::Transport(e.to_string()))?;
+        let http_req = self.http.post(rpc_url).json(&req);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            http_req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| OnchainClientError::Transport(e.to_string()))?;
         let body = read_rpc_body_bounded(resp, MAX_RPC_RESPONSE_BYTES).await?;
         let parsed: JsonRpcResponse = serde_json::from_slice(&body)
             .map_err(|e| OnchainClientError::InvalidResponse(e.to_string()))?;

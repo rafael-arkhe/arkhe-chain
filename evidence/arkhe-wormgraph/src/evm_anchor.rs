@@ -163,13 +163,15 @@ impl JsonRpcEvmTransport {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .http
-            .post(&self.config.rpc_url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} request failed: {e}")))?;
+        let http_req = self.http.post(&self.config.rpc_url).json(&body);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            http_req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} request failed: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(AnchorError(format!(
