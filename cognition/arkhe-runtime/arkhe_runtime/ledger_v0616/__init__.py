@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from .contracts import (
+    ADVERSARIAL_ATTESTATION_DOMAIN_TAG,
+    ADVERSARIAL_ATTESTATION_KEYS,
+    ADVERSARIAL_ATTESTATION_SCHEMA,
     ANCHOR_DEPLOYMENT_SCOPE,
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     ANCHOR_SCHEMA,
@@ -18,6 +21,8 @@ from .contracts import (
     BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
     BLOCKED_NETWORK_FILESYSTEM_TYPES,
     BRANCH_B_RESUMABLE_APPROVAL_PHASES,
+    CANONICAL_FAULT_BOUNDARY_IDS,
+    CANONICAL_H173_H184_IDS,
     CLI_EVIDENCE_EXECUTION_REQUIRED,
     DEFAULT_MAX_JSON_BYTES,
     DEFAULT_MAX_JSON_DEPTH,
@@ -86,6 +91,7 @@ from .contracts import (
     PlatformLockMatrixEvaluatorProtocol,
     PrincipalSignerProtocol,
     SerializationContractProtocol,
+    SignedAdversarialResultsAttestation,
     SignedPlatformAttestation,
     SourceRecoveryPreconditionResult,
     StrictJsonLoaderProtocol,
@@ -163,6 +169,9 @@ from .nca001_adapter import (
 )
 
 __all__ = [
+    "ADVERSARIAL_ATTESTATION_DOMAIN_TAG",
+    "ADVERSARIAL_ATTESTATION_KEYS",
+    "ADVERSARIAL_ATTESTATION_SCHEMA",
     "ALLOWED_HYP_TRANSITIONS",
     "ANCHOR_DEPLOYMENT_SCOPE",
     "ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY",
@@ -185,6 +194,8 @@ __all__ = [
     "BLOCKED_NETWORK_FILESYSTEM_PREFIXES",
     "BLOCKED_NETWORK_FILESYSTEM_TYPES",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
+    "CANONICAL_FAULT_BOUNDARY_IDS",
+    "CANONICAL_H173_H184_IDS",
     "CLI_EVIDENCE_EXECUTION_REQUIRED",
     "DEFAULT_MAX_JSON_BYTES",
     "DEFAULT_MAX_JSON_DEPTH",
@@ -254,6 +265,7 @@ __all__ = [
     "SEGMENT_EVENT_LIMIT_EXCEEDED",
     "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
     "SerializationContractProtocol",
+    "SignedAdversarialResultsAttestation",
     "SignedPlatformAttestation",
     "SourceRecoveryPreconditionResult",
     "StrictJsonLoaderProtocol",
