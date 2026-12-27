@@ -15,8 +15,17 @@ namespace py = pybind11;
 
 namespace deepinfer::cuda::utils {
 
+/// Allocates a 1D byte tensor directly via device memory allocation.
+/// Precondition: size > 0 (enforced fail-closed with TORCH_CHECK_GT before unsigned rounding).
 std::optional<torch::Tensor> alloc_tensor(ssize_t size);
+
+/// Imports a serialized device IPC memory handle as a 1D byte tensor.
+/// Precondition: payload matches ipc_mem_handle_info, nbytes > 0, and opened device pointer != nullptr
+/// (enforced fail-closed with TORCH_CHECK).
 std::optional<torch::Tensor> import_ipc_tensor(py::bytes data);
+
+/// Exports a device memory allocation at [ptr, ptr + nbytes) as an IPC handle.
+/// Precondition: ptr != 0 && nbytes > 0 (enforced fail-closed with TORCH_CHECK).
 py::bytes export_ipc_tensor(size_t ptr, ssize_t nbytes);
 void pymodule_init(pybind11::module &m);
 
