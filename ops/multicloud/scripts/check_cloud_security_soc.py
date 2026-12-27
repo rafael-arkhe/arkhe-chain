@@ -37,10 +37,10 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import check_stride_threat_models  # noqa: E402
 from strict_io import (  # noqa: E402
     StrictParseError,
     strict_json_load_object,
-    strict_json_loads,
     strict_yaml_safe_load,
     strict_yaml_safe_load_all,
 )
@@ -180,52 +180,23 @@ REQUIRED_MITRE_ATLAS_TACTIC_ALERTS: dict[str, tuple[str, ...]] = {
 }
 
 ZERO_TRUST_MATRIX_REL_PATH = "docs/security/ZERO-TRUST-PKI-PQC-MATRIX.md"
-SECURITY_BOUNDARIES_MANIFEST_REL_PATH = "docs/security/security-boundaries.manifest.json"
+SECURITY_BOUNDARIES_MANIFEST_REL_PATH = (
+    check_stride_threat_models.SECURITY_BOUNDARIES_MANIFEST_REL_PATH
+)
 SECURITY_MODEL_REL_PATH = "docs/SECURITY-MODEL.md"
 PR_TEMPLATE_REL_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
 ZERO_TRUST_MATRIX_MTLS_DRIFT = "ZERO_TRUST_MATRIX_MTLS_DRIFT"
-SECURITY_BOUNDARIES_MANIFEST_MISSING = "SECURITY_BOUNDARIES_MANIFEST_MISSING"
-SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON = "SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON"
-SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID = "SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID"
+SECURITY_BOUNDARIES_MANIFEST_MISSING = (
+    check_stride_threat_models.SECURITY_BOUNDARIES_MANIFEST_MISSING
+)
+SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON = (
+    check_stride_threat_models.SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON
+)
+SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID = (
+    check_stride_threat_models.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID
+)
 SECURITY_BOUNDARIES_MATRIX_LINK_MISSING = "SECURITY_BOUNDARIES_MATRIX_LINK_MISSING"
 
-_MANIFEST_VALID_RINGS: tuple[str, ...] = (
-    "ring-0",
-    "ring-1",
-    "ring-2",
-    "ring-3",
-    "ring-4",
-    "ring-5",
-    "ring-6",
-)
-_MANIFEST_VALID_REPOS: tuple[str, ...] = ("arkhe-chain", "quadratic-agi")
-_MANIFEST_VALID_SURFACES: tuple[str, ...] = (
-    "docs/security/THREAT-MODEL-API-RAG-HTTP.md",
-    "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md",
-)
-_MANIFEST_VALID_SYMBOL_KINDS: tuple[str, ...] = (
-    "function",
-    "type",
-    "constant",
-    "rego_rule",
-    "manifest_file",
-)
-_MANIFEST_SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_MANIFEST_ID_RE = re.compile(r"^SB-[0-9]{3,}$")
-_MANIFEST_PLACEHOLDERS: frozenset[str] = frozenset(
-    {
-        "todo",
-        "tbd",
-        "fixme",
-        "placeholder",
-        "changeme",
-        "example",
-        "dummy",
-        "xxx",
-        "none",
-        "null",
-    }
-)
 CHART_CLOUD_VALUES_REL_PATHS: tuple[str, ...] = (
     "ops/multicloud/charts/arkhe-service/values-aws.yaml",
     "ops/multicloud/charts/arkhe-service/values-azure.yaml",
@@ -2056,228 +2027,18 @@ def audit_pr_security_template(root: Path, *, base: Path | None = None) -> list[
 
 
 def audit_security_boundaries_manifest(root: Path, *, base: Path | None = None) -> list[Finding]:
-    """Audita em modo fail-closed o manifesto declarativo `docs/security/security-boundaries.manifest.json`."""
+    """Audita em modo fail-closed o manifesto declarativo delegando para a fonte única em check_stride_threat_models."""
     base_dir = root if base is None else base
-    manifest_path = root / SECURITY_BOUNDARIES_MANIFEST_REL_PATH
-    rel_manifest = _rel(manifest_path, base_dir)
-    if not manifest_path.is_file():
-        return [
-            Finding(
-                SECURITY_BOUNDARIES_MANIFEST_MISSING,
-                rel_manifest,
-                "Manifesto declarativo obrigatório de fronteiras ausente em "
-                f"`{SECURITY_BOUNDARIES_MANIFEST_REL_PATH}`.",
-            )
-        ]
-
-    try:
-        payload = strict_json_loads(manifest_path.read_bytes(), source=rel_manifest)
-    except (OSError, StrictParseError) as exc:
-        return [
-            Finding(
-                SECURITY_BOUNDARIES_MANIFEST_INVALID_JSON,
-                rel_manifest,
-                f"JSON estrito inválido em `{rel_manifest}`: {exc}",
-            )
-        ]
-
-    findings: list[Finding] = []
-    if not isinstance(payload, dict):
-        return [
-            Finding(
-                SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                rel_manifest,
-                "Raiz do manifesto de fronteiras deve ser um objeto JSON.",
-            )
-        ]
-
-    if payload.get("schema_version") != "1.0":
-        findings.append(
-            Finding(
-                SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                rel_manifest,
-                f"`schema_version` deve ser `1.0` (obtido: `{payload.get('schema_version')}`).",
-            )
+    _, _, manifest_findings = check_stride_threat_models.load_security_boundaries_manifest(root)
+    rel_manifest = _rel(root / SECURITY_BOUNDARIES_MANIFEST_REL_PATH, base_dir)
+    findings: list[Finding] = [
+        Finding(
+            code=item.code,
+            path=rel_manifest if item.path == SECURITY_BOUNDARIES_MANIFEST_REL_PATH else item.path,
+            message=item.message,
         )
-
-    enums = payload.get("enums")
-    expected_enums: dict[str, tuple[str, ...]] = {
-        "ring": _MANIFEST_VALID_RINGS,
-        "repo": _MANIFEST_VALID_REPOS,
-        "surface": _MANIFEST_VALID_SURFACES,
-        "zero_trust_boundary": REQUIRED_ZERO_TRUST_BOUNDARIES,
-        "symbol_kind": _MANIFEST_VALID_SYMBOL_KINDS,
-    }
-    if not isinstance(enums, dict):
-        findings.append(
-            Finding(
-                SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                rel_manifest,
-                "Campo obrigatório `enums` deve ser um objeto JSON.",
-            )
-        )
-    else:
-        for enum_name, expected_vals in expected_enums.items():
-            if enums.get(enum_name) != list(expected_vals):
-                findings.append(
-                    Finding(
-                        SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                        rel_manifest,
-                        f"`enums.{enum_name}` diverge do contrato canônico.",
-                    )
-                )
-
-    boundaries = payload.get("boundaries")
-    if not isinstance(boundaries, list) or not boundaries:
-        findings.append(
-            Finding(
-                SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                rel_manifest,
-                "Campo obrigatório `boundaries` deve ser uma lista não vazia.",
-            )
-        )
-        return findings
-
-    valid_rings = set(_MANIFEST_VALID_RINGS)
-    valid_repos = set(_MANIFEST_VALID_REPOS)
-    valid_surfaces = set(_MANIFEST_VALID_SURFACES)
-    valid_zt = set(REQUIRED_ZERO_TRUST_BOUNDARIES)
-    valid_kinds = set(_MANIFEST_VALID_SYMBOL_KINDS)
-    seen_ids: set[str] = set()
-    covered_rings: set[str] = set()
-
-    for idx, entry in enumerate(boundaries):
-        if not isinstance(entry, dict):
-            findings.append(
-                Finding(
-                    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                    rel_manifest,
-                    f"boundaries[{idx}] deve ser um objeto JSON.",
-                )
-            )
-            continue
-
-        entry_id = entry.get("id")
-        if not isinstance(entry_id, str) or not _MANIFEST_ID_RE.match(entry_id):
-            findings.append(
-                Finding(
-                    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                    rel_manifest,
-                    f"boundaries[{idx}].id inválido (`{entry_id}`).",
-                )
-            )
-            label = f"boundaries[{idx}]"
-        else:
-            label = entry_id
-            if entry_id in seen_ids:
-                findings.append(
-                    Finding(
-                        SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                        rel_manifest,
-                        f"ID duplicado no manifesto: `{entry_id}`.",
-                    )
-                )
-            seen_ids.add(entry_id)
-
-        ring = entry.get("ring")
-        if not isinstance(ring, str) or ring not in valid_rings:
-            findings.append(
-                Finding(
-                    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                    rel_manifest,
-                    f"{label}: `ring` inválido (`{ring}`).",
-                )
-            )
-        else:
-            covered_rings.add(ring)
-
-        if entry.get("repo") not in valid_repos:
-            findings.append(
-                Finding(
-                    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                    rel_manifest,
-                    f"{label}: `repo` inválido (`{entry.get('repo')}`).",
-                )
-            )
-
-        if entry.get("surface") not in valid_surfaces:
-            findings.append(
-                Finding(
-                    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                    rel_manifest,
-                    f"{label}: `surface` inválido (`{entry.get('surface')}`).",
-                )
-            )
-
-        if entry.get("zero_trust_boundary") not in valid_zt:
-            findings.append(
-                Finding(
-                    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                    rel_manifest,
-                    f"{label}: `zero_trust_boundary` inválido (`{entry.get('zero_trust_boundary')}`).",
-                )
-            )
-
-        path_val = entry.get("path")
-        if (
-            not isinstance(path_val, str)
-            or not path_val.strip()
-            or path_val != path_val.strip()
-            or path_val.startswith("/")
-            or ".." in Path(path_val).parts
-            or "::" in path_val
-            or path_val.strip().lower() in _MANIFEST_PLACEHOLDERS
-            or "..." in path_val
-        ):
-            findings.append(
-                Finding(
-                    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                    rel_manifest,
-                    f"{label}: `path` inválido ou placeholder (`{path_val}`).",
-                )
-            )
-
-        symbol_kind = entry.get("symbol_kind")
-        symbol = entry.get("symbol")
-        if symbol_kind not in valid_kinds:
-            findings.append(
-                Finding(
-                    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                    rel_manifest,
-                    f"{label}: `symbol_kind` inválido (`{symbol_kind}`).",
-                )
-            )
-        elif symbol_kind == "manifest_file":
-            if symbol is not None:
-                findings.append(
-                    Finding(
-                        SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                        rel_manifest,
-                        f"{label}: `symbol` deve ser `null` para `manifest_file`.",
-                    )
-                )
-        elif (
-            not isinstance(symbol, str)
-            or not _MANIFEST_SYMBOL_RE.match(symbol)
-            or symbol.strip().lower() in _MANIFEST_PLACEHOLDERS
-        ):
-            findings.append(
-                Finding(
-                    SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                    rel_manifest,
-                    f"{label}: `symbol` inválido ou placeholder (`{symbol}`).",
-                )
-            )
-
-    missing_rings = sorted(valid_rings - covered_rings)
-    if missing_rings:
-        findings.append(
-            Finding(
-                SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
-                rel_manifest,
-                f"Manifesto deve cobrir todos os anéis Ring 0–6 (ausentes: {missing_rings}).",
-            )
-        )
+        for item in manifest_findings
+    ]
 
     matrix_path = root / ZERO_TRUST_MATRIX_REL_PATH
     if matrix_path.is_file():

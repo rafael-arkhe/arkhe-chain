@@ -223,6 +223,18 @@ def load_security_boundaries_manifest(
             ],
         )
 
+    unknown_root_keys = sorted(set(payload) - ALLOWED_MANIFEST_ROOT_KEYS)
+    if unknown_root_keys:
+        findings.append(
+            Finding(
+                code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                path=rel_manifest,
+                message=(
+                    f"Chaves raiz desconhecidas no manifesto de fronteiras: {unknown_root_keys}."
+                ),
+            )
+        )
+
     if payload.get("schema_version") != SCHEMA_VERSION:
         findings.append(
             Finding(
@@ -252,6 +264,17 @@ def load_security_boundaries_manifest(
             )
         )
     else:
+        unknown_enum_keys = sorted(set(enums) - ALLOWED_MANIFEST_ENUM_KEYS)
+        if unknown_enum_keys:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=(
+                        f"Chaves desconhecidas em `enums` do manifesto de fronteiras: {unknown_enum_keys}."
+                    ),
+                )
+            )
         for enum_name, expected_vals in expected_enums.items():
             actual_vals = enums.get(enum_name)
             if actual_vals != list(expected_vals):
@@ -321,6 +344,16 @@ def load_security_boundaries_manifest(
                     )
                 )
             seen_ids.add(entry_id)
+
+        unknown_entry_keys = sorted(set(entry) - ALLOWED_BOUNDARY_ENTRY_KEYS)
+        if unknown_entry_keys:
+            findings.append(
+                Finding(
+                    code=SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+                    path=rel_manifest,
+                    message=f"{label}: chaves desconhecidas na entrada de fronteira: {unknown_entry_keys}.",
+                )
+            )
 
         ring = entry.get("ring")
         if not isinstance(ring, str) or ring not in valid_rings:

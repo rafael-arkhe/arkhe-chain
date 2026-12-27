@@ -1269,11 +1269,18 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
             "integration/arkhe-ethercat-types/src/ipc.rs::decode_json_line",
             "cognition/arkhe-runtime/arkhe_runtime/inner_probing.py::DeterministicInnerProbeEvaluator",
             "ops/multicloud/scripts/strict_io.py::strict_json_loads",
+            "cognition/arkhe-metacognition/src/gate.rs::ConstitutionalEnforcementMode",
+            "cognition/arkhe-runtime/arkhe_runtime/gate.py::ConstitutionalEnforcementMode",
+            "cognition/arkhe-cognition-sdk/src/model_provider.rs::VerifiedModelPinConfig",
+            "cognition/arkhe-runtime/arkhe_runtime/model_artifact_manifest.py::ModelArtifactManifest",
+            "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::UnixSocketKillSwitchProvider",
+            "kernel/arkhe-kernel/src/broker_sqlite.rs::GlobalKillSwitchState",
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "governance/arkhe-governance/src/authority_snapshot.rs::GovernanceAuthoritySnapshot",
             "kernel/arkhe-core/src/workload_identity.rs::SessionIdentityBinding",
             "orchestration/arkhe-runtime/src/emergent_aggregator.rs::resume_chain_state",
+            "ops/merge_gate/readonly_actiongate.py::evaluate_merge_gate",
         ),
     }
     expected_new_external_by_doc: dict[str, tuple[str, ...]] = {
@@ -1282,8 +1289,24 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         ),
         "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
             "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::JsonRpcClient",
+            "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/trust_root.rs::TrustRootManifest",
         ),
     }
+
+    assert stride.ALLOWED_MANIFEST_ROOT_KEYS == frozenset({"schema_version", "enums", "boundaries"})
+    assert stride.ALLOWED_MANIFEST_ENUM_KEYS == frozenset(
+        {"ring", "repo", "surface", "zero_trust_boundary", "symbol_kind"}
+    )
+    assert stride.ALLOWED_BOUNDARY_ENTRY_KEYS == frozenset(
+        {"id", "ring", "repo", "surface", "zero_trust_boundary", "path", "symbol", "symbol_kind"}
+    )
+    declared_ids = {
+        entry["id"] for entry in manifest.get("boundaries", []) if isinstance(entry, dict)
+    }
+    expected_sb_ids = {f"SB-{num:03d}" for num in range(75, 83)}
+    assert expected_sb_ids.issubset(declared_ids), (
+        f"Manifesto omitiu IDs obrigatórios SB-075..SB-082: {sorted(expected_sb_ids - declared_ids)}"
+    )
 
     local_anchors, external_anchors = stride.load_required_surface_anchors(ROOT)
     for rel_doc, anchors in expected_new_local_by_doc.items():
@@ -1357,6 +1380,33 @@ def test_security_boundaries_manifest_matches_code_and_docs() -> None:
         (
             "placeholder_symbol",
             raw_manifest.replace('"symbol": "verify_bundle_json_text"', '"symbol": "TODO"', 1),
+            stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+        ),
+        (
+            "unknown_root_key",
+            raw_manifest.replace(
+                '"schema_version": "1.0",',
+                '"schema_version": "1.0",\n  "extra_root_field": true,',
+                1,
+            ),
+            stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+        ),
+        (
+            "unknown_enum_key",
+            raw_manifest.replace(
+                '"enums": {',
+                '"enums": {\n    "extra_enum": ["x"],',
+                1,
+            ),
+            stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
+        ),
+        (
+            "unknown_boundary_entry_key",
+            raw_manifest.replace(
+                '"id": "SB-075",',
+                '"id": "SB-075",\n      "unexpected_meta": "forbidden",',
+                1,
+            ),
             stride.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID,
         ),
     ]

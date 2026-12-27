@@ -8,6 +8,7 @@ qualquer controle faz o validador falhar (fail-closed).
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -1291,6 +1292,9 @@ resource "azurerm_network_security_group" "unsafe" {
     def test_soc_auditor_rejects_duplicate_yaml_keys_in_rules(self) -> None:
         test_soc_auditor_rejects_duplicate_yaml_keys_in_rules()
 
+    def test_soc_manifest_audit_rejects_unknown_keys_and_duplicate_anchors(self) -> None:
+        test_soc_manifest_audit_rejects_unknown_keys_and_duplicate_anchors()
+
 
 def test_soc_auditor_rejects_duplicate_yaml_keys_in_rules() -> None:
     """Auditor SOC falha em modo fail-closed ao detectar chave YAML duplicada em regras Falco/Prometheus."""
@@ -1345,6 +1349,53 @@ def test_soc_auditor_rejects_duplicate_yaml_keys_in_rules() -> None:
         assert "PROM_SOC_RULES_INVALID_YAML" in codes_prom, (
             f"Esperado PROM_SOC_RULES_INVALID_YAML para chave duplicada em Prometheus SOC, obtido: {findings_prom}"
         )
+
+
+def test_soc_manifest_audit_rejects_unknown_keys_and_duplicate_anchors() -> None:
+    """Falha se audit_security_boundaries_manifest divergir da fonte única F0.1 ou aceitar chaves desconhecidas/âncoras duplicadas."""
+    manifest_src = ROOT / soc.SECURITY_BOUNDARIES_MANIFEST_REL_PATH
+    matrix_src = ROOT / soc.ZERO_TRUST_MATRIX_REL_PATH
+    base_manifest = json.loads(manifest_src.read_text(encoding="utf-8"))
+
+    mutations: list[tuple[str, dict[str, object]]] = []
+
+    mut_root = json.loads(json.dumps(base_manifest))
+    mut_root["unexpected_root_key"] = "forbidden"
+    mutations.append(("unknown_root_key", mut_root))
+
+    mut_enum = json.loads(json.dumps(base_manifest))
+    mut_enum["enums"]["unexpected_enum_key"] = ["bad"]
+    mutations.append(("unknown_enum_key", mut_enum))
+
+    mut_entry = json.loads(json.dumps(base_manifest))
+    mut_entry["boundaries"][0]["unexpected_entry_key"] = True
+    mutations.append(("unknown_boundary_entry_key", mut_entry))
+
+    mut_dup_anchor = json.loads(json.dumps(base_manifest))
+    duplicated = dict(mut_dup_anchor["boundaries"][0])
+    duplicated["id"] = "SB-999"
+    mut_dup_anchor["boundaries"].append(duplicated)
+    mutations.append(("duplicate_anchor", mut_dup_anchor))
+
+    for label, mutated_payload in mutations:
+        with tempfile.TemporaryDirectory(prefix=f"arkhe-soc-manifest-{label}-") as tmp:
+            tmp_root = Path(tmp)
+            manifest_dst = tmp_root / soc.SECURITY_BOUNDARIES_MANIFEST_REL_PATH
+            manifest_dst.parent.mkdir(parents=True, exist_ok=True)
+            manifest_dst.write_text(
+                json.dumps(mutated_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            matrix_dst = tmp_root / soc.ZERO_TRUST_MATRIX_REL_PATH
+            matrix_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(matrix_src, matrix_dst)
+
+            findings = soc.audit_security_boundaries_manifest(tmp_root)
+            codes = {f.code for f in findings}
+            assert soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID in codes, (
+                f"Mutação `{label}` deveria emitir {soc.SECURITY_BOUNDARIES_MANIFEST_SCHEMA_INVALID} "
+                f"em soc.audit_security_boundaries_manifest, obtido: {findings}"
+            )
 
 
 if __name__ == "__main__":
