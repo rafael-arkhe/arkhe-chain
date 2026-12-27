@@ -9,7 +9,6 @@ e retornando um `ActionGateReceipt` com `chat_seed`, `model_id`, `receipt_hash`,
 
 from __future__ import annotations
 
-import json
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -54,6 +53,7 @@ from arkhe_runtime.episodic_memory import (
     keccak256,
     keccak256_hex,
 )
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 from arkhe_runtime.fleet_quarantine import (
     HUMAN_ESCALATION_CLOCK_REGRESSION_CODE,
     HUMAN_ESCALATION_SLA_EXCEEDED_CODE,
@@ -1332,10 +1332,7 @@ class BitLlmGatewayAdapter:
 
 
 def _json_rpc(rpc_url: str, method: str, params: list[Any], timeout_secs: float = 10.0) -> Any:
-    payload = json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-        separators=(",", ":"),
-    ).encode("utf-8")
+    payload = jcs_canonical_bytes({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
     req = urllib.request.Request(
         rpc_url,
         data=payload,
@@ -2193,7 +2190,7 @@ class ActionGateClient:
             "network_latency": float(telemetry.get("network_latency", 0.0)),
             "step_index": int(step_index),
         }
-        return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return jcs_canonical_bytes(payload)
 
     def _enforce_aaca_seam_s5_before_exec(
         self,

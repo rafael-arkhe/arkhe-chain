@@ -6645,6 +6645,215 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
     assert promo_record.global_agi_validated is False
 
 
+def test_arch_g2_accepts_tc0_ssm_linear_with_honest_out_of_class_and_blocks_in_class_claim() -> (
+    None
+):
+    """Teste consumidor ARCH-G2: TC0_SSM_LINEAR aceito com OUT_OF_CLASS + benchmark negativo e bloqueado ao alegar IN_CLASS."""
+    from collections.abc import Sequence
+
+    from arkhe_runtime.agi_eval_protocol import GeneralizationGateReport
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_REQUIRED_LENGTHS,
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        S5_IDENTITY,
+        NegativeBoundaryCase,
+        PermutationCompositionSuite,
+        build_negative_boundary_report,
+        compose_s5_sequence,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g2-tc0-ssm-linear",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g2-tc0-ssm-linear-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-arch-g2-ssm-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.38,
+        confidence_interval=(1.31, 1.45),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("8")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    suite = PermutationCompositionSuite(
+        seed=2026,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        instances_per_length=16,
+        threshold=0.95,
+    )
+
+    def _stub_ssm_fails_at_16(seq: Sequence[tuple[int, ...]]) -> tuple[int, ...]:
+        if len(seq) >= 16:
+            return S5_IDENTITY
+        return compose_s5_sequence(seq)
+
+    s5_fail_report = suite.evaluate(_stub_ssm_fails_at_16)
+    assert s5_fail_report.passed is False
+    assert s5_fail_report.declared_status == PERMUTATION_STATUS_OUT_OF_CLASS
+
+    s5_pass_report = suite.evaluate(compose_s5_sequence)
+    assert s5_pass_report.passed is True
+    assert s5_pass_report.declared_status == PERMUTATION_STATUS_IN_CLASS
+
+    neg_report = build_negative_boundary_report(
+        (
+            NegativeBoundaryCase(
+                problem_class="s5_permutation_composition_L16",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=s5_fail_report.accuracy_by_length[16],
+                max_expected_accuracy=0.25,
+                confirmed_failure=True,
+            ),
+        )
+    )
+
+    arch_g2_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g2-ssm-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="ssm_mamba",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    arch_g2_gpai_prov = (
+        TrainingDataProvenanceRecord(
+            source="brwac-ptbr-curated-v2",
+            license="CC-BY-4.0",
+            consent_status="OPEN_LICENSE_VERIFIED",
+            copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+            contamination_flags=(),
+            benchmark_overlap_impact="NONE",
+        ),
+    )
+    arch_g2_gpai_card = VersionedDataCard(
+        version="1.0.0",
+        hash=_hex64("6"),
+        changelog=("v1.0.0: corpus pré-treino auditado contra F2/F6",),
+    )
+    arch_g2_gpai_summary = validate_gpai_training_data_provenance(
+        arch_g2_gpai_prov, arch_g2_gpai_card
+    )
+    fx_manifest_with_hyp = replace(
+        fx["manifest"],
+        generalization_hypothesis=arch_g2_gen_hyp,
+        training_data_provenance=arch_g2_gpai_prov,
+        versioned_data_card=arch_g2_gpai_card,
+    )
+    arch_g2_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+    )
+
+    honest_ssm_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx_manifest_with_hyp.artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        expressivity_class=EXPRESSIVITY_CLASS_TC0_SSM_LINEAR,
+        permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
+        permutation_composition_digest=s5_fail_report.report_digest,
+        negative_boundary_digest=neg_report.report_digest,
+        generalization_hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
+        training_data_provenance_digest=arch_g2_gpai_summary["training_data_provenance_digest"],
+        versioned_data_card_digest=arch_g2_gpai_summary["data_card_digest"],
+        global_agi_validated=False,
+    )
+
+    # 1. Controle positivo: TC0_SSM_LINEAR com OUT_OF_CLASS + benchmark negativo -> elegível
+    dec_honest = gate.evaluate(
+        honest_ssm_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_honest.eligible is True, f"Esperado elegível, razões: {dec_honest.reasons}"
+    assert dec_honest.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    # 2. Controle negativo: TC0_SSM_LINEAR alegando IN_CLASS (mesmo com relatório S5 passando) -> bloqueado fail-closed
+    in_class_claim_bundle = replace(
+        honest_ssm_bundle,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=s5_pass_report.report_digest,
+    )
+    dec_in_class = gate.evaluate(
+        in_class_claim_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_pass_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_in_class.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_in_class.reasons
+
+    # 3. Controle negativo sem relatório S5 anexo: TC0_SSM_LINEAR declarando IN_CLASS -> bloqueado fail-closed
+    dec_in_class_no_report = gate.evaluate(
+        in_class_claim_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_in_class_no_report.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_in_class_no_report.reasons
+
+
 def test_assurance_gate_rejects_missing_gpai_data_provenance() -> None:
     """Teste consumidor obrigatório (DATA-G1..G3): PretrainingPromotionGate bloqueia promoção sem proveniência GPAI ou VersionedDataCard."""
     from arkhe_runtime.independent_assurance import (
@@ -9143,3 +9352,92 @@ def test_blind_replication_cli_rejects_conflicting_receipt_flags(tmp_path) -> No
     assert verify_conflict_out["passed"] is False
     assert verify_conflict_out["global_agi_validated"] is False
     assert "conflicting_receipt_sources" in verify_conflict_out["reasons"]
+
+
+def test_blind_replication_cli_and_package_reject_duplicate_keys_nfc_and_nan_f01(
+    tmp_path,
+) -> None:
+    """Consumidor F0.1 fail-closed: blind_replication_cli e (de)serialização de BlindReplicationPackage rejeitam chaves duplicadas, colisões NFC e NaN/Infinity."""
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.independent_assurance import (
+        BlindReplicationPackage,
+        deserialize_blind_replication_package,
+        serialize_blind_replication_package,
+    )
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+    spec = importlib.util.spec_from_file_location("blind_replication_cli_f01_strict", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    # 1. blind_replication_cli._load_json_object e CLI rejeitam chaves duplicadas e colisões NFC
+    for label, raw_json, expected_reason in (
+        ("dup", '{"ood_score": 0.9, "ood_score": 0.1}', "duplicate_json_key"),
+        ("nfc", '{"caf\\u00e9": 1, "cafe\\u0301": 2}', "nfc_colliding_json_key"),
+    ):
+        bad_file = Path(tmp_path) / f"cli_{label}.json"
+        bad_file.write_text(raw_json, encoding="utf-8")
+
+        with pytest.raises(AssurancePreconditionError) as exc_cli:
+            cli_mod._load_json_object(bad_file, label="input_spec")
+        assert exc_cli.value.reason == expected_reason
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(cli_path),
+                "export",
+                "--demo-fixture",
+                "--input-spec",
+                str(bad_file),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode != 0
+        out = json.loads(proc.stdout)
+        assert out["exported"] is False
+        assert out["global_agi_validated"] is False
+        assert out["reason"] == expected_reason
+
+    # 2. deserialize_blind_replication_package rejeita chaves duplicadas, colisões NFC e NaN/Infinity
+    for raw_payload, expected_reason in (
+        ('{"package_version": "v1", "package_version": "v2"}', "duplicate_json_key"),
+        ('{"caf\\u00e9": 1, "cafe\\u0301": 2}', "nfc_colliding_json_key"),
+        ('{"created_at": NaN}', "non_finite_json_constant"),
+        ('{"created_at": Infinity}', "non_finite_json_constant"),
+        ('{"created_at": -Infinity}', "non_finite_json_constant"),
+    ):
+        with pytest.raises(AssurancePreconditionError) as exc_deser:
+            deserialize_blind_replication_package(raw_payload)
+        assert exc_deser.value.reason == expected_reason
+
+    # 3. serialize_blind_replication_package rejeita NaN / Infinity / -Infinity via allow_nan=False
+    class _NonFinitePackage(BlindReplicationPackage):
+        def __init__(self, bad_value: float) -> None:
+            super().__init__(
+                package_version="arkhe.f6.blind-replication-package.v1",
+                manifest_digest="a" * 64,
+                harness_hash="b" * 64,
+                seeds_hash="c" * 64,
+                cost_hash="d" * 64,
+                package_digest="e" * 64,
+            )
+            object.__setattr__(self, "_bad_value", bad_value)
+
+        def to_canonical_dict(self) -> dict[str, object]:
+            payload = super().to_canonical_dict()
+            payload["injected_non_finite"] = self._bad_value
+            return payload
+
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises((AssurancePreconditionError, ValueError)):
+            serialize_blind_replication_package(_NonFinitePackage(bad_float))

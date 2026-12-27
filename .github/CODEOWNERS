@@ -1,0 +1,8 @@
+# Proteção de raiz para avaliação congelada (F0), Camada 0 e workflows CI/CD
+# Contrato canônico: docs/specs/AACA-CCL-STITCH-INTEGRATION-CONTRACT.md
+
+/eval/tasks/ @rafael-arkhe
+/eval/verifiers/FROZEN @rafael-arkhe
+/governance/camada0/ @rafael-arkhe
+/.github/workflows/ @rafael-arkhe
+/.github/CODEOWNERS @rafael-arkhe
