@@ -96,3 +96,21 @@ test("standard C2PA COSE_Sign1 + X.509 vector verifies via WASM and rejects tamp
   assert.equal(negRes.c2pa_standard_validation, "FAILED");
   assert.equal(negRes.authority, false);
 });
+
+test("test_verify_c2pa_rejects_sidecar_binary_path_fail_closed", async () => {
+  await assert.rejects(
+    verifyC2paSignature({
+      sidecarBinaryPath: "/bin/echo",
+      assetBase64: "AAAA",
+      assetMimeType: "image/png",
+      trustAnchorsPem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----",
+    }),
+  );
+  await assert.rejects(
+    verifyC2paSignature({
+      envelopeJson: JSON.stringify(envelope(claim())),
+      trustRootsJson: JSON.stringify(roots()),
+      sidecarBinaryPath: "/bin/echo",
+    }),
+  );
+});
