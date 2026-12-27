@@ -858,6 +858,52 @@ def _compute_camada0_blake3_or_sha256(domain: bytes, payload_bytes: bytes) -> st
     return f"sha256:{hashlib.sha256(domain + payload_bytes).hexdigest()}"
 
 
+def _validate_iso3166_alpha2_jurisdictions(
+    value: Any,
+    *,
+    field_name: str = "jurisdictions",
+    error_cls: type[ExperimentContractError] = CapabilityViolationError,
+    reason: str = "invalid_jurisdictions",
+    invariant: str = "F0-I07",
+) -> tuple[str, ...]:
+    """Valida em modo fail-closed lista não vazia e sem duplicatas de códigos ISO-3166-1 alpha-2."""
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise error_cls(
+            f"Campo '{field_name}' deve ser sequência não vazia de códigos ISO-3166-1 alpha-2: {value!r}",
+            reason=reason,
+            invariant=invariant,
+        )
+    if len(value) == 0:
+        raise error_cls(
+            f"Campo '{field_name}' não pode ser vazio (exige ao menos uma jurisdição ISO-3166-1 alpha-2).",
+            reason=reason,
+            invariant=invariant,
+        )
+    seen: set[str] = set()
+    validated: list[str] = []
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or len(item) != 2
+            or not (item.isascii() and item.isalpha() and item.isupper())
+        ):
+            raise error_cls(
+                f"Código de jurisdição inválido em '{field_name}': esperado ISO-3166-1 alpha-2 "
+                f"em caixa alta (ex.: 'BR', 'US'), obtido {item!r}.",
+                reason=reason,
+                invariant=invariant,
+            )
+        if item in seen:
+            raise error_cls(
+                f"Código de jurisdição duplicado em '{field_name}': {item!r}.",
+                reason=reason,
+                invariant=invariant,
+            )
+        seen.add(item)
+        validated.append(item)
+    return tuple(sorted(validated))
+
+
 def compute_authority_policy_digest(
     *,
     constitution_digest: str,
@@ -865,15 +911,24 @@ def compute_authority_policy_digest(
     allowed_effects: Sequence[str],
     reserved_decisions: Sequence[str],
     ceilings: GovernanceCeilings,
+    jurisdictions: Sequence[str],
     kill_switch_epoch: int,
     kill_switch_engaged: bool,
     session_identity: SessionIdentityBinding | None = None,
 ) -> str:
     """Calcula deterministicamente o `policy_digest` canônico de `GovernanceAuthoritySnapshot`."""
+    validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        jurisdictions,
+        field_name="jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_jurisdictions",
+        invariant="F0-I07",
+    )
     payload: dict[str, Any] = {
         "allowed_effects": sorted(allowed_effects),
         "ceilings": ceilings.to_canonical_dict(),
         "constitution_digest": constitution_digest,
+        "jurisdictions": list(validated_jurisdictions),
         "kill_switch_engaged": bool(kill_switch_engaged),
         "kill_switch_epoch": int(kill_switch_epoch),
         "mandate_digest": mandate_digest,
@@ -1008,6 +1063,7 @@ class GovernanceAuthoritySnapshot:
     allowed_effects: tuple[str, ...]
     reserved_decisions: tuple[str, ...]
     ceilings: GovernanceCeilings
+    jurisdictions: tuple[str, ...]
     kill_switch_epoch: int
     kill_switch_engaged: bool
     issuer: str
@@ -1026,6 +1082,7 @@ class GovernanceAuthoritySnapshot:
             "expires_at": self.expires_at,
             "issued_at": self.issued_at,
             "issuer": self.issuer,
+            "jurisdictions": list(self.jurisdictions),
             "key_id": self.key_id,
             "kill_switch_engaged": self.kill_switch_engaged,
             "kill_switch_epoch": self.kill_switch_epoch,
@@ -1052,6 +1109,7 @@ def sign_governance_authority_snapshot(
     allowed_effects: Sequence[str],
     reserved_decisions: Sequence[str],
     ceilings: GovernanceCeilings,
+    jurisdictions: Sequence[str],
     kill_switch_epoch: int,
     kill_switch_engaged: bool,
     issuer: str,
@@ -1072,12 +1130,20 @@ def sign_governance_authority_snapshot(
         _require_non_empty_str(r, "reserved_decisions", error_cls=CapabilityViolationError)
         for r in reserved_decisions
     )
+    validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+        jurisdictions,
+        field_name="jurisdictions",
+        error_cls=CapabilityViolationError,
+        reason="invalid_jurisdictions",
+        invariant="F0-I07",
+    )
     policy_digest = compute_authority_policy_digest(
         constitution_digest=const_dig,
         mandate_digest=mand_dig,
         allowed_effects=effects,
         reserved_decisions=reserved,
         ceilings=ceilings,
+        jurisdictions=validated_jurisdictions,
         kill_switch_epoch=kill_switch_epoch,
         kill_switch_engaged=kill_switch_engaged,
         session_identity=session_identity,
@@ -1096,6 +1162,7 @@ def sign_governance_authority_snapshot(
         allowed_effects=effects,
         reserved_decisions=reserved,
         ceilings=ceilings,
+        jurisdictions=validated_jurisdictions,
         kill_switch_epoch=_require_strict_int(
             kill_switch_epoch, "kill_switch_epoch", minimum=0, error_cls=CapabilityViolationError
         ),
@@ -1124,6 +1191,7 @@ def sign_governance_authority_snapshot(
         allowed_effects=unsigned.allowed_effects,
         reserved_decisions=unsigned.reserved_decisions,
         ceilings=unsigned.ceilings,
+        jurisdictions=unsigned.jurisdictions,
         kill_switch_epoch=unsigned.kill_switch_epoch,
         kill_switch_engaged=unsigned.kill_switch_engaged,
         issuer=unsigned.issuer,
@@ -1470,6 +1538,7 @@ class RootPolicy:
     reserved_decisions: tuple[str, ...] = ()
     kill_switch_epoch: int = 0
     ceilings: GovernanceCeilings | None = None
+    jurisdictions: tuple[str, ...] = ()
     _verified_camada0: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1561,6 +1630,14 @@ class RootPolicy:
                 reason="invalid_require_inner_probing",
                 invariant="INV-ARKHE-02",
             )
+        validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            self.jurisdictions,
+            field_name="jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_root_policy_jurisdictions",
+            invariant="F0-I07",
+        )
+        object.__setattr__(self, "jurisdictions", validated_jurisdictions)
 
     @classmethod
     def from_camada0_snapshot(
@@ -1574,6 +1651,7 @@ class RootPolicy:
         max_token_ttl_s: int | None = None,
         expected_constitution_digest: str | None = None,
         expected_mandate_digest: str | None = None,
+        expected_jurisdictions: Sequence[str] | None = None,
         require_inner_probing: bool = False,
         now: int | None = None,
     ) -> RootPolicy:
@@ -1617,6 +1695,28 @@ class RootPolicy:
                 reason="camada0_mandate_digest_mismatch",
                 invariant="F0-I07",
             )
+        validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            snapshot.jurisdictions,
+            field_name="jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_camada0_jurisdictions",
+            invariant="F0-I07",
+        )
+        if expected_jurisdictions is not None:
+            expected_jur = _validate_iso3166_alpha2_jurisdictions(
+                expected_jurisdictions,
+                field_name="expected_jurisdictions",
+                error_cls=CapabilityViolationError,
+                reason="invalid_expected_jurisdictions",
+                invariant="F0-I07",
+            )
+            if validated_jurisdictions != expected_jur:
+                raise CapabilityViolationError(
+                    f"jurisdictions divergente da Camada 0: esperado {expected_jur!r}, "
+                    f"obtido {validated_jurisdictions!r}.",
+                    reason="camada0_jurisdictions_mismatch",
+                    invariant="F0-I07",
+                )
         if snapshot.issued_at >= snapshot.expires_at:
             raise CapabilityViolationError(
                 "Janela temporal inválida no GovernanceAuthoritySnapshot.",
@@ -1637,6 +1737,7 @@ class RootPolicy:
             allowed_effects=snapshot.allowed_effects,
             reserved_decisions=snapshot.reserved_decisions,
             ceilings=snapshot.ceilings,
+            jurisdictions=snapshot.jurisdictions,
             kill_switch_epoch=snapshot.kill_switch_epoch,
             kill_switch_engaged=snapshot.kill_switch_engaged,
             session_identity=snapshot.session_identity,
@@ -1684,6 +1785,7 @@ class RootPolicy:
             reserved_decisions=tuple(snapshot.reserved_decisions),
             kill_switch_epoch=snapshot.kill_switch_epoch,
             ceilings=snapshot.ceilings,
+            jurisdictions=validated_jurisdictions,
             _verified_camada0=True,
         )
 
@@ -1703,17 +1805,26 @@ class RootPolicy:
         require_inner_probing: bool = False,
         reserved_decisions: Sequence[str] = (),
         kill_switch_epoch: int = 0,
+        jurisdictions: Sequence[str] = ("BR",),
     ) -> RootPolicy:
         """Helper explícito apenas para fixtures de teste legadas; proibido em caminhos de produção."""
         const_dig = f"blake3:{'a' * 64}"
         mand_dig = f"blake3:{'b' * 64}"
         ceilings = GovernanceCeilings(currency="BRL", per_action_minor=50_000, daily_minor=200_000)
+        validated_jurisdictions = _validate_iso3166_alpha2_jurisdictions(
+            jurisdictions,
+            field_name="jurisdictions",
+            error_cls=CapabilityViolationError,
+            reason="invalid_root_policy_jurisdictions",
+            invariant="F0-I07",
+        )
         pol_dig = compute_authority_policy_digest(
             constitution_digest=const_dig,
             mandate_digest=mand_dig,
             allowed_effects=allowed_actions,
             reserved_decisions=reserved_decisions,
             ceilings=ceilings,
+            jurisdictions=validated_jurisdictions,
             kill_switch_epoch=kill_switch_epoch,
             kill_switch_engaged=False,
         )
@@ -1734,6 +1845,7 @@ class RootPolicy:
             reserved_decisions=tuple(reserved_decisions),
             kill_switch_epoch=kill_switch_epoch,
             ceilings=ceilings,
+            jurisdictions=validated_jurisdictions,
             _verified_camada0=True,
         )
 
@@ -2184,13 +2296,28 @@ def _validate_camada0_optional_fields(
 
     jurisdictions = statements.get("jurisdictions")
     if jurisdictions is not None:
-        if not isinstance(jurisdictions, list) or not all(
-            isinstance(item, str) for item in jurisdictions
-        ):
+        if not isinstance(jurisdictions, list) or len(jurisdictions) == 0:
             raise ValueError(
                 "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
-                f"esperado list[str], obtido {jurisdictions!r}"
+                f"esperado list[str] não vazia de códigos ISO-3166-1 alpha-2, obtido {jurisdictions!r}"
             )
+        seen_jurisdictions: set[str] = set()
+        for item in jurisdictions:
+            if (
+                not isinstance(item, str)
+                or len(item) != 2
+                or not (item.isascii() and item.isalpha() and item.isupper())
+            ):
+                raise ValueError(
+                    "CONSTITUTION-v1.json declara statements.jurisdictions inválido (F0.1): "
+                    f"esperado código ISO-3166-1 alpha-2 em caixa alta (ex.: 'BR'), obtido {item!r}"
+                )
+            if item in seen_jurisdictions:
+                raise ValueError(
+                    "CONSTITUTION-v1.json declara statements.jurisdictions duplicado (F0.1): "
+                    f"{item!r}"
+                )
+            seen_jurisdictions.add(item)
 
     max_mandate_seconds = statements.get("max_mandate_seconds")
     if max_mandate_seconds is not None:
@@ -2253,6 +2380,7 @@ class Camada0ConstitutionAnchor:
     effects: tuple[str, ...]
     reserved: tuple[str, ...]
     sha256: str
+    jurisdictions: tuple[str, ...] = ()
 
     @classmethod
     def from_json(cls, raw_json: str) -> Camada0ConstitutionAnchor:
@@ -2310,6 +2438,10 @@ class Camada0ConstitutionAnchor:
         version = parsed.get("version")
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
             raise ValueError(f"versão constitucional inválida em CONSTITUTION-v1.json: {version!r}")
+        raw_jurisdictions = statements.get("jurisdictions")
+        normalized_jurisdictions = (
+            tuple(sorted(raw_jurisdictions)) if raw_jurisdictions is not None else ()
+        )
         digest = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
         return cls(
             policy_id=policy_id,
@@ -2318,6 +2450,7 @@ class Camada0ConstitutionAnchor:
             effects=tuple(raw_effects),
             reserved=tuple(raw_reserved),
             sha256=digest,
+            jurisdictions=normalized_jurisdictions,
         )
 
     @classmethod
