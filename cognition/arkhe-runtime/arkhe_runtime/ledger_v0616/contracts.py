@@ -97,9 +97,10 @@ QUARANTINE_BLOCKED_SOURCE_STATUSES = frozenset(
     }
 )
 
-# Códigos de falha fail-closed (P0-01 / P0-04)
+# Códigos de falha fail-closed (P0-01 / P0-04 / NCA-001)
 SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR = "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR"
 APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH = "APPROVED_RESUME_CURRENT_COMMITMENT_MISMATCH"
+WITNESS_REQUIRED_FOR_NCA001_CONTROLLED = "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED"
 
 
 @dataclass(frozen=True)
@@ -739,7 +740,15 @@ class LedgerV0616Protocol(Protocol):
 
 @runtime_checkable
 class NCA001AdapterProtocol(Protocol):
-    """Contrato mínimo do adaptador NCA-001 sobre LedgerV0616 real (sem mocks)."""
+    """Contrato mínimo do adaptador NCA-001 sobre LedgerV0616 real (sem mocks).
+
+    Invariante fail-closed (``WITNESS_REQUIRED_FOR_NCA001_CONTROLLED``):
+      - ``run_controlled_cycle()`` e aprovações de gates controlados/promoção em
+        ``emit_signed_gate_report()`` devem falhar fechado com
+        ``IntegrityError(WITNESS_REQUIRED_FOR_NCA001_CONTROLLED)`` sempre que
+        ``monotonic_witness is None`` ou o perfil de implantação não corresponder a
+        ``NCA_001_CONTROLLED_PROFILE``.
+    """
 
     def run_controlled_cycle(self, cycle_id: str) -> dict[str, Any]: ...
 
@@ -975,6 +984,7 @@ __all__ = [
     "TX_INTENT_KEYS",
     "TX_INTENT_SCHEMA",
     "VALID_ROLES",
+    "WITNESS_REQUIRED_FOR_NCA001_CONTROLLED",
     "classify_quarantined_superseded_variant_v0617",
     "validate_approval_op_v0617",
     "validate_recovery_op_v0617",
