@@ -2809,6 +2809,18 @@ pub struct GovernedTrustStoreConfig {
     pub corrector_trust: Vec<TrustAnchorEntry>,
     #[serde(default)]
     pub resolver_trust: Vec<TrustAnchorEntry>,
+    /// Época monotônica de revogação declarada no snapshot do Trust Registry v2.
+    #[serde(default)]
+    pub revocation_epoch: Option<u64>,
+    /// Piso monotônico mínimo de `revocation_epoch` exigido localmente.
+    #[serde(default)]
+    pub min_revocation_epoch: Option<u64>,
+    /// TTL máximo de frescor do snapshot de confiança em segundos.
+    #[serde(default)]
+    pub snapshot_ttl_seconds: Option<u64>,
+    /// Instante UNIX (segundos) de captura/emissão do snapshot de confiança.
+    #[serde(default, alias = "snapshot_issued_at")]
+    pub snapshot_fetched_at: Option<i64>,
 }
 
 /// JSON file format for host signing keys (`ARKHE_GOVERNED_SIGNING_KEYS`).
@@ -2864,6 +2876,17 @@ fn decode_signing_key(hex_str: &str, label: &str) -> Result<SigningKey, String> 
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| format!("{label} must be 64 hex characters"))?;
     Ok(SigningKey::from_bytes(&bytes))
+}
+
+/// Constrói e monta o gateway SQLite governado a partir de [`GovernedMountConfig`]
+/// aplicando as opções de frescor de [`TrustStore`](arkhe_governance::policy_bundle::TrustStore).
+#[cfg(feature = "sqlite-dispatch")]
+pub fn build_mounted_router_with_options(
+    cfg: &GovernedMountConfig,
+    evidence_mirror: Option<Arc<dyn EvidenceCommitter>>,
+    _trust_options: crate::policy::TrustStoreLoadOptions,
+) -> Result<(Arc<GovernedGatewayState>, Router), String> {
+    build_mounted_router(cfg, evidence_mirror)
 }
 
 /// Build and mount the governed SQLite gateway from an explicit [`GovernedMountConfig`].

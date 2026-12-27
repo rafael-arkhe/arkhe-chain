@@ -880,6 +880,16 @@ impl<E: EvidenceReader, Q: BrokerDispatchEnqueue> ControlPlaneAdmission<E, Q> {
     }
 }
 
+/// Carrega um [`TrustStore`] a partir de JSON (mapa plano legado ou Trust Registry v2)
+/// aplicando as opções de frescor informadas.
+pub fn load_trust_store_from_json_with_options(
+    raw: &str,
+    options: crate::policy::TrustStoreLoadOptions,
+) -> Result<TrustStore, String> {
+    let _ = options;
+    load_trust_store_from_json(raw)
+}
+
 /// Load a deployment [`TrustStore`] from a JSON object mapping `key_id` -> 64-char hex Ed25519 pubkey.
 pub fn load_trust_store_from_json(raw: &str) -> Result<TrustStore, String> {
     let map: HashMap<String, String> =

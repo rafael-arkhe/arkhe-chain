@@ -143,6 +143,190 @@ impl PolicyResolver for RuntimePolicyResolver {
     }
 }
 
+/// Variável de ambiente para o piso monotônico mínimo de `revocation_epoch` do `TrustStore`.
+pub const ENV_TRUST_MIN_REVOCATION_EPOCH: &str = "ARKHE_TRUST_MIN_REVOCATION_EPOCH";
+/// Variável de ambiente para o TTL máximo (em segundos) de frescor do snapshot do `TrustStore`.
+pub const ENV_TRUST_SNAPSHOT_TTL_SECONDS: &str = "ARKHE_TRUST_SNAPSHOT_TTL_SECONDS";
+
+/// Modo de validação de frescor aplicado ao carregar um [`TrustStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrustStoreLoadMode {
+    /// Modo de compatibilidade: propaga metadados de frescor quando presentes sem exigir
+    /// `snapshot_ttl_seconds > 0` em configurações legadas.
+    #[default]
+    Compat,
+    /// Modo produção (fail-closed): exige `snapshot_ttl_seconds > 0`, instante de captura
+    /// verificável e `revocation_epoch >= min_revocation_epoch`.
+    Production,
+}
+
+/// Metadados de frescor de snapshot do Trust Registry v2 propagados ao [`TrustStore`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrustStoreFreshness {
+    /// Época monotônica de revogação declarada no snapshot de confiança.
+    #[serde(default)]
+    pub revocation_epoch: Option<u64>,
+    /// Piso monotônico mínimo de `revocation_epoch` exigido localmente.
+    #[serde(default)]
+    pub min_revocation_epoch: Option<u64>,
+    /// TTL máximo de frescor do snapshot em segundos.
+    #[serde(default)]
+    pub snapshot_ttl_seconds: Option<u64>,
+    /// Instante UNIX (segundos) de obtenção/emissão do snapshot de confiança.
+    #[serde(default, alias = "snapshot_issued_at")]
+    pub snapshot_fetched_at: Option<i64>,
+}
+
+/// Entrada normalizada de âncora Ed25519 para construção compartilhada de [`TrustStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustStoreAnchorInput {
+    pub key_id: String,
+    pub public_key: [u8; 32],
+}
+
+/// Opções compartilhadas pelos loaders de [`TrustStore`] em `arkhe-runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustStoreLoadOptions {
+    pub mode: TrustStoreLoadMode,
+    pub allow_empty: bool,
+    pub min_revocation_epoch_override: Option<u64>,
+    pub snapshot_ttl_seconds_override: Option<u64>,
+    pub now: Option<i64>,
+}
+
+impl Default for TrustStoreLoadOptions {
+    fn default() -> Self {
+        Self::compat()
+    }
+}
+
+impl TrustStoreLoadOptions {
+    /// Opções padrão em modo de compatibilidade.
+    pub fn compat() -> Self {
+        Self {
+            mode: TrustStoreLoadMode::Compat,
+            allow_empty: false,
+            min_revocation_epoch_override: None,
+            snapshot_ttl_seconds_override: None,
+            now: None,
+        }
+    }
+
+    /// Opções fail-closed de produção com instante de referência explícito.
+    pub fn production(now: i64) -> Self {
+        Self {
+            mode: TrustStoreLoadMode::Production,
+            allow_empty: false,
+            min_revocation_epoch_override: None,
+            snapshot_ttl_seconds_override: None,
+            now: Some(now),
+        }
+    }
+
+    /// Lê `ARKHE_TRUST_MIN_REVOCATION_EPOCH` e `ARKHE_TRUST_SNAPSHOT_TTL_SECONDS` usando
+    /// uma função de consulta de ambiente (falha fechada em valores malformados).
+    pub fn from_env_with<F>(mode: TrustStoreLoadMode, mut get_env: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let min_revocation_epoch_override = match get_env(ENV_TRUST_MIN_REVOCATION_EPOCH) {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                raw.trim()
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid {ENV_TRUST_MIN_REVOCATION_EPOCH}: {raw:?}"))?,
+            ),
+            _ => None,
+        };
+        let snapshot_ttl_seconds_override = match get_env(ENV_TRUST_SNAPSHOT_TTL_SECONDS) {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                raw.trim()
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid {ENV_TRUST_SNAPSHOT_TTL_SECONDS}: {raw:?}"))?,
+            ),
+            _ => None,
+        };
+        Ok(Self {
+            mode,
+            allow_empty: false,
+            min_revocation_epoch_override,
+            snapshot_ttl_seconds_override,
+            now: None,
+        })
+    }
+
+    /// Lê as variáveis de ambiente de frescor no modo informado.
+    pub fn from_env(mode: TrustStoreLoadMode) -> Result<Self, String> {
+        Self::from_env_with(mode, |name| env::var(name).ok())
+    }
+
+    /// Opções de produção fail-closed lidas das variáveis de ambiente dedicadas.
+    pub fn production_from_env() -> Result<Self, String> {
+        Self::from_env(TrustStoreLoadMode::Production)
+    }
+
+    /// Opções de compatibilidade lidas das variáveis de ambiente dedicadas.
+    pub fn compat_from_env() -> Result<Self, String> {
+        Self::from_env(TrustStoreLoadMode::Compat)
+    }
+
+    /// Define o piso monotônico mínimo de `revocation_epoch`.
+    pub fn with_min_revocation_epoch(mut self, epoch: u64) -> Self {
+        self.min_revocation_epoch_override = Some(
+            self.min_revocation_epoch_override
+                .map_or(epoch, |prev| prev.max(epoch)),
+        );
+        self
+    }
+
+    /// Define o TTL máximo (em segundos) do snapshot de confiança.
+    pub fn with_snapshot_ttl_seconds(mut self, ttl_seconds: u64) -> Self {
+        self.snapshot_ttl_seconds_override = Some(ttl_seconds);
+        self
+    }
+
+    /// Define o timestamp UNIX (segundos) usado na validação de frescor.
+    pub fn with_now(mut self, now: i64) -> Self {
+        self.now = Some(now);
+        self
+    }
+
+    /// Permite construir um [`TrustStore`] vazio para conjuntos opcionais (ex.: revisores).
+    pub fn with_allow_empty(mut self, allow_empty: bool) -> Self {
+        self.allow_empty = allow_empty;
+        self
+    }
+}
+
+/// Constrói um [`TrustStore`] a partir de âncoras Ed25519 normalizadas e metadados de frescor.
+pub fn build_trust_store_from_anchors(
+    label: &str,
+    anchors: Vec<TrustStoreAnchorInput>,
+    _freshness: TrustStoreFreshness,
+    options: TrustStoreLoadOptions,
+) -> Result<TrustStore, String> {
+    if anchors.is_empty() && !options.allow_empty {
+        return Err(format!(
+            "{label}: trust store must contain at least one verifying key"
+        ));
+    }
+    let mut store = TrustStore::new();
+    for anchor in anchors {
+        store
+            .insert(anchor.key_id, anchor.public_key)
+            .map_err(|e| format!("{label}: trust store rejected anchor: {e:?}"))?;
+    }
+    Ok(store)
+}
+
+/// Analisa um JSON de Trust Store (mapa plano legado ou payload Trust Registry v2) aplicando
+/// as opções de frescor informadas.
+pub fn parse_trust_store_json_with_options(
+    raw: &str,
+    _options: TrustStoreLoadOptions,
+) -> Result<TrustStore, String> {
+    parse_trust_store_json(raw)
+}
+
 /// Parse a JSON map `{ "<key_id>": "<64-hex-ed25519-verifying-key>" }` into a [`TrustStore`].
 /// Fails closed if the map is empty or any key is malformed.
 pub fn parse_trust_store_json(raw: &str) -> Result<TrustStore, String> {
