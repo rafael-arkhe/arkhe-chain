@@ -6,7 +6,6 @@ in the hierarchical planner.
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -14,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from arkhe_runtime.experiment_contract import strict_json_loads
 
 DEFAULT_SATURATION_WEIGHTS: dict[str, float] = {
     "cpu_weight": 0.05,
@@ -25,6 +26,12 @@ DEFAULT_UTILITY_TABLE: dict[str, dict[str, float]] = {
     "saturated": {"AGRESSIVA": 80.0, "MODERADA": 40.0, "SUAVE": -100.0},
     "stable": {"AGRESSIVA": -20.0, "MODERADA": 50.0, "SUAVE": 100.0},
 }
+
+ALLOWED_SATURATION_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"cpu_weight", "latency_weight", "bias", "temperature", "utilities"}
+)
+ALLOWED_UTILITY_BUCKETS: frozenset[str] = frozenset({"saturated", "stable"})
+ALLOWED_PURGE_POLICIES: frozenset[str] = frozenset({"SUAVE", "MODERADA", "AGRESSIVA"})
 
 
 @dataclass(frozen=True)
@@ -88,6 +95,57 @@ class CausalDecisionEngine:
         return cls(config_path=path)
 
     @staticmethod
+    def _validate_config_mapping(raw: Mapping[str, Any]) -> dict[str, Any]:
+        unknown_keys = sorted(set(raw.keys()) - ALLOWED_SATURATION_CONFIG_KEYS)
+        if unknown_keys:
+            raise ValueError(
+                f"chaves desconhecidas na configuração de saturação (F0.1): {unknown_keys}"
+            )
+        validated: dict[str, Any] = {}
+        for scalar_key in ("cpu_weight", "latency_weight", "bias", "temperature"):
+            if scalar_key in raw:
+                val = raw[scalar_key]
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError(
+                        f"campo '{scalar_key}' deve ser numérico finito, obtido {type(val).__name__}"
+                    )
+                fval = float(val)
+                if not np.isfinite(fval):
+                    raise ValueError(f"{scalar_key} must be finite")
+                validated[scalar_key] = fval
+        if "utilities" in raw:
+            raw_utilities = raw["utilities"]
+            if not isinstance(raw_utilities, Mapping):
+                raise ValueError("campo 'utilities' deve ser um objeto JSON")
+            unknown_buckets = sorted(set(raw_utilities.keys()) - ALLOWED_UTILITY_BUCKETS)
+            if unknown_buckets:
+                raise ValueError(
+                    f"subchaves desconhecidas em 'utilities' (F0.1): {unknown_buckets}"
+                )
+            validated_utilities: dict[str, dict[str, float]] = {}
+            for bucket, entries in raw_utilities.items():
+                if not isinstance(entries, Mapping):
+                    raise ValueError(f"bucket 'utilities.{bucket}' deve ser um objeto JSON")
+                unknown_policies = sorted(set(entries.keys()) - ALLOWED_PURGE_POLICIES)
+                if unknown_policies:
+                    raise ValueError(
+                        f"políticas desconhecidas em 'utilities.{bucket}' (F0.1): {unknown_policies}"
+                    )
+                validated_bucket: dict[str, float] = {}
+                for policy, util_val in entries.items():
+                    if isinstance(util_val, bool) or not isinstance(util_val, (int, float)):
+                        raise ValueError(
+                            f"utilidade 'utilities.{bucket}.{policy}' deve ser numérica finita"
+                        )
+                    futil = float(util_val)
+                    if not np.isfinite(futil):
+                        raise ValueError(f"utilidade 'utilities.{bucket}.{policy}' deve ser finita")
+                    validated_bucket[policy] = futil
+                validated_utilities[bucket] = validated_bucket
+            validated["utilities"] = validated_utilities
+        return validated
+
+    @staticmethod
     def _load_config(
         *,
         config: Mapping[str, Any] | None,
@@ -97,11 +155,12 @@ class CausalDecisionEngine:
         env_path = os.environ.get("ARKHE_SATURATION_CONFIG")
         effective_path = config_path if config_path is not None else env_path
         if effective_path:
-            raw = json.loads(Path(effective_path).read_text(encoding="utf-8"))
-            if isinstance(raw, Mapping):
-                merged.update(raw)
+            raw = strict_json_loads(Path(effective_path).read_text(encoding="utf-8"))
+            if not isinstance(raw, Mapping):
+                raise ValueError("configuração de saturação deve ser um objeto JSON (F0.1)")
+            merged.update(CausalDecisionEngine._validate_config_mapping(raw))
         if config is not None:
-            merged.update(dict(config))
+            merged.update(CausalDecisionEngine._validate_config_mapping(config))
         return merged
 
     @property
