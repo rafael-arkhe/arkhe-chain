@@ -19,11 +19,10 @@ use crate::safety_mcu::safety_limits_from_actuator_map;
 use arkhe_ethercat_types::sim_to_real::{
     ContainmentGateHook, ContainmentVetoVerdict, DomainPerturbationProfile,
     DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
-    PhysicsBackend33Dof, PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock,
-    SimClockMode, SimContractError, SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput,
-    SimStepOutput, SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock,
-    DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_PELVIS_HEIGHT_M,
-    NOMINAL_SIM_DT_S, SIM_CONTROL_BUDGET_US,
+    PhysicsEngineKind, SceneDescriptor, SimBackendError, SimClock, SimClockMode, SimContractError,
+    SimFaultReason, SimJointState, SimPhysicsBackend, SimStepInput, SimStepOutput,
+    SimStepTelemetry, SimToRealVerdict, SystemMonotonicClock, DEFAULT_MJCF_MODEL_PATH,
+    DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_PELVIS_HEIGHT_M, NOMINAL_SIM_DT_S, SIM_CONTROL_BUDGET_US,
 };
 use arkhe_safety_core::{
     ClampedJointCommand, HardwareEStopState, JointActuationCommand, SafetyCommand,
@@ -91,10 +90,11 @@ struct JointDynamicsParams {
 /// garantindo reprodutibilidade bit-a-bit em CI CPU para uma mesma `seed`.
 #[derive(Debug, Clone)]
 pub struct MujocoCpuBaselineBackend {
+    actuator_map: ActuatorMap,
     scene: SceneDescriptor,
     params: [JointDynamicsParams; DOF_COUNT],
     inertia_multipliers: [f64; DOF_COUNT],
-    state: [SimJointState; DOF_COUNT],
+    state: JointPhysicsState33Dof,
 }
 
 impl MujocoCpuBaselineBackend {
@@ -126,10 +126,11 @@ impl MujocoCpuBaselineBackend {
         }
 
         Self {
+            actuator_map: map,
             scene: SceneDescriptor::canonical_mujoco_33dof(),
             params,
             inertia_multipliers: [1.0; DOF_COUNT],
-            state: [SimJointState::default(); DOF_COUNT],
+            state: JointPhysicsState33Dof::default(),
         }
     }
 
@@ -168,6 +169,10 @@ impl Default for MujocoCpuBaselineBackend {
 }
 
 impl SimPhysicsBackend for MujocoCpuBaselineBackend {
+    fn backend_name(&self) -> &'static str {
+        "mujoco-cpu-baseline-33dof"
+    }
+
     fn engine_kind(&self) -> PhysicsEngineKind {
         PhysicsEngineKind::MujocoMjcf
     }
@@ -176,13 +181,17 @@ impl SimPhysicsBackend for MujocoCpuBaselineBackend {
         &self.scene
     }
 
+    fn actuator_map(&self) -> &ActuatorMap {
+        &self.actuator_map
+    }
+
     fn reset(
         &mut self,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
         perturbation.validate()?;
         self.apply_seed_perturbation(perturbation);
-        self.state = [SimJointState::default(); DOF_COUNT];
+        self.state = JointPhysicsState33Dof::default();
         Ok(self.state)
     }
 
@@ -190,21 +199,19 @@ impl SimPhysicsBackend for MujocoCpuBaselineBackend {
         &mut self,
         dt_s: f64,
         torques_nm: &[f64; DOF_COUNT],
+        _passive_brake_engaged: bool,
         perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
         if !dt_s.is_finite() || dt_s <= 0.0 {
-            return Err(SimContractError::BackendError(
-                "passo de integração dt_s deve ser finito e positivo".to_string(),
-            ));
+            return Err(SimBackendError::InvalidTimeStep { dt_s });
         }
         perturbation.validate()?;
 
+        let mut kinetic_energy = 0.0;
         for i in 0..DOF_COUNT {
             let tau_in = torques_nm[i];
             if !tau_in.is_finite() {
-                return Err(SimContractError::BackendError(format!(
-                    "torque não finito recebido na junta {i}"
-                )));
+                return Err(SimBackendError::NonFiniteTorque { joint_index: i });
             }
 
             let p = self.params[i];
@@ -213,8 +220,8 @@ impl SimPhysicsBackend for MujocoCpuBaselineBackend {
             let viscous = p.nominal_viscous_damping * perturbation.friction_scale;
             let coulomb = perturbation.coulomb_friction_nm;
 
-            let q = self.state[i].position_rad;
-            let v = self.state[i].velocity_rad_s;
+            let q = self.state.positions_rad[i];
+            let v = self.state.velocities_rad_s[i];
             let gravity_tau = p.gravity_stiffness_nm * perturbation.mass_scale * q.sin();
 
             // Atrito seco de Coulomb com zona de aderência determinística quando parado.
@@ -247,24 +254,22 @@ impl SimPhysicsBackend for MujocoCpuBaselineBackend {
                 }
             }
 
-            let next_state = SimJointState {
-                position_rad: next_q,
-                velocity_rad_s: next_v,
-                applied_torque_nm: tau_in,
-            };
-            if !next_state.is_finite() {
-                return Err(SimContractError::BackendError(format!(
-                    "estado não finito gerado na junta {i}"
-                )));
+            if !next_q.is_finite() || !next_v.is_finite() || !acc.is_finite() {
+                return Err(SimBackendError::NonFiniteState);
             }
-            self.state[i] = next_state;
+            self.state.positions_rad[i] = next_q;
+            self.state.velocities_rad_s[i] = next_v;
+            self.state.accelerations_rad_s2[i] = acc;
+            self.state.applied_torques_nm[i] = tau_in;
+            kinetic_energy += 0.5 * effective_inertia * next_v * next_v;
         }
+        self.state.total_kinetic_energy_j = kinetic_energy;
 
         Ok(self.state)
     }
 
-    fn current_state(&self) -> [SimJointState; DOF_COUNT] {
-        self.state
+    fn physics_state(&self) -> &JointPhysicsState33Dof {
+        &self.state
     }
 }
 
@@ -693,39 +698,40 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
         };
 
         // 10. Executar o passo no backend físico.
-        let joint_states =
-            match self
-                .backend
-                .step_physics(dt_s, &applied_torques, &self.perturbation)
-            {
-                Ok(states) if states.iter().all(SimJointState::is_finite) => states,
-                Ok(_) => {
-                    self.latch_fail_closed();
-                    return self.finalize_safe_stop(
-                        input,
-                        engine,
-                        containment_verdict,
-                        SimFaultReason::BackendStepFailed {
-                            reason: "backend retornou estado físico não finito".to_string(),
-                        },
-                        dt_s,
-                        cycle_start_ns,
-                    );
-                }
-                Err(err) => {
-                    self.latch_fail_closed();
-                    return self.finalize_safe_stop(
-                        input,
-                        engine,
-                        containment_verdict,
-                        SimFaultReason::BackendStepFailed {
-                            reason: err.to_string(),
-                        },
-                        dt_s,
-                        cycle_start_ns,
-                    );
-                }
-            };
+        let joint_states = match self.backend.step_physics(
+            dt_s,
+            &applied_torques,
+            watchdog_stage == WatchdogStage::DeEnergized,
+            &self.perturbation,
+        ) {
+            Ok(state) if state.is_finite() => state.to_sim_joint_states(),
+            Ok(_) => {
+                self.latch_fail_closed();
+                return self.finalize_safe_stop(
+                    input,
+                    engine,
+                    containment_verdict,
+                    SimFaultReason::BackendStepFailed {
+                        reason: "backend retornou estado físico não finito".to_string(),
+                    },
+                    dt_s,
+                    cycle_start_ns,
+                );
+            }
+            Err(err) => {
+                self.latch_fail_closed();
+                return self.finalize_safe_stop(
+                    input,
+                    engine,
+                    containment_verdict,
+                    SimFaultReason::BackendStepFailed {
+                        reason: err.to_string(),
+                    },
+                    dt_s,
+                    cycle_start_ns,
+                );
+            }
+        };
 
         // 11. Conferência pós-passo do orçamento de 1 kHz.
         let effective_latency_us = self.measure_decision_latency_us(cycle_start_ns);
@@ -853,7 +859,8 @@ impl<B: SimPhysicsBackend, G: ContainmentGateHook, C: SimClock> SimToRealHarness
         let zero_torques = [0.0_f64; DOF_COUNT];
         let joint_states = self
             .backend
-            .step_physics(dt_s, &zero_torques, &self.perturbation)
+            .step_physics(dt_s, &zero_torques, true, &self.perturbation)
+            .map(|st| st.to_sim_joint_states())
             .unwrap_or_else(|_| self.backend.current_state());
 
         let effective_latency_us = self.measure_decision_latency_us(cycle_start_ns);
@@ -967,6 +974,7 @@ fn suite_joint_params_for(map: &ActuatorMap, id: JointId) -> SuiteJointDynamicsP
 #[derive(Debug, Clone)]
 pub struct Deterministic33DofBackend {
     actuator_map: ActuatorMap,
+    scene: SceneDescriptor,
     params: [SuiteJointDynamicsParams; DOF_COUNT],
     config: DomainRandomizationConfig,
     state: JointPhysicsState33Dof,
@@ -982,12 +990,13 @@ impl Deterministic33DofBackend {
             core::array::from_fn(|i| suite_joint_params_for(&actuator_map, JointId::ALL[i]));
         let mut backend = Self {
             actuator_map,
+            scene: SceneDescriptor::canonical_mujoco_33dof(),
             params,
             config,
             state: JointPhysicsState33Dof::default(),
             prng_state: config.seed.max(1),
         };
-        backend.reset()?;
+        backend.reset(&DomainPerturbationProfile::from(config))?;
         Ok(backend)
     }
 
@@ -1269,12 +1278,16 @@ impl Deterministic33DofBackend {
     }
 }
 
-impl PhysicsBackend33Dof for Deterministic33DofBackend {
+impl SimPhysicsBackend for Deterministic33DofBackend {
     fn backend_name(&self) -> &'static str {
         match self.config.integrator {
             IntegratorKind::SemiImplicitEuler => "rust-deterministic-33dof-semi-implicit-euler",
             IntegratorKind::Rk2Midpoint => "rust-deterministic-33dof-rk2-midpoint",
         }
+    }
+
+    fn scene_descriptor(&self) -> &SceneDescriptor {
+        &self.scene
     }
 
     fn actuator_map(&self) -> &ActuatorMap {
@@ -1291,7 +1304,11 @@ impl PhysicsBackend33Dof for Deterministic33DofBackend {
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), SimBackendError> {
+    fn reset(
+        &mut self,
+        perturbation: &DomainPerturbationProfile,
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
+        perturbation.validate()?;
         let total_mass = NOMINAL_BODY_MASS_KG * self.config.mass_scale;
         let weight_n = total_mass * self.config.gravity_mps2;
         let equilibrium_penetration = weight_n / GROUND_CONTACT_STIFFNESS_NPM;
@@ -1307,15 +1324,17 @@ impl PhysicsBackend33Dof for Deterministic33DofBackend {
             ..JointPhysicsState33Dof::default()
         };
         self.prng_state = self.config.seed.max(1);
-        Ok(())
+        Ok(self.state)
     }
 
-    fn step(
+    fn step_physics(
         &mut self,
         dt_s: f64,
         applied_torques_nm: &[f64; DOF_COUNT],
         passive_brake_engaged: bool,
+        perturbation: &DomainPerturbationProfile,
     ) -> Result<JointPhysicsState33Dof, SimBackendError> {
+        perturbation.validate()?;
         if !dt_s.is_finite() || dt_s <= 0.0 || dt_s > 0.02 {
             return Err(SimBackendError::InvalidTimeStep { dt_s });
         }
@@ -1329,7 +1348,7 @@ impl PhysicsBackend33Dof for Deterministic33DofBackend {
         Ok(self.state)
     }
 
-    fn state(&self) -> &JointPhysicsState33Dof {
+    fn physics_state(&self) -> &JointPhysicsState33Dof {
         &self.state
     }
 }
@@ -1427,9 +1446,17 @@ impl MujocoMjcfBackend {
     }
 }
 
-impl PhysicsBackend33Dof for MujocoMjcfBackend {
+impl SimPhysicsBackend for MujocoMjcfBackend {
     fn backend_name(&self) -> &'static str {
         "mujoco-mjcf-hil-33dof"
+    }
+
+    fn engine_kind(&self) -> PhysicsEngineKind {
+        PhysicsEngineKind::MujocoMjcf
+    }
+
+    fn scene_descriptor(&self) -> &SceneDescriptor {
+        &self.scene
     }
 
     fn actuator_map(&self) -> &ActuatorMap {
@@ -1445,17 +1472,23 @@ impl PhysicsBackend33Dof for MujocoMjcfBackend {
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<(), SimBackendError> {
+    fn reset(
+        &mut self,
+        perturbation: &DomainPerturbationProfile,
+    ) -> Result<JointPhysicsState33Dof, SimBackendError> {
+        perturbation.validate()?;
         self.state = JointPhysicsState33Dof::default();
-        Ok(())
+        Ok(self.state)
     }
 
-    fn step(
+    fn step_physics(
         &mut self,
         dt_s: f64,
         applied_torques_nm: &[f64; DOF_COUNT],
         _passive_brake_engaged: bool,
+        perturbation: &DomainPerturbationProfile,
     ) -> Result<JointPhysicsState33Dof, SimBackendError> {
+        perturbation.validate()?;
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return Err(SimBackendError::InvalidTimeStep { dt_s });
         }
@@ -1471,54 +1504,15 @@ impl PhysicsBackend33Dof for MujocoMjcfBackend {
         )))
     }
 
-    fn state(&self) -> &JointPhysicsState33Dof {
+    fn physics_state(&self) -> &JointPhysicsState33Dof {
         &self.state
     }
 }
 
-impl SimPhysicsBackend for MujocoMjcfBackend {
-    fn engine_kind(&self) -> PhysicsEngineKind {
-        PhysicsEngineKind::MujocoMjcf
-    }
-
-    fn scene_descriptor(&self) -> &SceneDescriptor {
-        &self.scene
-    }
-
-    fn reset(
-        &mut self,
-        perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
-        perturbation.validate()?;
-        self.state = JointPhysicsState33Dof::default();
-        Ok([SimJointState::default(); DOF_COUNT])
-    }
-
-    fn step_physics(
-        &mut self,
-        dt_s: f64,
-        torques_nm: &[f64; DOF_COUNT],
-        perturbation: &DomainPerturbationProfile,
-    ) -> Result<[SimJointState; DOF_COUNT], SimContractError> {
-        perturbation.validate()?;
-        PhysicsBackend33Dof::step(self, dt_s, torques_nm, false)
-            .map_err(|err| SimContractError::BackendError(err.to_string()))?;
-        Ok(self.current_state())
-    }
-
-    fn current_state(&self) -> [SimJointState; DOF_COUNT] {
-        core::array::from_fn(|i| SimJointState {
-            position_rad: self.state.positions_rad[i],
-            velocity_rad_s: self.state.velocities_rad_s[i],
-            applied_torque_nm: self.state.applied_torques_nm[i],
-        })
-    }
-}
-
 /// Harness de validação Sim-to-Real acoplando [`SafetyPlane33Dof`] à frente de um
-/// [`PhysicsBackend33Dof`] em malha fechada de 1 kHz (`safety -> execution`) com
+/// [`SimPhysicsBackend`] em malha fechada de 1 kHz (`safety -> execution`) com
 /// relógio monotônico injetável [`SimClock`].
-pub struct SimToRealSuiteHarness<B: PhysicsBackend33Dof, C: SimClock = SystemMonotonicClock> {
+pub struct SimToRealSuiteHarness<B: SimPhysicsBackend, C: SimClock = SystemMonotonicClock> {
     safety_plane: SafetyPlane33Dof,
     backend: B,
     clock: C,
@@ -1535,7 +1529,7 @@ pub struct SimToRealSuiteHarness<B: PhysicsBackend33Dof, C: SimClock = SystemMon
     last_telemetry: Option<SimStepTelemetry>,
 }
 
-impl<B: PhysicsBackend33Dof> SimToRealSuiteHarness<B, SystemMonotonicClock> {
+impl<B: SimPhysicsBackend> SimToRealSuiteHarness<B, SystemMonotonicClock> {
     /// Constrói o harness acoplando [`SafetyPlane33Dof`] com limites imutáveis derivados de
     /// [`ActuatorMap::humanoid_33dof()`] ao backend físico informado, utilizando
     /// [`SystemMonotonicClock`] como relógio padrão.
@@ -1544,7 +1538,7 @@ impl<B: PhysicsBackend33Dof> SimToRealSuiteHarness<B, SystemMonotonicClock> {
     }
 }
 
-impl<B: PhysicsBackend33Dof, C: SimClock> SimToRealSuiteHarness<B, C> {
+impl<B: SimPhysicsBackend, C: SimClock> SimToRealSuiteHarness<B, C> {
     /// Constrói o harness com um [`SimClock`] explícito (por exemplo, [`DeterministicSimClock`]).
     pub fn with_clock(
         mut backend: B,
@@ -1553,7 +1547,7 @@ impl<B: PhysicsBackend33Dof, C: SimClock> SimToRealSuiteHarness<B, C> {
     ) -> Result<Self, SimBackendError> {
         config.validate()?;
         backend.apply_domain_randomization(config)?;
-        backend.reset()?;
+        backend.reset(&DomainPerturbationProfile::from(config))?;
         let limits = safety_limits_from_actuator_map(backend.actuator_map());
         let safety_plane = SafetyPlane33Dof::new(limits);
         let initial_stage = safety_plane.core().stage();
@@ -1592,7 +1586,7 @@ impl<B: PhysicsBackend33Dof, C: SimClock> SimToRealSuiteHarness<B, C> {
 
     /// Retorna o estado físico atual do backend.
     pub fn physics_state(&self) -> &JointPhysicsState33Dof {
-        self.backend.state()
+        self.backend.physics_state()
     }
 
     /// Retorna a última telemetria emitida, se houver.
@@ -1636,7 +1630,7 @@ impl<B: PhysicsBackend33Dof, C: SimClock> SimToRealSuiteHarness<B, C> {
         kp_scale: f64,
         kd_scale: f64,
     ) -> [JointActuationCommand; DOF_COUNT] {
-        let st = self.backend.state();
+        let st = self.backend.physics_state();
         let specs = self.backend.actuator_map().specs();
         core::array::from_fn(|i| {
             let pos_err = target_positions_rad[i] - st.positions_rad[i];
@@ -1709,9 +1703,13 @@ impl<B: PhysicsBackend33Dof, C: SimClock> SimToRealSuiteHarness<B, C> {
                 ),
             };
 
-        let physics = self
-            .backend
-            .step(NOMINAL_SIM_DT_S, &applied_torques_nm, passive_brake)?;
+        let perturbation = DomainPerturbationProfile::from(self.config);
+        let physics = self.backend.step_physics(
+            NOMINAL_SIM_DT_S,
+            &applied_torques_nm,
+            passive_brake,
+            &perturbation,
+        )?;
 
         let specs = self.backend.actuator_map().specs();
         let mut kinematic_violation = false;
@@ -2116,20 +2114,17 @@ mod tests {
         assert!(args.contains(&"custom".to_string()));
         assert!(args.contains(&"--json".to_string()));
 
-        // Sem sessão interativa MuJoCo ativa, step e step_physics falham fechado.
+        // Sem sessão interativa MuJoCo ativa, step_physics falha fechado.
         let zeros = [0.0; DOF_COUNT];
-        assert!(matches!(
-            PhysicsBackend33Dof::step(&mut backend, NOMINAL_SIM_DT_S, &zeros, false),
-            Err(SimBackendError::MujocoUnavailable(_))
-        ));
         assert!(matches!(
             SimPhysicsBackend::step_physics(
                 &mut backend,
                 NOMINAL_SIM_DT_S,
                 &zeros,
+                false,
                 &DomainPerturbationProfile::nominal(1),
             ),
-            Err(SimContractError::BackendError(_))
+            Err(SimBackendError::MujocoUnavailable(_))
         ));
 
         // Caminho inexistente falha fechado na construção.

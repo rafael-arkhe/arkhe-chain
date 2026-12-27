@@ -7,8 +7,8 @@
 //! (e) E-stop mid-step garantindo desaceleração segura e orçamento `p99 <= 1 ms` por tick.
 
 use arkhe_ethercat_bus::{
-    Deterministic33DofBackend, DomainRandomizationConfig, IntegratorKind, JointId,
-    PhysicsBackend33Dof, SimBackendError, SimToRealHarness, CONTROL_BUDGET_P99_NS, DOF_COUNT,
+    Deterministic33DofBackend, DomainRandomizationConfig, IntegratorKind, JointId, SimBackendError,
+    SimPhysicsBackend, SimToRealSuiteHarness as SimToRealHarness, CONTROL_BUDGET_P99_NS, DOF_COUNT,
 };
 use arkhe_safety_core::{JointActuationCommand, WatchdogStage};
 
