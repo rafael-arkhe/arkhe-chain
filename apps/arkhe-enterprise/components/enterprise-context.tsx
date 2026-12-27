@@ -18,6 +18,7 @@ import {
   filterEnterpriseProfiles,
   persistProfilePreference,
   PROFILE_PREFERENCE_STORAGE_KEY,
+  resolveEnterpriseCoreUrl,
   type ProfileSaveResult,
   type SearchableEnterpriseProfile,
 } from '@/lib/onboarding-draft';
@@ -151,7 +152,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
   const queryClient = useQueryClient();
   const path = usePathname();
   const urls = resolveSurfaceUrls();
-  const coreUrl = urls.core || 'http://127.0.0.1:3003';
+  const coreUrl = resolveEnterpriseCoreUrl(urls);
   const enterpriseUrl = urls.enterprise || 'http://127.0.0.1:3004';
   const { logoutBusy, logoutError, handleLogout } = useLogoutAction({
     onLogout: async () => {
@@ -187,10 +188,10 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
       const saved = await mutation.mutateAsync(value);
       return persistProfilePreference(saved);
     } catch (err) {
-      const message =
-        err instanceof Error && err.message.trim()
-          ? err.message.trim()
-          : 'Não foi possível salvar as preferências do perfil.';
+      const message = formatUiError(
+        err,
+        'Não foi possível salvar as preferências do perfil.',
+      );
       return {
         persisted: false,
         appliedInSession: false,
@@ -262,7 +263,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
       <main>
         <div className="enterprise-error" role="alert" aria-live="assertive" aria-atomic="true">
           <h1>Não foi possível abrir o portal</h1>
-          <p>{enterpriseQuery.error.message}</p>
+          <p>{formatUiError(enterpriseQuery.error, 'Não foi possível abrir o portal corporativo.')}</p>
           <button
             type="button"
             className="ent-button secondary"
@@ -366,7 +367,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
           ) : null}
           {mutation.isError ? (
             <p className="ent-alert" role="alert">
-              {mutation.error.message}
+              {formatUiError(mutation.error, 'Não foi possível salvar as preferências do perfil.')}
             </p>
           ) : null}
           {children}
