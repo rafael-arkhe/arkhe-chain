@@ -52,10 +52,13 @@ pub use safety_mcu::{
 pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
+#[cfg(feature = "mujoco-bridge")]
+pub use sim_harness::MujocoMjcfBackend;
 pub use sim_harness::{
-    DomainRandomizationConfig, GroundContactState, IntegratorKind, JointPhysicsState33Dof,
-    PhysicsBackend33Dof, SimBackendError, SimStepTelemetry, SimToRealVerdict,
-    CONTROL_BUDGET_P99_NS, DEFAULT_MJCF_MODEL_PATH, DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_SIM_DT_S,
+    Deterministic33DofBackend, DomainRandomizationConfig, GroundContactState, IntegratorKind,
+    JointPhysicsState33Dof, PhysicsBackend33Dof, SimBackendError, SimStepTelemetry,
+    SimToRealHarness, SimToRealVerdict, CONTROL_BUDGET_P99_NS, DEFAULT_MJCF_MODEL_PATH,
+    DEFAULT_MUJOCO_RUNNER_SCRIPT, NOMINAL_SIM_DT_S,
 };
 pub use telemetry::{
     BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState, TelemetrySeqlock,
