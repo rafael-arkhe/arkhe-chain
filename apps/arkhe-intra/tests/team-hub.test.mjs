@@ -32,7 +32,9 @@ const {
   MAX_BULK_CSV_BYTES,
   TEAM_MEMBERS_CSV_HEADERS,
   hasActiveInviteFilters,
+  hasActiveMemberFilters,
   parseTeamHubQuery,
+  partitionActivationRequests,
   serializeTeamHubQuery,
   applyTeamHubFilterChange,
   formatTeamMembersCsv,
@@ -673,6 +675,61 @@ test('serializeTeamHubQuery omits defaults, sanitizes invalid values, and resets
     istatus: 'pending',
     ipage: 6,
   });
+});
+
+test('hasActiveMemberFilters deterministically detects active member filters (fail-closed)', () => {
+  assert.equal(hasActiveMemberFilters(), false);
+  assert.equal(hasActiveMemberFilters(null), false);
+  assert.equal(hasActiveMemberFilters(DEFAULT_TEAM_HUB_QUERY), false);
+  assert.equal(
+    hasActiveMemberFilters({
+      q: '   ',
+      role: 'all',
+      status: 'all',
+      page: 3,
+      iq: 'convite@corp.com',
+      irole: 'reviewer',
+      istatus: 'pending',
+      ipage: 2,
+    }),
+    false,
+  );
+  // Invalid values sanitize to defaults (fail-closed)
+  assert.equal(hasActiveMemberFilters({ role: 'superadmin', status: 'deleted' }), false);
+
+  assert.equal(hasActiveMemberFilters({ q: 'ana@corp.com' }), true);
+  assert.equal(hasActiveMemberFilters({ role: 'owner' }), true);
+  assert.equal(hasActiveMemberFilters({ role: 'author' }), true);
+  assert.equal(hasActiveMemberFilters({ role: 'reviewer' }), true);
+  assert.equal(hasActiveMemberFilters({ status: 'active' }), true);
+  assert.equal(hasActiveMemberFilters({ status: 'revoked' }), true);
+});
+
+test('partitionActivationRequests splits pending and decided requests in a single pass (fail-closed)', () => {
+  assert.deepEqual(partitionActivationRequests(), { pending: [], decided: [] });
+  assert.deepEqual(partitionActivationRequests(null), { pending: [], decided: [] });
+  assert.deepEqual(partitionActivationRequests([]), { pending: [], decided: [] });
+
+  const input = [
+    { id: 'req-1', status: 'pending', name: 'Ana' },
+    { id: 'req-2', status: 'approved', name: 'Bruno' },
+    { id: 'req-3', status: 'pending', name: 'Carla' },
+    { id: 'req-4', status: 'rejected', name: 'Diego' },
+  ];
+  const snapshot = structuredClone(input);
+  const partitioned = partitionActivationRequests(input);
+
+  assert.deepEqual(partitioned, {
+    pending: [
+      { id: 'req-1', status: 'pending', name: 'Ana' },
+      { id: 'req-3', status: 'pending', name: 'Carla' },
+    ],
+    decided: [
+      { id: 'req-2', status: 'approved', name: 'Bruno' },
+      { id: 'req-4', status: 'rejected', name: 'Diego' },
+    ],
+  });
+  assert.deepEqual(input, snapshot, 'partitionActivationRequests must not mutate the input array');
 });
 
 test('hasActiveInviteFilters deterministically detects active invitation filters (fail-closed)', () => {
