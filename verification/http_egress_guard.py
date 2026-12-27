@@ -426,4 +426,4 @@ def guarded_post_json(
         resolve_dns=resolve_dns,
         session=session,
     )
-    return json.loads(body.decode("utf-8"))
+    return strict_json_loads(body)

@@ -36,6 +36,8 @@ import json
 import math
 import re
 import sys
+import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -49,6 +51,7 @@ from http_egress_guard import (  # noqa: E402
     DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_READ_TIMEOUT_SECS,
     guarded_post_json,
+    strict_json_loads,
     validate_egress_url,
 )
 
@@ -116,7 +119,7 @@ DEFAULT_PREFLIGHT_VERSION = "23"
 def load_preflight_version() -> str:
     manifest_path = Path(__file__).resolve().parent / "version.json"
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data = strict_json_loads(manifest_path.read_text(encoding="utf-8"))
         version = str(data.get("version", "")).strip()
         if version:
             return version
@@ -162,12 +165,55 @@ def _h_ascii(s: str) -> str:
     return hashlib.sha256(s.encode("ascii")).hexdigest()
 
 
+def _normalize_nfc_value(obj):
+    if obj is None or isinstance(obj, (bool, int)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(
+                f"FAIL_CLOSED: float não-finito proibido em canonical_bytes (AACA/F0.1): {obj!r}"
+            )
+        return obj
+    if isinstance(obj, str):
+        try:
+            obj.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                "FAIL_CLOSED: string com UTF-8 inválido proibida em canonical_bytes (AACA/F0.1)"
+            ) from exc
+        return unicodedata.normalize("NFC", obj)
+    if isinstance(obj, (list, tuple)):
+        return [_normalize_nfc_value(item) for item in obj]
+    if isinstance(obj, Mapping):
+        normalized = {}
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise TypeError(f"Chave de objeto JSON deve ser str, obtido {type(k).__name__}")
+            try:
+                k.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "FAIL_CLOSED: chave com UTF-8 inválido proibida em canonical_bytes (AACA/F0.1)"
+                ) from exc
+            nk = unicodedata.normalize("NFC", k)
+            if nk in normalized:
+                raise ValueError(f"FAIL_CLOSED: chave JSON duplicada após normalização NFC: {nk!r}")
+            normalized[nk] = _normalize_nfc_value(v)
+        return normalized
+    return obj
+
+
 def canonical_bytes(obj) -> bytes:
+    normalized = _normalize_nfc_value(obj)
     if rfc8785 is not None:
-        return rfc8785.dumps(obj)
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+        return rfc8785.dumps(normalized)
+    return json.dumps(
+        normalized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def canonical_sha256(obj) -> str:
@@ -522,27 +568,18 @@ else:
 
 
 # ────────────────────────────────────────────────────────────
-# Parse (com rejeição de chaves duplicadas)
+# Parse (estrito F0.1: rejeição de chaves duplicadas/NFC e não-finitos)
 # ────────────────────────────────────────────────────────────
-
-
-def _reject_duplicate_keys(pairs):
-    seen = {}
-    for key, value in pairs:
-        if key in seen:
-            raise ValueError(f"chave JSON duplicada: {key!r}")
-        seen[key] = value
-    return seen
 
 
 def parse_and_validate(data, result):
     try:
-        raw = json.loads(data, object_pairs_hook=_reject_duplicate_keys)
+        raw = strict_json_loads(data)
     except json.JSONDecodeError as e:
         result.add(Check("PARSE", "JSON válido", FAIL, str(e), "hard"))
         return None, None
     except ValueError as e:
-        result.add(Check("PARSE", "JSON sem duplicatas", FAIL, str(e), "hard"))
+        result.add(Check("PARSE", "JSON estrito F0.1", FAIL, str(e), "hard"))
         return None, None
 
     if not isinstance(raw, dict):
