@@ -15,6 +15,10 @@ pub use arkhe_core::{CanonicalEncode, Digest32};
 pub mod belief_state {
     pub use arkhe_core::belief_state::*;
 }
+#[cfg(feature = "egress-ureq")]
+pub mod egress {
+    pub use arkhe_core::egress::{build_hardened_ureq_agent, validate_ureq_endpoint, EgressError};
+}
 pub use genomic_eval::{
     count_tandem_repeats, cpg_oe_bps, evaluate_genomic_bridge_json,
     evaluate_genomic_bridge_json_with_policy, evaluate_genomic_candidate, format_bps_decimal,

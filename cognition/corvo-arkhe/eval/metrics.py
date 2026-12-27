@@ -51,7 +51,7 @@ ACCENT = {
 ACCENT_RE = {k: (re.compile(a), re.compile(b)) for k, (a, b) in ACCENT.items()}
 
 NUM_RE = re.compile(r"\bnum\b", re.I)
-NAO_RE = re.compile(r"\bnão\b", re.I)
+NAO_RE = re.compile(r"\bn[aã]o\b", re.I)
 KKK_RE = re.compile(r"\bk{3,}\b", re.I)
 
 
@@ -137,7 +137,7 @@ def score(lines):
         "voice_cat_pct": {c: pct(v) for c, v in voice_cat.items()},
         "reducao_pct": {k: ratio(v) for k, v in ortho.items()},
         "acento_mantido_pct": {k: ratio(v) for k, v in accent.items()},
-        "negacao_num_pct": round(100.0 * num / max(num + nao, 1), 1),
+        "negacao_num_pct": ratio((num, nao)),
         "movimento_pct": {m: pct(v) for m, v in moves.items()},
     }
 
