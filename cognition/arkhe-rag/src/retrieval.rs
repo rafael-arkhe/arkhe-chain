@@ -2177,9 +2177,10 @@ pub fn tokenize(text: &str) -> Vec<String> {
 }
 
 pub struct Bm25Index {
-    documents: BTreeMap<String, Document>,
+    documents: BTreeMap<String, (Document, u32)>,
     doc_ids: Vec<String>,
     norm_factors: Vec<f64>,
+    unique_term_counts: Vec<u32>,
     postings: HashMap<String, Vec<(u32, u32)>>,
     average_length: f64,
     k1: f64,
@@ -2197,6 +2198,7 @@ impl Bm25Index {
         let mut doc_map = BTreeMap::new();
         let mut doc_ids = Vec::with_capacity(cap);
         let mut lengths = Vec::with_capacity(cap);
+        let mut unique_term_counts = Vec::with_capacity(cap);
         let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         let mut total_length: usize = 0;
 
@@ -2220,11 +2222,14 @@ impl Bm25Index {
                     .checked_add(1)
                     .ok_or_else(|| "BM25 term frequency exceeds u32 capacity".to_string())?;
             }
+            let unique_count = u32::try_from(frequencies.len())
+                .map_err(|_| "BM25 unique term count exceeds u32 capacity".to_string())?;
+            unique_term_counts.push(unique_count);
             for (term, frequency) in frequencies {
                 postings.entry(term).or_default().push((doc_idx, frequency));
             }
             doc_ids.push(document.id.clone());
-            doc_map.insert(document.id.clone(), document);
+            doc_map.insert(document.id.clone(), (document, doc_idx));
         }
 
         let average_length = if doc_ids.is_empty() {
@@ -2245,6 +2250,7 @@ impl Bm25Index {
             documents: doc_map,
             doc_ids,
             norm_factors,
+            unique_term_counts,
             postings,
             average_length,
             k1,
@@ -2268,13 +2274,20 @@ impl Bm25Index {
     }
 
     pub fn document(&self, id: &str) -> Option<&Document> {
-        self.documents.get(id)
+        self.documents.get(id).map(|(doc, _)| doc)
     }
     pub fn documents(&self) -> impl Iterator<Item = &Document> {
-        self.documents.values()
+        self.documents.values().map(|(doc, _)| doc)
     }
     pub fn doc_count(&self) -> usize {
         self.documents.len()
+    }
+    /// Retorna a quantidade de termos únicos indexados para o documento `id`.
+    pub fn doc_unique_term_count(&self, id: &str) -> Option<usize> {
+        self.documents
+            .get(id)
+            .and_then(|(_, doc_idx)| self.unique_term_counts.get(*doc_idx as usize))
+            .map(|&count| count as usize)
     }
     pub fn term_df(&self, term: &str) -> usize {
         self.postings.get(term).map_or(0, Vec::len)
