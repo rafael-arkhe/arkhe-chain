@@ -6,6 +6,7 @@ import math
 import pytest
 
 from catedral_os.orchestration.v152.core import spectral as sp
+from catedral_os.orchestration.v152.core.entropy import spectral_entropy
 
 
 def test_irreducible_coherence_saturation():
@@ -178,3 +179,53 @@ def test_spectral_and_entropy_delegate_to_arkhe_native(monkeypatch):
     assert sp.compute_anti_flatness([0.2, 0.8]) == pytest.approx(0.42)
     assert ent.constructive_entropy([0.2, 0.8], 4, 2) == pytest.approx(1.23)
     assert calls == ["anti_flatness", "constructive_entropy"]
+
+
+def test_anti_flatness_exact_large_spectrum_and_nonneg_entropy():
+    spec = [1.0] * 500
+    spec[105] = 100.0
+    alpha = 1.5
+
+    # Referência exata par-a-par O(n^2) sem truncamento.
+    total = sum(spec)
+    p = [x / total for x in spec]
+    q = [pi ** (alpha - 1.0) if pi > 1e-12 else 0.0 for pi in p]
+    expected = 0.0
+    for i in range(len(p)):
+        for j in range(i + 1, len(p)):
+            d = q[i] - q[j]
+            expected += p[i] * p[j] * d * d
+
+    got = sp.compute_anti_flatness(spec, alpha=alpha, max_samples=100)
+    assert got > 0.0
+    assert got == pytest.approx(expected, abs=1e-12)
+    # max_samples é legado e não trunca o espectro.
+    assert sp.compute_anti_flatness(spec, alpha=alpha, max_samples=1) == pytest.approx(
+        expected, abs=1e-12
+    )
+
+    # Espectro com valores negativos, NaN ou Inf deve ser rejeitado com ValueError.
+    with pytest.raises(ValueError):
+        spectral_entropy([1.0, 1.0, -1.5], 3)
+    with pytest.raises(ValueError):
+        spectral_entropy([1.0, float("nan"), 1.0], 3)
+    with pytest.raises(ValueError):
+        spectral_entropy([1.0, float("inf"), 1.0], 3)
+
+    with pytest.raises(ValueError):
+        sp.compute_phi_irr([1.0, 1.0, -1.5])
+    with pytest.raises(ValueError):
+        sp.compute_phi_irr([1.0, float("nan"), 1.0])
+    with pytest.raises(ValueError):
+        sp.compute_phi_irr([1.0, float("inf"), 1.0])
+
+    with pytest.raises(ValueError):
+        sp.compute_anti_flatness([1.0, 1.0, -1.5])
+    with pytest.raises(ValueError):
+        sp.compute_anti_flatness([1.0, float("nan"), 1.0])
+    with pytest.raises(ValueError):
+        sp.compute_anti_flatness([1.0, float("inf"), 1.0])
+    with pytest.raises(ValueError):
+        sp.compute_anti_flatness([0.2, 0.8], alpha=float("nan"))
+    with pytest.raises(ValueError):
+        sp.compute_anti_flatness([0.2, 0.8], alpha=float("inf"))
