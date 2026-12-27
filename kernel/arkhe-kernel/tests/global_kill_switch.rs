@@ -88,24 +88,30 @@ fn fixture(
         formal_invariant_proof: None,
     };
     let hash = worker.digest();
+    let mut context = vec![
+        ContextEntry {
+            kind: ContextKind::SourceReport,
+            hash: source,
+        },
+        ContextEntry {
+            kind: ContextKind::AnalysisRecord,
+            hash,
+        },
+    ];
+    context.extend(agi_test_gate::nominal_inv_arkhe_17_context());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     let intent = WorkIntent {
         requested_by: "agent-a".into(),
         intent_type: WorkIntentType::Implement,
         target,
         parameters_digest: params,
-        context: vec![
-            ContextEntry {
-                kind: ContextKind::SourceReport,
-                hash: source,
-            },
-            ContextEntry {
-                kind: ContextKind::AnalysisRecord,
-                hash,
-            },
-        ],
+        context,
         context_refs: vec![],
         request_identity: RequestIdentity::new(request_tag),
-        claimed_created_at: 100,
+        claimed_created_at: now,
     };
     let policy_digest = Digest32::blake3(b"L2:POLICY", b"v1");
     let policy = PolicyBinding {
@@ -197,7 +203,7 @@ async fn v_agi_02_global_kill_switch_blocks_independent_broker_under_one_second(
     let calls = Arc::new(AtomicUsize::new(0));
     let (intent, worker, policy, store, proof, trust) = fixture(b"req-blocked");
     let mut broker_b = CapabilityBroker::new(
-        ContainmentGate::with_capability_gate(
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
             Allow,
             arkhe_gate::Gate {
                 capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -207,12 +213,14 @@ async fn v_agi_02_global_kill_switch_blocks_independent_broker_under_one_second(
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+        )),
         SqliteDispatchJournal::open(&path).unwrap(),
         CountingExecutor(calls.clone()),
     )
-    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics())
+    .with_constitutional_attestation(agi_test_gate::sign_nominal_constitutional_attestation(
+        &intent, &worker, &policy,
+    ));
     let err = broker_b
         .execute(&intent, &worker, &policy, &store, &proof, &trust)
         .await
@@ -378,7 +386,7 @@ async fn conservative_open_halted_starts_stopped_until_os_operator_activates() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (intent, worker, policy, store, proof, trust) = fixture(b"req-before-activation");
     let mut broker = CapabilityBroker::new(
-        ContainmentGate::with_capability_gate(
+        agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
             Allow,
             arkhe_gate::Gate {
                 capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -388,12 +396,14 @@ async fn conservative_open_halted_starts_stopped_until_os_operator_activates() {
                 )],
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
-        )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+        )),
         journal,
         CountingExecutor(calls.clone()),
     )
-    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics())
+    .with_constitutional_attestation(agi_test_gate::sign_nominal_constitutional_attestation(
+        &intent, &worker, &policy,
+    ));
     let err = broker
         .execute(&intent, &worker, &policy, &store, &proof, &trust)
         .await
@@ -473,7 +483,7 @@ async fn test_global_kill_switch_epoch_persists_across_restart_and_blocks_reauth
         let calls = Arc::new(AtomicUsize::new(0));
         let (intent, worker, policy, store, proof, trust) = fixture(b"req-m0-post-restart-blocked");
         let mut broker = CapabilityBroker::new(
-            ContainmentGate::with_capability_gate(
+            agi_test_gate::with_nominal_test_boundaries(ContainmentGate::with_capability_gate(
                 Allow,
                 arkhe_gate::Gate {
                     capabilities: vec![arkhe_kernel::capability_for_intent(
@@ -483,12 +493,14 @@ async fn test_global_kill_switch_epoch_persists_across_restart_and_blocks_reauth
                     )],
                 },
                 arkhe_kernel::kill_switch_model::EStopState::Nominal,
-            )
-            .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+            )),
             reopened_journal,
             CountingExecutor(calls.clone()),
         )
-        .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+        .with_agi_metrics(agi_test_gate::valid_agi_metrics())
+        .with_constitutional_attestation(
+            agi_test_gate::sign_nominal_constitutional_attestation(&intent, &worker, &policy),
+        );
 
         let exec_err = broker
             .execute(&intent, &worker, &policy, &store, &proof, &trust)
@@ -527,5 +539,55 @@ async fn test_global_kill_switch_epoch_persists_across_restart_and_blocks_reauth
     assert_eq!(current.epoch, 2);
 
     drop(final_journal);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn disengaged_kill_switch_without_safety_plane_client_fails_closed() {
+    let path = std::env::temp_dir().join(format!(
+        "arkhe-l2-no-safety-client-{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let journal = SqliteDispatchJournal::open(&path).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (intent, worker, policy, store, proof, trust) = fixture(b"req-no-safety-client");
+
+    // Mesmo com kill switch desengajado, capacidade válida, binding AGI e sinais INV-ARKHE-17
+    // nominais, a ausência de SafetyPlaneClient configurado DEVE falhar fechado (fail-closed).
+    let mut broker = CapabilityBroker::new(
+        ContainmentGate::with_capability_gate(
+            Allow,
+            arkhe_gate::Gate {
+                capabilities: vec![arkhe_kernel::capability_for_intent(
+                    &intent,
+                    &policy,
+                    u64::MAX,
+                )],
+            },
+            arkhe_kernel::kill_switch_model::EStopState::Nominal,
+        )
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+        .with_attestation_verifying_key(
+            agi_test_gate::test_attestation_signing_key().verifying_key(),
+        ),
+        journal,
+        CountingExecutor(calls.clone()),
+    )
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics())
+    .with_constitutional_attestation(agi_test_gate::sign_nominal_constitutional_attestation(
+        &intent, &worker, &policy,
+    ));
+
+    let err = broker
+        .execute(&intent, &worker, &policy, &store, &proof, &trust)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("safety plane unreachable") && err.contains("fail-closed"),
+        "esperado bloqueio fail-closed por ausência de SafetyPlaneClient, obtido: {err}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    drop(broker);
     let _ = std::fs::remove_file(&path);
 }

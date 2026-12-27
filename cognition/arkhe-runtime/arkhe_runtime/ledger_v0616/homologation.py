@@ -12,12 +12,13 @@ já existentes no subpacote ``arkhe_runtime.ledger_v0616``, sem qualquer uso de
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from .adversarial_catalog import (
     ADVERSARIAL_CATALOG_TOTAL_CASES,
@@ -27,11 +28,13 @@ from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
     BLOCKED_NETWORK_FILESYSTEM_TYPES,
+    PLATFORM_ATTESTATION_OS_NAMES,
     POLICY_VERSION,
     AuthorityTrustStoreProtocol,
     FsTypeDetector,
     IntegrityError,
     NCA001GateStatus,
+    PrincipalSignerProtocol,
     SignedPlatformAttestation,
     V0617ManifestVerificationResult,
 )
@@ -51,6 +54,8 @@ from .nca001_adapter import (
 # ---------------------------------------------------------------------------
 
 HOMOLOGATION_SCHEMA = "aaca-ledger-homologation-matrix-v0.6.17"
+BENCHMARK_K1_K24_SCHEMA = "aaca-benchmark-k1-k24-report-v0.6.17"
+PLATFORM_NATIVE_PROBE_SCHEMA = "aaca-platform-native-probe-v0.6.17"
 AGI_STATUS_NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
 NETWORK_FS_SUPPORT_STATUS = "NOT_ESTABLISHED"
 
@@ -64,6 +69,26 @@ REQUIRED_G9_PLATFORMS: tuple[str, ...] = (
     "windows_ntfs",
 )
 
+SUPPORTED_G9_REAL_FILESYSTEMS: frozenset[str] = frozenset({"ext4", "xfs", "apfs", "ntfs"})
+
+G9_FILESYSTEM_TO_PLATFORM_ID: dict[str, str] = {
+    "ext4": "linux_ext4",
+    "xfs": "linux_xfs",
+    "apfs": "macos_apfs",
+    "ntfs": "windows_ntfs",
+}
+
+BLOCKED_EPHEMERAL_G9_FS_TYPES: frozenset[str] = frozenset(
+    {
+        "overlay",
+        "overlayfs",
+        "tmpfs",
+        "ramfs",
+    }
+)
+
+BLOCKED_EPHEMERAL_G9_FS_PREFIXES: tuple[str, ...] = ("overlay", "tmpfs", "ramfs")
+
 BLOCKED_NETWORK_FS_PREFIXES: tuple[str, ...] = (
     *BLOCKED_NETWORK_FILESYSTEM_PREFIXES,
     "smb",
@@ -71,6 +96,25 @@ BLOCKED_NETWORK_FS_PREFIXES: tuple[str, ...] = (
 )
 
 BLOCKED_NETWORK_FS_TYPES: frozenset[str] = BLOCKED_NETWORK_FILESYSTEM_TYPES
+
+BLOCKED_G9_FILESYSTEM_TYPES: frozenset[str] = (
+    BLOCKED_NETWORK_FS_TYPES | BLOCKED_EPHEMERAL_G9_FS_TYPES
+)
+
+BLOCKED_G9_FILESYSTEM_PREFIXES: tuple[str, ...] = (
+    *BLOCKED_NETWORK_FS_PREFIXES,
+    *BLOCKED_EPHEMERAL_G9_FS_PREFIXES,
+)
+
+BENCHMARK_K1_K24_IDS: tuple[str, ...] = tuple(f"K{idx}" for idx in range(1, 25))
+PLATFORM_J1_J12_IDS: tuple[str, ...] = tuple(f"J{idx}" for idx in range(1, 13))
+BENCHMARK_K1_K24_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "SEGMENT_ROTATION",
+        "JSON_DOS_LIMITS",
+        "HOMOLOGATION_SCALABILITY",
+    }
+)
 
 REQUIRED_CLOSING_EVIDENCE_FIELDS: tuple[str, ...] = (
     "evidence_id",
@@ -703,6 +747,578 @@ def _is_blocked_network_fs(platform_id: str) -> bool:
     )
 
 
+def _is_blocked_ephemeral_g9_fs(fs_name: str) -> bool:
+    norm = fs_name.strip().lower()
+    return norm in BLOCKED_EPHEMERAL_G9_FS_TYPES or any(
+        norm.startswith(prefix) for prefix in BLOCKED_EPHEMERAL_G9_FS_PREFIXES
+    )
+
+
+def _is_finite_nonneg_number(val: object) -> bool:
+    return (
+        not isinstance(val, bool)
+        and isinstance(val, (int, float))
+        and math.isfinite(float(val))
+        and float(val) >= 0.0
+    )
+
+
+def classify_g9_filesystem(fs_type: str | None) -> tuple[str | None, bool, str]:
+    """Classifica um filesystem montado para elegibilidade de promoção ``G9`` (fail-closed).
+
+    Apenas os 4 filesystems locais reais suportados (``ext4``, ``xfs``, ``apfs``, ``ntfs``)
+    são elegíveis para promoção ``G9``. ``overlay``, ``tmpfs``, ``nfs``, ``smb``/``cifs``
+    e qualquer filesystem desconhecido são recusados fail-closed.
+
+    Retorna ``(target_platform_id, g9_promotable, reason_code)``.
+    """
+    if not isinstance(fs_type, str) or not fs_type.strip():
+        return None, False, "G9_FILESYSTEM_UNDETECTED_NOT_ESTABLISHED"
+    fs_norm = fs_type.strip().lower()
+    if _is_blocked_network_fs(fs_norm):
+        return None, False, f"G9_NETWORK_FS_BLOCKED_FAIL_CLOSED:{fs_norm}"
+    if _is_blocked_ephemeral_g9_fs(fs_norm):
+        return None, False, f"G9_EPHEMERAL_OR_UNION_FS_BLOCKED_FAIL_CLOSED:{fs_norm}"
+    if fs_norm in G9_FILESYSTEM_TO_PLATFORM_ID:
+        return G9_FILESYSTEM_TO_PLATFORM_ID[fs_norm], True, "SUPPORTED_REAL_FILESYSTEM"
+    return None, False, f"G9_UNSUPPORTED_FILESYSTEM_NOT_ESTABLISHED:{fs_norm}"
+
+
+# ---------------------------------------------------------------------------
+# Contratos K1–K24 (Benchmarks / Anti-DoS) e J1–J12 (Sonda Nativa de Plataforma)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BenchmarkCaseMetric:
+    """Métrica imutável de um caso individual da bateria ``K1–K24``."""
+
+    case_id: str
+    category: str
+    passed: bool
+    measured_value: float
+    threshold_value: float
+    unit: str
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.case_id, str) or self.case_id not in BENCHMARK_K1_K24_IDS:
+            raise IntegrityError(f"INVALID_BENCHMARK_CASE_ID ({self.case_id!r})")
+        if not isinstance(self.category, str) or self.category not in BENCHMARK_K1_K24_CATEGORIES:
+            raise IntegrityError(f"INVALID_BENCHMARK_CATEGORY ({self.category!r})")
+        if not isinstance(self.passed, bool):
+            raise IntegrityError(f"BENCHMARK_PASSED_MUST_BE_BOOL ({self.case_id})")
+        if not _is_finite_nonneg_number(self.measured_value):
+            raise IntegrityError(
+                f"INVALID_BENCHMARK_MEASURED_VALUE ({self.case_id}={self.measured_value!r})"
+            )
+        if not _is_finite_nonneg_number(self.threshold_value):
+            raise IntegrityError(
+                f"INVALID_BENCHMARK_THRESHOLD_VALUE ({self.case_id}={self.threshold_value!r})"
+            )
+        if not _is_nonempty_str(self.unit):
+            raise IntegrityError(f"INVALID_BENCHMARK_UNIT ({self.case_id})")
+        if not isinstance(self.detail, str):
+            raise IntegrityError(f"INVALID_BENCHMARK_DETAIL ({self.case_id})")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a métrica do benchmark em dicionário canônico."""
+        return {
+            "case_id": self.case_id,
+            "category": self.category,
+            "passed": self.passed,
+            "measured_value": round(float(self.measured_value), 6),
+            "threshold_value": round(float(self.threshold_value), 6),
+            "unit": self.unit,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class BenchmarkK1K24Report:
+    """Contrato imutável e determinístico da bateria de benchmarks e anti-DoS ``K1–K24``."""
+
+    cases: tuple[BenchmarkCaseMetric, ...]
+    all_passed: bool
+    quadratic_regression_detected: bool
+    commit_sha: str
+    verifier_id: str
+    report_sha256: str
+    agi_status: str = AGI_STATUS_NOT_DEMONSTRATED
+    schema: str = BENCHMARK_K1_K24_SCHEMA
+    policy_version: str = POLICY_VERSION
+
+    def __post_init__(self) -> None:
+        if self.schema != BENCHMARK_K1_K24_SCHEMA:
+            raise IntegrityError(f"INVALID_BENCHMARK_K1_K24_SCHEMA ({self.schema!r})")
+        if self.policy_version != POLICY_VERSION:
+            raise IntegrityError(f"INVALID_BENCHMARK_K1_K24_POLICY ({self.policy_version!r})")
+        if self.agi_status != AGI_STATUS_NOT_DEMONSTRATED:
+            raise IntegrityError(
+                f"AGI_EPISTEMIC_BOUNDARY_VIOLATION (agi_status={self.agi_status!r})"
+            )
+        if not isinstance(self.cases, tuple):
+            raise IntegrityError("BENCHMARK_CASES_MUST_BE_TUPLE")
+        for item in self.cases:
+            if not isinstance(item, BenchmarkCaseMetric):
+                raise IntegrityError(f"INVALID_BENCHMARK_CASE_TYPE ({type(item).__name__})")
+        case_ids = tuple(item.case_id for item in self.cases)
+        if case_ids != BENCHMARK_K1_K24_IDS:
+            raise IntegrityError(
+                f"BENCHMARK_K1_K24_CASES_INCOMPLETE_OR_OUT_OF_ORDER (count={len(case_ids)})"
+            )
+        if not isinstance(self.all_passed, bool):
+            raise IntegrityError("BENCHMARK_ALL_PASSED_MUST_BE_BOOL")
+        if not isinstance(self.quadratic_regression_detected, bool):
+            raise IntegrityError("BENCHMARK_QUADRATIC_REGRESSION_MUST_BE_BOOL")
+        computed_all_passed = (
+            all(item.passed for item in self.cases) and not self.quadratic_regression_detected
+        )
+        if self.all_passed != computed_all_passed:
+            raise IntegrityError(
+                "BENCHMARK_ALL_PASSED_MISMATCH "
+                f"(claimed={self.all_passed}, computed={computed_all_passed}, "
+                f"quadratic_regression_detected={self.quadratic_regression_detected})"
+            )
+        if not _is_valid_commit_sha(self.commit_sha):
+            raise IntegrityError(f"INVALID_BENCHMARK_COMMIT_SHA ({self.commit_sha!r})")
+        if not _is_nonempty_str(self.verifier_id):
+            raise IntegrityError("INVALID_BENCHMARK_VERIFIER_ID")
+        if not _is_valid_hex64(self.report_sha256):
+            raise IntegrityError(f"INVALID_BENCHMARK_REPORT_SHA256 ({self.report_sha256!r})")
+        expected_sha = sha256_json(self.unsigned_payload_dict())
+        if self.report_sha256 != expected_sha:
+            raise IntegrityError(
+                f"BENCHMARK_REPORT_SHA256_MISMATCH (expected={expected_sha}, got={self.report_sha256})"
+            )
+
+    def unsigned_payload_dict(self) -> dict[str, Any]:
+        """Retorna o payload canônico determinístico usado no cálculo de ``report_sha256``."""
+        return {
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "agi_status": self.agi_status,
+            "commit_sha": self.commit_sha,
+            "verifier_id": self.verifier_id,
+            "all_passed": self.all_passed,
+            "quadratic_regression_detected": self.quadratic_regression_detected,
+            "cases": [item.to_dict() for item in self.cases],
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o relatório ``K1–K24`` completo com seu digest determinístico ``SHA-256``."""
+        payload = self.unsigned_payload_dict()
+        payload["report_sha256"] = self.report_sha256
+        return payload
+
+    def to_g11_evidence_record(
+        self,
+        *,
+        evidence_id: str = "ev-g11-benchmarks-k1-k24",
+        artifact_path: str = "g11_adversarial_report.json",
+        command: str = "run_benchmarks_k1_k24",
+    ) -> EvidenceRecord:
+        """Converte o relatório ``K1–K24`` em ``EvidenceRecord`` auditável para o gate ``G11``."""
+        return EvidenceRecord(
+            evidence_id=evidence_id,
+            gate_id=GateId.G11,
+            claimed_state=(
+                ChecklistItemState.TESTED_PASS
+                if self.all_passed
+                else ChecklistItemState.TESTED_FAIL
+            ),
+            artifact_sha256=self.report_sha256,
+            artifact_path=artifact_path,
+            commit_sha=self.commit_sha,
+            verifier_id=self.verifier_id,
+            command=command,
+            summary=(
+                "Bateria K1–K24 aprovada sem regressão quadrática (AGI=NOT_DEMONSTRATED)."
+                if self.all_passed
+                else "Bateria K1–K24 reprovada fail-closed (limite anti-DoS ou regressão quadrática)."
+            ),
+            checklist_id=ChecklistId.L,
+            manifest_ids=("M22",),
+        )
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        cases: Sequence[BenchmarkCaseMetric],
+        quadratic_regression_detected: bool,
+        commit_sha: str,
+        verifier_id: str,
+    ) -> BenchmarkK1K24Report:
+        """Constrói ``BenchmarkK1K24Report`` ordenado por ``K1..K24`` com ``report_sha256`` determinístico."""
+        by_id: dict[str, BenchmarkCaseMetric] = {}
+        for item in cases:
+            if not isinstance(item, BenchmarkCaseMetric):
+                raise IntegrityError(f"INVALID_BENCHMARK_CASE_TYPE ({type(item).__name__})")
+            if item.case_id in by_id:
+                raise IntegrityError(f"DUPLICATE_BENCHMARK_CASE_ID ({item.case_id})")
+            by_id[item.case_id] = item
+        missing = [cid for cid in BENCHMARK_K1_K24_IDS if cid not in by_id]
+        if missing:
+            raise IntegrityError(f"MISSING_BENCHMARK_K1_K24_CASES ({','.join(missing)})")
+        ordered = tuple(by_id[cid] for cid in BENCHMARK_K1_K24_IDS)
+        all_passed = all(item.passed for item in ordered) and not quadratic_regression_detected
+        unsigned = {
+            "schema": BENCHMARK_K1_K24_SCHEMA,
+            "policy_version": POLICY_VERSION,
+            "agi_status": AGI_STATUS_NOT_DEMONSTRATED,
+            "commit_sha": commit_sha,
+            "verifier_id": verifier_id,
+            "all_passed": all_passed,
+            "quadratic_regression_detected": quadratic_regression_detected,
+            "cases": [item.to_dict() for item in ordered],
+        }
+        return cls(
+            cases=ordered,
+            all_passed=all_passed,
+            quadratic_regression_detected=quadratic_regression_detected,
+            commit_sha=commit_sha,
+            verifier_id=verifier_id,
+            report_sha256=sha256_json(unsigned),
+        )
+
+
+@dataclass(frozen=True)
+class PlatformCheckJResult:
+    """Resultado imutável de um item individual da matriz nativa ``J1–J12``."""
+
+    check_id: str
+    title: str
+    state: ChecklistItemState
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.check_id, str) or self.check_id not in PLATFORM_J1_J12_IDS:
+            raise IntegrityError(f"INVALID_PLATFORM_J_CHECK_ID ({self.check_id!r})")
+        if not _is_nonempty_str(self.title):
+            raise IntegrityError(f"INVALID_PLATFORM_J_TITLE ({self.check_id})")
+        if not isinstance(self.state, ChecklistItemState):
+            raise IntegrityError(f"INVALID_PLATFORM_J_STATE ({self.check_id}={self.state!r})")
+        if not isinstance(self.detail, str):
+            raise IntegrityError(f"INVALID_PLATFORM_J_DETAIL ({self.check_id})")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado do item ``J1–J12`` em dicionário canônico."""
+        return {
+            "check_id": self.check_id,
+            "title": self.title,
+            "state": self.state.value,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class PlatformNativeProbeResult:
+    """Contrato imutável da sonda nativa de plataforma ``J1–J12`` para o gate ``G9``.
+
+    Exige filesystem local real suportado (``ext4``, ``xfs``, ``apfs`` ou ``ntfs``) para
+    elegibilidade de promoção ``G9`` e recusa fail-closed ``overlay``, ``tmpfs``, ``nfs``,
+    ``smb``/``cifs`` e filesystems desconhecidos.
+    """
+
+    os_name: Literal["posix", "nt"]
+    platform_info: str
+    detected_filesystem: str
+    target_platform_id: str | None
+    g9_promotable: bool
+    effective_state: ChecklistItemState
+    j1_j12_results: tuple[PlatformCheckJResult, ...]
+    commit_sha: str
+    verifier_id: str
+    probe_sha256: str
+    blocking_reasons: tuple[str, ...] = ()
+    durability_evidence: PlatformDurabilityEvidence | None = None
+    signed_attestation: SignedPlatformAttestation | None = None
+    agi_status: str = AGI_STATUS_NOT_DEMONSTRATED
+    schema: str = PLATFORM_NATIVE_PROBE_SCHEMA
+    policy_version: str = POLICY_VERSION
+
+    def __post_init__(self) -> None:
+        if self.schema != PLATFORM_NATIVE_PROBE_SCHEMA:
+            raise IntegrityError(f"INVALID_PLATFORM_NATIVE_PROBE_SCHEMA ({self.schema!r})")
+        if self.policy_version != POLICY_VERSION:
+            raise IntegrityError(f"INVALID_PLATFORM_NATIVE_PROBE_POLICY ({self.policy_version!r})")
+        if self.agi_status != AGI_STATUS_NOT_DEMONSTRATED:
+            raise IntegrityError(
+                f"AGI_EPISTEMIC_BOUNDARY_VIOLATION (agi_status={self.agi_status!r})"
+            )
+        if self.os_name not in PLATFORM_ATTESTATION_OS_NAMES:
+            raise IntegrityError(f"INVALID_PLATFORM_PROBE_OS_NAME ({self.os_name!r})")
+        if not _is_nonempty_str(self.platform_info):
+            raise IntegrityError("INVALID_PLATFORM_PROBE_PLATFORM_INFO")
+        if not _is_nonempty_str(self.detected_filesystem):
+            raise IntegrityError("INVALID_PLATFORM_PROBE_FILESYSTEM")
+        if self.detected_filesystem != self.detected_filesystem.strip().lower():
+            raise IntegrityError(
+                f"PLATFORM_PROBE_FILESYSTEM_MUST_BE_NORMALIZED ({self.detected_filesystem!r})"
+            )
+        if not isinstance(self.g9_promotable, bool):
+            raise IntegrityError("PLATFORM_PROBE_G9_PROMOTABLE_MUST_BE_BOOL")
+        if not isinstance(self.effective_state, ChecklistItemState):
+            raise IntegrityError(f"INVALID_PLATFORM_PROBE_STATE ({self.effective_state!r})")
+        if not isinstance(self.j1_j12_results, tuple):
+            raise IntegrityError("PLATFORM_PROBE_J1_J12_MUST_BE_TUPLE")
+        for check in self.j1_j12_results:
+            if not isinstance(check, PlatformCheckJResult):
+                raise IntegrityError(f"INVALID_PLATFORM_J_CHECK_TYPE ({type(check).__name__})")
+        check_ids = tuple(check.check_id for check in self.j1_j12_results)
+        if check_ids != PLATFORM_J1_J12_IDS:
+            raise IntegrityError(
+                f"PLATFORM_J1_J12_INCOMPLETE_OR_OUT_OF_ORDER (count={len(check_ids)})"
+            )
+        if not isinstance(self.blocking_reasons, tuple) or not all(
+            isinstance(r, str) and bool(r.strip()) for r in self.blocking_reasons
+        ):
+            raise IntegrityError("PLATFORM_PROBE_BLOCKING_REASONS_INVALID")
+        if not _is_valid_commit_sha(self.commit_sha):
+            raise IntegrityError(f"INVALID_PLATFORM_PROBE_COMMIT_SHA ({self.commit_sha!r})")
+        if not _is_nonempty_str(self.verifier_id):
+            raise IntegrityError("INVALID_PLATFORM_PROBE_VERIFIER_ID")
+
+        expected_platform_id, fs_supported, _ = classify_g9_filesystem(self.detected_filesystem)
+        if fs_supported:
+            if self.target_platform_id != expected_platform_id:
+                raise IntegrityError(
+                    "PLATFORM_PROBE_TARGET_PLATFORM_MISMATCH "
+                    f"(expected={expected_platform_id!r}, got={self.target_platform_id!r})"
+                )
+        else:
+            if self.target_platform_id is not None:
+                raise IntegrityError(
+                    "UNSUPPORTED_FILESYSTEM_MUST_HAVE_NONE_TARGET_PLATFORM "
+                    f"(fs={self.detected_filesystem!r}, target={self.target_platform_id!r})"
+                )
+            if self.g9_promotable:
+                raise IntegrityError(
+                    f"G9_PROMOTION_FORBIDDEN_FOR_FILESYSTEM ({self.detected_filesystem!r})"
+                )
+            if self.effective_state not in {
+                ChecklistItemState.NOT_ESTABLISHED,
+                ChecklistItemState.BLOCKED,
+            }:
+                raise IntegrityError(
+                    "UNSUPPORTED_FILESYSTEM_MUST_BE_NOT_ESTABLISHED_OR_BLOCKED "
+                    f"(fs={self.detected_filesystem!r}, state={self.effective_state.value})"
+                )
+
+        all_j_passed = all(c.state is ChecklistItemState.TESTED_PASS for c in self.j1_j12_results)
+        if self.g9_promotable:
+            if not fs_supported or not all_j_passed:
+                raise IntegrityError("G9_PROMOTABLE_REQUIRES_SUPPORTED_FS_AND_ALL_J1_J12_PASS")
+            if self.effective_state is not ChecklistItemState.TESTED_PASS:
+                raise IntegrityError("G9_PROMOTABLE_REQUIRES_TESTED_PASS_STATE")
+        elif self.effective_state in {
+            ChecklistItemState.TESTED_PASS,
+            ChecklistItemState.HOMOLOGATED,
+        }:
+            raise IntegrityError(
+                "NON_PROMOTABLE_PROBE_CANNOT_CLAIM_CLOSING_STATE "
+                f"(fs={self.detected_filesystem!r}, state={self.effective_state.value})"
+            )
+
+        if self.durability_evidence is not None:
+            if not isinstance(self.durability_evidence, PlatformDurabilityEvidence):
+                raise IntegrityError("INVALID_DURABILITY_EVIDENCE_TYPE")
+            if not self.g9_promotable and self.durability_evidence.state in {
+                ChecklistItemState.TESTED_PASS,
+                ChecklistItemState.HOMOLOGATED,
+            }:
+                raise IntegrityError("NON_PROMOTABLE_DURABILITY_EVIDENCE_FORBIDDEN_CLOSING_STATE")
+
+        if self.signed_attestation is not None:
+            if not isinstance(self.signed_attestation, SignedPlatformAttestation):
+                raise IntegrityError("INVALID_SIGNED_ATTESTATION_TYPE")
+            if not self.g9_promotable and self.signed_attestation.passed:
+                raise IntegrityError("NON_PROMOTABLE_ATTESTATION_CANNOT_BE_PASSED")
+            if self.signed_attestation.lock_probe_sha256 != self.probe_sha256:
+                raise IntegrityError("SIGNED_ATTESTATION_PROBE_SHA256_MISMATCH")
+
+        if not _is_valid_hex64(self.probe_sha256):
+            raise IntegrityError(f"INVALID_PLATFORM_PROBE_SHA256 ({self.probe_sha256!r})")
+        expected_sha = sha256_json(self.unsigned_payload_dict())
+        if self.probe_sha256 != expected_sha:
+            raise IntegrityError(
+                f"PLATFORM_PROBE_SHA256_MISMATCH (expected={expected_sha}, got={self.probe_sha256})"
+            )
+
+    def unsigned_payload_dict(self) -> dict[str, Any]:
+        """Retorna o payload canônico determinístico usado no cálculo de ``probe_sha256``."""
+        return {
+            "schema": self.schema,
+            "policy_version": self.policy_version,
+            "agi_status": self.agi_status,
+            "os_name": self.os_name,
+            "platform_info": self.platform_info,
+            "detected_filesystem": self.detected_filesystem,
+            "target_platform_id": self.target_platform_id,
+            "g9_promotable": self.g9_promotable,
+            "effective_state": self.effective_state.value,
+            "commit_sha": self.commit_sha,
+            "verifier_id": self.verifier_id,
+            "blocking_reasons": list(self.blocking_reasons),
+            "j1_j12_results": [c.to_dict() for c in self.j1_j12_results],
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o resultado completo da sonda nativa ``J1–J12`` com digest ``SHA-256``."""
+        payload = self.unsigned_payload_dict()
+        payload["probe_sha256"] = self.probe_sha256
+        payload["durability_evidence"] = (
+            {
+                "platform_id": self.durability_evidence.platform_id,
+                "state": self.durability_evidence.state.value,
+                "artifact_sha256": self.durability_evidence.artifact_sha256,
+                "commit_sha": self.durability_evidence.commit_sha,
+                "verifier_id": self.durability_evidence.verifier_id,
+                "notes": self.durability_evidence.notes,
+            }
+            if self.durability_evidence is not None
+            else None
+        )
+        payload["signed_attestation"] = (
+            self.signed_attestation.to_dict() if self.signed_attestation is not None else None
+        )
+        return payload
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        os_name: Literal["posix", "nt"],
+        platform_info: str,
+        detected_filesystem: str,
+        j1_j12_results: Sequence[PlatformCheckJResult],
+        commit_sha: str,
+        verifier_id: str,
+        blocking_reasons: Sequence[str] = (),
+        signer: PrincipalSignerProtocol | None = None,
+    ) -> PlatformNativeProbeResult:
+        """Constrói ``PlatformNativeProbeResult`` determinístico com ``PlatformDurabilityEvidence``."""
+        fs_norm = (
+            detected_filesystem.strip().lower()
+            if isinstance(detected_filesystem, str) and detected_filesystem.strip()
+            else "unknown"
+        )
+        by_id: dict[str, PlatformCheckJResult] = {}
+        for item in j1_j12_results:
+            if not isinstance(item, PlatformCheckJResult):
+                raise IntegrityError(f"INVALID_PLATFORM_J_CHECK_TYPE ({type(item).__name__})")
+            if item.check_id in by_id:
+                raise IntegrityError(f"DUPLICATE_PLATFORM_J_CHECK_ID ({item.check_id})")
+            by_id[item.check_id] = item
+        missing = [cid for cid in PLATFORM_J1_J12_IDS if cid not in by_id]
+        if missing:
+            raise IntegrityError(f"MISSING_PLATFORM_J1_J12_CHECKS ({','.join(missing)})")
+        ordered = tuple(by_id[cid] for cid in PLATFORM_J1_J12_IDS)
+
+        target_platform_id, fs_supported, fs_reason = classify_g9_filesystem(fs_norm)
+        reasons = list(blocking_reasons)
+        if not fs_supported:
+            reasons.append(fs_reason)
+
+        all_j_passed = all(c.state is ChecklistItemState.TESTED_PASS for c in ordered)
+        any_j_failed = any(c.state is ChecklistItemState.TESTED_FAIL for c in ordered)
+        g9_promotable = fs_supported and all_j_passed
+
+        if not fs_supported:
+            effective_state = (
+                ChecklistItemState.BLOCKED
+                if (_is_blocked_network_fs(fs_norm) or _is_blocked_ephemeral_g9_fs(fs_norm))
+                else ChecklistItemState.NOT_ESTABLISHED
+            )
+        elif g9_promotable:
+            effective_state = ChecklistItemState.TESTED_PASS
+        elif any_j_failed:
+            effective_state = ChecklistItemState.TESTED_FAIL
+        else:
+            effective_state = ChecklistItemState.BLOCKED
+
+        dedup_reasons = tuple(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
+        unsigned = {
+            "schema": PLATFORM_NATIVE_PROBE_SCHEMA,
+            "policy_version": POLICY_VERSION,
+            "agi_status": AGI_STATUS_NOT_DEMONSTRATED,
+            "os_name": os_name,
+            "platform_info": platform_info,
+            "detected_filesystem": fs_norm,
+            "target_platform_id": target_platform_id,
+            "g9_promotable": g9_promotable,
+            "effective_state": effective_state.value,
+            "commit_sha": commit_sha,
+            "verifier_id": verifier_id,
+            "blocking_reasons": list(dedup_reasons),
+            "j1_j12_results": [c.to_dict() for c in ordered],
+        }
+        probe_sha = sha256_json(unsigned)
+
+        durability = PlatformDurabilityEvidence(
+            platform_id=target_platform_id if target_platform_id is not None else fs_norm,
+            state=effective_state,
+            artifact_sha256=probe_sha,
+            commit_sha=commit_sha,
+            verifier_id=verifier_id,
+            notes=(
+                f"Sonda nativa J1–J12 aprovada em {target_platform_id} (fs={fs_norm})."
+                if g9_promotable
+                else (
+                    f"Promoção G9 bloqueada fail-closed em fs={fs_norm}: "
+                    f"{', '.join(dedup_reasons) or effective_state.value}."
+                )
+            ),
+        )
+
+        signed_att: SignedPlatformAttestation | None = None
+        if signer is not None:
+            from .nca001_adapter import sign_platform_attestation
+
+            signed_att = sign_platform_attestation(
+                os_name=os_name,
+                platform_info=platform_info,
+                commit_sha=commit_sha,
+                executed=True,
+                passed=g9_promotable,
+                lock_probe_sha256=probe_sha,
+                signer=signer,
+            )
+
+        return cls(
+            os_name=os_name,
+            platform_info=platform_info,
+            detected_filesystem=fs_norm,
+            target_platform_id=target_platform_id,
+            g9_promotable=g9_promotable,
+            effective_state=effective_state,
+            j1_j12_results=ordered,
+            commit_sha=commit_sha,
+            verifier_id=verifier_id,
+            probe_sha256=probe_sha,
+            blocking_reasons=dedup_reasons,
+            durability_evidence=durability,
+            signed_attestation=signed_att,
+        )
+
+
+@runtime_checkable
+class PlatformNativeCollectorProtocol(Protocol):
+    """Protocolo estrutural de coleta nativa de evidências ``J1–J12`` para ``G9``."""
+
+    def __call__(
+        self,
+        work_dir: str,
+        *,
+        commit_sha: str,
+        verifier_id: str = ...,
+        signer: PrincipalSignerProtocol | None = ...,
+        trust_store: AuthorityTrustStoreProtocol | None = ...,
+        fs_type_detector: FsTypeDetector | None = ...,
+    ) -> PlatformNativeProbeResult: ...
+
+
 def _validate_evidence_record(record: EvidenceRecord) -> tuple[list[str], bool]:
     """Valida um ``EvidenceRecord`` em O(1).
 
@@ -869,7 +1485,7 @@ def _evaluate_g9_platforms(
                 )
             )
 
-    # Verifica tentativa de promoção de filesystems de rede bloqueados (NFS/SMB/CIFS)
+    # Verifica tentativa de promoção de filesystems de rede (NFS/SMB/CIFS) ou efêmeros (overlay/tmpfs)
     for norm_plat, entries in platform_entries.items():
         if _is_blocked_network_fs(norm_plat):
             network_fs_status[norm_plat] = NETWORK_FS_SUPPORT_STATUS
@@ -881,6 +1497,16 @@ def _evaluate_g9_platforms(
                     ChecklistItemState.STATIC_VERIFIED,
                 }:
                     blocking_reasons.append(f"G9_NETWORK_FS_NOT_ESTABLISHED:{norm_plat}")
+                    has_block = True
+        elif _is_blocked_ephemeral_g9_fs(norm_plat):
+            for entry in entries:
+                if entry.state in {
+                    ChecklistItemState.TESTED_PASS,
+                    ChecklistItemState.HOMOLOGATED,
+                    ChecklistItemState.IMPLEMENTED,
+                    ChecklistItemState.STATIC_VERIFIED,
+                }:
+                    blocking_reasons.append(f"G9_UNSUPPORTED_EPHEMERAL_FS_BLOCKED:{norm_plat}")
                     has_block = True
 
     g9_matrix: dict[str, ChecklistItemState] = {}
@@ -1527,13 +2153,23 @@ __all__ = [
     "AGI_STATUS_NOT_DEMONSTRATED",
     "ALL_CHECKLIST_IDS",
     "ALL_GATE_IDS",
+    "BENCHMARK_K1_K24_CATEGORIES",
+    "BENCHMARK_K1_K24_IDS",
+    "BENCHMARK_K1_K24_SCHEMA",
+    "BLOCKED_EPHEMERAL_G9_FS_PREFIXES",
+    "BLOCKED_EPHEMERAL_G9_FS_TYPES",
+    "BLOCKED_G9_FILESYSTEM_PREFIXES",
+    "BLOCKED_G9_FILESYSTEM_TYPES",
     "BLOCKED_NETWORK_FS_PREFIXES",
     "BLOCKED_NETWORK_FS_TYPES",
+    "BenchmarkCaseMetric",
+    "BenchmarkK1K24Report",
     "CHECKLIST_CATALOG",
     "ChecklistDescriptor",
     "ChecklistId",
     "ChecklistItemState",
     "EvidenceRecord",
+    "G9_FILESYSTEM_TO_PLATFORM_ID",
     "G12ApprovalRecord",
     "GATE_CATALOG",
     "GateDescriptor",
@@ -1545,11 +2181,18 @@ __all__ = [
     "MANIFEST_ITEM_IDS",
     "ManifestItemDescriptor",
     "NETWORK_FS_SUPPORT_STATUS",
+    "PLATFORM_J1_J12_IDS",
+    "PLATFORM_NATIVE_PROBE_SCHEMA",
     "PREREQUISITE_GATE_IDS",
+    "PlatformCheckJResult",
     "PlatformDurabilityEvidence",
+    "PlatformNativeCollectorProtocol",
+    "PlatformNativeProbeResult",
     "REQUIRED_CLOSING_EVIDENCE_FIELDS",
     "REQUIRED_G9_PLATFORMS",
     "ReleaseReadinessStatus",
+    "SUPPORTED_G9_REAL_FILESYSTEMS",
+    "classify_g9_filesystem",
     "evaluate_homologation_matrix",
     "inspect_ledger_v0616_baseline",
 ]

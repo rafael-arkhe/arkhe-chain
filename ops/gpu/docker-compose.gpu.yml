@@ -13,6 +13,7 @@ services:
       context: ../..
       dockerfile: ops/gpu/Dockerfile.gpu
     container_name: arkhe-gpu-eval
+    shm_size: ${ARKHE_SHM_SIZE:-2gb}
     security_opt:
       - "no-new-privileges:true"
     cap_drop:
@@ -30,6 +31,7 @@ services:
       XDG_CONFIG_HOME: /tmp/xdg-config
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"
     volumes:
       - ../..:/workspace:ro
       - ${ARKHE_MODELS_DIR:-./models}:/models:ro
