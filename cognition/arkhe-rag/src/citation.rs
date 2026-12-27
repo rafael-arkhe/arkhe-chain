@@ -110,6 +110,12 @@ pub enum CitationError {
         entailment_score: f64,
         contradiction_score: f64,
     },
+    /// Claim ou evidência rejeitada em modo fail-closed por conter caractere
+    /// invisível de controle (`Cf`, bidi overrides, Unicode Tags) ou mistura
+    /// intra-token de scripts confusáveis (ex.: Latim + Cirílico/Grego).
+    SuspiciousUnicodeObfuscation {
+        codepoint: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,7 +163,220 @@ impl Default for OverlapVerifier {
     }
 }
 
+// ---- Unicode obfuscation guard (O(N) tempo, O(1) espaço auxiliar por token) ----
+
+const SCRIPT_LATIN: u8 = 1 << 0;
+const SCRIPT_CYRILLIC: u8 = 1 << 1;
+const SCRIPT_GREEK: u8 = 1 << 2;
+
+/// Detecta caracteres invisíveis de controle (`Cf`), overrides/isolates bidi,
+/// Unicode Tags (`U+E0000..=U+E007F`), fillers e controles não-whitespace.
+fn is_suspicious_unicode_control(ch: char) -> bool {
+    crate::is_invisible_or_filler(ch)
+        || matches!(
+            ch,
+            '\u{0080}'..='\u{009F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+        )
+}
+
+/// Mapeia um caractere alfabético para sua máscara de script confusável
+/// (`LATIN = 1<<0`, `CYRILLIC = 1<<1`, `GREEK = 1<<2`), ou `0` para outros scripts/dígitos.
+fn confusable_script_bit(ch: char) -> u8 {
+    match ch {
+        'A'..='Z'
+        | 'a'..='z'
+        | '\u{00C0}'..='\u{00D6}'
+        | '\u{00D8}'..='\u{00F6}'
+        | '\u{00F8}'..='\u{024F}'
+        | '\u{1E00}'..='\u{1EFF}'
+        | '\u{2C60}'..='\u{2C7F}'
+        | '\u{A720}'..='\u{A7FF}'
+        | '\u{AB30}'..='\u{AB6F}'
+        | '\u{FB00}'..='\u{FB06}'
+        | '\u{FF21}'..='\u{FF3A}'
+        | '\u{FF41}'..='\u{FF5A}' => SCRIPT_LATIN,
+        '\u{0400}'..='\u{04FF}'
+        | '\u{0500}'..='\u{052F}'
+        | '\u{1C80}'..='\u{1C8F}'
+        | '\u{2DE0}'..='\u{2DFF}'
+        | '\u{A640}'..='\u{A69F}' => SCRIPT_CYRILLIC,
+        '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}' => SCRIPT_GREEK,
+        _ => 0,
+    }
+}
+
+/// Rejeita em modo fail-closed (tempo O(N), espaço auxiliar O(1) por token)
+/// qualquer texto contendo caracteres invisíveis/controle (`Cf`, bidi overrides,
+/// Unicode Tags) ou mistura intra-token de scripts confusáveis (Latim, Cirílico, Grego).
+pub fn reject_suspicious_unicode(text: &str) -> Result<(), CitationError> {
+    let mut token_scripts: u8 = 0;
+    for ch in text.chars() {
+        if is_suspicious_unicode_control(ch) {
+            return Err(CitationError::SuspiciousUnicodeObfuscation {
+                codepoint: ch as u32,
+            });
+        }
+        if crate::is_combining_mark(ch) {
+            // Marcas combinantes pertencem ao mesmo token e não reiniciam a máscara.
+            continue;
+        }
+        if ch.is_alphanumeric() || ch == '_' {
+            token_scripts |= confusable_script_bit(ch);
+            if token_scripts.count_ones() > 1 {
+                return Err(CitationError::SuspiciousUnicodeObfuscation {
+                    codepoint: ch as u32,
+                });
+            }
+        } else {
+            token_scripts = 0;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_unicode_inputs(
+    claims: &[Claim<'_>],
+    evidence: &[Evidence<'_>],
+) -> Result<(), CitationError> {
+    for chunk in evidence {
+        reject_suspicious_unicode(chunk.text)?;
+    }
+    for claim in claims {
+        reject_suspicious_unicode(claim.text)?;
+    }
+    Ok(())
+}
+
 // ---- Tokenizer (hand-rolled) ----
+
+/// Identifica caracteres invisíveis, zero-width, controles bidirecionais, fillers,
+/// Unicode Tags e seletores de variação que devem ser removidos antes da tokenização.
+#[inline]
+fn is_invisible_citation_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// Dobra formas ASCII de largura completa (`U+FF01..=U+FF5E` -> `0x21..=0x7E`),
+/// espaço ideográfico (`U+3000` -> `' '`) e homóglifos confusáveis cirílicos/gregos
+/// (subconjunto UTS #39) via tabela estática `match` em O(1), preservando caixa e
+/// diacríticos latinos.
+#[inline]
+fn fold_citation_char(ch: char) -> char {
+    match ch {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+        '\u{3000}' => ' ',
+        // Cirílico maiúsculo -> Latino ASCII maiúsculo
+        '\u{0410}' => 'A',              // А
+        '\u{0412}' => 'B',              // В
+        '\u{0421}' => 'C',              // С
+        '\u{0415}' => 'E',              // Е
+        '\u{041D}' => 'H',              // Н
+        '\u{0406}' | '\u{04C0}' => 'I', // І, Ӏ
+        '\u{0408}' => 'J',              // Ј
+        '\u{041A}' => 'K',              // К
+        '\u{041C}' => 'M',              // М
+        '\u{041E}' => 'O',              // О
+        '\u{0420}' => 'P',              // Р
+        '\u{051A}' => 'Q',              // Ԛ
+        '\u{0405}' => 'S',              // Ѕ
+        '\u{0422}' => 'T',              // Т
+        '\u{051C}' => 'W',              // Ԝ
+        '\u{0425}' => 'X',              // Х
+        '\u{04AE}' => 'Y',              // Ү
+        // Cirílico minúsculo -> Latino ASCII minúsculo
+        '\u{0430}' => 'a', // а
+        '\u{0441}' => 'c', // с
+        '\u{0501}' => 'd', // ԁ
+        '\u{0435}' => 'e', // е
+        '\u{04BB}' => 'h', // һ
+        '\u{0456}' => 'i', // і
+        '\u{0458}' => 'j', // ј
+        '\u{043A}' => 'k', // к
+        '\u{04CF}' => 'l', // ӏ
+        '\u{043E}' => 'o', // о
+        '\u{0440}' => 'p', // р
+        '\u{051B}' => 'q', // ԛ
+        '\u{0455}' => 's', // ѕ
+        '\u{0475}' => 'v', // ѵ
+        '\u{051D}' => 'w', // ԝ
+        '\u{0445}' => 'x', // х
+        '\u{0443}' => 'y', // у
+        // Grego maiúsculo -> Latino ASCII maiúsculo
+        '\u{0391}' => 'A', // Α
+        '\u{0392}' => 'B', // Β
+        '\u{03F9}' => 'C', // Ϲ
+        '\u{0395}' => 'E', // Ε
+        '\u{0397}' => 'H', // Η
+        '\u{0399}' => 'I', // Ι
+        '\u{039A}' => 'K', // Κ
+        '\u{039C}' => 'M', // Μ
+        '\u{039D}' => 'N', // Ν
+        '\u{039F}' => 'O', // Ο
+        '\u{03A1}' => 'P', // Ρ
+        '\u{03A4}' => 'T', // Τ
+        '\u{03A5}' => 'Y', // Υ
+        '\u{03A7}' => 'X', // Χ
+        '\u{0396}' => 'Z', // Ζ
+        // Grego minúsculo -> Latino ASCII minúsculo
+        '\u{03B1}' => 'a', // α
+        '\u{03F2}' => 'c', // ϲ
+        '\u{03B5}' => 'e', // ε
+        '\u{03B9}' => 'i', // ι
+        '\u{03BA}' => 'k', // κ
+        '\u{03BF}' => 'o', // ο
+        '\u{03C1}' => 'p', // ρ
+        '\u{03C4}' => 't', // τ
+        '\u{03C5}' => 'u', // υ
+        '\u{03BD}' => 'v', // ν
+        '\u{03C7}' => 'x', // χ
+        other => other,
+    }
+}
+
+/// Normaliza texto de citação em passagem única O(N) antes da tokenização:
+/// remove caracteres invisíveis/zero-width/bidi/fillers/tags/seletores de variação
+/// e dobra formas ASCII de largura completa (`U+FF01..=U+FF5E`) e homóglifos
+/// confusáveis cirílicos/gregos (subconjunto UTS #39), preservando caixa e
+/// diacríticos latinos para exatidão literal de entidades.
+pub(crate) fn canonicalize_citation_text(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if is_invisible_citation_char(ch) {
+            continue;
+        }
+        out.push(fold_citation_char(ch));
+    }
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
@@ -166,7 +385,7 @@ enum Token {
     Punct(char),
 }
 
-fn tokenize(input: &str) -> Vec<Token> {
+fn tokenize_canonical(input: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut iter = input.char_indices().peekable();
     while let Some((start, ch)) = iter.next() {
@@ -210,6 +429,11 @@ fn tokenize(input: &str) -> Vec<Token> {
         }
     }
     tokens
+}
+
+fn tokenize(input: &str) -> Vec<Token> {
+    let canonical = canonicalize_citation_text(input);
+    tokenize_canonical(&canonical)
 }
 
 // ---- Entity extraction ----
@@ -407,6 +631,7 @@ impl CitationVerifier for OverlapVerifier {
                 score: 0.0,
             });
         }
+        validate_unicode_inputs(claims, evidence)?;
         let mut evidence_cache = build_evidence_cache(evidence);
         for claim in claims {
             // 1. Resolve the cited chunk in O(1) via lazy evidence cache.
@@ -429,7 +654,7 @@ pub fn evidence_from_chunk<'a>(id: &'a str, text: &'a str) -> Evidence<'a> {
 #[cfg(test)]
 mod tests {
     use super::citation_clauses::{
-        extract_clauses, fold_latin_diacritics, has_clause_antonym_or_role_inversion,
+        canonicalize_lexical_token, extract_clauses, has_clause_antonym_or_role_inversion,
         has_negation_mismatch_clauses,
     };
     use super::*;
@@ -703,7 +928,7 @@ mod tests {
             let p_folded: HashSet<String> = tokenize(premise)
                 .into_iter()
                 .filter_map(|t| match t {
-                    Token::Word(w) => Some(fold_latin_diacritics(&w)),
+                    Token::Word(w) => Some(canonicalize_lexical_token(&w)),
                     _ => None,
                 })
                 .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
@@ -711,7 +936,7 @@ mod tests {
             let h_folded: HashSet<String> = tokenize(hypothesis)
                 .into_iter()
                 .filter_map(|t| match t {
-                    Token::Word(w) => Some(fold_latin_diacritics(&w)),
+                    Token::Word(w) => Some(canonicalize_lexical_token(&w)),
                     _ => None,
                 })
                 .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
@@ -838,5 +1063,94 @@ mod tests {
             overlap.verify(&claims, &evidence),
             Err(CitationError::UnknownEvidence(ref id)) if id == "ev-missing"
         ));
+    }
+
+    #[test]
+    fn test_canonicalize_citation_text_strips_invisibles_and_folds_confusables() {
+        assert_eq!(canonicalize_citation_text("n\u{200B}ot"), "not");
+        assert_eq!(canonicalize_citation_text("n\u{043E}t"), "not");
+        assert_eq!(canonicalize_citation_text("p\u{0435}rmitted"), "permitted");
+        assert_eq!(
+            canonicalize_citation_text("\u{FF4E}\u{FF4F}\u{FF54}"),
+            "not"
+        );
+        // Controles bidi, fillers (U+3164, U+2800), BOM, tags e seletores de variação.
+        let heavily_obfuscated =
+            "\u{FEFF}n\u{200D}\u{202E}\u{2060}\u{3164}\u{2800}\u{FE0F}\u{E0001}\u{E0100}ot";
+        let canonical = canonicalize_citation_text(heavily_obfuscated);
+        assert_eq!(canonical, "not");
+        // Idempotência: f(f(x)) == f(x).
+        assert_eq!(canonicalize_citation_text(&canonical), canonical);
+        // Homóglifos cirílicos e gregos (incluindo palochka 'ӏ' e grego 'α/ε/ι/ο/ρ/υ/ν').
+        assert_eq!(
+            canonicalize_citation_text("\u{0430}\u{04CF}\u{04CF}\u{043E}w\u{0435}d"),
+            "allowed"
+        );
+        assert_eq!(
+            canonicalize_citation_text("n\u{03B5}\u{03BD}\u{03B5}r"),
+            "never"
+        );
+        assert_eq!(
+            canonicalize_citation_text("\u{03C1}\u{03B5}rm\u{03B9}tted"),
+            "permitted"
+        );
+        assert_eq!(canonicalize_citation_text("isn\u{FF07}t"), "isn't");
+        // Preserva caixa e diacríticos latinos para exatidão literal de entidades.
+        assert_eq!(canonicalize_citation_text("São Paulo"), "São Paulo");
+    }
+
+    #[test]
+    fn test_unicode_obfuscation_guard_edge_cases_and_overlap_verifier() {
+        // Benign text: Portuguese accents, pure non-Latin tokens separated by spaces/hyphens.
+        assert!(reject_suspicious_unicode("Alice não está autorizada em São Paulo.").is_ok());
+        assert!(reject_suspicious_unicode("policy α-particle политика").is_ok());
+
+        // Invisible Cf / bidi / Unicode Tags rejected with exact codepoint.
+        assert_eq!(
+            reject_suspicious_unicode("n\u{200B}ot"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x200B })
+        );
+        assert_eq!(
+            reject_suspicious_unicode("allow \u{202E}yned"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x202E })
+        );
+        assert_eq!(
+            reject_suspicious_unicode("policy\u{E0041}"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0xE0041 })
+        );
+
+        // NFD combining mark does not reset token_scripts mask (cannot split mixed scripts).
+        assert_eq!(
+            reject_suspicious_unicode("na\u{0303}\u{043E}"),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x043E })
+        );
+
+        // OverlapVerifier rejects obfuscated claim or evidence fail-closed.
+        let overlap = OverlapVerifier::default();
+        let clean_ev = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal security policy",
+        }];
+        let obfuscated_claim = [Claim {
+            text: "external transfer is n\u{043E}t permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            overlap.verify(&obfuscated_claim, &clean_ev),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x043E })
+        );
+
+        let obfuscated_ev = [Evidence {
+            id: "e1",
+            text: "external transfer is permitted by internal\u{200B} security policy",
+        }];
+        let clean_claim = [Claim {
+            text: "external transfer is permitted by internal security policy",
+            evidence_id: "e1",
+        }];
+        assert_eq!(
+            overlap.verify(&clean_claim, &obfuscated_ev),
+            Err(CitationError::SuspiciousUnicodeObfuscation { codepoint: 0x200B })
+        );
     }
 }

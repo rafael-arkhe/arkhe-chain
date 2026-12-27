@@ -17,11 +17,18 @@ use arkhe_ethercat_types::telemetry::{
     Ros2PublishedMessage, Ros2ReadOnlySink, TelemetrySeqlock, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC,
     MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
 };
-pub use arkhe_ethercat_types::telemetry::{DeterministicMcapReader, DeterministicMcapWriter};
+pub use arkhe_ethercat_types::telemetry::{
+    DeterministicMcapReader, DeterministicMcapWriter, McapReadPolicy, MAX_MCAP_FILE_BYTES,
+};
 use arkhe_safety_core::{HardwareEStopState, SafetyPlane33Dof};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
-use std::fs;
+use serde::{
+    de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+    Deserialize, Serialize,
+};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -37,6 +44,160 @@ const MCAP_OP_STATISTICS: u8 = 0x0B;
 const MCAP_OP_DATA_END: u8 = 0x0F;
 
 const MCAP_LIBRARY_ID: &str = "arkhe-ethercat-bus/0.1.0";
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Escreve `bytes` atomicamente em `path` usando arquivo temporário no mesmo diretório
+/// (`<nome>.tmp.<pid>.<seq>`), `sync_all`, `fs::rename` e `fsync` do diretório pai,
+/// removendo o temporário em caso de erro.
+fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), McapReplayError> {
+    let file_name = path.file_name().ok_or_else(|| {
+        McapReplayError::Io("caminho MCAP inválido: nome de arquivo ausente".to_string())
+    })?;
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = parent_dir.join(tmp_name);
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(McapReplayError::Io(err.to_string()));
+    }
+
+    #[cfg(unix)]
+    {
+        let dir = File::open(parent_dir).map_err(|e| McapReplayError::Io(e.to_string()))?;
+        dir.sync_all()
+            .map_err(|e| McapReplayError::Io(e.to_string()))?;
+    }
+
+    Ok(())
+}
+
+/// Guardião AACA F0.1 que percorre o valor JSON inteiro validando ausência de chaves
+/// duplicadas em qualquer nível de aninhamento (`HashSet<String>` escopado por objeto).
+struct DuplicateKeyGuard<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DuplicateKeyGuard<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("qualquer valor JSON válido sem chaves duplicadas")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element_seed(DuplicateKeyGuard(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut seen = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if seen.contains(&key) {
+                *self.0 = Some(key);
+                return Err(de::Error::custom("chave JSON duplicada"));
+            }
+            seen.insert(key);
+            map.next_value_seed(DuplicateKeyGuard(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// Decodifica um payload JSON de mensagem MCAP em modo estrito AACA F0.1,
+/// rejeitando fail-closed UTF-8 inválido, chaves duplicadas em qualquer nível de objeto e bytes residuais.
+fn decode_mcap_json_strict<T: DeserializeOwned>(payload: &[u8]) -> Result<T, McapReplayError> {
+    let text = std::str::from_utf8(payload).map_err(|e| {
+        McapReplayError::Serialization(format!("payload JSON com UTF-8 inválido (F0.1): {e}"))
+    })?;
+    let mut duplicate_key = None;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let scan = DuplicateKeyGuard(&mut duplicate_key).deserialize(&mut deserializer);
+    if let Some(key) = duplicate_key {
+        return Err(McapReplayError::DuplicateJsonKey(key));
+    }
+    scan.map_err(|e| McapReplayError::Serialization(e.to_string()))?;
+    deserializer
+        .end()
+        .map_err(|e| McapReplayError::Serialization(e.to_string()))?;
+    serde_json::from_str(text).map_err(|e| McapReplayError::Serialization(e.to_string()))
+}
 
 /// Constrói em tempo de compilação a tabela de consulta CRC-32 IEEE-802.3 (`[u32; 256]`).
 const fn build_crc32_ieee_table() -> [u32; 256] {
@@ -288,10 +449,11 @@ impl McapEpisodeWriter {
         self.record_frame(&frame)
     }
 
-    /// Finaliza o episódio e grava os bytes MCAP v0 diretamente no caminho de arquivo informado.
+    /// Finaliza o episódio e grava os bytes MCAP v0 atomicamente no caminho de arquivo informado
+    /// (arquivo temporário no mesmo diretório + `sync_all` + `rename` atômico + `fsync` do diretório pai).
     pub fn finish_to_path(self, path: &Path) -> Result<McapReplaySummary, McapReplayError> {
         let (bytes, summary) = self.finish()?;
-        fs::write(path, &bytes).map_err(|e| McapReplayError::Io(e.to_string()))?;
+        write_bytes_atomically(path, &bytes)?;
         Ok(summary)
     }
 }
@@ -432,6 +594,7 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
             last_cycle_seq,
             frames_digest_blake3,
             container_digest_blake3,
+            unverified_crc: false,
         };
 
         Ok((self.buffer, summary))
@@ -439,22 +602,107 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
 }
 
 /// Leitor/reprodutor determinístico offline de episódios em formato MCAP v0 / Foxglove.
+///
+/// Invariantes fail-closed:
+/// - Exige CRC-32 IEEE-802.3 não-zero e estritamente válido em `DataEnd` e `Footer` (`summary_end`).
+/// - Rejeita payloads JSON com chaves duplicadas em qualquer nível de aninhamento (AACA F0.1).
+/// - Exige arquivo regular (`metadata().is_file()`) e aplica teto estrito de bytes na leitura
+///   para evitar TOCTOU e exaustão de memória (OOM).
 pub struct McapEpisodeReader {
     bytes: Vec<u8>,
+    policy: McapReadPolicy,
 }
 
 impl McapEpisodeReader {
-    /// Cria um leitor a partir de bytes MCAP v0 em memória.
+    /// Cria um leitor a partir de bytes MCAP v0 em memória usando a política padrão [`McapReadPolicy::Strict`].
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Self {
         Self {
             bytes: bytes.into(),
+            policy: McapReadPolicy::Strict,
         }
     }
 
-    /// Carrega um container MCAP v0 diretamente do sistema de arquivos para replay offline.
+    /// Cria um leitor em memória explicitamente autorizado a auditar gravações legadas com CRC=0
+    /// (`McapReadPolicy::LegacyOptionalCrc`), mantendo F0.1 e limite `MAX_MCAP_FILE_BYTES`.
+    pub fn from_bytes_allow_unverified_crc(bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            policy: McapReadPolicy::LegacyOptionalCrc,
+        }
+    }
+
+    /// Carrega um container MCAP v0 diretamente do sistema de arquivos para replay offline,
+    /// aplicando o limite padrão [`MAX_MCAP_FILE_BYTES`] (64 MiB) e política [`McapReadPolicy::Strict`].
     pub fn from_path(path: &Path) -> Result<Self, McapReplayError> {
-        let bytes = fs::read(path).map_err(|e| McapReplayError::Io(e.to_string()))?;
-        Ok(Self { bytes })
+        Self::from_path_with_limit_and_policy(path, MAX_MCAP_FILE_BYTES, McapReadPolicy::Strict)
+    }
+
+    /// Carrega um container MCAP v0 do sistema de arquivos impondo invariantes fail-closed:
+    /// apenas arquivos regulares (`NonRegularFile`) cujo tamanho não exceda `max_bytes`
+    /// (`FileTooLarge`), com leitura limitada para prevenir TOCTOU/OOM e política [`McapReadPolicy::Strict`].
+    pub fn from_path_with_limit(path: &Path, max_bytes: u64) -> Result<Self, McapReplayError> {
+        Self::from_path_with_limit_and_policy(path, max_bytes, McapReadPolicy::Strict)
+    }
+
+    /// Carrega um container MCAP v0 do sistema de arquivos aplicando a política de leitura informada,
+    /// exigindo arquivo regular (`NonRegularFile`) e respeitando o limite [`MAX_MCAP_FILE_BYTES`].
+    pub fn from_path_with_policy(
+        path: &Path,
+        policy: McapReadPolicy,
+    ) -> Result<Self, McapReplayError> {
+        Self::from_path_with_limit_and_policy(path, MAX_MCAP_FILE_BYTES, policy)
+    }
+
+    /// Carrega um container MCAP v0 do sistema de arquivos aplicando limite explícito de bytes e
+    /// política de verificação CRC-32, exigindo arquivo regular (`NonRegularFile`) e leitura limitada.
+    pub fn from_path_with_limit_and_policy(
+        path: &Path,
+        max_bytes: u64,
+        policy: McapReadPolicy,
+    ) -> Result<Self, McapReplayError> {
+        let file = File::open(path).map_err(|e| McapReplayError::Io(e.to_string()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| McapReplayError::Io(e.to_string()))?;
+        if !metadata.is_file() {
+            return Err(McapReplayError::NonRegularFile);
+        }
+        let file_len = metadata.len();
+        if file_len > max_bytes {
+            return Err(McapReplayError::FileTooLarge {
+                actual: file_len,
+                max: max_bytes,
+            });
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| McapReplayError::Io(e.to_string()))?;
+        if (bytes.len() as u64) > max_bytes {
+            return Err(McapReplayError::FileTooLarge {
+                actual: bytes.len() as u64,
+                max: max_bytes,
+            });
+        }
+        Ok(Self { bytes, policy })
+    }
+
+    /// Carrega um container MCAP v0 explicitamente autorizado a auditar gravações legadas com CRC=0
+    /// (`McapReadPolicy::LegacyOptionalCrc`), mantendo F0.1, verificação de arquivo regular e `MAX_MCAP_FILE_BYTES`.
+    pub fn from_path_allow_unverified_crc(path: &Path) -> Result<Self, McapReplayError> {
+        Self::from_path_with_policy(path, McapReadPolicy::LegacyOptionalCrc)
+    }
+
+    /// Habilita explicitamente a política legada [`McapReadPolicy::LegacyOptionalCrc`] nesta instância
+    /// para auditoria de gravações externas com CRC=0.
+    pub fn allow_unverified_crc(mut self) -> Self {
+        self.policy = McapReadPolicy::LegacyOptionalCrc;
+        self
+    }
+
+    /// Retorna a política de leitura ativa neste leitor MCAP.
+    pub fn policy(&self) -> McapReadPolicy {
+        self.policy
     }
 }
 
@@ -462,6 +710,12 @@ impl DeterministicMcapReader for McapEpisodeReader {
     fn replay_frames(
         &self,
     ) -> Result<(Vec<RoboticsTelemetryFrame>, McapReplaySummary), McapReplayError> {
+        if (self.bytes.len() as u64) > MAX_MCAP_FILE_BYTES {
+            return Err(McapReplayError::FileTooLarge {
+                actual: self.bytes.len() as u64,
+                max: MAX_MCAP_FILE_BYTES,
+            });
+        }
         if self.bytes.len() < MCAP_MAGIC.len() * 2 {
             return Err(McapReplayError::InvalidMagic);
         }
@@ -477,6 +731,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
         let mut seen_header = false;
         let mut seen_data_end = false;
         let mut seen_footer = false;
+        let mut unverified_crc = false;
         let mut stats_message_count: Option<u64> = None;
 
         let mut registered_schemas: BTreeMap<u16, String> = BTreeMap::new();
@@ -572,8 +827,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
                         }
                     }
 
-                    let frame: RoboticsTelemetryFrame = serde_json::from_slice(payload)
-                        .map_err(|e| McapReplayError::Serialization(e.to_string()))?;
+                    let frame: RoboticsTelemetryFrame = decode_mcap_json_strict(payload)?;
                     frame.snapshot.validate_finite()?;
 
                     if let Some(prev_seq) = last_cycle_seq {
@@ -618,12 +872,25 @@ impl DeterministicMcapReader for McapEpisodeReader {
                 MCAP_OP_DATA_END => {
                     let mut c = 0;
                     let expected_crc = read_u32_le(body, &mut c)?;
-                    let actual_crc = crc32_ieee(&self.bytes[..record_start]);
-                    if expected_crc != 0 && expected_crc != actual_crc {
-                        return Err(McapReplayError::ChecksumMismatch {
-                            expected: expected_crc,
-                            actual: actual_crc,
-                        });
+                    if expected_crc == 0 {
+                        match self.policy {
+                            McapReadPolicy::Strict => {
+                                return Err(McapReplayError::MissingChecksum {
+                                    section: "data_end",
+                                });
+                            }
+                            McapReadPolicy::LegacyOptionalCrc => {
+                                unverified_crc = true;
+                            }
+                        }
+                    } else {
+                        let actual_crc = crc32_ieee(&self.bytes[..record_start]);
+                        if expected_crc != actual_crc {
+                            return Err(McapReplayError::ChecksumMismatch {
+                                expected: expected_crc,
+                                actual: actual_crc,
+                            });
+                        }
                     }
                     seen_data_end = true;
                 }
@@ -637,11 +904,22 @@ impl DeterministicMcapReader for McapEpisodeReader {
                     let summary_start = read_u64_le(body, &mut c)? as usize;
                     let _summary_offset_start = read_u64_le(body, &mut c)?;
                     let expected_summary_crc = read_u32_le(body, &mut c)?;
-                    if expected_summary_crc != 0 {
-                        let crc_end = record_start + 1 + 8 + 16;
-                        if summary_start > crc_end || crc_end > self.bytes.len() {
-                            return Err(McapReplayError::TruncatedRecord);
+                    let crc_end = record_start + 1 + 8 + 16;
+                    if summary_start > crc_end || crc_end > self.bytes.len() {
+                        return Err(McapReplayError::TruncatedRecord);
+                    }
+                    if expected_summary_crc == 0 {
+                        match self.policy {
+                            McapReadPolicy::Strict => {
+                                return Err(McapReplayError::MissingChecksum {
+                                    section: "summary_end",
+                                });
+                            }
+                            McapReadPolicy::LegacyOptionalCrc => {
+                                unverified_crc = true;
+                            }
                         }
+                    } else {
                         let actual_summary_crc = crc32_ieee(&self.bytes[summary_start..crc_end]);
                         if expected_summary_crc != actual_summary_crc {
                             return Err(McapReplayError::ChecksumMismatch {
@@ -689,6 +967,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
             last_cycle_seq: last.cycle_seq,
             frames_digest_blake3,
             container_digest_blake3,
+            unverified_crc,
         };
 
         Ok((frames, summary))

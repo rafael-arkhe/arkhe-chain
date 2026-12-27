@@ -13,6 +13,7 @@ pub mod events;
 pub mod events_custody;
 pub mod events_outbox;
 pub mod events_pg;
+pub mod events_pool_config;
 pub mod events_saga;
 pub mod pipeline;
 pub mod providers;
@@ -146,6 +147,7 @@ pub fn build_egress_client(
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback)));
     if let Some(ua) = user_agent {
@@ -166,6 +168,7 @@ pub fn build_blocking_egress_client(
 ) -> Result<reqwest::blocking::Client, String> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback)));
     if let Some(ua) = user_agent {

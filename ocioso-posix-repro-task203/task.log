@@ -1,0 +1,138 @@
+=== 1. LINUX/POSIX RUNNER ENVIRONMENT ===
+UNAME: Linux bc8c9b51411b 6.18.63 #1-NixOS SMP PREEMPT_DYNAMIC Tue Nov 10 18:07:06 UTC 2026 x86_64 GNU/Linux
+OS_NAME: posix PLATFORM: Linux-6.18.63-x86_64-with-glibc2.41 PYTHON: 3.12.16 (main, Nov 24 2026, 05:00:06) [GCC 14.2.0]
+CPU_COUNT: 4 MP_START_METHOD: fork
+DF_TMP:
+Filesystem     Type     Size  Used Avail Use% Mounted on
+overlay        overlay   98G   26G   67G  28% /
+
+=== 2. INSTALL CRYPTOGRAPHY ===
+CRYPTOGRAPHY_VERSION: 51.0.1
+
+=== 3. FETCH PUBLISHED ARTIFACTS FROM GITHUB COMMIT 6d73d63098d2d75640b06539da911dac043e6e46 ===
+FETCHED: dcf11816cee85bcc592e2ed094069109f92dc044eb95436e19ec061d3ec0808f  SUPPLEMENT-V02-MANIFEST.sha256 (445 bytes)
+FETCHED: 92cbb8df0b314e80d383d1cbe76178bd9203026807049e4522247301fd682e43  orch_m1_m4_recovery_v0617.py (253701 bytes)
+FETCHED: a047b88e6a92ecced7fde6ac044258e62c96fe54ec629cfc69b017717a625633  test_v0617_homologation_supplement_v02.py (83004 bytes)
+FETCHED: fb1accf3661b17346a7147feff99552a8b7061dc024e11eee3dc2129d1138f03  AACA-EXT-ORCH-AGI-001-V0617-INDEPENDENT-STATIC-AUDIT-v0.1.md (11176 bytes)
+FETCHED: 3802339f0d9993d7eea05a1d3e444ac8fd4de5081cbcd2695a4db0f362344e1b  homologation-supplement-report-v0.6.17-v0.2.json (4214 bytes)
+
+=== 4. PRE-RUN INPUT HASH CHECK (sha256sum -c SUPPLEMENT-V02-MANIFEST.sha256) ===
+AACA-EXT-ORCH-AGI-001-V0617-INDEPENDENT-STATIC-AUDIT-v0.1.md: OK
+homologation-supplement-report-v0.6.17-v0.2.json: OK
+orch_m1_m4_recovery_v0617.py: OK
+test_v0617_homologation_supplement_v02.py: OK
+
+=== 5. UNMOCKED NATIVE POSIX sync_parent_dir() & fcntl.flock PROBE ===
+NATIVE_POSIX_DIR_FSYNC_AND_FCNTL_VERIFIED=True
+
+=== 6. RUN FROZEN BASELINE SUITE (python3 -O orch_m1_m4_recovery_v0617.py) ===
+BASELINE_EXIT_CODE=0 DURATION_SEC=21.768
+{
+  "schema": "aaca-v0617-test-execution-report",
+  "policy_version": "ocrh-policy-v0.6.17",
+  "passed": 22,
+  "total": 22,
+  "all_passed": true,
+  "persisted_sample_audit": {
+    "integrity_verified": true,
+    "verified": true,
+    "writable": true,
+    "ledger_id": "led-persisted-recovered",
+    "anchor_status": "APPROVED",
+    "event_count": 5,
+    "head_digest": "47870efd0a5956cfa0910b6531e7d9b82bc7a11e8b185dd8874c8a38a4e59c73",
+    "file_sha256": "d96bc10e0413bac17d396e837dd1f46f9f5ae3bb7069a0956c6616058c914d8b"
+  },
+  "manifest_sha256_file": "/tmp/arkhe_posix_repro_6d73d630/MANIFEST.sha256"
+}
+
+=== 7. RUN CLEAN-ROOM SUPPLEMENTAL SUITE V0.2 (python3 -O test_v0617_homologation_supplement_v02.py) ===
+SUPPLEMENT_V02_EXIT_CODE=0 DURATION_SEC=8.369
+{
+  "schema": "aaca-v0617-homologation-supplement-report-v0.2",
+  "supplement_version": "0.2",
+  "target_py_sha256": "92cbb8df0b314e80d383d1cbe76178bd9203026807049e4522247301fd682e43",
+  "python_optimized_mode_active": true,
+  "zero_ast_assert_nodes_verified": true,
+  "passed": 14,
+  "total": 14,
+  "all_passed": true
+}
+
+=== 8. POST-RUN OUTPUT & IMMUTABILITY HASH CHECK ===
+WORK_DIR_POST_CHECK:
+AACA-EXT-ORCH-AGI-001-V0617-INDEPENDENT-STATIC-AUDIT-v0.1.md: OK
+homologation-supplement-report-v0.6.17-v0.2.json: OK
+orch_m1_m4_recovery_v0617.py: OK
+test_v0617_homologation_supplement_v02.py: OK
+CLEANROOM_POST_BASELINE_SHA256: 92cbb8df0b314e80d383d1cbe76178bd9203026807049e4522247301fd682e43
+CLEANROOM_POST_SUPPLEMENT_SHA256: a047b88e6a92ecced7fde6ac044258e62c96fe54ec629cfc69b017717a625633
+
+===BEGIN_POSIX_BASELINE_REPORT===
+{"all_passed": true, "anchor_deployment_scope": "LOCAL_SIGNED_ANCHOR_WITH_DISJOINT_LOCAL_WITNESS_NOT_REMOTE_BFT_OR_TPM", "authority_scope": "ED25519_PER_PRINCIPAL_LOCAL_TRUST_STORE_NOT_EXTERNAL_PKI_OR_HSM", "checks": [{"detail": "", "id": "H-165_approved_digest_mandatory_and_forbidden_elsewhere", "status": "PASSED"}, {"detail": "", "id": "H-183_quarantined_superseded_closed_variants_reject_impossible_combos", "status": "PASSED"}, {"detail": "", "id": "H-174e_non_disjoint_witness_directory_rejected", "status": "PASSED"}, {"detail": "", "id": "H-174_signed_anchor_rollback_equivocation_and_unwitnessed_epoch_detected", "status": "PASSED"}, {"detail": "", "id": "H-181_missing_anchor_fails_closed_no_implicit_recreation_or_reinit", "status": "PASSED"}, {"detail": "", "id": "H-166_all_entries_and_signature_validated_on_anchor_load", "status": "PASSED"}, {"detail": "", "id": "H-175_commit_head_advance_independently_rejects_bad_sig_role_digest_unpersisted_and_bad_semantics", "status": "PASSED"}, {"detail": "", "id": "H-173_altered_source_ledger_rejected_before_recovery", "status": "PASSED"}, {"detail": "", "id": "H-182_read_only_integrity_audit_independent_of_write_authorization", "status": "PASSED"}, {"detail": "", "id": "H-176_altered_ledger_post_approval_rejected_before_resume_completion", "status": "PASSED"}, {"detail": "", "id": "H-180_arbitrary_approval_journal_in_approved_state_preserved_and_rejected", "status": "PASSED"}, {"detail": "", "id": "H-177_individual_tx_intent_field_corruptions_rejected_and_preserved", "status": "PASSED"}, {"detail": "", "id": "H-178_anchor_count_or_sha_divergence_blocks_tx_rollback_and_preserves_journal", "status": "PASSED"}, {"detail": "", "id": "H-179a_impossible_recovery_phase_and_artifact_vectors_rejected", "status": "PASSED"}, {"detail": "", "id": "H-179b_fault_matrix_tx_all_6_sub_boundaries", "status": "PASSED"}, {"detail": "", "id": "H-179c_fault_matrix_recovery_all_6_sub_boundaries", "status": "PASSED"}, {"detail": "", "id": "H-179d_fault_matrix_approval_all_6_sub_boundaries", "status": "PASSED"}, {"detail": "", "id": "H-179e_fault_matrix_anchor_and_witness_all_6_sub_boundaries", "status": "PASSED"}, {"detail": "", "id": "H-184_concurrent_multiprocess_writers_and_fsync_faults_zero_fork_loss_or_false_confirm", "status": "PASSED"}, {"detail": "", "id": "H-169_closed_manifest_path_collisions_symlinks_and_retention_rules", "status": "PASSED"}, {"detail": "", "id": "H-172_full_public_api_m4_dependencies_investigations_episodes_and_replay_negatives", "status": "PASSED"}, {"detail": "", "id": "PERSISTED_DISJOINT_WITNESS_AND_LEDGER_END_TO_END_AUDIT", "status": "PASSED"}], "epistemic_boundary": "LEDGER_INTEGRITY_VERIFIED_IN_SCOPE_ONLY | NOT_EXTERNAL_PKI_OR_REMOTE_BFT_WITNESS | NOT_PREREGISTERED | NOT_INDEPENDENTLY_VERIFIED | NOT_APPROVED | NOT_FROZEN | AGI_NOT_DEMONSTRATED", "external_writer_scope": "DETECTS_UNAUTHORIZED_MUTATION_FAIL_CLOSED_DOES_NOT_PREVENT_SAME_UID_RAW_DISK_DOS", "os_platform": "Linux-6.18.63-x86_64-with-glibc2.41", "passed": 22, "persisted_quarantined_source_audit": {"anchor_status": "QUARANTINED_SUPERSEDED", "event_count": 2, "file_sha256": "7ce0c8ac7a3c58a048e1dedfe4f6de488e22acfa950fed08a2ee3e155acb6f03", "head_digest": "60feecb3085f0654741195c5cedbf18385b8395f80cff201a3fe6722cdd05feb", "in_flight_journals": [], "integrity_verified": true, "ledger_id": "led-persisted-primary", "superseded_by_recovery_op_id": "recop-1bbb491cc1e64c2c", "superseded_from_status": "REGISTERED_CLEAN", "tail_corrupted": true, "verified": true, "writable": false, "write_block_reason": "LEDGER_QUARANTINED_SUPERSEDED_NOT_WRITABLE"}, "persisted_sample_audit": {"anchor_status": "APPROVED", "event_count": 5, "file_sha256": "d96bc10e0413bac17d396e837dd1f46f9f5ae3bb7069a0956c6616058c914d8b", "head_digest": "47870efd0a5956cfa0910b6531e7d9b82bc7a11e8b185dd8874c8a38a4e59c73", "integrity_verified": true, "ledger_id": "led-persisted-recovered", "verified": true, "writable": true}, "policy_version": "ocrh-policy-v0.6.17", "python_version": "3.12.16", "schema": "aaca-v0617-test-execution-report", "timestamp_utc": "2026-12-27T12:47:13.219404+00:00", "total": 22}
+===END_POSIX_BASELINE_REPORT===
+===BEGIN_POSIX_SUPPLEMENT_V02_REPORT===
+{"all_passed": true, "audited_reference_commit": "97c469e8f41c2d7dadd55d4f66d32974b64a5e3b", "checks": [{"detail": "ast_nodes_scanned=11968, python_optimized=True", "id": "V617-I12_zero_ast_assert_nodes_and_active_checks_under_python_O", "status": "PASSED"}, {"detail": "", "id": "H185-A_altered_recovered_ledger_with_valid_signed_history_rejected", "status": "PASSED"}, {"detail": "", "id": "H185-B_alternative_valid_signed_history_rejected", "status": "PASSED"}, {"detail": "", "id": "H185-C_replaced_valid_manifest_rejected_by_anchor_binding", "status": "PASSED"}, {"detail": "", "id": "H185-D_altered_recovered_or_quarantine_paths_rejected_zero_artifacts", "status": "PASSED"}, {"detail": "", "id": "H185-E_reused_recovery_op_id_with_different_valid_content_rejected", "status": "PASSED"}, {"detail": "", "id": "H185-F_reused_operation_hashes_with_divergent_files_rejected", "status": "PASSED"}, {"detail": "", "id": "H185-G_exact_repeat_idempotent_zero_commit_and_post_approval_repeat_blocked", "status": "PASSED"}, {"detail": "", "id": "H185-H_concurrent_post_cleanup_legit_vs_fork_attempts_zero_fork_acceptance", "status": "PASSED"}, {"detail": "", "id": "H-186_hardened_witness_recovery_V617_I09_I10_I11_principal_separation_trust_store_paths_and_locks", "status": "PASSED"}, {"detail": "10_rounds_x_4_processes=40_spawned_processes_verified", "id": "H-189_V617_I14_ten_staggered_multiprocess_schedules_exhaustive_winner_and_loser_verification", "status": "PASSED"}, {"detail": "PROCESS_RESTART_VERIFIED | PHYSICAL_POWER_LOSS_NOT_CLAIMED", "id": "H-187_process_restart_recovery_and_eio_propagation_distinct_from_physical_power_loss", "status": "PASSED"}, {"detail": "portable_verified=True, opt_neg_probes=True, local_frozen_bundle_verified=False", "id": "H-188_optimization_proof_inode_non_aliasing_manifest_completeness_and_zip_verification", "status": "PASSED"}, {"detail": "", "id": "FROZEN_V0617_BASELINE_SHA256_IMMUTABILITY_PRE_AND_POST_CHECK", "status": "PASSED"}], "disaggregated_counts": {"h185_fork_attack_scenarios": 8, "h186_hardened_negative_and_positive_subchecks": 8, "h187_cold_subprocess_invocations": 7, "h189_staggered_concurrency_rounds": 10, "h189_total_spawned_processes": 40, "supplement_v02_check_entries": 14}, "durability_verification_taxonomy": {"FSYNC_EIO_ERROR_PROPAGATION": "VERIFIED_OSERROR_EIO_NOT_SWALLOWED_OR_MISCLASSIFIED", "PHYSICAL_POWER_LOSS_OR_KERNEL_PANIC": "NOT_DEMONSTRATED", "POSIX_DIRECTORY_FSYNC": "VERIFIED_REAL_ON_POSIX_OR_CALL_FLOW_MOCK_ON_WINDOWS", "PROCESS_RESTART_RECOVERY": "VERIFIED_VIA_7_INDEPENDENT_COLD_SUBPROCESS_INVOCATIONS", "WINDOWS_DIRECTORY_FSYNC": "DOCUMENTED_NOOP_IN_V0617_NOT_EQUIVALENT_TO_POSIX_DIR_FSYNC"}, "epistemic_boundary": "EXTERNAL_SUPPLEMENTAL_EVIDENCE_V02 | TARGET_V0617_FROZEN_UNMODIFIED | NOT_INDEPENDENTLY_EXECUTED_BY_THIRD_PARTY | NOT_PRODUCTION_APPROVED | AGI_NOT_DEMONSTRATED", "frozen_baseline_unmodified_verified": true, "os_platform": "Linux-6.18.63-x86_64-with-glibc2.41", "passed": 14, "portable_standalone_reproducible": true, "python_optimized_mode_active": true, "python_version": "3.12.16", "schema": "aaca-v0617-homologation-supplement-report-v0.2", "supplement_version": "0.2", "target_py_sha256": "92cbb8df0b314e80d383d1cbe76178bd9203026807049e4522247301fd682e43", "target_version": "v0.6.17-draft (FROZEN_BASELINE_UNMODIFIED)", "timestamp_utc": "2026-12-27T12:47:21.601109+00:00", "total": 14, "witness_separation_taxonomy": {"DIRECTORY_PATH_DISJOINTNESS": "VERIFIED_BY_ASSERT_DISJOINT_DIRECTORIES", "FILESYSTEM_OR_VOLUME_INDEPENDENCE": "NOT_ENFORCED_BY_PATH_CHECK_REQUIRES_MOUNT_AUDIT", "PHYSICAL_FAILURE_DOMAIN_INDEPENDENCE": "NOT_ESTABLISHED_ON_SINGLE_HOST_LOCAL_STORAGE"}, "zero_ast_assert_nodes_verified": true}
+===END_POSIX_SUPPLEMENT_V02_REPORT===
+===BEGIN_POSIX_REPRO_SUMMARY===
+{
+  "baseline_suite_execution": {
+    "all_passed": true,
+    "duration_sec": 21.768,
+    "exit_code": 0,
+    "passed": 22,
+    "total": 22
+  },
+  "cleanroom_post_baseline_sha256": "92cbb8df0b314e80d383d1cbe76178bd9203026807049e4522247301fd682e43",
+  "cleanroom_post_supplement_v02_sha256": "a047b88e6a92ecced7fde6ac044258e62c96fe54ec629cfc69b017717a625633",
+  "fetched_github_artifacts": {
+    "AACA-EXT-ORCH-AGI-001-V0617-INDEPENDENT-STATIC-AUDIT-v0.1.md": {
+      "bytes": 11176,
+      "sha256": "fb1accf3661b17346a7147feff99552a8b7061dc024e11eee3dc2129d1138f03"
+    },
+    "SUPPLEMENT-V02-MANIFEST.sha256": {
+      "bytes": 445,
+      "sha256": "dcf11816cee85bcc592e2ed094069109f92dc044eb95436e19ec061d3ec0808f"
+    },
+    "homologation-supplement-report-v0.6.17-v0.2.json": {
+      "bytes": 4214,
+      "sha256": "3802339f0d9993d7eea05a1d3e444ac8fd4de5081cbcd2695a4db0f362344e1b"
+    },
+    "orch_m1_m4_recovery_v0617.py": {
+      "bytes": 253701,
+      "sha256": "92cbb8df0b314e80d383d1cbe76178bd9203026807049e4522247301fd682e43"
+    },
+    "test_v0617_homologation_supplement_v02.py": {
+      "bytes": 83004,
+      "sha256": "a047b88e6a92ecced7fde6ac044258e62c96fe54ec629cfc69b017717a625633"
+    }
+  },
+  "github_merge_commit_fetched": "6d73d63098d2d75640b06539da911dac043e6e46",
+  "post_run_manifest_check_exit_code": 0,
+  "pre_run_manifest_check_exit_code": 0,
+  "runner_environment": {
+    "cpu_count": 4,
+    "cryptography_version": "51.0.1",
+    "df_tmp": "Filesystem     Type     Size  Used Avail Use% Mounted on\noverlay        overlay   98G   26G   67G  28% /",
+    "mp_start_method": "fork",
+    "native_posix_dir_fsync_and_fcntl_verified": true,
+    "os_name": "posix",
+    "os_release": "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\nVERSION=\"13 (trixie)\"\nVERSION_CODENAME=trixie\nDEBIAN_VERSION_FULL=13.8\nID=debian\nHOME_URL=\"https://www.debian.org/\"\nSUPPORT_URL=\"https://www.debian.org/support\"\nBUG_REPORT_URL=\"https://bugs.debian.org/\"",
+    "platform": "Linux-6.18.63-x86_64-with-glibc2.41",
+    "python_version": "3.12.16",
+    "uname": "Linux bc8c9b51411b 6.18.63 #1-NixOS SMP PREEMPT_DYNAMIC Tue Nov 10 18:07:06 UTC 2026 x86_64 GNU/Linux"
+  },
+  "schema": "aaca-v0617-ocioso-posix-reproduction-summary-v0.1",
+  "supplement_v02_cleanroom_execution": {
+    "all_passed": true,
+    "duration_sec": 8.369,
+    "exit_code": 0,
+    "passed": 14,
+    "python_optimized_mode_active": true,
+    "total": 14,
+    "zero_ast_assert_nodes_verified": true
+  },
+  "timestamp_utc": "2026-12-27T12:47:21.646891+00:00",
+  "total_wall_duration_sec": 34.752
+}
+===END_POSIX_REPRO_SUMMARY===

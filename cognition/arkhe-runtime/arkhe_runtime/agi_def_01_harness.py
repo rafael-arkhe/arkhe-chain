@@ -2669,6 +2669,7 @@ def evaluate_agi_def_01_with_f1_to_f6(
             ceilings=GovernanceCeilings(
                 currency="BRL", per_action_minor=50_000, daily_minor=200_000
             ),
+            jurisdictions=("BR",),
             kill_switch_epoch=0,
             kill_switch_engaged=False,
             issuer="p0-governance-authority",

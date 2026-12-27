@@ -1596,3 +1596,225 @@ fn f01_rejects_unknown_fields_in_evidential_receipt_response_and_key_file() {
         "erro em PersistedMlDsa65KeyFile deve ser InvalidKeyMaterial com 'unknown field', obtido: {load_msg}"
     );
 }
+
+#[tokio::test]
+async fn key_creation_enforces_atomic_0600_and_load_rejects_world_readable_or_oversized_key() {
+    use arkhe_attestation_daemon::{MAX_ED25519_KEY_FILE_BYTES, MAX_MLDSA65_KEY_FILE_BYTES};
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. ML-DSA-65: criação atômica 0o600 sem resíduos temporários e recarga consistente.
+    let mldsa_dir = tmp.path().join("mldsa");
+    let mldsa_key_path = mldsa_dir.join("evidential.mldsa65");
+    let created = EvidentialSigningKey::load_or_create(&mldsa_key_path)
+        .expect("criação inicial da chave ML-DSA-65 deve passar");
+    let mldsa_mode = std::fs::symlink_metadata(&mldsa_key_path)
+        .expect("metadata da chave ML-DSA-65")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mldsa_mode, 0o600,
+        "chave ML-DSA-65 deve ser criada com permissão 0o600"
+    );
+    let entries: Vec<String> = std::fs::read_dir(&mldsa_dir)
+        .expect("listar diretório ML-DSA-65")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["evidential.mldsa65".to_string()],
+        "criação atômica não pode deixar arquivos temporários residuais"
+    );
+    let reloaded = EvidentialSigningKey::load_or_create(&mldsa_key_path)
+        .expect("recarga de chave ML-DSA-65 0o600 válida deve passar");
+    assert_eq!(created.public_key_bytes(), reloaded.public_key_bytes());
+
+    // 2. ML-DSA-65: arquivo world-readable (0o644) e group-readable (0o640) devem falhar fechado.
+    std::fs::set_permissions(&mldsa_key_path, std::fs::Permissions::from_mode(0o644))
+        .expect("aplicar 0o644 para teste negativo");
+    let world_err = EvidentialSigningKey::load_or_create(&mldsa_key_path)
+        .err()
+        .expect("chave ML-DSA-65 world-readable (0o644) deve ser rejeitada fail-closed");
+    assert!(
+        matches!(world_err, EvidentialError::InvalidKeyMaterial(_)),
+        "esperado InvalidKeyMaterial para 0o644, obtido: {world_err}"
+    );
+
+    std::fs::set_permissions(&mldsa_key_path, std::fs::Permissions::from_mode(0o640))
+        .expect("aplicar 0o640 para teste negativo");
+    assert!(
+        EvidentialSigningKey::load_or_create(&mldsa_key_path).is_err(),
+        "chave ML-DSA-65 group-readable (0o640) deve ser rejeitada fail-closed"
+    );
+    std::fs::set_permissions(&mldsa_key_path, std::fs::Permissions::from_mode(0o600))
+        .expect("restaurar 0o600");
+
+    // 3. ML-DSA-65: symlink para chave 0o600 válida (e symlink quebrado) devem falhar fechado.
+    let mldsa_symlink = mldsa_dir.join("evidential-link.mldsa65");
+    symlink(&mldsa_key_path, &mldsa_symlink).expect("criar symlink ML-DSA-65");
+    assert!(
+        EvidentialSigningKey::load_or_create(&mldsa_symlink).is_err(),
+        "symlink de chave ML-DSA-65 deve ser rejeitado fail-closed"
+    );
+    let mldsa_dangling = mldsa_dir.join("evidential-dangling.mldsa65");
+    symlink(mldsa_dir.join("nao-existe.mldsa65"), &mldsa_dangling)
+        .expect("criar symlink quebrado ML-DSA-65");
+    assert!(
+        EvidentialSigningKey::load_or_create(&mldsa_dangling).is_err(),
+        "symlink quebrado de chave ML-DSA-65 deve ser rejeitado fail-closed"
+    );
+
+    // 4. ML-DSA-65: arquivo válido porém acima de MAX_MLDSA65_KEY_FILE_BYTES (com padding de espaços)
+    //    deve ser rejeitado fail-closed antes de desserializar.
+    let raw_mldsa = std::fs::read_to_string(&mldsa_key_path).expect("ler chave ML-DSA-65");
+    let oversized_mldsa_path = mldsa_dir.join("evidential-oversized.mldsa65");
+    let mut oversized_mldsa = raw_mldsa;
+    let pad_len = MAX_MLDSA65_KEY_FILE_BYTES
+        .saturating_sub(oversized_mldsa.len())
+        .saturating_add(64);
+    oversized_mldsa.push_str(&" ".repeat(pad_len));
+    std::fs::write(&oversized_mldsa_path, &oversized_mldsa).expect("gravar ML-DSA-65 oversized");
+    std::fs::set_permissions(
+        &oversized_mldsa_path,
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .expect("aplicar 0o600 no arquivo oversized");
+    assert!(
+        EvidentialSigningKey::load_or_create(&oversized_mldsa_path).is_err(),
+        "arquivo ML-DSA-65 acima de MAX_MLDSA65_KEY_FILE_BYTES deve ser rejeitado fail-closed"
+    );
+
+    // 5. Ed25519 (binário real arkhe-attestation-daemon): criação atômica 0o600 sem resíduos.
+    let my_uid = current_uid(tmp.path());
+    let my_pid = current_pid();
+    let ed_dir = tmp.path().join("ed25519");
+    std::fs::create_dir_all(&ed_dir).expect("criar dir ed25519");
+    let att_sock = ed_dir.join("att.sock");
+    let att_db = ed_dir.join("att.sqlite");
+    let att_key = ed_dir.join("att.key");
+    let ev_sock = ed_dir.join("ev.sock");
+    let ev_db = ed_dir.join("ev.sqlite");
+    let ev_key = ed_dir.join("ev.mldsa65");
+    let ev_anchor = ed_dir.join("ev.anchor");
+
+    let daemon = EvidentialDaemonGuard::spawn(
+        &att_sock,
+        &att_db,
+        &att_key,
+        &ev_sock,
+        &ev_db,
+        &ev_key,
+        &ev_anchor,
+        &[my_uid],
+        Some(&[my_pid]),
+    );
+    wait_for_socket(&ev_sock).await;
+
+    let ed_mode = std::fs::symlink_metadata(&att_key)
+        .expect("metadata da chave Ed25519")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        ed_mode, 0o600,
+        "chave Ed25519 deve ser criada com permissão 0o600"
+    );
+    let ev_mode = std::fs::symlink_metadata(&ev_key)
+        .expect("metadata da chave ML-DSA-65 do daemon")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        ev_mode, 0o600,
+        "chave ML-DSA-65 do daemon deve ser criada com permissão 0o600"
+    );
+    let leftover_tmp: Vec<String> = std::fs::read_dir(&ed_dir)
+        .expect("listar diretório do daemon")
+        .map(|e| {
+            e.expect("entrada")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmp.is_empty(),
+        "não pode haver arquivos temporários residuais após criação das chaves: {leftover_tmp:?}"
+    );
+    daemon.stop();
+
+    let bin = env!("CARGO_BIN_EXE_arkhe-attestation-daemon");
+
+    // 6. Ed25519: permissão world-readable (0o644) faz o daemon encerrar fail-closed.
+    std::fs::set_permissions(&att_key, std::fs::Permissions::from_mode(0o644))
+        .expect("aplicar 0o644 na chave Ed25519");
+    let world_out = Command::new(bin)
+        .args([
+            "--socket",
+            ed_dir.join("att-world.sock").to_str().expect("utf8"),
+            "--db-path",
+            ed_dir.join("att-world.sqlite").to_str().expect("utf8"),
+            "--key-path",
+            att_key.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("executar daemon com chave Ed25519 0o644");
+    assert!(
+        !world_out.status.success(),
+        "daemon deve rejeitar chave Ed25519 world-readable (0o644) em modo fail-closed"
+    );
+    std::fs::set_permissions(&att_key, std::fs::Permissions::from_mode(0o600))
+        .expect("restaurar 0o600 na chave Ed25519");
+
+    // 7. Ed25519: symlink faz o daemon encerrar fail-closed.
+    let att_symlink = ed_dir.join("att-link.key");
+    symlink(&att_key, &att_symlink).expect("criar symlink Ed25519");
+    let symlink_out = Command::new(bin)
+        .args([
+            "--socket",
+            ed_dir.join("att-sym.sock").to_str().expect("utf8"),
+            "--db-path",
+            ed_dir.join("att-sym.sqlite").to_str().expect("utf8"),
+            "--key-path",
+            att_symlink.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("executar daemon com symlink Ed25519");
+    assert!(
+        !symlink_out.status.success(),
+        "daemon deve rejeitar chave Ed25519 via symlink em modo fail-closed"
+    );
+
+    // 8. Ed25519: arquivo acima de MAX_ED25519_KEY_FILE_BYTES (hex válido + padding de espaços)
+    //    faz o daemon encerrar fail-closed.
+    let raw_ed = std::fs::read_to_string(&att_key).expect("ler chave Ed25519");
+    let oversized_ed_path = ed_dir.join("att-oversized.key");
+    let mut oversized_ed = raw_ed;
+    oversized_ed.push_str(&" ".repeat(MAX_ED25519_KEY_FILE_BYTES + 32));
+    std::fs::write(&oversized_ed_path, &oversized_ed).expect("gravar chave Ed25519 oversized");
+    std::fs::set_permissions(&oversized_ed_path, std::fs::Permissions::from_mode(0o600))
+        .expect("aplicar 0o600 na chave Ed25519 oversized");
+    let oversized_out = Command::new(bin)
+        .args([
+            "--socket",
+            ed_dir.join("att-over.sock").to_str().expect("utf8"),
+            "--db-path",
+            ed_dir.join("att-over.sqlite").to_str().expect("utf8"),
+            "--key-path",
+            oversized_ed_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("executar daemon com chave Ed25519 oversized");
+    assert!(
+        !oversized_out.status.success(),
+        "daemon deve rejeitar chave Ed25519 acima de MAX_ED25519_KEY_FILE_BYTES em modo fail-closed"
+    );
+}

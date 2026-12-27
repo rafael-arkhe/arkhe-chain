@@ -653,3 +653,54 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_htn_registry_public_api_parity_with_hierarchy_reexports() -> None:
+    """Consumidor/integração: valida paridade integral de API pública entre `htn_registry` e `hierarchy`."""
+    from arkhe_runtime import hierarchy, htn_registry
+
+    expected_exports = (
+        "DEFAULT_MAX_HTN_BRANCHING",
+        "DEFAULT_MAX_HTN_DEPTH",
+        "EpisodicRecordView",
+        "HTNDecompositionResult",
+        "HTNMethod",
+        "HTNPrecondition",
+        "HTNPrimitiveTask",
+        "HTNRegistry",
+        "HTNState",
+        "_default_htn_methods",
+        "build_default_htn_registry",
+        "normalize_episodic_record",
+    )
+    for symbol in expected_exports:
+        assert getattr(hierarchy, symbol) is getattr(htn_registry, symbol), (
+            f"Re-export divergente para {symbol}"
+        )
+
+    registry = htn_registry.build_default_htn_registry()
+    state = htn_registry.HTNState(
+        goal="VIABILITY",
+        anchor="CRITICAL_STRESS",
+        telemetry=CRITICAL,
+        saturation=0.92,
+        legal_actions=frozenset({"SHED_LIGHT_LOAD", "SCALE_UP_RESOURCES"}),
+    )
+    result = registry.decompose("VIABILITY", state)
+    assert [p.name for p in result.primitives] == ["REDUCE_LOAD", "RESTORE_HEADROOM"]
+    assert result.applied_methods == ("viability_critical", "mitigate_stress_default")
+    assert result.max_depth_reached is False
+
+    view = htn_registry.normalize_episodic_record(
+        {
+            "record_hash": "0x" + "ab" * 32,
+            "action": "SHED_LIGHT_LOAD",
+            "goal": "VIABILITY",
+            "anchor_state": "CRITICAL_STRESS",
+            "evm_tx_hash": _tx_hash(99),
+            "mmr_root": "0x" + "cd" * 32,
+        }
+    )
+    assert isinstance(view, hierarchy.EpisodicRecordView)
+    assert view.is_onchain_finalized is True
+    assert view.action == "SHED_LIGHT_LOAD"

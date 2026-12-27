@@ -53,6 +53,7 @@ arkhe-telemetry = { workspace = true, features = ["http"] }
 uuid.workspace = true
 reqwest.workspace = true
 url.workspace = true
+unicode-normalization = "0.1"
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true

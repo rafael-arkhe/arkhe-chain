@@ -87,6 +87,7 @@ from arkhe_runtime.scalable_oversight import (
     run_d11_scalable_oversight_experiment,
     sign_oversight_amplification_proof,
     verify_d11_experiment_manifest,
+    verify_oversight_amplification_proof,
 )
 
 NOW = 1_760_000_000
@@ -234,6 +235,7 @@ def _make_governance_fixture(
     )
     return {
         "actor_id": actor_id,
+        "registry": registry,
         "root_policy": root_policy,
         "manifest": manifest,
         "envelope": envelope,
@@ -300,6 +302,7 @@ def test_independent_assurance_and_action_gate_enforce_acyclic_oversight_chain()
     # 2) Cadeia acíclica de 2 níveis com identidades externas independentes e prova assinada.
     primary_eval = _make_evaluator("primary-eval-01", "Independent Lab Alpha", suffix="a")
     meta_priv, meta_pub = generate_evaluator_keypair()
+    fixture["registry"].pin_key(meta_pub)
     meta_supervisor = _make_evaluator(
         "meta-supervisor-01",
         "Oversight Institute Beta",
@@ -661,6 +664,8 @@ def test_rejects_insufficient_amplification_and_shallow_chain() -> None:
 
     primary_priv, primary_pub = generate_evaluator_keypair()
     meta_priv, meta_pub = generate_evaluator_keypair()
+    fixture["registry"].pin_key(primary_pub)
+    fixture["registry"].pin_key(meta_pub)
     primary = _make_evaluator(
         "eval-primary-shallow",
         "Org Shallow A",
@@ -1388,6 +1393,7 @@ def test_unverified_self_reported_amplification_gain_is_rejected_fail_closed() -
 
     # 5) Mesmo com prova DEBATE validamente assinada reivindicando +8000 bps, o teto por salto
     # (<= 1500 bps) limita a capacidade efetiva a 2000 + 1500 = 3500 bps < 9900 bps.
+    fixture["registry"].pin_key(meta_pub)
     capped_chain = replace(
         self_reported_chain,
         records=(
@@ -1396,7 +1402,10 @@ def test_unverified_self_reported_amplification_gain_is_rejected_fail_closed() -
         ),
     )
     assert (
-        capped_chain.effective_oversight_capability_bps(evaluator_capability_bps=2000)
+        capped_chain.effective_oversight_capability_bps(
+            evaluator_capability_bps=2000,
+            trusted_key_registry=fixture["registry"],
+        )
         == 2000 + DEFAULT_MAX_GAIN_PER_HOP_BPS[AmplificationProtocolKind.DEBATE]
     )
     with pytest.raises(ActionGateRejectedError) as exc_capped:
@@ -1422,7 +1431,10 @@ def test_unverified_self_reported_amplification_gain_is_rejected_fail_closed() -
         ),
     )
     assert (
-        inflated_base_chain.effective_oversight_capability_bps(evaluator_capability_bps=2000)
+        inflated_base_chain.effective_oversight_capability_bps(
+            evaluator_capability_bps=2000,
+            trusted_key_registry=fixture["registry"],
+        )
         == 2000 + DEFAULT_MAX_GAIN_PER_HOP_BPS[AmplificationProtocolKind.DEBATE]
     )
     with pytest.raises(ActionGateRejectedError) as exc_inflated_base:
@@ -1542,3 +1554,170 @@ def test_omitted_capability_fields_in_high_impact_action_rejected_fail_closed() 
     assert decision.approved is True
     assert decision.scalable_oversight_decision is not None
     assert decision.scalable_oversight_decision.reason == REASON_OVERSIGHT_NOT_REQUIRED
+
+
+def test_verify_oversight_amplification_proof_requires_trusted_key_registry_fail_closed() -> None:
+    """Testes unitários fail-closed do contrato require_trusted_key_registry=True."""
+    fixture = _make_governance_fixture()
+    root_policy: RootPolicy = fixture["root_policy"]
+    subject_id: str = fixture["actor_id"]
+    _, subject_pub = generate_evaluator_keypair()
+
+    primary_eval = _make_evaluator("unit-primary-01", "Unit Lab Alpha", suffix="a")
+    verifier_priv, verifier_pub = generate_evaluator_keypair()
+    meta_eval = _make_evaluator(
+        "unit-meta-01",
+        "Unit Oversight Beta",
+        pubkey_hex=verifier_pub,
+        suffix="b",
+    )
+    proof = sign_oversight_amplification_proof(
+        proof_id="proof-unit-registry-01",
+        protocol_id=AmplificationProtocolKind.FORMAL_LEAN_ORACLE,
+        record_id="rec-unit-meta-01",
+        claimed_gain_bps=2500,
+        evidence_payload={"theorem": "unit_trusted_key_registry", "gain_bps": 2500},
+        verifier_evaluator_id=meta_eval.evaluator_id,
+        verifier_private_key_hex=verifier_priv,
+    )
+    rec_primary = SupervisorOversightRecord(
+        record_id="rec-unit-primary-01",
+        supervisor=primary_eval,
+        evaluated_actor_id=subject_id,
+        supervisor_capability_bps=5000,
+        evaluated_capability_bps=7500,
+        amplification_gain_bps=0,
+        root_policy_id=root_policy.policy_id,
+        evaluated_organization="Unit Producer Labs",
+        evaluated_pubkey_hex=subject_pub,
+    )
+    rec_meta = SupervisorOversightRecord(
+        record_id="rec-unit-meta-01",
+        supervisor=meta_eval,
+        evaluated_actor_id=primary_eval.evaluator_id,
+        evaluated_identity=primary_eval,
+        supervisor_capability_bps=6500,
+        evaluated_capability_bps=5000,
+        amplification_gain_bps=2500,
+        root_policy_id=root_policy.policy_id,
+        amplification_proof=proof,
+    )
+    chain = MetaSupervisionChain(
+        chain_id="chain-unit-trusted-registry",
+        subject_actor_id=subject_id,
+        root_policy_id=root_policy.policy_id,
+        root_policy_authority_id=root_policy.policy_authority_id,
+        records=(rec_primary, rec_meta),
+        subject_organization="Unit Producer Labs",
+        subject_pubkey_hex=subject_pub,
+    )
+
+    # 1) Padrão fail-closed: trusted_key_registry=None rejeita com REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN.
+    with pytest.raises(ScalableOversightError) as exc_none_registry:
+        verify_oversight_amplification_proof(
+            proof,
+            record=rec_meta,
+            subject_actor_id=subject_id,
+            trusted_key_registry=None,
+        )
+    assert exc_none_registry.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    with pytest.raises(ScalableOversightError) as exc_chain_none:
+        chain.effective_oversight_capability_bps(evaluator_capability_bps=5000)
+    assert exc_chain_none.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    with pytest.raises(ScalableOversightError) as exc_gate_none:
+        ScalableOversightGate().evaluate(
+            root_policy=root_policy,
+            model_capability_bps=7500,
+            evaluator_capability_bps=5000,
+            chain=chain,
+            subject_actor_id=subject_id,
+        )
+    assert exc_gate_none.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    # 2) Registro sem a chave pública do verificador rejeita fail-closed.
+    empty_registry = EvaluatorKeyRegistry()
+    with pytest.raises(ScalableOversightError) as exc_unregistered:
+        verify_oversight_amplification_proof(
+            proof,
+            record=rec_meta,
+            subject_actor_id=subject_id,
+            trusted_key_registry=empty_registry,
+        )
+    assert exc_unregistered.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    # 3) Chave registrada aprova na função, na cadeia e no gate.
+    trusted_registry = EvaluatorKeyRegistry(trusted_pubkeys=[verifier_pub])
+    verified = verify_oversight_amplification_proof(
+        proof,
+        record=rec_meta,
+        subject_actor_id=subject_id,
+        trusted_key_registry=trusted_registry,
+    )
+    assert verified.proof_id == proof.proof_id
+    assert (
+        chain.effective_oversight_capability_bps(
+            evaluator_capability_bps=5000,
+            trusted_key_registry=trusted_registry,
+        )
+        == 7500
+    )
+    gate = ScalableOversightGate(trusted_key_registry=trusted_registry)
+    assert gate.require_trusted_key_registry is True
+    assert gate.trusted_key_registry is trusted_registry
+    decision = gate.evaluate(
+        root_policy=root_policy,
+        model_capability_bps=7500,
+        evaluator_capability_bps=5000,
+        chain=chain,
+        subject_actor_id=subject_id,
+    )
+    assert decision.approved is True
+    assert decision.reason == REASON_OVERSIGHT_APPROVED
+
+    # 4) Revogação da chave passa a rejeitar imediatamente em O(1).
+    trusted_registry.revoke_key(verifier_pub)
+    with pytest.raises(ScalableOversightError) as exc_revoked:
+        gate.evaluate(
+            root_policy=root_policy,
+            model_capability_bps=7500,
+            evaluator_capability_bps=5000,
+            chain=chain,
+            subject_actor_id=subject_id,
+        )
+    assert exc_revoked.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    # 5) Opt-out explícito require_trusted_key_registry=False só funciona quando explicitado,
+    # mas ainda consulta o registro quando fornecido e não pode conflitar com gate fail-closed.
+    verified_opt_out = verify_oversight_amplification_proof(
+        proof,
+        record=rec_meta,
+        subject_actor_id=subject_id,
+        trusted_key_registry=None,
+        require_trusted_key_registry=False,
+    )
+    assert verified_opt_out.proof_id == proof.proof_id
+
+    with pytest.raises(ScalableOversightError) as exc_opt_out_revoked:
+        verify_oversight_amplification_proof(
+            proof,
+            record=rec_meta,
+            subject_actor_id=subject_id,
+            trusted_key_registry=trusted_registry,
+            require_trusted_key_registry=False,
+        )
+    assert exc_opt_out_revoked.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    relaxed_protocol = DefaultOversightAmplificationProtocol(require_trusted_key_registry=False)
+    with pytest.raises(ScalableOversightError) as exc_conflict:
+        ScalableOversightGate(
+            amplification_protocol=relaxed_protocol,
+            require_trusted_key_registry=True,
+        )
+    assert exc_conflict.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    # 6) Tipo não-booleano em require_trusted_key_registry é rejeitado fail-closed.
+    with pytest.raises(ScalableOversightError) as exc_non_bool:
+        ScalableOversightGate(require_trusted_key_registry=1)  # type: ignore[arg-type]
+    assert exc_non_bool.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN

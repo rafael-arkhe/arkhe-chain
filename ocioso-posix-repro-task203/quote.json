@@ -1,0 +1,30 @@
+{
+  "tipo": "computador",
+  "modo": "ci",
+  "aparelho_id": null,
+  "limite_min": 10,
+  "gpu_modelo": null,
+  "gpu_vram_gb": null,
+  "selo": null,
+  "preco_h_cent": 120,
+  "gratis_min": 10,
+  "coberto_pelo_plano": false,
+  "tempo_maximo_cent": 0,
+  "dados": {
+    "medido": true,
+    "preco_gb_cent": 50,
+    "conta": "saida",
+    "limite_mb": 1024,
+    "gratis_mb": 10,
+    "franquia_plano_mb": 0,
+    "maximo_cent": 51
+  },
+  "preco_gb_cent": 50,
+  "limite_dados_mb": 1024,
+  "total_maximo_cent": 51,
+  "saldo_cent": 3825,
+  "saldo_ok": true,
+  "so_minutos_usados": "só os minutos e os MB usados são cobrados; o que sobrar da reserva volta ao saldo",
+  "fase": "beta",
+  "aviso": "Projeto em fase beta (experimental). Os preços ainda estão sendo cotados e são dinâmicos: podem mudar a qualquer momento, e cada aluguel é cobrado pelo preço mostrado na hora em que você confirma."
+}

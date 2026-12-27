@@ -15,7 +15,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as xml_expat
 from collections.abc import Mapping
@@ -36,6 +38,33 @@ MAX_EXPORT_PAYLOAD_BYTES = 16 * 1024 * 1024
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+_GAI_ENVELOPE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"format", "graph", "graph_digest", "schema_version"}
+)
+_EVIDENCE_GRAPH_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "dependency_root_digest",
+        "edges",
+        "graph_id",
+        "metadata",
+        "nodes",
+        "schema_version",
+    }
+)
+_EVIDENCE_NODE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "attributes",
+        "digest_sha256",
+        "epistemic_state",
+        "kind",
+        "label",
+        "node_id",
+    }
+)
+_EVIDENCE_EDGE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"attributes", "edge_id", "relation", "source_id", "target_id"}
+)
 
 
 class EvidenceGraphFormat(str, Enum):
@@ -97,6 +126,9 @@ class EvidenceGraphRejectionCode(str, Enum):
     MALFORMED_GAI_PAYLOAD = "REJECTED_MALFORMED_GAI_PAYLOAD"
     NON_CANONICAL_ORDERING = "REJECTED_NON_CANONICAL_ORDERING"
     METADATA_TYPE_INVALID = "REJECTED_METADATA_TYPE_INVALID"
+    INVALID_UTF8_SURROGATE = "REJECTED_INVALID_UTF8_SURROGATE"
+    NON_FINITE_NUMBER = "REJECTED_NON_FINITE_NUMBER"
+    UNEXPECTED_FIELD = "REJECTED_UNEXPECTED_FIELD"
 
 
 class EvidenceGraphExportError(ValueError):
@@ -113,19 +145,47 @@ class EvidenceGraphExportError(ValueError):
         self.details = message
 
 
+def _require_strict_utf8_nfc(value: str, *, field_name: str) -> str:
+    """Valida UTF-8 estrito (bloqueando lone surrogates) e normaliza para Unicode NFC."""
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise EvidenceGraphExportError(
+            f"invalid_utf8_surrogate: Campo '{field_name}' contém sequência UTF-8/surrogate inválida.",
+            code=EvidenceGraphRejectionCode.INVALID_UTF8_SURROGATE,
+        ) from exc
+    return unicodedata.normalize("NFC", value)
+
+
+def _reject_unexpected_fields(
+    payload: Mapping[str, Any],
+    *,
+    allowed_fields: frozenset[str],
+    context: str,
+) -> None:
+    """Aplica semântica fechada (F0.2) rejeitando campos desconhecidos em O(1) por chave."""
+    for key in payload:
+        if not isinstance(key, str) or key not in allowed_fields:
+            raise EvidenceGraphExportError(
+                f"unexpected_field: Campo desconhecido {key!r} em {context}.",
+                code=EvidenceGraphRejectionCode.UNEXPECTED_FIELD,
+            )
+
+
 def _require_identifier(
     value: object,
     *,
     field_name: str,
     code: EvidenceGraphRejectionCode,
 ) -> str:
-    """Exige identificador textual não vazio e livre de caracteres de controle."""
+    """Exige identificador textual não vazio, UTF-8 estrito, NFC e livre de caracteres de controle."""
     if not isinstance(value, str):
         raise EvidenceGraphExportError(
             f"Campo '{field_name}' deve ser string.",
             code=code,
         )
-    stripped = value.strip()
+    normalized = _require_strict_utf8_nfc(value, field_name=field_name)
+    stripped = normalized.strip()
     if not stripped or _CONTROL_CHAR_RE.search(stripped) or "\n" in stripped or "\r" in stripped:
         raise EvidenceGraphExportError(
             f"Campo '{field_name}' inválido ou com caracteres de controle: {value!r}.",
@@ -140,13 +200,19 @@ def _require_text(
     field_name: str,
     code: EvidenceGraphRejectionCode = EvidenceGraphRejectionCode.INVALID_GRAPH_STRUCTURE,
 ) -> str:
-    """Exige string não vazia sem byte NUL."""
-    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+    """Exige string não vazia, UTF-8 estrito, NFC e sem byte NUL."""
+    if not isinstance(value, str):
         raise EvidenceGraphExportError(
             f"Campo '{field_name}' deve ser string não vazia sem byte NUL.",
             code=code,
         )
-    return value
+    normalized = _require_strict_utf8_nfc(value, field_name=field_name)
+    if not normalized.strip() or "\x00" in normalized:
+        raise EvidenceGraphExportError(
+            f"Campo '{field_name}' deve ser string não vazia sem byte NUL.",
+            code=code,
+        )
+    return normalized
 
 
 def _validate_optional_sha256(value: object, *, field_name: str) -> str | None:
@@ -183,6 +249,7 @@ def _normalize_kv_pairs(
             code=EvidenceGraphRejectionCode.METADATA_TYPE_INVALID,
         )
 
+    seen_nfc_keys: set[str] = set()
     seen: dict[str, str] = {}
     for entry in items:
         if not isinstance(entry, tuple) or len(entry) != 2:
@@ -201,18 +268,23 @@ def _normalize_kv_pairs(
             field_name=f"{field_name}.key",
             code=EvidenceGraphRejectionCode.METADATA_TYPE_INVALID,
         )
-        if "\x00" in v:
+        normalized_val = _require_strict_utf8_nfc(
+            v,
+            field_name=f"{field_name}[{key}]",
+        )
+        if "\x00" in normalized_val:
             raise EvidenceGraphExportError(
                 f"Valor em '{field_name}[{key}]' contém byte NUL proibido.",
                 code=EvidenceGraphRejectionCode.METADATA_TYPE_INVALID,
             )
-        if key in seen:
+        if key in seen_nfc_keys:
             raise EvidenceGraphExportError(
-                f"Chave duplicada '{key}' em '{field_name}'.",
+                f"Chave duplicada pós-NFC '{key}' em '{field_name}'.",
                 code=EvidenceGraphRejectionCode.METADATA_TYPE_INVALID,
             )
-        seen[key] = v
-    return tuple(sorted(seen.items(), key=lambda pair: pair[0]))
+        seen_nfc_keys.add(key)
+        seen[key] = normalized_val
+    return tuple(sorted(seen.items(), key=lambda pair: pair[0].encode("utf-16-be")))
 
 
 @dataclass(frozen=True)
@@ -284,6 +356,11 @@ class EvidenceGraphNode:
                 "Nó do Evidence Graph deve ser um mapeamento.",
                 code=EvidenceGraphRejectionCode.INVALID_GRAPH_STRUCTURE,
             )
+        _reject_unexpected_fields(
+            payload,
+            allowed_fields=_EVIDENCE_NODE_ALLOWED_KEYS,
+            context="EvidenceGraphNode",
+        )
         raw_attrs = payload.get("attributes", {})
         if not isinstance(raw_attrs, Mapping):
             raise EvidenceGraphExportError(
@@ -365,6 +442,11 @@ class EvidenceGraphEdge:
                 "Aresta do Evidence Graph deve ser um mapeamento.",
                 code=EvidenceGraphRejectionCode.INVALID_GRAPH_STRUCTURE,
             )
+        _reject_unexpected_fields(
+            payload,
+            allowed_fields=_EVIDENCE_EDGE_ALLOWED_KEYS,
+            context="EvidenceGraphEdge",
+        )
         raw_attrs = payload.get("attributes", {})
         if not isinstance(raw_attrs, Mapping):
             raise EvidenceGraphExportError(
@@ -473,13 +555,11 @@ class EvidenceGraphF04:
         }
 
     def canonical_digest(self) -> str:
-        """Retorna o digest SHA-256 canônico com separador de domínio do Evidence Graph F0.4."""
-        canonical_json = json.dumps(
-            self.to_canonical_dict(),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
+        """Retorna o digest SHA-256 canônico (UTF-8 -> NFC -> JCS) com separador de domínio F0.4."""
+        canonical_json = _dumps_canonical_json(self.to_canonical_dict()).encode(
+            "utf-8",
+            errors="strict",
+        )
         payload = EVIDENCE_GRAPH_DIGEST_DOMAIN.encode("utf-8") + b"\x00" + canonical_json
         return hashlib.sha256(payload).hexdigest()
 
@@ -491,6 +571,11 @@ class EvidenceGraphF04:
                 "Evidence Graph serializado deve ser um mapeamento.",
                 code=EvidenceGraphRejectionCode.INVALID_GRAPH_STRUCTURE,
             )
+        _reject_unexpected_fields(
+            payload,
+            allowed_fields=_EVIDENCE_GRAPH_ALLOWED_KEYS,
+            context="EvidenceGraphF04",
+        )
         raw_nodes = payload.get("nodes")
         raw_edges = payload.get("edges", [])
         raw_metadata = payload.get("metadata", {})
@@ -594,7 +679,16 @@ def _check_payload_bounds(
             rejection_code=EvidenceGraphRejectionCode.EMPTY_PAYLOAD,
             message="Payload de exportação vazio ou inválido.",
         )
-    if len(payload.encode("utf-8")) > MAX_EXPORT_PAYLOAD_BYTES:
+    try:
+        encoded = payload.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return EvidenceGraphValidationResult(
+            valid=False,
+            format=fmt,
+            rejection_code=EvidenceGraphRejectionCode.INVALID_UTF8_SURROGATE,
+            message="invalid_utf8_surrogate: Payload contém sequência UTF-8/surrogate inválida.",
+        )
+    if len(encoded) > MAX_EXPORT_PAYLOAD_BYTES:
         return EvidenceGraphValidationResult(
             valid=False,
             format=fmt,
@@ -667,15 +761,18 @@ def _reject_json_constant(token: str) -> Any:
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Rejeita chaves duplicadas em objetos JSON em modo fail-closed."""
+    """Rejeita chaves duplicadas (incluindo colisões pós-NFC) em objetos JSON em modo fail-closed."""
+    seen_nfc: set[str] = set()
     result: dict[str, Any] = {}
     for key, value in pairs:
-        if key in result:
+        nfc_key = _require_strict_utf8_nfc(key, field_name="json_key")
+        if nfc_key in seen_nfc:
             raise EvidenceGraphExportError(
-                f"Chave JSON duplicada proibida: {key!r}.",
+                f"Chave JSON duplicada (pós-NFC) proibida: {nfc_key!r}.",
                 code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
             )
-        result[key] = value
+        seen_nfc.add(nfc_key)
+        result[nfc_key] = value
     return result
 
 
@@ -684,7 +781,7 @@ def _loads_strict_json(
     *,
     error_code: EvidenceGraphRejectionCode,
 ) -> Any:
-    """Decodifica JSON rejeitando NaN/Infinity e chaves duplicadas."""
+    """Decodifica JSON rejeitando NaN/Infinity e chaves duplicadas pós-NFC."""
     try:
         return json.loads(
             raw,
@@ -700,9 +797,61 @@ def _loads_strict_json(
         ) from exc
 
 
+def _jcs_serialize_value(value: Any) -> str:
+    """Serializa valor JSON segundo RFC 8785 (JCS) com validação UTF-8 estrita e normalização NFC."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise EvidenceGraphExportError(
+                f"Valor numérico não finito proibido em JCS: {value!r}.",
+                code=EvidenceGraphRejectionCode.NON_FINITE_NUMBER,
+            )
+        if value == 0.0:
+            return "0"
+        return json.dumps(value, allow_nan=False)
+    if isinstance(value, str):
+        normalized = _require_strict_utf8_nfc(value, field_name="json_string")
+        return json.dumps(normalized, ensure_ascii=False, allow_nan=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_jcs_serialize_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        seen_nfc_keys: set[str] = set()
+        entries: list[tuple[bytes, str, Any]] = []
+        for raw_key, item_val in value.items():
+            if not isinstance(raw_key, str):
+                raise EvidenceGraphExportError(
+                    f"Chave de objeto JSON deve ser string, recebido: {type(raw_key).__name__}.",
+                    code=EvidenceGraphRejectionCode.METADATA_TYPE_INVALID,
+                )
+            nfc_key = _require_strict_utf8_nfc(raw_key, field_name="json_key")
+            if nfc_key in seen_nfc_keys:
+                raise EvidenceGraphExportError(
+                    f"Colisão de chave pós-NFC proibida em JCS: {nfc_key!r}.",
+                    code=EvidenceGraphRejectionCode.METADATA_TYPE_INVALID,
+                )
+            seen_nfc_keys.add(nfc_key)
+            # RFC 8785 §3.2.3: ordenação lexicográfica por unidades de código UTF-16-BE.
+            entries.append((nfc_key.encode("utf-16-be"), nfc_key, item_val))
+        entries.sort(key=lambda entry: entry[0])
+        serialized_pairs = [
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_serialize_value(v)}"
+            for _, k, v in entries
+        ]
+        return "{" + ",".join(serialized_pairs) + "}"
+    raise EvidenceGraphExportError(
+        f"Tipo não suportado para serialização canônica JCS: {type(value).__name__}.",
+        code=EvidenceGraphRejectionCode.INVALID_GRAPH_STRUCTURE,
+    )
+
+
 def _dumps_canonical_json(obj: Any) -> str:
-    """Serializa objeto em JSON canônico compacto e determinístico."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Serializa objeto em JSON canônico JCS (RFC 8785) com UTF-8 estrito, NFC e allow_nan=False."""
+    return _jcs_serialize_value(obj)
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +908,11 @@ class GaiEvidenceValidator:
                     "Envelope .gai deve ser um objeto JSON.",
                     code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
                 )
+            _reject_unexpected_fields(
+                decoded,
+                allowed_fields=_GAI_ENVELOPE_ALLOWED_KEYS,
+                context="envelope .gai",
+            )
             if decoded.get("format") != GAI_FORMAT_VERSION:
                 raise EvidenceGraphExportError(
                     f"Versão de formato .gai inválida: {decoded.get('format')!r}.",

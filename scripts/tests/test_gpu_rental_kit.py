@@ -888,11 +888,11 @@ class TestGpuRentalKit(unittest.TestCase):
             "nsys": "/usr/local/cuda/bin/nsys",
         }
         fake_ncu_csv = (
-            '"ID","Metric Name","Metric Unit","Metric Value"\n'
-            '"0","sm__warps_active.avg.pct_of_peak_sustained_active","%","78.4"\n'
-            '"0","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","66.2"\n'
-            '"0","achieved_tflops","TFLOP/s","142.5"\n'
-            '"0","smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct","%","11.3"\n'
+            '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"\n'
+            '"0","ampere_sgemm_128x128_tn","sm__warps_active.avg.pct_of_peak_sustained_active","%","78.4"\n'
+            '"0","ampere_sgemm_128x128_tn","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","66.2"\n'
+            '"0","ampere_sgemm_128x128_tn","achieved_tflops","TFLOP/s","142.5"\n'
+            '"0","ampere_sgemm_128x128_tn","smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct","%","11.3"\n'
         )
         fake_nsys_stats = (
             "CUDA API Statistics:\n"
@@ -900,6 +900,7 @@ class TestGpuRentalKit(unittest.TestCase):
             " --------  ---------------  ---------  ---------  ---------  ---------  ---------  -----------  ----\n"
             "     45.0          125000         25     5000.0     4800.0     4200.0     6100.0        400.0  cudaLaunchKernel\n"
         )
+        ncu_calls: list[list[str]] = []
 
         def fake_run(cmd: list[str], **kwargs: object) -> mock.Mock:
             proc = mock.Mock()
@@ -910,9 +911,25 @@ class TestGpuRentalKit(unittest.TestCase):
             elif "--version" in cmd:
                 proc.stdout = f"{Path(cmd[0]).name} version 12.4.1\n"
             elif cmd[0] == fake_paths["ncu"]:
-                out_prefix = Path(cmd[cmd.index("-o") + 1])
-                Path(f"{out_prefix}.ncu-rep").write_bytes(b"NCU-REPORT-FIXTURE")
-                proc.stdout = fake_ncu_csv
+                ncu_calls.append(list(cmd))
+                if "-o" in cmd:
+                    # No Nsight Compute real, -o grava o binario .ncu-rep e nao emite CSV no stdout.
+                    self.assertNotIn("--csv", cmd)
+                    out_prefix = Path(cmd[cmd.index("-o") + 1])
+                    Path(f"{out_prefix}.ncu-rep").write_bytes(b"NCU-REPORT-FIXTURE")
+                    proc.stdout = (
+                        "==PROF== Connected to process 12345\n"
+                        f"==PROF== Report: {out_prefix}.ncu-rep\n"
+                    )
+                elif "--import" in cmd:
+                    self.assertIn("--csv", cmd)
+                    self.assertIn("--page", cmd)
+                    self.assertEqual(cmd[cmd.index("--page") + 1], "raw")
+                    report_path = Path(cmd[cmd.index("--import") + 1])
+                    self.assertTrue(report_path.is_file())
+                    proc.stdout = fake_ncu_csv
+                else:
+                    raise AssertionError(f"invocacao ncu inesperada: {cmd}")
             elif cmd[0] == fake_paths["nsys"]:
                 out_prefix = Path(cmd[cmd.index("-o") + 1])
                 Path(f"{out_prefix}.nsys-rep").write_bytes(b"NSYS-REPORT-FIXTURE")
@@ -941,18 +958,192 @@ class TestGpuRentalKit(unittest.TestCase):
             profile = json.loads((out / "nsight-profile.json").read_text(encoding="utf-8"))
             summary = json.loads((out / "run-summary.json").read_text(encoding="utf-8"))
             manifest_txt = (out / "MANIFEST.sha256").read_text(encoding="utf-8")
+            ncu_csv_txt = (out / "ncu-metrics.csv").read_text(encoding="utf-8")
 
+        self.assertEqual(len(ncu_calls), 2)
+        self.assertIn("-o", ncu_calls[0])
+        self.assertIn("--import", ncu_calls[1])
+        self.assertEqual(ncu_csv_txt, fake_ncu_csv)
         self.assertEqual(summary["status"], "PROFILE_COMPLETE")
         self.assertEqual(summary["nsight_profile"], "nsight-profile.json")
         self.assertEqual(profile["schema"], "arkhe-nsight-profile/v1")
+        self.assertEqual(profile["artifacts"]["ncu_csv"], "ncu-metrics.csv")
         self.assertEqual(profile["metrics"]["sm_occupancy_pct"], 78.4)
         self.assertEqual(profile["metrics"]["dram_throughput_pct"], 66.2)
         self.assertEqual(profile["metrics"]["achieved_tflops"], 142.5)
         self.assertEqual(profile["metrics"]["warp_stall_long_scoreboard_pct"], 11.3)
         self.assertEqual(profile["metrics"]["kernel_launch_overhead_us"], 5.0)
         self.assertIn("  profile.ncu-rep\n", manifest_txt)
+        self.assertIn("  ncu-metrics.csv\n", manifest_txt)
         self.assertIn("  profile.nsys-rep\n", manifest_txt)
         self.assertIn("  nsight-profile.json\n", manifest_txt)
+
+    def test_ncu_parser_sets_achieved_tflops_none_when_sm_throughput_present_without_ffma(
+        self,
+    ) -> None:
+        # Tensor Cores podem reportar sm_throughput_pct sem ffma_per_cycle;
+        # parse_ncu_csv_metrics deve definir achieved_tflops=None explicitamente para validate_nsight_profile().
+        csv_tensor_core = (
+            '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"\n'
+            '"0","ampere_fp16_s16816gemm_fp16_128x128","sm__warps_active.avg.pct_of_peak_sustained_active","%","81.2"\n'
+            '"0","ampere_fp16_s16816gemm_fp16_128x128","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","68.5"\n'
+            '"0","ampere_fp16_s16816gemm_fp16_128x128","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","74.0"\n'
+            '"0","ampere_fp16_s16816gemm_fp16_128x128","smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct","%","12.1"\n'
+        )
+        parsed = runner.parse_ncu_csv_metrics(csv_tensor_core)
+        self.assertIn("achieved_tflops", parsed)
+        self.assertIsNone(parsed["achieved_tflops"])
+        self.assertEqual(parsed["sm_throughput_pct"], 74.0)
+
+        payload = {
+            "schema": "arkhe-nsight-profile/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "collected_at_utc": "2026-12-27T00:00:00Z",
+            "toolchain": {
+                "triton": {"available": True, "version": "3.0.0"},
+                "nvcc": {"available": True, "version": "12.4"},
+                "ncu": {"available": True, "version": "2024.1"},
+                "nsys": {"available": True, "version": "2024.1"},
+            },
+            "metrics": {**parsed, "kernel_launch_overhead_us": 4.2},
+            "artifacts": {
+                "ncu_report": "profile.ncu-rep",
+                "nsys_report": "profile.nsys-rep",
+                "ncu_csv": "ncu-metrics.csv",
+            },
+        }
+        validated = runner.validate_nsight_profile(payload)
+        self.assertIsNone(validated["metrics"]["achieved_tflops"])
+        self.assertEqual(validated["metrics"]["sm_throughput_pct"], 74.0)
+
+    def test_ncu_parser_isolates_metrics_by_kernel_id_without_cross_kernel_mixing(self) -> None:
+        # Multi-kernel: ID=0 (matmul completo) e ID=1 (kernel auxiliar sem achieved_tflops).
+        # Nao pode misturar sm_occupancy_pct=12.0 do ID=1 com achieved_tflops=120.0 do ID=0.
+        multi_kernel_csv = (
+            '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"\n'
+            '"0","ampere_sgemm_128x128_tn","sm__warps_active.avg.pct_of_peak_sustained_active","%","84.0"\n'
+            '"0","ampere_sgemm_128x128_tn","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","72.0"\n'
+            '"0","ampere_sgemm_128x128_tn","achieved_tflops","TFLOP/s","120.0"\n'
+            '"0","ampere_sgemm_128x128_tn","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","88.0"\n'
+            '"0","ampere_sgemm_128x128_tn","smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct","%","9.0"\n'
+            '"1","vectorized_elementwise_kernel","sm__warps_active.avg.pct_of_peak_sustained_active","%","12.0"\n'
+            '"1","vectorized_elementwise_kernel","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","5.0"\n'
+            '"1","vectorized_elementwise_kernel","smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct","%","10.0"\n'
+        )
+        parsed = runner.parse_ncu_csv_metrics(multi_kernel_csv)
+        self.assertEqual(parsed["sm_occupancy_pct"], 84.0)
+        self.assertEqual(parsed["dram_throughput_pct"], 72.0)
+        self.assertEqual(parsed["achieved_tflops"], 120.0)
+        self.assertEqual(parsed["warp_stall_long_scoreboard_pct"], 9.0)
+
+        # Filtro explicito seleciona apenas o kernel correspondente sem herdar metricas do ID=0.
+        filtered = runner.parse_ncu_csv_metrics(
+            multi_kernel_csv, kernel_filter="vectorized_elementwise"
+        )
+        self.assertEqual(filtered["sm_occupancy_pct"], 12.0)
+        self.assertEqual(filtered["dram_throughput_pct"], 5.0)
+        self.assertEqual(filtered["warp_stall_long_scoreboard_pct"], 10.0)
+        self.assertNotIn("achieved_tflops", filtered)
+
+        # Filtro que nao casa nenhum kernel deve falhar fail-closed.
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.parse_ncu_csv_metrics(multi_kernel_csv, kernel_filter="kernel_inexistente")
+        self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # Tambem suporta saida larga real de `ncu --import <rep> --csv --page raw` com linha de unidades.
+        raw_page_csv = (
+            '"ID","Kernel Name","sm__warps_active.avg.pct_of_peak_sustained_active",'
+            '"gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed",'
+            '"sm__throughput.avg.pct_of_peak_sustained_elapsed",'
+            '"smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct"\n'
+            '"","","%","%","%","%"\n'
+            '"0","curand_randn_kernel","15.0","8.0","6.0","22.0"\n'
+            '"1","ampere_sgemm_128x128_tn","79.5","64.0","86.0","11.5"\n'
+        )
+        parsed_raw = runner.parse_ncu_csv_metrics(raw_page_csv)
+        self.assertEqual(parsed_raw["sm_occupancy_pct"], 79.5)
+        self.assertEqual(parsed_raw["dram_throughput_pct"], 64.0)
+        self.assertEqual(parsed_raw["sm_throughput_pct"], 86.0)
+        self.assertEqual(parsed_raw["warp_stall_long_scoreboard_pct"], 11.5)
+        self.assertIn("achieved_tflops", parsed_raw)
+        self.assertIsNone(parsed_raw["achieved_tflops"])
+
+    def test_profile_mode_fails_closed_when_ncu_import_fails_or_returns_empty_csv(self) -> None:
+        fake_gpu = {
+            "available": True,
+            "gpus": [
+                {
+                    "name": "NVIDIA A100",
+                    "driver_version": "550.54",
+                    "memory_total_mb": 40960,
+                    "compute_cap": "8.0",
+                }
+            ],
+            "reason": "ok",
+        }
+        fake_paths = {
+            "nvcc": "/usr/local/cuda/bin/nvcc",
+            "ncu": "/usr/local/cuda/bin/ncu",
+            "nsys": "/usr/local/cuda/bin/nsys",
+        }
+
+        for scenario, import_rc, import_stdout, import_stderr in (
+            ("nonzero_exit", 1, "", "ERR: corrupted ncu-rep"),
+            ("empty_stdout", 0, "   \n", ""),
+        ):
+            with self.subTest(scenario=scenario):
+
+                def fake_run(
+                    cmd: list[str],
+                    *,
+                    _rc: int = import_rc,
+                    _out: str = import_stdout,
+                    _err: str = import_stderr,
+                    **kwargs: object,
+                ) -> mock.Mock:
+                    proc = mock.Mock()
+                    proc.returncode = 0
+                    proc.stderr = ""
+                    if cmd[0] == "git":
+                        proc.stdout = "abcdef1234567890\n"
+                    elif "--version" in cmd:
+                        proc.stdout = f"{Path(cmd[0]).name} version 12.4.1\n"
+                    elif cmd[0] == fake_paths["ncu"] and "-o" in cmd:
+                        out_prefix = Path(cmd[cmd.index("-o") + 1])
+                        Path(f"{out_prefix}.ncu-rep").write_bytes(b"NCU-REPORT-FIXTURE")
+                        proc.stdout = "==PROF== Report generated\n"
+                    elif cmd[0] == fake_paths["ncu"] and "--import" in cmd:
+                        proc.returncode = _rc
+                        proc.stdout = _out
+                        proc.stderr = _err
+                    elif cmd[0] == fake_paths["nsys"]:
+                        out_prefix = Path(cmd[cmd.index("-o") + 1])
+                        Path(f"{out_prefix}.nsys-rep").write_bytes(b"NSYS-REPORT-FIXTURE")
+                        proc.stdout = "kernel_launch_overhead_us: 5.0\n"
+                    else:
+                        raise AssertionError(f"comando inesperado: {cmd}")
+                    return proc
+
+                with (
+                    mock.patch.object(runner, "probe_gpu", return_value=fake_gpu),
+                    mock.patch.object(
+                        runner.shutil, "which", side_effect=lambda name: fake_paths.get(name)
+                    ),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    with self.assertRaises(runner.ValidationError) as ctx:
+                        runner.execute(
+                            "profile",
+                            Path(tmp) / f"profile_{scenario}",
+                            None,
+                            None,
+                            profile_cmd=["python3", "-c", "print('ok')"],
+                        )
+                    self.assertIn("FAIL_CLOSED", str(ctx.exception))
+                    self.assertIn("ncu --import", str(ctx.exception))
 
     def test_dockerfile_gpu_uses_cuda_devel_with_nsight_packages(self) -> None:
         dockerfile = (REPO_ROOT / "ops" / "gpu" / "Dockerfile.gpu").read_text(encoding="utf-8")
@@ -960,6 +1151,340 @@ class TestGpuRentalKit(unittest.TestCase):
         self.assertNotIn("nvidia/cuda:12.4.1-runtime-ubuntu22.04", dockerfile)
         self.assertIn("cuda-nsight-compute-12-4", dockerfile)
         self.assertIn("cuda-nsight-systems-12-4", dockerfile)
+
+    def test_nsight_parser_does_not_treat_ffma_per_cycle_as_tflops(self) -> None:
+        # Alias enganoso deve ser removido: FFMA/ciclo nao equivale a TFLOP/s.
+        self.assertNotEqual(
+            runner.NCU_METRIC_ALIASES.get(
+                "sm__sass_thread_inst_executed_op_ffma_pred_on.sum.per_cycle_elapsed"
+            ),
+            "achieved_tflops",
+        )
+
+        # Sem clock SM (sm__cycles_elapsed.avg.per_second), achieved_tflops deve ficar None
+        # e ffma_per_cycle deve ser registrado separadamente.
+        csv_without_clock = (
+            '"ID","Metric Name","Metric Unit","Metric Value"\n'
+            '"0","sm__warps_active.avg.pct_of_peak_sustained_active","%","75.0"\n'
+            '"0","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","60.0"\n'
+            '"0","sm__sass_thread_inst_executed_op_ffma_pred_on.sum.per_cycle_elapsed","inst/cycle","1024.0"\n'
+            '"0","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","82.5"\n'
+            '"0","smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct","%","9.5"\n'
+        )
+        parsed_no_clock = runner.parse_ncu_csv_metrics(csv_without_clock)
+        self.assertEqual(parsed_no_clock.get("ffma_per_cycle"), 1024.0)
+        self.assertEqual(parsed_no_clock.get("sm_throughput_pct"), 82.5)
+        self.assertIsNone(parsed_no_clock.get("achieved_tflops"))
+
+        # Com clock SM presente, achieved_tflops = ffma_per_cycle * 2.0 * sm_clock_hz / 1e12.
+        csv_with_clock = (
+            csv_without_clock + '"0","sm__cycles_elapsed.avg.per_second","GHz","1.41"\n'
+        )
+        parsed_with_clock = runner.parse_ncu_csv_metrics(csv_with_clock)
+        expected_tflops = round(1024.0 * 2.0 * 1.41e9 / 1e12, 4)
+        self.assertEqual(parsed_with_clock.get("ffma_per_cycle"), 1024.0)
+        self.assertEqual(parsed_with_clock.get("achieved_tflops"), expected_tflops)
+
+        # Preflight de ERR_NVGPUCTRPERM deve detectar RmProfilingAdminOnly: 1 para usuario nao-root.
+        with tempfile.TemporaryDirectory() as tmp:
+            params_file = Path(tmp) / "params"
+            params_file.write_text("RmProfilingAdminOnly: 1\n", encoding="utf-8")
+            perm = runner.check_ncu_profiling_permissions(params_file, euid=10001)
+            self.assertFalse(perm["allowed"])
+            self.assertIn("ERR_NVGPUCTRPERM", perm["reason"])
+            self.assertIn("NVreg_RestrictProfilingToAdminUsers=0", perm["reason"])
+
+    def test_triton_autotune_configs_respect_shared_memory_budget_and_ieee_fp32(self) -> None:
+        triton_path = REPO_ROOT / "ops" / "gpu" / "kernels" / "triton_matmul.py"
+        triton_src = triton_path.read_text(encoding="utf-8")
+
+        # tl.dot deve exigir input_precision="ieee" para evitar truncamento TF32 em fp32.
+        self.assertIn('input_precision="ieee"', triton_src)
+        # shared_mem_bytes em run_triton_parity nao pode usar multiplicador fixo "* 4".
+        self.assertNotIn("(tile_m * tile_k + tile_k * tile_n) * 4 * num_stages", triton_src)
+        self.assertIn("element_size()", triton_src)
+
+        mod = runner.load_triton_matmul_module()
+        self.assertLessEqual(mod.MAX_SHARED_MEM_BYTES_FP32, 99 * 1024)
+        configs = mod.get_autotune_config_specs()
+        self.assertGreaterEqual(len(configs), 4)
+        for idx, cfg in enumerate(configs):
+            smem_fp32 = mod.estimate_shared_mem_bytes(cfg, element_size=4)
+            self.assertLessEqual(
+                smem_fp32,
+                mod.MAX_SHARED_MEM_BYTES_FP32,
+                msg=f"config[{idx}] excede teto de shared memory fp32 ({smem_fp32} > {mod.MAX_SHARED_MEM_BYTES_FP32}): {cfg}",
+            )
+
+    def test_tiled_matmul_uses_64bit_indexing_and_dockerfile_installs_torch_triton(self) -> None:
+        cu_path = REPO_ROOT / "ops" / "gpu" / "kernels" / "tiled_matmul.cu"
+        cu_src = cu_path.read_text(encoding="utf-8")
+
+        # Nao deve manter multiplicacoes int32 nos indices globais de A, B e C.
+        self.assertNotIn("A[row * K + a_col]", cu_src)
+        self.assertNotIn("B[b_row * N + col]", cu_src)
+        self.assertNotIn("C[row * N + col]", cu_src)
+        self.assertIn("static_cast<size_t>(row)", cu_src)
+        self.assertIn("static_cast<size_t>(b_row)", cu_src)
+
+        # Dockerfile.gpu deve instalar torch e triton versionados e documentar ERR_NVGPUCTRPERM.
+        dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        self.assertRegex(dockerfile, r"torch==[0-9]+\.[0-9]+|TORCH_VERSION=[0-9]+\.[0-9]+")
+        self.assertRegex(dockerfile, r"triton==[0-9]+\.[0-9]+|TRITON_VERSION=[0-9]+\.[0-9]+")
+        self.assertIn("ERR_NVGPUCTRPERM", dockerfile)
+        self.assertIn("NVreg_RestrictProfilingToAdminUsers=0", dockerfile)
+
+        # docker-compose.gpu.yml tambem deve documentar ERR_NVGPUCTRPERM / NVreg_RestrictProfilingToAdminUsers=0.
+        compose = (REPO_ROOT / "ops" / "gpu" / "docker-compose.gpu.yml").read_text(encoding="utf-8")
+        self.assertIn("ERR_NVGPUCTRPERM", compose)
+        self.assertIn("NVreg_RestrictProfilingToAdminUsers=0", compose)
+
+    def test_probe_gpu_topology_parses_nvlink_pcie_rdma_and_degrades_honestly(self) -> None:
+        nvlink_rdma_topo = (
+            "\tGPU0\tGPU1\tGPU2\tGPU3\tNIC0\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID\n"
+            "GPU0\t X \tNV12\tNV12\tNV12\tPIX\t0-31\t0\t\tN/A\n"
+            "GPU1\tNV12\t X \tNV12\tNV12\tPIX\t0-31\t0\t\tN/A\n"
+            "GPU2\tNV12\tNV12\t X \tNV12\tNODE\t32-63\t1\t\tN/A\n"
+            "GPU3\tNV12\tNV12\tNV12\t X \tNODE\t32-63\t1\t\tN/A\n"
+            "NIC0\tPIX\tPIX\tNODE\tNODE\t X \n\n"
+            "Legend:\n\n"
+            "  X    = Self\n"
+            "  NV#  = Connection traversing a bonded set of # NVLinks\n"
+        )
+        parsed_nvlink = runner.parse_nvidia_smi_topo(nvlink_rdma_topo)
+        self.assertTrue(parsed_nvlink["available"])
+        self.assertEqual(parsed_nvlink["gpu_count"], 4)
+        self.assertEqual(parsed_nvlink["interconnect_class"], "NVLink")
+        self.assertTrue(parsed_nvlink["interconnects"]["nvlink"])
+        self.assertFalse(parsed_nvlink["interconnects"]["nvswitch"])
+        self.assertFalse(parsed_nvlink["interconnects"]["pcie"])
+        self.assertTrue(parsed_nvlink["interconnects"]["rdma_ib"])
+        self.assertEqual(parsed_nvlink["nvlink_links"], 6)
+        self.assertEqual(parsed_nvlink["pcie_links"], 0)
+        self.assertEqual(parsed_nvlink["rdma_devices"], ["NIC0"])
+        self.assertEqual(parsed_nvlink["gpu_pair_links"]["GPU0-GPU1"], "NV12")
+
+        nvswitch_topo = (
+            "\tGPU0\tGPU1\tIB0\n"
+            "GPU0\t X \tNVSwitch\tPIX\n"
+            "GPU1\tNVSwitch\t X \tPIX\n"
+            "IB0\tPIX\tPIX\t X \n"
+        )
+        parsed_nvswitch = runner.parse_nvidia_smi_topo(nvswitch_topo)
+        self.assertTrue(parsed_nvswitch["available"])
+        self.assertEqual(parsed_nvswitch["interconnect_class"], "NVSwitch")
+        self.assertTrue(parsed_nvswitch["interconnects"]["nvswitch"])
+        self.assertTrue(parsed_nvswitch["interconnects"]["nvlink"])
+        self.assertTrue(parsed_nvswitch["interconnects"]["rdma_ib"])
+        self.assertEqual(parsed_nvswitch["rdma_devices"], ["IB0"])
+
+        pcie_topo = "\tGPU0\tGPU1\tCPU Affinity\nGPU0\t X \tPHB\t0-15\nGPU1\tPHB\t X \t0-15\n"
+        parsed_pcie = runner.parse_nvidia_smi_topo(pcie_topo)
+        self.assertTrue(parsed_pcie["available"])
+        self.assertEqual(parsed_pcie["interconnect_class"], "PCIe")
+        self.assertTrue(parsed_pcie["interconnects"]["pcie"])
+        self.assertFalse(parsed_pcie["interconnects"]["nvlink"])
+        self.assertFalse(parsed_pcie["interconnects"]["rdma_ib"])
+        self.assertEqual(parsed_pcie["pcie_links"], 1)
+
+        # Degradacao honesta quando nvidia-smi nao esta disponivel
+        with mock.patch.object(runner.shutil, "which", return_value=None):
+            degraded = runner.probe_gpu_topology()
+        self.assertFalse(degraded["available"])
+        self.assertEqual(degraded["gpu_count"], 0)
+        self.assertEqual(degraded["interconnect_class"], "NONE")
+        self.assertIn("nvidia-smi", degraded["reason"])
+
+        # Integracao em collect_environment() com nvidia-smi topo -m mockado
+        fake_topo_proc = subprocess.CompletedProcess(
+            args=["/usr/bin/nvidia-smi", "topo", "-m"],
+            returncode=0,
+            stdout=nvlink_rdma_topo,
+            stderr="",
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                runner.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None,
+            ),
+            mock.patch.object(
+                runner, "probe_gpu", return_value={"available": True, "gpus": [], "reason": "ok"}
+            ),
+            mock.patch.object(runner.subprocess, "run", return_value=fake_topo_proc),
+        ):
+            env = runner.collect_environment(Path(tmp))
+        self.assertIn("gpu_topology", env)
+        self.assertTrue(env["gpu_topology"]["available"])
+        self.assertEqual(env["gpu_topology"]["interconnect_class"], "NVLink")
+        self.assertEqual(env["gpu_topology"]["rdma_devices"], ["NIC0"])
+
+    def test_nccl_collective_contract_rejects_invalid_and_permissive_inputs(self) -> None:
+        valid_report = {
+            "schema": "arkhe-nccl-collective/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "world_size": 4,
+            "collectives": {
+                "all_reduce": {
+                    "busbw_gb_s": 148.2,
+                    "algbw_gb_s": 98.8,
+                    "latency_ms": 1.35,
+                    "max_rank_ms": 1.44,
+                    "median_rank_ms": 1.20,
+                    "message_bytes": 134217728,
+                    "iterations": 50,
+                },
+                "all_gather": {
+                    "busbw_gb_s": 132.5,
+                    "algbw_gb_s": 176.7,
+                    "latency_ms": 1.52,
+                    "max_rank_ms": 1.68,
+                    "median_rank_ms": 1.40,
+                    "message_bytes": 134217728,
+                    "iterations": 50,
+                },
+            },
+            "overlap_ratio": 0.72,
+            "anti_deadlock": {
+                "torch_nccl_async_error_handling": True,
+                "nccl_timeout_sec": 600,
+                "shm_size": "2gb",
+            },
+        }
+        validated = runner.validate_nccl_collective_report(
+            valid_report,
+            min_overlap_ratio=0.5,
+            max_straggler_ratio=1.5,
+        )
+        self.assertEqual(validated["schema"], "arkhe-nccl-collective/v1")
+
+        # (a) Rejeita falta de all_reduce ou all_gather
+        for missing_op in ("all_reduce", "all_gather"):
+            broken = json.loads(json.dumps(valid_report))
+            del broken["collectives"][missing_op]
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.validate_nccl_collective_report(broken)
+            self.assertIn(missing_op, str(ctx.exception))
+
+        # (b) Rejeita straggler_ratio acima do teto (1.80 > 1.50)
+        high_straggler = json.loads(json.dumps(valid_report))
+        high_straggler["collectives"]["all_reduce"]["max_rank_ms"] = 2.16
+        high_straggler["collectives"]["all_reduce"]["median_rank_ms"] = 1.20
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.validate_nccl_collective_report(high_straggler, max_straggler_ratio=1.5)
+        self.assertIn("straggler_ratio", str(ctx.exception))
+
+        # (c) Rejeita overlap_ratio fora de [0, 1] ou abaixo do piso configuravel
+        for bad_overlap in (-0.01, 1.05, float("nan"), True):
+            broken = json.loads(json.dumps(valid_report))
+            broken["overlap_ratio"] = bad_overlap
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_nccl_collective_report(broken)
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.validate_nccl_collective_report(valid_report, min_overlap_ratio=0.8)
+        self.assertIn("overlap_ratio", str(ctx.exception))
+
+        # (d) Rejeita guardas anti-deadlock ausentes/desabilitadas ou timeout invalido
+        bad_async = json.loads(json.dumps(valid_report))
+        bad_async["anti_deadlock"]["torch_nccl_async_error_handling"] = False
+        with self.assertRaises(runner.ValidationError) as ctx:
+            runner.validate_nccl_collective_report(bad_async)
+        self.assertIn("torch_nccl_async_error_handling", str(ctx.exception))
+
+        for bad_timeout in (0, -10, 1801, float("inf"), True):
+            bad_to = json.loads(json.dumps(valid_report))
+            bad_to["anti_deadlock"]["nccl_timeout_sec"] = bad_timeout
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_nccl_collective_report(bad_to)
+
+        # Rejeita world_size < 2 e metricas <= 0
+        bad_ws = json.loads(json.dumps(valid_report))
+        bad_ws["world_size"] = 1
+        with self.assertRaises(runner.ValidationError):
+            runner.validate_nccl_collective_report(bad_ws)
+
+        for metric_key in ("busbw_gb_s", "algbw_gb_s", "latency_ms"):
+            bad_metric = json.loads(json.dumps(valid_report))
+            bad_metric["collectives"]["all_gather"][metric_key] = 0.0
+            with self.assertRaises(runner.ValidationError):
+                runner.validate_nccl_collective_report(bad_metric)
+
+        # (e) Rejeita JSON permissivo (chave duplicada / NaN) via load_strict_nccl_collective
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            raw_valid = json.dumps(valid_report)
+
+            dup_path = tmp_path / "nccl_dup.json"
+            dup_path.write_text(
+                raw_valid.replace('"world_size": 4,', '"world_size": 4, "world_size": 8,', 1),
+                encoding="utf-8",
+            )
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_nccl_collective(dup_path)
+            self.assertIn("duplicada", str(ctx.exception))
+
+            nan_path = tmp_path / "nccl_nan.json"
+            nan_path.write_text(
+                raw_valid.replace('"overlap_ratio": 0.72', '"overlap_ratio": NaN', 1),
+                encoding="utf-8",
+            )
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_nccl_collective(nan_path)
+            self.assertIn("nao finito", str(ctx.exception))
+
+    def test_nccl_collective_report_accepted_in_probe_summary(self) -> None:
+        valid_report = {
+            "schema": "arkhe-nccl-collective/v1",
+            "authority": False,
+            "capability_demonstrated": False,
+            "agi_established": False,
+            "world_size": 8,
+            "collectives": {
+                "all_reduce": {
+                    "busbw_gb_s": 210.0,
+                    "algbw_gb_s": 120.0,
+                    "latency_ms": 0.95,
+                    "max_rank_ms": 1.05,
+                    "median_rank_ms": 0.95,
+                },
+                "all_gather": {
+                    "busbw_gb_s": 195.0,
+                    "algbw_gb_s": 222.8,
+                    "latency_ms": 1.02,
+                    "max_rank_ms": 1.12,
+                    "median_rank_ms": 1.00,
+                },
+            },
+            "overlap_ratio": 0.65,
+            "anti_deadlock": {
+                "torch_nccl_async_error_handling": True,
+                "nccl_timeout_sec": 300,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            nccl_file = tmp_path / "nccl-collective.json"
+            nccl_file.write_text(json.dumps(valid_report), encoding="utf-8")
+            out = tmp_path / "probe-nccl"
+            rc = runner.execute("probe", out, None, None, nccl_collective_path=nccl_file)
+            self.assertEqual(rc, 0)
+            summary = json.loads((out / "run-summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["nccl_collective"]["provided"])
+            self.assertTrue(summary["nccl_collective"]["validated"])
+            self.assertEqual(summary["nccl_collective"]["schema"], "arkhe-nccl-collective/v1")
+            self.assertEqual(summary["nccl_collective"]["world_size"], 8)
+            self.assertEqual(
+                summary["nccl_collective"]["sha256"],
+                hashlib.sha256(nccl_file.read_bytes()).hexdigest(),
+            )
+
+    def test_docker_compose_gpu_enforces_shm_size_and_nccl_async_error_handling(self) -> None:
+        compose = (REPO_ROOT / "ops" / "gpu" / "docker-compose.gpu.yml").read_text(encoding="utf-8")
+        self.assertIn("shm_size: ${ARKHE_SHM_SIZE:-2gb}", compose)
+        self.assertIn('TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"', compose)
 
 
 if __name__ == "__main__":

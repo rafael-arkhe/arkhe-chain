@@ -271,6 +271,7 @@ fn setup_psp_client(
         channel_certificate_sha256: leaf_fp,
         server_ca_certs_pem: server_ca_pem,
         timeout: Duration::from_secs(channel.timeout_secs),
+        allow_loopback: false,
     })?);
 
     let mut client = NativeBcbClient::new(&channel.base_url).with_transport(transport);

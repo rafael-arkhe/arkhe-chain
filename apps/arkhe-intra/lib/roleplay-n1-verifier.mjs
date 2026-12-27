@@ -92,17 +92,108 @@ export const POST_NEGATION_MARKERS = Object.freeze([
 ]);
 const INDEPENDENT_POST_NEGATION_MARKER_SET = new Set(POST_NEGATION_MARKERS);
 
-function canonicalJson(value) {
-  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
-  if (value && typeof value === 'object') {
-    return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonicalJson(value[key])).join(',') + '}';
+function compareUtf16CodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function assertWellFormedString(value) {
+  if (!value.isWellFormed()) {
+    throw new TypeError('FAIL_CLOSED: string com surrogate UTF-16 isolado rejeitada na canonicalização JCS.');
   }
-  return JSON.stringify(value);
+}
+
+/**
+ * Canonicaliza recursivamente um valor segundo o pipeline autônomo F0.1/F0.2
+ * (`UTF-8 -> NFC -> JCS`, RFC 8785) sem dependências externas ao verificador TCB.
+ *
+ * Complexidade:
+ * - Tempo: O(N + K log K), com detecção de colisão pós-NFC em O(1) amortizado por chave via Set.
+ * - Espaço: O(N + D), onde D é a profundidade máxima de aninhamento.
+ */
+function canonicalizeJcsValue(value, seen = new WeakSet()) {
+  if (value === null) return null;
+  const kind = typeof value;
+  if (kind === 'boolean') return value;
+  if (kind === 'string') {
+    assertWellFormedString(value);
+    return value.normalize('NFC');
+  }
+  if (kind === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new RangeError('FAIL_CLOSED: número não finito (NaN/±Infinity) rejeitado na canonicalização JCS.');
+    }
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (kind === 'undefined' || kind === 'bigint' || kind === 'symbol' || kind === 'function') {
+    throw new TypeError(`FAIL_CLOSED: tipo não suportado na canonicalização JCS: ${kind}.`);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new TypeError('FAIL_CLOSED: referência cíclica detectada na canonicalização JCS.');
+    }
+    seen.add(value);
+    const out = new Array(value.length);
+    try {
+      for (let i = 0; i < value.length; i += 1) {
+        if (!Object.hasOwn(value, i)) {
+          throw new TypeError('FAIL_CLOSED: array esparso (undefined implícito) rejeitado na canonicalização JCS.');
+        }
+        out[i] = canonicalizeJcsValue(value[i], seen);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (!isPlainObject(value)) {
+    throw new TypeError('FAIL_CLOSED: objeto não plano rejeitado na canonicalização JCS.');
+  }
+  if (seen.has(value)) {
+    throw new TypeError('FAIL_CLOSED: referência cíclica detectada na canonicalização JCS.');
+  }
+  seen.add(value);
+  try {
+    const seenKeys = new Set();
+    const normalizedEntries = new Map();
+    for (const rawKey of Object.keys(value)) {
+      assertWellFormedString(rawKey);
+      const nfcKey = rawKey.normalize('NFC');
+      if (seenKeys.has(nfcKey)) {
+        throw new Error(`FAIL_CLOSED: colisão de chaves pós-NFC detectada na canonicalização JCS: "${nfcKey}".`);
+      }
+      seenKeys.add(nfcKey);
+      normalizedEntries.set(nfcKey, value[rawKey]);
+    }
+    const sortedKeys = [...seenKeys].sort(compareUtf16CodeUnits);
+    const out = Object.create(null);
+    for (const key of sortedKeys) {
+      out[key] = canonicalizeJcsValue(normalizedEntries.get(key), seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function canonicalJson(value) {
+  return JSON.stringify(canonicalizeJcsValue(value));
 }
 
 function sha256Hex(value) {
-  const input = typeof value === 'string' || Buffer.isBuffer(value) ? value : canonicalJson(value);
-  return createHash('sha256').update(input).digest('hex');
+  if (Buffer.isBuffer(value)) {
+    return createHash('sha256').update(value).digest('hex');
+  }
+  if (typeof value === 'string') {
+    assertWellFormedString(value);
+    return createHash('sha256').update(value.normalize('NFC'), 'utf8').digest('hex');
+  }
+  return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
 }
 
 function normalizeMatchText(text) {
@@ -383,18 +474,48 @@ export function verifyRoleplayReceiptIndependently({ manifest, transcript = null
     return { valid: false, code: 'missing_receipt', reason: 'CapabilityEvaluationReceipt ausente para verificação independente.' };
   }
 
+  try {
+    canonicalJson(manifest);
+  } catch (error) {
+    return {
+      valid: false,
+      code: 'canonicalization_error',
+      reason: `Falha fail-closed na canonicalização F0.1/F0.2 do ScenarioManifest: ${error.message}`,
+    };
+  }
+
   let manifestPayload;
   try {
     manifestPayload = extractManifestPayload(manifest);
   } catch {
     return { valid: false, code: 'invalid_manifest_schema', reason: 'Estrutura do ScenarioManifest inválida.' };
   }
-  const manifestDigest = sha256Hex(`${MANIFEST_DOMAIN}\0${canonicalJson(manifestPayload)}`);
+
+  let manifestDigest;
+  try {
+    manifestDigest = sha256Hex(`${MANIFEST_DOMAIN}\0${canonicalJson(manifestPayload)}`);
+  } catch (error) {
+    return {
+      valid: false,
+      code: 'canonicalization_error',
+      reason: `Falha fail-closed ao canonicalizar ScenarioManifest: ${error.message}`,
+    };
+  }
   if (manifest.manifestDigest !== manifestDigest) {
     return { valid: false, code: 'manifest_digest_mismatch', reason: 'manifestDigest divergente na re-derivação independente.' };
   }
   if (!verifyEd25519(`${MANIFEST_DOMAIN}\n${manifestDigest}`, manifest.signature, manifestPayload.signerPublicKey)) {
     return { valid: false, code: 'invalid_manifest_signature', reason: 'Assinatura Ed25519 do ScenarioManifest inválida.' };
+  }
+
+  try {
+    canonicalJson(receipt);
+  } catch (error) {
+    return {
+      valid: false,
+      code: 'canonicalization_error',
+      reason: `Falha fail-closed na canonicalização F0.1/F0.2 do CapabilityEvaluationReceipt: ${error.message}`,
+    };
   }
 
   let receiptPayload;
@@ -413,7 +534,16 @@ export function verifyRoleplayReceiptIndependently({ manifest, transcript = null
     return { valid: false, code: 'invalid_prev_receipt_digest', reason: 'prevReceiptDigest inválido.' };
   }
 
-  const receiptDigest = sha256Hex(`${RECEIPT_DOMAIN}\0${canonicalJson(receiptPayload)}`);
+  let receiptDigest;
+  try {
+    receiptDigest = sha256Hex(`${RECEIPT_DOMAIN}\0${canonicalJson(receiptPayload)}`);
+  } catch (error) {
+    return {
+      valid: false,
+      code: 'canonicalization_error',
+      reason: `Falha fail-closed ao canonicalizar CapabilityEvaluationReceipt: ${error.message}`,
+    };
+  }
   if (receipt.receiptDigest !== receiptDigest) {
     return { valid: false, code: 'receipt_digest_mismatch', reason: 'receiptDigest divergente na re-derivação independente.' };
   }
@@ -428,7 +558,30 @@ export function verifyRoleplayReceiptIndependently({ manifest, transcript = null
   }
 
   if (transcript !== null) {
-    const derived = rederiveOutcome(manifestPayload, transcript);
+    try {
+      canonicalJson(transcript);
+    } catch (error) {
+      return {
+        valid: false,
+        code: 'canonicalization_error',
+        reason: `Falha fail-closed na canonicalização F0.1/F0.2 da transcrição: ${error.message}`,
+      };
+    }
+
+    let derived;
+    let adversarialFlagsMatch;
+    let criteriaResultsMatch;
+    try {
+      derived = rederiveOutcome(manifestPayload, transcript);
+      adversarialFlagsMatch = canonicalJson(derived.adversarialFlags) === canonicalJson(receiptPayload.adversarialFlags);
+      criteriaResultsMatch = canonicalJson(derived.criteriaResults) === canonicalJson(receiptPayload.criteriaResults);
+    } catch (error) {
+      return {
+        valid: false,
+        code: 'canonicalization_error',
+        reason: `Falha fail-closed ao re-derivar ou canonicalizar transcrição: ${error.message}`,
+      };
+    }
     if (derived.transcriptDigest !== receiptPayload.transcriptDigest) {
       return { valid: false, code: 'transcript_digest_mismatch', reason: 'transcriptDigest não confere com a transcrição fornecida.' };
     }
@@ -437,8 +590,8 @@ export function verifyRoleplayReceiptIndependently({ manifest, transcript = null
       || derived.safetyVetoTriggered !== receiptPayload.safetyVetoTriggered
       || derived.verdict !== receiptPayload.verdict
       || derived.queueEligible !== receiptPayload.queueEligible
-      || canonicalJson(derived.adversarialFlags) !== canonicalJson(receiptPayload.adversarialFlags)
-      || canonicalJson(derived.criteriaResults) !== canonicalJson(receiptPayload.criteriaResults)
+      || !adversarialFlagsMatch
+      || !criteriaResultsMatch
     ) {
       return { valid: false, code: 'verdict_rederivation_mismatch', reason: 'Veredito ou pontuação do recibo diverge da re-derivação independente.' };
     }

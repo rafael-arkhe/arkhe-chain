@@ -353,6 +353,8 @@ impl EvmStaticCallGroth16Verifier {
             ]
         });
 
+        let w3c_headers = arkhe_telemetry::current_w3c_headers();
+
         let run_future = move || -> Result<Value, ChainError> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -364,6 +366,8 @@ impl EvmStaticCallGroth16Verifier {
                 if let Some(auth) = &auth {
                     req = auth.apply_reqwest(req)?;
                 }
+                req =
+                    crate::ethereum::apply_captured_w3c_trace_headers_to_reqwest(req, &w3c_headers);
                 let response = req.send().await.map_err(|_| ChainError::RpcUnavailable)?;
                 if matches!(
                     response.status(),

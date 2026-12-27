@@ -95,8 +95,25 @@ fn expected_alert(events: &[SignedObservation]) -> Option<Vec<Digest32>> {
     Some(parents)
 }
 
-fn validate_next(
+trait DigestIndex {
+    fn contains_digest(&self, digest: &Digest32) -> bool;
+}
+
+impl DigestIndex for HashSet<Digest32> {
+    fn contains_digest(&self, digest: &Digest32) -> bool {
+        self.contains(digest)
+    }
+}
+
+impl DigestIndex for std::collections::HashMap<Digest32, Digest32> {
+    fn contains_digest(&self, digest: &Digest32) -> bool {
+        self.contains_key(digest)
+    }
+}
+
+fn validate_next_with_index<I: DigestIndex>(
     events: &[SignedObservation],
+    seen_hashes: &I,
     event: &SignedObservation,
     key: &VerifyingKey,
 ) -> Result<(), String> {
@@ -112,10 +129,7 @@ fn validate_next(
         return Err("timestamp regression".into());
     }
     let unique: HashSet<_> = o.parents.iter().collect();
-    if unique.len() != o.parents.len()
-        || o.parents
-            .iter()
-            .any(|p| !events.iter().any(|e| e.hash() == *p))
+    if unique.len() != o.parents.len() || o.parents.iter().any(|p| !seen_hashes.contains_digest(p))
     {
         return Err("duplicate or missing causal parent".into());
     }
@@ -145,8 +159,10 @@ pub fn verify_export(
     if key.is_weak() || events.is_empty() {
         return Err("weak key or empty export".into());
     }
+    let mut seen_hashes = HashSet::with_capacity(events.len());
     for (index, event) in events.iter().enumerate() {
-        validate_next(&events[..index], event, &key)?;
+        validate_next_with_index(&events[..index], &seen_hashes, event, &key)?;
+        seen_hashes.insert(event.hash());
     }
     if checkpoint(events) != expected {
         return Err("checkpoint mismatch".into());
@@ -179,7 +195,7 @@ impl DetectionTrail {
         &self.events
     }
     pub async fn admit(&mut self, event: SignedObservation) -> Result<Digest32, String> {
-        validate_next(&self.events, &event, &self.key)?;
+        validate_next_with_index(&self.events, &self.envelope_hashes, &event, &self.key)?;
         let id = event.hash();
         let o = &event.observation;
         let causal_parents =

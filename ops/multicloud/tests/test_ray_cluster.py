@@ -8,6 +8,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import jsonschema
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -43,11 +44,34 @@ class RayClusterChartTests(unittest.TestCase):
         self.assertIn("serviceType: ClusterIP", values_text)
         self.assertIn("workerGroupSpecs:", values_text)
         self.assertIn("gpuCount: 0", values_text)
+        values = yaml.safe_load(values_text)
+        self.assertEqual(values["headGroupSpec"].get("tmpSizeLimit"), "2Gi")
+        self.assertEqual(values["workerGroupSpecs"][0].get("tmpSizeLimit"), "4Gi")
 
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
         self.assertEqual(schema["type"], "object")
         self.assertIn("headGroupSpec", schema["required"])
         self.assertIn("workerGroupSpecs", schema["required"])
+        self.assertIn("tmpSizeLimit", schema["properties"]["headGroupSpec"]["properties"])
+        self.assertIn("tmpSizeLimit", schema["properties"]["headGroupSpec"]["required"])
+        self.assertIn(
+            "tmpSizeLimit",
+            schema["properties"]["workerGroupSpecs"]["items"]["properties"],
+        )
+        self.assertIn(
+            "tmpSizeLimit",
+            schema["properties"]["workerGroupSpecs"]["items"]["required"],
+        )
+        jsonschema.validate(instance=values, schema=schema)
+        for bad_limit in ("", "0", "0Gi", "-2Gi", "invalid"):
+            bad_head = json.loads(json.dumps(values))
+            bad_head["headGroupSpec"]["tmpSizeLimit"] = bad_limit
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(instance=bad_head, schema=schema)
+            bad_worker = json.loads(json.dumps(values))
+            bad_worker["workerGroupSpecs"][0]["tmpSizeLimit"] = bad_limit
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(instance=bad_worker, schema=schema)
         service_type_enum = schema["properties"]["headGroupSpec"]["properties"]["serviceType"][
             "enum"
         ]
@@ -73,6 +97,9 @@ class RayClusterChartTests(unittest.TestCase):
         self.assertTrue(sep, "template must declare workerGroupSpecs")
         self.assertIn("readOnlyRootFilesystem: true", head_section)
         self.assertIn("readOnlyRootFilesystem: true", worker_section)
+        self.assertNotIn("emptyDir: {}", tpl_text)
+        self.assertIn("sizeLimit:", head_section)
+        self.assertIn("sizeLimit:", worker_section)
 
         workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertIn("ops/multicloud/charts/arkhe-ray-cluster", workflow_text)

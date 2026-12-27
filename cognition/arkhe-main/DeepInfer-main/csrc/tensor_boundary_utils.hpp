@@ -4,10 +4,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <span>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <torch/extension.h>
+
+#if defined(__has_include)
+#if __has_include(<pybind11/numpy.h>)
+#include <pybind11/numpy.h>
+#define DEEPINFER_HAS_PYBIND11_NUMPY 1
+#else
+#define DEEPINFER_HAS_PYBIND11_NUMPY 0
+#endif
+#else
+#define DEEPINFER_HAS_PYBIND11_NUMPY 0
+#endif
 
 #ifndef DEEPINFER_SPAN_BOUNDS_CHECK
 #if !defined(NDEBUG) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
@@ -209,10 +223,59 @@ private:
     std::span<T> span_{};
 };
 
+#if DEEPINFER_HAS_PYBIND11_NUMPY
+/// Validates that a pybind11 array is 1D, C-contiguous, has matching itemsize and size,
+/// and (when non-empty) has a non-null data pointer. Fails closed with TORCH_CHECK on any violation.
+template <typename T, typename ArrayT>
+inline std::span<const T> validate_1d_c_contiguous_array(const ArrayT &arr, const char *name = "array") {
+    TORCH_CHECK(static_cast<bool>(arr), "FAIL_CLOSED: ", name, " must be a valid 1D C-contiguous array");
+    const pybind11::buffer_info info = arr.request();
+    TORCH_CHECK(info.ndim == 1, "FAIL_CLOSED: ", name, " must be 1D, got ndim=", info.ndim);
+    TORCH_CHECK(info.size >= 0 && static_cast<size_t>(info.size) == static_cast<size_t>(arr.size()),
+        "FAIL_CLOSED: ", name, " buffer size mismatch: request().size=", info.size, ", array.size=", arr.size());
+    TORCH_CHECK(info.itemsize == static_cast<pybind11::ssize_t>(sizeof(T)),
+        "FAIL_CLOSED: ", name, " itemsize mismatch: got ", info.itemsize, ", expected ", sizeof(T));
+    if (info.size > 0) {
+        TORCH_CHECK(info.ptr != nullptr, "FAIL_CLOSED: ", name, " buffer ptr is null");
+        TORCH_CHECK(info.strides.size() == 1 && info.strides[0] == static_cast<pybind11::ssize_t>(sizeof(T)),
+            "FAIL_CLOSED: ", name, " must be C-contiguous (expected stride=", sizeof(T), ", got ",
+            info.strides.empty() ? pybind11::ssize_t{-1} : info.strides[0], ")");
+    }
+    return std::span<const T>(info.size > 0 ? static_cast<const T *>(info.ptr) : nullptr, static_cast<size_t>(info.size));
+}
+
+/// Converts a Python object into a validated 1D C-contiguous `py::array_t<T, c_style | forcecast>`
+/// fail-closed before raw buffer access.
+template <typename T>
+inline pybind11::array_t<T, pybind11::array::c_style | pybind11::array::forcecast> ensure_1d_c_contiguous_array(
+    const pybind11::object &obj, const char *name = "array") {
+    auto arr = pybind11::array_t<T, pybind11::array::c_style | pybind11::array::forcecast>::ensure(obj);
+    (void)validate_1d_c_contiguous_array<T>(arr, name);
+    return arr;
+}
+
+/// Transfers ownership of `std::vector<T>` into a 1D C-contiguous `py::array_t<T>` whose
+/// capsule deleter frees the vector when NumPy releases the array (zero-copy, no static buffer).
+template <typename T>
+inline pybind11::array_t<T> make_owned_py_array(std::vector<T> &&vec) {
+    auto owner = std::make_unique<std::vector<T>>(std::move(vec));
+    const pybind11::ssize_t count = static_cast<pybind11::ssize_t>(owner->size());
+    T *data_ptr = owner->empty() ? nullptr : owner->data();
+    pybind11::capsule deleter(owner.get(), [](void *p) { delete static_cast<std::vector<T> *>(p); });
+    owner.release();
+    return pybind11::array_t<T>({count}, {static_cast<pybind11::ssize_t>(sizeof(T))}, data_ptr, std::move(deleter));
+}
+#endif
+
 } // namespace deepinfer
 
 using deepinfer::checked_round_up_page_size;
 using deepinfer::ContiguousCpuSpan;
+#if DEEPINFER_HAS_PYBIND11_NUMPY
+using deepinfer::ensure_1d_c_contiguous_array;
+using deepinfer::make_owned_py_array;
+using deepinfer::validate_1d_c_contiguous_array;
+#endif
 using deepinfer::validate_contiguous_device_tensor;
 using deepinfer::validate_contiguous_tensor_bounds;
 using deepinfer::validate_cpu_contiguous_out;

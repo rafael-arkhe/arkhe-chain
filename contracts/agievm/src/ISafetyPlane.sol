@@ -235,13 +235,16 @@ interface ISafetyPlaneV2 is ISafetyPlane {
     /// @return maxGas Teto de gás configurado (0 é rejeitado em modo fail-closed pelo ActionGate).
     function effectiveMaxGas(bytes32 modelId) external view returns (uint256 maxGas);
 
-    /// @notice Retorna o orçamento padrão de gás por janela temporal (`0` indica sem teto econômico padrão).
+    /// @notice Retorna o orçamento padrão de gás por janela temporal (`0` desabilita o teto econômico padrão;
+    ///         o contrato `SafetyPlane` de produção inicializa com default não-nulo seguro desde o deploy).
     function defaultWindowGasBudget() external view returns (uint256);
 
     /// @notice Contabiliza o gás efetivamente consumido por `IChatModel.chat` na janela temporal atual.
-    /// @dev Deve ser chamada exclusivamente pelo `authorizedGate` após a invocação bem-sucedida de `chat()`.
+    /// @dev Deve ser chamada exclusivamente pelo `authorizedGate` após toda invocação de `IChatModel.chat`,
+    ///      tanto em sucesso quanto em falha OOG/revert (`!chatOk`), para abater o gás queimado de
+    ///      `windowGasUsed[modelId][windowId]` e impedir loops de griefing sem contabilização econômica.
     /// @param modelId Identificador imutável do modelo no ModelRegistry.
-    /// @param gasUsed Quantidade de gás consumida durante `IChatModel.chat`.
+    /// @param gasUsed Quantidade de gás efetivamente consumida durante `IChatModel.chat`.
     function recordGasConsumption(bytes32 modelId, uint256 gasUsed) external;
 }
 

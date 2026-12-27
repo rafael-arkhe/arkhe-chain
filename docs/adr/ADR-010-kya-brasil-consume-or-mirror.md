@@ -61,6 +61,24 @@ devem cobrir a resolução completa. Não há estimativa comprovada de “horas�
   dados reais. Testar válido, revogado, expirado, issuer errado, mandato trocado,
   replay, fonte indisponível e snapshot obsoleto, com evidência verificável.
 
+## Premissas & Incertezas
+
+- **Premissas verificadas:** o pacote `@kya-brasil/core@0.11.0` está publicado sob licença MIT com integridade `sha512` e código-fonte inspecionável no repositório upstream (`celfons/kya-brasil`), evitando reimplementação prematura de parsing ASN.1/ICP-Brasil.
+- **Incertezas declaradas:** o pacote ainda não foi instalado, auditado nem executado contra certificados reais ICP-Brasil; suas dependências transitivas (`pkijs`, `asn1js`, `@peculiar/*`, `viem`) declaram intervalos semver que exigem fixação completa em lockfile e auditoria de supply chain antes de ativação.
+
+## Tensões / Paradoxos Aceitos
+
+- **Reuso de biblioteca externa vs. autonomia total de supply chain:** aceitamos a dependência controlada de `@kya-brasil/core` com fixação estrita de versão/hash e validação local de âncoras PKI para evitar o custo e risco de bugs de manter um parser ICP-Brasil próprio desde a v0.
+
+## Critério de Falsificação / Gatilho de Revisão
+
+- **Critério de falsificação:** descoberta na inspeção do tarball ou testes de contrato de que `@kya-brasil/core` exige serviço hospedado, confia em raízes fornecidas pelo agente, não separa cadastro/revogação/credencial, ou introduz vulnerabilidade crítica sem correção upstream.
+- **Gatilho de revisão:** conclusão da inspeção do tarball e dos testes do contrato obrigatório antes da ativação do adaptador, atualização de major version upstream, ou revisão semestral em `2027-06-30`.
+
+## Responsável pela Revisão
+
+- **Equipe responsável:** Segurança KYA Brasil & Cadeia de Suprimentos (`integration/arkhe-kya`), com revisão semestral.
+
 ## Consequências
 
 Não existe ainda `AuthorizedBy` operacional ou `VERIFIED_ICP_BRASIL` no Arkhe.

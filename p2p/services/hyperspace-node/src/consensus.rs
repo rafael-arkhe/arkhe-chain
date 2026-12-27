@@ -19,6 +19,7 @@ use arkhe_crypto::{
     CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
     RsiAdmissionCertificate,
 };
+use arkhe_hyperspace_sdk::consensus::required_remote_acks_for_peers;
 use arkhe_hyperspace_sdk::{ConsensusError, DagBlock, MysticetiDagState};
 use arkhe_p2p_guard::{
     AfirReplayGuard, AfirReplayPolicy, BoundedWorkerPool, P2pGuardPolicy, ReplayError,
@@ -1894,7 +1895,7 @@ impl MysticetiConsensusEngine {
         }
 
         let total_peers = peers.len();
-        let required_acks = total_peers.div_ceil(2);
+        let required_acks = required_remote_acks_for_peers(total_peers);
         let msg = HyperspaceMessage::DagBlockBroadcast {
             block: block.clone(),
             anchor: anchor.clone(),
@@ -5716,5 +5717,201 @@ mod tests {
             err.to_string().contains("unknown field"),
             "erro inesperado ao rejeitar campo desconhecido: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_to_peers_requires_strict_bft_quorum_for_n7_cluster() {
+        use std::time::Duration;
+
+        let afir_kp = MlDsa65KeyPair::generate();
+        let afir_pk = afir_kp.public.clone();
+        let afir_signer = AfirSigner::new(afir_kp);
+
+        // Helper para reservar uma porta fechada (conexão recusada imediatamente).
+        async fn closed_addr() -> SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            addr
+        }
+
+        // --- Cenário 1: apenas 3/6 peers remotos respondem ACK (total 4/7 < 5/7) -> DEVE REJEITAR ---
+        {
+            let kps: Vec<MlDsa65KeyPair> = (0..7).map(|_| MlDsa65KeyPair::generate()).collect();
+            let mut validators = BTreeMap::new();
+            for (i, kp) in kps.iter().enumerate() {
+                validators.insert(format!("n7-node-{}", i + 1), kp.public.clone());
+            }
+
+            let mut engines = Vec::with_capacity(4);
+            for (i, kp) in kps.into_iter().take(4).enumerate() {
+                let engine = MysticetiConsensusEngine::with_validators(
+                    format!("n7-node-{}", i + 1),
+                    kp,
+                    validators.clone(),
+                )
+                .unwrap();
+                engine.add_trusted_afir_key(afir_pk.clone()).unwrap();
+                engines.push(engine);
+            }
+            let coord = &engines[0];
+            let coord_ep = PeerEndpoint {
+                node_id: "n7-node-1".into(),
+                addr: "127.0.0.1:0".parse().unwrap(),
+                pubkey: coord.public_key_bytes(),
+            };
+
+            let mut handles = Vec::new();
+            for (idx, peer_engine) in engines.iter().enumerate().skip(1) {
+                peer_engine.add_peer(coord_ep.clone()).unwrap();
+                let (addr, _acc, _reset, h) =
+                    serve_engine_with_accept_counter_and_reset(peer_engine.clone(), Duration::ZERO)
+                        .await;
+                coord
+                    .add_peer(PeerEndpoint {
+                        node_id: format!("n7-node-{}", idx + 1),
+                        addr,
+                        pubkey: peer_engine.public_key_bytes(),
+                    })
+                    .unwrap();
+                handles.push(h);
+            }
+
+            // 3 peers remotos offline/indisponíveis
+            for idx in 4..7 {
+                let dead_key = SigningKey::generate(&mut OsRng);
+                coord
+                    .add_peer(PeerEndpoint {
+                        node_id: format!("n7-node-{}", idx + 1),
+                        addr: closed_addr().await,
+                        pubkey: dead_key.verifying_key().to_bytes(),
+                    })
+                    .unwrap();
+            }
+
+            let receipt = afir_signer
+                .issue_receipt(
+                    "sess-n7-subquorum",
+                    1,
+                    MysticetiConsensusEngine::now_unix_secs(),
+                    [0x71; 16],
+                    "bafk2-blake3-model-weights",
+                    arkhe_core::hash_blake3(b"input-n7-sub"),
+                    arkhe_core::hash_blake3(b"output-n7-sub"),
+                    arkhe_core::hash_blake3(b"n7-afir-subquorum"),
+                )
+                .expect("recibo AFiR válido");
+            let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+            let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+            let block = DagBlock::new_signed(
+                1,
+                "n7-node-1".into(),
+                vec![],
+                &anchor_bytes,
+                &coord.block_keypair,
+            );
+
+            let res = coord
+                .broadcast_to_peers(&block, &anchor, &AfirReplaySnapshot::default())
+                .await;
+            assert!(
+                res.is_err(),
+                "cluster N=7 (6 peers remotos) DEVE rejeitar apenas 3/6 ACKs remotos (4/7 total < 5/7), mas obteve {res:?}"
+            );
+
+            for h in handles {
+                h.abort();
+            }
+        }
+
+        // --- Cenário 2: 4/6 peers remotos respondem ACK (total 5/7 == quórum BFT) -> DEVE ACEITAR ---
+        {
+            let kps: Vec<MlDsa65KeyPair> = (0..7).map(|_| MlDsa65KeyPair::generate()).collect();
+            let mut validators = BTreeMap::new();
+            for (i, kp) in kps.iter().enumerate() {
+                validators.insert(format!("n7-node-{}", i + 1), kp.public.clone());
+            }
+
+            let mut engines = Vec::with_capacity(5);
+            for (i, kp) in kps.into_iter().take(5).enumerate() {
+                let engine = MysticetiConsensusEngine::with_validators(
+                    format!("n7-node-{}", i + 1),
+                    kp,
+                    validators.clone(),
+                )
+                .unwrap();
+                engine.add_trusted_afir_key(afir_pk.clone()).unwrap();
+                engines.push(engine);
+            }
+            let coord = &engines[0];
+            let coord_ep = PeerEndpoint {
+                node_id: "n7-node-1".into(),
+                addr: "127.0.0.1:0".parse().unwrap(),
+                pubkey: coord.public_key_bytes(),
+            };
+
+            let mut handles = Vec::new();
+            for (idx, peer_engine) in engines.iter().enumerate().skip(1) {
+                peer_engine.add_peer(coord_ep.clone()).unwrap();
+                let (addr, _acc, _reset, h) =
+                    serve_engine_with_accept_counter_and_reset(peer_engine.clone(), Duration::ZERO)
+                        .await;
+                coord
+                    .add_peer(PeerEndpoint {
+                        node_id: format!("n7-node-{}", idx + 1),
+                        addr,
+                        pubkey: peer_engine.public_key_bytes(),
+                    })
+                    .unwrap();
+                handles.push(h);
+            }
+
+            // 2 peers remotos offline/indisponíveis (tolerância f=2 em N=7)
+            for idx in 5..7 {
+                let dead_key = SigningKey::generate(&mut OsRng);
+                coord
+                    .add_peer(PeerEndpoint {
+                        node_id: format!("n7-node-{}", idx + 1),
+                        addr: closed_addr().await,
+                        pubkey: dead_key.verifying_key().to_bytes(),
+                    })
+                    .unwrap();
+            }
+
+            let receipt = afir_signer
+                .issue_receipt(
+                    "sess-n7-quorum",
+                    2,
+                    MysticetiConsensusEngine::now_unix_secs(),
+                    [0x72; 16],
+                    "bafk2-blake3-model-weights",
+                    arkhe_core::hash_blake3(b"input-n7-ok"),
+                    arkhe_core::hash_blake3(b"output-n7-ok"),
+                    arkhe_core::hash_blake3(b"n7-afir-quorum"),
+                )
+                .expect("recibo AFiR válido");
+            let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+            let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+            let block = DagBlock::new_signed(
+                1,
+                "n7-node-1".into(),
+                vec![],
+                &anchor_bytes,
+                &coord.block_keypair,
+            );
+
+            let acks = coord
+                .broadcast_to_peers(&block, &anchor, &AfirReplaySnapshot::default())
+                .await
+                .expect("cluster N=7 com 4/6 ACKs remotos (5/7 total) deve atingir quórum BFT");
+            assert_eq!(
+                acks, 4,
+                "cluster N=7 exige exatamente 4 ACKs remotos para atingir 5/7"
+            );
+
+            for h in handles {
+                h.abort();
+            }
+        }
     }
 }

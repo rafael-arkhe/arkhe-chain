@@ -122,8 +122,17 @@ PERCENT_NSIGHT_METRICS = frozenset(
         "sm_occupancy_pct",
         "dram_throughput_pct",
         "warp_stall_long_scoreboard_pct",
+        "sm_throughput_pct",
     )
 )
+OPTIONAL_NSIGHT_METRICS = frozenset(
+    (
+        "ffma_per_cycle",
+        "sm_clock_hz",
+        "sm_throughput_pct",
+    )
+)
+ALLOWED_NSIGHT_METRICS = frozenset((*REQUIRED_NSIGHT_METRICS, *OPTIONAL_NSIGHT_METRICS))
 REQUIRED_NSIGHT_PROFILE_KEYS = (
     "schema",
     "authority",
@@ -147,7 +156,12 @@ NCU_METRIC_ALIASES: dict[str, str] = {
     "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed": "dram_throughput_pct",
     "dram__throughput.avg.pct_of_peak_sustained_elapsed": "dram_throughput_pct",
     "achieved_tflops": "achieved_tflops",
-    "sm__sass_thread_inst_executed_op_ffma_pred_on.sum.per_cycle_elapsed": "achieved_tflops",
+    "ffma_per_cycle": "ffma_per_cycle",
+    "sm__sass_thread_inst_executed_op_ffma_pred_on.sum.per_cycle_elapsed": "ffma_per_cycle",
+    "sm_clock_hz": "sm_clock_hz",
+    "sm__cycles_elapsed.avg.per_second": "sm_clock_hz",
+    "sm_throughput_pct": "sm_throughput_pct",
+    "sm__throughput.avg.pct_of_peak_sustained_elapsed": "sm_throughput_pct",
     "warp_stall_long_scoreboard_pct": "warp_stall_long_scoreboard_pct",
     "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": "warp_stall_long_scoreboard_pct",
 }
@@ -157,6 +171,67 @@ DEFAULT_PROFILE_CMD: tuple[str, ...] = (
     "import torch; x = torch.randn((1024, 1024), device='cuda'); _ = x @ x; torch.cuda.synchronize()",
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+NCCL_COLLECTIVE_SCHEMA = "arkhe-nccl-collective/v1"
+REQUIRED_NCCL_COLLECTIVES = ("all_reduce", "all_gather")
+ALLOWED_NCCL_COLLECTIVES = frozenset(
+    (*REQUIRED_NCCL_COLLECTIVES, "reduce_scatter", "all_to_all", "broadcast")
+)
+DEFAULT_MIN_OVERLAP_RATIO = 0.0
+DEFAULT_MAX_STRAGGLER_RATIO = 1.5
+MAX_NCCL_TIMEOUT_SEC = 1800.0
+REQUIRED_NCCL_COLLECTIVE_KEYS = (
+    "schema",
+    "authority",
+    "capability_demonstrated",
+    "agi_established",
+    "world_size",
+    "collectives",
+    "overlap_ratio",
+    "anti_deadlock",
+)
+ALLOWED_NCCL_COLLECTIVE_KEYS = frozenset(
+    (
+        *REQUIRED_NCCL_COLLECTIVE_KEYS,
+        "collected_at_utc",
+        "topology",
+        "nccl_version",
+        "backend",
+        "notes",
+    )
+)
+REQUIRED_NCCL_OP_KEYS = (
+    "busbw_gb_s",
+    "algbw_gb_s",
+    "latency_ms",
+    "max_rank_ms",
+    "median_rank_ms",
+)
+ALLOWED_NCCL_OP_KEYS = frozenset(
+    (
+        *REQUIRED_NCCL_OP_KEYS,
+        "message_bytes",
+        "iterations",
+        "straggler_ratio",
+        "dtype",
+    )
+)
+REQUIRED_NCCL_ANTI_DEADLOCK_KEYS = (
+    "torch_nccl_async_error_handling",
+    "nccl_timeout_sec",
+)
+ALLOWED_NCCL_ANTI_DEADLOCK_KEYS = frozenset(
+    (
+        *REQUIRED_NCCL_ANTI_DEADLOCK_KEYS,
+        "nccl_blocking_wait",
+        "shm_size",
+    )
+)
+PCIE_TOPO_TOKENS = frozenset(("PIX", "PXB", "PHB", "NODE", "SYS"))
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+GPU_TOPO_DEV_RE = re.compile(r"^GPU\d+$")
+RDMA_TOPO_DEV_RE = re.compile(r"^(?:NIC\d+|IB\d+|HCA\d+|mlx\d+_\d+)$", re.IGNORECASE)
+NVLINK_TOKEN_RE = re.compile(r"^NV\d+$", re.IGNORECASE)
+NVSWITCH_TOKENS = frozenset(("NVSWITCH", "NVS"))
 
 
 class ValidationError(RuntimeError):
@@ -296,6 +371,332 @@ def probe_gpu() -> dict[str, Any]:
         "gpus": gpus,
         "reason": "ok" if gpus else "nenhuma GPU listada",
     }
+
+
+def _empty_gpu_topology(reason: str) -> dict[str, Any]:
+    return {
+        "available": False,
+        "gpu_count": 0,
+        "interconnect_class": "NONE",
+        "interconnects": {
+            "nvlink": False,
+            "nvswitch": False,
+            "pcie": False,
+            "rdma_ib": False,
+        },
+        "nvlink_links": 0,
+        "pcie_links": 0,
+        "rdma_devices": [],
+        "gpu_pair_links": {},
+        "matrix": {},
+        "reason": reason,
+    }
+
+
+def _is_topo_device(token: str) -> bool:
+    return bool(GPU_TOPO_DEV_RE.match(token) or RDMA_TOPO_DEV_RE.match(token))
+
+
+def parse_nvidia_smi_topo(stdout: str) -> dict[str, Any]:
+    """Faz parsing deterministico de `nvidia-smi topo -m` classificando NVLink/NVSwitch, PCIe e RDMA/IB."""
+    cleaned = ANSI_ESCAPE_RE.sub("", stdout)
+    device_columns: list[str] = []
+    matrix: dict[str, dict[str, str]] = {}
+
+    for raw_line in cleaned.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        lowered = stripped.lower()
+        if lowered.startswith("legend:") or lowered.startswith("nic legend:"):
+            break
+        tokens = stripped.split()
+        if not tokens:
+            continue
+        if not device_columns:
+            cols: list[str] = []
+            for tok in tokens:
+                if _is_topo_device(tok):
+                    cols.append(tok)
+                elif cols:
+                    break
+            if cols:
+                device_columns = cols
+            continue
+
+        row_dev = tokens[0]
+        if not _is_topo_device(row_dev):
+            continue
+        cell_tokens = tokens[1 : 1 + len(device_columns)]
+        if len(cell_tokens) < len(device_columns):
+            continue
+        matrix[row_dev] = {
+            col_dev: cell.strip() for col_dev, cell in zip(device_columns, cell_tokens, strict=True)
+        }
+
+    gpu_devs = [dev for dev in device_columns if GPU_TOPO_DEV_RE.match(dev) and dev in matrix]
+    if not gpu_devs:
+        return _empty_gpu_topology("nenhuma GPU listada na matriz nvidia-smi topo -m")
+
+    rdma_devices = sorted(dev for dev in device_columns if RDMA_TOPO_DEV_RE.match(dev))
+    nvlink_detected = False
+    nvswitch_detected = False
+    pcie_detected = False
+    nvlink_links = 0
+    pcie_links = 0
+    gpu_pair_links: dict[str, str] = {}
+
+    for idx_a, dev_a in enumerate(gpu_devs):
+        for dev_b in gpu_devs[idx_a + 1 :]:
+            link = matrix[dev_a].get(dev_b, "").strip()
+            if not link or link.upper() == "X":
+                continue
+            gpu_pair_links[f"{dev_a}-{dev_b}"] = link
+            upper_link = link.upper()
+            if upper_link in NVSWITCH_TOKENS:
+                nvswitch_detected = True
+                nvlink_detected = True
+                nvlink_links += 1
+            elif NVLINK_TOKEN_RE.match(upper_link):
+                nvlink_detected = True
+                nvlink_links += 1
+            elif upper_link in PCIE_TOPO_TOKENS:
+                pcie_detected = True
+                pcie_links += 1
+
+    rdma_ib_detected = bool(rdma_devices)
+    if nvswitch_detected:
+        interconnect_class = "NVSwitch"
+    elif nvlink_detected:
+        interconnect_class = "NVLink"
+    elif pcie_detected:
+        interconnect_class = "PCIe"
+    elif rdma_ib_detected:
+        interconnect_class = "RDMA/IB"
+    elif len(gpu_devs) == 1:
+        interconnect_class = "SINGLE_GPU"
+    else:
+        interconnect_class = "NONE"
+
+    return {
+        "available": True,
+        "gpu_count": len(gpu_devs),
+        "interconnect_class": interconnect_class,
+        "interconnects": {
+            "nvlink": nvlink_detected,
+            "nvswitch": nvswitch_detected,
+            "pcie": pcie_detected,
+            "rdma_ib": rdma_ib_detected,
+        },
+        "nvlink_links": nvlink_links,
+        "pcie_links": pcie_links,
+        "rdma_devices": rdma_devices,
+        "gpu_pair_links": gpu_pair_links,
+        "matrix": matrix,
+        "reason": "ok",
+    }
+
+
+def probe_gpu_topology() -> dict[str, Any]:
+    """Executa `nvidia-smi topo -m` com degradacao honesta quando sem GPU."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return _empty_gpu_topology("nvidia-smi nao encontrado")
+    try:
+        proc = subprocess.run(
+            [smi, "topo", "-m"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _empty_gpu_topology(str(exc))
+    if proc.returncode != 0:
+        reason = proc.stderr.strip() or proc.stdout.strip() or f"exit={proc.returncode}"
+        return _empty_gpu_topology(reason)
+    return parse_nvidia_smi_topo(proc.stdout)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def default_nccl_collective_report() -> dict[str, Any]:
+    return {
+        "provided": False,
+        "validated": False,
+        "schema": None,
+        "world_size": None,
+        "sha256": None,
+    }
+
+
+def validate_nccl_collective_report(
+    report: dict[str, Any],
+    *,
+    min_overlap_ratio: float = DEFAULT_MIN_OVERLAP_RATIO,
+    max_straggler_ratio: float = DEFAULT_MAX_STRAGGLER_RATIO,
+) -> dict[str, Any]:
+    """Valida de forma fail-closed um relatorio no contrato arkhe-nccl-collective/v1."""
+    if not _is_finite_number(min_overlap_ratio) or not (0.0 <= float(min_overlap_ratio) <= 1.0):
+        raise ValidationError("min_overlap_ratio deve ser numero finito no intervalo [0.0, 1.0]")
+    if not _is_finite_number(max_straggler_ratio) or float(max_straggler_ratio) < 1.0:
+        raise ValidationError("max_straggler_ratio deve ser numero finito >= 1.0")
+    if not isinstance(report, dict):
+        raise ValidationError("relatorio NCCL deve ser um objeto JSON")
+    unknown = sorted(set(report) - ALLOWED_NCCL_COLLECTIVE_KEYS)
+    if unknown:
+        raise ValidationError(f"campos desconhecidos em {NCCL_COLLECTIVE_SCHEMA}: {unknown}")
+    missing = [k for k in REQUIRED_NCCL_COLLECTIVE_KEYS if k not in report]
+    if missing:
+        raise ValidationError(
+            f"campos obrigatorios ausentes em {NCCL_COLLECTIVE_SCHEMA}: {missing}"
+        )
+    if report["schema"] != NCCL_COLLECTIVE_SCHEMA:
+        raise ValidationError(
+            f"schema NCCL nao suportado: {report['schema']!r} (esperado: {NCCL_COLLECTIVE_SCHEMA!r})"
+        )
+    for flag in ("authority", "capability_demonstrated", "agi_established"):
+        if report[flag] is not False:
+            raise ValidationError(f"{NCCL_COLLECTIVE_SCHEMA}.{flag} deve ser false")
+
+    world_size = report["world_size"]
+    if not isinstance(world_size, int) or isinstance(world_size, bool) or world_size < 2:
+        raise ValidationError("world_size deve ser inteiro >= 2")
+
+    collectives = report["collectives"]
+    if not isinstance(collectives, dict):
+        raise ValidationError("collectives deve ser um objeto JSON")
+    unknown_ops = sorted(set(collectives) - ALLOWED_NCCL_COLLECTIVES)
+    if unknown_ops:
+        raise ValidationError(f"coletivas NCCL desconhecidas: {unknown_ops}")
+    missing_ops = [op for op in REQUIRED_NCCL_COLLECTIVES if op not in collectives]
+    if missing_ops:
+        raise ValidationError(f"coletivas NCCL obrigatorias ausentes: {missing_ops}")
+
+    for op_name, op_data in collectives.items():
+        if not isinstance(op_data, dict):
+            raise ValidationError(f"collectives.{op_name} deve ser um objeto JSON")
+        unknown_op_keys = sorted(set(op_data) - ALLOWED_NCCL_OP_KEYS)
+        if unknown_op_keys:
+            raise ValidationError(
+                f"campos desconhecidos em collectives.{op_name}: {unknown_op_keys}"
+            )
+        missing_op_keys = [k for k in REQUIRED_NCCL_OP_KEYS if k not in op_data]
+        if missing_op_keys:
+            raise ValidationError(
+                f"campos obrigatorios ausentes em collectives.{op_name}: {missing_op_keys}"
+            )
+        for metric_key in (
+            "busbw_gb_s",
+            "algbw_gb_s",
+            "latency_ms",
+            "max_rank_ms",
+            "median_rank_ms",
+        ):
+            _require_finite_float(op_data, metric_key, strictly_positive=True)
+        max_rank_ms = float(op_data["max_rank_ms"])
+        median_rank_ms = float(op_data["median_rank_ms"])
+        if max_rank_ms < median_rank_ms:
+            raise ValidationError(
+                f"collectives.{op_name}: max_rank_ms ({max_rank_ms}) < median_rank_ms ({median_rank_ms})"
+            )
+        computed_straggler = max_rank_ms / median_rank_ms
+        if "straggler_ratio" in op_data:
+            provided_straggler = _require_finite_float(
+                op_data, "straggler_ratio", strictly_positive=True
+            )
+            if abs(provided_straggler - computed_straggler) > 1e-3:
+                raise ValidationError(
+                    f"collectives.{op_name}.straggler_ratio inconsistente: "
+                    f"declarado={provided_straggler}, calculado={computed_straggler:.4f}"
+                )
+        if computed_straggler > float(max_straggler_ratio):
+            raise ValidationError(
+                f"collectives.{op_name}.straggler_ratio acima do limiar fail-closed: "
+                f"{computed_straggler:.4f} > {float(max_straggler_ratio):.4f}"
+            )
+        if "message_bytes" in op_data:
+            _require_pos_int(op_data, "message_bytes")
+        if "iterations" in op_data:
+            _require_pos_int(op_data, "iterations")
+        if "dtype" in op_data:
+            dtype_val = op_data["dtype"]
+            if not isinstance(dtype_val, str) or not dtype_val.strip():
+                raise ValidationError(f"collectives.{op_name}.dtype deve ser string nao vazia")
+
+    overlap_raw = report["overlap_ratio"]
+    if not _is_finite_number(overlap_raw):
+        raise ValidationError("overlap_ratio deve ser numero finito")
+    overlap_ratio = float(overlap_raw)
+    if not (0.0 <= overlap_ratio <= 1.0):
+        raise ValidationError(f"overlap_ratio fora do intervalo [0.0, 1.0]: {overlap_ratio}")
+    if overlap_ratio < float(min_overlap_ratio):
+        raise ValidationError(
+            f"overlap_ratio abaixo do piso minimo: {overlap_ratio:.4f} < {float(min_overlap_ratio):.4f}"
+        )
+
+    anti_deadlock = report["anti_deadlock"]
+    if not isinstance(anti_deadlock, dict):
+        raise ValidationError("anti_deadlock deve ser um objeto JSON")
+    unknown_ad = sorted(set(anti_deadlock) - ALLOWED_NCCL_ANTI_DEADLOCK_KEYS)
+    if unknown_ad:
+        raise ValidationError(f"campos desconhecidos em anti_deadlock: {unknown_ad}")
+    missing_ad = [k for k in REQUIRED_NCCL_ANTI_DEADLOCK_KEYS if k not in anti_deadlock]
+    if missing_ad:
+        raise ValidationError(f"campos obrigatorios ausentes em anti_deadlock: {missing_ad}")
+    if anti_deadlock["torch_nccl_async_error_handling"] is not True:
+        raise ValidationError(
+            "anti_deadlock.torch_nccl_async_error_handling deve ser true (guarda anti-deadlock)"
+        )
+    timeout_sec = _require_finite_float(anti_deadlock, "nccl_timeout_sec", strictly_positive=True)
+    if timeout_sec > MAX_NCCL_TIMEOUT_SEC:
+        raise ValidationError(
+            f"anti_deadlock.nccl_timeout_sec excede o teto fail-closed ({MAX_NCCL_TIMEOUT_SEC}s): {timeout_sec}"
+        )
+    if "nccl_blocking_wait" in anti_deadlock and not isinstance(
+        anti_deadlock["nccl_blocking_wait"], bool
+    ):
+        raise ValidationError("anti_deadlock.nccl_blocking_wait deve ser booleano")
+    if "shm_size" in anti_deadlock:
+        shm_val = anti_deadlock["shm_size"]
+        if not isinstance(shm_val, str) or not shm_val.strip():
+            raise ValidationError("anti_deadlock.shm_size deve ser string nao vazia")
+
+    for text_field in ("collected_at_utc", "nccl_version", "backend"):
+        if text_field in report:
+            val = report[text_field]
+            if not isinstance(val, str) or not val.strip():
+                raise ValidationError(f"{text_field} deve ser string nao vazia")
+    if "notes" in report and not isinstance(report["notes"], str):
+        raise ValidationError("notes deve ser string")
+    if "topology" in report and not isinstance(report["topology"], dict):
+        raise ValidationError("topology deve ser um objeto JSON")
+
+    return report
+
+
+def load_strict_nccl_collective(
+    path: Path,
+    *,
+    min_overlap_ratio: float = DEFAULT_MIN_OVERLAP_RATIO,
+    max_straggler_ratio: float = DEFAULT_MAX_STRAGGLER_RATIO,
+) -> dict[str, Any]:
+    """Carrega e valida de forma fail-closed um JSON no contrato arkhe-nccl-collective/v1."""
+    if not path.is_file():
+        raise ValidationError(f"relatorio NCCL nao encontrado: {path}")
+    raw = path.read_text(encoding="utf-8")
+    data = parse_strict_json(raw)
+    return validate_nccl_collective_report(
+        data,
+        min_overlap_ratio=min_overlap_ratio,
+        max_straggler_ratio=max_straggler_ratio,
+    )
 
 
 def detect_python_packages() -> dict[str, bool]:
@@ -799,7 +1200,7 @@ def validate_nsight_profile(data: dict[str, Any]) -> dict[str, Any]:
     metrics = data["metrics"]
     if not isinstance(metrics, dict):
         raise ValidationError("metrics deve ser um objeto JSON")
-    unknown_metrics = sorted(set(metrics) - set(REQUIRED_NSIGHT_METRICS))
+    unknown_metrics = sorted(set(metrics) - ALLOWED_NSIGHT_METRICS)
     if unknown_metrics:
         raise ValidationError(f"metricas desconhecidas em perfil Nsight: {unknown_metrics}")
     missing_metrics = [m for m in REQUIRED_NSIGHT_METRICS if m not in metrics]
@@ -807,8 +1208,10 @@ def validate_nsight_profile(data: dict[str, Any]) -> dict[str, Any]:
         raise ValidationError(
             f"metricas obrigatorias de roofline ausentes em {NSIGHT_PROFILE_SCHEMA}: {missing_metrics}"
         )
-    for metric_name in REQUIRED_NSIGHT_METRICS:
-        raw_val = metrics[metric_name]
+    has_sm_throughput = "sm_throughput_pct" in metrics and metrics["sm_throughput_pct"] is not None
+    for metric_name, raw_val in metrics.items():
+        if metric_name == "achieved_tflops" and raw_val is None and has_sm_throughput:
+            continue
         if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
             raise ValidationError(f"metrics.{metric_name} deve ser numero finito")
         val = float(raw_val)
@@ -867,6 +1270,7 @@ def collect_environment(output_dir: Path) -> dict[str, Any]:
         "disk_free_bytes": disk.free,
         "disk_total_bytes": disk.total,
         "gpu": probe_gpu(),
+        "gpu_topology": probe_gpu_topology(),
         "optional_runtimes": detect_python_packages(),
         "toolchain": probe_toolchain(),
     }
@@ -961,33 +1365,233 @@ def _parse_numeric_str(raw: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def parse_ncu_csv_metrics(csv_text: str) -> dict[str, float]:
-    """Extrai metricas roofline obrigatorias da saida CSV de `ncu --set full --csv`."""
+def _normalize_clock_to_hz(value: float, unit: str) -> float:
+    lowered = unit.strip().lower()
+    if "ghz" in lowered or "cycle/nsecond" in lowered or "cycle/ns" in lowered:
+        return value * 1e9
+    if "mhz" in lowered or "cycle/usecond" in lowered or "cycle/us" in lowered:
+        return value * 1e6
+    if "khz" in lowered or "cycle/msecond" in lowered or "cycle/ms" in lowered:
+        return value * 1e3
+    return value
+
+
+def check_ncu_profiling_permissions(
+    nvidia_params_path: Path = Path("/proc/driver/nvidia/params"),
+    *,
+    euid: int | None = None,
+) -> dict[str, Any]:
+    """Verifica preflight de permissao de contadores de GPU (ERR_NVGPUCTRPERM)."""
+    if not nvidia_params_path.is_file():
+        return {
+            "allowed": True,
+            "checked": False,
+            "reason": "parametros do driver NVIDIA indisponiveis neste host",
+        }
+    try:
+        raw_params = nvidia_params_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {
+            "allowed": True,
+            "checked": False,
+            "reason": f"nao foi possivel ler {nvidia_params_path}: {exc}",
+        }
+    match = re.search(r"^\s*RmProfilingAdminOnly\s*:\s*(\d+)\s*$", raw_params, re.MULTILINE)
+    if not match:
+        return {
+            "allowed": True,
+            "checked": True,
+            "reason": "RmProfilingAdminOnly nao declarado no driver",
+        }
+    restricted = int(match.group(1)) != 0
+    effective_uid = euid if euid is not None else (os.geteuid() if hasattr(os, "geteuid") else 0)
+    if restricted and effective_uid != 0:
+        return {
+            "allowed": False,
+            "checked": True,
+            "reason": (
+                "ERR_NVGPUCTRPERM: contadores de performance NVIDIA restritos a root "
+                "(RmProfilingAdminOnly=1); configure NVreg_RestrictProfilingToAdminUsers=0 "
+                "no modulo nvidia do host para perfilar sem root"
+            ),
+        }
+    return {"allowed": True, "checked": True, "reason": "ok"}
+
+
+def _record_ncu_metric(
+    parsed: dict[str, float | None],
+    metric_name: str,
+    raw_val: str,
+    unit: str,
+) -> bool:
+    """Registra uma metrica NCU normalizada e indica se `achieved_tflops` foi explicito."""
+    canonical = NCU_METRIC_ALIASES.get(metric_name)
+    if not canonical:
+        return False
+    val = _parse_numeric_str(raw_val)
+    if val is None:
+        return False
+    norm_unit = unit.strip().lower()
+    if canonical == "achieved_tflops":
+        if "gflop" in norm_unit:
+            val /= 1000.0
+        parsed[canonical] = round(val, 4)
+        return True
+    if canonical == "sm_clock_hz":
+        parsed[canonical] = round(_normalize_clock_to_hz(val, norm_unit), 4)
+        return False
+    parsed[canonical] = round(val, 4)
+    return False
+
+
+def _finalize_ncu_kernel_metrics(
+    parsed: dict[str, float | None],
+    *,
+    explicit_achieved_tflops: bool,
+    sm_clock_hz: float | None,
+) -> dict[str, float | None]:
+    ffma_val = parsed.get("ffma_per_cycle")
+    if not explicit_achieved_tflops and ffma_val is not None:
+        clock_hz = parsed.get("sm_clock_hz")
+        effective_clock_hz = clock_hz if clock_hz is not None else sm_clock_hz
+        if effective_clock_hz is not None and effective_clock_hz > 0.0:
+            tflops = float(ffma_val) * 2.0 * float(effective_clock_hz) / 1e12
+            parsed["achieved_tflops"] = round(tflops, 4)
+        else:
+            parsed["achieved_tflops"] = None
+    elif "achieved_tflops" not in parsed and parsed.get("sm_throughput_pct") is not None:
+        parsed["achieved_tflops"] = None
+    return parsed
+
+
+def parse_ncu_csv_metrics(
+    csv_text: str,
+    *,
+    sm_clock_hz: float | None = None,
+    kernel_filter: str | None = None,
+) -> dict[str, float | None]:
+    """Extrai metricas roofline obrigatorias da saida CSV de `ncu --import <report> --csv`."""
+    if sm_clock_hz is not None and (
+        isinstance(sm_clock_hz, bool)
+        or not isinstance(sm_clock_hz, (int, float))
+        or not math.isfinite(float(sm_clock_hz))
+        or float(sm_clock_hz) <= 0.0
+    ):
+        raise ValidationError(f"sm_clock_hz invalido: {sm_clock_hz!r}")
+
+    compiled_filter: re.Pattern[str] | None = None
+    if kernel_filter is not None:
+        if not isinstance(kernel_filter, str) or not kernel_filter.strip():
+            raise ValidationError(f"kernel_filter invalido: {kernel_filter!r}")
+        try:
+            compiled_filter = re.compile(kernel_filter)
+        except re.error as exc:
+            raise ValidationError(
+                f"kernel_filter regex invalido ({kernel_filter!r}): {exc}"
+            ) from exc
+
     lines = [
         line
         for line in csv_text.splitlines()
         if line.strip() and not line.lstrip().startswith("==")
     ]
     if not lines:
+        if compiled_filter is not None:
+            raise ValidationError(
+                f"FAIL_CLOSED: nenhum kernel NCU correspondeu ao filtro {kernel_filter!r}"
+            )
         return {}
     reader = csv.DictReader(io.StringIO("\n".join(lines)))
     if not reader.fieldnames:
+        if compiled_filter is not None:
+            raise ValidationError(
+                f"FAIL_CLOSED: nenhum kernel NCU correspondeu ao filtro {kernel_filter!r}"
+            )
         return {}
-    parsed: dict[str, float] = {}
-    for row in reader:
-        metric_name = (row.get("Metric Name") or row.get("metric_name") or "").strip()
-        canonical = NCU_METRIC_ALIASES.get(metric_name)
-        if not canonical:
+
+    fieldnames_set = {name.strip() for name in reader.fieldnames if name}
+    grouped: dict[tuple[str, str], dict[str, float | None]] = {}
+    explicit_tflops_by_kernel: dict[tuple[str, str], bool] = {}
+
+    if "Metric Name" in fieldnames_set or "metric_name" in fieldnames_set:
+        for row in reader:
+            kernel_id = (row.get("ID") or "0").strip() or "0"
+            kernel_name = (row.get("Kernel Name") or row.get("kernel_name") or "").strip()
+            kernel_key = (kernel_id, kernel_name)
+            metric_name = (row.get("Metric Name") or row.get("metric_name") or "").strip()
+            raw_val = row.get("Metric Value") or row.get("metric_value") or ""
+            unit = row.get("Metric Unit") or row.get("metric_unit") or ""
+            bucket = grouped.setdefault(kernel_key, {})
+            if _record_ncu_metric(bucket, metric_name, raw_val, unit):
+                explicit_tflops_by_kernel[kernel_key] = True
+    else:
+        metric_columns = [
+            col for col in reader.fieldnames if col and col.strip() in NCU_METRIC_ALIASES
+        ]
+        if metric_columns:
+            rows = list(reader)
+            units_by_col: dict[str, str] = {}
+            data_rows = rows
+            if rows:
+                first_id = (rows[0].get("ID") or "").strip()
+                first_name = (
+                    rows[0].get("Kernel Name") or rows[0].get("kernel_name") or ""
+                ).strip()
+                if not first_id and not first_name:
+                    units_by_col = {col: (rows[0].get(col) or "").strip() for col in metric_columns}
+                    data_rows = rows[1:]
+            for idx, row in enumerate(data_rows):
+                kernel_id = (row.get("ID") or str(idx)).strip() or str(idx)
+                kernel_name = (row.get("Kernel Name") or row.get("kernel_name") or "").strip()
+                kernel_key = (kernel_id, kernel_name)
+                bucket = grouped.setdefault(kernel_key, {})
+                for col in metric_columns:
+                    raw_val = row.get(col) or ""
+                    if _record_ncu_metric(bucket, col.strip(), raw_val, units_by_col.get(col, "")):
+                        explicit_tflops_by_kernel[kernel_key] = True
+
+    finalized_kernels: list[tuple[int, tuple[str, str], dict[str, float | None]]] = []
+    for idx, (kernel_key, bucket) in enumerate(grouped.items()):
+        if not bucket:
             continue
-        raw_val = row.get("Metric Value") or row.get("metric_value") or ""
-        val = _parse_numeric_str(raw_val)
-        if val is None:
-            continue
-        unit = (row.get("Metric Unit") or row.get("metric_unit") or "").strip().lower()
-        if canonical == "achieved_tflops" and "gflop" in unit:
-            val /= 1000.0
-        parsed[canonical] = round(val, 4)
-    return parsed
+        finalized = _finalize_ncu_kernel_metrics(
+            bucket,
+            explicit_achieved_tflops=explicit_tflops_by_kernel.get(kernel_key, False),
+            sm_clock_hz=sm_clock_hz,
+        )
+        finalized_kernels.append((idx, kernel_key, finalized))
+
+    if not finalized_kernels:
+        if compiled_filter is not None:
+            raise ValidationError(
+                f"FAIL_CLOSED: nenhum kernel NCU correspondeu ao filtro {kernel_filter!r}"
+            )
+        return {}
+
+    if compiled_filter is not None:
+        for _idx, (kernel_id, kernel_name), metrics in finalized_kernels:
+            if compiled_filter.search(kernel_name) or compiled_filter.search(kernel_id):
+                return metrics
+        raise ValidationError(
+            f"FAIL_CLOSED: nenhum kernel NCU correspondeu ao filtro {kernel_filter!r}"
+        )
+
+    def _kernel_rank(
+        item: tuple[int, tuple[str, str], dict[str, float | None]],
+    ) -> tuple[int, float, float, int]:
+        idx, _key, metrics = item
+        required_coverage = sum(1 for m in REQUIRED_NSIGHT_METRICS if m in metrics)
+        sm_tp = metrics.get("sm_throughput_pct")
+        tflops = metrics.get("achieved_tflops")
+        return (
+            required_coverage,
+            float(sm_tp) if sm_tp is not None else -1.0,
+            float(tflops) if tflops is not None else -1.0,
+            -idx,
+        )
+
+    _, _, selected_metrics = max(finalized_kernels, key=_kernel_rank)
+    return selected_metrics
 
 
 def parse_nsys_stats_metrics(stats_text: str) -> dict[str, float]:
@@ -1028,8 +1632,10 @@ def run_nsight_profiling(
     output_dir: Path,
     env: dict[str, Any],
     profile_cmd: list[str] | None,
+    *,
+    ncu_kernel_filter: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Executa profiling deterministico fail-closed com `ncu --set full --csv` e `nsys profile --stats=true`."""
+    """Executa profiling deterministico fail-closed com `ncu` (-o + --import --csv) e `nsys profile --stats=true`."""
     toolchain = env.get("toolchain", {})
     missing_tools = [
         tool for tool in ("ncu", "nsys") if not toolchain.get(tool, {}).get("available")
@@ -1044,6 +1650,10 @@ def run_nsight_profiling(
             f"FAIL_CLOSED: GPU NVIDIA indisponivel para profiling Nsight: {reason}"
         )
 
+    ncu_perm = check_ncu_profiling_permissions()
+    if not ncu_perm["allowed"]:
+        raise ValidationError(f"FAIL_CLOSED: {ncu_perm['reason']}")
+
     ncu_bin = toolchain["ncu"]["path"]
     nsys_bin = toolchain["nsys"]["path"]
     target_cmd = list(profile_cmd) if profile_cmd else list(DEFAULT_PROFILE_CMD)
@@ -1053,11 +1663,11 @@ def run_nsight_profiling(
     nsys_base = output_dir / "profile"
     nsys_report = output_dir / "profile.nsys-rep"
 
+    # Passo 1: captura binaria do relatorio .ncu-rep (sem --csv, pois -o suprime tabela CSV no stdout).
     ncu_invocation = [
         ncu_bin,
         "--set",
         "full",
-        "--csv",
         "--force-overwrite",
         "-o",
         str(ncu_base),
@@ -1075,11 +1685,46 @@ def run_nsight_profiling(
         raise ValidationError(f"FAIL_CLOSED: falha ao executar ncu: {exc}") from exc
     if ncu_proc.returncode != 0:
         detail = (ncu_proc.stderr or ncu_proc.stdout).strip() or f"exit={ncu_proc.returncode}"
+        if "ERR_NVGPUCTRPERM" in f"{ncu_proc.stderr}\n{ncu_proc.stdout}":
+            raise ValidationError(
+                "FAIL_CLOSED: ncu bloqueado por ERR_NVGPUCTRPERM; "
+                "configure NVreg_RestrictProfilingToAdminUsers=0 no modulo nvidia do host "
+                f"({detail})"
+            )
         raise ValidationError(f"FAIL_CLOSED: ncu retornou erro ({ncu_proc.returncode}): {detail}")
     if not ncu_report.is_file():
         raise ValidationError(
             f"FAIL_CLOSED: artefato obrigatorio nao gerado pelo ncu: {ncu_report.name}"
         )
+
+    # Passo 2: exportacao CSV deterministica a partir do .ncu-rep gerado.
+    ncu_export_invocation = [
+        ncu_bin,
+        "--import",
+        str(ncu_report),
+        "--csv",
+        "--page",
+        "raw",
+    ]
+    try:
+        ncu_export_proc = subprocess.run(
+            ncu_export_invocation,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValidationError(f"FAIL_CLOSED: falha ao executar ncu --import: {exc}") from exc
+    if ncu_export_proc.returncode != 0:
+        detail = (
+            ncu_export_proc.stderr or ncu_export_proc.stdout
+        ).strip() or f"exit={ncu_export_proc.returncode}"
+        raise ValidationError(
+            f"FAIL_CLOSED: ncu --import retornou erro ({ncu_export_proc.returncode}): {detail}"
+        )
+    if not ncu_export_proc.stdout.strip():
+        raise ValidationError("FAIL_CLOSED: ncu --import nao produziu saida CSV")
 
     nsys_invocation = [
         nsys_bin,
@@ -1113,18 +1758,20 @@ def run_nsight_profiling(
         "ncu_report": ncu_report.name,
         "nsys_report": nsys_report.name,
     }
-    if ncu_proc.stdout.strip():
-        ncu_csv_path = output_dir / "ncu-metrics.csv"
-        ncu_csv_path.write_text(ncu_proc.stdout, encoding="utf-8")
-        artifacts_map["ncu_csv"] = ncu_csv_path.name
-        emitted_artifacts.append(ncu_csv_path.name)
+    ncu_csv_path = output_dir / "ncu-metrics.csv"
+    ncu_csv_path.write_text(ncu_export_proc.stdout, encoding="utf-8")
+    artifacts_map["ncu_csv"] = ncu_csv_path.name
+    emitted_artifacts.append(ncu_csv_path.name)
     if nsys_proc.stdout.strip():
         nsys_stats_path = output_dir / "nsys-stats.txt"
         nsys_stats_path.write_text(nsys_proc.stdout, encoding="utf-8")
         artifacts_map["nsys_stats"] = nsys_stats_path.name
         emitted_artifacts.append(nsys_stats_path.name)
 
-    metrics = parse_ncu_csv_metrics(ncu_proc.stdout)
+    metrics = parse_ncu_csv_metrics(
+        ncu_export_proc.stdout,
+        kernel_filter=ncu_kernel_filter,
+    )
     metrics.update(parse_nsys_stats_metrics(nsys_proc.stdout))
 
     profile_payload: dict[str, Any] = {
@@ -1159,6 +1806,10 @@ def execute(
     require_gpu_backends: bool = False,
     nsight: bool = False,
     profile_cmd: list[str] | None = None,
+    ncu_kernel_filter: str | None = None,
+    nccl_collective_path: Path | None = None,
+    min_overlap_ratio: float = DEFAULT_MIN_OVERLAP_RATIO,
+    max_straggler_ratio: float = DEFAULT_MAX_STRAGGLER_RATIO,
 ) -> int:
     if mode not in ALLOWED_MODES:
         raise ValidationError(f"modo invalido: {mode!r} (permitidos: {ALLOWED_MODES})")
@@ -1169,6 +1820,27 @@ def execute(
     write_strict_json(output_dir / "environment.json", env)
     emitted = ["environment.json"]
 
+    nccl_report = default_nccl_collective_report()
+    if nccl_collective_path is not None:
+        nccl_data = load_strict_nccl_collective(
+            nccl_collective_path,
+            min_overlap_ratio=min_overlap_ratio,
+            max_straggler_ratio=max_straggler_ratio,
+        )
+        max_observed_straggler = max(
+            float(op["max_rank_ms"]) / float(op["median_rank_ms"])
+            for op in nccl_data["collectives"].values()
+        )
+        nccl_report = {
+            "provided": True,
+            "validated": True,
+            "schema": nccl_data["schema"],
+            "world_size": nccl_data["world_size"],
+            "overlap_ratio": float(nccl_data["overlap_ratio"]),
+            "max_straggler_ratio": round(max_observed_straggler, 4),
+            "collectives": sorted(nccl_data["collectives"]),
+            "sha256": sha256_file(nccl_collective_path),
+        }
     summary: dict[str, Any] = {
         "schema": "arkhe-gpu-run-summary/v1",
         "mode": mode,
@@ -1177,6 +1849,7 @@ def execute(
         "capability_demonstrated": False,
         "agi_established": False,
         "gpu_available": env["gpu"]["available"],
+        "gpu_topology_interconnect": env["gpu_topology"]["interconnect_class"],
         "model_verified": False,
         "benchmarks": [],
         "toolchain": {
@@ -1186,6 +1859,7 @@ def execute(
             }
             for tool, info in env["toolchain"].items()
         },
+        "nccl_collective": nccl_report,
     }
 
     if nsight_profile_path is not None:
@@ -1255,7 +1929,12 @@ def execute(
         if mode == "dry-run":
             summary["nsight_skipped_dry_run"] = True
         else:
-            _, nsight_artifacts = run_nsight_profiling(output_dir, env, profile_cmd)
+            _, nsight_artifacts = run_nsight_profiling(
+                output_dir,
+                env,
+                profile_cmd,
+                ncu_kernel_filter=ncu_kernel_filter,
+            )
             emitted.extend(nsight_artifacts)
             summary["nsight_profile"] = "nsight-profile.json"
             summary["nsight_schema"] = NSIGHT_PROFILE_SCHEMA
@@ -1297,6 +1976,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Comando alvo para profiling com ncu/nsys (separado via shlex).",
     )
+    parser.add_argument(
+        "--ncu-kernel-filter",
+        type=str,
+        default=None,
+        help="Filtro regex/substring opcional para selecionar o kernel alvo no CSV do ncu.",
+    )
+    parser.add_argument(
+        "--nccl-collective",
+        type=Path,
+        default=None,
+        help="Relatorio JSON externo no contrato arkhe-nccl-collective/v1 para validacao fail-closed.",
+    )
+    parser.add_argument(
+        "--nccl-min-overlap-ratio",
+        type=float,
+        default=DEFAULT_MIN_OVERLAP_RATIO,
+        help="Piso minimo para overlap_ratio em [0.0, 1.0].",
+    )
+    parser.add_argument(
+        "--nccl-max-straggler-ratio",
+        type=float,
+        default=DEFAULT_MAX_STRAGGLER_RATIO,
+        help="Teto maximo fail-closed para straggler_ratio (max_rank_ms / median_rank_ms).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1316,6 +2019,10 @@ def main(argv: list[str] | None = None) -> int:
             require_gpu_backends=args.require_gpu,
             nsight=args.nsight,
             profile_cmd=cmd,
+            ncu_kernel_filter=args.ncu_kernel_filter,
+            nccl_collective_path=args.nccl_collective,
+            min_overlap_ratio=args.nccl_min_overlap_ratio,
+            max_straggler_ratio=args.nccl_max_straggler_ratio,
         )
     except ValidationError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)

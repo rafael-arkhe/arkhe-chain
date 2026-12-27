@@ -337,6 +337,7 @@ async fn run() -> Result<(), String> {
             config.state_path.clone(),
             config.max_reconcile_attempts,
         )
+        .with_risk_ledger(store.clone())
         .with_concurrency(config.reconcile_concurrency)
         .with_batch_limit(config.reconcile_batch_limit),
     );
