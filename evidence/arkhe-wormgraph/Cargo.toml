@@ -10,7 +10,7 @@ default = []
 # fallback and issuer-only CheckpointTrust policies without external TSA/witness quorum.
 dev-insecure-anchors = []
 # Feature opcional para ancoragem EVM on-chain em WormGraphCheckpointAnchor.sol.
-evm-anchor = ["dep:reqwest", "dep:sha3", "arkhe-core/egress"]
+evm-anchor = ["dep:arkhe-telemetry", "dep:reqwest", "dep:sha3", "arkhe-core/egress"]
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
@@ -27,8 +27,12 @@ k256 = { version = "0.14", default-features = false, features = ["schnorr", "std
 sqlx.workspace = true
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
+arkhe-telemetry = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 sha3 = { version = "0.10", optional = true }
+
+[dev-dependencies]
+tracing.workspace = true
 
 [lints.rust]
 # `cargo kani` sets this cfg; register it so normal builds don't warn.

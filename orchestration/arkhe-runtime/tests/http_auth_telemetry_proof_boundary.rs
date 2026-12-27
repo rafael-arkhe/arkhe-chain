@@ -135,7 +135,8 @@ fn build_boundary_state(
         resolver,
         CapabilityGate { capabilities },
         EStopState::Nominal,
-    );
+    )
+    .with_constitutional_enforcer(arkhe_kernel::strict_constitutional_enforcer());
     let store = Arc::new(
         PgWormGraph::connect_lazy_unverified(
             "postgres://arkhe:arkhe@127.0.0.1:1/arkhe_boundary_offline",
@@ -396,4 +397,235 @@ async fn telemetry_token_and_unsigned_telemetry_cannot_commit_epistemic_receipt(
     );
     assert_eq!(valid_status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(valid_body["code"], "EVIDENCE_COMMIT_FAILED");
+}
+
+struct OkFormalVerifier;
+
+impl arkhe_runtime::lean_bridge::FormalKernelVerifier for OkFormalVerifier {
+    fn verify_state(
+        &self,
+        _state: &arkhe_runtime::lean_bridge::AgiStateMetrics,
+    ) -> Result<
+        arkhe_runtime::lean_bridge::AgiVerdictCode,
+        arkhe_runtime::lean_bridge::AgiBridgeError,
+    > {
+        Ok(arkhe_runtime::lean_bridge::AgiVerdictCode::Ok)
+    }
+
+    fn verify_authorization(
+        &self,
+        _metrics: &arkhe_kernel::AgiAuthorizationMetrics,
+    ) -> Result<
+        arkhe_runtime::lean_bridge::AgiVerdictCode,
+        arkhe_runtime::lean_bridge::AgiBridgeError,
+    > {
+        Ok(arkhe_runtime::lean_bridge::AgiVerdictCode::Ok)
+    }
+}
+
+#[tokio::test]
+async fn simple_work_release_software_enforces_strict_inv_arkhe_17_phi_c_and_effect() {
+    use arkhe_runtime::{
+        lean_bridge::CommittedFormalState,
+        server::{
+            build_proposed_work_from_simple, commit_protected_via_canonical_pipeline,
+            SimpleWorkRequest,
+        },
+    };
+    use arkhe_wormgraph::WormGraph;
+    use axum::{response::IntoResponse, routing::post, Json, Router};
+    use std::sync::Mutex;
+
+    let now = 1_763_000_000i64;
+    let telemetry_sk = SigningKey::from_bytes(&[0x95; 32]);
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    let policy_signer = SigningKey::from_bytes(&[0x52; 32]);
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert(
+            "release-policy-key",
+            policy_signer.verifying_key().to_bytes(),
+        )
+        .expect("trust store deve aceitar chave de política");
+    let bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "simple-work-inv-arkhe-17-policy".into(),
+            statements: json!({
+                "schema": ACTIVE_POLICY_SCHEMA,
+                "allowed_intents": ["ReleaseSoftware"],
+                "review_required_intents": [],
+                "allowed_worker_modules": ["arkhe-cognition-bridge"],
+                "allowed_worker_operations": ["Analyze"],
+                "human_review_modules": [],
+                "automatic_review_approved": true
+            }),
+        },
+        1,
+        1,
+        "arkhe-governance",
+        "release-policy-key",
+        0,
+        i64::MAX / 2,
+        &policy_signer,
+    );
+    let (resolver, policy) =
+        RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, 1, None, 100)
+            .expect("bundle assinado de política deve verificar");
+
+    let missing_req_probe: SimpleWorkRequest = serde_json::from_value(json!({
+        "prompt": "preparar release sem sinais constitucionais",
+        "capability": "release_software",
+        "trust_anchor": "release-v1",
+        "telemetry": sample_telemetry(),
+    }))
+    .expect("SimpleWorkRequest sem sinais deve desserializar");
+    let missing_intent = build_proposed_work_from_simple(missing_req_probe, TENANT_ACTOR, now)
+        .expect("tradução de SimpleWorkRequest sem sinais deve suceder")
+        .intent;
+
+    let valid_req_probe: SimpleWorkRequest = serde_json::from_value(json!({
+        "prompt": "preparar release com sinais constitucionais",
+        "capability": "release_software",
+        "trust_anchor": "release-v1",
+        "telemetry": sample_telemetry(),
+        "phi_c": 0.85,
+        "declared_effect": "prepare_release",
+    }))
+    .expect("SimpleWorkRequest com sinais deve desserializar");
+    let valid_intent = build_proposed_work_from_simple(valid_req_probe, TENANT_ACTOR, now)
+        .expect("tradução de SimpleWorkRequest com sinais deve suceder")
+        .intent;
+
+    let capabilities = vec![
+        capability_for_intent(&missing_intent, &policy, (now as u64) + 3600),
+        capability_for_intent(&valid_intent, &policy, (now as u64) + 3600),
+    ];
+    let gate = ContainmentGate::with_capability_gate(
+        resolver,
+        CapabilityGate { capabilities },
+        EStopState::Nominal,
+    )
+    .with_constitutional_enforcer(arkhe_kernel::strict_constitutional_enforcer())
+    .with_telemetry_verifying_key(telemetry_vk);
+
+    let runtime = Arc::new(Runtime { gate });
+    let store = Arc::new(WormGraph::new());
+    let latest_formal_state: Arc<Mutex<Option<CommittedFormalState>>> = Arc::new(Mutex::new(None));
+    let acal_monitor = Arc::new(AcalMonitorService::new());
+    let verifier: Arc<dyn arkhe_runtime::lean_bridge::FormalKernelVerifier> =
+        Arc::new(OkFormalVerifier);
+    let policy = Arc::new(policy);
+
+    let st_runtime = Arc::clone(&runtime);
+    let st_store = Arc::clone(&store);
+    let st_latest = Arc::clone(&latest_formal_state);
+    let st_acal = Arc::clone(&acal_monitor);
+    let st_verifier = Arc::clone(&verifier);
+    let st_policy = Arc::clone(&policy);
+
+    let app = Router::new().route(
+        "/v1/work/simple",
+        post(move |Json(req): Json<SimpleWorkRequest>| {
+            let runtime = Arc::clone(&st_runtime);
+            let store = Arc::clone(&st_store);
+            let latest = Arc::clone(&st_latest);
+            let acal = Arc::clone(&st_acal);
+            let verifier = Arc::clone(&st_verifier);
+            let policy = Arc::clone(&st_policy);
+            async move {
+                let proposed = build_proposed_work_from_simple(req, TENANT_ACTOR, now)
+                    .expect("payload simples válido");
+                let res = commit_protected_via_canonical_pipeline(
+                    &runtime,
+                    store.as_ref(),
+                    None::<(
+                        &dyn arkhe_kernel::broker::AsyncDispatchJournal,
+                        &dyn arkhe_kernel::broker::AsyncCapabilityExecutor,
+                    )>,
+                    Some(deterministic_fallback_bridge()),
+                    acal.as_ref(),
+                    Some(verifier.as_ref()),
+                    Some(&telemetry_vk),
+                    latest.as_ref(),
+                    policy.as_ref(),
+                    proposed,
+                    now,
+                    arkhe_l10n::Locale::PtBr,
+                )
+                .await;
+                match res {
+                    Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                    Err(err) => err.into_response(),
+                }
+            }
+        }),
+    );
+
+    let token = sign_token(
+        &format!("{RUNTIME_SCOPE_WORK_SUBMIT} {SCOPE_EVIDENCE_WRITE}"),
+        "jti-simple-inv-arkhe-17",
+    );
+
+    // 1. Submissão `release_software` SEM `phi_c`/`declared_effect` deve falhar fechado com
+    //    `INV-ARKHE-17: Inconclusive`.
+    let missing_att = sign_host_telemetry(&missing_intent, &telemetry_sk);
+    let (missing_status, missing_body) = send_post_json(
+        &app,
+        "/v1/work/simple",
+        &token,
+        json!({
+            "prompt": "preparar release sem sinais constitucionais",
+            "capability": "release_software",
+            "trust_anchor": "release-v1",
+            "telemetry": sample_telemetry(),
+            "telemetry_attestation": missing_att,
+        }),
+    )
+    .await;
+    assert_eq!(
+        missing_status,
+        StatusCode::FORBIDDEN,
+        "release_software sem phi_c/declared_effect deve ser rejeitado: {missing_body}"
+    );
+    assert_eq!(missing_body["code"], "AUTHORIZATION_REJECTED");
+    let missing_reason = missing_body["reason"]
+        .as_str()
+        .expect("rejeição constitucional deve expor campo reason");
+    assert!(
+        missing_reason.contains("INV-ARKHE-17") && missing_reason.contains("Inconclusive"),
+        "esperada rejeição INV-ARKHE-17: Inconclusive, obtido: {missing_reason}"
+    );
+
+    // 2. Submissão `release_software` COM `phi_c=0.85` e `declared_effect="prepare_release"`
+    //    deve passar no gate constitucional estrito (jamais 403 AUTHORIZATION_REJECTED / INV-ARKHE-17).
+    let valid_att = sign_host_telemetry(&valid_intent, &telemetry_sk);
+    let (valid_status, valid_body) = send_post_json(
+        &app,
+        "/v1/work/simple",
+        &token,
+        json!({
+            "prompt": "preparar release com sinais constitucionais",
+            "capability": "release_software",
+            "trust_anchor": "release-v1",
+            "telemetry": sample_telemetry(),
+            "telemetry_attestation": valid_att,
+            "phi_c": 0.85,
+            "declared_effect": "prepare_release",
+        }),
+    )
+    .await;
+    assert_ne!(
+        valid_status,
+        StatusCode::FORBIDDEN,
+        "release_software com phi_c=0.85 e declared_effect=prepare_release deve passar no gate constitucional: {valid_body}"
+    );
+    assert_ne!(
+        valid_body["code"], "AUTHORIZATION_REJECTED",
+        "não deve ser rejeitado por INV-ARKHE-17 quando sinais constitucionais válidos são enviados: {valid_body}"
+    );
+    assert_eq!(
+        valid_body["code"], "COGNITION_BRIDGE_UNAVAILABLE",
+        "após aprovação no gate constitucional, deve alcançar a camada downstream da ponte cognitiva: {valid_body}"
+    );
 }

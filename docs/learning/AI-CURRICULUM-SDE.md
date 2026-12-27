@@ -33,7 +33,7 @@ mecanismos complementares:
 2. **Protocolo de recordação ativa por `erro_nomeado`:**
    - Todo erro encontrado em revisão, mutação ou execução é catalogado sob um rótulo explícito de `erro_nomeado` (por exemplo: `limite trocado: <= virou <`, `linha removida: faltou um passo`, `retorno fixo: devolve sempre 0`, `negacao removida: caiu o not`).
    - Itens que geraram `falsos_aprovados` entram com prioridade máxima na fila de recordação ativa: antes de consultar a solução, o aprendiz deve nomear o `erro_nomeado`, escrever uma entrada mínima que exponha a falha e declarar sua confiança pré-veredito.
-   - **Limitação conhecida do motor atual:** este protocolo é documental; o motor executável `work/arkhe-learn-slice/attest_progress.py` (`run_session`) ainda sorteia itens uniformemente com `rng.choice(pool)` sem escalonador FSRS/SM-2 nem fila automática de `falsos_aprovados`.
+   - **Integração no motor executável:** `work/arkhe-learn-slice/attest_progress.py` (`run_session`, com `policy="spaced"`) já utiliza `SpacedRepetitionScheduler` (`work/arkhe-learn-slice/scheduler.py`), combinando agendamento determinístico SM-2/FSRS-lite, fila prioritária de recordação ativa para `falso_aprovado` e Feynman Gate executável (`verify_feynman_counterexample`); a sessão permanece simulada (`StudentModel`) até integração com aprendizes reais.
 
 3. **Schema obrigatório de checkpoint por módulo (4 cláusulas):**
    Ao concluir cada um dos 13 módulos (`### Módulo 01` a `### Módulo 13`), o checkpoint deve preencher explicitamente as quatro cláusulas abaixo:
@@ -197,6 +197,15 @@ consistência precisa ser verificada, e não presumida pela metáfora de stencil
 4. **Sistema candidato a produção:** empacotamento, autenticação, evidência durável,
    concorrência, recuperação, monitoramento e rollback. Evidência: testes no ambiente
    alvo e resultados dos ensaios; aprovação de todos os gates definidos para o contexto.
+
+## Liderança Epistêmica & Post-mortem sem Culpa
+
+Revisões técnicas, decisões de arquitetura e análises de incidentes ou `falsos_aprovados` recorrentes seguem um protocolo verificável de liderança epistêmica sem culpa, focado em calibrar julgamento coletivo e preservar evidências (sem sobrepor métricas de fluxo ou DORA):
+
+- **Separação fato vs. hipótese:** todo relato de incidente, revisão de gate ou decisão técnica distingue explicitamente fatos observáveis e reproduzíveis (comandos, entradas, saídas, digests e estados) de hipóteses causais ainda não testadas, proibindo apresentar inferência como prova.
+- **Registro de dissenso produtivo e alternativa minoritária:** quando houver divergência técnica relevante sobre tradeoffs, limiares ou segurança, a alternativa minoritária, seus argumentos mais fortes (*steelman*) e as condições que a fariam prevalecer devem ser registrados no artefato da decisão antes do encerramento.
+- **Dono de mitigação e risco residual explícito:** toda falha sistêmica ou exceção aceita nomeia um único responsável pela ação de mitigação, o prazo ou critério de encerramento verificável e o risco residual que permanece aberto após a mitigação.
+- **Gatilho de escalonamento:** definir de antemão o limiar objetivo que interrompe a autonomia local e aciona escalonamento imediato (por exemplo: reincidência de `falso_aprovado` em gate crítico, violação de isolamento entre tenants, regressão de invariante ou falha do avaliador).
 
 ## Ponto de partida executado
 

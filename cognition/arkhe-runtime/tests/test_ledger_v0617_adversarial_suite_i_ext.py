@@ -52,6 +52,7 @@ from arkhe_runtime.ledger_v0616.contracts import (
     NCA001GateStatus,
     NCA001SignedGateReport,
     SignedPlatformAttestation,
+    V0617ManifestFailureReason,
     classify_quarantined_superseded_variant_v0617,
     validate_approval_op_v0617,
     validate_recovery_op_v0617,
@@ -1228,7 +1229,7 @@ def _run_t108(work: Path) -> AdversarialExecutionResult:
     """T-108: MANIFEST.sha256 ausente, vazio ou com linha malformada falha fechado."""
     empty_dir = work / "mf_missing_t108"
     empty_dir.mkdir(parents=True, exist_ok=True)
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_MISSING"):
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.MISSING_FILE.value):
         verify_v0617_sha256_manifest(str(empty_dir))
 
     (empty_dir / "MANIFEST.sha256").write_text("\n", encoding="utf-8")
@@ -1255,19 +1256,21 @@ def _run_t109(work: Path) -> AdversarialExecutionResult:
     mf = d / "MANIFEST.sha256"
 
     mf.write_text("xyz  a.txt\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_INVALID_HEX64"):
+    with pytest.raises(
+        IntegrityError, match=V0617ManifestFailureReason.INVALID_SHA256_FORMAT.value
+    ):
         verify_v0617_sha256_manifest(str(d))
 
     mf.write_text(f"{h1}  /etc/passwd\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_ABSOLUTE_PATH_REJECTED"):
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.PATH_TRAVERSAL.value):
         verify_v0617_sha256_manifest(str(d))
 
     mf.write_text(f"{h1}  a.txt\n{h1}  a.txt\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_DUPLICATE_ENTRY"):
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.DUPLICATE_ENTRY.value):
         verify_v0617_sha256_manifest(str(d))
 
     mf.write_text(f"{h1}  inexistente.txt\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="V0617_MANIFEST_MISSING_FILE"):
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.MISSING_FILE.value):
         verify_v0617_sha256_manifest(str(d))
     return _pass_result(
         "T-109",
@@ -1277,26 +1280,27 @@ def _run_t109(work: Path) -> AdversarialExecutionResult:
 
 
 def _run_t110(work: Path) -> AdversarialExecutionResult:
-    """T-110: Arquivos extras não manifestados são reportados e symlink no manifesto falha fechado."""
+    """T-110: Arquivo extra não manifestado e symlink em MANIFEST.sha256 falham fechado."""
     d = work / "mf_t110"
     d.mkdir(parents=True, exist_ok=True)
     (d / "ok.json").write_text("{}\n", encoding="utf-8")
     write_v0617_sha256_manifest(str(d))
     (d / "extra_untracked.json").write_text('{"extra":1}\n', encoding="utf-8")
-    res = verify_v0617_sha256_manifest(str(d))
-    assert "extra_untracked.json" in res.unmanifested_files
-    assert any("V0617_MANIFEST_UNMANIFESTED_FILE" in w for w in res.warnings)
+    with pytest.raises(
+        IntegrityError, match=V0617ManifestFailureReason.UNMANIFESTED_EXTRA_FILE.value
+    ):
+        verify_v0617_sha256_manifest(str(d))
 
     sym = d / "sym_entry.json"
     os.symlink(str(d / "ok.json"), str(sym))
     h = sha256_file(str(d / "ok.json"))
     (d / "MANIFEST.sha256").write_text(f"{h}  sym_entry.json\n", encoding="utf-8")
-    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+    with pytest.raises(IntegrityError, match=V0617ManifestFailureReason.SYMLINK_REJECTED.value):
         verify_v0617_sha256_manifest(str(d))
     return _pass_result(
         "T-110",
-        {"unmanifested_tracked": list(res.unmanifested_files), "symlink_entry_rejected": True},
-        "Rastreamento de unmanifested_files e bloqueio de symlink em MANIFEST confirmados.",
+        {"unmanifested_extra_rejected": True, "symlink_entry_rejected": True},
+        "Rejeição fail-closed de arquivo extra não manifestado e de symlink em MANIFEST confirmadas.",
     )
 
 

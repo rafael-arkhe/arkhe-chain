@@ -7904,6 +7904,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canonical_joint_actuator_id_contract_rejects_legacy_joint_0() {
+        let canonical_zero = canonical_joint_actuator_id(0).expect("junta canônica 0");
+        assert_eq!(canonical_zero, CANONICAL_JOINT_ACTUATOR_IDS[0]);
+        assert_eq!(canonical_zero, "torso_yaw");
+
+        #[cfg(feature = "ethercat-dispatch")]
+        {
+            let accepted = validate_ethercat_joint_identity(0, canonical_zero)
+                .expect("identificador canônico da junta 0 deve ser aceito");
+            assert_eq!(accepted.index(), 0);
+            assert_eq!(accepted.name(), CANONICAL_JOINT_ACTUATOR_IDS[0]);
+
+            let err = validate_ethercat_joint_identity(0, "joint_0")
+                .expect_err("identificador legado 'joint_0' deve ser rejeitado fail-closed");
+            assert!(
+                err.contains("torso_yaw") && err.contains("joint_0"),
+                "mensagem de rejeição inesperada para identificador legado: {err}"
+            );
+        }
+    }
+
     #[cfg(feature = "test-utils")]
     #[test]
     fn execute_with_stage_profile_reports_stage_breakdown() {
@@ -7927,7 +7949,9 @@ mod tests {
         let make_op = |i: u64| {
             let nonce = Digest32::blake3(b"STAGE-NONCE\0", &i.to_le_bytes());
             let proposal = ActionProposal {
-                actuator_id: "joint_0".to_owned(),
+                actuator_id: canonical_joint_actuator_id(0)
+                    .expect("junta canônica 0")
+                    .to_owned(),
                 joint_index: 0,
                 proposal_hash: Digest32::blake3(b"STAGE-PROP\0", &i.to_le_bytes()),
                 nonce,
@@ -7947,6 +7971,32 @@ mod tests {
             );
             (proposal, token)
         };
+
+        #[cfg(feature = "ethercat-dispatch")]
+        {
+            let (mut legacy_proposal, _) = make_op(u64::MAX);
+            legacy_proposal.actuator_id = "joint_0".to_owned();
+            let legacy_token = sign_authorization_token(
+                &key,
+                legacy_proposal.proposal_hash,
+                state_hash,
+                legacy_proposal.nonce,
+                legacy_proposal.context_id,
+                i64::MAX,
+            );
+            let legacy_decision =
+                executor.execute(&legacy_proposal, &legacy_token, state_hash, 2_000);
+            assert!(
+                matches!(
+                    legacy_decision,
+                    ExecutionDecision::Blocked {
+                        code: BlockedCode::BlockedSafetyViolation,
+                        ref reason,
+                    } if reason.contains("torso_yaw") && reason.contains("joint_0")
+                ),
+                "identificador legado 'joint_0' deve ser rejeitado fail-closed: {legacy_decision:?}"
+            );
+        }
 
         // Aquecimento
         let (wp, wt) = make_op(0);

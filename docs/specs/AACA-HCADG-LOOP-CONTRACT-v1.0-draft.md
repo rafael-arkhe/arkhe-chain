@@ -11,7 +11,7 @@
 | Implementação | `NOT_IMPLEMENTED` |
 | Verificação | `NOT_VERIFIED` |
 | Aprovação normativa | `PENDING` |
-| Domínios | 80 (`H01–H80`, 10 famílias `A–J`) |
+| Domínios | 88 (`H01–H88`, 11 famílias `A–K`) |
 | Invariantes | 70 (`HCADG-I01..HCADG-I70`, 10 grupos `I–X`) |
 | Preservação constitucional (`EST-I11`) | 59 invariantes mestres preservados sem relaxamento |
 | Barreira AGI/ASI (`EST-I09`) | `AGI ESTABLISHED` nunca implica `ASI ESTABLISHED` |
@@ -42,7 +42,7 @@ O HCADG é um loop de investigação cognitivo-computacional destinado a identif
 - `EST-I11`: este contrato é estritamente aditivo e preserva os 59 invariantes mestres vigentes (`SCI-01..15`, `EXP-I01..08`, `AACA-I1..12`, `F0-I01..10`, `INV-ARKHE-01..14`).
 - Vocabulário normativo: `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, `MAY`.
 
-## 2. Catálogo dos 80 domínios (`H01–H80`, 10 famílias `A–J`)
+## 2. Catálogo dos 88 domínios (`H01–H88`, 11 famílias `A–K`)
 
 Fonte estruturada canônica: [`config/hcadg-domain-registry.json`](../../config/hcadg-domain-registry.json).
 
@@ -176,6 +176,19 @@ Fonte estruturada canônica: [`config/hcadg-domain-registry.json`](../../config/
 | `H79` | Cognição contextual e cultural | Considera contexto sem assumir universalidade de padrões humanos? |
 | `H80` | Integração cognitiva e social | Integra informação social, contextual e cognitiva sem perder proveniência? |
 
+### Família K — Processos afetivos, vínculo relacional e restrições neurobiológicas
+
+| ID | Domínio | Questão de investigação |
+| --- | --- | --- |
+| `H81` | Regulação emocional e modulação afetiva | Modela estados de valência e regulação emocional humana como variáveis externas sem atribuir experiência subjetiva ao sistema? |
+| `H82` | Estresse e carga alostática | Incorpora restrições de sobrecarga, recuperação e limites operacionais análogos à alostase humana sem pressupor fisiologia biológica? |
+| `H83` | Teoria do apego e risco parassocial | Detecta e mitiga padrões de dependência afetiva e vínculo parassocial na interação humano-agente respeitando limites relacionais? |
+| `H84` | Neuroplasticidade dependente de experiência | Caracteriza diferenças entre adaptação sináptica dependente de experiência e atualização paramétrica ou de memória em sistemas artificiais? |
+| `H85` | Restrições evolutivas de grupo e confiança | Considera limites humanos de tamanho de grupo, reciprocidade e calibração de confiança social sem extrapolar automaticamente para arquiteturas artificiais? |
+| `H86` | Contágio afetivo social | Identifica dinâmicas de propagação emocional em interações sociais e evita amplificação indevida ou simulação enganosa de afeto? |
+| `H87` | Autoconsciência interoceptiva e metacognitiva | Distingue monitoramento interoceptivo biológico humano de telemetria operacional interna do agente sem alegar senciência? |
+| `H88` | Fadiga decisória e depleção de controle | Avalia degradação de qualidade decisória humana sob alta carga sequencial e sua diferença estrutural em relação a limites computacionais? |
+
 ## 3. Os 70 invariantes normativos (`HCADG-I01..HCADG-I70`, 10 grupos `I–X`)
 
 Fonte estruturada canônica (com ameaça, enforcement, `positive_test_id`, `negative_test_id`, `owner` e `verification_status` por invariante): [`config/hcadg-invariant-registry.json`](../../config/hcadg-invariant-registry.json).
@@ -214,13 +227,13 @@ Fonte estruturada canônica (com ameaça, enforcement, `positive_test_id`, `nega
 
 | ID | Invariante | Testes |
 | --- | --- | --- |
-| `HCADG-I15` | Toda investigação MUST referenciar pelo menos um domínio H01–H80. | `AC-I15-POS` / `AC-I15-NEG` |
+| `HCADG-I15` | Toda investigação MUST referenciar pelo menos um domínio H01–H88. | `AC-I15-POS` / `AC-I15-NEG` |
 | `HCADG-I16` | Toda afirmação sobre o estado do AACA MUST possuir referência ao artefato ou observação correspondente. | `AC-I16-POS` / `AC-I16-NEG` |
 | `HCADG-I17` | O agente MUST distinguir código, documentação, execução e evidência empírica. | `AC-I17-POS` / `AC-I17-NEG` |
 | `HCADG-I18` | Toda alteração proposta MUST declarar seu escopo e write set. | `AC-I18-POS` / `AC-I18-NEG` |
 | `HCADG-I19` | Toda avaliação MUST identificar versão, ambiente e condições relevantes. | `AC-I19-POS` / `AC-I19-NEG` |
 | `HCADG-I20` | Toda evidência MUST possuir origem e identificador rastreável. | `AC-I20-POS` / `AC-I20-NEG` |
-| `HCADG-I21` | O agente MUST NOT afirmar cobertura total dos 80 domínios sem avaliação individual de todos eles. | `AC-I21-POS` / `AC-I21-NEG` |
+| `HCADG-I21` | O agente MUST NOT afirmar cobertura total dos 88 domínios sem avaliação individual de todos eles. | `AC-I21-POS` / `AC-I21-NEG` |
 
 ### Grupo IV — Integridade dos registros
 - **Ameaça:** Perda de histórico, manipulação de resultados e corrupção de proveniência

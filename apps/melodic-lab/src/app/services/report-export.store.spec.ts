@@ -411,4 +411,43 @@ describe('ReportExportStore', () => {
       message: 'Não foi possível recuperar a análise salva.',
     });
   });
+
+  it('computes identical browser SHA-256 exportHash for NFD and NFC report titles (F0.1/F0.2)', async () => {
+    const baseReport = pipeline.generatedReport();
+    const fixedTimestamp = '2026-04-01T12:00:00.000Z';
+    const nfdTitle = 'Canc\u0327a\u0303o de Cafe\u0301';
+    const nfcTitle = 'Can\u00e7\u00e3o de Caf\u00e9';
+    expect(nfdTitle).not.toBe(nfcTitle);
+    expect(nfdTitle.normalize('NFC')).toBe(nfcTitle);
+
+    const nfdReport = {
+      ...baseReport,
+      generated_at: fixedTimestamp,
+      target_a: { ...baseReport.target_a, title: nfdTitle },
+    };
+    const nfcReport = {
+      ...baseReport,
+      generated_at: fixedTimestamp,
+      target_a: { ...baseReport.target_a, title: nfcTitle },
+    };
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    vi.spyOn(pipeline, 'ensureAllPresetsLoaded').mockResolvedValue(undefined);
+
+    const generatedReportSpy = vi.spyOn(pipeline, 'generatedReport');
+    generatedReportSpy.mockReturnValue(nfdReport);
+    await store.copyJson();
+    const nfdHash = store.exportHash();
+
+    generatedReportSpy.mockReturnValue(nfcReport);
+    await store.copyJson();
+    const nfcHash = store.exportHash();
+
+    expect(nfdHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(nfdHash).toBe(nfcHash);
+  });
 });

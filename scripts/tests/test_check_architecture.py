@@ -22,6 +22,7 @@ from check_architecture import (  # noqa: E402
     REQUIRED_SLO_SERVICES,
     RUST_CRATE_ROOTS,
     SLO_BUDGETS_REL_PATH,
+    _parse_yaml_scalar,
     check_adr_catalog,
     check_adr_template_geopolitical_power_section,
     check_connector_blueprints,
@@ -35,6 +36,7 @@ from check_architecture import (  # noqa: E402
     validate_slo_budgets_parity,
 )
 from check_openapi_breaking import DEFAULT_OPENAPI_SPECS  # noqa: E402
+from strict_io import StrictInvalidUtf8Error, strict_json_loads  # noqa: E402
 
 
 def _valid_madr_body(
@@ -620,7 +622,7 @@ class AdrCatalogCheckTests(unittest.TestCase):
         """Fail closed when a new ADR (>= ADR-032) omits Reversibilidade, uses invalid value, or lacks structural pre-mortem section."""
         valid_frontmatter = (
             "---\n"
-            "reversibility: reversible\n"
+            "reversibility: partially_reversible\n"
             "confidence_p: 0.8\n"
             "premortem_failure_modes:\n"
             '  - "Deriva silenciosa sem alerta em CI"\n'
@@ -711,6 +713,105 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 msg=f"expected missing pre-mortem section error, got: {no_premortem_errors}",
             )
 
+    def test_adr_rejects_contradictory_reversibility_and_cromwell_extremes(self):
+        """ADRs >= ADR-032 devem rejeitar contradições entre frontmatter reversibility e Reversibilidade:, além de extremos 0.0/1.0 em confidence_p (regra de Cromwell)."""
+        schema_src = ROOT / ADR_DECISION_SCHEMA_REL_PATH
+        schema_obj = json.loads(schema_src.read_text(encoding="utf-8"))
+        confidence_schema = schema_obj["properties"]["confidence_p"]
+        self.assertEqual(confidence_schema.get("minimum"), 0.01)
+        self.assertEqual(confidence_schema.get("maximum"), 0.99)
+
+        def _make_adr(fm_reversibility: str, header_reversibility: str, confidence_p: float) -> str:
+            frontmatter = (
+                "---\n"
+                f"reversibility: {fm_reversibility}\n"
+                f"confidence_p: {confidence_p}\n"
+                "premortem_failure_modes:\n"
+                '  - "Falha de calibração ou reversibilidade contraditória não bloqueada em CI"\n'
+                "second_order_effects:\n"
+                '  - "Decisões irreversíveis classificadas com precisão antes da aprovação"\n'
+                'steelman_alternative: "Validar apenas revisão humana reduz rigidez inicial"\n'
+                'revisit_trigger: "Revisar após 10 ADRs publicados caso falso positivo > 5%"\n'
+                "---\n\n"
+            )
+            return frontmatter + _valid_madr_body(
+                "ADR-032 — Consistência de Reversibilidade e Cromwell",
+                reversibility=header_reversibility,
+                include_geopolitical_context=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).parent.mkdir(parents=True, exist_ok=True)
+            (root / ADR_DECISION_SCHEMA_REL_PATH).write_text(
+                schema_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            adr_path = "docs/adr/ADR-032-consistencia-reversibilidade.md"
+            (root / adr_path).parent.mkdir(parents=True, exist_ok=True)
+            _write_minimal_catalog(
+                root,
+                [
+                    "| `ADR-032` | Consistência de Reversibilidade | Proposto | 2026-12-27 | "
+                    "[docs/adr/ADR-032-consistencia-reversibilidade.md](ADR-032-consistencia-reversibilidade.md) |"
+                ],
+            )
+            (root / ADR_TEMPLATE_REL_PATH).write_text(
+                (ROOT / ADR_TEMPLATE_REL_PATH).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+            # 1. Combinações válidas da tabela de compatibilidade + limites de Cromwell (0.01 e 0.99) devem passar.
+            for fm_rev, header_rev, conf in (
+                ("reversible", "2-way", 0.01),
+                ("irreversible", "1-way", 0.99),
+                ("partially_reversible", "1-way", 0.5),
+                ("partially_reversible", "2-way", 0.75),
+            ):
+                (root / adr_path).write_text(_make_adr(fm_rev, header_rev, conf), encoding="utf-8")
+                self.assertEqual(
+                    check_adr_catalog(root, legacy_exempt=frozenset()),
+                    [],
+                    msg=f"expected valid combination ({fm_rev}, {header_rev}, {conf}) to pass",
+                )
+
+            # 2. Contradições entre frontmatter reversibility e cabeçalho Reversibilidade: devem falhar fechado.
+            for fm_rev, header_rev in (
+                ("irreversible", "2-way"),
+                ("reversible", "1-way"),
+            ):
+                (root / adr_path).write_text(_make_adr(fm_rev, header_rev, 0.75), encoding="utf-8")
+                contradiction_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+                self.assertTrue(
+                    any(
+                        adr_path in err and "contradictory reversibility" in err
+                        for err in contradiction_errors
+                    ),
+                    msg=(
+                        f"expected contradictory reversibility error for "
+                        f"({fm_rev!r}, {header_rev!r}), got: {contradiction_errors}"
+                    ),
+                )
+
+            # 3. Extremos de Cromwell (confidence_p=0.0 e confidence_p=1.0) devem falhar fechado.
+            (root / adr_path).write_text(_make_adr("irreversible", "1-way", 0.0), encoding="utf-8")
+            zero_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    "$.confidence_p" in err and "less than minimum 0.01" in err
+                    for err in zero_errors
+                ),
+                msg=f"expected Cromwell lower-bound error for confidence_p=0.0, got: {zero_errors}",
+            )
+
+            (root / adr_path).write_text(_make_adr("irreversible", "1-way", 1.0), encoding="utf-8")
+            one_errors = check_adr_catalog(root, legacy_exempt=frozenset())
+            self.assertTrue(
+                any(
+                    "$.confidence_p" in err and "exceeds maximum 0.99" in err for err in one_errors
+                ),
+                msg=f"expected Cromwell upper-bound error for confidence_p=1.0, got: {one_errors}",
+            )
+
     def test_adr_template_has_epistemic_sections(self):
         """Garante que docs/adr/0000-template.md mantém as quatro seções epistêmicas obrigatórias (fail-closed)."""
         template_path = ROOT / ADR_TEMPLATE_REL_PATH
@@ -743,6 +844,25 @@ class AdrCatalogCheckTests(unittest.TestCase):
                 any(f"empty epistemic section '{heading}'" in err for err in empty_errors),
                 msg=f"esvaziamento de '{heading}' deve falhar fechado, obtido: {empty_errors}",
             )
+
+    def test_parse_yaml_scalar_rejects_escaped_surrogate(self):
+        """_parse_yaml_scalar e strict_json_loads devem rejeitar surrogates UTF-16 escapados isolados (fail-closed)."""
+        for raw_surrogate in ('"\\ud800"', '"\\udc00"'):
+            with self.assertRaises(ValueError):
+                _parse_yaml_scalar(raw_surrogate)
+            with self.assertRaises(StrictInvalidUtf8Error):
+                strict_json_loads(raw_surrogate, source="<test-surrogate>")
+
+        for nested_payload in (
+            '{"\\ud800": "chave"}',
+            '{"a": [{"b": "\\udc00"}]}',
+        ):
+            with self.assertRaises(StrictInvalidUtf8Error):
+                strict_json_loads(nested_payload, source="<test-nested-surrogate>")
+
+        # Par surrogate UTF-16 válido deve continuar sendo decodificado normalmente.
+        self.assertEqual(_parse_yaml_scalar('"\\ud83d\\ude00"'), "😀")
+        self.assertEqual(strict_json_loads('"\\ud83d\\ude00"', source="<test-pair>"), "😀")
 
 
 class WorkspaceArchitectureRegistrationTests(unittest.TestCase):
@@ -1257,39 +1377,92 @@ class ConnectorBlueprintsGuardTests(unittest.TestCase):
             )
 
 
-PR_TEMPLATE_DECISION_SECTION = "## Checagem Decisória (Reversibilidade & Anti-Viés)"
-PR_TEMPLATE_REQUIRED_DECISION_ITEMS = (
-    "Classificação de porta (`2-way` vs `1-way`)",
-    "*Steelman* da alternativa descartada (anti-viés de confirmação)",
-    "Pre-mortem e efeito de 2ª ordem",
-    "rollback",
+PR_TEMPLATE_DECISION_BLOCK_START = "<!-- BEGIN: arkhe-decision-block -->"
+PR_TEMPLATE_DECISION_BLOCK_END = "<!-- END: arkhe-decision-block -->"
+PR_TEMPLATE_DECISION_SECTION = "## Bloco Decisório (Reversibilidade e Anti-Viés)"
+PR_TEMPLATE_DECISION_HEADING_RE = re.compile(
+    r"^##\s+(?:Bloco Decisório|Checagem Decisória)\b.*$",
+    flags=re.MULTILINE,
+)
+PR_TEMPLATE_REQUIRED_DECISION_ELEMENTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("reversibilidade", ("reversibilidade",)),
+    ("plano de rollback / reversão", ("rollback", "reversão", "reversao")),
+    ("anti-viés", ("anti-viés", "anti-vies")),
+    ("alternativas consideradas", ("alternativas",)),
+    ("pré-morte (pre-mortem)", ("pré-morte", "pre-mortem", "pre-morte")),
+    (
+        "critério de falha (fail-closed)",
+        ("fail-closed", "critério de falha", "criterio de falha"),
+    ),
+    ("raio de impacto (blast radius)", ("raio de impacto", "blast radius")),
+    (
+        "evidência falsificável / teste consumidor",
+        ("evidência falsificável", "evidencia falsificavel", "teste consumidor"),
+    ),
 )
 
 
 def _find_missing_pr_template_decision_checks(content: str) -> list[str]:
-    """Valida a presença da seção de checagem decisória e dos 3 itens de reversibilidade e anti-viés."""
-    if PR_TEMPLATE_DECISION_SECTION not in content:
-        return [f"missing section '{PR_TEMPLATE_DECISION_SECTION}'"]
-    _, after_heading = content.split(PR_TEMPLATE_DECISION_SECTION, 1)
-    next_heading = re.search(r"^##\s+", after_heading, flags=re.MULTILINE)
-    section_body = after_heading[: next_heading.start()] if next_heading else after_heading
-    checkbox_lines = [
-        line.strip() for line in section_body.splitlines() if line.strip().startswith("- [ ]")
-    ]
+    """Valida o bloco decisório canônico delimitado por BEGIN/END, seus 8 elementos e ausência de duplicatas."""
     errors: list[str] = []
-    if len(checkbox_lines) < 3:
+
+    decision_headings = PR_TEMPLATE_DECISION_HEADING_RE.findall(content)
+    if len(decision_headings) > 1:
         errors.append(
-            f"expected at least 3 checklist items ('- [ ]') in '{PR_TEMPLATE_DECISION_SECTION}', found {len(checkbox_lines)}"
+            f"duplicate decision section headings ({len(decision_headings)}): {decision_headings}"
         )
-    for item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS:
-        if not any(item in line for line in checkbox_lines):
-            errors.append(f"missing decision check item '{item}'")
+    if any("Checagem Decisória" in heading for heading in decision_headings):
+        errors.append(
+            "legacy decision heading '## Checagem Decisória' must be replaced by canonical block"
+        )
+
+    start_count = content.count(PR_TEMPLATE_DECISION_BLOCK_START)
+    end_count = content.count(PR_TEMPLATE_DECISION_BLOCK_END)
+    if start_count == 0:
+        errors.append(f"missing marker '{PR_TEMPLATE_DECISION_BLOCK_START}'")
+    elif start_count > 1:
+        errors.append(f"duplicate marker '{PR_TEMPLATE_DECISION_BLOCK_START}' ({start_count})")
+    if end_count == 0:
+        errors.append(f"missing marker '{PR_TEMPLATE_DECISION_BLOCK_END}'")
+    elif end_count > 1:
+        errors.append(f"duplicate marker '{PR_TEMPLATE_DECISION_BLOCK_END}' ({end_count})")
+    if start_count != 1 or end_count != 1:
+        return errors
+
+    start_idx = content.find(PR_TEMPLATE_DECISION_BLOCK_START)
+    end_idx = content.find(PR_TEMPLATE_DECISION_BLOCK_END)
+    if end_idx <= start_idx:
+        errors.append(
+            f"markers out of order ('{PR_TEMPLATE_DECISION_BLOCK_END}' before '{PR_TEMPLATE_DECISION_BLOCK_START}')"
+        )
+        return errors
+
+    block_body = content[start_idx + len(PR_TEMPLATE_DECISION_BLOCK_START) : end_idx].strip()
+    if not block_body:
+        errors.append("empty canonical decision block")
+        return errors
+
+    if PR_TEMPLATE_DECISION_SECTION not in block_body:
+        errors.append(f"missing section '{PR_TEMPLATE_DECISION_SECTION}' inside canonical block")
+
+    checkbox_lines = [
+        line.strip() for line in block_body.splitlines() if line.strip().startswith("- [ ]")
+    ]
+    if not any("2-way" in line for line in checkbox_lines):
+        errors.append("missing '2-way' reversibility checkbox ('- [ ]') in canonical block")
+    if not any("1-way" in line for line in checkbox_lines):
+        errors.append("missing '1-way' reversibility checkbox ('- [ ]') in canonical block")
+
+    normalized_block = block_body.lower()
+    for label, keywords in PR_TEMPLATE_REQUIRED_DECISION_ELEMENTS:
+        if not any(kw in normalized_block for kw in keywords):
+            errors.append(f"missing decision element '{label}'")
     return errors
 
 
 class PrTemplateDecisionChecksTests(unittest.TestCase):
     def test_pr_template_includes_reversibility_and_antibias_checks(self):
-        """Garante que .github/PULL_REQUEST_TEMPLATE.md mantém a seção de reversibilidade e anti-viés (fail-closed)."""
+        """Garante que .github/PULL_REQUEST_TEMPLATE.md mantém o bloco decisório canônico sem duplicatas (fail-closed)."""
         template_path = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
         self.assertTrue(
             template_path.is_file(),
@@ -1299,24 +1472,55 @@ class PrTemplateDecisionChecksTests(unittest.TestCase):
         self.assertEqual(
             _find_missing_pr_template_decision_checks(content),
             [],
-            msg=".github/PULL_REQUEST_TEMPLATE.md deve manter o bloco de reversibilidade e anti-viés",
+            msg=".github/PULL_REQUEST_TEMPLATE.md deve manter o bloco decisório canônico com marcadores BEGIN/END e sem duplicatas",
         )
 
-        # Controle negativo fail-closed: remover a seção ou qualquer item obrigatório deve falhar imediatamente.
-        without_section = content.replace(PR_TEMPLATE_DECISION_SECTION, "## Outra Seção")
-        self.assertTrue(
-            any(
-                PR_TEMPLATE_DECISION_SECTION in err
-                for err in _find_missing_pr_template_decision_checks(without_section)
-            ),
-            msg="remoção da seção de checagem decisória deve falhar fechado",
-        )
-        for required_item in PR_TEMPLATE_REQUIRED_DECISION_ITEMS:
-            mutated = content.replace(required_item, "item-removido")
-            errors = _find_missing_pr_template_decision_checks(mutated)
+        # Controle negativo fail-closed: remover marcadores BEGIN/END ou invertê-los deve falhar imediatamente.
+        for marker in (PR_TEMPLATE_DECISION_BLOCK_START, PR_TEMPLATE_DECISION_BLOCK_END):
+            without_marker = content.replace(marker, "")
+            marker_errors = _find_missing_pr_template_decision_checks(without_marker)
             self.assertTrue(
-                any(required_item in err for err in errors),
-                msg=f"remoção do item '{required_item}' deve falhar fechado, obtido: {errors}",
+                any(marker in err for err in marker_errors),
+                msg=f"remoção do marcador '{marker}' deve falhar fechado, obtido: {marker_errors}",
+            )
+
+        inverted = (
+            content.replace(PR_TEMPLATE_DECISION_BLOCK_START, "__TMP_END__")
+            .replace(PR_TEMPLATE_DECISION_BLOCK_END, PR_TEMPLATE_DECISION_BLOCK_START)
+            .replace("__TMP_END__", PR_TEMPLATE_DECISION_BLOCK_END)
+        )
+        inverted_errors = _find_missing_pr_template_decision_checks(inverted)
+        self.assertTrue(
+            any("markers out of order" in err for err in inverted_errors),
+            msg=f"marcadores invertidos devem falhar fechado, obtido: {inverted_errors}",
+        )
+
+        # Controle negativo fail-closed: cabeçalho decisório duplicado ou seção legada residual deve falhar imediatamente.
+        duplicated = content + f"\n{PR_TEMPLATE_DECISION_SECTION}\n\n- [ ] Duplicado\n"
+        dup_errors = _find_missing_pr_template_decision_checks(duplicated)
+        self.assertTrue(
+            any("duplicate decision section headings" in err for err in dup_errors),
+            msg=f"cabeçalho decisório duplicado deve falhar fechado, obtido: {dup_errors}",
+        )
+
+        with_legacy = (
+            content + "\n## Checagem Decisória (Reversibilidade & Anti-Viés)\n\n- [ ] Legado\n"
+        )
+        legacy_errors = _find_missing_pr_template_decision_checks(with_legacy)
+        self.assertTrue(
+            any("duplicate decision section headings" in err for err in legacy_errors),
+            msg=f"seção decisória legada duplicada deve falhar fechado, obtido: {legacy_errors}",
+        )
+
+        # Controle negativo fail-closed: remover qualquer um dos 8 elementos obrigatórios deve falhar imediatamente.
+        for label, keywords in PR_TEMPLATE_REQUIRED_DECISION_ELEMENTS:
+            mutated = content
+            for kw in keywords:
+                mutated = re.sub(re.escape(kw), "termo-removido", mutated, flags=re.IGNORECASE)
+            elem_errors = _find_missing_pr_template_decision_checks(mutated)
+            self.assertTrue(
+                any(label in err for err in elem_errors),
+                msg=f"remoção do elemento '{label}' deve falhar fechado, obtido: {elem_errors}",
             )
 
 
@@ -1358,6 +1562,12 @@ def test_adr_template_has_epistemic_sections():
     AdrCatalogCheckTests(
         "test_adr_template_has_epistemic_sections"
     ).test_adr_template_has_epistemic_sections()
+
+
+def test_parse_yaml_scalar_rejects_escaped_surrogate():
+    AdrCatalogCheckTests(
+        "test_parse_yaml_scalar_rejects_escaped_surrogate"
+    ).test_parse_yaml_scalar_rejects_escaped_surrogate()
 
 
 def test_fuzz_workspace_member_registered_in_architecture_json():

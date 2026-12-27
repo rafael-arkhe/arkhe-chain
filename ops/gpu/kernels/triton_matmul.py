@@ -33,40 +33,30 @@ except ImportError:  # pragma: no cover - exercitado em ambientes sem torch
     TORCH_AVAILABLE = False
 
 KERNEL_PARITY_SCHEMA = "arkhe-gpu-kernel-parity/v1"
-KERNEL_NAME = "triton_matmul"
-BACKEND = "triton"
-DEFAULT_DTYPE = "float16"
-DEFAULT_ATOL = 1e-2
-DEFAULT_RTOL = 1e-2
-DEFAULT_PARITY_SHAPES: tuple[tuple[int, int, int], ...] = (
-    (64, 64, 64),
-    (128, 256, 128),
-    (137, 211, 97),
-)
 
 AUTOTUNE_CONFIG_SPECS: tuple[dict[str, int], ...] = (
     {
         "BLOCK_SIZE_M": 128,
-        "BLOCK_SIZE_N": 256,
-        "BLOCK_SIZE_K": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 32,
         "GROUP_SIZE_M": 8,
         "num_stages": 3,
         "num_warps": 8,
     },
     {
         "BLOCK_SIZE_M": 64,
-        "BLOCK_SIZE_N": 256,
+        "BLOCK_SIZE_N": 128,
         "BLOCK_SIZE_K": 32,
         "GROUP_SIZE_M": 8,
-        "num_stages": 4,
+        "num_stages": 3,
         "num_warps": 4,
     },
     {
         "BLOCK_SIZE_M": 128,
-        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_N": 64,
         "BLOCK_SIZE_K": 32,
         "GROUP_SIZE_M": 8,
-        "num_stages": 4,
+        "num_stages": 3,
         "num_warps": 4,
     },
     {
@@ -94,9 +84,21 @@ AUTOTUNE_CONFIG_SPECS: tuple[dict[str, int], ...] = (
         "num_warps": 2,
     },
 )
-AUTOTUNE_SEARCH_SPACE = AUTOTUNE_CONFIG_SPECS
+DTYPE_ELEMENT_SIZES: dict[str, int] = {
+    "float16": 2,
+    "bfloat16": 2,
+    "float32": 4,
+}
+MAX_SHARED_MEM_BYTES_FP32 = 99 * 1024
 
-SUPPORTED_DTYPES = ("float16", "bfloat16", "float32")
+
+def estimate_shared_mem_bytes(cfg: dict[str, int], element_size: int = 4) -> int:
+    """Estima o uso de shared memory (bytes) de uma configuracao de autotune."""
+    tile_m = int(cfg["BLOCK_SIZE_M"])
+    tile_n = int(cfg["BLOCK_SIZE_N"])
+    tile_k = int(cfg["BLOCK_SIZE_K"])
+    num_stages = int(cfg["num_stages"])
+    return (tile_m * tile_k + tile_k * tile_n) * int(element_size) * num_stages
 
 
 def get_autotune_config_specs() -> list[dict[str, int]]:
@@ -172,7 +174,7 @@ if TRITON_AVAILABLE:  # pragma: no cover - compilacao JIT requer triton instalad
             b_mask = (k_offs[:, None] < K) & (offs_n[None, :] < N)
             a = tl.load(a_ptrs, mask=a_mask, other=0.0)
             b = tl.load(b_ptrs, mask=b_mask, other=0.0)
-            accumulator = tl.dot(a, b, accumulator)
+            accumulator = tl.dot(a, b, accumulator, input_precision="ieee")
             a_ptrs += BLOCK_SIZE_K * stride_ak
             b_ptrs += BLOCK_SIZE_K * stride_bk
 
@@ -183,8 +185,6 @@ if TRITON_AVAILABLE:  # pragma: no cover - compilacao JIT requer triton instalad
 
 else:
     _matmul_kernel = None
-
-tiled_matmul_triton_kernel = _matmul_kernel
 
 
 def generate_deterministic_tensors(m: int, n: int, k: int, seed: int = 42) -> tuple[Any, Any]:
@@ -318,13 +318,17 @@ def run_triton_parity(
     else:
         tile_m, tile_n, tile_k, num_warps, num_stages = 64, 64, 32, 4, 2
 
-    shared_mem_bytes = (tile_m * tile_k + tile_k * tile_n) * 4 * num_stages
+    elem_size = int(a.element_size())
+    shared_mem_bytes = (tile_m * tile_k + tile_k * tile_n) * elem_size * num_stages
     avg_s = triton_ms * 1e-3
     flops = 2.0 * m * n * k
-    bytes_moved = 4.0 * (m * k + k * n + m * n)
+    bytes_moved = float(elem_size) * (m * k + k * n + m * n)
 
     record: dict[str, Any] = {
         "schema": KERNEL_PARITY_SCHEMA,
+        "authority": False,
+        "capability_demonstrated": False,
+        "agi_established": False,
         "backend": "triton",
         "reference_backend": "torch",
         "M": m,
@@ -362,170 +366,3 @@ def run_triton_parity(
         }
 
     return record
-
-
-def _validate_parity_inputs(
-    shapes: tuple[tuple[int, int, int], ...] | list[tuple[int, int, int]],
-    dtype: str,
-    atol: float,
-    rtol: float,
-) -> list[tuple[int, int, int]]:
-    if dtype not in SUPPORTED_DTYPES:
-        raise ValueError(f"dtype nao suportado: {dtype!r} (permitidos: {SUPPORTED_DTYPES})")
-    if isinstance(atol, bool) or not math.isfinite(atol) or atol < 0.0:
-        raise ValueError(f"atol invalido: {atol!r}")
-    if isinstance(rtol, bool) or not math.isfinite(rtol) or rtol < 0.0:
-        raise ValueError(f"rtol invalido: {rtol!r}")
-    normalized: list[tuple[int, int, int]] = []
-    for shape in shapes:
-        if len(shape) != 3:
-            raise ValueError(f"forma invalida (esperado trio M, N, K): {shape!r}")
-        m_dim, n_dim, k_dim = shape
-        for dim in (m_dim, n_dim, k_dim):
-            if not isinstance(dim, int) or isinstance(dim, bool) or dim <= 0:
-                raise ValueError(f"dimensao deve ser inteiro positivo: {shape!r}")
-        normalized.append((m_dim, n_dim, k_dim))
-    if not normalized:
-        raise ValueError("shapes nao pode ser vazio")
-    return normalized
-
-
-def _skipped_report(
-    *,
-    status: str,
-    reason: str,
-    shapes: list[tuple[int, int, int]],
-    dtype: str,
-    atol: float,
-    rtol: float,
-) -> dict[str, Any]:
-    report: dict[str, Any] = {
-        "schema": KERNEL_PARITY_SCHEMA,
-        "authority": False,
-        "capability_demonstrated": False,
-        "agi_established": False,
-        "kernel_name": KERNEL_NAME,
-        "backend": BACKEND,
-        "status": status,
-        "dtype": dtype,
-        "atol": float(atol),
-        "rtol": float(rtol),
-        "shapes": [
-            {
-                "m": m_dim,
-                "n": n_dim,
-                "k": k_dim,
-                "max_abs_err": None,
-                "max_rel_err": None,
-                "passed": False,
-            }
-            for m_dim, n_dim, k_dim in shapes
-        ],
-        "autotune_configs": get_autotune_config_specs(),
-        "reason": reason,
-    }
-    if TRITON_AVAILABLE and getattr(triton, "__version__", None):
-        report["triton_version"] = str(triton.__version__)
-    if TORCH_AVAILABLE and getattr(torch, "__version__", None):
-        report["torch_version"] = str(torch.__version__)
-    return report
-
-
-def run_parity_check(
-    *,
-    shapes: tuple[tuple[int, int, int], ...] | list[tuple[int, int, int]] = DEFAULT_PARITY_SHAPES,
-    dtype: str = DEFAULT_DTYPE,
-    atol: float = DEFAULT_ATOL,
-    rtol: float = DEFAULT_RTOL,
-    seed: int = 42,
-    require_gpu: bool = False,
-) -> dict[str, Any]:
-    """Executa verificacao de paridade do kernel Triton contra torch.matmul.
-
-    Retorna um relatorio estrito no contrato ``arkhe-gpu-kernel-parity/v1``.
-    Em ambientes sem Triton ou CUDA, falha de forma fechada quando ``require_gpu=True``
-    ou emite relatorio explicito ``SKIPPED_NO_TRITON`` / ``SKIPPED_NO_CUDA`` caso contrario.
-    """
-    normalized_shapes = _validate_parity_inputs(shapes, dtype, atol, rtol)
-
-    if not TRITON_AVAILABLE or not TORCH_AVAILABLE:
-        reason = "triton ou torch nao instalado neste ambiente"
-        if require_gpu:
-            raise RuntimeError(f"FAIL_CLOSED: {reason}")
-        return _skipped_report(
-            status="SKIPPED_NO_TRITON",
-            reason=reason,
-            shapes=normalized_shapes,
-            dtype=dtype,
-            atol=atol,
-            rtol=rtol,
-        )
-
-    if not torch.cuda.is_available():
-        reason = "GPU CUDA indisponivel para execucao do kernel Triton"
-        if require_gpu:
-            raise RuntimeError(f"FAIL_CLOSED: {reason}")
-        return _skipped_report(
-            status="SKIPPED_NO_CUDA",
-            reason=reason,
-            shapes=normalized_shapes,
-            dtype=dtype,
-            atol=atol,
-            rtol=rtol,
-        )
-
-    torch_dtype = getattr(torch, dtype)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-
-    results: list[dict[str, Any]] = []
-    all_passed = True
-    for m_dim, n_dim, k_dim in normalized_shapes:
-        a = torch.randn((m_dim, k_dim), device="cuda", dtype=torch_dtype)
-        b = torch.randn((k_dim, n_dim), device="cuda", dtype=torch_dtype)
-        triton_out = matmul(a, b)
-        ref_out = torch.matmul(a, b)
-        diff = (triton_out - ref_out).abs()
-        max_abs_err = float(diff.max().item())
-        max_rel_err = float((diff / (ref_out.abs() + 1e-8)).max().item())
-        finite = bool(torch.isfinite(triton_out).all().item())
-        passed = bool(finite and torch.allclose(triton_out, ref_out, atol=atol, rtol=rtol))
-        if not passed:
-            all_passed = False
-        results.append(
-            {
-                "m": m_dim,
-                "n": n_dim,
-                "k": k_dim,
-                "max_abs_err": max_abs_err,
-                "max_rel_err": max_rel_err,
-                "passed": passed,
-            }
-        )
-
-    report: dict[str, Any] = {
-        "schema": KERNEL_PARITY_SCHEMA,
-        "authority": False,
-        "capability_demonstrated": False,
-        "agi_established": False,
-        "kernel_name": KERNEL_NAME,
-        "backend": BACKEND,
-        "status": "PARITY_PASSED" if all_passed else "PARITY_FAILED",
-        "dtype": dtype,
-        "atol": float(atol),
-        "rtol": float(rtol),
-        "shapes": results,
-        "autotune_configs": get_autotune_config_specs(),
-        "reason": (
-            "paridade numerica validada contra torch.matmul"
-            if all_passed
-            else "divergencia numerica acima da tolerancia contra torch.matmul"
-        ),
-        "device_name": str(torch.cuda.get_device_name(0)),
-        "triton_version": str(getattr(triton, "__version__", "unknown")),
-        "torch_version": str(getattr(torch, "__version__", "unknown")),
-    }
-    best_cfg = getattr(_matmul_kernel, "best_config", None)
-    if best_cfg is not None:
-        report["selected_config"] = str(best_cfg)
-    return report

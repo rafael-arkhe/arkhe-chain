@@ -245,6 +245,25 @@ CLAUSE_PATTERNS = {
         re.MULTILINE,
     ),
 }
+LEADERSHIP_HEADING = "## Liderança Epistêmica & Post-mortem sem Culpa"
+LEADERSHIP_CLAUSE_PATTERNS = {
+    "fato_vs_hipotese": re.compile(
+        r"^-\s+\*\*Separação fato vs\. hipótese:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "dissenso_produtivo": re.compile(
+        r"^-\s+\*\*Registro de dissenso produtivo e alternativa minoritária:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "dono_mitigacao_risco_residual": re.compile(
+        r"^-\s+\*\*Dono de mitigação e risco residual explícito:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+    "gatilho_escalonamento": re.compile(
+        r"^-\s+\*\*Gatilho de escalonamento:\*\*\s*(.+)$",
+        re.MULTILINE,
+    ),
+}
 
 from specs import SPECS  # noqa: E402
 
@@ -304,6 +323,28 @@ def validate_curriculum_rubric(text: str) -> list[str]:
     return errors
 
 
+def validate_epistemic_leadership_protocol(text: str) -> list[str]:
+    """Valida a seção de Liderança Epistêmica & Post-mortem sem Culpa e suas 4 cláusulas."""
+    errors: list[str] = []
+    heading_match = re.search(
+        rf"^{re.escape(LEADERSHIP_HEADING)}\s*$",
+        text,
+        flags=re.MULTILINE,
+    )
+    if heading_match is None:
+        return [f"seção '{LEADERSHIP_HEADING}' ausente em AI-CURRICULUM-SDE.md"]
+
+    after = text[heading_match.end() :]
+    next_heading = re.search(r"^##\s+", after, flags=re.MULTILINE)
+    section_body = after[: next_heading.start()] if next_heading else after
+
+    for clause_name, pattern in LEADERSHIP_CLAUSE_PATTERNS.items():
+        clause_match = pattern.search(section_body)
+        if not clause_match or len(clause_match.group(1).strip()) < 20:
+            errors.append(f"Liderança Epistêmica: cláusula '{clause_name}' ausente ou insuficiente")
+    return errors
+
+
 def test_curriculum_rubric(curriculum_path: Path = CURRICULUM_PATH) -> None:
     """Teste consumidor fail-closed para as 4 cláusulas dos 13 módulos do currículo."""
     text = curriculum_path.read_text(encoding="utf-8")
@@ -359,6 +400,7 @@ def build():
     ovb = {
         "bundle_version": A.BUNDLE_VERSION,
         "subject": "aluno:simulado:seed99",
+        "policy": "spaced",
         "exercise_bank_fingerprint": fp,
         "bank_items": len(bank),
         "mmr_root": root,
@@ -367,6 +409,7 @@ def build():
         "signatures": [signed_att.signature.hex()],
         "signed_attestation": signed_att.to_dict(),
         "calibration_summary": A.calibration(attempts),
+        "retention_methods": A.build_retention_summary(bank, attempts, policy="spaced"),
         "wormgraph_nodes": nodes,
         "attempts": attempts,
     }
@@ -563,6 +606,8 @@ def main():
     check("calibracao recomputada confere", r["calibration_ok"])
     check("calibration_summary recomputado confere", r["calibration_recomputed_ok"])
     check("bijecao attempts <-> wormgraph_nodes confere", r["attempts_bijection_ok"])
+    check("bijecao Feynman + card_state confere", r["feynman_bijection_ok"])
+    check("retention_methods recomputado confere", r["retention_recomputed_ok"])
     check("assinatura confiavel vinculada confere", r["signature_ok"])
     check(
         "calibracao foi medida, nao zerada",
@@ -795,6 +840,8 @@ class TestAttestProgress(unittest.TestCase):
         self.assertTrue(report["calibration_recomputed_ok"])
         self.assertTrue(report["attempts_bijection_ok"])
         self.assertTrue(report["attempts_match_nodes"])
+        self.assertTrue(report["feynman_bijection_ok"])
+        self.assertTrue(report["retention_recomputed_ok"])
         self.assertTrue(report["signature_ok"])
 
     def test_verify_rejects_forged_calibration_summary(self):
@@ -941,6 +988,8 @@ class TestAttestProgress(unittest.TestCase):
                 self.assertTrue(report_signed["calibration_ok"])
                 self.assertTrue(report_signed["calibration_recomputed_ok"])
                 self.assertTrue(report_signed["attempts_bijection_ok"])
+                self.assertTrue(report_signed["feynman_bijection_ok"])
+                self.assertTrue(report_signed["retention_recomputed_ok"])
         unsigned = copy.deepcopy(ovb)
         unsigned["signed_attestation"] = None
         # Modo padrao (fail-closed) rejeita bundle sem signed_attestation.
@@ -954,9 +1003,248 @@ class TestAttestProgress(unittest.TestCase):
             self.assertTrue(report_offline["calibration_ok"])
             self.assertTrue(report_offline["calibration_recomputed_ok"])
             self.assertTrue(report_offline["attempts_bijection_ok"])
+            self.assertTrue(report_offline["feynman_bijection_ok"])
+            self.assertTrue(report_offline["retention_recomputed_ok"])
+
+    def test_verify_rejects_forged_retention_and_feynman_fields(self):
+        ovb, trusted_pub = self._build_signed_ovb()
+        baseline = A.verify(ovb, trusted_keys=[trusted_pub])
+        self.assertTrue(baseline["ok"], f"baseline deveria verificar: {baseline}")
+        self.assertTrue(baseline["retention_recomputed_ok"])
+        self.assertTrue(baseline["feynman_bijection_ok"])
+
+        # 1. Forjar retention_methods.feynman_passed
+        forged_feynman_count = copy.deepcopy(ovb)
+        forged_feynman_count["retention_methods"]["feynman_passed"] = 999
+        r1 = A.verify(forged_feynman_count, trusted_keys=[trusted_pub])
+        self.assertFalse(r1["ok"])
+        self.assertFalse(r1["retention_recomputed_ok"])
+
+        # 2. Forjar retention_methods.consolidated_items
+        forged_consolidated_count = copy.deepcopy(ovb)
+        forged_consolidated_count["retention_methods"]["consolidated_items"] = 999
+        r2 = A.verify(forged_consolidated_count, trusted_keys=[trusted_pub])
+        self.assertFalse(r2["ok"])
+        self.assertFalse(r2["retention_recomputed_ok"])
+
+        # 3. Forjar retention_methods.percent ou remover retention_methods
+        forged_percent = copy.deepcopy(ovb)
+        forged_percent["retention_methods"]["percent"] = 0.0
+        r3a = A.verify(forged_percent, trusted_keys=[trusted_pub])
+        self.assertFalse(r3a["ok"])
+        self.assertFalse(r3a["retention_recomputed_ok"])
+
+        missing_rm = copy.deepcopy(ovb)
+        del missing_rm["retention_methods"]
+        r3b = A.verify(missing_rm, trusted_keys=[trusted_pub])
+        self.assertFalse(r3b["ok"])
+        self.assertFalse(r3b["retention_recomputed_ok"])
+
+        # 4. Mutar attempts[0].feynman_gate_passed em divergencia com node.content
+        forged_attempt_feynman = copy.deepcopy(ovb)
+        forged_attempt_feynman["attempts"][0]["feynman_gate_passed"] = not forged_attempt_feynman[
+            "attempts"
+        ][0]["feynman_gate_passed"]
+        r4 = A.verify(forged_attempt_feynman, trusted_keys=[trusted_pub])
+        self.assertFalse(r4["ok"])
+        self.assertFalse(r4["feynman_bijection_ok"])
+
+        # 5. Forjar card_state.consolidated=True sem feynman_gate_passed=True
+        forged_consolidated_no_gate = copy.deepcopy(ovb)
+        idx_no_gate = next(
+            i
+            for i, a in enumerate(forged_consolidated_no_gate["attempts"])
+            if not a["feynman_gate_passed"]
+        )
+        forged_consolidated_no_gate["attempts"][idx_no_gate]["card_state"]["consolidated"] = True
+        forged_consolidated_no_gate["attempts"][idx_no_gate]["card_state"]["stability"] = (
+            S.CONSOLIDATION_STABILITY_THRESHOLD + 1.0
+        )
+        r5 = A.verify(forged_consolidated_no_gate, trusted_keys=[trusted_pub])
+        self.assertFalse(r5["ok"])
+        self.assertFalse(r5["feynman_bijection_ok"])
+
+        # 6. Forjar card_state.consolidated=True com stability abaixo do limiar
+        forged_consolidated_low_stab = copy.deepcopy(ovb)
+        idx_with_gate = next(
+            i
+            for i, a in enumerate(forged_consolidated_low_stab["attempts"])
+            if a["feynman_gate_passed"]
+        )
+        forged_consolidated_low_stab["attempts"][idx_with_gate]["card_state"]["stability"] = (
+            S.CONSOLIDATION_STABILITY_THRESHOLD - 0.5
+        )
+        forged_consolidated_low_stab["attempts"][idx_with_gate]["card_state"]["consolidated"] = True
+        r6 = A.verify(forged_consolidated_low_stab, trusted_keys=[trusted_pub])
+        self.assertFalse(r6["ok"])
+        self.assertFalse(r6["feynman_bijection_ok"])
+
+    def test_curriculum_doc_reflects_spaced_scheduler(self):
+        text = CURRICULUM_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("rng.choice(pool)", text)
+        self.assertNotIn("sem escalonador FSRS/SM-2", text)
+        self.assertIn("SpacedRepetitionScheduler", text)
 
     def test_curriculum_rubric_passes(self):
         test_curriculum_rubric()
+
+
+class TestDomainCoverage(unittest.TestCase):
+    """Testes consumidores para cobertura 100% dos 3 tópicos restantes do domínio."""
+
+    def test_memorization_cues_cover_all_named_errors(self):
+        exercises_path = os.path.join(HERE, "exercises", "exercises.json")
+        bank, _ = A.build_bank(exercises_path)
+        errors = S.validate_bank_memorization_cues(bank)
+        self.assertEqual(errors, [], f"erros de cobertura de MemorizationCue no banco: {errors}")
+
+        with open(exercises_path, encoding="utf-8") as fh:
+            raw_items = json.load(fh)["exercicios"]
+        raw_errors = S.validate_bank_memorization_cues(raw_items)
+        self.assertEqual(
+            raw_errors, [], f"erros de cobertura de MemorizationCue no exercises.json: {raw_errors}"
+        )
+
+        sched = S.SpacedRepetitionScheduler(bank)
+        named_items = [item for item in bank if item.get("erro_nomeado")]
+        self.assertGreater(len(named_items), 0)
+        for item in named_items:
+            cue = sched.get_cue_for_item(item["item_id"])
+            self.assertIsInstance(cue, S.MemorizationCue)
+            self.assertGreaterEqual(len(cue.chunk_cue.strip()), 8)
+            self.assertGreaterEqual(len(cue.invariant.strip()), 8)
+            self.assertGreaterEqual(len(cue.minimal_counterexample.strip()), 8)
+
+        # Caso negativo (fail-closed): erro_nomeado sem cue deve falhar a validação.
+        unmapped = [{"item_id": "item-unmapped", "erro_nomeado": "classe_inedita_sem_cue: exemplo"}]
+        self.assertTrue(
+            S.validate_bank_memorization_cues(unmapped),
+            "validador deve falhar quando erro_nomeado não possui MemorizationCue",
+        )
+
+    def test_curiosity_anomaly_hook_triggers_on_paradox_false_approval(self):
+        bank = [
+            {
+                "item_id": "item-paradox",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n < lo:\n"
+                    "        return 0\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "paradoxo_tensao",
+                "erro_nomeado": (
+                    "paradoxo de atalho: piso fixo 0 passa na spec com lo=0 mas viola lo deslocado"
+                ),
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-spec-fraca",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n < lo:\n"
+                    "        return 0\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "spec_fraca",
+                "erro_nomeado": "retorno fixo: devolve sempre 0",
+                "budget": 2000,
+            },
+            {
+                "item_id": "item-bug-comum",
+                "spec": "clamp",
+                "source": (
+                    "def clamp(n, lo, hi):\n"
+                    "    if n > lo:\n"
+                    "        return lo\n"
+                    "    if n > hi:\n"
+                    "        return hi\n"
+                    "    return n"
+                ),
+                "correto": False,
+                "tipo": "ache_o_bug",
+                "erro_nomeado": "comparacao invertida: < virou >",
+                "budget": 2000,
+            },
+        ]
+        sched = S.SpacedRepetitionScheduler(bank)
+        self.assertTrue(sched.can_close_review())
+
+        # falso_aprovado em ache_o_bug não abre hipótese de anomalia.
+        sched.record_outcome(
+            "item-bug-comum", step=0, acertou=False, reject_reason="falso_aprovado"
+        )
+        self.assertNotIn("item-bug-comum", sched.open_hypotheses)
+        self.assertTrue(sched.can_close_review())
+
+        # falso_aprovado em paradoxo_tensao abre hipótese e bloqueia encerramento da revisão.
+        sched.record_outcome("item-paradox", step=1, acertou=False, reject_reason="falso_aprovado")
+        self.assertIn("item-paradox", sched.open_hypotheses)
+        prompt = sched.open_hypotheses["item-paradox"]
+        self.assertIsInstance(prompt, S.CuriosityAnomalyPrompt)
+        self.assertFalse(prompt.resolved)
+        self.assertFalse(sched.can_close_review("item-paradox"))
+        self.assertFalse(sched.can_close_review())
+
+        # falso_aprovado em spec_fraca também abre hipótese.
+        sched.record_outcome(
+            "item-spec-fraca", step=2, acertou=False, reject_reason="falso_aprovado"
+        )
+        self.assertIn("item-spec-fraca", sched.open_hypotheses)
+        self.assertEqual(len(sched.pending_hypotheses()), 2)
+
+        # Fail-closed: tentar encerrar sem pergunta falsificável ou sem experimento mínimo falha.
+        with self.assertRaises(ValueError):
+            sched.resolve_hypothesis("item-paradox", "sem interrogacao", "testar clamp(1, 2, 5)")
+        with self.assertRaises(ValueError):
+            sched.resolve_hypothesis("item-paradox", "Por que lo != 0 quebra return 0?", "curto")
+        self.assertFalse(sched.can_close_review("item-paradox"))
+
+        # Resolução válida desbloqueia cada hipótese e permite encerrar a revisão.
+        resolved_p = sched.resolve_hypothesis(
+            "item-paradox",
+            "Se lo > 0 e n < lo, retornar 0 viola n in [lo, hi]?",
+            "Executar clamp(1, 2, 5) e comparar saída observada (0) com esperada (2).",
+        )
+        self.assertTrue(resolved_p.resolved)
+        self.assertTrue(resolved_p.is_complete())
+        self.assertTrue(sched.can_close_review("item-paradox"))
+        self.assertFalse(sched.can_close_review())
+
+        sched.resolve_hypothesis(
+            "item-spec-fraca",
+            "Qual caso ausente na spec permite sobreviver return 0?",
+            "Adicionar caso clamp(-1, 4, 4) -> 4 e verificar refutação imediata.",
+        )
+        self.assertTrue(sched.can_close_review())
+        self.assertEqual(sched.pending_hypotheses(), [])
+
+    def test_curriculum_includes_epistemic_leadership_protocol(self):
+        text = CURRICULUM_PATH.read_text(encoding="utf-8")
+        errors = validate_epistemic_leadership_protocol(text)
+        self.assertEqual(errors, [], f"protocolo de Liderança Epistêmica inválido: {errors}")
+
+        # Casos negativos (fail-closed): remover a seção ou qualquer uma das 4 cláusulas deve falhar.
+        without_section = text.replace(LEADERSHIP_HEADING, "## Seção Removida")
+        self.assertTrue(
+            validate_epistemic_leadership_protocol(without_section),
+            "validador deve falhar ao remover a seção de Liderança Epistêmica",
+        )
+
+        for clause_name, pattern in LEADERSHIP_CLAUSE_PATTERNS.items():
+            mutated = pattern.sub("", text, count=1)
+            self.assertTrue(
+                validate_epistemic_leadership_protocol(mutated),
+                f"validador deve falhar ao remover a cláusula '{clause_name}'",
+            )
 
 
 if __name__ == "__main__":

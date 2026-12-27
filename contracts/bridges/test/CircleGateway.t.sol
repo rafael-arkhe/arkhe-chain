@@ -137,7 +137,9 @@ contract CircleGatewayTest is Test {
             MINT_RECIPIENT,
             DEST_CALLER,
             clientNonce,
-            expectedSplitsHash
+            expectedSplitsHash,
+            0,
+            2000
         );
 
         vm.prank(licensee);
@@ -752,7 +754,7 @@ contract CircleGatewayTest is Test {
         gateway.settleRoyaltyViaCCTP(
             WORK_ID,
             PROVENANCE_HASH,
-            1_000_000,
+            5_000_000,
             SOLANA_DOMAIN,
             MINT_RECIPIENT,
             DEST_CALLER,
@@ -794,7 +796,7 @@ contract CircleGatewayTest is Test {
             bytes32 outboundWorkId,
             bytes32 outboundProvenanceHash,,
             uint256 outboundAmount,,,,,
-            bytes32 outboundSplitsHash,
+            bytes32 outboundSplitsHash,,,
         ) = gateway.settlements(settlementId);
 
         assertEq(outboundAmount, settledAmount);
@@ -847,5 +849,123 @@ contract CircleGatewayTest is Test {
         assertEq(storedSourceNonce, inboundNonce);
         assertEq(storedRelayer, relayer);
         assertGt(settledAt, 0);
+    }
+
+    function testCctpCapsEffectiveMaxFeeByBpsAndPersistsFeeSnapshot() public {
+        address treasury = makeAddr("treasury");
+        bytes32 treasuryRole = gateway.TREASURY_ROLE();
+        uint16 bpsCap = gateway.MAX_FEE_BPS_CAP();
+
+        vm.prank(admin);
+        gateway.grantRole(treasuryRole, treasury);
+
+        // Unauthorized caller cannot update defaultMaxFeeBps.
+        vm.prank(unauthorized);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, unauthorized, treasuryRole)
+        );
+        gateway.setDefaultMaxFeeBps(100);
+
+        // Updating defaultMaxFeeBps above immutable cap (500 bps = 5%) must revert.
+        vm.prank(treasury);
+        vm.expectRevert(
+            abi.encodeWithSelector(CircleArkheRoyaltyGateway.MaxFeeBpsExceedsCap.selector, bpsCap + 1, bpsCap)
+        );
+        gateway.setDefaultMaxFeeBps(bpsCap + 1);
+
+        // Configure defaultMaxFee = 10 USDC (exceeds the 5 USDC principal) and fast finality (1000).
+        uint256 configuredMaxFee = 10_000_000;
+        uint32 initialFinalityThreshold = 1000;
+        vm.prank(treasury);
+        gateway.setDefaultFeePolicy(configuredMaxFee, initialFinalityThreshold);
+
+        CircleArkheRoyaltyGateway.RoyaltySplit[] memory splits = new CircleArkheRoyaltyGateway.RoyaltySplit[](1);
+        splits[0] = CircleArkheRoyaltyGateway.RoyaltySplit({recipient: MINT_RECIPIENT, bps: 10_000});
+        bytes32 expectedSplitsHash = keccak256(abi.encode(splits));
+        bytes memory expectedHookData = gateway.encodeHookData(WORK_ID, PROVENANCE_HASH, expectedSplitsHash);
+
+        uint256 amount = 5_000_000; // 5 USDC
+        uint256 expectedEffectiveMaxFee = (amount * bpsCap) / gateway.TOTAL_BPS(); // 250_000 (5% of 5 USDC)
+        assertLt(expectedEffectiveMaxFee, amount);
+
+        bytes32 firstNonce = keccak256("fee-cap-snapshot-nonce-1");
+        bytes32 expectedSettlementId = gateway.computeSettlementId(
+            block.chainid, licensee, WORK_ID, PROVENANCE_HASH, amount, SOLANA_DOMAIN, MINT_RECIPIENT, firstNonce
+        );
+
+        vm.expectEmit(false, false, false, true, address(tokenMessenger));
+        emit MockTokenMessenger.BurnDepositedWithHook(
+            amount,
+            SOLANA_DOMAIN,
+            MINT_RECIPIENT,
+            DEST_CALLER,
+            expectedEffectiveMaxFee,
+            initialFinalityThreshold,
+            expectedHookData
+        );
+
+        vm.expectEmit(true, true, true, true, address(gateway));
+        emit CircleArkheRoyaltyGateway.RoyaltySettledViaCCTP(
+            expectedSettlementId,
+            WORK_ID,
+            PROVENANCE_HASH,
+            licensee,
+            amount,
+            SOLANA_DOMAIN,
+            MINT_RECIPIENT,
+            DEST_CALLER,
+            firstNonce,
+            expectedSplitsHash,
+            expectedEffectiveMaxFee,
+            initialFinalityThreshold
+        );
+
+        vm.prank(licensee);
+        bytes32 settlementId = gateway.settleRoyaltyViaCCTP(
+            WORK_ID, PROVENANCE_HASH, amount, SOLANA_DOMAIN, MINT_RECIPIENT, DEST_CALLER, splits, firstNonce
+        );
+
+        assertEq(settlementId, expectedSettlementId);
+        assertEq(tokenMessenger.lastMaxFee(), expectedEffectiveMaxFee);
+        assertLt(tokenMessenger.lastMaxFee(), amount);
+        assertEq(tokenMessenger.lastMinFinalityThreshold(), initialFinalityThreshold);
+
+        // Mutate treasury fee policy and bps cap after settlement.
+        vm.startPrank(treasury);
+        gateway.setDefaultFeePolicy(1_000_000, 2000);
+        vm.expectEmit(false, false, false, true, address(gateway));
+        emit CircleArkheRoyaltyGateway.DefaultMaxFeeBpsUpdated(bpsCap, 100);
+        gateway.setDefaultMaxFeeBps(100);
+        vm.stopPrank();
+
+        assertEq(gateway.defaultMaxFeeBps(), 100);
+
+        // Historical settlement record MUST preserve the original effectiveMaxFee and minFinalityThreshold snapshot.
+        (,,,,,,,,,, uint256 recordedMaxFee, uint32 recordedMinFinalityThreshold, uint64 recordedTimestamp) =
+            gateway.settlements(settlementId);
+        assertEq(recordedMaxFee, expectedEffectiveMaxFee);
+        assertEq(recordedMinFinalityThreshold, initialFinalityThreshold);
+        assertGt(recordedTimestamp, 0);
+
+        // Subsequent settlement reflects the tighter 100 bps (1%) cap and updated finality threshold (2000).
+        uint256 secondExpectedMaxFee = (amount * 100) / gateway.TOTAL_BPS(); // 50_000 (1% of 5 USDC)
+        vm.prank(licensee);
+        bytes32 secondSettlementId = gateway.settleRoyaltyViaCCTP(
+            WORK_ID,
+            PROVENANCE_HASH,
+            amount,
+            SOLANA_DOMAIN,
+            MINT_RECIPIENT,
+            DEST_CALLER,
+            splits,
+            keccak256("fee-cap-snapshot-nonce-2")
+        );
+
+        assertEq(tokenMessenger.lastMaxFee(), secondExpectedMaxFee);
+        assertEq(tokenMessenger.lastMinFinalityThreshold(), 2000);
+        (,,,,,,,,,, uint256 secondRecordedMaxFee, uint32 secondRecordedMinFinality,) =
+            gateway.settlements(secondSettlementId);
+        assertEq(secondRecordedMaxFee, secondExpectedMaxFee);
+        assertEq(secondRecordedMinFinality, 2000);
     }
 }

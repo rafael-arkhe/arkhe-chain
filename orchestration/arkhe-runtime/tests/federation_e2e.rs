@@ -255,6 +255,7 @@ fn test_gate() -> ContainmentGate<AllowAllPolicy> {
         }],
     };
     ContainmentGate::with_capability_gate(AllowAllPolicy, cap_gate, EStopState::Nominal)
+        .with_constitutional_enforcer(arkhe_kernel::strict_constitutional_enforcer())
         .with_safety_plane_client(plane.clone())
         .with_capability_checker(plane)
 }
@@ -606,6 +607,8 @@ fn signed_intent(gateway_key: &SigningKey, version: &str) -> WorkIntent {
                 counter: 1,
             }],
         }),
+        phi_c: Some(0.85),
+        declared_effect: Some("prepare_release".into()),
     };
     sign_work_intent(&mut intent, gateway_key);
     intent
@@ -623,19 +626,42 @@ fn core_intent_digest(intent: &WorkIntent) -> Digest32 {
     let intent_type = match intent.intent_type.as_str() {
         "Publish" => WorkIntentType::Publish,
         "Simulate" => WorkIntentType::Simulate,
+        "ReleaseSoftware" => WorkIntentType::ReleaseSoftware,
         other => panic!("unsupported test intent_type: {other}"),
     };
-    CoreWorkIntent {
+    let declared_effect = intent
+        .declared_effect
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let context_cap = usize::from(intent.phi_c.is_some()) + usize::from(declared_effect.is_some());
+    let mut core_intent = CoreWorkIntent {
         requested_by: intent.requested_by.clone(),
         intent_type,
         target: Digest32(target),
         parameters_digest: Digest32(parameters_digest),
-        context: vec![],
+        context: Vec::with_capacity(context_cap),
         context_refs,
         request_identity: RequestIdentity(Digest32(request_identity)),
         claimed_created_at: intent.claimed_created_at,
+    };
+    match (intent.phi_c, declared_effect) {
+        (Some(phi_c), Some(effect)) => {
+            arkhe_kernel::attach_constitutional_signals(&mut core_intent, phi_c, effect);
+        }
+        (Some(phi_c), None) => {
+            core_intent
+                .context
+                .push(arkhe_kernel::phi_c_signal_entry(phi_c));
+        }
+        (None, Some(effect)) => {
+            core_intent
+                .context
+                .push(arkhe_kernel::constitution_effect_signal_entry(effect));
+        }
+        (None, None) => {}
     }
-    .digest()
+    core_intent.digest()
 }
 
 fn test_telemetry_signing_key() -> SigningKey {
@@ -6884,6 +6910,7 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
             signature_hex: "cc".repeat(64),
             ood_hold_state: 0,
         },
+        target_instance_id: None,
         receipt_digest: None,
         reason: None,
         updated_at_unix: 1_700_000_000,
@@ -7313,4 +7340,148 @@ async fn report_fleet_ood_shift_fails_closed_locally_when_policy_id_missing_or_z
     let _ = std::fs::remove_file(arkhe_runtime::federation::derive_quarantine_ledger_path(
         &audit_path,
     ));
+}
+
+#[tokio::test]
+async fn federation_release_software_enforces_strict_inv_arkhe_17_across_proto_boundary() {
+    let (cfg, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
+
+    let plane = Arc::new(NominalSafetyPlane::new());
+    let cap_gate = arkhe_kernel::CapabilityGate {
+        capabilities: vec![arkhe_kernel::Capability {
+            principal: "operator@arkhe".into(),
+            action: "ReleaseSoftware".into(),
+            scope: "fed-policy-v1".into(),
+            expires_at: u64::MAX,
+        }],
+    };
+    let gate = ContainmentGate::with_capability_gate(AllowAllPolicy, cap_gate, EStopState::Nominal)
+        .with_constitutional_enforcer(arkhe_kernel::strict_constitutional_enforcer())
+        .with_safety_plane_client(plane.clone())
+        .with_capability_checker(plane);
+
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // 1. Intenção federada `ReleaseSoftware` SEM `phi_c`/`declared_effect` deve falhar fechado
+    //    em `INV-ARKHE-17: Inconclusive` sem despachar execução.
+    let mut missing_intent = WorkIntent {
+        protocol_version: PROTOCOL_VERSION.into(),
+        requested_by: "operator@arkhe".into(),
+        intent_type: "ReleaseSoftware".into(),
+        target_digest: vec![0x41; 32],
+        parameters_digest: vec![0x42; 32],
+        context_refs: vec![],
+        request_identity: vec![0x43; 32],
+        claimed_created_at: 1_735_000_100,
+        prompt: "Release software sem sinais constitucionais.".into(),
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+        logical_clock: Some(LogicalClock {
+            lamport: 1,
+            vector: vec![VectorClockEntry {
+                node_id: "gateway".into(),
+                counter: 1,
+            }],
+        }),
+        phi_c: None,
+        declared_effect: None,
+    };
+    sign_work_intent(&mut missing_intent, &gateway_key);
+    let missing_telemetry = signed_host_telemetry(&missing_intent, &telemetry_sk);
+    let missing_err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            missing_intent,
+            &missing_telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("ReleaseSoftware sem sinais constitucionais deve falhar fechado");
+    match &missing_err {
+        FederationError::ContainmentRejected(reason) => {
+            assert!(
+                reason.contains("INV-ARKHE-17") && reason.contains("Inconclusive"),
+                "esperada rejeição INV-ARKHE-17: Inconclusive, obtido: {reason}"
+            );
+        }
+        other => panic!("esperado FederationError::ContainmentRejected, obtido: {other:?}"),
+    }
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Intenção federada `ReleaseSoftware` COM `phi_c=0.85` e `declared_effect="prepare_release"`
+    //    deve propagar os sinais pela fronteira protobuf e passar no gate constitucional estrito
+    //    (jamais rejeitado por `INV-ARKHE-17`; alcança a barreira ortogonal de evidência admitida
+    //    exigida pelo kernel para intenções protegidas).
+    let mut valid_intent = WorkIntent {
+        protocol_version: PROTOCOL_VERSION.into(),
+        requested_by: "operator@arkhe".into(),
+        intent_type: "ReleaseSoftware".into(),
+        target_digest: vec![0x41; 32],
+        parameters_digest: vec![0x42; 32],
+        context_refs: vec![],
+        request_identity: vec![0x44; 32],
+        claimed_created_at: 1_735_000_101,
+        prompt: "Release software com sinais constitucionais válidos.".into(),
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+        logical_clock: Some(LogicalClock {
+            lamport: 2,
+            vector: vec![VectorClockEntry {
+                node_id: "gateway".into(),
+                counter: 2,
+            }],
+        }),
+        phi_c: Some(0.85),
+        declared_effect: Some("prepare_release".into()),
+    };
+    sign_work_intent(&mut valid_intent, &gateway_key);
+    let valid_telemetry = signed_host_telemetry(&valid_intent, &telemetry_sk);
+    let valid_res = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            valid_intent,
+            &valid_telemetry,
+            &telemetry_vk,
+        )
+        .await;
+    match valid_res {
+        Ok(outcome) => {
+            assert_eq!(outcome.bundle.receipt.status, "EXECUTED");
+            assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+        }
+        Err(FederationError::ContainmentRejected(reason)) => {
+            assert!(
+                !reason.contains("INV-ARKHE-17"),
+                "ReleaseSoftware com phi_c=0.85 e declared_effect=prepare_release não pode falhar em INV-ARKHE-17: {reason}"
+            );
+            assert!(
+                reason.contains("integration requires admitted evidence lookup"),
+                "após passar em INV-ARKHE-17, única rejeição esperada para intenção protegida é admitted evidence lookup, obtido: {reason}"
+            );
+        }
+        Err(other) => {
+            panic!("erro inesperado após aprovação constitucional em INV-ARKHE-17: {other:?}")
+        }
+    }
 }

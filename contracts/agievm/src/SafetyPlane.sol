@@ -171,6 +171,8 @@ contract SafetyPlane is ISafetyPlaneV3 {
     mapping(bytes32 => bool) public allowedModels;
 
     uint256 public constant INITIAL_DEFAULT_MAX_GAS = 500_000;
+    uint64 public constant INITIAL_WINDOW_DURATION = 1 hours;
+    uint256 public constant INITIAL_DEFAULT_WINDOW_GAS_BUDGET = 25_000_000;
 
     uint64 public windowDuration;
     uint256 public defaultWindowBudget;
@@ -202,8 +204,12 @@ contract SafetyPlane is ISafetyPlaneV3 {
         admin = msg.sender;
         policyRegistry = policyRegistry_;
         guardianAlpha = msg.sender;
+        windowDuration = INITIAL_WINDOW_DURATION;
+        defaultWindowGasBudget = INITIAL_DEFAULT_WINDOW_GAS_BUDGET;
         defaultMaxGas = INITIAL_DEFAULT_MAX_GAS;
         emit GuardianAiUpdated(GuardianRole.ALPHA, address(0), msg.sender);
+        emit WindowConfigUpdated(INITIAL_WINDOW_DURATION, 0);
+        emit DefaultWindowGasBudgetUpdated(INITIAL_DEFAULT_WINDOW_GAS_BUDGET);
         emit DefaultMaxGasUpdated(INITIAL_DEFAULT_MAX_GAS);
     }
 

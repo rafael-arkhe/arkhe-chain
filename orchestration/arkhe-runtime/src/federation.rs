@@ -256,6 +256,7 @@ pub struct FederationCoordinator {
     max_cross_instance_calibration_divergence_e6: u64,
     effect_profile: EffectProfile,
     quarantine_ledger: Arc<dyn QuarantineLedgerStore>,
+    quarantine_controller: Arc<crate::fleet_quarantine::QuarantineController>,
     logical_clock: AtomicU64,
     last_audit_hash: Mutex<[u8; 32]>,
     client_registry: Arc<dyn HubClientRegistry>,
@@ -391,6 +392,13 @@ impl FederationCoordinator {
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_COGNITION_HEDGE_DELAY);
 
+        let quarantine_controller = Arc::new(crate::fleet_quarantine::QuarantineController::new(
+            Arc::clone(&quarantine_ledger),
+            config.runtime_signing_key.clone(),
+            config.instance_id.clone(),
+            config.region_id.clone(),
+        ));
+
         Ok(Self {
             config,
             round_counter: AtomicU64::new(1),
@@ -405,6 +413,7 @@ impl FederationCoordinator {
                 DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
             effect_profile: EffectProfile::default(),
             quarantine_ledger,
+            quarantine_controller,
             logical_clock: AtomicU64::new(0),
             last_audit_hash: Mutex::new([0u8; 32]),
             client_registry,
@@ -1007,6 +1016,12 @@ impl FederationCoordinator {
     /// Injeta um [`QuarantineLedgerStore`] durável explícito para o ciclo de vida da quarentena L10.
     #[must_use]
     pub fn with_quarantine_ledger(mut self, ledger: Arc<dyn QuarantineLedgerStore>) -> Self {
+        self.quarantine_controller = Arc::new(crate::fleet_quarantine::QuarantineController::new(
+            Arc::clone(&ledger),
+            self.config.runtime_signing_key.clone(),
+            self.config.instance_id.clone(),
+            self.config.region_id.clone(),
+        ));
         self.quarantine_ledger = ledger;
         self
     }
@@ -1237,16 +1252,12 @@ impl FederationCoordinator {
         quarantine_order_from_snapshot(&entry.order).ok()
     }
 
-    /// Constrói um [`crate::fleet_quarantine::QuarantineController`] acoplado ao
-    /// [`QuarantineLedgerStore`] durável (`EffectLedgerState`) deste coordenador L10.
+    /// Retorna o [`crate::fleet_quarantine::QuarantineController`] compartilhado acoplado ao
+    /// [`QuarantineLedgerStore`] durável (`EffectLedgerState`) deste coordenador L10,
+    /// preservando isolamento de credenciais e snapshots forenses L3 entre chamadas.
     #[must_use]
-    pub fn quarantine_controller(&self) -> crate::fleet_quarantine::QuarantineController {
-        crate::fleet_quarantine::QuarantineController::new(
-            Arc::clone(&self.quarantine_ledger),
-            self.config.runtime_signing_key.clone(),
-            self.config.instance_id.clone(),
-            self.config.region_id.clone(),
-        )
+    pub fn quarantine_controller(&self) -> Arc<crate::fleet_quarantine::QuarantineController> {
+        Arc::clone(&self.quarantine_controller)
     }
 
     /// Gancho consumidor de revogação proveniente do Seam S7 (`authorityRevoked` /
@@ -1262,8 +1273,11 @@ impl FederationCoordinator {
         crate::fleet_quarantine::FleetQuarantineError,
     > {
         use crate::fleet_quarantine::IFleetQuarantine;
-        let controller = self.quarantine_controller();
-        controller.consume_seam_s7_revocation(signal, credentials, forensic_state_digest_hex)
+        self.quarantine_controller.consume_seam_s7_revocation(
+            signal,
+            credentials,
+            forensic_state_digest_hex,
+        )
     }
 
     /// Propaga uma [`NetworkQuarantineOrder`] assinada para um hub par reutilizando o pool mTLS
@@ -1563,6 +1577,7 @@ impl FederationCoordinator {
                         QuarantineLedgerOp::Prepare {
                             order: snapshot,
                             required_peer_hub_ids: Vec::new(),
+                            target_instance_id: None,
                             now_unix,
                         },
                         QuarantineLedgerOp::Transition {
@@ -2579,6 +2594,7 @@ impl FederationCoordinator {
                     QuarantineLedgerOp::Prepare {
                         order: snapshot,
                         required_peer_hub_ids: Vec::new(),
+                        target_instance_id: None,
                         now_unix,
                     },
                     QuarantineLedgerOp::Transition {
@@ -2879,6 +2895,50 @@ impl FederationCoordinator {
                 return Err(err);
             }
         };
+
+        let op_class =
+            arkhe_core::enforcement::OperationClass::from_intent_type(&core_intent.intent_type);
+        let enforcer = gate.constitutional_enforcer();
+        if enforcer
+            .required_invariants_for(op_class)
+            .contains(&arkhe_core::ArkheInvariant::InvArkhe17)
+        {
+            let constitutional_ctx = arkhe_core::enforcement::ConstitutionalContext {
+                operation_class: op_class,
+                intent: &core_intent,
+                worker_record: Some(&worker_record),
+                policy_id: policy.policy_id.as_str(),
+                policy_digest: policy.policy_digest,
+                evidence_admitted: true,
+                policy_allowed: true,
+                emergency_stop_active: false,
+                capability_granted: true,
+                now_epoch: Some(now_unix),
+                signals: arkhe_core::enforcement::ConstitutionalSignals {
+                    within_constitutional_envelope: true,
+                    ..arkhe_core::enforcement::ConstitutionalSignals::default()
+                },
+            };
+            if let Err(arkhe_core::enforcement::ConstitutionalVerdict::Denied { reason, .. }) =
+                enforcer.evaluate_invariants(
+                    [arkhe_core::ArkheInvariant::InvArkhe17],
+                    &constitutional_ctx,
+                )
+            {
+                let err = FederationError::ContainmentRejected(reason);
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    intent_digest,
+                    policy.policy_digest,
+                    "containment",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+        }
 
         let authorization_ref = match gate.authorize_with_metrics(
             &core_intent,
@@ -3753,16 +3813,39 @@ fn proto_to_core_intent(msg: &ProtoWorkIntent) -> Result<CoreWorkIntent, String>
     for r in &msg.context_refs {
         context_refs.push(to_digest32(r, "context_refs")?);
     }
-    Ok(CoreWorkIntent {
+    let declared_effect = msg
+        .declared_effect
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let context_cap = usize::from(msg.phi_c.is_some()) + usize::from(declared_effect.is_some());
+    let mut core_intent = CoreWorkIntent {
         requested_by: msg.requested_by.clone(),
         intent_type: parse_intent_type(&msg.intent_type)?,
         target: to_digest32(&msg.target_digest, "target_digest")?,
         parameters_digest: to_digest32(&msg.parameters_digest, "parameters_digest")?,
-        context: vec![],
+        context: Vec::with_capacity(context_cap),
         context_refs,
         request_identity: RequestIdentity(to_digest32(&msg.request_identity, "request_identity")?),
         claimed_created_at: msg.claimed_created_at,
-    })
+    };
+    match (msg.phi_c, declared_effect) {
+        (Some(phi_c), Some(effect)) => {
+            arkhe_kernel::attach_constitutional_signals(&mut core_intent, phi_c, effect);
+        }
+        (Some(phi_c), None) => {
+            core_intent
+                .context
+                .push(arkhe_kernel::phi_c_signal_entry(phi_c));
+        }
+        (None, Some(effect)) => {
+            core_intent
+                .context
+                .push(arkhe_kernel::constitution_effect_signal_entry(effect));
+        }
+        (None, None) => {}
+    }
+    Ok(core_intent)
 }
 
 fn clock_to_claim(clock: Option<&LogicalClock>) -> Option<LogicalClockClaim> {
@@ -3813,6 +3896,8 @@ fn build_verify_bundle(
             signer_public_key: intent.signer_public_key.clone(),
             signature: intent.signature.clone(),
             logical_clock: clock_to_claim(intent.logical_clock.as_ref()),
+            phi_c: intent.phi_c,
+            declared_effect: intent.declared_effect.clone(),
         },
         proposal: CognitiveProposalClaim {
             protocol_version: proposal.protocol_version.clone(),

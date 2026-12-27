@@ -1,4 +1,7 @@
 # Stack isolada para validação do arkhe-chain em GPU alugada (NVIDIA Container Toolkit).
+# Profiling com Nsight Compute (ncu) sob usuário não-root (cap_drop: ALL):
+#   Para evitar ERR_NVGPUCTRPERM, o host NVIDIA deve configurar
+#   `options nvidia NVreg_RestrictProfilingToAdminUsers=0` (verificado no preflight do runner).
 # Uso:
 #   ARKHE_MODELS_DIR=/dados/models ARKHE_OUTPUT_DIR=/dados/output \
 #     docker compose -f ops/gpu/docker-compose.gpu.yml run --rm arkhe-gpu \
@@ -10,18 +13,25 @@ services:
       context: ../..
       dockerfile: ops/gpu/Dockerfile.gpu
     container_name: arkhe-gpu-eval
+    shm_size: ${ARKHE_SHM_SIZE:-2gb}
     security_opt:
       - "no-new-privileges:true"
     cap_drop:
       - ALL
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,nosuid,nodev,size=2g
     environment:
       ARKHE_MODELS_DIR: /models
       ARKHE_OUTPUT_DIR: /output
+      TMPDIR: /tmp
+      TRITON_CACHE_DIR: /tmp/triton-cache
+      CUDA_CACHE_PATH: /tmp/nv-compute-cache
+      XDG_CACHE_HOME: /tmp/xdg-cache
+      XDG_CONFIG_HOME: /tmp/xdg-config
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      TORCH_NCCL_ASYNC_ERROR_HANDLING: "1"
     volumes:
       - ../..:/workspace:ro
       - ${ARKHE_MODELS_DIR:-./models}:/models:ro
