@@ -144,7 +144,7 @@ BlockLoadPlan make_paged_block_load_plan(const PrepareArgs &args, int compress_r
 const std::vector<int> &get_engram_lookup_table();
 void set_engram_lookup_table(std::vector<int> lookup_table);
 
-void fill_engram_row(int32_t *out_row, int pos, const std::vector<int> &compressed, const std::vector<int> &last_next_n_token,
+void fill_engram_row(std::span<int32_t> out_row, int pos, const std::vector<int> &compressed, const std::vector<int> &last_next_n_token,
     const std::vector<int> &lookup_table, int max_ngram_size, int32_t engram_compressed_pad_token, int32_t image_sentinel);
 
 py::dict prepare_prompt_base(const PrepareArgs &args);

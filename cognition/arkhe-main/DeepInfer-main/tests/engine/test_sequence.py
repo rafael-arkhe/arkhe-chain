@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch  # noqa: F401  Load torch libraries before the C++ extension.
 
-from deepinfer._C.engine import Sequence, encode_compressed
+from deepinfer._C.engine import PrepareArgs, Sequence, SequenceData, SequenceMetadata, encode_compressed, prepare_decode_v4
 from deepinfer.sampling_params import SamplingParams
 
 
@@ -157,3 +157,92 @@ def test_encode_compressed_rejects_2d_token_ids() -> None:
 def test_encode_compressed_rejects_bad_lookup_table() -> None:
     with pytest.raises(TypeError):
         encode_compressed(np.asarray([1], dtype=np.int32), np.asarray([1], dtype=np.int64), -1)
+
+
+def _make_decode_prepare_args(out_dict: dict[str, object]) -> PrepareArgs:
+    sampling_params = SamplingParams(
+        max_tokens=4,
+        temperature=0.7,
+        top_k=8,
+        ignore_eos=True,
+        prompt_logprobs=False,
+    )
+    sampling_params.eos_id = 2
+    seq_data = SequenceData([10, 20, 30])
+    compressed_data = SequenceData([10, 20, 30])
+    seq_meta = SequenceMetadata(
+        request_id="req-out-check",
+        seq_id=1,
+        is_prompt=False,
+        seq_data=seq_data,
+        compressed_seq_data=compressed_data,
+        multi_modal_data=None,
+        sampling_params=sampling_params,
+        block_table=[0],
+        seqlen_q=2,
+        seqlen_k=4,
+        last_output_token=30,
+        last_accepted_token=[],
+        last_next_n_token=[40],
+        mtp_info_write_slot=0,
+        state_id=0,
+    )
+    args = PrepareArgs()
+    args.seq_metadata_list = [seq_meta]
+    args.block_size = 16
+    args.is_prompt = False
+    args.max_num_blocks = 2
+    args.window_size = 4
+    args.swa_block_size = 8
+    args.dense_compress_ratios = [1]
+    args.sparse_compress_ratios = [1]
+    args.out = out_dict
+    return args
+
+
+def _make_valid_decode_out_dict(total_q: int = 2, max_num_blocks: int = 2) -> dict[str, object]:
+    return {
+        "gate_force_random": torch.empty((total_q,), dtype=torch.bool),
+        "positions": torch.empty((total_q,), dtype=torch.int32),
+        "input_ids": torch.empty((total_q,), dtype=torch.int32),
+        "valid_token_mask": torch.empty((total_q,), dtype=torch.bool),
+        "positions_c": {"1": torch.empty((total_q,), dtype=torch.int32)},
+        "slot_mapping_store_ca": {"1": torch.empty((total_q,), dtype=torch.int32)},
+        "slot_mapping_store_swa": torch.empty((total_q,), dtype=torch.int32),
+        "state_block_idx": torch.empty((total_q,), dtype=torch.int32),
+        "context_lens": torch.empty((total_q,), dtype=torch.int32),
+        "block_tables": torch.empty((total_q, max_num_blocks), dtype=torch.int32),
+        "klen": {"1": torch.empty((total_q,), dtype=torch.int32)},
+        "query_indices": torch.empty((total_q,), dtype=torch.int32),
+        "kv_ca_index_offset_len": {"1": torch.empty((total_q, 2), dtype=torch.int32)},
+        "kv_swa_index_offset_len": torch.empty((total_q, 2), dtype=torch.int32),
+    }
+
+
+def test_prepare_tensor_input_rejects_non_contiguous_and_cuda_out() -> None:
+    # Non-contiguous CPU tensor in out dict must be rejected fail-closed.
+    non_contiguous_out = _make_valid_decode_out_dict()
+    strided_positions = torch.empty((4,), dtype=torch.int32)[::2]
+    assert not strided_positions.is_contiguous()
+    non_contiguous_out["positions"] = strided_positions
+    with pytest.raises(RuntimeError, match="contiguous"):
+        prepare_decode_v4(_make_decode_prepare_args(non_contiguous_out))
+
+    # Non-CPU tensor (meta device, always available even on CPU-only runners) must be rejected.
+    meta_out = _make_valid_decode_out_dict()
+    meta_out["positions"] = torch.empty((2,), dtype=torch.int32, device="meta")
+    with pytest.raises(RuntimeError, match="CPU"):
+        prepare_decode_v4(_make_decode_prepare_args(meta_out))
+
+    # CUDA tensor in out dict must also be rejected when CUDA is available.
+    if torch.cuda.is_available():
+        cuda_out = _make_valid_decode_out_dict()
+        cuda_out["positions"] = torch.empty((2,), dtype=torch.int32, device="cuda")
+        with pytest.raises(RuntimeError, match="CPU"):
+            prepare_decode_v4(_make_decode_prepare_args(cuda_out))
+
+    # Valid contiguous CPU out dict succeeds.
+    valid_out = _make_valid_decode_out_dict()
+    result = prepare_decode_v4(_make_decode_prepare_args(valid_out))
+    assert result["positions"].tolist() == [2, 3]
+    assert result["input_ids"].tolist() == [30, 40]
