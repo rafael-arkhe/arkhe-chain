@@ -35,6 +35,8 @@ from arkhe_runtime.ledger_v0616 import (
     EVENT_SIGN_DOMAIN,
     H173_H184_CHECK_IDS,
     NCA001_GATE_IDS,
+    NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED,
+    NFS_UNSUPPORTED_FAIL_CLOSED,
     POLICY_VERSION,
     RESTRICTED_PROMOTION_STATUSES,
     AdjudicationError,
@@ -968,6 +970,72 @@ def test_windows_posix_matrix_explicit_partial_and_nfs_rejection(tmp_path: Path)
     assert matrix_both["posix"] == "EXECUTED_PASS"
     assert matrix_both["windows"] == "EXECUTED_PASS"
     assert matrix_both["nfs_negative"] == "PASS"
+
+
+def test_write_append_fsync_rejects_symlink_and_preserves_victim_file(tmp_path: Path) -> None:
+    """Guardrail 1: write_append_fsync rejeita symlinks (alvo, ancestral e TOCTOU/O_NOFOLLOW) preservando a vítima."""
+    victim = tmp_path / "victim.jsonl"
+    victim_payload = b'{"victim":"intact"}\n'
+    victim.write_bytes(victim_payload)
+
+    # 1. Symlink direto apontando para arquivo vítima existente
+    direct_symlink = tmp_path / "ledger_link.jsonl"
+    os.symlink(str(victim), str(direct_symlink))
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        write_append_fsync(str(direct_symlink), b'{"injected":"direct"}\n')
+    assert victim.read_bytes() == victim_payload
+
+    # 2. Symlink em diretório ancestral
+    real_dir = tmp_path / "real_subdir"
+    real_dir.mkdir()
+    ancestor_victim = real_dir / "nested_victim.jsonl"
+    ancestor_victim.write_bytes(victim_payload)
+    sym_dir = tmp_path / "sym_subdir"
+    os.symlink(str(real_dir), str(sym_dir))
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        write_append_fsync(str(sym_dir / "nested_victim.jsonl"), b'{"injected":"ancestor"}\n')
+    assert ancestor_victim.read_bytes() == victim_payload
+
+    # 3. Symlink pendente (dangling) não pode criar o arquivo destino
+    dangling_target = tmp_path / "must_not_exist.jsonl"
+    dangling_symlink = tmp_path / "dangling_link.jsonl"
+    os.symlink(str(dangling_target), str(dangling_symlink))
+    with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+        write_append_fsync(str(dangling_symlink), b'{"injected":"dangling"}\n')
+    assert not dangling_target.exists()
+
+    # 4. Defesa em profundidade O_NOFOLLOW sob simulação de janela TOCTOU
+    if hasattr(os, "O_NOFOLLOW"):
+        with mock.patch.object(
+            cl_mod,
+            "assert_safe_path_no_symlinks",
+            side_effect=lambda p, **_: p,
+        ):
+            with pytest.raises(IntegrityError, match="SYMLINK_COMPONENT_REJECTED"):
+                write_append_fsync(str(direct_symlink), b'{"injected":"toctou"}\n')
+        assert victim.read_bytes() == victim_payload
+
+
+def test_kernel_file_lock_rejects_smb_cifs_mount_fail_closed(tmp_path: Path) -> None:
+    """Guardrail 1: KernelFileLock e assert_not_nfs_filesystem rejeitam SMB/CIFS e NFS em modo fail-closed."""
+    lock_path = tmp_path / "network_fs_probe.lock"
+
+    for fs_name in ("cifs", "smb", "smb2", "smb3", "smbfs", "CIFS", "SMB3"):
+        with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
+            with pytest.raises(IntegrityError, match=NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED):
+                cl_mod.assert_not_nfs_filesystem(str(tmp_path))
+            with pytest.raises(IntegrityError, match=NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED):
+                with KernelFileLock(str(lock_path), timeout_sec=0.05):
+                    pass
+
+    for fs_name in ("nfs", "nfs4"):
+        with mock.patch.object(cl_mod, "_detect_filesystem_type", return_value=fs_name):
+            with pytest.raises(IntegrityError) as exc_info:
+                with KernelFileLock(str(lock_path), timeout_sec=0.05):
+                    pass
+            msg = str(exc_info.value)
+            assert NETWORK_FILESYSTEM_UNSUPPORTED_FAIL_CLOSED in msg
+            assert NFS_UNSUPPORTED_FAIL_CLOSED in msg
 
 
 def test_nca001_entry_gates_g1_to_g8_without_mocks(tmp_path: Path) -> None:
