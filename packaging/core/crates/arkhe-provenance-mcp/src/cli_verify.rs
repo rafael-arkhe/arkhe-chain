@@ -1,9 +1,15 @@
 //! Subcomandos CLI de verificação offline (`verify` e `verify-zkagent`).
 
 use arkhe_core::WorkloadIdentity;
+use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
+use arkhe_provenance_mcp::{
+    fail_closed_parse_verdict, judge, parse_zkagent_input, validate_canonical_wire_flags,
+    verify_zkagent_bundle, verify_zkagent_wire_package, VerifyRequest, ZkAgentInput,
+    ZkAgentVerifyRequest, ZkAgentWireVerifyRequest, ZKAGENT_ENVELOPE_MAX_BYTES,
+};
+use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
 use std::path::PathBuf;
 
-#[allow(dead_code)]
 #[derive(clap::Args)]
 pub(crate) struct VerifyArgs {
     #[arg(long)]
@@ -56,7 +62,24 @@ pub(crate) struct VerifyArgs {
     pub(crate) workload_identity: Option<String>,
 }
 
-#[allow(dead_code)]
+pub(crate) fn parse_workload_identity(
+    raw: Option<String>,
+) -> anyhow::Result<Option<WorkloadIdentity>> {
+    match raw {
+        Some(value) => {
+            let trimmed = value.trim();
+            let wi: WorkloadIdentity = if trimmed.starts_with('{') {
+                serde_json::from_str(trimmed)
+                    .map_err(|err| anyhow::anyhow!("workload_identity JSON inválido: {err}"))?
+            } else {
+                read_json(std::path::Path::new(trimmed))?
+            };
+            Ok(Some(wi))
+        }
+        None => Ok(None),
+    }
+}
+
 #[derive(clap::Args)]
 pub(crate) struct VerifyZkAgentArgs {
     /// Caminho para o pacote `.zkagent` (wire canônico `arkhe-zkagent/v1` com prefixo
@@ -116,19 +139,197 @@ pub(crate) struct VerifyZkAgentArgs {
     pub(crate) workload_identity: Option<String>,
 }
 
-#[allow(dead_code, unused_variables)]
-pub(crate) fn parse_workload_identity(
-    raw: Option<String>,
-) -> anyhow::Result<Option<WorkloadIdentity>> {
-    unimplemented!("implementado no commit de migração de cli_verify")
+fn read_zkagent_file_bounded(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let max_read = (ZKAGENT_ENVELOPE_MAX_BYTES as u64).saturating_add(1);
+    let mut raw = Vec::new();
+    file.take(max_read).read_to_end(&mut raw)?;
+    Ok(raw)
 }
 
-#[allow(dead_code, unused_variables)]
+fn hash_of_file(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
+    match path {
+        Some(path) => Ok(Some(sha256_hex(&std::fs::read(path)?))),
+        None => Ok(None),
+    }
+}
+
+fn id_of_receipt(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
+    match path {
+        Some(path) => Ok(Some(read_json::<Receipt>(&path)?.id)),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
-    unimplemented!("implementado no commit de migração de cli_verify")
+    let VerifyArgs {
+        receipt,
+        trust,
+        expect_purpose,
+        subject,
+        policy,
+        admission,
+        commit,
+        artifact,
+        model,
+        data,
+        pipeline,
+        plan,
+        output,
+        action,
+        invariant,
+        expect_invariant,
+        expect_invariant_version,
+        anchor_checkpoint,
+        anchor_inclusion,
+        workload_identity,
+    } = args;
+    let receipt: Receipt = read_json(&receipt)?;
+    let trust: Trust = read_json(&trust)?;
+    let invariant = match invariant {
+        Some(path) => Some(read_json::<Receipt>(&path)?),
+        None => None,
+    };
+    let anchor_checkpoint = match anchor_checkpoint {
+        Some(path) => Some(read_json::<AnchorCheckpoint>(&path)?),
+        None => None,
+    };
+    let anchor_inclusion = match anchor_inclusion {
+        Some(path) => Some(read_json::<AnchorInclusionProof>(&path)?),
+        None => None,
+    };
+    let workload_identity = parse_workload_identity(workload_identity)?;
+    let verdict = judge(&VerifyRequest {
+        receipt,
+        trust,
+        expect_purpose: Some(expect_purpose),
+        tenant: None,
+        subject_sha256: hash_of_file(subject)?,
+        policy_sha256: hash_of_file(policy)?,
+        admission_id: id_of_receipt(admission)?,
+        commit_id: id_of_receipt(commit)?,
+        artifact_sha256: hash_of_file(artifact)?,
+        model_sha256: hash_of_file(model)?,
+        data_sha256: hash_of_file(data)?,
+        pipeline_sha256: hash_of_file(pipeline)?,
+        plan_sha256: hash_of_file(plan)?,
+        output_sha256: hash_of_file(output)?,
+        action_id: id_of_receipt(action)?,
+        invariant,
+        expect_invariant,
+        expect_invariant_version,
+        anchor_checkpoint,
+        anchor_inclusion,
+        receipt_envelope: None,
+        receipt_envelope_mmr_proof: None,
+        workload_identity,
+    });
+    println!("{}", serde_json::to_string_pretty(&verdict)?);
+    std::process::exit(verdict.exit_code());
 }
 
-#[allow(dead_code, unused_variables)]
 pub(crate) fn run_verify_zkagent(args: VerifyZkAgentArgs) -> anyhow::Result<()> {
-    unimplemented!("implementado no commit de migração de cli_verify")
+    let VerifyZkAgentArgs {
+        bundle,
+        trust,
+        expect_purpose,
+        expect_mmr_root,
+        mmr_proof,
+        anchor_checkpoint,
+        subject,
+        policy,
+        admission,
+        commit,
+        artifact,
+        model,
+        data,
+        pipeline,
+        plan,
+        output,
+        action,
+        invariant,
+        expect_invariant,
+        expect_invariant_version,
+        workload_identity,
+    } = args;
+    let raw_zkagent = read_zkagent_file_bounded(&bundle)?;
+    let trust: Trust = read_json(&trust)?;
+    let external_mmr_proof = match mmr_proof {
+        Some(path) => Some(read_json::<AkgMmrV2InclusionProof>(&path)?),
+        None => None,
+    };
+    let anchor_checkpoint = match anchor_checkpoint {
+        Some(path) => Some(read_json::<AnchorCheckpoint>(&path)?),
+        None => None,
+    };
+    let verdict = match parse_zkagent_input(&raw_zkagent) {
+        Ok(ZkAgentInput::CanonicalWire(package)) => {
+            if let Err(reason) = validate_canonical_wire_flags(&[
+                ("--subject", subject.is_some()),
+                ("--policy", policy.is_some()),
+                ("--admission", admission.is_some()),
+                ("--commit", commit.is_some()),
+                ("--artifact", artifact.is_some()),
+                ("--model", model.is_some()),
+                ("--data", data.is_some()),
+                ("--pipeline", pipeline.is_some()),
+                ("--plan", plan.is_some()),
+                ("--output", output.is_some()),
+                ("--action", action.is_some()),
+                ("--invariant", invariant.is_some()),
+                ("--expect-invariant", expect_invariant.is_some()),
+                (
+                    "--expect-invariant-version",
+                    expect_invariant_version.is_some(),
+                ),
+                ("--workload-identity", workload_identity.is_some()),
+            ]) {
+                fail_closed_parse_verdict(reason)
+            } else {
+                verify_zkagent_wire_package(&ZkAgentWireVerifyRequest {
+                    package: *package,
+                    trust,
+                    expect_purpose: Some(expect_purpose),
+                    expect_mmr_root,
+                    external_mmr_proof,
+                    anchor_checkpoint,
+                })
+            }
+        }
+        Ok(ZkAgentInput::InternalBundle(bundle)) => {
+            let invariant = match invariant {
+                Some(path) => Some(read_json::<Receipt>(&path)?),
+                None => None,
+            };
+            let workload_identity = parse_workload_identity(workload_identity)?;
+            verify_zkagent_bundle(&ZkAgentVerifyRequest {
+                bundle: *bundle,
+                trust,
+                expect_purpose: Some(expect_purpose),
+                expect_mmr_root,
+                external_mmr_proof,
+                anchor_checkpoint,
+                subject_sha256: hash_of_file(subject)?,
+                policy_sha256: hash_of_file(policy)?,
+                admission_id: id_of_receipt(admission)?,
+                commit_id: id_of_receipt(commit)?,
+                artifact_sha256: hash_of_file(artifact)?,
+                model_sha256: hash_of_file(model)?,
+                data_sha256: hash_of_file(data)?,
+                pipeline_sha256: hash_of_file(pipeline)?,
+                plan_sha256: hash_of_file(plan)?,
+                output_sha256: hash_of_file(output)?,
+                action_id: id_of_receipt(action)?,
+                invariant,
+                expect_invariant,
+                expect_invariant_version,
+                workload_identity,
+            })
+        }
+        Err(reason) => fail_closed_parse_verdict(reason),
+    };
+    println!("{}", serde_json::to_string_pretty(&verdict)?);
+    std::process::exit(verdict.exit_code());
 }
