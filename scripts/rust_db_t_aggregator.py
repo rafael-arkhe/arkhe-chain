@@ -623,7 +623,7 @@ def validate_manifest(
                 protocol_id="MANIFEST",
                 code=ERR_PROTOCOL_SET_MISMATCH,
                 message=(
-                    f"FAIL_CLOSED: conjunto de protocolos divergente de DB-T01..DB-T31 + DB-T14b "
+                    "FAIL_CLOSED: conjunto de protocolos divergente de DB-T01..DB-T31 + DB-T14b "
                     f"(ausentes={missing}, inesperados={unexpected})."
                 ),
                 file=manifest_rel,

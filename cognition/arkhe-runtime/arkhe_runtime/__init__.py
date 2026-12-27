@@ -77,6 +77,14 @@ from arkhe_runtime.autonomous_state_management import (
     run_asm_benchmarks,
     validate_unit_interval,
 )
+from arkhe_runtime.ledger_v0616 import (
+    AnchorAuthorityService,
+    AuthorityTrustStore,
+    LedgerV0616,
+    PrincipalSigner,
+    quarantine_and_recover_segment,
+    register_new_ledger,
+)
 from arkhe_runtime.teleology.evaluator import (
     ATBenchClaimAdapter,
     ClaimRegistryEntry,
@@ -1051,4 +1059,10 @@ __all__ = [
     "HumanEscalationRecord",
     "HumanEscalationWindowTracker",
     "coerce_human_escalation_tracker",
+    "AnchorAuthorityService",
+    "AuthorityTrustStore",
+    "LedgerV0616",
+    "PrincipalSigner",
+    "quarantine_and_recover_segment",
+    "register_new_ledger",
 ]

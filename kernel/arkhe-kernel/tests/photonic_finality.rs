@@ -3670,3 +3670,592 @@ async fn test_collector_clamps_cadence_to_100ms_and_invalidates_buffer_on_source
     .expect("poll_interval igual a zero deve sofrer clamping para >= 1 ms e publicar amostras");
     zero_collector.shutdown().await;
 }
+
+/// Constrói um `PhotonicH5BundleV1` criptograficamente íntegro (AKG-CBOR-v1, BLAKE3 e
+/// assinatura Ed25519 válida sob `signer`) a partir de componentes arbitrários.
+///
+/// Isso garante que, na matriz diferencial, a rejeição pelo binário `photonic-h5-verifier`
+/// decorra exclusivamente das regras semânticas de perfil IETF ou coerência temporal —
+/// de modo que remover qualquer controle no verificador faz o teste falhar imediatamente.
+fn build_signed_h5_bundle_for_differential_test(
+    act: &OpticalCandidateAct,
+    envelope: &PhotonicPolicyEnvelope,
+    gnmi_sample: &GnmiTelemetrySample,
+    issued_at_ns: u64,
+    captured_at_ns: u64,
+    signer: &SigningKey,
+) -> arkhe_core::photonic::PhotonicH5BundleV1 {
+    use arkhe_core::canonical::encode_value;
+    use arkhe_core::photonic::{
+        PhotonicH5BundleV1, PhotonicH5GnmiView, PhotonicH5IoFingerprintView, PhotonicH5ReceiptView,
+        PhotonicH5Ring6ChainView, PhotonicH5V1EnvelopeView, PHOTONIC_H5_ANCHOR_DOMAIN,
+        PHOTONIC_H5_BUNDLE_SCHEMA, PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+        PHOTONIC_V1_H5_RECONCILIATION_ROUTE, RING6_PHOTONIC_ESCALATION_PATH,
+    };
+    use arkhe_core::CanonicalEncode as _;
+
+    let route_commitment = act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
+    let receipt = FinalityReceipt {
+        act_id: act.act_id.clone(),
+        handle_id: format!("hdl-diff-{}", act.nonce),
+        policy_epoch: act.policy_epoch,
+        safety_plane_epoch: envelope.safety_plane_epoch,
+        route_commitment,
+        wavelength_id: envelope.wavelength_id.clone(),
+        switch_port: envelope.switch_port.clone(),
+        route: act.route.clone(),
+        tenant: act.tenant.clone(),
+        issued_at_ns,
+    };
+    let io_fp = OpticalIoFingerprint::reconciled(
+        "optical-tap-east-04",
+        act,
+        envelope,
+        &receipt,
+        captured_at_ns,
+    );
+
+    let act_digest = act.digest();
+    let sample_digest = gnmi_sample.digest();
+    let receipt_digest = receipt.digest();
+    let fp_digest = io_fp.digest();
+
+    let act_digest_hex = act_digest.to_hex();
+    let sample_digest_hex = sample_digest.to_hex();
+    let receipt_digest_hex = receipt_digest.to_hex();
+    let fingerprint_digest_hex = fp_digest.to_hex();
+
+    let ring6_chain_digest = Digest32::blake3(
+        PHOTONIC_RING6_CHAIN_DOMAIN,
+        &encode_value(&serde_json::json!({
+            "escalation_path": RING6_PHOTONIC_ESCALATION_PATH,
+            "reconciliation_route": PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+            "verdict": "admitted",
+            "prefec_ber_status": "NOMINAL",
+            "bias_drift_status": "NOMINAL",
+            "policy_epoch": envelope.current_policy_epoch,
+            "safety_plane_epoch": envelope.safety_plane_epoch,
+            "sample_digest_hex": sample_digest_hex,
+            "fingerprint_digest_hex": fingerprint_digest_hex,
+            "receipt_digest_hex": receipt_digest_hex,
+        })),
+    );
+
+    let kind = "photonic.finality.v1_h5";
+    let payload_digest = Digest32::blake3(
+        PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+        &encode_value(&serde_json::json!({
+            "kind": kind,
+            "act_digest": act_digest_hex,
+            "policy_epoch": envelope.current_policy_epoch,
+            "safety_plane_epoch": envelope.safety_plane_epoch,
+            "gnmi_sample_digest": sample_digest_hex,
+            "io_fingerprint_digest": Some(&fingerprint_digest_hex),
+            "receipt_digest": Some(&receipt_digest_hex),
+            "ring6_escalation_tier": Option::<&str>::None,
+            "reconciliation_route": PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+        })),
+    );
+    let policy_digest = Digest32::blake3(
+        PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+        &encode_value(&serde_json::json!({
+            "current_policy_epoch": envelope.current_policy_epoch,
+            "safety_plane_epoch": envelope.safety_plane_epoch,
+            "wavelength_id": envelope.wavelength_id,
+            "switch_port": envelope.switch_port,
+        })),
+    );
+    let causal_parents_hex = vec![
+        sample_digest_hex.clone(),
+        receipt_digest_hex.clone(),
+        fingerprint_digest_hex.clone(),
+    ];
+    let record_hash = Digest32::blake3(
+        PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+        &encode_value(&serde_json::json!({
+            "kind": kind,
+            "subject": act_digest_hex,
+            "payload_digest": payload_digest.to_hex(),
+            "policy_digest": policy_digest.to_hex(),
+            "causal_parents": causal_parents_hex,
+        })),
+    );
+
+    let mmr_leaf_index = 0u64;
+    let mmr_root = Digest32::blake3(b"TEST:PHOTONIC:DIFF:MMR\0", record_hash.as_bytes());
+    let h5_root = Digest32::blake3(
+        PHOTONIC_H5_ANCHOR_DOMAIN,
+        &encode_value(&serde_json::json!({
+            "v1_record_hash": record_hash.to_hex(),
+            "mmr_leaf_index": mmr_leaf_index,
+            "mmr_root": mmr_root.to_hex(),
+            "policy_epoch": envelope.current_policy_epoch,
+            "safety_plane_epoch": envelope.safety_plane_epoch,
+            "reconciliation_route": PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+        })),
+    );
+
+    let mut bundle = PhotonicH5BundleV1 {
+        schema: PHOTONIC_H5_BUNDLE_SCHEMA.to_string(),
+        profile: act.ietf_profile.as_str().to_string(),
+        descriptor: act.clone(),
+        finality_receipt: PhotonicH5ReceiptView {
+            act_id: receipt.act_id,
+            handle_id: receipt.handle_id,
+            policy_epoch: receipt.policy_epoch,
+            safety_plane_epoch: receipt.safety_plane_epoch,
+            route_commitment_hex: receipt.route_commitment.to_hex(),
+            wavelength_id: receipt.wavelength_id,
+            switch_port: receipt.switch_port,
+            route: receipt.route,
+            tenant: receipt.tenant,
+            issued_at_ns: receipt.issued_at_ns,
+        },
+        gnmi_evidence: PhotonicH5GnmiView {
+            stream_id: gnmi_sample.stream_id.clone(),
+            cadence_ms: gnmi_sample.cadence_ms,
+            sampled_at_ns: gnmi_sample.sampled_at_ns,
+            observed_at_now_ns: envelope.now_ns,
+            pre_fec_ber_e12: gnmi_sample.pre_fec_ber_e12,
+            baseline_ber_e12: gnmi_sample.baseline_ber_e12,
+            observation_window_secs: gnmi_sample.observation_window_secs,
+            tfln_bias_drift_mv: gnmi_sample.tfln_bias_drift_mv,
+            max_tfln_bias_drift_mv: envelope.max_tfln_bias_drift_mv,
+            measured_power_mw: gnmi_sample.measured_power_mw,
+            measured_temp_c: gnmi_sample.measured_temp_c,
+            hardware_fingerprint_hex: gnmi_sample.hardware_fingerprint.to_hex(),
+            sample_digest_hex,
+        },
+        io_fingerprint: PhotonicH5IoFingerprintView {
+            tap_id: io_fp.tap_id,
+            route: io_fp.route,
+            tenant: io_fp.tenant,
+            wavelength_id: io_fp.wavelength_id,
+            switch_port: io_fp.switch_port,
+            egress_digest_hex: io_fp.egress_digest.to_hex(),
+            receipt_digest_hex: io_fp.receipt_digest.to_hex(),
+            captured_at_ns: io_fp.captured_at_ns,
+            fingerprint_digest_hex,
+        },
+        ring6_chain: PhotonicH5Ring6ChainView {
+            escalation_path: RING6_PHOTONIC_ESCALATION_PATH.to_string(),
+            reconciliation_route: PHOTONIC_V1_H5_RECONCILIATION_ROUTE.to_string(),
+            verdict: "admitted".to_string(),
+            prefec_ber_status: "NOMINAL".to_string(),
+            bias_drift_status: "NOMINAL".to_string(),
+            policy_epoch: envelope.current_policy_epoch,
+            safety_plane_epoch: envelope.safety_plane_epoch,
+            chain_digest_hex: ring6_chain_digest.to_hex(),
+        },
+        v1_envelope: PhotonicH5V1EnvelopeView {
+            record_hash_hex: record_hash.to_hex(),
+            kind: kind.to_string(),
+            subject_hex: act_digest_hex.clone(),
+            payload_digest_hex: payload_digest.to_hex(),
+            policy_digest_hex: policy_digest.to_hex(),
+            causal_parents_hex,
+        },
+        mmr_leaf_index,
+        mmr_root_hex: mmr_root.to_hex(),
+        h5_root_hex: h5_root.to_hex(),
+        act_digest_hex,
+        receipt_digest_hex,
+        bundle_digest_hex: String::new(),
+        public_key_hex: hex::encode(signer.verifying_key().as_bytes()),
+        signature_hex: String::new(),
+    };
+    let canonical_bytes = bundle.canonical_bytes();
+    bundle.bundle_digest_hex = bundle.compute_bundle_digest().to_hex();
+    bundle.signature_hex = hex::encode(signer.sign(&canonical_bytes).to_bytes());
+    bundle
+}
+
+/// Matriz de paridade diferencial entre `ContainmentGate` (kernel) e o binário externo
+/// isolado `photonic-h5-verifier` para pré-condições IETF (`IETF-204`, `IETF-205`,
+/// `Optical-Lane-Activation`) e coerência temporal.
+///
+/// Qualquer divergência entre o veredito do kernel e o veredito do verificador externo
+/// (ou remoção das regras no verificador) falha este teste imediatamente.
+#[tokio::test]
+async fn test_differential_parity_between_containment_gate_and_photonic_h5_verifier() {
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let build_out = Command::new(env!("CARGO"))
+        .current_dir(&workspace_root)
+        .args([
+            "build",
+            "--locked",
+            "-p",
+            "photonic-h5-verifier",
+            "--message-format=json",
+        ])
+        .output()
+        .expect("compilar binário photonic-h5-verifier");
+    assert!(
+        build_out.status.success(),
+        "falha ao compilar photonic-h5-verifier:\n{}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let verifier_bin = String::from_utf8_lossy(&build_out.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|msg| {
+            let is_target = msg
+                .get("target")
+                .and_then(|t| t.get("name"))
+                .and_then(|n| n.as_str())
+                == Some("photonic-h5-verifier");
+            if is_target {
+                msg.get("executable")
+                    .and_then(|e| e.as_str())
+                    .map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .expect("executável photonic-h5-verifier não encontrado");
+
+    let signer = SigningKey::from_bytes(&[0x5Au8; 32]);
+    let trusted_pubkey_hex = hex::encode(signer.verifying_key().as_bytes());
+
+    let invoke_verifier = |bundle_json: &str, extra_args: &[&str]| -> (bool, serde_json::Value) {
+        let mut cmd = Command::new(&verifier_bin);
+        cmd.args(["--bundle", "-", "--trusted-pubkey-hex", &trusted_pubkey_hex]);
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("invocar binário photonic-h5-verifier");
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin do photonic-h5-verifier")
+                .write_all(bundle_json.as_bytes())
+                .expect("escrever bundle no stdin");
+        }
+        let output = child
+            .wait_with_output()
+            .expect("aguardar saída do photonic-h5-verifier");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "saída JSON inválida do photonic-h5-verifier ({e}): stdout={stdout} stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output.status.success(), verdict)
+    };
+
+    let nominal_gnmi = |envelope: &PhotonicPolicyEnvelope| GnmiTelemetrySample {
+        stream_id: "gnmi-stream-cpo-01".into(),
+        cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+        sampled_at_ns: envelope.now_ns - 25_000_000,
+        pre_fec_ber_e12: 12,
+        baseline_ber_e12: 10,
+        observation_window_secs: 86_400,
+        tfln_bias_drift_mv: 4,
+        measured_power_mw: 250,
+        measured_temp_c: 64,
+        hardware_fingerprint: envelope.expected_fingerprint,
+    };
+
+    // 1. Paridade positiva: limites válidos de IETF-204 (1260 nm, 1625 nm), IETF-205 e Optical-Lane-Activation.
+    let valid_vectors = [
+        (
+            "ietf204-min-1260-activate",
+            PhotonicIetfProfile::Ietf204WavelengthRetune,
+            OpticalActType::ActivateOpticalLink,
+            1260u32,
+        ),
+        (
+            "ietf204-max-1625-reconfigure",
+            PhotonicIetfProfile::Ietf204WavelengthRetune,
+            OpticalActType::ReconfigureOpticalRoute,
+            1625u32,
+        ),
+        (
+            "ietf205-reconfigure",
+            PhotonicIetfProfile::Ietf205OpticalTensorEgress,
+            OpticalActType::ReconfigureOpticalRoute,
+            1550u32,
+        ),
+        (
+            "optical-lane-activate",
+            PhotonicIetfProfile::OpticalLaneActivation,
+            OpticalActType::ActivateOpticalLink,
+            1550u32,
+        ),
+    ];
+
+    for (case_id, profile, act_type, wavelength_nm) in valid_vectors {
+        let envelope = fixture_envelope();
+        let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+            envelope.current_policy_epoch,
+            envelope.safety_plane_epoch,
+            envelope.now_ns,
+        ));
+        let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+        let gate = build_gate(Arc::clone(&sink))
+            .with_photonic_evidence_provider(provider as Arc<dyn PhotonicEvidenceProvider>)
+            .with_photonic_evidence_signer(signer.clone());
+
+        let mut act = fixture_act();
+        act.act_id = format!("act-diff-valid-{case_id}");
+        act.nonce = format!("nonce-diff-valid-{case_id}");
+        act.ietf_profile = profile;
+        act.act_type = act_type;
+        act.wavelength_nm = wavelength_nm;
+
+        let kernel_res = gate
+            .authorize_photonic_act_with_evidence(&act, &envelope)
+            .await;
+        let governed = kernel_res.unwrap_or_else(|e| {
+            panic!("ContainmentGate deveria aceitar vetor válido '{case_id}': {e}")
+        });
+        let bundle = gate
+            .export_photonic_h5_bundle(&act, &envelope, &governed)
+            .expect("export_photonic_h5_bundle");
+        let (ok, verdict) = invoke_verifier(&serde_json::to_string(&bundle).unwrap(), &[]);
+        assert!(
+            ok && verdict["status"] == "PASS",
+            "paridade positiva violada em '{case_id}': ContainmentGate aceitou, mas photonic-h5-verifier retornou {verdict}"
+        );
+    }
+
+    // 2. Paridade negativa de perfis IETF: mesmos vetores inválidos contra ContainmentGate e photonic-h5-verifier.
+    let invalid_profile_vectors = [
+        (
+            "ietf204-below-1260nm",
+            PhotonicIetfProfile::Ietf204WavelengthRetune,
+            OpticalActType::ActivateOpticalLink,
+            1259u32,
+        ),
+        (
+            "ietf204-above-1625nm",
+            PhotonicIetfProfile::Ietf204WavelengthRetune,
+            OpticalActType::ReconfigureOpticalRoute,
+            1626u32,
+        ),
+        (
+            "ietf204-deactivate-forbidden",
+            PhotonicIetfProfile::Ietf204WavelengthRetune,
+            OpticalActType::DeactivateOpticalLink,
+            1550u32,
+        ),
+        (
+            "ietf205-deactivate-forbidden",
+            PhotonicIetfProfile::Ietf205OpticalTensorEgress,
+            OpticalActType::DeactivateOpticalLink,
+            1550u32,
+        ),
+        (
+            "optical-lane-reconfigure-forbidden",
+            PhotonicIetfProfile::OpticalLaneActivation,
+            OpticalActType::ReconfigureOpticalRoute,
+            1550u32,
+        ),
+        (
+            "optical-lane-deactivate-forbidden",
+            PhotonicIetfProfile::OpticalLaneActivation,
+            OpticalActType::DeactivateOpticalLink,
+            1550u32,
+        ),
+    ];
+
+    for (case_id, profile, act_type, wavelength_nm) in invalid_profile_vectors {
+        let envelope = fixture_envelope();
+        let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+            envelope.current_policy_epoch,
+            envelope.safety_plane_epoch,
+            envelope.now_ns,
+        ));
+        let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+        let gate = build_gate(Arc::clone(&sink))
+            .with_photonic_evidence_provider(provider as Arc<dyn PhotonicEvidenceProvider>)
+            .with_photonic_evidence_signer(signer.clone());
+
+        let mut act = fixture_act();
+        act.act_id = format!("act-diff-invalid-{case_id}");
+        act.nonce = format!("nonce-diff-invalid-{case_id}");
+        act.ietf_profile = profile;
+        act.act_type = act_type;
+        act.wavelength_nm = wavelength_nm;
+
+        let kernel_err = gate
+            .authorize_photonic_act_with_evidence(&act, &envelope)
+            .await
+            .expect_err(&format!(
+                "ContainmentGate deveria rejeitar perfil inválido '{case_id}'"
+            ));
+        assert_eq!(
+            kernel_err.code,
+            PhotonicRejectionCode::RejectedIetfProfileNotAllowed,
+            "código inesperado no ContainmentGate para '{case_id}': {kernel_err}"
+        );
+
+        let gnmi = nominal_gnmi(&envelope);
+        let bundle = build_signed_h5_bundle_for_differential_test(
+            &act,
+            &envelope,
+            &gnmi,
+            envelope.now_ns,
+            envelope.now_ns,
+            &signer,
+        );
+        let (ok, verdict) = invoke_verifier(&serde_json::to_string(&bundle).unwrap(), &[]);
+        assert!(
+            !ok && verdict["status"] == "FAIL_CLOSED",
+            "paridade diferencial violada em '{case_id}': ContainmentGate rejeitou com {:?}, mas photonic-h5-verifier retornou {verdict}",
+            kernel_err.code
+        );
+        assert!(
+            verdict["rejection_codes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c == "IETF_PROFILE_NOT_ALLOWED")),
+            "código de rejeição divergente em '{case_id}': esperado IETF_PROFILE_NOT_ALLOWED, obtido {verdict}"
+        );
+    }
+
+    // 3. Paridade negativa de timestamps entre ContainmentGate e photonic-h5-verifier.
+    let envelope = fixture_envelope();
+    let max_window_str = envelope.max_freshness_window_ns.to_string();
+    let temporal_parity_vectors: [(&str, u64, u64, PhotonicRejectionCode, &str); 4] = [
+        (
+            "descriptor-freshness-future",
+            envelope.now_ns + 1,
+            envelope.now_ns - 25_000_000,
+            PhotonicRejectionCode::RejectedExpiredDescriptor,
+            "FRESHNESS_EXPIRED",
+        ),
+        (
+            "descriptor-freshness-expired",
+            envelope.now_ns - envelope.max_freshness_window_ns - 1,
+            envelope.now_ns - 25_000_000,
+            PhotonicRejectionCode::RejectedExpiredDescriptor,
+            "FRESHNESS_EXPIRED",
+        ),
+        (
+            "gnmi-sampled-stale-over-100ms",
+            envelope.now_ns - 50_000_000,
+            envelope.now_ns - GNMI_MAX_AGE_NS - 1,
+            PhotonicRejectionCode::RejectedTelemetryMissing,
+            "TIMESTAMP_INCOHERENT",
+        ),
+        (
+            "gnmi-sampled-future",
+            envelope.now_ns - 50_000_000,
+            envelope.now_ns + 1,
+            PhotonicRejectionCode::RejectedTelemetryMissing,
+            "TIMESTAMP_INCOHERENT",
+        ),
+    ];
+
+    for (case_id, freshness_ns, sampled_at_ns, expected_kernel_code, expected_verifier_code) in
+        temporal_parity_vectors
+    {
+        let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+            envelope.current_policy_epoch,
+            envelope.safety_plane_epoch,
+            envelope.now_ns,
+        ));
+        let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+        let mut gnmi = nominal_gnmi(&envelope);
+        gnmi.sampled_at_ns = sampled_at_ns;
+        provider.set_gnmi_sample(gnmi.clone());
+
+        let gate = build_gate(Arc::clone(&sink))
+            .with_photonic_evidence_provider(provider as Arc<dyn PhotonicEvidenceProvider>)
+            .with_photonic_evidence_signer(signer.clone());
+
+        let mut act = fixture_act();
+        act.act_id = format!("act-diff-time-{case_id}");
+        act.nonce = format!("nonce-diff-time-{case_id}");
+        act.freshness_ns = freshness_ns;
+
+        let kernel_err = gate
+            .authorize_photonic_act_with_evidence(&act, &envelope)
+            .await
+            .expect_err(&format!(
+                "ContainmentGate deveria rejeitar vetor temporal '{case_id}'"
+            ));
+        assert_eq!(
+            kernel_err.code, expected_kernel_code,
+            "código inesperado no ContainmentGate para '{case_id}': {kernel_err}"
+        );
+
+        let bundle = build_signed_h5_bundle_for_differential_test(
+            &act,
+            &envelope,
+            &gnmi,
+            envelope.now_ns,
+            envelope.now_ns,
+            &signer,
+        );
+        let (ok, verdict) = invoke_verifier(
+            &serde_json::to_string(&bundle).unwrap(),
+            &["--max-freshness-window-ns", &max_window_str],
+        );
+        assert!(
+            !ok && verdict["status"] == "FAIL_CLOSED",
+            "paridade temporal violada em '{case_id}': ContainmentGate rejeitou com {:?}, mas photonic-h5-verifier retornou {verdict}",
+            kernel_err.code
+        );
+        assert!(
+            verdict["rejection_codes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c == expected_verifier_code)),
+            "código de rejeição temporal divergente em '{case_id}': esperado {expected_verifier_code}, obtido {verdict}"
+        );
+    }
+
+    // 4. Coerência temporal estrita de recibo e fingerprint (issued_at_ns / captured_at_ns)
+    //    em bundles validamente assinados contra photonic-h5-verifier.
+    let gnmi = nominal_gnmi(&envelope);
+    let act = fixture_act();
+    let receipt_tap_temporal_cases = [
+        (
+            "issued-before-freshness",
+            act.freshness_ns - 1,
+            envelope.now_ns,
+        ),
+        (
+            "issued-before-sampled",
+            gnmi.sampled_at_ns - 1,
+            envelope.now_ns,
+        ),
+        ("issued-in-future", envelope.now_ns + 1, envelope.now_ns),
+        (
+            "captured-before-sampled",
+            envelope.now_ns,
+            gnmi.sampled_at_ns - 1,
+        ),
+        ("captured-in-future", envelope.now_ns, envelope.now_ns + 1),
+    ];
+
+    for (case_id, issued_at_ns, captured_at_ns) in receipt_tap_temporal_cases {
+        let bundle = build_signed_h5_bundle_for_differential_test(
+            &act,
+            &envelope,
+            &gnmi,
+            issued_at_ns,
+            captured_at_ns,
+            &signer,
+        );
+        let (ok, verdict) = invoke_verifier(&serde_json::to_string(&bundle).unwrap(), &[]);
+        assert!(
+            !ok && verdict["status"] == "FAIL_CLOSED",
+            "coerência temporal '{case_id}' deveria falhar fechado no photonic-h5-verifier: {verdict}"
+        );
+        assert!(
+            verdict["rejection_codes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c == "TIMESTAMP_INCOHERENT")),
+            "esperado TIMESTAMP_INCOHERENT em '{case_id}', obtido {verdict}"
+        );
+    }
+}
