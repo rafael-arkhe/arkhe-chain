@@ -142,6 +142,61 @@ class SourceRecoveryPreconditionResult:
     resumed_after_anchor_commit: bool = False
 
 
+EVENT_COMMON_KEYS: frozenset[str] = frozenset(
+    {
+        "event_id",
+        "event_kind",
+        "policy_version",
+        "actor_principal_id",
+        "actor_role",
+        "previous_event_digest",
+        "actor_signature_ed25519",
+        "event_digest",
+    }
+)
+
+EVENT_ALLOWED_KEYS_BY_KIND: dict[str, frozenset[str]] = {
+    "EVIDENCE_REGISTERED": EVENT_COMMON_KEYS
+    | frozenset({"evidence_id", "hypothesis_id", "evidence_record", "state_digest"}),
+    "EVIDENCE_ADJUDICATED": EVENT_COMMON_KEYS
+    | frozenset(
+        {
+            "evidence_id",
+            "hypothesis_id",
+            "previous_state_digest",
+            "qualification_status",
+            "adjudication_status",
+            "superseded_by_evidence_id",
+            "new_state_digest",
+        }
+    ),
+    "M4_RECEIPT_RECORDED": EVENT_COMMON_KEYS
+    | frozenset({"receipt_id", "hypothesis_id", "receipt", "receipt_digest"}),
+    "HYPOTHESIS_TRANSITION": EVENT_COMMON_KEYS
+    | frozenset(
+        {
+            "hypothesis_id",
+            "episode_id",
+            "from_state_version",
+            "to_state_version",
+            "to_state_digest",
+            "state_version_record",
+            "transition_type",
+            "reason_code",
+            "receipt_id",
+            "receipt_digest",
+            "evidence_ids",
+        }
+    ),
+    "DEPENDENCY_REGISTERED": EVENT_COMMON_KEYS | frozenset({"depends_on", "dependent"}),
+    "DEPENDENCY_CLOSED": EVENT_COMMON_KEYS | frozenset({"depends_on", "dependent", "reason_code"}),
+    "MANDATORY_INVESTIGATION_OPENED": EVENT_COMMON_KEYS
+    | frozenset({"investigation_id", "hypothesis_id"}),
+    "MANDATORY_INVESTIGATION_CLOSED": EVENT_COMMON_KEYS
+    | frozenset({"investigation_id", "hypothesis_id", "reason_code"}),
+}
+
+
 # ---------------------------------------------------------------------------
 # Exceções tipadas fail-closed
 # ---------------------------------------------------------------------------
@@ -162,6 +217,22 @@ class FaultInjectedError(RuntimeError):
 # ---------------------------------------------------------------------------
 # Protocolos públicos de consumo
 # ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class StrictJsonLoaderProtocol(Protocol):
+    """Contrato F0.1 de desserialização JSON estrita (rejeita chaves duplicadas e NaN/Infinity)."""
+
+    def __call__(self, raw: str | bytes | bytearray) -> Any: ...
+
+
+@runtime_checkable
+class SerializationContractProtocol(Protocol):
+    """Contrato de serialização/desserialização canônica estrita do LedgerV0616."""
+
+    def canonical_json(self, obj: Any) -> str: ...
+
+    def strict_json_loads(self, raw: str | bytes | bytearray) -> Any: ...
 
 
 @runtime_checkable
@@ -192,12 +263,12 @@ class AuthorityTrustStoreProtocol(Protocol):
 
     def verify_action_signature(
         self,
-        principal_id: str,
-        role: str,
         operation: str,
+        principal_id: str,
+        claimed_role: str,
         domain_tag: str,
-        obj: Any,
-        sig_hex: str,
+        signed_payload: dict[str, Any],
+        signature_hex: str,
     ) -> None: ...
 
 
@@ -243,7 +314,13 @@ class LedgerV0616Protocol(Protocol):
         fault_at: str | None = None,
     ) -> dict[str, Any]: ...
 
-    def verify_ledger_integrity(self) -> dict[str, Any]: ...
+    def verify_integrity_read_only(self) -> dict[str, Any]: ...
+
+    def verify_writable_state(self) -> dict[str, Any]: ...
+
+    def verify_ledger_integrity(self) -> dict[str, Any]:
+        """Fachada compatível delegando para `verify_writable_state()`."""
+        ...
 
 
 __all__ = [
@@ -260,6 +337,8 @@ __all__ = [
     "AnchorAuthorityServiceProtocol",
     "AuthorityTrustStoreProtocol",
     "BRANCH_B_RESUMABLE_APPROVAL_PHASES",
+    "EVENT_ALLOWED_KEYS_BY_KIND",
+    "EVENT_COMMON_KEYS",
     "EVENT_SIGN_DOMAIN",
     "FaultInjectedError",
     "IntegrityError",
@@ -273,7 +352,9 @@ __all__ = [
     "RECOVERY_OP_SCHEMA",
     "RETENTION_ENUM",
     "SOURCE_FILE_REPLACED_OR_TRUNCATED_BELOW_ANCHOR",
+    "SerializationContractProtocol",
     "SourceRecoveryPreconditionResult",
+    "StrictJsonLoaderProtocol",
     "TX_INTENT_SCHEMA",
     "VALID_ROLES",
 ]
