@@ -9,7 +9,10 @@
 //! reported as a live PCCS fetch (invariant `TEE-03`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use dcap_qvl::QuoteCollateralV3;
@@ -24,6 +27,45 @@ use crate::error::{TeeError, TeeResult};
 /// replacement for that check.
 pub const DEFAULT_COLLATERAL_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Limite máximo em bytes permitido ao ler arquivos do cache de colateral
+/// (`collateral-*.json` e `cache-index.json`), prevenindo alocação ilimitada.
+pub const MAX_COLLATERAL_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Comprimento máximo em bytes aceito por [`validate_cache_key`].
+const MAX_CACHE_KEY_LEN: usize = 64;
+
+/// Comprimento hexadecimal canônico de um Intel FMSPC (6 bytes = 12 dígitos hex).
+const FMSPC_HEX_LEN: usize = 12;
+
+/// Contador monotônico para nomes únicos de arquivos temporários em [`write_atomic`].
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Valida uma chave de cache de colateral (`[a-z0-9-]`, de 1 a 64 bytes).
+///
+/// Rejeita separadores de diretório, `..`, maiúsculas, espaços e chaves vazias
+/// ou acima de 64 bytes com [`TeeError::CacheCorrupt`].
+pub fn validate_cache_key(key: &str) -> TeeResult<()> {
+    if key.is_empty() || key.len() > MAX_CACHE_KEY_LEN {
+        return Err(TeeError::CacheCorrupt {
+            path: PathBuf::from(key),
+            reason: format!(
+                "invalid cache key length: expected 1..={MAX_CACHE_KEY_LEN} bytes, got {}",
+                key.len()
+            ),
+        });
+    }
+    if !key
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    {
+        return Err(TeeError::CacheCorrupt {
+            path: PathBuf::from(key),
+            reason: "invalid cache key: only [a-z0-9-] characters are allowed".into(),
+        });
+    }
+    Ok(())
+}
+
 /// File-name prefix for cache entries.
 const CACHE_FILE_PREFIX: &str = "collateral-";
 
@@ -36,6 +78,7 @@ const CACHE_INDEX_FILE: &str = "cache-index.json";
 
 /// Lightweight filesystem fingerprint used to invalidate stale index entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileStamp {
     len: u64,
     modified_secs: u64,
@@ -44,14 +87,36 @@ struct FileStamp {
 
 /// One indexed collateral cache file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CacheIndexEntry {
-    #[serde(flatten)]
-    stamp: FileStamp,
+    len: u64,
+    modified_secs: u64,
+    modified_nanos: u32,
     fetched_at_unix_us: u64,
+}
+
+impl CacheIndexEntry {
+    fn from_stamp(stamp: FileStamp, fetched_at_unix_us: u64) -> Self {
+        Self {
+            len: stamp.len,
+            modified_secs: stamp.modified_secs,
+            modified_nanos: stamp.modified_nanos,
+            fetched_at_unix_us,
+        }
+    }
+
+    fn stamp(&self) -> FileStamp {
+        FileStamp {
+            len: self.len,
+            modified_secs: self.modified_secs,
+            modified_nanos: self.modified_nanos,
+        }
+    }
 }
 
 /// On-disk index for fast `load_newest` scans without deserializing every file.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CacheIndex {
     entries: BTreeMap<String, CacheIndexEntry>,
 }
@@ -81,9 +146,79 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
+fn read_bounded_to_string(path: &Path, max_bytes: usize) -> TeeResult<String> {
+    let file = File::open(path).map_err(|e| TeeError::CacheIo {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| TeeError::CacheIo {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+    if buf.len() > max_bytes {
+        return Err(TeeError::CacheCorrupt {
+            path: path.to_path_buf(),
+            reason: format!("cache file exceeds maximum allowed size of {max_bytes} bytes"),
+        });
+    }
+    String::from_utf8(buf).map_err(|e| TeeError::CacheCorrupt {
+        path: path.to_path_buf(),
+        reason: format!("cache file is not valid UTF-8: {e}"),
+    })
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> TeeResult<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| TeeError::CacheIo {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache path has no valid file name",
+            ),
+        })?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let counter = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!("{file_name}.tmp.{}.{counter}", std::process::id()));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| TeeError::CacheIo {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(TeeError::CacheIo {
+            path: path.to_path_buf(),
+            source: e,
+        });
+    }
+    drop(file);
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(TeeError::CacheIo {
+            path: path.to_path_buf(),
+            source: e,
+        });
+    }
+
+    Ok(())
+}
+
 fn load_index(dir: &Path) -> CacheIndex {
     let path = dir.join(CACHE_INDEX_FILE);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Ok(raw) = read_bounded_to_string(&path, MAX_COLLATERAL_FILE_BYTES) else {
         return CacheIndex::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
@@ -95,14 +230,11 @@ fn save_index(dir: &Path, index: &CacheIndex) {
     let Ok(json) = serde_json::to_string(index) else {
         return;
     };
-    let _ = std::fs::write(dir.join(CACHE_INDEX_FILE), json);
+    let _ = write_atomic(&dir.join(CACHE_INDEX_FILE), json.as_bytes());
 }
 
 fn read_fetched_at_header(path: &Path) -> TeeResult<u64> {
-    let raw = std::fs::read_to_string(path).map_err(|e| TeeError::CacheIo {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
+    let raw = read_bounded_to_string(path, MAX_COLLATERAL_FILE_BYTES)?;
     let header: CollateralTimestampHeader =
         serde_json::from_str(&raw).map_err(|e| TeeError::CacheCorrupt {
             path: path.to_path_buf(),
@@ -157,6 +289,7 @@ pub enum CollateralValidity {
 
 /// A collateral set together with its fetch timestamp and provenance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CachedCollateral {
     /// The DCAP collateral itself.
     pub collateral: QuoteCollateralV3,
@@ -239,19 +372,22 @@ impl CachedCollateral {
 
     /// File-name stem used for this entry's cache file.
     ///
-    /// Prefers the FMSPC, which is stable across reboots of the same platform;
-    /// falls back to a truncated BLAKE3 of the `tcb_info` string when the signed
-    /// blob cannot be parsed.
+    /// Prefers a validated 12-hex-character FMSPC, which is stable across
+    /// reboots of the same platform; falls back to a truncated BLAKE3 of the
+    /// `tcb_info` string when the signed blob cannot be parsed or carries a
+    /// non-canonical FMSPC.
     pub fn cache_key(&self) -> String {
-        match self.fmspc() {
-            Some(fmspc) if !fmspc.trim().is_empty() => {
-                format!("fmspc-{}", fmspc.trim().to_ascii_lowercase())
-            }
-            _ => {
-                let digest = blake3::hash(self.collateral.tcb_info.as_bytes()).to_hex();
-                format!("tcbinfo-{}", &digest[..16])
+        if let Some(fmspc) = self.fmspc() {
+            let trimmed = fmspc.trim();
+            if trimmed.len() == FMSPC_HEX_LEN && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let candidate = format!("fmspc-{}", trimmed.to_ascii_lowercase());
+                if validate_cache_key(&candidate).is_ok() {
+                    return candidate;
+                }
             }
         }
+        let digest = blake3::hash(self.collateral.tcb_info.as_bytes()).to_hex();
+        format!("tcbinfo-{}", &digest[..16])
     }
 
     /// Path this entry occupies inside `dir`.
@@ -265,8 +401,8 @@ impl CachedCollateral {
     /// Write the entry into `dir`, creating the directory when needed, and
     /// return the path written.
     ///
-    /// The write is not atomic; a partially written file is detected as
-    /// [`TeeError::CacheCorrupt`] by the loaders rather than being trusted.
+    /// Uses an atomic write (`<file>.tmp.<pid>.<counter>` + `sync_all` +
+    /// `rename`) so concurrent readers never observe a partially written file.
     pub fn save(&self, dir: &Path) -> TeeResult<PathBuf> {
         std::fs::create_dir_all(dir).map_err(|e| TeeError::CacheIo {
             path: dir.to_path_buf(),
@@ -275,10 +411,7 @@ impl CachedCollateral {
 
         let path = self.cache_path(dir);
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, json).map_err(|e| TeeError::CacheIo {
-            path: path.clone(),
-            source: e,
-        })?;
+        write_atomic(&path, json.as_bytes())?;
 
         if let (Some(name), Some(stamp)) =
             (path.file_name().and_then(|n| n.to_str()), file_stamp(&path))
@@ -286,10 +419,7 @@ impl CachedCollateral {
             let mut index = load_index(dir);
             index.entries.insert(
                 name.to_string(),
-                CacheIndexEntry {
-                    stamp,
-                    fetched_at_unix_us: self.fetched_at_unix_us,
-                },
+                CacheIndexEntry::from_stamp(stamp, self.fetched_at_unix_us),
             );
             save_index(dir, &index);
         }
@@ -334,10 +464,7 @@ pub fn list_cache_files(dir: &Path) -> TeeResult<Vec<PathBuf>> {
 
 /// Read one cache file and stamp it as [`CollateralSource::LocalCache`].
 fn load_file(path: &Path) -> TeeResult<CachedCollateral> {
-    let raw = std::fs::read_to_string(path).map_err(|e| TeeError::CacheIo {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
+    let raw = read_bounded_to_string(path, MAX_COLLATERAL_FILE_BYTES)?;
 
     let mut entry: CachedCollateral =
         serde_json::from_str(&raw).map_err(|e| TeeError::CacheCorrupt {
@@ -355,6 +482,7 @@ fn load_file(path: &Path) -> TeeResult<CachedCollateral> {
 
 /// Load the entry stored under an explicit `key`, or `None` when absent.
 pub fn load_by_key(dir: &Path, key: &str) -> TeeResult<Option<CachedCollateral>> {
+    validate_cache_key(key)?;
     let path = dir.join(format!("{CACHE_FILE_PREFIX}{key}{CACHE_FILE_SUFFIX}"));
     if !path.exists() {
         return Ok(None);
@@ -395,7 +523,7 @@ fn load_newest_with_stats(dir: &Path) -> TeeResult<(Option<CachedCollateral>, Lo
 
         let stamp = file_stamp(&path);
         if let (Some(stamp), Some(indexed)) = (stamp, index.entries.get(&name)) {
-            if indexed.stamp == stamp {
+            if indexed.stamp() == stamp {
                 stats.index_hits += 1;
                 candidates.push((indexed.fetched_at_unix_us, name, path));
                 continue;
@@ -408,10 +536,7 @@ fn load_newest_with_stats(dir: &Path) -> TeeResult<(Option<CachedCollateral>, Lo
                 if let Some(stamp) = stamp {
                     index.entries.insert(
                         name.clone(),
-                        CacheIndexEntry {
-                            stamp,
-                            fetched_at_unix_us,
-                        },
+                        CacheIndexEntry::from_stamp(stamp, fetched_at_unix_us),
                     );
                     index_dirty = true;
                 }
@@ -868,5 +993,21 @@ mod tests {
         let loaded = loaded.unwrap().expect("entry loaded from read-only dir");
         assert_eq!(loaded.fetched_at_unix_us, 4_200_000);
         assert!(loaded.is_degraded());
+    }
+
+    #[test]
+    fn cache_index_and_file_stamp_reject_unknown_fields() {
+        let valid = r#"{"entries":{"collateral-fmspc-00906ea10000.json":{"len":10,"modified_secs":1,"modified_nanos":2,"fetched_at_unix_us":3}}}"#;
+        let parsed: CacheIndex = serde_json::from_str(valid).expect("valid index parses");
+        assert_eq!(parsed.entries.len(), 1);
+
+        let top_level_extra = r#"{"entries":{},"extra":true}"#;
+        assert!(serde_json::from_str::<CacheIndex>(top_level_extra).is_err());
+
+        let nested_extra = r#"{"entries":{"collateral-fmspc-00906ea10000.json":{"len":10,"modified_secs":1,"modified_nanos":2,"fetched_at_unix_us":3,"extra":true}}}"#;
+        assert!(serde_json::from_str::<CacheIndex>(nested_extra).is_err());
+
+        let file_stamp_extra = r#"{"len":10,"modified_secs":1,"modified_nanos":2,"extra":true}"#;
+        assert!(serde_json::from_str::<FileStamp>(file_stamp_extra).is_err());
     }
 }

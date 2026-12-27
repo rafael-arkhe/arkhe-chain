@@ -306,13 +306,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.actuator_map_json is not None:
-        actuator_map = loads_strict_json_object(
-            args.actuator_map_json.read_text(encoding="utf-8"),
-            context=f"ActuatorMap JSON ({args.actuator_map_json})",
-        )
-    else:
-        actuator_map = load_actuator_map_from_crate(REPO_ROOT)
+    try:
+        if args.actuator_map_json is not None:
+            actuator_map = loads_strict_json_object(
+                args.actuator_map_json.read_text(encoding="utf-8"),
+                context=f"ActuatorMap JSON ({args.actuator_map_json})",
+            )
+        else:
+            actuator_map = load_actuator_map_from_crate(REPO_ROOT)
+    except ValueError as exc:
+        message = str(exc)
+        if not message.startswith("FAIL_CLOSED:"):
+            message = f"FAIL_CLOSED: {message}"
+        print(message, file=sys.stderr)
+        return 1
 
     errors = verify_urdf_parity(args.urdf, actuator_map)
     if errors:
