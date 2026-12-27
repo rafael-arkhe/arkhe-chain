@@ -40,6 +40,7 @@ AUTHORITY_TOKEN_C2_MISMATCH_CODE = "authority_token_c2_mismatch"
 AUTHORITY_TOKEN_CASCADE_SLA_DIGEST_MISSING_CODE = "authority_token_cascade_sla_digest_missing"
 AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISSING_CODE = "authority_token_asi3_rsi_digest_missing"
 AUTHORITY_TOKEN_ASI3_RSI_DIGEST_MISMATCH_CODE = "authority_token_asi3_rsi_digest_mismatch"
+AUTHORITY_TOKEN_TRANSITION_DIGEST_MISMATCH_CODE = "authority_token_transition_digest_mismatch"
 
 _DITL_APPROVAL_ALLOWED_FIELDS: frozenset[str] = frozenset(
     {
@@ -971,6 +972,11 @@ class AuthorityToken:
         required_min_autonomy_stage: Any | None = None,
         required_min_c2_level: int | None = None,
         max_c2_level: int | None = None,
+        expected_transition_preconditions_digest: str | None = None,
+        expected_go_no_go_snapshot_digest: str | None = None,
+        expected_aaca_receipt_ref_digest: str | None = None,
+        expected_constitution_sha256: str | None = None,
+        expected_cascade_revocation_sla_digest: str | None = None,
         expected_asi3_supervised_rsi_evidence_digest: str | None = None,
     ) -> None:
         if not isinstance(self.token_id, str) or not self.token_id.strip():
