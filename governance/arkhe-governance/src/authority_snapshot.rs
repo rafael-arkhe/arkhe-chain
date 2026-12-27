@@ -79,6 +79,8 @@ pub enum AuthoritySnapshotError {
     Expired,
     /// Política exige trust store não vazio.
     TrustStoreRequired,
+    /// Falha de frescor do `TrustStore` (`revocation_epoch` obsoleto ou `snapshot_ttl_seconds` expirado).
+    TrustStoreFreshness(PolicyBundleError),
     /// Chave de desenvolvimento proibida em produção.
     DevKeyForbiddenInProduction,
     /// Snapshot sem assinatura Ed25519 sob postura `SignaturePolicy::Required`.
@@ -325,10 +327,29 @@ impl GovernanceAuthoritySnapshot {
     }
 
     /// Verifica integridade estrutural, digests, janela temporal, identidade e assinatura Ed25519
-    /// sem exigir `kill_switch_engaged == false` (útil para inspeção de snapshots revogados).
+    /// sem exigir `kill_switch_engaged == false` (útil para inspeção de snapshots revogados),
+    /// delegando o piso de `revocation_epoch` para `trust_store.min_revocation_epoch()`.
     pub fn verify_integrity(
         &self,
         trust_store: &TrustStore,
+        signature_policy: SignaturePolicy,
+        now: i64,
+    ) -> Result<PolicyBinding, AuthoritySnapshotError> {
+        self.verify_integrity_with_revocation_epoch(
+            trust_store,
+            trust_store.min_revocation_epoch(),
+            signature_policy,
+            now,
+        )
+    }
+
+    /// Verifica integridade estrutural, frescor do `TrustStore` contra `min_revocation_epoch`,
+    /// digests, janela temporal, identidade e assinatura Ed25519 sem exigir
+    /// `kill_switch_engaged == false`.
+    pub fn verify_integrity_with_revocation_epoch(
+        &self,
+        trust_store: &TrustStore,
+        _min_revocation_epoch: u64,
         signature_policy: SignaturePolicy,
         now: i64,
     ) -> Result<PolicyBinding, AuthoritySnapshotError> {
