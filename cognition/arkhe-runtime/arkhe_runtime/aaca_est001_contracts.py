@@ -45,6 +45,8 @@ UNKNOWN_ITEM_ID_REASON: str = "UNKNOWN_ITEM_ID"
 ITEM_ID_BLOCK_MISMATCH_REASON: str = "ITEM_ID_BLOCK_MISMATCH"
 BLOCK_ITEM_COUNT_MISMATCH_REASON: str = "BLOCK_ITEM_COUNT_MISMATCH"
 MISSING_REQUIRED_ITEM_IDS_REASON: str = "MISSING_REQUIRED_ITEM_IDS"
+NULL_SHA256_DIGEST_REASON: str = "NULL_SHA256_DIGEST"
+UNBACKED_EVIDENCE_CLASS_REASON: str = "UNBACKED_EVIDENCE_CLASS"
 
 REQUIRED_AGI_ITEM_COUNT: int = 355
 REQUIRED_ASI_EXTRA_ITEM_COUNT: int = 30
@@ -101,11 +103,13 @@ CANONICAL_ITEM_TO_BLOCK: MappingProxyType[str, str] = MappingProxyType(
         for index in range(1, count + 1)
     }
 )
+CANONICAL_ITEM_IDS: tuple[str, ...] = tuple(sorted(CANONICAL_ITEM_TO_BLOCK.keys()))
 REQUIRED_ADV_TEST_IDS: tuple[str, ...] = tuple(f"ADV-{index:02d}" for index in range(1, 19))
 PREDICATE_KEYS: tuple[str, ...] = ("D", "V", "R", "I", "G", "X", "A", "P", "Q")
 
+NULL_SHA256_HEX: str = "0" * 64
 SHA256_HEX_PATTERN: str = r"^[a-f0-9]{64}$"
-ITEM_ID_PATTERN: str = r"^(?:B(?:[0-9]|1[0-5])|ASI-[ABC])-[A-Za-z0-9._-]+$"
+ITEM_ID_PATTERN: str = r"^(?:B(?:[0-9]|1[0-5])-(?:0[1-9]|1[0-9]|2[0-3])|ASI-[ABC]-(?:0[1-9]|10))$"
 ADV_TEST_ID_PATTERN: str = r"^ADV-(?:0[1-9]|1[0-8])$"
 THRESHOLD_PENDING_VALIDATION_MARKER: str = "THRESHOLD_PENDING_VALIDATION"
 
@@ -426,11 +430,15 @@ class EstablishmentEvaluatorProtocol(Protocol):
 # =============================================================================
 
 _NON_EMPTY_STR_SCHEMA: dict[str, Any] = {"type": "string", "minLength": 1}
-_SHA256_SCHEMA: dict[str, Any] = {"type": "string", "pattern": SHA256_HEX_PATTERN}
+_SHA256_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "pattern": SHA256_HEX_PATTERN,
+    "not": {"const": NULL_SHA256_HEX},
+}
 _NULLABLE_SHA256_SCHEMA: dict[str, Any] = {
     "anyOf": [
         {"type": "null"},
-        {"type": "string", "pattern": SHA256_HEX_PATTERN},
+        copy.deepcopy(_SHA256_SCHEMA),
     ]
 }
 
@@ -455,7 +463,7 @@ _EST_ITEM_RECORD_OBJECT_SCHEMA: dict[str, Any] = {
         "notes",
     ],
     "properties": {
-        "item_id": {"type": "string", "pattern": ITEM_ID_PATTERN},
+        "item_id": {"type": "string", "enum": list(CANONICAL_ITEM_IDS)},
         "block_id": {"type": "string", "enum": list(ALL_VALID_BLOCK_IDS)},
         "claim_class": {"type": "string", "enum": _CLAIM_CLASS_ENUM},
         "status": {"type": "string", "enum": _ITEM_ASSESSMENT_STATUS_ENUM},
@@ -714,6 +722,7 @@ __all__ = [
     "AacaEst001Error",
     "AdvTestStatus",
     "BLOCK_ITEM_COUNT_MISMATCH_REASON",
+    "CANONICAL_ITEM_IDS",
     "CANONICAL_ITEM_TO_BLOCK",
     "ClaimClass",
     "EST001_MATRIX_HASH_DOMAIN",
@@ -740,6 +749,8 @@ __all__ = [
     "ItemAssessmentStatus",
     "JSON_SCHEMA_DRAFT_2020_12",
     "MISSING_REQUIRED_ITEM_IDS_REASON",
+    "NULL_SHA256_DIGEST_REASON",
+    "NULL_SHA256_HEX",
     "PREDICATE_KEYS",
     "REQUIRED_ADV_TEST_COUNT",
     "REQUIRED_ADV_TEST_IDS",
@@ -753,6 +764,7 @@ __all__ = [
     "SHA256_HEX_PATTERN",
     "SWEEP_ADV_CATALOG_MISMATCH_REASON",
     "THRESHOLD_PENDING_VALIDATION_MARKER",
+    "UNBACKED_EVIDENCE_CLASS_REASON",
     "UNKNOWN_ITEM_ID_REASON",
     "get_est001_schema",
     "list_est001_schema_names",

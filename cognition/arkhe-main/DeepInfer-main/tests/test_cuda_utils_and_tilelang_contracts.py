@@ -111,6 +111,8 @@ namespace torch {
 inline constexpr int kCUDA = 1;
 inline constexpr int kByte = 1;
 
+inline int g_from_blob_calls = 0;
+
 struct Device {
     int id = kCUDA;
     Device(int d = kCUDA) : id(d) {}
@@ -123,6 +125,7 @@ struct Tensor {
 
 template <typename Deleter>
 inline Tensor from_blob(void* ptr, at::IntArrayRef sizes, Deleter&&, const at::TensorOptions&) {
+    ++g_from_blob_calls;
     return Tensor{ptr, sizes.dims};
 }
 } // namespace torch
@@ -166,13 +169,15 @@ struct cudaIpcMemHandle_t {
 
 inline int g_cu_mem_alloc_calls = 0;
 inline size_t g_last_alloc_bytes = 0;
+inline void* g_next_alloc_ptr = reinterpret_cast<void*>(0x10000);
 inline int g_ipc_get_calls = 0;
 inline int g_ipc_open_calls = 0;
+inline void* g_next_ipc_open_ptr = reinterpret_cast<void*>(0x20000);
 
 inline CUresult cuMemAlloc(CUdeviceptr* dptr, size_t bytesize) {
     ++g_cu_mem_alloc_calls;
     g_last_alloc_bytes = bytesize;
-    *dptr = static_cast<CUdeviceptr>(0x10000);
+    *dptr = reinterpret_cast<CUdeviceptr>(g_next_alloc_ptr);
     return CUDA_SUCCESS;
 }
 
@@ -192,7 +197,7 @@ inline cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void* devPtr)
 
 inline cudaError_t cudaIpcOpenMemHandle(void** devPtr, cudaIpcMemHandle_t, unsigned int) {
     ++g_ipc_open_calls;
-    *devPtr = reinterpret_cast<void*>(0x20000);
+    *devPtr = g_next_ipc_open_ptr;
     return cudaSuccess;
 }
 
@@ -254,27 +259,42 @@ int main() {
     }
     assert(g_cu_mem_alloc_calls == 0);
 
-    // 2. round_up_page_size deve rejeitar 0 e overflow acima de SIZE_MAX - 4095.
+    // 2. checked_round_up_page_size e round_up_page_size devem rejeitar 0 e overflow acima de SIZE_MAX - 4095.
+    expect_fail_closed("checked_round_up_zero", [] { (void)cu::checked_round_up_page_size(0); });
+    expect_fail_closed("checked_round_up_overflow_max", [] { (void)cu::checked_round_up_page_size(std::numeric_limits<size_t>::max()); });
+    expect_fail_closed("checked_round_up_overflow_boundary", [] { (void)cu::checked_round_up_page_size(cu::kMaxAllocBytes + 1); });
+    assert(cu::checked_round_up_page_size(cu::kMaxAllocBytes) == cu::kMaxAllocBytes);
+    assert(cu::checked_round_up_page_size(1) == 4096);
+    assert(cu::checked_round_up_page_size(4096) == 4096);
+    assert(cu::checked_round_up_page_size(4097) == 8192);
     expect_fail_closed("round_up_zero", [] { (void)cu::round_up_page_size(0); });
     expect_fail_closed("round_up_overflow_max", [] { (void)cu::round_up_page_size(std::numeric_limits<size_t>::max()); });
     expect_fail_closed("round_up_overflow_boundary", [] { (void)cu::round_up_page_size(cu::kMaxAllocBytes + 1); });
     assert(cu::round_up_page_size(cu::kMaxAllocBytes) == cu::kMaxAllocBytes);
-    assert(cu::round_up_page_size(1) == 4096);
-    assert(cu::round_up_page_size(4096) == 4096);
-    assert(cu::round_up_page_size(4097) == 8192);
 
     // 3. export_ipc_tensor deve rejeitar ptr == 0 e nbytes <= 0 antes de cudaIpcGetMemHandle.
     expect_fail_closed("export_null_ptr", [] { (void)cu::export_ipc_tensor(0, 64); });
-    expect_fail_closed("export_zero_nbytes", [] { (void)cu::export_ipc_tensor(0x1000, 0); });
-    expect_fail_closed("export_negative_nbytes", [] { (void)cu::export_ipc_tensor(0x1000, -128); });
+    expect_fail_closed("export_null_ptr_and_zero", [] { (void)cu::export_ipc_tensor(0, 0); });
+    for (ssize_t bad_nbytes : {ssize_t{0}, ssize_t{-1}, ssize_t{-64}, ssize_t{-128}, std::numeric_limits<ssize_t>::min()}) {
+        expect_fail_closed("export_non_positive_nbytes", [&] { (void)cu::export_ipc_tensor(0x1000, bad_nbytes); });
+    }
     assert(g_ipc_get_calls == 0);
 
-    // 4. import_ipc_tensor deve rejeitar payload truncado e info.nbytes <= 0 antes de cudaIpcOpenMemHandle.
+    // 4. import_ipc_tensor deve rejeitar payload vazio/truncado/excedente e info.nbytes <= 0 antes de cudaIpcOpenMemHandle.
+    expect_fail_closed("import_empty_payload", [] {
+        py::bytes bad("", 0);
+        (void)cu::import_ipc_tensor(bad);
+    });
     expect_fail_closed("import_bad_payload_size", [] {
         py::bytes bad("short", 5);
         (void)cu::import_ipc_tensor(bad);
     });
-    for (ssize_t bad_nbytes : {static_cast<ssize_t>(0), static_cast<ssize_t>(-1), static_cast<ssize_t>(-4096)}) {
+    expect_fail_closed("import_oversized_payload", [] {
+        std::string oversized(sizeof(cu::ipc_mem_handle_info) + 8, '\\0');
+        py::bytes bad(oversized.data(), oversized.size());
+        (void)cu::import_ipc_tensor(bad);
+    });
+    for (ssize_t bad_nbytes : {ssize_t{0}, ssize_t{-1}, ssize_t{-64}, ssize_t{-4096}, std::numeric_limits<ssize_t>::min()}) {
         cu::ipc_mem_handle_info info{};
         info.nbytes = bad_nbytes;
         py::bytes payload(reinterpret_cast<const char*>(&info), sizeof(info));
@@ -298,6 +318,20 @@ int main() {
     auto imported = cu::import_ipc_tensor(exported);
     assert(g_ipc_open_calls == 1);
     assert(imported.has_value() && imported->sizes.size() == 1 && imported->sizes[0] == 256);
+
+    // 6. Ponteiro nulo devolvido pelo driver deve resultar em std::nullopt sem chamar from_blob.
+    const int blobs_before_null = torch::g_from_blob_calls;
+    g_next_alloc_ptr = nullptr;
+    auto null_alloc = cu::alloc_tensor(128);
+    assert(!null_alloc.has_value());
+    assert(torch::g_from_blob_calls == blobs_before_null);
+    g_next_alloc_ptr = reinterpret_cast<void*>(0x10000);
+
+    g_next_ipc_open_ptr = nullptr;
+    auto null_ipc = cu::import_ipc_tensor(exported);
+    assert(!null_ipc.has_value());
+    assert(torch::g_from_blob_calls == blobs_before_null);
+    g_next_ipc_open_ptr = reinterpret_cast<void*>(0x20000);
 
     return 0;
 }
