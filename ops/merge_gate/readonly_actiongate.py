@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+import unicodedata
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -40,19 +42,29 @@ REQUIRED_GATES = tuple(f"AG-{i:02d}" for i in range(1, 11))
 VALID_AUTH_TYPES = ("MERGE_AUTHORIZED", "DELETE_AUTHORIZED", "ARCHIVE_AUTHORIZED")
 # Blocker 4: strict positive closed allowlist for branch deletion
 ELIGIBLE_DELETE_CATEGORIES = frozenset({"MERGED_AND_RETAINED", "STALE_NO_UNIQUE_COMMITS"})
-
-
-def _reject_json_constant(value: str) -> Any:
-    raise ValueError(f"constante JSON nao permitida no schema: {value!r}")
+CANONICALIZATION_PROFILE = "AACA-F0.1-B27-NFC-JCS-SHA256"
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
+    result: dict[str, Any] = {}
     for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"chave duplicada no schema JSON: {key!r}")
-        obj[key] = value
-    return obj
+        if key in result:
+            raise ValueError(f"chave JSON duplicada rejeitada (fail-closed): {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"constante JSON nao finita rejeitada (fail-closed): {token!r}")
+
+
+def strict_json_loads(raw: str) -> Any:
+    """Carrega JSON em modo fail-closed rejeitando chaves duplicadas e NaN/Infinity."""
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_non_finite_constant,
+    )
 
 
 @lru_cache(maxsize=len(SCHEMA_FILES))
@@ -62,16 +74,16 @@ def _load_merge_protocol_schema(name: str) -> dict[str, Any]:
     if filename is None:
         raise ValueError(f"schema de protocolo de merge desconhecido: {name!r}")
     schema_path = SCHEMA_DIR / filename
-    schema = json.loads(
-        schema_path.read_text(encoding="utf-8"),
-        parse_constant=_reject_json_constant,
-        object_pairs_hook=_reject_duplicate_keys,
-    )
+    schema = strict_json_loads(schema_path.read_text(encoding="utf-8"))
     if not isinstance(schema, dict):
         raise ValueError(f"schema {name!r} deve ser um objeto JSON")
     if schema.get("$schema") != DRAFT_2020_12_URI:
         raise ValueError(f"schema {name!r} deve declarar $schema Draft 2020-12")
-    if schema.get("type") != "object" or not isinstance(schema.get("properties"), dict) or not isinstance(schema.get("required"), list):
+    if (
+        schema.get("type") != "object"
+        or not isinstance(schema.get("properties"), dict)
+        or not isinstance(schema.get("required"), list)
+    ):
         raise ValueError(f"schema {name!r} com estrutura de objeto raiz invalida")
     return schema
 
@@ -86,7 +98,7 @@ def _merge_protocol_validator(name: str) -> Any:
 
 
 def _json_equals(left: Any, right: Any) -> bool:
-    if isinstance(left, bool) != isinstance(right, bool):
+    if isinstance(left, bool) is not isinstance(right, bool):
         return False
     return bool(left == right)
 
@@ -103,7 +115,7 @@ def _matches_json_type(value: Any, expected: str) -> bool:
     if expected == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if expected == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
     if expected == "null":
         return value is None
     return False
@@ -194,12 +206,21 @@ def _validate_schema_node_stdlib(instance: Any, schema: dict[str, Any], label: s
                 if not isinstance(clause, dict):
                     errors.append(f"{label}:{path}:clausula allOf invalida")
                     continue
-                if "if" in clause and "then" in clause:
-                    if isinstance(clause["if"], dict) and isinstance(clause["then"], dict):
-                        if not _validate_schema_node_stdlib(instance, clause["if"], label, path):
+                if "if" in clause:
+                    if not isinstance(clause["if"], dict):
+                        errors.append(f"{label}:{path}:clausula if invalida em allOf")
+                        continue
+                    cond_errors = _validate_schema_node_stdlib(instance, clause["if"], label, path)
+                    if not cond_errors and "then" in clause:
+                        if isinstance(clause["then"], dict):
                             errors.extend(_validate_schema_node_stdlib(instance, clause["then"], label, path))
-                    else:
-                        errors.append(f"{label}:{path}:clausula if/then invalida em allOf")
+                        else:
+                            errors.append(f"{label}:{path}:clausula then invalida em allOf")
+                    elif cond_errors and "else" in clause:
+                        if isinstance(clause["else"], dict):
+                            errors.extend(_validate_schema_node_stdlib(instance, clause["else"], label, path))
+                        else:
+                            errors.append(f"{label}:{path}:clausula else invalida em allOf")
                 else:
                     errors.extend(_validate_schema_node_stdlib(instance, clause, label, path))
 
@@ -212,7 +233,7 @@ def _validate_against_merge_protocol_schema(instance: Any, schema_name: str, lab
             validator = _merge_protocol_validator(schema_name)
             return [f"{label}:{error.json_path}:{error.message}" for error in validator.iter_errors(instance)]
         return _validate_schema_node_stdlib(instance, _load_merge_protocol_schema(schema_name), label)
-    except (OSError, json.JSONDecodeError, ValueError, SchemaError) as exc:
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, SchemaError) as exc:
         return [f"erro ao carregar schema {label}: {type(exc).__name__}"]
 
 
@@ -222,7 +243,7 @@ def validate_merge_readiness_manifest(manifest: dict[str, Any]) -> list[str]:
 
 
 def validate_invariant_impact_matrix(invariant_matrix: dict[str, Any]) -> list[str]:
-    """Valida matriz contra schemas/merge-protocol/invariant-impact-matrix.schema.json (fail-closed)."""
+    """Valida matriz de invariantes contra schemas/merge-protocol/invariant-impact-matrix.schema.json (fail-closed)."""
     return _validate_against_merge_protocol_schema(invariant_matrix, "invariant_matrix", "invariant-impact-matrix")
 
 
@@ -231,9 +252,64 @@ def validate_authorization_record(authorization: dict[str, Any]) -> list[str]:
     return _validate_against_merge_protocol_schema(authorization, "authorization", "authorization-record")
 
 
+def _normalize_nfc(value: Any) -> Any:
+    if value is None or isinstance(value, bool) or isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("valores float nao finitos nao sao permitidos em F0.1 B27 / JCS")
+        return 0 if value == 0.0 else value
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, (list, tuple)):
+        return [_normalize_nfc(item) for item in value]
+    if isinstance(value, dict):
+        normalized_dict: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("chaves de objeto JSON devem ser strings")
+            norm_key = unicodedata.normalize("NFC", key)
+            if norm_key in normalized_dict:
+                raise ValueError(f"colisao de chave apos normalizacao NFC: {norm_key!r}")
+            normalized_dict[norm_key] = _normalize_nfc(item)
+        return normalized_dict
+    raise TypeError(f"tipo nao serializavel em F0.1 B27 / JCS: {type(value).__name__}")
+
+
+def _jcs_encode(value: Any) -> str:
+    """Serializa valor ja normalizado em NFC segundo RFC 8785 JCS (UTF-8 literal, chaves ordenadas em UTF-16)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("valores float nao finitos nao sao permitidos em RFC 8785 JCS")
+        return "0" if value == 0.0 else json.dumps(value, allow_nan=False)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    if isinstance(value, list):
+        return "[" + ",".join(_jcs_encode(item) for item in value) + "]"
+    if isinstance(value, dict):
+        ordered_keys = sorted(value.keys(), key=lambda k: k.encode("utf-16-be"))
+        pairs = [
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_encode(value[k])}"
+            for k in ordered_keys
+        ]
+        return "{" + ",".join(pairs) + "}"
+    raise TypeError(f"tipo nao serializavel em RFC 8785 JCS: {type(value).__name__}")
+
+
 def canonical_sha256(obj: dict[str, Any], exclude_key: str) -> str:
-    stripped = {k: v for k, v in obj.items() if k != exclude_key}
-    raw = json.dumps(stripped, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    """Calcula SHA-256 canonico conforme F0.1 B27 (Unicode NFC -> RFC 8785 JCS -> SHA-256)."""
+    if not isinstance(obj, dict):
+        raise TypeError("canonical_sha256 exige um objeto JSON (dict)")
+    norm_exclude = unicodedata.normalize("NFC", exclude_key)
+    normalized = _normalize_nfc(obj)
+    stripped = {k: v for k, v in normalized.items() if k != norm_exclude}
+    raw = _jcs_encode(stripped).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -299,8 +375,13 @@ def evaluate_merge_gate(
         failed_gates.append("AG-03")
 
     # Check manifest digest integrity
-    expected_m_sha = canonical_sha256(manifest, "manifest_digest")
-    if manifest.get("manifest_digest") != expected_m_sha:
+    try:
+        expected_m_sha = canonical_sha256(manifest, "manifest_digest")
+    except (TypeError, ValueError) as exc:
+        reasons.append(f"erro de canonizacao em manifest: {type(exc).__name__}")
+        failed_gates.append("AG-03")
+        expected_m_sha = None
+    if expected_m_sha is not None and manifest.get("manifest_digest") != expected_m_sha:
         reasons.append("hash divergente em manifest_digest")
         failed_gates.append("AG-03")
 
@@ -310,7 +391,8 @@ def evaluate_merge_gate(
         failed_gates.append("AG-10")
 
     # Blocker 5: explicit declaration-only provenance boundary
-    prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+    raw_prov = manifest.get("provenance")
+    prov = raw_prov if isinstance(raw_prov, dict) else {}
     if prov.get("signature_valid") is not True:
         reasons.append("assinatura invalida ou ausente")
         failed_gates.append("AG-01")
@@ -328,8 +410,13 @@ def evaluate_merge_gate(
             reasons.extend(matrix_schema_errors)
             failed_gates.append("AG-04")
         if isinstance(invariant_matrix, dict):
-            expected_im_sha = canonical_sha256(invariant_matrix, "matrix_digest")
-            if invariant_matrix.get("matrix_digest") != expected_im_sha:
+            try:
+                expected_im_sha = canonical_sha256(invariant_matrix, "matrix_digest")
+            except (TypeError, ValueError) as exc:
+                reasons.append(f"erro de canonizacao em invariant_matrix: {type(exc).__name__}")
+                failed_gates.append("AG-04")
+                expected_im_sha = None
+            if expected_im_sha is not None and invariant_matrix.get("matrix_digest") != expected_im_sha:
                 reasons.append("hash divergente em matrix_digest")
                 failed_gates.append("AG-04")
             if manifest.get("invariant_matrix_digest") != invariant_matrix.get("matrix_digest"):
@@ -338,7 +425,7 @@ def evaluate_merge_gate(
             if invariant_matrix.get("candidate_sha") != candidate_sha:
                 reasons.append("Invariant Impact Matrix refere-se a candidate_sha diferente do manifesto")
                 failed_gates.append("AG-04")
-            entries = invariant_matrix.get("entries")
+            entries = invariant_matrix.get("entries", [])
             if isinstance(entries, list):
                 for entry in entries:
                     if not isinstance(entry, dict):
@@ -357,7 +444,8 @@ def evaluate_merge_gate(
                             failed_gates.append("AG-04")
 
     # Rollback vs containment check for persistent effects
-    rec = manifest.get("recovery_plan") if isinstance(manifest.get("recovery_plan"), dict) else {}
+    raw_rec = manifest.get("recovery_plan")
+    rec = raw_rec if isinstance(raw_rec, dict) else {}
     if rec.get("has_persistent_effects") is True:
         if rec.get("strategy") == "ROLLBACK" or not rec.get("containment_plan_ref"):
             reasons.append("efeitos persistentes exigem estrategia de contencao (nao apenas rollback simples)")

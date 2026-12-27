@@ -29,6 +29,30 @@ def _start_test_server() -> tuple[HTTPServer, str, list[dict[str, Any]], list[st
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
 
+        def do_GET(self) -> None:  # noqa: N802
+            routes: dict[str, bytes] = {
+                "/ok": b'{"status":"admitted","ok":true}',
+                "/dup-keys": b'{"a":1,"a":2}',
+                "/nfc-collision": b'{"caf\\u00e9":1,"cafe\\u0301":2}',
+                "/nan": b'{"metric": NaN}',
+                "/inf": b'{"metric": Infinity}',
+                "/neg-inf": b'{"metric": -Infinity}',
+                "/rpc-dup-and-nan": b'{"jsonrpc":"2.0","id":1,"result":"0x00","result":"0x01","gas":NaN}',
+                "/rpc-dup-only": b'{"jsonrpc":"2.0","id":1,"result":"0x00","result":"0x01"}',
+                "/rpc-nan-only": b'{"jsonrpc":"2.0","id":1,"result":"0x01","gas":NaN}',
+            }
+            if self.path in routes:
+                body = routes[self.path]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
@@ -103,62 +127,23 @@ def _start_test_server() -> tuple[HTTPServer, str, list[dict[str, Any]], list[st
                 self.wfile.write(body)
                 return
 
-            if self.path == "/dup-keys":
-                body = b'{"status":"admitted","status":"rejected"}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            if self.path == "/nfc-collision":
-                body = b'{"caf\\u00e9":1,"cafe\\u0301":2}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            if self.path == "/nan-response":
-                body = b'{"score": NaN}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            if self.path == "/inf-response":
-                body = b'{"score": Infinity}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            self.send_response(404)
-            self.end_headers()
-
-        def do_GET(self) -> None:  # noqa: N802
-            routes: dict[str, bytes] = {
-                "/ok": b'{"status":"admitted","ok":true}',
-                "/dup-keys": b'{"a":1,"a":2}',
+            post_f01_routes: dict[str, bytes] = {
+                "/dup-key-and-nan-response": b'{"ok":false,"ok":true,"score":NaN}',
+                "/dup-key-response": b'{"ok":false,"ok":true}',
+                "/dup-keys": b'{"status":"admitted","status":"rejected"}',
                 "/nfc-collision": b'{"caf\\u00e9":1,"cafe\\u0301":2}',
-                "/nan": b'{"metric": NaN}',
-                "/inf": b'{"metric": Infinity}',
-                "/neg-inf": b'{"metric": -Infinity}',
+                "/nan-response": b'{"score": NaN}',
+                "/inf-response": b'{"score": Infinity}',
             }
-            if self.path in routes:
-                body = routes[self.path]
+            if self.path in post_f01_routes:
+                body = post_f01_routes[self.path]
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
                 return
+
             self.send_response(404)
             self.end_headers()
 
@@ -253,7 +238,16 @@ def test_fetch_bounded_json_rejects_duplicate_keys_and_nan() -> None:
             "status": "admitted",
             "ok": True,
         }
-        for bad_path in ("/dup-keys", "/nfc-collision", "/nan", "/inf", "/neg-inf"):
+        for bad_path in (
+            "/dup-keys",
+            "/nfc-collision",
+            "/nan",
+            "/inf",
+            "/neg-inf",
+            "/rpc-dup-and-nan",
+            "/rpc-dup-only",
+            "/rpc-nan-only",
+        ):
             with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
                 fetch_bounded_json(f"{base_url}{bad_path}", timeout_secs=2.0)
     finally:
@@ -275,7 +269,14 @@ def test_post_bounded_json_object_rejects_nan_request_and_duplicate_key_response
         # Rejeição deve ocorrer antes de qualquer envio de rede.
         assert received == []
 
-        for bad_path in ("/dup-keys", "/nfc-collision", "/nan-response", "/inf-response"):
+        for bad_path in (
+            "/dup-keys",
+            "/nfc-collision",
+            "/nan-response",
+            "/inf-response",
+            "/dup-key-and-nan-response",
+            "/dup-key-response",
+        ):
             with pytest.raises(HttpEgressError, match="FAIL_CLOSED"):
                 post_bounded_json_object(
                     f"{base_url}{bad_path}",

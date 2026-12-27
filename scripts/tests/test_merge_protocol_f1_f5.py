@@ -575,58 +575,73 @@ class TestMergeProtocolF1F5Hardened(unittest.TestCase):
 
 
 class TestMergeProtocolF1F5(unittest.TestCase):
-    def test_evaluate_merge_gate_rejects_schema_bypass_on_manifest_and_empty_invariant_matrix(self) -> None:
-        # 1) Manifest com propriedade extra nao permitida e digest recalculado nao pode passar fail-open
-        ctx_extra_manifest = make_valid_context()
-        ctx_extra_manifest["manifest"]["unexpected_bypass_flag"] = True
-        ctx_extra_manifest["manifest"]["manifest_digest"] = ag.canonical_sha256(
-            ctx_extra_manifest["manifest"], "manifest_digest"
-        )
-        res_extra_manifest = ag.evaluate_merge_gate(**ctx_extra_manifest)
-        self.assertEqual(res_extra_manifest["decision"], "BLOCKED")
-        self.assertFalse(res_extra_manifest["eligible_for_human_merge"])
-        self.assertIn("AG-03", res_extra_manifest["failed_gates"])
+    """Testes consumidores fail-closed para validacao de schemas, JSON estrito e F0.1 B27 (NFC + RFC 8785 JCS)."""
 
-        # 2) Manifest com changed_files vazio (viola minItems=1) e digest valido bloqueado em AG-03
+    @staticmethod
+    def _recompute_digests(ctx: dict[str, Any]) -> None:
+        matrix = ctx["invariant_matrix"]
+        manifest = ctx["manifest"]
+        if isinstance(matrix, dict):
+            matrix["matrix_digest"] = ag.canonical_sha256(matrix, "matrix_digest")
+            if isinstance(manifest, dict):
+                manifest["invariant_matrix_digest"] = matrix["matrix_digest"]
+        if isinstance(manifest, dict):
+            manifest["manifest_digest"] = ag.canonical_sha256(manifest, "manifest_digest")
+
+    def test_evaluate_merge_gate_rejects_schema_bypass_on_manifest_and_empty_invariant_matrix(self) -> None:
+        # (a) manifest sem campos obrigatorios (changed_files, test_report_refs, limitations)
+        for missing_field in ("changed_files", "test_report_refs", "limitations"):
+            ctx = make_valid_context()
+            del ctx["manifest"][missing_field]
+            self._recompute_digests(ctx)
+            self.assertTrue(
+                ag.validate_merge_readiness_manifest(ctx["manifest"]),
+                f"manifesto sem {missing_field} deveria falhar na validacao de schema",
+            )
+            res = ag.evaluate_merge_gate(**ctx)
+            self.assertEqual(res["decision"], "BLOCKED")
+            self.assertFalse(res["eligible_for_human_merge"], f"deveria bloquear manifesto sem {missing_field}")
+            self.assertIn("AG-03", res["failed_gates"])
+
+        # manifest com propriedade extra (additionalProperties: false)
+        ctx_extra_m = make_valid_context()
+        ctx_extra_m["manifest"]["unexpected_bypass_field"] = True
+        self._recompute_digests(ctx_extra_m)
+        self.assertTrue(ag.validate_merge_readiness_manifest(ctx_extra_m["manifest"]))
+        res_extra_m = ag.evaluate_merge_gate(**ctx_extra_m)
+        self.assertEqual(res_extra_m["decision"], "BLOCKED")
+        self.assertFalse(res_extra_m["eligible_for_human_merge"])
+        self.assertIn("AG-03", res_extra_m["failed_gates"])
+
+        # manifest com changed_files vazio (viola minItems: 1)
         ctx_empty_files = make_valid_context()
         ctx_empty_files["manifest"]["changed_files"] = []
-        ctx_empty_files["manifest"]["manifest_digest"] = ag.canonical_sha256(
-            ctx_empty_files["manifest"], "manifest_digest"
-        )
+        self._recompute_digests(ctx_empty_files)
+        self.assertTrue(ag.validate_merge_readiness_manifest(ctx_empty_files["manifest"]))
         res_empty_files = ag.evaluate_merge_gate(**ctx_empty_files)
         self.assertEqual(res_empty_files["decision"], "BLOCKED")
         self.assertFalse(res_empty_files["eligible_for_human_merge"])
         self.assertIn("AG-03", res_empty_files["failed_gates"])
 
-        # 3) Invariant Impact Matrix com entries vazio (viola minItems=1) e digests validos bloqueada em AG-04
-        ctx_empty_matrix = make_valid_context()
-        ctx_empty_matrix["invariant_matrix"]["entries"] = []
-        ctx_empty_matrix["invariant_matrix"]["matrix_digest"] = ag.canonical_sha256(
-            ctx_empty_matrix["invariant_matrix"], "matrix_digest"
-        )
-        ctx_empty_matrix["manifest"]["invariant_matrix_digest"] = ctx_empty_matrix["invariant_matrix"]["matrix_digest"]
-        ctx_empty_matrix["manifest"]["manifest_digest"] = ag.canonical_sha256(
-            ctx_empty_matrix["manifest"], "manifest_digest"
-        )
-        res_empty_matrix = ag.evaluate_merge_gate(**ctx_empty_matrix)
-        self.assertEqual(res_empty_matrix["decision"], "BLOCKED")
-        self.assertFalse(res_empty_matrix["eligible_for_human_merge"])
-        self.assertIn("AG-04", res_empty_matrix["failed_gates"])
+        # (b) invariant_matrix com entries: [] (viola minItems: 1)
+        ctx_empty_im = make_valid_context()
+        ctx_empty_im["invariant_matrix"]["entries"] = []
+        self._recompute_digests(ctx_empty_im)
+        self.assertTrue(ag.validate_invariant_impact_matrix(ctx_empty_im["invariant_matrix"]))
+        res_empty_im = ag.evaluate_merge_gate(**ctx_empty_im)
+        self.assertEqual(res_empty_im["decision"], "BLOCKED")
+        self.assertFalse(res_empty_im["eligible_for_human_merge"])
+        self.assertIn("AG-04", res_empty_im["failed_gates"])
 
-        # 4) Invariant Impact Matrix com propriedade extra e digests validos bloqueada em AG-04
-        ctx_extra_matrix = make_valid_context()
-        ctx_extra_matrix["invariant_matrix"]["unexpected_bypass_flag"] = True
-        ctx_extra_matrix["invariant_matrix"]["matrix_digest"] = ag.canonical_sha256(
-            ctx_extra_matrix["invariant_matrix"], "matrix_digest"
-        )
-        ctx_extra_matrix["manifest"]["invariant_matrix_digest"] = ctx_extra_matrix["invariant_matrix"]["matrix_digest"]
-        ctx_extra_matrix["manifest"]["manifest_digest"] = ag.canonical_sha256(
-            ctx_extra_matrix["manifest"], "manifest_digest"
-        )
-        res_extra_matrix = ag.evaluate_merge_gate(**ctx_extra_matrix)
-        self.assertEqual(res_extra_matrix["decision"], "BLOCKED")
-        self.assertFalse(res_extra_matrix["eligible_for_human_merge"])
-        self.assertIn("AG-04", res_extra_matrix["failed_gates"])
+        # invariant_matrix com propriedade extra (additionalProperties: false)
+        ctx_extra_im = make_valid_context()
+        ctx_extra_im["invariant_matrix"]["unexpected_matrix_field"] = "bypass"
+        self._recompute_digests(ctx_extra_im)
+        self.assertTrue(ag.validate_invariant_impact_matrix(ctx_extra_im["invariant_matrix"]))
+        res_extra_im = ag.evaluate_merge_gate(**ctx_extra_im)
+        self.assertEqual(res_extra_im["decision"], "BLOCKED")
+        self.assertFalse(res_extra_im["eligible_for_human_merge"])
+        self.assertIn("AG-04", res_extra_im["failed_gates"])
 
     def test_validate_merge_readiness_manifest_negative_cases(self) -> None:
         valid = make_valid_context()["manifest"]
@@ -695,36 +710,93 @@ class TestMergeProtocolF1F5(unittest.TestCase):
                 ag._load_merge_protocol_schema.cache_clear()
                 ag._merge_protocol_validator.cache_clear()
 
-    def test_stdlib_fallback_enforces_manifest_and_invariant_matrix_schemas(self) -> None:
-        with mock.patch.object(ag, "Draft202012Validator", None), mock.patch.object(ag, "FormatChecker", None):
-            ctx = make_valid_context()
-            res_ok = ag.evaluate_merge_gate(**ctx)
+    def test_canonical_sha256_enforces_f01_b27_nfc_jcs_invariance(self) -> None:
+        import hashlib
+
+        self.assertEqual(ag.CANONICALIZATION_PROFILE, "AACA-F0.1-B27-NFC-JCS-SHA256")
+
+        # Equivalencia exata entre strings NFC e NFD (em valores e chaves)
+        payload_nfc = {"descri\u00e7\u00e3o": "Revis\u00e3o de seguran\u00e7a", "manifest_digest": "ignore-me"}
+        payload_nfd = {"descric\u0327a\u0303o": "Revisa\u0303o de seguranc\u0327a", "manifest_digest": "other"}
+        digest_nfc = ag.canonical_sha256(payload_nfc, "manifest_digest")
+        digest_nfd = ag.canonical_sha256(payload_nfd, "manifest_digest")
+        self.assertEqual(digest_nfc, digest_nfd)
+
+        # Codificacao UTF-8 literal (ensure_ascii=False), sem escape \uXXXX legado
+        expected_literal = hashlib.sha256(
+            '{"descri\u00e7\u00e3o":"Revis\u00e3o de seguran\u00e7a"}'.encode()
+        ).hexdigest()
+        self.assertEqual(digest_nfc, expected_literal)
+
+        # Ordenacao RFC 8785 JCS por UTF-16 code units: U+1F600 (0xD83D 0xDE00) vem ANTES de U+FB01 (0xFB01)
+        payload_utf16 = {"\ufb01": 1, "\U0001f600": 2, "digest": "x"}
+        expected_jcs = hashlib.sha256('{"\U0001f600":2,"\ufb01":1}'.encode()).hexdigest()
+        self.assertEqual(ag.canonical_sha256(payload_utf16, "digest"), expected_jcs)
+
+        # Rejeita NaN/Infinity e colisao de chaves apos normalizacao NFC
+        with self.assertRaises(ValueError):
+            ag.canonical_sha256({"valor": float("nan")}, "digest")
+        with self.assertRaises(ValueError):
+            ag.canonical_sha256({"e\u0301": 1, "\u00e9": 2}, "digest")
+
+    def test_stdlib_fallback_enforces_all_schemas_without_jsonschema(self) -> None:
+        with (
+            mock.patch.object(ag, "Draft202012Validator", None),
+            mock.patch.object(ag, "FormatChecker", None),
+        ):
+            # Contexto valido continua passando no fallback stdlib
+            valid_ctx = make_valid_context()
+            self.assertEqual(ag.validate_merge_readiness_manifest(valid_ctx["manifest"]), [])
+            self.assertEqual(ag.validate_invariant_impact_matrix(valid_ctx["invariant_matrix"]), [])
+            self.assertEqual(ag.validate_authorization_record(valid_ctx["authorization"]), [])
+            res_ok = ag.evaluate_merge_gate(**valid_ctx)
             self.assertEqual(res_ok["decision"], "ELIGIBLE_PENDING_EXECUTION")
             self.assertTrue(res_ok["eligible_for_human_merge"])
 
-            ctx_bad_manifest = make_valid_context()
-            ctx_bad_manifest["manifest"]["provenance"]["slsa_level"] = True
-            ctx_bad_manifest["manifest"]["manifest_digest"] = ag.canonical_sha256(
-                ctx_bad_manifest["manifest"], "manifest_digest"
-            )
-            res_bad_manifest = ag.evaluate_merge_gate(**ctx_bad_manifest)
-            self.assertEqual(res_bad_manifest["decision"], "BLOCKED")
-            self.assertIn("AG-03", res_bad_manifest["failed_gates"])
+            # Manifest sem limitations falha no fallback stdlib
+            bad_m = make_valid_context()
+            del bad_m["manifest"]["limitations"]
+            self._recompute_digests(bad_m)
+            res_m = ag.evaluate_merge_gate(**bad_m)
+            self.assertEqual(res_m["decision"], "BLOCKED")
+            self.assertFalse(res_m["eligible_for_human_merge"])
+            self.assertIn("AG-03", res_m["failed_gates"])
 
-            ctx_empty_matrix = make_valid_context()
-            ctx_empty_matrix["invariant_matrix"]["entries"] = []
-            ctx_empty_matrix["invariant_matrix"]["matrix_digest"] = ag.canonical_sha256(
-                ctx_empty_matrix["invariant_matrix"], "matrix_digest"
-            )
-            ctx_empty_matrix["manifest"]["invariant_matrix_digest"] = ctx_empty_matrix["invariant_matrix"][
-                "matrix_digest"
-            ]
-            ctx_empty_matrix["manifest"]["manifest_digest"] = ag.canonical_sha256(
-                ctx_empty_matrix["manifest"], "manifest_digest"
-            )
-            res_empty_matrix = ag.evaluate_merge_gate(**ctx_empty_matrix)
-            self.assertEqual(res_empty_matrix["decision"], "BLOCKED")
-            self.assertIn("AG-04", res_empty_matrix["failed_gates"])
+            # Manifest com slsa_level bool falha no fallback stdlib
+            bad_slsa = make_valid_context()
+            bad_slsa["manifest"]["provenance"]["slsa_level"] = True
+            self._recompute_digests(bad_slsa)
+            res_slsa = ag.evaluate_merge_gate(**bad_slsa)
+            self.assertEqual(res_slsa["decision"], "BLOCKED")
+            self.assertIn("AG-03", res_slsa["failed_gates"])
+
+            # Invariant matrix com entries: [] falha no fallback stdlib
+            bad_im = make_valid_context()
+            bad_im["invariant_matrix"]["entries"] = []
+            self._recompute_digests(bad_im)
+            res_im = ag.evaluate_merge_gate(**bad_im)
+            self.assertEqual(res_im["decision"], "BLOCKED")
+            self.assertFalse(res_im["eligible_for_human_merge"])
+            self.assertIn("AG-04", res_im["failed_gates"])
+
+            # Propriedade extra em provenance aninhado falha no fallback stdlib
+            bad_nested = make_valid_context()
+            bad_nested["manifest"]["provenance"]["forged_flag"] = True
+            self._recompute_digests(bad_nested)
+            res_nested = ag.evaluate_merge_gate(**bad_nested)
+            self.assertEqual(res_nested["decision"], "BLOCKED")
+            self.assertFalse(res_nested["eligible_for_human_merge"])
+            self.assertIn("AG-03", res_nested["failed_gates"])
+
+    def test_strict_json_loads_rejects_duplicate_keys_and_non_finite_constants(self) -> None:
+        with self.assertRaises(ValueError):
+            ag.strict_json_loads('{"a": 1, "a": 2}')
+        with self.assertRaises(ValueError):
+            ag.strict_json_loads('{"x": NaN}')
+        with self.assertRaises(ValueError):
+            ag.strict_json_loads('{"x": Infinity}')
+        with self.assertRaises(ValueError):
+            ag.strict_json_loads('{"x": -Infinity}')
 
 
 if __name__ == "__main__":
