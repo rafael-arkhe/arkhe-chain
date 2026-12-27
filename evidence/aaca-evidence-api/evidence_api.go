@@ -367,16 +367,23 @@ func (s *InMemoryEvidenceStore) GetByID(_ context.Context, tenantID, id string) 
 }
 
 // SQLRLSPolicyAuditor audita a migração PostgreSQL quanto a ENABLE/FORCE RLS.
+//
+// Contrato imutável: migrationSQL é imutável após a construção da instância e
+// sua validação por ValidatePostgresRLSMigration é puramente determinística e
+// fail-closed. Portanto, o resultado da auditoria pode ser avaliado uma única
+// vez por instância e reutilizado em O(1) nas verificações subsequentes.
 type SQLRLSPolicyAuditor struct {
 	migrationSQL string
 }
 
-// NewSQLRLSPolicyAuditor cria um auditor de política PostgreSQL RLS.
+// NewSQLRLSPolicyAuditor cria um auditor de política PostgreSQL RLS com
+// contrato imutável e avaliação determinística fail-closed sobre migrationSQL.
 func NewSQLRLSPolicyAuditor(migrationSQL string) *SQLRLSPolicyAuditor {
 	return &SQLRLSPolicyAuditor{migrationSQL: migrationSQL}
 }
 
-// AuditRLSPolicy valida a política RLS em modo fail-closed.
+// AuditRLSPolicy retorna o resultado determinístico fail-closed da política RLS
+// sobre o migrationSQL imutável da instância.
 func (a *SQLRLSPolicyAuditor) AuditRLSPolicy(_ context.Context) error {
 	if a == nil {
 		return ErrRLSPolicyInvalid
@@ -458,6 +465,20 @@ type durationHistogram struct {
 	buckets []uint64
 	count   uint64
 	sum     float64
+}
+
+// metricsSnapshot representa uma cópia pontual e isolada do estado interno de
+// PrometheusMetrics, coletada sob mutex para permitir ordenação, formatação e
+// escrita HTTP sem reter o lock durante operações de I/O.
+type metricsSnapshot struct {
+	requests         map[reqMetricKey]uint64
+	rejections       map[string]uint64
+	replays          uint64
+	buckets          []float64
+	durations        map[string]durationHistogram
+	traceparentValid uint64
+	traceparentInval uint64
+	ready            bool
 }
 
 // PrometheusMetrics exporta métricas no formato Prometheus 0.0.4 com
