@@ -24,19 +24,20 @@ MAPPED_FILES: tuple[str, ...] = (
     "apps/arkhe-ask/tests/crash_recovery.rs",
     "evidence/arkhe-wormgraph/src/fencing.rs",
     "evidence/arkhe-wormgraph/src/retention.rs",
+    "orchestration/arkhe-runtime/tests/http_auth_fencing_replay.rs",
 )
 
 EXPECTED_MAPPED_PROTOCOLS: list[str] = [
     "DB-T02",
     "DB-T03",
     "DB-T08",
-    "DB-T11",
     "DB-T12",
     "DB-T13",
     "DB-T14b",
     "DB-T15",
     "DB-T21",
     "DB-T23",
+    "DB-T26",
     "DB-T27",
     "DB-T29",
     "DB-T30",
@@ -113,7 +114,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertIsNotNone(doc)
         self.assertIsNotNone(digest)
         assert doc is not None
-        self.assertEqual(doc["schema_version"], "1.1")
+        self.assertEqual(doc["schema_version"], "1.2")
 
         all_ids = [entry["protocol_id"] for entry in doc["protocols"]]
         self.assertIn("DB-T14b", all_ids)
@@ -136,7 +137,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
         self.assertEqual(rc, 0, msg=stderr.getvalue())
         report = json.loads(stdout.getvalue())
         self.assertEqual(report["status"], "PASS")
-        self.assertEqual(report["schema_version"], "1.1")
+        self.assertEqual(report["schema_version"], "1.2")
         self.assertEqual(report["summary"]["total_protocols"], 32)
         self.assertEqual(report["summary"]["mapped_protocols"], 13)
         self.assertEqual(report["summary"]["unmapped_protocols"], 19)
@@ -159,8 +160,35 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 "--exact",
             ],
         )
+        self.assertEqual(by_id["DB-T02"]["test_kind"], "integration")
+        self.assertEqual(
+            by_id["DB-T02"]["tests"][0]["name"],
+            "outbox_wal_tail_suppression_is_detected_fail_closed",
+        )
+        self.assertEqual(by_id["DB-T12"]["test_kind"], "integration")
+        self.assertEqual(
+            by_id["DB-T12"]["tests"][0]["name"],
+            "rejects_stale_fencing_epoch_and_replayed_mutating_token",
+        )
+        self.assertEqual(by_id["DB-T14b"]["test_kind"], "integration")
+        self.assertEqual(
+            by_id["DB-T14b"]["tests"][0]["name"],
+            "probabilistic_filter_corruption_triggers_err_db_asi_filter_corruption_and_authoritative_fallback",
+        )
         self.assertEqual(by_id["DB-T15"]["test_kind"], "lib")
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T15"]["tests"]],
+            [
+                "retention::tests::safe_reclaim_watermark_enforces_monotonic_tuple_and_anchored_ceiling"
+            ],
+        )
         self.assertEqual(by_id["DB-T21"]["test_kind"], "lib")
+        self.assertEqual(
+            [t["name"] for t in by_id["DB-T21"]["tests"]],
+            [
+                "retention::tests::retention_policy_vacuum_reclaim_uses_only_logical_tuple_never_wall_clock"
+            ],
+        )
         self.assertEqual(by_id["DB-T30"]["test_kind"], "integration")
         self.assertEqual(
             by_id["DB-T30"]["tests"][0]["command"],
@@ -302,27 +330,47 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 msg=f"Esperada rejeição de DB-T32 / ausência de DB-T14b; obtido: {violations}",
             )
 
-        # Caso 6: remoção de qualquer teste Rust mapeado dos PRs #2330, #2331 e DB-T02/DB-T14b falha fechado
-        pr_2330_2331_cases: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+        # Caso 6: remoção de qualquer teste Rust mapeado dedicado (1:1 sem sobreposição) falha fechado
+        dedicated_rust_cases: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+            (
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "outbox_wal_tail_suppression_is_detected_fail_closed",
+                ("DB-T02",),
+            ),
             (
                 "evidence/arkhe-wormgraph/src/fencing.rs",
                 "control_ctx_promote_enforces_serializable_isolation",
                 ("DB-T08",),
             ),
             (
+                "orchestration/arkhe-runtime/tests/http_auth_fencing_replay.rs",
+                "rejects_stale_fencing_epoch_and_replayed_mutating_token",
+                ("DB-T12",),
+            ),
+            (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
-                "fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commit_seq_over_http",
-                ("DB-T02", "DB-T11", "DB-T12"),
+                "probabilistic_filter_corruption_triggers_err_db_asi_filter_corruption_and_authoritative_fallback",
+                ("DB-T14b",),
+            ),
+            (
+                "evidence/arkhe-wormgraph/src/retention.rs",
+                "safe_reclaim_watermark_enforces_monotonic_tuple_and_anchored_ceiling",
+                ("DB-T15",),
             ),
             (
                 "evidence/arkhe-wormgraph/src/retention.rs",
                 "retention_policy_vacuum_reclaim_uses_only_logical_tuple_never_wall_clock",
-                ("DB-T15", "DB-T21"),
+                ("DB-T21",),
+            ),
+            (
+                "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
+                "fencing_epoch_guard_tuple_rejects_stale_commit_seq_with_err_stale_commit_seq_over_http",
+                ("DB-T26",),
             ),
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
                 "durability_profile_replicated_control_plane_rejects_local_wal_for_f3_in_outbox_and_federation",
-                ("DB-T14b", "DB-T27"),
+                ("DB-T27",),
             ),
             (
                 "orchestration/arkhe-runtime/tests/exec_dispatch_outbox_reconciliation.rs",
@@ -330,9 +378,9 @@ class RustDbTAggregatorTests(unittest.TestCase):
                 ("DB-T30",),
             ),
         )
-        for rel_file, fn_name, expected_protocols in pr_2330_2331_cases:
+        for rel_file, fn_name, expected_protocols in dedicated_rust_cases:
             with (
-                self.subTest(case=f"pr_2330_2331_removed_{fn_name}"),
+                self.subTest(case=f"dedicated_removed_{fn_name}"),
                 tempfile.TemporaryDirectory() as td,
             ):
                 repo = _copy_real_fixture_repo(Path(td))
@@ -384,9 +432,9 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(
                 by_id_default["DB-T29"]["external_dependencies"], ["postgres", "kafka"]
             )
-            self.assertEqual(len(cmds_default), 21)
+            self.assertEqual(len(cmds_default), 19)
             lib_cmds = [cmd for cmd in cmds_default if "--lib" in cmd]
-            self.assertEqual(len(lib_cmds), 6)
+            self.assertEqual(len(lib_cmds), 4)
             for cmd in lib_cmds:
                 self.assertEqual(cmd[:5], ["cargo", "test", "--locked", "-p", "arkhe-wormgraph"])
                 self.assertEqual(cmd[5], "--lib")
@@ -406,7 +454,7 @@ class RustDbTAggregatorTests(unittest.TestCase):
             self.assertEqual(summary_all["ignored_protocols"], 0)
             self.assertEqual(summary_all["not_run_protocols"], 19)
             self.assertEqual(summary_all["failure_injection_coverage"], round(13 / 32, 6))
-            self.assertEqual(len(cmds_all), 22)
+            self.assertEqual(len(cmds_all), 20)
             crash_cmds = [cmd for cmd in cmds_all if "crash_recovery" in cmd]
             self.assertEqual(len(crash_cmds), 1)
             self.assertIn("--ignored", crash_cmds[0])
@@ -505,6 +553,55 @@ class RustDbTAggregatorTests(unittest.TestCase):
                         v.protocol_id == "DB-T08" and v.code == agg.ERR_SCHEMA_VIOLATION
                         for v in violations
                     )
+                )
+
+            # Caso 5: função de teste Rust duplicada entre protocolos distintos falha fechado
+            with self.subTest(case="duplicate_rust_test_across_protocols"):
+                broken = json.loads(json.dumps(base_doc))
+                db_t26_cfg = next(
+                    entry["cargo_test"]
+                    for entry in broken["protocols"]
+                    if entry["protocol_id"] == "DB-T26"
+                )
+                for entry in broken["protocols"]:
+                    if entry["protocol_id"] == "DB-T11":
+                        entry["status"] = "MAPPED"
+                        entry["phase"] = "phase-2-rust-reuse"
+                        entry["cargo_test"] = json.loads(json.dumps(db_t26_cfg))
+                        entry.pop("reason", None)
+                manifest_path.write_text(json.dumps(broken), encoding="utf-8")
+                _, _, violations = agg.validate_manifest(repo)
+                self.assertTrue(
+                    any(
+                        v.protocol_id == "DB-T26"
+                        and v.code == agg.ERR_DUPLICATE_RUST_TEST_MAPPING
+                        and "DB-T11" in v.message
+                        for v in violations
+                    ),
+                    msg=(
+                        "Esperada rejeição ERR_DUPLICATE_RUST_TEST_MAPPING ao reutilizar "
+                        f"função de teste entre DB-T11 e DB-T26; obtido: {violations}"
+                    ),
+                )
+
+            # Caso 5b: função de teste Rust duplicada dentro do mesmo protocolo falha fechado
+            with self.subTest(case="duplicate_rust_test_within_same_protocol"):
+                broken = json.loads(json.dumps(base_doc))
+                for entry in broken["protocols"]:
+                    if entry["protocol_id"] == "DB-T02":
+                        fn_name = entry["cargo_test"]["test_functions"][0]
+                        entry["cargo_test"]["test_functions"].append(fn_name)
+                manifest_path.write_text(json.dumps(broken), encoding="utf-8")
+                _, _, violations = agg.validate_manifest(repo)
+                self.assertTrue(
+                    any(
+                        v.protocol_id == "DB-T02" and v.code == agg.ERR_DUPLICATE_RUST_TEST_MAPPING
+                        for v in violations
+                    ),
+                    msg=(
+                        "Esperada rejeição ERR_DUPLICATE_RUST_TEST_MAPPING para função "
+                        f"duplicada em DB-T02; obtido: {violations}"
+                    ),
                 )
 
 

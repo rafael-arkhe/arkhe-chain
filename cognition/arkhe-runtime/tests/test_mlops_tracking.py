@@ -12,6 +12,7 @@ Valida:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -2589,3 +2590,100 @@ def test_read_records_and_mlflow_rest_reject_non_finite_json(tmp_path: Path) -> 
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_read_records_and_mlflow_rest_reject_duplicate_json_keys(tmp_path: Path) -> None:
+    """Teste consumidor fail-closed: rejeita chaves JSON duplicadas e colisões NFC em read_records e MlflowHttpTracker."""
+    # 1. Linha JSONL com entry_kind duplicado ("eval_run" -> "noop") e record_digest adulterado
+    #    NÃO pode ignorar a verificação de integridade — deve falhar fechado com invalid_ledger_entry.
+    duplicate_ledger_cases = (
+        (
+            "dup_entry_kind_bypass",
+            '{"entry_kind": "eval_run", "entry_kind": "noop", '
+            '"record": {"run_id": "forged"}, "record_digest": "' + "0" * 64 + '"}\n',
+        ),
+        (
+            "nested_dup_key",
+            '{"entry_kind": "drift_verdict", "verdict": {"status": "PASS", "status": "FAIL"}}\n',
+        ),
+        (
+            "nfc_collision_key",
+            '{"entry_kind": "drift_verdict", "caf\\u00e9": 1, "cafe\\u0301": 2}\n',
+        ),
+    )
+    for case_name, raw_line in duplicate_ledger_cases:
+        ledger_path = tmp_path / f"{case_name}.jsonl"
+        ledger_path.write_text(raw_line, encoding="utf-8")
+        tracker = MlflowOrLocalTracker(ledger_path)
+        with pytest.raises(MlopsTrackingError) as exc_info:
+            tracker.read_records()
+        assert exc_info.value.reason == "invalid_ledger_entry"
+
+    # 2. Servidor HTTP local devolvendo respostas 200 e 404 com chaves duplicadas e colisões NFC
+    class _DuplicateKeyJsonHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            routes: dict[str, tuple[int, bytes]] = {
+                "/ok-dup": (200, b'{"run_id": "a", "run_id": "b"}'),
+                "/ok-nfc": (200, b'{"caf\\u00e9": 1, "cafe\\u0301": 2}'),
+                "/notfound-dup": (
+                    404,
+                    b'{"error_code": "RESOURCE_DOES_NOT_EXIST", "error_code": "SPOOFED"}',
+                ),
+                "/notfound-nfc": (
+                    404,
+                    b'{"error_code": "RESOURCE_DOES_NOT_EXIST", "caf\\u00e9": 1, "cafe\\u0301": 2}',
+                ),
+                "/notfound-text": (404, b"plain not found"),
+            }
+            status_code, body = routes.get(self.path, (200, b"{}"))
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _DuplicateKeyJsonHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = MlflowHttpTracker(tracking_uri=f"http://127.0.0.1:{port}")
+
+        for path in ("/ok-dup", "/ok-nfc", "/notfound-dup", "/notfound-nfc"):
+            with pytest.raises(MlflowTrackingError):
+                client._request_json("GET", path)
+
+        # Fallback controlado para 404 em texto plano continua preservado
+        status_404, body_404 = client._request_json("GET", "/notfound-text")
+        assert status_404 == 404
+        assert body_404["error_code"] == "RESOURCE_DOES_NOT_EXIST"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+    # 3. Guarda AST estática em mlops_tracking.py: toda chamada json.loads deve definir
+    #    parse_constant e object_pairs_hook não nulos.
+    mlops_path = Path(__file__).resolve().parents[1] / "arkhe_runtime" / "mlops_tracking.py"
+    tree = ast.parse(mlops_path.read_text(encoding="utf-8"), filename=str(mlops_path))
+    loads_checked = 0
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "json"
+            and node.func.attr == "loads"
+        ):
+            loads_checked += 1
+            for req_kw in ("parse_constant", "object_pairs_hook"):
+                kw = next((k for k in node.keywords if k.arg == req_kw), None)
+                if kw is None or (isinstance(kw.value, ast.Constant) and kw.value.value is None):
+                    violations.append(
+                        f"mlops_tracking.py:{node.lineno}: json.loads sem {req_kw} fail-closed"
+                    )
+    assert loads_checked > 0, "Anti-vacuidade: nenhuma chamada json.loads encontrada."
+    assert not violations, "\n".join(violations)

@@ -2,6 +2,7 @@
 //! relays `recordHeartbeat(uint64,uint64,bytes32)` on-chain, and publishes Ed25519-signed
 //! [`SafetyEpochLease`] records to a fast-read shared-memory bus.
 
+use arkhe_core::egress::{is_metadata_hostname, validate_outbound_ip};
 use arkhe_kernel::safety_lease::{
     derive_evm_proof_hash, SafetyEpochLease, SafetyLeaseError, SharedMemoryLeaseBus,
     DEFAULT_MAX_CLOCK_SKEW_SECS, SAFETY_EPOCH_LEASE_VERSION,
@@ -9,7 +10,7 @@ use arkhe_kernel::safety_lease::{
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use ed25519_dalek::SigningKey;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use std::{
     sync::{
@@ -57,7 +58,14 @@ pub enum DistributorError {
     LeaseBus(#[from] SafetyLeaseError),
     #[error("invalid distributor configuration: {0}")]
     Config(String),
+    #[error("URL de endpoint HTTP insegura ou bloqueada por política anti-SSRF: {0}")]
+    UnsafeEndpointUrl(String),
+    #[error("corpo de resposta HTTP excede o limite máximo de {max_bytes} bytes")]
+    ResponseBodyTooLarge { max_bytes: usize },
 }
+
+/// Alias explícito para compatibilidade de contrato com [`DistributorError`].
+pub type LeaseDistributorError = DistributorError;
 
 /// Observer interface for Juno `xclock-heartbeat-supervisor` CosmWasm contract.
 #[async_trait]
@@ -418,23 +426,123 @@ pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout padrão total de requisição HTTP para clientes RPC/LCD do `arkhe-lease-distributor`.
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Limite máximo (2 MiB) para leitura de corpo JSON em respostas HTTP do `arkhe-lease-distributor`.
+pub const MAX_LEASE_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_strict_loopback_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.');
+    if normalized.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = normalized
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(normalized);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4 == std::net::Ipv4Addr::LOCALHOST,
+        Ok(std::net::IpAddr::V6(v6)) => v6 == std::net::Ipv6Addr::LOCALHOST,
+        Err(_) => false,
+    }
+}
+
+/// Valida em modo fail-closed uma URL de endpoint LCD/RPC contra SSRF, credenciais embutidas
+/// (`userinfo`), esquemas inválidos e `http://` remoto.
+///
+/// Retorna `Ok(true)` quando o destino validado é loopback local (`127.0.0.1`, `::1`, `localhost`)
+/// e `Ok(false)` para destinos remotos `https://`.
+pub fn validate_endpoint_url(endpoint: &str) -> Result<bool, DistributorError> {
+    if endpoint.is_empty()
+        || endpoint.trim() != endpoint
+        || endpoint.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(DistributorError::UnsafeEndpointUrl(
+            "URL de endpoint não pode ser vazia nem conter espaços externos ou caracteres de controle"
+                .into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(endpoint)
+        .map_err(|e| DistributorError::UnsafeEndpointUrl(format!("URL inválida: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DistributorError::UnsafeEndpointUrl(
+            "URL de endpoint não pode embutir credenciais (userinfo)".into(),
+        ));
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(DistributorError::UnsafeEndpointUrl(format!(
+            "esquema não permitido ({scheme}); use https:// ou http:// em loopback"
+        )));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        DistributorError::UnsafeEndpointUrl("URL de endpoint sem host válido".into())
+    })?;
+    let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized_host.is_empty() {
+        return Err(DistributorError::UnsafeEndpointUrl(
+            "URL de endpoint sem host válido".into(),
+        ));
+    }
+    if is_metadata_hostname(&normalized_host) {
+        return Err(DistributorError::UnsafeEndpointUrl(format!(
+            "host de metadados de nuvem bloqueado por SSRF: {normalized_host}"
+        )));
+    }
+    let is_loopback = is_strict_loopback_host(host);
+    let bare = normalized_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&normalized_host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        validate_outbound_ip(ip, is_loopback).map_err(|reason| {
+            DistributorError::UnsafeEndpointUrl(format!("IP bloqueado: {reason}"))
+        })?;
+    }
+    if scheme == "http" && !is_loopback {
+        return Err(DistributorError::UnsafeEndpointUrl(format!(
+            "http:// remoto não permitido para host {normalized_host}; utilize https://"
+        )));
+    }
+    Ok(is_loopback)
+}
+
 fn build_hardened_http_client(
     connect_timeout: Duration,
     request_timeout: Duration,
+    allow_loopback: bool,
 ) -> Result<reqwest::Client, DistributorError> {
     if connect_timeout.is_zero() || request_timeout.is_zero() {
         return Err(DistributorError::Config(
             "connect_timeout e request_timeout devem ser maiores que zero".into(),
         ));
     }
-    reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    arkhe_core::egress::build_hardened_http_client(request_timeout, connect_timeout, allow_loopback)
         .map_err(|e| {
             DistributorError::Config(format!("falha ao construir cliente HTTP endurecido: {e}"))
         })
+}
+
+async fn read_json_bounded<T, F>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    map_err: F,
+) -> Result<T, DistributorError>
+where
+    T: DeserializeOwned,
+    F: Fn(String) -> DistributorError,
+{
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(DistributorError::ResponseBodyTooLarge { max_bytes });
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| map_err(e.to_string()))? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(DistributorError::ResponseBodyTooLarge { max_bytes });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|e| map_err(e.to_string()))
 }
 
 /// Injeta cabeçalhos W3C (`traceparent` e `tracestate`) do span ativo na requisição HTTP
@@ -460,6 +568,14 @@ pub struct CosmWasmXClockObserver {
 }
 
 impl CosmWasmXClockObserver {
+    /// Cria um observador REST CosmWasm validando a URL em modo fail-closed com timeouts padrão.
+    pub fn try_new(
+        lcd_url: impl Into<String>,
+        contract_address: impl Into<String>,
+    ) -> Result<Self, DistributorError> {
+        Self::new(lcd_url, contract_address)
+    }
+
     /// Cria um observador REST CosmWasm com os timeouts padrão endurecidos.
     pub fn new(
         lcd_url: impl Into<String>,
@@ -480,10 +596,12 @@ impl CosmWasmXClockObserver {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self, DistributorError> {
-        let client = build_hardened_http_client(connect_timeout, request_timeout)?;
+        let lcd_url = lcd_url.into();
+        let allow_loopback = validate_endpoint_url(&lcd_url)?;
+        let client = build_hardened_http_client(connect_timeout, request_timeout, allow_loopback)?;
         Ok(Self {
             client,
-            lcd_url: lcd_url.into().trim_end_matches('/').to_string(),
+            lcd_url: lcd_url.trim_end_matches('/').to_string(),
             contract_address: contract_address.into(),
         })
     }
@@ -512,10 +630,12 @@ impl XClockObserver for CosmWasmXClockObserver {
                 resp.status()
             )));
         }
-        let env: CosmWasmSmartQueryEnvelope = resp
-            .json()
-            .await
-            .map_err(|e| DistributorError::XClock(e.to_string()))?;
+        let env: CosmWasmSmartQueryEnvelope = read_json_bounded(
+            resp,
+            MAX_LEASE_HTTP_RESPONSE_BYTES,
+            DistributorError::XClock,
+        )
+        .await?;
         Ok(env.data)
     }
 }
@@ -530,6 +650,15 @@ pub struct EvmJsonRpcSafetyPlaneClient {
 }
 
 impl EvmJsonRpcSafetyPlaneClient {
+    /// Cria um cliente JSON-RPC para `SafetyPlane.sol` validando a URL em modo fail-closed.
+    pub fn try_new(
+        rpc_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        relayer_from: impl Into<String>,
+    ) -> Result<Self, DistributorError> {
+        Self::new(rpc_url, contract_address, relayer_from)
+    }
+
     /// Cria um cliente JSON-RPC para `SafetyPlane.sol` com os timeouts padrão endurecidos.
     pub fn new(
         rpc_url: impl Into<String>,
@@ -553,10 +682,12 @@ impl EvmJsonRpcSafetyPlaneClient {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self, DistributorError> {
-        let client = build_hardened_http_client(connect_timeout, request_timeout)?;
+        let rpc_url = rpc_url.into();
+        let allow_loopback = validate_endpoint_url(&rpc_url)?;
+        let client = build_hardened_http_client(connect_timeout, request_timeout, allow_loopback)?;
         Ok(Self {
             client,
-            rpc_url: rpc_url.into(),
+            rpc_url,
             contract_address: contract_address.into(),
             relayer_from: relayer_from.into(),
             watched_proposal_hash: None,
@@ -591,10 +722,8 @@ impl EvmJsonRpcSafetyPlaneClient {
                 resp.status()
             )));
         }
-        let val: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        let val: serde_json::Value =
+            read_json_bounded(resp, MAX_LEASE_HTTP_RESPONSE_BYTES, DistributorError::Evm).await?;
         if let Some(err) = val.get("error") {
             return Err(DistributorError::Evm(format!("eth_call error: {err}")));
         }
@@ -647,10 +776,8 @@ impl EvmJsonRpcSafetyPlaneClient {
                 resp.status()
             )));
         }
-        let val: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        let val: serde_json::Value =
+            read_json_bounded(resp, MAX_LEASE_HTTP_RESPONSE_BYTES, DistributorError::Evm).await?;
         if let Some(err) = val.get("error") {
             return Err(DistributorError::Evm(format!("{action} tx failed: {err}")));
         }
@@ -746,6 +873,15 @@ pub struct EvmJsonRpcSeamS7AuthorityPublisher {
 }
 
 impl EvmJsonRpcSeamS7AuthorityPublisher {
+    /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol` validando a URL em modo fail-closed.
+    pub fn try_new(
+        rpc_url: impl Into<String>,
+        contract_address: impl Into<String>,
+        governance_from: impl Into<String>,
+    ) -> Result<Self, DistributorError> {
+        Self::new(rpc_url, contract_address, governance_from)
+    }
+
     /// Cria um novo publicador JSON-RPC para `SeamS7AuthorityVerifier.sol` com os timeouts padrão endurecidos.
     pub fn new(
         rpc_url: impl Into<String>,
@@ -769,10 +905,12 @@ impl EvmJsonRpcSeamS7AuthorityPublisher {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self, DistributorError> {
-        let client = build_hardened_http_client(connect_timeout, request_timeout)?;
+        let rpc_url = rpc_url.into();
+        let allow_loopback = validate_endpoint_url(&rpc_url)?;
+        let client = build_hardened_http_client(connect_timeout, request_timeout, allow_loopback)?;
         Ok(Self {
             client,
-            rpc_url: rpc_url.into(),
+            rpc_url,
             contract_address: contract_address.into(),
             governance_from: governance_from.into(),
         })
@@ -801,9 +939,10 @@ impl EvmJsonRpcSeamS7AuthorityPublisher {
                 resp.status()
             )));
         }
-        let val: serde_json::Value = resp.json().await.map_err(|e| {
+        let val: serde_json::Value = read_json_bounded(resp, MAX_LEASE_HTTP_RESPONSE_BYTES, |e| {
             DistributorError::Evm(format!("{action} invalid JSON-RPC payload: {e}"))
-        })?;
+        })
+        .await?;
         if let Some(err) = val.get("error") {
             return Err(DistributorError::Evm(format!("{action} tx failed: {err}")));
         }
@@ -2367,5 +2506,242 @@ mod tests {
         }
 
         mock_server.abort();
+    }
+
+    #[test]
+    fn http_clients_reject_ssrf_and_insecure_urls() {
+        let forbidden_urls = [
+            "http://169.254.169.254",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1",
+            "https://172.16.0.1/rpc",
+            "https://192.168.1.1/rpc",
+            "https://100.64.0.1/rpc",
+            "https://0.0.0.0/rpc",
+            "https://240.0.0.1/rpc",
+            "https://[fe80::1]/rpc",
+            "https://[fc00::1]/rpc",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "https://[::ffff:169.254.169.254]/rpc",
+            "https://[::ffff:10.0.0.1]/rpc",
+            "https://[::169.254.169.254]/rpc",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.aws.internal/latest/meta-data/",
+            "https://metadata.azure.internal/metadata/instance",
+            "https://user:pass@rpc.example",
+            "http://user@127.0.0.1:8545",
+            "http://rpc.example",
+            "http://localhost.evil.example",
+            "ftp://rpc.example",
+            "file:///etc/passwd",
+            "",
+            "   ",
+            " https://rpc.example",
+            "https://rpc.example/path\r\nX-Injected: 1",
+        ];
+
+        for url in forbidden_urls {
+            assert!(
+                matches!(
+                    CosmWasmXClockObserver::try_new(url, "juno1xclock"),
+                    Err(DistributorError::UnsafeEndpointUrl(_))
+                ),
+                "CosmWasmXClockObserver deve rejeitar URL insegura/SSRF: {url}"
+            );
+            assert!(
+                matches!(
+                    EvmJsonRpcSafetyPlaneClient::try_new(
+                        url,
+                        "0x1111111111111111111111111111111111111111",
+                        "0x2222222222222222222222222222222222222222",
+                    ),
+                    Err(DistributorError::UnsafeEndpointUrl(_))
+                ),
+                "EvmJsonRpcSafetyPlaneClient deve rejeitar URL insegura/SSRF: {url}"
+            );
+            assert!(
+                matches!(
+                    EvmJsonRpcSeamS7AuthorityPublisher::try_new(
+                        url,
+                        "0x1111111111111111111111111111111111111111",
+                        "0x2222222222222222222222222222222222222222",
+                    ),
+                    Err(DistributorError::UnsafeEndpointUrl(_))
+                ),
+                "EvmJsonRpcSeamS7AuthorityPublisher deve rejeitar URL insegura/SSRF: {url}"
+            );
+        }
+
+        for allowed_url in [
+            "https://rpc.example",
+            "https://lcd.juno.example/api",
+            "http://127.0.0.1:8545",
+            "http://localhost:1317",
+            "http://[::1]:8545",
+        ] {
+            assert!(
+                CosmWasmXClockObserver::try_new(allowed_url, "juno1xclock").is_ok(),
+                "CosmWasmXClockObserver deve aceitar URL válida: {allowed_url}"
+            );
+            assert!(
+                EvmJsonRpcSafetyPlaneClient::try_new(
+                    allowed_url,
+                    "0x1111111111111111111111111111111111111111",
+                    "0x2222222222222222222222222222222222222222",
+                )
+                .is_ok(),
+                "EvmJsonRpcSafetyPlaneClient deve aceitar URL válida: {allowed_url}"
+            );
+            assert!(
+                EvmJsonRpcSeamS7AuthorityPublisher::try_new(
+                    allowed_url,
+                    "0x1111111111111111111111111111111111111111",
+                    "0x2222222222222222222222222222222222222222",
+                )
+                .is_ok(),
+                "EvmJsonRpcSeamS7AuthorityPublisher deve aceitar URL válida: {allowed_url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_clients_reject_oversized_json_responses_above_2mib() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Servidor chunked (sem Content-Length) enviando > 2 MiB para validar o cap em chunks.
+        let chunked_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind oversized chunked listener");
+        let chunked_addr = chunked_listener.local_addr().expect("chunked local_addr");
+        let chunked_server = tokio::spawn(async move {
+            let chunk_size = 64 * 1024;
+            let chunk_data = vec![b'a'; chunk_size];
+            let chunk_header = format!("{chunk_size:x}\r\n");
+            let total_chunks = (MAX_LEASE_HTTP_RESPONSE_BYTES / chunk_size) + 2;
+
+            while let Ok((mut stream, _)) = chunked_listener.accept().await {
+                let data = chunk_data.clone();
+                let header = chunk_header.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf).await;
+                    let resp_head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(resp_head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let prefix = b"{\"result\":\"";
+                    let prefix_hdr = format!("{:x}\r\n", prefix.len());
+                    if stream.write_all(prefix_hdr.as_bytes()).await.is_err()
+                        || stream.write_all(prefix).await.is_err()
+                        || stream.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                    for _ in 0..total_chunks {
+                        if stream.write_all(header.as_bytes()).await.is_err()
+                            || stream.write_all(&data).await.is_err()
+                            || stream.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let _ = stream.write_all(b"2\r\n\"}\r\n0\r\n\r\n").await;
+                });
+            }
+        });
+
+        let chunked_url = format!("http://{chunked_addr}");
+
+        let xclock = CosmWasmXClockObserver::try_new(&chunked_url, "juno1xclock")
+            .expect("construir xclock observer");
+        assert!(
+            matches!(
+                xclock.fetch_heartbeat_state().await,
+                Err(DistributorError::ResponseBodyTooLarge {
+                    max_bytes: MAX_LEASE_HTTP_RESPONSE_BYTES
+                })
+            ),
+            "CosmWasmXClockObserver deve rejeitar resposta chunked > 2 MiB com ResponseBodyTooLarge"
+        );
+
+        let safety_plane = EvmJsonRpcSafetyPlaneClient::try_new(
+            &chunked_url,
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+        )
+        .expect("construir SafetyPlane client");
+        assert!(
+            matches!(
+                safety_plane.fetch_safety_state().await,
+                Err(DistributorError::ResponseBodyTooLarge {
+                    max_bytes: MAX_LEASE_HTTP_RESPONSE_BYTES
+                })
+            ),
+            "EvmJsonRpcSafetyPlaneClient::fetch_safety_state deve rejeitar resposta chunked > 2 MiB"
+        );
+        assert!(
+            matches!(
+                safety_plane.record_heartbeat(1, 100, [0xAA; 32]).await,
+                Err(DistributorError::ResponseBodyTooLarge {
+                    max_bytes: MAX_LEASE_HTTP_RESPONSE_BYTES
+                })
+            ),
+            "EvmJsonRpcSafetyPlaneClient::record_heartbeat deve rejeitar resposta chunked > 2 MiB"
+        );
+
+        let seam_s7 = EvmJsonRpcSeamS7AuthorityPublisher::try_new(
+            &chunked_url,
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+        )
+        .expect("construir SeamS7 publisher");
+        assert!(
+            matches!(
+                seam_s7
+                    .revoke_authority_token([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32])
+                    .await,
+                Err(DistributorError::ResponseBodyTooLarge {
+                    max_bytes: MAX_LEASE_HTTP_RESPONSE_BYTES
+                })
+            ),
+            "EvmJsonRpcSeamS7AuthorityPublisher deve rejeitar resposta chunked > 2 MiB"
+        );
+
+        // 2. Servidor com Content-Length declarado > 2 MiB deve ser rejeitado imediatamente.
+        let cl_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind oversized content-length listener");
+        let cl_addr = cl_listener.local_addr().expect("cl local_addr");
+        let cl_server = tokio::spawn(async move {
+            let declared_len = MAX_LEASE_HTTP_RESPONSE_BYTES + 1;
+            while let Ok((mut stream, _)) = cl_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf).await;
+                    let resp_head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp_head.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                });
+            }
+        });
+
+        let cl_url = format!("http://{cl_addr}");
+        let cl_xclock = CosmWasmXClockObserver::try_new(&cl_url, "juno1xclock")
+            .expect("construir xclock observer para Content-Length");
+        assert!(
+            matches!(
+                cl_xclock.fetch_heartbeat_state().await,
+                Err(DistributorError::ResponseBodyTooLarge {
+                    max_bytes: MAX_LEASE_HTTP_RESPONSE_BYTES
+                })
+            ),
+            "CosmWasmXClockObserver deve rejeitar Content-Length > 2 MiB imediatamente"
+        );
+
+        chunked_server.abort();
+        cl_server.abort();
     }
 }

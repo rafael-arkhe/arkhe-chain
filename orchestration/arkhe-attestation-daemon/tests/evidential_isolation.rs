@@ -1507,3 +1507,92 @@ async fn rejects_oversized_evidential_payload_without_newline_and_times_out_sile
 
     daemon.stop();
 }
+
+#[test]
+fn f01_rejects_unknown_fields_in_evidential_receipt_response_and_key_file() {
+    use arkhe_attestation_daemon::EvidentialIpcResponse;
+    use serde_json::json;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let key_path = tmp.path().join("evidential.mldsa65");
+    let signing_key =
+        EvidentialSigningKey::load_or_create(&key_path).expect("criar arquivo de chave ML-DSA-65");
+
+    // 1. SignedEvidentialReceipt: controle positivo e rejeição fail-closed de campo desconhecido.
+    let receipt = SignedEvidentialReceipt {
+        record_hash: Digest32::blake3(b"EV:F01:REC", b"rec-1"),
+        mmr_root: Digest32::blake3(b"EV:F01:MMR", b"mmr-1"),
+        mmr_len: 1,
+        leaf_index: 0,
+        anchor_ref: "file:///tmp/ev.anchor#0".into(),
+        workload_identity: sample_workload_identity("f01"),
+        public_key_hex: hex::encode(signing_key.public_key_bytes()),
+        signature_hex: "00".repeat(EVIDENTIAL_MLDSA65_SIG_LEN),
+    };
+    let receipt_val = serde_json::to_value(&receipt).expect("serializar SignedEvidentialReceipt");
+    let _: SignedEvidentialReceipt = serde_json::from_value(receipt_val.clone())
+        .expect("SignedEvidentialReceipt válido deve desserializar");
+
+    let mut bad_receipt = receipt_val;
+    bad_receipt
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!("bad"));
+    let err = serde_json::from_value::<SignedEvidentialReceipt>(bad_receipt)
+        .expect_err("F0.1 fail-closed: SignedEvidentialReceipt deve rejeitar campo desconhecido");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro em SignedEvidentialReceipt deve citar 'unknown field', obtido: {err}"
+    );
+
+    // 2. EvidentialIpcResponse: controle positivo e rejeição fail-closed de campo desconhecido.
+    let response = EvidentialIpcResponse {
+        ok: true,
+        mldsa65_public_key_hex: Some(hex::encode(signing_key.public_key_bytes())),
+        receipt: Some(receipt),
+        envelope: None,
+        mmr_root: Some(Digest32::blake3(b"EV:F01:MMR", b"mmr-1")),
+        mmr_len: Some(1),
+        error: None,
+    };
+    let response_val = serde_json::to_value(&response).expect("serializar EvidentialIpcResponse");
+    let _: EvidentialIpcResponse = serde_json::from_value(response_val.clone())
+        .expect("EvidentialIpcResponse válida deve desserializar");
+
+    let mut bad_response = response_val;
+    bad_response
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!(true));
+    let err = serde_json::from_value::<EvidentialIpcResponse>(bad_response)
+        .expect_err("F0.1 fail-closed: EvidentialIpcResponse deve rejeitar campo desconhecido");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro em EvidentialIpcResponse deve citar 'unknown field', obtido: {err}"
+    );
+
+    // 3. PersistedMlDsa65KeyFile: arquivo de chave adulterado com campo desconhecido falha fechado
+    //    em EvidentialSigningKey::load_or_create.
+    let raw_key = std::fs::read_to_string(&key_path).expect("ler arquivo de chave ML-DSA-65");
+    let mut key_json: serde_json::Value =
+        serde_json::from_str(raw_key.trim()).expect("JSON válido no arquivo de chave");
+    key_json
+        .as_object_mut()
+        .unwrap()
+        .insert("injected_f01".into(), json!("bad"));
+    std::fs::write(
+        &key_path,
+        serde_json::to_string(&key_json).expect("serializar chave adulterada"),
+    )
+    .expect("gravar arquivo de chave adulterado");
+
+    let load_err = EvidentialSigningKey::load_or_create(&key_path)
+        .err()
+        .expect("F0.1 fail-closed: PersistedMlDsa65KeyFile deve rejeitar campo desconhecido");
+    let load_msg = load_err.to_string();
+    assert!(
+        matches!(load_err, EvidentialError::InvalidKeyMaterial(_))
+            && load_msg.contains("unknown field"),
+        "erro em PersistedMlDsa65KeyFile deve ser InvalidKeyMaterial com 'unknown field', obtido: {load_msg}"
+    );
+}
