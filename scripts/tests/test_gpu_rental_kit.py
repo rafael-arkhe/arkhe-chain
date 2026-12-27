@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUNNER_PATH = REPO_ROOT / "ops" / "gpu" / "run_gpu_validation.py"
+BOOTSTRAP_PATH = REPO_ROOT / "ops" / "gpu" / "bootstrap.sh"
+DOCKERFILE_PATH = REPO_ROOT / "ops" / "gpu" / "Dockerfile.gpu"
 MANIFEST_EXAMPLE = REPO_ROOT / "ops" / "gpu" / "gpu-eval-manifest.example.json"
 
 spec = importlib.util.spec_from_file_location("run_gpu_validation", RUNNER_PATH)
@@ -175,6 +180,209 @@ class TestGpuRentalKit(unittest.TestCase):
             with self.assertRaises(runner.ValidationError) as ctx:
                 runner.load_strict_manifest(p_dup_nested)
             self.assertIn("duplicada", str(ctx.exception))
+
+    def test_probe_reports_cuda_triton_nsight_toolchain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_host = Path(tmp) / "probe-host"
+            rc = runner.execute("probe", out_host, None, None)
+            self.assertEqual(rc, 0)
+            env_host = json.loads((out_host / "environment.json").read_text(encoding="utf-8"))
+            summary_host = json.loads((out_host / "run-summary.json").read_text(encoding="utf-8"))
+            self.assertIn("triton", env_host["optional_runtimes"])
+            self.assertEqual(set(env_host["toolchain"]), {"triton", "nvcc", "ncu", "nsys"})
+            self.assertEqual(set(summary_host["toolchain"]), {"triton", "nvcc", "ncu", "nsys"})
+            self.assertFalse(summary_host["nsight_summary"]["provided"])
+            self.assertFalse(summary_host["nsight_summary"]["validated"])
+
+            fake_bins = {
+                "nvcc": "/usr/local/cuda/bin/nvcc",
+                "ncu": "/usr/local/cuda/bin/ncu",
+                "nsys": "/usr/local/cuda/bin/nsys",
+            }
+            fake_outputs = {
+                "/usr/local/cuda/bin/nvcc": (
+                    "nvcc: NVIDIA (R) Cuda compiler driver\n"
+                    "Cuda compilation tools, release 12.4, V12.4.131\n"
+                ),
+                "/usr/local/cuda/bin/ncu": (
+                    "NVIDIA (R) Nsight Compute Command Line Profiler\n"
+                    "Version 2024.1.1.0 (build 34014764) (public-release)\n"
+                ),
+                "/usr/local/cuda/bin/nsys": (
+                    "NVIDIA Nsight Systems version 2024.2.3.38-242334072579v0\n"
+                ),
+            }
+
+            def fake_which(name: str) -> str | None:
+                return fake_bins.get(name)
+
+            real_run = subprocess.run
+
+            def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                if cmd[0] in fake_outputs:
+                    return subprocess.CompletedProcess(
+                        args=cmd,
+                        returncode=0,
+                        stdout=fake_outputs[cmd[0]],
+                        stderr="",
+                    )
+                return real_run(cmd, **kwargs)
+
+            real_find_spec = importlib.util.find_spec
+
+            def fake_find_spec(name: str) -> object | None:
+                if name == "triton":
+                    return types.SimpleNamespace(
+                        origin="/opt/venv/lib/python3.12/site-packages/triton/__init__.py"
+                    )
+                return real_find_spec(name)
+
+            def fake_metadata_version(name: str) -> str:
+                if name == "triton":
+                    return "3.1.0"
+                raise importlib.metadata.PackageNotFoundError(name)
+
+            out_mocked = Path(tmp) / "probe-mocked"
+            with (
+                mock.patch.object(runner.shutil, "which", side_effect=fake_which),
+                mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(runner.importlib.util, "find_spec", side_effect=fake_find_spec),
+                mock.patch.object(
+                    runner.importlib.metadata, "version", side_effect=fake_metadata_version
+                ),
+            ):
+                rc_mocked = runner.execute("probe", out_mocked, None, None)
+
+            self.assertEqual(rc_mocked, 0)
+            env_mocked = json.loads((out_mocked / "environment.json").read_text(encoding="utf-8"))
+            summary_mocked = json.loads(
+                (out_mocked / "run-summary.json").read_text(encoding="utf-8")
+            )
+
+            self.assertTrue(env_mocked["optional_runtimes"]["triton"])
+            self.assertEqual(env_mocked["toolchain"]["triton"]["available"], True)
+            self.assertEqual(env_mocked["toolchain"]["triton"]["version"], "3.1.0")
+            for binary in ("nvcc", "ncu", "nsys"):
+                self.assertEqual(env_mocked["toolchain"][binary]["path"], fake_bins[binary])
+            self.assertEqual(env_mocked["toolchain"]["nvcc"]["available"], True)
+            self.assertEqual(env_mocked["toolchain"]["nvcc"]["version"], "12.4.131")
+            self.assertEqual(env_mocked["toolchain"]["ncu"]["available"], True)
+            self.assertEqual(env_mocked["toolchain"]["ncu"]["version"], "2024.1.1.0")
+            self.assertEqual(env_mocked["toolchain"]["nsys"]["available"], True)
+            self.assertEqual(
+                env_mocked["toolchain"]["nsys"]["version"],
+                "2024.2.3.38-242334072579v0",
+            )
+            self.assertEqual(summary_mocked["toolchain"]["nvcc"]["version"], "12.4.131")
+            self.assertEqual(summary_mocked["toolchain"]["triton"]["version"], "3.1.0")
+
+    def test_nsight_summary_valid_accepted_in_probe_and_recorded_in_summary(self) -> None:
+        nsight_payload = {
+            "schema": "arkhe-nsight-summary/v1",
+            "profiler": "nsys+ncu",
+            "tool_version": "2024.2.3.38",
+            "report_sha256": "a" * 64,
+            "kernel_count": 42,
+            "total_gpu_time_ms": 128.75,
+            "nvtx_ranges": ["prefill", "decode"],
+            "top_kernels": [
+                {"name": "flash_attn_fwd_kernel", "duration_ms": 64.5},
+                {"name": "triton_rms_norm", "duration_ms": 12.25},
+            ],
+            "achieved_occupancy_pct": 81.2,
+            "sm_efficiency_pct": 92.4,
+            "dram_throughput_pct": 74.0,
+            "collected_at_utc": "2026-12-27T12:00:00Z",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            nsight_file = tmp_path / "nsight-summary.json"
+            nsight_file.write_text(json.dumps(nsight_payload), encoding="utf-8")
+            out = tmp_path / "probe-nsight"
+            rc = runner.execute("probe", out, None, None, nsight_file)
+            self.assertEqual(rc, 0)
+            summary = json.loads((out / "run-summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["nsight_summary"]["provided"])
+            self.assertTrue(summary["nsight_summary"]["validated"])
+            self.assertEqual(summary["nsight_summary"]["profiler"], "nsys+ncu")
+            self.assertEqual(summary["nsight_summary"]["kernel_count"], 42)
+            self.assertEqual(summary["nsight_summary"]["nvtx_ranges"], ["prefill", "decode"])
+            self.assertEqual(
+                summary["nsight_summary"]["sha256"],
+                hashlib.sha256(nsight_file.read_bytes()).hexdigest(),
+            )
+
+    def test_nsight_summary_rejects_invalid_and_unknown_keys_fail_closed(self) -> None:
+        valid_base = {
+            "schema": "arkhe-nsight-summary/v1",
+            "profiler": "ncu",
+            "tool_version": "2024.1.1.0",
+            "report_sha256": "b" * 64,
+            "kernel_count": 5,
+            "total_gpu_time_ms": 10.5,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            with self.assertRaises(runner.ValidationError):
+                runner.load_strict_nsight_summary(tmp_path / "missing.json")
+
+            bad_unknown = dict(valid_base, unexpected_key=1)
+            p_unknown = tmp_path / "unknown.json"
+            p_unknown.write_text(json.dumps(bad_unknown), encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_nsight_summary(p_unknown)
+            self.assertIn("desconhecidos", str(ctx.exception))
+
+            bad_sha = dict(valid_base, report_sha256="0" * 64)
+            p_sha = tmp_path / "zero_sha.json"
+            p_sha.write_text(json.dumps(bad_sha), encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_nsight_summary(p_sha)
+            self.assertIn("report_sha256", str(ctx.exception))
+
+            bad_profiler = dict(valid_base, profiler="chrome-trace")
+            p_prof = tmp_path / "bad_profiler.json"
+            p_prof.write_text(json.dumps(bad_profiler), encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_nsight_summary(p_prof)
+            self.assertIn("profiler", str(ctx.exception))
+
+            bad_pct = dict(valid_base, achieved_occupancy_pct=120.0)
+            p_pct = tmp_path / "bad_pct.json"
+            p_pct.write_text(json.dumps(bad_pct), encoding="utf-8")
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_nsight_summary(p_pct)
+            self.assertIn("achieved_occupancy_pct", str(ctx.exception))
+
+            p_nan = tmp_path / "nan.json"
+            p_nan.write_text(
+                '{"schema":"arkhe-nsight-summary/v1","profiler":"nsys","tool_version":"2024.2",'
+                '"report_sha256":"' + "c" * 64 + '","kernel_count":1,"total_gpu_time_ms":NaN}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(runner.ValidationError) as ctx:
+                runner.load_strict_nsight_summary(p_nan)
+            self.assertIn("nao finito", str(ctx.exception))
+
+    def test_bootstrap_script_syntax_and_toolchain_forwarding(self) -> None:
+        proc = subprocess.run(
+            ["bash", "-n", str(BOOTSTRAP_PATH)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        bootstrap_text = BOOTSTRAP_PATH.read_text(encoding="utf-8")
+        for token in (
+            "nvcc",
+            "ncu",
+            "nsys",
+            "triton",
+            "ARKHE_NSIGHT_SUMMARY_PATH",
+            "--nsight-summary",
+        ):
+            self.assertIn(token, bootstrap_text)
 
     def test_kernel_parity_schema_validation_fail_closed(self) -> None:
         valid_config = {
@@ -376,58 +584,6 @@ class TestGpuRentalKit(unittest.TestCase):
                         "run", tmp_path / "out_fail", manifest, model, kernel_parity=True
                     )
             self.assertIn("PARITY_FAILED", str(ctx.exception))
-
-    def test_probe_reports_cuda_triton_nsight_toolchain(self) -> None:
-        fake_paths = {
-            "nvcc": "/usr/local/cuda/bin/nvcc",
-            "ncu": "/usr/local/cuda/bin/ncu",
-            "nsys": "/usr/local/cuda/bin/nsys",
-        }
-        fake_versions = {
-            "/usr/local/cuda/bin/nvcc": "nvcc: NVIDIA (R) Cuda compiler driver\nCuda compilation tools, release 12.4, V12.4.131\n",
-            "/usr/local/cuda/bin/ncu": "NVIDIA (R) Nsight Compute Command Line Profiler\nVersion 2024.1.1.0\n",
-            "/usr/local/cuda/bin/nsys": "NVIDIA Nsight Systems version 2024.2.3.38\n",
-        }
-
-        def fake_which(name: str) -> str | None:
-            return fake_paths.get(name)
-
-        def fake_run(cmd: list[str], **kwargs: object) -> mock.Mock:
-            proc = mock.Mock()
-            proc.returncode = 0
-            if cmd[0] == "git":
-                proc.stdout = "0123456789abcdef\n"
-            else:
-                proc.stdout = fake_versions[cmd[0]]
-            proc.stderr = ""
-            return proc
-
-        def fake_find_spec(name: str) -> object | None:
-            return object() if name == "triton" else None
-
-        with (
-            mock.patch.object(runner.shutil, "which", side_effect=fake_which),
-            mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
-            mock.patch.object(runner.importlib.util, "find_spec", side_effect=fake_find_spec),
-            mock.patch.object(runner.importlib.metadata, "version", return_value="3.1.0"),
-            tempfile.TemporaryDirectory() as tmp,
-        ):
-            out = Path(tmp) / "probe"
-            rc = runner.execute("probe", out, None, None)
-            self.assertEqual(rc, 0)
-            env = json.loads((out / "environment.json").read_text(encoding="utf-8"))
-
-        self.assertIn("triton", env["optional_runtimes"])
-        self.assertTrue(env["optional_runtimes"]["triton"])
-        self.assertIn("toolchain", env)
-        for binary in ("nvcc", "ncu", "nsys"):
-            entry = env["toolchain"][binary]
-            self.assertTrue(entry["available"])
-            self.assertEqual(entry["path"], fake_paths[binary])
-            self.assertIsInstance(entry["version"], str)
-            self.assertTrue(entry["version"])
-        self.assertTrue(env["toolchain"]["triton"]["available"])
-        self.assertEqual(env["toolchain"]["triton"]["version"], "3.1.0")
 
     def test_nsight_profile_schema_rejects_missing_roofline_fields(self) -> None:
         valid_payload = {

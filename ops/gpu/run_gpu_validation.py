@@ -110,6 +110,30 @@ DEFAULT_PROFILE_CMD: tuple[str, ...] = (
     "import torch; x = torch.randn((1024, 1024), device='cuda'); _ = x @ x; torch.cuda.synchronize()",
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+TOOLCHAIN_TOOLS = ("triton", "nvcc", "ncu", "nsys")
+NSIGHT_SUMMARY_SCHEMA = "arkhe-nsight-summary/v1"
+ALLOWED_NSIGHT_PROFILERS = frozenset(("nsys", "ncu", "nsys+ncu"))
+REQUIRED_NSIGHT_SUMMARY_KEYS = (
+    "schema",
+    "profiler",
+    "tool_version",
+    "report_sha256",
+    "kernel_count",
+    "total_gpu_time_ms",
+)
+ALLOWED_NSIGHT_SUMMARY_KEYS = frozenset(
+    (
+        *REQUIRED_NSIGHT_SUMMARY_KEYS,
+        "nvtx_ranges",
+        "top_kernels",
+        "achieved_occupancy_pct",
+        "sm_efficiency_pct",
+        "dram_throughput_pct",
+        "collected_at_utc",
+        "notes",
+    )
+)
+ALLOWED_NSIGHT_KERNEL_KEYS = frozenset(("name", "duration_ms"))
 KERNEL_PARITY_SCHEMA = "arkhe-gpu-kernel-parity/v1"
 KERNEL_PARITY_STATUSES = frozenset(
     (
@@ -394,29 +418,78 @@ def detect_python_packages() -> dict[str, bool]:
     return {name: importlib.util.find_spec(name) is not None for name in pkgs}
 
 
-def _extract_version_line(output: str) -> str | None:
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    if not lines:
+def default_toolchain_report() -> dict[str, dict[str, Any]]:
+    return {
+        tool: {
+            "available": False,
+            "path": None,
+            "version": None,
+            "reason": "sonda nao executada",
+        }
+        for tool in TOOLCHAIN_TOOLS
+    }
+
+
+def parse_tool_version(tool: str, stdout: str, stderr: str = "") -> str | None:
+    """Extrai a versao da saida CLI de nvcc, ncu ou nsys."""
+    combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+    if not combined:
         return None
-    for line in lines:
-        lowered = line.lower()
-        if "release " in lowered or "version" in lowered:
-            return line
-    return lines[0]
+    if tool == "nvcc":
+        match = re.search(r"\bV([0-9]+(?:\.[0-9]+)+)\b", combined)
+        if match:
+            return match.group(1)
+        match = re.search(r"release\s+([0-9]+(?:\.[0-9]+)*)", combined, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    elif tool == "ncu":
+        match = re.search(r"Version\s+([0-9][^\s)]*)", combined, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    elif tool == "nsys":
+        match = re.search(r"version\s+([0-9][^\s)]*)", combined, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    for line in combined.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return None
 
 
-def _probe_cli_tool(name: str) -> dict[str, Any]:
-    resolved = shutil.which(name)
-    if not resolved:
+def _probe_python_tool(package_name: str) -> dict[str, Any]:
+    spec = importlib.util.find_spec(package_name)
+    if spec is None:
         return {
             "available": False,
             "path": None,
             "version": None,
-            "reason": f"{name} nao encontrado no PATH",
+            "reason": f"modulo {package_name} nao encontrado",
+        }
+    try:
+        version = importlib.metadata.version(package_name)
+    except importlib.metadata.PackageNotFoundError:
+        version = None
+    return {
+        "available": True,
+        "path": getattr(spec, "origin", None),
+        "version": version,
+        "reason": "ok",
+    }
+
+
+def _probe_cli_tool(tool: str) -> dict[str, Any]:
+    binary = shutil.which(tool)
+    if not binary:
+        return {
+            "available": False,
+            "path": None,
+            "version": None,
+            "reason": f"{tool} nao encontrado no PATH",
         }
     try:
         proc = subprocess.run(
-            [resolved, "--version"],
+            [binary, "--version"],
             capture_output=True,
             text=True,
             timeout=15,
@@ -425,7 +498,7 @@ def _probe_cli_tool(name: str) -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError) as exc:
         return {
             "available": False,
-            "path": resolved,
+            "path": binary,
             "version": None,
             "reason": str(exc),
         }
@@ -433,36 +506,126 @@ def _probe_cli_tool(name: str) -> dict[str, Any]:
         reason = (proc.stderr or proc.stdout).strip() or f"exit={proc.returncode}"
         return {
             "available": False,
-            "path": resolved,
+            "path": binary,
             "version": None,
             "reason": reason,
         }
-    version = _extract_version_line(proc.stdout or proc.stderr)
     return {
         "available": True,
-        "path": resolved,
-        "version": version,
+        "path": binary,
+        "version": parse_tool_version(tool, proc.stdout, proc.stderr),
         "reason": "ok",
     }
 
 
+def probe_toolchain() -> dict[str, dict[str, Any]]:
+    """Sonda o toolchain CUDA/Triton/Nsight no host (triton, nvcc, ncu e nsys)."""
+    return {
+        "triton": _probe_python_tool("triton"),
+        "nvcc": _probe_cli_tool("nvcc"),
+        "ncu": _probe_cli_tool("ncu"),
+        "nsys": _probe_cli_tool("nsys"),
+    }
+
+
 def detect_cuda_toolchain() -> dict[str, dict[str, Any]]:
-    toolchain: dict[str, dict[str, Any]] = {
-        binary: _probe_cli_tool(binary) for binary in TOOLCHAIN_BINARIES
+    return probe_toolchain()
+
+
+def default_nsight_summary_report() -> dict[str, Any]:
+    return {
+        "provided": False,
+        "validated": False,
+        "schema": None,
+        "profiler": None,
+        "sha256": None,
     }
-    triton_available = importlib.util.find_spec("triton") is not None
-    triton_version: str | None = None
-    if triton_available:
-        try:
-            triton_version = importlib.metadata.version("triton")
-        except importlib.metadata.PackageNotFoundError:
-            triton_version = None
-    toolchain["triton"] = {
-        "available": triton_available,
-        "version": triton_version,
-        "reason": "ok" if triton_available else "pacote Python triton nao instalado",
-    }
-    return toolchain
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def load_strict_nsight_summary(path: Path) -> dict[str, Any]:
+    """Carrega e valida de forma fail-closed um JSON externo de resumo Nsight."""
+    if not path.is_file():
+        raise ValidationError(f"resumo Nsight nao encontrado: {path}")
+    raw = path.read_text(encoding="utf-8")
+    data = parse_strict_json(raw)
+    if not isinstance(data, dict):
+        raise ValidationError("resumo Nsight deve ser um objeto JSON")
+    unknown = sorted(set(data) - ALLOWED_NSIGHT_SUMMARY_KEYS)
+    if unknown:
+        raise ValidationError(f"campos desconhecidos no resumo Nsight: {unknown}")
+    missing = [k for k in REQUIRED_NSIGHT_SUMMARY_KEYS if k not in data]
+    if missing:
+        raise ValidationError(f"campos obrigatorios ausentes no resumo Nsight: {missing}")
+    if data["schema"] != NSIGHT_SUMMARY_SCHEMA:
+        raise ValidationError(f"schema de resumo Nsight nao suportado: {data['schema']!r}")
+    if data["profiler"] not in ALLOWED_NSIGHT_PROFILERS:
+        raise ValidationError(
+            f"profiler Nsight invalido: {data['profiler']!r} (permitidos: {sorted(ALLOWED_NSIGHT_PROFILERS)})"
+        )
+    tool_version = data["tool_version"]
+    if not isinstance(tool_version, str) or not tool_version.strip():
+        raise ValidationError("tool_version do resumo Nsight deve ser string nao vazia")
+    report_sha = data["report_sha256"]
+    if not isinstance(report_sha, str) or not SHA256_RE.match(report_sha) or report_sha == "0" * 64:
+        raise ValidationError("report_sha256 do resumo Nsight invalido ou nulo")
+    kernel_count = data["kernel_count"]
+    if not isinstance(kernel_count, int) or isinstance(kernel_count, bool) or kernel_count < 0:
+        raise ValidationError("kernel_count do resumo Nsight deve ser inteiro nao negativo")
+    total_gpu_time_ms = data["total_gpu_time_ms"]
+    if not _is_finite_number(total_gpu_time_ms) or float(total_gpu_time_ms) < 0.0:
+        raise ValidationError("total_gpu_time_ms do resumo Nsight deve ser numero finito >= 0")
+
+    if "nvtx_ranges" in data:
+        nvtx_ranges = data["nvtx_ranges"]
+        if not isinstance(nvtx_ranges, list) or any(
+            not isinstance(item, str) or not item.strip() for item in nvtx_ranges
+        ):
+            raise ValidationError(
+                "nvtx_ranges do resumo Nsight deve ser lista de strings nao vazias"
+            )
+
+    if "top_kernels" in data:
+        top_kernels = data["top_kernels"]
+        if not isinstance(top_kernels, list):
+            raise ValidationError("top_kernels do resumo Nsight deve ser uma lista")
+        for idx, kernel in enumerate(top_kernels):
+            if not isinstance(kernel, dict):
+                raise ValidationError(f"top_kernels[{idx}] deve ser um objeto JSON")
+            unknown_kernel = sorted(set(kernel) - ALLOWED_NSIGHT_KERNEL_KEYS)
+            if unknown_kernel:
+                raise ValidationError(
+                    f"campos desconhecidos em top_kernels[{idx}]: {unknown_kernel}"
+                )
+            k_name = kernel.get("name")
+            k_dur = kernel.get("duration_ms")
+            if not isinstance(k_name, str) or not k_name.strip():
+                raise ValidationError(f"top_kernels[{idx}].name deve ser string nao vazia")
+            if not _is_finite_number(k_dur) or float(k_dur) < 0.0:
+                raise ValidationError(f"top_kernels[{idx}].duration_ms deve ser numero finito >= 0")
+
+    for pct_key in ("achieved_occupancy_pct", "sm_efficiency_pct", "dram_throughput_pct"):
+        if pct_key in data:
+            pct_val = data[pct_key]
+            if not _is_finite_number(pct_val) or not (0.0 <= float(pct_val) <= 100.0):
+                raise ValidationError(f"{pct_key} do resumo Nsight deve estar entre 0 e 100")
+
+    if "collected_at_utc" in data:
+        collected = data["collected_at_utc"]
+        if not isinstance(collected, str) or not collected.strip():
+            raise ValidationError("collected_at_utc do resumo Nsight deve ser string nao vazia")
+
+    if "notes" in data and not isinstance(data["notes"], str):
+        raise ValidationError("notes do resumo Nsight deve ser string")
+
+    return data
 
 
 def _validate_relative_artifact(name: str, value: Any, expected_suffix: str) -> str:
@@ -566,7 +729,7 @@ def collect_environment(output_dir: Path) -> dict[str, Any]:
         "disk_total_bytes": disk.total,
         "gpu": probe_gpu(),
         "optional_runtimes": detect_python_packages(),
-        "toolchain": detect_cuda_toolchain(),
+        "toolchain": probe_toolchain(),
     }
 
 
@@ -829,6 +992,7 @@ def execute(
     output_dir: Path,
     manifest_path: Path | None,
     model_path: Path | None,
+    nsight_summary_path: Path | None = None,
     *,
     kernel_parity: bool = False,
     nsight: bool = False,
@@ -843,6 +1007,22 @@ def execute(
     write_strict_json(output_dir / "environment.json", env)
     emitted = ["environment.json"]
 
+    nsight_report = default_nsight_summary_report()
+    if nsight_summary_path is not None:
+        nsight_data = load_strict_nsight_summary(nsight_summary_path)
+        nsight_report = {
+            "provided": True,
+            "validated": True,
+            "schema": nsight_data["schema"],
+            "profiler": nsight_data["profiler"],
+            "tool_version": nsight_data["tool_version"],
+            "report_sha256": nsight_data["report_sha256"],
+            "kernel_count": nsight_data["kernel_count"],
+            "total_gpu_time_ms": nsight_data["total_gpu_time_ms"],
+            "nvtx_ranges": nsight_data.get("nvtx_ranges", []),
+            "sha256": sha256_file(nsight_summary_path),
+        }
+
     summary: dict[str, Any] = {
         "schema": "arkhe-gpu-run-summary/v1",
         "mode": mode,
@@ -853,6 +1033,14 @@ def execute(
         "gpu_available": env["gpu"]["available"],
         "model_verified": False,
         "benchmarks": [],
+        "toolchain": {
+            tool: {
+                "available": info["available"],
+                "version": info["version"],
+            }
+            for tool, info in env["toolchain"].items()
+        },
+        "nsight_summary": nsight_report,
     }
 
     parity_seed = 42
@@ -934,6 +1122,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--model", type=Path, default=None)
+    parser.add_argument("--nsight-summary", type=Path, default=None)
     parser.add_argument(
         "--kernel-parity",
         action="store_true",
@@ -962,6 +1151,7 @@ def main(argv: list[str] | None = None) -> int:
             args.output_dir.resolve(),
             args.manifest,
             args.model,
+            args.nsight_summary,
             kernel_parity=args.kernel_parity,
             nsight=args.nsight,
             profile_cmd=cmd,
