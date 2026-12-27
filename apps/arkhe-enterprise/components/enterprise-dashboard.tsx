@@ -26,6 +26,7 @@ import {
   formatEnterpriseError,
   formatEvidenceJson,
   formatProfileStatusNote,
+  formatShortDigest,
   resolveEnterpriseCoreUrl,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
@@ -45,6 +46,7 @@ export {
   describeEvidenceVerdict,
   formatEvidenceJson,
   formatProfileStatusNote,
+  formatShortDigest,
   resolveEnterpriseDashboardViewState,
   resolveEvidenceDialogViewState,
   type EnterpriseDashboardQueryState,
@@ -478,39 +480,58 @@ export function EnterpriseDashboard() {
             </div>
           ) : value ? (
             <div className="ent-records">
-              {value.documents.slice(0, 6).map(doc => (
-                <article key={doc.id} className="ent-record">
-                  <div className="ent-record-icon">
-                    <FileText size={19} />
-                  </div>
-                  <div className="ent-record-main">
-                    <a href={`${coreUrl}/documentos/${doc.id}`}>
-                      <h3>{doc.title}</h3>
-                    </a>
-                    <p>
-                      {doc.department} · {new Date(doc.createdAt).toLocaleDateString('pt-BR')} ·{' '}
-                      {doc.signatures.length} assinatura(s)
-                    </p>
-                    <code>{doc.digest.slice(0, 20)}…</code>
-                  </div>
-                  <div className="ent-record-end">
-                    <span
-                      className={'ent-status ' + (doc.state === 'published' ? 'published' : '')}
-                    >
-                      {stateNames[doc.state] || doc.state}
-                    </span>
-                    <button
-                      type="button"
-                      className="ent-text-link"
-                      aria-label={`Inspecionar evidências de ${doc.title}`}
-                      onClick={() => setSelected(doc)}
-                    >
-                      Inspecionar
-                      <ArrowRight size={14} />
-                    </button>
-                  </div>
-                </article>
-              ))}
+              {value.documents.slice(0, 6).map(doc => {
+                const digestValue = typeof doc.digest === 'string' ? doc.digest.trim() : '';
+                const shortDigest = formatShortDigest(digestValue);
+                return (
+                  <article key={doc.id} className="ent-record">
+                    <div className="ent-record-icon">
+                      <FileText size={19} />
+                    </div>
+                    <div className="ent-record-main">
+                      <a href={`${coreUrl}/documentos/${doc.id}`}>
+                        <h3>{doc.title}</h3>
+                      </a>
+                      <p>
+                        {doc.department} · {new Date(doc.createdAt).toLocaleDateString('pt-BR')} ·{' '}
+                        {doc.signatures.length} assinatura(s)
+                      </p>
+                      <div className="ent-record-digest">
+                        <code>{shortDigest || '—'}</code>
+                        <CopyButton
+                          value={digestValue}
+                          label="Copiar digest"
+                          copiedLabel="Digest copiado"
+                          failedLabel="Falha ao copiar"
+                          ariaLabel={`Copiar digest de ${doc.title}`}
+                          copiedAnnouncement={`Digest de ${doc.title} copiado para a área de transferência.`}
+                          failedAnnouncement={`Não foi possível copiar o digest de ${doc.title}.`}
+                          className="ent-text-link"
+                          iconSize={13}
+                          disabled={!digestValue}
+                          stopPropagation
+                        />
+                      </div>
+                    </div>
+                    <div className="ent-record-end">
+                      <span
+                        className={'ent-status ' + (doc.state === 'published' ? 'published' : '')}
+                      >
+                        {stateNames[doc.state] || doc.state}
+                      </span>
+                      <button
+                        type="button"
+                        className="ent-text-link"
+                        aria-label={`Inspecionar evidências de ${doc.title}`}
+                        onClick={() => setSelected(doc)}
+                      >
+                        Inspecionar
+                        <ArrowRight size={14} />
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           ) : null}
         </div>
