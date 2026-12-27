@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from arkhe_runtime.aaca_est001_contracts import (
         ClaimClass,
         EstablishmentEvaluatorProtocol,
+        EstAdvTestRecord,
         EstTraceabilityMatrix,
     )
     from arkhe_runtime.aaca_est001_metrics_contracts import (
@@ -358,6 +359,8 @@ REASON_TRAINING_DATA_PROVENANCE_DIGEST_MISMATCH = "training_data_provenance_dige
 REASON_VERSIONED_DATA_CARD_DIGEST_MISMATCH = "versioned_data_card_digest_mismatch"
 REASON_MISSING_DB_T30_RECOVERY_REPORT = "missing_db_t30_recovery_report"
 REASON_V6_RECOVERY_VERIFICATION_FAILED = "v6_recovery_verification_failed"
+MISSING_EST001_EV14_RECEIPT = "missing_est001_ev14_receipt"
+EV14_MATRIX_ADV_DIGEST_MISMATCH = "ev14_matrix_adv_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -6147,19 +6150,23 @@ class AGIValidationGate:
         *,
         claim_class: ClaimClass | None = None,
         evaluator: EstablishmentEvaluatorProtocol | None = None,
+        ev14_receipt: Ev14AdversarialReceipt | None = None,
+        require_ev14_receipt: bool = True,
         metrics_snapshot: Est001MetricsSnapshot | None = None,
         evidence_manifest: Est001EvidenceManifest | None = None,
-        require_metrics_readiness: bool = False,
+        require_metrics_readiness: bool = True,
         now: int | None = None,
     ) -> ValidationGateDecision:
         """Avalia fail-closed uma matriz `AACA-EST-001` acoplada ao `AGIValidationGate`.
 
-        Preserva `global_agi_validated = False` na ausência de todos os 9 predicados
-        (`D & V & R & I & G & X & A & P & Q`), bloqueando qualquer ausência de item
-        (`355/355` `B0–B15`, `30/30` `ASI-A/B/C` para `ASI`), teste adversarial
-        (`18/18` `ADV`), portão (`EST-G0..EST-G6`), invariante (`EST-I01..EST-I12`)
-        ou prontidão quantitativa/manifesto (`metrics_snapshot` + `evidence_manifest`
-        via `evaluate_est001_gate_readiness`).
+        Opera em modo estritamente fail-closed por padrão (`require_ev14_receipt=True`,
+        `require_metrics_readiness=True`) e preserva `global_agi_validated = False` na
+        ausência de todos os 9 predicados (`D & V & R & I & G & X & A & P & Q`),
+        bloqueando qualquer ausência de item (`355/355` `B0–B15`, `30/30` `ASI-A/B/C`
+        para `ASI`), teste adversarial (`18/18` `ADV`), recibo adversarial `EV-14`
+        verificado e reconciliado contra `matrix.adv_tests`, portão (`EST-G0..EST-G6`),
+        invariante (`EST-I01..EST-I12`) ou prontidão quantitativa/manifesto
+        (`metrics_snapshot` + `evidence_manifest` via `evaluate_est001_gate_readiness`).
         """
         from arkhe_runtime.aaca_est001_contracts import (
             AacaEst001Error,
