@@ -2489,7 +2489,7 @@ fn test_weight_chunk_store_enforces_quotas_and_strict_json() {
     use sha2::{Digest, Sha256};
     use std::time::Duration;
 
-    assert!(WEIGHT_UPLOAD_TTL_SECS > 0);
+    const { assert!(WEIGHT_UPLOAD_TTL_SECS > 0) };
 
     // 1. Excesso de chunks por upload (> MAX_CHUNKS_PER_UPLOAD) deve ser rejeitado.
     let mut store = WeightChunkStore::default();
