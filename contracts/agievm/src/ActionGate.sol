@@ -1172,7 +1172,11 @@ contract ActionGate {
             digests.replyHash = bitLlmReceipt.responseSha256;
             digests.replyBytes = bitLlmReceipt.responseBytes;
         } else {
-            uint256 maxGas = _resolveMaxGas(req.modelId);
+            (bool maxGasOk, uint256 maxGas) = _resolveMaxGas(req.modelId);
+            if (!maxGasOk) {
+                lastNonce[signerKey] = previousNonce;
+                return _shortCircuitGFail(ReasonCodes.REJECTED_MAX_GAS_UNSET, req.proposalHash);
+            }
             (bool chatOk, IChatModel.Answer memory answer, uint256 gasUsed) =
                 _invokeChatModel(modelAddr, req.prompt, maxGas);
             if (!chatOk) {
@@ -1878,11 +1882,14 @@ contract ActionGate {
         }
     }
 
-    function _resolveMaxGas(bytes32 modelId) internal view returns (uint256) {
-        try ISafetyPlaneV2(address(safetyPlane)).effectiveMaxGas(modelId) returns (uint256 maxGas) {
-            return maxGas;
+    function _resolveMaxGas(bytes32 modelId) internal view returns (bool ok, uint256 maxGas) {
+        try ISafetyPlaneV2(address(safetyPlane)).effectiveMaxGas(modelId) returns (uint256 resolvedMaxGas) {
+            if (resolvedMaxGas == 0) {
+                return (false, 0);
+            }
+            return (true, resolvedMaxGas);
         } catch {
-            return 0;
+            return (false, 0);
         }
     }
 
@@ -1891,11 +1898,10 @@ contract ActionGate {
         view
         returns (bool ok, IChatModel.Answer memory answer, uint256 gasUsed)
     {
-        uint256 gasBefore = gasleft();
         if (maxGas == 0) {
-            answer = IChatModel(modelAddr).chat(prompt);
-            return (true, answer, gasBefore - gasleft());
+            return (false, answer, 0);
         }
+        uint256 gasBefore = gasleft();
         try IChatModel(modelAddr).chat{gas: maxGas}(prompt) returns (IChatModel.Answer memory ans) {
             return (true, ans, gasBefore - gasleft());
         } catch {
