@@ -70,8 +70,9 @@ pub use ring::{
 pub use ros2_bridge::{
     compute_ros2_command_intent_digest, AuthorizedCommand, BridgeRejectReason,
     FailClosedRos2Bridge, IncomingRos2Command, Ros2BridgeBoundary, Ros2BridgeConfig,
-    Ros2PublishedFrame, Ros2TelemetryPayload, Ros2TfTransform, Ros2Topic, MAX_ACTIVE_ROS2_NONCES,
-    MAX_ROS2_COMMAND_AGE_NS, ROS2_COMMAND_INTENT_DOMAIN, TOPIC_TF,
+    Ros2PublishedFrame, Ros2TelemetryPayload, Ros2TfTransform, Ros2Topic,
+    DEFAULT_ROS2_NONCE_TTL_MS, MAX_ACTIVE_ROS2_NONCES, MAX_ROS2_COMMAND_AGE_NS,
+    ROS2_COMMAND_INTENT_DOMAIN, TOPIC_TF,
 };
 pub use safety_mcu::{
     safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,
@@ -86,7 +87,7 @@ pub use sim_to_real::{
 };
 pub use telemetry::{
     BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter, McapChannelSchema,
-    McapReplayError, McapReplaySummary, NonBlockingBusMailbox, ReadOnlyRos2Bridge,
+    McapReadPolicy, McapReplayError, McapReplaySummary, NonBlockingBusMailbox, ReadOnlyRos2Bridge,
     RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError, Ros2BridgeMetrics,
     Ros2PublishedMessage, Ros2ReadOnlySink, RtTelemetryState, TelemetrySeqlock,
     DEFAULT_FOXGLOVE_SCHEMA_NAME, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EVIDENCE_RING_CAPACITY,

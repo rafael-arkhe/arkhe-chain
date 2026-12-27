@@ -1,4 +1,4 @@
-"""Testes de integração HIL MuJoCo 33-DOF acoplados ao `arkhe-safety-daemon sim-bridge`."""
+"""Testes de contrato stdlib (`safety_daemon_bridge`) e integração HIL MuJoCo 33-DOF."""
 
 from __future__ import annotations
 
@@ -18,128 +18,239 @@ try:
 except ModuleNotFoundError:
     mujoco = None  # type: ignore[assignment]
 
-RUNNER_PATH = Path(__file__).resolve().parents[1] / "sim_mujoco_hil.py"
-SPEC = importlib.util.spec_from_file_location("sim_mujoco_hil", RUNNER_PATH)
-assert SPEC is not None and SPEC.loader is not None
-sim_hil: Any = importlib.util.module_from_spec(SPEC)
+SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+BRIDGE_PATH = SCRIPTS_DIR / "safety_daemon_bridge.py"
+RUNNER_PATH = SCRIPTS_DIR / "sim_mujoco_hil.py"
+
+BRIDGE_SPEC = importlib.util.spec_from_file_location("safety_daemon_bridge", BRIDGE_PATH)
+assert BRIDGE_SPEC is not None and BRIDGE_SPEC.loader is not None
+bridge_mod: Any = importlib.util.module_from_spec(BRIDGE_SPEC)
+sys.modules["safety_daemon_bridge"] = bridge_mod
+BRIDGE_SPEC.loader.exec_module(bridge_mod)
+
+RUNNER_SPEC = importlib.util.spec_from_file_location("sim_mujoco_hil", RUNNER_PATH)
+assert RUNNER_SPEC is not None and RUNNER_SPEC.loader is not None
+sim_hil: Any = importlib.util.module_from_spec(RUNNER_SPEC)
 sys.modules["sim_mujoco_hil"] = sim_hil
-SPEC.loader.exec_module(sim_hil)
+RUNNER_SPEC.loader.exec_module(sim_hil)
 
 
-def _write_fake_daemon(tmp_dir: Path, name: str, body: str) -> Path:
-    script = tmp_dir / name
-    script.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return script
+def _write_executable_python_stub(path: Path, body: str) -> Path:
+    """Cria script Python executável temporário simulando `arkhe-safety-daemon`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    script = f"#!{sys.executable}\n{body}\n"
+    path.write_text(script, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
 
 
-class TestSimMujocoHilStdlib(unittest.TestCase):
-    """Testes de contrato stdlib para `scripts/sim_mujoco_hil.py` executáveis sem `mujoco`."""
+class TestSafetyDaemonBridgeStdlib(unittest.TestCase):
+    """Testes puro-stdlib de `safety_daemon_bridge` (sem dependência de `mujoco`)."""
 
-    def test_resolve_safety_daemon_binary_respects_cargo_target_dir(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            target_dir = Path(tmp)
-            release_bin = target_dir / "release" / "arkhe-safety-daemon"
-            debug_bin = target_dir / "debug" / "arkhe-safety-daemon"
-            release_bin.parent.mkdir(parents=True, exist_ok=True)
-            debug_bin.parent.mkdir(parents=True, exist_ok=True)
-            release_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            debug_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            release_bin.chmod(0o755)
-            debug_bin.chmod(0o755)
+    def test_sim_mujoco_hil_imports_and_reexports_without_mujoco(self) -> None:
+        self.assertTrue(callable(sim_hil.resolve_safety_daemon_binary))
+        self.assertTrue(callable(sim_hil.parse_strict_json_object))
+        self.assertEqual(sim_hil.DEFAULT_STEP_TIMEOUT_SECS, bridge_mod.DEFAULT_STEP_TIMEOUT_SECS)
+        self.assertEqual(sim_hil.DEFAULT_MAX_RESPONSE_BYTES, bridge_mod.DEFAULT_MAX_RESPONSE_BYTES)
+        self.assertEqual(sim_hil.DEFAULT_MAX_STDERR_BYTES, bridge_mod.DEFAULT_MAX_STDERR_BYTES)
+        self.assertEqual(
+            sim_hil.DEFAULT_STDERR_READ_TIMEOUT_SECS, bridge_mod.DEFAULT_STDERR_READ_TIMEOUT_SECS
+        )
+        self.assertEqual(sim_hil.MAX_IPC_LINE_BYTES, bridge_mod.DEFAULT_MAX_RESPONSE_BYTES)
+        self.assertEqual(sim_hil.MAX_IPC_STDERR_BYTES, bridge_mod.DEFAULT_MAX_STDERR_BYTES)
+        self.assertEqual(sim_hil.DEFAULT_IPC_STEP_TIMEOUT_S, bridge_mod.DEFAULT_STEP_TIMEOUT_SECS)
+        if mujoco is None:
+            with self.assertRaises(RuntimeError):
+                sim_hil._require_mujoco()
 
-            env_override = {
-                "CARGO_TARGET_DIR": str(target_dir),
-                "ARKHE_SAFETY_DAEMON_BIN": "",
-            }
-            with mock.patch.dict(os.environ, env_override, clear=False):
-                resolved = sim_hil.resolve_safety_daemon_binary()
-                self.assertEqual(resolved, release_bin)
+    def test_parse_strict_json_object_accepts_valid_and_rejects_f01_violations(self) -> None:
+        parsed_str = bridge_mod.parse_strict_json_object(
+            '{"ok": true, "tick": 7, "torque": 12.5, "nested": {"stage": "NOMINAL"}}',
+            source="unit-test",
+        )
+        self.assertEqual(parsed_str["tick"], 7)
+        self.assertEqual(parsed_str["nested"]["stage"], "NOMINAL")
+
+        parsed_bytes = bridge_mod.parse_strict_json_object(b'{"ok": false}\n', source="unit-test")
+        self.assertEqual(parsed_bytes, {"ok": False})
+
+        invalid_payloads: tuple[str | bytes, ...] = (
+            '{"torque": NaN}',
+            '{"torque": Infinity}',
+            '{"torque": -Infinity}',
+            '{"torque": 1e309}',
+            '{"torque": -1e309}',
+            '{"ok": true, "ok": false}',
+            '{"outer": {"k": 1, "k": 2}}',
+            '{"caf\\u00e9": 1, "cafe\\u0301": 2}',
+            '{"bad": "\\uD800"}',
+            b'{"bad": "\xff"}',
+            '["not-an-object"]',
+            '"string-root"',
+            "42",
+            "null",
+            "{invalid-json",
+        )
+        for bad in invalid_payloads:
+            with self.subTest(payload=bad):
+                with self.assertRaises(ValueError):
+                    bridge_mod.parse_strict_json_object(bad, source="unit-test")
+
+    def test_resolve_safety_daemon_binary_respects_cargo_target_dir_and_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            abs_target = root / "custom-cargo-target"
+            abs_release_bin = _write_executable_python_stub(
+                abs_target / "release" / "arkhe-safety-daemon", "pass"
+            )
+            abs_debug_bin = _write_executable_python_stub(
+                abs_target / "debug" / "arkhe-safety-daemon", "pass"
+            )
+            default_dir = root / "target" / "debug"
+            _write_executable_python_stub(default_dir / "arkhe-safety-daemon", "pass")
+
+            # 1. CARGO_TARGET_DIR absoluto tem precedência sobre target/ padrão (release > debug).
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"CARGO_TARGET_DIR": str(abs_target), "ARKHE_SAFETY_DAEMON_BIN": ""},
+                    clear=False,
+                ),
+                mock.patch.object(bridge_mod.subprocess, "run") as mock_run,
+            ):
+                resolved = bridge_mod.resolve_safety_daemon_binary(repo_root=root)
+                self.assertEqual(resolved, abs_release_bin)
+                mock_run.assert_not_called()
 
                 # Binário não executável em release deve ser ignorado em favor de debug executável.
-                release_bin.chmod(0o644)
-                resolved_debug = sim_hil.resolve_safety_daemon_binary()
-                self.assertEqual(resolved_debug, debug_bin)
+                abs_release_bin.chmod(0o644)
+                resolved_debug = bridge_mod.resolve_safety_daemon_binary(repo_root=root)
+                self.assertEqual(resolved_debug, abs_debug_bin)
+                mock_run.assert_not_called()
 
-    def test_bridge_rejects_duplicate_json_keys_and_non_finite_floats_f01(self) -> None:
-        self.assertEqual(
-            sim_hil.parse_strict_json_object('{"ok":true,"torque_nm":12.5}'),
-            {"ok": True, "torque_nm": 12.5},
-        )
-        for bad_payload in (
-            '{"ok":true,"ok":false}',
-            '{"outer":{"k":1,"k":2}}',
-            '{"torque_nm":NaN}',
-            '{"torque_nm":Infinity}',
-            '{"torque_nm":-Infinity}',
-            "[1,2,3]",
-        ):
-            with self.assertRaises(ValueError):
-                sim_hil.parse_strict_json_object(bad_payload)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            daemon_bin = _write_fake_daemon(
-                tmp_path,
-                "fake_f01_daemon.py",
-                (
-                    "import sys\n"
-                    "responses = [\n"
-                    '    \'{"ok":true,"tick":0}\\n\',\n'
-                    '    \'{"ok":true,"ok":false}\\n\',\n'
-                    '    \'{"ok":true,"torque_nm":NaN}\\n\',\n'
-                    '    \'{"ok":true,"torque_nm":Infinity}\\n\',\n'
-                    "]\n"
-                    "for resp in responses:\n"
-                    "    line = sys.stdin.readline()\n"
-                    "    if not line:\n"
-                    "        break\n"
-                    "    sys.stdout.write(resp)\n"
-                    "    sys.stdout.flush()\n"
+            # 2. CARGO_TARGET_DIR relativo é resolvido a partir de repo_root.
+            rel_release = root / "rel-target" / "release"
+            rel_release.mkdir(parents=True, exist_ok=True)
+            rel_bin = _write_executable_python_stub(rel_release / "arkhe-safety-daemon", "pass")
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"CARGO_TARGET_DIR": "rel-target", "ARKHE_SAFETY_DAEMON_BIN": ""},
+                    clear=False,
                 ),
-            )
-            with sim_hil.SafetyDaemonBridge(daemon_bin, step_timeout_s=2.0) as bridge:
-                ok_resp = bridge.step({"tick": 0})
-                self.assertEqual(ok_resp, {"ok": True, "tick": 0})
-                with self.assertRaises(ValueError):
-                    bridge.step({"tick": 1})
-                with self.assertRaises(ValueError):
-                    bridge.step({"tick": 2})
-                with self.assertRaises(ValueError):
-                    bridge.step({"tick": 3})
+                mock.patch.object(bridge_mod.subprocess, "run") as mock_run,
+            ):
+                resolved = bridge_mod.resolve_safety_daemon_binary(repo_root=root)
+                self.assertEqual(resolved, rel_bin)
+                mock_run.assert_not_called()
 
-    def test_bridge_enforces_ipc_line_byte_limit_and_timeout(self) -> None:
-        with self.assertRaises(ValueError):
-            sim_hil.SafetyDaemonBridge(Path("/bin/true"), step_timeout_s=0.0)
-        with self.assertRaises(ValueError):
-            sim_hil.SafetyDaemonBridge(Path("/bin/true"), step_timeout_s=float("nan"))
+            # 3. Precedência: explicit_path > ARKHE_SAFETY_DAEMON_BIN > CARGO_TARGET_DIR.
+            env_bin = _write_executable_python_stub(root / "env-daemon", "pass")
+            explicit_bin = _write_executable_python_stub(root / "explicit-daemon", "pass")
+            with mock.patch.dict(
+                os.environ,
+                {"CARGO_TARGET_DIR": str(abs_target), "ARKHE_SAFETY_DAEMON_BIN": str(env_bin)},
+                clear=False,
+            ):
+                self.assertEqual(
+                    bridge_mod.resolve_safety_daemon_binary(repo_root=root),
+                    env_bin,
+                )
+                self.assertEqual(
+                    bridge_mod.resolve_safety_daemon_binary(explicit_bin, repo_root=root),
+                    explicit_bin,
+                )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            oversized_daemon = _write_fake_daemon(
-                tmp_path,
-                "fake_oversized_daemon.py",
-                (
-                    "import sys\n"
-                    "sys.stdin.readline()\n"
-                    f'payload = \'{{"pad":"\' + ("a" * {sim_hil.MAX_IPC_LINE_BYTES + 256}) + \'"}}\\n\'\n'
-                    "sys.stdout.write(payload)\n"
-                    "sys.stdout.flush()\n"
+    def test_resolve_safety_daemon_binary_cargo_build_uses_cargo_target_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            custom_target = root / "fresh-target"
+            expected_built = custom_target / "debug" / "arkhe-safety-daemon"
+
+            def _fake_cargo_build(*_args: Any, **_kwargs: Any) -> None:
+                expected_built.parent.mkdir(parents=True, exist_ok=True)
+                _write_executable_python_stub(expected_built, "pass")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"CARGO_TARGET_DIR": str(custom_target), "ARKHE_SAFETY_DAEMON_BIN": ""},
+                    clear=False,
                 ),
-            )
-            with sim_hil.SafetyDaemonBridge(oversized_daemon, step_timeout_s=2.0) as bridge:
+                mock.patch.object(
+                    bridge_mod.subprocess, "run", side_effect=_fake_cargo_build
+                ) as mock_run,
+            ):
+                resolved = bridge_mod.resolve_safety_daemon_binary(repo_root=root)
+                self.assertEqual(resolved, expected_built)
+                mock_run.assert_called_once()
+
+    def test_bridge_roundtrip_and_f01_rejection_over_ipc(self) -> None:
+        stub_code = """
+import json, sys
+
+argv = sys.argv[1:]
+for raw_line in sys.stdin:
+    req = json.loads(raw_line)
+    mode = req.get("mode", "ok")
+    if mode == "ok":
+        resp = {"ok": True, "tick": req["tick"], "argv": argv}
+        sys.stdout.write(json.dumps(resp, separators=(",", ":")) + "\\n")
+    elif mode == "nan":
+        sys.stdout.write('{"ok":true,"torque":NaN}\\n')
+    elif mode == "dup":
+        sys.stdout.write('{"ok":true,"ok":false}\\n')
+    sys.stdout.flush()
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_bin = _write_executable_python_stub(Path(tmpdir) / "fake-daemon", stub_code)
+            limits = bridge_mod.SafetyLimitsConfig(max_torque_nm=55.0)
+            with bridge_mod.SafetyDaemonBridge(stub_bin, limits, step_timeout_secs=2.0) as bridge:
+                resp = bridge.step({"tick": 1, "mode": "ok"})
+                self.assertTrue(resp["ok"])
+                self.assertEqual(resp["tick"], 1)
+                self.assertIn("sim-bridge", resp["argv"])
+                self.assertIn("--max-torque-nm=55.0", resp["argv"])
+
+                # Outbound NaN deve ser rejeitado fail-closed antes de gravar no pipe.
                 with self.assertRaises(ValueError):
+                    bridge.step({"tick": 2, "torque": float("nan")})
+
+                # Resposta com NaN ou chave duplicada deve falhar fechado (AACA/F0.1).
+                with self.assertRaises(ValueError):
+                    bridge.step({"tick": 3, "mode": "nan"})
+                with self.assertRaises(ValueError):
+                    bridge.step({"tick": 4, "mode": "dup"})
+
+    def test_bridge_enforces_response_byte_cap_fail_closed(self) -> None:
+        stub_code = """
+import sys
+
+for _ in sys.stdin:
+    sys.stdout.write('{"pad":"' + ("x" * 512) + '"}\\n')
+    sys.stdout.flush()
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_bin = _write_executable_python_stub(Path(tmpdir) / "oversize-daemon", stub_code)
+            with bridge_mod.SafetyDaemonBridge(
+                stub_bin, step_timeout_secs=2.0, max_response_bytes=128
+            ) as bridge:
+                with self.assertRaisesRegex(RuntimeError, "128 bytes"):
                     bridge.step({"tick": 0})
                 self.assertIsNotNone(bridge._proc)
                 assert bridge._proc is not None
                 self.assertIsNotNone(bridge._proc.poll())
 
-            hanging_daemon = _write_fake_daemon(
-                tmp_path,
-                "fake_hanging_daemon.py",
-                ("import sys, time\nsys.stdin.readline()\ntime.sleep(10.0)\n"),
-            )
-            with sim_hil.SafetyDaemonBridge(hanging_daemon, step_timeout_s=0.15) as bridge:
+    def test_bridge_enforces_step_timeout_fail_closed(self) -> None:
+        stub_code = """
+import sys, time
+
+for _ in sys.stdin:
+    time.sleep(10.0)
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_bin = _write_executable_python_stub(Path(tmpdir) / "slow-daemon", stub_code)
+            with bridge_mod.SafetyDaemonBridge(stub_bin, step_timeout_secs=0.15) as bridge:
                 started = time.monotonic()
                 with self.assertRaises(TimeoutError):
                     bridge.step({"tick": 0})
@@ -149,10 +260,47 @@ class TestSimMujocoHilStdlib(unittest.TestCase):
                 assert bridge._proc is not None
                 self.assertIsNotNone(bridge._proc.poll())
 
+    def test_bridge_bounds_stderr_on_unexpected_exit(self) -> None:
+        stub_code = """
+import sys
+
+sys.stderr.write("E" * 8192)
+sys.stderr.flush()
+sys.exit(1)
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub_bin = _write_executable_python_stub(Path(tmpdir) / "crash-daemon", stub_code)
+            with bridge_mod.SafetyDaemonBridge(
+                stub_bin,
+                step_timeout_secs=2.0,
+                max_stderr_bytes=128,
+                stderr_read_timeout_secs=0.3,
+            ) as bridge:
+                with self.assertRaises(RuntimeError) as ctx:
+                    bridge.step({"tick": 0})
+                msg = str(ctx.exception)
+                self.assertIn("encerrou inesperadamente", msg)
+                self.assertLess(len(msg), 512)
+
+    def test_bridge_rejects_invalid_constructor_limits(self) -> None:
+        dummy = Path("/bin/true")
+        with self.assertRaises(ValueError):
+            bridge_mod.SafetyDaemonBridge(dummy, step_timeout_secs=0.0)
+        with self.assertRaises(ValueError):
+            bridge_mod.SafetyDaemonBridge(dummy, step_timeout_secs=float("nan"))
+        with self.assertRaises(ValueError):
+            bridge_mod.SafetyDaemonBridge(dummy, step_timeout_s=0.0)
+        with self.assertRaises(ValueError):
+            bridge_mod.SafetyDaemonBridge(dummy, max_response_bytes=0)
+        with self.assertRaises(ValueError):
+            bridge_mod.SafetyDaemonBridge(dummy, max_stderr_bytes=True)  # type: ignore[arg-type]
+
 
 @unittest.skipIf(mujoco is None, "dependência opcional 'mujoco' não instalada")
 class TestSimMujocoHil(unittest.TestCase):
     """Valida malha fechada 1 kHz entre MuJoCo 33-DOF e `SafetyPlane33Dof`."""
+
+    daemon_bin: Path
 
     @classmethod
     def setUpClass(cls) -> None:

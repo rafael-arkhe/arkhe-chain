@@ -68,7 +68,7 @@ pub use sim_to_real::{
 };
 pub use telemetry::{
     encode_transport_kind, BusTelemetrySnapshot, DeterministicMcapReader, DeterministicMcapWriter,
-    McapChannelSchema, McapReplayError, McapReplaySummary, NonBlockingBusMailbox,
+    McapChannelSchema, McapReadPolicy, McapReplayError, McapReplaySummary, NonBlockingBusMailbox,
     ReadOnlyRos2Bridge, RoboticsTelemetryFrame, Ros2BridgeDirection, Ros2BridgeError,
     Ros2BridgeMetrics, Ros2PublishedMessage, Ros2ReadOnlySink, RtTelemetryState, TelemetrySeqlock,
     DEFAULT_FOXGLOVE_SCHEMA_NAME, DEFAULT_FOXGLOVE_TELEMETRY_TOPIC, EVIDENCE_RING_CAPACITY,

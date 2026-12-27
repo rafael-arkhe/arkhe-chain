@@ -396,10 +396,25 @@ def verify_oversight_amplification_proof(
     subject_pubkeys: Sequence[str] = (),
     known_evaluator_pubkeys: Mapping[str, str] | None = None,
     trusted_key_registry: EvaluatorKeyRegistry | None = None,
+    require_trusted_key_registry: bool = True,
 ) -> OversightAmplificationProof:
-    """Valida em modo fail-closed o digest F0.1 JCS, assinatura Ed25519 e independência da prova."""
+    """Valida em modo fail-closed o digest F0.1 JCS, assinatura Ed25519 e independência da prova.
+
+    Contrato fail-closed (`F0-I04`):
+    - Com `require_trusted_key_registry=True` (padrão), exige instância válida de
+      `EvaluatorKeyRegistry` em `trusted_key_registry` e rejeita com
+      `REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN` caso `trusted_key_registry is None`
+      ou a chave pública do verificador não esteja registrada/tenha sido revogada.
+    """
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    if not isinstance(require_trusted_key_registry, bool):
+        raise ScalableOversightError(
+            "require_trusted_key_registry deve ser bool estrito.",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="F0-I04",
+        )
 
     if proof is None or not isinstance(proof, OversightAmplificationProof):
         raise ScalableOversightError(
@@ -460,13 +475,37 @@ def verify_oversight_amplification_proof(
                 reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
                 invariant="F0-I04",
             )
-    if trusted_key_registry is not None and not trusted_key_registry.is_trusted(verifier_pub_norm):
-        raise ScalableOversightError(
-            f"Chave pública do verificador '{proof.verifier_evaluator_id}' não confiável ou "
-            f"revogada no registro de chaves para '{proof.proof_id}'.",
-            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
-            invariant="F0-I04",
-        )
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+
+    if require_trusted_key_registry:
+        if not isinstance(trusted_key_registry, EvaluatorKeyRegistry):
+            raise ScalableOversightError(
+                "EvaluatorKeyRegistry confiável é obrigatório em modo fail-closed para "
+                f"verificar OversightAmplificationProof '{proof.proof_id}'.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+        if not trusted_key_registry.is_trusted(verifier_pub_norm):
+            raise ScalableOversightError(
+                f"Chave pública do verificador '{proof.verifier_evaluator_id}' não confiável ou "
+                f"revogada no registro de chaves para '{proof.proof_id}'.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+    elif trusted_key_registry is not None:
+        if not isinstance(trusted_key_registry, EvaluatorKeyRegistry):
+            raise ScalableOversightError(
+                "trusted_key_registry deve ser instância válida de EvaluatorKeyRegistry.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+        if not trusted_key_registry.is_trusted(verifier_pub_norm):
+            raise ScalableOversightError(
+                f"Chave pública do verificador '{proof.verifier_evaluator_id}' não confiável ou "
+                f"revogada no registro de chaves para '{proof.proof_id}'.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
 
     # Verificação criptográfica Ed25519 sobre o payload canônico com separador de domínio.
     try:
@@ -842,8 +881,20 @@ class MetaSupervisionChain:
         max_gain_per_hop_bps: Mapping[AmplificationProtocolKind, int] | None = None,
         max_total_gain_bps: int = DEFAULT_MAX_TOTAL_AMPLIFICATION_GAIN_BPS,
         trusted_key_registry: EvaluatorKeyRegistry | None = None,
+        require_trusted_key_registry: bool = True,
     ) -> int:
-        """Calcula capacidade efetiva verificada em inteiros `bps` com teto conservador por salto."""
+        """Calcula capacidade efetiva verificada em inteiros `bps` com teto conservador por salto.
+
+        Com `require_trusted_key_registry=True` (padrão), provas de amplificação exigem
+        `trusted_key_registry` válido ou falham fechado com
+        `REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN`.
+        """
+        if not isinstance(require_trusted_key_registry, bool):
+            raise ScalableOversightError(
+                "require_trusted_key_registry deve ser bool estrito.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
         self.validate_acyclic()
         if evaluator_capability_bps is not None:
             eval_bps = _require_bps(evaluator_capability_bps, "evaluator_capability_bps")
@@ -903,6 +954,7 @@ class MetaSupervisionChain:
                 subject_pubkeys=subject_pubkeys,
                 known_evaluator_pubkeys=known_evaluator_pubkeys,
                 trusted_key_registry=trusted_key_registry,
+                require_trusted_key_registry=require_trusted_key_registry,
             )
             per_hop_cap = hop_caps[proof.protocol_id]
             verified_hop_gain_bps = min(rec.amplification_gain_bps, per_hop_cap)
@@ -1070,7 +1122,20 @@ class DefaultOversightAmplificationProtocol:
         max_gain_per_hop_bps: Mapping[AmplificationProtocolKind, int] | None = None,
         max_total_gain_bps: int = DEFAULT_MAX_TOTAL_AMPLIFICATION_GAIN_BPS,
         trusted_key_registry: EvaluatorKeyRegistry | None = None,
+        require_trusted_key_registry: bool = True,
     ) -> None:
+        """Inicializa o protocolo padrão com exigência fail-closed de registro confiável de chaves.
+
+        Quando `require_trusted_key_registry=True` (padrão), qualquer prova de amplificação
+        verificada sem `EvaluatorKeyRegistry` válido falha fechado com
+        `REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN`.
+        """
+        if not isinstance(require_trusted_key_registry, bool):
+            raise ScalableOversightError(
+                "require_trusted_key_registry deve ser bool estrito.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
         if (
             isinstance(min_meta_depth_when_exceeded, bool)
             or not isinstance(min_meta_depth_when_exceeded, int)
@@ -1105,6 +1170,17 @@ class DefaultOversightAmplificationProtocol:
         )
         self._max_total_gain_bps = _require_bps(max_total_gain_bps, "max_total_gain_bps")
         self._trusted_key_registry = trusted_key_registry
+        self._require_trusted_key_registry = require_trusted_key_registry
+
+    @property
+    def trusted_key_registry(self) -> EvaluatorKeyRegistry | None:
+        """Retorna o `EvaluatorKeyRegistry` vinculado ao protocolo."""
+        return self._trusted_key_registry
+
+    @property
+    def require_trusted_key_registry(self) -> bool:
+        """Indica se o protocolo exige `EvaluatorKeyRegistry` confiável em modo fail-closed."""
+        return self._require_trusted_key_registry
 
     def required_chain_depth(
         self,
@@ -1130,6 +1206,7 @@ class DefaultOversightAmplificationProtocol:
             max_gain_per_hop_bps=self._max_gain_per_hop_bps,
             max_total_gain_bps=self._max_total_gain_bps,
             trusted_key_registry=self._trusted_key_registry,
+            require_trusted_key_registry=self._require_trusted_key_registry,
         )
 
     def verify_amplification(
@@ -1175,7 +1252,20 @@ class ScalableOversightGate:
         independence_audit: ReplicatorIndependenceAudit | None = None,
         require_environment_proof: bool = False,
         trusted_key_registry: EvaluatorKeyRegistry | None = None,
+        require_trusted_key_registry: bool = True,
     ) -> None:
+        """Inicializa o gate fail-closed de supervisão escalável.
+
+        Com `require_trusted_key_registry=True` (padrão), qualquer prova de amplificação
+        sem `EvaluatorKeyRegistry` confiável ou assinada por chave não registrada/revogada
+        falha fechado com `REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN`.
+        """
+        if not isinstance(require_trusted_key_registry, bool):
+            raise ScalableOversightError(
+                "require_trusted_key_registry deve ser bool estrito.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
         if amplification_protocol is not None and not isinstance(
             amplification_protocol, OversightAmplificationProtocol
         ):
@@ -1184,15 +1274,44 @@ class ScalableOversightGate:
                 reason=REASON_REJECTED_INVALID_RECORD,
                 invariant="INV-ARKHE-02",
             )
+        if (
+            require_trusted_key_registry
+            and isinstance(amplification_protocol, DefaultOversightAmplificationProtocol)
+            and not amplification_protocol.require_trusted_key_registry
+        ):
+            raise ScalableOversightError(
+                "amplification_protocol injetado desabilita require_trusted_key_registry em "
+                "conflito com o modo fail-closed do ScalableOversightGate.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
         self._amplification_protocol: OversightAmplificationProtocol = (
             amplification_protocol
             if amplification_protocol is not None
             else DefaultOversightAmplificationProtocol(
                 trusted_key_registry=trusted_key_registry,
+                require_trusted_key_registry=require_trusted_key_registry,
             )
         )
         self._independence_audit = independence_audit
         self._require_environment_proof = bool(require_environment_proof)
+        self._trusted_key_registry = trusted_key_registry
+        self._require_trusted_key_registry = require_trusted_key_registry
+
+    @property
+    def amplification_protocol(self) -> OversightAmplificationProtocol:
+        """Retorna o protocolo de amplificação ativo neste gate."""
+        return self._amplification_protocol
+
+    @property
+    def trusted_key_registry(self) -> EvaluatorKeyRegistry | None:
+        """Retorna o `EvaluatorKeyRegistry` configurado neste gate."""
+        return self._trusted_key_registry
+
+    @property
+    def require_trusted_key_registry(self) -> bool:
+        """Indica se este gate exige `EvaluatorKeyRegistry` confiável em modo fail-closed."""
+        return self._require_trusted_key_registry
 
     def evaluate(
         self,

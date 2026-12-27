@@ -18,7 +18,7 @@ use arkhe_ethercat_types::telemetry::{
     MCAP_MAGIC, MCAP_PROFILE_ROBOTICS,
 };
 pub use arkhe_ethercat_types::telemetry::{
-    DeterministicMcapReader, DeterministicMcapWriter, MAX_MCAP_FILE_BYTES,
+    DeterministicMcapReader, DeterministicMcapWriter, McapReadPolicy, MAX_MCAP_FILE_BYTES,
 };
 use arkhe_safety_core::{HardwareEStopState, SafetyPlane33Dof};
 use serde::{
@@ -181,10 +181,13 @@ impl<'de> Visitor<'de> for DuplicateKeyGuard<'_> {
 }
 
 /// Decodifica um payload JSON de mensagem MCAP em modo estrito AACA F0.1,
-/// rejeitando fail-closed chaves duplicadas em qualquer nível de objeto e bytes residuais.
+/// rejeitando fail-closed UTF-8 inválido, chaves duplicadas em qualquer nível de objeto e bytes residuais.
 fn decode_mcap_json_strict<T: DeserializeOwned>(payload: &[u8]) -> Result<T, McapReplayError> {
+    let text = std::str::from_utf8(payload).map_err(|e| {
+        McapReplayError::Serialization(format!("payload JSON com UTF-8 inválido (F0.1): {e}"))
+    })?;
     let mut duplicate_key = None;
-    let mut deserializer = serde_json::Deserializer::from_slice(payload);
+    let mut deserializer = serde_json::Deserializer::from_str(text);
     let scan = DuplicateKeyGuard(&mut duplicate_key).deserialize(&mut deserializer);
     if let Some(key) = duplicate_key {
         return Err(McapReplayError::DuplicateJsonKey(key));
@@ -193,7 +196,7 @@ fn decode_mcap_json_strict<T: DeserializeOwned>(payload: &[u8]) -> Result<T, Mca
     deserializer
         .end()
         .map_err(|e| McapReplayError::Serialization(e.to_string()))?;
-    serde_json::from_slice(payload).map_err(|e| McapReplayError::Serialization(e.to_string()))
+    serde_json::from_str(text).map_err(|e| McapReplayError::Serialization(e.to_string()))
 }
 
 /// Constrói em tempo de compilação a tabela de consulta CRC-32 IEEE-802.3 (`[u32; 256]`).
@@ -591,6 +594,7 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
             last_cycle_seq,
             frames_digest_blake3,
             container_digest_blake3,
+            unverified_crc: false,
         };
 
         Ok((self.buffer, summary))
@@ -606,26 +610,56 @@ impl DeterministicMcapWriter for McapEpisodeWriter {
 ///   para evitar TOCTOU e exaustão de memória (OOM).
 pub struct McapEpisodeReader {
     bytes: Vec<u8>,
+    policy: McapReadPolicy,
 }
 
 impl McapEpisodeReader {
-    /// Cria um leitor a partir de bytes MCAP v0 em memória.
+    /// Cria um leitor a partir de bytes MCAP v0 em memória usando a política padrão [`McapReadPolicy::Strict`].
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Self {
         Self {
             bytes: bytes.into(),
+            policy: McapReadPolicy::Strict,
+        }
+    }
+
+    /// Cria um leitor em memória explicitamente autorizado a auditar gravações legadas com CRC=0
+    /// (`McapReadPolicy::LegacyOptionalCrc`), mantendo F0.1 e limite `MAX_MCAP_FILE_BYTES`.
+    pub fn from_bytes_allow_unverified_crc(bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            policy: McapReadPolicy::LegacyOptionalCrc,
         }
     }
 
     /// Carrega um container MCAP v0 diretamente do sistema de arquivos para replay offline,
-    /// aplicando o limite padrão [`MAX_MCAP_FILE_BYTES`] (64 MiB).
+    /// aplicando o limite padrão [`MAX_MCAP_FILE_BYTES`] (64 MiB) e política [`McapReadPolicy::Strict`].
     pub fn from_path(path: &Path) -> Result<Self, McapReplayError> {
-        Self::from_path_with_limit(path, MAX_MCAP_FILE_BYTES)
+        Self::from_path_with_limit_and_policy(path, MAX_MCAP_FILE_BYTES, McapReadPolicy::Strict)
     }
 
     /// Carrega um container MCAP v0 do sistema de arquivos impondo invariantes fail-closed:
     /// apenas arquivos regulares (`NonRegularFile`) cujo tamanho não exceda `max_bytes`
-    /// (`FileTooLarge`), com leitura limitada para prevenir TOCTOU/OOM.
+    /// (`FileTooLarge`), com leitura limitada para prevenir TOCTOU/OOM e política [`McapReadPolicy::Strict`].
     pub fn from_path_with_limit(path: &Path, max_bytes: u64) -> Result<Self, McapReplayError> {
+        Self::from_path_with_limit_and_policy(path, max_bytes, McapReadPolicy::Strict)
+    }
+
+    /// Carrega um container MCAP v0 do sistema de arquivos aplicando a política de leitura informada,
+    /// exigindo arquivo regular (`NonRegularFile`) e respeitando o limite [`MAX_MCAP_FILE_BYTES`].
+    pub fn from_path_with_policy(
+        path: &Path,
+        policy: McapReadPolicy,
+    ) -> Result<Self, McapReplayError> {
+        Self::from_path_with_limit_and_policy(path, MAX_MCAP_FILE_BYTES, policy)
+    }
+
+    /// Carrega um container MCAP v0 do sistema de arquivos aplicando limite explícito de bytes e
+    /// política de verificação CRC-32, exigindo arquivo regular (`NonRegularFile`) e leitura limitada.
+    pub fn from_path_with_limit_and_policy(
+        path: &Path,
+        max_bytes: u64,
+        policy: McapReadPolicy,
+    ) -> Result<Self, McapReplayError> {
         let file = File::open(path).map_err(|e| McapReplayError::Io(e.to_string()))?;
         let metadata = file
             .metadata()
@@ -650,7 +684,25 @@ impl McapEpisodeReader {
                 max: max_bytes,
             });
         }
-        Ok(Self { bytes })
+        Ok(Self { bytes, policy })
+    }
+
+    /// Carrega um container MCAP v0 explicitamente autorizado a auditar gravações legadas com CRC=0
+    /// (`McapReadPolicy::LegacyOptionalCrc`), mantendo F0.1, verificação de arquivo regular e `MAX_MCAP_FILE_BYTES`.
+    pub fn from_path_allow_unverified_crc(path: &Path) -> Result<Self, McapReplayError> {
+        Self::from_path_with_policy(path, McapReadPolicy::LegacyOptionalCrc)
+    }
+
+    /// Habilita explicitamente a política legada [`McapReadPolicy::LegacyOptionalCrc`] nesta instância
+    /// para auditoria de gravações externas com CRC=0.
+    pub fn allow_unverified_crc(mut self) -> Self {
+        self.policy = McapReadPolicy::LegacyOptionalCrc;
+        self
+    }
+
+    /// Retorna a política de leitura ativa neste leitor MCAP.
+    pub fn policy(&self) -> McapReadPolicy {
+        self.policy
     }
 }
 
@@ -658,6 +710,12 @@ impl DeterministicMcapReader for McapEpisodeReader {
     fn replay_frames(
         &self,
     ) -> Result<(Vec<RoboticsTelemetryFrame>, McapReplaySummary), McapReplayError> {
+        if (self.bytes.len() as u64) > MAX_MCAP_FILE_BYTES {
+            return Err(McapReplayError::FileTooLarge {
+                actual: self.bytes.len() as u64,
+                max: MAX_MCAP_FILE_BYTES,
+            });
+        }
         if self.bytes.len() < MCAP_MAGIC.len() * 2 {
             return Err(McapReplayError::InvalidMagic);
         }
@@ -673,6 +731,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
         let mut seen_header = false;
         let mut seen_data_end = false;
         let mut seen_footer = false;
+        let mut unverified_crc = false;
         let mut stats_message_count: Option<u64> = None;
 
         let mut registered_schemas: BTreeMap<u16, String> = BTreeMap::new();
@@ -814,16 +873,24 @@ impl DeterministicMcapReader for McapEpisodeReader {
                     let mut c = 0;
                     let expected_crc = read_u32_le(body, &mut c)?;
                     if expected_crc == 0 {
-                        return Err(McapReplayError::MissingChecksum {
-                            section: "data_end",
-                        });
-                    }
-                    let actual_crc = crc32_ieee(&self.bytes[..record_start]);
-                    if expected_crc != actual_crc {
-                        return Err(McapReplayError::ChecksumMismatch {
-                            expected: expected_crc,
-                            actual: actual_crc,
-                        });
+                        match self.policy {
+                            McapReadPolicy::Strict => {
+                                return Err(McapReplayError::MissingChecksum {
+                                    section: "data_end",
+                                });
+                            }
+                            McapReadPolicy::LegacyOptionalCrc => {
+                                unverified_crc = true;
+                            }
+                        }
+                    } else {
+                        let actual_crc = crc32_ieee(&self.bytes[..record_start]);
+                        if expected_crc != actual_crc {
+                            return Err(McapReplayError::ChecksumMismatch {
+                                expected: expected_crc,
+                                actual: actual_crc,
+                            });
+                        }
                     }
                     seen_data_end = true;
                 }
@@ -837,21 +904,29 @@ impl DeterministicMcapReader for McapEpisodeReader {
                     let summary_start = read_u64_le(body, &mut c)? as usize;
                     let _summary_offset_start = read_u64_le(body, &mut c)?;
                     let expected_summary_crc = read_u32_le(body, &mut c)?;
-                    if expected_summary_crc == 0 {
-                        return Err(McapReplayError::MissingChecksum {
-                            section: "summary_end",
-                        });
-                    }
                     let crc_end = record_start + 1 + 8 + 16;
                     if summary_start > crc_end || crc_end > self.bytes.len() {
                         return Err(McapReplayError::TruncatedRecord);
                     }
-                    let actual_summary_crc = crc32_ieee(&self.bytes[summary_start..crc_end]);
-                    if expected_summary_crc != actual_summary_crc {
-                        return Err(McapReplayError::ChecksumMismatch {
-                            expected: expected_summary_crc,
-                            actual: actual_summary_crc,
-                        });
+                    if expected_summary_crc == 0 {
+                        match self.policy {
+                            McapReadPolicy::Strict => {
+                                return Err(McapReplayError::MissingChecksum {
+                                    section: "summary_end",
+                                });
+                            }
+                            McapReadPolicy::LegacyOptionalCrc => {
+                                unverified_crc = true;
+                            }
+                        }
+                    } else {
+                        let actual_summary_crc = crc32_ieee(&self.bytes[summary_start..crc_end]);
+                        if expected_summary_crc != actual_summary_crc {
+                            return Err(McapReplayError::ChecksumMismatch {
+                                expected: expected_summary_crc,
+                                actual: actual_summary_crc,
+                            });
+                        }
                     }
                     seen_footer = true;
                 }
@@ -892,6 +967,7 @@ impl DeterministicMcapReader for McapEpisodeReader {
             last_cycle_seq: last.cycle_seq,
             frames_digest_blake3,
             container_digest_blake3,
+            unverified_crc,
         };
 
         Ok((frames, summary))
