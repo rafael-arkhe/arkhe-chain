@@ -7,6 +7,7 @@ import {
   api,
   buildPixVerificationExportFilename,
   classifyPixOutcome,
+  formatUiError,
   normalizeHexPublicKey,
   type PixOutcomeInput,
   validatePixReceiptFileSize,
@@ -96,7 +97,7 @@ export function PixVerifier({ enterprise = false }: { enterprise?: boolean }) {
       }
     } catch (cause) {
       setResult(null);
-      setError(cause instanceof Error ? cause.message : 'Não verificável.');
+      setError(formatUiError(cause, 'Não verificável.'));
     } finally {
       setBusy(false);
     }
