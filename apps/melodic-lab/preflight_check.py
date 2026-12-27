@@ -20,20 +20,12 @@ import sys
 from pathlib import Path
 
 try:
-    from arkhe_melodic_pipeline import (
-        canonical,
-        is_strict_finite_number,
-        loads_strict_json,
-    )
+    from f01_json import canonical, is_strict_finite_number, loads_strict_json
 except ImportError:
     _melodic_lab_dir = str(Path(__file__).resolve().parent)
     if _melodic_lab_dir not in sys.path:
         sys.path.insert(0, _melodic_lab_dir)
-    from arkhe_melodic_pipeline import (
-        canonical,
-        is_strict_finite_number,
-        loads_strict_json,
-    )
+    from f01_json import canonical, is_strict_finite_number, loads_strict_json
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -83,9 +75,7 @@ def main():
     args = parser.parse_args()
 
     try:
-        raw_bytes = args.report.read_bytes()
-        raw_text = raw_bytes.decode("utf-8")
-        raw = loads_strict_json(raw_text)
+        raw = loads_strict_json(args.report.read_bytes())
         if not isinstance(raw, dict):
             raise ValueError(f"Raiz JSON deve ser objeto, recebido: {type(raw).__name__}")
     except Exception as e:

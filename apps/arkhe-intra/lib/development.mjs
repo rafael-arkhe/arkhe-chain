@@ -94,6 +94,22 @@ export function catalog() {
   }
   return entries;
 }
+export const DEVELOPMENT_CATALOG_CACHE_CONTROL = 'private, no-cache';
+export function catalogSnapshot() {
+  const modules = catalog();
+  const body = JSON.stringify({ modules });
+  return { modules, body, etag: `"${sha(body)}"` };
+}
+export function etagMatches(ifNoneMatch, etag) {
+  if (typeof ifNoneMatch !== 'string' || !ifNoneMatch.trim() || typeof etag !== 'string' || !etag) return false;
+  return ifNoneMatch.split(',').some(raw => {
+    const candidate = raw.trim();
+    if (!candidate) return false;
+    if (candidate === '*') return true;
+    const normalized = candidate.startsWith('W/') ? candidate.slice(2).trim() : candidate;
+    return normalized === etag;
+  });
+}
 export const DEVELOPMENT_SCHEMA_KEY = 'development-v1';
 function table(connection = db()) {
   runSchemaInitOnce(connection, DEVELOPMENT_SCHEMA_KEY, (conn) => {
@@ -103,9 +119,13 @@ function table(connection = db()) {
 function save(run) { table(); db().prepare('INSERT INTO development_runs(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(run.id, JSON.stringify(run)); }
 export function getRun(id) { table(); const row = db().prepare('SELECT value FROM development_runs WHERE id=?').get(id); demand(row, 404, 'Execução não encontrada.'); return JSON.parse(row.value); }
 function owner(user) { demand(user.role === 'owner', 403, 'A bancada de desenvolvimento exige governança.'); }
+export function developmentCatalog(user) {
+  owner(user);
+  return catalogSnapshot();
+}
 export function overview(user) {
   owner(user); table();
-  return { modules: catalog(), runs: db().prepare('SELECT value FROM development_runs ORDER BY rowid DESC LIMIT 50').all().map(row => {
+  return { runs: db().prepare('SELECT value FROM development_runs ORDER BY rowid DESC LIMIT 50').all().map(row => {
     const run = JSON.parse(row.value);
     if (['generating','testing'].includes(run.state) && run.boot !== boot) { run.state = 'interrupted'; run.failure = 'server-restarted'; save(run); }
     const { proposal, baseline, ...summary } = run; return summary;

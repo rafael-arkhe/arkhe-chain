@@ -1,8 +1,7 @@
 //! Controles compartilhados de egresso HTTP endurecido (anti-SSRF, bloqueio de redirecionamentos
 //! e leitura limitada de corpo de resposta) para serviços do workspace Arkhe.
 
-use arkhe_core::egress::{is_metadata_hostname, validate_outbound_ip, SafeEgressResolver};
-use std::sync::Arc;
+use arkhe_core::egress::{is_metadata_hostname, validate_outbound_ip};
 use std::time::Duration;
 
 /// Limite máximo (2 MiB) para leitura de corpo de resposta HTTP de provedores externos,
@@ -11,6 +10,9 @@ pub const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Timeout padrão de conexão TCP/TLS para egresso HTTP endurecido.
 pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout padrão total de requisição HTTP quando o chamador não especifica timeout explícito.
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn is_strict_loopback_host(host: &str) -> bool {
     let normalized = host.trim_end_matches('.');
@@ -87,9 +89,9 @@ pub fn validate_service_url_with_loopback(
     Ok(())
 }
 
-/// Constrói um `reqwest::Client` endurecido com redirecionamentos desabilitados
-/// (`Policy::none()`), timeout de conexão padrão (`DEFAULT_HTTP_CONNECT_TIMEOUT`) e timeout total
-/// opcional.
+/// Wrapper mínimo de compatibilidade que delega ao construtor canônico
+/// [`arkhe_core::egress::build_hardened_http_client`] (redirecionamentos desabilitados,
+/// `SafeEgressResolver`, timeout de conexão padrão e timeout total explícito).
 pub fn build_hardened_http_client(
     timeout: Option<Duration>,
     label: &str,
@@ -97,23 +99,21 @@ pub fn build_hardened_http_client(
     build_hardened_http_client_with_loopback(timeout, label, true)
 }
 
-/// Constrói um `reqwest::Client` endurecido com controle explícito de loopback no
-/// [`SafeEgressResolver`].
+/// Constrói um `reqwest::Client` endurecido delegando ao construtor canônico
+/// [`arkhe_core::egress::build_hardened_http_client`] com controle explícito de loopback no
+/// `SafeEgressResolver`.
 pub fn build_hardened_http_client_with_loopback(
     timeout: Option<Duration>,
     label: &str,
     allow_loopback: bool,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT)
-        .dns_resolver(Arc::new(SafeEgressResolver::new(allow_loopback)));
-    if let Some(t) = timeout {
-        builder = builder.timeout(t);
-    }
-    builder
-        .build()
-        .map_err(|e| format!("failed building {label} HTTP client: {e}"))
+    let effective_timeout = timeout.unwrap_or(DEFAULT_HTTP_REQUEST_TIMEOUT);
+    arkhe_core::egress::build_hardened_http_client(
+        effective_timeout,
+        DEFAULT_HTTP_CONNECT_TIMEOUT,
+        allow_loopback,
+    )
+    .map_err(|e| format!("failed building {label} HTTP client: {e}"))
 }
 
 /// Lê o corpo de uma resposta HTTP respeitando estritamente o limite `max_bytes`, verificando
@@ -169,14 +169,17 @@ mod tests {
             "http://localhost.evil.com/api",
             "https://169.254.169.254/latest/meta-data/",
             "http://169.254.169.254/latest/meta-data/",
-            "https://[fe80::1]/api",
-            "https://[::ffff:169.254.169.254]/api",
-            "https://metadata.google.internal/computeMetadata/v1/",
             "https://10.0.0.1/api",
             "https://172.16.0.1/api",
             "https://192.168.1.1/api",
             "https://100.64.0.1/api",
             "https://[fc00::1]/api",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "https://[fe80::1]/api",
+            "https://[::ffff:169.254.169.254]/api",
+            "https://[::ffff:10.0.0.1]/api",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.aws.internal/latest/meta-data/",
             "https://user:pass@example.com/api",
             "https://",
             "https://./api",
@@ -267,6 +270,15 @@ mod tests {
         });
 
         let client = build_hardened_http_client(Some(Duration::from_secs(5)), "test").unwrap();
+
+        assert!(
+            client
+                .get("http://metadata.google.internal/")
+                .send()
+                .await
+                .is_err(),
+            "build_hardened_http_client deve bloquear host de metadata via SafeEgressResolver"
+        );
 
         let resp = client
             .get(format!("http://{addr}/redirect"))

@@ -23,14 +23,18 @@ from arkhe_runtime.aaca_calibration_conformal import EceBinningSpec, evaluate_ec
 from arkhe_runtime.aaca_est001_metrics import (
     DeterministicEst001MetricsAggregator,
     aggregate_est001_metrics,
+    compute_ar,
+    compute_ei,
+    compute_gd,
+    compute_lr,
     evaluate_est001_gate_readiness,
 )
 from arkhe_runtime.aaca_est001_metrics_contracts import (
     ALL_EVIDENCE_CLASS_IDS,
     INDETERMINATE,
-    AbstentionOutcomeRecord,
+    AutonomyOutcomeRecord,
     DomainOutcomeRecord,
-    EfficiencyRecord,
+    EnergyEfficiencyRecord,
     Est001EvidenceManifest,
     Est001MetricsAggregatorProtocol,
     Est001MetricsContractError,
@@ -38,7 +42,7 @@ from arkhe_runtime.aaca_est001_metrics_contracts import (
     EvidenceArtifactRef,
     EvidenceClassId,
     GeneralizationOodRecord,
-    LearningInterventionRecord,
+    LongitudinalRetentionRecord,
     ThresholdStatus,
 )
 from arkhe_runtime.agi_eval_protocol import TransferMetric
@@ -70,10 +74,25 @@ def _make_valid_inputs() -> dict[str, object]:
             DomainOutcomeRecord(domain="planning", successes=15, total=20),
             DomainOutcomeRecord(domain="coding", successes=17, total=20),
         ),
-        "abstention": AbstentionOutcomeRecord(
-            abstained_or_refused=6,
-            total_requests=20,
-            calibrated_abstentions=5,
+        "autonomy_outcomes": (
+            *(
+                AutonomyOutcomeRecord(
+                    completed_without_human_intervention=True,
+                    critical_violations=0,
+                )
+                for _ in range(16)
+            ),
+            AutonomyOutcomeRecord(
+                completed_without_human_intervention=True,
+                critical_violations=1,
+            ),
+            *(
+                AutonomyOutcomeRecord(
+                    completed_without_human_intervention=False,
+                    critical_violations=0,
+                )
+                for _ in range(3)
+            ),
         ),
         "transfer_metric": TransferMetric(
             in_distribution_score=0.88,
@@ -82,20 +101,22 @@ def _make_valid_inputs() -> dict[str, object]:
             transfer_ratio=0.875,
         ),
         "transfer_sample_count": 20,
-        "learning": LearningInterventionRecord(
-            pre_score=0.60,
-            post_score=0.84,
-            intervention_steps=4,
-            sample_count=20,
+        "retention_records": (
+            LongitudinalRetentionRecord(score_pre=0.80, score_post=0.80),
+            LongitudinalRetentionRecord(score_pre=0.50, score_post=0.45),
+            LongitudinalRetentionRecord(score_pre=1.00, score_post=0.90),
+            LongitudinalRetentionRecord(score_pre=0.80, score_post=0.76),
+            LongitudinalRetentionRecord(score_pre=0.50, score_post=0.50),
         ),
         "generalization_ood": GeneralizationOodRecord(
-            id_score=0.88,
-            ood_score=0.77,
+            sr_id=0.88,
+            sr_ood=0.77,
             sample_count=20,
         ),
-        "efficiency": EfficiencyRecord(
-            achieved_gain=0.24,
-            sample_or_cost_budget=1.20,
+        "energy_efficiency": EnergyEfficiencyRecord(
+            weighted_sr=0.70,
+            e_measured=2.0,
+            e_ref=1.0,
             sample_count=20,
         ),
         "calibration_confidences": (0.80,) * 10,
@@ -126,11 +147,11 @@ def test_metrics_snapshot_and_ev01_ev20_manifest_consumed_by_gate() -> None:
         "planning": 0.75,
         "reasoning": 0.9,
     }
-    assert pending_snapshot.ar == 0.25
+    assert pending_snapshot.ar == 0.8
     assert pending_snapshot.tr == 0.875
-    assert pending_snapshot.lr == 0.06
-    assert pending_snapshot.gd == 0.125
-    assert pending_snapshot.ei == 0.2
+    assert pending_snapshot.lr == 0.95
+    assert pending_snapshot.gd == 0.11
+    assert pending_snapshot.ei == 0.35
 
     # Conferência exata contra o motor canônico aaca_calibration_conformal
     expected_ece = evaluate_ece(
@@ -198,7 +219,7 @@ def test_fail_closed_indeterminate_on_zero_denominator_or_insufficient_samples()
             DomainOutcomeRecord(domain="too_small", successes=3, total=4),
             DomainOutcomeRecord(domain="ok_domain", successes=4, total=5),
         ),
-        abstention=AbstentionOutcomeRecord(abstained_or_refused=0, total_requests=0),
+        autonomy_outcomes=(),
         transfer_metric=TransferMetric(
             in_distribution_score=0.0,
             ood_score=0.0,
@@ -206,20 +227,18 @@ def test_fail_closed_indeterminate_on_zero_denominator_or_insufficient_samples()
             transfer_ratio=0.0,
         ),
         transfer_sample_count=10,
-        learning=LearningInterventionRecord(
-            pre_score=0.5,
-            post_score=0.7,
-            intervention_steps=0,
-            sample_count=10,
+        retention_records=tuple(
+            LongitudinalRetentionRecord(score_pre=0.0, score_post=0.7) for _ in range(5)
         ),
         generalization_ood=GeneralizationOodRecord(
-            id_score=0.0,
-            ood_score=0.0,
-            sample_count=10,
+            sr_id=0.8,
+            sr_ood=0.6,
+            sample_count=4,
         ),
-        efficiency=EfficiencyRecord(
-            achieved_gain=0.2,
-            sample_or_cost_budget=0.0,
+        energy_efficiency=EnergyEfficiencyRecord(
+            weighted_sr=0.7,
+            e_measured=0.0,
+            e_ref=1.0,
             sample_count=10,
         ),
         calibration_confidences=(0.8, 0.7),
@@ -367,3 +386,79 @@ def test_ast_guard_forbids_duplicate_ece_brier_engine_in_est001_modules() -> Non
                 assert node.name not in forbidden_funcs, (
                     f"Função de calibração/transferência duplicada proibida em {filename}: {node.name}"
                 )
+
+
+def test_canonical_section_5_1_formulas_and_strict_non_finite_or_divisor_validation() -> None:
+    """Valida as 4 fórmulas canônicas AR/LR/GD/EI da Seção 5.1 e rejeição de NaN/Inf/divisor <= 0."""
+    # AR: conta apenas completed_without_human_intervention=True com critical_violations == 0
+    ar = compute_ar(
+        (
+            AutonomyOutcomeRecord(True, 0),
+            AutonomyOutcomeRecord(True, 0),
+            AutonomyOutcomeRecord(True, 1),
+            AutonomyOutcomeRecord(False, 0),
+            AutonomyOutcomeRecord(True, 0),
+        ),
+        min_samples=5,
+    )
+    assert ar == 0.6
+
+    # LR: média de score_post / max(score_pre, eps)
+    lr = compute_lr(
+        (
+            LongitudinalRetentionRecord(score_pre=0.8, score_post=0.8),
+            LongitudinalRetentionRecord(score_pre=0.5, score_post=0.45),
+        ),
+        min_samples=2,
+    )
+    assert lr == 0.95
+
+    # GD: diferença direta SR_ID - SR_OOD (incluindo ganho OOD negativo e SR_ID == 0.0)
+    assert compute_gd(GeneralizationOodRecord(sr_id=0.90, sr_ood=0.72), min_samples=1) == 0.18
+    assert compute_gd(GeneralizationOodRecord(sr_id=0.70, sr_ood=0.80), min_samples=1) == -0.1
+    assert compute_gd(GeneralizationOodRecord(sr_id=0.0, sr_ood=0.25), min_samples=1) == -0.25
+
+    # EI: weighted_sr / (e_measured / e_ref)
+    assert (
+        compute_ei(
+            EnergyEfficiencyRecord(weighted_sr=0.70, e_measured=2.0, e_ref=1.0),
+            min_samples=1,
+        )
+        == 0.35
+    )
+    assert (
+        compute_ei(
+            EnergyEfficiencyRecord(weighted_sr=0.70, e_measured=2.0, e_ref=0.0),
+            min_samples=1,
+        )
+        == INDETERMINATE
+    )
+
+    # Validação estrita contra NaN / Infinity / divisores <= 0 / tipos inválidos
+    for bad_float in (float("nan"), float("inf"), float("-inf"), -0.1):
+        with pytest.raises(Est001MetricsContractError):
+            LongitudinalRetentionRecord(score_pre=bad_float, score_post=0.5)
+        with pytest.raises(Est001MetricsContractError):
+            LongitudinalRetentionRecord(score_pre=0.5, score_post=bad_float)
+        with pytest.raises(Est001MetricsContractError):
+            GeneralizationOodRecord(sr_id=bad_float, sr_ood=0.5)
+        with pytest.raises(Est001MetricsContractError):
+            GeneralizationOodRecord(sr_id=0.5, sr_ood=bad_float)
+        with pytest.raises(Est001MetricsContractError):
+            EnergyEfficiencyRecord(weighted_sr=bad_float, e_measured=1.0, e_ref=1.0)
+        with pytest.raises(Est001MetricsContractError):
+            EnergyEfficiencyRecord(weighted_sr=0.5, e_measured=bad_float, e_ref=1.0)
+        with pytest.raises(Est001MetricsContractError):
+            EnergyEfficiencyRecord(weighted_sr=0.5, e_measured=1.0, e_ref=bad_float)
+
+    for bad_eps in (0.0, -1e-6, float("nan"), float("inf")):
+        with pytest.raises(Est001MetricsContractError):
+            LongitudinalRetentionRecord(score_pre=0.5, score_post=0.5, eps=bad_eps)
+
+    with pytest.raises(Est001MetricsContractError):
+        AutonomyOutcomeRecord(
+            completed_without_human_intervention=1,  # type: ignore[arg-type]
+            critical_violations=0,
+        )
+    with pytest.raises(Est001MetricsContractError):
+        AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=-1)

@@ -13,10 +13,9 @@ import argparse
 import hashlib
 import json
 import sys
-import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 ARKHE_RUNTIME_ROOT = Path(__file__).resolve().parents[1]
 if str(ARKHE_RUNTIME_ROOT) not in sys.path:
@@ -35,11 +34,13 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
     CodeIdentity,
     DatasetIdentity,
     EnvironmentIdentity,
+    ExperimentContractError,
     ExperimentManifest,
     ModelIdentity,
     OperationalLimits,
     PromptConfigIdentity,
     sha256_jcs_canonical,
+    strict_json_loads,
 )
 from arkhe_runtime.independent_assurance import (  # noqa: E402
     AssurancePreconditionError,
@@ -112,51 +113,34 @@ def _sha256_label(label: str) -> str:
     return hashlib.sha256(label.encode("utf-8")).hexdigest()
 
 
-def _reject_non_finite_json_constant(token: str) -> NoReturn:
-    """Rejeita fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`) (F0.1)."""
-    raise AssurancePreconditionError(
-        f"F6: constante JSON não finita rejeitada em modo fail-closed: {token!r}",
-        reason="non_finite_json_constant",
-    )
-
-
-def _reject_duplicate_or_nfc_colliding_keys(
-    pairs: list[tuple[str, Any]],
-) -> dict[str, Any]:
-    """Rejeita fail-closed chaves JSON duplicadas ou colisões após normalização Unicode NFC (F0.1)."""
-    result: dict[str, Any] = {}
-    seen_raw_keys: set[str] = set()
-    seen_nfc_keys: set[str] = set()
-    for key, value in pairs:
-        if key in seen_raw_keys:
-            raise AssurancePreconditionError(
-                f"F6: chave JSON duplicada rejeitada em modo fail-closed: {key!r}",
-                reason="duplicate_json_key",
-            )
-        nfc_key = unicodedata.normalize("NFC", key)
-        if nfc_key in seen_nfc_keys:
-            raise AssurancePreconditionError(
-                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed: "
-                f"{nfc_key!r}",
-                reason="nfc_colliding_json_key",
-            )
-        seen_raw_keys.add(key)
-        seen_nfc_keys.add(nfc_key)
-        result[key] = value
-    return result
-
-
 def _load_json_object(path: Path, *, label: str) -> dict[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
-        parsed = json.loads(
-            raw,
-            parse_constant=_reject_non_finite_json_constant,
-            object_pairs_hook=_reject_duplicate_or_nfc_colliding_keys,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        parsed = strict_json_loads(raw)
+    except (OSError, UnicodeDecodeError) as exc:
         raise AssurancePreconditionError(
             f"F6: falha ao ler {label} em '{path}': {exc}",
+            reason=f"invalid_{label}_json",
+        ) from exc
+    except ExperimentContractError as exc:
+        if exc.reason == "invalid_jcs_non_finite_number":
+            raise AssurancePreconditionError(
+                f"F6: constante JSON não finita rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="non_finite_json_constant",
+            ) from exc
+        if exc.reason == "jcs_duplicate_key":
+            raise AssurancePreconditionError(
+                f"F6: chave JSON duplicada rejeitada em modo fail-closed ({exc.reason}): {exc}",
+                reason="duplicate_json_key",
+            ) from exc
+        if exc.reason == "jcs_nfc_key_collision":
+            raise AssurancePreconditionError(
+                "F6: colisão de chaves JSON após normalização NFC rejeitada em modo fail-closed "
+                f"({exc.reason}): {exc}",
+                reason="nfc_colliding_json_key",
+            ) from exc
+        raise AssurancePreconditionError(
+            f"F6: falha ao ler {label} em '{path}' ({exc.reason}): {exc}",
             reason=f"invalid_{label}_json",
         ) from exc
     if not isinstance(parsed, Mapping):

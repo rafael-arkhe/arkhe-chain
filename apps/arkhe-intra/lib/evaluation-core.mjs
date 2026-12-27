@@ -929,7 +929,35 @@ export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP
   if(!humanParityFloor.eligible) reasons.push(HUMAN_PARITY_COLLAPSE_REASON);
   return {eligible:reasons.length===0,reasons,paired:{wins,losses,p,alpha,gain,regressions},baseline:metrics(tasks,baseline),incumbent:im,candidate:cm,humanParityFloor};
 }
-export function evaluatorIdentity() { return hash({protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,functions:[canonical,random,expression,computeHarnessDigest,validateCanonicalHarnessSpec,loadEvaluationSuite,makeTasks,correct,toolResult,metrics,computeHumanParityFloor,compare].map(fn=>fn.toString())}); }
+/**
+ * Contrato de imutabilidade por processo da identidade do avaliador.
+ * `evaluatorIdentity()` retorna o digest SHA-256 determinístico e imutável
+ * para o processo atual, derivado de `protocol`, `policy`,
+ * `CanonicalHarnessSpec.harnessDigest` e do código-fonte das funções canônicas.
+ * `evaluatorIdentityRecord()` expõe o registro congelado (`Object.freeze`)
+ * com identidade referencial única por processo.
+ */
+export const evaluatorIdentityContract = Object.freeze({
+  scope: 'process-singleton',
+  memoization: 'lazy-frozen',
+  immutable: true,
+  deterministic: true,
+  hashAlgorithm: 'sha256',
+});
+let cachedEvaluatorIdentityRecord = null;
+export function evaluatorIdentityRecord() {
+  if (!cachedEvaluatorIdentityRecord) {
+    const digest = hash({protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,functions:[canonical,random,expression,computeHarnessDigest,validateCanonicalHarnessSpec,loadEvaluationSuite,makeTasks,correct,toolResult,metrics,computeHumanParityFloor,compare].map(fn=>fn.toString())});
+    cachedEvaluatorIdentityRecord = Object.freeze({
+      digest,
+      protocol,
+      harnessDigest: CanonicalHarnessSpec.harnessDigest,
+      contract: evaluatorIdentityContract,
+    });
+  }
+  return cachedEvaluatorIdentityRecord;
+}
+export function evaluatorIdentity() { return evaluatorIdentityRecord().digest; }
 export function assertIndependentEvaluator(executor,evaluator) {
   if(!executor||!evaluator||typeof executor!=='object'||typeof evaluator!=='object') throw Error('F0-I04: executor e avaliador são obrigatórios.');
   for(const field of ['actorId','credentialId','processId']) {

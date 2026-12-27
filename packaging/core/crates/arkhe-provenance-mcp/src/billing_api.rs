@@ -1814,6 +1814,8 @@ mod tests {
             "https://100.64.0.1",
             "https://0.0.0.0",
             "https://[::]",
+            "https://[fc00::1]",
+            "https://[fd00:ec2::254]",
             "https://metadata.google.internal",
             "https://metadata.aws.internal",
             "https://metadata.azure.internal",
