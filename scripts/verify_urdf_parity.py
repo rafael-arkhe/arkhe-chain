@@ -9,7 +9,6 @@ contra o mapa canônico de atuadores exportado em JSON pelo crate Rust
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import subprocess
 import sys
@@ -17,6 +16,12 @@ import xml.etree.ElementTree as ET
 from collections import deque
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from verify_federation_contract import loads_strict_json_object  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_URDF_PATH = REPO_ROOT / "docs/humanoid/models/humanoid_33dof.urdf"
@@ -55,10 +60,10 @@ def load_actuator_map_from_crate(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
             "falha ao exportar ActuatorMap JSON via arkhe-ethercat-types "
             f"(exit={proc.returncode}): {proc.stderr.strip()}"
         )
-    data = json.loads(proc.stdout)
-    if not isinstance(data, dict):
-        raise ValueError("JSON exportado por arkhe-ethercat-types deve ser um objeto")
-    return data
+    return loads_strict_json_object(
+        proc.stdout,
+        context="JSON exportado por arkhe-ethercat-types",
+    )
 
 
 def _parse_float_attr(element: ET.Element, attr: str, context: str) -> float:
@@ -301,10 +306,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.actuator_map_json is not None:
-        actuator_map = json.loads(args.actuator_map_json.read_text(encoding="utf-8"))
-    else:
-        actuator_map = load_actuator_map_from_crate(REPO_ROOT)
+    try:
+        if args.actuator_map_json is not None:
+            actuator_map = loads_strict_json_object(
+                args.actuator_map_json.read_text(encoding="utf-8"),
+                context=f"ActuatorMap JSON ({args.actuator_map_json})",
+            )
+        else:
+            actuator_map = load_actuator_map_from_crate(REPO_ROOT)
+    except ValueError as exc:
+        message = str(exc)
+        if not message.startswith("FAIL_CLOSED:"):
+            message = f"FAIL_CLOSED: {message}"
+        print(message, file=sys.stderr)
+        return 1
 
     errors = verify_urdf_parity(args.urdf, actuator_map)
     if errors:

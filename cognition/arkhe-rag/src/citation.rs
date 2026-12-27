@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 mod citation_nli;
 
 pub use citation_nli::{build_default_nli_onnx_bytes, sha256_hex, NliEntailmentVerifier};
-use citation_nli::{has_antonym_inversion, has_antonym_inversion_sets};
+use citation_nli::{has_antonym_inversion_from_analyzed, has_antonym_inversion_sets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,40 +159,46 @@ enum Token {
 }
 
 fn tokenize(input: &str) -> Vec<Token> {
-    let chars: Vec<char> = input.chars().collect();
     let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
+    let mut iter = input.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
         let is_num_start = ch.is_ascii_digit()
-            || (ch == '-' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit());
+            || (ch == '-' && iter.peek().is_some_and(|&(_, next)| next.is_ascii_digit()));
         if is_num_start {
-            let start = i;
-            i += 1;
-            while i < chars.len() {
-                let c = chars[i];
+            let mut end = start + ch.len_utf8();
+            while let Some(&(pos, c)) = iter.peek() {
                 if c.is_ascii_digit() {
-                    i += 1;
-                } else if (c == '.' || c == ',')
-                    && i + 1 < chars.len()
-                    && chars[i + 1].is_ascii_digit()
-                {
-                    i += 2;
+                    iter.next();
+                    end = pos + c.len_utf8();
+                } else if c == '.' || c == ',' {
+                    let mut lookahead = iter.clone();
+                    lookahead.next();
+                    if let Some((next_pos, next_c)) = lookahead.next() {
+                        if next_c.is_ascii_digit() {
+                            iter = lookahead;
+                            end = next_pos + next_c.len_utf8();
+                            continue;
+                        }
+                    }
+                    break;
                 } else {
                     break;
                 }
             }
-            tokens.push(Token::Numeral(chars[start..i].iter().collect()));
+            tokens.push(Token::Numeral(input[start..end].to_string()));
         } else if ch.is_alphanumeric() || ch == '_' {
-            let start = i;
-            i += 1;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                i += 1;
+            let mut end = start + ch.len_utf8();
+            while let Some(&(pos, c)) = iter.peek() {
+                if c.is_alphanumeric() || c == '_' {
+                    iter.next();
+                    end = pos + c.len_utf8();
+                } else {
+                    break;
+                }
             }
-            tokens.push(Token::Word(chars[start..i].iter().collect()));
+            tokens.push(Token::Word(input[start..end].to_string()));
         } else {
             tokens.push(Token::Punct(ch));
-            i += 1;
         }
     }
     tokens
@@ -244,6 +250,33 @@ const CAPITALIZED_STOPWORDS: &[&str] = &[
     "Yes",
 ];
 
+fn classify_word_entity(w: &str) -> Option<Entity> {
+    let first = w.chars().next()?;
+    if !first.is_uppercase() || CAPITALIZED_STOPWORDS.contains(&w) {
+        return None;
+    }
+    let mut alpha_count = 0usize;
+    let mut all_upper = true;
+    for c in w.chars() {
+        if c.is_alphabetic() {
+            alpha_count += 1;
+            if !c.is_uppercase() {
+                all_upper = false;
+            }
+        }
+    }
+    let is_all_caps = alpha_count >= 2 && all_upper;
+    let kind = if is_all_caps && alpha_count <= 6 {
+        EntityKind::Acronym
+    } else {
+        EntityKind::ProperNoun
+    };
+    Some(Entity {
+        kind,
+        text: w.to_string(),
+    })
+}
+
 pub fn extract_entities(claim_text: &str) -> Vec<Entity> {
     let mut entities = Vec::new();
     for tok in tokenize(claim_text) {
@@ -253,24 +286,9 @@ pub fn extract_entities(claim_text: &str) -> Vec<Entity> {
                 text: n,
             }),
             Token::Word(w) => {
-                let first = match w.chars().next() {
-                    Some(c) => c,
-                    None => continue,
-                };
-                if !first.is_uppercase() {
-                    continue;
+                if let Some(entity) = classify_word_entity(&w) {
+                    entities.push(entity);
                 }
-                if CAPITALIZED_STOPWORDS.contains(&w.as_str()) {
-                    continue;
-                }
-                let alpha: Vec<char> = w.chars().filter(|c| c.is_alphabetic()).collect();
-                let is_all_caps = alpha.len() >= 2 && alpha.iter().all(|c| c.is_uppercase());
-                let kind = if is_all_caps && alpha.len() <= 6 {
-                    EntityKind::Acronym
-                } else {
-                    EntityKind::ProperNoun
-                };
-                entities.push(Entity { kind, text: w });
             }
             Token::Punct(_) => {}
         }
@@ -296,9 +314,12 @@ const NEGATION_TOKENS: &[&str] = &[
     "nada",
 ];
 
-fn fold_latin_diacritics(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.to_lowercase().chars() {
+fn fold_latin_diacritics_lower(lower: &str) -> String {
+    if lower.is_ascii() {
+        return lower.to_string();
+    }
+    let mut out = String::with_capacity(lower.len());
+    for ch in lower.chars() {
         if ('\u{0300}'..='\u{036f}').contains(&ch) {
             continue;
         }
@@ -316,6 +337,10 @@ fn fold_latin_diacritics(input: &str) -> String {
         out.push(folded);
     }
     out
+}
+
+fn fold_latin_diacritics(input: &str) -> String {
+    fold_latin_diacritics_lower(&input.to_lowercase())
 }
 
 const CLAUSE_BREAK_CONJUNCTIONS: &[&str] = &[
@@ -404,6 +429,186 @@ fn build_clause(tokens: Vec<ClauseToken>) -> Option<Clause> {
     })
 }
 
+/// Representação interna pré-analisada de texto (claim ou chunk de evidência)
+/// computada em passagem única sobre os tokens para reuso entre
+/// `OverlapVerifier`, `NliEntailmentVerifier` e `cross_encoder_features`.
+#[derive(Debug, Clone)]
+pub(super) struct AnalyzedText {
+    pub(super) entities: Vec<Entity>,
+    pub(super) keywords: HashSet<String>,
+    pub(super) folded_keywords: HashSet<String>,
+    clauses: Vec<Clause>,
+    pub(super) lowercased: String,
+}
+
+impl AnalyzedText {
+    pub(super) fn new(text: &str) -> Self {
+        let raw_tokens = tokenize(text);
+        let mut entities = Vec::new();
+        let mut keywords = HashSet::new();
+        let mut folded_keywords = HashSet::new();
+        let mut items = Vec::with_capacity(raw_tokens.len());
+
+        let mut idx = 0usize;
+        while idx < raw_tokens.len() {
+            match &raw_tokens[idx] {
+                Token::Punct(ch) => {
+                    if matches!(
+                        ch,
+                        ',' | ';' | '.' | ':' | '!' | '?' | '—' | '–' | '(' | ')'
+                    ) {
+                        items.push(ClauseItem::Break);
+                    }
+                }
+                Token::Numeral(n) => {
+                    entities.push(Entity {
+                        kind: EntityKind::Numeral,
+                        text: n.clone(),
+                    });
+                    items.push(ClauseItem::Tok(ClauseToken {
+                        raw: n.clone(),
+                        folded: n.to_lowercase(),
+                        is_negation: false,
+                        is_stopword: false,
+                        is_entity: true,
+                    }));
+                }
+                Token::Word(w) => {
+                    if let Some(entity) = classify_word_entity(w) {
+                        entities.push(entity);
+                    }
+                    let lower = w.to_lowercase();
+                    let folded = fold_latin_diacritics_lower(&lower);
+                    if !STOPWORDS_LOWER.contains(&lower.as_str()) {
+                        keywords.insert(lower);
+                    }
+                    if !STOPWORDS_LOWER.contains(&folded.as_str()) {
+                        folded_keywords.insert(folded.clone());
+                    }
+
+                    let is_contraction_neg = idx + 2 < raw_tokens.len()
+                        && raw_tokens[idx + 1] == Token::Punct('\'')
+                        && matches!(&raw_tokens[idx + 2], Token::Word(suffix) if suffix.eq_ignore_ascii_case("t"))
+                        && folded.ends_with('n');
+                    if is_contraction_neg {
+                        if let Token::Word(suffix) = &raw_tokens[idx + 2] {
+                            if let Some(entity) = classify_word_entity(suffix) {
+                                entities.push(entity);
+                            }
+                            let suffix_lower = suffix.to_lowercase();
+                            let suffix_folded = fold_latin_diacritics_lower(&suffix_lower);
+                            if !STOPWORDS_LOWER.contains(&suffix_lower.as_str()) {
+                                keywords.insert(suffix_lower);
+                            }
+                            if !STOPWORDS_LOWER.contains(&suffix_folded.as_str()) {
+                                folded_keywords.insert(suffix_folded);
+                            }
+                        }
+                        items.push(ClauseItem::Tok(ClauseToken {
+                            raw: format!("{w}'t"),
+                            folded: format!("{folded}'t"),
+                            is_negation: true,
+                            is_stopword: false,
+                            is_entity: false,
+                        }));
+                        idx += 2;
+                    } else if CLAUSE_BREAK_CONJUNCTIONS.contains(&folded.as_str()) {
+                        items.push(ClauseItem::Break);
+                    } else if folded == "and" || folded == "e" {
+                        items.push(ClauseItem::Coord);
+                    } else {
+                        let is_negation = NEGATION_TOKENS.contains(&folded.as_str());
+                        let is_stopword =
+                            !is_negation && STOPWORDS_LOWER.contains(&folded.as_str());
+                        let is_entity = !is_negation && is_entity_word(w);
+                        items.push(ClauseItem::Tok(ClauseToken {
+                            raw: w.clone(),
+                            folded,
+                            is_negation,
+                            is_stopword,
+                            is_entity,
+                        }));
+                    }
+                }
+            }
+            idx += 1;
+        }
+
+        let clauses = build_clauses_from_items(items);
+        let lowercased = text.to_lowercase();
+
+        Self {
+            entities,
+            keywords,
+            folded_keywords,
+            clauses,
+            lowercased,
+        }
+    }
+}
+
+pub(super) fn build_evidence_cache<'a, 'b>(
+    evidence: &'b [Evidence<'a>],
+) -> HashMap<&'a str, (&'b Evidence<'a>, Option<AnalyzedText>)> {
+    let mut cache: HashMap<&'a str, (&'b Evidence<'a>, Option<AnalyzedText>)> =
+        HashMap::with_capacity(evidence.len());
+    for chunk in evidence {
+        cache.entry(chunk.id).or_insert((chunk, None));
+    }
+    cache
+}
+
+fn build_clauses_from_items(items: Vec<ClauseItem>) -> Vec<Clause> {
+    // Split into preliminary segments on unconditional breaks, then split on
+    // coordinating conjunctions ("and" / "e") only when both sides have >= 2 tokens
+    // so compound subjects like "Alice and Bob authorized Carol" stay intact.
+    let mut segments: Vec<Vec<ClauseItem>> = Vec::new();
+    let mut current_seg = Vec::new();
+    for item in items {
+        if matches!(item, ClauseItem::Break) {
+            if !current_seg.is_empty() {
+                segments.push(std::mem::take(&mut current_seg));
+            }
+        } else {
+            current_seg.push(item);
+        }
+    }
+    if !current_seg.is_empty() {
+        segments.push(current_seg);
+    }
+
+    let mut clauses = Vec::new();
+    for seg in segments {
+        let mut current_tokens = Vec::new();
+        let total_toks: usize = seg
+            .iter()
+            .filter(|it| matches!(it, ClauseItem::Tok(_)))
+            .count();
+        let mut seen_toks = 0usize;
+        for item in seg {
+            match item {
+                ClauseItem::Tok(tok) => {
+                    seen_toks += 1;
+                    current_tokens.push(tok);
+                }
+                ClauseItem::Coord => {
+                    let remaining_toks = total_toks.saturating_sub(seen_toks);
+                    if current_tokens.len() >= 2 && remaining_toks >= 2 {
+                        if let Some(clause) = build_clause(std::mem::take(&mut current_tokens)) {
+                            clauses.push(clause);
+                        }
+                    }
+                }
+                ClauseItem::Break => {}
+            }
+        }
+        if let Some(clause) = build_clause(current_tokens) {
+            clauses.push(clause);
+        }
+    }
+    clauses
+}
+
 fn extract_clauses(text: &str) -> Vec<Clause> {
     let raw_tokens = tokenize(text);
     let mut items = Vec::with_capacity(raw_tokens.len());
@@ -463,54 +668,7 @@ fn extract_clauses(text: &str) -> Vec<Clause> {
         idx += 1;
     }
 
-    // Split into preliminary segments on unconditional breaks, then split on
-    // coordinating conjunctions ("and" / "e") only when both sides have >= 2 tokens
-    // so compound subjects like "Alice and Bob authorized Carol" stay intact.
-    let mut segments: Vec<Vec<ClauseItem>> = Vec::new();
-    let mut current_seg = Vec::new();
-    for item in items {
-        if matches!(item, ClauseItem::Break) {
-            if !current_seg.is_empty() {
-                segments.push(std::mem::take(&mut current_seg));
-            }
-        } else {
-            current_seg.push(item);
-        }
-    }
-    if !current_seg.is_empty() {
-        segments.push(current_seg);
-    }
-
-    let mut clauses = Vec::new();
-    for seg in segments {
-        let mut current_tokens = Vec::new();
-        let total_toks: usize = seg
-            .iter()
-            .filter(|it| matches!(it, ClauseItem::Tok(_)))
-            .count();
-        let mut seen_toks = 0usize;
-        for item in seg {
-            match item {
-                ClauseItem::Tok(tok) => {
-                    seen_toks += 1;
-                    current_tokens.push(tok);
-                }
-                ClauseItem::Coord => {
-                    let remaining_toks = total_toks.saturating_sub(seen_toks);
-                    if current_tokens.len() >= 2 && remaining_toks >= 2 {
-                        if let Some(clause) = build_clause(std::mem::take(&mut current_tokens)) {
-                            clauses.push(clause);
-                        }
-                    }
-                }
-                ClauseItem::Break => {}
-            }
-        }
-        if let Some(clause) = build_clause(current_tokens) {
-            clauses.push(clause);
-        }
-    }
-    clauses
+    build_clauses_from_items(items)
 }
 
 fn best_matching_clause<'a>(
@@ -646,18 +804,14 @@ fn has_clause_role_inversion(claim_clause: &Clause, source_clause: &Clause) -> b
     false
 }
 
-/// Compara polaridade de negação na janela local de tokens/entidades de cada
-/// cláusula de `claim` frente à cláusula correspondente em `evidence`.
-pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
-    let claim_clauses = extract_clauses(claim);
-    let evidence_clauses = extract_clauses(evidence);
+fn has_negation_mismatch_clauses(claim_clauses: &[Clause], evidence_clauses: &[Clause]) -> bool {
     if claim_clauses.is_empty() && evidence_clauses.is_empty() {
         return false;
     }
 
     let mut matched_any = false;
-    for claim_clause in &claim_clauses {
-        if let Some(source_clause) = best_matching_clause(claim_clause, &evidence_clauses) {
+    for claim_clause in claim_clauses {
+        if let Some(source_clause) = best_matching_clause(claim_clause, evidence_clauses) {
             matched_any = true;
             if claim_clause.negation_count != source_clause.negation_count {
                 return true;
@@ -681,6 +835,51 @@ pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
     false
 }
 
+pub(super) fn has_negation_mismatch_from_analyzed(
+    claim: &AnalyzedText,
+    evidence: &AnalyzedText,
+) -> bool {
+    has_negation_mismatch_clauses(&claim.clauses, &evidence.clauses)
+}
+
+fn has_clause_antonym_or_role_inversion(
+    claim_clauses: &[Clause],
+    source_clauses: &[Clause],
+) -> bool {
+    for claim_clause in claim_clauses {
+        if let Some(source_clause) = best_matching_clause(claim_clause, source_clauses) {
+            if has_antonym_inversion_sets(&source_clause.content_words, &claim_clause.content_words)
+                || has_clause_role_inversion(claim_clause, source_clause)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn has_clause_antonym_or_role_inversion_from_analyzed(
+    claim: &AnalyzedText,
+    source: &AnalyzedText,
+) -> bool {
+    has_clause_antonym_or_role_inversion(&claim.clauses, &source.clauses)
+}
+
+pub(super) fn has_scoped_negation_or_role_inversion_from_analyzed(
+    claim: &AnalyzedText,
+    source: &AnalyzedText,
+) -> bool {
+    has_negation_mismatch_from_analyzed(claim, source)
+        || has_clause_antonym_or_role_inversion_from_analyzed(claim, source)
+}
+/// Compara polaridade de negação na janela local de tokens/entidades de cada
+/// cláusula de `claim` frente à cláusula correspondente em `evidence`.
+pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
+    let claim_clauses = extract_clauses(claim);
+    let evidence_clauses = extract_clauses(evidence);
+    has_negation_mismatch_clauses(&claim_clauses, &evidence_clauses)
+}
+
 /// Verifica se `claim` apresenta inversão de escopo de negação por cláusula/entidade
 /// ou inversão de papéis sujeito-predicado em relação a `source`.
 ///
@@ -694,21 +893,9 @@ pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
 ///   papéis suportadas por `source` (incluindo reordenação benigna de cláusulas
 ///   ou subconjunto fiel de cláusulas).
 pub fn has_scoped_negation_or_role_inversion(claim: &str, source: &str) -> bool {
-    if has_negation_mismatch(claim, source) {
-        return true;
-    }
-    let claim_clauses = extract_clauses(claim);
-    let source_clauses = extract_clauses(source);
-    for claim_clause in &claim_clauses {
-        if let Some(source_clause) = best_matching_clause(claim_clause, &source_clauses) {
-            if has_antonym_inversion_sets(&source_clause.content_words, &claim_clause.content_words)
-                || has_clause_role_inversion(claim_clause, source_clause)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let claim_analyzed = AnalyzedText::new(claim);
+    let source_analyzed = AnalyzedText::new(source);
+    has_scoped_negation_or_role_inversion_from_analyzed(&claim_analyzed, &source_analyzed)
 }
 
 fn keyword_set(text: &str) -> HashSet<String> {
@@ -722,18 +909,71 @@ fn keyword_set(text: &str) -> HashSet<String> {
         .collect()
 }
 
-pub fn keyword_overlap(a: &str, b: &str) -> f64 {
-    let sa = keyword_set(a);
-    let sb = keyword_set(b);
-    let union = sa.union(&sb).count();
+fn keyword_overlap_sets(sa: &HashSet<String>, sb: &HashSet<String>) -> f64 {
+    let inter = sa.intersection(sb).count();
+    let union = sa.len() + sb.len() - inter;
     if union == 0 {
         return 0.0;
     }
-    let inter = sa.intersection(&sb).count();
     inter as f64 / union as f64
 }
 
+pub(super) fn keyword_overlap_from_analyzed(a: &AnalyzedText, b: &AnalyzedText) -> f64 {
+    keyword_overlap_sets(&a.keywords, &b.keywords)
+}
+
+pub fn keyword_overlap(a: &str, b: &str) -> f64 {
+    let sa = keyword_set(a);
+    let sb = keyword_set(b);
+    keyword_overlap_sets(&sa, &sb)
+}
+
 // ---- Verifier (fast negation-aware lexical pre-filter) ----
+
+impl OverlapVerifier {
+    pub(super) fn verify_claim_with_cache(
+        &self,
+        claim: &Claim<'_>,
+        claim_analyzed: &AnalyzedText,
+        chunk: &Evidence<'_>,
+        chunk_cache: &mut Option<AnalyzedText>,
+    ) -> Result<(), CitationError> {
+        // 2. Entity exactness — case-sensitive, no normalization.
+        for entity in &claim_analyzed.entities {
+            if !chunk.text.contains(&entity.text) {
+                return Err(CitationError::EntityNotInEvidence {
+                    entity: entity.text.clone(),
+                    chunk: chunk.id.to_string(),
+                });
+            }
+        }
+
+        let chunk_analyzed = chunk_cache.get_or_insert_with(|| AnalyzedText::new(chunk.text));
+
+        // 3. Explicit clause-scoped negation polarity, role inversion, and antonym check.
+        if has_scoped_negation_or_role_inversion_from_analyzed(claim_analyzed, chunk_analyzed)
+            || has_antonym_inversion_from_analyzed(chunk_analyzed, claim_analyzed)
+        {
+            return Err(CitationError::SemanticContradiction {
+                claim: claim.text.to_string(),
+                chunk: chunk.id.to_string(),
+                verdict: NliLabel::Contradiction,
+                entailment_score: 0.0,
+                contradiction_score: 1.0,
+            });
+        }
+
+        // 4. Keyword overlap for generic claims.
+        let score = keyword_overlap_from_analyzed(claim_analyzed, chunk_analyzed);
+        if score < self.min_keyword_overlap {
+            return Err(CitationError::InsufficientSupport {
+                claim: claim.text.to_string(),
+                score,
+            });
+        }
+        Ok(())
+    }
+}
 
 impl CitationVerifier for OverlapVerifier {
     fn verify(&self, claims: &[Claim<'_>], evidence: &[Evidence<'_>]) -> Result<(), CitationError> {
@@ -743,44 +983,15 @@ impl CitationVerifier for OverlapVerifier {
                 score: 0.0,
             });
         }
+        let mut evidence_cache = build_evidence_cache(evidence);
         for claim in claims {
-            // 1. Resolve the cited chunk.
-            let chunk = evidence
-                .iter()
-                .find(|e| e.id == claim.evidence_id)
+            // 1. Resolve the cited chunk in O(1) via lazy evidence cache.
+            let (chunk, cached_analyzed) = evidence_cache
+                .get_mut(claim.evidence_id)
                 .ok_or_else(|| CitationError::UnknownEvidence(claim.evidence_id.to_string()))?;
-
-            // 2. Entity exactness — case-sensitive, no normalization.
-            for entity in extract_entities(claim.text) {
-                if !chunk.text.contains(&entity.text) {
-                    return Err(CitationError::EntityNotInEvidence {
-                        entity: entity.text,
-                        chunk: chunk.id.to_string(),
-                    });
-                }
-            }
-
-            // 3. Explicit clause-scoped negation polarity, role inversion, and antonym check.
-            if has_scoped_negation_or_role_inversion(claim.text, chunk.text)
-                || has_antonym_inversion(chunk.text, claim.text)
-            {
-                return Err(CitationError::SemanticContradiction {
-                    claim: claim.text.to_string(),
-                    chunk: chunk.id.to_string(),
-                    verdict: NliLabel::Contradiction,
-                    entailment_score: 0.0,
-                    contradiction_score: 1.0,
-                });
-            }
-
-            // 4. Keyword overlap for generic claims.
-            let score = keyword_overlap(claim.text, chunk.text);
-            if score < self.min_keyword_overlap {
-                return Err(CitationError::InsufficientSupport {
-                    claim: claim.text.to_string(),
-                    score,
-                });
-            }
+            let chunk = *chunk;
+            let claim_analyzed = AnalyzedText::new(claim.text);
+            self.verify_claim_with_cache(claim, &claim_analyzed, chunk, cached_analyzed)?;
         }
         Ok(())
     }
@@ -1016,6 +1227,188 @@ mod tests {
         assert!(!has_scoped_negation_or_role_inversion(
             "Bob and Alice are authorized.",
             "Alice and Bob are authorized.",
+        ));
+    }
+
+    #[test]
+    fn test_analyzed_text_single_pass_parity_with_standalone_helpers() {
+        let pairs = [
+            (
+                "Alice is not authorized, while Bob is authorized.",
+                "Alice is authorized, while Bob is not authorized.",
+            ),
+            (
+                "Transfer isn't prohibited by Policy 2026 in São Paulo.",
+                "Transfer is permitted by Policy 2026 in São Paulo.",
+            ),
+            (
+                "Alice não está autorizada, mas Bob está autorizado.",
+                "Bob está autorizado, mas Alice não está autorizada.",
+            ),
+            (
+                "Alice transferred 500.50 credits to Bob via NASA.",
+                "Bob transferred 500.50 credits to Alice via NASA.",
+            ),
+            ("the a an", "the a an"),
+        ];
+
+        for (premise, hypothesis) in pairs {
+            let p_analyzed = AnalyzedText::new(premise);
+            let h_analyzed = AnalyzedText::new(hypothesis);
+
+            assert_eq!(p_analyzed.entities, extract_entities(premise));
+            assert_eq!(h_analyzed.entities, extract_entities(hypothesis));
+            assert_eq!(p_analyzed.keywords, keyword_set(premise));
+            assert_eq!(h_analyzed.keywords, keyword_set(hypothesis));
+            assert_eq!(
+                keyword_overlap_from_analyzed(&h_analyzed, &p_analyzed).to_bits(),
+                keyword_overlap(hypothesis, premise).to_bits()
+            );
+            assert_eq!(
+                has_negation_mismatch_from_analyzed(&h_analyzed, &p_analyzed),
+                has_negation_mismatch(hypothesis, premise)
+            );
+            assert_eq!(
+                has_scoped_negation_or_role_inversion_from_analyzed(&h_analyzed, &p_analyzed),
+                has_scoped_negation_or_role_inversion(hypothesis, premise)
+            );
+            let p_folded: HashSet<String> = tokenize(premise)
+                .into_iter()
+                .filter_map(|t| match t {
+                    Token::Word(w) => Some(fold_latin_diacritics(&w)),
+                    _ => None,
+                })
+                .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
+                .collect();
+            let h_folded: HashSet<String> = tokenize(hypothesis)
+                .into_iter()
+                .filter_map(|t| match t {
+                    Token::Word(w) => Some(fold_latin_diacritics(&w)),
+                    _ => None,
+                })
+                .filter(|w| !STOPWORDS_LOWER.contains(&w.as_str()))
+                .collect();
+            assert_eq!(p_analyzed.folded_keywords, p_folded);
+            assert_eq!(h_analyzed.folded_keywords, h_folded);
+            assert_eq!(
+                has_antonym_inversion_from_analyzed(&p_analyzed, &h_analyzed),
+                has_antonym_inversion_sets(&p_folded, &h_folded)
+            );
+        }
+    }
+
+    #[test]
+    fn test_clause_helpers_and_local_verifier_parity() {
+        let pairs = [
+            (
+                "Alice is not authorized, while Bob is authorized.",
+                "Alice is authorized, while Bob is not authorized.",
+            ),
+            (
+                "Alice authorized Bob to access the vault.",
+                "Bob authorized Alice to access the vault.",
+            ),
+            (
+                "Alice is allowed, while Bob is prohibited.",
+                "Bob is allowed, while Alice is prohibited.",
+            ),
+            (
+                "Alice is not authorized, while Bob is authorized.",
+                "Bob is authorized, while Alice is not authorized.",
+            ),
+            ("the a an", "the a an"),
+            ("", ""),
+            (
+                "transferencia externa exige aprovacao humana",
+                "transferencia externa exige aprovacao humana",
+            ),
+            (
+                "transferencia externa exige aprovacao humana",
+                "transferencia externa exige aprovacao humana adicional",
+            ),
+        ];
+
+        for (source, claim) in pairs {
+            let claim_clauses = extract_clauses(claim);
+            let source_clauses = extract_clauses(source);
+            let neg_by_clauses = has_negation_mismatch_clauses(&claim_clauses, &source_clauses);
+            assert_eq!(neg_by_clauses, has_negation_mismatch(claim, source));
+
+            let scoped_by_clauses = neg_by_clauses
+                || has_clause_antonym_or_role_inversion(&claim_clauses, &source_clauses);
+            assert_eq!(
+                scoped_by_clauses,
+                has_scoped_negation_or_role_inversion(claim, source)
+            );
+
+            let h_words = keyword_set(claim);
+            let p_words = keyword_set(source);
+            assert_eq!(
+                keyword_overlap_sets(&h_words, &p_words).to_bits(),
+                keyword_overlap(claim, source).to_bits()
+            );
+        }
+
+        // Paridade do OverlapVerifier em lote multi-evidência, preservando a primeira
+        // ocorrência em caso de IDs duplicados e rejeição determinística de UnknownEvidence.
+        let overlap = OverlapVerifier::default();
+        let duplicate_evidence = [
+            Evidence {
+                id: "dup",
+                text: "Sydney is the capital of New South Wales.",
+            },
+            Evidence {
+                id: "dup",
+                text: "Melbourne is in Victoria.",
+            },
+        ];
+        let claim_first = [Claim {
+            text: "Sydney is a city in New South Wales",
+            evidence_id: "dup",
+        }];
+        assert!(overlap.verify(&claim_first, &duplicate_evidence).is_ok());
+
+        let claim_second_only = [Claim {
+            text: "Melbourne is in Victoria",
+            evidence_id: "dup",
+        }];
+        assert!(matches!(
+            overlap.verify(&claim_second_only, &duplicate_evidence),
+            Err(CitationError::EntityNotInEvidence { ref entity, .. }) if entity == "Melbourne"
+        ));
+
+        let evidence_owned: Vec<(String, String)> = (0..64)
+            .map(|i| {
+                (
+                    format!("ev-{i:03}"),
+                    format!("Policy P{i:03} requires AuditToken{i:03} in Region{i:03}."),
+                )
+            })
+            .collect();
+        let evidence: Vec<Evidence<'_>> = evidence_owned
+            .iter()
+            .map(|(id, text)| Evidence {
+                id: id.as_str(),
+                text: text.as_str(),
+            })
+            .collect();
+        let mut claims: Vec<Claim<'_>> = evidence
+            .iter()
+            .rev()
+            .map(|chunk| Claim {
+                text: chunk.text,
+                evidence_id: chunk.id,
+            })
+            .collect();
+        assert!(overlap.verify(&claims, &evidence).is_ok());
+
+        claims.push(Claim {
+            text: "Policy P000 requires AuditToken000 in Region000.",
+            evidence_id: "ev-missing",
+        });
+        assert!(matches!(
+            overlap.verify(&claims, &evidence),
+            Err(CitationError::UnknownEvidence(ref id)) if id == "ev-missing"
         ));
     }
 }

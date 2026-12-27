@@ -6955,3 +6955,362 @@ fn seam_s7_and_quarantine_wal_replay_reject_unknown_nested_fields() {
         "OnChainOperationalContext deve rejeitar campo desconhecido"
     );
 }
+
+#[tokio::test]
+async fn revoke_l9_authority_enforces_parallel_sla_budget_and_fails_closed_on_timeout() {
+    use arkhe_lease_distributor::{
+        DistributorError, OnChainAuthorityGrant, OnChainOperationalContext,
+        OnChainOperationalEnvelope, SeamS7AuthorityPublisher,
+    };
+    use arkhe_runtime::{
+        emergent_aggregator::NdjsonCorrelatedAuditSink,
+        federation::{
+            PublishedSeamS7Authority, DEFAULT_CASCADE_REVOCATION_SLA_MS,
+            PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+        },
+    };
+    use std::time::Instant;
+
+    struct DelayedL9SeamS7Publisher {
+        default_delay: Duration,
+        slow_model_id: Option<[u8; 32]>,
+        slow_delay: Duration,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SeamS7AuthorityPublisher for DelayedL9SeamS7Publisher {
+        async fn register_authority_token_with_envelope(
+            &self,
+            _grant: &OnChainAuthorityGrant,
+            _envelope: &OnChainOperationalEnvelope,
+        ) -> Result<String, DistributorError> {
+            Ok("0xregister".into())
+        }
+
+        async fn enforce_seam_s7_with_envelope(
+            &self,
+            _proposal_hash: [u8; 32],
+            _model_id: [u8; 32],
+            _message_hash: [u8; 32],
+            _signer_key: [u8; 32],
+            _context: &OnChainOperationalContext,
+        ) -> Result<String, DistributorError> {
+            Ok("0xenforce".into())
+        }
+
+        async fn revoke_authority_token(
+            &self,
+            _proposal_hash: [u8; 32],
+            model_id: [u8; 32],
+            _message_hash: [u8; 32],
+            _signer_key: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let delay = if self.slow_model_id == Some(model_id) {
+                self.slow_delay
+            } else {
+                self.default_delay
+            };
+            tokio::time::sleep(delay).await;
+            Ok(format!("0x{:064x}", idx))
+        }
+    }
+
+    fn make_l9_published_authority(proposal_hash: [u8; 32], seed: u8) -> PublishedSeamS7Authority {
+        PublishedSeamS7Authority {
+            token_id: format!("tok-l9-sla-{}-{seed}", hex::encode(&proposal_hash[..4])),
+            proposal_hash,
+            model_id: [seed.wrapping_add(10); 32],
+            message_hash: [seed.wrapping_add(20); 32],
+            signer_key: [seed.wrapping_add(30); 32],
+            commit_certificate_digest: [seed.wrapping_add(40); 32],
+            expires_at: 1_900_000_000,
+            prereg_refutation_hash: [0xAB; 32],
+            envelope: OnChainOperationalEnvelope {
+                chain_id: 421_614,
+                max_latency_ms: 250,
+                hardware_profile_hash: [0xCD; 32],
+                model_id: [seed.wrapping_add(10); 32],
+            },
+            tx_hash: format!("0xpub{seed:02x}"),
+        }
+    }
+
+    let (base_cfg, _gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+
+    // 1. Fan-out paralelo para múltiplos tokens com o mesmo proposal_hash:
+    //    4 tokens com 80 ms cada devem concluir em < 150 ms (sequencial levaria >= 320 ms).
+    let target_proposal_ok = [0x77; 32];
+    let unrelated_proposal = [0x99; 32];
+    let audit_path_ok = std::env::temp_dir().join(format!(
+        "arkhe-l9-revoke-parallel-sla-ok-{}-{}.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_file(&audit_path_ok);
+
+    let mut cfg_ok = base_cfg.clone();
+    cfg_ok.correlated_audit_path = Some(audit_path_ok.clone());
+    assert_eq!(
+        cfg_ok.cascade_revocation_sla_ms,
+        DEFAULT_CASCADE_REVOCATION_SLA_MS
+    );
+
+    let parallel_calls = Arc::new(AtomicUsize::new(0));
+    let parallel_publisher = Arc::new(DelayedL9SeamS7Publisher {
+        default_delay: Duration::from_millis(80),
+        slow_model_id: None,
+        slow_delay: Duration::ZERO,
+        calls: parallel_calls.clone(),
+    });
+    let audit_sink_ok = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path_ok.clone()).unwrap());
+    let coord_ok = FederationCoordinator::try_new(cfg_ok)
+        .unwrap()
+        .with_audit_sink(audit_sink_ok)
+        .with_seam_s7_publisher(parallel_publisher)
+        .with_strict_seam_s7_publishing(true);
+
+    for seed in 1u8..=4 {
+        coord_ok
+            .seam_s7_authority_store()
+            .record_published(make_l9_published_authority(target_proposal_ok, seed))
+            .expect("persistir token L9 ativo no WAL");
+    }
+    coord_ok
+        .seam_s7_authority_store()
+        .record_published(make_l9_published_authority(unrelated_proposal, 99))
+        .expect("persistir token L9 de outra proposta no WAL");
+
+    let started = Instant::now();
+    let revoked_txs = coord_ok
+        .revoke_l9_authority(target_proposal_ok, "l9_parallel_sla_benchmark")
+        .await
+        .expect("4 revogações L9 concorrentes de 80 ms devem concluir dentro do SLA de 500 ms");
+    let wall_elapsed = started.elapsed();
+
+    assert_eq!(revoked_txs.len(), 4);
+    assert_eq!(parallel_calls.load(Ordering::SeqCst), 4);
+    assert!(
+        wall_elapsed < Duration::from_millis(150),
+        "esperado fan-out paralelo em < 150 ms (sequencial levaria >= 320 ms), levou {:?}",
+        wall_elapsed
+    );
+    assert_eq!(
+        coord_ok.cascade_revocation_latency_snapshot().sample_count,
+        1,
+        "revoke_l9_authority() deve registrar amostra de latência no snapshot de SLA"
+    );
+    let remaining_after_ok = coord_ok
+        .active_seam_s7_authorities()
+        .expect("listar autoridades Seam S7 ativas");
+    assert_eq!(remaining_after_ok.len(), 1);
+    assert_eq!(remaining_after_ok[0].proposal_hash, unrelated_proposal);
+
+    let audit_ok_contents = std::fs::read_to_string(&audit_path_ok).unwrap();
+    assert!(audit_ok_contents.contains("seam_s7_l9_revocation"));
+
+    // 2. Fail-closed em estouro de SLA físico (100 ms) para revoke_l9_authority():
+    //    um publisher lento (250 ms) estoura o orçamento de SLA, retorna
+    //    SeamS7RevocationSlaExceeded dentro do orçamento, preserva o token lento ativo no WAL
+    //    e registra auditoria correlacionada.
+    let target_proposal_timeout = [0x88; 32];
+    let audit_path_timeout = std::env::temp_dir().join(format!(
+        "arkhe-l9-revoke-parallel-sla-timeout-{}-{}.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_file(&audit_path_timeout);
+
+    let mut cfg_timeout = base_cfg;
+    cfg_timeout.correlated_audit_path = Some(audit_path_timeout.clone());
+    let timeout_calls = Arc::new(AtomicUsize::new(0));
+    let slow_model_id = [4u8.wrapping_add(10); 32];
+    let timeout_publisher = Arc::new(DelayedL9SeamS7Publisher {
+        default_delay: Duration::from_millis(20),
+        slow_model_id: Some(slow_model_id),
+        slow_delay: Duration::from_millis(250),
+        calls: timeout_calls.clone(),
+    });
+    let audit_sink_timeout =
+        Arc::new(NdjsonCorrelatedAuditSink::open(audit_path_timeout.clone()).unwrap());
+    let coord_timeout = FederationCoordinator::try_new(cfg_timeout)
+        .unwrap()
+        .with_audit_sink(audit_sink_timeout)
+        .with_seam_s7_publisher(timeout_publisher)
+        .with_strict_seam_s7_publishing(true)
+        .with_cascade_revocation_sla_ms(PHYSICAL_CASCADE_REVOCATION_SLA_MS);
+
+    for seed in 1u8..=4 {
+        coord_timeout
+            .seam_s7_authority_store()
+            .record_published(make_l9_published_authority(target_proposal_timeout, seed))
+            .expect("persistir token L9 ativo no WAL para teste de timeout");
+    }
+
+    let timeout_started = Instant::now();
+    let timeout_err = coord_timeout
+        .revoke_l9_authority(target_proposal_timeout, "l9_physical_sla_budget_exceeded")
+        .await
+        .expect_err("revoke_l9_authority() excedendo SLA físico de 100 ms deve falhar fechado");
+    let timeout_wall = timeout_started.elapsed();
+
+    assert!(
+        timeout_wall < Duration::from_millis(220),
+        "revoke_l9_authority() deve abortar dentro do orçamento de SLA (100 ms + margem), levou {:?}",
+        timeout_wall
+    );
+    match &timeout_err {
+        FederationError::SeamS7RevocationSlaExceeded {
+            sla_ms,
+            revoked_count,
+            total_tokens,
+            ..
+        } => {
+            assert_eq!(*sla_ms, PHYSICAL_CASCADE_REVOCATION_SLA_MS);
+            assert_eq!(*total_tokens, 4);
+            assert!(
+                *revoked_count < 4,
+                "token expirado por SLA não deve ser contabilizado como revogado"
+            );
+        }
+        other => panic!("esperado SeamS7RevocationSlaExceeded, obtido: {other:?}"),
+    }
+    assert_eq!(timeout_err.error_code(), "SEAM_S7_REVOCATION_SLA_EXCEEDED");
+
+    let remaining_active = coord_timeout
+        .active_seam_s7_authorities()
+        .expect("listar autoridades Seam S7 ativas");
+    assert!(
+        remaining_active.iter().any(|t| t.model_id == slow_model_id),
+        "token lento que estourou o SLA deve permanecer ativo no WAL para retentativa fail-closed"
+    );
+
+    let audit_timeout_contents = std::fs::read_to_string(&audit_path_timeout).unwrap();
+    assert!(audit_timeout_contents.contains("seam_s7_l9_revocation"));
+    assert!(audit_timeout_contents.contains("SEAM_S7_REVOCATION_SLA_EXCEEDED"));
+
+    let _ = std::fs::remove_file(&audit_path_ok);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path_ok),
+    );
+    let _ = std::fs::remove_file(&audit_path_timeout);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path_timeout),
+    );
+}
+
+#[tokio::test]
+async fn report_fleet_ood_shift_fails_closed_locally_when_policy_id_missing_or_zero() {
+    use arkhe_runtime::{
+        emergent_aggregator::NdjsonCorrelatedAuditSink,
+        evm_governance_hub::{EvmHubError, FleetOodDemotionReporter},
+    };
+
+    struct PermissiveFleetOodReporter {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl FleetOodDemotionReporter for PermissiveFleetOodReporter {
+        async fn report_fleet_ood_shift(
+            &self,
+            _policy_id: [u8; 32],
+            _instance_id: [u8; 32],
+            _ood_evidence_digest: [u8; 32],
+            _epoch: u64,
+        ) -> Result<String, EvmHubError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok("0xpermissive".into())
+        }
+
+        async fn get_policy_stage(&self, _policy_id: [u8; 32]) -> Result<u8, EvmHubError> {
+            Ok(0)
+        }
+    }
+
+    let (base_cfg, _gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+    let audit_path = std::env::temp_dir().join(format!(
+        "arkhe-fleet-ood-missing-policy-{}-{}.ndjson",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::remove_file(&audit_path);
+
+    let mut cfg = base_cfg;
+    cfg.correlated_audit_path = Some(audit_path.clone());
+    let audit_sink = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
+
+    // 1. Sem with_fleet_ood_policy_id() (None) -> deve falhar fechado localmente sem chamar o reporter.
+    let calls_missing = Arc::new(AtomicUsize::new(0));
+    let coord_missing = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_audit_sink(audit_sink.clone())
+        .with_fleet_ood_reporter(Arc::new(PermissiveFleetOodReporter {
+            calls: calls_missing.clone(),
+        }));
+
+    let err_missing = coord_missing
+        .report_fleet_ood_shift_if_configured("corr-ood-policy-missing", [0xAA; 32], 1)
+        .await
+        .expect_err("fleet_ood_policy_id ausente deve falhar fechado localmente");
+    match &err_missing {
+        FederationError::FleetOodReportFailed { reason } => {
+            assert!(
+                reason.contains("FAIL_CLOSED") && reason.contains("fleet_ood_policy_id"),
+                "motivo inesperado para policy_id ausente: {reason}"
+            );
+        }
+        other => panic!("esperado FleetOodReportFailed, obtido: {other:?}"),
+    }
+    assert_eq!(err_missing.error_code(), "FLEET_OOD_REPORT_FAILED");
+    assert_eq!(
+        calls_missing.load(Ordering::SeqCst),
+        0,
+        "reporter não pode ser invocado quando fleet_ood_policy_id é None"
+    );
+
+    // 2. Com with_fleet_ood_policy_id([0u8; 32]) -> deve falhar fechado localmente sem chamar o reporter.
+    let calls_zero = Arc::new(AtomicUsize::new(0));
+    let coord_zero = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_audit_sink(audit_sink)
+        .with_fleet_ood_reporter(Arc::new(PermissiveFleetOodReporter {
+            calls: calls_zero.clone(),
+        }))
+        .with_fleet_ood_policy_id([0u8; 32]);
+
+    let err_zero = coord_zero
+        .report_fleet_ood_shift_if_configured("corr-ood-policy-zero", [0xBB; 32], 2)
+        .await
+        .expect_err("fleet_ood_policy_id nulo ([0u8; 32]) deve falhar fechado localmente");
+    match &err_zero {
+        FederationError::FleetOodReportFailed { reason } => {
+            assert!(
+                reason.contains("FAIL_CLOSED") && reason.contains("fleet_ood_policy_id"),
+                "motivo inesperado para policy_id nulo: {reason}"
+            );
+        }
+        other => panic!("esperado FleetOodReportFailed, obtido: {other:?}"),
+    }
+    assert_eq!(err_zero.error_code(), "FLEET_OOD_REPORT_FAILED");
+    assert_eq!(
+        calls_zero.load(Ordering::SeqCst),
+        0,
+        "reporter não pode ser invocado quando fleet_ood_policy_id é [0u8; 32]"
+    );
+
+    let audit_contents = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_contents.contains("fleet_ood_demotion_report"));
+    assert!(audit_contents.contains("corr-ood-policy-missing"));
+    assert!(audit_contents.contains("corr-ood-policy-zero"));
+    assert!(audit_contents.contains("FLEET_OOD_REPORT_FAILED"));
+
+    let _ = std::fs::remove_file(&audit_path);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path),
+    );
+    let _ = std::fs::remove_file(arkhe_runtime::federation::derive_quarantine_ledger_path(
+        &audit_path,
+    ));
+}

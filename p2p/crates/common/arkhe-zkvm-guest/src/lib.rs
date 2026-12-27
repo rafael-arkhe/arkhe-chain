@@ -341,9 +341,12 @@ pub struct SettlementPublicValues {
 }
 
 impl SettlementPublicValues {
+    /// Tamanho exato em bytes do journal ABI-codificado (8 palavras de 32 bytes = 256 bytes).
+    pub const ABI_ENCODED_LEN: usize = GUEST_JOURNAL_HEADER_ABI_LEN + 6 * 32;
+
     /// Codificação Solidity ABI alinhada a `PaymentChannel.SettlementPublicValues` (8 x 32 bytes).
     pub fn abi_encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(GUEST_JOURNAL_HEADER_ABI_LEN + 6 * 32);
+        let mut out = Vec::with_capacity(Self::ABI_ENCODED_LEN);
         out.extend_from_slice(&self.header.abi_encode());
         out.extend_from_slice(&abi_word_u64(self.chain_id));
         out.extend_from_slice(&abi_word_address(&self.verifying_contract));
@@ -352,6 +355,68 @@ impl SettlementPublicValues {
         out.extend_from_slice(&abi_word_u64(self.cumulative_amount));
         out.extend_from_slice(&abi_word_u64(self.nonce));
         out
+    }
+
+    /// Decodifica um journal ABI de 256 bytes alinhado a `PaymentChannel.SettlementPublicValues`.
+    pub fn abi_decode(bytes: &[u8]) -> Result<Self, GuestError> {
+        if bytes.len() != Self::ABI_ENCODED_LEN {
+            return Err(GuestError::InvalidJournalHeader(format!(
+                "tamanho do journal ABI de liquidação inválido: esperado {} bytes, obtido {}",
+                Self::ABI_ENCODED_LEN,
+                bytes.len()
+            )));
+        }
+        let header = GuestJournalHeader::abi_decode_prefix(bytes)?;
+        let word = |idx: usize| -> &[u8] { &bytes[idx * 32..(idx + 1) * 32] };
+
+        let chain_word = word(2);
+        if chain_word[..24].iter().any(|&b| b != 0) {
+            return Err(GuestError::InvalidJournalHeader(
+                "palavra ABI chainId excede u64".into(),
+            ));
+        }
+        let chain_id = u64::from_be_bytes(chain_word[24..32].try_into().unwrap());
+
+        let contract_word = word(3);
+        if contract_word[..12].iter().any(|&b| b != 0) {
+            return Err(GuestError::InvalidJournalHeader(
+                "palavra ABI verifyingContract possui padding não zerado".into(),
+            ));
+        }
+        let mut verifying_contract = [0u8; 20];
+        verifying_contract.copy_from_slice(&contract_word[12..32]);
+
+        let mut channel_id = [0u8; 32];
+        channel_id.copy_from_slice(word(4));
+
+        let mut sender_pubkey_hash = [0u8; 32];
+        sender_pubkey_hash.copy_from_slice(word(5));
+
+        let amount_word = word(6);
+        if amount_word[..24].iter().any(|&b| b != 0) {
+            return Err(GuestError::InvalidJournalHeader(
+                "palavra ABI cumulativeAmount excede u64".into(),
+            ));
+        }
+        let cumulative_amount = u64::from_be_bytes(amount_word[24..32].try_into().unwrap());
+
+        let nonce_word = word(7);
+        if nonce_word[..24].iter().any(|&b| b != 0) {
+            return Err(GuestError::InvalidJournalHeader(
+                "palavra ABI nonce excede u64".into(),
+            ));
+        }
+        let nonce = u64::from_be_bytes(nonce_word[24..32].try_into().unwrap());
+
+        Ok(Self {
+            header,
+            chain_id,
+            verifying_contract,
+            channel_id,
+            sender_pubkey_hash,
+            cumulative_amount,
+            nonce,
+        })
     }
 }
 

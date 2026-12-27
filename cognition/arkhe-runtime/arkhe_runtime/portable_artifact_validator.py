@@ -16,6 +16,7 @@ import io
 import json
 import re
 import struct
+import unicodedata
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -384,11 +385,27 @@ def _decode_strict_utf8(data: bytes) -> tuple[str | None, str | None]:
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
     for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate_json_key:{key}")
+        nfc_key = unicodedata.normalize("NFC", key)
+        if nfc_key in seen_nfc:
+            raise ValueError(f"duplicate_json_key:{nfc_key}")
+        seen_nfc.add(nfc_key)
         result[key] = value
     return result
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"non_finite_json_constant:{token}")
+
+
+def _strict_json_loads(text: str) -> Any:
+    """Decodifica JSON em modo fail-closed (F0.1/F0.2): bloqueia NaN/Infinity e chaves duplicadas pós-NFC."""
+    return json.loads(
+        text,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -716,7 +733,7 @@ def _validate_vocab_json(
         )
 
     try:
-        parsed = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+        parsed = _strict_json_loads(text)
     except ValueError as exc:
         if str(exc).startswith("duplicate_json_key:"):
             return _fail(
@@ -1032,7 +1049,7 @@ def _validate_mtok(
                 artifact_name=artifact_name,
             )
         try:
-            parsed = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+            parsed = _strict_json_loads(text)
         except ValueError:
             return _fail(
                 fmt,
@@ -1333,8 +1350,10 @@ def _validate_keras(
                         artifact_name=artifact_name,
                     )
                 try:
-                    config_obj = json.loads(zf.read("config.json").decode("utf-8", errors="strict"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                    config_obj = _strict_json_loads(
+                        zf.read("config.json").decode("utf-8", errors="strict")
+                    )
+                except (UnicodeDecodeError, ValueError):
                     return _fail(
                         fmt,
                         reason="keras_invalid_config_json",

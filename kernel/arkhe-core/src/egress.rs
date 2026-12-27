@@ -5,6 +5,40 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+/// Política canônica de validação de URLs de egresso HTTP/HTTPS anti-SSRF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgressUrlPolicy {
+    /// Permite esquema `http://` em texto claro para hosts de loopback explícitos.
+    pub allow_loopback_http: bool,
+    /// Permite apenas hosts de loopback (rejeita hosts públicos e privados).
+    pub loopback_only: bool,
+    /// Permite query string (`?`) e fragmento (`#`) na URL base.
+    pub allow_query_and_fragment: bool,
+}
+
+impl EgressUrlPolicy {
+    /// Política estrita para sidecars locais em loopback (`http://` somente loopback, sem query/fragmento).
+    pub const LOOPBACK_SIDECAR: Self = Self {
+        allow_loopback_http: true,
+        loopback_only: true,
+        allow_query_and_fragment: false,
+    };
+
+    /// Política para endpoints HTTPS públicos ou loopback HTTP local (ex.: cross-encoder / remote signer).
+    pub const HTTPS_OR_LOOPBACK_HTTP: Self = Self {
+        allow_loopback_http: true,
+        loopback_only: false,
+        allow_query_and_fragment: true,
+    };
+
+    /// Política estrita somente HTTPS sem query ou fragmento (ex.: endpoint base AWS KMS).
+    pub const STRICT_HTTPS_NO_QUERY: Self = Self {
+        allow_loopback_http: false,
+        loopback_only: false,
+        allow_query_and_fragment: false,
+    };
+}
+
 /// Erros fail-closed de validação de endpoint HTTP/RPC contra SSRF.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EgressError {
@@ -312,6 +346,128 @@ pub fn build_hardened_http_client_with_root_ca(
         builder = builder.add_root_certificate(cert);
     }
     builder.build()
+}
+
+#[cfg(feature = "egress-ureq")]
+impl ureq::unversioned::resolver::Resolver for SafeEgressResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let authority = uri.authority().ok_or_else(|| {
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "URI sem authority válida na resolução DNS",
+            ))
+        })?;
+        if authority.as_str().contains('@') {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "credenciais (userinfo) bloqueadas na resolução DNS",
+            )));
+        }
+        let host_lower = authority.host().trim_end_matches('.').to_ascii_lowercase();
+        if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("host de metadata bloqueado na resolução DNS: {host_lower}"),
+            )));
+        }
+        if !self.allow_loopback && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+        {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("host loopback bloqueado na resolução DNS: {host_lower}"),
+            )));
+        }
+
+        let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+            validate_outbound_ip(ip, self.allow_loopback).map_err(|msg| {
+                ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                ))
+            })?;
+        }
+
+        let resolved = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        let validated = self
+            .validate_addrs(resolved.into_iter().copied().collect())
+            .map_err(|msg| {
+                ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                ))
+            })?;
+        let mut out = self.empty();
+        for addr in validated {
+            out.push(addr);
+        }
+        Ok(out)
+    }
+}
+
+/// Valida uma URL HTTP/HTTPS para clientes `ureq` com a mesma política fail-closed anti-SSRF
+/// de [`validate_rpc_or_http_endpoint`].
+#[cfg(feature = "egress-ureq")]
+pub fn validate_ureq_endpoint(
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<ureq::http::Uri, EgressError> {
+    if raw.is_empty() || raw.trim() != raw || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(EgressError::EmptyOrControlChars);
+    }
+    let uri = raw
+        .parse::<ureq::http::Uri>()
+        .map_err(|err| EgressError::InvalidUrl(err.to_string()))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| EgressError::UnsupportedScheme(String::new()))?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return Err(EgressError::UnsupportedScheme(scheme.to_string()));
+    }
+    let authority = uri.authority().ok_or(EgressError::MissingHost)?;
+    if authority.as_str().contains('@') {
+        return Err(EgressError::UserInfoForbidden);
+    }
+    let host_lower = authority.host().trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return Err(EgressError::MissingHost);
+    }
+    if is_metadata_hostname(&host_lower) {
+        return Err(EgressError::ForbiddenMetadataHost(host_lower));
+    }
+    let is_localhost = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    if !allow_loopback && is_localhost {
+        return Err(EgressError::ForbiddenLoopbackHost(host_lower));
+    }
+    let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+    let parsed_ip = ip_candidate.parse::<IpAddr>().ok();
+    if let Some(ip) = parsed_ip {
+        validate_outbound_ip(ip, allow_loopback).map_err(EgressError::ForbiddenIp)?;
+    }
+    let is_loopback = is_localhost || parsed_ip.is_some_and(is_loopback_ip);
+    if scheme.eq_ignore_ascii_case("http") && (!allow_loopback || !is_loopback) {
+        return Err(EgressError::CleartextNonLoopback(host_lower));
+    }
+    Ok(uri)
+}
+
+/// Constrói um [`ureq::Agent`] acoplado ao [`SafeEgressResolver`] canônico do workspace.
+#[cfg(feature = "egress-ureq")]
+pub fn build_hardened_ureq_agent(
+    config: ureq::config::Config,
+    allow_loopback: bool,
+) -> ureq::Agent {
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        SafeEgressResolver::new(allow_loopback),
+    )
 }
 
 #[cfg(test)]

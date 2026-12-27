@@ -638,6 +638,76 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
             msg=v_bad_flags,
         )
 
+    def test_validate_package_file_rejects_duplicate_keys_nfc_collisions_and_non_finite_constants(
+        self,
+    ) -> None:
+        """Teste consumidor fail-closed (F0.1): validate_package_file rejeita duplicata, NFC/NFD e NaN/Infinity."""
+        self.assertTrue(callable(getattr(ceag, "_strict_json_loads_gpai", None)))
+        package_raw = (ROOT / ceag.DEFAULT_PACKAGE_REL).read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 1. Chave duplicada de topo (schema_version) -> rejeitada fail-closed
+            dup_schema_raw = package_raw.replace(
+                f'"schema_version": "{ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION}"',
+                (
+                    '"schema_version": "arkhe.eu-ai-act.gpai-compliance.v0", '
+                    f'"schema_version": "{ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION}"'
+                ),
+                1,
+            )
+            self.assertNotEqual(dup_schema_raw, package_raw)
+            dup_schema_file = td_path / "dup_schema.json"
+            dup_schema_file.write_text(dup_schema_raw, encoding="utf-8")
+            v_dup_schema, _ = ceag.validate_package_file(dup_schema_file, repo_root=ROOT)
+            self.assertEqual([v.code for v in v_dup_schema], [ceag.ERR_JSON_DUPLICATE_KEY])
+
+            # 2. Chave duplicada crítica aninhada (tdm_opt_out_checked: false seguido de true)
+            dup_tdm_raw = package_raw.replace(
+                '"tdm_opt_out_checked": true',
+                '"tdm_opt_out_checked": false, "tdm_opt_out_checked": true',
+                1,
+            )
+            self.assertNotEqual(dup_tdm_raw, package_raw)
+            dup_tdm_file = td_path / "dup_tdm.json"
+            dup_tdm_file.write_text(dup_tdm_raw, encoding="utf-8")
+            v_dup_tdm, _ = ceag.validate_package_file(dup_tdm_file, repo_root=ROOT)
+            self.assertEqual([v.code for v in v_dup_tdm], [ceag.ERR_JSON_DUPLICATE_KEY])
+
+            # 3. Colisão Unicode NFC vs NFD ("caf\u00e9" vs "cafe\u0301")
+            nfc_raw = package_raw.replace(
+                f'"schema_version": "{ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION}"',
+                (
+                    f'"schema_version": "{ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION}", '
+                    '"caf\\u00e9": 1, "cafe\\u0301": 2'
+                ),
+                1,
+            )
+            nfc_file = td_path / "nfc_collision.json"
+            nfc_file.write_text(nfc_raw, encoding="utf-8")
+            v_nfc, _ = ceag.validate_package_file(nfc_file, repo_root=ROOT)
+            self.assertEqual([v.code for v in v_nfc], [ceag.ERR_JSON_NFC_KEY_COLLISION])
+
+            # 4. Constantes numéricas não finitas (NaN, Infinity, -Infinity)
+            for token in ("NaN", "Infinity", "-Infinity"):
+                nf_raw = package_raw.replace(
+                    f'"schema_version": "{ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION}"',
+                    (
+                        f'"schema_version": "{ceag.EU_AI_ACT_GPAI_SCHEMA_VERSION}", '
+                        f'"_non_finite_probe": {token}'
+                    ),
+                    1,
+                )
+                nf_file = td_path / f"non_finite_{token.replace('-', 'neg_')}.json"
+                nf_file.write_text(nf_raw, encoding="utf-8")
+                v_nf, _ = ceag.validate_package_file(nf_file, repo_root=ROOT)
+                self.assertEqual(
+                    [v.code for v in v_nf],
+                    [ceag.ERR_JSON_NON_FINITE_CONSTANT],
+                    msg=f"Esperava rejeição fail-closed para {token}: {v_nf}",
+                )
+
 
 class NistAiRmfMatrixTests(unittest.TestCase):
     """Testes de contrato e consumidor fail-closed para NIST AI RMF 1.0 e AI 600-1."""

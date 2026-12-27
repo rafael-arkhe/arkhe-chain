@@ -10509,3 +10509,76 @@ def test_blind_replication_closed_schema_package_attestation_and_registry_f02(
     )
     assert loaded_reg is not None
     assert ext_pub in loaded_reg.trusted_pubkeys
+
+
+def test_blind_replication_attestation_rejects_non_string_primitives_f02() -> None:
+    """Consumidor F0.2 fail-closed: rejeita primitivos não-string em deserialize_blind_replication_attestation()."""
+    from arkhe_runtime.independent_assurance import (
+        ExternalEvaluatorIdentity,
+        build_blind_replication_package,
+        deserialize_blind_replication_attestation,
+        serialize_blind_replication_attestation,
+    )
+
+    fx = _make_full_f1_to_f5_fixture()
+    valid_pkg = build_blind_replication_package(
+        manifest=fx["manifest"],
+        battery_verdict=fx["f2_verdict"],
+        roster=fx["roster"],
+        internal_key_registry=fx["internal_registry"],
+        bundle_digest=fx["bundle"].bundle_digest,
+        internal_organizations=("Arkhe Internal Research",),
+        created_at=NOW - 10,
+    )
+    ext_priv, ext_pub = generate_evaluator_keypair()
+    ext_evaluator = ExternalEvaluatorIdentity(
+        evaluator_id="external-f02-strict-str-01",
+        organization="Instituto Externo F02",
+        credential_id="ext-cred-f02-strict-01",
+        process_id="ext-proc-f02-strict-01",
+        pubkey_hex=ext_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    att = sign_blind_replication_attestation(
+        replication_id="rep-f02-strict-str-001",
+        evaluator=ext_evaluator,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=fx["bundle"].bundle_digest,
+        replicated_artifact_digest=valid_pkg.manifest_digest,
+        replicated_dependency_root_digest=valid_pkg.dependency_root_digest,
+        environment_digest=_hex64("8"),
+        replicated_metrics={"ood_score": 0.85, "ece": 0.02},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=NOW - 10,
+        expires_at=NOW + 3600,
+        evaluator_private_key_hex=ext_priv,
+    )
+    valid_dict = serialize_blind_replication_attestation(att)
+    # Controle positivo: payload válido permanece aceito sem alteração
+    assert deserialize_blind_replication_attestation(valid_dict) == att
+
+    # Campos em `evaluator` com tipos primitivos JSON não-string devem falhar fechado
+    for eval_field, bad_value in (
+        ("evaluator_id", 12345),
+        ("organization", ["org"]),
+        ("credential_id", 999),
+        ("role", 1),
+    ):
+        tampered = {
+            **valid_dict,
+            "evaluator": {**valid_dict["evaluator"], eval_field: bad_value},
+        }
+        with pytest.raises(AssurancePreconditionError):
+            deserialize_blind_replication_attestation(tampered)
+
+    # Campos na raiz com tipos primitivos JSON não-string devem falhar fechado
+    for root_field, bad_value in (
+        ("replication_mode", 1),
+        ("replicated_verdict", 1),
+        ("signature_hex", 123),
+    ):
+        tampered = {**valid_dict, root_field: bad_value}
+        with pytest.raises(AssurancePreconditionError):
+            deserialize_blind_replication_attestation(tampered)
+

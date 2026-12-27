@@ -4,6 +4,7 @@ import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck } from 'lucide-react';
 import { api, formatUiError, resolveTotpSectionState } from '@/lib/client';
+import { encodeTotpQrSvgPath } from '@/lib/totp-qr';
 import type {
   SuspiciousActivityAlert,
   TotpSetupPayload,
@@ -128,6 +129,7 @@ export function AccountSecurityPanel({
     isError: Boolean(totpStatus.error),
     data: totpStatus.data,
   });
+  const totpQr = totpSetup ? encodeTotpQrSvgPath(totpSetup.otpauthUri) : null;
 
   async function refreshSecurity() {
     await Promise.all([
@@ -264,6 +266,41 @@ export function AccountSecurityPanel({
                 </div>
               ) : (
                 <form onSubmit={enableTotp} className="totp-stack">
+                  {totpQr?.ok ? (
+                    <div className="totp-qr-block">
+                      <p>
+                        <strong>Escaneie o QR code no aplicativo autenticador:</strong>
+                      </p>
+                      <div className="totp-qr-frame">
+                        <svg
+                          className="totp-qr-svg"
+                          role="img"
+                          aria-label="QR code para configuração 2FA (TOTP)"
+                          viewBox={`0 0 ${totpQr.viewBoxSize} ${totpQr.viewBoxSize}`}
+                          shapeRendering="crispEdges"
+                        >
+                          <rect
+                            className="totp-qr-bg"
+                            x={0}
+                            y={0}
+                            width={totpQr.viewBoxSize}
+                            height={totpQr.viewBoxSize}
+                          />
+                          <path className="totp-qr-modules" d={totpQr.pathData} />
+                        </svg>
+                      </div>
+                      <p className="field-hint">
+                        Gerado localmente no navegador, sem chamadas externas. Se preferir, copie a
+                        chave Base32 ou a URI abaixo.
+                      </p>
+                    </div>
+                  ) : (
+                    <Notice error>
+                      {totpQr?.reason === 'payload_too_long'
+                        ? 'Não foi possível gerar o QR code local porque a URI otpauth:// excede o limite de 512 bytes. Utilize a chave secreta Base32 ou a URI abaixo para configurar manualmente.'
+                        : 'Não foi possível gerar o QR code local porque a URI otpauth:// recebida é inválida. Utilize a chave secreta Base32 abaixo ou reinicie a configuração.'}
+                    </Notice>
+                  )}
                   <div>
                     <p>
                       <strong>Chave secreta Base32 (exibida apenas uma vez):</strong>

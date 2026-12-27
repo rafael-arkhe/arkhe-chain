@@ -9,6 +9,7 @@ description = "Mestre EtherCAT nativo em Rust baseado em EtherCrab com topologia
 default = []
 sim-test-only = ["arkhe-ethercat-types/sim-test-only"]
 mujoco-bridge = []
+ros2-signed-commands = []
 
 [[bin]]
 name = "arkhe-ethercat-daemon"
@@ -17,7 +18,6 @@ path = "src/bin/arkhe-ethercat-daemon.rs"
 [dependencies]
 arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
 arkhe-ethercat-types = { path = "../arkhe-ethercat-types", default-features = false }
-arkhe-perception = { path = "../../cognition/arkhe-perception" }
 arkhe-safety-core = { path = "../../kernel/arkhe-safety-core" }
 arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
 blake3.workspace = true

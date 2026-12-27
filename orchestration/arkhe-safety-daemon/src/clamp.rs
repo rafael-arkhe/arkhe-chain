@@ -3,6 +3,7 @@
 //! Clamping is ALWAYS executed unconditionally BEFORE any cryptographic
 //! authorization token validation. Non-finite inputs (NaN/Inf) fail closed.
 
+use crate::active_stop::JointMotionState;
 use arkhe_kernel::kill_switch_model::{allows_actuation, EStopState};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -215,6 +216,50 @@ pub fn evaluate_actuator_command(
     }
 }
 
+/// Inércia nominal positiva (kg·m²) atribuída a cada junta no estado inicial em repouso.
+pub const NOMINAL_JOINT_INERTIA_KG_M2: f64 = 0.8;
+
+/// Constrói em memória o mapa canônico de limites das 33 juntas do humanóide diretamente a
+/// partir de [`arkhe_ethercat_types::ActuatorMap::humanoid_33dof`], sem depender de arquivos
+/// URDF/MJCF em disco no diretório de trabalho (`cwd`).
+pub fn canonical_33dof_limits_from_actuator_map() -> HashMap<String, JointLimits> {
+    let actuator_map = arkhe_ethercat_types::ActuatorMap::humanoid_33dof();
+    let specs = actuator_map.specs();
+    let mut limits = HashMap::with_capacity(specs.len());
+    for spec in specs {
+        let joint_id = spec.id.name().to_string();
+        limits.insert(
+            joint_id.clone(),
+            JointLimits {
+                joint_id,
+                max_torque_nm: f64::from(spec.limits.max_torque_nm),
+                max_velocity_rad_s: f64::from(spec.limits.max_velocity_rad_s),
+                min_position_rad: f64::from(spec.limits.min_position_rad),
+                max_position_rad: f64::from(spec.limits.max_position_rad),
+            },
+        );
+    }
+    limits
+}
+
+/// Constrói em memória o estado cinemático inicial em repouso (posição e velocidade zero,
+/// inércia nominal positiva) das 33 juntas canônicas derivadas de
+/// [`arkhe_ethercat_types::ActuatorMap::humanoid_33dof`].
+pub fn canonical_33dof_initial_joints() -> Vec<JointMotionState> {
+    let actuator_map = arkhe_ethercat_types::ActuatorMap::humanoid_33dof();
+    let specs = actuator_map.specs();
+    let mut joints = Vec::with_capacity(specs.len());
+    for spec in specs {
+        joints.push(JointMotionState {
+            joint_id: spec.id.name().to_string(),
+            velocity_rad_s: 0.0,
+            position_rad: 0.0,
+            inertia_kg_m2: NOMINAL_JOINT_INERTIA_KG_M2,
+        });
+    }
+    joints
+}
+
 /// Carrega os limites físicos canônicos das 33 juntas do humanóide a partir dos modelos
 /// URDF e MJCF versionados, após validar deterministicamente a paridade contra
 /// [`arkhe_ethercat_types::ActuatorMap::humanoid_33dof`].
@@ -369,6 +414,43 @@ mod tests {
         assert_eq!(eval.token_verdict, TokenVerdict::Valid);
         assert!(eval.released_to_wbc);
         assert_eq!(eval.applied_torque_nm, expected.max_torque_nm);
+    }
+
+    #[test]
+    fn canonical_33dof_actuator_map_constructors_populate_all_joints_in_memory() {
+        let actuator_map = ActuatorMap::humanoid_33dof();
+        let limits = canonical_33dof_limits_from_actuator_map();
+        let initial_joints = canonical_33dof_initial_joints();
+
+        assert_eq!(limits.len(), CANONICAL_JOINT_ACTUATOR_IDS.len());
+        assert_eq!(initial_joints.len(), CANONICAL_JOINT_ACTUATOR_IDS.len());
+        assert!(!limits.contains_key("hip_left"));
+
+        for (spec, joint_state) in actuator_map.specs().iter().zip(initial_joints.iter()) {
+            let name = spec.id.name();
+            let limit = limits
+                .get(name)
+                .unwrap_or_else(|| panic!("junta canônica ausente no mapa em memória: {name}"));
+            assert!(limit.is_valid());
+            assert_eq!(limit.max_torque_nm, f64::from(spec.limits.max_torque_nm));
+            assert_eq!(
+                limit.max_velocity_rad_s,
+                f64::from(spec.limits.max_velocity_rad_s)
+            );
+            assert_eq!(
+                limit.min_position_rad,
+                f64::from(spec.limits.min_position_rad)
+            );
+            assert_eq!(
+                limit.max_position_rad,
+                f64::from(spec.limits.max_position_rad)
+            );
+
+            assert_eq!(joint_state.joint_id, name);
+            assert_eq!(joint_state.position_rad, 0.0);
+            assert_eq!(joint_state.velocity_rad_s, 0.0);
+            assert!(joint_state.inertia_kg_m2.is_finite() && joint_state.inertia_kg_m2 > 0.0);
+        }
     }
 
     #[test]

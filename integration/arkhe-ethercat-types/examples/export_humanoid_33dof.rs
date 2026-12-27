@@ -2,7 +2,8 @@
 //! canônico de atuadores em JSON a partir de `arkhe-ethercat-types`.
 
 use arkhe_ethercat_types::{
-    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_urdf, KinematicExportConfig,
+    export_humanoid_33dof_actuator_map_json, export_humanoid_33dof_mjcf,
+    export_humanoid_33dof_urdf, KinematicExportConfig,
 };
 use std::env;
 use std::process;
@@ -16,12 +17,12 @@ fn main() {
                 if let Some(val) = args.next() {
                     format = val;
                 } else {
-                    eprintln!("erro: --format requer valor 'urdf' ou 'json'");
+                    eprintln!("erro: --format requer valor 'urdf', 'mjcf' ou 'json'");
                     process::exit(2);
                 }
             }
             "--help" | "-h" => {
-                println!("Uso: export_humanoid_33dof [--format urdf|json]");
+                println!("Uso: export_humanoid_33dof [--format urdf|mjcf|json]");
                 return;
             }
             other => {
@@ -36,9 +37,10 @@ fn main() {
             "{}",
             export_humanoid_33dof_urdf(&KinematicExportConfig::default())
         ),
+        "mjcf" => print!("{}", export_humanoid_33dof_mjcf()),
         "json" => print!("{}", export_humanoid_33dof_actuator_map_json()),
         other => {
-            eprintln!("erro: formato inválido '{other}' (esperado 'urdf' ou 'json')");
+            eprintln!("erro: formato inválido '{other}' (esperado 'urdf', 'mjcf' ou 'json')");
             process::exit(2);
         }
     }

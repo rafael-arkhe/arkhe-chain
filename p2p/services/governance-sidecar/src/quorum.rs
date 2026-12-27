@@ -339,6 +339,8 @@ pub struct GovernanceEngine {
     chunk_store: WeightChunkStore,
     allowed_weights_dir: Option<PathBuf>,
     lean_kernel: Option<AgiKernelValidator>,
+    #[cfg(feature = "risc0-prover")]
+    bft_proof_dispatcher: Option<Arc<crate::zk_prover::BftQuorumProofDispatcher>>,
 }
 
 impl GovernanceEngine {
@@ -477,7 +479,25 @@ impl GovernanceEngine {
             chunk_store: WeightChunkStore::default(),
             allowed_weights_dir: config.allowed_weights_dir,
             lean_kernel,
+            #[cfg(feature = "risc0-prover")]
+            bft_proof_dispatcher: None,
         })
+    }
+
+    /// Injeta opcionalmente o despachante assíncrono RISC Zero 3.1.0 de provas de quórum BFT.
+    #[cfg(feature = "risc0-prover")]
+    pub fn with_bft_proof_dispatcher(
+        mut self,
+        dispatcher: Option<Arc<crate::zk_prover::BftQuorumProofDispatcher>>,
+    ) -> Self {
+        self.bft_proof_dispatcher = dispatcher;
+        self
+    }
+
+    /// Retorna o despachante assíncrono RISC Zero 3.1.0 de provas de quórum BFT, se configurado.
+    #[cfg(feature = "risc0-prover")]
+    pub fn bft_proof_dispatcher(&self) -> Option<&Arc<crate::zk_prover::BftQuorumProofDispatcher>> {
+        self.bft_proof_dispatcher.as_ref()
     }
 
     pub fn policy_manifest(&self) -> &AuthorityPolicyManifest {
@@ -925,6 +945,26 @@ impl GovernanceEngine {
         Ok(lease)
     }
 
+    fn build_strict_weight_gate(
+        policy: WeightGatePolicy,
+        initial_weights: Option<&WeightPayload>,
+        initial_model_hash: Option<String>,
+        context: &str,
+    ) -> Result<WeightMetacognitiveGate, GovernanceError> {
+        let gate = WeightMetacognitiveGate::with_policy_strict(
+            policy,
+            initial_weights,
+            initial_model_hash,
+        )
+        .map_err(|err| GovernanceError::WeightGate(err.to_string()))?;
+        if !gate.constitutional_enforcement_mode().is_strict() {
+            return Err(GovernanceError::WeightGate(format!(
+                "FAIL_CLOSED: WeightMetacognitiveGate ({context}) exige modo Strict"
+            )));
+        }
+        Ok(gate)
+    }
+
     fn build_promotion_weight_gate(&self) -> Result<WeightMetacognitiveGate, GovernanceError> {
         let gate_policy = WeightGatePolicy::new(
             self.policy.max_delta_norm,
@@ -939,14 +979,7 @@ impl GovernanceEngine {
                 "Política do WeightMetacognitiveGate inválida na promoção: {err}"
             ))
         })?;
-        let gate = WeightMetacognitiveGate::with_policy(gate_policy, None, None)
-            .map_err(|err| GovernanceError::WeightGate(err.to_string()))?;
-        if !gate.constitutional_enforcement_mode().is_strict() {
-            return Err(GovernanceError::WeightGate(
-                "FAIL_CLOSED: WeightMetacognitiveGate de promoção exige modo Strict".to_string(),
-            ));
-        }
-        Ok(gate)
+        Self::build_strict_weight_gate(gate_policy, None, None, "promoção")
     }
 
     /// Unified RSI promotion verification: resolves weights (inline/content-addressed/chunked),
@@ -1382,9 +1415,7 @@ impl GovernanceEngine {
                 "portão '{id}' já inicializado; política é imutável (MG-6)"
             )));
         }
-        let gate =
-            WeightMetacognitiveGate::with_policy(policy, initial_weights, initial_model_hash)
-                .map_err(|e| GovernanceError::WeightGate(e.to_string()))?;
+        let gate = Self::build_strict_weight_gate(policy, initial_weights, initial_model_hash, id)?;
         let snapshot = WeightGateStateSnapshot {
             gate_id: id.to_string(),
             active_model_hash: gate.active_model_hash().map(ToString::to_string),
@@ -1411,13 +1442,24 @@ impl GovernanceEngine {
             ));
         }
         if id == DEFAULT_WEIGHT_GATE_ID && !self.weight_gates.contains_key(id) {
-            self.weight_gates
-                .insert(id.to_string(), WeightMetacognitiveGate::default());
+            let default_gate =
+                Self::build_strict_weight_gate(WeightGatePolicy::default(), None, None, id)?;
+            self.weight_gates.insert(id.to_string(), default_gate);
         }
         let gate = self
             .weight_gates
             .get_mut(id)
             .ok_or_else(|| GovernanceError::WeightGate(format!("portão '{id}' não encontrado")))?;
+        if !gate.constitutional_enforcement_mode().is_strict() {
+            return Err(GovernanceError::WeightGate(format!(
+                "FAIL_CLOSED: WeightMetacognitiveGate '{id}' fora do modo Strict"
+            )));
+        }
+
+        let phi_c_verdict = evaluate_phi_c_boundary(proposal.phi_c);
+        let constitution_sha256 = Camada0ConstitutionAnchor::embedded()
+            .ok()
+            .map(|anchor| anchor.sha256);
 
         let decision = gate.evaluate_proposal(proposal);
         let active_model_hash = gate.active_model_hash().map(ToString::to_string);
@@ -1437,6 +1479,10 @@ impl GovernanceEngine {
                 "model_hash_after": decision.model_hash_after,
                 "cumulative_delta_norm": cumulative_delta_norm,
                 "proof_hash": decision.proof_hash,
+                "phi_c": proposal.phi_c,
+                "phi_c_verdict": phi_c_verdict,
+                "declared_effect": proposal.declared_effect,
+                "constitution_sha256": constitution_sha256,
             }),
             now,
         )?;
@@ -1597,6 +1643,24 @@ impl GovernanceEngine {
         let verdict = self
             .pipeline
             .proposal_verdict(&proposal.proposal_id, round)?;
+
+        #[cfg(feature = "risc0-prover")]
+        if let (Some(dispatcher), Some(qc)) = (
+            &self.bft_proof_dispatcher,
+            self.pipeline
+                .quorum_certificate(&proposal.proposal_id, round)
+                .cloned(),
+        ) {
+            if let Err(err) = dispatcher.try_enqueue_quorum_certificate(&self.validator_set, &qc) {
+                tracing::warn!(
+                    service = "governance-sidecar",
+                    proposal_id = %proposal.proposal_id.to_hex(),
+                    round,
+                    error = %err,
+                    "Falha ao enfileirar prova RISC Zero de certificado de quórum BFT"
+                );
+            }
+        }
 
         let ledger_entry = self.append_ledger(
             AuditEventType::ProposalSubmitted,

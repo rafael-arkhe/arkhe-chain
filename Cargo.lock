@@ -831,6 +831,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "ureq 3.6.0",
 ]
 
 [[package]]
@@ -928,7 +929,6 @@ dependencies = [
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-mcu-audit-adapter",
- "arkhe-perception",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
  "arkhe-wormgraph",
@@ -1742,6 +1742,7 @@ dependencies = [
 name = "arkhe-pix-bcb-native"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "arkhe-pix-bcb",
  "base64 0.22.1",
  "const-oid 0.9.6",
@@ -1764,6 +1765,7 @@ dependencies = [
  "spki 0.7.3",
  "thiserror 2.0.21",
  "ureq 3.6.0",
+ "url",
  "x509-cert 0.2.5",
  "x509-ocsp",
 ]
@@ -1961,6 +1963,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
+ "arkhe-core",
  "arkhe-governance",
  "arkhe-verify-core",
  "async-trait",
@@ -1973,6 +1976,8 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "unicode-normalization",
+ "ureq 3.6.0",
+ "url",
  "xgrammar",
 ]
 
@@ -2081,6 +2086,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber 0.3.23",
+ "url",
  "uuid",
 ]
 
@@ -12427,6 +12433,19 @@ name = "urlencoding"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
+
+[[package]]
+name = "usf-contracts"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "utf-8"

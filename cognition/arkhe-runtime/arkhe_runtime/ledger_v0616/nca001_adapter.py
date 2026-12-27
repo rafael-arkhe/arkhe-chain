@@ -22,6 +22,8 @@ from typing import Any, Literal
 
 from .contracts import (
     ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
+    CLI_EVIDENCE_EXECUTION_REQUIRED,
+    FAULT_RECOVERY_OUTCOMES,
     H173_H184_CHECK_IDS,
     NCA001_GATE_IDS,
     NCA001_GATE_REPORT_SCHEMA,
@@ -30,6 +32,7 @@ from .contracts import (
     PLATFORM_ATTESTATION_SCHEMA,
     PLATFORM_ATTESTATION_SIGN_DOMAIN,
     POLICY_VERSION,
+    REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT,
     RESTRICTED_PROMOTION_STATUSES,
     WITNESS_REQUIRED_FOR_NCA001_CONTROLLED,
     AntiRollbackPolicy,
@@ -45,6 +48,7 @@ from .contracts import (
     SignedPlatformAttestation,
     V0617ManifestFailureReason,
     V0617ManifestVerificationResult,
+    assert_disjoint_directories,
 )
 from .crypto_and_locks_v0616 import (
     AuthorityTrustStore,
@@ -376,7 +380,8 @@ def evaluate_platform_lock_matrix(
     current_os_ok = False
     try:
         with KernelFileLock(lock_file, timeout_sec=1.0, fs_type_detector=fs_type_detector) as lk:
-            assert lk.token is not None
+            if lk.token is None:
+                raise IntegrityError("KERNEL_LOCK_TOKEN_MISSING")
             try:
                 with KernelFileLock(lock_file, timeout_sec=0.05, fs_type_detector=fs_type_detector):
                     current_os_ok = False
@@ -1007,22 +1012,95 @@ class _LocalFileMonotonicEpochWitness:
             )
 
 
+_EXPECTED_H173_H184_IDS: frozenset[str] = frozenset(H173_H184_CHECK_IDS)
+
+
+def _load_and_validate_cli_adversarial_results(
+    results_path: str,
+) -> tuple[dict[str, bool], dict[str, FaultRecoveryStatus]]:
+    """Carrega e valida evidência adversarial real (`H-173..H-184` + matriz de falhas) em O(|H| + |F|).
+
+    Rejeita fail-closed com `IntegrityError(CLI_EVIDENCE_EXECUTION_REQUIRED)` qualquer
+    JSON malformado, conjunto incompleto ou extra de `H-173..H-184`, valores não-booleanos
+    ou matriz de falhas abaixo de `REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT`.
+    """
+    raw_doc = strict_json_loads(Path(results_path).read_bytes())
+    if not isinstance(raw_doc, dict):
+        raise IntegrityError(f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: ADVERSARIAL_RESULTS_MUST_BE_DICT")
+
+    raw_h = raw_doc.get("h173_h184_results")
+    if not isinstance(raw_h, dict) or frozenset(raw_h.keys()) != _EXPECTED_H173_H184_IDS:
+        raise IntegrityError(
+            f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: H173_H184_RESULTS_INCOMPLETE_OR_EXTRA"
+        )
+    validated_h: dict[str, bool] = {}
+    for check_id in H173_H184_CHECK_IDS:
+        passed = raw_h[check_id]
+        if not isinstance(passed, bool):
+            raise IntegrityError(
+                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: H173_H184_RESULT_MUST_BE_BOOL ({check_id})"
+            )
+        validated_h[check_id] = passed
+
+    raw_faults = raw_doc.get("fault_injection_outcomes")
+    if not isinstance(raw_faults, dict) or len(raw_faults) < REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT:
+        raise IntegrityError(
+            f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: FAULT_MATRIX_INCOMPLETE "
+            f"(min={REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT}, "
+            f"got={len(raw_faults) if isinstance(raw_faults, dict) else 0})"
+        )
+    validated_faults: dict[str, FaultRecoveryStatus] = {}
+    for boundary, outcome_str in raw_faults.items():
+        if not isinstance(boundary, str) or not boundary.strip():
+            raise IntegrityError(
+                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: INVALID_FAULT_BOUNDARY_KEY ({boundary!r})"
+            )
+        if not isinstance(outcome_str, str) or outcome_str not in FAULT_RECOVERY_OUTCOMES:
+            raise IntegrityError(
+                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: INVALID_FAULT_OUTCOME "
+                f"({boundary}={outcome_str!r})"
+            )
+        validated_faults[boundary] = FaultRecoveryStatus(outcome_str)
+
+    return validated_h, validated_faults
+
+
 def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
     """Utilitário CLI que emite o bundle `v0.6.17` (`nca001-gate-report-v0.6.17.json` + `MANIFEST.sha256`).
 
-    Mantém `G3=PARTIAL` e `promotion_status=VERIFIED_IN_SCOPE_ONLY` até recebimento de
-    `SignedPlatformAttestation` real assinado em Ed25519 para a plataforma ausente (ex.: Windows/NTFS).
+    Sem `--adversarial-results` verificado (12 checks `H-173..H-184` e matriz completa de
+    fronteiras de falha), marca explicitamente `G1/G2/G4` como `PARTIAL`/`FAIL`, mantendo
+    `promotion_status=BLOCKED_INCOMPLETE_GATES` e `can_promote=False`. Impõe ainda disjunção
+    lógica de caminhos (`assert_disjoint_directories`, V617-I13) entre `--output-dir` e
+    `--witness-dir`.
     """
     parser = argparse.ArgumentParser(
         description=(
             "Emite o bundle de evidência v0.6.17 (nca001-gate-report-v0.6.17.json + MANIFEST.sha256) "
-            "mantendo G3=PARTIAL e promotion_status=VERIFIED_IN_SCOPE_ONLY sem atestação Windows assinada."
+            "com testemunha monotônica em diretório disjunto e exigência de evidência adversarial "
+            "real para promoção de G1/G2/G4."
         )
     )
     parser.add_argument(
         "--output-dir",
         default="/tmp/ledger_v0617_evidence",
         help="Diretório de saída para o bundle v0.6.17.",
+    )
+    parser.add_argument(
+        "--witness-dir",
+        default=None,
+        help=(
+            "Diretório disjunto de --output-dir para nca001_monotonic_witness.json (V617-I13). "
+            "Quando omitido, usa diretório irmão disjunto <output-dir>_witness."
+        ),
+    )
+    parser.add_argument(
+        "--adversarial-results",
+        default=None,
+        help=(
+            "Caminho para arquivo JSON com resultados verificados de H-173..H-184 "
+            "(`h173_h184_results`) e matriz completa de falhas (`fault_injection_outcomes`)."
+        ),
     )
     parser.add_argument(
         "--cycle-id",
@@ -1052,7 +1130,33 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     output_dir = os.path.abspath(args.output_dir)
+    if args.witness_dir is not None:
+        witness_dir = os.path.abspath(args.witness_dir)
+    else:
+        output_parent = os.path.dirname(output_dir)
+        output_base = os.path.basename(output_dir.rstrip(os.sep)) or "ledger_v0617"
+        witness_dir = os.path.join(output_parent, f"{output_base}_witness")
+
+    assert_disjoint_directories(
+        output_dir,
+        witness_dir,
+        label_a="output_dir",
+        label_b="witness_dir",
+    )
+
+    h_results: dict[str, bool]
+    fault_outcomes: dict[str, FaultRecoveryStatus]
+    adversarial_provided = args.adversarial_results is not None
+    if adversarial_provided:
+        h_results, fault_outcomes = _load_and_validate_cli_adversarial_results(
+            args.adversarial_results
+        )
+    else:
+        h_results = {check_id: False for check_id in H173_H184_CHECK_IDS}
+        fault_outcomes = {}
+
     os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(witness_dir, exist_ok=True)
     signers, ts = _build_local_ephemeral_pki()
 
     attestation_trust_store: AuthorityTrustStore | None = None
@@ -1081,7 +1185,7 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
     )
 
     witness = _LocalFileMonotonicEpochWitness(
-        os.path.join(output_dir, "nca001_monotonic_witness.json")
+        os.path.join(witness_dir, "nca001_monotonic_witness.json")
     )
     adapter = NCA001LedgerAdapter(
         output_dir,
@@ -1092,33 +1196,67 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
     )
     cycle_res = adapter.run_controlled_cycle(args.cycle_id)
 
-    h_results = {check_id: True for check_id in H173_H184_CHECK_IDS}
-    fault_outcomes = {
-        "tx:DURING_APPEND_PARTIAL_WRITE": FaultRecoveryStatus.FAIL_CLOSED,
-        "recovery:AFTER_ANCHOR_COMMITTED": FaultRecoveryStatus.CONSISTENT,
-    }
-    gates: dict[str, NCA001GateStatus] = {
-        "G1": NCA001GateStatus.PASS,
-        "G2": NCA001GateStatus.PASS,
-        "G3": g3_status,
-        "G4": NCA001GateStatus.PASS,
-        "G5": NCA001GateStatus.PASS,
-        "G6": NCA001GateStatus.PASS,
-        "G7": NCA001GateStatus.PASS
-        if cycle_res["writable_audit"]["verified"]
-        else NCA001GateStatus.FAIL,
-        "G8": NCA001GateStatus.PASS,
-    }
-    gate_details = {
-        "G1": "Baseline LedgerV0616 + Ed25519 + AnchorRegistry verificado sem mocks.",
-        "G2": "Contratos adversariais H-173..H-182 vinculados ao bundle v0.6.17.",
-        "G3": g3_detail,
-        "G4": "Invariante de recuperação Recovery(f) em {CONSISTENT, FAIL_CLOSED}.",
-        "G5": "Trava de kernel real verificada com contenção e rejeição NFS fail-closed.",
-        "G6": "Guarda epistêmico de promoção bloqueando ALL_P0_RESOLVED/HOMOLOGATED/FROZEN se incompleto.",
-        "G7": f"Ciclo controlado NCA-001 {cycle_res['cycle_id']} concluído sem mocks ({cycle_res['event_count']} eventos).",
-        "G8": "Relatório assinado Ed25519/SHA-256 + MANIFEST.sha256 verificado em disco.",
-    }
+    g7_status = (
+        NCA001GateStatus.PASS if cycle_res["writable_audit"]["verified"] else NCA001GateStatus.FAIL
+    )
+    if adversarial_provided:
+        h173_h182_pass = all(h_results[f"H-{idx}"] for idx in range(173, 183))
+        g4_pass = (
+            h_results["H-183"] and len(fault_outcomes) >= REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT
+        )
+        gates: dict[str, NCA001GateStatus] = {
+            "G1": NCA001GateStatus.PASS if h173_h182_pass else NCA001GateStatus.FAIL,
+            "G2": NCA001GateStatus.PASS if h173_h182_pass else NCA001GateStatus.FAIL,
+            "G3": g3_status,
+            "G4": NCA001GateStatus.PASS if g4_pass else NCA001GateStatus.FAIL,
+            "G5": NCA001GateStatus.PASS if h_results["H-180"] else NCA001GateStatus.FAIL,
+            "G6": NCA001GateStatus.PASS if h_results["H-184"] else NCA001GateStatus.FAIL,
+            "G7": g7_status,
+            "G8": NCA001GateStatus.PASS,
+        }
+        gate_details = {
+            "G1": "Evidência adversarial H-173..H-182 validada via --adversarial-results.",
+            "G2": "Contratos adversariais H-173..H-182 validados a partir de execução real.",
+            "G3": g3_detail,
+            "G4": (
+                f"Matriz de falhas validada com {len(fault_outcomes)} fronteiras em "
+                "{CONSISTENT, FAIL_CLOSED} (H-183)."
+            ),
+            "G5": "Concorrência multiprocesso e MultiKernelFileLock validados (H-180).",
+            "G6": "Guarda epistêmico de promoção validado (H-184).",
+            "G7": (
+                f"Ciclo controlado NCA-001 {cycle_res['cycle_id']} concluído sem mocks "
+                f"({cycle_res['event_count']} eventos)."
+            ),
+            "G8": "Relatório assinado Ed25519/SHA-256 + MANIFEST.sha256 verificado em disco.",
+        }
+    else:
+        gates = {
+            "G1": NCA001GateStatus.PARTIAL,
+            "G2": NCA001GateStatus.FAIL,
+            "G3": g3_status,
+            "G4": NCA001GateStatus.FAIL,
+            "G5": NCA001GateStatus.PARTIAL,
+            "G6": NCA001GateStatus.PARTIAL,
+            "G7": g7_status,
+            "G8": NCA001GateStatus.PASS,
+        }
+        gate_details = {
+            "G1": f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: --adversarial-results não fornecido.",
+            "G2": f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: bateria H-173..H-182 não fornecida via CLI.",
+            "G3": g3_detail,
+            "G4": (
+                f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: matriz completa de falhas "
+                f"(>= {REQUIRED_CLI_FAULT_BOUNDARY_MIN_COUNT} fronteiras) não fornecida."
+            ),
+            "G5": f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: resultado de H-180 não fornecido via CLI.",
+            "G6": f"{CLI_EVIDENCE_EXECUTION_REQUIRED}: resultado de H-184 não fornecido via CLI.",
+            "G7": (
+                f"Ciclo controlado NCA-001 {cycle_res['cycle_id']} concluído sem mocks "
+                f"({cycle_res['event_count']} eventos)."
+            ),
+            "G8": "Relatório assinado Ed25519/SHA-256 + MANIFEST.sha256 verificado em disco.",
+        }
 
     signed_report, report_path, manifest_path = adapter.emit_signed_gate_report(
         gates=gates,
@@ -1132,6 +1270,7 @@ def emit_v0617_evidence_bundle_cli(argv: list[str] | None = None) -> int:
     summary = {
         "report_path": report_path,
         "manifest_path": manifest_path,
+        "witness_path": witness.state_path,
         "report_sha256": signed_report.report_sha256,
         "promotion_status": signed_report.promotion_status.value,
         "can_promote": signed_report.can_promote(),

@@ -37,8 +37,10 @@ import {
   clearGovCaseDraft,
   createEmptyGovVerifyState,
   filterGovEvidenceEvents,
+  filterGovExecutionReceipts,
   formatGovDraftSavedTime,
   formatGovEvidenceCsv,
+  formatGovExecutionCsv,
   formatGovVerifySummary,
   hasGovCaseDraftContent,
   hasGovVerifyState,
@@ -57,7 +59,12 @@ import {
   triggerGovBlobDownload,
   writeGovCaseDraft,
 } from '../lib/govtech-tabs.ts';
-import { ApiError, formatUiError, isApiNotFoundError } from '../../arkhe-intra/lib/client.ts';
+import {
+  ApiError,
+  formatUiError,
+  isApiNotFoundError,
+  resolveSessionBootstrapState,
+} from '../../arkhe-intra/lib/client.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -175,6 +182,7 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     status: 'review',
     evQ: '',
     evAction: DEFAULT_GOVTECH_FILTER_ALL,
+    execQ: '',
   };
 
   const builtUrl = buildGovTechQueryUrl(fullState);
@@ -217,6 +225,7 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     status: 'review',
     evQ: '',
     evAction: DEFAULT_GOVTECH_FILTER_ALL,
+    execQ: '',
   });
 
   // Clearing queue filters removes q, agency, and status from URL
@@ -233,6 +242,7 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     status: DEFAULT_GOVTECH_FILTER_ALL,
     evQ: '',
     evAction: DEFAULT_GOVTECH_FILTER_ALL,
+    execQ: '',
   });
 
   // Safe fallback for invalid or missing parameters
@@ -244,6 +254,7 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     status: DEFAULT_GOVTECH_FILTER_ALL,
     evQ: '',
     evAction: DEFAULT_GOVTECH_FILTER_ALL,
+    execQ: '',
   });
   assert.deepEqual(
     parseGovTechQueryState('?tab=cases&case=%20%20&q=%20%20&agency=all&status=invalido'),
@@ -255,6 +266,7 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
       status: DEFAULT_GOVTECH_FILTER_ALL,
       evQ: '',
       evAction: DEFAULT_GOVTECH_FILTER_ALL,
+      execQ: '',
     },
   );
   assert.deepEqual(parseGovTechQueryState('?tab=overview&case=case-2026-001'), {
@@ -265,6 +277,7 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
     status: DEFAULT_GOVTECH_FILTER_ALL,
     evQ: '',
     evAction: DEFAULT_GOVTECH_FILTER_ALL,
+    execQ: '',
   });
 
   // Canonical case share link omits unrelated filters when built without currentParams
@@ -2140,7 +2153,7 @@ test('test_govtech_paginated_case_deeplink_and_inspect_receipt_contract', () => 
 
   assert.match(
     appSrc,
-    /<GovExecution\s+data=\{mergedData!\}\s+open=\{openCase\}\s+onInspectReceipt=\{inspectReceipt\}\s+resolvingCaseId=\{resolvingCaseId\}\s+inspectError=\{executionInspectError\}\s+busy=\{busy\}\s*\/>/,
+    /<GovExecution\s+data=\{mergedData!\}\s+open=\{openCase\}\s+onInspectReceipt=\{inspectReceipt\}\s+resolvingCaseId=\{resolvingCaseId\}\s+inspectError=\{executionInspectError\}\s+busy=\{busy\}[\s\S]*?\/>/,
     'GovtechApp deve passar onInspectReceipt={inspectReceipt}, resolvingCaseId, inspectError e busy para GovExecution',
   );
   assert.match(
@@ -2177,8 +2190,8 @@ test('test_govtech_paginated_case_deeplink_and_inspect_receipt_contract', () => 
   );
   assert.match(
     govExecSrc,
-    /<strong>\{data\.cases\.find\(c => c\.id === r\.caseId\)\?\.title\s*\|\|\s*`Processo \$\{r\.caseId\.slice\(0,\s*8\)\}`\}<\/strong>/,
-    'GovExecution deve aplicar fallback determinístico `Processo ${r.caseId.slice(0, 8)}` para não renderizar <strong> vazio',
+    /<strong>\{casesById\.get\(r\.caseId\)\?\.title\s*\|\|\s*`Processo \$\{r\.caseId\.slice\(0,\s*8\)\}`\}<\/strong>/,
+    'GovExecution deve aplicar lookup O(1) via casesById.get(r.caseId)?.title com fallback determinístico `Processo ${r.caseId.slice(0, 8)}` para não renderizar <strong> vazio',
   );
 
   // 4. GovQueue exibe nota de escopo carregado e botão "Carregar mais processos" quando data.nextCursor !== null
@@ -2542,4 +2555,290 @@ test('test_is_api_not_found_error_distinguishes_404_from_operational_and_network
   assert.equal(isApiNotFoundError(null), false);
   assert.equal(isApiNotFoundError(undefined), false);
   assert.equal(isApiNotFoundError('404'), false);
+});
+
+test('test_govtech_execution_filters_csv_map_lookup_and_copy_controls', () => {
+  // (a) Round-trip de parseGovTechQueryState / buildGovTechQueryUrl com execQ
+  const activeUrl = buildGovTechQueryUrl({ tab: 'execution', execQ: 'op-2026-merenda' });
+  assert.equal(activeUrl, '/?tab=execution&execQ=op-2026-merenda');
+  const parsedActive = parseGovTechQueryState(activeUrl);
+  assert.equal(parsedActive.tab, 'execution');
+  assert.equal(parsedActive.execQ, 'op-2026-merenda');
+
+  // Preserva execQ ao alternar de aba e retornar
+  const switchedUrl = buildGovTechQueryUrl(
+    { tab: 'policies' },
+    new URLSearchParams(activeUrl.slice(2)),
+  );
+  assert.equal(switchedUrl, '/?tab=policies&execQ=op-2026-merenda');
+  assert.equal(parseGovTechQueryState(switchedUrl).execQ, 'op-2026-merenda');
+
+  // Omite execQ vazio ou composto apenas por espaços
+  assert.equal(buildGovTechQueryUrl({ tab: 'execution', execQ: '' }), '/?tab=execution');
+  assert.equal(buildGovTechQueryUrl({ tab: 'execution', execQ: '   ' }), '/?tab=execution');
+  assert.equal(
+    buildGovTechQueryUrl({ tab: 'execution', execQ: '' }, new URLSearchParams(activeUrl.slice(2))),
+    '/?tab=execution',
+  );
+  assert.equal(parseGovTechQueryState('?tab=execution&execQ=%20%20').execQ, '');
+
+  // (b) filterGovExecutionReceipts e formatGovExecutionCsv com lookup O(1) em Map e neutralização de fórmula (=, +, -, @)
+  const sampleCases = [
+    { id: 'case-merenda-01', title: 'Aquisição de Merenda Escolar' },
+    { id: 'case-saude-02', title: '=HYPERLINK("https://evil.test","clique")' },
+    { id: 'case-obras-03', title: 'Reforma, "Bloco B"' },
+  ];
+  const casesById = new Map(sampleCases.map(c => [c.id, c]));
+  const sampleReceipts = [
+    {
+      operationId: 'op-merenda-001',
+      caseId: 'case-merenda-01',
+      target: 'simulador-tesouro',
+      total: 125000,
+      at: '2026-04-10T12:00:00Z',
+      externalEffect: false,
+    },
+    {
+      operationId: '+1+1',
+      caseId: 'case-saude-02',
+      target: '-2+3',
+      total: 50000,
+      at: '@SUM(A1:A2)',
+      externalEffect: false,
+    },
+    {
+      operationId: 'op-obras-003',
+      caseId: 'case-obras-03',
+      target: 'simulador-obras',
+      total: 890000,
+      at: '2026-04-11T09:30:00Z',
+      externalEffect: true,
+    },
+    {
+      operationId: 'op-orphan-004',
+      caseId: 'orphan1234567890',
+      target: 'simulador-geral',
+      total: 1000,
+      at: '2026-04-12T08:00:00Z',
+      externalEffect: false,
+    },
+  ];
+
+  // Sem filtro ou apenas espaços retorna todos os recibos
+  assert.equal(filterGovExecutionReceipts(sampleReceipts, '', casesById).length, 4);
+  assert.equal(filterGovExecutionReceipts(sampleReceipts, '   ', casesById).length, 4);
+  assert.equal(filterGovExecutionReceipts(sampleReceipts).length, 4);
+
+  // Busca case-insensitive por operationId, caseId, caseTitle (via Map), target e at
+  assert.deepEqual(
+    filterGovExecutionReceipts(sampleReceipts, 'OP-MERENDA-001', casesById).map(r => r.operationId),
+    ['op-merenda-001'],
+  );
+  assert.deepEqual(
+    filterGovExecutionReceipts(sampleReceipts, 'MERENDA ESCOLAR', casesById).map(r => r.operationId),
+    ['op-merenda-001'],
+  );
+  assert.deepEqual(
+    filterGovExecutionReceipts(sampleReceipts, 'SIMULADOR-OBRAS', casesById).map(r => r.operationId),
+    ['op-obras-003'],
+  );
+  assert.deepEqual(
+    filterGovExecutionReceipts(sampleReceipts, 'ORPHAN1234', casesById).map(r => r.operationId),
+    ['op-orphan-004'],
+  );
+  assert.deepEqual(
+    filterGovExecutionReceipts(sampleReceipts, 'inexistente', casesById),
+    [],
+  );
+
+  // Formatação CSV: cabeçalho canônico, RFC 4180 e neutralização fail-closed de =, +, -, @
+  const csv = formatGovExecutionCsv(sampleReceipts, casesById);
+  const lines = csv.split('\n');
+  assert.equal(lines[0], 'operationId,caseId,caseTitle,target,total,at,externalEffect');
+  assert.equal(lines.length, 5);
+  assert.equal(
+    lines[1],
+    'op-merenda-001,case-merenda-01,Aquisição de Merenda Escolar,simulador-tesouro,125000,2026-04-10T12:00:00Z,false',
+  );
+  assert.equal(
+    lines[2],
+    '\'+1+1,case-saude-02,"\'=HYPERLINK(""https://evil.test"",""clique"")",\'-2+3,50000,\'@SUM(A1:A2),false',
+  );
+  assert.equal(
+    lines[3],
+    'op-obras-003,case-obras-03,"Reforma, ""Bloco B""",simulador-obras,890000,2026-04-11T09:30:00Z,true',
+  );
+  assert.equal(
+    lines[4],
+    'op-orphan-004,orphan1234567890,Processo orphan12,simulador-geral,1000,2026-04-12T08:00:00Z,false',
+  );
+
+  // (c) Verificação de consumidor em GovExecution, GovInspect e GovtechApp
+  const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  const execStart = operationsSrc.indexOf('export function GovExecution');
+  const controlsStart = operationsSrc.indexOf('const controls =');
+  const inspectStart = operationsSrc.indexOf('export function GovInspect');
+  assert.ok(execStart !== -1 && controlsStart > execStart && inspectStart > controlsStart);
+
+  const govExecSrc = operationsSrc.slice(execStart, controlsStart);
+  const govInspectSrc = operationsSrc.slice(inspectStart);
+
+  // GovExecution: pré-indexa casesById com new Map, sem data.cases.find dentro de map
+  assert.match(
+    govExecSrc,
+    /casesById\s*=\s*new Map(?:<[^>]+>)?\(data\.cases\.map\(/,
+    'GovExecution deve pré-indexar casesById = new Map(data.cases.map(...)) em O(C)',
+  );
+  assert.doesNotMatch(
+    govExecSrc,
+    /data\.cases\.find\(/,
+    'GovExecution não deve executar busca linear O(R × C) com data.cases.find()',
+  );
+  assert.match(
+    govExecSrc,
+    /filterGovExecutionReceipts\(/,
+    'GovExecution deve filtrar recibos com filterGovExecutionReceipts',
+  );
+  assert.match(
+    govExecSrc,
+    /formatGovExecutionCsv\(/,
+    'GovExecution deve formatar CSV com formatGovExecutionCsv',
+  );
+  assert.match(
+    govExecSrc,
+    /triggerGovBlobDownload\([\s\S]*?'arkhe-govtech-execucoes\.csv'/,
+    'GovExecution deve exportar arkhe-govtech-execucoes.csv via triggerGovBlobDownload',
+  );
+  assert.match(
+    govExecSrc,
+    /disabled=\{filteredReceipts\.length === 0\}[\s\S]*?Exportar CSV/,
+    'GovExecution deve desabilitar botão Exportar CSV quando filteredReceipts.length === 0',
+  );
+  assert.match(
+    govExecSrc,
+    /Limpar/,
+    'GovExecution deve expor botão Limpar na barra de filtros',
+  );
+  assert.match(
+    govExecSrc,
+    /<GovCopyCode\s+label="OperationId"\s+value=\{r\.operationId\}\s*\/>/,
+    'GovExecution deve usar <GovCopyCode label="OperationId" value={r.operationId} />',
+  );
+  assert.doesNotMatch(
+    govExecSrc,
+    /<code>\{r\.operationId\}<\/code>/,
+    'GovExecution não deve manter <code>{r.operationId}</code> bruto',
+  );
+
+  // GovInspect: linha do tempo usa GovCopyCode para e.hash
+  assert.match(
+    govInspectSrc,
+    /<GovCopyCode\s+label="Hash do evento"\s+value=\{e\.hash\}\s*\/>/,
+    'GovInspect deve usar <GovCopyCode label="Hash do evento" value={e.hash} /> na linha do tempo',
+  );
+  assert.doesNotMatch(
+    govInspectSrc,
+    /<code>\{e\.hash\}<\/code>/,
+    'GovInspect não deve manter <code>{e.hash}</code> bruto na linha do tempo',
+  );
+
+  // GovtechApp: sincroniza execQ via URL sem useState local
+  assert.match(
+    appSrc,
+    /executionQuery\s*=\s*queryState\.execQ/,
+    'GovtechApp deve derivar executionQuery de queryState.execQ',
+  );
+  assert.match(
+    appSrc,
+    /updateQuery\(\{\s*tab:\s*'execution',\s*execQ\s*\},\s*'replace'\)/,
+    'GovtechApp deve atualizar execQ na URL com replace',
+  );
+});
+
+test('govtech shell does not redirect to login on 5xx /api/me error and exposes inline retry', () => {
+  // 1. Contrato compartilhado resolveSessionBootstrapState
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(401, 'Não autenticado'),
+      data: undefined,
+    }),
+    'unauthenticated',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(502, 'Bad Gateway'),
+      data: undefined,
+    }),
+    'session_error',
+  );
+  assert.equal(
+    resolveSessionBootstrapState({
+      isPending: false,
+      isError: true,
+      error: new ApiError(429, 'Muitas requisições'),
+      data: { id: 'cached-gov-user' },
+    }),
+    'session_error',
+  );
+
+  // 2. Contrato de consumidor em apps/arkhe-govtech/components/govtech-shell.tsx
+  const shellSrc = readFileSync(resolve(root, 'components/govtech-shell.tsx'), 'utf8');
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bresolveSessionBootstrapState\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'govtech-shell.tsx deve importar resolveSessionBootstrapState de @intra/lib/client',
+  );
+  assert.match(
+    shellSrc,
+    /import\s*\{[^}]*\bformatUiError\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'govtech-shell.tsx deve importar formatUiError de @intra/lib/client',
+  );
+  assert.match(
+    shellSrc,
+    /const\s+sessionState\s*=\s*resolveSessionBootstrapState\(\s*userQuery\s*\)/,
+    'govtech-shell.tsx deve derivar sessionState via resolveSessionBootstrapState(userQuery)',
+  );
+
+  // Remoção do redirecionamento incondicional em qualquer userQuery.isError
+  assert.equal(
+    /if\s*\(\s*userQuery\.isError\s*\)/.test(shellSrc),
+    false,
+    'govtech-shell.tsx não deve redirecionar incondicionalmente em userQuery.isError',
+  );
+  const redirectEffectMatch = shellSrc.match(
+    /useEffect\(\(\)\s*=>\s*\{([\s\S]*?)\},\s*\[[^\]]*\]\);/,
+  );
+  assert.ok(redirectEffectMatch, 'govtech-shell.tsx deve manter useEffect de redirecionamento para unauthenticated');
+  assert.match(
+    redirectEffectMatch[1],
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\)[\s\S]*?window\.location\.replace\(/,
+    'govtech-shell.tsx deve chamar window.location.replace apenas quando sessionState === "unauthenticated"',
+  );
+
+  // Painel inline de erro operacional com role="alert" e retry
+  const errorBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'session_error'\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(
+    errorBranchMatch,
+    'govtech-shell.tsx deve renderizar painel explícito quando sessionState === "session_error"',
+  );
+  const errorBranch = errorBranchMatch[1];
+  assert.match(errorBranch, /role="alert"/, 'painel session_error deve declarar role="alert"');
+  assert.match(
+    errorBranch,
+    /formatUiError\(\s*userQuery\.error\s*,\s*'Não foi possível verificar sua sessão agora\.'\s*\)/,
+    'painel session_error deve formatar userQuery.error com formatUiError',
+  );
+  assert.match(
+    errorBranch,
+    /<button[^>]*type="button"[^>]*disabled=\{userQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+userQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
+    'painel session_error deve expor botão Tentar novamente chamando userQuery.refetch() desabilitado durante userQuery.isFetching',
+  );
 });
