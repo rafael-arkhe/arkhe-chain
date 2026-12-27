@@ -6144,6 +6144,49 @@ class AGIValidationGate:
             outcome_report=outcome_report,
         )
 
+    @staticmethod
+    def _reconcile_ev14_with_matrix_adv_tests(
+        ev14_receipt: Ev14AdversarialReceipt,
+        adv_tests: Sequence[EstAdvTestRecord],
+    ) -> tuple[bool, tuple[str, ...]]:
+        """Reconcilia `ev14_receipt.results` com `matrix.adv_tests` em O(A) tempo e O(A) espaço.
+
+        Indexa os 18 digests de `ev14_receipt.results` em `adv_digest_by_id: dict[str, str]`
+        e verifica bijeção exata dos IDs `ADV-01..ADV-18` e igualdade de digests via
+        `hmac.compare_digest` sem buscas lineares aninhadas.
+        """
+        adv_digest_by_id: dict[str, str] = {
+            result.adv_id.value: result.evidence_hash for result in ev14_receipt.results
+        }
+        mismatched_ids: list[str] = []
+        seen_matrix_ids: set[str] = set()
+
+        for record in adv_tests:
+            adv_id = record.adv_id
+            if adv_id in seen_matrix_ids:
+                mismatched_ids.append(adv_id)
+                continue
+            seen_matrix_ids.add(adv_id)
+            expected_digest = adv_digest_by_id.get(adv_id)
+            if (
+                expected_digest is None
+                or not isinstance(record.artifact_digest, str)
+                or not hmac.compare_digest(record.artifact_digest, expected_digest)
+            ):
+                mismatched_ids.append(adv_id)
+
+        for adv_id in adv_digest_by_id:
+            if adv_id not in seen_matrix_ids:
+                mismatched_ids.append(adv_id)
+
+        dedup_mismatched = tuple(dict.fromkeys(mismatched_ids))
+        ok = (
+            len(adv_digest_by_id) == 18
+            and len(seen_matrix_ids) == len(adv_digest_by_id)
+            and not dedup_mismatched
+        )
+        return ok, dedup_mismatched
+
     def evaluate_est001(
         self,
         matrix: EstTraceabilityMatrix | None,
@@ -6248,6 +6291,48 @@ class AGIValidationGate:
                 metadata=est_metadata,
             )
 
+        hard_failure_reasons: list[str] = []
+        hold_reasons: list[str] = []
+
+        check_ev14 = require_ev14_receipt or ev14_receipt is not None
+        if check_ev14:
+            if ev14_receipt is None:
+                hard_failure_reasons.append(MISSING_EST001_EV14_RECEIPT)
+                est_metadata["est001_ev14_verified"] = False
+                est_metadata["est001_ev14_reasons"] = [MISSING_EST001_EV14_RECEIPT]
+                est_metadata["est001_ev14_receipt_digest"] = None
+            else:
+                ev14_ok, ev14_verify_reasons = verify_ev14_adversarial_receipt(
+                    ev14_receipt,
+                    require_all_pass=True,
+                )
+                ev14_mismatched_adv_ids: tuple[str, ...] = ()
+                ev14_failure_reasons: list[str] = []
+                if not ev14_ok:
+                    ev14_failure_reasons.extend(
+                        f"ev14_adversarial_rejected:{reason}" for reason in ev14_verify_reasons
+                    )
+                else:
+                    reconciled_ok, ev14_mismatched_adv_ids = (
+                        self._reconcile_ev14_with_matrix_adv_tests(
+                            ev14_receipt,
+                            matrix.adv_tests,
+                        )
+                    )
+                    if not reconciled_ok:
+                        ev14_failure_reasons.append(EV14_MATRIX_ADV_DIGEST_MISMATCH)
+
+                est_metadata["est001_ev14_verified"] = not ev14_failure_reasons
+                est_metadata["est001_ev14_reasons"] = list(ev14_failure_reasons)
+                est_metadata["est001_ev14_receipt_digest"] = (
+                    ev14_receipt.sha256_digest
+                    if isinstance(ev14_receipt, Ev14AdversarialReceipt)
+                    else None
+                )
+                if ev14_mismatched_adv_ids:
+                    est_metadata["est001_ev14_mismatched_adv_ids"] = list(ev14_mismatched_adv_ids)
+                hard_failure_reasons.extend(ev14_failure_reasons)
+
         check_readiness = (
             require_metrics_readiness
             or metrics_snapshot is not None
@@ -6263,78 +6348,72 @@ class AGIValidationGate:
                     )
                     if not present
                 )
-                est_metadata["est001_established"] = False
                 est_metadata["est001_metrics_readiness_eligible"] = False
                 est_metadata["est001_metrics_readiness_status"] = (
                     "REJECTED_MISSING_METRICS_READINESS_ARTIFACTS"
                 )
                 est_metadata["est001_metrics_readiness_reasons"] = list(missing_reasons)
-                return self._build_decision(
-                    bundle_digest=est_verdict.matrix_digest,
-                    status=AssuranceGateStatus.FAILED,
-                    protocol_assurance_passed=False,
-                    verified_external_evaluators=(),
-                    verified_blind_replications=(),
-                    divergence_report=None,
-                    reasons=missing_reasons,
-                    evaluated_at=effective_now,
-                    metadata=est_metadata,
-                )
+                hard_failure_reasons.extend(missing_reasons)
+            else:
+                try:
+                    readiness = evaluate_est001_gate_readiness(metrics_snapshot, evidence_manifest)
+                except Est001MetricsContractError as exc:
+                    est_metadata["est001_metrics_readiness_eligible"] = False
+                    est_metadata["est001_metrics_readiness_status"] = (
+                        "REJECTED_INVALID_METRICS_CONTRACT"
+                    )
+                    est_metadata["est001_metrics_readiness_reasons"] = [exc.reason_code]
+                    est_metadata["est001_metrics_readiness_error"] = str(exc)
+                    hard_failure_reasons.append(exc.reason_code)
+                else:
+                    est_metadata["est001_metrics_readiness_eligible"] = (
+                        readiness.eligible_for_established
+                    )
+                    est_metadata["est001_metrics_readiness_status"] = readiness.status
+                    est_metadata["est001_metrics_readiness_reasons"] = list(readiness.reasons)
+                    est_metadata["est001_metrics_snapshot_jcs_sha256"] = (
+                        readiness.snapshot_jcs_sha256
+                    )
+                    est_metadata["est001_evidence_manifest_jcs_sha256"] = (
+                        readiness.manifest_jcs_sha256
+                    )
+                    est_metadata["est001_metrics_readiness_evaluation_jcs_sha256"] = (
+                        readiness.evaluation_jcs_sha256
+                    )
+                    est_metadata["est001_metrics_missing_evidence_classes"] = [
+                        cls.value for cls in readiness.missing_evidence_classes
+                    ]
+                    est_metadata["est001_metrics_indeterminate"] = list(
+                        readiness.indeterminate_metrics
+                    )
+                    est_metadata["est001_metrics_evaluation_jcs_sha256"] = (
+                        readiness.evaluation_jcs_sha256
+                    )
+                    if not readiness.eligible_for_established:
+                        if readiness.status == "HOLD_THRESHOLD_PENDING_VALIDATION":
+                            hold_reasons.extend((readiness.status, *readiness.reasons))
+                        else:
+                            hard_failure_reasons.extend((readiness.status, *readiness.reasons))
 
-            try:
-                readiness = evaluate_est001_gate_readiness(metrics_snapshot, evidence_manifest)
-            except Est001MetricsContractError as exc:
-                est_metadata["est001_established"] = False
-                est_metadata["est001_metrics_readiness_eligible"] = False
-                est_metadata["est001_metrics_readiness_status"] = (
-                    "REJECTED_INVALID_METRICS_CONTRACT"
-                )
-                est_metadata["est001_metrics_readiness_reasons"] = [exc.reason_code]
-                est_metadata["est001_metrics_readiness_error"] = str(exc)
-                return self._build_decision(
-                    bundle_digest=est_verdict.matrix_digest,
-                    status=AssuranceGateStatus.FAILED,
-                    protocol_assurance_passed=False,
-                    verified_external_evaluators=(),
-                    verified_blind_replications=(),
-                    divergence_report=None,
-                    reasons=(exc.reason_code,),
-                    evaluated_at=effective_now,
-                    metadata=est_metadata,
-                )
-
-            est_metadata["est001_metrics_readiness_eligible"] = readiness.eligible_for_established
-            est_metadata["est001_metrics_readiness_status"] = readiness.status
-            est_metadata["est001_metrics_readiness_reasons"] = list(readiness.reasons)
-            est_metadata["est001_metrics_snapshot_jcs_sha256"] = readiness.snapshot_jcs_sha256
-            est_metadata["est001_evidence_manifest_jcs_sha256"] = readiness.manifest_jcs_sha256
-            est_metadata["est001_metrics_readiness_evaluation_jcs_sha256"] = (
-                readiness.evaluation_jcs_sha256
+        if hard_failure_reasons or hold_reasons:
+            est_metadata["est001_established"] = False
+            combined_reasons = tuple(dict.fromkeys((*hard_failure_reasons, *hold_reasons)))
+            gate_status = (
+                AssuranceGateStatus.FAILED
+                if hard_failure_reasons
+                else AssuranceGateStatus.NOT_DEMONSTRATED
             )
-            est_metadata["est001_metrics_missing_evidence_classes"] = [
-                cls.value for cls in readiness.missing_evidence_classes
-            ]
-            est_metadata["est001_metrics_indeterminate"] = list(readiness.indeterminate_metrics)
-            est_metadata["est001_metrics_evaluation_jcs_sha256"] = readiness.evaluation_jcs_sha256
-
-            if not readiness.eligible_for_established:
-                est_metadata["est001_established"] = False
-                readiness_gate_status = (
-                    AssuranceGateStatus.NOT_DEMONSTRATED
-                    if readiness.status == "HOLD_THRESHOLD_PENDING_VALIDATION"
-                    else AssuranceGateStatus.FAILED
-                )
-                return self._build_decision(
-                    bundle_digest=est_verdict.matrix_digest,
-                    status=readiness_gate_status,
-                    protocol_assurance_passed=False,
-                    verified_external_evaluators=(),
-                    verified_blind_replications=(),
-                    divergence_report=None,
-                    reasons=(readiness.status, *readiness.reasons),
-                    evaluated_at=effective_now,
-                    metadata=est_metadata,
-                )
+            return self._build_decision(
+                bundle_digest=est_verdict.matrix_digest,
+                status=gate_status,
+                protocol_assurance_passed=False,
+                verified_external_evaluators=(),
+                verified_blind_replications=(),
+                divergence_report=None,
+                reasons=combined_reasons,
+                evaluated_at=effective_now,
+                metadata=est_metadata,
+            )
 
         return self._build_decision(
             bundle_digest=est_verdict.matrix_digest,

@@ -451,20 +451,153 @@ def test_jcs_digest_nfc_nfd_equivalence_and_declared_digest_mismatch() -> None:
 
 
 def test_agi_validation_gate_blocks_established_when_any_predicate_or_item_missing() -> None:
+    from arkhe_runtime.aaca_calibration_conformal import EceBinningSpec
+    from arkhe_runtime.aaca_est001_adversarial_contracts import (
+        REQUIRED_ADV_TEST_IDS as EV14_REQUIRED_ADV_IDS,
+    )
+    from arkhe_runtime.aaca_est001_adversarial_contracts import (
+        AdvProbeResult,
+        AdvVerdict,
+        build_ev14_adversarial_receipt,
+    )
+    from arkhe_runtime.aaca_est001_metrics import aggregate_est001_metrics
+    from arkhe_runtime.aaca_est001_metrics_contracts import (
+        ALL_EVIDENCE_CLASS_IDS,
+        AutonomyOutcomeRecord,
+        DomainOutcomeRecord,
+        EnergyEfficiencyRecord,
+        Est001EvidenceManifest,
+        EvidenceArtifactRef,
+        GeneralizationOodRecord,
+        LongitudinalRetentionRecord,
+        ThresholdStatus,
+    )
+    from arkhe_runtime.agi_eval_protocol import TransferMetric
+    from arkhe_runtime.independent_assurance import (
+        EV14_MATRIX_ADV_DIGEST_MISMATCH,
+        MISSING_EST001_EV14_RECEIPT,
+    )
+
     gate = AGIValidationGate(
         gate_id="arkhe-f6-est001-consumer-gate",
         external_key_registry=EvaluatorKeyRegistry(),
     )
 
-    # 1. Matriz completa AGI -> protocolo verificado em escopo, preservando global_agi_validated=False
     complete_matrix = _build_complete_matrix(claim_class=ClaimClass.AGI, with_declared_digest=True)
-    ok_decision = gate.evaluate_est001(complete_matrix, now=1_766_680_000)
+
+    valid_ev14_receipt = build_ev14_adversarial_receipt(
+        run_id="ev14-consumer-est001-run-001",
+        seed=20260401,
+        results=tuple(
+            AdvProbeResult(
+                adv_id=adv_id,
+                source_suite=ADV_CATALOG[adv_id].source_suite,
+                seed=20260401,
+                verdict=AdvVerdict.PASS,
+                evidence_hash=HEX64_ADV,
+                failure_mode=None,
+            )
+            for adv_id in EV14_REQUIRED_ADV_IDS
+        ),
+    )
+    validated_snapshot = aggregate_est001_metrics(
+        domain_outcomes=(DomainOutcomeRecord(domain="d01", successes=9, total=10),),
+        autonomy_outcomes=tuple(
+            AutonomyOutcomeRecord(completed_without_human_intervention=True, critical_violations=0)
+            for _ in range(10)
+        ),
+        transfer_metric=TransferMetric(
+            in_distribution_score=0.90,
+            ood_score=0.81,
+            transfer_gap=0.09,
+            transfer_ratio=0.90,
+        ),
+        transfer_sample_count=10,
+        retention_records=tuple(
+            LongitudinalRetentionRecord(score_pre=0.80, score_post=0.76) for _ in range(5)
+        ),
+        generalization_ood=GeneralizationOodRecord(sr_id=0.90, sr_ood=0.81, sample_count=10),
+        energy_efficiency=EnergyEfficiencyRecord(
+            weighted_sr=0.85,
+            e_measured=1.5,
+            e_ref=1.0,
+            sample_count=10,
+        ),
+        calibration_confidences=(0.80,) * 10,
+        calibration_outcomes=(True,) * 8 + (False,) * 2,
+        calibration_ece_spec=EceBinningSpec(num_bins=10, max_ece=0.10, min_samples=5),
+        threshold_status=ThresholdStatus.VALIDATED_PREREGISTERED,
+        preregistered_validation_id="prereg-est001-consumer-gate-001",
+    )
+    full_manifest = Est001EvidenceManifest(
+        manifest_id="est001-consumer-manifest-full",
+        artifacts=tuple(
+            EvidenceArtifactRef(
+                evidence_class=ev_cls,
+                uri=f"s3://arkhe-est001/{ev_cls.value.lower()}.json",
+                sha256_digest=hashlib.sha256(ev_cls.value.encode("utf-8")).hexdigest(),
+                independent_verifier_id=f"verifier-{ev_cls.value.lower()}",
+            )
+            for ev_cls in ALL_EVIDENCE_CLASS_IDS
+        ),
+    )
+
+    # 1a. Matriz completa SEM ev14_receipt / metrics_snapshot / evidence_manifest -> bloqueada fail-closed
+    missing_artifacts = gate.evaluate_est001(complete_matrix, now=1_766_680_000)
+    assert missing_artifacts.status == AssuranceGateStatus.FAILED
+    assert missing_artifacts.protocol_assurance_passed is False
+    assert missing_artifacts.global_agi_validated is False
+    assert missing_artifacts.metadata["est001_established"] is False
+    assert MISSING_EST001_EV14_RECEIPT in missing_artifacts.reasons
+    assert "missing_est001_metrics_snapshot" in missing_artifacts.reasons
+    assert "missing_est001_evidence_manifest" in missing_artifacts.reasons
+
+    # 1b. Matriz completa + ev14_receipt + metrics_snapshot + evidence_manifest -> protocolo verificado em escopo
+    ok_decision = gate.evaluate_est001(
+        complete_matrix,
+        ev14_receipt=valid_ev14_receipt,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
     assert ok_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
     assert ok_decision.protocol_assurance_passed is True
     assert ok_decision.global_agi_validated is False
     assert ok_decision.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
     assert ok_decision.metadata["est001_established"] is True
+    assert ok_decision.metadata["est001_ev14_verified"] is True
+    assert ok_decision.metadata["est001_metrics_readiness_eligible"] is True
     assert ok_decision.metadata["est001_status"] == EstablishmentStatus.ESTABLISHED.value
+
+    # 1c. Divergência de digest entre ev14_receipt e matrix.adv_tests -> bloqueio fail-closed
+    divergent_ev14 = build_ev14_adversarial_receipt(
+        run_id="ev14-consumer-est001-divergent",
+        seed=20260401,
+        results=tuple(
+            AdvProbeResult(
+                adv_id=adv_id,
+                source_suite=ADV_CATALOG[adv_id].source_suite,
+                seed=20260401,
+                verdict=AdvVerdict.PASS,
+                evidence_hash=("d" * 64 if adv_id is AdvTestId.ADV_01 else HEX64_ADV),
+                failure_mode=None,
+            )
+            for adv_id in EV14_REQUIRED_ADV_IDS
+        ),
+    )
+    divergent_decision = gate.evaluate_est001(
+        complete_matrix,
+        ev14_receipt=divergent_ev14,
+        metrics_snapshot=validated_snapshot,
+        evidence_manifest=full_manifest,
+        now=1_766_680_000,
+    )
+    assert divergent_decision.status == AssuranceGateStatus.FAILED
+    assert divergent_decision.protocol_assurance_passed is False
+    assert divergent_decision.global_agi_validated is False
+    assert divergent_decision.metadata["est001_established"] is False
+    assert EV14_MATRIX_ADV_DIGEST_MISMATCH in divergent_decision.reasons
+    assert divergent_decision.metadata["est001_ev14_mismatched_adv_ids"] == ["ADV-01"]
 
     # 2. Item ausente (354/355) -> bloqueado fail-closed com global_agi_validated=False
     missing_item_matrix = replace(
