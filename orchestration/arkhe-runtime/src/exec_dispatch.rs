@@ -615,6 +615,12 @@ pub struct LoadedOutbox {
     pub format: OutboxStorageFormat,
     pub wal_record_count: usize,
     pub obsolete_records: usize,
+    /// Digest BLAKE3 encadeado da cauda do WAL (genesis quando vazio ou snapshot legado).
+    pub tail_chain_digest: Digest32,
+    /// `idempotency_key` do último registro válido do WAL, quando presente.
+    pub tail_idempotency_key: Option<String>,
+    /// `fence` do último registro válido do WAL, quando presente.
+    pub tail_fence: Option<u64>,
 }
 
 /// Política de compactação periódica do WAL append-only do [`FileDurableDispatchOutbox`].
@@ -695,6 +701,10 @@ pub enum OutboxWalFaultPoint {
     /// Falha determinística após `fsync` do arquivo temporário de compactação e
     /// imediatamente antes do `rename` atômico sobre o WAL principal.
     CompactionBeforeRename,
+    /// Falha determinística após o `rename` atômico do WAL compactado e `sync_parent_dir`,
+    /// imediatamente antes da promoção atômica de `<wal>.anchor.pending.json` para
+    /// `<wal>.anchor.json` (`RD-L3` / `DB-T30`).
+    CompactionBeforeAnchorCommit,
     /// Falha determinística imediatamente após o `rename` atômico do WAL compactado,
     /// antes de confirmar o término da compactação ao chamador.
     CompactionAfterRename,
@@ -743,6 +753,9 @@ pub fn load_outbox_entries_from_str_with_fault_hook(
             format: OutboxStorageFormat::Empty,
             wal_record_count: 0,
             obsolete_records: 0,
+            tail_chain_digest: wal_tail_genesis_digest(),
+            tail_idempotency_key: None,
+            tail_fence: None,
         });
     }
 
@@ -755,6 +768,9 @@ pub fn load_outbox_entries_from_str_with_fault_hook(
         let mut entries: BTreeMap<String, DispatchOutboxEntry> = BTreeMap::new();
         let mut wal_record_count = 0usize;
         let mut obsolete_records = 0usize;
+        let mut tail_chain_digest = wal_tail_genesis_digest();
+        let mut tail_idempotency_key = None;
+        let mut tail_fence = None;
 
         for (line_idx, line) in raw.lines().enumerate() {
             let trimmed = line.trim();
@@ -799,6 +815,9 @@ pub fn load_outbox_entries_from_str_with_fault_hook(
                         }
                         obsolete_records += 1;
                     }
+                    tail_chain_digest = chain_wal_record_digest(tail_chain_digest, trimmed);
+                    tail_idempotency_key = Some(entry.idempotency_key.clone());
+                    tail_fence = Some(entry.fence);
                     entries.insert(entry.idempotency_key.clone(), entry);
                     wal_record_count += 1;
                     invoke_wal_fault_hook(
@@ -816,6 +835,9 @@ pub fn load_outbox_entries_from_str_with_fault_hook(
             format: OutboxStorageFormat::AppendOnlyWal,
             wal_record_count,
             obsolete_records,
+            tail_chain_digest,
+            tail_idempotency_key,
+            tail_fence,
         });
     }
 
@@ -831,6 +853,9 @@ pub fn load_outbox_entries_from_str_with_fault_hook(
         format: OutboxStorageFormat::LegacyJsonSnapshot,
         wal_record_count: count,
         obsolete_records: 0,
+        tail_chain_digest: wal_tail_genesis_digest(),
+        tail_idempotency_key: None,
+        tail_fence: None,
     })
 }
 
@@ -851,6 +876,9 @@ pub fn load_outbox_file_with_fault_hook(
             format: OutboxStorageFormat::Empty,
             wal_record_count: 0,
             obsolete_records: 0,
+            tail_chain_digest: wal_tail_genesis_digest(),
+            tail_idempotency_key: None,
+            tail_fence: None,
         });
     }
     let raw = fs::read_to_string(path).map_err(|e| {
@@ -2614,6 +2642,15 @@ impl OutboxWalTailAnchor {
     pub fn sidecar_path(wal_path: &Path) -> PathBuf {
         let mut os = wal_path.as_os_str().to_os_string();
         os.push(".anchor.json");
+        PathBuf::from(os)
+    }
+
+    /// Retorna o caminho determinístico do arquivo sidecar pendente de âncora
+    /// (`<wal>.anchor.pending.json`) usado no protocolo de commit em 2 fases da
+    /// compactação atômica (`RD-L3` / `DB-T30`).
+    pub fn pending_sidecar_path(wal_path: &Path) -> PathBuf {
+        let mut os = wal_path.as_os_str().to_os_string();
+        os.push(".anchor.pending.json");
         PathBuf::from(os)
     }
 }
