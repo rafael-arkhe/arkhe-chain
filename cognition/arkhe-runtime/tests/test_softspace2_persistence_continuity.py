@@ -2134,3 +2134,60 @@ def test_asm_export_snapshot_fails_closed_without_explicit_phi_c_and_refreshes_r
     assert anchor.self_reference["phi_c"] == 0.89
     assert anchor.self_reference["declared_effect"] == "prepare_evidence_bundle"
     assert anchor.self_reference["recursion_depth"] == 2
+
+
+def test_episodic_memory_hash_matches_softspace2_manifest() -> None:
+    """Teste consumidor leve (`SS-I18`): detecta drift de `episodic_memory.py` no manifesto Softspace2.
+
+    Usa apenas stdlib (`hashlib`, `hmac`, `Path`) em tempo `O(F)` linear no tamanho do
+    arquivo e espaço extra `O(1)` (leitura em blocos fixos), comparando o digest em tempo
+    constante contra `docs/contracts/SOFTSPACE2-MANIFEST.sha256`.
+    """
+    import hashlib
+    import hmac
+
+    repo_root = Path(__file__).resolve().parents[3]
+    manifest_path = repo_root / "docs" / "contracts" / "SOFTSPACE2-MANIFEST.sha256"
+    target_rel = "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py"
+    target_path = repo_root / target_rel
+    reseal_cmd = "python3 scripts/source_manifest.py --scope softspace2 --write"
+
+    assert manifest_path.is_file(), (
+        f"Manifesto escopado ausente: {manifest_path}. Resselar com:\n  {reseal_cmd}"
+    )
+    assert target_path.is_file(), f"Arquivo escopado ausente: {target_path}"
+
+    expected_digest: str | None = None
+    with manifest_path.open("r", encoding="utf-8") as manifest_fh:
+        for raw_line in manifest_fh:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(maxsplit=1)
+            if len(parts) == 2 and parts[1].strip() == target_rel:
+                assert expected_digest is None, (
+                    f"Entrada duplicada para {target_rel} em {manifest_path}. "
+                    f"Resselar com:\n  {reseal_cmd}"
+                )
+                expected_digest = parts[0].strip()
+
+    assert expected_digest is not None, (
+        f"Entrada ausente para {target_rel} em docs/contracts/SOFTSPACE2-MANIFEST.sha256. "
+        f"Resselar com:\n  {reseal_cmd}"
+    )
+
+    hasher = hashlib.sha256()
+    with target_path.open("rb") as target_fh:
+        for chunk in iter(lambda: target_fh.read(65536), b""):
+            hasher.update(chunk)
+    actual_digest = hasher.hexdigest()
+
+    if not hmac.compare_digest(expected_digest, actual_digest):
+        pytest.fail(
+            f"Drift de SHA-256 detectado para {target_rel} em "
+            "docs/contracts/SOFTSPACE2-MANIFEST.sha256:\n"
+            f"  esperado (manifesto): {expected_digest}\n"
+            f"  atual (disco):        {actual_digest}\n"
+            "Resselar o manifesto escopado executando:\n"
+            f"  {reseal_cmd}"
+        )

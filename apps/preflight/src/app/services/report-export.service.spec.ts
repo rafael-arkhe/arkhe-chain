@@ -1,7 +1,12 @@
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {PreflightVerificationReport} from '../models/arkhe.types';
-import {ReportExportService} from './report-export.service';
+import {
+  C2PA_EPISTEMIC_SCOPE_NOTICE,
+  EPISTEMIC_TAU_DESCRIPTORS,
+  EpistemicExportMetadata,
+} from '../models/epistemic-tau.contract';
+import {ReportExportContext, ReportExportService} from './report-export.service';
 
 describe('ReportExportService', () => {
   let service: ReportExportService;
@@ -224,5 +229,150 @@ describe('ReportExportService', () => {
     } finally {
       container.remove();
     }
+  });
+
+  const makeExportContext = (report: PreflightVerificationReport): ReportExportContext => ({
+    report,
+    ledger: {
+      schema: 'arkhe-ledger/v1',
+      created_at: '2026-10-11T12:00:00Z',
+      target_a: {
+        title: 'Alvo A',
+        artist: 'Artista A',
+        year: 2026,
+        sha256: 'a'.repeat(64),
+      },
+      target_b: {
+        title: 'Alvo B',
+        artist: 'Artista B',
+        year: 2026,
+        sha256: 'b'.repeat(64),
+      },
+    } as never,
+    audioMetrics: {
+      source: 'browser_dsp',
+      badgeLabel: 'DSP Local',
+      methodNote: 'Comparação determinística',
+      cards: [],
+    } as never,
+    appVersion: '24',
+  });
+
+  it('includes canonical tau label and C2PA epistemic scope notice in JSON, CSV, and printable exports', () => {
+    const verifiedReport: PreflightVerificationReport = {
+      ...sampleReport,
+      overallStatus: 'PASS',
+      isReleaseGrade: true,
+      checks: [sampleReport.checks[0]],
+      hardFailures: [],
+      releaseIssues: [],
+    };
+    const ctx = makeExportContext(verifiedReport);
+
+    const payload = service.buildJsonReportPayload(ctx) as {
+      epistemic?: EpistemicExportMetadata;
+    };
+    expect(payload.epistemic).toEqual({
+      epistemicState: 'VERIFICADO',
+      canonicalTauLabel: 'CONFIRMADO',
+      shortBadgePtBr: EPISTEMIC_TAU_DESCRIPTORS.VERIFICADO.shortBadgePtBr,
+      descriptionPtBr: EPISTEMIC_TAU_DESCRIPTORS.VERIFICADO.descriptionPtBr,
+      c2paScopeNotice: C2PA_EPISTEMIC_SCOPE_NOTICE,
+    });
+    expect(payload.epistemic?.c2paScopeNotice).toContain('origem ≠ veracidade');
+
+    const csv = service.serializeCsvReport(ctx);
+    expect(csv).toContain('epistemic_tau');
+    expect(csv).toContain(EPISTEMIC_TAU_DESCRIPTORS.VERIFICADO.shortBadgePtBr);
+    expect(csv).toContain('CONFIRMADO');
+    expect(csv).toContain('c2pa_epistemic_scope');
+    expect(csv).toContain('origem ≠ veracidade');
+    expect(csv).toContain('origem criptográfica e integridade pós-assinatura, não veracidade factual');
+
+    const fragment = service.buildPrintableReportFragment(ctx);
+    const wrapper = document.createElement('div');
+    wrapper.appendChild(fragment);
+    expect(wrapper.textContent).toContain(EPISTEMIC_TAU_DESCRIPTORS.VERIFICADO.shortBadgePtBr);
+    expect(wrapper.textContent).toContain('CONFIRMADO');
+    const noticeEl = wrapper.querySelector('[data-testid="print-c2pa-epistemic-scope-notice"]');
+    expect(noticeEl).not.toBeNull();
+    expect(noticeEl?.textContent).toContain(C2PA_EPISTEMIC_SCOPE_NOTICE);
+    expect(noticeEl?.textContent).toContain('origem ≠ veracidade');
+
+    const holdReport: PreflightVerificationReport = {
+      ...sampleReport,
+      overallStatus: 'FAIL',
+      isReleaseGrade: false,
+      checks: [
+        {
+          id: 'I1a',
+          name: 'Integridade SHA-256 Alvo A',
+          result: 'FAIL',
+          detail: 'Hash divergente',
+          severity: 'hard',
+          category: 'audio',
+        },
+      ],
+      hardFailures: [
+        {
+          id: 'I1a',
+          name: 'Integridade SHA-256 Alvo A',
+          result: 'FAIL',
+          detail: 'Hash divergente',
+          severity: 'hard',
+          category: 'audio',
+        },
+      ],
+      releaseIssues: ['Falha impeditiva I1a'],
+    };
+    const holdPayload = service.buildJsonReportPayload(makeExportContext(holdReport)) as {
+      epistemic?: EpistemicExportMetadata;
+    };
+    expect(holdPayload.epistemic?.epistemicState).toBe('HOLD');
+    expect(holdPayload.epistemic?.canonicalTauLabel).toBe('HIPÓTESE');
+  });
+
+  it('does not collapse printable header to bare PASS/FAIL without tau qualification', () => {
+    // PASS with WARN -> INDETERMINATE (HIPÓTESE), must not collapse to bare "PASS (Aprovado)"
+    const partialFragment = service.buildPrintableReportFragment(makeExportContext(sampleReport));
+    const partialWrap = document.createElement('div');
+    partialWrap.appendChild(partialFragment);
+    const partialVerdict = partialWrap.querySelector('.print-verdict');
+    expect(partialVerdict).not.toBeNull();
+    expect(partialVerdict?.textContent?.trim()).not.toBe('PASS (Aprovado)');
+    expect(partialVerdict?.textContent).toContain('PASS');
+    expect(partialVerdict?.textContent).toContain(EPISTEMIC_TAU_DESCRIPTORS.INDETERMINATE.shortBadgePtBr);
+
+    // FAIL with hard failure -> HOLD (HIPÓTESE), must not collapse to bare "FAIL (Reprovado)"
+    const failReport: PreflightVerificationReport = {
+      ...sampleReport,
+      overallStatus: 'FAIL',
+      isReleaseGrade: false,
+      hardFailures: [sampleReport.checks[0]],
+      releaseIssues: ['Bloqueio de release'],
+    };
+    const failFragment = service.buildPrintableReportFragment(makeExportContext(failReport));
+    const failWrap = document.createElement('div');
+    failWrap.appendChild(failFragment);
+    const failVerdict = failWrap.querySelector('.print-verdict');
+    expect(failVerdict).not.toBeNull();
+    expect(failVerdict?.textContent?.trim()).not.toBe('FAIL (Reprovado)');
+    expect(failVerdict?.textContent).toContain('FAIL');
+    expect(failVerdict?.textContent).toContain(EPISTEMIC_TAU_DESCRIPTORS.HOLD.shortBadgePtBr);
+
+    // 0 checks -> NAO_DEMONSTRADO (NÃO ENCONTRADO)
+    const emptyReport: PreflightVerificationReport = {
+      ...sampleReport,
+      overallStatus: 'FAIL',
+      isReleaseGrade: false,
+      checks: [],
+      hardFailures: [],
+      releaseIssues: [],
+    };
+    const emptyFragment = service.buildPrintableReportFragment(makeExportContext(emptyReport));
+    const emptyWrap = document.createElement('div');
+    emptyWrap.appendChild(emptyFragment);
+    const emptyVerdict = emptyWrap.querySelector('.print-verdict');
+    expect(emptyVerdict?.textContent).toContain(EPISTEMIC_TAU_DESCRIPTORS.NAO_DEMONSTRADO.shortBadgePtBr);
   });
 });

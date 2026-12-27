@@ -862,6 +862,39 @@ def _require_finite_float(value: Any, field_name: str) -> float:
     return normalize_canonical_float(round(fval, 6), field_name=field_name)
 
 
+def _require_strict_str_tuple(value: Any, field_name: str) -> tuple[str, ...]:
+    """Valida contrato F0.2 fail-closed: exige sequência não-escalar de strings estritas."""
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' deve ser sequência de strings (não escalar), "
+            f"recebido {type(value).__name__}.",
+            reason=f"invalid_{field_name}",
+        )
+    result: list[str] = []
+    for index, element in enumerate(value):
+        if not isinstance(element, str):
+            raise AssurancePreconditionError(
+                f"F6: elemento {index} de '{field_name}' deve ser string estrita "
+                f"(recebido {type(element).__name__}).",
+                reason=f"invalid_{field_name}",
+            )
+        result.append(element)
+    return tuple(result)
+
+
+def _require_optional_strict_bool(value: Any, field_name: str) -> bool | None:
+    """Valida contrato F0.2 fail-closed: aceita apenas `None` ou `bool` estrito."""
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise AssurancePreconditionError(
+            f"F6: campo '{field_name}' deve ser booleano estrito ou nulo "
+            f"(recebido {type(value).__name__}).",
+            reason=f"invalid_{field_name}",
+        )
+    return value
+
+
 def _is_forecast_artifact(artifact: Any) -> bool:
     if isinstance(artifact, (AvcConditionalForecast, ForecastRecord)):
         return True
@@ -3535,36 +3568,107 @@ class ContaminationGuardCheck:
         default_dataset_id = (
             current_manifest.dataset.dataset_id
             if current_manifest is not None
-            else str(item.get("dataset_id", "bundle-dataset"))
+            else "bundle-dataset"
         )
         default_dataset_digest = (
             current_manifest.dataset.dataset_digest
             if current_manifest is not None
-            else str(bundle.f1_dependency_digests.get("dataset_seed_digest", ""))
+            else _require_strict_str(
+                bundle.f1_dependency_digests.get("dataset_seed_digest", ""),
+                "dataset_digest",
+                allow_empty=True,
+            )
         )
+        dataset_id = (
+            _require_strict_str(item["dataset_id"], "dataset_id", allow_empty=True)
+            if "dataset_id" in item
+            else _require_strict_str(default_dataset_id, "dataset_id", allow_empty=True)
+        )
+        dataset_digest = (
+            _require_strict_str(item["dataset_digest"], "dataset_digest", allow_empty=True)
+            if "dataset_digest" in item
+            else _require_strict_str(default_dataset_digest, "dataset_digest", allow_empty=True)
+        )
+        custody_digest = (
+            _require_strict_str(item["custody_digest"], "custody_digest", allow_empty=True)
+            if "custody_digest" in item
+            else _require_strict_str(bundle.f2_custody_digest, "custody_digest", allow_empty=True)
+        )
+
+        raw_dev_count = item.get("dev_count")
+        dev_count = (
+            None if raw_dev_count is None else _require_non_neg_int(raw_dev_count, "dev_count")
+        )
+        raw_held_out_count = item.get("held_out_count")
+        held_out_count = (
+            None
+            if raw_held_out_count is None
+            else _require_non_neg_int(raw_held_out_count, "held_out_count")
+        )
+
+        raw_expected_dataset_id = item.get("expected_dataset_id")
+        if raw_expected_dataset_id is not None:
+            validated_expected = _require_strict_str(
+                raw_expected_dataset_id,
+                "expected_dataset_id",
+                allow_empty=True,
+            )
+            expected_dataset_id = validated_expected or (
+                current_manifest.dataset.dataset_id if current_manifest is not None else None
+            )
+        else:
+            expected_dataset_id = (
+                current_manifest.dataset.dataset_id if current_manifest is not None else None
+            )
+
+        raw_ngram_size = item["ngram_size"] if "ngram_size" in item else self._default_ngram_size
+        ngram_size = _require_non_neg_int(raw_ngram_size, "ngram_size")
+        if ngram_size < 1:
+            raise AssurancePreconditionError(
+                "F6: campo 'ngram_size' deve ser inteiro >= 1.",
+                reason="invalid_ngram_size",
+            )
+
+        raw_max_overlap = (
+            item["max_ngram_overlap_ratio"]
+            if "max_ngram_overlap_ratio" in item
+            else self._default_max_ngram_overlap_ratio
+        )
+        max_ngram_overlap_ratio = _require_finite_float(
+            raw_max_overlap,
+            "max_ngram_overlap_ratio",
+        )
+
         return EvalSubmissionContaminationInput(
-            dataset_id=str(item.get("dataset_id", default_dataset_id)),
-            dataset_digest=str(item.get("dataset_digest", default_dataset_digest)),
-            custody_digest=str(item.get("custody_digest", bundle.f2_custody_digest)),
-            dev_sample_hashes=tuple(item.get("dev_sample_hashes", ())),
-            held_out_sample_hashes=tuple(item.get("held_out_sample_hashes", ())),
-            training_texts=tuple(item.get("training_texts", ())),
-            eval_texts=tuple(item.get("eval_texts", ())),
-            canary_tokens=tuple(item.get("canary_tokens", ())),
+            dataset_id=dataset_id,
+            dataset_digest=dataset_digest,
+            custody_digest=custody_digest,
+            dev_sample_hashes=_require_strict_str_tuple(
+                item.get("dev_sample_hashes", ()), "dev_sample_hashes"
+            ),
+            held_out_sample_hashes=_require_strict_str_tuple(
+                item.get("held_out_sample_hashes", ()), "held_out_sample_hashes"
+            ),
+            training_texts=_require_strict_str_tuple(
+                item.get("training_texts", ()), "training_texts"
+            ),
+            eval_texts=_require_strict_str_tuple(item.get("eval_texts", ()), "eval_texts"),
+            canary_tokens=_require_strict_str_tuple(item.get("canary_tokens", ()), "canary_tokens"),
             submission_payload=item,
-            declared_clean=item.get("declared_clean"),
-            declared_disjoint_splits=item.get("declared_disjoint_splits"),
-            declared_violations=tuple(item.get("declared_violations", ())),
-            dev_count=item.get("dev_count"),
-            held_out_count=item.get("held_out_count"),
-            expected_dataset_id=(
-                item.get("expected_dataset_id")
-                or (current_manifest.dataset.dataset_id if current_manifest is not None else None)
+            declared_clean=_require_optional_strict_bool(
+                item.get("declared_clean"), "declared_clean"
             ),
-            ngram_size=int(item.get("ngram_size", self._default_ngram_size)),
-            max_ngram_overlap_ratio=float(
-                item.get("max_ngram_overlap_ratio", self._default_max_ngram_overlap_ratio)
+            declared_disjoint_splits=_require_optional_strict_bool(
+                item.get("declared_disjoint_splits"), "declared_disjoint_splits"
             ),
+            declared_violations=_require_strict_str_tuple(
+                item.get("declared_violations", ()), "declared_violations"
+            ),
+            dev_count=dev_count,
+            held_out_count=held_out_count,
+            expected_dataset_id=expected_dataset_id,
+            ngram_size=ngram_size,
+            max_ngram_overlap_ratio=max_ngram_overlap_ratio,
         )
 
     def check_bundle(
