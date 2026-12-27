@@ -1,5 +1,7 @@
 # Estabelecimento — Alinhamento AACA-EST-001
 
+> Versão em inglês disponível em [README.en.md](README.en.md).
+
 Este diretório ancora a camada de aceitação do **AACA-AGI-ASI-ESTABLISHMENT-PROTOCOL**
 (`AACA-EST-001 v1.1-draft`, fail-closed) dentro do `arkhe-chain`,
 alinhada ao repositório completo do Arkhe (painel fullstack v12.1.0 + suítes do kernel).

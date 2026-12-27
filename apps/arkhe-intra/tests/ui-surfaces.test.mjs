@@ -3821,8 +3821,8 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     devSrc,
-    /user\.isPending\s*\?\s*\(\s*<LoadingCards\s*\/>\s*\)/,
-    'app/desenvolvimento/page.tsx deve renderizar <LoadingCards /> enquanto user.isPending estiver ativo',
+    /viewState\.kind\s*===\s*['"]loading-session['"][\s\S]{0,220}<LoadingCards\s*\/>/,
+    'app/desenvolvimento/page.tsx deve renderizar <LoadingCards /> no estado loading-session',
   );
   assert.match(
     devSrc,
@@ -3831,8 +3831,8 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
   );
   assert.match(
     devSrc,
-    /effectiveSelected\s*&&\s*detail\.isError[\s\S]{0,600}<Notice\s+error>[\s\S]{0,600}disabled=\{detail\.isFetching\}[\s\S]{0,220}onClick=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}/,
-    'app/desenvolvimento/page.tsx deve oferecer retry inline via <Notice error> para detail.isError',
+    /<QueryPanelState[\s\S]*?isPending=\{viewState\.isDetailPending\}[\s\S]*?isError=\{viewState\.isDetailError\}[\s\S]*?error=\{detail\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+detail\.refetch\(\)\}[\s\S]*?retryDisabled=\{detail\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve conectar QueryPanelState a detail.refetch() e detail.isFetching',
   );
   assert.match(
     devSrc,
