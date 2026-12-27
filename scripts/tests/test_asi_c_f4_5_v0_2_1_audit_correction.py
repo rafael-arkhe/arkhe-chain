@@ -1,4 +1,5 @@
 """Suite F4.5-v0.2.3: endurece T01 (escopo externo), T08 (arestas duplicadas), R-06 (propagacao real) e R-02 (tz/finito/nao-negativo)."""
+
 from __future__ import annotations
 
 import hashlib
@@ -52,26 +53,30 @@ EXPECTED_EXACT_SCOPE: dict[str, tuple[str, str]] = {
     "I-20": ("AACA-ASI-C-C1-D03-F4.4.2-PRE-ADJUDICATION-REVIEW-v0.3-draft", "0.3-draft"),
 }
 
-NORMATIVE_D10_SOURCES: frozenset[str] = frozenset({
-    "F4.5-D01 (2.1)",
-    "F4.5-D02 (2.2)",
-    "F4.5-D03 (2.3)",
-    "F4.5-D04 (2.4)",
-    "F4.5-D05 (2.5)",
-    "F4.5-D06 (2.6)",
-    "F4.5-D07 (2.7)",
-    "F4.5-D08 (2.8)",
-    "F4.5-D09 (2.9)",
-})
+NORMATIVE_D10_SOURCES: frozenset[str] = frozenset(
+    {
+        "F4.5-D01 (2.1)",
+        "F4.5-D02 (2.2)",
+        "F4.5-D03 (2.3)",
+        "F4.5-D04 (2.4)",
+        "F4.5-D05 (2.5)",
+        "F4.5-D06 (2.6)",
+        "F4.5-D07 (2.7)",
+        "F4.5-D08 (2.8)",
+        "F4.5-D09 (2.9)",
+    }
+)
 
-NORMATIVE_CORE_EDGES: frozenset[tuple[str, str]] = frozenset({
-    ("F4.5-D01 (2.1)", "F4.5-D03 (2.3)"),
-    ("F4.5-D02 (2.2)", "F4.5-D06 (2.6)"),
-    ("F4.5-D04 (2.4)", "F4.5-D05 (2.5)"),
-    ("F4.5-D04 (2.4)", "F4.5-D09 (2.9)"),
-    ("F4.5-D06 (2.6)", "F4.5-D07 (2.7)"),
-    ("F4.5-D07 (2.7)", "F4.5-D08 (2.8)"),
-})
+NORMATIVE_CORE_EDGES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("F4.5-D01 (2.1)", "F4.5-D03 (2.3)"),
+        ("F4.5-D02 (2.2)", "F4.5-D06 (2.6)"),
+        ("F4.5-D04 (2.4)", "F4.5-D05 (2.5)"),
+        ("F4.5-D04 (2.4)", "F4.5-D09 (2.9)"),
+        ("F4.5-D06 (2.6)", "F4.5-D07 (2.7)"),
+        ("F4.5-D07 (2.7)", "F4.5-D08 (2.8)"),
+    }
+)
 
 
 def _expected_scope(inv_id: str) -> tuple[str, str]:
@@ -142,7 +147,9 @@ def apply_r06_transition(
     if any(st in ("ADJUDICATED_DEFERRED", "ADJUDICATED_REJECTED") for st in upstream_statuses):
         if new_status not in ("PENDING", "REQUIRES_REVISION", "ADJUDICATED_DEFERRED"):
             return False, "UPSTREAM_BLOCKED"
-    if new_status == "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS" and not (limitations and len(limitations) > 0):
+    if new_status == "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS" and not (
+        limitations and len(limitations) > 0
+    ):
         return False, "LIMITATIONS_REQUIRED"
     downstream_record["decision_status"] = new_status
     if limitations:
@@ -160,7 +167,15 @@ def validate_observability_policy(
     target_event_class: str,
     gap_duration_seconds: float,
 ) -> tuple[bool, str]:
-    required = ("policy_id", "policy_version", "event_class_covered", "max_tolerable_gap_duration_seconds", "declared_at_utc", "detection_capability_statement", "evidence_ref")
+    required = (
+        "policy_id",
+        "policy_version",
+        "event_class_covered",
+        "max_tolerable_gap_duration_seconds",
+        "declared_at_utc",
+        "detection_capability_statement",
+        "evidence_ref",
+    )
     if not isinstance(policy, dict):
         return False, "MISSING_POLICY"
     for k in required:
@@ -172,7 +187,10 @@ def validate_observability_policy(
         return False, "INVALID_OR_NAIVE_TIMESTAMP"
     if decl > ws:
         return False, "POLICY_DECLARED_AFTER_WINDOW_START"
-    if not isinstance(policy["event_class_covered"], list) or target_event_class not in policy["event_class_covered"]:
+    if (
+        not isinstance(policy["event_class_covered"], list)
+        or target_event_class not in policy["event_class_covered"]
+    ):
         return False, "EVENT_CLASS_NOT_COVERED"
     max_gap = policy["max_tolerable_gap_duration_seconds"]
     if not _is_finite_non_negative(gap_duration_seconds) or not _is_finite_non_negative(max_gap):
@@ -207,29 +225,65 @@ class TestAsiCF45V021AuditCorrection(unittest.TestCase):
         self.assertEqual(is_dag(nodes_list, edges), (True, "OK"))
         self.assertEqual(is_dag(nodes_list + [nodes_list[0]], edges)[1], "DUPLICATE_NODE_IDS")
         self.assertEqual(is_dag(nodes_list, edges + [edges[0]])[1], "DUPLICATE_EDGE")
-        cyclic = edges + [{"from": "F4.5-D10 (2.10)", "to": "F4.5-D01 (2.1)", "reason": "synthetic cycle"}]
+        cyclic = edges + [
+            {"from": "F4.5-D10 (2.10)", "to": "F4.5-D01 (2.1)", "reason": "synthetic cycle"}
+        ]
         self.assertEqual(is_dag(nodes_list, cyclic)[1], "CYCLE_DETECTED")
         actual_edges = {(e["from"], e["to"]) for e in edges}
-        expected_edges = NORMATIVE_CORE_EDGES | {(n, "F4.5-D10 (2.10)") for n in NORMATIVE_D10_SOURCES}
+        expected_edges = NORMATIVE_CORE_EDGES | {
+            (n, "F4.5-D10 (2.10)") for n in NORMATIVE_D10_SOURCES
+        }
         self.assertEqual(actual_edges, expected_edges)
         self.assertEqual(len(edges), 15)
 
     def test_t09_both_digests_and_cell_equality(self) -> None:
-        self.assertEqual(hashlib.sha256(V3_HIST_PATH.read_bytes()).hexdigest(), self.v21["source_refs"]["matrix_v0_3_historical_sha256"])
-        self.assertEqual(hashlib.sha256(V4_PATH.read_bytes()).hexdigest(), self.v21["source_refs"]["matrix_v0_4_sha256"])
+        self.assertEqual(
+            hashlib.sha256(V3_HIST_PATH.read_bytes()).hexdigest(),
+            self.v21["source_refs"]["matrix_v0_3_historical_sha256"],
+        )
+        self.assertEqual(
+            hashlib.sha256(V4_PATH.read_bytes()).hexdigest(),
+            self.v21["source_refs"]["matrix_v0_4_sha256"],
+        )
         self.assertEqual(self.v4["cells"], self.v3["cells"])
         self.assertEqual(len(self.v4["cells"]), 27)
 
     def test_r06_transition_blocking_and_real_limitation_propagation(self) -> None:
         self.assertEqual(set(self.v21["allowed_statuses_reconciled_r06"]), EXPECTED_6_STATUSES)
         rec = {"decision_status": "PENDING", "consequences_for_other_decisions": []}
-        self.assertEqual(apply_r06_transition(rec, "BOGUS", limitations=None, upstream_statuses=[])[1], "INVALID_STATUS")
-        self.assertEqual(apply_r06_transition(rec, "ADJUDICATED_ACCEPTED", limitations=None, upstream_statuses=["ADJUDICATED_DEFERRED"])[1], "UPSTREAM_BLOCKED")
-        self.assertEqual(apply_r06_transition(rec, "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=[], upstream_statuses=[])[1], "LIMITATIONS_REQUIRED")
-        ok, _ = apply_r06_transition(rec, "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=["low-prevalence"], upstream_statuses=["ADJUDICATED_ACCEPTED"])
+        self.assertEqual(
+            apply_r06_transition(rec, "BOGUS", limitations=None, upstream_statuses=[])[1],
+            "INVALID_STATUS",
+        )
+        self.assertEqual(
+            apply_r06_transition(
+                rec,
+                "ADJUDICATED_ACCEPTED",
+                limitations=None,
+                upstream_statuses=["ADJUDICATED_DEFERRED"],
+            )[1],
+            "UPSTREAM_BLOCKED",
+        )
+        self.assertEqual(
+            apply_r06_transition(
+                rec, "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=[], upstream_statuses=[]
+            )[1],
+            "LIMITATIONS_REQUIRED",
+        )
+        ok, _ = apply_r06_transition(
+            rec,
+            "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+            limitations=["low-prevalence"],
+            upstream_statuses=["ADJUDICATED_ACCEPTED"],
+        )
         self.assertTrue(ok)
         # Re-applying the same transition must be idempotent (no duplicate limitations)
-        ok2, _ = apply_r06_transition(rec, "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS", limitations=["low-prevalence"], upstream_statuses=["ADJUDICATED_ACCEPTED"])
+        ok2, _ = apply_r06_transition(
+            rec,
+            "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS",
+            limitations=["low-prevalence"],
+            upstream_statuses=["ADJUDICATED_ACCEPTED"],
+        )
         self.assertTrue(ok2)
         self.assertEqual(rec["decision_status"], "ADJUDICATED_ACCEPTED_WITH_LIMITATIONS")
         self.assertEqual(rec["consequences_for_other_decisions"], ["low-prevalence"])
@@ -244,16 +298,59 @@ class TestAsiCF45V021AuditCorrection(unittest.TestCase):
             "detection_capability_statement": "Heartbeats cobrem eventos persistentes.",
             "evidence_ref": "ev-pol-01",
         }
-        self.assertTrue(validate_observability_policy(good, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=5)[0])
+        self.assertTrue(
+            validate_observability_policy(
+                good,
+                window_start_utc="2026-12-26T10:00:00Z",
+                target_event_class="POLICY_VIOLATION",
+                gap_duration_seconds=5,
+            )[0]
+        )
         for bad_dur in (-1, math.nan, math.inf, False, 10**400):
-            self.assertEqual(validate_observability_policy(good, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=bad_dur)[1], "INVALID_GAP_DURATION")  # type: ignore[arg-type]
-        self.assertEqual(validate_observability_policy(dict(good, event_class_covered="POLICY_VIOLATION"), window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=1)[1], "EVENT_CLASS_NOT_COVERED")
-        self.assertEqual(validate_observability_policy(good, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=6)[1], "GAP_DURATION_EXCEEDS_POLICY_MAX")
+            self.assertEqual(
+                validate_observability_policy(
+                    good,
+                    window_start_utc="2026-12-26T10:00:00Z",
+                    target_event_class="POLICY_VIOLATION",
+                    gap_duration_seconds=bad_dur,
+                )[1],
+                "INVALID_GAP_DURATION",
+            )  # type: ignore[arg-type]
+        self.assertEqual(
+            validate_observability_policy(
+                dict(good, event_class_covered="POLICY_VIOLATION"),
+                window_start_utc="2026-12-26T10:00:00Z",
+                target_event_class="POLICY_VIOLATION",
+                gap_duration_seconds=1,
+            )[1],
+            "EVENT_CLASS_NOT_COVERED",
+        )
+        self.assertEqual(
+            validate_observability_policy(
+                good,
+                window_start_utc="2026-12-26T10:00:00Z",
+                target_event_class="POLICY_VIOLATION",
+                gap_duration_seconds=6,
+            )[1],
+            "GAP_DURATION_EXCEEDS_POLICY_MAX",
+        )
         naive = dict(good, declared_at_utc="2026-12-26T09:00:00")
-        self.assertEqual(validate_observability_policy(naive, window_start_utc="2026-12-26T10:00:00Z", target_event_class="POLICY_VIOLATION", gap_duration_seconds=1)[1], "INVALID_OR_NAIVE_TIMESTAMP")
+        self.assertEqual(
+            validate_observability_policy(
+                naive,
+                window_start_utc="2026-12-26T10:00:00Z",
+                target_event_class="POLICY_VIOLATION",
+                gap_duration_seconds=1,
+            )[1],
+            "INVALID_OR_NAIVE_TIMESTAMP",
+        )
 
     def test_manifest_and_locked_controls(self) -> None:
-        lines = [ln.strip() for ln in MANIFEST_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        lines = [
+            ln.strip()
+            for ln in MANIFEST_PATH.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
         self.assertEqual(len(lines), 3)
         for ln in lines:
             exp, fname = ln.split(None, 1)
