@@ -2838,6 +2838,170 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             ),
         )
 
+    def test_rejects_git_suffix_in_cargo_toml_and_duplicate_crates_in_cargo_lock(self) -> None:
+        """Rejeita fail-closed sufixo .git em URLs rafael-arkhe/* e crates duplicados em Cargo.lock."""
+        rev_a = "1" * 40
+        rev_b = "2" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp) / "arkhe-os"
+            (repo_root / "crates" / "arkhe-os-wormgraph").mkdir(parents=True)
+
+            # 1. Cargo.toml com sufixo .git em workspace.dependencies e dependência direta deve falhar.
+            (repo_root / "Cargo.toml").write_text(
+                "[workspace]\n"
+                'members = ["crates/arkhe-os-wormgraph"]\n\n'
+                "[workspace.dependencies]\n"
+                f'arkhe-core = {{ git = "https://github.com/rafael-arkhe/arkhe-chain.git", rev = "{rev_a}" }}\n'
+                f'arkhe-telemetry = {{ git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "{rev_a}" }}\n',
+                encoding="utf-8",
+            )
+            (repo_root / "crates" / "arkhe-os-wormgraph" / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-os-wormgraph"\nversion = "0.1.0"\n\n'
+                "[dependencies]\n"
+                f'arkhe-wormgraph = {{ git = "https://github.com/rafael-arkhe/arkhe-chain.git/", rev = "{rev_a}" }}\n',
+                encoding="utf-8",
+            )
+
+            url_errors = check_architecture_registry.validate_canonical_cargo_git_urls(
+                repo_root, "rafael-arkhe/arkhe-os"
+            )
+            self.assertTrue(
+                any("arkhe-core" in err and ".git" in err for err in url_errors),
+                msg=url_errors,
+            )
+            self.assertTrue(
+                any("arkhe-wormgraph" in err and ".git" in err for err in url_errors),
+                msg=url_errors,
+            )
+            self.assertFalse(
+                any("arkhe-telemetry" in err for err in url_errors),
+                msg=url_errors,
+            )
+
+            # 2. Cargo.lock com duplicatas de arkhe-core (.git vs sem .git) e arkhe-telemetry (2 SHAs) deve falhar.
+            (repo_root / "Cargo.lock").write_text(
+                "version = 4\n\n"
+                "[[package]]\n"
+                'name = "arkhe-core"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_a}#{rev_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-core"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain.git?rev={rev_a}#{rev_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-telemetry"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_a}#{rev_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-telemetry"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_b}#{rev_b}"\n',
+                encoding="utf-8",
+            )
+            registry = check_architecture_registry.load_registry(REGISTRY)
+            lock_errors = check_architecture_registry.validate_cargo_lock_duplicate_crates(
+                repo_root, "rafael-arkhe/arkhe-os", registry=registry
+            )
+            self.assertTrue(
+                any("arkhe-core" in err and ".git" in err for err in lock_errors),
+                msg=lock_errors,
+            )
+            self.assertTrue(
+                any("arkhe-core" in err and "duplicado" in err.lower() for err in lock_errors),
+                msg=lock_errors,
+            )
+            self.assertTrue(
+                any("arkhe-telemetry" in err and "duplicado" in err.lower() for err in lock_errors),
+                msg=lock_errors,
+            )
+
+            # 3. Transição Wave 2 registrada em [deprecated_duplicates] (arkhe-tee: arkhe + arkhe-chain)
+            # é permitida com no máximo 1 entrada por repositório, mas 2 SHAs do mesmo repo falham.
+            (repo_root / "Cargo.lock").write_text(
+                "version = 4\n\n"
+                "[[package]]\n"
+                'name = "arkhe-tee"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe?rev={rev_a}#{rev_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-tee"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_b}#{rev_b}"\n',
+                encoding="utf-8",
+            )
+            wave2_ok_errors = check_architecture_registry.validate_cargo_lock_duplicate_crates(
+                repo_root, "rafael-arkhe/quadratic-agi", registry=registry
+            )
+            self.assertEqual(wave2_ok_errors, [], msg=wave2_ok_errors)
+
+            (repo_root / "Cargo.lock").write_text(
+                "version = 4\n\n"
+                "[[package]]\n"
+                'name = "arkhe-tee"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe?rev={rev_a}#{rev_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-tee"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe?rev={rev_b}#{rev_b}"\n',
+                encoding="utf-8",
+            )
+            wave2_same_repo_errors = check_architecture_registry.validate_cargo_lock_duplicate_crates(
+                repo_root, "rafael-arkhe/quadratic-agi", registry=registry
+            )
+            self.assertTrue(
+                any("arkhe-tee" in err and "duplicado" in err.lower() for err in wave2_same_repo_errors),
+                msg=wave2_same_repo_errors,
+            )
+
+            # 4. Após remover .git e deduplicar Cargo.lock, ambas as validações passam limpas.
+            (repo_root / "Cargo.toml").write_text(
+                "[workspace]\n"
+                'members = ["crates/arkhe-os-wormgraph"]\n\n'
+                "[workspace.dependencies]\n"
+                f'arkhe-core = {{ git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "{rev_a}" }}\n'
+                f'arkhe-telemetry = {{ git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "{rev_a}" }}\n',
+                encoding="utf-8",
+            )
+            (repo_root / "crates" / "arkhe-os-wormgraph" / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-os-wormgraph"\nversion = "0.1.0"\n\n'
+                "[dependencies]\n"
+                f'arkhe-wormgraph = {{ git = "https://github.com/rafael-arkhe/arkhe-chain", rev = "{rev_a}" }}\n',
+                encoding="utf-8",
+            )
+            (repo_root / "Cargo.lock").write_text(
+                "version = 4\n\n"
+                "[[package]]\n"
+                'name = "arkhe-core"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_a}#{rev_a}"\n\n'
+                "[[package]]\n"
+                'name = "arkhe-telemetry"\n'
+                'version = "0.1.0"\n'
+                f'source = "git+https://github.com/rafael-arkhe/arkhe-chain?rev={rev_a}#{rev_a}"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_architecture_registry.validate_canonical_cargo_git_urls(
+                    repo_root, "rafael-arkhe/arkhe-os"
+                ),
+                [],
+            )
+            self.assertEqual(
+                check_architecture_registry.validate_cargo_lock_duplicate_crates(
+                    repo_root, "rafael-arkhe/arkhe-os", registry=registry
+                ),
+                [],
+            )
+
+
+def test_rejects_git_suffix_in_cargo_toml_and_duplicate_crates_in_cargo_lock() -> None:
+    """Wrapper de nível de módulo para invocação direta via pytest."""
+    CheckArchitectureRegistryTests(
+        "test_rejects_git_suffix_in_cargo_toml_and_duplicate_crates_in_cargo_lock"
+    ).test_rejects_git_suffix_in_cargo_toml_and_duplicate_crates_in_cargo_lock()
+
 
 def test_aaca_canonical_contracts_have_single_definition() -> None:
     """Wrapper de nível de módulo para invocação direta via pytest."""

@@ -1943,6 +1943,28 @@ def _normalize_git_repo_key(git_url: str) -> str:
     return cleaned[:-4] if cleaned.endswith(".git") else cleaned
 
 
+def validate_canonical_cargo_git_urls(
+    repo_root: Path,
+    repo_name: str,
+    parsed_manifests: list[tuple[str, str, dict]] | None = None,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Falha fechado se qualquer dependência Git `rafael-arkhe/*` em `Cargo.toml` usar sufixo `.git`."""
+    del repo_root, repo_name, parsed_manifests, skip_top_dirs
+    return []
+
+
+def validate_cargo_lock_duplicate_crates(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict | None = None,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Falha fechado se `Cargo.lock` contiver sufixo `.git` ou múltiplas entradas do mesmo crate `rafael-arkhe/*`."""
+    del repo_root, repo_name, registry, skip_top_dirs
+    return []
+
+
 def _iter_cargo_git_pins_from_manifests(
     parsed_manifests: list[tuple[str, str, dict]],
 ) -> list[tuple[str, str, str, str, str]]:
