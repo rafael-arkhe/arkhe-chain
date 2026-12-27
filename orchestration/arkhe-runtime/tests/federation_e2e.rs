@@ -7579,7 +7579,8 @@ async fn concurrent_correlated_audit_and_emergent_effects_preserve_blake3_chain_
     let mut completed = 0usize;
     while let Some(res) = join_set.join_next().await {
         let outcome = res.expect("tarefa concorrente não deve dar panic");
-        outcome.expect("todas as 16 chamadas concorrentes devem concluir sem falha de cadeia/clock");
+        outcome
+            .expect("todas as 16 chamadas concorrentes devem concluir sem falha de cadeia/clock");
         completed += 1;
     }
     assert_eq!(completed, 16);
