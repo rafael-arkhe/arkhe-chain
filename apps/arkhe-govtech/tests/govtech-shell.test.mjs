@@ -2843,6 +2843,48 @@ test('govtech shell does not redirect to login on 5xx /api/me error and exposes 
     /<button[^>]*type="button"[^>]*disabled=\{userQuery\.isFetching\}[^>]*onClick=\{\(\)\s*=>\s*void\s+userQuery\.refetch\(\)\}[^>]*>[\s\S]*?Tentar novamente[\s\S]*?<\/button>/,
     'painel session_error deve expor botão Tentar novamente chamando userQuery.refetch() desabilitado durante userQuery.isFetching',
   );
+
+  // 3. Conformidade WCAG 2.2 SC 4.1.2 / 1.3.1 e W3C ARIA in HTML (#el-main):
+  // <main> não pode sobrescrever role=; os 3 ramos de bootstrap devem envolver .gov-loading em <main> e marcar ícones decorativos com aria-hidden="true".
+  assert.doesNotMatch(
+    shellSrc,
+    /<main\b[^>]*\brole\s*=/i,
+    'govtech-shell.tsx não deve sobrescrever role= diretamente em <main> (W3C ARIA in HTML #el-main)',
+  );
+
+  const loadingBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'loading'\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(loadingBranchMatch, 'govtech-shell.tsx deve renderizar painel explícito quando sessionState === "loading"');
+  assert.match(
+    loadingBranchMatch[1],
+    /<main\b[^>]*>\s*<div\s+className="gov-loading"\s+role="status"\s+aria-live="polite"\s+aria-atomic="true">/,
+    'ramo loading de govtech-shell.tsx deve envolver .gov-loading em landmark <main>',
+  );
+  assert.match(
+    loadingBranchMatch[1],
+    /<ShieldCheck\s+size=\{28\}\s+aria-hidden="true"\s*\/>/,
+    'ramo loading de govtech-shell.tsx deve marcar <ShieldCheck size={28} /> decorativo com aria-hidden="true"',
+  );
+
+  assert.match(
+    errorBranch,
+    /<main\b[^>]*>\s*<div\s+className="gov-loading"\s+role="alert"\s+aria-live="assertive"\s+aria-atomic="true">/,
+    'ramo session_error de govtech-shell.tsx deve envolver .gov-loading em landmark <main>',
+  );
+
+  const unauthBranchMatch = shellSrc.match(
+    /if\s*\(\s*sessionState\s*===\s*'unauthenticated'\s*\|\|\s*!userQuery\.data\s*\)\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/,
+  );
+  assert.ok(
+    unauthBranchMatch,
+    'govtech-shell.tsx deve renderizar painel explícito quando sessionState === "unauthenticated"',
+  );
+  assert.match(
+    unauthBranchMatch[1],
+    /<main\b[^>]*>\s*<div\s+className="gov-loading"\s+role="alert"\s+aria-live="assertive"\s+aria-atomic="true">/,
+    'ramo unauthenticated de govtech-shell.tsx deve envolver .gov-loading em landmark <main>',
+  );
 });
 
 test('govtech error normalization, paginated empty state, GovConfirm button types, and O(C) groupGovCasesByStage', () => {
