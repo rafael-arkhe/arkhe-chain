@@ -1717,7 +1717,9 @@ class LedgerV0616:
                 with open(tx_p, encoding="utf-8") as tf:
                     raw_intent = strict_json_loads(tf.read())
             except (IntegrityError, UnicodeDecodeError, OSError) as exc:
-                raise IntegrityError(f"TX_INTENT_CORRUPT_FAIL_CLOSED ({exc})") from exc
+                raise IntegrityError(
+                    f"TX_INTENT_CORRUPT_FAIL_CLOSED (CORRUPT_TX_INTENT_JOURNAL): {exc}"
+                ) from exc
             intent = validate_tx_intent_v0617(raw_intent)
 
             anchor_entry = self.anchor_service.get_entry(self.persist_path)

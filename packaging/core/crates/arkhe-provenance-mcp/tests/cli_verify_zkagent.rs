@@ -713,3 +713,70 @@ fn cli_verify_zkagent_rejects_mixed_schema_payloads_fail_closed() {
     assert_eq!(verdict["overall"], "FAIL");
     assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
 }
+
+#[test]
+fn cli_verify_zkagent_rejects_unknown_fields_in_afir_receipt_and_mmr_inclusion_proof() {
+    let fx = build_fixture("unknown-nested-fields");
+    let golden_json =
+        include_str!("../../../../../python/arkhe-attestation/tests/fixtures/zkagent_wire_v1.json")
+            .trim();
+
+    // 1. Envelope wire canônico com campo extra em `afir_mmr.afir_receipt`.
+    let mut wire_extra_afir: Value =
+        serde_json::from_str(golden_json).expect("parse golden wire JSON");
+    wire_extra_afir["afir_mmr"]["afir_receipt"]
+        .as_object_mut()
+        .expect("objeto afir_receipt")
+        .insert("campo_extra_afir".to_string(), Value::Bool(true));
+    let mut magic_extra_afir = ZKAGENT_MAGIC.to_vec();
+    magic_extra_afir
+        .extend_from_slice(&serde_json::to_vec(&wire_extra_afir).expect("serializar wire"));
+    let extra_afir_path = fx.dir.join("wire_extra_afir_field.zkagent");
+    std::fs::write(&extra_afir_path, &magic_extra_afir).expect("gravar wire com campo extra afir");
+
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&extra_afir_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+    assert_eq!(
+        code, 1,
+        "wire com campo extra em afir_receipt deve falhar fechado: {verdict}"
+    );
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
+
+    // 2. Envelope wire canônico com campo extra em `afir_mmr.mmr_inclusion_proof`.
+    let mut wire_extra_mmr: Value =
+        serde_json::from_str(golden_json).expect("parse golden wire JSON");
+    wire_extra_mmr["afir_mmr"]["mmr_inclusion_proof"]
+        .as_object_mut()
+        .expect("objeto mmr_inclusion_proof")
+        .insert(
+            "campo_extra_mmr_proof".to_string(),
+            Value::String("injetado".to_string()),
+        );
+    let mut magic_extra_mmr = ZKAGENT_MAGIC.to_vec();
+    magic_extra_mmr
+        .extend_from_slice(&serde_json::to_vec(&wire_extra_mmr).expect("serializar wire"));
+    let extra_mmr_path = fx.dir.join("wire_extra_mmr_proof_field.zkagent");
+    std::fs::write(&extra_mmr_path, &magic_extra_mmr).expect("gravar wire com campo extra mmr");
+
+    let (code, verdict, _) = run_verify_zkagent(&[
+        "--bundle",
+        path_str(&extra_mmr_path),
+        "--trust",
+        path_str(&fx.trust_path),
+        "--expect-purpose",
+        GATE0_PURPOSE,
+    ]);
+    assert_eq!(
+        code, 1,
+        "wire com campo extra em mmr_inclusion_proof deve falhar fechado: {verdict}"
+    );
+    assert_eq!(verdict["overall"], "FAIL");
+    assert_eq!(verdict["components"]["zkagent_schema"], "FAIL");
+}
