@@ -204,7 +204,8 @@
         "calibration_pairs",
         "calibration_snapshots",
         "ap2_challenge_nonces",
-        "mmr_checkpoint_evm_anchors"
+        "mmr_checkpoint_evm_anchors",
+        "broker_ap2_risk_ledger"
       ],
       "rls_exempt_tables": [
         "wormgraph_writer_fence"
