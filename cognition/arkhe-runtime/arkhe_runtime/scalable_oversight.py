@@ -475,13 +475,37 @@ def verify_oversight_amplification_proof(
                 reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
                 invariant="F0-I04",
             )
-    if trusted_key_registry is not None and not trusted_key_registry.is_trusted(verifier_pub_norm):
-        raise ScalableOversightError(
-            f"Chave pública do verificador '{proof.verifier_evaluator_id}' não confiável ou "
-            f"revogada no registro de chaves para '{proof.proof_id}'.",
-            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
-            invariant="F0-I04",
-        )
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+
+    if require_trusted_key_registry:
+        if not isinstance(trusted_key_registry, EvaluatorKeyRegistry):
+            raise ScalableOversightError(
+                "EvaluatorKeyRegistry confiável é obrigatório em modo fail-closed para "
+                f"verificar OversightAmplificationProof '{proof.proof_id}'.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+        if not trusted_key_registry.is_trusted(verifier_pub_norm):
+            raise ScalableOversightError(
+                f"Chave pública do verificador '{proof.verifier_evaluator_id}' não confiável ou "
+                f"revogada no registro de chaves para '{proof.proof_id}'.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+    elif trusted_key_registry is not None:
+        if not isinstance(trusted_key_registry, EvaluatorKeyRegistry):
+            raise ScalableOversightError(
+                "trusted_key_registry deve ser instância válida de EvaluatorKeyRegistry.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+        if not trusted_key_registry.is_trusted(verifier_pub_norm):
+            raise ScalableOversightError(
+                f"Chave pública do verificador '{proof.verifier_evaluator_id}' não confiável ou "
+                f"revogada no registro de chaves para '{proof.proof_id}'.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
 
     # Verificação criptográfica Ed25519 sobre o payload canônico com separador de domínio.
     try:
@@ -930,6 +954,7 @@ class MetaSupervisionChain:
                 subject_pubkeys=subject_pubkeys,
                 known_evaluator_pubkeys=known_evaluator_pubkeys,
                 trusted_key_registry=trusted_key_registry,
+                require_trusted_key_registry=require_trusted_key_registry,
             )
             per_hop_cap = hop_caps[proof.protocol_id]
             verified_hop_gain_bps = min(rec.amplification_gain_bps, per_hop_cap)
@@ -1181,6 +1206,7 @@ class DefaultOversightAmplificationProtocol:
             max_gain_per_hop_bps=self._max_gain_per_hop_bps,
             max_total_gain_bps=self._max_total_gain_bps,
             trusted_key_registry=self._trusted_key_registry,
+            require_trusted_key_registry=self._require_trusted_key_registry,
         )
 
     def verify_amplification(
@@ -1247,6 +1273,17 @@ class ScalableOversightGate:
                 "amplification_protocol deve implementar OversightAmplificationProtocol.",
                 reason=REASON_REJECTED_INVALID_RECORD,
                 invariant="INV-ARKHE-02",
+            )
+        if (
+            require_trusted_key_registry
+            and isinstance(amplification_protocol, DefaultOversightAmplificationProtocol)
+            and not amplification_protocol.require_trusted_key_registry
+        ):
+            raise ScalableOversightError(
+                "amplification_protocol injetado desabilita require_trusted_key_registry em "
+                "conflito com o modo fail-closed do ScalableOversightGate.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
             )
         self._amplification_protocol: OversightAmplificationProtocol = (
             amplification_protocol

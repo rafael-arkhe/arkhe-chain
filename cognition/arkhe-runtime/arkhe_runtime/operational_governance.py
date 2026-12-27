@@ -142,6 +142,7 @@ from arkhe_runtime.isoflop_scaling_fitter import (
 )
 from arkhe_runtime.scalable_oversight import (
     REASON_REJECTED_MISSING_OVERSIGHT_FIELDS,
+    DefaultOversightAmplificationProtocol,
     MetaSupervisionChain,
     ScalableOversightDecision,
     ScalableOversightError,
@@ -7106,18 +7107,41 @@ class OperationalGovernanceController:
         self._enforce_trajectory_safety: bool = bool(enforce_trajectory_safety)
         self._trajectory_history: dict[str, list[TrajectoryStepRecord]] = {}
         self._trajectory_verdicts: dict[str, TrajectorySafetyVerdict] = {}
-        if scalable_oversight_gate is not None and not isinstance(
-            scalable_oversight_gate, ScalableOversightGateProtocol
-        ):
-            raise OperationalGovernanceError(
-                "scalable_oversight_gate deve implementar o protocolo ScalableOversightGateProtocol.",
-                reason="invalid_scalable_oversight_gate",
-                invariant="INV-ARKHE-02",
-            )
+        if scalable_oversight_gate is not None:
+            if not isinstance(scalable_oversight_gate, ScalableOversightGateProtocol):
+                raise OperationalGovernanceError(
+                    "scalable_oversight_gate deve implementar o protocolo ScalableOversightGateProtocol.",
+                    reason="invalid_scalable_oversight_gate",
+                    invariant="INV-ARKHE-02",
+                )
+            if getattr(scalable_oversight_gate, "require_trusted_key_registry", True) is not True:
+                raise OperationalGovernanceError(
+                    "scalable_oversight_gate injetado deve manter require_trusted_key_registry=True "
+                    "(verificação fail-closed de chaves confiáveis).",
+                    reason="untrusted_scalable_oversight_gate",
+                    invariant="F0-I04",
+                )
+            if (
+                isinstance(scalable_oversight_gate, ScalableOversightGate)
+                and isinstance(
+                    scalable_oversight_gate.amplification_protocol,
+                    DefaultOversightAmplificationProtocol,
+                )
+                and not scalable_oversight_gate.amplification_protocol.require_trusted_key_registry
+            ):
+                raise OperationalGovernanceError(
+                    "amplification_protocol do scalable_oversight_gate injetado deve manter "
+                    "require_trusted_key_registry=True.",
+                    reason="untrusted_scalable_oversight_gate",
+                    invariant="F0-I04",
+                )
         self._scalable_oversight_gate: ScalableOversightGateProtocol = (
             scalable_oversight_gate
             if scalable_oversight_gate is not None
-            else ScalableOversightGate()
+            else ScalableOversightGate(
+                trusted_key_registry=self._key_registry,
+                require_trusted_key_registry=True,
+            )
         )
         self._scalable_oversight_gate_explicit: bool = scalable_oversight_gate is not None
         self._require_scalable_oversight: bool = bool(require_scalable_oversight)

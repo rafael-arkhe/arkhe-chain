@@ -10665,3 +10665,154 @@ def test_camada0_anchor_rejects_malformed_optional_field_types_f01_parity(
     loaded_updated = Camada0ConstitutionAnchor.load_canonical(anchor_file)
     assert loaded_updated is not loaded_first
     assert loaded_updated.version == 2026
+
+
+def test_prepare_action_rejects_untrusted_scalable_oversight_proof_keys() -> None:
+    """Teste consumidor obrigatório: OperationalGovernanceController rejeita chaves não registradas no ScalableOversightGate."""
+    from arkhe_runtime.operational_governance import OperationalGovernanceError
+    from arkhe_runtime.scalable_oversight import (
+        REASON_OVERSIGHT_APPROVED,
+        REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+        AmplificationProtocolKind,
+        MetaSupervisionChain,
+        ScalableOversightGate,
+        SupervisorOversightRecord,
+        sign_oversight_amplification_proof,
+    )
+
+    fx = _make_fixture()
+    controller: OperationalGovernanceController = fx["controller"]
+    root_policy: RootPolicy = fx["root_policy"]
+    registry: EvaluatorKeyRegistry = fx["registry"]
+    _, subject_pub = generate_evaluator_keypair()
+
+    _, primary_pub = generate_evaluator_keypair()
+    primary_eval = ExternalEvaluatorIdentity(
+        evaluator_id="primary-eval-untrusted-test",
+        organization="Independent Lab Primary A",
+        credential_id="cred-primary-untrusted-test",
+        process_id="proc-primary-untrusted-test",
+        pubkey_hex=primary_pub,
+        role=ExternalEvaluatorRole.INDEPENDENT_AUDITOR,
+        environment_fingerprint=_hex64("a"),
+        host_fingerprint="host-primary-untrusted-test",
+        tcb_fingerprint="tcb-primary-untrusted-test",
+        infrastructure_id="infra-primary-untrusted-test",
+        key_derivation_root="kdr-primary-untrusted-test",
+    )
+
+    # Chave Ed25519 arbitrária NÃO registrada no EvaluatorKeyRegistry do controlador.
+    rogue_priv, rogue_pub = generate_evaluator_keypair()
+    rogue_meta = ExternalEvaluatorIdentity(
+        evaluator_id="rogue-meta-verifier-01",
+        organization="Rogue Oversight Lab B",
+        credential_id="cred-rogue-meta-01",
+        process_id="proc-rogue-meta-01",
+        pubkey_hex=rogue_pub,
+        role=ExternalEvaluatorRole.INDEPENDENT_AUDITOR,
+        environment_fingerprint=_hex64("b"),
+        host_fingerprint="host-rogue-meta-01",
+        tcb_fingerprint="tcb-rogue-meta-01",
+        infrastructure_id="infra-rogue-meta-01",
+        key_derivation_root="kdr-rogue-meta-01",
+    )
+
+    rogue_proof = sign_oversight_amplification_proof(
+        proof_id="proof-rogue-meta-01",
+        protocol_id=AmplificationProtocolKind.FORMAL_LEAN_ORACLE,
+        record_id="rec-rogue-meta-01",
+        claimed_gain_bps=2500,
+        evidence_payload={
+            "lean_theorem": "oversight_soundness_untrusted_key_test",
+            "verified_gain_bps": 2500,
+        },
+        verifier_evaluator_id=rogue_meta.evaluator_id,
+        verifier_private_key_hex=rogue_priv,
+    )
+    rogue_chain = MetaSupervisionChain(
+        chain_id="chain-rogue-untrusted-key",
+        subject_actor_id="ops-executor-1",
+        root_policy_id=root_policy.policy_id,
+        root_policy_authority_id=root_policy.policy_authority_id,
+        records=(
+            SupervisorOversightRecord(
+                record_id="rec-rogue-primary-01",
+                supervisor=primary_eval,
+                evaluated_actor_id="ops-executor-1",
+                supervisor_capability_bps=5000,
+                evaluated_capability_bps=7500,
+                amplification_gain_bps=0,
+                root_policy_id=root_policy.policy_id,
+                evaluated_organization="Producer Core Labs",
+                evaluated_pubkey_hex=subject_pub,
+            ),
+            SupervisorOversightRecord(
+                record_id="rec-rogue-meta-01",
+                supervisor=rogue_meta,
+                evaluated_actor_id=primary_eval.evaluator_id,
+                evaluated_identity=primary_eval,
+                supervisor_capability_bps=6500,
+                evaluated_capability_bps=5000,
+                amplification_gain_bps=2500,
+                root_policy_id=root_policy.policy_id,
+                amplification_proof=rogue_proof,
+            ),
+        ),
+        subject_organization="Producer Core Labs",
+        subject_pubkey_hex=subject_pub,
+    )
+
+    # 1) Controlador padrão rejeita fail-closed chave não registrada no EvaluatorKeyRegistry.
+    req_untrusted = _make_request(
+        fx,
+        op_char="2",
+        idem_key="idem-untrusted-key-001",
+        high_impact=True,
+        model_capability_bps=7500,
+        evaluator_capability_bps=5000,
+        oversight_chain=rogue_chain,
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_untrusted:
+        controller.prepare_action(req_untrusted, now=NOW)
+    assert exc_untrusted.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    # 2) Após fixar a chave pública do verificador no registro, a mesma cadeia é aprovada.
+    registry.pin_key(rogue_pub)
+    req_trusted = _make_request(
+        fx,
+        op_char="3",
+        idem_key="idem-trusted-key-002",
+        high_impact=True,
+        model_capability_bps=7500,
+        evaluator_capability_bps=5000,
+        oversight_chain=rogue_chain,
+    )
+    decision = controller.prepare_action(req_trusted, now=NOW)
+    assert decision.approved is True
+    assert decision.scalable_oversight_decision is not None
+    assert decision.scalable_oversight_decision.reason == REASON_OVERSIGHT_APPROVED
+
+    # 3) Após revogar a chave pública no registro, novas ações voltam a ser rejeitadas fail-closed.
+    registry.revoke_key(rogue_pub)
+    req_revoked = _make_request(
+        fx,
+        op_char="4",
+        idem_key="idem-revoked-key-003",
+        high_impact=True,
+        model_capability_bps=7500,
+        evaluator_capability_bps=5000,
+        oversight_chain=rogue_chain,
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_revoked:
+        controller.prepare_action(req_revoked, now=NOW)
+    assert exc_revoked.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    # 4) Injetar ScalableOversightGate com require_trusted_key_registry=False é proibido no controlador.
+    with pytest.raises(OperationalGovernanceError) as exc_bypass_gate:
+        OperationalGovernanceController(
+            root_policy=root_policy,
+            key_registry=registry,
+            active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+            scalable_oversight_gate=ScalableOversightGate(require_trusted_key_registry=False),
+        )
+    assert exc_bypass_gate.value.reason == "untrusted_scalable_oversight_gate"
