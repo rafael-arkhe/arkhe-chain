@@ -19,14 +19,19 @@ from unittest import mock
 
 from . import crypto_and_locks_v0616 as cl_mod
 from .contracts import (
+    ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY,
     H173_H184_CHECK_IDS,
     NCA001_GATE_IDS,
     NCA001_GATE_REPORT_SCHEMA,
     NCA001_REPORT_SIGN_DOMAIN,
+    NCA_001_CONTROLLED_PROFILE,
     POLICY_VERSION,
+    RESTRICTED_PROMOTION_STATUSES,
+    WITNESS_REQUIRED_FOR_NCA001_CONTROLLED,
     EpistemicPromotionStatus,
     FaultRecoveryStatus,
     IntegrityError,
+    MonotonicEpochWitnessProtocol,
     NCA001GateStatus,
     NCA001SignedGateReport,
     PrincipalSignerProtocol,
@@ -248,12 +253,20 @@ class NCA001LedgerAdapter:
         signers: dict[str, PrincipalSigner],
         trust_store: AuthorityTrustStore,
         lock_timeout_sec: float = 5.0,
+        monotonic_witness: MonotonicEpochWitnessProtocol | None = None,
+        deployment_profile: str | None = None,
     ) -> None:
         self.workspace_dir = os.path.abspath(workspace_dir)
         os.makedirs(self.workspace_dir, exist_ok=True)
         self.signers = signers
         self.trust_store = trust_store
         self.lock_timeout_sec = lock_timeout_sec
+        self.monotonic_witness = monotonic_witness
+        self.deployment_profile = (
+            deployment_profile
+            if deployment_profile is not None
+            else (NCA_001_CONTROLLED_PROFILE if monotonic_witness is not None else None)
+        )
         self.anchor_path = os.path.join(self.workspace_dir, "nca001_anchor_registry.json")
         self.anchor_service = AnchorAuthorityService(
             self.anchor_path,
@@ -261,11 +274,30 @@ class NCA001LedgerAdapter:
             authority_signer=self.signers["anchor"],
             allowed_root=self.workspace_dir,
             lock_timeout_sec=self.lock_timeout_sec,
+            monotonic_witness=self.monotonic_witness,
+            deployment_profile=self.deployment_profile,
         )
+
+    def _assert_controlled_witness_ready(self) -> None:
+        """Impõe guarda fail-closed exigindo testemunha monotônica e perfil `NCA_001_CONTROLLED`."""
+        if (
+            self.monotonic_witness is None
+            or self.anchor_service.monotonic_witness is None
+            or self.deployment_profile != NCA_001_CONTROLLED_PROFILE
+            or self.anchor_service.deployment_profile != NCA_001_CONTROLLED_PROFILE
+            or self.anchor_service.deployment_scope == ANCHOR_DEPLOYMENT_SCOPE_LOCAL_DEV_ONLY
+        ):
+            raise IntegrityError(
+                f"{WITNESS_REQUIRED_FOR_NCA001_CONTROLLED} "
+                f"(witness_present={self.monotonic_witness is not None}, "
+                f"deployment_profile={self.deployment_profile!r}, "
+                f"deployment_scope={self.anchor_service.deployment_scope!r})"
+            )
 
     def run_controlled_cycle(self, cycle_id: str) -> dict[str, Any]:
         """Executa ciclo controlado NCA-001 ponta a ponta em disco real sem mocks."""
         validate_identifier(cycle_id, "cycle_id")
+        self._assert_controlled_witness_ready()
         if not os.path.exists(self.anchor_path):
             self.anchor_service.initialize_empty_registry()
 
@@ -432,6 +464,8 @@ class NCA001LedgerAdapter:
             "event_count": wr_audit["event_count"],
             "head_digest": wr_audit["head_digest"],
             "file_sha256": wr_audit["file_sha256"],
+            "deployment_profile": self.deployment_profile,
+            "deployment_scope": self.anchor_service.deployment_scope,
             "no_mocks_verified": True,
         }
 
@@ -460,6 +494,13 @@ class NCA001LedgerAdapter:
             promo = EpistemicPromotionStatus.VERIFIED_IN_SCOPE_ONLY
         else:
             promo = EpistemicPromotionStatus.BLOCKED_INCOMPLETE_GATES
+
+        if (
+            gates.get("G2") is NCA001GateStatus.PASS
+            or gates.get("G7") is NCA001GateStatus.PASS
+            or promo in RESTRICTED_PROMOTION_STATUSES
+        ):
+            self._assert_controlled_witness_ready()
 
         unsigned = NCA001SignedGateReport(
             gates=gates,
